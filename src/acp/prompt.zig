@@ -651,12 +651,13 @@ const AcpContext = struct {
     /// lock when it starts. Null for a prompt's own context, which reads the
     /// session's: a prompt and a switch of the provider never overlap.
     route: ?*ModelRoute = null,
-    /// Trailing reports from `server.takeQueuedReportBatch`, borrowed from
-    /// `runReportTurns` for the duration of one `processAgentPrompt` call and
-    /// cleared via `defer` before `batch.deinit`. Yielded once as intact
-    /// `SteeringMessage` items on the first `.model` boundary so each keeps its
-    /// own frame (`agent_frame.reportSender`) while `job.turn_id` stays 0.
-    pending_batch_steering: []const server.QueuedReport = &.{},
+    /// Author of the lead `.report` started by `runReportTurns`, cleared via
+    /// `defer` when `processAgentPrompt` returns or once the first `.model`
+    /// boundary drains trailing matching `.report` continuations via
+    /// `server.takeQueuedReportContinuations`. Leaving trailing reports in the
+    /// queue until step 0 consumes them ensures pre-step-0 cancel, error, or
+    /// OOM never drops them or emits premature updates/hooks (`RULES.md` R3.8).
+    pending_report_batch_author: ?types.MessageAuthor = null,
 
     /// What this turn reads of the session's model route.
     fn routeView(self: *const AcpContext, session: *const server.ActiveSessionState) RouteView {
@@ -1104,6 +1105,25 @@ const AcpContext = struct {
         defer out.deinit();
         try acp_types.writeToolCallUpdate(&out.writer, tool_call_id, .completed, text);
         try self.sendUpdate(out.writer.buffered());
+    }
+
+    fn emitReportDelivery(self: *AcpContext, entry: *const server.QueuedReport) void {
+        const call = entry.call orelse return;
+        if (call.call_id.len == 0) return;
+        self.sendReportUpdate(call.call_id, entry.prompt.prompt) catch |err| {
+            debug_trace.logf("acp", "report update not sent call_id={s} err={s}", .{ call.call_id, @errorName(err) });
+        };
+        // A hook client learns how the work ended, as it learned it began.
+        if (self.observer) |observer| if (call.outcome) |outcome| observer.emit(.{ .delegation = .{
+            .call_id = call.call_id,
+            .child_id = call.child_id,
+            .work_id = call.work_id,
+            .phase = switch (outcome) {
+                .completed => .completed,
+                .cancelled => .cancelled,
+                .failed, .interrupted, .lost => .failed,
+            },
+        } });
     }
 
     fn sendToolCallProgressText(self: *AcpContext, tool_call_id: []const u8, text: ?[]const u8) !void {
@@ -4400,26 +4420,15 @@ fn takeSteeringBoundary(
         server.releaseSteeringInterrupt(ctx.state);
         return .none;
     }
-    if (kind == .model and ctx.pending_batch_steering.len > 0) {
-        const pending = ctx.pending_batch_steering;
-        const messages = try arena.alloc(worker_runtime.SteeringMessage, pending.len);
-        var copied: usize = 0;
-        errdefer {
-            for (messages[0..copied]) |message| arena.free(message.text);
-            arena.free(messages);
+    if (kind == .model) if (ctx.pending_report_batch_author) |author| {
+        var drained = try server.takeQueuedReportContinuations(ctx.state, arena, author);
+        defer drained.batch.deinit(std.heap.c_allocator);
+        ctx.pending_report_batch_author = null;
+        if (drained.messages.len > 0) {
+            for (drained.batch.slice()) |*entry| ctx.emitReportDelivery(entry);
+            return .{ .continue_turn = drained.messages };
         }
-        for (pending, messages) |entry, *message| {
-            const text = try arena.dupe(u8, entry.prompt.prompt);
-            message.* = .{
-                .text = text,
-                .author = entry.prompt.author,
-                .input_id = entry.prompt.input_id,
-            };
-            copied += 1;
-        }
-        ctx.pending_batch_steering = &.{};
-        return .{ .continue_turn = messages };
-    }
+    };
     const close_if_empty = kind == .finalizing;
     if (comptime host_target.is_wasm) {
         server.noteSteeringBoundary(ctx.state);
@@ -4502,7 +4511,7 @@ fn takeSteeringBoundary(
     return .{ .continue_turn = messages };
 }
 
-test "takeSteeringBoundary yields pending_batch_steering as intact child frames once" {
+test "takeSteeringBoundary drains pending report continuations as intact child frames once" {
     const agent_frame = @import("../core/shared/agent_frame.zig");
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -4516,6 +4525,7 @@ test "takeSteeringBoundary yields pending_batch_steering as intact child frames 
     const frames = [_][]const u8{
         agent_frame.report_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"work_id\":\"w1\",\"outcome\":\"completed\",\"output\":\"one\"}\n",
         agent_frame.report_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c2\",\"work_id\":\"w2\",\"outcome\":\"completed\",\"output\":\"two\"}\n",
+        agent_frame.report_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c3\",\"work_id\":\"w3\",\"outcome\":\"completed\",\"output\":\"three\"}\n",
     };
     for (frames) |frame| {
         const text = try prompt_alloc.dupe(u8, frame);
@@ -4533,34 +4543,45 @@ test "takeSteeringBoundary yields pending_batch_steering as intact child frames 
         });
     }
 
-    var batch = server.takeQueuedReportBatch(&state);
-    defer batch.deinit(prompt_alloc);
-    const entries = batch.slice();
-    try std.testing.expectEqual(@as(usize, 2), entries.len);
+    var lead = server.takeQueuedReport(&state) orelse return error.TestExpectedQueuedReport;
+    defer lead.deinit(prompt_alloc);
+    try std.testing.expectEqual(@as(usize, 2), state.worker.queuedPromptCount());
     try std.testing.expect(!state.worker.isProcessing());
 
-    const lead_sender = (try agent_frame.reportSender(alloc, entries[0].prompt.prompt)) orelse return error.TestExpectedReportSender;
+    const lead_sender = (try agent_frame.reportSender(alloc, lead.prompt.prompt)) orelse return error.TestExpectedReportSender;
     defer lead_sender.deinit();
     try std.testing.expectEqualStrings("c1", lead_sender.value.child_id);
     try std.testing.expectEqualStrings("w1", lead_sender.value.work_id);
 
     var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
-    ctx.pending_batch_steering = entries[1..];
-    defer ctx.pending_batch_steering = &.{};
+    ctx.pending_report_batch_author = lead.prompt.author;
+    defer ctx.pending_report_batch_author = null;
+
+    for ([_]usize{ 0, 1, 2 }) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        try std.testing.expectError(error.OutOfMemory, takeSteeringBoundary(@ptrCast(&ctx), failing.allocator(), 0, .model));
+        try std.testing.expectEqual(@as(usize, 2), state.worker.queuedPromptCount());
+    }
 
     const first = try takeSteeringBoundary(@ptrCast(&ctx), alloc, 0, .model);
     const messages = switch (first) {
         .continue_turn => |items| items,
         else => return error.TestExpectedContinueTurn,
     };
-    try std.testing.expectEqual(@as(usize, 1), messages.len);
+    try std.testing.expectEqual(@as(usize, 2), messages.len);
     try std.testing.expectEqual(types.MessageAuthor.child, messages[0].author);
-    try std.testing.expectEqual(@as(usize, 0), ctx.pending_batch_steering.len);
+    try std.testing.expectEqual(types.MessageAuthor.child, messages[1].author);
+    try std.testing.expect(ctx.pending_report_batch_author == null);
+    try std.testing.expectEqual(@as(usize, 0), state.worker.queuedPromptCount());
 
     const second_sender = (try agent_frame.reportSender(alloc, messages[0].text)) orelse return error.TestExpectedReportSender;
     defer second_sender.deinit();
     try std.testing.expectEqualStrings("c2", second_sender.value.child_id);
     try std.testing.expectEqualStrings("w2", second_sender.value.work_id);
+    const third_sender = (try agent_frame.reportSender(alloc, messages[1].text)) orelse return error.TestExpectedReportSender;
+    defer third_sender.deinit();
+    try std.testing.expectEqualStrings("c3", third_sender.value.child_id);
+    try std.testing.expectEqualStrings("w3", third_sender.value.work_id);
 
     if (comptime !host_target.is_wasm) {
         try std.testing.expect((try takeSteeringBoundary(@ptrCast(&ctx), alloc, 0, .model)) == .none);
@@ -5949,30 +5970,10 @@ fn runReportTurns(
                 continue;
             },
         }
-        var batch = server.takeQueuedReportBatch(state);
-        defer batch.deinit(std.heap.c_allocator);
-        const entries = batch.slice();
-        if (entries.len == 0) continue;
-        const lead = &entries[0];
+        var lead = server.takeQueuedReport(state) orelse continue;
+        defer lead.deinit(std.heap.c_allocator);
         const call_id = if (lead.call) |call| call.call_id else "";
-        for (entries) |entry| {
-            const call = entry.call orelse continue;
-            if (call.call_id.len == 0) continue;
-            ctx.sendReportUpdate(call.call_id, entry.prompt.prompt) catch |err| {
-                debug_trace.logf("acp", "report update not sent call_id={s} err={s}", .{ call.call_id, @errorName(err) });
-            };
-            // A hook client learns how the work ended, as it learned it began.
-            if (ctx.observer) |observer| if (call.outcome) |outcome| observer.emit(.{ .delegation = .{
-                .call_id = call.call_id,
-                .child_id = call.child_id,
-                .work_id = call.work_id,
-                .phase = switch (outcome) {
-                    .completed => .completed,
-                    .cancelled => .cancelled,
-                    .failed, .interrupted, .lost => .failed,
-                },
-            } });
-        }
+        ctx.emitReportDelivery(&lead);
         if (session.sink.keeps(.turns)) {
             session.session_write_mutex.lockUncancelable(io_mod.getIo());
             defer session.session_write_mutex.unlock(io_mod.getIo());
@@ -6005,11 +6006,13 @@ fn runReportTurns(
         job.unversioned_history_count = session.session_rt.unversionedHistoryEnd();
         // A report's turn is a new turn: it resumes nothing of the first one.
         job.resumed = .{};
-        // Keep each batched report frame intact for `agent_frame.reportSender`
-        // by yielding `entries[1..]` at boundary 0; cleared before `batch.deinit`.
-        ctx.pending_batch_steering = entries[1..];
-        defer ctx.pending_batch_steering = &.{};
-        debug_trace.eventf("mailbox", "acp_next_turn", .{}, "author={s} call_id={s} count={d}", .{ @tagName(lead.prompt.author), call_id, entries.len });
+        // Leave trailing matching `.report` continuations queued until step 0's
+        // first `.model` boundary drains them as intact frames so pre-step-0
+        // cancel, error, or OOM never drops them (`RULES.md` R3.8) while
+        // `job.turn_id` stays 0.
+        ctx.pending_report_batch_author = if (lead.prompt.mail == .report) lead.prompt.author else null;
+        defer ctx.pending_report_batch_author = null;
+        debug_trace.eventf("mailbox", "acp_next_turn", .{}, "author={s} call_id={s}", .{ @tagName(lead.prompt.author), call_id });
         const report_turn = agent_runtime.processAgentPrompt(&session.session_rt.agent, deps, null, .{
             .view = state.lifecycle_view,
             .scope = .{
@@ -11849,6 +11852,111 @@ test "a report turn that yields stops as yielded and leaves its turn open" {
     try std.testing.expect(StandIn.saw_report_text);
     // The yielded turn stays open for the host to resume.
     try std.testing.expect(!StandIn.cleared);
+}
+
+test "runReportTurns preserves trailing queued reports on pre-step-0 cancel and error" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const Case = enum { cancel, err };
+    for ([_]Case{ .cancel, .err }) |case| {
+        const alloc = std.testing.allocator;
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+        const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+        defer alloc.free(workspace);
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+
+        var store = try session_adapter.Store.open(alloc, home);
+        defer store.deinit(alloc);
+        var state = try initTestAcpState(alloc, workspace, .auto);
+        defer state.deinit();
+        const Sent = struct {
+            fn write(raw: ?*anyopaque, bytes: []const u8) !void {
+                const out: *std.ArrayList(u8) = @ptrCast(@alignCast(raw.?));
+                try out.appendSlice(std.testing.allocator, bytes);
+            }
+        };
+        var sent: std.ArrayList(u8) = .empty;
+        defer sent.deinit(alloc);
+        state.writer = jsonrpc.Writer.initCallback(&sent, Sent.write);
+        const session = &state.active_session.?;
+        session.sink = .{ .v2 = try session_adapter.Session.create(alloc, &store, home, .acp, .{
+            .preferences = .{ .model = @constCast("test-model"), .effort = .auto, .fast_mode = false },
+            .language = types.ConversationLanguage.default(),
+            .permission_state = .{},
+        }) };
+
+        server.enableSubagentHost(&state);
+        try std.testing.expect(state.subagent_host != null);
+        const subagents = state.subagent_host.?;
+        const call_ids = [_][]const u8{ "call-1", "call-2", "call-3" };
+        for (call_ids) |cid| {
+            try subagents.report_sink.?.post(subagents, .{ .report = .{
+                .agent = "reviewer",
+                .child_id = "child-1",
+                .work_id = cid,
+                .call_id = cid,
+                .outcome = .completed,
+                .output = cid,
+            } });
+        }
+        try std.testing.expectEqual(@as(usize, 3), state.worker.queuedPromptCount());
+
+        const StandIn = struct {
+            var cancel_flag: ?*std.atomic.Value(bool) = null;
+
+            fn capabilities(_: *anyopaque, _: []const u8) model_capabilities.Capabilities {
+                if (cancel_flag) |flag| flag.store(true, .seq_cst);
+                return .{ .context_window = 1_000_000, .image_input_support = .non_native };
+            }
+            fn resolveCapabilities(raw_ctx: *anyopaque, _: Allocator, model: []const u8) anyerror!model_capabilities.Capabilities {
+                return capabilities(raw_ctx, model);
+            }
+            fn failRuntimeContext(_: *anyopaque, _: Allocator, _: []const u8, _: *std.ArrayList(ChatMessage)) anyerror!void {
+                return error.OutOfMemory;
+            }
+        };
+        StandIn.cancel_flag = if (case == .cancel) &session.cancel_flag else null;
+        defer StandIn.cancel_flag = null;
+        var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+        var deps = agentRuntimeDeps(&ctx);
+        deps.available_model_capabilities = StandIn.capabilities;
+        deps.resolve_model_capabilities = StandIn.resolveCapabilities;
+        if (case == .err) deps.append_runtime_context = StandIn.failRuntimeContext;
+
+        const agent_config = buildAgentConfig(&state, session, .{ .custom_tool_guidance = "" });
+        const base: worker_runtime.QueuedPrompt = .{
+            .author = .user,
+            .prompt = &.{},
+            .images = &.{},
+            .model = @constCast("test-model"),
+            .api_key = &.{},
+            .permission_mode = .auto,
+            .history = &.{},
+            .grants = &.{},
+        };
+        var usage_total: types.Usage = .{};
+        const result = runReportTurns(&state, session, alloc, &ctx, &deps, agent_config, base, &usage_total);
+        switch (case) {
+            .cancel => try std.testing.expectEqual(@as(?TerminalOutcome, null), try result),
+            .err => try std.testing.expectError(error.OutOfMemory, result),
+        }
+        try std.testing.expect(ctx.pending_report_batch_author == null);
+        try std.testing.expectEqual(@as(usize, 2), state.worker.queuedPromptCount());
+        try std.testing.expectEqual(@as(usize, 2), state.report_calls.items.len);
+        try std.testing.expect(std.mem.find(u8, sent.items, "call-1") != null);
+        try std.testing.expect(std.mem.find(u8, sent.items, "call-2") == null);
+        try std.testing.expect(std.mem.find(u8, sent.items, "call-3") == null);
+
+        var second = server.takeQueuedReport(&state) orelse return error.TestExpectedQueuedReport;
+        defer second.deinit(std.heap.c_allocator);
+        try std.testing.expectEqualStrings("call-2", second.call.?.call_id);
+        var third = server.takeQueuedReport(&state) orelse return error.TestExpectedQueuedReport;
+        defer third.deinit(std.heap.c_allocator);
+        try std.testing.expectEqualStrings("call-3", third.call.?.call_id);
+        try std.testing.expect(server.takeQueuedReport(&state) == null);
+    }
 }
 
 test "a continued turn that fx leaves out gives its stopped turn back before a report turn or the session info reads the history" {

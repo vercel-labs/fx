@@ -15,9 +15,10 @@
 (* (`Marks`), starting the next turn (`NextTurn`) absorbs a bounded prefix *)
 (* of eligible trailing mail (`absorbContinuationsLocked` in               *)
 (* src/core/agent/worker_runtime.zig) into that turn. ACP never marks its  *)
-(* turns (`Joins = FALSE`), and drains a bounded batch of waiting reports  *)
-(* together into one unmarked turn (`takeQueuedReportBatch` in             *)
-(* src/acp/server.zig, `runReportTurns` in src/acp/prompt.zig).            *)
+(* turns (`Joins = FALSE`), takes the lead entry (`takeQueuedReport` in    *)
+(* src/acp/server.zig), and drains a bounded batch of waiting trailing     *)
+(* reports at step 0 (`takeQueuedReportContinuations` in                   *)
+(* src/acp/server.zig, `takeSteeringBoundary` in src/acp/prompt.zig).      *)
 (*                                                                         *)
 (* `wait` (`Runtime.waitForMail` in src/core/subagent/tool_host.zig) wakes *)
 (* on any waiting mail. It says the mail follows only when some of it      *)
@@ -320,8 +321,8 @@ HangUp ==
 \* eligible, within `max_absorbed_continuations` and `max_absorbed_bytes`) is
 \* absorbed into that turn (`absorbContinuationsLocked`); when a cap or boundary
 \* stops absorption early, the rest stays at t = 0. When Joins is FALSE (ACP),
-\* the host drains a bounded prefix atomically into one unmarked turn
-\* (`takeQueuedReportBatch` in src/acp/server.zig).
+\* the host takes the lead and drains a bounded trailing prefix at step 0
+\* (`takeQueuedReport` / `takeQueuedReportContinuations` in src/acp/server.zig).
 NextTurn ==
   /\ turn = 0
   /\ turns > 0

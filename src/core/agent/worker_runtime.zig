@@ -2434,30 +2434,60 @@ pub const WorkerRuntime = struct {
         return prompt;
     }
 
-    /// Takes the oldest queued prompt when it is an eligible `.continuation`
-    /// written by `lead_author` with mail kind `lead_mail` whose prompt fits
-    /// within `remaining_bytes`. Null when empty or when the head does not
-    /// match. The caller owns the returned prompt (`freeQueuedPrompt`).
-    pub fn takeNextContinuationIfMatching(
+    /// Copies up to `popped_out.len` contiguous leading eligible `.continuation`
+    /// prompts written by `lead_author` with mail kind `lead_mail` whose
+    /// combined prompt bytes fit within `max_bytes` into `out_alloc` as
+    /// `SteeringMessage` items. Pops them into `popped_out[0..messages.len]`
+    /// only after every copy succeeds so allocation failure leaves the queue
+    /// untouched (`RULES.md` R3.8). The caller owns each popped prompt
+    /// (`freeQueuedPrompt(prompt_alloc, ...)`) and the returned slice
+    /// (`freeSteeringMessages(out_alloc, ...)`).
+    pub fn takeMatchingContinuations(
         self: *WorkerRuntime,
-        alloc: std.mem.Allocator,
+        prompt_alloc: std.mem.Allocator,
+        out_alloc: std.mem.Allocator,
         lead_author: MessageAuthor,
         lead_mail: agent_frame.MailKind,
-        remaining_bytes: usize,
-    ) ?QueuedPrompt {
+        max_bytes: usize,
+        popped_out: []QueuedPrompt,
+    ) std.mem.Allocator.Error![]SteeringMessage {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
-        if (self.queued_prompts.items.len == 0) return null;
-        const head = self.queued_prompts.items[0];
-        if (!head.delivery.isContinuation() or !sameTurnSteeringEligible(head)) return null;
-        if (head.author != lead_author or head.mail != lead_mail or head.prompt.len > remaining_bytes) return null;
-        const prompt = self.queued_prompts.orderedRemove(0);
+        var count: usize = 0;
+        var remaining_bytes = max_bytes;
+        while (count < self.queued_prompts.items.len and count < popped_out.len) {
+            const head = self.queued_prompts.items[count];
+            if (!head.delivery.isContinuation() or !sameTurnSteeringEligible(head)) break;
+            if (head.author != lead_author or head.mail != lead_mail or head.prompt.len > remaining_bytes) break;
+            remaining_bytes -= head.prompt.len;
+            count += 1;
+        }
+        if (count == 0) return &.{};
+        const messages = try out_alloc.alloc(SteeringMessage, count);
+        var copied: usize = 0;
+        errdefer {
+            for (messages[0..copied]) |message| out_alloc.free(message.text);
+            out_alloc.free(messages);
+        }
+        for (self.queued_prompts.items[0..count], messages) |entry, *message| {
+            const text = try out_alloc.dupe(u8, entry.prompt);
+            message.* = .{
+                .text = text,
+                .author = entry.author,
+                .input_id = entry.input_id,
+            };
+            copied += 1;
+        }
+        for (0..count) |i| {
+            const prompt = self.queued_prompts.orderedRemove(0);
+            popped_out[i] = prompt;
+            debug_trace.eventf("worker", "queued_prompt_taken", .{ .turn_id = prompt.turn_id }, "worker={x} mail={s} remaining={d}", .{ @intFromPtr(self), @tagName(prompt.mail), self.queued_prompts.items.len });
+        }
         if (self.queued_prompts.items.len == 0) {
-            types.freeHistoryTurnSlice(alloc, self.queued_history);
+            types.freeHistoryTurnSlice(prompt_alloc, self.queued_history);
             self.queued_history = &.{};
         }
-        debug_trace.eventf("worker", "queued_prompt_taken", .{ .turn_id = prompt.turn_id }, "worker={x} mail={s} remaining={d}", .{ @intFromPtr(self), @tagName(prompt.mail), self.queued_prompts.items.len });
-        return prompt;
+        return messages;
     }
 
     /// Drops the queued prompts for which `drop` answers true, oldest first,
@@ -17389,7 +17419,7 @@ test "takeQueuedPromptForTurn absorbs matching continuations up to caps and demo
     }
 }
 
-test "beginBatch and endBatch hold admission until the outermost batch ends and takeNextContinuationIfMatching filters cleanly" {
+test "beginBatch and endBatch hold admission until the outermost batch ends and takeMatchingContinuations filters cleanly" {
     const alloc = std.testing.allocator;
     var rt = WorkerRuntime{};
     defer rt.deinit(alloc);
@@ -17431,17 +17461,25 @@ test "beginBatch and endBatch hold admission until the outermost batch ends and 
     try std.testing.expectEqual(@as(usize, 2), drained.len);
     rt.finishProcessing();
 
-    // takeNextContinuationIfMatching checks author, mail kind, and byte budget without reordering.
+    // takeMatchingContinuations checks author, mail kind, byte budget, and OOM without reordering or dropping.
     var c1 = try makePrompt(alloc, "hello", "model");
     c1.author = .child;
     c1.mail = .report;
     try rt.postMail(alloc, c1);
-    try std.testing.expect(rt.takeNextContinuationIfMatching(alloc, .user, .report, 100) == null);
-    try std.testing.expect(rt.takeNextContinuationIfMatching(alloc, .child, .message, 100) == null);
-    try std.testing.expect(rt.takeNextContinuationIfMatching(alloc, .child, .report, 4) == null);
-    const matched = rt.takeNextContinuationIfMatching(alloc, .child, .report, 5) orelse return error.TestExpectedQueuedWork;
-    defer freeQueuedPrompt(alloc, matched);
-    try std.testing.expectEqualStrings("hello", matched.prompt);
+    var popped: [4]QueuedPrompt = undefined;
+    try std.testing.expectEqual(@as(usize, 0), (try rt.takeMatchingContinuations(alloc, alloc, .user, .report, 100, &popped)).len);
+    try std.testing.expectEqual(@as(usize, 0), (try rt.takeMatchingContinuations(alloc, alloc, .child, .message, 100, &popped)).len);
+    try std.testing.expectEqual(@as(usize, 0), (try rt.takeMatchingContinuations(alloc, alloc, .child, .report, 4, &popped)).len);
+    for ([_]usize{ 0, 1 }) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        try std.testing.expectError(error.OutOfMemory, rt.takeMatchingContinuations(alloc, failing.allocator(), .child, .report, 5, &popped));
+        try std.testing.expectEqual(@as(usize, 1), rt.queuedPromptCount());
+    }
+    const matched = try rt.takeMatchingContinuations(alloc, alloc, .child, .report, 5, &popped);
+    defer freeSteeringMessages(alloc, matched);
+    defer for (popped[0..matched.len]) |prompt| freeQueuedPrompt(alloc, prompt);
+    try std.testing.expectEqual(@as(usize, 1), matched.len);
+    try std.testing.expectEqualStrings("hello", matched[0].text);
     try std.testing.expectEqual(@as(usize, 0), rt.queuedPromptCount());
 
     // Interactive user continuations (mail == .none) are not capped at max_absorbed_continuations
