@@ -15,7 +15,6 @@ const file_mutation_contract = @import("file_mutation_contract.zig");
 const io_mod = @import("../shared/io.zig");
 const message = @import("../shared/message.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
-const mod_registry = @import("../mods/registry.zig");
 const permission_gate = @import("../permissions/permission_gate.zig");
 const change_tracker = @import("../workspace/change_tracker.zig");
 const read_tracker_mod = @import("../workspace/read_tracker.zig");
@@ -313,6 +312,9 @@ pub const DispatchContext = struct {
     /// (`WorkerRuntime.tool_yield_requested`). The shell tool then stops
     /// waiting and returns its command running; it never stops the command.
     tool_yield_flag: ?*const std.atomic.Value(bool) = null,
+    /// Set when a later ready call in the same assistant batch is still slated
+    /// to execute, so a short captured `run` yield keeps its requested duration.
+    has_trailing_ready_call: bool = false,
     output_chunk_lifecycle_id: ?core_types.ToolLifecycleId = null,
     output_chunk_ctx: ?*anyopaque = null,
     on_output_chunk: ?command_runner.CommandOutputCallback = null,
@@ -670,7 +672,24 @@ pub const Tool = struct {
     irreversible_fn: IrreversibleFn,
 };
 
-pub const Registry = mod_registry.ToolRegistry(Tool);
+/// Registry for tool-like capabilities keyed by stable public name.
+fn ToolRegistry(comptime Entry: type) type {
+    return struct {
+        const Self = @This();
+
+        tools: []const Entry = &.{},
+
+        /// Looks up a tool by name. Duplicate registry names are a programmer bug.
+        pub fn lookup(self: Self, name: []const u8) ?*const Entry {
+            for (self.tools) |*tool| {
+                if (std.mem.eql(u8, tool.name, name)) return tool;
+            }
+            return null;
+        }
+    };
+}
+
+pub const Registry = ToolRegistry(Tool);
 
 /// Returns the registered name of the visible shell tool, if one is present.
 fn registeredShellToolName(registry: Registry) ?[]const u8 {
@@ -2232,4 +2251,19 @@ test "dispatchToolCall and dispatchAuthorizedToolCall encode control bytes in un
     });
     defer plain_authorized.deinit(alloc);
     try std.testing.expectEqualStrings("unknown tool: plain_missing_tool", plain_authorized.body);
+}
+
+test "ToolRegistry lookup returns hit and miss" {
+    const TestTool = struct {
+        name: []const u8,
+    };
+    const tools = [_]TestTool{
+        .{ .name = "read_file" },
+        .{ .name = "run_command" },
+    };
+    const registry = ToolRegistry(TestTool){ .tools = tools[0..] };
+
+    const found = registry.lookup("run_command") orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings("run_command", found.name);
+    try std.testing.expect(registry.lookup("missing") == null);
 }

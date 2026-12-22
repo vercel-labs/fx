@@ -1424,6 +1424,8 @@ fn prepareTranscriptSourceInternal(
             .tail_block_previews = tail_block_previews,
         };
         var resumable_options = render_options;
+        if (prefix_store) |store| store.assistant_wrap_cache.last_wrap_reused = false;
+        resumable_options.assistant_wrap_cache = if (prefix_store) |store| &store.assistant_wrap_cache else null;
         resumable_options.resume_from = plan.resume_from;
         resumable_options.capture_at = plan.capture_at;
         resumable_options.captured = if (plan.capture_at != null) &captured else null;
@@ -1435,7 +1437,8 @@ fn prepareTranscriptSourceInternal(
             resumable_options,
             checkpoint,
         );
-        if (prefix_oracle and plan.resume_from != null) {
+        const used_wrap_cache = if (resumable_options.assistant_wrap_cache) |cache| cache.last_wrap_reused else false;
+        if (prefix_oracle and (plan.resume_from != null or used_wrap_cache)) {
             errdefer rendered.deinit(alloc);
             try checkPreparedAgainstFull(self, alloc, &rendered, render_options, checkpoint);
         }
@@ -1578,15 +1581,21 @@ fn prepareTranscriptSourceInternal(
             entry_actions,
         );
     // A render from entries builds its line index here, extending the frozen
-    // prefix's lines, and the preview sums the same rows.
+    // prefix's lines (or the previous streaming render's complete lines), and
+    // the preview sums the same rows.
+    const reusable_lines = if (prefix_store) |store|
+        store.linesForBytes(bytes, self.layout.cols, prefix_lines)
+    else
+        prefix_lines;
     var line_index: ?LineIndex = if (rendered_from_entries and bytes.len > 0)
-        try buildLineIndex(alloc, bytes, self.layout.cols, prefix_lines, checkpoint)
+        try buildLineIndex(alloc, bytes, self.layout.cols, reusable_lines, checkpoint)
     else
         null;
     errdefer if (line_index) |*index| index.deinit(alloc);
-    if (prefix_oracle and prefix_lines != null) {
+    if (prefix_oracle and reusable_lines != null) {
         if (line_index) |*index| try checkLineIndexAgainstFull(alloc, bytes, self.layout.cols, index);
     }
+    const captured_all = if (captured) |value| value.entry_count == self.notebook.entries.items.len else false;
     if (prefix_store) |store| {
         if (captured) |value| {
             const captured_len = value.bytes.len;
@@ -1598,6 +1607,11 @@ fn prepareTranscriptSourceInternal(
             };
         }
         if (line_index) |*index| try store.attachLines(.prepared, bytes, index.starts, index.visual_rows);
+        if (captured_all) {
+            store.clearStreamingCaches();
+        } else if (line_index) |*index| {
+            try store.attachRecentLines(bytes, self.layout.cols, index.starts, index.visual_rows, alloc);
+        }
     }
     const preview = try transcriptFlowPreviewFromSourceInterruptible(
         self,
@@ -1756,6 +1770,10 @@ fn checkPreparedAgainstFull(
     options: transcript_blocks.TranscriptPreparationOptions,
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !void {
+    const saved_wrap_steps = if (builtin.is_test) assistant_wrap.test_wrap_steps else {};
+    defer if (builtin.is_test) {
+        assistant_wrap.test_wrap_steps = saved_wrap_steps;
+    };
     const floors = try alloc.dupe(?usize, options.finality_entry_floor_bytes);
     defer alloc.free(floors);
     var full_options = options;
@@ -2584,8 +2602,9 @@ fn buildLineIndex(
     var scan_from: usize = 0;
     if (cached) |lines| {
         if (lines.starts.len > 0 and lines.complete_end <= bytes.len) {
-            try starts.appendSlice(alloc, lines.starts);
-            try visual_rows.appendSlice(alloc, lines.visual_rows);
+            const extra_lines_hint: usize = if (lines.complete_end < bytes.len) 16 else 0;
+            try starts.ensureTotalCapacity(alloc, lines.starts.len + extra_lines_hint);
+            starts.appendSliceAssumeCapacity(lines.starts);
             scan_from = lines.complete_end;
             if (scan_from < bytes.len) try starts.append(alloc, scan_from);
         }
@@ -2596,6 +2615,12 @@ fn buildLineIndex(
         try build_checkpoint.tick(checkpoint);
         if (bytes[index] == '\n' and index + 1 < bytes.len) try starts.append(alloc, index + 1);
     }
+    try visual_rows.ensureTotalCapacity(alloc, starts.items.len);
+    if (cached) |lines| {
+        if (lines.starts.len > 0 and lines.complete_end <= bytes.len) {
+            visual_rows.appendSliceAssumeCapacity(lines.visual_rows);
+        }
+    }
     const hard_lines: viewport_selection.HardLineStarts = .{
         .starts = starts.items,
         .ends_with_newline = bytes[bytes.len - 1] == '\n',
@@ -2605,7 +2630,7 @@ fn buildLineIndex(
     while (line < starts.items.len) : (line += 1) {
         const text = (TranscriptRef{ .ref = hardLineRefAt(hard_lines, bytes.len, line) }).resolve(transcript);
         try build_checkpoint.consume(checkpoint, text.len);
-        try visual_rows.append(alloc, visualRowsForLine(text, cols));
+        visual_rows.appendAssumeCapacity(visualRowsForLine(text, cols));
     }
     const visible = try alloc.alloc(viewport_selection.VisibleTranscriptLine, starts.items.len);
     errdefer alloc.free(visible);

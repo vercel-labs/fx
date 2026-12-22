@@ -1877,10 +1877,8 @@ const Session = struct {
     }
 
     fn launchNative(self: *Session, request: contracts.StartRequest) !void {
-        var invocation = try shell_resolver.resolve(
-            null,
-            pinnedShell(request.shell, self.shell),
-        );
+        const pinned = pinnedShell(request.shell, self.shell);
+        var invocation = try shell_resolver.resolve(null, pinned);
 
         var nonce_bytes: [16]u8 = undefined;
         io_mod.getIo().random(&nonce_bytes);
@@ -1909,15 +1907,25 @@ const Session = struct {
 
         const executable = try self_exe.pathForPeerReexec(self.alloc);
         defer self.alloc.free(executable);
-        const bootstrap = try shell_resolver.buildBootstrap(
+        const path_restore = if (!pinned.executable.clean_start)
+            if (io_mod.getenv("PATH")) |inherited|
+                try shell_resolver.formatPathResetRestore(self.alloc, inherited)
+            else
+                null
+        else
+            null;
+        defer if (path_restore) |snippet| self.alloc.free(snippet);
+        const shell_kind = shell_resolver.shellKind(invocation.path) orelse return error.UnsupportedShell;
+        var bootstrap = try shell_resolver.buildBootstrapWithPathRestore(
             self.alloc,
-            shell_resolver.shellKind(invocation.path) orelse return error.UnsupportedShell,
+            shell_kind,
             executable,
             control_path,
             &nonce,
             command_path,
             request.identity,
             request.environment,
+            path_restore,
         );
         defer self.alloc.free(bootstrap);
         const source_command = try shell_resolver.buildSourceCommand(
@@ -1973,7 +1981,7 @@ const Session = struct {
 
         var config_output: std.Io.Writer.Allocating = .init(self.alloc);
         defer config_output.deinit();
-        try std.json.Stringify.value(LauncherConfig{
+        var config = LauncherConfig{
             .argv = invocation.argv(),
             .cwd = request.cwd,
             .dimensions = self.dimensions,
@@ -1983,7 +1991,34 @@ const Session = struct {
             .bootstrap = bootstrap,
             .command_path = command_path,
             .command = request.command,
-        }, .{}, &config_output.writer);
+        };
+        try std.json.Stringify.value(config, .{}, &config_output.writer);
+        if (config_output.written().len > launcher_config_bytes) {
+            if (path_restore) |snippet| {
+                debug_trace.logf(
+                    "terminal_host",
+                    "native session dropped path restore bytes={d} config_bytes={d}",
+                    .{ snippet.len, config_output.written().len },
+                );
+                // Allocate before freeing `bootstrap` so OOM never double-frees in `defer`.
+                const plain = try shell_resolver.buildBootstrapWithPathRestore(
+                    self.alloc,
+                    shell_kind,
+                    executable,
+                    control_path,
+                    &nonce,
+                    command_path,
+                    request.identity,
+                    request.environment,
+                    null,
+                );
+                self.alloc.free(bootstrap);
+                bootstrap = plain;
+                config.bootstrap = bootstrap;
+                config_output.clearRetainingCapacity();
+                try std.json.Stringify.value(config, .{}, &config_output.writer);
+            }
+        }
         if (config_output.written().len > launcher_config_bytes) {
             return error.LauncherConfigTooLarge;
         }

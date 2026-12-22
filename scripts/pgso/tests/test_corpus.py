@@ -153,7 +153,6 @@ EXCLUDED_E2E_TESTS = (
     "file-wait-helpers.test.ts",
     "hooks-ask.test.ts",
     "hooks-cli.test.ts",
-    "mods.test.ts",
     "notifications.test.ts",
     "preloaded-libraries.test.ts",
     "process-alive.test.ts",

@@ -287,7 +287,7 @@ const ESCAPED_PATTERN_OPERATORS: StoryStep[] = [
 // searches the test's own saved sessions.
 const SPACED_COMMAND = `cd ~/.fx/sessions/v2; grep -l -i "Chief Of Staff" */log.jsonl 2>/dev/null | head; `;
 const SPACED_COMMANDS: StoryStep[] = [
-  { at: 0, calls: [{ name: "shell", input: { action: "run", command: `sleep 2; ${SPACED_COMMAND}`, yield_time_ms: 500 } }] },
+  { at: 0, calls: [{ name: "shell", input: { action: "run", command: `sleep 2; ${SPACED_COMMAND}`, yield_time_ms: 0 } }] },
   { at: 1, calls: [{ name: "shell", input: { action: "interact", session_id: "shell-1", yield_time_ms: 30_000 } }] },
   { at: 2, text: "I will search once more.", calls: [{ name: "shell", input: { action: "run", command: SPACED_COMMAND, yield_time_ms: 120_000 } }] },
   { at: 3, text: "No session log names it." },
@@ -1845,7 +1845,7 @@ test.skipIf(!tmuxAvailable())(
     const finalText = "Both messages are sent.";
     // The first comes back still running, as when steering arrives.
     const steps: StoryStep[] = [
-      { at: 0, calls: [{ name: "shell", input: { action: "run", command: `sh ./rexboard/send.sh 925 "${message}" | tail -1;`, yield_time_ms: 500 } }] },
+      { at: 0, calls: [{ name: "shell", input: { action: "run", command: `sh ./rexboard/send.sh 925 "${message}" | tail -1;`, yield_time_ms: 0 } }] },
       {
         at: 1,
         text: "The first message is still sending.",
@@ -2216,7 +2216,7 @@ test.skipIf(!tmuxAvailable())(
     const finalText = "The calls are done.";
     const { pane } = await runStory(
       [
-        { at: 0, calls: [{ name: "shell", input: { action: "run", command: "sleep 30", yield_time_ms: 500 } }] },
+        { at: 0, calls: [{ name: "shell", input: { action: "run", command: "sleep 30", yield_time_ms: 0 } }] },
         { at: 1, calls: [{ name: "shell", input: { action: "run", command: "null" } }] },
         { at: 2, text: finalText },
       ],
@@ -2238,7 +2238,7 @@ describe("[dev-experiment:monitor]", () => {
       const finalText = "The calls are done.";
       const { pane } = await runStory(
         [
-          { at: 0, calls: [{ name: "shell", input: { action: "run", command: "sleep 30", yield_time_ms: 500 } }] },
+          { at: 0, calls: [{ name: "shell", input: { action: "run", command: "sleep 30", yield_time_ms: 0 } }] },
           { at: 1, calls: [{ name: "monitor", input: { action: "stop", id: "m1", session_id: "shell-1" } }] },
           { at: 2, text: finalText },
         ],
@@ -2264,7 +2264,7 @@ test.skipIf(!tmuxAvailable())(
     const finalText = "The sleep is stopped.";
     const { root, gateway, session, pane, tape } = await runStory(
       [
-        { at: 0, calls: [{ name: "shell", input: { action: "run", command: `API_KEY=${secret} sleep 30`, yield_time_ms: 500 } }] },
+        { at: 0, calls: [{ name: "shell", input: { action: "run", command: `API_KEY=${secret} sleep 120`, yield_time_ms: 0 } }] },
         { at: 1, calls: [{ name: "shell", input: { action: "interact", session_id: "shell-1", command: null, yield_time_ms: 200 } }] },
         { at: 2, calls: [{ name: "shell", input: { action: "interact", session_id: "shell-1", command: "", yield_time_ms: 200 } }] },
         { at: 3, calls: [{ name: "shell", input: { action: "stop", session_id: "shell-1", command: "null" } }] },
@@ -2301,7 +2301,7 @@ test.skipIf(!tmuxAvailable())(
     const finalText = "The sleep is stopped.";
     const { root, gateway, session, pane } = await runStory(
       [
-        { at: 0, calls: [{ name: "shell", input: { action: "run", command: `API_KEY=${secret} sleep 30`, session_id: "null", yield_time_ms: 500 } }] },
+        { at: 0, calls: [{ name: "shell", input: { action: "run", command: `API_KEY=${secret} sleep 30`, session_id: "null", yield_time_ms: 0 } }] },
         { at: 1, calls: [{ name: "read_file", input: { path: "desktop/src/main.ts", session_id: "shell-1" } }] },
         { at: 2, calls: [{ name: "shell", input: { action: "stop", session_id: "shell-1" } }] },
         { at: 3, text: finalText },
@@ -2775,10 +2775,10 @@ test.skipIf(!tmuxAvailable())(
     openFirstReply();
     await session.waitForReplyAndTurnEnd("REPORT_READ_1", TIMEOUT);
     const startRows = started.flat().filter((line) => line.includes("scout"));
-    expect(startRows).toContain("└ Preparing a request for scout");
+    expect(startRows).toContain("● Preparing a request for scout");
     expect(startRows).toContain("└ Started scout");
     for (const row of startRows) {
-      expect(["└ Preparing a request for scout", "└ Starting scout", "└ Started scout"]).toContain(row);
+      expect(["● Preparing a request for scout", "└ Preparing a request for scout", "└ Starting scout", "└ Started scout"]).toContain(row);
     }
     expect(started.at(-1)).toContain("● Started a subagent");
     expect(started.at(-1)).toContain("└ Started scout");
@@ -2888,7 +2888,7 @@ test.skipIf(!tmuxAvailable())(
     await rowFrames(session, (pane) => pane.includes("REOPEN_DONE"), reopenFrames);
     await session.waitForComposer(TIMEOUT);
     const alphaRows = reopenFrames.flat().filter((line) => line.includes("alpha"));
-    expect(alphaRows).toContain("└ Preparing a request for alpha");
+    expect(alphaRows).toContain("● Preparing a request for alpha");
     expect(alphaRows.filter((line) => line.includes("Messaging alpha"))).toEqual([]);
     expect(reopenFrames.at(-1)).toContain("● Started a subagent");
     expect(reopenFrames.at(-1)).toContain("└ Started alpha");
@@ -5180,4 +5180,85 @@ test.skipIf(!tmuxAvailable())(
     expect(frames.some((frame) => frame.some((line) => line.trimEnd() === "├ Read skills factory, how-to-work, map-first, profile, ste-english"))).toBe(true);
   },
   TIMEOUT * 2,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "cancelling mid-group then resuming keeps one tool group and does not duplicate step prose",
+  async () => {
+    for (const collapse of [false, true]) {
+      const root = createStoryRoot();
+      roots.push(root);
+      writeFileSync(
+        join(root.home, ".fx", "settings.json"),
+        JSON.stringify({ auto_upgrade: false, collapse_tool_calls: collapse }),
+      );
+      const tcEvents = (id: string, command: string) => {
+        const input = JSON.stringify({ action: "run", command, yield_time_ms: 15_000 });
+        return [
+          { type: "tool-input-start", id, toolName: "shell" },
+          { type: "tool-input-delta", id, delta: input },
+          { type: "tool-input-end", id },
+          { type: "tool-call", toolCallId: id, toolName: "shell", input },
+        ];
+      };
+      const gateway = startFakeGateway([
+        fakeGatewaySse([
+          { type: "text-delta", id: "t1", delta: "Mixed cancel." },
+          ...tcEvents("c1", "echo ok"),
+          ...tcEvents("c2", "false"),
+          ...tcEvents("c3", "sleep 8"),
+          TOOL_CALLS_FINISH,
+        ]),
+        fakeGatewayFinalText("done"),
+      ]);
+      gateways.push(gateway);
+
+      const env = { ...storyEnv(root, gateway), FX_PERMISSION_MODE: "yolo" };
+      const live = await TmuxSession.create({ cwd: root.workspace, env, width: 100, height: 30 });
+      sessions.push(live);
+      await live.waitForComposer(TIMEOUT);
+      await live.sendText("run mixed cancel");
+      await live.waitForText(collapse ? "✗ · 1 failed" : "Running sleep 8", TIMEOUT);
+      await live.sendInterruptEscapePair(TIMEOUT);
+      await live.waitForText("▪ Cancelled · What can fx do differently?", TIMEOUT);
+      const liveScrollback = await live.captureFullScrollback();
+      const groupAndCancelLines = (text: string) =>
+        paneLines(text).filter((line) => /^[●├└▪] /.test(line));
+      const liveRows = groupAndCancelLines(liveScrollback);
+      const expectedRows = collapse
+        ? ["● Ran commands ✗ · 1 failed · 1 cancelled", "▪ Cancelled · What can fx do differently?"]
+        : [
+            "● Ran commands ✗ · 1 failed · 1 cancelled",
+            "├ Ran echo ok",
+            "├ Exited 1 false",
+            "└ Cancelled sleep 8",
+            "▪ Cancelled · What can fx do differently?",
+          ];
+      expect(liveRows).toEqual(expectedRows);
+      expect(liveScrollback.split("Mixed cancel.").length - 1).toBe(1);
+
+      await live.sendText("/quit");
+      expect(await live.waitForSessionEnd(10_000)).toBe(true);
+      await live.kill();
+      sessions.splice(sessions.indexOf(live), 1);
+
+      const resumed = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
+        cwd: root.workspace,
+        env,
+        width: 100,
+        height: 30,
+      });
+      sessions.push(resumed);
+      await resumed.waitForText("▪ Cancelled · What can fx do differently?", TIMEOUT);
+      const resumedScrollback = await resumed.captureFullScrollback();
+      expect(groupAndCancelLines(resumedScrollback)).toEqual(expectedRows);
+      expect(resumedScrollback.split("Mixed cancel.").length - 1).toBe(1);
+      await resumed.sendKeys("C-o");
+      await resumed.waitForText("esc close", TIMEOUT);
+      const resumedFull = await resumed.capturePane();
+      expect(resumedFull.split("Mixed cancel.").length - 1).toBe(1);
+    }
+  },
+  TIMEOUT * 3,
 );

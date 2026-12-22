@@ -124,7 +124,6 @@ test {
     _ = @import("core/app/app_mcp_reload_job.zig");
     _ = @import("core/app/app_mcp_runtime.zig");
     _ = @import("core/app/app_mcp_sign_in_job.zig");
-    _ = @import("core/app/app_mods_runtime.zig");
     _ = @import("core/app/app_monitor_actions.zig");
     _ = @import("core/app/app_monitor_runtime.zig");
     _ = @import("core/app/app_notification_runtime.zig");
@@ -429,15 +428,6 @@ test {
     _ = @import("core/mcp_host/wire_tests.zig");
     _ = @import("core/model_catalog_cache/model_catalog_cache.zig");
     _ = @import("core/modes/mode_registry.zig");
-    _ = @import("core/mods/manifest.zig");
-    _ = @import("core/mods/mcp_config.zig");
-    _ = @import("core/mods/mod_pins.zig");
-    _ = @import("core/mods/mods.zig");
-    _ = @import("core/mods/pins.zig");
-    _ = @import("core/mods/registry.zig");
-    _ = @import("core/mods/source.zig");
-    _ = @import("core/mods/store.zig");
-    _ = @import("core/mods/verbs.zig");
     _ = @import("core/monitor/event.zig");
     _ = @import("core/monitor/line_match.zig");
     _ = @import("core/monitor/menu.zig");
@@ -602,8 +592,8 @@ test {
     _ = @import("core/shared/loop_trace.zig");
     _ = @import("core/shared/mem_utils.zig");
     _ = @import("core/shared/message.zig");
-    _ = @import("core/shared/mod_program.zig");
     _ = @import("core/shared/model_context_encoding.zig");
+    _ = @import("core/shared/name_fold.zig");
     _ = @import("core/shared/net_connect.zig");
     _ = @import("core/shared/net_proxy.zig");
     _ = @import("core/shared/open_job.zig");

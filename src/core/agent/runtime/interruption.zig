@@ -190,6 +190,11 @@ fn persistInterruptedTurnWithPresentation(
         active_tool_call,
     );
     defer types.freeExecutionMemory(std.heap.c_allocator, full_execution);
+    const effective_partial_assistant: ?[]const u8 = if (runtime_execution_memory.interruptedStepPersistedAssistant(
+        current_turn_messages,
+        active_tool_call,
+        partial_assistant,
+    )) null else partial_assistant;
     var projection_arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer projection_arena.deinit();
     const execution = try finalization.persistedExecution(projection_arena.allocator(), full_execution);
@@ -203,7 +208,7 @@ fn persistInterruptedTurnWithPresentation(
         const assistant = try runtime_finalization.stopTerminalText(
             std.heap.c_allocator,
             candidate,
-            partial_assistant,
+            effective_partial_assistant,
         );
         defer if (assistant.presentation) |text| std.heap.c_allocator.free(text);
         const turn: HistoryTurn = .{ .interrupted = .{
@@ -256,7 +261,7 @@ fn persistInterruptedTurnWithPresentation(
     persisted.* = true;
     const turn: HistoryTurn = .{ .interrupted = .{
         .user = .{ .text = job.prompt, .images = job.images, .work_id = job.work_id, .author = job.author, .input_id = job.input_id },
-        .assistant = if (partial_assistant) |text| if (text.len > 0) @constCast(text) else null else null,
+        .assistant = if (effective_partial_assistant) |text| if (text.len > 0) @constCast(text) else null else null,
         .tool_call = durable_active_tool_call,
         .completed_tool_names = completed_tool_names,
         .execution = execution,
@@ -591,4 +596,81 @@ test "traceInterruptedPersistence skips formatting when off or filtered and gate
     try std.testing.expect(std.mem.find(u8, interrupt_trace, "[interrupt] event=interrupt_persisted ") != null);
     try std.testing.expect(std.mem.find(u8, interrupt_trace, "[interrupt] event=aborted_tool_persisted ") != null);
     try std.testing.expect(std.mem.find(u8, interrupt_trace, "[agent]") == null);
+}
+
+test "mid-step cancel does not duplicate step prose onto interrupted.assistant when sibling calls completed" {
+    const support = @import("tests/support.zig");
+    const alloc = std.testing.allocator;
+    var fake = support.FakeAgentRuntimeDeps.init(alloc);
+    defer fake.deinit();
+    const deps = fake.deps();
+
+    const job: QueuedPrompt = .{
+        .author = .user,
+        .turn_id = 1,
+        .prompt = @constCast("run mixed cancel"),
+        .images = &.{},
+        .model = @constCast("model"),
+        .api_key = @constCast("key"),
+        .permission_mode = .auto,
+        .history = &.{},
+        .grants = &.{},
+    };
+    const lc = support.testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, "/tmp");
+
+    const c1: ToolCall = .{ .id = @constCast("c1"), .name = @constCast("shell"), .arguments_json = @constCast("{\"action\":\"run\",\"command\":\"echo ok\"}") };
+    const c2: ToolCall = .{ .id = @constCast("c2"), .name = @constCast("shell"), .arguments_json = @constCast("{\"action\":\"run\",\"command\":\"false\"}") };
+    const c3: ToolCall = .{ .id = @constCast("c3"), .name = @constCast("shell"), .arguments_json = @constCast("{\"action\":\"run\",\"command\":\"sleep 8\"}") };
+    const step_calls = [_]ToolCall{ c1, c2, c3 };
+
+    // 1. Sibling calls c1 and c2 completed; cancelling c3 must not duplicate "Mixed cancel.".
+    {
+        const messages = [_]types.ChatMessage{
+            .{ .role = .assistant, .content = "Mixed cancel.", .tool_calls = &step_calls },
+            .{ .role = .tool, .tool_call_id = "c1", .tool_name = "shell", .content = "ok", .tool_result_status = .success },
+            .{ .role = .tool, .tool_call_id = "c2", .tool_name = "shell", .content = "exit 1", .tool_result_status = .failure },
+        };
+        var guard = TurnFinalizationGuard.init(&deps, 1, lc);
+        defer guard.deinit();
+        var persisted = false;
+        var materializing = false;
+        try persistInterruptedTurnOnce(&deps, &guard, job, "Mixed cancel.", c3, &.{}, &persisted, .{}, &messages, null, &materializing);
+        const turn = fake.history_turns.items[0].interrupted;
+        try std.testing.expectEqual(@as(usize, 1), turn.execution.tool_steps.len);
+        try std.testing.expectEqualStrings("Mixed cancel.", turn.execution.tool_steps[0].assistant.?);
+        try std.testing.expect(turn.assistant == null);
+    }
+
+    // 2. First call cancelled with zero completed siblings: prose stays on interrupted.assistant.
+    {
+        const messages = [_]types.ChatMessage{
+            .{ .role = .assistant, .content = "Starting.", .tool_calls = &.{c3} },
+        };
+        var guard = TurnFinalizationGuard.init(&deps, 2, lc);
+        defer guard.deinit();
+        var persisted = false;
+        var materializing = false;
+        try persistInterruptedTurnOnce(&deps, &guard, job, "Starting.", c3, &.{}, &persisted, .{}, &messages, null, &materializing);
+        const turn = fake.history_turns.items[1].interrupted;
+        try std.testing.expectEqual(@as(usize, 0), turn.execution.tool_steps.len);
+        try std.testing.expectEqualStrings("Starting.", turn.assistant.?);
+    }
+
+    // 3. Step 0 completed with prose; Step 1 cancelled on its first call keeps Step 1's prose.
+    {
+        const messages = [_]types.ChatMessage{
+            .{ .role = .assistant, .content = "Step 0.", .tool_calls = &.{c1} },
+            .{ .role = .tool, .tool_call_id = "c1", .tool_name = "shell", .content = "ok", .tool_result_status = .success },
+            .{ .role = .assistant, .content = "Step 1.", .tool_calls = &.{c3} },
+        };
+        var guard = TurnFinalizationGuard.init(&deps, 3, lc);
+        defer guard.deinit();
+        var persisted = false;
+        var materializing = false;
+        try persistInterruptedTurnOnce(&deps, &guard, job, "Step 1.", c3, &.{}, &persisted, .{}, &messages, null, &materializing);
+        const turn = fake.history_turns.items[2].interrupted;
+        try std.testing.expectEqual(@as(usize, 1), turn.execution.tool_steps.len);
+        try std.testing.expectEqualStrings("Step 0.", turn.execution.tool_steps[0].assistant.?);
+        try std.testing.expectEqualStrings("Step 1.", turn.assistant.?);
+    }
 }

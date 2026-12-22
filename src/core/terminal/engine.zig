@@ -1253,7 +1253,7 @@ pub const Grid = struct {
         if (self.rows != other.rows or self.cols != other.cols) return false;
         if (self.cursor_row != other.cursor_row or self.cursor_col != other.cursor_col or
             self.pending_wrap != other.pending_wrap or self.autowrap != other.autowrap or
-            !self.current_style.eql(other.current_style)) return false;
+            !stylesEqual(self, self.current_style, other, other.current_style)) return false;
         var row: u16 = 1;
         while (row <= self.rows) : (row += 1) {
             var col: u16 = 1;
@@ -3000,6 +3000,76 @@ pub const Grid = struct {
         }
     }
 
+    /// Returns true if `row` (1-based) contains any non-blank cell.
+    pub fn rowHasContent(self: Grid, row: u16) bool {
+        if (row == 0 or row > self.rows) return false;
+        return lastWrittenColumn(self, row) > 0;
+    }
+
+    /// Writes a single row from column 1 to its last non-blank column without
+    /// emitting any absolute cursor row address (`CUP`), for provisional
+    /// launch frames rendered relative to the shell's cursor.
+    pub fn writeRowRelative(self: Grid, row: u16, out: *std.Io.Writer) !void {
+        try out.writeAll("\r\x1b[0m\x1b[K");
+        if (row == 0 or row > self.rows) return;
+        const last = lastWrittenColumn(self, row);
+        if (last == 0) return;
+
+        const base = self.rowBase(row);
+        var cur_style: Style = .{};
+        var cur_hyperlink: u32 = 0;
+        var col: u16 = 1;
+        var after_regional_indicator = false;
+        while (col <= last) {
+            const cell = self.cells[base + col - 1];
+            if (cell.width == 0) {
+                col += 1;
+                continue;
+            }
+            if (!cell.style.eql(cur_style)) {
+                try emitSgrTransition(out, cell.style);
+                cur_style = cell.style;
+            }
+            if (cell.style.hyperlink_id != cur_hyperlink) {
+                try emitHyperlinkTransition(out, self, cur_hyperlink, cell.style.hyperlink_id);
+                cur_hyperlink = cell.style.hyperlink_id;
+            }
+            if (cell.codepoint == '│') try out.print("\x1b[{d}G", .{col});
+            if (after_regional_indicator and display_width.isRegionalIndicator(cell.codepoint)) {
+                try out.print("\x1b[{d}G", .{col});
+            }
+            const suffix = self.combiningSuffix(cell.combining_suffix_id);
+            const guard_margin_suffix = !self.autowrap and
+                cell.width == 2 and
+                col + 1 == self.cols and
+                suffix != null;
+            if (guard_margin_suffix) try out.writeAll("\x1b[?7h");
+            const disputed_width = suffix != null and hasVariationSelector(suffix.?);
+            if (disputed_width and cell.width == 2) try out.writeAll("\x1b[2X");
+            try emitCodepoint(out, cell.codepoint);
+            after_regional_indicator = display_width.isRegionalIndicator(cell.codepoint);
+            if (suffix) |bytes| {
+                try out.writeAll(bytes);
+            }
+            if (guard_margin_suffix) try out.writeAll("\x1b[?7l");
+            col += cell.width;
+            if (col <= last and disputed_width) {
+                try out.print("\x1b[{d}G", .{col});
+            }
+        }
+        if (!cur_style.eql(.{})) try out.writeAll("\x1b[0m");
+        if (cur_hyperlink != 0) try out.writeAll("\x1b]8;;\x1b\\");
+    }
+
+    /// Shifts every row down by `shift` rows, clearing the top `shift` rows,
+    /// and shifts the cursor row by the same amount. Used when a provisional
+    /// launch settles onto its true physical `owned_top_row`.
+    pub fn shiftRowsDown(self: *Grid, shift: u16) void {
+        if (shift == 0 or self.rows == 0) return;
+        self.scrollDown(1, self.rows, shift);
+        self.cursor_row = @min(self.rows, self.cursor_row +| shift);
+    }
+
     /// Dump the full grid as `| row |\n` lines for golden assertions.
     pub fn snapshot(self: Grid, out: *std.ArrayList(u8)) !void {
         var r: u16 = 1;
@@ -3750,8 +3820,18 @@ fn physicalRowIndex(origin: u16, logical_row: u16, rows: u16) usize {
     return if (index < rows) index else index - rows;
 }
 
+fn stylesEqual(a_grid: Grid, a: Style, b_grid: Grid, b: Style) bool {
+    if (!a.fg.eql(b.fg) or !a.bg.eql(b.bg) or !a.flags.eql(b.flags)) return false;
+    if (a.hyperlink_id == 0 or b.hyperlink_id == 0) return a.hyperlink_id == b.hyperlink_id;
+    const a_url = a_grid.hyperlinkUrl(a.hyperlink_id) orelse return false;
+    const b_url = b_grid.hyperlinkUrl(b.hyperlink_id) orelse return false;
+    const a_params = a_grid.hyperlinkParams(a.hyperlink_id) orelse return false;
+    const b_params = b_grid.hyperlinkParams(b.hyperlink_id) orelse return false;
+    return std.mem.eql(u8, a_url, b_url) and std.mem.eql(u8, a_params, b_params);
+}
+
 fn cellsEqual(a_grid: Grid, a: Cell, b_grid: Grid, b: Cell) bool {
-    if (a.codepoint != b.codepoint or a.width != b.width or !a.style.eql(b.style)) {
+    if (a.codepoint != b.codepoint or a.width != b.width or !stylesEqual(a_grid, a.style, b_grid, b.style)) {
         return false;
     }
     if (a.combining_suffix_id == 0 or b.combining_suffix_id == 0) {
@@ -3761,12 +3841,7 @@ fn cellsEqual(a_grid: Grid, a: Cell, b_grid: Grid, b: Cell) bool {
         const b_suffix = b_grid.combiningSuffix(b.combining_suffix_id) orelse return false;
         if (!std.mem.eql(u8, a_suffix, b_suffix)) return false;
     }
-    if (a.style.hyperlink_id == 0) return true;
-    const a_url = a_grid.hyperlinkUrl(a.style.hyperlink_id) orelse return false;
-    const b_url = b_grid.hyperlinkUrl(b.style.hyperlink_id) orelse return false;
-    const a_params = a_grid.hyperlinkParams(a.style.hyperlink_id) orelse return false;
-    const b_params = b_grid.hyperlinkParams(b.style.hyperlink_id) orelse return false;
-    return std.mem.eql(u8, a_url, b_url) and std.mem.eql(u8, a_params, b_params);
+    return true;
 }
 
 /// Whether a cell's combining suffix holds VS15 or VS16, which terminals
@@ -6850,4 +6925,28 @@ test "diffBand erases trailing default-blank cells with EL instead of literal sp
     try prev.feed(diff.written());
     try expectRow(prev, 1, "  short");
     try expectRow(prev, 2, "");
+}
+
+test "rowsMatchAt and sameVisibleState match identical OSC 8 hyperlinks across grids with different pool IDs" {
+    var shadow = try Grid.init(testing.allocator, 24, 3);
+    defer shadow.deinit();
+    try shadow.feed(
+        "\x1b[1;1H\x1b]8;id=fx-1;https://example.com/1\x1b\\link 1\x1b]8;;\x1b\\" ++
+            "\x1b[2;1H\x1b]8;id=fx-2;https://example.com/2\x1b\\link 2\x1b]8;;\x1b\\",
+    );
+
+    var expected = try Grid.init(testing.allocator, 24, 3);
+    defer expected.deinit();
+    try expected.feed("\x1b[1;1H\x1b]8;id=fx-2;https://example.com/2\x1b\\link 2\x1b]8;;\x1b\\");
+
+    // Different grids assign independent pool IDs (2 vs 1) for the same link.
+    try testing.expect(shadow.cellAt(2, 1).?.style.hyperlink_id != expected.cellAt(1, 1).?.style.hyperlink_id);
+    try testing.expect(Grid.rowsMatchAt(expected, 1, shadow, 2));
+
+    var other = try Grid.init(testing.allocator, 24, 3);
+    defer other.deinit();
+    try other.feed("\x1b[1;1H\x1b]8;id=fx-1;https://example.com/1\x1b\\x\x1b]8;;\x1b\\");
+    try other.feed("\x1b[1;1H\x1b[2K\x1b]8;id=fx-2;https://example.com/2\x1b\\link 2\x1b]8;;\x1b\\");
+    try testing.expect(other.cellAt(1, 1).?.style.hyperlink_id != expected.cellAt(1, 1).?.style.hyperlink_id);
+    try testing.expect(expected.sameVisibleState(other));
 }
