@@ -16,9 +16,16 @@ import re
 import sys
 from collections.abc import Mapping, Sequence
 
-from scripts import unit_test_shards
-from scripts.pgso import linux, macos
-from scripts.pgso.model import PgsoError, checked_is_file, copy_notes, read_sha256, write_text_replacing
+from scripts import child_process, unit_test_shards
+from scripts.pgso import linux, macos, platforms
+from scripts.pgso.model import (
+    PgsoError,
+    checked_is_file,
+    copy_executable,
+    copy_notes,
+    read_sha256,
+    write_text_replacing,
+)
 from scripts.pgso.pipeline import (
     PROFILE_PREPARATION_PASSES,
     ArtifactSpec,
@@ -39,6 +46,7 @@ from scripts.pgso.pipeline import (
 )
 from scripts.pgso.runner import CommandFailed, display_line, entry_text, error_with_notes, run_checked, show
 from scripts.pgso.toolchain import Toolchain
+from scripts.zig_imports import display
 
 SELECTOR = "unit_tests"
 TARGETS = (linux.ARM64.TARGET, linux.X86_64.TARGET, macos.TARGET)
@@ -507,7 +515,7 @@ def run_differential_tests(
             f"{m['kind']}[{m['test_name'] or '-'}]: control={m['control']!r} vs candidate={m['candidate']!r}"
             for m in mismatches[:5]
         )
-        show(sys.stderr, f"PGSO unit-test differential mismatch ({len(mismatches)}): {entry_text(preview)}\n")
+        show(sys.stderr, f"PGSO unit-test differential mismatch: {display(f'({len(mismatches)}): {preview}')}\n")
         raise PgsoError(
             f"transformed unit tests diverged from ReleaseSafe control ({len(mismatches)} mismatches): {preview}"
         )
@@ -629,6 +637,49 @@ def shard_filters(repo_root: pathlib.Path, shard: tuple[int, int]) -> tuple[str,
     return tuple(unit_test_shards.filters(files, index - 1, count, run_seconds))
 
 
+def _unit_test_source_sha(repo_root: pathlib.Path) -> str:
+    env_sha = os.environ.get("GITHUB_SHA", "").strip()
+    try:
+        completed = child_process.run(
+            ["git", "-C", str(repo_root), "rev-parse", "HEAD"],
+            timeout_s=15,
+            text=True,
+            check=True,
+        )
+        sha = completed.stdout.strip()
+        if len(sha) == 40:
+            return sha
+    except Exception:
+        pass
+    return env_sha
+
+
+def _unit_test_identity(
+    toolchain: Toolchain,
+    repo_root: pathlib.Path,
+    update_channel: str,
+) -> dict[str, str]:
+    host_arch = platforms.for_target(toolchain.target).HOST_ARCH
+    return {
+        "source_sha": _unit_test_source_sha(repo_root),
+        "target": toolchain.target,
+        "host_arch": host_arch,
+        "zig_version": str(getattr(toolchain, "zig_version", "") or ""),
+        "llvm_version": str(getattr(toolchain, "llvm_version", "") or ""),
+        "update_channel": update_channel,
+    }
+
+
+def _stage_control_product_exe(paths: PipelinePaths) -> None:
+    """Copy the product `fx` binary built by `emit_bitcode` into the control
+    prefix so `control/bin/fx-test` (which embeds `test_paths.product_exe =
+    <control_prefix>/bin/fx`) can run self-exe and tooling tests."""
+    control_fx = paths.control_binary.parent / "fx"
+    ir_fx = paths.ir_prefix / "bin" / "fx"
+    if not checked_is_file(control_fx) and checked_is_file(ir_fx):
+        copy_executable(ir_fx, control_fx, "ir product binary", "control product binary")
+
+
 def transformed_unit_tests(
     toolchain: Toolchain,
     repo_root: pathlib.Path,
@@ -650,10 +701,12 @@ def transformed_unit_tests(
     paths = PipelinePaths.create(output_dir, selector=SELECTOR)
     build_control(toolchain, spec, paths)
     emit_bitcode(toolchain, spec, paths)
+    _stage_control_product_exe(paths)
     passes = build_transformed(toolchain, paths)
     control_sha = read_sha256(paths.control_binary, "control unit test executable") if checked_is_file(paths.control_binary) else ""
     candidate_sha = read_sha256(paths.candidate_binary, "transformed unit test executable") if checked_is_file(paths.candidate_binary) else ""
     shard_label = f"{shard[0]}/{shard[1]}" if shard is not None else None
+    identity = _unit_test_identity(toolchain, repo_root, update_channel)
     try:
         tests = run_differential_tests(
             paths.control_binary,
@@ -669,6 +722,7 @@ def transformed_unit_tests(
             "phase": "unit_tests",
             "status": "failed",
             "target": toolchain.target,
+            "identity": identity,
             "shard": shard_label,
             "control_sha256": control_sha,
             "candidate_sha256": candidate_sha,
@@ -684,13 +738,14 @@ def transformed_unit_tests(
         "phase": "unit_tests",
         "status": "passed",
         "target": toolchain.target,
+        "identity": identity,
         "shard": shard_label,
         "control_sha256": control_sha,
         "candidate_sha256": candidate_sha,
         "passed": tests["passed"],
         "skipped": tests["skipped"],
         "failed": 0,
-        "mismatches": 0,
+        "mismatches": int(tests["mismatches"]),
     }
     write_text_replacing(output_dir / "manifest.json", json.dumps(manifest, indent=2) + "\n", "unit test manifest")
     # The console also carries progress messages. Give consumers a separate JSON result.

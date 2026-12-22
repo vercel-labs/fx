@@ -794,12 +794,28 @@ print(json.dumps({{"pass": "merge-similar-cold"}}))""",
         self.assertEqual("unit_tests", manifest["phase"])
         self.assertEqual("passed", manifest["status"])
         self.assertEqual("1/3", manifest["shard"])
+        self.assertEqual(0, manifest["mismatches"])
+        self.assertEqual("aarch64-linux", manifest["identity"]["target"])
+        self.assertEqual("stable", manifest["identity"]["update_channel"])
         self.assertEqual(2, len(seen_build_argvs))
         for argv in seen_build_argvs:
             for item in expected_filters:
                 self.assertIn(f"-Dtest-filter={item}", argv)
         self.assertIn("install-test", seen_build_argvs[0])
         self.assertIn("pgso-ir", seen_build_argvs[1])
+
+    def test_stage_control_product_exe_copies_ir_fx_into_control_bin(self) -> None:
+        paths = PipelinePaths.create(self.root / "stage-out", selector=unit_tests.SELECTOR)
+        paths.control_binary.parent.mkdir(parents=True, exist_ok=True)
+        ir_fx = paths.ir_prefix / "bin" / "fx"
+        ir_fx.parent.mkdir(parents=True, exist_ok=True)
+        ir_fx.write_bytes(b"#!/bin/sh\necho fx\n")
+        ir_fx.chmod(0o755)
+        control_fx = paths.control_binary.parent / "fx"
+        self.assertFalse(control_fx.exists())
+        unit_tests._stage_control_product_exe(paths)
+        self.assertTrue(control_fx.is_file())
+        self.assertEqual(ir_fx.read_bytes(), control_fx.read_bytes())
 
 
 if __name__ == "__main__":

@@ -249,14 +249,116 @@ class DifferentialTests(unittest.TestCase):
                 expected_artifact_sha256="5" * 64,
             )
 
+        unit_id = {
+            "source_sha": "1" * 40,
+            "target": "aarch64-macos",
+            "host_arch": "arm64",
+            "zig_version": "0.17.1",
+            "llvm_version": "22.1.8",
+            "update_channel": "stable",
+        }
         unit_docs = [
-            {"schema_version": 1, "phase": "unit_tests", "target": "aarch64-macos", "shard": f"{i}/3", "status": "passed", "passed": 100, "skipped": 0, "failed": 0, "mismatches": 0}
+            {
+                "schema_version": 1,
+                "phase": "unit_tests",
+                "target": "aarch64-macos",
+                "identity": unit_id,
+                "shard": f"{i}/3",
+                "status": "passed",
+                "passed": 100,
+                "skipped": 0,
+                "failed": 0,
+                "mismatches": 0,
+            }
             for i in (1, 2, 3)
         ]
-        u_agg = distributed.aggregate_unit_test_shards(unit_docs, expected_target="aarch64-macos")
+        u_agg = distributed.aggregate_unit_test_shards(
+            unit_docs, expected_target="aarch64-macos", expected_identity=identity
+        )
         self.assertEqual(300, u_agg["passed"])
         with self.assertRaisesRegex(PgsoError, "missing unit-tests shards"):
-            distributed.aggregate_unit_test_shards(unit_docs[:2], expected_target="aarch64-macos")
+            distributed.aggregate_unit_test_shards(
+                unit_docs[:2], expected_target="aarch64-macos", expected_identity=identity
+            )
+        # Reject 1/1 shard count spoof, missing mismatches, and mismatched source_sha.
+        with self.assertRaisesRegex(PgsoError, "count 1 != expected 3"):
+            distributed.aggregate_unit_test_shards(
+                [{**unit_docs[0], "shard": "1/1"}], expected_target="aarch64-macos", expected_identity=identity
+            )
+        with self.assertRaisesRegex(PgsoError, "missing or nonzero integer mismatches"):
+            doc_no_mm = dict(unit_docs[0])
+            doc_no_mm.pop("mismatches")
+            distributed.aggregate_unit_test_shards(
+                [doc_no_mm, unit_docs[1], unit_docs[2]], expected_target="aarch64-macos", expected_identity=identity
+            )
+        with self.assertRaisesRegex(PgsoError, "identity.source_sha"):
+            distributed.aggregate_unit_test_shards(
+                [{**unit_docs[0], "identity": {**unit_id, "source_sha": "9" * 40}}, unit_docs[1], unit_docs[2]],
+                expected_target="aarch64-macos",
+                expected_identity=identity,
+            )
+
+    def test_same_mtime_sessions_canonicalize_and_direct_home_hashes_binary_and_rejects_unreadable(self) -> None:
+        # Two sessions in reversed filesystem order with different random UUIDs normalize identically.
+        s_alpha = {
+            "id": "aaaa1111-1111-4111-8111-111111111111",
+            "files": {"log.jsonl": '{"session_id":"aaaa1111-1111-4111-8111-111111111111","text":"alpha"}\n'},
+        }
+        s_beta = {
+            "id": "bbbb2222-2222-4222-8222-222222222222",
+            "files": {"log.jsonl": '{"session_id":"bbbb2222-2222-4222-8222-222222222222","text":"beta"}\n'},
+        }
+        s_alpha_b = {
+            "id": "cccc3333-3333-4333-8333-333333333333",
+            "files": {"log.jsonl": '{"session_id":"cccc3333-3333-4333-8333-333333333333","text":"alpha"}\n'},
+        }
+        s_beta_b = {
+            "id": "dddd4444-4444-4444-8444-444444444444",
+            "files": {"log.jsonl": '{"session_id":"dddd4444-4444-4444-8444-444444444444","text":"beta"}\n'},
+        }
+        norm_a = differential.normalize_workload_snapshot(
+            {"workload": "w", "roots": [{"prefix": "r", "root_path": "/tmp/a", "sessions": [s_alpha, s_beta]}]}
+        )
+        norm_b = differential.normalize_workload_snapshot(
+            {"workload": "w", "roots": [{"prefix": "r", "root_path": "/tmp/b", "sessions": [s_beta_b, s_alpha_b]}]}
+        )
+        self.assertEqual([], differential.diff_values(norm_a, norm_b))
+
+        # TUI pane snapshot catches an off-by-one rendered line count bug while normalizing elapsed seconds.
+        pane_ctrl = differential.normalize_workload_snapshot(
+            {"workload": "t", "events": [{"kind": "tui_pane", "workload": "t", "label": "end", "pane": "line1\n0s (↑12 ↓5)\nline3\n"}]}
+        )
+        pane_same = differential.normalize_workload_snapshot(
+            {"workload": "t", "events": [{"kind": "tui_pane", "workload": "t", "label": "end", "pane": "line1\n2s (↑12 ↓5)\nline3\n"}]}
+        )
+        pane_bug = differential.normalize_workload_snapshot(
+            {"workload": "t", "events": [{"kind": "tui_pane", "workload": "t", "label": "end", "pane": "line1\n0s (↑12 ↓5)\n"}]}
+        )
+        self.assertEqual([], differential.diff_values(pane_ctrl, pane_same))
+        self.assertTrue(any("line_count" in m.path for m in differential.diff_values(pane_ctrl, pane_bug)))
+
+        # Non-UTF-8 files in direct .fx home are hashed with SHA-256 (not size-only).
+        h1 = self.root / "home1"
+        h2 = self.root / "home2"
+        (h1 / ".fx").mkdir(parents=True)
+        (h2 / ".fx").mkdir(parents=True)
+        (h1 / ".fx" / "bin.dat").write_bytes(b"\xff\xfe\x01\x02")
+        (h2 / ".fx" / "bin.dat").write_bytes(b"\xff\xfe\x03\x04")
+        snap1 = differential._snapshot_direct_home(h1, roots=[str(h1)], id_map={})
+        snap2 = differential._snapshot_direct_home(h2, roots=[str(h2)], id_map={})
+        self.assertIn("sha256", snap1["bin.dat"])
+        self.assertNotEqual(snap1["bin.dat"]["sha256"], snap2["bin.dat"]["sha256"])
+
+        # Unreadable .fx folder raises PgsoError instead of silently returning {}.
+        h_bad = self.root / "home_unreadable"
+        (h_bad / ".fx").mkdir(parents=True)
+        (h_bad / ".fx" / "secret").write_text("x", encoding="utf-8")
+        (h_bad / ".fx").chmod(0o000)
+        try:
+            with self.assertRaises(PgsoError):
+                differential._snapshot_direct_home(h_bad, roots=[str(h_bad)], id_map={})
+        finally:
+            (h_bad / ".fx").chmod(0o700)
 
     def test_pgso_workflows_and_release_draft_wire_differential_and_three_unit_test_shards(self) -> None:
         for wf_name, target in (

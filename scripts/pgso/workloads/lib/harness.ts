@@ -122,6 +122,26 @@ export function recordTuiExit(label: string, code: number | null): void {
   recordWorkloadEvent({ kind: "tui_exit", label, code });
 }
 
+export async function recordTuiPane(
+  workload: string,
+  label: string,
+  session: { capturePane: () => Promise<string> },
+): Promise<void> {
+  if (activeRecorder === null) return;
+  let prev = await session.capturePane();
+  const deadline = Date.now() + 3_000;
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const next = await session.capturePane();
+    if (next === prev) {
+      recordWorkloadEvent({ kind: "tui_pane", workload, label, pane: next });
+      return;
+    }
+    prev = next;
+  }
+  recordWorkloadEvent({ kind: "tui_pane", workload, label, pane: prev });
+}
+
 export type GatewayLike = {
   baseUrl: string;
   chatUrl: string;

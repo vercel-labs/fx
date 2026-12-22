@@ -1170,9 +1170,10 @@ class LinuxReleaseWorkflowTests(unittest.TestCase):
                 self.assertIn("          path: ${{ runner.temp }}/fx-pgso-aggregate\n", evidence)
                 logs = workflow_step(workflow, "      - name: Upload unit test logs\n")
                 self.assertTrue(has_line(logs, "if: always()"))
-                self.assertIn("path: ${{ runner.temp }}/fx-pgso-unit-tests/logs\n", logs)
+                self.assertIn("${{ runner.temp }}/fx-pgso-unit-tests/logs\n", logs)
+                self.assertIn("${{ runner.temp }}/fx-pgso-unit-tests/manifest.json\n", logs)
                 self.assertNotIn("id: upload", logs)
-                self.assertIn("needs: [unit-tests, candidate, behavior, measure]", aggregate)
+                self.assertIn("needs: [unit-tests, candidate, behavior, differential, measure]", aggregate)
 
     def test_release_rejects_a_candidate_that_is_not_the_qualified_binary(self) -> None:
         package = self.release_job("package-linux")

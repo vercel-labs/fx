@@ -1757,12 +1757,13 @@ def aggregate_unit_test_shards(
     documents: Sequence[Mapping[str, object]],
     *,
     expected_target: str,
+    expected_identity: BuildIdentity | None = None,
+    expected_shard_count: int = 3,
 ) -> dict[str, object]:
     if not documents:
         raise PgsoError("unit-tests directory contains no shard manifests")
     total_passed = 0
     total_skipped = 0
-    shard_count: int | None = None
     seen_indices: set[int] = set()
     shards: list[dict[str, object]] = []
     for doc in documents:
@@ -1770,17 +1771,41 @@ def aggregate_unit_test_shards(
             raise PgsoError("invalid unit-tests shard manifest header")
         if doc.get("target") != expected_target:
             raise PgsoError(f"unit-tests manifest target {doc.get('target')!r} != {expected_target!r}")
-        if doc.get("status") != "passed" or doc.get("failed") != 0 or doc.get("mismatches", 0) != 0:
+        mismatches = doc.get("mismatches")
+        if type(mismatches) is not int or mismatches != 0:
+            raise PgsoError(
+                f"unit-tests shard {doc.get('shard')!r} missing or nonzero integer mismatches: {mismatches!r}"
+            )
+        if doc.get("status") != "passed" or doc.get("failed") != 0:
             raise PgsoError(f"unit-tests shard {doc.get('shard')!r} failed: {doc.get('error') or doc.get('status')}")
+        if expected_identity is not None:
+            raw_id = doc.get("identity")
+            if not isinstance(raw_id, Mapping):
+                raise PgsoError(f"unit-tests shard {doc.get('shard')!r} missing identity")
+            for field, expected_val in (
+                ("source_sha", expected_identity.source_sha),
+                ("target", expected_identity.target),
+                ("host_arch", expected_identity.host_arch),
+                ("zig_version", expected_identity.zig_version),
+                ("llvm_version", expected_identity.llvm_version),
+                ("update_channel", expected_identity.update_channel),
+            ):
+                if raw_id.get(field) != expected_val:
+                    raise PgsoError(
+                        f"unit-tests shard {doc.get('shard')!r} identity.{field} "
+                        f"{raw_id.get(field)!r} != {expected_val!r}"
+                    )
         raw_shard = doc.get("shard")
         if not isinstance(raw_shard, str) or "/" not in raw_shard:
             raise PgsoError(f"unit-tests manifest missing shard spec: {raw_shard!r}")
         parts = raw_shard.split("/")
+        if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+            raise PgsoError(f"unit-tests manifest invalid shard spec: {raw_shard!r}")
         idx, count = int(parts[0]), int(parts[1])
-        if shard_count is None:
-            shard_count = count
-        elif shard_count != count:
-            raise PgsoError(f"inconsistent unit-tests shard count: {count} vs {shard_count}")
+        if count != expected_shard_count:
+            raise PgsoError(
+                f"unit-tests shard {raw_shard!r} count {count} != expected {expected_shard_count}"
+            )
         if idx in seen_indices:
             raise PgsoError(f"duplicate unit-tests shard {raw_shard}")
         seen_indices.add(idx)
@@ -1791,14 +1816,13 @@ def aggregate_unit_test_shards(
         total_passed += passed
         total_skipped += skipped
         shards.append({"shard": raw_shard, "passed": passed, "skipped": skipped, "status": "passed"})
-    assert shard_count is not None
-    expected_indices = set(range(1, shard_count + 1))
+    expected_indices = set(range(1, expected_shard_count + 1))
     if seen_indices != expected_indices:
         raise PgsoError(f"missing unit-tests shards: expected {sorted(expected_indices)}, got {sorted(seen_indices)}")
     return {
         "status": "passed",
         "target": expected_target,
-        "shard_count": shard_count,
+        "shard_count": expected_shard_count,
         "passed": total_passed,
         "skipped": total_skipped,
         "failed": 0,
@@ -2058,6 +2082,7 @@ def run_aggregate(arguments: argparse.Namespace) -> pathlib.Path:
         unit_tests_evidence = aggregate_unit_test_shards(
             _load_documents(unit_dir),
             expected_target=identity.target,
+            expected_identity=identity,
         )
     training = candidate_evidence.get("training")
     if not isinstance(training, dict):

@@ -13,6 +13,7 @@ import {
   assert,
   assertEqual,
   recordTuiExit,
+  recordTuiPane,
   runWorkload,
   tmuxFxCommand,
   workloadEnv,
@@ -135,12 +136,13 @@ await runWorkload("tui-render-resize", async (ctx) => {
   await heldStarted;
   await session.waitForText("HELD_STREAM_ACTIVE", 15_000);
   await session.sendKeys("Escape");
-  await session.waitForPane((pane) => pane.includes("Interrupted") || hasEmptyComposer(pane), 15_000);
-  await session.waitForComposer(15_000);
   held.dispose();
+  await session.waitForPane((pane) => !pane.includes("Generating"), 15_000);
+  await session.waitForComposer(15_000);
 
   await session.sendText("Run recovery turn.");
   await session.waitForReplyAndTurnEnd("TUI_RECOVERY_TURN_OK", 30_000);
+  await recordTuiPane("tui-render-resize", "after-recovery", session);
 
   await session.sendText("/quit");
   const ended = await session.waitForSessionEnd(15_000);

@@ -14,6 +14,7 @@ import {
   assertEqual,
   assertIncludes,
   recordTuiExit,
+  recordTuiPane,
   runFxWorkload,
   runWorkload,
   tmuxFxCommand,
@@ -174,6 +175,7 @@ await runWorkload("permissions-prompts", async (ctx) => {
   await autoSession.waitForComposer(20_000);
   await autoSession.sendText("Run auto-reviewed operations.");
   await autoSession.waitForReplyAndTurnEnd("TUI_AUTO_CLASSIFIER_OK", 30_000);
+  await recordTuiPane("permissions-prompts", "after-auto-classifier", autoSession);
 
   assertEqual(readFileSync(cautionPlan, "utf8"), "original-plan\n", "held outside-workspace edit stayed unchanged");
   assert(existsSync(clearMarker), "auto-clear command must create auto-clear.txt");
