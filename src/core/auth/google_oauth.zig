@@ -959,16 +959,12 @@ fn validateIdTokenClaims(
 /// the active one signed out and the person has not picked another by
 /// signing in. Errors read as false.
 pub fn savedWithoutActive(alloc: Allocator) bool {
-    // Skip only a definitive `.missing` so absent Keychain items do not
-    // spawn `osascript`, while `.unavailable` still falls through to `load`.
-    if (google_session.presence() == .missing) return false;
     var record = (google_session.load(alloc) catch return false) orelse return false;
     defer record.deinit(alloc);
     return record.active_account_sub == null and record.accounts.items.len > 0;
 }
 
 pub fn sourceExists(alloc: Allocator) !bool {
-    if (google_session.presence() == .missing) return false;
     var account = (try google_session.loadActiveAccount(alloc)) orelse return false;
     defer account.deinit(alloc);
     return true;
@@ -3244,6 +3240,118 @@ test "sourceExists skips keychain load when presence is missing and still loads 
     try testing.expectEqual(host.SecretStorePresence.missing, google_session.presence());
     try testing.expect(!(try sourceExists(alloc)));
     try testing.expectEqual(calls_empty, fake.load_calls);
+}
+
+test "activeEmailInto, loadAccess, signOutOnDevice, and disconnectLocally skip missing keychain load" {
+    const alloc = testing.allocator;
+    var home = try TestHome.initDefaultClient(alloc);
+    defer home.deinit();
+
+    var fake: google_session.FakeGoogleKeychain = .{ .alloc = alloc };
+    defer fake.deinit();
+    fake.install();
+    defer google_session.FakeGoogleKeychain.uninstall();
+
+    var transport = ErrorTransport(error.ConnectionRefused){};
+    var email_buf: [128]u8 = undefined;
+
+    // Missing presence: none of the entry points invoke Keychain load or create `.fx`.
+    try testing.expectEqual(host.SecretStorePresence.missing, google_session.presence());
+    try testing.expect(activeEmailInto(alloc, &email_buf) == null);
+    try testing.expect((try loadAccess(alloc, transport.provider(), .stored, null)) == null);
+    try testing.expect((try loadAccess(alloc, transport.provider(), .if_needed, null)) == null);
+    try testing.expect(!(try signOutOnDevice(alloc, null)));
+    const missing_local = try disconnectLocally(alloc, null);
+    try testing.expect(!missing_local.local_deleted);
+    try testing.expect(missing_local.refresh_token == null);
+    try testing.expectEqual(@as(usize, 0), fake.load_calls);
+    if (home.tmp.dir.openDir(testing.io, ".fx", .{})) |opened| {
+        var dir = opened;
+        dir.close(testing.io);
+        return error.TestExpectedError;
+    } else |err| {
+        try testing.expectEqual(error.FileNotFound, err);
+    }
+
+    // Present: each entry point invokes Keychain load.
+    try saveTestAccount(alloc, "sub-A", "ya29.A", nowSeconds() + 3600, nowSeconds() + 86400, null);
+    try saveTestAccount(alloc, "sub-B", "ya29.B", nowSeconds() + 3600, nowSeconds() + 86400, null);
+    try testing.expectEqual(host.SecretStorePresence.present, google_session.presence());
+
+    var calls = fake.load_calls;
+    try testing.expectEqualStrings("user@example.com", activeEmailInto(alloc, &email_buf).?);
+    try testing.expectEqual(calls + 1, fake.load_calls);
+
+    calls = fake.load_calls;
+    {
+        var access = (try loadAccess(alloc, transport.provider(), .stored, null)) orelse return error.TestExpectedAccess;
+        defer access.deinit(alloc);
+        try testing.expectEqualStrings("ya29.B", access.access_token);
+    }
+    try testing.expectEqual(calls + 1, fake.load_calls);
+
+    calls = fake.load_calls;
+    {
+        var access = (try loadAccess(alloc, transport.provider(), .if_needed, null)) orelse return error.TestExpectedAccess;
+        defer access.deinit(alloc);
+        try testing.expectEqualStrings("ya29.B", access.access_token);
+    }
+    try testing.expectEqual(calls + 1, fake.load_calls);
+
+    calls = fake.load_calls;
+    try testing.expect(!(try signOutOnDevice(alloc, "sub-missing")));
+    try testing.expectEqual(calls + 1, fake.load_calls);
+
+    // Unavailable: each entry point still falls through to Keychain load, and fallible ones propagate errors.
+    fake.load_err = error.KeychainReadFailed;
+    try testing.expectEqual(host.SecretStorePresence.unavailable, google_session.presence());
+
+    calls = fake.load_calls;
+    try testing.expect(activeEmailInto(alloc, &email_buf) == null);
+    try testing.expectEqual(calls + 1, fake.load_calls);
+
+    calls = fake.load_calls;
+    try testing.expectError(error.KeychainReadFailed, loadAccess(alloc, transport.provider(), .stored, null));
+    try testing.expectEqual(calls + 1, fake.load_calls);
+
+    calls = fake.load_calls;
+    try testing.expectError(error.KeychainReadFailed, loadAccess(alloc, transport.provider(), .if_needed, null));
+    try testing.expectEqual(calls + 1, fake.load_calls);
+
+    calls = fake.load_calls;
+    try testing.expectError(error.KeychainReadFailed, signOutOnDevice(alloc, null));
+    try testing.expectEqual(calls + 1, fake.load_calls);
+
+    calls = fake.load_calls;
+    try testing.expectError(error.KeychainReadFailed, disconnectLocally(alloc, null));
+    try testing.expectEqual(calls + 1, fake.load_calls);
+
+    // Remove both accounts and confirm missing presence skips Keychain load again.
+    fake.load_err = null;
+    calls = fake.load_calls;
+    try testing.expect(try signOutOnDevice(alloc, null));
+    try testing.expect(fake.load_calls > calls);
+
+    calls = fake.load_calls;
+    const local = try disconnectLocally(alloc, "sub-A");
+    defer if (local.refresh_token) |rt| {
+        if (local.kept != null) pending_revocation.forget(alloc, .google, rt);
+        secret.zeroAndFree(alloc, rt);
+    };
+    try testing.expect(local.local_deleted);
+    try testing.expect(fake.load_calls > calls);
+
+    const calls_empty = fake.load_calls;
+    try testing.expectEqual(host.SecretStorePresence.missing, google_session.presence());
+    try testing.expect(activeEmailInto(alloc, &email_buf) == null);
+    try testing.expect((try loadAccess(alloc, transport.provider(), .stored, null)) == null);
+    try testing.expect((try loadAccess(alloc, transport.provider(), .if_needed, null)) == null);
+    try testing.expect(!(try signOutOnDevice(alloc, null)));
+    const empty_local = try disconnectLocally(alloc, null);
+    try testing.expect(!empty_local.local_deleted);
+    try testing.expect(empty_local.refresh_token == null);
+    try testing.expectEqual(calls_empty, fake.load_calls);
+    try testing.expectEqual(@as(usize, 0), transport.calls);
 }
 
 test "Google signOutOnDevice removes local login without revoking, and failed disconnect queues retry" {
