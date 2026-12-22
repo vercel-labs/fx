@@ -991,6 +991,12 @@ pub fn Handlers(comptime App: type) type {
                     };
                     debug_trace.logf("permission", "event=rule_management_prepare_done kind={s}", .{@tagName(prepared.key.kind)});
                     const key = prepared.keyFor(decision);
+                    if (decision == .allow) {
+                        if (try overridingDenyNotice(arena_state.allocator(), snapshot, prepared, key)) |notice| {
+                            try writePermissionManagementNotice(app, .warning, notice);
+                            return true;
+                        }
+                    }
                     const existing = session_permission_state.ruleForKey(
                         snapshot,
                         key,
@@ -1100,6 +1106,45 @@ pub fn Handlers(comptime App: type) type {
                 .tone = .@"error",
                 .body = "usage: /permissions remember <allow|deny> <tool-name> <arguments-json>\n       /permissions revoke <rule-id>",
             }, true);
+        }
+
+        /// Why fx refuses to remember an allow for `prepared`, or null: a saved
+        /// deny under another key it is checked under (`deny_keys`), such as
+        /// a deny remembered for every shell, refuses it first, so the allow
+        /// would never apply, and would apply with no new question once the
+        /// deny is revoked. A deny under the allow's own `key` is replaced as
+        /// any rule under that key is, after its own confirmation.
+        fn overridingDenyNotice(
+            arena: std.mem.Allocator,
+            snapshot: session_permission_state.State,
+            prepared: anytype,
+            key: session_permission_state.RuleKey,
+        ) !?[]const u8 {
+            var ids: std.ArrayList(u64) = .empty;
+            for (prepared.deny_keys) |deny_key| {
+                if (deny_key.eql(key)) continue;
+                const rule = session_permission_state.ruleForKey(snapshot, deny_key) orelse continue;
+                if (rule.decision != .deny) continue;
+                if (std.mem.findScalar(u64, ids.items, rule.id.value) != null) continue;
+                try ids.append(arena, rule.id.value);
+            }
+            if (ids.items.len == 0) return null;
+            var text: std.Io.Writer.Allocating = .init(arena);
+            const out = &text.writer;
+            try out.writeAll("fx did not save this allow. Saved ");
+            try out.writeAll(if (ids.items.len == 1) "rule " else "rules ");
+            for (ids.items, 0..) |id, index| {
+                if (index > 0) try out.writeAll(" and ");
+                try out.print("{d}", .{id});
+            }
+            try out.writeAll(if (ids.items.len == 1) " denies" else " deny");
+            try out.writeAll(" this action, and a saved deny wins over a saved allow. To allow it, run ");
+            for (ids.items, 0..) |id, index| {
+                if (index > 0) try out.writeAll(" and ");
+                try out.print("/permissions revoke {d}", .{id});
+            }
+            try out.writeAll(", then remember the allow again.");
+            return text.written();
         }
 
         fn writePermissionManagementNotice(
