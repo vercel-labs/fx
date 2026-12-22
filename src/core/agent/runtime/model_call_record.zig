@@ -77,7 +77,7 @@ pub fn ofResult(
             record.served_model = servedAnswer(model, completion.served_model);
             record.routed_model = checked(completion.routed_model);
             if (completion.finish_reason) |reason| record.finish = @tagName(reason);
-            record.initial_input_tokens = completion.initial_input_tokens;
+            record.initial_input_tokens = types.continuedInitialInputTokens(completion.initial_input_tokens, completion.usage.input_tokens);
             record.input_tokens = completion.usage.input_tokens;
             record.output_tokens = completion.usage.output_tokens;
             if (stop_requested) record.outcome = .cancelled;
@@ -254,4 +254,37 @@ test "a request that ends in an error is recorded as cancelled or failed" {
     try std.testing.expectEqual(types.ModelCallOutcome.failed, broken.outcome);
     try std.testing.expectEqualStrings("ConnectionResetByPeer", broken.failure.?);
     try std.testing.expectEqual(types.ModelCallPurpose.compaction, broken.purpose);
+}
+
+test "ofResult stores initial_input_tokens only when strictly between zero and input_tokens" {
+    const Case = struct { initial: ?u64, total: ?u64, expected: ?u64 };
+    const cases = [_]Case{
+        .{ .initial = 13_600, .total = 91_394, .expected = 13_600 },
+        .{ .initial = 1, .total = 2, .expected = 1 },
+        .{ .initial = 0, .total = 91_394, .expected = null },
+        .{ .initial = 91_394, .total = 91_394, .expected = null },
+        .{ .initial = 200_000, .total = 91_394, .expected = null },
+        .{ .initial = 13_600, .total = 0, .expected = null },
+        .{ .initial = 13_600, .total = null, .expected = null },
+        .{ .initial = null, .total = 91_394, .expected = null },
+    };
+    for (cases) |case| {
+        var result: agent_stream_provider.Result = .{ .completed = .{ .completion = .{
+            .finish_reason = .stop,
+            .usage = .{ .input_tokens = case.total },
+            .initial_input_tokens = case.initial,
+        } } };
+        const record = ofResult("gateway", "google/gemini-4-neon", .turn, 0, 10, &result, false);
+        try std.testing.expectEqual(case.expected, record.initial_input_tokens);
+        try std.testing.expectEqual(case.total, record.input_tokens);
+    }
+
+    var cancelled: agent_stream_provider.Result = .{ .completed = .{ .completion = .{
+        .finish_reason = .stop,
+        .usage = .{ .input_tokens = 91_394 },
+        .initial_input_tokens = 200_000,
+    } } };
+    const cancelled_record = ofResult("gateway", "google/gemini-4-neon", .turn, 0, 10, &cancelled, true);
+    try std.testing.expectEqual(types.ModelCallOutcome.cancelled, cancelled_record.outcome);
+    try std.testing.expectEqual(@as(?u64, null), cancelled_record.initial_input_tokens);
 }

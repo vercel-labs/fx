@@ -2244,8 +2244,10 @@ pub const ModelCallRecord = struct {
     provider_executed_tools: ?bool = null,
     /// First-request prompt token count when a reply spanned automatic
     /// continuation hops (such as Gemini 4 long decode), where `input_tokens`
-    /// sums across hops for billing. Used for context-window calibration instead
-    /// of `input_tokens`. Null when absent and in records an older fx saved.
+    /// sums across hops for billing. Stored only when `1 <= initial < input_tokens`
+    /// (`continuedInitialInputTokens`) and used for context-window calibration
+    /// instead of `input_tokens`. Null when absent, equal to `input_tokens`, or
+    /// in records an older fx saved.
     initial_input_tokens: ?u64 = null,
     input_tokens: ?u64 = null,
     output_tokens: ?u64 = null,
@@ -2260,7 +2262,7 @@ pub const ModelCallRecord = struct {
     request_estimate: ?RequestEstimate = null,
 
     pub fn calibrationInputTokens(self: ModelCallRecord) ?u64 {
-        return calibrationPromptTokens(self.initial_input_tokens, self.input_tokens);
+        return continuedInitialInputTokens(self.initial_input_tokens, self.input_tokens) orelse self.input_tokens;
     }
 };
 
@@ -3472,19 +3474,25 @@ pub const ModelCompletion = struct {
     price: session_usage.Price = .unavailable,
 
     /// Prompt token count for context-window sizing and calibration: prefers
-    /// `initial_input_tokens` when positive and no larger than
-    /// `usage.input_tokens` (when reported), else falls back to
+    /// `initial_input_tokens` when `continuedInitialInputTokens` accepts it
+    /// (`1 <= initial < usage.input_tokens`), else falls back to
     /// `usage.input_tokens`.
     pub fn calibrationInputTokens(self: *const ModelCompletion) ?u64 {
-        return calibrationPromptTokens(self.initial_input_tokens, self.usage.input_tokens);
+        return continuedInitialInputTokens(self.initial_input_tokens, self.usage.input_tokens) orelse self.usage.input_tokens;
     }
 
     /// Usage projected for the context meter (`deps.report_usage`): replaces
     /// the summed billed `input_tokens` with `calibrationInputTokens()` so a
-    /// continued reply does not inflate displayed context occupancy.
+    /// continued reply does not inflate displayed context occupancy, and clears
+    /// `cache_read_tokens` and `cache_write_tokens` when `input_tokens` changes
+    /// so `Usage` keeps its cached-within-input invariant.
     pub fn contextUsage(self: *const ModelCompletion) Usage {
         var projected = self.usage;
         projected.input_tokens = self.calibrationInputTokens();
+        if (projected.input_tokens != self.usage.input_tokens) {
+            projected.cache_read_tokens = null;
+            projected.cache_write_tokens = null;
+        }
         return projected;
     }
 
@@ -3498,11 +3506,14 @@ pub const ModelCompletion = struct {
     }
 };
 
-fn calibrationPromptTokens(initial: ?u64, total: ?u64) ?u64 {
-    if (initial) |first| {
-        if (first > 0 and (total == null or first <= total.?)) return first;
-    }
-    return total;
+/// Returns `initial` only when both `initial` and `total` are reported and
+/// `1 <= initial < total`. When `initial == total`, the single-hop total
+/// already carries the exact prompt token count.
+pub fn continuedInitialInputTokens(initial: ?u64, total: ?u64) ?u64 {
+    const first = initial orelse return null;
+    const summed = total orelse return null;
+    if (first == 0 or first >= summed) return null;
+    return first;
 }
 
 test "a reply with conflicting generation metadata is recorded without its id" {
@@ -3519,22 +3530,43 @@ test "a reply with conflicting generation metadata is recorded without its id" {
 test "continued completion calibrates and projects context usage from initial_input_tokens while keeping receipt billed total" {
     const completion: ModelCompletion = .{
         .generation_id = "gen_01ARZ3NDEKTSV4RRFFQ69G5FAV",
-        .usage = .{ .input_tokens = 91_394, .output_tokens = 67_110, .cache_read_tokens = 70_000, .reasoning_tokens = 66_991 },
+        .usage = .{
+            .input_tokens = 91_394,
+            .output_tokens = 67_110,
+            .cache_read_tokens = 70_000,
+            .cache_write_tokens = 5_000,
+            .reasoning_tokens = 66_991,
+        },
         .initial_input_tokens = 13_600,
     };
     try std.testing.expectEqual(@as(?u64, 13_600), completion.calibrationInputTokens());
     const context = completion.contextUsage();
     try std.testing.expectEqual(@as(?u64, 13_600), context.input_tokens);
     try std.testing.expectEqual(@as(?u64, 67_110), context.output_tokens);
-    try std.testing.expectEqual(@as(?u64, 70_000), context.cache_read_tokens);
+    try std.testing.expectEqual(@as(?u64, null), context.cache_read_tokens);
+    try std.testing.expectEqual(@as(?u64, null), context.cache_write_tokens);
     try std.testing.expectEqual(@as(?u64, 66_991), context.reasoning_tokens);
-    // Billed receipt preserves the summed input_tokens.
-    try std.testing.expectEqual(@as(?u64, 91_394), completion.receipt().reply("gateway", .metered).usage.input_tokens);
+    // Billed receipt preserves summed input_tokens and cache counts.
+    const billed = completion.receipt().reply("gateway", .metered).usage;
+    try std.testing.expectEqual(@as(?u64, 91_394), billed.input_tokens);
+    try std.testing.expectEqual(@as(?u64, 70_000), billed.cache_read_tokens);
+    try std.testing.expectEqual(@as(?u64, 5_000), billed.cache_write_tokens);
 
-    // Invalid initial counts (0 or exceeding summed total) fall back to summed total.
+    // Unchanged input_tokens (single hop or equal initial) preserves cache counts.
+    const unchanged: ModelCompletion = .{
+        .usage = .{ .input_tokens = 13_600, .cache_read_tokens = 10_000, .cache_write_tokens = 500 },
+        .initial_input_tokens = 13_600,
+    };
+    try std.testing.expectEqual(@as(?u64, null), continuedInitialInputTokens(13_600, 13_600));
+    try std.testing.expectEqual(@as(?u64, 13_600), unchanged.calibrationInputTokens());
+    try std.testing.expectEqual(@as(?u64, 10_000), unchanged.contextUsage().cache_read_tokens);
+    try std.testing.expectEqual(@as(?u64, 500), unchanged.contextUsage().cache_write_tokens);
+
+    // Invalid, equal, or unbounded (total == null / total == 0) initial counts fall back to total.
     try std.testing.expectEqual(@as(?u64, 91_394), (ModelCompletion{ .usage = .{ .input_tokens = 91_394 }, .initial_input_tokens = 0 }).calibrationInputTokens());
     try std.testing.expectEqual(@as(?u64, 91_394), (ModelCompletion{ .usage = .{ .input_tokens = 91_394 }, .initial_input_tokens = 91_395 }).calibrationInputTokens());
-    try std.testing.expectEqual(@as(?u64, 13_600), (ModelCompletion{ .usage = .{}, .initial_input_tokens = 13_600 }).calibrationInputTokens());
+    try std.testing.expectEqual(@as(?u64, 0), (ModelCompletion{ .usage = .{ .input_tokens = 0 }, .initial_input_tokens = 13_600 }).calibrationInputTokens());
+    try std.testing.expectEqual(@as(?u64, null), (ModelCompletion{ .usage = .{}, .initial_input_tokens = 13_600 }).calibrationInputTokens());
     try std.testing.expectEqual(@as(?u64, null), (ModelCompletion{ .usage = .{}, .initial_input_tokens = 0 }).calibrationInputTokens());
 }
 

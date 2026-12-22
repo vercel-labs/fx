@@ -1049,7 +1049,8 @@ for (const namespace of ["google", "vertex", "googleVertex"] as const) {
     const root = mkdtempSync(join(tmpdir(), `fx-initial-prompt-${namespace}-`));
     const home = join(root, "home");
     const cwd = join(root, "workspace");
-    const trace = join(root, "trace.log");
+    const trace1 = join(root, "trace1.log");
+    const trace2 = join(root, "trace2.log");
     mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
     mkdirSync(cwd, { mode: 0o700 });
     writeFileSync(join(cwd, "note.txt"), "hello\n", { mode: 0o600 });
@@ -1057,7 +1058,8 @@ for (const namespace of ["google", "vertex", "googleVertex"] as const) {
     let calls = 0;
     let sawCompaction = false;
     const gateway = startDynamicFakeGateway((raw: string) => {
-      if (raw.includes("Write the compaction notes") || raw.includes("Your notes") || raw.includes("Summarize the conversation")) {
+      const request = JSON.parse(raw);
+      if (request.tools?.length === 0 && request.toolChoice?.type === "none") {
         sawCompaction = true;
         return fakeGatewayFinalText("COMPACTED_SUMMARY");
       }
@@ -1095,7 +1097,7 @@ for (const namespace of ["google", "vertex", "googleVertex"] as const) {
     }, { models: [{ id: model, type: "language", tags: ["tool-use"], context_window: 100_000, max_tokens: 10_000 }] });
     // Usable input is 90,000; 50% auto-compact threshold is 45,000.
     // 91,394 summed input tokens would trigger compaction, while 13,600 does not.
-    const env = {
+    const baseEnv = {
       PATH: process.env.PATH ?? "/usr/bin:/bin",
       HOME: home,
       TMPDIR: root,
@@ -1106,17 +1108,16 @@ for (const namespace of ["google", "vertex", "googleVertex"] as const) {
       FX_SOUND: "0",
       FX_MODEL: model,
       FX_AUTO_COMPACT_PERCENT: "50",
-      FX_TRACE_LOG: trace,
       FX_TRACE_SCOPES: "context_compaction",
       FX_GATEWAY_BASE_URL: gateway.baseUrl,
       FX_GATEWAY_CHAT_URL: gateway.chatUrl,
       FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
       FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
     };
-    const runAsk = async (args: string[], label: string) => {
+    const runAsk = async (args: string[], label: string, tracePath: string) => {
       const stdout = join(root, `${label}.stdout`);
       const stderr = join(root, `${label}.stderr`);
-      const child = bunSpawnFx(args, { cwd, env, stdin: "ignore", stdout: Bun.file(stdout), stderr: Bun.file(stderr) });
+      const child = bunSpawnFx(args, { cwd, env: { ...baseEnv, FX_TRACE_LOG: tracePath }, stdin: "ignore", stdout: Bun.file(stdout), stderr: Bun.file(stderr) });
       const timer = setTimeout(() => child.kill("SIGKILL"), 60_000);
       try {
         const code = await child.exited;
@@ -1126,21 +1127,34 @@ for (const namespace of ["google", "vertex", "googleVertex"] as const) {
       }
     };
     try {
-      const first = await runAsk(["ask", "--auto", "--json", "Read note.txt."], "first");
-      expect(first.code).toBe(0);
+      const first = await runAsk(["ask", "--auto", "--json", "Read note.txt."], "first", trace1);
+      expect(first.code, first.stderr).toBe(0);
+      expect(calls).toBe(2);
       const firstJson = JSON.parse(first.stdout.trim().split("\n").at(-1)!);
       expect(firstJson.final_output).toBe("DONE_2");
-      // Billed usage still sums the reported multi-hop inputTokens (91,394 + 92,000).
+      // Billed usage still sums reported multi-hop inputTokens and cacheRead.
       expect(firstJson.usage.input_tokens).toBe(183_394);
+      expect(firstJson.usage.output_tokens).toBe(134_310);
+      expect(firstJson.usage.cache_read_tokens).toBe(140_000);
       expect(sawCompaction).toBe(false);
-      const traced = readFileSync(trace, "utf8");
+      const traced = readFileSync(trace1, "utf8");
       expect(traced).toContain("prior_input_tokens=13600");
       expect(traced).not.toContain("prior_input_tokens=91394");
       expect(traced).not.toContain("decision=compact");
 
-      const second = await runAsk(["ask", "--auto", "--json", "--resume", "last", "Reply ok."], "second");
-      expect(second.code).toBe(0);
-      const tracedAfter = readFileSync(trace, "utf8");
+      const savedCalls = endedLogLines(home, firstJson.session_id)
+        .filter((line: { kind?: string; type?: string }) => line.kind === "item" && line.type === "model_call")
+        .map((line: { data: { initial_input_tokens?: number | null; input_tokens?: number | null } }) => line.data);
+      expect(savedCalls.map((c: { initial_input_tokens?: number | null }) => c.initial_input_tokens)).toEqual([13_600, 13_700]);
+      expect(savedCalls.map((c: { input_tokens?: number | null }) => c.input_tokens)).toEqual([91_394, 92_000]);
+
+      const second = await runAsk(["ask", "--auto", "--json", "--resume", "last", "Reply ok."], "second", trace2);
+      expect(second.code, second.stderr).toBe(0);
+      expect(calls).toBe(3);
+      const secondJson = JSON.parse(second.stdout.trim().split("\n").at(-1)!);
+      expect(secondJson.final_output).toBe("DONE_3");
+      expect(sawCompaction).toBe(false);
+      const tracedAfter = readFileSync(trace2, "utf8");
       expect(tracedAfter).toContain("prior_input_tokens=13700");
       expect(tracedAfter).not.toContain("prior_input_tokens=92000");
       expect(tracedAfter).not.toContain("decision=compact");
@@ -1166,9 +1180,12 @@ for (const bad of [
     writeFileSync(join(cwd, "note.txt"), "hello\n", { mode: 0o600 });
     const model = "google/gemini-4-neon";
     let calls = 0;
+    let sawCompaction = false;
     const gateway = startDynamicFakeGateway((raw: string) => {
-      if (raw.includes("Write the compaction notes") || raw.includes("Your notes") || raw.includes("Summarize the conversation")) {
-        return fakeGatewayFinalText("COMPACTED_SUMMARY");
+      const request = JSON.parse(raw);
+      if (request.tools?.length === 0 && request.toolChoice?.type === "none") {
+        sawCompaction = true;
+        return finalTextWithoutUsage("COMPACTED_SUMMARY");
       }
       calls += 1;
       if (calls === 1) {
@@ -1205,9 +1222,21 @@ for (const bad of [
     const stdout = join(root, "out.stdout");
     const stderr = join(root, "out.stderr");
     try {
-      const child = bunSpawnFx(["ask", "--auto", "--no-save", "--json", "Read note.txt."], { cwd, env, stdin: "ignore", stdout: Bun.file(stdout), stderr: Bun.file(stderr) });
+      const child = bunSpawnFx(["ask", "--auto", "--json", "Read note.txt."], { cwd, env, stdin: "ignore", stdout: Bun.file(stdout), stderr: Bun.file(stderr) });
       const timer = setTimeout(() => child.kill("SIGKILL"), 60_000);
-      try { await child.exited; } finally { clearTimeout(timer); }
+      let code: number;
+      try { code = await child.exited; } finally { clearTimeout(timer); }
+      const errText = readFileSync(stderr, "utf8");
+      expect(code, errText).toBe(0);
+      expect(calls).toBe(2);
+      expect(sawCompaction).toBe(true);
+      const outJson = JSON.parse(readFileSync(stdout, "utf8").trim().split("\n").at(-1)!);
+      expect(outJson.final_output).toBe("DONE");
+      expect(outJson.usage.input_tokens).toBe(91_394);
+      const savedCalls = endedLogLines(home, outJson.session_id)
+        .filter((line: { kind?: string; type?: string; data?: { purpose?: string } }) => line.kind === "item" && line.type === "model_call" && line.data?.purpose === "turn")
+        .map((line: { data: { initial_input_tokens?: number | null } }) => line.data.initial_input_tokens);
+      expect(savedCalls).toEqual([null, null]);
       const traced = readFileSync(trace, "utf8");
       expect(traced).toContain("prior_input_tokens=91394");
       expect(traced).toContain("decision=compact");

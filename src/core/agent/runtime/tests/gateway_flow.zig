@@ -5491,14 +5491,17 @@ test "continued reply calibrates and reports context usage from initial_input_to
     try std.testing.expectEqualStrings("long decode reply", hooks.finish_assistant_text.?);
     // Live calibration uses initial_input_tokens, not the summed multi-hop total.
     try std.testing.expectEqual(@as(usize, 13_600), agent.request_token_calibration.?.cost.exact_input_tokens);
-    // Context meter receives initial_input_tokens while keeping output/cache fields.
+    // Context meter receives initial_input_tokens, keeps output_tokens, and clears
+    // summed cache counts so `Usage` preserves its cached-within-input invariant.
     try std.testing.expectEqual(@as(usize, 1), hooks.reported_usages.items.len);
     try std.testing.expectEqual(@as(?u64, 13_600), hooks.reported_usages.items[0].input_tokens);
     try std.testing.expectEqual(@as(?u64, 67_110), hooks.reported_usages.items[0].output_tokens);
-    // Billing paths and saved call record input_tokens keep the summed total.
+    try std.testing.expectEqual(@as(?u64, null), hooks.reported_usages.items[0].cache_read_tokens);
+    // Billing paths and saved call record input_tokens keep the summed total and cache counts.
     try std.testing.expectEqual(@as(?u64, 91_394), agent.turn_usage.input_tokens);
     try std.testing.expectEqual(@as(usize, 1), hooks.recorded_usages.items.len);
     try std.testing.expectEqual(@as(?u64, 91_394), hooks.recorded_usages.items[0].input_tokens);
+    try std.testing.expectEqual(@as(?u64, 70_000), hooks.recorded_usages.items[0].cache_read_tokens);
     const saved_calls = hooks.history_turns.items[0].assistant.execution.model_calls;
     try std.testing.expectEqual(@as(?u64, 13_600), saved_calls[0].initial_input_tokens);
     try std.testing.expectEqual(@as(?u64, 91_394), saved_calls[0].input_tokens);
@@ -5508,6 +5511,58 @@ test "continued reply calibrates and reports context usage from initial_input_to
     defer resumed.deinit(alloc);
     resumed.restoreRequestTokenCalibration(hooks.history_turns.items, route);
     try std.testing.expectEqual(@as(usize, 13_600), resumed.request_token_calibration.?.cost.exact_input_tokens);
+
+    // Oversized initial_input_tokens falls back to summed total and is stripped from the saved record.
+    const invalid_completions = [_]FakeCompletion{.{
+        .content = "fallback reply",
+        .finish_reason = .stop,
+        .usage = .{ .input_tokens = 91_394, .output_tokens = 50, .cache_read_tokens = 70_000 },
+        .initial_input_tokens = 200_000,
+    }};
+    var invalid_gateway = FakeGateway.init(alloc, &invalid_completions);
+    defer invalid_gateway.deinit();
+    var invalid_hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer invalid_hooks.deinit();
+    invalid_hooks.record_usages = true;
+    var invalid_agent: runtime_agent.Agent = .{};
+    defer invalid_agent.deinit(alloc);
+    try test_support.runFakePromptOnAgent(&invalid_agent, &invalid_gateway, &invalid_hooks, config, job, lifecycle);
+    try std.testing.expectEqual(@as(usize, 91_394), invalid_agent.request_token_calibration.?.cost.exact_input_tokens);
+    try std.testing.expectEqual(@as(?u64, 91_394), invalid_hooks.reported_usages.items[0].input_tokens);
+    try std.testing.expectEqual(@as(?u64, 70_000), invalid_hooks.reported_usages.items[0].cache_read_tokens);
+    try std.testing.expectEqual(@as(?u64, null), invalid_hooks.history_turns.items[0].assistant.execution.model_calls[0].initial_input_tokens);
+
+    // Provider-executed tool steps still skip calibration and context meter even with initial_input_tokens.
+    const provider_calls = [_]ToolCall{.{
+        .id = "provider_init_1",
+        .name = "exa_search",
+        .arguments_json = "{\"query\":\"zig\"}",
+        .provider_result = "{\"results\":[]}",
+        .provenance = .provider_executed,
+    }};
+    const tool_completions = [_]FakeCompletion{
+        .{
+            .tool_calls = &provider_calls,
+            .finish_reason = .tool_calls,
+            .usage = .{ .input_tokens = 91_394, .output_tokens = 50 },
+            .initial_input_tokens = 13_600,
+        },
+        .{
+            .content = "done",
+            .finish_reason = .stop,
+            .usage = .{ .input_tokens = 500, .output_tokens = 10 },
+        },
+    };
+    var tool_gateway = FakeGateway.init(alloc, &tool_completions);
+    defer tool_gateway.deinit();
+    var tool_hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer tool_hooks.deinit();
+    var tool_agent: runtime_agent.Agent = .{};
+    defer tool_agent.deinit(alloc);
+    try test_support.runFakePromptOnAgent(&tool_agent, &tool_gateway, &tool_hooks, config, job, lifecycle);
+    try std.testing.expectEqual(@as(usize, 1), tool_hooks.reported_usages.items.len);
+    try std.testing.expectEqual(@as(?u64, 500), tool_hooks.reported_usages.items[0].input_tokens);
+    try std.testing.expectEqual(@as(usize, 500), tool_agent.request_token_calibration.?.cost.exact_input_tokens);
 }
 
 test "provider-executed tool steps skip context meter report_usage while keeping billing" {

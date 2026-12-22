@@ -1248,8 +1248,8 @@ test "a resumed Agent calibrates from initial_input_tokens on continued replies"
         .{ .initial = 200_000, .total = 91_394, .expected = 91_394 },
         // Zero initial count falls back to total.
         .{ .initial = 0, .total = 91_394, .expected = 91_394 },
-        // Initial count without total still calibrates as on the live path.
-        .{ .initial = 13_600, .total = null, .expected = 13_600 },
+        // Initial count without a reported total cannot be bounded, so it is ignored.
+        .{ .initial = 13_600, .total = null, .expected = null },
         .{ .initial = null, .total = 91_394, .expected = 91_394 },
         .{ .initial = null, .total = null, .expected = null },
     };

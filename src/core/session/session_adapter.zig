@@ -23045,7 +23045,7 @@ test "a model call record keeps its request estimate through the session log" {
         try testing.expectEqual(ran_provider, round_tripped.provider_executed_tools);
     }
 
-    for ([_]?u64{ 13_600, 0, null }) |initial_tokens| {
+    for ([_]?u64{ 13_600, 0, 200_000, null }) |initial_tokens| {
         var continued = record;
         continued.initial_input_tokens = initial_tokens;
         continued.input_tokens = 91_394;
