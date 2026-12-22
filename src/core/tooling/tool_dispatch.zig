@@ -69,7 +69,8 @@ const default_ignored_list_entries = [_][]const u8{
 };
 pub const default_max_list_entries: usize = 100;
 const default_max_read_file_bytes: usize = 50 * 1024;
-pub const default_max_read_file_lines: usize = 400;
+pub const default_read_file_lines: usize = 400;
+pub const default_max_read_file_lines: usize = 1000;
 pub const default_max_read_file_line_len: usize = 2000;
 
 pub const web_search_unavailable_message = "web_search is unavailable: no local runtime with a configured Gateway transport policy is installed";
