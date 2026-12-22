@@ -1058,6 +1058,7 @@ const AskContext = struct {
     last_recovery_notice_kind: ?types.RouteRecoveryStatus.Kind = null,
     last_recovery_notice_attempt: usize = 0,
     retry_budget_exhausted: bool = false,
+    follow_up_replaces_final_output: bool = false,
 
     fn init(alloc: Allocator, cfg: Config, deps: RunDeps, workspace_root: []const u8) AskContext {
         const lifecycle_runtime = hooks.Runtime.init(alloc);
@@ -3033,6 +3034,10 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         follow.unversioned_history_count = ctx.session.unversionedHistoryEnd();
         try stopTreeOnTerminalHangUp(&ctx, tree, .dropped);
         debug_trace.eventf("mailbox", "ask_next_turn", .{ .turn_id = ctx.active_turn_id }, "author={s}", .{@tagName(next.author)});
+        ctx.follow_up_replaces_final_output = ctx.output_mode.capturesJson() and
+            next.author == .child and
+            (hasNonWhitespaceByte(ctx.final_output.items) or hasNonWhitespaceByte(ctx.final_source.items));
+        defer ctx.follow_up_replaces_final_output = false;
         // runAskTurn ends the turn the take marked.
         turn_marked = false;
         if (try runAskTurn(&ctx, alloc, options, &deps, semantic_presentation, turn_config, follow, true)) |early| return early;
@@ -3095,6 +3100,7 @@ fn runAskTurn(
             if (ctx.output_mode.streamsEvents() and !ctx.processInterruptRequested()) {
                 try flushUnclosedStreamToolEnds(ctx, .denied, "NonInteractivePermissionRequired");
             }
+            clearFinalOutput(ctx);
             var result = try takePromptRunResult(ctx, alloc);
             result.exit_code = 1;
             result.error_code = "NonInteractivePermissionRequired";
@@ -3112,6 +3118,7 @@ fn runAskTurn(
                 try flushUnclosedStreamToolEnds(ctx, .failed, @errorName(err));
             }
             if (!options.output_mode.capturesJson() and !ctx.turn_failure_told) return err;
+            clearFinalOutput(ctx);
             var failed_result = try takePromptRunResult(ctx, alloc);
             failed_result.exit_code = 1;
             failed_result.error_code = askErrorCode(err);
@@ -3670,6 +3677,7 @@ fn finalizeTurn(raw_ctx: *anyopaque, finished: types.TurnFinished) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     if (finished.outcome == .failed or finished.outcome == .paused) {
         ctx.failed = true;
+        clearFinalOutput(ctx);
     }
     if (finished.outcome == .completed) discard_restarted_json_preview(ctx);
 }
@@ -3688,6 +3696,11 @@ fn takeSteeringBoundary(
     return ctx.worker.takeSteeringBoundaryInto(std.heap.c_allocator, arena, turn_id, kind);
 }
 
+const follow_up_final_output_note =
+    "Runtime context: this follow-up turn started after an earlier completed reply in the same noninteractive run. " ++
+    "Structured callers read only this turn's final reply, not earlier turns. " ++
+    "Write a complete, standalone final answer instead of an addendum referring back to your earlier reply; keep only what still stands.";
+
 fn appendRuntimeContext(raw_ctx: *anyopaque, arena: Allocator, model: []const u8, messages: *std.ArrayList(ChatMessage)) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     try ctx.deps.context_registry.appendDefaultTransient(.{
@@ -3698,6 +3711,9 @@ fn appendRuntimeContext(raw_ctx: *anyopaque, arena: Allocator, model: []const u8
         .model = model,
         .subagents = if (ctx.subagent_host) |team_host| try team_host.teamNote(arena, ctx.active_turn_id) else null,
     }, arena, messages);
+    if (ctx.follow_up_replaces_final_output) {
+        try messages.append(arena, .{ .role = .system, .content = follow_up_final_output_note });
+    }
 }
 
 fn appendStaticContext(raw_ctx: *anyopaque, arena: Allocator, messages: *std.ArrayList(ChatMessage)) !void {
@@ -4724,6 +4740,11 @@ fn reachWorkspace(raw_ctx: *anyopaque, dir: []const u8, tool_name: []const u8) v
 
 fn propagateGrant(_: *anyopaque, _: []const u8, _: []const u8, _: u64) !void {}
 
+fn clearFinalOutput(ctx: *AskContext) void {
+    ctx.final_output.clearRetainingCapacity();
+    ctx.final_source.clearRetainingCapacity();
+}
+
 fn pushEvent(raw_ctx: *anyopaque, event: WorkerEvent) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     defer worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
@@ -4745,19 +4766,23 @@ fn pushEvent(raw_ctx: *anyopaque, event: WorkerEvent) !void {
             }
         },
         .finish_prompt => |finished| {
-            ctx.final_output.clearRetainingCapacity();
-            ctx.final_source.clearRetainingCapacity();
             if (finished.terminal_outcome == .completed) switch (finished.turn) {
                 .assistant => |turn| {
                     const presentation = @import("../agent/runtime/assistant_stream.zig");
                     const text = finished.presentation_text orelse turn.assistant;
+                    if (ctx.active_turn_id != ctx.user_turn_id and
+                        !hasNonWhitespaceByte(turn.assistant) and
+                        !hasNonWhitespaceByte(text)) return;
                     const normalized = try presentation.normalizeAssistantTextForDisplay(ctx.alloc, text);
                     defer ctx.alloc.free(normalized);
+                    clearFinalOutput(ctx);
                     try ctx.final_output.appendSlice(ctx.alloc, presentation.textForCompletedPresentation(text, normalized));
                     try ctx.final_source.appendSlice(ctx.alloc, turn.assistant);
+                    return;
                 },
                 .compacted_summary, .interrupted => {},
             };
+            clearFinalOutput(ctx);
         },
         else => {},
     }
@@ -13474,6 +13499,199 @@ test "CLI final output admits only completed assistant finish prompts" {
         try deps.push_event(deps.ctx, .{ .finish_prompt = try worker_runtime.box(std.heap.c_allocator, owned) });
         try std.testing.expectEqual(@as(usize, 0), ctx.final_output.items.len);
         try std.testing.expectEqual(@as(usize, 0), ctx.final_source.items.len);
+    }
+}
+
+test "CLI appendRuntimeContext appends follow-up final output note only when flagged" {
+    const alloc = std.testing.allocator;
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(
+        alloc,
+        testConfig(),
+        testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+        "/tmp/workspace",
+    );
+    defer ctx.deinit();
+    const deps = agentRuntimeDeps(&ctx);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var unflagged: std.ArrayList(ChatMessage) = .empty;
+    try deps.append_runtime_context(deps.ctx, arena, ctx.model, &unflagged);
+    for (unflagged.items) |msg| {
+        if (msg.content) |content| try std.testing.expect(!std.mem.eql(u8, content, follow_up_final_output_note));
+    }
+
+    ctx.follow_up_replaces_final_output = true;
+    var flagged: std.ArrayList(ChatMessage) = .empty;
+    try deps.append_runtime_context(deps.ctx, arena, ctx.model, &flagged);
+    try std.testing.expectEqual(unflagged.items.len + 1, flagged.items.len);
+    const added = flagged.items[flagged.items.len - 1];
+    try std.testing.expect(added.role == .system);
+    try std.testing.expectEqualStrings(follow_up_final_output_note, added.content.?);
+}
+
+test "CLI follow-up final output preserves empty completion and clears on replacement or failure" {
+    const alloc = std.testing.allocator;
+    const Helper = struct {
+        fn pushFinish(deps: agent_runtime.AgentRuntimeDeps, source: types.FinishedPrompt) !void {
+            const owned = try types.dupeFinishedPrompt(std.heap.c_allocator, source);
+            try deps.push_event(deps.ctx, .{ .finish_prompt = try worker_runtime.box(std.heap.c_allocator, owned) });
+        }
+
+        fn seedTurn1(ctx: *AskContext, deps: agent_runtime.AgentRuntimeDeps) !void {
+            ctx.user_turn_id = 1;
+            ctx.active_turn_id = 1;
+            ctx.failed = false;
+            try deps.push_text(deps.ctx, .{ .assistant_source = "turn 1 **reply**" });
+            try pushFinish(deps, .{
+                .turn = .{ .assistant = .{
+                    .user = .{ .text = @constCast("prompt") },
+                    .assistant = @constCast("turn 1 **reply**"),
+                } },
+                .terminal_outcome = .completed,
+            });
+            try std.testing.expectEqualStrings("turn 1 reply", ctx.final_output.items);
+            try std.testing.expectEqualStrings("turn 1 **reply**", ctx.final_source.items);
+            ctx.active_turn_id = 2;
+        }
+
+        fn failPermission(
+            _: *agent_runtime.Agent,
+            _: *const agent_runtime.AgentRuntimeDeps,
+            _: ?agent_runtime.SemanticPresentationSink,
+            _: agent_runtime.LifecycleContext,
+            _: agent_runtime.Config,
+            _: worker_runtime.QueuedPrompt,
+        ) !void {
+            return error.NonInteractivePermissionRequired;
+        }
+
+        fn failGeneric(
+            _: *agent_runtime.Agent,
+            _: *const agent_runtime.AgentRuntimeDeps,
+            _: ?agent_runtime.SemanticPresentationSink,
+            _: agent_runtime.LifecycleContext,
+            _: agent_runtime.Config,
+            _: worker_runtime.QueuedPrompt,
+        ) !void {
+            return error.TestExpectedFail;
+        }
+    };
+
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(
+        alloc,
+        testConfig(),
+        testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+        "/tmp/workspace",
+    );
+    defer ctx.deinit();
+    ctx.output_mode = .json;
+    const deps = agentRuntimeDeps(&ctx);
+
+    // (i) Empty and whitespace-only completed follow-up turns preserve Turn 1.
+    try Helper.seedTurn1(&ctx, deps);
+    for ([_][]const u8{ "", "  \n" }) |blank| {
+        try Helper.pushFinish(deps, .{
+            .turn = .{ .assistant = .{
+                .user = .{ .text = @constCast("report") },
+                .assistant = @constCast(blank),
+            } },
+            .terminal_outcome = .completed,
+        });
+        try std.testing.expectEqualStrings("turn 1 reply", ctx.final_output.items);
+        try std.testing.expectEqualStrings("turn 1 **reply**", ctx.final_source.items);
+    }
+
+    // (ii) Non-empty completed follow-up replaces both buffers.
+    try Helper.pushFinish(deps, .{
+        .turn = .{ .assistant = .{
+            .user = .{ .text = @constCast("report") },
+            .assistant = @constCast("new"),
+        } },
+        .terminal_outcome = .completed,
+    });
+    try std.testing.expectEqualStrings("new", ctx.final_output.items);
+    try std.testing.expectEqualStrings("new", ctx.final_source.items);
+
+    // (iii) Failed, paused, and interrupted finish prompts clear both and report partial.
+    const terminal_cases = [_]types.FinishedPrompt{
+        .{
+            .turn = .{ .assistant = .{ .user = .{ .text = @constCast("report") }, .assistant = @constCast("partial") } },
+            .terminal_outcome = .failed,
+        },
+        .{
+            .turn = .{ .assistant = .{ .user = .{ .text = @constCast("report") }, .assistant = @constCast("partial") } },
+            .terminal_outcome = .paused,
+        },
+        .{
+            .turn = .{ .interrupted = .{ .user = .{ .text = @constCast("report") }, .assistant = @constCast("partial") } },
+            .terminal_outcome = .interrupted,
+        },
+    };
+    for (terminal_cases) |finished| {
+        try Helper.seedTurn1(&ctx, deps);
+        try Helper.pushFinish(deps, finished);
+        try std.testing.expectEqual(@as(usize, 0), ctx.final_output.items.len);
+        try std.testing.expectEqual(@as(usize, 0), ctx.final_source.items.len);
+        var result = try takePromptRunResult(&ctx, alloc);
+        defer result.deinit(alloc);
+        result.exit_code = 1;
+        try std.testing.expect(result.isPartial());
+    }
+
+    // finalizeTurn(.failed) clears prior-turn final_output/final_source without finish_prompt.
+    try Helper.seedTurn1(&ctx, deps);
+    try deps.finalize_turn(deps.ctx, .{ .turn_id = 2, .outcome = .failed, .disposition = null });
+    try std.testing.expectEqual(@as(usize, 0), ctx.final_output.items.len);
+    try std.testing.expectEqual(@as(usize, 0), ctx.final_source.items.len);
+    {
+        const result = try takePromptRunResult(&ctx, alloc);
+        defer result.deinit(alloc);
+        try std.testing.expectEqual(@as(u8, 1), result.exit_code);
+        try std.testing.expect(result.isPartial());
+    }
+
+    // runAskTurn error returns clear prior-turn final_output/final_source.
+    const cfg: agent_runtime.Config = .{
+        .system_prompt = "",
+        .gateway_retry_count = 0,
+        .gateway_chat_url = "http://127.0.0.1:1",
+        .agent_step_limit = 1,
+        .cancel_flag = ctx.cancelFlag(),
+    };
+    const job: worker_runtime.QueuedPrompt = .{
+        .turn_id = 2,
+        .author = .child,
+        .prompt = @constCast("report"),
+        .images = &.{},
+        .model = @constCast(ctx.model),
+        .api_key = @constCast(""),
+        .permission_mode = .auto,
+        .history = &.{},
+        .grants = &.{},
+    };
+    for ([_]ProcessQueuedPromptFn{ Helper.failPermission, Helper.failGeneric }) |proc| {
+        try Helper.seedTurn1(&ctx, deps);
+        const options: RunOptions = .{
+            .output_mode = .json,
+            .deps = testPromptRunDepsWithProcess(&stdout_capture, &stderr_capture, proc),
+        };
+        const early = (try runAskTurn(&ctx, alloc, options, &deps, null, cfg, job, false)).?;
+        defer early.deinit(alloc);
+        try std.testing.expectEqual(@as(u8, 1), early.exit_code);
+        try std.testing.expectEqualStrings("", early.final_output);
+        try std.testing.expectEqualStrings("", early.final_source);
+        try std.testing.expect(early.isPartial());
     }
 }
 

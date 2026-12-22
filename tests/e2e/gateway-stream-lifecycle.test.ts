@@ -762,6 +762,7 @@ function parseAskJson(stdout: string): {
   output: string;
   final_output: string;
   exit_code: number;
+  partial?: boolean;
   error?: string;
   session_id: string;
   tool_calls: Array<{ name: string; status: string }>;
@@ -21050,3 +21051,204 @@ test.skipIf(!tmuxAvailable())(
   },
   150_000,
 );
+
+const FOLLOW_UP_FINAL_OUTPUT_NOTE =
+  "Runtime context: this follow-up turn started after an earlier completed reply in the same noninteractive run. " +
+  "Structured callers read only this turn's final reply, not earlier turns. " +
+  "Write a complete, standalone final answer instead of an addendum referring back to your earlier reply; keep only what still stands.";
+
+function rawLatestUserContent(body: string): string {
+  const prompt = (JSON.parse(body) as { prompt?: Array<{ role: string; content: unknown }> }).prompt ?? [];
+  return contentText(prompt.filter((item) => item.role === "user").at(-1)?.content ?? "");
+}
+
+function lastContextUpdateBlock(text: string): string | null {
+  const matches = [...text.matchAll(/<fx-context-update>[\s\S]*?<\/fx-context-update>/g)];
+  return matches.at(-1)?.[0] ?? null;
+}
+
+test("fx ask --json routes follow-up final-output note via context update, preserves report JSON, and drops on resume", async () => {
+  const root = createFixtureRoot("ask-followup-note-json");
+  const tracePath = join(root.root, "trace.log");
+  const finish = (unified: string) => ({ type: "finish", finishReason: { unified, raw: unified } });
+  const text = (id: string, delta: string) => fakeGatewaySse([{ type: "text-delta", id, delta }, finish("stop")]);
+  let releaseChild: () => void = () => {};
+  const childHeld = new Promise<void>((resolve) => { releaseChild = resolve; });
+  const turn1Bodies: string[] = [];
+  let turn2LatestUser = "";
+  let resumeLatestUser = "";
+
+  const gateway = startDynamicFakeGateway(async (body) => {
+    if (!body.includes('"name":"subagent"')) {
+      await childHeld;
+      return text("child_answer", "CHILD_LATE_DONE");
+    }
+    const latestRaw = rawLatestUserContent(body);
+    if (latestRaw.includes("RESUME_AFTER_REPORT")) {
+      resumeLatestUser = latestRaw;
+      return text("resume_answer", "TURN3_RESUMED");
+    }
+    if (latestUserIsReport(body)) {
+      turn2LatestUser = latestRaw;
+      return text("report_answer", "TURN2_STANDALONE");
+    }
+    turn1Bodies.push(body);
+    if (hasCurrentToolResult(body, "late_send")) return text("send_answer", "TURN1_WAITING");
+    return fakeGatewaySse([
+      { type: "tool-call", toolCallId: "late_send", toolName: "subagent", input: { request: { action: "message", agent: "worker", message: "Reply CHILD_LATE_DONE." } } },
+      finish("tool-calls"),
+    ]);
+  }, {
+    classifierDecision: "clear",
+    models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+  });
+  const released = (async () => {
+    if (await waitUntil(() => mainTurnsEnded(tracePath) >= 1, 20_000)) releaseChild();
+  })();
+
+  try {
+    const result = await runFx(["ask", "--yolo", "--json", "--", "Delegate the follow-up task."], {
+      cwd: root.workspace,
+      env: { ...fixtureEnv(root, gateway, tracePath), FX_TRACE_SCOPES: "worker" },
+      timeoutMs: 30_000,
+    });
+    await released;
+    expect(result.code).toBe(0);
+    const json = parseAskJson(result.stdout);
+    expect(json.final_output).toBe("TURN2_STANDALONE");
+    expect(mainTurnsEnded(tracePath)).toBe(2);
+    expect(turn1Bodies.length).toBeGreaterThanOrEqual(2);
+    for (const body of turn1Bodies) expect(body).not.toContain(FOLLOW_UP_FINAL_OUTPUT_NOTE);
+
+    const turn2Update = lastContextUpdateBlock(turn2LatestUser);
+    expect(turn2Update).not.toBeNull();
+    expect(turn2Update!).toContain(FOLLOW_UP_FINAL_OUTPUT_NOTE);
+    const stripped = withoutContextUpdates(turn2LatestUser).trim();
+    expect(stripped.startsWith(REPORT_HEADER)).toBe(true);
+    const payload = stripped.slice(REPORT_HEADER.length).trim();
+    expect(payload).not.toContain("\n");
+    const parsed = JSON.parse(payload) as { child_id: string; work_id: string };
+    expect(parsed.child_id).toBeTruthy();
+    expect(parsed.work_id).toBeTruthy();
+
+    const childReports = (logLines(root.home, json.session_id) as Array<{ kind: string; type?: string; data?: unknown }>)
+      .filter((line) => line.kind === "item" && line.type === "child_report")
+      .map((line) => (typeof line.data === "string" ? JSON.parse(line.data) : line.data) as { child: string; work_id: string });
+    expect(childReports).toContainEqual({ child: parsed.child_id, work_id: parsed.work_id });
+
+    const resumed = await runFx(["ask", "--yolo", "--json", "--resume", json.session_id, "--", "RESUME_AFTER_REPORT"], {
+      cwd: root.workspace,
+      env: fixtureEnv(root, gateway, join(root.root, "resume-trace.log")),
+      timeoutMs: 30_000,
+    });
+    expect(resumed.code).toBe(0);
+    expect(parseAskJson(resumed.stdout).final_output).toBe("TURN3_RESUMED");
+    const resumeUpdate = lastContextUpdateBlock(resumeLatestUser);
+    expect(resumeUpdate).not.toBeNull();
+    expect(resumeUpdate!).not.toContain(FOLLOW_UP_FINAL_OUTPUT_NOTE);
+  } finally {
+    releaseChild();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 45_000);
+
+test("fx ask raw mode omits follow-up final-output note on a late child report", async () => {
+  const root = createFixtureRoot("ask-followup-note-raw");
+  const tracePath = join(root.root, "trace.log");
+  const finish = (unified: string) => ({ type: "finish", finishReason: { unified, raw: unified } });
+  const text = (id: string, delta: string) => fakeGatewaySse([{ type: "text-delta", id, delta }, finish("stop")]);
+  let releaseChild: () => void = () => {};
+  const childHeld = new Promise<void>((resolve) => { releaseChild = resolve; });
+  let turn2Body = "";
+
+  const gateway = startDynamicFakeGateway(async (body) => {
+    if (!body.includes('"name":"subagent"')) {
+      await childHeld;
+      return text("child_answer", "CHILD_RAW_DONE");
+    }
+    if (latestUserIsReport(body)) {
+      turn2Body = body;
+      return text("report_answer", "RAW_TURN2");
+    }
+    if (hasCurrentToolResult(body, "raw_send")) return text("send_answer", "RAW_TURN1");
+    return fakeGatewaySse([
+      { type: "tool-call", toolCallId: "raw_send", toolName: "subagent", input: { request: { action: "message", agent: "worker", message: "Reply CHILD_RAW_DONE." } } },
+      finish("tool-calls"),
+    ]);
+  }, {
+    classifierDecision: "clear",
+    models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+  });
+  const released = (async () => {
+    if (await waitUntil(() => mainTurnsEnded(tracePath) >= 1, 20_000)) releaseChild();
+  })();
+
+  try {
+    const result = await runFx(["ask", "--yolo", "--", "Delegate the raw follow-up task."], {
+      cwd: root.workspace,
+      env: { ...fixtureEnv(root, gateway, tracePath), FX_TRACE_SCOPES: "worker" },
+      timeoutMs: 30_000,
+    });
+    await released;
+    expect(result.code).toBe(0);
+    expect(mainTurnsEnded(tracePath)).toBe(2);
+    expect(turn2Body).not.toBe("");
+    expect(turn2Body).not.toContain(FOLLOW_UP_FINAL_OUTPUT_NOTE);
+  } finally {
+    releaseChild();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 45_000);
+
+test("fx ask --json clears final_output and sets partial when a late child report turn fails", async () => {
+  const root = createFixtureRoot("ask-followup-note-fail");
+  const tracePath = join(root.root, "trace.log");
+  const finish = (unified: string) => ({ type: "finish", finishReason: { unified, raw: unified } });
+  const text = (id: string, delta: string) => fakeGatewaySse([{ type: "text-delta", id, delta }, finish("stop")]);
+  let releaseChild: () => void = () => {};
+  const childHeld = new Promise<void>((resolve) => { releaseChild = resolve; });
+
+  const gateway = startDynamicFakeGateway(async (body) => {
+    if (!body.includes('"name":"subagent"')) {
+      await childHeld;
+      return text("child_answer", "CHILD_FAIL_DONE");
+    }
+    if (latestUserIsReport(body)) {
+      return new Response(JSON.stringify({ error: { type: "invalid_request_error", message: "request rejected" } }), {
+        status: 400,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (hasCurrentToolResult(body, "fail_send")) return text("send_answer", "TURN1_COMPLETED");
+    return fakeGatewaySse([
+      { type: "tool-call", toolCallId: "fail_send", toolName: "subagent", input: { request: { action: "message", agent: "worker", message: "Reply CHILD_FAIL_DONE." } } },
+      finish("tool-calls"),
+    ]);
+  }, {
+    classifierDecision: "clear",
+    models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+  });
+  const released = (async () => {
+    if (await waitUntil(() => mainTurnsEnded(tracePath) >= 1, 20_000)) releaseChild();
+  })();
+
+  try {
+    const result = await runFx(["ask", "--yolo", "--json", "--", "Delegate the failing follow-up task."], {
+      cwd: root.workspace,
+      env: { ...fixtureEnv(root, gateway, tracePath), FX_TRACE_SCOPES: "worker" },
+      timeoutMs: 30_000,
+    });
+    await released;
+    expect(result.code).toBe(1);
+    const json = parseAskJson(result.stdout);
+    expect(json.exit_code).toBe(1);
+    expect(json.final_output).toBe("");
+    expect(json.partial).toBe(true);
+  } finally {
+    releaseChild();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 45_000);
