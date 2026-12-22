@@ -11101,41 +11101,6 @@ pub const TranscriptRuntime = struct {
         return false;
     }
 
-    /// When an assistant reply is still streaming (`assistant_tail_writable`)
-    /// and its trailing line on screen has no terminating newline yet (a
-    /// half-written line), returns the top 1-based terminal row occupied by
-    /// that incomplete line so exit cleanup can erase it along with any stale
-    /// activity row without mutating saved session state (UI-7.1, R1.8).
-    pub fn incompleteStreamingLineStartRow(self: *const TranscriptRuntime) ?u16 {
-        if (!self.notebook.transcript_release.assistant_tail_writable) return null;
-        if (self.last_visible_transcript_last_row == 0) return null;
-        const text: []const u8 = blk: {
-            if (self.assistant_tail.items.len > 0) {
-                if (self.assistant_tail.items[self.assistant_tail.items.len - 1] == .assistant_turn) {
-                    break :blk self.assistant_tail.items[self.assistant_tail.items.len - 1].assistant_turn.segments.text.items;
-                }
-            }
-            const entries = self.notebook.entries.items;
-            if (entries.len == 0) return null;
-            break :blk switch (entries[entries.len - 1]) {
-                .assistant_turn => |turn| turn.segments.text.items,
-                else => return null,
-            };
-        };
-        if (text.len == 0 or text[text.len - 1] == '\n') return null;
-        const tail = if (std.mem.findScalarLast(u8, text, '\n')) |nl|
-            text[nl + 1 ..]
-        else
-            text;
-        if (tail.len == 0) return null;
-        const cols: usize = @max(self.layout.cols, 1);
-        const width = display_width.visibleWidthIgnoringAnsi(tail) + 2;
-        const visual_rows: u16 = @intCast(@max(@as(usize, 1), @divCeil(width, cols)));
-        const last_row = self.last_visible_transcript_last_row;
-        const start_row = if (last_row >= visual_rows) last_row - visual_rows + 1 else 1;
-        return @max(start_row, @max(@as(u16, 1), self.owned_top_row));
-    }
-
     /// Appends paced text to the trailing assistant entry, creating one if needed,
     /// and mirrors it into the transcript buffer. Using `writeTranscript` here
     /// would also create raw entries and double-count content during reflow.

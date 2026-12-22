@@ -2594,7 +2594,7 @@ describe.skipIf(!tmuxAvailable())("tui: a new folder opens straight to the compo
 
 describe.skipIf(SKIP_TMUX)("tui: exit cleanup and /model Ctrl+D", () => {
   test(
-    "/exit while a reply streams leaves no stale Generating row or half-written line",
+    "/exit while a reply streams clears the Generating row and matches the resumed conversation text",
     async () => {
       const home = createIsolatedTestHome();
       const encoder = new TextEncoder();
@@ -2611,7 +2611,7 @@ describe.skipIf(SKIP_TMUX)("tui: exit cleanup and /model Ctrl+D", () => {
               controller.enqueue(encoder.encode(`data: ${payload}\n\n`));
             };
             sendChunk("streamed complete line 01\nstreamed complete line 02\n");
-            sendChunk("half written fragment 99");
+            sendChunk("partial streamed line 99");
             closeStream = () => {
               try { controller.close(); } catch {}
             };
@@ -2623,34 +2623,62 @@ describe.skipIf(SKIP_TMUX)("tui: exit cleanup and /model Ctrl+D", () => {
         });
       });
 
+      const sharedEnv = {
+        HOME: home,
+        FX_AUTO_UPGRADE: "0",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_TEST_SKIP_ONBOARDING: "1",
+        AI_GATEWAY_API_KEY: "test-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_PERMISSION_MODE: "ask",
+      };
+
+      const extractConversationLines = (pane: string) =>
+        pane
+          .split("\n")
+          .map((line) => line.trim())
+          .filter((line) => !line.startsWith("» session resumed:") && (line.includes("streamed") || line.includes("stream please")));
+
       try {
         session = await TmuxSession.create({
           cmd: `${shellQuote(FX_BIN)}; printf 'FX_EXITED\\n'; sleep 30`,
           width: 90,
           height: 26,
-          env: {
-            HOME: home,
-            FX_AUTO_UPGRADE: "0",
-            FX_DISABLE_KEYCHAIN: "1",
-            FX_TEST_SKIP_ONBOARDING: "1",
-            AI_GATEWAY_API_KEY: "test-key",
-            VERCEL_OIDC_TOKEN: undefined,
-            FX_GATEWAY_BASE_URL: gateway.baseUrl,
-            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
-            FX_MODEL: FAKE_GATEWAY_MODEL,
-            FX_PERMISSION_MODE: "ask",
-          },
+          env: sharedEnv,
         });
         await session.waitForComposer(15_000);
         await session.sendText("stream please");
-        await session.waitForText("half written fragment 99", 10_000);
+        await session.waitForText("partial streamed line 99", 10_000);
         await session.sendText("/exit");
         const finalPane = await session.waitForText("FX_EXITED", 10_000);
-        expect(finalPane).toContain("streamed complete line 02");
-        expect(finalPane).toContain("Resume this session with:");
         expect(finalPane).not.toContain("Generating");
-        expect(finalPane).not.toContain("half written fragment 99");
+        expect(finalPane).toContain("Resume this session with:");
+        const resumeId = finalPane.match(/Resume this session with:\s*\n\s*fx --resume (\S+)/)?.[1];
+        expect(resumeId).toBeTruthy();
+        const exitConversation = extractConversationLines(finalPane);
+        expect(exitConversation).toEqual([
+          "┃ stream please",
+          "streamed complete line 01",
+          "streamed complete line 02",
+          "partial streamed line 99",
+        ]);
+        await session.kill();
+        session = null;
+
+        // Resume the saved session and verify the rendered conversation text matches exactly.
+        session = await TmuxSession.create({
+          cmd: `${shellQuote(FX_BIN)} --resume ${shellQuote(resumeId!)}`,
+          width: 90,
+          height: 26,
+          env: sharedEnv,
+        });
+        await session.waitForComposer(15_000);
+        const resumedPane = await session.waitForText("partial streamed line 99", 10_000);
+        expect(extractConversationLines(resumedPane)).toEqual(exitConversation);
       } finally {
         closeStream?.();
         if (session) {

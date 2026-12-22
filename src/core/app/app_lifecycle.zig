@@ -2302,10 +2302,10 @@ fn shutdownCleanupRow(shell: *const TranscriptRuntime) u16 {
         shell.cursor_row;
 
     if (shell.footer_viewport.has_frame) {
-        // Erase any transient activity spinner (`• Generating`, `• Running`,
-        // `• Thinking`, `• Working`), transient tool-activity row, and
-        // mid-line streaming fragment above the footer so exit shows only
-        // completed conversation plus the final resume state (UI-7.1, R1.8).
+        // Erase transient activity rows (`• Generating`, `• Running`,
+        // `• Thinking`, `• Working`) and any transient tool-activity row
+        // painted above the footer band, while preserving every conversation
+        // line on screen that `fx --resume` will show (UI-7.1, R1.8, R3.8).
         if (shell.footer_viewport.geometry.activity_row) |act_row| {
             if (act_row > 0) row = @min(row, act_row);
         }
@@ -2314,9 +2314,6 @@ fn shutdownCleanupRow(shell: *const TranscriptRuntime) u16 {
         }
         if (shell.committed_frame_layout.tool_activity_row) |tool_row| {
             if (tool_row > 0) row = @min(row, tool_row);
-        }
-        if (shell.incompleteStreamingLineStartRow()) |partial_row| {
-            row = @min(row, partial_row);
         }
     }
 
@@ -2345,7 +2342,7 @@ test "minimal layout is safe for shutdown fallback" {
     try std.testing.expectEqual(@as(u16, 1), layout.input_row);
 }
 
-test "shutdownCleanupRow erases stale activity rows and incomplete streaming lines while keeping completed transcript" {
+test "shutdownCleanupRow erases stale activity rows while preserving streamed conversation lines" {
     const alloc = std.testing.allocator;
     var shell = TranscriptRuntime{
         .layout = .{
@@ -2367,29 +2364,20 @@ test "shutdownCleanupRow erases stale activity rows and incomplete streaming lin
     // 1. Idle frame with no activity row: erases from footer top (row 22).
     try std.testing.expectEqual(@as(u16, 22), shutdownCleanupRow(&shell));
 
-    // 2. Active spinner row above footer: erases from activity_row (row 20).
-    shell.footer_viewport.geometry.activity_row = 20;
-    try std.testing.expectEqual(@as(u16, 20), shutdownCleanupRow(&shell));
-
-    // 3. Transient tool-activity row above activity_row: erases from tool row (row 18).
-    shell.committed_frame_layout.tool_activity_row = 18;
-    try std.testing.expectEqual(@as(u16, 18), shutdownCleanupRow(&shell));
-    shell.committed_frame_layout.tool_activity_row = null;
-
-    // 4. Open streaming assistant entry with an incomplete trailing line: erases that half line (row 17) too.
+    // 2. Active spinner row above footer: erases from activity_row (row 20), preserving streamed text above it.
     var metrics = Metrics{};
     _ = try shell.streamAssistantChunk(alloc, &metrics, "complete line 1\nhalf written line");
     shell.notebook.transcript_release = shell.notebook.transcript_release.with_assistant_tail_writable(true);
-    shell.last_visible_transcript_last_row = 17;
-    try std.testing.expectEqual(@as(u16, 17), shutdownCleanupRow(&shell));
-
-    // 5. Same assistant entry once completed (not streaming): keeps row 17 and erases only from activity_row / footer top.
-    shell.notebook.transcript_release = shell.notebook.transcript_release.with_assistant_tail_writable(false);
-    shell.footer_viewport.geometry.activity_row = null;
-    try std.testing.expectEqual(@as(u16, 22), shutdownCleanupRow(&shell));
-
-    // 6. notePrimaryCleanupRow updates atomic abnormal_cleanup_target on primary and clears it on alt screen.
+    shell.last_visible_transcript_last_row = 18;
     shell.footer_viewport.geometry.activity_row = 20;
+    try std.testing.expectEqual(@as(u16, 20), shutdownCleanupRow(&shell));
+
+    // 3. Transient tool-activity row above activity_row: erases from tool row (row 19).
+    shell.committed_frame_layout.tool_activity_row = 19;
+    try std.testing.expectEqual(@as(u16, 19), shutdownCleanupRow(&shell));
+    shell.committed_frame_layout.tool_activity_row = null;
+
+    // 4. notePrimaryCleanupRow updates atomic abnormal_cleanup_target on primary and clears it on alt screen.
     notePrimaryCleanupRow(&shell, false);
     try std.testing.expectEqual(@as(u32, 20), abnormal_cleanup_target.load(.acquire));
     notePrimaryCleanupRow(&shell, true);
