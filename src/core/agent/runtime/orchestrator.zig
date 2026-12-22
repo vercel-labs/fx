@@ -17064,11 +17064,6 @@ fn processQueuedPromptLoop(
             // A reply cut at its output limit never ends the turn here: fx
             // asks the model to go on, or ends the turn above.
             const empty_final: []const u8 = "Done.";
-            // A stalled reply keeps no stand-in text, so steering or a subagent's
-            // report that continues the turn below never saves "Done." for it
-            // (`tests/e2e/gateway-stream-lifecycle.test.ts` "an empty reply that
-            // stops for another reason gives way to a subagent's report, with no
-            // Done.").
             const raw_final = if (has_content) answer else if (empty_other) "" else empty_final;
             const final_text = try runtime_assistant_stream.normalizeAssistantTextForDisplay(arena, raw_final);
             const rendered = if (final_text.len > 0) final_text else empty_final;
@@ -17077,7 +17072,19 @@ fn processQueuedPromptLoop(
                 try replayForProviderReply(deps, arena, final_provider_replay, history_text, completion.content orelse "")
             else
                 try deps.agent_stream_provider.projectReplay(arena, final_provider_replay, &.{}, false, true);
-            if (try settleSteeringAfterReply(deps, arena, &within_turn_suffix, finalization, turn_id, config.cancel_flag, history_text, history_replay, agent_steps.allowsStep(config.agent_step_limit, step + 1))) {
+            // An empty reply keeps no stand-in text when steering or a
+            // subagent's report continues the turn below, so the model is never
+            // told it said "Done." (`tests/e2e/gateway-stream-lifecycle.test.ts`
+            // "an empty reply that stops for another reason gives way to a
+            // subagent's report, with no Done." and "an empty reply that stops
+            // normally gives way to a subagent's report, with no Done. in the
+            // history"; `src/core/agent/runtime/tests/finalization_flow.zig`
+            // "an empty stop reply continued by steering omits Done. and
+            // preserves replay"). Uses `has_content` to stay aligned with
+            // `history_replay`, which drops text parts when `!has_content` (and
+            // when `history_text` differs from `completion.content`).
+            const continued_text = if (has_content) history_text else "";
+            if (try settleSteeringAfterReply(deps, arena, &within_turn_suffix, finalization, turn_id, config.cancel_flag, continued_text, history_replay, agent_steps.allowsStep(config.agent_step_limit, step + 1))) {
                 try endReply(deps);
                 continue;
             }
@@ -17101,7 +17108,7 @@ fn processQueuedPromptLoop(
                 awaitHandoffMail(deps, turn_id, step_ctx);
             }
             if (agent_steps.allowsStep(config.agent_step_limit, step + 1) and
-                try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, finalization, turn_id, history_text, history_replay, if (stopGateClosed(lifecycle, stop_state, &user_hooks)) .finalizing else .model))
+                try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, finalization, turn_id, continued_text, history_replay, if (stopGateClosed(lifecycle, stop_state, &user_hooks)) .finalizing else .model))
             {
                 try endReply(deps);
                 continue;

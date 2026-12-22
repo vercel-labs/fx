@@ -390,10 +390,16 @@ fn buildGatewayRequestBodyValidated(
     try out.writer.writeAll("{\"prompt\":[");
     var i: usize = 0;
     if (options.single_system_message) i = try writeJoinedLeadingSystem(alloc, &out.writer, messages);
+    var wrote_any = i > 0;
     while (i < messages.len) {
         const message = messages[i];
         if (budget) |active| try active.check();
-        if (i > 0) try out.writer.writeByte(',');
+        if (message.role == .assistant and (message.content == null or message.content.?.len == 0) and message.tool_calls.len == 0 and message.provider_replay == null) {
+            i += 1;
+            continue;
+        }
+        if (wrote_any) try out.writer.writeByte(',');
+        wrote_any = true;
         // Each turn decided its update once, from saved data, so every
         // request prints it the same way; a value the model does not list is
         // left out, as the turn-start decision leaves it out
@@ -3426,4 +3432,106 @@ test "eb03: ChatMessage.input_id leaves Vercel Gateway request body byte-identic
     defer alloc.free(body_with);
 
     try std.testing.expectEqualStrings(body_without, body_with);
+}
+
+test "vercel protocol skips empty replay-less assistant messages with valid commas" {
+    const alloc = std.testing.allocator;
+    const replay: types.ProviderReplay = .{
+        .source = .{ .provider = .gateway, .model = "model-a" },
+        .parts_json = "[{\"type\":\"reasoning\",\"text\":\"\",\"providerOptions\":{\"openai\":{\"reasoningEncryptedContent\":\"opaque\"}}}]",
+    };
+    const call = ToolCall{ .id = "call_1", .name = "read_file", .arguments_json = "{}" };
+
+    // Leading (index 0), consecutive, middle, and trailing empty assistants (null and "").
+    const leading_and_middle = [_]ChatMessage{
+        .{ .role = .assistant, .content = "" },
+        .{ .role = .assistant, .content = null },
+        .{ .role = .user, .content = "first" },
+        .{ .role = .assistant, .content = "" },
+        .{ .role = .assistant, .content = null },
+        .{ .role = .user, .content = "second" },
+        .{ .role = .assistant, .content = "" },
+    };
+    for ([_]bool{ false, true }) |single_system| {
+        const body = try buildGatewayRequestBodyWithOptions(alloc, "[]", &leading_and_middle, .{ .single_system_message = single_system }, .auto);
+        defer alloc.free(body);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+        defer parsed.deinit();
+        const prompt = parsed.value.object.get("prompt").?.array.items;
+        try std.testing.expectEqual(@as(usize, 2), prompt.len);
+        try std.testing.expectEqualStrings("user", prompt[0].object.get("role").?.string);
+        try std.testing.expectEqualStrings("first", prompt[0].object.get("content").?.array.items[0].object.get("text").?.string);
+        try std.testing.expectEqualStrings("user", prompt[1].object.get("role").?.string);
+        try std.testing.expectEqualStrings("second", prompt[1].object.get("content").?.array.items[0].object.get("text").?.string);
+        try std.testing.expect(std.mem.find(u8, body, "{\"role\":\"assistant\",\"content\":[]}") == null);
+    }
+
+    // All-empty assistants yield an empty prompt array.
+    const only_empty = [_]ChatMessage{
+        .{ .role = .assistant, .content = null },
+        .{ .role = .assistant, .content = "" },
+    };
+    {
+        const body = try buildGatewayRequestBody(alloc, "[]", &only_empty);
+        defer alloc.free(body);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(usize, 0), parsed.value.object.get("prompt").?.array.items.len);
+    }
+
+    // Leading joined system message still emits a comma before the first kept message after a skipped assistant.
+    const with_system = [_]ChatMessage{
+        .{ .role = .system, .content = "sys" },
+        .{ .role = .assistant, .content = "" },
+        .{ .role = .user, .content = "hello" },
+    };
+    for ([_]bool{ false, true }) |single_system| {
+        const body = try buildGatewayRequestBodyWithOptions(alloc, "[]", &with_system, .{ .single_system_message = single_system }, .auto);
+        defer alloc.free(body);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+        defer parsed.deinit();
+        const prompt = parsed.value.object.get("prompt").?.array.items;
+        try std.testing.expectEqual(@as(usize, 2), prompt.len);
+        try std.testing.expectEqualStrings("system", prompt[0].object.get("role").?.string);
+        try std.testing.expectEqualStrings("user", prompt[1].object.get("role").?.string);
+    }
+
+    // Cross-model stripped replay on an empty-text continued assistant is omitted; matching replay and tool calls stay.
+    const cross_model = [_]ChatMessage{
+        .{ .role = .assistant, .content = "", .provider_replay = replay },
+        .{ .role = .user, .content = "FOLLOW_UP" },
+    };
+    const projected = (try types.projectProviderReplay(alloc, &cross_model, .{ .provider = .gateway, .model = "model-b" })).?;
+    defer alloc.free(projected);
+    try std.testing.expect(projected[0].provider_replay == null);
+    try std.testing.expectEqualStrings("", projected[0].content.?);
+    {
+        const body = try buildGatewayRequestBody(alloc, "[]", projected);
+        defer alloc.free(body);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+        defer parsed.deinit();
+        const prompt = parsed.value.object.get("prompt").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), prompt.len);
+        try std.testing.expectEqualStrings("user", prompt[0].object.get("role").?.string);
+        try std.testing.expect(std.mem.find(u8, body, "{\"role\":\"assistant\",\"content\":[]}") == null);
+    }
+
+    const kept = [_]ChatMessage{
+        .{ .role = .assistant, .content = "", .provider_replay = replay },
+        .{ .role = .assistant, .content = "", .tool_calls = &.{call} },
+        .{ .role = .tool, .tool_call_id = "call_1", .tool_name = "read_file", .content = "ok" },
+        .{ .role = .user, .content = "done" },
+    };
+    {
+        const body = try buildGatewayRequestBody(alloc, "[]", &kept);
+        defer alloc.free(body);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+        defer parsed.deinit();
+        const prompt = parsed.value.object.get("prompt").?.array.items;
+        try std.testing.expectEqual(@as(usize, 4), prompt.len);
+        try std.testing.expectEqualStrings("assistant", prompt[0].object.get("role").?.string);
+        try std.testing.expectEqualStrings("assistant", prompt[1].object.get("role").?.string);
+        try std.testing.expectEqualStrings("tool", prompt[2].object.get("role").?.string);
+        try std.testing.expectEqualStrings("user", prompt[3].object.get("role").?.string);
+    }
 }
