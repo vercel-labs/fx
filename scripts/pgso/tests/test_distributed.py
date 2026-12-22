@@ -315,6 +315,28 @@ class WorkflowContractTests(unittest.TestCase):
                 )
                 self.assertIn("needs: [unit-tests, candidate, behavior, measure]", aggregate)
 
+    def test_macos_driver_tests_run_beside_seed_and_gate_aggregate(self) -> None:
+        workflow = (self.workflows / "pgso-macos-arm64.yml").read_text()
+        driver_tests = _job(workflow, "driver-tests")
+        seed = _job(workflow, "seed")
+        aggregate = _job(workflow, "aggregate")
+
+        self.assertNotIn("unittest discover", seed)
+        self.assertIn("python3 -m unittest discover -s scripts/pgso/tests -v", driver_tests)
+        self.assertIn("FX_PGSO_LLVM_BIN: ${{ steps.setup.outputs.llvm-bin }}", driver_tests)
+        self.assertIn("needs: [driver-tests, candidate, behavior, measure]", aggregate)
+
+    def test_workflows_enable_parallel_build_workers_where_runner_memory_allows(self) -> None:
+        for name in ("pgso-linux-arm64.yml", "pgso-linux-x86_64.yml"):
+            workflow = (self.workflows / name).read_text()
+            with self.subTest(workflow=name):
+                self.assertIn('PGSO_BUILD_WORKERS: "2"', _job(workflow, "seed"))
+                self.assertIn('PGSO_BUILD_WORKERS: "2"', _job(workflow, "candidate"))
+
+        macos = (self.workflows / "pgso-macos-arm64.yml").read_text()
+        self.assertNotIn('PGSO_BUILD_WORKERS: "2"', _job(macos, "seed"))
+        self.assertIn('PGSO_BUILD_WORKERS: "2"', _job(macos, "candidate"))
+
     def test_linux_shards_carry_the_startup_profiles_and_the_control_link(self) -> None:
         for name in ("pgso-linux-arm64.yml", "pgso-linux-x86_64.yml"):
             workflow = (self.workflows / name).read_text()
