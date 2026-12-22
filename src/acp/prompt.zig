@@ -3542,6 +3542,10 @@ fn completeAcpTitleTask(state: *server.ServerState, session: *server.ActiveSessi
     session.title_task = null;
     defer task.destroy();
     task.joinOrCancel(&session.cancel_flag, session_title_generation.after_turn_grace_ms);
+    if (session.cancel_flag.load(.seq_cst) or task.isCancelled()) {
+        debug_trace.logf("session", "event=title_generation_apply result=dropped reason=cancelled session={s}", .{task.session_id});
+        return;
+    }
     const title = task.takeTitle() orelse return;
     defer std.heap.c_allocator.free(title);
     session.session_write_mutex.lockUncancelable(io_mod.getIo());

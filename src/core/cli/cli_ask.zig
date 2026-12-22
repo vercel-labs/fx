@@ -1120,7 +1120,7 @@ const AskContext = struct {
         self.web_fetch_runtime.deinit(self.alloc);
         self.web_search_runtime.deinit();
         if (self.refreshed_credential) |*credential| credential.deinit(self.alloc);
-        self.capability_resolver.deinit(self.alloc);
+        self.capability_resolver.discardForExit(self.alloc);
         self.lifecycle_runtime.deinit();
         if (comptime experiment_build.included) {
             if (self.user_hooks) |*rt| rt.deinit();
@@ -2770,11 +2770,16 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
                 cfg.provider_set.select(.gateway).credits orelse gateway_provider.unavailable_credits_provider,
                 .{ .credential = ctx.api_key, .credential_source = source, .tenant = ctx.gateway_team },
             );
+            // Overlap `/models` with `/credits` on cold startup (RULES.md R2.2).
+            startCatalogLoad(&ctx);
             const nothing_chose_model = startup.model_source == .compiled_default and
                 options.model_override == null and
                 ctx.requested_resume == null and
                 ctx.session.agent.history.items.len == 0;
-            if (nothing_chose_model) token_pass_run.?.awaitAnswer(alloc, null);
+            if (nothing_chose_model) {
+                token_pass_run.?.awaitAnswer(alloc, ctx.cancelFlag());
+                try ctx.checkCancellation();
+            }
             // Without an answer, the catalog's Token Pass marks can answer for
             // the team; the turn reuses the catalog this loads.
             if (nothing_chose_model and !token_pass_run.?.has_pass and !token_pass_run.?.answered) {
@@ -2805,10 +2810,33 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             return error.UnavailableReasoningEffort;
         }
     }
+    const defer_model_served = !std_builtin.is_test and
+        options.model_override != null and
+        options.effort_override == null and
+        options.fast_override == null and
+        options.ultrafast_override == null;
+    if (defer_model_served) startCatalogLoad(&ctx);
+    const deferred_model_values: ?session_codec.RunValues = if (defer_model_served and
+        ctx.v2 != null and
+        flaggedModel(run_values) != null and
+        ctx.cfg.provider_set.select(ctx.provider).capabilities.authoritative_model_catalog and
+        !ctx.capability_resolver.answered())
+        run_values
+    else
+        null;
+    defer if (deferred_model_values) |values| reconcileDeferredModelServed(&ctx, alloc, values);
     if (ctx.v2) |v2| {
-        // A model the run's provider does not list is not kept with it.
-        if (flaggedModel(run_values) != null) run_values.model_served = catalogListsModel(&ctx, alloc, ctx.model);
-        const run_choices = session_codec.runChoices(run_values);
+        // A model the run's provider does not list is not kept with it. When
+        // `--model` is explicit without effort or speed flags, send step 1
+        // while `/models` loads in parallel and reconcile the pair at run end.
+        var immediate_values = run_values;
+        if (deferred_model_values != null) {
+            immediate_values.model = null;
+            immediate_values.provider = null;
+        } else if (flaggedModel(run_values) != null) {
+            immediate_values.model_served = catalogListsModel(&ctx, alloc, ctx.model);
+        }
+        const run_choices = session_codec.runChoices(immediate_values);
         if (run_choices.any()) {
             ctx.session_write_mutex.lockUncancelable(io_mod.getIo());
             defer ctx.session_write_mutex.unlock(io_mod.getIo());
@@ -2937,6 +2965,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         startup.session_title_generation,
         owned_prompt,
         options.save_session and ctx.requested_resume == null,
+        defer_model_served,
     );
     scope.title_task = title_task;
     var toolbox_arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -3130,6 +3159,7 @@ fn maybeStartAskTitleTask(
     setting_enabled: bool,
     prompt: []const u8,
     fresh_session: bool,
+    defer_catalog_wait: bool,
 ) ?*session_title_generation.Task {
     // Unit tests share the real provider bundles; never spawn network side
     // calls from a test process. Wiring is covered by e2e mock servers.
@@ -3142,11 +3172,15 @@ fn maybeStartAskTitleTask(
     const provider_title_model = bundle.title_model orelse return null;
     // A Token Pass session of a team with Token Pass titles itself with a
     // Token Pass model the catalog marks, so the title waits for the catalog
-    // the turn would load anyway.
+    // unless this run defers the catalog wait to send step 1 in parallel.
     const title_model = if (ctx.provider == .gateway) title: {
-        _ = resolveModelCapabilities(ctx, ctx.alloc, ctx.model) catch |err| {
-            debug_trace.logf("token_pass", "catalog not loaded for the title model err={s}", .{@errorName(err)});
-        };
+        if (defer_catalog_wait) {
+            adoptEndedCatalogLoad(ctx);
+        } else {
+            _ = resolveModelCapabilities(ctx, ctx.alloc, ctx.model) catch |err| {
+                debug_trace.logf("token_pass", "catalog not loaded for the title model err={s}", .{@errorName(err)});
+            };
+        }
         break :title token_pass_team.modelForSideCall(.title, ctx.model, provider_title_model);
     } else provider_title_model;
     const agent_stream = bundle.agent_stream orelse return null;
@@ -3183,6 +3217,10 @@ const title_exit_grace_ms: u32 = 0;
 fn completeAskTitleTask(ctx: *AskContext, task: *session_title_generation.Task) void {
     defer task.destroy();
     task.joinOrCancel(ctx.cancelFlag(), title_exit_grace_ms);
+    if (ctx.cancelFlag().load(.seq_cst) or task.isCancelled()) {
+        debug_trace.logf("session", "event=title_generation_apply result=dropped reason=cancelled session={s}", .{task.session_id});
+        return;
+    }
     const title = task.takeTitle() orelse return;
     defer std.heap.c_allocator.free(title);
     ctx.session_write_mutex.lockUncancelable(io_mod.getIo());
@@ -3544,15 +3582,83 @@ fn optionalCredentialFieldEqual(left: ?[]const u8, right: ?[]const u8) bool {
     return std.mem.eql(u8, left.?, right.?);
 }
 
+fn dupeModelCatalogAccess(ctx: *AskContext, alloc: Allocator) Allocator.Error!credentials.CatalogAccess {
+    ctx.credential_mutex.lockUncancelable(io_mod.getIo());
+    defer ctx.credential_mutex.unlock(io_mod.getIo());
+    return gateway_provider.dupeCatalogAccess(alloc, ctx.model_catalog_access);
+}
+
+fn startCatalogLoad(ctx: *AskContext) void {
+    if (comptime std_builtin.is_test) return;
+    const bundle = ctx.cfg.provider_set.select(ctx.provider);
+    const catalog = bundle.model_catalog orelse return;
+    // Skip the speculative start on OOM; a later synchronous resolve retries if needed.
+    const access = dupeModelCatalogAccess(ctx, ctx.alloc) catch return;
+    defer gateway_provider.freeCatalogAccess(ctx.alloc, access);
+    ctx.capability_resolver.startLoad(ctx.alloc, catalog, .{
+        .access = access,
+        .endpoint = ctx.cfg.gateway_models_path,
+        .cancel_flag = ctx.cancelFlag(),
+    });
+}
+
+fn adoptEndedCatalogLoad(ctx: *AskContext) void {
+    if (!ctx.capability_resolver.loadEnded()) return;
+    const bundle = ctx.cfg.provider_set.select(ctx.provider);
+    const catalog = bundle.model_catalog orelse return;
+    // Best-effort adoption without blocking; on OOM, leave the current state intact.
+    const access = dupeModelCatalogAccess(ctx, ctx.alloc) catch return;
+    defer gateway_provider.freeCatalogAccess(ctx.alloc, access);
+    _ = ctx.capability_resolver.adoptEndedLoad(ctx.alloc, catalog, access);
+}
+
+fn reconcileDeferredModelServed(ctx: *AskContext, alloc: Allocator, values: session_codec.RunValues) void {
+    const v2 = ctx.v2 orelse return;
+    adoptEndedCatalogLoad(ctx);
+    var final_values = values;
+    {
+        ctx.capability_resolver.lockAdoption();
+        defer ctx.capability_resolver.unlockAdoption();
+        if (ctx.capability_resolver.catalogEntries()) |entries| {
+            final_values.model_served = model_catalog.findEntry(entries, ctx.model) != null;
+        }
+    }
+    const run_choices = session_codec.runChoices(final_values);
+    if (run_choices.any()) {
+        ctx.session_write_mutex.lockUncancelable(io_mod.getIo());
+        defer ctx.session_write_mutex.unlock(io_mod.getIo());
+        saveRunChoices(alloc, v2, run_choices) catch |err| {
+            debug_trace.logf("cli_ask", "deferred run choice save failed err={s}", .{@errorName(err)});
+        };
+    }
+    if (run_choices.provider_not_kept) |not_kept| {
+        if (not_kept.text(alloc)) |line| {
+            defer alloc.free(line);
+            // Best-effort stderr note after the turn already returned.
+            writeStderrLine(ctx, "fx ask: note: ", line) catch {};
+        } else |_| {}
+    }
+    if (run_choices.model_not_kept) |not_kept| {
+        if (not_kept.text(alloc)) |line| {
+            defer alloc.free(line);
+            // Best-effort stderr note after the turn already returned.
+            writeStderrLine(ctx, "fx ask: note: ", line) catch {};
+        } else |_| {}
+    }
+}
+
 fn resolveModelCapabilities(raw_ctx: *anyopaque, _: Allocator, model: []const u8) model_capabilities.ResolveError!model_capabilities.Capabilities {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     const bundle = ctx.cfg.provider_set.select(ctx.provider);
     const catalog = bundle.model_catalog orelse return bundle.fallbackModelCapabilities(model);
+    // `ResolveError` is `{Cancelled}`; on OOM fall back to static capabilities.
+    const access = dupeModelCatalogAccess(ctx, ctx.alloc) catch return bundle.fallbackModelCapabilities(model);
+    defer gateway_provider.freeCatalogAccess(ctx.alloc, access);
     return ctx.capability_resolver.resolveWithin(
         ctx.alloc,
         catalog,
         .{
-            .access = ctx.model_catalog_access,
+            .access = access,
             .endpoint = ctx.cfg.gateway_models_path,
             .cancel_flag = ctx.cancelFlag(),
         },
@@ -3630,6 +3736,11 @@ fn chosenEffortRejection(ctx: *AskContext, alloc: Allocator, effort: types.Reaso
 
 fn availableModelCapabilities(raw_ctx: *anyopaque, model: []const u8) model_capabilities.Capabilities {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
+    // Adopt a completed background `/models` load before taking `adoption_mutex`
+    // (strict lock order `load_mutex -> adoption_mutex`).
+    adoptEndedCatalogLoad(ctx);
+    ctx.capability_resolver.lockAdoption();
+    defer ctx.capability_resolver.unlockAdoption();
     return ctx.capability_resolver.available(
         model,
         ctx.cfg.provider_set.select(ctx.provider).fallbackModelCapabilities(model),
@@ -3644,11 +3755,13 @@ fn resolveModelOverride(raw_ctx: ?*anyopaque, alloc: Allocator, raw_model: []con
     const bundle = ctx.cfg.provider_set.select(ctx.provider);
     if (!bundle.capabilities.authoritative_model_catalog) return .no_catalog;
     const catalog_provider = bundle.model_catalog orelse return .no_catalog;
+    const access = try dupeModelCatalogAccess(ctx, ctx.alloc);
+    defer gateway_provider.freeCatalogAccess(ctx.alloc, access);
     _ = ctx.capability_resolver.resolveWithin(
         ctx.alloc,
         catalog_provider,
         .{
-            .access = ctx.model_catalog_access,
+            .access = access,
             .endpoint = ctx.cfg.gateway_models_path,
             .cancel_flag = ctx.cancelFlag(),
         },
@@ -3656,8 +3769,12 @@ fn resolveModelOverride(raw_ctx: ?*anyopaque, alloc: Allocator, raw_model: []con
         bundle.fallbackModelCapabilities(raw_model),
         gateway_provider.catalog_connect_wait_ms,
     ) catch return .no_catalog;
-    const entries = ctx.capability_resolver.catalogEntries() orelse return .no_catalog;
-    var ids = try model_catalog.projectModelIds(alloc, entries);
+    var ids = blk: {
+        ctx.capability_resolver.lockAdoption();
+        defer ctx.capability_resolver.unlockAdoption();
+        const entries = ctx.capability_resolver.catalogEntries() orelse return .no_catalog;
+        break :blk try model_catalog.projectModelIds(alloc, entries);
+    };
     defer {
         for (ids.items) |id| alloc.free(id);
         ids.deinit(alloc);

@@ -11375,12 +11375,11 @@ fn processQueuedPromptInner(
         if (deps.settle_launch_effort) |settle| settle(deps.ctx, .{ .effort = job.agent_settings.effort, .refused = verdict == .unlisted });
     }
 
-    const vision_fallback_available = config.provider_capabilities.vision_fallback and
-        deps.tool_registry.lookup("vision") != null;
+    const has_images = job.images.len > 0 or job.authorized_image_catalog.len > 0;
     var request_capabilities = launch_read orelse deps.available_model_capabilities(deps.ctx, job.model);
     if (launch_read == null and (job.agent_settings.ultrafast_mode or requiresResolvedRequestCapabilities(
-        job.images.len > 0 or job.authorized_image_catalog.len > 0,
-        vision_fallback_available,
+        has_images,
+        false,
         job.agent_settings.effort,
         job.agent_settings.fast_mode,
         deps.agent_stream_provider.effortUpdates(job.model),
@@ -13829,6 +13828,13 @@ fn processQueuedPromptLoop(
             try stream_ctx.beginRecoveryAttempt();
         }
 
+        if (step > 0 and !request_capabilities.catalog_listed) {
+            const refreshed = deps.available_model_capabilities(deps.ctx, job.model);
+            if (refreshed.catalog_listed) {
+                request_capabilities = refreshed;
+                modelChangedForImages(&image_route_state, request_capabilities);
+            }
+        }
         var advertised_dynamic_tools = try runtime_gateway_step.snapshotDynamicTools(arena, deps, &selected_dynamic_tools);
         var advertised_dynamic_tool_names = try arena.alloc([]const u8, advertised_dynamic_tools.len);
         for (advertised_dynamic_tools, 0..) |tool, index| advertised_dynamic_tool_names[index] = tool.name;
@@ -14954,7 +14960,7 @@ fn processQueuedPromptLoop(
             const gateway_wait_started_ms = io_mod.milliTimestamp();
             // When the answered request started: the provider keeps its cache
             // entry for its lifetime from then.
-            var request_started_ms = gateway_wait_started_ms;
+            const request_started_ms = gateway_wait_started_ms;
             var gateway_delivery = runtime_gateway_step.DeliveryCertainty.init();
             var gateway_attempt_evidence: runtime_gateway_step.AttemptEvidence = .{};
             var provider_events = ProviderEventContext{
@@ -15317,19 +15323,13 @@ fn processQueuedPromptLoop(
                 );
                 if (renewed) {
                     auth_retry_used = true;
-                    var replay_delivery = runtime_gateway_step.DeliveryCertainty.init();
-                    var replay_evidence: runtime_gateway_step.AttemptEvidence = .{};
-                    model_request.credential.direct.secret_bytes = active_api_key;
-                    model_request.credential.direct.tenant_context = job.gateway_team;
-                    model_request.delivery = &replay_delivery;
-                    model_request.attempt_evidence = &replay_evidence;
-                    const replay_wait_started_ms = io_mod.milliTimestamp();
-                    request_started_ms = replay_wait_started_ms;
-                    stream_result = streamMainCompletion(deps, arena, model_request, if (user_hooks.active()) &user_hooks else null) catch |err| {
-                        if (config.cancel_flag.load(.seq_cst)) recordStoppedReply(deps, &job, &replay_evidence);
-                        return err;
-                    };
-                    noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settledCallRecord(arena, model_request.credential.secret(), &job.provider, gateway_model, replay_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history, stream_ctx.saw_provider_tool_start), &request_recovery));
+                    _ = summary_accumulator.finishTokenRequestWithoutUsage(false);
+                    stream_result.deinit(arena);
+                    stream_result_set = false;
+                    // Re-enter `attempt` so it rebuilds `model_request` from
+                    // `active_api_key` (`.direct`) or keeps `.host_managed`
+                    // (adapter reloads `.bearer_file`) and routes replay
+                    // transport errors through `request_recovery` (R3.1, R4.8).
                     debug_trace.eventf(
                         "auth",
                         "authenticated_request_replayed",
@@ -15337,6 +15337,9 @@ fn processQueuedPromptLoop(
                         "attempt={d}",
                         .{request_recovery.attempt()},
                     );
+                    skip_next_preflight_refresh = true;
+                    reset_stream_for_next_attempt = true;
+                    continue;
                 }
             }
             if (streamCompletionPtr(&stream_result)) |completion| {

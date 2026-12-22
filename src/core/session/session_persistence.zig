@@ -1770,6 +1770,9 @@ pub const TitleGenerationLoad = struct {
     /// AtMostOneTitleRequest).
     started_session_buf: [LastResult.max_session_bytes]u8 = undefined,
     started_session_len: u8 = 0,
+    /// True once turn 1 of the started session finished cleanly, so cancelling
+    /// a later turn does not drop turn 1's generated title.
+    first_turn_completed: bool = false,
 
     /// Final state of the most recent attempt, retained for diagnostics after
     /// the task itself is destroyed. `detail` is a static string borrowed from
@@ -1837,6 +1840,18 @@ pub const TitleGenerationLoad = struct {
         task.destroy();
     }
 
+    pub fn markFirstTurnCompleted(self: *TitleGenerationLoad) void {
+        self.first_turn_completed = true;
+    }
+
+    /// Cancels turn 1's title task when turn 1 is cancelled, even if its thread
+    /// has already finished (`applyGeneratedTitle` drops it on `isCancelled()`).
+    /// Leaves turn 1's title untouched once turn 1 has completed cleanly.
+    pub fn cancelForTurn(self: *TitleGenerationLoad) void {
+        if (self.first_turn_completed) return;
+        if (self.task) |task| task.cancel();
+    }
+
     pub fn requestStop(self: *TitleGenerationLoad) void {
         if (self.task) |task| task.cancel();
         if (self.rename_task) |task| task.cancel();
@@ -1871,6 +1886,7 @@ pub const TitleGenerationLoad = struct {
             dropTask(old);
         }
         self.task = task;
+        self.first_turn_completed = false;
         self.recordStarted(task.session_id);
     }
 
@@ -5061,4 +5077,39 @@ test "applySessionPickerCatalogPage clears enter_while_loading when the list bec
     try std.testing.expectEqual(session_catalog.LoadState.ready, picker.load_state);
     try std.testing.expect(!picker.enter_while_loading);
     try std.testing.expectEqual(@as(usize, 1), picker.summaries.items.len);
+}
+
+test "title generation cancel drops an already-done turn 1 task, keeps attempted, and spares turn 2" {
+    var titles: TitleGenerationLoad = .{};
+    defer titles.deinit();
+
+    const first = try session_title_generation.Task.create(.{
+        .session_id = "session-1",
+        .model = "test/title",
+        .prompt_excerpt = "first prompt",
+        .stream_provider = .{ .stream_fn = CloseTestHold.heldTitleStream },
+    });
+    first.done.store(true, .release);
+    titles.start(first);
+    titles.cancelForTurn();
+    try std.testing.expect(first.isCancelled());
+    try std.testing.expect(titles.startedFor("session-1"));
+    const taken_first = titles.takeCompleted().?;
+    defer taken_first.destroy();
+    try std.testing.expect(taken_first.isCancelled());
+
+    const second = try session_title_generation.Task.create(.{
+        .session_id = "session-2",
+        .model = "test/title",
+        .prompt_excerpt = "first prompt",
+        .stream_provider = .{ .stream_fn = CloseTestHold.heldTitleStream },
+    });
+    second.done.store(true, .release);
+    titles.start(second);
+    titles.markFirstTurnCompleted();
+    titles.cancelForTurn();
+    try std.testing.expect(!second.isCancelled());
+    // Shutdown (`requestStop`) still cancels unconditionally (RULES.md R3.9).
+    titles.requestStop();
+    try std.testing.expect(second.isCancelled());
 }

@@ -48,7 +48,8 @@ CONSTANTS
 
 Bugs == {"none", "today", "no-reload", "no-replay", "double-replay",
          "background-refresh", "authority-unchecked", "replay-static-key",
-         "history-gate", "catalog-no-reload", "catalog-no-replay"}
+         "history-gate", "catalog-no-reload", "catalog-no-replay",
+         "install-after-cancel"}
 
 ASSUME /\ Refreshable \in BOOLEAN
        /\ MaxRotations \in Nat
@@ -69,10 +70,15 @@ VARIABLES
     attempted,    \* the session's record that a title request started
     starts,       \* title requests started
     title,        \* the title request
-    catalog       \* the model list load
+    catalog,      \* the model list load
+    turnCancelled,\* TRUE if the first turn was cancelled before ending
+    titleInstalled\* TRUE if the generated title was installed on the session
 
 vars == <<store, storeTeam, accepted, memory, rotations, revocations,
-          refreshes, turn, prompts, attempted, starts, title, catalog>>
+          refreshes, turn, prompts, attempted, starts, title, catalog,
+          turnCancelled, titleInstalled>>
+
+cancelVars == <<turnCancelled, titleInstalled>>
 
 envVars == <<store, storeTeam, accepted, memory, rotations, revocations, refreshes>>
 
@@ -173,6 +179,8 @@ Init ==
     /\ starts = 0
     /\ title = Idle
     /\ catalog = Idle
+    /\ turnCancelled = FALSE
+    /\ titleInstalled = FALSE
 
 (* The prompt-submit gate (src/core/app/app_session_runtime.zig            *)
 (* maybeStartSessionTitleGeneration).                                      *)
@@ -194,19 +202,41 @@ SubmitFirstPrompt ==
     /\ prompts' = 1
     /\ turn' = "running"
     /\ StartTitle(1)
-    /\ UNCHANGED <<envVars, catalog>>
+    /\ UNCHANGED <<envVars, catalog, cancelVars>>
 
-(* The first turn ends or the user interrupts it.                          *)
+(* The first turn ends cleanly.                                            *)
 TurnStops ==
     /\ turn = "running"
     /\ turn' = "stopped"
-    /\ UNCHANGED <<envVars, prompts, attempted, starts, title, catalog>>
+    /\ UNCHANGED <<envVars, prompts, attempted, starts, title, catalog, cancelVars>>
+
+(* The user cancels the first turn while it runs, even if the title        *)
+(* request already finished. `attempted` stays TRUE so a second prompt     *)
+(* never starts a second title request.                                    *)
+CancelFirstTurn ==
+    /\ turn = "running"
+    /\ ~turnCancelled
+    /\ turn' = "stopped"
+    /\ turnCancelled' = TRUE
+    /\ UNCHANGED <<envVars, prompts, attempted, starts, title, catalog, titleInstalled>>
+
+(* Install the generated title after the first turn ends, never after a    *)
+(* cancel of that turn (unless the planted `install-after-cancel` bug is   *)
+(* active).                                                                *)
+InstallTitle ==
+    /\ turn \in {"stopped", "committed"}
+    /\ title.phase = "done"
+    /\ title.result = "ok"
+    /\ ~titleInstalled
+    /\ (~turnCancelled \/ Bug = "install-after-cancel")
+    /\ titleInstalled' = TRUE
+    /\ UNCHANGED <<envVars, turn, prompts, attempted, starts, title, catalog, turnCancelled>>
 
 (* The stopped turn reaches the in-memory history.                         *)
 CommitTurn ==
     /\ turn = "stopped"
     /\ turn' = "committed"
-    /\ UNCHANGED <<envVars, prompts, attempted, starts, title, catalog>>
+    /\ UNCHANGED <<envVars, prompts, attempted, starts, title, catalog, cancelVars>>
 
 (* A prompt queued behind the first turn starts as soon as it stops, which *)
 (* can be before the stopped turn is committed.                            *)
@@ -215,48 +245,48 @@ SubmitSecondPrompt ==
     /\ turn \in {"stopped", "committed"}
     /\ prompts' = 2
     /\ StartTitle(2)
-    /\ UNCHANGED <<envVars, turn, catalog>>
+    /\ UNCHANGED <<envVars, turn, catalog, cancelVars>>
 
 TitleRead ==
     /\ title.phase = "reading"
     /\ title' = Read(title, TitleReadsStore)
-    /\ UNCHANGED <<envVars, turn, prompts, attempted, starts, catalog>>
+    /\ UNCHANGED <<envVars, turn, prompts, attempted, starts, catalog, cancelVars>>
 
 TitleSend ==
     /\ title.phase = "sending"
     /\ title' = Send(title, TitleReplays(Len(title.sends) + 1))
-    /\ UNCHANGED <<envVars, turn, prompts, attempted, starts, catalog>>
+    /\ UNCHANGED <<envVars, turn, prompts, attempted, starts, catalog, cancelVars>>
 
 TitleRecheck ==
     /\ title.phase = "checking"
     /\ RecheckStep(title)
     /\ title' = RecheckResult(title)
     /\ UNCHANGED <<memory, rotations, revocations, turn, prompts, attempted,
-                   starts, catalog>>
+                   starts, catalog, cancelVars>>
 
 (* A model list load starts (activity or the /model picker).              *)
 CatalogStart ==
     /\ catalog.phase = "idle"
     /\ catalog' = [catalog EXCEPT !.phase = "reading"]
-    /\ UNCHANGED <<envVars, turn, prompts, attempted, starts, title>>
+    /\ UNCHANGED <<envVars, turn, prompts, attempted, starts, title, cancelVars>>
 
 CatalogRead ==
     /\ catalog.phase = "reading"
     /\ catalog' = Read(catalog, CatalogReadsStore)
-    /\ UNCHANGED <<envVars, turn, prompts, attempted, starts, title>>
+    /\ UNCHANGED <<envVars, turn, prompts, attempted, starts, title, cancelVars>>
 
 (* A model list that fails here falls back to the public list.            *)
 CatalogSend ==
     /\ catalog.phase = "sending"
     /\ catalog' = Send(catalog, CatalogReplays(Len(catalog.sends) + 1))
-    /\ UNCHANGED <<envVars, turn, prompts, attempted, starts, title>>
+    /\ UNCHANGED <<envVars, turn, prompts, attempted, starts, title, cancelVars>>
 
 CatalogRecheck ==
     /\ catalog.phase = "checking"
     /\ RecheckStep(catalog)
     /\ catalog' = RecheckResult(catalog)
     /\ UNCHANGED <<memory, rotations, revocations, turn, prompts, attempted,
-                   starts, title>>
+                   starts, title, cancelVars>>
 
 -----------------------------------------------------------------------------
 (* The environment.                                                        *)
@@ -271,7 +301,7 @@ OtherFxRefreshes ==
            accepted' = IF keepOld THEN accepted \cup {store + 1}
                        ELSE (accepted \cup {store + 1}) \ {store}
     /\ UNCHANGED <<storeTeam, memory, revocations, refreshes, turn, prompts,
-                   attempted, starts, title, catalog>>
+                   attempted, starts, title, catalog, cancelVars>>
 
 (* Another fx process signs in to another team. The gateway takes its      *)
 (* token, for that team.                                                   *)
@@ -283,7 +313,7 @@ OtherFxSwitchesTeam ==
     /\ storeTeam' = "other"
     /\ accepted' = accepted \cup {store + 1}
     /\ UNCHANGED <<memory, rotations, revocations, refreshes, turn, prompts,
-                   attempted, starts, title, catalog>>
+                   attempted, starts, title, catalog, cancelVars>>
 
 (* The gateway stops accepting the stored token before fx sees it expire.  *)
 GatewayRevokesStored ==
@@ -292,7 +322,7 @@ GatewayRevokesStored ==
     /\ revocations' = revocations + 1
     /\ accepted' = accepted \ {store}
     /\ UNCHANGED <<store, storeTeam, memory, rotations, refreshes, turn,
-                   prompts, attempted, starts, title, catalog>>
+                   prompts, attempted, starts, title, catalog, cancelVars>>
 
 (* The main turn reads the store before its request and the app adopts a  *)
 (* token of its own sign-in.                                               *)
@@ -302,7 +332,7 @@ WorkerAdopts ==
     /\ memory # store
     /\ memory' = store
     /\ UNCHANGED <<store, storeTeam, accepted, rotations, revocations,
-                   refreshes, turn, prompts, attempted, starts, title, catalog>>
+                   refreshes, turn, prompts, attempted, starts, title, catalog, cancelVars>>
 
 -----------------------------------------------------------------------------
 TitleStep == TitleRead \/ TitleSend \/ TitleRecheck
@@ -313,7 +343,8 @@ Environment ==
     \/ WorkerAdopts
 
 Next ==
-    \/ SubmitFirstPrompt \/ TurnStops \/ CommitTurn \/ SubmitSecondPrompt
+    \/ SubmitFirstPrompt \/ TurnStops \/ CancelFirstTurn \/ InstallTitle
+    \/ CommitTurn \/ SubmitSecondPrompt
     \/ TitleStep \/ CatalogStart \/ CatalogStep
     \/ Environment
 
@@ -338,6 +369,8 @@ TypeOK ==
     /\ turn \in {"none", "running", "stopped", "committed"}
     /\ prompts \in 0..2
     /\ attempted \in BOOLEAN
+    /\ turnCancelled \in BOOLEAN
+    /\ titleInstalled \in BOOLEAN
     /\ RequestOK(title)
     /\ RequestOK(catalog)
 
@@ -349,6 +382,11 @@ AtMostOneTitleRequest == starts <= 1
 
 (* The title comes from the first prompt.                                  *)
 TitleFromFirstPrompt == title.prompt \in {0, 1}
+
+(* A cancelled first turn never installs a generated title, even if the    *)
+(* title request already finished, and keeps `attempted` TRUE.             *)
+NoInstallAfterCancel == turnCancelled => ~titleInstalled
+CancelKeepsAttempted == turnCancelled => attempted
 
 (* A request's first send carries the token the store held when it began,  *)
 (* never a stale copy from memory, unless the store held another team's    *)

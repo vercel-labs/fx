@@ -3963,14 +3963,28 @@ pub fn awaitTokenPassForSessionStart(state: *ServerState, start_model: bool, cre
     // follow the catalog (`catalog_update`).
     if (state.client_config_option_updates and !start_model) return settleTokenPassAnswer(state, .take);
     try awaitFirstCatalogLoad(state, credential);
-    settleTokenPassAnswer(state, if (start_model) .wait else .take);
+    if (start_model) {
+        if (state.token_pass_run) |*check| {
+            var watch = inputWatch(state);
+            watch.start();
+            defer watch.stop();
+            check.awaitAnswer(state.alloc, &watch.cancelled);
+            try stopWatchAfterWait(&watch);
+        }
+    }
+    settleTokenPassAnswer(state, .take);
 }
 
 fn settleTokenPassAnswer(state: *ServerState, need: TokenPassNeed) void {
     const check = if (state.token_pass_run) |*value| value else return;
     switch (need) {
         .take => check.takeAnswer(state.alloc),
-        .wait => check.awaitAnswer(state.alloc, null),
+        .wait => {
+            var watch = inputWatch(state);
+            watch.start();
+            defer watch.stop();
+            check.awaitAnswer(state.alloc, &watch.cancelled);
+        },
     }
     // A prompt's thread can take the answer too; new sessions follow it here.
     const start = state.token_pass_start orelse return;
