@@ -13,115 +13,98 @@ from unittest import mock
 
 from scripts.tests.workflow_text import WORKFLOWS, read_workflow, workflow_job
 
+RELEASE_DRAFT_PATH = WORKFLOWS.parent / "release-draft" / "release.yml"
 
-class ProductionWorkflowTests(unittest.TestCase):
+
+class HostedReleaseWorkflowTests(unittest.TestCase):
     def setUp(self):
-        self.jobs = read_workflow((WORKFLOWS / "release.yml").read_text())["jobs"]
+        self.release_text = (WORKFLOWS / "release.yml").read_text()
+        self.jobs = read_workflow(self.release_text)["jobs"]
+        self.draft_text = RELEASE_DRAFT_PATH.read_text()
 
-    def test_release_dispatch_keeps_hosted_builds_and_push_selects_only_two_targets(self):
-        self.assertEqual(self.jobs["check-version"]["outputs"]["external"],
-                         "${{ github.event_name == 'push' && vars.FX_EXTERNAL_BUILDS == 'true' }}")
-        for platform in ("linux-aarch64", "macos-x86_64"):
-            self.assertEqual(self.jobs["build-" + platform]["if"], "needs.check-version.outputs.needed == 'true'")
-        stage = self.jobs["stage-external"]
-        self.assertEqual(stage["environment"], "release-inbox")
-        self.assertIn("needs.check-version.outputs.publish == 'true'", stage["if"])
-        self.assertIn("needs.check-version.outputs.external == 'true'", stage["if"])
-        self.assertIn("scripts.release_inbox create", stage["steps"][-1]["run"])
-        for platform, target in (("linux-x86_64", "x86_64-linux"), ("macos-arm64", "aarch64-macos")):
-            hosted = self.jobs["hosted-" + platform]
-            self.assertEqual(hosted["if"], "needs.check-version.outputs.needed == 'true' && needs.check-version.outputs.external == 'false'")
-            self.assertEqual(hosted["uses"], "./.github/workflows/pgso-" + platform + ".yml")
-            receive = self.jobs["receive-" + platform]
-            self.assertEqual(receive["needs"], ["check-version", "stage-external"])
-            self.assertEqual(receive["if"], "needs.check-version.outputs.external == 'true'")
-            self.assertEqual(receive["uses"], "./.github/workflows/receive-release-pgso.yml")
-            self.assertNotIn("secrets", receive)
-            self.assertEqual(receive["with"]["target"], target)
-            self.assertEqual(receive["with"]["draft-id"], "${{ needs.stage-external.outputs.draft-id }}")
+    def test_release_workflow_builds_all_targets_on_github_with_no_external_path(self):
+        for forbidden in (
+            "FX_EXTERNAL_BUILDS",
+            "stage-external",
+            "receive-linux-x86_64",
+            "receive-macos-arm64",
+            "receive-release-pgso",
+            "release-inbox",
+            "FX_RELEASE_INBOX_SIGNERS",
+            "release_artifact",
+            "scripts.release_inbox",
+            "scripts.release_handoff",
+        ):
+            with self.subTest(forbidden=forbidden):
+                self.assertNotIn(forbidden, self.release_text)
 
-    def test_select_one_successful_producer_by_number_with_no_fallback(self):
-        for platform in ("linux-x86_64", "macos-arm64"):
-            gate = self.jobs["build-" + platform]
-            self.assertEqual(gate["needs"], ["check-version", "hosted-" + platform, "receive-" + platform])
-            self.assertEqual(gate["outputs"]["artifact-id"], "${{ steps.select.outputs.artifact-id }}")
-            self.assertIn("!cancelled()", gate["if"])
-            step = gate["steps"][-1]
-            self.assertEqual(step["env"]["EXTERNAL"], "${{ needs.check-version.outputs.external }}")
-            for key, source in (("HOSTED", "hosted-"), ("RECEIVED", "receive-")):
-                for suffix, field in (("_ID", "outputs.artifact-id"), ("_RESULT", "result")):
-                    self.assertEqual(step["env"][key + suffix], "${{ needs." + source + platform + "." + field + " }}")
-            for external, host, incoming, hosted, received, attempt, expected in (
-                ("false", "success", "skipped", "12", "", "2", "12"),
-                ("true", "skipped", "success", "", "34", "1", "34"),
-                ("true", "success", "skipped", "12", "", "1", None),
-                ("true", "skipped", "success", "", "34", "2", None),
-                ("true", "skipped", "success", "12", "34", "1", None),
-                ("true", "skipped", "failure", "", "34", "1", None),
-                ("true", "skipped", "success", "", "0", "1", None),
-                ("true", "skipped", "success", "", "34,56", "1", None),
-                ("false", "success", "success", "12", "34", "1", None),
-                ("false", "skipped", "success", "", "34", "1", None),
-            ):
-                with self.subTest(platform=platform, host=host, incoming=incoming, attempt=attempt), tempfile.TemporaryDirectory() as tmp:
-                    output = pathlib.Path(tmp) / "output"
-                    env = dict(PATH=os.environ["PATH"], EXTERNAL=external, HOSTED_RESULT=host, RECEIVED_RESULT=incoming, HOSTED_ID=hosted,
-                               RECEIVED_ID=received, GITHUB_RUN_ATTEMPT=attempt, GITHUB_OUTPUT=str(output))
-                    result = subprocess.run(["bash", "-e", "-c", step["run"]], env=env, capture_output=True)
-                    self.assertEqual(result.returncode == 0, expected is not None, result.stderr)
-                    self.assertEqual(output.read_text() if output.exists() else None,
-                                     f"artifact-id={expected}\n" if expected else None)
+        self.assertNotIn("external", self.jobs["check-version"]["outputs"])
+        for job_name, pgso_workflow in (
+            ("build-linux-aarch64", "./.github/workflows/pgso-linux-arm64.yml"),
+            ("build-linux-x86_64", "./.github/workflows/pgso-linux-x86_64.yml"),
+            ("build-macos-arm64", "./.github/workflows/pgso-macos-arm64.yml"),
+        ):
+            with self.subTest(job=job_name):
+                job = self.jobs[job_name]
+                self.assertEqual(job["needs"], "check-version")
+                self.assertEqual(job["if"], "needs.check-version.outputs.needed == 'true'")
+                self.assertEqual(job["uses"], pgso_workflow)
+                self.assertEqual(job["with"]["embed-google-client-secret"], "true")
 
-    def test_release_receiver_isolated_from_dry_runs_and_signing(self):
-        text = (WORKFLOWS / "receive-release-pgso.yml").read_text()
-        job = read_workflow(text)["jobs"]["receive"]
-        self.assertEqual(job["environment"], "release-inbox")
-        self.assertNotIn("secrets.", text)
-        self.assertNotIn("FX_INBOX_SIGNERS", text)
-        self.assertIn("github.event_name == 'push'", job["if"])
-        self.assertIn("github.ref == 'refs/heads/main'", job["if"])
-        guard, checkout, fetch, verify, upload = job["steps"]
-        self.assertEqual(checkout["with"]["persist-credentials"], "false")
-        self.assertEqual(fetch["env"]["DRAFT_ID"], "${{ inputs.draft-id }}")
-        self.assertEqual(verify["env"]["SIGNERS"], "${{ vars.FX_RELEASE_INBOX_SIGNERS }}")
-        self.assertIn("--mode release", verify["run"])
-        self.assertEqual(upload["with"]["retention-days"], "90")
-        self.assertNotIn("candidate/fx", text.split("      - name: Upload verified evidence")[0])
-        for caller, attempt, ok in (("release", "1", True), ("release-dry-run", "1", False), ("release", "2", False)):
-            env = {"CALLER": f"example/repo/.github/workflows/{caller}.yml@refs/heads/main",
-                   "GITHUB_REPOSITORY": "example/repo", "GITHUB_RUN_ATTEMPT": attempt, "TARGET": "x86_64-linux"}
-            result = subprocess.run(["bash", "-e", "-c", guard["run"]], env=env, capture_output=True)
-            self.assertEqual(result.returncode == 0, ok, result.stderr)
+        # Every release archive comes only from a PGSO workflow artifact or the plain Intel build.
+        package_linux = self.jobs["package-linux"]
+        self.assertEqual(package_linux["needs"], ["check-version", "build-linux-aarch64", "build-linux-x86_64"])
+        matrix_sources = {entry["name"]: entry["artifact-id"] for entry in package_linux["strategy"]["matrix"]["include"]}
+        self.assertEqual(
+            matrix_sources,
+            {
+                "linux-aarch64": "${{ needs.build-linux-aarch64.outputs.artifact-id }}",
+                "linux-x86_64": "${{ needs.build-linux-x86_64.outputs.artifact-id }}",
+            },
+        )
+        sign = self.jobs["sign-macos"]
+        self.assertEqual(sign["needs"], ["check-version", "build-macos-arm64", "build-macos-x86_64", "package-linux"])
+        self.assertEqual(sign["environment"], "apple-signing")
+        arm64_download = next(s for s in sign["steps"] if s.get("name") == "Download eligible candidate")
+        self.assertEqual(arm64_download["with"]["artifact-ids"], "${{ needs.build-macos-arm64.outputs.artifact-id }}")
+        intel_download = next(s for s in sign["steps"] if s.get("name") == "Download the unsigned Intel binary")
+        self.assertEqual(intel_download["with"]["name"], "unsigned-macos-x86_64")
+        self.assertEqual(self.jobs["build-macos-x86_64"]["if"], "needs.check-version.outputs.needed == 'true'")
+        self.assertEqual(self.jobs["release"]["environment"], "release")
 
+    def test_release_draft_removes_external_release_path_and_sources_only_pgso_or_intel(self):
+        for forbidden in (
+            "FX_EXTERNAL_BUILDS",
+            "stage-external",
+            "receive-linux-x86_64",
+            "receive-macos-arm64",
+            "receive-release-pgso",
+            "release-inbox",
+            "FX_RELEASE_INBOX_SIGNERS",
+            "release_artifact",
+            "outputs.external",
+        ):
+            with self.subTest(forbidden=forbidden):
+                self.assertNotIn(forbidden, self.draft_text)
 
-    def test_release_step_verifies_both_signed_uploads_but_never_rehearsal_bytes(self):
-        from scripts.tests import test_release_handoff as fixtures
+        package_linux = workflow_job(self.draft_text, "package-linux")
+        self.assertIn("needs: [check-version, pgso-linux-arm64-aggregate, pgso-linux-x86_64-aggregate]", package_linux)
+        self.assertIn("artifact-id: ${{ needs.pgso-linux-arm64-aggregate.outputs.artifact-id }}", package_linux)
+        self.assertIn("artifact-id: ${{ needs.pgso-linux-x86_64-aggregate.outputs.artifact-id }}", package_linux)
 
-        workflow = read_workflow((WORKFLOWS / "receive-release-pgso.yml").read_text())
-        verify = workflow["jobs"]["receive"]["steps"][3]["run"]
-        corpus = fixtures.pgso_corpus.load_corpus(fixtures.DEFAULT_CORPUS, repo_root=fixtures.REPO_ROOT)
-        with tempfile.TemporaryDirectory() as tmp:
-            root = pathlib.Path(tmp)
-            key, public = fixtures._generate_ed25519_keypair(root)
-            for target in ("aarch64-macos", "x86_64-linux"):
-                for mode in ("release", "dry-run"):
-                    work = root / target / mode
-                    data = fixtures._write_bundle(work / "incoming", target=target, key_path=key,
-                                                  loaded_corpus=corpus, mode=mode)
-                    env = dict(PATH=os.environ["PATH"], TARGET=target, RUNNER_TEMP=str(work),
-                               GITHUB_SHA=fixtures.TEST_COMMIT, GITHUB_RUN_ID=str(fixtures.TEST_RUN_ID),
-                               GITHUB_RUN_ATTEMPT="1", SIGNERS=f"{fixtures.TEST_SIGNER} {public}")
-                    with self.subTest(target=target, mode=mode):
-                        proc = subprocess.run(["bash", "-e", "-c", verify], cwd=fixtures.REPO_ROOT, env=env, capture_output=True)
-                        staged = work / "fx-pgso-aggregate"
-                        if mode == "release":
-                            self.assertEqual(proc.returncode, 0, proc.stderr)
-                            for name in ("candidate/fx", "manifest.json"):
-                                self.assertEqual((data / name).read_bytes(), (staged / name).read_bytes())
-                        else:
-                            self.assertNotEqual(proc.returncode, 0)
-                            self.assertIn(b"mode mismatch", proc.stderr)
-                            self.assertFalse(staged.exists())
+        sign_macos = workflow_job(self.draft_text, "sign-macos")
+        self.assertIn("needs: [check-version, pgso-macos-arm64-aggregate, build-macos-x86_64, package-linux]", sign_macos)
+        self.assertIn("artifact-ids: ${{ needs.pgso-macos-arm64-aggregate.outputs.artifact-id }}", sign_macos)
+        self.assertIn("name: unsigned-macos-x86_64", sign_macos)
+
+        release_job = workflow_job(self.draft_text, "release")
+        self.assertIn("needs: [check-version, package-linux, pgso-macos-arm64-aggregate, sign-macos, verify-macos-x86_64]", release_job)
+        self.assertNotIn("release_inbox discard", release_job)
+
+        for entry_job in ("pgso-linux-x86_64-unit-tests", "pgso-linux-x86_64-seed", "pgso-macos-arm64-seed"):
+            with self.subTest(job=entry_job):
+                body = workflow_job(self.draft_text, entry_job)
+                self.assertIn("(needs.check-version.result == 'success' && needs.check-version.outputs.needed == 'true')", body)
 
     def test_mac_signing_refuses_changed_bytes_or_wrong_architecture(self):
         steps = self.jobs["sign-macos"]["steps"]
@@ -149,22 +132,20 @@ class ProductionWorkflowTests(unittest.TestCase):
                                             env=env, capture_output=True)
                     self.assertEqual(result.returncode == 0, valid, result.stderr)
 
-    def test_production_requires_both_targets_before_signing_or_publishing(self):
-        sign = self.jobs["sign-macos"]
-        self.assertIn("package-linux", sign["needs"])
-        self.assertIn("needs.package-linux.result == 'success'", sign["if"])
-        self.assertIn("needs.build-macos-arm64.result == 'success'", sign["if"])
-        self.assertIn("github.run_attempt == '1'", sign["if"])
-        self.assertEqual(sign["environment"], "apple-signing")
-        self.assertEqual(self.jobs["release"]["environment"], "release")
-        steps = self.jobs["release"]["steps"]
-        names = [s.get("name") for s in steps]
-        cleanup = names.index("Remove the verified release upload draft")
-        self.assertLess(cleanup, names.index("Create git tag"))
-        self.assertEqual(steps[cleanup]["if"], "needs.check-version.outputs.external == 'true'")
-        self.assertIn("scripts.release_inbox discard", steps[cleanup]["run"])
-        self.assertEqual(steps[cleanup]["env"]["DRAFT_ID"], "${{ needs.build-macos-arm64.outputs.draft-id }}")
-        self.assertIn("needs.receive-macos-arm64.outputs.draft-id", self.jobs["build-macos-arm64"]["outputs"]["draft-id"])
+    def test_release_inbox_refuses_production_release_pushes(self):
+        from scripts import release_inbox
+
+        env = {
+            "GITHUB_REPOSITORY": "vercel-labs/fx",
+            "GITHUB_SHA": "a" * 40,
+            "GITHUB_RUN_ID": "5176",
+            "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_REF": "refs/heads/main",
+            "GITHUB_EVENT_NAME": "push",
+            "GITHUB_WORKFLOW_REF": "vercel-labs/fx/.github/workflows/release.yml@refs/heads/main",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), self.assertRaises(ValueError):
+            release_inbox.Draft.current()
 
 
 class ExternalWorkflowTests(unittest.TestCase):

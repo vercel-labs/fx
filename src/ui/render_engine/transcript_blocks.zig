@@ -475,6 +475,9 @@ pub const TranscriptEntry = union(enum) {
         /// nudge. It draws as any other text; the main screen draws the
         /// turn's later calls below it (`breaksPresentationGroup`).
         operational: bool = false,
+        /// Closed to further streaming appends (for example, a restart notice
+        /// entry or a prior attempt sealed before a new attempt starts).
+        sealed: bool = false,
         segments: AssistantTurnSegments,
     };
 
@@ -3802,7 +3805,7 @@ fn finalizeAssistantTurnBlock(
         wrapped_bytes,
     );
     block.assistant_finalized_prefix_bytes =
-        finalized_prefix_bytes -| trimmed_head_bytes;
+        @min(finalized_prefix_bytes -| trimmed_head_bytes, block.bytes.len);
     return block;
 }
 
@@ -5706,6 +5709,25 @@ fn normalizeRenderedBlockTail(alloc: Allocator, kind: TranscriptBlockKind, bytes
     var content_end = logical_end;
     while (content_end > 0 and bytes[content_end - 1] == '\n') : (content_end -= 1) {
         tail_newlines += 1;
+    }
+    if (kind == .assistant_turn) {
+        // Drop trailing whitespace-only lines (spaces/tabs/CR after a preceding
+        // `\n`, or a standalone whitespace-only block such as `"   \n"` after a
+        // closed code block or table) so an assistant block ending in blank
+        // whitespace rows still separates from the next block by one blank row.
+        while (content_end > 0) {
+            var scan = content_end;
+            while (scan > 0 and (bytes[scan - 1] == ' ' or bytes[scan - 1] == '\t' or bytes[scan - 1] == '\r')) : (scan -= 1) {}
+            if (scan == 0) {
+                content_end = 0;
+                break;
+            }
+            if (bytes[scan - 1] != '\n') break;
+            content_end = scan;
+            while (content_end > 0 and bytes[content_end - 1] == '\n') : (content_end -= 1) {
+                tail_newlines += 1;
+            }
+        }
     }
 
     if (ansi_suffix) |suffix| {
@@ -13341,4 +13363,125 @@ test "tail block preview keeps paused indented code fence across leading-indent 
     const kept = state.slotAt(0) orelse return error.TestUnexpectedResult;
     try std.testing.expect(kept.paused);
     try std.testing.expect(kept.preview_entry != null);
+}
+
+test "restart notice: 3+ trailing newlines and whitespace-only trailing lines leave one blank row before notice" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct {
+        name: []const u8,
+        partial: []const u8,
+    }{
+        .{ .name = "3 trailing newlines", .partial = "P040 line text\n\n\n" },
+        .{ .name = "4 trailing newlines", .partial = "P040 line text\n\n\n\n" },
+        .{ .name = "whitespace-only line with newline", .partial = "P040 line text\n   \n" },
+        .{ .name = "trailing space without newline", .partial = "P040 line text\n " },
+        .{ .name = "multiple whitespace-only lines", .partial = "P040 line text\n  \n\t \n" },
+    };
+
+    for (cases) |case| {
+        errdefer std.debug.print("failed N2 block spacing case: {s}\n", .{case.name});
+        var seg0: AssistantTurnSegments = .{};
+        defer seg0.deinit(alloc);
+        try seg0.text.appendSlice(alloc, case.partial);
+
+        var seg_notice: AssistantTurnSegments = .{};
+        defer seg_notice.deinit(alloc);
+        try seg_notice.text.appendSlice(alloc, "↻ Restarted the answer");
+
+        var seg1: AssistantTurnSegments = .{};
+        defer seg1.deinit(alloc);
+        try seg1.text.appendSlice(alloc, "Replacement.");
+
+        const entries = [_]TranscriptEntry{
+            .{ .assistant_turn = .{ .id = 1, .segments = seg0 } },
+            .{ .assistant_turn = .{ .id = 2, .segments = seg_notice } },
+            .{ .assistant_turn = .{ .id = 3, .segments = seg1 } },
+        };
+        const rendered = try renderEntriesToBytes(alloc, &entries, 80, .{});
+        defer alloc.free(rendered);
+
+        try std.testing.expectEqualStrings(
+            "  P040 line text\n\n  ↻ Restarted the answer\n\n  Replacement.",
+            rendered,
+        );
+    }
+}
+
+test "restart notice: whitespace-only tail after closed code block or table leaves one blank row" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "   \n", "   ", "\n  \n" }) |ws_tail| {
+        // Closed fenced code block followed by a whitespace-only assistant_turn.
+        {
+            var ws_seg: AssistantTurnSegments = .{};
+            defer ws_seg.deinit(alloc);
+            try ws_seg.text.appendSlice(alloc, ws_tail);
+
+            var notice_seg: AssistantTurnSegments = .{};
+            defer notice_seg.deinit(alloc);
+            try notice_seg.text.appendSlice(alloc, "↻ Restarted the answer");
+
+            var reply_seg: AssistantTurnSegments = .{};
+            defer reply_seg.deinit(alloc);
+            try reply_seg.text.appendSlice(alloc, "Replacement.");
+
+            const entries = [_]TranscriptEntry{
+                .{ .assistant_code_block = .{ .id = 1, .block = .{
+                    .language = @constCast("python"),
+                    .code = @constCast("print('closed block')\n"),
+                } } },
+                .{ .assistant_turn = .{ .id = 2, .segments = ws_seg } },
+                .{ .assistant_turn = .{ .id = 3, .sealed = true, .segments = notice_seg } },
+                .{ .assistant_turn = .{ .id = 4, .segments = reply_seg } },
+            };
+            const rendered = try renderEntriesToBytes(alloc, &entries, 80, .{});
+            defer alloc.free(rendered);
+            try std.testing.expect(std.mem.find(u8, rendered, "\n\n\n  ↻ Restarted the answer") == null);
+            try std.testing.expect(std.mem.find(u8, rendered, "\n\n  ↻ Restarted the answer\n\n  Replacement.") != null);
+            // Border line immediately precedes the single blank row and notice (no phantom blank rows).
+            const notice_idx = std.mem.find(u8, rendered, "  ↻ Restarted the answer").?;
+            const before_notice = rendered[0..notice_idx];
+            try std.testing.expect(std.mem.endsWith(u8, before_notice, "\n\n"));
+            try std.testing.expect(!std.mem.endsWith(u8, before_notice, "\n\n\n"));
+            const prev_line_end = before_notice.len - 2;
+            const prev_line_start = if (std.mem.findScalarLast(u8, before_notice[0..prev_line_end], '\n')) |nl| nl + 1 else 0;
+            try std.testing.expect(std.mem.find(u8, before_notice[prev_line_start..prev_line_end], "─") != null);
+        }
+
+        // Closed markdown table followed by a whitespace-only assistant_turn.
+        {
+            var ws_seg: AssistantTurnSegments = .{};
+            defer ws_seg.deinit(alloc);
+            try ws_seg.text.appendSlice(alloc, ws_tail);
+
+            var notice_seg: AssistantTurnSegments = .{};
+            defer notice_seg.deinit(alloc);
+            try notice_seg.text.appendSlice(alloc, "↻ Restarted the answer");
+
+            var reply_seg: AssistantTurnSegments = .{};
+            defer reply_seg.deinit(alloc);
+            try reply_seg.text.appendSlice(alloc, "Replacement.");
+
+            var row0 = [_][]u8{ @constCast("ColA"), @constCast("ColB") };
+            var row1 = [_][]u8{ @constCast("v1"), @constCast("v2") };
+            var rows = [_]assistant_presentation.TableRow{
+                .{ .cells = &row0 },
+                .{ .cells = &row1 },
+            };
+            var aligns = [_]assistant_presentation.TableColumnAlign{ .left, .left };
+            const entries = [_]TranscriptEntry{
+                .{ .assistant_table = .{ .id = 1, .table = .{
+                    .alignments = &aligns,
+                    .rows = &rows,
+                    .column_count = 2,
+                } } },
+                .{ .assistant_turn = .{ .id = 2, .segments = ws_seg } },
+                .{ .assistant_turn = .{ .id = 3, .sealed = true, .segments = notice_seg } },
+                .{ .assistant_turn = .{ .id = 4, .segments = reply_seg } },
+            };
+            const rendered = try renderEntriesToBytes(alloc, &entries, 80, .{});
+            defer alloc.free(rendered);
+            try std.testing.expect(std.mem.find(u8, rendered, "\n\n\n  ↻ Restarted the answer") == null);
+            try std.testing.expect(std.mem.find(u8, rendered, "\n\n  ↻ Restarted the answer\n\n  Replacement.") != null);
+        }
+    }
 }
