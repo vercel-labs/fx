@@ -4501,9 +4501,10 @@ const App = struct {
             debug_trace.logf("native_clear", "native_clear_probe_write_failed err={s}", .{@errorName(err)});
             return;
         };
-        self.terminal_input_runtime.terminal_cursor_probe.beginOrQueue(
+        self.terminal_input_runtime.terminal_cursor_probe.beginOrQueueWithTimeout(
             .ansi_tagged,
-            now_ms + cursor_probe.response_idle_timeout_ms,
+            now_ms,
+            cursor_probe.native_clear_idle_timeout_ms,
         ) catch return;
         self.terminal_input_runtime.native_clear_probe.begin(expected_row);
         debug_trace.logf(
@@ -8274,6 +8275,63 @@ test "pipelined cursor probes match replies in FIFO order and bound the queue wi
         app.terminal_input_runtime.native_clear_probe.pendingCount(),
     );
     try std.testing.expectEqualStrings("abxxxxxxxxxxxx", app.input_runtime.edit_state.input.items);
+}
+
+test "split runtime CPR across reads with 150 ms gaps stays held and keeps SSH clear detection enabled" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var written_file = try tmp.dir.createFile(io, "written", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    for ([_]usize{ 2, 3, 4, 5 }) |chunk_size| {
+        var app = nativeClearProbeExitTestApp(alloc, written_file);
+        defer app.deinit();
+        app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+        try app.shell.initBacking(alloc);
+        app.shell.has_committed_frame = true;
+        app.shell.footer_viewport.has_frame = true;
+        app.shell.footer_viewport.cursor = .{ .row = 14, .col = 3 };
+
+        // Typing 'a' starts the non-blocking probe.
+        try app.handleAfterLaunchCursorByte('a');
+        try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
+
+        // Simulate 150 ms gaps between chunks of "\x1b[14;1R\x1b[14;2R": the
+        // probe must NOT time out or flush partial CSI bytes into the composer.
+        const reply = "\x1b[14;1R\x1b[14;2R";
+        const probe = &app.terminal_input_runtime.terminal_cursor_probe;
+        var offset: usize = 0;
+        while (offset < reply.len) : (offset += chunk_size) {
+            const end = @min(reply.len, offset + chunk_size);
+            for (reply[offset..end]) |byte| try app.handleAfterLaunchCursorByte(byte);
+            if (end < reply.len) {
+                const chunk_start_ms = probe.deadline_ms - cursor_probe.native_clear_idle_timeout_ms;
+                try std.testing.expectEqual(cursor_probe.PollResult.none, probe.poll(chunk_start_ms + 150));
+                try std.testing.expectEqual(@as(?u8, null), probe.takeDeferredByte());
+            }
+        }
+        try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.active());
+        try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.disabled());
+        try std.testing.expectEqualStrings("a", app.input_runtime.edit_state.input.items);
+
+        // Also test split CPR inside `/` menu with 300 ms SSH delay before reply.
+        app.terminal_input_runtime.native_clear_probe.noteFrameCommitted();
+        try app.handleAfterLaunchCursorByte('/');
+        try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
+        const menu_start_ms = probe.deadline_ms - cursor_probe.native_clear_idle_timeout_ms;
+        try std.testing.expectEqual(cursor_probe.PollResult.none, probe.poll(menu_start_ms + 300));
+        for ("\x1b[14;1R\x1b[14;2R") |byte| try app.handleAfterLaunchCursorByte(byte);
+        try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.active());
+        try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.disabled());
+        try std.testing.expectEqualStrings("a/", app.input_runtime.edit_state.input.items);
+    }
 }
 
 test "active native turn cancels before resize-deferred session handoff" {
