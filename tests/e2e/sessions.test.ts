@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { compactionNotes } from "./fixtures/compaction-notes";
 import { processAlive } from "./process-alive";
 import { spawn, type SpawnOptions } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -5532,7 +5533,7 @@ test.skipIf(!tmuxAvailable())("ACP load after a compaction shows every earlier t
     fakeGatewayFinalText("V2_EARLIER_VISIBLE"),
     fakeGatewayFinalText("V2_MIDDLE_VISIBLE"),
     fakeGatewayFinalText("V2_LATEST_VISIBLE"),
-    fakeGatewayFinalText("V2_INTERNAL_HANDOFF: continue the task."),
+    fakeGatewayFinalText(compactionNotes("V2_INTERNAL_HANDOFF: continue the task.")),
   ]);
   let client: AcpRpc | undefined;
   try {

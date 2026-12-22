@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { compactionNotes } from "./fixtures/compaction-notes";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -2413,7 +2414,7 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
       const expectedHash = createHash("sha256").update(content).digest("hex");
       const gateway = startFakeGateway([
         chunkedWriteToolCall("maximum_write", "maximum.txt", content),
-        finalText("The maximum-size write completed successfully."),
+        finalText(compactionNotes("The maximum-size write completed successfully.")),
         finalText("maximum write complete"),
       ]);
       const { session, stderrPath } = await launch(root, gateway);
@@ -2446,7 +2447,7 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
       const content = "x".repeat(4 * 1024 * 1024 + 1);
       const gateway = startFakeGateway([
         chunkedWriteToolCall("oversized_write", "oversized.txt", content),
-        finalText("The oversized write was rejected before execution."),
+        finalText(compactionNotes("The oversized write was rejected before execution.")),
         finalText("oversized write complete"),
       ]);
       const { session, stderrPath } = await launch(root, gateway);

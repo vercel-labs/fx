@@ -156,6 +156,17 @@ pub fn writeFollowUp(alloc: Allocator, text: *std.ArrayList(u8), missing: []cons
     }
 }
 
+/// Appends what a reply to the request `asked` lacked when it held none of
+/// the asked parts, such as a refusal. The request goes once more with this
+/// after it (FXC-2040).
+pub fn writeCorrection(alloc: Allocator, text: *std.ArrayList(u8), asked: Asked) Allocator.Error!void {
+    try text.appendSlice(alloc, "\n\nYour last reply to this request held none of the parts these notes must have: ");
+    if (asked.turns.len > 0 or asked.open != null) try text.appendSlice(alloc, "the headings listed above, each followed by its notes, and ");
+    try text.appendSlice(alloc, "the sections above, each with its new entries or \"none\"");
+    if (asked.fold > 0) try text.print(alloc, ", and the summary of the earlier compacted conversation, saved whole as L{d}, under its heading", .{asked.fold});
+    try text.appendSlice(alloc, ". Write the notes now in that form. Write only these notes.");
+}
+
 /// One line per turn, like `Turn 3 (T10–T19)`, then `Turn in progress`,
 /// each with how it begins and its tool calls when it has them.
 fn writeHeadings(alloc: Allocator, text: *std.ArrayList(u8), turns: []const Heading, open: ?Heading) Allocator.Error!void {
@@ -390,8 +401,11 @@ pub const Written = struct {
     /// The new entries, in the order written.
     entries: []const checkpoint.Entry = &.{},
     /// The complete turns the reply wrote an in-between line for, even
-    /// `none`, or kept a reply in none of the asked form as the notes of.
+    /// `none`.
     noted: []const usize = &.{},
+    /// The reply held none of the asked parts, as a refusal does, so it gave
+    /// no notes (FXC-2040).
+    formless: bool = false,
     /// The summary of the earlier compacted conversation, when asked for.
     earlier: []const u8 = "",
     /// Entries left out because they repeat an existing entry word for word.
@@ -427,8 +441,6 @@ const max_tool_note_bytes = 300;
 const max_earlier_bytes = 2400;
 /// An entry numbered this far above the highest of its kind is renumbered.
 const max_id_gap = 1000;
-/// A reply in none of the asked form may say more, for every turn at once.
-const max_unread_bytes = 8 * 1024;
 
 /// Reads the model's notes. Notes for turns and tool calls that `known`
 /// does not have are left out, like an entry that repeats word for word,
@@ -437,9 +449,8 @@ const max_unread_bytes = 8 * 1024;
 /// another replaced. An
 /// entry whose ID is taken, by `highest` or by an earlier entry of the reply,
 /// or numbered far above the highest, is kept under the next free ID. A reply
-/// in none of the asked form becomes the notes of the newest turn, or with no
-/// turn asked for, the summary of earlier compactions. `arena` owns the
-/// result.
+/// in none of the asked form, such as a refusal, gives no notes and is marked
+/// `formless`. `arena` owns the result.
 pub fn read(arena: Allocator, reply: []const u8, known: Known, earlier: []const checkpoint.Entry, highest: [entry_kinds.len]usize) Allocator.Error!Written {
     const Building = struct { number: usize, text: std.ArrayList(u8) = .empty, limit: usize };
     var works: std.ArrayList(Building) = .empty;
@@ -521,22 +532,12 @@ pub fn read(arena: Allocator, reply: []const u8, known: Known, earlier: []const 
         }
     }
 
-    // A reply in none of the asked form is kept whole as the notes of the
-    // newest turn it covers rather than lost; asked for no turn, only for the
-    // summary of earlier compactions, it is that summary.
-    if (works.items.len == 0 and tool_notes.items.len == 0 and sections.items.len == 0 and earlier_summary.items.len == 0 and unknown == 0) {
-        const newest: ?usize = if (known.open) 0 else if (known.turns.len > 0) known.turns[known.turns.len - 1] else null;
-        if (newest) |number| {
-            const text = std.mem.trim(u8, reply, " \t\r\n");
-            try works.append(arena, .{ .number = number, .limit = max_unread_bytes });
-            try works.items[0].text.appendSlice(arena, text);
-            if (number > 0 and text.len > 0) try noted.append(arena, number);
-        } else {
-            try earlier_summary.appendSlice(arena, reply);
-        }
-    }
+    // A reply in none of the asked form, such as "I cannot provide these
+    // notes.", is not notes: kept as a turn's notes, it would stand in for the
+    // turn in every request after the compaction (FXC-2040).
+    const formless = works.items.len == 0 and tool_notes.items.len == 0 and sections.items.len == 0 and earlier_summary.items.len == 0 and unknown == 0;
 
-    var written: Written = .{ .unknown = unknown, .noted = noted.items };
+    var written: Written = .{ .unknown = unknown, .noted = noted.items, .formless = formless };
     for ([_]*std.ArrayList(Building){ &works, &tool_notes }, [_]*[]const Note{ &written.works, &written.tools }) |building, out| {
         var notes: std.ArrayList(Note) = .empty;
         for (building.items) |*note| {
@@ -1121,9 +1122,11 @@ test "notes are read per turn and tool call, and entries only ever add" {
     try testing.expectEqualStrings("D9 (M5): keep the pickle cache", again.entries[1].text);
 
     // Asked for no turn, only for the summary of earlier compactions, a
-    // reply without its heading is that summary.
+    // reply without its heading is not that summary, since a refusal would
+    // read the same (FXC-2040).
     const summary_only = try read(arena, "The user fixed the build; the tests pass.", .{ .turns = &.{}, .tools = &.{8} }, &earlier, @splat(0));
-    try testing.expectEqualStrings("The user fixed the build; the tests pass.", summary_only.earlier);
+    try testing.expect(summary_only.formless);
+    try testing.expectEqualStrings("", summary_only.earlier);
     try testing.expectEqual(@as(usize, 0), summary_only.works.len);
 
     // An ID far above the highest is renumbered, so numbers never run out.
@@ -1222,21 +1225,51 @@ test "a run of tool calls may share a note, kept on its first call" {
     try testing.expectEqualStrings("Answered from memory.", written.work(3));
 }
 
-test "a reply in none of the asked form becomes the newest turn's notes" {
+test "a reply in none of the asked form gives no notes and says so" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const prose = "The reads completed.\nKeep SENTINEL_42 in mind.";
-    const complete = try read(arena, prose, .{ .turns = &.{ 3, 4 }, .tools = &.{7} }, &.{}, @splat(0));
-    try testing.expectEqual(@as(usize, 1), complete.works.len);
-    try testing.expectEqualStrings(prose, complete.work(4));
-    try testing.expectEqualStrings("", complete.work(3));
-    const running = try read(arena, prose, .{ .turns = &.{3}, .tools = &.{}, .open = true }, &.{}, @splat(0));
-    try testing.expectEqualStrings(prose, running.work(0));
-    // A reply in the asked form for other turns is not taken as prose.
+    // A refusal is not the notes of any turn, nor the summary of earlier
+    // compactions (FXC-2040).
+    for ([_][]const u8{ "I cannot provide these notes.", "The reads completed.\nKeep SENTINEL_42 in mind." }) |reply| {
+        for ([_]Known{ .{ .turns = &.{ 3, 4 }, .tools = &.{7} }, .{ .turns = &.{3}, .tools = &.{}, .open = true }, .{ .turns = &.{}, .tools = &.{} } }) |known| {
+            const written = try read(arena, reply, known, &.{}, @splat(0));
+            try testing.expect(written.formless);
+            try testing.expectEqual(@as(usize, 0), written.works.len);
+            try testing.expectEqual(@as(usize, 0), written.noted.len);
+            try testing.expectEqualStrings("", written.earlier);
+        }
+    }
+    // A reply in the asked form, even for other turns or with only a
+    // section, is not formless.
     const misplaced = try read(arena, "Turn 9\nIn between: elsewhere", .{ .turns = &.{3}, .tools = &.{} }, &.{}, @splat(0));
+    try testing.expect(!misplaced.formless);
     try testing.expectEqual(@as(usize, 0), misplaced.works.len);
     try testing.expectEqual(@as(usize, 1), misplaced.unknown);
+    const facts = try read(arena, "Facts:\nF1 (T7): the read found SENTINEL_42", .{ .turns = &.{3}, .tools = &.{7} }, &.{}, @splat(0));
+    try testing.expect(!facts.formless);
+    try testing.expectEqual(@as(usize, 1), facts.entries.len);
+    const nothing_new = try read(arena, "Turn 3\nIn between: none", .{ .turns = &.{3}, .tools = &.{} }, &.{}, @splat(0));
+    try testing.expect(!nothing_new.formless);
+    const earlier_only = try read(arena, "Earlier:\nThe build was fixed.", .{ .turns = &.{}, .tools = &.{} }, &.{}, @splat(0));
+    try testing.expect(!earlier_only.formless);
+    try testing.expectEqualStrings("The build was fixed.", earlier_only.earlier);
+}
+
+test "a correction names the parts the request asked for" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const headings = [_]Heading{.{ .number = 3, .first_tool = 7, .last_tool = 7 }};
+    var turns: std.ArrayList(u8) = .empty;
+    try writeCorrection(arena, &turns, .{ .turns = &headings, .saved = true });
+    try testing.expectEqualStrings("\n\nYour last reply to this request held none of the parts these notes must have: the headings listed above, each followed by its notes, and the sections above, each with its new entries or \"none\". Write the notes now in that form. Write only these notes.", turns.items);
+    var running: std.ArrayList(u8) = .empty;
+    try writeCorrection(arena, &running, .{ .open = headings[0], .saved = true });
+    try testing.expectEqualStrings(turns.items, running.items);
+    var fold: std.ArrayList(u8) = .empty;
+    try writeCorrection(arena, &fold, .{ .saved = true, .fold = 2 });
+    try testing.expectEqualStrings("\n\nYour last reply to this request held none of the parts these notes must have: the sections above, each with its new entries or \"none\", and the summary of the earlier compacted conversation, saved whole as L2, under its heading. Write the notes now in that form. Write only these notes.", fold.items);
 }
 
 test "skills and MCP tools are listed from their calls, counted in the order first used" {

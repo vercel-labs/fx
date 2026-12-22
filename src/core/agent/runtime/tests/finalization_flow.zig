@@ -1358,7 +1358,7 @@ const overflow_capabilities = [_]test_support.ModelCapabilityOverride{.{
 const overflow_error_body = "{\"error\":{\"message\":\"AI_APICallError: Your input exceeds the context window of this model.\"}}";
 const overflow_completions = [_]FakeCompletion{
     .{ .status = .bad_request, .err_body = overflow_error_body },
-    .{ .content = "Retain the completed prior turn and continue from it." },
+    .{ .content = test_support.compactionNotes("Retain the completed prior turn and continue from it.") },
     .{ .content = "CONTEXT_OVERFLOW_RECOVERED" },
 };
 
@@ -1456,7 +1456,7 @@ test "a cancel during PreCompact hooks keeps the reply text an attempt wrote bef
     const completions = [_]FakeCompletion{
         .{ .chunks = &partial, .stream_error_after_chunks = error.ReadFailed },
         .{ .status = .bad_request, .err_body = overflow_error_body },
-        .{ .content = "Retain the completed prior turn and continue from it." },
+        .{ .content = test_support.compactionNotes("Retain the completed prior turn and continue from it.") },
         .{ .chunks = &.{"STEERED_DONE"}, .content = "STEERED_DONE" },
     };
     for ([_]bool{ false, true }) |steered| {

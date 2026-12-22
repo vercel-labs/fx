@@ -70,7 +70,10 @@ async function scenario(name, { compacts }) {
     const last = JSON.stringify(messages.at(-1) ?? "");
     if ((body.toolChoice?.type === "none" && body.tools?.length === 0) || last.includes("Write the compaction notes")) {
       summaries += 1;
-      return finalText("SUMMARY_OF_TURN_ONE");
+      // Notes in the form fx asks for, under every heading a request can
+      // list; fx keeps only the turns it asked for.
+      const notes = Array.from({ length: 40 }, (_, index) => `Turn ${index + 1}\nIn between: SUMMARY_OF_TURN_ONE`);
+      return finalText([...notes, "Turn in progress\nIn between: SUMMARY_OF_TURN_ONE"].join("\n\n"));
     }
     requests.push(text);
     if (last.includes("TURN_TWO_PROMPT")) return finalText("TURN_TWO_DONE");
