@@ -3772,16 +3772,36 @@ fn renderAssistantTurnBlock(
         checkpoint,
         last_line,
     );
-    const trimmed = trimAssistantBlockHead(wrapped.bytes);
-    const trimmed_head_bytes = wrapped.bytes.len - trimmed.len;
+    return finalizeAssistantTurnBlock(alloc, wrapped.bytes, wrapped.finalized_prefix_bytes);
+}
+
+fn renderAssistantTurnBlockCached(
+    alloc: Allocator,
+    cache: *assistant_wrap.AssistantWrapCache,
+    entry_id: u32,
+    text: []const u8,
+    cols: u16,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !RenderedBlock {
+    const wrapped = try cache.wrapInterruptible(alloc, entry_id, text, cols, checkpoint);
+    return finalizeAssistantTurnBlock(alloc, wrapped.bytes, wrapped.finalized_prefix_bytes);
+}
+
+fn finalizeAssistantTurnBlock(
+    alloc: Allocator,
+    wrapped_bytes: []u8,
+    finalized_prefix_bytes: usize,
+) !RenderedBlock {
+    const trimmed = trimAssistantBlockHead(wrapped_bytes);
+    const trimmed_head_bytes = wrapped_bytes.len - trimmed.len;
     var block = try normalizeOwnedRenderedBlockWithAllocation(
         alloc,
         .assistant_turn,
         trimmed,
-        wrapped.bytes,
+        wrapped_bytes,
     );
     block.assistant_finalized_prefix_bytes =
-        wrapped.finalized_prefix_bytes -| trimmed_head_bytes;
+        finalized_prefix_bytes -| trimmed_head_bytes;
     return block;
 }
 
@@ -4172,6 +4192,8 @@ fn renderedHardLineCount(bytes: []const u8) usize {
 
 const RenderedEntries = struct {
     bytes: []u8,
+    trailing_boundary_blank_rows: u16 = 0,
+    kept_line_count: usize = 0,
     target_entry_start_line: ?usize,
     target_entry_start_byte: ?usize,
     tail_start_byte: ?usize = null,
@@ -4564,12 +4586,17 @@ const RenderEntriesOptions = struct {
     tail_block_previews: ?*TailBlockPreviewState = null,
     /// When true, reads existing paused previews without mutating live state.
     read_only_tail_previews: bool = false,
+    /// Optional incremental wrap cache for a growing committed `.assistant_turn`.
+    assistant_wrap_cache: ?*assistant_wrap.AssistantWrapCache = null,
     /// Continue after this prefix instead of rendering from the first entry.
     resume_from: ?*const PreparationResume = null,
     /// Save the renderer's state before the entry at this index (or after the
     /// last entry) into `captured`.
     capture_at: ?usize = null,
     captured: ?*?PreparationResume = null,
+    /// When true, trims trailing boundary blank rows in place before
+    /// `toOwnedSlice` and reports the kept hard-line count in O(1).
+    trim_trailing_boundary: bool = false,
 
     fn resetSummaryIndices(self: RenderEntriesOptions) void {
         std.debug.assert(self.summary_entry_ids.len == self.summary_transcript_indices.len);
@@ -4672,10 +4699,14 @@ const RenderEntriesBuilder = struct {
         options: RenderEntriesOptions,
     ) !void {
         std.debug.assert(prefix.has_provenance == (options.line_provenance != null));
-        try self.out.appendSlice(alloc, prefix.bytes);
+        try self.out.ensureTotalCapacity(alloc, prefix.bytes.len +| 4096);
+        self.out.appendSliceAssumeCapacity(prefix.bytes);
         self.sequence = prefix.sequence;
         self.line_index = prefix.line_index;
-        if (options.line_provenance) |lines| try lines.appendSlice(alloc, prefix.line_provenance);
+        if (options.line_provenance) |lines| {
+            try lines.ensureTotalCapacity(alloc, prefix.line_provenance.len +| 128);
+            lines.appendSliceAssumeCapacity(prefix.line_provenance);
+        }
         if (self.record_marks) try self.marks.appendSlice(alloc, prefix.marks);
         if (options.target_entry_id) |entry_id| {
             if (prefix.mark(entry_id)) |found| self.target_entry_start_line = found.start_line;
@@ -4848,12 +4879,32 @@ const RenderEntriesBuilder = struct {
         self.sequence.observe(block.kind, false, block.stored_tail_newlines);
     }
 
-    fn finish(self: *RenderEntriesBuilder, alloc: Allocator) !RenderedEntries {
-        try self.out.appendNTimes(alloc, '\n', self.sequence.finalNewlineCount());
+    fn finish(self: *RenderEntriesBuilder, alloc: Allocator, trim_trailing_boundary: bool) !RenderedEntries {
+        const final_newlines = self.sequence.finalNewlineCount();
+        try self.out.appendNTimes(alloc, '\n', final_newlines);
+        self.line_index += final_newlines;
         self.marks.deinit(alloc);
         self.marks = .empty;
+        var trailing_boundary_blank_rows: u16 = 0;
+        var kept_line_count: usize = 0;
+        if (trim_trailing_boundary) {
+            const boundary = splitTrailingBoundaryRows(self.out.items);
+            trailing_boundary_blank_rows = boundary.blank_rows;
+            const stripped_newlines = std.mem.count(u8, self.out.items[boundary.content_len..], "\n");
+            const kept_newlines = self.line_index - stripped_newlines;
+            self.out.items.len = boundary.content_len;
+            kept_line_count = if (boundary.content_len == 0)
+                0
+            else
+                kept_newlines + @intFromBool(self.out.items[boundary.content_len - 1] != '\n');
+            if (@import("builtin").is_test) {
+                std.debug.assert(kept_line_count == renderedHardLineCount(self.out.items));
+            }
+        }
         return .{
             .bytes = try self.out.toOwnedSlice(alloc),
+            .trailing_boundary_blank_rows = trailing_boundary_blank_rows,
+            .kept_line_count = kept_line_count,
             .target_entry_start_line = self.target_entry_start_line,
             .target_entry_start_byte = self.target_entry_start_byte,
             .tail_start_byte = self.tail_start_byte,
@@ -4916,14 +4967,24 @@ fn renderEntriesInterruptible(
             try builder.appendBlock(alloc, entry, block, options, override.line_provenance, checkpoint);
             continue;
         }
-        const block = try renderEntryToBlockForPresentationInterruptible(
-            alloc,
-            entry,
-            cols,
-            styles,
-            .compact,
-            checkpoint,
-        );
+        const block = if (entry == .assistant_turn and options.assistant_wrap_cache != null)
+            try renderAssistantTurnBlockCached(
+                alloc,
+                options.assistant_wrap_cache.?,
+                entry.assistant_turn.id,
+                entry.assistant_turn.segments.text.items,
+                cols,
+                checkpoint,
+            )
+        else
+            try renderEntryToBlockForPresentationInterruptible(
+                alloc,
+                entry,
+                cols,
+                styles,
+                .compact,
+                checkpoint,
+            );
         defer block.deinit(alloc);
         if (!renderedBlockHasContent(block)) continue;
 
@@ -4932,7 +4993,7 @@ fn renderEntriesInterruptible(
     if (options.capture_at == entries.len) try builder.capture(alloc, options, entries.len);
     try appendTailEntries(&builder, alloc, options.tail, cols, styles, options, checkpoint);
 
-    return builder.finish(alloc);
+    return builder.finish(alloc, options.trim_trailing_boundary);
 }
 
 /// Draws the provisional tail with the same per-entry renderer as committed
@@ -5272,6 +5333,7 @@ pub const TranscriptPreparationOptions = struct {
     tail_preview_max_rows: ?u16 = null,
     tail_block_previews: ?*TailBlockPreviewState = null,
     read_only_tail_previews: bool = false,
+    assistant_wrap_cache: ?*assistant_wrap.AssistantWrapCache = null,
     resume_from: ?*const PreparationResume = null,
     capture_at: ?usize = null,
     captured: ?*?PreparationResume = null,
@@ -5330,43 +5392,28 @@ pub fn renderEntriesForPreparationInterruptible(
             .tail_preview_max_rows = options.tail_preview_max_rows,
             .tail_block_previews = options.tail_block_previews,
             .read_only_tail_previews = options.read_only_tail_previews,
+            .assistant_wrap_cache = options.assistant_wrap_cache,
             .resume_from = options.resume_from,
             .capture_at = options.capture_at,
             .captured = options.captured,
+            .trim_trailing_boundary = true,
         },
         checkpoint,
     );
     errdefer alloc.free(rendered.bytes);
 
-    const boundary = splitTrailingBoundaryRows(rendered.bytes);
-    const kept_line_count = renderedHardLineCount(rendered.bytes[0..boundary.content_len]);
     if (options.capture_provenance) {
-        std.debug.assert(kept_line_count <= line_provenance.items.len);
-        line_provenance.items.len = kept_line_count;
+        std.debug.assert(rendered.kept_line_count <= line_provenance.items.len);
+        line_provenance.items.len = rendered.kept_line_count;
     }
     const owned_provenance = if (options.capture_provenance)
         try line_provenance.toOwnedSlice(alloc)
     else
         &.{};
     errdefer if (owned_provenance.len > 0) alloc.free(owned_provenance);
-    if (boundary.content_len == rendered.bytes.len) {
-        return .{
-            .bytes = rendered.bytes,
-            .trailing_boundary_blank_rows = boundary.blank_rows,
-            .target_entry_start_line = rendered.target_entry_start_line,
-            .target_entry_start_byte = rendered.target_entry_start_byte,
-            .tail_start_byte = rendered.tail_start_byte,
-            .tail_emitted_kind = rendered.tail_emitted_kind,
-            .folded_summary_indices = summary_indices,
-            .line_provenance = owned_provenance,
-        };
-    }
-
-    const trimmed = try alloc.dupe(u8, rendered.bytes[0..boundary.content_len]);
-    alloc.free(rendered.bytes);
     return .{
-        .bytes = trimmed,
-        .trailing_boundary_blank_rows = boundary.blank_rows,
+        .bytes = rendered.bytes,
+        .trailing_boundary_blank_rows = rendered.trailing_boundary_blank_rows,
         .target_entry_start_line = rendered.target_entry_start_line,
         .target_entry_start_byte = rendered.target_entry_start_byte,
         .tail_start_byte = rendered.tail_start_byte,
