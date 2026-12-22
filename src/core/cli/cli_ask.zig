@@ -2950,7 +2950,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             token_pass_run.?.begin(
                 alloc,
                 cfg.provider_set.select(.gateway).credits orelse gateway_provider.unavailable_credits_provider,
-                .{ .credential = ctx.api_key, .credential_source = source, .tenant = ctx.gateway_team },
+                .{ .credential = ctx.api_key, .credential_source = source, .account_id = ctx.account_id, .tenant = ctx.gateway_team },
             );
             const nothing_chose_model = startup.model_source == .compiled_default and
                 options.model_override == null and

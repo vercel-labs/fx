@@ -4085,7 +4085,7 @@ fn startTokenPassCheck(state: *ServerState, alloc: Allocator, model_source: conf
     state.token_pass_run.?.begin(
         alloc,
         state.cfg.provider_set.select(.gateway).credits orelse gateway_provider.unavailable_credits_provider,
-        .{ .credential = api_key, .credential_source = source, .tenant = state.gateway_team },
+        .{ .credential = api_key, .credential_source = source, .account_id = state.account_id, .tenant = state.gateway_team },
     );
     if (model_source != .compiled_default or state.process_model_override) return;
     state.token_pass_start = .{};
@@ -5140,6 +5140,7 @@ fn handleAuthenticate(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Messa
     }
     // The sign-in runs in another process, so the launch's read is stale.
     supersedeStartupCredential(state);
+    if (state.credential_source == null) state.route_binding.clear();
     const prepared = prepareCredentialForProvider(state, state.provider) catch |err|
         return state.writer.writeError(alloc, msg.id, signInRequiredError(alloc, err, state.provider) orelse return err);
     // A live credential already fits the route; nothing else to take.

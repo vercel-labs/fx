@@ -406,19 +406,13 @@ fn preMaskJsonStrings(
         if (std.mem.find(u8, inner, "\\u00") != null) {
             defer _ = scratch.reset(.retain_capacity);
             const work = scratch.allocator();
-            const copy = try work.dupe(u8, inner);
-            const with_held = if (forms.len > 0)
-                try maskHeldFormsAcrossUnicodeEscapes(work, copy, forms, true)
-            else
-                copy;
-            const masked = try maskContextualStagedUnicode(work, with_held, true);
-            if (!std.mem.eql(u8, masked, inner)) {
-                if (!isValidJsonStringInner(masked)) {
-                    out.deinit(wiped);
-                    return .invalid;
-                }
+            const union_plain = (try preMaskJsonStringUnion(work, inner, forms)) orelse {
+                out.deinit(wiped);
+                return .invalid;
+            };
+            if (union_plain) |plain_masked| {
                 try out.appendSlice(wiped, raw[copied..inner_start]);
-                try out.appendSlice(wiped, masked);
+                try appendJsonEscaped(wiped, &out, plain_masked);
                 copied = j;
                 changed = true;
             }
@@ -433,31 +427,288 @@ fn preMaskJsonStrings(
     return .{ .masked = try out.toOwnedSlice(wiped) };
 }
 
-/// Whether `bytes` can appear verbatim inside JSON string quotes without
-/// introducing an unescaped quote, control byte, or malformed escape sequence.
-fn isValidJsonStringInner(bytes: []const u8) bool {
-    var i: usize = 0;
-    while (i < bytes.len) {
-        const b = bytes[i];
-        if (b == '"' or b < 0x20) return false;
-        if (b == '\\') {
-            if (i + 1 >= bytes.len) return false;
-            switch (bytes[i + 1]) {
-                '"', '\\', '/', 'b', 'f', 'n', 'r', 't' => i += 2,
-                'u' => {
-                    if (i + 6 > bytes.len) return false;
-                    for (bytes[i + 2 .. i + 6]) |digit| {
-                        if (hexValue(digit) == null) return false;
-                    }
-                    i += 6;
-                },
-                else => return false,
-            }
+const RedactMark = enum(u2) { none, redacted, redacted_url };
+
+const DecodedJsonString = struct {
+    plain: []u8,
+    raw_to_plain_start: []u32,
+    raw_to_plain_end: []u32,
+};
+
+fn parseHex4(slice: []const u8) ?u16 {
+    const a: u16 = hexValue(slice[0]) orelse return null;
+    const b: u16 = hexValue(slice[1]) orelse return null;
+    const c: u16 = hexValue(slice[2]) orelse return null;
+    const d: u16 = hexValue(slice[3]) orelse return null;
+    return (a << 12) | (b << 8) | (c << 4) | d;
+}
+
+fn decodeJsonStringMapped(work: Allocator, inner: []const u8) Allocator.Error!?DecodedJsonString {
+    const plain = try work.alloc(u8, inner.len);
+    const starts = try work.alloc(u32, inner.len);
+    const ends = try work.alloc(u32, inner.len);
+    var r: usize = 0;
+    var p: usize = 0;
+    while (r < inner.len) {
+        const b = inner[r];
+        if (b < 0x20 or b == '"') return null;
+        if (b != '\\') {
+            const p0: u32 = @intCast(p);
+            plain[p] = b;
+            p += 1;
+            starts[r] = p0;
+            ends[r] = @intCast(p);
+            r += 1;
             continue;
         }
-        i += 1;
+        if (r + 1 >= inner.len) return null;
+        const r0 = r;
+        const p0: u32 = @intCast(p);
+        switch (inner[r + 1]) {
+            '"', '\\', '/', 'b', 'f', 'n', 'r', 't' => |esc| {
+                plain[p] = switch (esc) {
+                    '"' => '"',
+                    '\\' => '\\',
+                    '/' => '/',
+                    'b' => 0x08,
+                    'f' => 0x0c,
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    else => unreachable,
+                };
+                p += 1;
+                r += 2;
+            },
+            'u' => {
+                if (r + 6 > inner.len) return null;
+                const unit0 = parseHex4(inner[r + 2 .. r + 6]) orelse return null;
+                var cp: u21 = unit0;
+                r += 6;
+                if (unit0 >= 0xD800 and unit0 <= 0xDBFF) {
+                    if (r + 6 > inner.len or inner[r] != '\\' or inner[r + 1] != 'u') return null;
+                    const unit1 = parseHex4(inner[r + 2 .. r + 6]) orelse return null;
+                    if (unit1 < 0xDC00 or unit1 > 0xDFFF) return null;
+                    cp = 0x10000 + (@as(u21, unit0 - 0xD800) << 10) + @as(u21, unit1 - 0xDC00);
+                    r += 6;
+                } else if (unit0 >= 0xDC00 and unit0 <= 0xDFFF) {
+                    return null;
+                }
+                const encoded = std.unicode.utf8Encode(cp, plain[p..]) catch return null;
+                p += encoded;
+            },
+            else => return null,
+        }
+        const p1: u32 = @intCast(p);
+        @memset(starts[r0..r], p0);
+        @memset(ends[r0..r], p1);
+    }
+    return .{
+        .plain = plain[0..p],
+        .raw_to_plain_start = starts,
+        .raw_to_plain_end = ends,
+    };
+}
+
+fn buildNonQuoteStage(
+    work: Allocator,
+    src: []const u8,
+    src_starts: []const u32,
+    src_ends: []const u32,
+    decode_space: bool,
+) Allocator.Error!?struct { text: []u8, starts: []u32, ends: []u32 } {
+    if (std.mem.find(u8, src, "\\u00") == null) return null;
+    const text = try work.alloc(u8, src.len);
+    const starts = try work.alloc(u32, src.len);
+    const ends = try work.alloc(u32, src.len);
+    var r: usize = 0;
+    var w: usize = 0;
+    const min_byte: u8 = if (decode_space) 0x20 else 0x21;
+    while (r < src.len) {
+        if (src[r] == '\\' and r + 1 < src.len and src[r + 1] != 'u') {
+            text[w] = src[r];
+            starts[w] = src_starts[r];
+            ends[w] = src_ends[r];
+            text[w + 1] = src[r + 1];
+            starts[w + 1] = src_starts[r + 1];
+            ends[w + 1] = src_ends[r + 1];
+            w += 2;
+            r += 2;
+            continue;
+        }
+        if (r + 6 <= src.len and src[r] == '\\' and src[r + 1] == 'u' and src[r + 2] == '0' and src[r + 3] == '0') {
+            if (hexValue(src[r + 4])) |hi| if (hexValue(src[r + 5])) |lo| {
+                const decoded: u8 = (hi << 4) | lo;
+                if (decoded >= min_byte and decoded <= 0x7e and
+                    decoded != '\'' and decoded != '"' and decoded != '`' and decoded != '\\')
+                {
+                    text[w] = decoded;
+                    starts[w] = src_starts[r];
+                    ends[w] = src_ends[r + 5];
+                    w += 1;
+                    r += 6;
+                    continue;
+                }
+            };
+        }
+        text[w] = src[r];
+        starts[w] = src_starts[r];
+        ends[w] = src_ends[r];
+        w += 1;
+        r += 1;
+    }
+    if (w == src.len) return null;
+    return .{ .text = text[0..w], .starts = starts[0..w], .ends = ends[0..w] };
+}
+
+fn markRange(marks: []RedactMark, start: usize, end: usize, kind: RedactMark) void {
+    const lo = @min(start, marks.len);
+    const hi = @min(end, marks.len);
+    for (marks[lo..hi]) |*slot| {
+        if (slot.* == .none or kind == .redacted) slot.* = kind;
+    }
+}
+
+fn nextMarkerPos(slice: []const u8) ?usize {
+    const a = std.mem.find(u8, slice, "[redacted URL]");
+    const b = std.mem.find(u8, slice, "[redacted]");
+    if (a != null and b != null) return @min(a.?, b.?);
+    return a orelse b;
+}
+
+fn mergeMaskedDiff(
+    src: []const u8,
+    masked: []const u8,
+    starts: ?[]const u32,
+    ends: ?[]const u32,
+    marks: []RedactMark,
+) bool {
+    if (std.mem.eql(u8, src, masked)) return false;
+    var s_i: usize = 0;
+    var m_i: usize = 0;
+    while (m_i < masked.len) {
+        if (s_i < src.len and src[s_i] == masked[m_i]) {
+            s_i += 1;
+            m_i += 1;
+            continue;
+        }
+        const marker: ?struct { len: usize, kind: RedactMark } = if (std.mem.startsWith(u8, masked[m_i..], "[redacted URL]"))
+            .{ .len = "[redacted URL]".len, .kind = .redacted_url }
+        else if (std.mem.startsWith(u8, masked[m_i..], "[redacted]"))
+            .{ .len = "[redacted]".len, .kind = .redacted }
+        else
+            null;
+        if (marker) |mk| {
+            m_i += mk.len;
+            const anchor_len = nextMarkerPos(masked[m_i..]) orelse (masked.len - m_i);
+            const anchor = masked[m_i .. m_i + anchor_len];
+            const next_s = if (anchor.len == 0)
+                src.len
+            else if (m_i + anchor.len == masked.len)
+                if (std.mem.findLast(u8, src[s_i..], anchor)) |off| s_i + off else src.len
+            else if (std.mem.find(u8, src[s_i..], anchor)) |off|
+                s_i + off
+            else
+                src.len;
+            if (starts != null and ends != null) {
+                for (s_i..next_s) |k| markRange(marks, starts.?[k], ends.?[k], mk.kind);
+            } else {
+                markRange(marks, s_i, next_s, mk.kind);
+            }
+            s_i = next_s;
+            continue;
+        }
+        if (masked.len == src.len and s_i < src.len) {
+            if (starts != null and ends != null) {
+                markRange(marks, starts.?[s_i], ends.?[s_i], .redacted);
+            } else {
+                markRange(marks, s_i, s_i + 1, .redacted);
+            }
+            s_i += 1;
+            m_i += 1;
+            continue;
+        }
+        // Unrecognized non-marker diff: fail closed over the remaining tail.
+        const from = if (starts != null and s_i < src.len) starts.?[s_i] else s_i;
+        markRange(marks, from, marks.len, .redacted);
+        break;
     }
     return true;
+}
+
+/// Evaluates contextual masking independently across four views of `inner`
+/// (raw JSON inner, non-quote non-space decoded, non-quote decoded, and full
+/// RFC 8259 decoded) and takes the byte-wise union of redacted spans in decoded
+/// space so an earlier pre-mask pass can never break quote or backslash-escape
+/// boundaries for a later pass (e.g. `token=\u0022A B\u0022` or
+/// `password: \"A\u005c\"B\"`), while still blocking `\u0027`/`\u0022` split
+/// quotes and escaped prefixes. Returns `null` on invalid JSON string syntax,
+/// `null` inner option when unchanged, or the masked decoded bytes.
+fn preMaskJsonStringUnion(work: Allocator, inner: []const u8, forms: []const []const u8) Allocator.Error!??[]u8 {
+    const decoded = (try decodeJsonStringMapped(work, inner)) orelse return null;
+    const copy = try work.dupe(u8, inner);
+    const with_held = if (forms.len > 0)
+        try maskHeldFormsAcrossUnicodeEscapes(work, copy, forms, true)
+    else
+        copy;
+    const marks = try work.alloc(RedactMark, decoded.plain.len);
+    @memset(marks, .none);
+    var any = false;
+    if (with_held.len == inner.len) {
+        for (inner, with_held, 0..) |orig_b, held_b, k| {
+            if (orig_b != held_b) {
+                markRange(marks, decoded.raw_to_plain_start[k], decoded.raw_to_plain_end[k], .redacted);
+                any = true;
+            }
+        }
+    }
+    const raw_masked = try text_utils.maskSecretsCutShort(work, try url_reader.hideUrlsWithKeyHosts(work, with_held));
+    any = mergeMaskedDiff(with_held, raw_masked, decoded.raw_to_plain_start, decoded.raw_to_plain_end, marks) or any;
+
+    if (try buildNonQuoteStage(work, with_held, decoded.raw_to_plain_start, decoded.raw_to_plain_end, false)) |ns| {
+        const ns_masked = try text_utils.maskSecretsCutShort(work, try url_reader.hideUrlsWithKeyHosts(work, ns.text));
+        any = mergeMaskedDiff(ns.text, ns_masked, ns.starts, ns.ends, marks) or any;
+    }
+    if (try buildNonQuoteStage(work, with_held, decoded.raw_to_plain_start, decoded.raw_to_plain_end, true)) |ws| {
+        const ws_masked = try text_utils.maskSecretsCutShort(work, try url_reader.hideUrlsWithKeyHosts(work, ws.text));
+        any = mergeMaskedDiff(ws.text, ws_masked, ws.starts, ws.ends, marks) or any;
+    }
+    const plain_masked = try text_utils.maskSecretsCutShort(work, try url_reader.hideUrlsWithKeyHosts(work, decoded.plain));
+    any = mergeMaskedDiff(decoded.plain, plain_masked, null, null, marks) or any;
+
+    if (!any) return @as(?[]u8, null);
+    var out: std.ArrayList(u8) = .empty;
+    var p: usize = 0;
+    while (p < decoded.plain.len) {
+        if (marks[p] == .none) {
+            try out.append(work, decoded.plain[p]);
+            p += 1;
+            continue;
+        }
+        var kind = marks[p];
+        while (p < decoded.plain.len and marks[p] != .none) : (p += 1) {
+            if (marks[p] == .redacted) kind = .redacted;
+        }
+        try out.appendSlice(work, if (kind == .redacted_url) "[redacted URL]" else "[redacted]");
+    }
+    return @as(?[]u8, try out.toOwnedSlice(work));
+}
+
+fn appendJsonEscaped(alloc: Allocator, out: *std.ArrayList(u8), bytes: []const u8) Allocator.Error!void {
+    const hex = "0123456789abcdef";
+    for (bytes) |b| {
+        switch (b) {
+            '"' => try out.appendSlice(alloc, "\\\""),
+            '\\' => try out.appendSlice(alloc, "\\\\"),
+            0x08 => try out.appendSlice(alloc, "\\b"),
+            0x0c => try out.appendSlice(alloc, "\\f"),
+            '\n' => try out.appendSlice(alloc, "\\n"),
+            '\r' => try out.appendSlice(alloc, "\\r"),
+            '\t' => try out.appendSlice(alloc, "\\t"),
+            0x00...0x07, 0x0b, 0x0e...0x1f => try out.appendSlice(alloc, &.{ '\\', 'u', '0', '0', hex[b >> 4], hex[b & 0xf] }),
+            else => try out.append(alloc, b),
+        }
+    }
 }
 
 fn maskHeldFormsAcrossUnicodeEscapes(
@@ -4728,6 +4979,12 @@ test "redact_error_detail masks escaped contextual prefix alongside escaped inne
         "{\"error\":{\"message\":\"password\\u003a 'alpha\\u0027omega'\"}}",
         "{\"error\":{\"message\":\"\\u0070assword\\u003a\\u0020'alpha\\u0027omega'\"}}",
         "{\"error\":{\"message\":\"\\u0070assword: alpha\\u0020omega\"}}",
+        "{\"error\":{\"message\":\"token=\\u0022alpha omega\\u0022\"}}",
+        "{\"error\":{\"message\":\"password=\\u0027alpha omega\\u0027\"}}",
+        "{\"error\":{\"message\":\"secret=\\u0022alpha omega\\u0022\"}}",
+        "{\"error\":{\"message\":\"api_key=\\u0027alpha omega\\u0027\"}}",
+        "{\"error\":{\"message\":\"password: \\\"alpha\\u005c\\\"omega\\\"\"}}",
+        "{\"error\":{\"message\":\"password: 'alpha\\u0027beta' token=\\u0022gamma omega\\u0022\"}}",
     };
     for (cases) |raw| {
         const redacted = try redact_error_detail(alloc, raw, &.{});

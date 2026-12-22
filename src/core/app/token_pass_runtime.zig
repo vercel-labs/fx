@@ -78,6 +78,7 @@ pub fn Runtime(comptime App: type) type {
             const input: gateway_provider.CreditsLookupInput = .{
                 .credential = credential.api_key,
                 .credential_source = credential.source,
+                .account_id = credential.account orelse app.auth.accountId(),
                 .tenant = credential.gateway_team,
             };
             _ = state.lookup.start(gatewayCredits(app), input, null, 0) catch |err| {

@@ -1234,8 +1234,11 @@ fn isHexDigest64(bytes: []const u8) bool {
 
 fn isV2EndedMarkerPresent(fx_dir: std.Io.Dir) bool {
     const marker = readEndedMarker(fx_dir) orelse return false;
-    const raw = marker.slice();
-    return std.mem.eql(u8, raw, v2_ended_marker) or std.mem.endsWith(u8, raw, "\n" ++ v2_ended_marker);
+    var lines = std.mem.splitScalar(u8, marker.slice(), '\n');
+    while (lines.next()) |line| {
+        if (std.mem.eql(u8, std.mem.trim(u8, line, " \t\r"), "v2")) return true;
+    }
+    return false;
 }
 
 /// Whether a retired v2 fx login wrote the v2 ended marker in the existing
@@ -1261,7 +1264,11 @@ fn isOldRecordEnded(session: Session) bool {
     defer fx_dir.close();
     const marker = readEndedMarker(fx_dir.dir) orelse return false;
     const expected = oldRecordDigest(session);
-    return std.mem.eql(u8, firstEndedMarkerLine(marker.slice()), &expected);
+    var lines = std.mem.splitScalar(u8, marker.slice(), '\n');
+    while (lines.next()) |line| {
+        if (std.mem.eql(u8, std.mem.trim(u8, line, " \t\r"), &expected)) return true;
+    }
+    return false;
 }
 
 /// Whether the old record holds a login of `key`, by its team id or the slug
