@@ -1985,7 +1985,7 @@ pub fn Handlers(comptime App: type) type {
         /// (`app_host_calls.zig`), and the tick says whether the clipboard
         /// took it (`collectCopyFacts`). A test app with no jobs copies in
         /// place.
-        fn copyReply(app: *App, text: []const u8) !void {
+        pub fn copyReply(app: *App, text: []const u8) !void {
             if (comptime @hasField(App, "host_calls")) {
                 var call = try app_host_calls.CopyText.init(app.clipboard(), text);
                 app.host_calls.copy.begin(app.alloc, call) catch |err| {
@@ -2040,9 +2040,7 @@ pub fn Handlers(comptime App: type) type {
             if (target.len == 0 or std.mem.eql(u8, target, "all")) return copyReply(app, replies[0]);
             const targets = try copy_targets.collect(app.alloc, replies);
             defer copy_targets.free(app.alloc, targets);
-            for (targets) |candidate| {
-                if (std.mem.eql(u8, candidate.name, target)) return copyReply(app, candidate.text);
-            }
+            if (copy_targets.findNamed(targets, target)) |text| return copyReply(app, text);
             try status_note.showOn(app, .{
                 .topic = "clipboard",
                 .tone = .@"error",

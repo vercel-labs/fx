@@ -9,17 +9,21 @@ const command_lex = @import("../shell_command/command_lex.zig");
 pub const Target = struct {
     name: []const u8,
     text: []const u8,
+    preview: []const u8 = "",
 };
 
 const max_name_len = 48;
 // Reserve one extra byte for a trailing underscore removed after truncation.
 const suffix_group_len = max_name_len - 1 - 20 - 1;
 
+const Kind = enum { all, code, cmd, paragraph, table, quote, list, heading, footnote, definition, thematic_break };
+
 const Names = struct {
     used: collections.StringArrayMap(void) = .empty,
     next_suffix: collections.StringArrayMap(usize) = .empty,
     /// The most targets to keep; `collect` sets `max_targets`.
     limit: usize = std.math.maxInt(usize),
+    picker_paragraph_count: ?usize = null,
 };
 
 /// The caller owns the returned slice, names, and text until `free`.
@@ -28,18 +32,28 @@ const Names = struct {
 /// At most `max_targets` targets come back, the newest reply's first.
 /// Unclosed fences run to the end of their container. Tables require pipe rows.
 pub fn collect(alloc: std.mem.Allocator, replies: []const []const u8) ![]Target {
+    return collectWith(alloc, replies, .{ .limit = max_targets });
+}
+
+/// Display rows share the legacy parser and row order but do not retain clipboard bytes.
+pub fn collectPickerRows(alloc: std.mem.Allocator, reply: []const u8) ![]Target {
+    return collectWith(alloc, &.{reply}, .{ .limit = max_targets, .picker_paragraph_count = 0 });
+}
+
+fn collectWith(alloc: std.mem.Allocator, replies: []const []const u8, options: Names) ![]Target {
     var targets: std.ArrayList(Target) = .empty;
     errdefer {
         for (targets.items) |target| {
             alloc.free(target.name);
             alloc.free(target.text);
+            alloc.free(target.preview);
         }
         targets.deinit(alloc);
     }
-    var names: Names = .{ .limit = max_targets };
+    var names = options;
     defer names.used.deinit(alloc);
     defer names.next_suffix.deinit(alloc);
-    try add(alloc, &targets, &names, "all", "", if (replies.len == 0) "" else replies[0]);
+    try add(alloc, &targets, &names, .all, "", if (replies.len == 0) "" else replies[0]);
 
     for (replies) |reply| try scan(alloc, &targets, &names, reply, 0);
     if (targets.items.len == max_targets) debug_trace.logf("input", "copy targets reached cap={d}; later blocks are not offered", .{max_targets});
@@ -81,7 +95,7 @@ fn scan(alloc: std.mem.Allocator, targets: *std.ArrayList(Target), names: *Names
             pos = code_end;
             const code = try deindent(alloc, reply[start..code_end], 0, true);
             defer alloc.free(code);
-            try add(alloc, targets, names, "code", label, code);
+            try add(alloc, targets, names, .code, label, code);
             continue;
         }
         if (block.parseFootnoteDefinition(line)) |footnote| {
@@ -90,7 +104,7 @@ fn scan(alloc: std.mem.Allocator, targets: *std.ArrayList(Target), names: *Names
                 if (block.footnoteContinuationBody(nextLine(reply, &next)) == null) break;
                 pos = next;
             }
-            if (depth == 0) try add(alloc, targets, names, "footnote", footnote.label, reply[start..pos]);
+            if (depth == 0) try add(alloc, targets, names, .footnote, footnote.label, reply[start..pos]);
             if (depth < max_nesting) {
                 const inner = try unwrapFootnote(alloc, reply[start..pos]);
                 defer alloc.free(inner);
@@ -131,7 +145,7 @@ fn scan(alloc: std.mem.Allocator, targets: *std.ArrayList(Target), names: *Names
                 }
                 pos = next;
             }
-            if (depth == 0) try add(alloc, targets, names, "quote", label, reply[start..pos]);
+            if (depth == 0) try add(alloc, targets, names, .quote, label, reply[start..pos]);
             if (depth < max_nesting) {
                 const inner = try unwrapQuote(alloc, reply[start..pos]);
                 defer alloc.free(inner);
@@ -142,11 +156,11 @@ fn scan(alloc: std.mem.Allocator, targets: *std.ArrayList(Target), names: *Names
         if (block.isPipeLine(line) and !listOwnsPipe(line, reply, pos)) {
             const pipe = pipeBlock(reply, line, pos);
             pos = pipe.end;
-            if (pipe.is_table or depth == 0) try add(alloc, targets, names, if (pipe.is_table) "table" else "paragraph", line, reply[start..pos]);
+            if (pipe.is_table or depth == 0) try add(alloc, targets, names, if (pipe.is_table) .table else .paragraph, line, reply[start..pos]);
             continue;
         }
         if (block.isHorizontalRule(line)) {
-            if (depth == 0) try add(alloc, targets, names, "thematic_break", "", reply[start..pos]);
+            if (depth == 0) try add(alloc, targets, names, .thematic_break, "", reply[start..pos]);
             continue;
         }
         if (list_item) |content| {
@@ -199,7 +213,7 @@ fn scan(alloc: std.mem.Allocator, targets: *std.ArrayList(Target), names: *Names
                 }
                 pos = next;
             }
-            try add(alloc, targets, names, "list", content, reply[start..pos]);
+            try add(alloc, targets, names, .list, content, reply[start..pos]);
             if (depth < max_nesting) {
                 const inner = try unwrapList(alloc, reply[start..pos], base_indent);
                 defer alloc.free(inner);
@@ -208,7 +222,7 @@ fn scan(alloc: std.mem.Allocator, targets: *std.ArrayList(Target), names: *Names
             continue;
         }
         if (block.parseHeader(line)) |header| {
-            try add(alloc, targets, names, "heading", header.content, reply[start..pos]);
+            try add(alloc, targets, names, .heading, header.content, reply[start..pos]);
             continue;
         }
         if (pos < reply.len and block.isSetextCandidate(line)) {
@@ -216,7 +230,7 @@ fn scan(alloc: std.mem.Allocator, targets: *std.ArrayList(Target), names: *Names
             const next_line = nextLine(reply, &after_next);
             if (block.parseSetextUnderline(next_line) != null) {
                 pos = after_next;
-                try add(alloc, targets, names, "heading", line, reply[start..pos]);
+                try add(alloc, targets, names, .heading, line, reply[start..pos]);
                 continue;
             }
             if (block.definitionMarkerBody(next_line) != null) {
@@ -227,7 +241,7 @@ fn scan(alloc: std.mem.Allocator, targets: *std.ArrayList(Target), names: *Names
                     if (block.isPipeLine(definition) or block.definitionMarkerBody(definition) == null) break;
                     pos = next;
                 }
-                if (depth == 0) try add(alloc, targets, names, "definition", line, reply[start..pos]);
+                if (depth == 0) try add(alloc, targets, names, .definition, line, reply[start..pos]);
                 continue;
             }
         }
@@ -237,7 +251,7 @@ fn scan(alloc: std.mem.Allocator, targets: *std.ArrayList(Target), names: *Names
             if (text_util.isBlankMarkdownLine(paragraph_line) or startsBlock(paragraph_line, reply, next)) break;
             pos = next;
         }
-        if (depth == 0) try add(alloc, targets, names, "paragraph", line, reply[start..pos]);
+        if (depth == 0) try add(alloc, targets, names, .paragraph, line, reply[start..pos]);
     }
 }
 
@@ -245,8 +259,35 @@ pub fn free(alloc: std.mem.Allocator, targets: []Target) void {
     for (targets) |target| {
         alloc.free(target.name);
         alloc.free(target.text);
+        alloc.free(target.preview);
     }
     alloc.free(targets);
+}
+
+/// Returns a borrowed payload for a typed name or an unambiguous legacy prefix.
+pub fn findNamed(targets: []const Target, name: []const u8) ?[]const u8 {
+    var prefix: ?[]const u8 = null;
+    var ambiguous = false;
+    for (targets) |target| {
+        if (std.ascii.eqlIgnoreCase(target.name, name)) return target.text;
+        if (std.mem.eql(u8, target.name, "all") or !std.ascii.startsWithIgnoreCase(target.name, name)) continue;
+        ambiguous = ambiguous or prefix != null;
+        prefix = target.text;
+    }
+    return if (ambiguous) null else prefix;
+}
+
+test "copy target names prefer exact matches to unique legacy prefixes" {
+    const targets: []const Target = &.{
+        .{ .name = "all", .text = "reply" },
+        .{ .name = "cmd_g_don_t", .text = "command" },
+        .{ .name = "code_another", .text = "another" },
+        .{ .name = "code_a", .text = "exact" },
+    };
+    try std.testing.expectEqualStrings("command", findNamed(targets, "cmd_g").?);
+    try std.testing.expectEqualStrings("exact", findNamed(targets, "CODE_A").?);
+    try std.testing.expectEqual(@as(?[]const u8, null), findNamed(targets, "code_"));
+    try std.testing.expectEqual(@as(?[]const u8, null), findNamed(targets, "a"));
 }
 
 const QuoteState = struct {
@@ -345,23 +386,26 @@ fn firstCodeLine(content: []const u8, shell: bool) []const u8 {
 }
 
 fn addCode(alloc: std.mem.Allocator, targets: *std.ArrayList(Target), names: *Names, language: []const u8, content: []const u8) !void {
+    if (names.picker_paragraph_count != null) {
+        return addPickerRow(alloc, targets, names, .code, firstCodeLine(content, false), content, language);
+    }
     const shell = isShellLanguage(language);
     const first_line = firstCodeLine(content, shell);
     // A block is a prompted transcript only when its first command shows the
     // prompt, so a later `$ ` line, such as one inside a heredoc, is just text.
     const prompted = promptCommand(first_line) != null;
     if (!shell and !(prompted and language.len == 0)) {
-        try add(alloc, targets, names, "code", if (first_line.len == 0) language else first_line, content);
+        try add(alloc, targets, names, .code, if (first_line.len == 0) language else first_line, content);
         return;
     }
     if (!prompted) {
-        try add(alloc, targets, names, "cmd", if (first_line.len == 0) language else first_line, content);
+        try add(alloc, targets, names, .cmd, if (first_line.len == 0) language else first_line, content);
         return;
     }
     const commands = try promptedCommands(alloc, content);
     defer alloc.free(commands);
     const label = firstCodeLine(commands, true);
-    try add(alloc, targets, names, "cmd", if (label.len == 0) language else label, commands);
+    try add(alloc, targets, names, .cmd, if (label.len == 0) language else label, commands);
 }
 
 /// The text after a `$ ` prompt, or null when the line has no prompt. Both the
@@ -686,12 +730,89 @@ const ShellCommand = struct {
     }
 };
 
+const max_preview_bytes = 256;
+
+fn previewPrefix(text: []const u8, limit: usize) []const u8 {
+    var end = @min(text.len, limit);
+    while (end > 0 and end < text.len and text[end] & 0xc0 == 0x80) end -= 1;
+    return text[0..end];
+}
+
+fn appendPreview(out: *std.Io.Writer, text: []const u8) !void {
+    try out.writeAll(previewPrefix(text, out.buffer.len - out.end));
+}
+
+fn appendTableCells(out: *std.Io.Writer, line: []const u8) !void {
+    const text = firstContent(line);
+    var start: usize = 0;
+    var seen = false;
+    for (text, 0..) |byte, i| {
+        if (out.end == out.buffer.len) return;
+        if (byte != '|' or text_util.isEscapedPunctuationAt(text, i)) continue;
+        if (i > 0) {
+            if (seen) try appendPreview(out, ", ");
+            try appendPreview(out, firstContent(text[start..i]));
+            seen = true;
+        }
+        start = i + 1;
+    }
+    if (start < text.len) {
+        if (seen) try appendPreview(out, ", ");
+        try appendPreview(out, firstContent(text[start..]));
+    }
+}
+
+fn addPickerRow(alloc: std.mem.Allocator, targets: *std.ArrayList(Target), names: *Names, kind: Kind, content: []const u8, text: []const u8, language: []const u8) !void {
+    if (targets.items.len >= names.limit) return;
+    var number_buf: [32]u8 = undefined;
+    const label = switch (kind) {
+        .all => "Entire reply",
+        .code, .cmd => "Code block",
+        .paragraph => label: {
+            names.picker_paragraph_count.? += 1;
+            break :label try std.fmt.bufPrint(&number_buf, "Paragraph {d}", .{names.picker_paragraph_count.?});
+        },
+        .table => "Table",
+        .quote => "Quote",
+        .list => "List",
+        .heading => "Heading",
+        .footnote => "Footnote",
+        .definition => "Definition",
+        .thematic_break => "Thematic break",
+    };
+
+    var buf: [max_preview_bytes]u8 = undefined;
+    var preview = std.Io.Writer.fixed(&buf);
+    if (kind == .table) {
+        var pos: usize = 0;
+        try appendTableCells(&preview, nextLine(text, &pos));
+        _ = nextLine(text, &pos);
+        if (pos < text.len) {
+            try appendPreview(&preview, " / ");
+            try appendTableCells(&preview, nextLine(text, &pos));
+        }
+    } else {
+        if (language.len > 0) {
+            try appendPreview(&preview, previewPrefix(language, 32));
+            if (content.len > 0) try appendPreview(&preview, ": ");
+        }
+        try appendPreview(&preview, firstContent(content));
+    }
+    const owned_label = try alloc.dupe(u8, label);
+    errdefer alloc.free(owned_label);
+    const owned_preview = try alloc.dupe(u8, preview.buffered());
+    errdefer alloc.free(owned_preview);
+    try targets.append(alloc, .{ .name = owned_label, .text = "", .preview = owned_preview });
+}
+
 // Only ASCII letters and digits enter labels; source control bytes cannot reach the terminal.
-fn add(alloc: std.mem.Allocator, targets: *std.ArrayList(Target), names: *Names, kind: []const u8, content: []const u8, text: []const u8) !void {
+fn add(alloc: std.mem.Allocator, targets: *std.ArrayList(Target), names: *Names, kind: Kind, content: []const u8, text: []const u8) !void {
+    if (names.picker_paragraph_count != null) return addPickerRow(alloc, targets, names, kind, content, text, "");
     if (targets.items.len >= names.limit) return;
     var buf: [max_name_len]u8 = undefined;
-    @memcpy(buf[0..kind.len], kind);
-    var len = kind.len;
+    const kind_name = @tagName(kind);
+    @memcpy(buf[0..kind_name.len], kind_name);
+    var len = kind_name.len;
     var words: usize = 0;
     var in_word = false;
     for (content) |byte| {
@@ -2116,8 +2237,8 @@ test "truncated names share a collision counter" {
     for (0..1000) |i| {
         content[40] = digits[i / digits.len];
         content[41] = digits[i % digits.len];
-        try add(alloc, &targets, &names, "quote", &content, "");
-        try add(alloc, &targets, &names, "quote", &content, "");
+        try add(alloc, &targets, &names, .quote, &content, "");
+        try add(alloc, &targets, &names, .quote, &content, "");
     }
     try std.testing.expectEqual(@as(usize, 2000), targets.items.len);
     const group = targets.items[0].name[0..suffix_group_len];
@@ -2146,6 +2267,28 @@ test "names are bounded safe and collision suffixes do not shadow content" {
 }
 
 const max_fuzz_bytes = 4096;
+
+test "copy picker previews describe blocks without keeping their payloads" {
+    const alloc = std.testing.allocator;
+    const reply = "First paragraph.\nMore text.\n\nSecond paragraph.\n\n" ++
+        "```sh\n$ echo hello\nhello\n```\n\n" ++
+        "| A | B |\n| - | - |\n| 1 | 2 |\n| 3 | 4 |\n";
+    const rows = try collectPickerRows(alloc, reply);
+    defer free(alloc, rows);
+    const labels = [_][]const u8{ "Entire reply", "Paragraph 1", "Paragraph 2", "Code block", "Table" };
+    const previews = [_][]const u8{ "", "First paragraph.", "Second paragraph.", "sh: $ echo hello", "A, B / 1, 2" };
+    try std.testing.expectEqual(labels.len, rows.len);
+    for (rows, labels, previews) |row, label, preview| {
+        try std.testing.expectEqualStrings(label, row.name);
+        try std.testing.expectEqualStrings(preview, row.preview);
+        try std.testing.expectEqualStrings("", row.text);
+    }
+    const targets = try collect(alloc, &.{reply});
+    defer free(alloc, targets);
+    try std.testing.expectEqualStrings(reply, targets[0].text);
+    try std.testing.expectEqualStrings("echo hello\n", targets[3].text);
+    try std.testing.expectEqualStrings("| A | B |\n| - | - |\n| 1 | 2 |\n| 3 | 4 |\n", targets[4].text);
+}
 
 test "copy targets keep safe unique names and bounded text for fuzzed replies" {
     try std.testing.fuzz({}, fuzzCollect, .{
@@ -2176,7 +2319,16 @@ fn fuzzCollect(_: void, smith: *std.testing.Smith) !void {
     var count: usize = 0;
     var parts = std.mem.splitScalar(u8, input[0..len], 0);
     while (count < replies.len) : (count += 1) replies[count] = parts.next() orelse break;
-    try expectTargetProperties(std.testing.allocator, replies[0..count]);
+    const alloc = std.testing.allocator;
+    try expectTargetProperties(alloc, replies[0..count]);
+    if (count > 0) {
+        const rows = try collectPickerRows(alloc, replies[0]);
+        defer free(alloc, rows);
+        const targets = try collect(alloc, replies[0..1]);
+        defer free(alloc, targets);
+        try std.testing.expectEqual(targets.len, rows.len);
+        for (rows) |row| try std.testing.expect(row.preview.len <= max_preview_bytes);
+    }
 }
 
 /// `all` comes first with the newest reply's bytes. Every name is 1 to 48

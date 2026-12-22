@@ -981,15 +981,23 @@ pub fn Runtime(comptime App: type) type {
             }
 
             var copy_picker_failed = false;
-            if (copy_query) |query| {
-                picker_items = input_completion_runtime.CompletionRuntime(App).copyPickerCompletions(app, agent) catch |err| blk: {
+            var copy_previews: []const []const u8 = &.{};
+            var copy_visible = false;
+            if (copy_query != null) {
+                const completion = input_completion_runtime.CompletionRuntime(App);
+                const rows = completion.copyPickerCompletions(app, agent) catch |err| blk: {
                     debug_trace.logf("input", "copy picker failed err={s}", .{@errorName(err)});
                     copy_picker_failed = true;
                     break :blk &.{};
                 };
-                picker_index = input_completion_runtime.CompletionRuntime(App).copyPickerIndex(app, picker_items);
-                picker_window_start = input_completion_runtime.CompletionRuntime(App).copyPickerWindowStart(app, picker_items.len, picker_index);
-                picker_anchor = query.token_start;
+                copy_visible = completion.hasCopyQuery(app);
+                if (copy_visible) {
+                    const picker = &app.input_runtime.picker;
+                    picker_items = rows;
+                    copy_previews = picker.copy_completion_previews.items[0..rows.len];
+                    picker_index = if (picker.copy_sections.targetAt(picker.draft.copy_completion_index)) |target| target.row else 0;
+                    picker_window_start = picker.draft.copy_completion_window_start;
+                }
             }
 
             const provider_query = if (model_query == null and copy_query == null)
@@ -1172,8 +1180,9 @@ pub fn Runtime(comptime App: type) type {
                 .ctrl_c_pending = app.input_runtime.gestures.ctrlCExitArmed(),
                 .shimmer_pos = shimmer_pos,
                 .now_ms = now_ms,
-                .model_query_active = copy_query != null or (model_query != null and !effort_command_without_levels),
-                .copy_query_active = copy_query != null,
+                .model_query_active = copy_visible or (model_query != null and !effort_command_without_levels),
+                .copy_query_active = copy_visible,
+                .copy_picker_previews = copy_previews,
                 .model_picker_stage = model_picker_stage,
                 .model_completions_loading = if (model_query != null and model_picker_stage == .model) app.isModelCacheLoading() else false,
                 .model_completions_failed = copy_picker_failed or (copy_query != null and app.input_runtime.picker.draft.copy_snapshot_stale) or (if (model_query != null and model_picker_stage == .model) app.isModelCacheFailed() else false),

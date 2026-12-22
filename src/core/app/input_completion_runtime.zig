@@ -520,11 +520,9 @@ pub fn CompletionRuntime(comptime App: type) type {
                 if (try routeForkMenuMove(app, agent, delta)) return true;
             }
             if (hasCopyQuery(app)) {
-                const labels = try copyPickerCompletions(app, agent);
-                app.input_runtime.picker.draft.copy_completion_index = copyPickerIndex(app, labels);
-                app.input_runtime.picker.draft.copy_completion_window_start = copyPickerWindowStart(app, labels.len, app.input_runtime.picker.draft.copy_completion_index);
-                app.input_runtime.picker.draft.copy_completion_moved = true;
-                navigatePickerOptions(&app.input_runtime.picker.draft.copy_completion_index, &app.input_runtime.picker.draft.copy_completion_window_start, labels.len, delta, try listPickerVisibleRows(app, agent));
+                const rows = try copyPickerCompletions(app, agent);
+                const picker = &app.input_runtime.picker;
+                moveCopySelection(picker, rows.len, delta, try listPickerVisibleRows(app, agent));
                 return true;
             }
             if (hasFileQuery(app)) {
@@ -821,7 +819,14 @@ pub fn CompletionRuntime(comptime App: type) type {
         }
 
         pub fn hasCopyQuery(app: *App) bool {
-            return app.input_runtime.picker.activeCopyPickerQuery(&app.input_runtime.edit_state) != null;
+            const picker = &app.input_runtime.picker;
+            const query = picker.activeCopyPickerQuery(&app.input_runtime.edit_state) orelse return false;
+            const argument = copyArgument(query);
+            return argument.len == 0 or (!std.mem.eql(u8, argument, "all") and picker.draft.copy_snapshot_stale);
+        }
+
+        pub fn copyArgument(query: picker_state.ModelPickerQuery) []const u8 {
+            return std.mem.trim(u8, query.query, " \t\r\n");
         }
 
         fn copyReplies(agent: *AppAgent, buffer: [][]const u8) []const []const u8 {
@@ -838,78 +843,107 @@ pub fn CompletionRuntime(comptime App: type) type {
             return !picker.reconcileCopySnapshot(@intFromPtr(agent), copyReplies(agent, &buffer));
         }
 
-        /// Labels borrow picker storage until the next call or picker deinit.
+        /// Labels and previews borrow picker storage until the next rebuild or deinit.
         pub fn copyPickerCompletions(app: *App, agent: *AppAgent) ![]const []const u8 {
-            const query = app.input_runtime.picker.activeCopyPickerQuery(&app.input_runtime.edit_state) orelse return &.{};
+            const picker = &app.input_runtime.picker;
+            const query = picker.activeCopyPickerQuery(&app.input_runtime.edit_state) orelse return &.{};
+            const argument = copyArgument(query);
+            if (std.mem.eql(u8, argument, "all")) return &.{};
             var replies: [picker_state.max_copy_replies][]const u8 = undefined;
             const found = copyReplies(agent, &replies);
-            if (!app.input_runtime.picker.reconcileCopySnapshot(@intFromPtr(agent), found)) return &.{};
-            const picker = &app.input_runtime.picker;
-            if (!picker.copy_completion_cached) {
-                const targets = try copy_targets.collect(app.alloc, found);
-                defer copy_targets.free(app.alloc, targets);
-                return storeCopyPickerLabels(app, targets, query.query);
-            }
-            return filterCopyPickerLabels(picker, query.query);
+            if (!picker.reconcileCopySnapshot(@intFromPtr(agent), found)) return &.{};
+            if (argument.len != 0 or found.len == 0) return &.{};
+            if (!picker.copy_completion_cached) try storeCopyPickerLabels(app, found);
+            return picker.copy_completion_labels.items;
         }
 
-        fn storeCopyPickerLabels(app: *App, targets: []const copy_targets.Target, query: []const u8) ![]const []const u8 {
-            const picker = &app.input_runtime.picker;
-            picker.copy_completion_cached = false;
-            picker.copy_completion_storage.clearRetainingCapacity();
-            picker.copy_completion_all_labels.clearRetainingCapacity();
-            picker.copy_completion_labels.clearRetainingCapacity();
+        fn storeCopyPickerLabels(app: *App, replies: []const []const u8) !void {
+            var sections: picker_state.CopySections = .{};
+            var parsed: [picker_state.max_copy_replies][]copy_targets.Target = undefined;
+            var parsed_count: usize = 0;
+            defer for (parsed[0..parsed_count]) |items| copy_targets.free(app.alloc, items);
             var bytes: usize = 0;
-            for (targets) |target| bytes += target.name.len;
-            try picker.copy_completion_storage.ensureTotalCapacity(app.alloc, bytes);
-            try picker.copy_completion_all_labels.ensureTotalCapacity(app.alloc, targets.len);
-            try picker.copy_completion_labels.resize(app.alloc, targets.len);
-            for (targets) |target| {
-                const start = picker.copy_completion_storage.items.len;
-                picker.copy_completion_storage.appendSliceAssumeCapacity(target.name);
-                picker.copy_completion_all_labels.appendAssumeCapacity(picker.copy_completion_storage.items[start..]);
+            for (replies, 0..) |reply, i| {
+                const items = try copy_targets.collectPickerRows(app.alloc, reply);
+                parsed[i] = items;
+                parsed_count += 1;
+                sections.item_counts[i] = items.len;
+                for (items) |item| bytes += item.name.len + item.preview.len;
             }
-            picker.copy_completion_cached = true;
-            return filterCopyPickerLabels(picker, query);
-        }
 
-        fn filterCopyPickerLabels(picker: *picker_state.State, query: []const u8) []const []const u8 {
-            const labels = picker.copy_completion_labels.items;
-            const matching_count = picker_state.filterCompletionLabels(query, picker.copy_completion_all_labels.items, labels);
-            return labels[0..matching_count];
-        }
-
-        pub fn copyPickerIndex(app: *App, labels: []const []const u8) usize {
-            if (labels.len == 0) return 0;
             const picker = &app.input_runtime.picker;
-            if (!picker.draft.copy_completion_moved) {
-                const query = picker.activeCopyPickerQuery(&app.input_runtime.edit_state).?;
-                const text = std.mem.trim(u8, query.query, " \t");
-                for (labels, 0..) |label, i| {
-                    if (std.ascii.eqlIgnoreCase(text, label)) return i;
+            picker.copy_completion_storage.clearRetainingCapacity();
+            try picker.copy_completion_storage.ensureTotalCapacity(app.alloc, bytes);
+            const rows = sections.itemCount() + (replies.len -| 1);
+            try picker.copy_completion_labels.resize(app.alloc, rows);
+            try picker.copy_completion_previews.resize(app.alloc, rows);
+            var row: usize = 0;
+            for (parsed[0..replies.len], 0..) |items, reply_index| {
+                if (reply_index != 0) {
+                    picker.copy_completion_labels.items[row] = "";
+                    picker.copy_completion_previews.items[row] = "";
+                    row += 1;
+                }
+                for (items, 0..) |item, piece| {
+                    if (piece == 0) {
+                        picker.copy_completion_labels.items[row] = picker_presentation.copy_reply_headers[reply_index];
+                        picker.copy_completion_previews.items[row] = "";
+                        row += 1;
+                        continue;
+                    }
+                    const start = picker.copy_completion_storage.items.len;
+                    picker.copy_completion_storage.appendSliceAssumeCapacity(item.name);
+                    const preview_start = picker.copy_completion_storage.items.len;
+                    picker.copy_completion_storage.appendSliceAssumeCapacity(item.preview);
+                    picker.copy_completion_labels.items[row] = picker.copy_completion_storage.items[start..preview_start];
+                    picker.copy_completion_previews.items[row] = picker.copy_completion_storage.items[preview_start..];
+                    row += 1;
                 }
             }
-            return picker.draft.copy_completion_index % labels.len;
+            picker.copy_sections = sections;
+            picker.copy_completion_cached = true;
         }
 
-        pub fn copyPickerWindowStart(app: *App, count: usize, index: usize) usize {
-            if (!app.input_runtime.picker.draft.copy_completion_moved) {
-                return list_window.updateEdgeStart(0, count, index, list_window.default_max_picker_rows);
+        fn moveCopySelection(picker: *picker_state.State, rows: usize, delta: i32, visible_rows: u16) void {
+            if (rows == 0 or delta == 0) return;
+            const draft = &picker.draft;
+            const count = picker.copy_sections.itemCount();
+            const current = picker.copy_sections.targetAt(draft.copy_completion_index) orelse return;
+            const next: usize = @intCast(std.math.clamp(@as(i64, @intCast(draft.copy_completion_index)) + delta, 0, @as(i64, @intCast(count - 1))));
+            const target = picker.copy_sections.targetAt(next) orelse return;
+            const start = list_window.updateEdgeStart(draft.copy_completion_window_start, rows, current.row, visible_rows);
+            draft.copy_completion_index = next;
+            draft.copy_completion_window_start = list_window.updateEdgeStart(start, rows, target.row, visible_rows);
+            draft.copy_completion_moved = true;
+        }
+
+        pub fn submitCopyPicker(app: *App, agent: *AppAgent) !enum { passed, stale, copied } {
+            if (!hasCopyQuery(app)) return .passed;
+            const rows = try copyPickerCompletions(app, agent);
+            const picker = &app.input_runtime.picker;
+            if (picker.draft.copy_snapshot_stale) {
+                app.shell.render_requests.request(.footer);
+                return .stale;
             }
-            return app.input_runtime.picker.draft.copy_completion_window_start;
-        }
-
-        pub fn autocompleteCopyPickerSelection(app: *App, agent: *AppAgent) !bool {
-            const labels = try copyPickerCompletions(app, agent);
-            if (labels.len == 0) return false;
-            const name = labels[copyPickerIndex(app, labels)];
-            const text = try app.alloc.print("/copy {s}", .{name});
-            defer app.alloc.free(text);
-            const snapshot_count = app.input_runtime.picker.draft.copy_snapshot_count;
-            try app.input_runtime.textReplacementState().replace(app.alloc, text);
-            app.input_runtime.picker.draft.copy_snapshot_count = snapshot_count;
-            app.shell.render_requests.request(.footer);
-            return true;
+            if (rows.len == 0) return .passed;
+            const target = picker.copy_sections.targetAt(picker.draft.copy_completion_index) orelse return .stale;
+            var buffer: [picker_state.max_copy_replies][]const u8 = undefined;
+            const found = copyReplies(agent, &buffer);
+            if (target.reply >= found.len) return .stale;
+            const reply = found[target.reply];
+            if (target.piece == 0) {
+                try app_commands.Handlers(App).copyReply(app, reply);
+            } else {
+                const targets = try copy_targets.collect(app.alloc, &.{reply});
+                defer copy_targets.free(app.alloc, targets);
+                if (target.piece >= targets.len) {
+                    picker.draft.copy_snapshot_stale = true;
+                    app.shell.render_requests.request(.footer);
+                    return .stale;
+                }
+                try app_commands.Handlers(App).copyReply(app, targets[target.piece].text);
+            }
+            return .copied;
         }
 
         pub fn hasModelQuery(app: *App) bool {
@@ -2243,7 +2277,7 @@ test "copy picker keeps no copy of the replies it lists" {
     const rt = CompletionRuntime(TestApp);
     try app.input_runtime.edit_state.setText(app.alloc, "/copy ");
     const labels = try rt.copyPickerCompletions(&app, &app.main_agent);
-    try std.testing.expectEqual(@as(usize, 4), labels.len);
+    try std.testing.expectEqual(@as(usize, 8), labels.len);
     try std.testing.expect(live.live < 4096);
 
     // A changed reply is still seen after the picker is built.
@@ -2272,17 +2306,12 @@ test "copy picker caches labels until the snapshot resets" {
     const initial = try rt.copyPickerCompletions(&app, &app.main_agent);
     try std.testing.expectEqual(@as(usize, 3), initial.len);
 
-    // A redraw and query filtering must not parse or allocate again.
+    // A redraw must not parse or allocate again.
     var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
     app.alloc = failing.allocator();
-    try app.input_runtime.edit_state.setText(alloc, "/copy cmd_echo");
-    const filtered = try rt.copyPickerCompletions(&app, &app.main_agent);
-    try std.testing.expectEqual(@as(usize, 1), filtered.len);
-    try std.testing.expectEqualStrings("cmd_echo_hello", filtered[0]);
-    try app.input_runtime.edit_state.setText(alloc, "/copy ");
     const restored = try rt.copyPickerCompletions(&app, &app.main_agent);
     try std.testing.expectEqual(@as(usize, 3), restored.len);
-    try std.testing.expectEqualStrings("all", restored[0]);
+    try std.testing.expectEqualStrings("Message 1 entire reply", restored[0]);
 
     app.input_runtime.picker.resetActiveCompletionIndex();
     try std.testing.expectError(error.OutOfMemory, rt.copyPickerCompletions(&app, &app.main_agent));
@@ -2291,10 +2320,11 @@ test "copy picker caches labels until the snapshot resets" {
     app.input_runtime.picker.resetActiveCompletionIndex();
     const changed = try rt.copyPickerCompletions(&app, &app.main_agent);
     try std.testing.expectEqual(@as(usize, 2), changed.len);
-    try std.testing.expectEqualStrings("code_replacement", changed[1]);
+    try std.testing.expectEqualStrings("Code block", changed[1]);
+    try std.testing.expectEqualStrings("replacement", app.input_runtime.picker.copy_completion_previews.items[1]);
 }
 
-test "copy picker lists and filters the selected agent replies" {
+test "copy picker selects message headers, skips gaps, and stops at the ends" {
     const TestSession = struct {
         replies: []const []const u8,
         pub fn copyReplies(self: *const @This(), out: [][]const u8) []const []const u8 {
@@ -2306,63 +2336,45 @@ test "copy picker lists and filters the selected agent replies" {
         alloc: std.mem.Allocator,
         input_runtime: core_input_runtime.Runtime = .{},
         main_agent: struct { session: TestSession },
-        shell: struct { render_requests: render_request.RenderRequestState = .{} } = .{},
     };
-    const replies = [_][]const u8{
-        "```\nnew\n```\n| h |\n| - |\n| v |\n",
-        "```\nold\n```\n",
-    };
+    const replies = [_][]const u8{ "new reply", "old reply" };
     var app: TestApp = .{ .alloc = std.testing.allocator, .main_agent = .{ .session = .{ .replies = &replies } } };
     defer app.input_runtime.deinit(app.alloc);
     const rt = CompletionRuntime(TestApp);
-    const targets = try copy_targets.collect(app.alloc, &replies);
-    defer copy_targets.free(app.alloc, targets);
-    try std.testing.expect(targets.len > 1);
+    const picker = &app.input_runtime.picker;
     try app.input_runtime.edit_state.setText(app.alloc, "/copy ");
-    var labels = try rt.copyPickerCompletions(&app, &app.main_agent);
-    try std.testing.expectEqual(targets.len, labels.len);
-    for (targets, labels) |target, label| try std.testing.expectEqualStrings(target.name, label);
-    const filtered = try app.alloc.print("/copy {s}", .{targets[1].name});
-    defer app.alloc.free(filtered);
-    try app.input_runtime.edit_state.setText(app.alloc, filtered);
-    labels = try rt.copyPickerCompletions(&app, &app.main_agent);
-    try std.testing.expect(labels.len > 0);
-    try std.testing.expectEqualStrings(targets[1].name, labels[0]);
+    const rows = try rt.copyPickerCompletions(&app, &app.main_agent);
+    const expected = [_][]const u8{ "Message 1 entire reply", "Paragraph 1", "", "Message 2 entire reply", "Paragraph 1" };
+    try std.testing.expectEqual(expected.len, rows.len);
+    for (rows, expected) |actual, want| try std.testing.expectEqualStrings(want, actual);
+    try std.testing.expectEqualStrings("new reply", picker.copy_completion_previews.items[1]);
+    try std.testing.expectEqualStrings("old reply", picker.copy_completion_previews.items[4]);
+    for ([_]picker_state.CopySections.RowKind{ .message, .piece, .gap, .message, .piece }, 0..) |kind, row| {
+        try std.testing.expectEqual(kind, picker.copy_sections.rowKind(row));
+    }
+
+    try std.testing.expectEqual(@as(usize, 0), picker.copy_sections.targetAt(picker.draft.copy_completion_index).?.row);
+    for ([_]i32{ -1, 1, 1, 1, 1, -1, -1 }, [_]usize{ 0, 1, 3, 4, 4, 3, 1 }) |delta, visual_row| {
+        rt.moveCopySelection(picker, rows.len, delta, 3);
+        const target = picker.copy_sections.targetAt(picker.draft.copy_completion_index).?;
+        try std.testing.expectEqual(visual_row, target.row);
+        const start = picker.draft.copy_completion_window_start;
+        try std.testing.expect(target.row >= start and target.row < start + 3);
+    }
+
     var other_agent = app.main_agent;
     try std.testing.expect(rt.copyPickerStale(&app, &other_agent));
     other_agent.session.replies = &.{};
-    try app.input_runtime.edit_state.setText(app.alloc, "/copy ");
-    app.input_runtime.picker.resetActiveCompletionIndex();
-    labels = try rt.copyPickerCompletions(&app, &other_agent);
-    try std.testing.expectEqual(@as(usize, 1), labels.len);
-    try std.testing.expectEqualStrings("all", labels[0]);
-    app.input_runtime.picker.resetActiveCompletionIndex();
-    labels = try rt.copyPickerCompletions(&app, &app.main_agent);
-    try std.testing.expectEqual(targets.len, labels.len);
-    try app.input_runtime.edit_state.setText(app.alloc, "/copy target");
-    const ambiguous = [_][]const u8{ "target_long", "target" };
-    try std.testing.expectEqual(@as(usize, 1), rt.copyPickerIndex(&app, &ambiguous));
-    app.input_runtime.picker.draft.copy_completion_moved = true;
-    try std.testing.expectEqual(@as(usize, 0), rt.copyPickerIndex(&app, &ambiguous));
-    const many: [100]copy_targets.Target = @splat(.{ .name = "quote_once_upon_a_very_long_time", .text = "" });
-    labels = try rt.storeCopyPickerLabels(&app, &many, "");
-    try std.testing.expectEqual(many.len, labels.len);
-    try std.testing.expectEqualStrings(many[99].name, labels[99]);
-
-    // A new reply can assign the selected duplicate's suffix to different text.
-    app.input_runtime.picker.resetInlinePickerEpisode();
-    app.main_agent.session.replies = &.{ "```\nsame\nnew\n```", "```\nsame\nold\n```", "```\nsame\nfirst\n```" };
-    try app.input_runtime.edit_state.setText(app.alloc, "/copy code_same_2");
-    labels = try rt.copyPickerCompletions(&app, &app.main_agent);
-    try std.testing.expectEqualStrings("code_same_2", labels[0]);
-    try std.testing.expect(try rt.autocompleteCopyPickerSelection(&app, &app.main_agent));
-    try std.testing.expect(app.input_runtime.picker.draft.copy_snapshot_count != null);
-    app.main_agent.session.replies = &.{ "```\nsame\nalt\n```", "```\nsame\nnew\n```", "```\nsame\nold\n```" };
-    try std.testing.expect(rt.copyPickerStale(&app, &app.main_agent));
-    try std.testing.expect(!try rt.autocompleteCopyPickerSelection(&app, &app.main_agent));
-    try std.testing.expectEqualStrings("/copy code_same_2", app.input_runtime.edit_state.input.items);
-    app.input_runtime.picker.resetActiveCompletionIndex();
-    try std.testing.expect(!(rt.copyPickerStale(&app, &app.main_agent)));
+    picker.resetActiveCompletionIndex();
+    try std.testing.expectEqual(@as(usize, 0), (try rt.copyPickerCompletions(&app, &other_agent)).len);
+    rt.moveCopySelection(picker, 0, 1, 3);
+    try std.testing.expectEqual(@as(usize, 0), picker.draft.copy_completion_index);
+    picker.resetActiveCompletionIndex();
+    other_agent.session.replies = replies[0..1];
+    const single = try rt.copyPickerCompletions(&app, &other_agent);
+    try std.testing.expectEqual(@as(usize, 2), single.len);
+    rt.moveCopySelection(picker, single.len, -1, 1);
+    try std.testing.expectEqual(@as(usize, 0), picker.copy_sections.targetAt(picker.draft.copy_completion_index).?.row);
 }
 
 const FilePickerTestApp = struct {

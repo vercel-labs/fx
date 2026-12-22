@@ -46,6 +46,42 @@ pub const model_picker_speed_options = [_][]const u8{ "normal", "fast", "ultrafa
 /// `/copy` and its picker read at most this many of the newest replies.
 pub const max_copy_replies = 3;
 
+pub const CopySections = struct {
+    item_counts: [max_copy_replies]usize = @splat(0),
+
+    pub const Target = struct { reply: usize, piece: usize, row: usize };
+    pub const RowKind = enum { message, piece, gap };
+
+    pub fn itemCount(self: CopySections) usize {
+        var count: usize = 0;
+        for (self.item_counts) |items| count += items;
+        return count;
+    }
+
+    pub fn targetAt(self: CopySections, index: usize) ?Target {
+        var remaining = index;
+        var row: usize = 0;
+        for (self.item_counts, 0..) |count, reply| {
+            if (count == 0) break;
+            if (remaining < count) return .{ .reply = reply, .piece = remaining, .row = row + remaining };
+            remaining -= count;
+            row += count + 1;
+        }
+        return null;
+    }
+
+    pub fn rowKind(self: CopySections, row: usize) RowKind {
+        var start: usize = 0;
+        for (self.item_counts) |count| {
+            if (count == 0 or row < start) return .gap;
+            if (row == start) return .message;
+            if (row < start + count) return .piece;
+            start += count + 1;
+        }
+        return .gap;
+    }
+};
+
 /// The composer text that opens the effort column for the current model.
 pub const effort_prefix = "/effort ";
 /// The composer text that opens the `/model` columns.
@@ -250,10 +286,10 @@ pub const DraftLists = struct {
 pub const State = struct {
     /// The lists of the draft the composer shows.
     draft: DraftLists = .{},
-    /// Labels built from the replies `draft` is bound to, for the `/copy`
-    /// list, until the binding changes.
+    /// Labels and previews for the current snapshot, including display-only rows.
+    copy_sections: CopySections = .{},
     copy_completion_storage: std.ArrayList(u8) = .empty,
-    copy_completion_all_labels: std.ArrayList([]const u8) = .empty,
+    copy_completion_previews: std.ArrayList([]const u8) = .empty,
     copy_completion_labels: std.ArrayList([]const u8) = .empty,
     copy_completion_cached: bool = false,
     /// The person opened the masked key field from the `/provider` picker,
@@ -280,7 +316,7 @@ pub const State = struct {
     pub fn deinit(self: *State, alloc: Allocator) void {
         self.draft.deinit(alloc);
         self.copy_completion_storage.deinit(alloc);
-        self.copy_completion_all_labels.deinit(alloc);
+        self.copy_completion_previews.deinit(alloc);
         self.copy_completion_labels.deinit(alloc);
         const state_info = @typeInfo(State).@"struct";
         inline for (state_info.field_names, state_info.field_types, state_info.field_attrs) |field_name, field_type, field_attrs| {
@@ -316,12 +352,16 @@ pub const State = struct {
         self.draft.slash_completion_index = 0;
         self.draft.slash_completion_window_start = 0;
         self.draft.slash_completion_moved = false;
+        self.resetCopyRow();
+        self.draft.copy_snapshot_count = null;
+        self.draft.copy_snapshot_stale = false;
+    }
+
+    fn resetCopyRow(self: *State) void {
         self.draft.copy_completion_index = 0;
         self.draft.copy_completion_window_start = 0;
         self.draft.copy_completion_moved = false;
         self.copy_completion_cached = false;
-        self.draft.copy_snapshot_count = null;
-        self.draft.copy_snapshot_stale = false;
     }
 
     /// Recalled text shows no picker list until the person edits it.
@@ -477,10 +517,7 @@ pub const State = struct {
     /// The composer text changed, so whichever column is open no longer has a
     /// trustworthy highlighted row.
     pub fn resetActiveCompletionIndex(self: *State) void {
-        self.draft.copy_completion_index = 0;
-        self.draft.copy_completion_window_start = 0;
-        self.draft.copy_completion_moved = false;
-        self.copy_completion_cached = false;
+        self.resetCopyRow();
         self.draft.copy_snapshot_count = null;
         self.draft.copy_snapshot_stale = false;
         self.resetActiveModelPickerIndex();

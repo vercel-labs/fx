@@ -514,7 +514,12 @@ fn buildFooterSurfaceProjection(
         ctx.provider_picker_completions
     else
         &.{};
-    const picker_annotations: []const []const u8 = if (show_provider_query) ctx.provider_picker_annotations else &.{};
+    const picker_annotations: []const []const u8 = if (show_model_query and ctx.copy_query_active)
+        ctx.copy_picker_previews
+    else if (show_provider_query)
+        ctx.provider_picker_annotations
+    else
+        &.{};
     const picker_detail_lines: []const []const u8 = if (show_provider_query) ctx.provider_picker_detail_lines else &.{};
     const file_picker_items: []const file_index.SearchResult = if (show_file_query) ctx.file_completions else &.{};
     const picker_selection_index: usize = if (show_skills_query)
@@ -764,6 +769,8 @@ fn buildFooterSurfaceProjection(
         layout.row_count
     else if (show_file_query)
         picker_presentation.filePickerReservedRows(shell.layout.rows, geometry.input_extra, banner_rows)
+    else if (picker_kind == .copy_stage)
+        @intCast(@min(list_picker_rows, @max(picker_items.len, 1)))
     else if (show_picker)
         list_picker_rows
     else
@@ -809,7 +816,7 @@ fn buildFooterSurfaceProjection(
         .slash_completion_count = geometry.slash_completion_count,
         .slash_menu_layout = slash_menu_layout,
         .prepared_slash_menu = prepared_slash_menu,
-        .picker_start_col = geometry.picker_start_col,
+        .picker_start_col = if (picker_kind == .copy_stage) 1 else geometry.picker_start_col,
         .file_approval_active = file_request != null,
         .transcript_viewer_active = viewer_active,
         .allocated_rows = allocated_rows,

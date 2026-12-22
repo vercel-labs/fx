@@ -2649,8 +2649,6 @@ pub fn Runtime(comptime App: type) type {
                         try completion_rt.openCurrentModelPicker(app);
                     } else if (picker_state.isBareEffortCommandAtCursor(&app.input_runtime.edit_state)) {
                         try completion_rt.openCurrentEffortPicker(app);
-                    } else if (completion_rt.hasCopyQuery(app)) {
-                        _ = try completion_rt.autocompleteCopyPickerSelection(app, agent);
                     } else if (completion_rt.hasFileQuery(app)) {
                         if ((try completion_rt.autocompleteFilePickerSelection(app, agent, max_input_len)) == .limit_exceeded) {
                             try input_limit_feedback.report(App, app, .composer, 1);
@@ -2763,21 +2761,18 @@ pub fn Runtime(comptime App: type) type {
                     if (comptime runtime_profile.allows(App, .durable_sessions)) {
                         if (try submitForkMenuSelection(app, agent, null, max_input_len)) return;
                     }
+                    switch (try completion_rt.submitCopyPicker(app, agent)) {
+                        .passed => {},
+                        .stale => return,
+                        .copied => return submit_rt.finishCopyPicker(app, agent, max_prompt_history),
+                    }
                     if (app.input_runtime.picker.rawCopyPickerQuery(&app.input_runtime.edit_state)) |query| {
-                        const picker = &app.input_runtime.picker;
-                        const picker_open = completion_rt.hasCopyQuery(app);
-                        // A typed name, or a row moved to in the open picker, names a target of
-                        // the picker's replies. A bare /copy after a dismissed picker names none,
-                        // and neither do spaces after it, as the router trims them.
-                        const names_target = std.mem.trim(u8, query.query, " \t").len > 0 or (picker_open and picker.draft.copy_completion_moved);
-                        if (names_target and completion_rt.copyPickerStale(app, agent)) {
+                        const argument = completion_rt.copyArgument(query);
+                        if (argument.len != 0 and !std.mem.eql(u8, argument, "all") and completion_rt.copyPickerStale(app, agent)) {
                             debug_trace.logf("input", "copy submit refused reason=replies_changed", .{});
-                            picker.revealStaleCopyPicker(&app.input_runtime.edit_state);
+                            app.input_runtime.picker.revealStaleCopyPicker(&app.input_runtime.edit_state);
                             app.shell.render_requests.request(.footer);
                             return;
-                        }
-                        if (picker_open and names_target) {
-                            _ = try completion_rt.autocompleteCopyPickerSelection(app, agent);
                         }
                     }
                     if (try completion_rt.submitFilePickerOnEnter(app, agent, max_input_len)) |result| {
@@ -4931,6 +4926,7 @@ pub fn Runtime(comptime App: type) type {
                 app.shell.render_requests.request(.footer);
                 return true;
             }
+            if (completion_rt.hasCopyQuery(app)) return true;
             if (delta < 0 and forkMenuActive(agent)) {
                 debug_trace.logf("input", "{s} ignored reason=fork_menu_active", .{tabKeyName(delta)});
                 return true;
