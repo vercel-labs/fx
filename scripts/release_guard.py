@@ -68,11 +68,26 @@ _ELF_MACHINES = {
 _MACHO_MAGIC_64_LE = 0xFEEDFACF
 _MACHO_EXECUTE = 2
 _MACHO_LC_SEGMENT_64 = 0x19
+_MACHO_LC_CODE_SIGNATURE = 0x1D
 _MACHO_CPUTYPES = {
     "aarch64-macos": 0x0100000C,  # CPU_TYPE_ARM64
     "x86_64-macos": 0x01000007,   # CPU_TYPE_X86_64
 }
+_CSMAGIC_EMBEDDED_SIGNATURE = 0xFADE0CC0
+_CSMAGIC_CODEDIRECTORY = 0xFADE0C02
+_CSMAGIC_BLOBWRAPPER = 0xFADE0B01
+_CSSLOT_CODEDIRECTORY = 0x00000000
+_CSSLOT_ALTERNATE_CODEDIRECTORIES_START = 0x00001000
+_CSSLOT_ALTERNATE_CODEDIRECTORIES_END = 0x00001005
+_CSSLOT_SIGNATURESLOT = 0x00010000
+_CS_ADHOC = 0x00000002
+_CS_RUNTIME = 0x00010000
 _PROFILE_SECTION_PREFIXES = ("__llvm_prf_", ".llvm_prf_")
+_PROFILE_SECTION_PREFIXES_BYTES = tuple(prefix.encode("ascii") for prefix in _PROFILE_SECTION_PREFIXES)
+
+
+def _is_exact_int(value: object, expected: int) -> bool:
+    return type(value) is int and value == expected
 
 
 class ReleaseGuardError(RuntimeError):
@@ -159,6 +174,13 @@ def _check_elf64(data: bytes, expected_machine: int, target: str, label: str) ->
     e_shoff = struct.unpack_from("<Q", data, 40)[0]
     e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", data, 58)
     if e_shnum == 0 or e_shoff == 0:
+        found = [
+            prefix.decode("ascii")
+            for prefix in _PROFILE_SECTION_PREFIXES_BYTES
+            if prefix in data
+        ]
+        if found:
+            return [f"{label}: sectionless ELF contains LLVM profile markers: {', '.join(found)}"]
         return []
     if e_shentsize < 64 or e_shstrndx >= e_shnum:
         return [f"{label}: invalid ELF section header table"]
@@ -224,6 +246,137 @@ def _check_macho64(data: bytes, expected_cputype: int, target: str, label: str) 
     return []
 
 
+def check_macos_developer_id_signature(data: bytes, target: str, label: str) -> list[str]:
+    """Require an embedded Developer ID + hardened runtime Mach-O code signature."""
+    if target not in _MACHO_CPUTYPES:
+        return [f"{label}: unsupported macOS target {target!r}"]
+    if len(data) < 32:
+        return [f"{label}: expected 64-bit Mach-O executable for {target}"]
+    magic, cputype, _cpusubtype, filetype, ncmds, sizeofcmds, _flags, _reserved = struct.unpack_from("<IIIIIIII", data, 0)
+    if magic != _MACHO_MAGIC_64_LE:
+        return [f"{label}: expected thin 64-bit Mach-O executable for {target} (magic=0x{magic:08x})"]
+    if cputype != _MACHO_CPUTYPES[target]:
+        return [f"{label}: Mach-O cputype 0x{cputype:08x} does not match {target} (0x{_MACHO_CPUTYPES[target]:08x})"]
+    if filetype != _MACHO_EXECUTE:
+        return [f"{label}: Mach-O filetype {filetype} is not MH_EXECUTE"]
+    if 32 + sizeofcmds > len(data):
+        return [f"{label}: truncated Mach-O load commands"]
+
+    offset = 32
+    end = 32 + sizeofcmds
+    code_sig_cmds: list[tuple[int, int]] = []
+    for _ in range(ncmds):
+        if offset + 8 > end:
+            return [f"{label}: truncated Mach-O load command header"]
+        cmd, cmdsize = struct.unpack_from("<II", data, offset)
+        if cmdsize < 8 or offset + cmdsize > end:
+            return [f"{label}: invalid Mach-O load command size {cmdsize}"]
+        if cmd == _MACHO_LC_CODE_SIGNATURE:
+            if cmdsize < 16:
+                return [f"{label}: invalid LC_CODE_SIGNATURE load command size {cmdsize}"]
+            dataoff, datasize = struct.unpack_from("<II", data, offset + 8)
+            code_sig_cmds.append((dataoff, datasize))
+        offset += cmdsize
+
+    if not code_sig_cmds:
+        return [f"{label}: missing LC_CODE_SIGNATURE load command (macOS binary is unsigned)"]
+    if len(code_sig_cmds) != 1:
+        return [f"{label}: expected one LC_CODE_SIGNATURE load command, found {len(code_sig_cmds)}"]
+
+    dataoff, datasize = code_sig_cmds[0]
+    if dataoff < 32 or datasize < 12 or dataoff + datasize > len(data):
+        return [
+            f"{label}: LC_CODE_SIGNATURE data range [{dataoff}, {dataoff + datasize}) "
+            f"is out of bounds for {len(data)} B binary"
+        ]
+
+    sb_magic, sb_len, sb_count = struct.unpack_from(">III", data, dataoff)
+    if sb_magic != _CSMAGIC_EMBEDDED_SIGNATURE:
+        return [
+            f"{label}: invalid Mach-O code signature SuperBlob magic 0x{sb_magic:08x} "
+            f"(expected 0x{_CSMAGIC_EMBEDDED_SIGNATURE:08x})"
+        ]
+    if sb_len < 12 or sb_len > datasize:
+        return [
+            f"{label}: Mach-O code signature SuperBlob length {sb_len} "
+            f"is out of bounds for datasize {datasize}"
+        ]
+    index_end = 12 + sb_count * 8
+    if index_end > sb_len:
+        return [
+            f"{label}: Mach-O code signature SuperBlob index table ({sb_count} entries) "
+            f"exceeds SuperBlob length {sb_len}"
+        ]
+
+    found_primary_cd = False
+    found_cms = False
+    errors: list[str] = []
+    for idx in range(sb_count):
+        slot_type, slot_offset = struct.unpack_from(">II", data, dataoff + 12 + idx * 8)
+        if slot_offset < index_end or slot_offset + 8 > sb_len:
+            errors.append(
+                f"{label}: code signature slot 0x{slot_type:x} offset {slot_offset} "
+                f"is out of bounds for SuperBlob length {sb_len}"
+            )
+            continue
+        blob_magic, blob_len = struct.unpack_from(">II", data, dataoff + slot_offset)
+        if blob_len < 8 or slot_offset + blob_len > sb_len:
+            errors.append(
+                f"{label}: code signature slot 0x{slot_type:x} length {blob_len} "
+                f"is out of bounds for SuperBlob length {sb_len}"
+            )
+            continue
+
+        if (
+            slot_type == _CSSLOT_CODEDIRECTORY
+            or _CSSLOT_ALTERNATE_CODEDIRECTORIES_START <= slot_type < _CSSLOT_ALTERNATE_CODEDIRECTORIES_END
+        ):
+            if slot_type == _CSSLOT_CODEDIRECTORY:
+                if found_primary_cd:
+                    errors.append(f"{label}: duplicate primary CodeDirectory slot")
+                found_primary_cd = True
+            if blob_magic != _CSMAGIC_CODEDIRECTORY:
+                errors.append(
+                    f"{label}: CodeDirectory slot 0x{slot_type:x} has magic 0x{blob_magic:08x}, "
+                    f"expected 0x{_CSMAGIC_CODEDIRECTORY:08x}"
+                )
+                continue
+            if blob_len < 16:
+                errors.append(f"{label}: CodeDirectory slot 0x{slot_type:x} is truncated ({blob_len} B)")
+                continue
+            _cd_version, cd_flags = struct.unpack_from(">II", data, dataoff + slot_offset + 8)
+            if cd_flags & _CS_ADHOC:
+                errors.append(
+                    f"{label}: macOS binary is ad-hoc signed "
+                    f"(CodeDirectory flags=0x{cd_flags:x}, CS_ADHOC set)"
+                )
+            if (cd_flags & _CS_RUNTIME) == 0:
+                errors.append(
+                    f"{label}: macOS binary lacks hardened runtime "
+                    f"(CodeDirectory flags=0x{cd_flags:x}, CS_RUNTIME clear)"
+                )
+        elif slot_type == _CSSLOT_SIGNATURESLOT:
+            if found_cms:
+                errors.append(f"{label}: duplicate CMS signature slot")
+            found_cms = True
+            if blob_magic != _CSMAGIC_BLOBWRAPPER:
+                errors.append(
+                    f"{label}: CMS signature slot has magic 0x{blob_magic:08x}, "
+                    f"expected 0x{_CSMAGIC_BLOBWRAPPER:08x}"
+                )
+            elif blob_len <= 8:
+                errors.append(
+                    f"{label}: macOS binary has empty CMS signature slot "
+                    f"({blob_len} B; expected Developer ID CMS > 8 B)"
+                )
+
+    if not found_primary_cd:
+        errors.append(f"{label}: Mach-O code signature is missing CodeDirectory slot (0x0)")
+    if not found_cms:
+        errors.append(f"{label}: Mach-O code signature is missing CMS signature slot (0x10000)")
+    return errors
+
+
 def check_pgso_ceiling(size_bytes: int, target: str, label: str, *, require_headroom: bool) -> list[str]:
     ceiling_mib = platforms.for_target(target).SIZE_CEILING_MIB
     try:
@@ -270,14 +423,18 @@ def _check_scenario_section(section: object, phase: str, label: str) -> list[str
     results = section.get("results")
     if type(passed) is not int or passed <= 0:
         errors.append(f"{label}: corpus.{phase}.passed must be a positive integer, got {passed!r}")
-    if failed != 0:
+    if not _is_exact_int(failed, 0):
         errors.append(f"{label}: corpus.{phase}.failed must be 0, got {failed!r}")
-    if skipped != 0:
+    if not _is_exact_int(skipped, 0):
         errors.append(f"{label}: corpus.{phase}.skipped must be 0, got {skipped!r}")
-    if not isinstance(results, list) or len(results) != passed:
+    if not isinstance(results, list) or type(passed) is not int or len(results) != passed:
         errors.append(f"{label}: corpus.{phase}.results count does not match passed ({passed!r})")
     else:
-        bad = [item.get("name") for item in results if not isinstance(item, dict) or item.get("status") != "passed"]
+        bad = [
+            item.get("name") if isinstance(item, dict) else repr(item)
+            for item in results
+            if not isinstance(item, dict) or item.get("status") != "passed"
+        ]
         if bad:
             errors.append(f"{label}: corpus.{phase} has non-passing scenarios: {', '.join(str(x) for x in bad[:5])}")
     return errors
@@ -316,7 +473,7 @@ def _check_optional_guard_sections(evidence: Mapping[str, object], label: str) -
         if section.get("status") != "passed":
             errors.append(f"{label}: evidence.{key}.status is {section.get('status')!r}, expected 'passed'")
         failed = section.get("failed", 0)
-        if failed != 0:
+        if not _is_exact_int(failed, 0):
             errors.append(f"{label}: evidence.{key}.failed is {failed!r}, expected 0")
     return errors
 
@@ -335,7 +492,7 @@ def verify_manifest(
     if target not in PGSO_TARGETS:
         return None, None, [f"{label}: unsupported PGSO target {target!r}"]
 
-    if manifest.get("schema_version") != 1:
+    if not _is_exact_int(manifest.get("schema_version"), 1):
         errors.append(f"{label}: unsupported schema_version {manifest.get('schema_version')!r}")
     if manifest.get("command") not in ("distributed", "all"):
         errors.append(f"{label}: unsupported command {manifest.get('command')!r}")
@@ -392,7 +549,7 @@ def verify_manifest(
     if not isinstance(artifacts, dict):
         errors.append(f"{label}: evidence.artifacts is missing")
     else:
-        if artifacts.get("warnings") != 0:
+        if not _is_exact_int(artifacts.get("warnings"), 0):
             errors.append(f"{label}: evidence.artifacts.warnings is {artifacts.get('warnings')!r}, expected 0")
         candidate = artifacts.get("candidate")
         if not isinstance(candidate, dict):
@@ -520,8 +677,8 @@ def write_signing_proof(
     if target not in TARGET_TO_PROOF:
         raise ReleaseGuardError(f"signing proof is only for macOS targets, not {target!r}")
     pre_sha = require_sha256(pre_sign_sha256, "pre-sign SHA-256")
-    if pre_sign_size <= 0:
-        raise ReleaseGuardError(f"pre-sign size must be positive, got {pre_sign_size}")
+    if type(pre_sign_size) is not int or pre_sign_size <= 0:
+        raise ReleaseGuardError(f"pre-sign size must be a positive integer, got {pre_sign_size!r}")
     if not model.checked_is_file(binary_path):
         raise ReleaseGuardError(f"signed binary does not exist: {binary_path}")
     if not model.checked_is_file(archive_path):
@@ -529,13 +686,23 @@ def write_signing_proof(
 
     binary_data = binary_path.read_bytes()
     archive_data = archive_path.read_bytes()
+    post_sha = _sha256_bytes(binary_data)
+
+    errors: list[str] = []
+    errors.extend(check_binary_format(binary_data, target, f"{target} signed binary"))
+    errors.extend(check_macos_developer_id_signature(binary_data, target, f"{target} signed binary"))
+    if post_sha == pre_sha:
+        errors.append(f"{target}: post_sign_sha256 equals pre_sign_sha256 ({post_sha}); binary was not signed")
+    if errors:
+        raise ReleaseGuardError("; ".join(errors))
+
     proof = {
         "schema_version": 1,
         "target": target,
         "archive": TARGET_TO_ARCHIVE[target],
         "pre_sign_sha256": pre_sha,
         "pre_sign_size_bytes": pre_sign_size,
-        "post_sign_sha256": _sha256_bytes(binary_data),
+        "post_sign_sha256": post_sha,
         "post_sign_size_bytes": len(binary_data),
         "archive_sha256": _sha256_bytes(archive_data),
     }
@@ -617,25 +784,36 @@ def _verify_macos_signing_proof(
     except ReleaseGuardError as error:
         return [str(error)]
     errors: list[str] = []
-    if proof.get("schema_version") != 1:
+    if not _is_exact_int(proof.get("schema_version"), 1):
         errors.append(f"{target}: unsupported signing proof schema_version {proof.get('schema_version')!r}")
     if proof.get("target") != target:
         errors.append(f"{target}: signing proof target {proof.get('target')!r} != {target!r}")
     if proof.get("archive") != TARGET_TO_ARCHIVE[target]:
         errors.append(f"{target}: signing proof archive {proof.get('archive')!r} != {TARGET_TO_ARCHIVE[target]!r}")
-    if expected_pre_sign_sha is not None and proof.get("pre_sign_sha256") != expected_pre_sign_sha:
+    raw_pre_sha = proof.get("pre_sign_sha256")
+    if not isinstance(raw_pre_sha, str) or _HEX64.fullmatch(raw_pre_sha) is None:
+        errors.append(f"{target}: signing proof pre_sign_sha256 is invalid: {raw_pre_sha!r}")
+    else:
+        if expected_pre_sign_sha is not None and raw_pre_sha != expected_pre_sign_sha:
+            errors.append(
+                f"{target}: signing proof pre_sign_sha256 {raw_pre_sha!r} != expected {expected_pre_sign_sha!r}"
+            )
+        if raw_pre_sha == actual_fx_sha:
+            errors.append(
+                f"{target}: signing proof post_sign_sha256 equals pre_sign_sha256 ({raw_pre_sha}); binary was not signed"
+            )
+    raw_pre_size = proof.get("pre_sign_size_bytes")
+    if type(raw_pre_size) is not int or raw_pre_size <= 0:
+        errors.append(f"{target}: signing proof pre_sign_size_bytes must be a positive integer, got {raw_pre_size!r}")
+    elif expected_pre_sign_size is not None and raw_pre_size != expected_pre_sign_size:
         errors.append(
-            f"{target}: signing proof pre_sign_sha256 {proof.get('pre_sign_sha256')!r} != expected {expected_pre_sign_sha!r}"
-        )
-    if expected_pre_sign_size is not None and proof.get("pre_sign_size_bytes") != expected_pre_sign_size:
-        errors.append(
-            f"{target}: signing proof pre_sign_size_bytes {proof.get('pre_sign_size_bytes')!r} != expected {expected_pre_sign_size!r}"
+            f"{target}: signing proof pre_sign_size_bytes {raw_pre_size!r} != expected {expected_pre_sign_size!r}"
         )
     if proof.get("post_sign_sha256") != actual_fx_sha:
         errors.append(
             f"{target}: unpacked fx SHA-256 {actual_fx_sha} != signing proof post_sign_sha256 {proof.get('post_sign_sha256')!r}"
         )
-    if proof.get("post_sign_size_bytes") != actual_fx_size:
+    if not _is_exact_int(proof.get("post_sign_size_bytes"), actual_fx_size):
         errors.append(
             f"{target}: unpacked fx size {actual_fx_size} B != signing proof post_sign_size_bytes {proof.get('post_sign_size_bytes')!r}"
         )
@@ -678,6 +856,12 @@ def check_release(
     if extra_archives:
         errors.append(f"unexpected release archives: {', '.join(extra_archives)}")
 
+    present_sha256s = sorted(p.name for p in archives_dir.glob("fx-*.tar.gz.sha256"))
+    expected_sha256s = [f"{name}.sha256" for name in expected_archives]
+    extra_sha256s = sorted(set(present_sha256s) - set(expected_sha256s))
+    if extra_sha256s:
+        errors.append(f"unexpected release checksum files: {', '.join(extra_sha256s)}")
+
     summary: dict[str, dict[str, object]] = {}
 
     for archive_name in expected_archives:
@@ -696,6 +880,8 @@ def check_release(
         actual_fx_sha = _sha256_bytes(fx_bytes)
         actual_fx_size = len(fx_bytes)
         errors.extend(check_binary_format(fx_bytes, target, f"{archive_name} ({target})"))
+        if target in _MACHO_CPUTYPES:
+            errors.extend(check_macos_developer_id_signature(fx_bytes, target, f"{archive_name} ({target})"))
 
         if target in PGSO_TARGETS:
             errors.extend(
@@ -734,6 +920,10 @@ def check_release(
                                 f"{target}: packaged fx size {actual_fx_size} B != qualified PGSO manifest {cand_size} B"
                             )
                     elif target == "aarch64-macos":
+                        if cand_sha is not None and actual_fx_sha == cand_sha:
+                            errors.append(
+                                f"{target}: packaged fx SHA-256 equals pre-sign PGSO candidate {cand_sha}; binary was not signed"
+                            )
                         if cand_size is not None:
                             min_signed = cand_size - MACOS_SIGN_MAX_SHRINK_BYTES
                             max_signed = cand_size + MACOS_SIGN_MAX_GROWTH_BYTES
@@ -755,6 +945,10 @@ def check_release(
                                 )
                             )
         else:
+            if expected_intel_sha is not None and actual_fx_sha == expected_intel_sha:
+                errors.append(
+                    f"{target}: packaged fx SHA-256 equals pre-sign Intel binary {expected_intel_sha}; binary was not signed"
+                )
             if proofs_dir is not None:
                 errors.extend(
                     _verify_macos_signing_proof(

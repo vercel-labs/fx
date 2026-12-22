@@ -62,11 +62,64 @@ def make_elf64(machine: int, size: int = 1024, *, sections: tuple[str, ...] = ()
     return bytes(buf)
 
 
-def make_macho64(cputype: int, size: int = 1024, *, sections: tuple[str, ...] = ()) -> bytes:
+def build_code_signature_superblob(
+    *,
+    superblob_magic: int = 0xFADE0CC0,
+    cd_magic: int = 0xFADE0C02,
+    cd_flags: int = 0x00010000,
+    include_cd: bool = True,
+    cms_magic: int = 0xFADE0B01,
+    cms_len: int = 64,
+    include_cms: bool = True,
+) -> bytes:
+    slots: list[tuple[int, bytes]] = []
+    if include_cd:
+        cd = bytearray(44)
+        struct.pack_into(">IIII", cd, 0, cd_magic, len(cd), 0x20500, cd_flags)
+        slots.append((0x00000000, bytes(cd)))
+    if include_cms:
+        if cms_len < 8:
+            raise ValueError("cms_len must be >= 8")
+        cms = bytearray(cms_len)
+        struct.pack_into(">II", cms, 0, cms_magic, cms_len)
+        if cms_len > 8:
+            cms[8:] = b"\x30" * (cms_len - 8)
+        slots.append((0x00010000, bytes(cms)))
+
+    header_len = 12 + len(slots) * 8
+    total_len = header_len + sum(len(blob) for _, blob in slots)
+    out = bytearray(struct.pack(">III", superblob_magic, total_len, len(slots)))
+    cur = header_len
+    for slot_type, blob in slots:
+        out.extend(struct.pack(">II", slot_type, cur))
+        cur += len(blob)
+    for _, blob in slots:
+        out.extend(blob)
+    return bytes(out)
+
+
+def make_macho64(
+    cputype: int,
+    size: int = 1024,
+    *,
+    sections: tuple[str, ...] = (),
+    signature: str = "none",
+    code_sig: bytes | None = None,
+    code_sig_dataoff: int | None = None,
+    code_sig_datasize: int | None = None,
+) -> bytes:
+    if code_sig is None:
+        if signature == "developer_id":
+            code_sig = build_code_signature_superblob(cd_flags=0x00010000, cms_len=64)
+        elif signature == "adhoc":
+            code_sig = build_code_signature_superblob(cd_flags=0x00020002, cms_len=8)
+        elif signature != "none":
+            raise ValueError(f"unknown signature mode: {signature}")
+
     cmd = bytearray()
     ncmds = 0
     if sections:
-        ncmds = 1
+        ncmds += 1
         cmdsize = 72 + 80 * len(sections)
         cmd.extend(struct.pack("<II", 0x19, cmdsize))  # LC_SEGMENT_64
         cmd.extend(b"__DATA".ljust(16, b"\x00"))
@@ -76,26 +129,50 @@ def make_macho64(cputype: int, size: int = 1024, *, sections: tuple[str, ...] = 
             cmd.extend(sect.encode("ascii").ljust(16, b"\x00"))
             cmd.extend(b"__DATA".ljust(16, b"\x00"))
             cmd.extend(b"\x00" * 48)
-    total = max(size, 32 + len(cmd))
+
+    sig_len = len(code_sig) if code_sig is not None else 0
+    has_sig_cmd = code_sig is not None or code_sig_dataoff is not None or code_sig_datasize is not None
+    min_cmds_size = len(cmd) + (16 if has_sig_cmd else 0)
+    total = max(size, 32 + min_cmds_size + sig_len)
+    if has_sig_cmd:
+        ncmds += 1
+        dataoff = (total - sig_len) if code_sig_dataoff is None else code_sig_dataoff
+        datasize = sig_len if code_sig_datasize is None else code_sig_datasize
+        cmd.extend(struct.pack("<IIII", 0x1D, 16, dataoff, datasize))  # LC_CODE_SIGNATURE
+
     buf = bytearray(total)
     struct.pack_into("<IIIIIIII", buf, 0, 0xFEEDFACF, cputype, 0, 2, ncmds, len(cmd), 0, 0)
     buf[32 : 32 + len(cmd)] = cmd
+    if code_sig is not None:
+        buf[total - sig_len : total] = code_sig
     return bytes(buf)
 
 
-def make_binary(target: str, size: int = 4096, *, extra: bytes = b"", sections: tuple[str, ...] = (), strip_sections: bool = False) -> bytes:
+def make_binary(
+    target: str,
+    size: int = 4096,
+    *,
+    extra: bytes = b"",
+    sections: tuple[str, ...] = (),
+    strip_sections: bool = False,
+    signature: str = "none",
+) -> bytes:
     if target == "aarch64-linux":
         raw = bytearray(make_elf64(183, size, sections=sections, strip_sections=strip_sections))
     elif target == "x86_64-linux":
         raw = bytearray(make_elf64(62, size, sections=sections, strip_sections=strip_sections))
     elif target == "aarch64-macos":
-        raw = bytearray(make_macho64(0x0100000C, size, sections=sections))
+        raw = bytearray(make_macho64(0x0100000C, size, sections=sections, signature=signature))
     elif target == "x86_64-macos":
-        raw = bytearray(make_macho64(0x01000007, size, sections=sections))
+        raw = bytearray(make_macho64(0x01000007, size, sections=sections, signature=signature))
     else:
         raise ValueError(target)
     if extra:
-        raw[-len(extra) :] = extra
+        if target in ("aarch64-macos", "x86_64-macos") and signature != "none":
+            insert_at = 256
+            raw[insert_at : insert_at + len(extra)] = extra
+        else:
+            raw[-len(extra) :] = extra
     return bytes(raw)
 
 
@@ -213,11 +290,11 @@ def stage_good_release(
         (manifests / target / "manifest.json").write_text(json.dumps(m), encoding="utf-8")
         write_tarball(archives / rg.TARGET_TO_ARCHIVE[target], fx, prefix=tar_prefix, sha_sep=sha_sep, upper_sha=upper_sha)
 
-    mac_pre = make_binary("aarch64-macos", arm64_pre_size)
+    mac_pre = make_binary("aarch64-macos", arm64_pre_size, signature="adhoc")
     mac_m = make_manifest(target="aarch64-macos", binary=mac_pre, corpus_sha=corpus_sha, extra_evidence=extra_evidence)
     (manifests / "aarch64-macos").mkdir()
     (manifests / "aarch64-macos" / "manifest.json").write_text(json.dumps(mac_m), encoding="utf-8")
-    mac_signed = make_binary("aarch64-macos", arm64_pre_size + arm64_sign_delta)
+    mac_signed = make_binary("aarch64-macos", arm64_pre_size + arm64_sign_delta, signature="developer_id")
     mac_signed_path = root / "signed-arm64"
     mac_signed_path.write_bytes(mac_signed)
     mac_archive = archives / rg.TARGET_TO_ARCHIVE["aarch64-macos"]
@@ -231,9 +308,9 @@ def stage_good_release(
         output_path=proofs / rg.TARGET_TO_PROOF["aarch64-macos"],
     )
 
-    intel_pre = make_binary("x86_64-macos", 8192)
+    intel_pre = make_binary("x86_64-macos", 8192, signature="adhoc")
     intel_pre_sha = hashlib.sha256(intel_pre).hexdigest()
-    intel_signed = make_binary("x86_64-macos", 8192 + 256)
+    intel_signed = make_binary("x86_64-macos", 8192 + 256, signature="developer_id")
     intel_signed_path = root / "signed-intel"
     intel_signed_path.write_bytes(intel_signed)
     intel_archive = archives / rg.TARGET_TO_ARCHIVE["x86_64-macos"]
@@ -447,6 +524,333 @@ class ReleaseGuardTests(unittest.TestCase):
         bpath.write_bytes(make_binary("aarch64-macos", int(14.5 * model.MIB)))
         with self.assertRaisesRegex(rg.ReleaseGuardError, "exceeds 8.750 MiB ceiling"):
             rg.check_binary_only(binary_path=bpath, target="aarch64-macos")
+
+    def test_check_candidate_and_check_binary_only_accept_adhoc_macos_candidates(self) -> None:
+        corpus_sha = model.read_sha256(self.corpus, "c")
+        adhoc_arm64 = make_binary("aarch64-macos", 4096, signature="adhoc")
+        bpath = self.root / "fx-arm64-adhoc"
+        bpath.write_bytes(adhoc_arm64)
+        mpath = self.root / "manifest.json"
+        m = make_manifest(target="aarch64-macos", binary=adhoc_arm64, corpus_sha=corpus_sha)
+        mpath.write_text(json.dumps(m), encoding="utf-8")
+
+        cand_res = rg.check_candidate(
+            manifest_path=mpath,
+            binary_path=bpath,
+            target="aarch64-macos",
+            commit_sha=COMMIT,
+            version=VERSION,
+            corpus_path=self.corpus,
+        )
+        self.assertEqual(cand_res["status"], "passed")
+        bin_res = rg.check_binary_only(
+            binary_path=bpath,
+            target="aarch64-macos",
+            expected_sha256=hashlib.sha256(adhoc_arm64).hexdigest(),
+        )
+        self.assertEqual(bin_res["status"], "passed")
+
+        adhoc_intel = make_binary("x86_64-macos", 4096, signature="adhoc")
+        intel_path = self.root / "fx-intel-adhoc"
+        intel_path.write_bytes(adhoc_intel)
+        self.assertEqual(rg.check_binary_only(binary_path=intel_path, target="x86_64-macos")["status"], "passed")
+
+    def test_write_signing_proof_rejects_unsigned_adhoc_malformed_and_unchanged_macos_binaries(self) -> None:
+        for target, cputype in (("aarch64-macos", 0x0100000C), ("x86_64-macos", 0x01000007)):
+            pre_bytes = make_binary(target, 4096, signature="adhoc")
+            pre_sha = hashlib.sha256(pre_bytes).hexdigest()
+            bad_cases: list[tuple[str, bytes, str]] = [
+                ("unsigned", make_macho64(cputype, 4096, signature="none"), "LC_CODE_SIGNATURE"),
+                ("adhoc", make_macho64(cputype, 4096, signature="adhoc"), "CS_ADHOC"),
+                (
+                    "adhoc with runtime set",
+                    make_macho64(
+                        cputype,
+                        4096,
+                        code_sig=build_code_signature_superblob(cd_flags=0x00010002, cms_len=64),
+                    ),
+                    "CS_ADHOC",
+                ),
+                (
+                    "missing hardened runtime",
+                    make_macho64(
+                        cputype,
+                        4096,
+                        code_sig=build_code_signature_superblob(cd_flags=0x00000000, cms_len=64),
+                    ),
+                    "CS_RUNTIME",
+                ),
+                (
+                    "empty cms slot",
+                    make_macho64(
+                        cputype,
+                        4096,
+                        code_sig=build_code_signature_superblob(cd_flags=0x00010000, cms_len=8),
+                    ),
+                    "CMS",
+                ),
+                (
+                    "missing cms slot",
+                    make_macho64(
+                        cputype,
+                        4096,
+                        code_sig=build_code_signature_superblob(cd_flags=0x00010000, include_cms=False),
+                    ),
+                    "CMS",
+                ),
+                (
+                    "bad cms magic",
+                    make_macho64(
+                        cputype,
+                        4096,
+                        code_sig=build_code_signature_superblob(cd_flags=0x00010000, cms_magic=0xDEADBEEF, cms_len=64),
+                    ),
+                    "CMS",
+                ),
+                (
+                    "bad superblob magic",
+                    make_macho64(
+                        cputype,
+                        4096,
+                        code_sig=build_code_signature_superblob(superblob_magic=0xDEADBEEF),
+                    ),
+                    "SuperBlob",
+                ),
+                (
+                    "bad codedirectory magic",
+                    make_macho64(
+                        cputype,
+                        4096,
+                        code_sig=build_code_signature_superblob(cd_magic=0xDEADBEEF),
+                    ),
+                    "CodeDirectory",
+                ),
+                (
+                    "out of bounds lc_code_signature",
+                    make_macho64(
+                        cputype,
+                        4096,
+                        code_sig=build_code_signature_superblob(),
+                        code_sig_dataoff=4000,
+                        code_sig_datasize=512,
+                    ),
+                    "out of bounds",
+                ),
+            ]
+            for name, bad_bin, pattern in bad_cases:
+                with self.subTest(target=target, case=name):
+                    bpath = self.root / f"{target}-{name.replace(' ', '_')}"
+                    bpath.write_bytes(bad_bin)
+                    apath = self.root / f"{target}-{name.replace(' ', '_')}.tar.gz"
+                    write_tarball(apath, bad_bin)
+                    with self.assertRaisesRegex(rg.ReleaseGuardError, pattern):
+                        rg.write_signing_proof(
+                            target=target,
+                            pre_sign_sha256=pre_sha,
+                            pre_sign_size=len(pre_bytes),
+                            binary_path=bpath,
+                            archive_path=apath,
+                            output_path=self.root / f"{target}-proof.json",
+                        )
+
+            # Even a Developer ID signed binary must differ from pre_sign_sha256.
+            dev_signed = make_binary(target, 4240, signature="developer_id")
+            dev_sha = hashlib.sha256(dev_signed).hexdigest()
+            bpath = self.root / f"{target}-unchanged"
+            bpath.write_bytes(dev_signed)
+            apath = self.root / f"{target}-unchanged.tar.gz"
+            write_tarball(apath, dev_signed)
+            with self.subTest(target=target, case="unchanged_sha"):
+                with self.assertRaisesRegex(rg.ReleaseGuardError, "post_sign_sha256"):
+                    rg.write_signing_proof(
+                        target=target,
+                        pre_sign_sha256=dev_sha,
+                        pre_sign_size=len(dev_signed),
+                        binary_path=bpath,
+                        archive_path=apath,
+                        output_path=self.root / f"{target}-unchanged-proof.json",
+                    )
+
+    def test_check_release_rejects_unsigned_adhoc_and_unchanged_macos_binaries(self) -> None:
+        for target in ("aarch64-macos", "x86_64-macos"):
+            for mode, pattern in (("none", "LC_CODE_SIGNATURE"), ("adhoc", "CS_ADHOC")):
+                for with_proofs in (False, True):
+                    with self.subTest(target=target, mode=mode, with_proofs=with_proofs):
+                        case_root = self.root / f"sig-{target}-{mode}-{with_proofs}"
+                        case_root.mkdir()
+                        archives, manifests, proofs, intel_sha = stage_good_release(case_root, corpus_path=self.corpus)
+                        bad_size = 4096 + 144 if target == "aarch64-macos" else 8192 + 256
+                        bad_bin = make_binary(target, bad_size, signature=mode)
+                        archive_path = archives / rg.TARGET_TO_ARCHIVE[target]
+                        archive_sha = write_tarball(archive_path, bad_bin)
+                        if with_proofs:
+                            # Forge a matching signing proof to prove check_release inspects the Mach-O itself.
+                            proof_path = proofs / rg.TARGET_TO_PROOF[target]
+                            proof = json.loads(proof_path.read_text(encoding="utf-8"))
+                            proof["post_sign_sha256"] = hashlib.sha256(bad_bin).hexdigest()
+                            proof["post_sign_size_bytes"] = len(bad_bin)
+                            proof["archive_sha256"] = archive_sha
+                            proof_path.write_text(json.dumps(proof), encoding="utf-8")
+                        with self.assertRaisesRegex(rg.ReleaseGuardError, pattern):
+                            rg.check_release(
+                                archives_dir=archives,
+                                manifests_dir=manifests,
+                                proofs_dir=proofs if with_proofs else None,
+                                intel_sha256=intel_sha if with_proofs else None,
+                                commit_sha=COMMIT,
+                                version=f"v{VERSION}",
+                                corpus_path=self.corpus,
+                            )
+
+            # Reject a forged proof where pre_sign_sha256 == post_sign_sha256.
+            with self.subTest(target=target, case="proof_pre_equals_post"):
+                case_root = self.root / f"same-sha-{target}"
+                case_root.mkdir()
+                archives, manifests, proofs, intel_sha = stage_good_release(case_root, corpus_path=self.corpus)
+                proof_path = proofs / rg.TARGET_TO_PROOF[target]
+                proof = json.loads(proof_path.read_text(encoding="utf-8"))
+                proof["pre_sign_sha256"] = proof["post_sign_sha256"]
+                proof_path.write_text(json.dumps(proof), encoding="utf-8")
+                if target == "aarch64-macos":
+                    mpath = manifests / "aarch64-macos" / "manifest.json"
+                    m = json.loads(mpath.read_text(encoding="utf-8"))
+                    m["evidence"]["artifacts"]["candidate"]["sha256"] = proof["post_sign_sha256"]
+                    mpath.write_text(json.dumps(m), encoding="utf-8")
+                effective_intel_sha = proof["post_sign_sha256"] if target == "x86_64-macos" else intel_sha
+                with self.assertRaisesRegex(rg.ReleaseGuardError, "pre_sign_sha256|pre-sign"):
+                    rg.check_release(
+                        archives_dir=archives,
+                        manifests_dir=manifests,
+                        proofs_dir=proofs,
+                        intel_sha256=effective_intel_sha,
+                        commit_sha=COMMIT,
+                        version=f"v{VERSION}",
+                        corpus_path=self.corpus,
+                    )
+
+    def test_rejects_malformed_corpus_results_entries_without_attribute_error(self) -> None:
+        corpus_sha = model.read_sha256(self.corpus, "c")
+        fx = make_binary("aarch64-linux", 4096)
+        bpath = self.root / "fx"
+        bpath.write_bytes(fx)
+        mpath = self.root / "manifest.json"
+
+        for phase in ("training", "candidate"):
+            for bad_entry in (None, "direct-help", 42, ["direct-help"]):
+                with self.subTest(phase=phase, entry=bad_entry):
+                    m = make_manifest(target="aarch64-linux", binary=fx, corpus_sha=corpus_sha)
+                    m["evidence"]["corpus"][phase]["results"] = [bad_entry]
+                    mpath.write_text(json.dumps(m), encoding="utf-8")
+                    with self.assertRaises(rg.ReleaseGuardError):
+                        rg.check_candidate(
+                            manifest_path=mpath,
+                            binary_path=bpath,
+                            target="aarch64-linux",
+                            commit_sha=COMMIT,
+                            version=VERSION,
+                            corpus_path=self.corpus,
+                        )
+
+    def test_rejects_sectionless_elf_containing_llvm_profile_markers(self) -> None:
+        clean_stripped = make_binary("aarch64-linux", 4096, strip_sections=True)
+        self.assertEqual(rg.check_binary_format(clean_stripped, "aarch64-linux", "clean-stripped"), [])
+
+        for marker in (b"__llvm_prf_cnts\x00", b".llvm_prf_data\x00"):
+            with self.subTest(marker=marker):
+                tainted = make_binary("aarch64-linux", 4096, extra=marker, strip_sections=True)
+                errs = rg.check_binary_format(tainted, "aarch64-linux", "sectionless-elf")
+                self.assertTrue(errs, f"expected sectionless ELF with {marker!r} to be rejected")
+
+    def test_rejects_bools_where_integers_are_required(self) -> None:
+        corpus_sha = model.read_sha256(self.corpus, "c")
+        fx = make_binary("aarch64-linux", 4096)
+        bpath = self.root / "fx"
+        bpath.write_bytes(fx)
+        mpath = self.root / "manifest.json"
+
+        def mutate_manifest(key_path: tuple[str, ...], value: object) -> dict[str, object]:
+            m = make_manifest(target="aarch64-linux", binary=fx, corpus_sha=corpus_sha)
+            cur: dict[str, object] = m
+            for key in key_path[:-1]:
+                cur = cur[key]  # type: ignore[assignment]
+            cur[key_path[-1]] = value
+            return m
+
+        bool_manifest_cases = [
+            ("schema_version=True", ("schema_version",), True),
+            ("warnings=False", ("evidence", "artifacts", "warnings"), False),
+            ("training.passed=True", ("evidence", "corpus", "training", "passed"), True),
+            ("training.failed=False", ("evidence", "corpus", "training", "failed"), False),
+            ("training.skipped=False", ("evidence", "corpus", "training", "skipped"), False),
+            ("candidate.failed=False", ("evidence", "corpus", "candidate", "failed"), False),
+            ("candidate.skipped=False", ("evidence", "corpus", "candidate", "skipped"), False),
+            ("differential.failed=False", ("evidence", "differential"), {"status": "passed", "failed": False}),
+            ("unit_tests.failed=False", ("evidence", "unit_tests"), {"status": "passed", "failed": False}),
+        ]
+        for label, key_path, val in bool_manifest_cases:
+            with self.subTest(case=label):
+                m = mutate_manifest(key_path, val)
+                mpath.write_text(json.dumps(m), encoding="utf-8")
+                with self.assertRaises(rg.ReleaseGuardError):
+                    rg.check_candidate(
+                        manifest_path=mpath,
+                        binary_path=bpath,
+                        target="aarch64-linux",
+                        commit_sha=COMMIT,
+                        version=VERSION,
+                        corpus_path=self.corpus,
+                    )
+
+        # Signing proof bool fields must also be rejected.
+        for field in ("schema_version", "pre_sign_size_bytes", "post_sign_size_bytes"):
+            with self.subTest(proof_field=field):
+                case_root = self.root / f"proof-bool-{field}"
+                case_root.mkdir()
+                archives, manifests, proofs, intel_sha = stage_good_release(case_root, corpus_path=self.corpus)
+                proof_path = proofs / rg.TARGET_TO_PROOF["x86_64-macos"]
+                proof = json.loads(proof_path.read_text(encoding="utf-8"))
+                proof[field] = True
+                proof_path.write_text(json.dumps(proof), encoding="utf-8")
+                with self.assertRaises(rg.ReleaseGuardError):
+                    rg.check_release(
+                        archives_dir=archives,
+                        manifests_dir=manifests,
+                        proofs_dir=proofs,
+                        intel_sha256=intel_sha,
+                        commit_sha=COMMIT,
+                        version=f"v{VERSION}",
+                        corpus_path=self.corpus,
+                    )
+
+        # write_signing_proof rejects bool pre_sign_size.
+        dev_signed = make_binary("aarch64-macos", 4240, signature="developer_id")
+        dev_path = self.root / "dev-bool-size"
+        dev_path.write_bytes(dev_signed)
+        arc_path = self.root / "dev-bool-size.tar.gz"
+        write_tarball(arc_path, dev_signed)
+        with self.assertRaises(rg.ReleaseGuardError):
+            rg.write_signing_proof(
+                target="aarch64-macos",
+                pre_sign_sha256="1" * 64,
+                pre_sign_size=True,  # type: ignore[arg-type]
+                binary_path=dev_path,
+                archive_path=arc_path,
+                output_path=self.root / "bool-size-proof.json",
+            )
+
+    def test_rejects_orphaned_sha256_checksum_files(self) -> None:
+        archives, manifests, proofs, intel_sha = stage_good_release(self.root, corpus_path=self.corpus)
+        (archives / "fx-windows-x86_64.tar.gz.sha256").write_text(f"{'0' * 64}  fx-windows-x86_64.tar.gz\n", encoding="utf-8")
+        with self.assertRaisesRegex(rg.ReleaseGuardError, "unexpected release checksum files"):
+            rg.check_release(
+                archives_dir=archives,
+                manifests_dir=manifests,
+                proofs_dir=proofs,
+                intel_sha256=intel_sha,
+                commit_sha=COMMIT,
+                version=f"v{VERSION}",
+                corpus_path=self.corpus,
+            )
 
 
 class ReleaseGuardWorkflowWiringTests(unittest.TestCase):
