@@ -450,6 +450,7 @@ test "settledDisposition fills a null disposition only for a failed finish with 
 pub const TerminalText = struct {
     history: []const u8,
     presentation: ?[]const u8 = null,
+    synthetic_empty: types.SyntheticEmpty = .none,
 };
 
 /// The candidate is already retained as an original response. History borrows
@@ -479,6 +480,7 @@ pub fn finishAssistantTerminalWithExecution(
     trace_outcome: []const u8,
     replay: ?types.ProviderReplay,
     presentation_text: ?[]const u8,
+    synthetic_empty: types.SyntheticEmpty,
 ) !void {
     var projection_arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer projection_arena.deinit();
@@ -498,6 +500,7 @@ pub fn finishAssistantTerminalWithExecution(
             .turn = turn,
             .summary = completed_summary,
             .presentation_text = presentation_text,
+            .synthetic_empty = synthetic_empty,
         },
     );
 
@@ -576,6 +579,7 @@ fn finishFailedTurn(
         trace_outcome,
         null,
         null,
+        .none,
     );
 }
 
@@ -614,6 +618,7 @@ pub fn finalizeRetainedCandidateFailure(
         "error",
         null,
         assistant_text.presentation,
+        .none,
     );
 }
 
@@ -718,6 +723,7 @@ test "eb03: finishAssistantTerminalWithExecution carries job.input_id to UserTur
         "completed",
         null,
         null,
+        .none,
     );
     try std.testing.expectEqual(@as(usize, 1), fake.history_turns.items.len);
     try std.testing.expectEqual(@as(?u64, 88), fake.history_turns.items[0].assistant.user.input_id);

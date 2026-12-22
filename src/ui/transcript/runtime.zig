@@ -11008,7 +11008,16 @@ pub const TranscriptRuntime = struct {
     /// An answer attempt starts. Earlier text has shown, so entries from
     /// `next_entry_id` on belong to this attempt.
     pub fn markAssistantAttemptStart(self: *TranscriptRuntime) void {
+        transcript_store.sealTrailingAssistantTurn(self);
         self.notebook.assistant_attempt_first_entry_id = self.notebook.next_entry_id;
+    }
+
+    pub fn appendAssistantRestartNotice(
+        self: *TranscriptRuntime,
+        alloc: Allocator,
+        text: []const u8,
+    ) !u32 {
+        return transcript_store.appendAssistantRestartNotice(self, alloc, text);
     }
 
     /// The text just shown is a line fx wrote between steps. Marks the text
@@ -17350,6 +17359,25 @@ pub const TranscriptRuntime = struct {
     /// without a frame (`transcript_io.drainOwedBytes`).
     pub fn drainOwedBytes(self: *TranscriptRuntime, metrics: *Metrics) !void {
         try transcript_io.drainOwedBytes(self, metrics);
+    }
+
+    /// Waits for `POLLOUT` and drains owed bytes until `deadline_ms`
+    /// (`transcript_io.drainOwedBytesUntil`).
+    pub fn drainOwedBytesUntil(self: *TranscriptRuntime, metrics: *Metrics, deadline_ms: i64) bool {
+        return transcript_io.drainOwedBytesUntil(self, metrics, deadline_ms);
+    }
+
+    pub fn drainOwedBytesUntilWithClock(
+        self: *TranscriptRuntime,
+        metrics: *Metrics,
+        deadline_ms: i64,
+        now_ms_fn: *const fn () i64,
+    ) bool {
+        return transcript_io.drainOwedBytesUntilWithClock(self, metrics, deadline_ms, now_ms_fn);
+    }
+
+    pub fn totalOwedBytes(self: *const TranscriptRuntime) usize {
+        return transcript_io.totalOwedBytes(self);
     }
 
     pub fn recordCommittedPrimaryCleanupOffset(self: *TranscriptRuntime) void {
