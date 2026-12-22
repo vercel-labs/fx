@@ -1789,8 +1789,12 @@ test.skipIf(!tmuxAvailable())(
   async () => {
     const fixture = makeFixture();
     const pidFile = join(fixture.workspace, "session-end-quit.pid");
+    const gateFile = join(fixture.workspace, "session-end-quit.gate");
     const tracePath = join(fixture.root, "exit-trace.log");
-    writeProjectHooks(fixture, eventHooks("SessionEnd", "end-holder", `echo $$ > '${pidFile}'; exec sleep 30`));
+    writeProjectHooks(
+      fixture,
+      eventHooks("SessionEnd", "end-holder", `echo $$ > '${pidFile}'; while [ ! -f '${gateFile}' ]; do sleep 0.02; done`),
+    );
     await trust(fixture, "end-holder");
     shell = await launchGateway(
       fixture,
@@ -1801,12 +1805,21 @@ test.skipIf(!tmuxAvailable())(
     await session.waitForText("full access ·", TIMEOUT);
     // SessionEnd covers a session that had a turn in this process, so the test sends one first.
     await session.sendText("first turn");
-    await session.waitForText("first answer", TIMEOUT);
+    await session.waitForReplyAndTurnEnd("first answer", TIMEOUT);
 
     await session.sendText("/quit");
-    expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
-    const pid = Number(readFileSync(pidFile, "utf8").trim());
     try {
+      // Wait while the hook is still held so the trace proves `session_close`
+      // starts before the hook finishes, then release the gate well before
+      // closer's exit cut so the normal exit stages run to `exit_ready`.
+      expect(await waitForCondition(
+        () => existsSync(pidFile) && existsSync(tracePath) && exitTraceLines(tracePath).some((line) => line.includes("stage_begin name=session_close")),
+        TIMEOUT,
+        10,
+      )).toBe(true);
+      expect(exitTraceLines(tracePath).some((line) => line.includes("stage name=session_close "))).toBe(false);
+      writeFileSync(gateFile, "go\n");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
       const lines = exitTraceLines(tracePath);
       const stepBegins = lines.filter((line) => line.includes("stage_begin name="));
       expect(stepBegins[0]).toContain("stage_begin name=exit_records_clear");
@@ -1830,7 +1843,11 @@ test.skipIf(!tmuxAvailable())(
       expect(lines.findIndex((line) => line.includes("stage name=shutdown_report_write "))).toBeGreaterThan(reportBegin);
       expect(lines.at(-1)).toContain("exit_ready");
     } finally {
-      if (processGroupAlive(pid)) process.kill(-pid, "SIGKILL");
+      if (!existsSync(gateFile)) writeFileSync(gateFile, "cleanup\n");
+      if (existsSync(pidFile)) {
+        const pid = Number(readFileSync(pidFile, "utf8").trim());
+        if (pid > 0 && processGroupAlive(pid)) process.kill(-pid, "SIGKILL");
+      }
     }
   },
   TEST_TIMEOUT,

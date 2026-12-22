@@ -47,6 +47,8 @@ pub fn run(
     if (request.cancel) |flag| {
         if (flag.load(.acquire)) return .cancelled;
     }
+    const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + @as(i64, request.timeout_ms);
+    if (request.timeout_ms == 0) return .timed_out;
 
     // A hook that would be past the list's size does not start. The check is only a hint: the door decides below.
     if (!process_group.hasRoom()) return refuseFull(alloc, request.argv);
@@ -68,6 +70,7 @@ pub fn run(
         .executable = self_exe.programPath(),
     }, .{ .identity = experiments.on(.child_cooperation) });
     for (request.env) |entry| try env.put(entry.name, entry.value);
+    if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline) return .timed_out;
 
     // The door lists the group at once, so a signal handler or a close can
     // stop it, and from a close's save on no hook starts: not even the next
@@ -113,7 +116,6 @@ pub fn run(
     const stdout_reader = multi_reader.reader(0);
     const stderr_reader = multi_reader.reader(1);
 
-    const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + @as(i64, request.timeout_ms);
     var stop: Stop = .none;
     while (true) {
         if (request.cancel) |flag| {
@@ -676,6 +678,30 @@ test "a hook that runs too long is stopped" {
 
     try std.testing.expect(result == .timed_out);
     try std.testing.expect(elapsed < 3000);
+}
+
+test "a hook whose timeout elapses before spawn returns timed_out without spawning" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var env = try testEnv(alloc);
+    defer env.deinit();
+
+    // With timeout_ms == 0, the deadline anchored at run() entry is already
+    // reached before process_group.spawn; a nonexistent executable proves
+    // spawn was never attempted (otherwise run returns .spawn_failed).
+    const result = try run(alloc, io, &env, live_groups.newOwner(), .{
+        .argv = &.{"/nonexistent/fx-hook-zero-timeout"},
+        .stdin = "",
+        .cwd = "/tmp",
+        .env = &.{},
+        .timeout_ms = 0,
+        .stdout_limit = 1024,
+        .stderr_limit = 1024,
+        .cancel = null,
+    });
+    defer freeResult(alloc, result);
+
+    try std.testing.expect(result == .timed_out);
 }
 
 test "an already cancelled hook never starts" {
