@@ -177,6 +177,7 @@ const permission_auto_classifier = @import("core/permissions/auto_classifier.zig
 const agent_runtime = @import("core/agent/agent_runtime.zig");
 const assistant_presentation = @import("core/agent/assistant_presentation.zig");
 const auto_upgrade = @import("core/upgrade/auto_upgrade.zig");
+const upgrade_helpers = @import("core/upgrade/upgrade_helpers.zig");
 const update_target = @import("core/upgrade/update_target.zig");
 
 const compiled_update_channel = update_target.Channel.parse(build_options.update_channel) orelse
@@ -5733,6 +5734,17 @@ fn mainC(c_argc: c_int, c_argv: [*][*:0]c_char, c_envp: [*:null]?[*:0]c_char) !v
     if (experiment_build.included and isBuiltinRunnerInvocation(raw_args)) runBuiltinRunner(raw_args, raw_env);
     // Before any mode runs, since terminal helpers write under fx's folder too.
     try useFxHomeFromEnv(raw_env);
+
+    if (upgrade_helpers.isCheckModeRaw(raw_args)) {
+        io_mod.setRawEnviron(raw_env);
+        const process_args = argsFromRaw(raw_args);
+        var threaded = std.Io.Threaded.init(processAllocator(), processIoOptions(process_args, environBlockFromRaw(raw_env)));
+        io_mod.setIo(threaded.io());
+        debug_trace.configureFromEnv(processAllocator(), ".");
+        const code = upgrade_helpers.runCheckMode(raw_args);
+        threaded.deinit();
+        exitFast(code);
+    }
 
     if (mcp_owner.isModeRaw(raw_args)) {
         io_mod.setRawEnviron(raw_env);
