@@ -4407,6 +4407,23 @@ fn readIdentityField(bytes: []const u8, cursor: *usize) ?[]const u8 {
     return field;
 }
 
+/// Whether `state` holds a saved deny for the monitor reminder started with
+/// `arguments_json`, decided as admission decides a saved rule for a call:
+/// out of memory is returned, so the check fails closed, and arguments that
+/// name no key, such as ones too long for a saved rule, have no saved rule.
+pub fn savedReminderDeny(
+    arena: Allocator,
+    state: session_permission_state.State,
+    workspace_root: []const u8,
+    arguments_json: []const u8,
+) Allocator.Error!bool {
+    const key = monitorReminderStateKey(arena, workspace_root, arguments_json) catch |err| switch (err) {
+        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+        else => return false,
+    };
+    return session_permission_state.decide(state, key) == .deny;
+}
+
 /// Builds the exact saved-session rule key for a monitor reminder start call
 /// (`permission = monitor`, `target_kind = .none`), sharing `structuredToolStateKey`
 /// with `permissionStateKeyForCall` so admission and runtime re-checks cannot drift.
