@@ -33,6 +33,9 @@ const max_candidate_bytes = 64;
 const ThemeUpdate = struct {
     light: bool,
     rgb: ?theme_protocol.Rgb = null,
+    /// True when this update settled from the interactive startup background
+    /// probe rather than a later live terminal theme change.
+    from_launch_probe: bool = false,
 };
 
 pub const ForwardBytes = struct {
@@ -64,8 +67,11 @@ pub const QueryRequest = enum {
 };
 
 const BackgroundQuery = struct {
+    started_ms: i64,
     deadline_ms: i64,
     background: ?ThemeUpdate = null,
+    from_launch_probe: bool = false,
+    background_answered: bool = false,
 };
 
 const QueryState = union(enum) {
@@ -87,6 +93,8 @@ const BackgroundRead = enum {
     /// A read already waits; nothing to write.
     waiting,
 };
+
+const AbandonedControlString = enum { osc, st };
 
 pub const Monitor = struct {
     enabled: bool = false,
@@ -111,9 +119,32 @@ pub const Monitor = struct {
     /// `poll` dropped the start of a clipboard reply that stalled; the
     /// clipboard reader must drop its rest (`takeDroppedClipboardStart`).
     dropped_clipboard_start: ?clipboard_protocol.DroppedStart = null,
+    /// Set whenever the monitor abandons an unterminated control-string
+    /// candidate (`osc11_idle_timeout`, `escape_inside_reply`, or
+    /// `dropBrokenClipboardStart`) so a focused decision/auth surface can
+    /// transition the decoder into orphan discard after any interrupting
+    /// complete sequence finishes (R1.8, R4.1).
+    abandoned_control_string: ?AbandonedControlString = null,
     /// A clipboard request is open, so more reply starts are held
     /// (`clipboard_protocol.holdsReplyStart`). The input loop sets it before
     /// each byte (`expectClipboardReply`).
+    /// Monotonic process-wide DA1 (`CSI c`) ledger (single owner, R1.8, R4.1).
+    /// `da1_sent` increments only after a write containing a DA1 query succeeds
+    /// and is NEVER decremented on query timeouts. `da1_received` increments on
+    /// each consumed DA1 reply while `da1_received < da1_sent` (stale replies
+    /// arriving at ledger 0 never underflow).
+    da1_sent: u64 = 0,
+    da1_received: u64 = 0,
+    /// Set if any write containing a DA1 query failed or was partial/cut so the
+    /// exact number of terminal-received DA1 queries is unknown (fail closed).
+    da1_ledger_unknown: bool = false,
+    /// Target `da1_sent` position for the active decision/auth surface's fence,
+    /// or null when no decision fence is pending.
+    decision_fence_target: ?u64 = null,
+    /// True when the immediately preceding reply before the fence DA1 was a
+    /// DECRPM for mode 5522 reporting reset (`Ps=2`) or unrecognized (`Ps=0`),
+    /// tagging our fence reply against stale external DA1 replies (R4.1).
+    decision_fence_decrpm_confirmed: bool = false,
     clipboard_reply_expected: bool = false,
     /// The image query waits for its answer (`expectImageReply`). A
     /// terminal that does not draw images never answers, so this can stay
@@ -138,6 +169,9 @@ pub const Monitor = struct {
     /// A frame kept the terminal's background for a read
     /// (`noteBackgroundKept`), so the theme's still owes the terminal.
     background_kept: bool = false,
+    /// A complete primary device attributes fence was consumed since the last
+    /// `takeResponseFence` call.
+    saw_response_fence: bool = false,
 
     pub fn start(self: *Monitor) void {
         self.enabled = true;
@@ -161,6 +195,10 @@ pub const Monitor = struct {
     /// color-scheme request a switch held, once.
     pub fn takeHeldSchemeRequest(self: *Monitor) bool {
         if (!self.enabled) return false;
+        switch (self.query_state) {
+            .awaiting_background => |query| if (query.from_launch_probe) return false,
+            else => {},
+        }
         const held = self.scheme_request_held;
         self.scheme_request_held = false;
         return held;
@@ -234,8 +272,33 @@ pub const Monitor = struct {
             self.query_state = .{ .awaiting_report = io_mod.addMillis(now_ms, report_timeout_ms) };
             return .waiting;
         }
-        self.query_state = .{ .awaiting_background = .{ .deadline_ms = io_mod.addMillis(now_ms, background_response_timeout_ms) } };
+        self.query_state = .{ .awaiting_background = .{
+            .started_ms = now_ms,
+            .deadline_ms = io_mod.addMillis(now_ms, background_response_timeout_ms),
+        } };
         return .write_query;
+    }
+
+    /// Records that interactive startup already wrote
+    /// `theme_background_query_with_fence` before the event loop began, so the
+    /// monitor owns its OSC 11 reply and DA1 fence without writing a second
+    /// query or blocking the first frame (`RULES.md` R2.1).
+    pub fn noteLaunchBackgroundQuerySent(self: *Monitor, unanswered: ?bool, now_ms: i64) void {
+        self.noteDa1Sent();
+        if (!self.enabled) return;
+        self.unanswered_light = unanswered;
+        self.query_state = .{ .awaiting_background = .{
+            .started_ms = now_ms,
+            .deadline_ms = io_mod.addMillis(now_ms, background_response_timeout_ms),
+            .from_launch_probe = true,
+        } };
+    }
+
+    /// Returns true once after a complete DA1 response fence was consumed.
+    pub fn takeResponseFence(self: *Monitor) bool {
+        const saw = self.saw_response_fence;
+        self.saw_response_fence = false;
+        return saw;
     }
 
     /// Whether a frame must keep the background the terminal has, not give
@@ -311,6 +374,33 @@ pub const Monitor = struct {
         };
     }
 
+    /// Whether an OSC 11 background query is currently in flight whose reply
+    /// arrives as a control string (`ESC ] 11 ; ...`). Stays true for a
+    /// non-blocking launch OSC 11 query until its reply, DA1 fence, or deadline
+    /// arrives, and false once OSC 11 has already been answered.
+    pub fn expectsControlStringReply(self: *const Monitor) bool {
+        if (!self.enabled) return false;
+        return switch (self.query_state) {
+            .awaiting_background => |query| !query.background_answered,
+            else => false,
+        };
+    }
+
+    /// Deadline for holding a lone `0x1b` candidate: while an OSC 11 background
+    /// query is outstanding, anchor the hold absolutely from when the query was
+    /// sent (never extended per Escape byte) so stale queries cannot impose a
+    /// fresh 75 ms hold on user Esc presses.
+    fn loneEscapeCandidateDeadlineMs(self: *const Monitor, now_ms: i64) i64 {
+        const relative = io_mod.addMillis(now_ms, response_idle_timeout_ms);
+        return switch (self.query_state) {
+            .awaiting_background => |query| @min(
+                relative,
+                io_mod.addMillis(query.started_ms, response_idle_timeout_ms),
+            ),
+            else => relative,
+        };
+    }
+
     /// The image query went out (`image_protocol.query`): its answer is
     /// taken until it comes.
     pub fn expectImageReply(self: *Monitor) void {
@@ -321,14 +411,61 @@ pub const Monitor = struct {
         self.clipboard_reply_expected = expected;
     }
 
+    /// Records that a write containing a DA1 (`CSI c`) query succeeded in this
+    /// process. Never forgotten on query timeout (R1.8, R4.1).
+    pub fn noteDa1Sent(self: *Monitor) void {
+        self.da1_sent += 1;
+    }
+
+    /// Records that a write containing a DA1 query failed or was partial/cut,
+    /// making the process DA1 ledger unknown so decision surfaces fail closed.
+    pub fn noteDa1WriteUncertain(self: *Monitor) void {
+        self.da1_ledger_unknown = true;
+        debug_trace.logf("theme", "da1_ledger_unknown", .{});
+    }
+
+    /// Marks that a decision/auth surface committed `\x1b[?5522l\x1b[?5522$p\x1b[c]`.
+    /// Records the exact monotonic ledger position so earlier unconsumed DA1
+    /// queries (including timed-out theme queries, startup DA1, or prior
+    /// decision surfaces) cannot prematurely clear this fence (R1.8, R4.1).
+    pub fn beginDecisionFence(self: *Monitor) void {
+        self.da1_sent += 1;
+        self.decision_fence_target = self.da1_sent;
+        self.decision_fence_decrpm_confirmed = false;
+        debug_trace.logf(
+            "theme",
+            "decision_fence_started target={d} received={d} unknown={}",
+            .{ self.da1_sent, self.da1_received, self.da1_ledger_unknown },
+        );
+    }
+
+    /// Clears the active decision-surface fence target when the surface closes.
+    /// Does NOT alter `da1_sent` or `da1_received`, so any still-unconsumed DA1
+    /// from this surface remains accounted for by future surfaces.
+    pub fn clearDecisionFence(self: *Monitor) void {
+        self.decision_fence_target = null;
+        self.decision_fence_decrpm_confirmed = false;
+    }
+
+    pub fn decisionFencePending(self: *const Monitor) bool {
+        return self.decision_fence_target != null;
+    }
+
     pub fn feed(self: *Monitor, byte: u8, now_ms: i64) FeedResult {
         if (!self.enabled) return forwardByte(byte);
-        if (self.candidate_len == 0 and byte != 0x1b) return forwardByte(byte);
-        if (self.candidate_len == 1 and byte == 0x1b) {
-            self.candidate_deadline_ms = io_mod.addMillis(now_ms, response_idle_timeout_ms);
+        if (self.candidate_len == 0 and byte != 0x1b) {
+            self.decision_fence_decrpm_confirmed = false;
             return forwardByte(byte);
         }
-        if (self.candidate_len == self.candidate.len) return self.forwardCandidateWith(byte);
+        if (self.candidate_len == 1 and byte == 0x1b) {
+            self.decision_fence_decrpm_confirmed = false;
+            self.candidate_deadline_ms = self.loneEscapeCandidateDeadlineMs(now_ms);
+            return forwardByte(byte);
+        }
+        if (self.candidate_len == self.candidate.len) {
+            self.decision_fence_decrpm_confirmed = false;
+            return self.forwardCandidateWith(byte);
+        }
 
         const clipboard_start = clipboard_replies and
             clipboard_protocol.replyStartIsCertain(self.candidate[0..self.candidate_len]);
@@ -339,17 +476,21 @@ pub const Monitor = struct {
         // reply start waits through a stall instead of being typed.
         self.candidate_holds_clipboard = clipboard_replies and
             clipboard_protocol.holdsReplyStart(candidate, self.clipboard_reply_expected);
-        self.candidate_deadline_ms = io_mod.addMillis(now_ms, if (self.candidate_holds_clipboard)
-            clipboard_protocol.packet_idle_timeout_ms
+        self.candidate_deadline_ms = if (self.candidate_holds_clipboard)
+            io_mod.addMillis(now_ms, clipboard_protocol.packet_idle_timeout_ms)
+        else if (self.candidate_len == 1 and byte == 0x1b)
+            self.loneEscapeCandidateDeadlineMs(now_ms)
         else
-            response_idle_timeout_ms);
+            io_mod.addMillis(now_ms, response_idle_timeout_ms);
         if (std.mem.eql(u8, candidate, dark_response)) {
             self.candidate_len = 0;
+            self.decision_fence_decrpm_confirmed = false;
             self.queueRefresh(false);
             return .consumed;
         }
         if (std.mem.eql(u8, candidate, light_response)) {
             self.candidate_len = 0;
+            self.decision_fence_decrpm_confirmed = false;
             self.queueRefresh(true);
             return .consumed;
         }
@@ -368,11 +509,16 @@ pub const Monitor = struct {
                 .packet => {
                     self.candidate_len = 0;
                     self.candidate_deadline_ms = 0;
+                    self.decision_fence_decrpm_confirmed = false;
                     return .clipboard_packet;
                 },
                 .mode => |support| {
+                    const report = clipboard_protocol.classifyModeReport(candidate);
                     self.candidate_len = 0;
                     self.candidate_deadline_ms = 0;
+                    if (self.decision_fence_target != null) {
+                        self.decision_fence_decrpm_confirmed = if (report) |r| r.confirmsDisabled() else false;
+                    }
                     return .{ .clipboard_mode = support };
                 },
             }
@@ -386,11 +532,13 @@ pub const Monitor = struct {
             .other => {
                 self.candidate_len = 0;
                 self.candidate_deadline_ms = 0;
+                self.decision_fence_decrpm_confirmed = false;
                 return .consumed;
             },
             .supported, .unsupported => |reply| {
                 self.candidate_len = 0;
                 self.candidate_deadline_ms = 0;
+                self.decision_fence_decrpm_confirmed = false;
                 self.image_reply_expected = false;
                 return .{ .image_support = reply == .supported };
             },
@@ -401,7 +549,23 @@ pub const Monitor = struct {
             .complete => {
                 self.candidate_len = 0;
                 self.candidate_deadline_ms = 0;
+                const decrpm_ok = self.decision_fence_decrpm_confirmed;
+                self.decision_fence_decrpm_confirmed = false;
+                self.saw_response_fence = true;
                 self.finishResponseFence();
+                if (self.da1_received < self.da1_sent) {
+                    self.da1_received += 1;
+                }
+                if (self.decision_fence_target) |target| {
+                    if (!self.da1_ledger_unknown and self.da1_received >= target and decrpm_ok) {
+                        self.decision_fence_target = null;
+                        debug_trace.logf(
+                            "theme",
+                            "decision_fence_cleared received={d} target={d}",
+                            .{ self.da1_received, target },
+                        );
+                    }
+                }
                 return .consumed;
             },
             .invalid => {},
@@ -411,6 +575,21 @@ pub const Monitor = struct {
         // samples bracketed by response fences; discard every other reply.
         if (std.mem.startsWith(u8, osc11_prefix, candidate)) return .pending;
         if (std.mem.startsWith(u8, candidate, osc11_prefix)) {
+            if (candidate.len >= osc11_prefix.len + 2 and
+                candidate[candidate.len - 2] == 0x1b and
+                byte != '\\')
+            {
+                debug_trace.logf(
+                    "theme",
+                    "theme osc11 candidate dropped bytes={d} reason=escape_inside_reply",
+                    .{candidate.len - 2},
+                );
+                self.noteAbandonedControlString(candidate[0 .. candidate.len - 2]);
+                self.candidate[0] = 0x1b;
+                self.candidate_len = 1;
+                self.candidate_deadline_ms = io_mod.addMillis(now_ms, response_idle_timeout_ms);
+                return self.feed(byte, now_ms);
+            }
             if (!std.mem.endsWith(u8, candidate, "\x07") and
                 !std.mem.endsWith(u8, candidate, "\x1b\\"))
             {
@@ -419,18 +598,42 @@ pub const Monitor = struct {
             if (theme_protocol.parseOsc11Response(candidate)) |background| {
                 self.candidate_len = 0;
                 self.candidate_deadline_ms = 0;
+                self.decision_fence_decrpm_confirmed = false;
                 switch (self.query_state) {
                     .awaiting_background => |*query| {
-                        query.background = .{
-                            .light = background.light,
-                            .rgb = background.rgb,
-                        };
+                        query.background_answered = true;
+                        if (query.from_launch_probe) {
+                            // Startup sent one OSC 11 query: apply a real
+                            // answer at once without waiting for DA1, so
+                            // terminals that answer OSC 11 without DA1 still
+                            // get the right theme. Keep the probe open only to
+                            // consume a trailing DA1 fence and release the
+                            // held color-scheme request.
+                            query.background = null;
+                            self.unanswered_light = null;
+                            if (!(self.theme_dirty and self.notification_light != background.light)) {
+                                self.theme_dirty = false;
+                                self.read_held = false;
+                                self.notification_light = null;
+                                self.settled_update = .{
+                                    .light = background.light,
+                                    .rgb = background.rgb,
+                                    .from_launch_probe = true,
+                                };
+                            }
+                        } else {
+                            query.background = .{
+                                .light = background.light,
+                                .rgb = background.rgb,
+                            };
+                        }
                     },
                     else => {},
                 }
                 return .consumed;
             }
         }
+        self.decision_fence_decrpm_confirmed = false;
         return self.forwardCandidate();
     }
 
@@ -455,6 +658,7 @@ pub const Monitor = struct {
                     "theme osc11 candidate dropped bytes={d} reason=osc11_idle_timeout",
                     .{self.candidate_len},
                 );
+                self.noteAbandonedControlString(candidate);
                 self.candidate_len = 0;
                 self.candidate_deadline_ms = 0;
             } else if (self.candidate_holds_clipboard) {
@@ -502,6 +706,7 @@ pub const Monitor = struct {
                 self.theme_dirty = false;
                 self.read_held = false;
                 self.query_state = .{ .awaiting_background = .{
+                    .started_ms = now_ms,
                     .deadline_ms = io_mod.addMillis(now_ms, background_response_timeout_ms),
                 } };
                 return .background;
@@ -523,6 +728,46 @@ pub const Monitor = struct {
         const dropped = self.dropped_clipboard_start;
         self.dropped_clipboard_start = null;
         return dropped;
+    }
+
+    /// Returns any abandoned unterminated control-string candidate once no
+    /// interrupting candidate or deferred bytes remain in flight in the monitor.
+    pub fn takeAbandonedControlString(self: *Monitor) ?AbandonedControlString {
+        if (self.hasPendingInput()) return null;
+        const kind = self.abandoned_control_string;
+        self.abandoned_control_string = null;
+        return kind;
+    }
+
+    fn noteAbandonedControlString(self: *Monitor, candidate: []const u8) void {
+        if (candidate.len < 2 or candidate[0] != 0x1b) return;
+        switch (candidate[1]) {
+            ']' => self.abandoned_control_string = .osc,
+            'P', '_', '^', 'X' => self.abandoned_control_string = .st,
+            else => {},
+        }
+    }
+
+    /// If the monitor currently buffers a non-certain control-string introducer
+    /// (`ESC ]`, `ESC ] 5`, `ESC _`, etc.) when a decision/auth surface becomes
+    /// visible, transfers ownership out of the monitor so the decoder can enter
+    /// orphan control-string discard immediately (`true` = OSC / allows BEL,
+    /// `false` = ST-only). Leaves lone `ESC`, `ESC [`, OSC 11, and certain
+    /// clipboard starts (`ESC ] 55...`) untouched.
+    pub fn takeInFlightControlStringIntroducer(self: *Monitor) ?bool {
+        if (!self.enabled or self.candidate_len < 2 or self.candidate[0] != 0x1b) return null;
+        const candidate = self.candidate[0..self.candidate_len];
+        if (std.mem.startsWith(u8, candidate, osc11_prefix)) return null;
+        if (clipboard_replies and clipboard_protocol.replyStartIsCertain(candidate)) return null;
+        const is_osc = switch (candidate[1]) {
+            ']' => true,
+            'P', '_', '^', 'X' => false,
+            else => return null,
+        };
+        self.candidate_len = 0;
+        self.candidate_deadline_ms = 0;
+        self.candidate_holds_clipboard = false;
+        return is_osc;
     }
 
     pub fn takeSettledUpdate(self: *Monitor) ?ThemeUpdate {
@@ -586,7 +831,14 @@ pub const Monitor = struct {
         switch (self.query_state) {
             .awaiting_response_fence => self.query_state = .background_ready,
             .awaiting_background => |query| {
-                const update = query.background orelse return;
+                var update = query.background orelse {
+                    if (query.from_launch_probe) {
+                        self.query_state = .idle;
+                        self.unanswered_light = null;
+                    }
+                    return;
+                };
+                update.from_launch_probe = query.from_launch_probe;
                 self.query_state = .idle;
                 // A report of the same mode that came first leaves the
                 // reply, with its color, to settle.
@@ -612,6 +864,10 @@ pub const Monitor = struct {
     /// report that comes now (`tests/tla/theme/TerminalColors.tla` FxGiveUp,
     /// NoOwnEcho).
     fn settleNotificationFallback(self: *Monitor) void {
+        const from_launch_probe = switch (self.query_state) {
+            .awaiting_background => |query| query.from_launch_probe,
+            else => false,
+        };
         self.query_state = .idle;
         // A switch during a hold left its read to the loop, which has not
         // started it, so the mark stays whatever settles now
@@ -636,7 +892,7 @@ pub const Monitor = struct {
                     return;
                 }
                 debug_trace.logf("theme", "theme_read_unanswered settled=environment light={s}", .{if (guess) "true" else "false"});
-                self.settled_update = .{ .light = guess };
+                self.settled_update = .{ .light = guess, .from_launch_probe = from_launch_probe };
             }
             return;
         };
@@ -645,7 +901,7 @@ pub const Monitor = struct {
             debug_trace.logf("theme", "theme_report_dropped reason=own_background", .{});
             return;
         }
-        self.settled_update = .{ .light = light };
+        self.settled_update = .{ .light = light, .from_launch_probe = from_launch_probe };
     }
 
     /// A clipboard reply start that stops matching is a broken reply, not
@@ -657,6 +913,7 @@ pub const Monitor = struct {
             "theme clipboard reply start dropped bytes={d} reason=broken_reply",
             .{self.candidate_len - 1},
         );
+        self.noteAbandonedControlString(self.candidate[0 .. self.candidate_len - 1]);
         self.candidate_len = 0;
         self.candidate_deadline_ms = 0;
         return self.feed(byte, now_ms);
@@ -1965,4 +2222,130 @@ test "theme monitor still reads device attributes while a clipboard request is o
     for (rest[0 .. rest.len - 1]) |byte| try std.testing.expect(monitor.feed(byte, 500) == .pending);
     try std.testing.expect(monitor.feed(rest[rest.len - 1], 500) == .consumed);
     try std.testing.expect(monitor.takeDroppedClipboardStart() == null);
+}
+
+test "theme monitor settles launch background probe asynchronously and releases held scheme request on DA1" {
+    // Terminal answers OSC 11 + DA1.
+    var answered = Monitor{};
+    answered.start();
+    try std.testing.expect(!answered.expectsControlStringReply());
+    answered.noteLaunchBackgroundQuerySent(null, 1_000);
+    try std.testing.expect(answered.expectsControlStringReply());
+    answered.holdSchemeRequest();
+    try std.testing.expect(!answered.takeHeldSchemeRequest());
+    for ("\x1b]11;rgb:ffff/ffff/ffff\x1b\\") |byte| {
+        _ = answered.feed(byte, 1_010);
+    }
+    try std.testing.expect(!answered.expectsControlStringReply());
+    for ("\x1b[?62;22c") |byte| {
+        _ = answered.feed(byte, 1_010);
+    }
+    try std.testing.expect(answered.takeResponseFence());
+    try std.testing.expect(!answered.takeResponseFence());
+    try std.testing.expect(!answered.expectsControlStringReply());
+    const update = answered.takeSettledUpdate().?;
+    try std.testing.expect(update.light);
+    try std.testing.expect(update.from_launch_probe);
+    try std.testing.expect(answered.takeHeldSchemeRequest());
+
+    // Terminal answers only DA1 (no OSC 11): probe closes immediately on DA1.
+    var fence_only = Monitor{};
+    fence_only.start();
+    fence_only.noteLaunchBackgroundQuerySent(null, 2_000);
+    try std.testing.expect(fence_only.expectsControlStringReply());
+    fence_only.holdSchemeRequest();
+    for ("\x1b[?62;22c") |byte| {
+        _ = fence_only.feed(byte, 2_010);
+    }
+    try std.testing.expect(fence_only.takeResponseFence());
+    try std.testing.expect(!fence_only.ownsInput());
+    try std.testing.expect(!fence_only.expectsControlStringReply());
+    try std.testing.expect(fence_only.takeSettledUpdate() == null);
+    try std.testing.expect(fence_only.takeHeldSchemeRequest());
+}
+
+test "theme monitor settles a launch OSC 11 reply even when the terminal never answers DA1" {
+    var monitor = Monitor{};
+    monitor.start();
+    monitor.noteLaunchBackgroundQuerySent(null, 1_000);
+    try std.testing.expect(monitor.expectsControlStringReply());
+    monitor.holdSchemeRequest();
+
+    // Terminal replies with light OSC 11 at 50 ms and never sends DA1.
+    for ("\x1b]11;rgb:ffff/ffff/ffff\x1b\\") |byte| {
+        try std.testing.expect(monitor.feed(byte, 1_050) != .forward);
+    }
+    try std.testing.expect(!monitor.expectsControlStringReply());
+    const update = monitor.takeSettledUpdate() orelse return error.TestExpectedLightUpdate;
+    try std.testing.expect(update.light);
+    try std.testing.expect(update.from_launch_probe);
+    try std.testing.expectEqual(@as(u8, 0xff), update.rgb.?.r);
+
+    // Timeout releases the held scheme request without clobbering the settled theme.
+    monitor.poll(1_000 + background_response_timeout_ms);
+    try std.testing.expect(!monitor.ownsInput());
+    try std.testing.expect(!monitor.expectsControlStringReply());
+    try std.testing.expect(monitor.takeHeldSchemeRequest());
+    try std.testing.expect(monitor.takeSettledUpdate() == null);
+}
+
+test "theme monitor recovers an arrow key immediately after a cut OSC 11 reply" {
+    var monitor = Monitor{};
+    monitor.start();
+    for ("\x1b]11;rgb:1234\x1b") |byte| try std.testing.expect(monitor.feed(byte, 0) == .pending);
+    try std.testing.expect(monitor.feed('[', 1) == .pending);
+    const forwarded = switch (monitor.feed('A', 1)) {
+        .forward => |bytes| bytes,
+        else => return error.TestExpectedForward,
+    };
+    try std.testing.expectEqualStrings("\x1b[A", forwarded.slice());
+}
+
+test "theme monitor never eats user typing at 100ms or later after an unterminated OSC 11" {
+    for ([_]i64{ 100, 200, 600 }) |wait_ms| {
+        for ([_][]const u8{ "hello", "abc", "/exit", "deadline 123: ok", "Z" }) |typed| {
+            errdefer std.log.err("wait_ms={d} typed={s}", .{ wait_ms, typed });
+            var monitor = Monitor{};
+            monitor.start();
+            for ("\x1b]11;rgb:1234") |byte| try std.testing.expect(monitor.feed(byte, 0) == .pending);
+            monitor.poll(wait_ms);
+            try std.testing.expect(monitor.takeDeferredByte() == null);
+            try std.testing.expect(!monitor.hasPendingInput());
+
+            var out: [32]u8 = undefined;
+            var out_len: usize = 0;
+            for (typed) |byte| {
+                switch (monitor.feed(byte, wait_ms + 10)) {
+                    .forward => |forwarded| {
+                        @memcpy(out[out_len..][0..forwarded.len], forwarded.slice());
+                        out_len += forwarded.len;
+                    },
+                    else => return error.TestExpectedForward,
+                }
+            }
+            try std.testing.expectEqualStrings(typed, out[0..out_len]);
+        }
+    }
+}
+
+test "theme monitor retains lone Escape across split OSC 5522 packets and anchors background query hold" {
+    var monitor = Monitor{};
+    monitor.start();
+
+    // A lone ESC is retained across adjacent reads so a fragmented unsolicited
+    // OSC 5522 paste event (`\x1b` then `]5522;`) hands off to the clipboard reader.
+    try std.testing.expect(monitor.feed(0x1b, 100) == .pending);
+    try std.testing.expect(monitor.hasPendingInput());
+    for ("]5522") |byte| try std.testing.expect(monitor.feed(byte, 105) == .pending);
+    try std.testing.expectEqual(FeedResult.clipboard_packet, monitor.feed(';', 105));
+    try std.testing.expect(!monitor.hasPendingInput());
+
+    // Active OSC 11 background query anchors lone-ESC hold absolutely from query start.
+    for (dark_response) |byte| _ = monitor.feed(byte, 400);
+    try std.testing.expectEqual(QueryRequest.response_fence, monitor.takeQueryRequest(400).?);
+    for (response_fence) |byte| _ = monitor.feed(byte, 405);
+    try std.testing.expectEqual(QueryRequest.background, monitor.takeQueryRequest(410).?);
+    try std.testing.expect(monitor.feed(0x1b, 460) == .pending);
+    try std.testing.expect(!monitor.due(410 + response_idle_timeout_ms - 1));
+    try std.testing.expect(monitor.due(410 + response_idle_timeout_ms));
 }

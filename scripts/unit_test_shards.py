@@ -52,9 +52,8 @@ from scripts.zig_imports import WHITESPACE, display, show_error, string_value
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC = REPO_ROOT / "src"
 BUILD_ZIG = REPO_ROOT / "build.zig"
-CI_YML = REPO_ROOT / ".github" / "workflows" / "ci.yml"
-MACOS_YML = REPO_ROOT / ".github" / "workflows" / "macos.yml"
-TSAN_YML = REPO_ROOT / ".github" / "workflows" / "tsan.yml"
+PR_YML = REPO_ROOT / ".github" / "workflows" / "pr.yml"
+NIGHTLY_YML = REPO_ROOT / ".github" / "workflows" / "nightly.yml"
 IMPORTS_FILE = "unit_test_files.zig"
 # The run seconds of each group whose tests ran for MIN_LISTED_RUN_SECONDS or
 # more; a group it does not list runs in about no time. A few slow tests decide
@@ -384,11 +383,115 @@ def plan(files: dict[str, int], count: int, run_seconds: Mapping[str, float] | N
     return [sorted(shard) for shard in shards]
 
 
-def filters(files: dict[str, int], index: int, count: int, run_seconds: Mapping[str, float] | None = None) -> list[str]:
+def parse_splits(raw_splits: Iterable[str]) -> dict[str, int]:
+    """Parse `--split <group>:<parts>` arguments into a map of group to parts."""
+    parsed: dict[str, int] = {}
+    for item in raw_splits:
+        group, sep, raw_parts = item.rpartition(":")
+        if not sep or not group or not re.fullmatch(r"[0-9]+", raw_parts):
+            raise ValueError(f"split must be <group>:<parts> with parts >= 2, not {error_preview(item)}")
+        parts = int(raw_parts)
+        if parts < 2:
+            raise ValueError(f"split parts for {group} must be at least 2, not {parts}")
+        if group in parsed:
+            raise ValueError(f"group {group} is split more than once")
+        parsed[group] = parts
+    return parsed
+
+
+def split_group_filters(names: Mapping[str, list[str]], group: str, parts: int) -> list[list[str]]:
+    """Split every named test of `group` across `parts` exact-name filter
+    shards, keeping any test whose name is a substring of another in the same
+    sub-shard so every test matches exactly one shard."""
+    if parts < 2:
+        raise ValueError(f"split parts for {group} must be at least 2")
+    full_names = [
+        test_name_prefix(namespace) + description
+        for namespace in sorted(names)
+        if group_of(namespace) == group
+        for description in names[namespace]
+    ]
+    if not full_names:
+        raise ValueError(f"split group {group} has no named unit tests")
+    # Deduplicate while keeping source order.
+    unique_names = list(dict.fromkeys(full_names))
+    parent = list(range(len(unique_names)))
+
+    def root(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i, a in enumerate(unique_names):
+        for j, b in enumerate(unique_names):
+            if i != j and a in b:
+                parent[root(j)] = root(i)
+
+    clusters_by_root: dict[int, list[str]] = defaultdict(list)
+    cluster_order: list[int] = []
+    for i, name in enumerate(unique_names):
+        r = root(i)
+        if r not in clusters_by_root:
+            cluster_order.append(r)
+        clusters_by_root[r].append(name)
+
+    if len(cluster_order) < parts:
+        raise ValueError(f"split group {group} has only {len(cluster_order)} independent test cluster(s) for {parts} parts")
+
+    shards: list[list[str]] = [[] for _ in range(parts)]
+    for idx, r in enumerate(cluster_order):
+        members = clusters_by_root[r]
+        # Keep only minimal filters in the cluster (drop names already matched
+        # by a shorter filter in the same cluster).
+        minimal = [name for name in members if not any(other != name and other in name for other in members)]
+        shards[idx % parts].extend(minimal)
+    return shards
+
+
+def filter_plan(
+    names: Mapping[str, list[str]],
+    count: int,
+    run_seconds: Mapping[str, float] | None = None,
+    splits: Mapping[str, int] | None = None,
+) -> list[list[str]]:
+    """Return the filter list for each of `count` shards. Groups named in
+    `splits` (`group -> parts`) are split by exact test name into dedicated
+    sub-shards, and all remaining groups are balanced across the rest."""
+    if not splits:
+        files = {namespace: len(found) for namespace, found in names.items()}
+        return [[filter_of(group) for group in shard] for shard in plan(files, count, run_seconds)]
+    split_total = sum(splits.values())
+    rest_count = count - split_total
+    if rest_count < 1:
+        raise ValueError(f"shard count {count} must exceed the {split_total} split sub-shard(s)")
+    rest_files = {namespace: len(found) for namespace, found in names.items() if group_of(namespace) not in splits}
+    if not rest_files:
+        raise ValueError("no unsplit groups remain for the non-split shards")
+    rest_shards = [[filter_of(group) for group in shard] for shard in plan(rest_files, rest_count, run_seconds)]
+    split_shards: list[list[str]] = []
+    for group in sorted(splits):
+        split_shards.extend(split_group_filters(names, group, splits[group]))
+    return rest_shards + split_shards
+
+
+def filters(
+    files: dict[str, int],
+    index: int,
+    count: int,
+    run_seconds: Mapping[str, float] | None = None,
+    *,
+    names: Mapping[str, list[str]] | None = None,
+    splits: Mapping[str, int] | None = None,
+) -> list[str]:
     if count < 1:
         raise ValueError("the shard count must be at least 1")
     if not 0 <= index < count:
         raise ValueError(f"the shard index must be from 0 to {count - 1}")
+    if splits:
+        if names is None:
+            raise ValueError("test names are required when splitting a group")
+        return filter_plan(names, count, run_seconds, splits)[index]
     return [filter_of(group) for group in plan(files, count, run_seconds)[index]]
 
 
@@ -483,12 +586,21 @@ def time_binary(binary: str) -> dict[str, float]:
 
 
 def problems(
-    files: dict[str, int], count: int, names: dict[str, list[str]] | None = None, run_seconds: Mapping[str, float] | None = None
+    files: dict[str, int],
+    count: int,
+    names: dict[str, list[str]] | None = None,
+    run_seconds: Mapping[str, float] | None = None,
+    splits: Mapping[str, int] | None = None,
 ) -> list[str]:
     """Lists every test that no shard or more than one shard selects, and every
     shard with no tests, in the plan that `run_seconds` weighs. Without
     `names`, it checks each file's test name prefix only."""
-    shard_filters = [[filter_of(g) for g in shard] for shard in plan(files, count, run_seconds)]
+    if splits:
+        if names is None:
+            raise ValueError("test names are required when checking split shards")
+        shard_filters = filter_plan(names, count, run_seconds, splits)
+    else:
+        shard_filters = [[filter_of(g) for g in shard] for shard in plan(files, count, run_seconds)]
     non_empty = [(i, shard) for i, shard in enumerate(shard_filters) if shard]
     found = []
     for namespace in files:
@@ -628,10 +740,14 @@ def _reachable_zig_files(src: pathlib.Path, root_rel: str) -> set[str]:
 
 # The unit job's branch for the other builds, up to its `fi`.
 _OTHER_BRANCH = re.compile(r'(?<![A-Za-z0-9_])if \[ "\$UNIT_SHARD" = other \]; then\n(?P<body>.*?)\n[ \t]*fi(?![A-Za-z0-9_])', re.S)
-# ci.yml's unit job, up to the next job, and its matrix entry for the other
+# pr.yml's unit job, up to the next job, and its matrix entry for the other
 # builds, so removing the entry, which drops their builds from CI, fails.
-_UNIT_JOB = re.compile(r"^  zig_mode:\n(?P<body>(?:(?:    [^\n]*)?\n)*)", re.M)
-_OTHER_ENTRY = re.compile(r'^[ \t]*- shard: other[ \t]*\n[ \t]+label: "other builds"[ \t]*$', re.M)
+_UNIT_JOB = re.compile(r"^  (?:unit|zig_mode):\n(?P<body>(?:(?:    [^\n]*)?\n)*)", re.M)
+_OTHER_ENTRY = re.compile(
+    r'^[ \t]*- (?:shard: other[ \t]*\n[ \t]+label: "other builds"|\{shard: other, label: "other builds"\})[ \t]*$',
+    re.M,
+)
+_WORKFLOW_JOB = re.compile(r"^  (?P<id>[A-Za-z0-9_-]+):\n(?P<body>(?:(?:    [^\n]*)?\n)*)", re.M)
 
 
 def outside_problems(
@@ -643,24 +759,24 @@ def outside_problems(
 ) -> list[str]:
     """Proves every OUTSIDE_FX_TESTS entry names a real build that `zig build
     test` runs and that reaches that file, and that CI runs those builds:
-    ci.yml's unit job has its `other` matrix entry, whose branch runs `zig build
+    pr.yml's unit job has its `other` matrix entry, whose branch runs `zig build
     test-other`, and build.zig makes that step from every build of `test` that
     `test-fx` lacks. By default it proves OUTSIDE_FX_TESTS and module_tests."""
     if outside is None:
         outside = OUTSIDE_FX_TESTS | module_tests(src)
     build_text = zig_text.read(BUILD_ZIG) if build_zig_text is None else build_zig_text
-    ci_text = CI_YML.read_text(encoding="utf-8") if ci_yml_text is None else ci_yml_text
+    ci_text = PR_YML.read_text(encoding="utf-8") if ci_yml_text is None else ci_yml_text
     normalized_build = " ".join(_without_comments(build_text, _ZIG_COMMENT).split())
     ci_text = _without_comments(ci_text, _YAML_COMMENT)
     found: list[str] = []
 
     branch = _OTHER_BRANCH.search(ci_text)
     if branch is None or not any(step == "test-other" for step, _ in unit_test_commands(branch.group("body"))):
-        found.append(".github/workflows/ci.yml does not run `zig build test-other` on the unit job's other builds")
+        found.append(".github/workflows/pr.yml does not run `zig build test-other` on the unit job's other builds")
         return found
     job = _UNIT_JOB.search(ci_text)
     if job is None or _OTHER_ENTRY.search(job.group("body")) is None:
-        found.append('.github/workflows/ci.yml has no `- shard: other` entry, labeled "other builds", in the unit job\'s matrix')
+        found.append('.github/workflows/pr.yml has no `- shard: other` entry, labeled "other builds", in the unit job\'s matrix')
         return found
     if not all(_has_snippet(normalized_build, snippet) for snippet in TEST_OTHER_SNIPPETS):
         found.append("build.zig does not make `test-other` from every build of `test` that `test-fx` lacks")
@@ -719,26 +835,33 @@ def unit_test_commands(text: str) -> list[tuple[str, str]]:
 
 
 def timeout_problems(workflows: dict[str, str] | None = None) -> list[str]:
-    """Proves that in each workflow every unit test command, the shards' and
+    """Proves that in each workflow job every unit test command, the shards' and
     the other builds', passes `--test-timeout` with one value, so a test that
     hangs in any of them is named and stopped while the rest run."""
     if workflows is None:
-        workflows = {path.relative_to(REPO_ROOT).as_posix(): path.read_text(encoding="utf-8") for path in (CI_YML, MACOS_YML, TSAN_YML)}
+        workflows = {path.relative_to(REPO_ROOT).as_posix(): path.read_text(encoding="utf-8") for path in (PR_YML, NIGHTLY_YML)}
     found: list[str] = []
     for name, text in workflows.items():
-        commands = [command for _, command in unit_test_commands(_without_comments(text, _YAML_COMMENT))]
-        if not commands:
+        clean = _without_comments(text, _YAML_COMMENT)
+        jobs = [(m.group("id"), m.group("body")) for m in _WORKFLOW_JOB.finditer(clean)] if "\njobs:" in clean or clean.startswith("jobs:") else []
+        scopes = [(f"{name} ({job_id})", body) for job_id, body in jobs] if jobs else [(name, clean)]
+        any_commands = False
+        for scope_name, body in scopes:
+            commands = [command for _, command in unit_test_commands(body)]
+            if not commands:
+                continue
+            any_commands = True
+            values: set[str] = set()
+            for command in commands:
+                timeout = _TEST_TIMEOUT.search(command)
+                if timeout is None:
+                    found.append(f"{scope_name}: `{command}` passes no --test-timeout")
+                else:
+                    values.add(timeout.group(1))
+            if len(values) > 1:
+                found.append(f"{scope_name}: its unit test commands pass different --test-timeout values ({', '.join(sorted(values))})")
+        if not any_commands:
             found.append(f'{name} runs no unit test command (`zig build "$step"` or `zig build test-other`)')
-            continue
-        values: set[str] = set()
-        for command in commands:
-            timeout = _TEST_TIMEOUT.search(command)
-            if timeout is None:
-                found.append(f"{name}: `{command}` passes no --test-timeout")
-            else:
-                values.add(timeout.group(1))
-        if len(values) > 1:
-            found.append(f"{name}: its unit test commands pass different --test-timeout values ({', '.join(sorted(values))})")
     return found
 
 
@@ -771,19 +894,61 @@ def usage_error(argv: list[str]) -> str | None:
     return None
 
 
+def _extract_splits(argv: list[str]) -> tuple[list[str], list[str]] | tuple[None, None]:
+    """Split `argv` into positional args and `--split <group>:<parts>` values.
+    Returns (None, None) on a dangling `--split`."""
+    positional: list[str] = []
+    raw_splits: list[str] = []
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--split":
+            if i + 1 >= len(argv):
+                return None, None
+            raw_splits.append(argv[i + 1])
+            i += 2
+        elif argv[i].startswith("--split="):
+            raw_splits.append(argv[i].split("=", 1)[1])
+            i += 1
+        else:
+            positional.append(argv[i])
+            i += 1
+    return positional, raw_splits
+
+
 def main(argv: list[str]) -> int:
-    if (len(argv) == 4 and argv[1] == "filters") or (len(argv) == 3 and argv[1] == "check"):
-        problem = usage_error(argv)
+    positional, raw_splits = _extract_splits(argv)
+    if positional is None or raw_splits is None:
+        print("error: --split requires a <group>:<parts> argument", file=sys.stderr)
+        print(__doc__, file=sys.stderr)
+        return 2
+    if (len(positional) == 4 and positional[1] == "filters") or (len(positional) == 3 and positional[1] == "check"):
+        problem = usage_error(positional)
         if problem is not None:
             print(f"error: {display(problem)}", file=sys.stderr)
             print(__doc__, file=sys.stderr)
             return 2
-    return run(argv)
+    elif raw_splits:
+        print(__doc__, file=sys.stderr)
+        return 2
+    return run(positional, raw_splits)
 
 
-def run(argv: list[str]) -> int:
+def run(argv: list[str], raw_splits: list[str] | None = None) -> int:
+    try:
+        splits = parse_splits(raw_splits or ())
+    except ValueError as error:
+        print(f"error: {display(str(error))}", file=sys.stderr)
+        print(__doc__, file=sys.stderr)
+        return 2
     if len(argv) == 4 and argv[1] == "filters":
-        for value in filters(test_files(), int(argv[2]), int(argv[3]), read_weights()):
+        names = test_names() if splits else None
+        files = {namespace: len(found) for namespace, found in names.items()} if names is not None else test_files()
+        try:
+            values = filters(files, int(argv[2]), int(argv[3]), read_weights(), names=names, splits=splits or None)
+        except ValueError as error:
+            print(f"error: {display(str(error))}", file=sys.stderr)
+            return 2
+        for value in values:
             print(f"-Dtest-filter={value}")
         return 0
     if len(argv) == 3 and argv[1] == "check":
@@ -796,7 +961,12 @@ def run(argv: list[str]) -> int:
             show_error("error", error)
             return 2
         run_seconds = read_weights()
-        found = line_breaks + imports_problems(SRC, files) + outside + module_door_problems(SRC) + timeout_problems() + weights_problems(files, run_seconds) + problems(files, int(argv[2]), names, run_seconds)
+        try:
+            shard_problems = problems(files, int(argv[2]), names, run_seconds, splits=splits or None)
+        except ValueError as error:
+            print(f"error: {display(str(error))}", file=sys.stderr)
+            return 2
+        found = line_breaks + imports_problems(SRC, files) + outside + module_door_problems(SRC) + timeout_problems() + weights_problems(files, run_seconds) + shard_problems
         # A problem names paths and imports from the repository.
         for line in found:
             print(display(line), file=sys.stderr)

@@ -1,0 +1,4727 @@
+# The pull request CI: three waves and one gate.
+#
+# Wave 1 needs nothing: the plan, Shellcheck, the static checks, and the
+# script tests. Wave 2 builds the release fx once and runs the unit tests.
+# Wave 3 runs the end-to-end files that the plan chose, in parallel jobs of
+# about five minutes each. The last job, `CI`, passes only when every job it
+# needs passed, or was skipped because the plan chose nothing for it.
+#
+# The plan job runs scripts/select_checks.py: on a pull request it reads the
+# changed files, PR labels, and the coverage map that the nightly run makes,
+# and chooses the end-to-end files and check groups (from scripts/ci_checks/)
+# that can see the change. Without a map, a change to a Zig file under src/
+# runs every end-to-end file. On a push to main it runs with --all, choosing
+# every check group and every end-to-end file, and the jobs save their Zig
+# caches (pr-*) there.
+#
+# An end-to-end file that fails is not retried (FX_E2E_NO_RETRY): a pass on a
+# second try does not prove it works.
+name: PR
+
+on:
+  push:
+    branches: [main]
+  merge_group:
+  # labeled/unlabeled rerun the plan for label-chosen groups (such as macos or
+  # ci:tla-mcp-call); edited reruns arch-v2's PR text check.
+  pull_request:
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
+
+concurrency:
+  group: pr-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  FX_E2E_BUILD_CHANNEL: dev
+  # The number of unit test shards; each runs in its own unit job.
+  UNIT_SHARD_COUNT: 8
+
+jobs:
+  plan:
+    name: Plan
+    if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      e2e: ${{ steps.plan.outputs.e2e }}
+      e2e_count: ${{ steps.plan.outputs.e2e_count }}
+      groups: ${{ steps.plan.outputs.groups }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-checks
+
+      # The newest coverage map from a completed nightly run on main, whatever
+      # its conclusion (a failed fuzz job must not leave the map stale).
+      # Without one, the plan runs every end-to-end file for a change to src/.
+      - name: Download the coverage map
+        if: github.event_name != 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/map"
+          found=""
+          while IFS= read -r run_id; do
+            [ -n "$run_id" ] || continue
+            ready="$(
+              gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" 2>/dev/null \
+                | jq -r --arg repo "$GITHUB_REPOSITORY" '
+                  select(
+                    .path == ".github/workflows/nightly.yml"
+                    and .status == "completed"
+                    and (.event == "schedule" or .event == "workflow_dispatch")
+                    and .head_branch == "main"
+                    and .head_repository.full_name == $repo
+                    and .repository.full_name == $repo
+                  ) | .id
+                ' 2>/dev/null || true
+            )"
+            [ -n "$ready" ] || continue
+            if gh run download "$run_id" -R "$GITHUB_REPOSITORY" -n coverage-map -D "$RUNNER_TEMP/map"; then
+              printf 'Coverage map from nightly run %s\n' "$run_id"
+              found="$run_id"
+              break
+            fi
+          done < <(
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=coverage-map&per_page=30" 2>/dev/null \
+              | jq -r '.artifacts[] | select(.expired == false and .workflow_run.head_branch == "main" and .workflow_run.repository_id == .workflow_run.head_repository_id) | .workflow_run.id' \
+              2>/dev/null || true
+          )
+          if [ -z "$found" ]; then
+            printf 'No coverage map yet; a change to src/ runs every end-to-end file\n'
+          fi
+
+      - name: Choose the checks
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: |
+          if [ "$EVENT_NAME" = "push" ]; then
+            python3 -m scripts.select_checks --all > "$RUNNER_TEMP/plan.json"
+          else
+            base="$BASE_SHA"
+            head="$HEAD_SHA"
+            if [ "$EVENT_NAME" = "merge_group" ]; then
+              base="$(scripts/ci-diff-base.sh)"
+              head="HEAD"
+            fi
+            python3 -m scripts.select_checks "$base" "$head" --map "$RUNNER_TEMP/map/coverage-map.json" --labels "$PR_LABELS" > "$RUNNER_TEMP/plan.json"
+          fi
+          python3 - "$RUNNER_TEMP/plan.json" <<'EOF' >> "$GITHUB_OUTPUT"
+          import json, sys
+          plan = json.load(open(sys.argv[1]))
+          shards = plan["shards"]
+          jobs = [{"index": i, "label": f"{i + 1}/{len(shards)}", "units": " ".join(units)} for i, units in enumerate(shards)]
+          print("e2e=" + json.dumps(jobs))
+          print(f"e2e_count={len(jobs)}")
+          print("groups=" + json.dumps(sorted(plan["groups"])))
+          EOF
+          python3 - "$RUNNER_TEMP/plan.json" <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          import json, sys
+          plan = json.load(open(sys.argv[1]))
+          print(f"## Plan\n\nEvery end-to-end file: {plan['all']}. Chosen files: {len(plan['checks'])}, in {len(plan['shards'])} jobs. Chosen groups: {len(plan['groups'])}.\n")
+          if plan["groups"]:
+              for name, reasons in sorted(plan["groups"].items()):
+                  print(f"- group `{name}`: {'; '.join(reasons)}")
+              print()
+          if not plan["all"]:
+              for check in plan["checks"]:
+                  print(f"- `{check}`: {'; '.join(plan['reasons'][check])}")
+          EOF
+
+  shellcheck:
+    name: Shellcheck
+    if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Shellcheck Fx scripts
+        run: |
+          scripts=(
+            benchmarks/startup.sh
+            scripts/check-agents-boundary.sh
+            scripts/check-architecture-lane.sh
+            scripts/check-architecture-ratchet.sh
+            scripts/check-capability-resolver-boundary.sh
+            scripts/check-child-env-boundary.sh
+            scripts/check-compactor-boundary.sh
+            scripts/check-continuation-boundary.sh
+            scripts/check-declaration-use.sh
+            scripts/check-gateway-routing-boundary.sh
+            scripts/check-hooks-boundary.sh
+            scripts/check-image-fit-boundary.sh
+            scripts/check-indexer-boundary.sh
+            scripts/check-libfx-boundary.sh
+            scripts/check-live-steering-boundary.sh
+            scripts/check-process-door-boundary.sh
+            scripts/check-provider-versions.sh
+            scripts/check-public-surface.sh
+            scripts/check-recovery-boundary.sh
+            scripts/check-request-door-boundary.sh
+            scripts/check-session-log-writer-boundary.sh
+            scripts/check-session-store-boundary.sh
+            scripts/check-session-usage-boundary.sh
+            scripts/check-task-snapshot-boundary.sh
+            scripts/check-team-readiness-boundary.sh
+            scripts/check-thread-start-boundary.sh
+            scripts/check-tmux-door-boundary.sh
+            scripts/check-tool-bridge-boundary.sh
+            scripts/check-toolbox-boundary.sh
+            scripts/check-transcript-derived-boundary.sh
+            scripts/check-transcript-write-boundary.sh
+            scripts/check-turn-settings-boundary.sh
+            scripts/check-unused-imports.sh
+            scripts/check-worker-wait-boundary.sh
+            scripts/ci-diff-base.sh
+            scripts/clean-git.sh
+            scripts/delete-older-caches.sh
+            scripts/detect-ci-need.sh
+            scripts/detect-macos-need.sh
+            scripts/detect-session-compat-need.sh
+            scripts/dev-channel-forward.sh
+            scripts/download-tla2tools.sh
+            scripts/download-verified.sh
+            scripts/pgso/collect-crash-reports.sh
+            scripts/sdk-model-check.sh
+            scripts/sdk-package-size-base.sh
+            scripts/sign-and-notarize-macos.sh
+            scripts/smoke-binary.sh
+            tests/e2e/ci-run-files.sh
+            tests/e2e/session-compat/run.sh
+            tests/tla/acp/check.sh
+            tests/tla/acp_eof/check.sh
+            tests/tla/agent_runtime/check.sh
+            tests/tla/agents/check.sh
+            tests/tla/auth/check.sh
+            tests/tla/cli_hangup/check.sh
+            tests/tla/compaction_progress/check.sh
+            tests/tla/configured_provider/check.sh
+            tests/tla/gateway_charge/check.sh
+            tests/tla/gateway_open/check.sh
+            tests/tla/hooks/check.sh
+            tests/tla/live_steering/check.sh
+            tests/tla/managed_execution/check.sh
+            tests/tla/mcp_call/check.sh
+            tests/tla/recovery/check.sh
+            tests/tla/sdk/check.sh
+            tests/tla/session/check.sh
+            tests/tla/session_title/check.sh
+            tests/tla/session_usage/check.sh
+            tests/tla/subagent/check.sh
+            tests/tla/submit_gate/check.sh
+            tests/tla/talker/check.sh
+            tests/tla/task_snapshot/check.sh
+            tests/tla/team_readiness/check.sh
+            tests/tla/terminal/check.sh
+            tests/tla/terminal_hangup/check.sh
+            tests/tla/transcript_window/check.sh
+            tests/tla/tui_close/check.sh
+            tests/tla/turn_cancel/check.sh
+            tests/tla/web_fetch_dns/check.sh
+          )
+          # bash -n parses only its first argument, so check each script.
+          for script in "${scripts[@]}"; do
+            bash -n "$script"
+          done
+          # -x follows the files a script sources.
+          shellcheck -x "${scripts[@]}"
+
+  static:
+    name: Static checks
+    if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-checks
+
+      - name: Validate PGSO corpus classification
+        run: |
+          python3 -m scripts.pgso.corpus --manifest scripts/pgso/corpus.json --list
+          python3 -m unittest scripts.pgso.tests.test_corpus
+
+      - name: Audit public surface
+        run: ./scripts/check-public-surface.sh
+
+      - name: Test the public surface audit
+        run: python3 -m unittest scripts.tests.test_check_public_surface
+
+      - name: Check compactor boundary
+        run: ./scripts/check-compactor-boundary.sh
+
+      - name: Check indexer boundary
+        run: ./scripts/check-indexer-boundary.sh
+
+      - name: Check agents boundary
+        run: ./scripts/check-agents-boundary.sh
+
+      - name: Check image fit boundary
+        run: ./scripts/check-image-fit-boundary.sh
+
+      - name: Check recovery boundary
+        run: ./scripts/check-recovery-boundary.sh
+
+      - name: Check continuation boundary
+        run: ./scripts/check-continuation-boundary.sh
+
+      - name: Check live steering boundary
+        run: ./scripts/check-live-steering-boundary.sh
+
+      - name: Check session usage boundary
+        run: ./scripts/check-session-usage-boundary.sh
+
+      - name: Check task snapshot boundary
+        run: ./scripts/check-task-snapshot-boundary.sh
+
+      - name: Check child environment boundary
+        run: ./scripts/check-child-env-boundary.sh
+
+      - name: Check team readiness boundary
+        run: ./scripts/check-team-readiness-boundary.sh
+
+      - name: Check toolbox name boundary
+        run: ./scripts/check-toolbox-boundary.sh
+
+      - name: Check tool bridge boundary
+        run: ./scripts/check-tool-bridge-boundary.sh
+
+      - name: Check hooks boundary
+        run: ./scripts/check-hooks-boundary.sh
+
+      - name: Check request door boundary
+        run: ./scripts/check-request-door-boundary.sh
+
+      - name: Check session log writer boundary
+        run: ./scripts/check-session-log-writer-boundary.sh
+
+      - name: Check session store boundary
+        run: ./scripts/check-session-store-boundary.sh
+
+      - name: Check gateway routing boundary
+        run: ./scripts/check-gateway-routing-boundary.sh
+
+      - name: Check process door boundary
+        run: ./scripts/check-process-door-boundary.sh
+
+      - name: Check thread start boundary
+        run: ./scripts/check-thread-start-boundary.sh
+
+      - name: Check tmux door boundary
+        run: ./scripts/check-tmux-door-boundary.sh
+
+      - name: Check transcript write boundary
+        run: ./scripts/check-transcript-write-boundary.sh
+
+      - name: Check transcript derived state boundary
+        run: ./scripts/check-transcript-derived-boundary.sh
+
+      - name: Check turn settings boundary
+        run: ./scripts/check-turn-settings-boundary.sh
+
+      - name: Check worker wait boundary
+        run: ./scripts/check-worker-wait-boundary.sh
+
+      - name: Check capability resolver boundary
+        run: ./scripts/check-capability-resolver-boundary.sh
+
+      - name: Check libfx boundary
+        run: ./scripts/check-libfx-boundary.sh
+
+      - name: Test the libfx boundary check
+        run: python3 -m unittest scripts.tests.test_check_libfx_boundary
+
+      - name: Check for unused imports
+        run: ./scripts/check-unused-imports.sh
+
+      - name: Test the unused import check
+        run: python3 -m unittest scripts.tests.test_check_unused_imports
+
+      - name: Check declaration use
+        run: ./scripts/check-declaration-use.sh
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Check CLI shape
+        run: python3 -m scripts.check_cli_shape
+
+      - name: Check that every unit test is in exactly one shard
+        run: python3 -m scripts.unit_test_shards check "$UNIT_SHARD_COUNT"
+
+      - name: Check that Zig tests sleep no more than before
+        run: python3 -m scripts.check_test_sleeps
+
+      - name: Check that no new struct literal leaves an allocation on an error
+        run: python3 -m scripts.check_alloc_literals
+
+      - name: Check that every required check runs in the merge queue
+        run: python3 -m unittest scripts.tests.test_merge_group scripts.tests.test_merge_group_base
+
+      # A pull request without the `architecture` label may not create
+      # src/host/, src/libfx/, src/frontend/ or src/bindings/, or move a file
+      # on the move map (scripts/check-architecture-lane.sh). Build & Test
+      # needs this job, so such a pull request cannot merge. The check and
+      # the scripts it imports come from the base commit, the merge commit's
+      # first parent, checked out beside this one, so a pull request cannot
+      # pass by editing them. The labels come from the event, so adding or
+      # removing the label takes a new push. Task 11 of the fx-architect v2
+      # plan removes this step with ci/arch-v2.
+      - name: Check the architecture lane
+        if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'architecture')
+        run: |
+          git fetch --quiet --no-tags --depth=2 origin "$GITHUB_SHA"
+          base="$(git rev-parse --verify 'HEAD^1^{commit}')"
+          head="$(git rev-parse --verify 'HEAD^{commit}')"
+          lane="$RUNNER_TEMP/architecture-lane-base"
+          git worktree add --quiet --detach --no-checkout "$lane" "$base"
+          git -C "$lane" checkout --quiet "$base" -- scripts
+          "$lane/scripts/check-architecture-lane.sh" --base "$base" --head "$head"
+
+      - name: Check formatting
+        run: zig fmt --check src/
+
+      - name: Save Zig cache
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
+
+  # scripts/tests/ci_modules.txt in four parts, each module in part
+  # (line number % 4).
+  script-tests:
+    name: Script tests (part ${{ matrix.part }}/4)
+    if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-checks
+
+      - name: Test CI and release scripts
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          mapfile -t modules < <(awk -v part="$PART" 'NR % 4 == part % 4' scripts/tests/ci_modules.txt)
+          test "${#modules[@]}" -gt 0
+          python3 -m unittest "${modules[@]}"
+
+  more-script-tests:
+    name: PGSO, benchmark, and zig skill script tests
+    if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-checks
+
+      - name: Test the verified download script
+        run: python3 -m unittest scripts.tests.test_download_verified
+
+      # Every PGSO driver test but test_build_step, which builds fx's IR in
+      # ReleaseSafe for about 8 minutes. The nightly and release PGSO
+      # workflows run them all (`unittest discover -s scripts/pgso/tests`).
+      - name: Test the PGSO driver
+        run: |
+          mapfile -t modules < <(find scripts/pgso/tests -maxdepth 1 -name 'test_*.py' ! -name test_build_step.py | sort | sed 's|/|.|g; s|\.py$||')
+          python3 -m unittest "${modules[@]}"
+
+      - name: Test benchmark scripts
+        run: python3 -m unittest benchmarks.shell_command_overhead_test benchmarks.mcp_tools_ready_test benchmarks.first_frame_test benchmarks.check_budgets_test benchmarks.ps_deadline_test benchmarks.session_list_pages_test benchmarks.startup_saved_sessions_test benchmarks.agent_capacity_test benchmarks.long_turn_memory_test
+
+      - name: Test the zig skill's scripts and examples
+        run: python3 -m unittest discover -s .fx/skills/zig/scripts
+
+  deprecated:
+    name: Deprecated Zig declarations
+    if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-checks
+
+      - name: Check fx for deprecated Zig declarations
+        run: python3 .fx/skills/zig/scripts/check_deprecated.py src build.zig benchmarks tests
+
+  build:
+    name: Build fx (ReleaseSafe)
+    if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      # Other runners execute this binary, and their CPUs can differ from this
+      # one. A native build can emit instructions such as AVX-512 that those
+      # runners lack, so target the baseline CPU like the release builds do.
+      - name: Build
+        run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline -Dupdate-channel=dev
+
+      - name: Smoke test fresh binary
+        run: scripts/smoke-binary.sh zig-out/bin/fx
+
+      - name: Check the binary's static thread-local storage
+        run: python3 -m scripts.check_static_tls zig-out/bin/fx
+
+      - name: Share the binary with E2E jobs
+        uses: actions/upload-artifact@v4
+        with:
+          name: fx-linux-x86_64
+          path: zig-out/bin/fx
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Save Zig cache
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
+
+  stable:
+    name: Stable feature set
+    if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Check stable feature set
+        run: |
+          zig build -Doptimize=ReleaseSafe -Dcpu=baseline --prefix zig-out/stable
+          python3 -m scripts.check_stable --run zig-out/stable/bin/fx
+
+  unit:
+    name: Unit tests (${{ matrix.label }})
+    if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {shard: 0, label: "1/8"}
+          - {shard: 1, label: "2/8"}
+          - {shard: 2, label: "3/8"}
+          - {shard: 3, label: "4/8"}
+          - {shard: 4, label: "5/8"}
+          - {shard: 5, label: "6/8"}
+          - {shard: 6, label: "7/8"}
+          - {shard: 7, label: "8/8"}
+          - {shard: other, label: "other builds"}
+    env:
+      UNIT_SHARD: ${{ matrix.shard }}
+      TEST_TIMEOUT_SECONDS: 2100
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-unit-ReleaseSafe-${{ matrix.shard }}
+
+      # The zsh user profile tests in src/core/execution/command_runner.zig
+      # skip without /bin/zsh. They start interactive zsh with no terminal,
+      # where Ubuntu's global zshrc runs compinit, and on this runner compinit
+      # aborts and writes an error to stderr, so the job turns it off. The
+      # shell parity tests in src/core/shell_command/command_effect.zig use
+      # zsh too.
+      - name: Install zsh
+        run: |
+          command -v zsh >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq zsh; }
+          echo 'skip_global_compinit=1' | sudo tee -a /etc/zsh/zshenv >/dev/null
+
+      - name: Test
+        env:
+          # Ubuntu has sh, dash, and bash, and the step above adds zsh, so the
+          # shell parity tests fail here if any of them is missing.
+          FX_TEST_SHELL_PARITY_ALL_SHELLS: "1"
+        run: |
+          started_at=$SECONDS
+          report_elapsed() {
+            printf 'Unit tests elapsed: %ss\n' "$((SECONDS - started_at))"
+          }
+          trap report_elapsed EXIT
+          # The builds of `zig build test` besides fx's own unit tests, which
+          # the shards run (build.zig `addTestOtherStep`).
+          if [ "$UNIT_SHARD" = other ]; then
+            printf 'Unit test builds besides fx'"'"'s own: zig build test-other\n'
+            # The same --test-timeout as the shards below, for the same reason
+            # (scripts/unit_test_shards.py `timeout_problems`).
+            timeout "${TEST_TIMEOUT_SECONDS}s" zig build test-other -Doptimize=ReleaseSafe --summary all --test-timeout 300s
+            exit 0
+          fi
+          # The list of every test file, so each shard compiles all of its
+          # tests; see scripts/unit_test_shards.py.
+          python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig
+          filters_file="$RUNNER_TEMP/unit-test-filters"
+          python3 -m scripts.unit_test_shards filters "$UNIT_SHARD" "$UNIT_SHARD_COUNT" > "$filters_file"
+          mapfile -t filters < "$filters_file"
+          test "${#filters[@]}" -gt 0
+          step="test-fx"
+          printf 'Unit test shard %s/%s: zig build %s with %s filters\n' "$((UNIT_SHARD + 1))" "$UNIT_SHARD_COUNT" "$step" "${#filters[@]}"
+          # The test binary prints nothing until it ends, so --test-timeout
+          # names a test that hangs, stops it, and runs the rest, instead of
+          # leaving the job silent until TEST_TIMEOUT_SECONDS. The slowest test
+          # takes about a minute.
+          timeout "${TEST_TIMEOUT_SECONDS}s" zig build "$step" -Doptimize=ReleaseSafe "${filters[@]}" --summary all --test-timeout 300s
+
+      - name: Save Zig cache
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
+
+  e2e:
+    name: E2E (${{ matrix.label }})
+    needs: [plan, build]
+    if: needs.plan.outputs.e2e_count != '0'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.e2e) }}
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+      FX_REQUIRE_TMUX: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      # Some E2E files build their own Zig fixtures.
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-e2e-fixtures
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Install E2E system dependencies
+        # Covers the worst case of the mirror fallback: every apt call with its
+        # retries and kill delay, one after another.
+        timeout-minutes: 24
+        run: |
+          missing=()
+          command -v tmux >/dev/null 2>&1 || missing+=(tmux)
+          command -v zsh >/dev/null 2>&1 || missing+=(zsh)
+          # cli.test.ts runs the fish completion script only where fish is installed.
+          command -v fish >/dev/null 2>&1 || missing+=(fish)
+          if [ "${#missing[@]}" -gt 0 ]; then
+            retry() {
+              local attempt
+              for attempt in 1 2; do
+                if "$@"; then
+                  return 0
+                fi
+                if [ "$attempt" -lt 2 ]; then
+                  printf 'Dependency install attempt %s failed; retrying in 5s\n' "$attempt" >&2
+                  sleep 5
+                fi
+              done
+              return 1
+            }
+            apt_update() {
+              sudo timeout --kill-after=15s 4m apt-get \
+                -o Acquire::Retries=3 \
+                -o Acquire::http::Timeout=30 \
+                -o Acquire::https::Timeout=30 \
+                update
+            }
+            apt_install() {
+              sudo timeout --kill-after=15s 3m apt-get \
+                -o Dpkg::Use-Pty=0 \
+                install -y "${missing[@]}"
+            }
+            use_runner_mirrors() {
+              printf 'The direct Ubuntu mirror failed; updating with the runner mirror list\n' >&2
+              sudo cp "$RUNNER_TEMP/apt-mirrors.txt" "$mirrors"
+              retry apt_update
+            }
+            # Installs the missing packages. When the runner's mirror list has a
+            # direct Ubuntu mirror, the update and the first install use only that
+            # mirror, because the Azure mirror can stall after APT fetched its
+            # metadata from the direct one. If either fails, the full runner list
+            # is restored, the update runs again with retries, and the install is
+            # retried. Without that list, the update and the install use retries.
+            mirrors=/etc/apt/apt-mirrors.txt
+            if [ -f "$mirrors" ] &&
+              grep -Eq '^https?://(archive|ports)\.ubuntu\.com/' "$mirrors"
+            then
+              cp "$mirrors" "$RUNNER_TEMP/apt-mirrors.txt"
+              sudo sed -i '/:\/\/azure\..*ubuntu\.com\//d' "$mirrors"
+              if apt_update; then
+                apt_install || { use_runner_mirrors; retry apt_install; }
+              else
+                use_runner_mirrors
+                retry apt_install
+              fi
+            else
+              retry apt_update
+              retry apt_install
+            fi
+          fi
+          printf 'set-option -g history-limit 100000\n' > "$HOME/.tmux.conf"
+          tmux -V
+          zsh --version
+          fish --version
+
+      - name: Install E2E dependencies
+        run: bun install --frozen-lockfile
+        working-directory: tests/e2e
+
+      - name: Run the chosen E2E files
+        working-directory: tests/e2e
+        env:
+          UNITS: ${{ matrix.units }}
+          FX_E2E_NO_RETRY: "1"
+        run: |
+          read -r -a units <<< "$UNITS"
+          test "${#units[@]}" -gt 0
+          printf 'Running E2E job %s (%s units):\n' "${{ matrix.label }}" "${#units[@]}"
+          printf '  %s\n' "${units[@]}"
+          ./ci-run-files.sh "${units[@]}"
+
+      - name: Save Zig cache
+        if: matrix.index == 0
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
+
+  evals-helpers:
+    name: Eval helper tests
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Install E2E dependencies
+        run: bun install --frozen-lockfile
+        working-directory: tests/e2e
+
+      - name: Run deterministic eval helper and A/B harness tests
+        working-directory: tests/evals
+        env:
+          FX_SOUND: "0"
+          FX_AB_BASELINE_BIN: ""
+          FX_AB_CANDIDATE_BIN: ""
+          FX_AB_MODEL: ""
+          FX_CACHE_AB_BASELINE_BIN: ""
+          FX_CACHE_AB_CANDIDATE_BIN: ""
+          FX_CACHE_AB_MODELS: ""
+          FX_TOOLBOX_AB_BASELINE_BIN: ""
+          FX_TOOLBOX_AB_CANDIDATE_BIN: ""
+          FX_TOOLBOX_AB_MODELS: ""
+        run: |
+          bun test \
+            ./agent-quality-ab.test.ts \
+            ./agent-quality-matrix.test.ts \
+            ./auto-permission-reliability.test.ts \
+            ./eval-helpers.test.ts \
+            ./length-resend.test.ts \
+            ./prompt-cache-ab.test.ts \
+            ./shell-path-ab.test.ts \
+            ./tool-schema-ab.test.ts \
+            ./toolbox-ab.test.ts
+
+  # ---- area: tla ---- start
+  # Request recovery, resume, restart-wait, child-resume, headless-close,
+  # session-hold, and model-recovery TLA+ models, split into three parallel
+  # parts so each finishes in under three minutes.
+  tla-recovery-model:
+    name: TLA+ request recovery model (${{ matrix.part }}/3)
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-recovery')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Model-check request recovery
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          mapfile -t configs < <(python3 - "$PART" <<'EOF'
+          import re, sys
+          part = int(sys.argv[1])
+          heavy = {1: "recovery-deep", 2: "resume-deep", 3: "restart-wait"}
+          lines = open("tests/tla/recovery/check.sh").read().splitlines()
+          configs = []
+          i = 0
+          while i < len(lines):
+              m = re.match(r"^tlc_verdicts\b.*<<-?\s*['\"]?(\w+)['\"]?", lines[i])
+              i += 1
+              if not m:
+                  continue
+              end = m.group(1)
+              while i < len(lines) and lines[i] != end:
+                  fields = lines[i].split()
+                  if fields and not fields[0].startswith("#"):
+                      configs.append(fields[1])
+                  i += 1
+              i += 1
+          rest = [c for c in configs if c not in heavy.values()]
+          chosen = [heavy[part]] + [c for idx, c in enumerate(rest) if idx % 3 == part - 1]
+          print("\n".join(chosen))
+          EOF
+          )
+          test "${#configs[@]}" -gt 0
+          TLA2TOOLS_JAR="$jar" tests/tla/recovery/check.sh "${configs[@]}"
+
+  tla-recovery-driver:
+    name: TLA+ request recovery driver
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-recovery')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download TLC
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Walk the recovery module along its model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/recovery/driver.ts --self-check
+
+  tla-agent-runtime-model:
+    name: TLA+ agent runtime model
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-agent-runtime')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Model-check agent runtime
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          TLA2TOOLS_JAR="$jar" tests/tla/agent_runtime/check.sh
+
+  tla-agent-runtime-driver:
+    name: TLA+ agent runtime drivers
+    needs: [plan, build]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-agent-runtime')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      - name: Download TLC
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Walk fx ask turns along the empty-reply model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/agent_runtime/driver.ts --self-check
+
+      - name: Walk fx ask turns along the malformed tool call model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/agent_runtime/malformed.ts --self-check
+
+      - name: Walk fx ask turns along the response language model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/agent_runtime/response_language.ts --self-check
+
+      - name: Walk fx ask turns along the output limit model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/agent_runtime/output_limit.ts --self-check
+
+  tla-gateway-open:
+    name: TLA+ connection open hand-off model and driver
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-gateway-open')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download TLC
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Model-check the connection open hand-off
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/gateway_open/check.sh
+
+      - name: Walk the connection open hand-off along its model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/gateway_open/driver.ts --self-check
+
+  tla-session-title:
+    name: TLA+ session title model
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-session-title')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Model-check session titles and the model list under a shared sign-in
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          TLA2TOOLS_JAR="$jar" tests/tla/session_title/check.sh
+
+  tla-compaction-progress:
+    name: TLA+ compaction progress model and driver
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-compaction-progress')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download TLC
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Model-check the compaction row's number
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/compaction_progress/check.sh
+
+      - name: Walk the compaction row's number along its model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/compaction_progress/driver.ts --self-check
+
+  tla-live-steering:
+    name: TLA+ live steering model and driver
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-live-steering')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download TLC
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Model-check live steering and its planted bugs
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/live_steering/check.sh
+
+      - name: Walk the live steering module along its model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/live_steering/driver.ts --self-check
+
+  tla-talker-model:
+    name: TLA+ Fast Talker model
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-talker')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Model-check the Fast Talker attempts and their planted bugs
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          TLA2TOOLS_JAR="$jar" tests/tla/talker/check.sh
+
+  tla-talker-driver:
+    name: TLA+ Fast Talker driver (${{ matrix.driver }})
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-talker')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        driver: [driver, connection, google, custom]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download TLC
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Walk the Fast Talker along its model
+        env:
+          DRIVER: ${{ matrix.driver }}
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun "tests/tla/drivers/talker/${DRIVER}.ts"
+
+  tla-session-usage:
+    name: TLA+ session usage model and driver
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-session-usage')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download TLC
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Model-check who billed each request of a session and its planted bugs
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/session_usage/check.sh
+
+      - name: Walk the session usage record along its model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/session_usage/walk.ts --self-check
+
+  tla-gateway-charge:
+    name: TLA+ Gateway charge model and driver
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-gateway-charge')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download TLC
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Model-check confirmed Gateway charges and their planted bugs
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/gateway_charge/check.sh
+
+      - name: Walk the Gateway charge decoder along its model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/gateway_charge/walk.ts --self-check
+
+  tla-task-snapshot-model:
+    name: TLA+ task snapshot model (${{ matrix.part }})
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-task-snapshot')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [design, simulate]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Model-check the task snapshot and its planted bugs
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          mapfile -t configs < <(python3 - "$PART" <<'EOF'
+          import re, sys
+          part = sys.argv[1]
+          lines = open("tests/tla/task_snapshot/check.sh").read().splitlines()
+          configs = []
+          i = 0
+          while i < len(lines):
+              m = re.match(r"^tlc_verdicts\b.*<<-?\s*['\"]?(\w+)['\"]?", lines[i])
+              i += 1
+              if not m:
+                  continue
+              end = m.group(1)
+              while i < len(lines) and lines[i] != end:
+                  fields = lines[i].split()
+                  if fields and not fields[0].startswith("#"):
+                      configs.append(fields[1])
+                  i += 1
+              i += 1
+          chosen = [c for c in configs if (c.startswith("simulate-")) == (part == "simulate")]
+          print("\n".join(chosen))
+          EOF
+          )
+          test "${#configs[@]}" -gt 0
+          TLA2TOOLS_JAR="$jar" tests/tla/task_snapshot/check.sh "${configs[@]}"
+
+  tla-task-snapshot-driver:
+    name: TLA+ task snapshot driver
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-task-snapshot')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download TLC
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Walk the task snapshot board along its model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/task_snapshot/driver.ts --self-check
+
+  tla-agents:
+    name: TLA+ agents worker start model and driver
+    needs: [plan, build]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-agents')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      - name: Download TLC
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Install tmux
+        run: |
+          command -v tmux >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y tmux; }
+          tmux -V
+
+      - name: Model-check when a chat's worker thread starts and its planted bugs
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/agents/check.sh
+
+      - name: Walk the TUI's chats and their worker threads along their model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun test ./tests/tla/drivers/agents/
+
+  tla-hooks:
+    name: TLA+ hooks model
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-hooks')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Model-check one turn with user hooks and its planted bugs
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          TLA2TOOLS_JAR="$jar" tests/tla/hooks/check.sh
+
+  tla-acp-eof:
+    name: TLA+ ACP EOF model and drivers
+    needs: [plan, build]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-acp-eof')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      - name: Download TLC
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Model-check ACP EOF outbound requests
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/acp_eof/check.sh design-a design-b design-a-libfx
+
+      - name: Walk fx acp along the ACP EOF model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun test ./tests/tla/drivers/acp_eof/
+
+  tla-web-fetch-dns:
+    name: TLA+ web_fetch DNS model and driver
+    needs: [plan, build]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-web-fetch-dns')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      - name: Download TLC
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Model-check web_fetch DNS cancellation
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/web_fetch_dns/check.sh design-b design-a
+
+      - name: Walk fx along the web_fetch DNS model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun test ./tests/tla/drivers/web_fetch_dns/
+
+  tla-terminal-hangup:
+    name: TLA+ terminal hang-up model and driver
+    needs: [plan, build]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-terminal-hangup')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      - name: Download TLC
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Model-check terminal hang-up
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/terminal_hangup/check.sh design-a design-b
+
+      - name: Walk fx along the terminal hang-up model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun test ./tests/tla/drivers/terminal_hangup/
+
+  tla-tui-close:
+    name: TLA+ TUI close model and drivers
+    needs: [plan, build]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-tui-close')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      - name: Download TLC
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Install tmux
+        run: |
+          command -v tmux >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y tmux; }
+          tmux -V
+
+      - name: Model-check how the TUI ends on an outside signal
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/tui_close/check.sh design-a design-b mutant-a-early-uninstall mutant-a-minimal-handler design-c current-unbounded-join mutant-c-no-deadline hangup-design-c
+
+      - name: Walk the TUI's close paths along their model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun test ./tests/tla/drivers/tui_close/
+
+  tla-cli-hangup:
+    name: TLA+ CLI hang-up model and drivers
+    needs: [plan, build]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-cli-hangup')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      - name: Download TLC
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Model-check CLI hang-up
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/cli_hangup/check.sh design-a design-b
+
+      - name: Walk fx along the CLI hang-up model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun test ./tests/tla/drivers/cli_hangup/
+
+  tla-terminal:
+    name: TLA+ terminal lifecycle model
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-terminal')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Model-check the terminal lifecycle
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          TLA2TOOLS_JAR="$jar" tests/tla/terminal/check.sh TerminalLifecycle
+
+  tla-assistant-stream:
+    name: TLA+ assistant stream paced reveal driver
+    needs: [plan, build]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-assistant-stream')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      - name: Download TLC
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Install tmux
+        run: |
+          command -v tmux >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y tmux; }
+          tmux -V
+
+      - name: Walk the TUI's paced reveal along its trace model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun test ./tests/tla/drivers/assistant_stream/paced-trace.test.ts
+
+  # MCP engine models split across three parallel runners (U12, U02, and the
+  # rest dynamically from catalog.json), each using all cores via --workers.
+  tla-mcp-engine-models:
+    name: TLA+ MCP engine models (${{ matrix.part }})
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-mcp')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [u12, u02, rest]
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Model-check the MCP engine
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          export TLA2TOOLS_JAR="$jar"
+          workers="$(nproc)"
+          case "$PART" in
+            u12)
+              python3 tests/tla/mcp/run.py check --workers "$workers" --heap 4g --unit U12
+              ;;
+            u02)
+              python3 tests/tla/mcp/run.py check --workers "$workers" --heap 4g --unit U02
+              ;;
+            rest)
+              mapfile -t units < <(python3 - <<'EOF'
+          import json
+          catalog = json.load(open("tests/tla/mcp/catalog.json"))
+          units = sorted({entry["unit"] for entry in catalog} - {"U02", "U12"})
+          print("\n".join(units))
+          EOF
+              )
+              test "${#units[@]}" -gt 0
+              python3 tests/tla/mcp/run.py check --workers "$workers" --heap 4g --unit "${units[@]}"
+              ;;
+            *)
+              echo "unknown part: $PART" >&2
+              exit 1
+              ;;
+          esac
+
+  # MCP engine driver scenarios sharded across three parallel runners from
+  # `driver.ts --list` so every scenario runs without maintaining a static list.
+  tla-mcp-engine-driver:
+    name: TLA+ MCP engine driver (${{ matrix.part }}/3)
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-mcp')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Install tmux
+        run: |
+          command -v tmux >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y tmux; }
+          printf 'set-option -g history-limit 100000\n' > "$HOME/.tmux.conf"
+          tmux -V
+
+      - name: Drive src/mcp/ along the MCP engine models
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          export TLA2TOOLS_JAR="$jar"
+          mapfile -t cases < <(bun tests/tla/drivers/mcp/driver.ts --list | awk -v part="$PART" 'NR % 3 == part % 3 { print $2 }')
+          test "${#cases[@]}" -gt 0
+          args=()
+          for name in "${cases[@]}"; do
+            args+=(--case "$name")
+          done
+          bun tests/tla/drivers/mcp/driver.ts "${args[@]}"
+
+  tla-mcp-host-models:
+    name: TLA+ MCP host ${{ matrix.label }}
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-mcp')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: signin-accept
+            label: SignIn model (accept)
+          - part: signin-refuse
+            label: SignIn model (refuse)
+          - part: signin-fail
+            label: SignIn model (fail)
+          - part: signin-refuse-unrenewed
+            label: SignIn model (refuse_unrenewed)
+          - part: models
+            label: other models
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Model-check the MCP host
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          export TLA2TOOLS_JAR="$jar"
+          file=./tests/tla/drivers/mcp_host/models.test.ts
+          args=()
+          case "$PART" in
+            signin-accept)
+              export FX_MCP_HOST_MODELS=SignIn:accept
+              args=(-t 'TLC: ')
+              ;;
+            signin-refuse)
+              export FX_MCP_HOST_MODELS=SignIn:refuse
+              args=(-t 'TLC: ')
+              ;;
+            signin-fail)
+              export FX_MCP_HOST_MODELS=SignIn:fail
+              args=(-t 'TLC: ')
+              ;;
+            signin-refuse-unrenewed)
+              export FX_MCP_HOST_MODELS=SignIn:refuse-unrenewed
+              args=(-t 'TLC: ')
+              ;;
+            models)
+              export FX_MCP_HOST_MODELS=-SignIn
+              ;;
+            *) echo "unknown part: $PART" >&2; exit 1 ;;
+          esac
+          printf 'MCP host %s part runs:\n  %s\n' "$PART" "$file"
+          bun test "$file" "${args[@]}"
+
+  tla-mcp-host-drivers:
+    name: TLA+ MCP host drivers (${{ matrix.part }}/2)
+    needs: [plan, build]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-mcp')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2]
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Install tmux
+        run: |
+          command -v tmux >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y tmux; }
+          printf 'set-option -g history-limit 100000\n' > "$HOME/.tmux.conf"
+          tmux -V
+
+      - name: Drive fx along the MCP host models
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          export TLA2TOOLS_JAR="$jar"
+          dir=./tests/tla/drivers/mcp_host
+          mapfile -t files < <(find "$dir" -maxdepth 1 -type f \( -name '*.test.*' -o -name '*_test.*' -o -name '*.spec.*' -o -name '*_spec.*' \) ! -name models.test.ts | sort | awk -v part="$PART" 'NR % 2 == part % 2')
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "no test files found in $dir for part $PART" >&2
+            exit 1
+          fi
+          printf 'MCP host drivers part %s/2 runs:\n' "$PART"
+          printf '  %s\n' "${files[@]}"
+          bun test "${files[@]}"
+
+  tla-transcript-window:
+    name: TLA+ transcript window model
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-transcript-window')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Model-check the transcript window and drive its core along the model
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          TLA2TOOLS_JAR="$jar" tests/tla/transcript_window/check.sh --ci
+
+  tla-login-per-team:
+    name: TLA+ login per team model (${{ matrix.part }})
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-login-per-team')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(github.event_name == 'push' && '["main-1","main-2","main-3"]' || '["pr-1","pr-2","pr-3","pr-4"]') }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Model-check the logins kept per team
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          TLA2TOOLS_JAR="$jar" tests/tla/auth/check.sh --ci "$PART"
+
+  # Subagent, turn cancel, session-write, live sessions, accepted-input, and
+  # submit gate models split across six parallel runners so every part except
+  # the single deep config stop-message-deep finishes in about five minutes.
+  tla-subagent-models:
+    name: TLA+ subagent and session models (${{ matrix.part }})
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-subagent')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [stop-message-deep, deep-other, subagent-a, subagent-b, turn-cancel, session-and-gate]
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Model-check subagent, turn cancel, session, and submit gate
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          export TLA2TOOLS_JAR="$jar"
+          case "$PART" in
+            stop-message-deep)
+              tests/tla/subagent/check.sh stop-message-deep
+              ;;
+            deep-other)
+              tests/tla/subagent/check.sh steer-queue-deep quiet-relay-deep question-route-deep
+              ;;
+            subagent-a)
+              tests/tla/subagent/check.sh steer-queue stop-message main-mail main-mail-acp main-mail-handoff quiet-relay wait-nudge turn-stop
+              ;;
+            subagent-b)
+              tests/tla/subagent/check.sh view-waits-design-a view-waits-chart question-route
+              ;;
+            turn-cancel)
+              tests/tla/turn_cancel/check.sh design-a design-b full-today full-reserved
+              ;;
+            session-and-gate)
+              tests/tla/session/check.sh session-write session-write-witness-added-during-write session-write-witness-waits session-write-witness-relisted live-holds live-simulate live-witness-stale live-witness-idle-parent live-witness-open-fails-on-scan accepted-design-a accepted-design-a2 accepted-design-b
+              tests/tla/submit_gate/check.sh design design-held-starts record-design
+              ;;
+            *)
+              echo "unknown part: $PART" >&2
+              exit 1
+              ;;
+          esac
+
+  tla-subagent-drivers:
+    name: TLA+ subagent and session drivers (${{ matrix.part }})
+    needs: [plan, build]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-subagent')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [subagent, session-and-cancel]
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Install tmux
+        run: |
+          command -v tmux >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y tmux; }
+          printf 'set-option -g history-limit 100000\n' > "$HOME/.tmux.conf"
+          tmux -V
+
+      - name: Drive fx along the subagent and session models
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          export TLA2TOOLS_JAR="$jar"
+          case "$PART" in
+            subagent)
+              bun tests/tla/drivers/subagent/driver.ts
+              bun test ./tests/tla/drivers/subagent/stop-message.test.ts
+              bun test ./tests/tla/drivers/subagent/main-mail.test.ts
+              bun test ./tests/tla/drivers/subagent/quiet-relay.test.ts
+              bun test ./tests/tla/drivers/subagent/view-waits.test.ts
+              bun test ./tests/tla/drivers/subagent/question-route.test.ts
+              ;;
+            session-and-cancel)
+              bun test ./tests/tla/drivers/session/write.test.ts
+              bun test ./tests/tla/drivers/session/live.test.ts
+              bun test ./tests/tla/drivers/session/accepted-input.test.ts
+              bun test ./tests/tla/drivers/turn_cancel/full_disk.test.ts
+              ;;
+            *)
+              echo "unknown part: $PART" >&2
+              exit 1
+              ;;
+          esac
+
+  tla-managed-execution:
+    name: TLA+ shell quiet notice model
+    needs: [plan, build]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-managed-execution')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Model-check shell quiet waits and drive quiet_notice and fx along the model
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          export TLA2TOOLS_JAR="$jar"
+          tests/tla/managed_execution/check.sh quiet-wait quiet-wait-deep
+          bun tests/tla/drivers/managed_execution/walk.ts
+          bun tests/tla/drivers/managed_execution/binary.ts
+
+  # ACP TLC models run in Wave 1 across three parallel runners without waiting
+  # for build; the fx acp drivers run once build finishes.
+  tla-acp-models:
+    name: TLA+ ACP models (${{ matrix.part }}/3)
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-acp')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Model-check ACP
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          mapfile -t configs < <(python3 - "$PART" <<'EOF'
+          import re, sys
+          part = int(sys.argv[1])
+          heavy = {1: "MCAcpSessionState", 2: "MCAcpSubagents", 3: "MCAcpCommandOutput"}
+          lines = open("tests/tla/acp/check.sh").read().splitlines()
+          configs = []
+          i = 0
+          while i < len(lines):
+              m = re.match(r"^tlc_verdicts\b.*<<-?\s*['\"]?(\w+)['\"]?", lines[i])
+              i += 1
+              if not m:
+                  continue
+              end = m.group(1)
+              while i < len(lines) and lines[i] != end:
+                  fields = lines[i].split()
+                  if fields and not fields[0].startswith("#"):
+                      configs.append(fields[1])
+                  i += 1
+              i += 1
+          rest = [c for c in configs if c not in heavy.values()]
+          chosen = [heavy[part]] + [c for idx, c in enumerate(rest) if idx % 3 == part - 1]
+          print("\n".join(chosen))
+          EOF
+          )
+          test "${#configs[@]}" -gt 0
+          TLA2TOOLS_JAR="$jar" tests/tla/acp/check.sh "${configs[@]}"
+
+  tla-acp-drivers:
+    name: TLA+ ACP drivers
+    needs: [plan, build]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-acp')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Drive fx acp along the ACP models
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          export TLA2TOOLS_JAR="$jar"
+          status=0
+          for driver in tests/tla/drivers/acp/*/driver.ts; do
+            echo "driver ${driver#tests/tla/drivers/acp/}"
+            if ! bun "$driver"; then
+              echo "FAIL  ${driver#tests/tla/drivers/acp/}"
+              status=1
+            fi
+          done
+          exit "$status"
+
+  # The `fx mcp call` bridge verification runs across five parallel jobs: Wave 1
+  # checks the five TLC configs (exporting compact deduplicated graph plans as
+  # artifacts), core tests + code-to-spec + traceability, and three shards of
+  # spec mutations; Wave 2 downloads the graph plans for spec-to-code and four
+  # shards of code mutations.
+  tla-mcp-call-models:
+    name: TLA+ fx mcp call models (${{ matrix.part }})
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-mcp-call')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: main
+            configs: MCMcpCall.cfg
+            artifact: mcp-call-graph-main
+          - part: drained
+            configs: MCDrained.cfg
+            artifact: ""
+          - part: small
+            configs: MCQueue.cfg,MCSessions.cfg,MCContext.cfg
+            artifact: mcp-call-graph-small
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Model-check McpCall.tla
+        env:
+          CONFIGS: ${{ matrix.configs }}
+          ARTIFACT: ${{ matrix.artifact }}
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          args=(--step model --config "$CONFIGS")
+          if [ -n "$ARTIFACT" ]; then
+            args+=(--graphs-dir "$RUNNER_TEMP/graphs")
+          fi
+          TLA2TOOLS_JAR="$jar" tests/tla/mcp_call/check.sh "${args[@]}"
+
+      - name: Share deduplicated state graphs
+        if: matrix.artifact != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ runner.temp }}/graphs
+          if-no-files-found: error
+          retention-days: 1
+
+  tla-mcp-call-core:
+    name: TLA+ fx mcp call core, code-to-spec, and traceability
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-mcp-call')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Run core tests, code-to-spec traces, and traceability
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          TLA2TOOLS_JAR="$jar" tests/tla/mcp_call/check.sh --step core-tests,code-to-spec,traceability
+
+  tla-mcp-call-spec-mutations:
+    name: TLA+ fx mcp call spec mutations (${{ matrix.shard }})
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-mcp-call')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/3", "2/3", "3/3"]
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Check planted spec bugs
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          TLA2TOOLS_JAR="$jar" tests/tla/mcp_call/check.sh --step spec-mutations --shard "$SHARD"
+
+  tla-mcp-call-spec-to-code:
+    name: TLA+ fx mcp call spec-to-code (${{ matrix.part }})
+    needs: [plan, tla-mcp-call-models]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-mcp-call')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: main
+            configs: MCMcpCall.cfg
+            artifact: mcp-call-graph-main
+          - part: other
+            configs: MCQueue.cfg,MCSessions.cfg,MCContext.cfg
+            artifact: mcp-call-graph-small
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download state graphs
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ runner.temp }}/graphs
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Replay state graphs against core.zig
+        env:
+          CONFIGS: ${{ matrix.configs }}
+        run: |
+          set -euo pipefail
+          tests/tla/mcp_call/check.sh --step spec-to-code --config "$CONFIGS" --graphs-dir "$RUNNER_TEMP/graphs"
+
+  tla-mcp-call-code-mutations:
+    name: TLA+ fx mcp call code mutations (${{ matrix.shard }})
+    needs: [plan, tla-mcp-call-models]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-mcp-call')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/4", "2/4", "3/4", "4/4"]
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download main state graph
+        uses: actions/download-artifact@v4
+        with:
+          name: mcp-call-graph-main
+          path: ${{ runner.temp }}/graphs
+
+      - name: Download small state graphs
+        uses: actions/download-artifact@v4
+        with:
+          name: mcp-call-graph-small
+          path: ${{ runner.temp }}/graphs
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Check planted code bugs
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          TLA2TOOLS_JAR="$jar" tests/tla/mcp_call/check.sh --step code-mutations --shard "$SHARD" --graphs-dir "$RUNNER_TEMP/graphs"
+
+  # Custom model connection models split across three parallel runners in Wave 1
+  # (auth-deep alone is about 13 min; auth-other and other are under 5 min).
+  tla-configured-provider-models:
+    name: TLA+ custom model connections models (${{ matrix.part }})
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-configured-provider')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [auth-deep, auth-other, other]
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+      FX_SOUND: "0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Model-check custom model connections
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          mapfile -t configs < <(python3 - "$PART" <<'EOF'
+          import re, sys
+          part = sys.argv[1]
+          lines = open("tests/tla/configured_provider/check.sh").read().splitlines()
+          rows = []
+          i = 0
+          while i < len(lines):
+              m = re.match(r"^tlc_verdicts\b.*<<-?\s*['\"]?(\w+)['\"]?", lines[i])
+              i += 1
+              if not m:
+                  continue
+              end = m.group(1)
+              while i < len(lines) and lines[i] != end:
+                  fields = lines[i].split()
+                  if fields and not fields[0].startswith("#"):
+                      rows.append((fields[0], fields[1]))
+                  i += 1
+              i += 1
+          if part == "auth-deep":
+              chosen = ["configured-auth-design-b-deep"]
+          elif part == "auth-other":
+              chosen = [cfg for spec, cfg in rows if spec == "ConfiguredAuth" and cfg != "configured-auth-design-b-deep"]
+          elif part == "other":
+              chosen = [cfg for spec, cfg in rows if spec != "ConfiguredAuth"]
+          else:
+              sys.exit(f"unknown part: {part}")
+          print("\n".join(chosen))
+          EOF
+          )
+          test "${#configs[@]}" -gt 0
+          TLA2TOOLS_JAR="$jar" tests/tla/configured_provider/check.sh "${configs[@]}"
+
+  tla-configured-provider-labs:
+    name: TLA+ custom model connections labs
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-configured-provider')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+      FX_SOUND: "0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Walk deadlines and command auth labs along their models
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          TLA2TOOLS_JAR="$jar" bun tests/tla/drivers/configured_provider/driver.ts deadlines auth-walk --self-check
+
+  tla-configured-provider-driver:
+    name: TLA+ custom model connections driver
+    needs: [plan, build]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-configured-provider')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+      FX_SOUND: "0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Drive fx along the custom model connection models
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          TLA2TOOLS_JAR="$jar" bun tests/tla/drivers/configured_provider/driver.ts request catalog resume auth --self-check
+  # ---- area: tla ---- end
+
+  # ---- area: sdk ---- start
+  sdk-wasm:
+    name: SDK build (WASM)
+    if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-sdk-wasm
+
+      - name: Build WASM surfaces (ReleaseSmall)
+        run: |
+          zig build fx-core-wasm -Dwasm-surface=core -Doptimize=ReleaseSmall
+          zig build fx-term-wasm -Dwasm-surface=term -Doptimize=ReleaseSmall
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      # The SDK jobs test the modules the package ships, after wasm-opt.
+      - name: Shrink WASM surfaces with wasm-opt
+        run: |
+          npm ci --prefix sdk/tools
+          node sdk/scripts/optimize-wasm.mjs zig-out/bin/fx-core.wasm zig-out/bin/fx-term.wasm
+
+      - name: Share WASM surfaces with SDK jobs
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-wasm
+          path: |
+            zig-out/bin/fx-core.wasm
+            zig-out/bin/fx-term.wasm
+          if-no-files-found: error
+          retention-days: 1
+
+      # The SDK package guards job reports code size per area from this
+      # build, which keeps the function names the shipped module leaves out.
+      - name: Build fx-core.wasm with function names
+        run: zig build fx-core-wasm -Dwasm-surface=core -Doptimize=ReleaseSmall -Dlibfx-symbols=true --prefix zig-out/size-report
+
+      - name: Share it with SDK package guards
+        uses: actions/upload-artifact@v4
+        with:
+          name: size-report-wasm
+          path: zig-out/size-report/bin/fx-core.wasm
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Save Zig cache
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
+
+  sdk-napi:
+    name: SDK build (N-API, ${{ matrix.platform }})
+    if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            target_flags: -Dtarget=x86_64-linux-gnu.2.34 -Dcpu=baseline
+          - platform: linux-arm64
+            target_flags: -Dtarget=aarch64-linux-gnu.2.34 -Dcpu=baseline
+          - platform: darwin-x64
+            target_flags: -Dtarget=x86_64-macos -Dcpu=baseline
+          - platform: darwin-arm64
+            target_flags: -Dtarget=aarch64-macos -Dcpu=baseline
+    steps:
+      - uses: actions/checkout@v4
+
+      # build.zig locates node_api.h through the node on PATH.
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-sdk-napi-${{ matrix.platform }}
+
+      - name: Build N-API addon
+        run: |
+          zig build libfx-napi -Dnapi-surface=core ${{ matrix.target_flags }}
+          mkdir -p native-addons
+          cp zig-out/lib/libfx.node native-addons/libfx.${{ matrix.platform }}.node
+
+      - name: Share the addon with SDK jobs
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-napi-${{ matrix.platform }}
+          path: native-addons/libfx.${{ matrix.platform }}.node
+          if-no-files-found: error
+          retention-days: 1
+
+      # The SDK package guards job reports code size per area from this
+      # build, which keeps the function names the shipped module leaves out.
+      - name: Build the addon with function names
+        if: matrix.platform == 'linux-x64'
+        run: zig build libfx-napi -Dnapi-surface=core ${{ matrix.target_flags }} -Dlibfx-symbols=true --prefix zig-out/size-report
+
+      - name: Share it with SDK package guards
+        if: matrix.platform == 'linux-x64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: size-report-napi
+          path: zig-out/size-report/lib/libfx.node
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Save Zig cache
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
+
+  # The Linux addons publish-libfx.yml ships: ReleaseSafe, then made smaller
+  # with a profile trained on the runner (scripts/pgso/addon.py). Training runs
+  # the instrumented addon, so each one builds on a runner of its architecture.
+  # The macOS addons ship the ReleaseSafe build that sdk-napi builds.
+  sdk-napi-pgso:
+    name: SDK build (N-API PGSO, ${{ matrix.platform }})
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.groups), 'sdk')
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The pinned LLVM's linker needs Ubuntu 24.04's libxml2, as in the PGSO workflows.
+          - platform: linux-x64
+            runner: ubuntu-24.04
+            target_flags: -Dtarget=x86_64-linux-gnu.2.34 -Dcpu=baseline
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+            target_flags: -Dtarget=aarch64-linux-gnu.2.34 -Dcpu=baseline
+    steps:
+      - uses: actions/checkout@v4
+
+      # build.zig locates node_api.h through the node on PATH.
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-sdk-napi-pgso-${{ matrix.platform }}
+
+      - name: Setup LLVM
+        id: llvm
+        uses: ./.github/actions/setup-llvm
+
+      - name: Train and build the addon
+        run: python3 -m scripts.pgso.addon build --llvm-bin "${{ steps.llvm.outputs.llvm-bin }}" --output-dir "$RUNNER_TEMP/addon" --target-flags "${{ matrix.target_flags }}"
+
+      - name: Test the addon
+        run: |
+          mkdir -p zig-out/lib
+          cp "$RUNNER_TEMP/addon/candidate/libfx.node" zig-out/lib/libfx.node
+          npm run --prefix sdk test:node-napi
+
+      - name: Hold the addon within 10% of the ReleaseSafe build's speed
+        run: python3 -m scripts.pgso.addon measure --control "$RUNNER_TEMP/addon/control/libfx.node" --candidate "$RUNNER_TEMP/addon/candidate/libfx.node" --output-dir "$RUNNER_TEMP/addon-speed"
+
+      - name: Name the addon for package discovery
+        run: |
+          mkdir -p native-addons
+          cp "$RUNNER_TEMP/addon/candidate/libfx.node" native-addons/libfx.${{ matrix.platform }}.node
+
+      - name: Share the addon with SDK package guards
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-addon-pgso-${{ matrix.platform }}
+          path: native-addons/libfx.${{ matrix.platform }}.node
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Keep the build and speed evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: addon-pgso-evidence-${{ matrix.platform }}-attempt-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/addon/manifest.json
+            ${{ runner.temp }}/addon/logs
+            ${{ runner.temp }}/addon-speed/manifest.json
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Save Zig cache
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
+
+  sdk-node-wasm:
+    name: SDK (Node + WASM)
+    needs: [plan, sdk-wasm]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'sdk')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Download WASM surfaces
+        uses: actions/download-artifact@v4
+        with:
+          name: sdk-wasm
+          path: zig-out/bin
+
+      - name: Install terminal test dependencies
+        run: npm ci --prefix sdk/node
+
+      - name: Install the durable Worlds
+        run: npm ci --prefix sdk/durable
+
+      - name: Test Node + WASM
+        run: npm run --prefix sdk test:node-wasm
+
+      - name: Test libfx Wasm integrations
+        run: |
+          node --experimental-wasm-jspi sdk/tests/test-host-tools.mjs wasm
+          node --experimental-wasm-jspi sdk/tests/test-hooks.mjs wasm
+          env LIBFX_TEST_HOOKS=1 node --experimental-wasm-jspi sdk/tests/test-agent-steering.mjs wasm
+          node --experimental-wasm-jspi sdk/tests/test-core-steering-close.mjs
+          node --experimental-wasm-jspi sdk/tests/test-core-steering-tools.mjs
+          node --experimental-wasm-jspi sdk/tests/test-host-tool-cancel.mjs wasm
+          node --experimental-wasm-jspi sdk/tests/test-mcp-adapter.mjs http wasm
+          node --experimental-wasm-jspi sdk/tests/test-skills-adapter.mjs host wasm
+          node --experimental-wasm-jspi sdk/tests/test-wasm-stderr.mjs
+          node --experimental-wasm-jspi sdk/tests/test-wasm-abort-effects.mjs
+          node --experimental-wasm-jspi sdk/tests/test-wasm-stream-cancel.mjs
+
+      - name: Test durable sessions on Wasm
+        run: |
+          node --experimental-wasm-jspi sdk/tests/test-durable.mjs memory wasm
+          env LIBFX_TEST_HOOKS=1 node --experimental-wasm-jspi sdk/tests/test-durable.mjs memory wasm
+          node --experimental-wasm-jspi sdk/tests/test-durable.mjs local wasm
+          node --experimental-wasm-jspi sdk/tests/test-agent-steering-tool.mjs wasm
+          node --experimental-wasm-jspi sdk/tests/test-durable-provider-crash.mjs wasm
+
+      - name: Type-check the TypeScript declarations
+        run: node sdk/tests/test-types.mjs
+
+  sdk-node-napi:
+    name: SDK (Node + N-API)
+    needs: [plan, sdk-napi]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'sdk')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Download Linux addon
+        uses: actions/download-artifact@v4
+        with:
+          name: sdk-napi-linux-x64
+          path: native-addons
+
+      - name: Install the addon
+        run: |
+          mkdir -p zig-out/lib
+          cp native-addons/libfx.linux-x64.node zig-out/lib/libfx.node
+
+      - name: Test Node + N-API
+        run: npm run --prefix sdk test:node-napi
+
+      - name: Test minimal native integrations
+        run: |
+          node sdk/tests/test-minimal-api.mjs
+          node sdk/tests/test-host-tools.mjs native
+          node sdk/tests/test-hooks.mjs native
+          env LIBFX_TEST_HOOKS=1 node sdk/tests/test-agent-steering.mjs native
+          node sdk/tests/test-host-tool-cancel.mjs native
+          node sdk/tests/test-mcp-adapter.mjs stdio native
+          node sdk/tests/test-skills-adapter.mjs disk native
+
+      - name: Install the durable Worlds
+        run: npm ci --prefix sdk/durable
+
+      - name: Test durable sessions on N-API
+        run: |
+          node sdk/tests/test-vercel-storage.mjs
+          node sdk/tests/test-durable.mjs memory native
+          env LIBFX_TEST_HOOKS=1 node sdk/tests/test-durable.mjs memory native
+          node sdk/tests/test-durable.mjs local native
+          node sdk/tests/test-agent-steering-tool.mjs native
+          node sdk/tests/test-durable.mjs world native
+          node sdk/tests/test-durable-provider-crash.mjs native
+          node sdk/tests/test-durable-core.mjs memory
+          node sdk/tests/test-durable-core.mjs local
+          node sdk/tests/test-durable-core.mjs world
+          node sdk/tests/test-durable-core.mjs queue
+
+  sdk-bun:
+    name: SDK (Bun + N-API/WASM)
+    needs: [plan, sdk-wasm, sdk-napi]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'sdk')
+    runs-on: ubuntu-latest
+    # About 9 minutes since the durable model check moved to sdk-model.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Download WASM surfaces
+        uses: actions/download-artifact@v4
+        with:
+          name: sdk-wasm
+          path: zig-out/bin
+
+      - name: Download native addons
+        uses: actions/download-artifact@v4
+        with:
+          pattern: sdk-napi-*
+          path: native-addons
+          merge-multiple: true
+
+      - name: Install the Linux addon
+        run: |
+          mkdir -p zig-out/lib
+          cp native-addons/libfx.linux-x64.node zig-out/lib/libfx.node
+
+      - name: Install terminal test dependencies
+        run: npm ci --prefix sdk/node
+
+      - name: Install the durable Worlds
+        run: npm ci --prefix sdk/durable
+
+      - name: Test Bun + N-API
+        run: bun sdk/tests/test-node-napi.mjs
+
+      - name: Test Bun + WASM
+        run: bun sdk/tests/test-node-wasm.mjs
+
+      - name: Test Bun benchmark path
+        run: |
+          bun sdk/tests/test-libfx-benchmark.mjs
+          bun sdk/tests/test-durable-harness.mjs
+
+      - name: Test durable sessions on Bun
+        run: |
+          bun sdk/tests/test-durable.mjs memory native
+          bun sdk/tests/test-durable.mjs local native
+          bun sdk/tests/test-durable-core.mjs memory
+          bun sdk/tests/test-durable-core.mjs local
+          node sdk/tests/test-durable-sigterm.mjs
+
+      - name: Test libfx on a World
+        run: |
+          # The World libfx bundles, installed above from its lockfile.
+          world_root=sdk/durable
+          node sdk/tests/test-world-persistence.mjs "$world_root" native
+          node --experimental-wasm-jspi sdk/tests/test-world-persistence.mjs "$world_root" wasm
+          bun sdk/tests/test-world-persistence.mjs "$world_root" native
+          bun sdk/tests/test-world-persistence.mjs "$world_root" wasm
+
+      - name: Test Bun cross-backend integrations
+        run: |
+          bun sdk/tests/test-agent-bootstrap.mjs auto
+          bun sdk/tests/test-checkpoint.mjs native wasm
+          bun sdk/tests/test-checkpoint.mjs wasm native
+          bun sdk/tests/test-journal.mjs native wasm
+          bun sdk/tests/test-journal.mjs wasm native
+          bun sdk/tests/test-tool-contract.mjs native
+          bun sdk/tests/test-tool-contract.mjs wasm
+          bun sdk/tests/test-host-tools.mjs native
+          bun sdk/tests/test-host-tools.mjs wasm
+          bun sdk/tests/test-host-tool-cancel.mjs native
+          bun sdk/tests/test-host-tool-cancel.mjs wasm
+          bun sdk/tests/test-mcp-adapter.mjs stdio native
+          bun sdk/tests/test-mcp-adapter.mjs http wasm
+          bun sdk/tests/test-skills-adapter.mjs disk native
+          bun sdk/tests/test-skills-adapter.mjs host wasm
+
+      - name: Check Linux addon compatibility
+        run: |
+          python3 sdk/tests/test-linux-abi.py
+          python3 sdk/scripts/check-linux-abi.py zig-out/lib/libfx.node
+          docker run --rm --network none --entrypoint /bin/bash \
+            --volume "$PWD:/workspace:ro" --workdir /workspace \
+            public.ecr.aws/lambda/nodejs@sha256:2472f0273d8848d8b2aa6528f5526b8a514b70703596199efe5a4b84d3d59b0b -euc '
+              node sdk/tests/test-native-core-ready.mjs
+              node sdk/tests/test-host-tools.mjs native
+              node sdk/tests/test-host-tool-cancel.mjs native
+            '
+
+      - name: Test Node package and backend diagnostics
+        run: |
+          node --experimental-wasm-jspi sdk/tests/test-backend-info.mjs
+          node --experimental-wasm-jspi sdk/tests/test-node-bundled-assets.mjs
+          node sdk/tests/test-node-package.mjs
+          node sdk/tests/test-term-demo-package.mjs
+          node sdk/scripts/package-libfx.mjs sdk/dist native-addons/libfx.linux-x64.node native-addons/libfx.linux-arm64.node native-addons/libfx.darwin-x64.node native-addons/libfx.darwin-arm64.node
+          node --experimental-wasm-jspi sdk/tests/test-node-async-assets.mjs sdk/dist/libfx
+          npm pack ./sdk/dist/libfx --ignore-scripts --json > "$RUNNER_TEMP/libfx-pack.json"
+          mv "$(node -p 'require(process.env.RUNNER_TEMP + "/libfx-pack.json")[0].filename')" "$RUNNER_TEMP/libfx-package.tgz"
+          mkdir -p "$RUNNER_TEMP/libfx-native"
+          for package in sdk/dist/libfx-*/; do npm pack "./$package" --ignore-scripts --pack-destination "$RUNNER_TEMP/libfx-native"; done
+          node sdk/tests/test-packed-example.mjs "$RUNNER_TEMP/libfx-package.tgz" native esm --native-dir "$RUNNER_TEMP/libfx-native"
+          node sdk/tests/test-packed-example.mjs "$RUNNER_TEMP/libfx-package.tgz" native cjs --native-dir "$RUNNER_TEMP/libfx-native"
+          node --experimental-wasm-jspi sdk/tests/test-packed-example.mjs "$RUNNER_TEMP/libfx-package.tgz" wasm esm
+          node --experimental-wasm-jspi sdk/tests/test-packed-example.mjs "$RUNNER_TEMP/libfx-package.tgz" wasm cjs
+
+      - name: Test package recovery and lifecycle boundaries
+        run: |
+          node sdk/tests/test-package-resilience.mjs --package "$RUNNER_TEMP/libfx-package.tgz" --native-dir "$RUNNER_TEMP/libfx-native" \
+            --cheap-cycles 100 --tool-workflows 20 --duration-ms 5000 --concurrency 4 \
+            --json-out "${{ runner.temp }}/libfx-package-evidence/resilience.json"
+
+      - name: Install Next fixture package manager
+        run: npm install --global pnpm@11.1.1
+
+      - name: Test installed package through Next
+        env:
+          LIBFX_TEST_ARTIFACT_ROOT: ${{ runner.temp }}/libfx-package-evidence
+        run: |
+          node sdk/tests/test-next-package.mjs "$RUNNER_TEMP/libfx-package.tgz" --native-dir "$RUNNER_TEMP/libfx-native"
+          node sdk/tests/test-next-package.mjs "$RUNNER_TEMP/libfx-package.tgz" --native-dir "$RUNNER_TEMP/libfx-native" --webpack
+          node sdk/tests/test-next-package.mjs "$RUNNER_TEMP/libfx-package.tgz" --native-dir "$RUNNER_TEMP/libfx-native" --next15
+
+      - name: Retain package qualification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: libfx-next-package-evidence
+          path: |
+            ${{ runner.temp }}/libfx-package-evidence/resilience.json
+            ${{ runner.temp }}/libfx-package-evidence/libfx-next-*/*.log
+            ${{ runner.temp }}/libfx-package-evidence/libfx-next-*/results.json
+            ${{ runner.temp }}/libfx-package-evidence/libfx-trace-*/*.log
+            ${{ runner.temp }}/libfx-package-evidence/libfx-trace-*/results.json
+          if-no-files-found: ignore
+
+  # Model-checks tests/tla/sdk/ once in parallel with the SDK builds and shares
+  # the generated state graphs with the ten sdk-model driver shards.
+  sdk-model-tlc:
+    name: SDK durable models (TLC)
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.groups), 'sdk-model')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Model-check durable sessions and write state graphs
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          TLA2TOOLS_JAR="$jar" tests/tla/sdk/check.sh
+
+      - name: Share state graphs with driver shards
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-model-graphs
+          path: tests/tla/sdk/graphs
+          if-no-files-found: error
+          retention-days: 1
+
+  # Drives libfx along the durable-session state graphs in ten balanced shards
+  # side by side, each about 4 to 5 minutes; see scripts/sdk-model-check.sh.
+  sdk-model:
+    name: SDK durable model drivers (shard ${{ matrix.shard }}/10)
+    needs: [plan, sdk-wasm, sdk-napi, sdk-model-tlc]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'sdk-model')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Download WASM surfaces
+        uses: actions/download-artifact@v4
+        with:
+          name: sdk-wasm
+          path: zig-out/bin
+
+      - name: Download native addons
+        uses: actions/download-artifact@v4
+        with:
+          pattern: sdk-napi-*
+          path: native-addons
+          merge-multiple: true
+
+      - name: Download TLC state graphs
+        uses: actions/download-artifact@v4
+        with:
+          name: sdk-model-graphs
+          path: tests/tla/sdk/graphs
+
+      - name: Install the Linux addon
+        run: |
+          mkdir -p zig-out/lib
+          cp native-addons/libfx.linux-x64.node zig-out/lib/libfx.node
+
+      - name: Install terminal test dependencies
+        run: npm ci --prefix sdk/node
+
+      - name: Install the durable Worlds
+        run: npm ci --prefix sdk/durable
+
+      - name: Drive libfx along the durable-session models
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          TLA2TOOLS_JAR="$jar" scripts/sdk-model-check.sh --shard "$SHARD"
+
+  sdk-package-guards:
+    name: SDK package guards
+    needs: [plan, sdk-wasm, sdk-napi, sdk-napi-pgso]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'sdk')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # The size check downloads the base commit's sizes (actions) and reads a
+    # pull request's labels (pull-requests).
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The size check diffs a pull request against its first parent.
+          fetch-depth: 2
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      # test-package-size.mjs reads Zig's standard library for the TLS marker.
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          # This job builds nothing with Zig, so it restores a small cache that
+          # the static job saves on main.
+          cache-key: pr-checks
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Download WASM surfaces
+        uses: actions/download-artifact@v4
+        with:
+          name: sdk-wasm
+          path: zig-out/bin
+
+      - name: Download the macOS addons
+        uses: actions/download-artifact@v4
+        with:
+          pattern: sdk-napi-darwin-*
+          path: native-addons
+          merge-multiple: true
+
+      # The profile-guided builds publish-libfx.yml ships for Linux.
+      - name: Download the Linux addons
+        uses: actions/download-artifact@v4
+        with:
+          pattern: sdk-addon-pgso-*
+          path: native-addons
+          merge-multiple: true
+
+      - name: Install the durable Worlds and the package test tools
+        run: |
+          npm ci --prefix sdk/durable
+          npm ci --prefix sdk/tests/tools
+
+      - name: Package libfx and its platform packages
+        run: |
+          node sdk/scripts/package-libfx.mjs sdk/dist native-addons/libfx.linux-x64.node native-addons/libfx.linux-arm64.node native-addons/libfx.darwin-x64.node native-addons/libfx.darwin-arm64.node
+          npm pack ./sdk/dist/libfx --ignore-scripts --json > "$RUNNER_TEMP/libfx-pack.json"
+          mv "$(node -p 'require(process.env.RUNNER_TEMP + "/libfx-pack.json")[0].filename')" "$RUNNER_TEMP/libfx-package.tgz"
+          mkdir -p "$RUNNER_TEMP/libfx-native"
+          for package in sdk/dist/libfx-*/; do npm pack "./$package" --ignore-scripts --pack-destination "$RUNNER_TEMP/libfx-native"; done
+
+      # With the platform package, Node.js loads no WebAssembly host code;
+      # with only the macOS package, libfx names the Linux one it needs.
+      - name: Check what Node.js loads from libfx
+        run: node sdk/tests/test-node-load-graph.mjs "$RUNNER_TEMP/libfx-package.tgz" --native-dir "$RUNNER_TEMP/libfx-native"
+
+      - name: Check browser bundles
+        run: node sdk/tests/test-browser-bundles.mjs "$RUNNER_TEMP/libfx-package.tgz"
+
+      - name: Test the package size rules
+        run: node sdk/tests/test-package-size-rules.mjs
+
+      # Each push to main uploads its sizes below. A pull request or a merge
+      # queue commit checks its growth against the sizes of its base.
+      - name: Find the base package sizes
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/sdk-package-size-base.sh "$RUNNER_TEMP/package-size-base.json"
+
+      # The rules are in sdk/tests/package-size-rules.mjs, and the ceilings in
+      # sdk/tests/package-size-ceilings.json.
+      - name: Check package sizes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          args=(--event "$GITHUB_EVENT_NAME" --sizes-out "$RUNNER_TEMP/package-sizes.json")
+          if [ -f "$RUNNER_TEMP/package-size-base.json" ]; then
+            args+=(--base "$RUNNER_TEMP/package-size-base.json")
+          fi
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            # Read the labels now: a re-run of the job keeps the old event payload.
+            labels="$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/labels" --jq '.[].name')"
+            if grep -qxF ci:size-growth <<< "$labels"; then
+              args+=(--growth-label)
+            fi
+            git diff --name-status --no-renames "$(scripts/ci-diff-base.sh)" HEAD > "$RUNNER_TEMP/changed-files.txt"
+            args+=(--changed-files "$RUNNER_TEMP/changed-files.txt")
+          fi
+          node sdk/tests/test-package-size.mjs "$RUNNER_TEMP/libfx-package.tgz" --native-dir "$RUNNER_TEMP/libfx-native" "${args[@]}"
+
+      # The sizes are written before they are judged, so a main commit over a
+      # ceiling still gives the pull requests after it a base.
+      - name: Upload the package sizes of this main commit
+        if: ${{ !cancelled() && github.event_name == 'push' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-package-sizes-${{ github.sha }}
+          path: ${{ runner.temp }}/package-sizes.json
+          retention-days: 30
+          overwrite: true
+          if-no-files-found: warn
+
+      # Information only: which areas the libfx builds ship, as code bytes
+      # per Zig namespace, in the job summary.
+      - name: Download the builds with function names
+        uses: actions/download-artifact@v4
+        with:
+          pattern: size-report-*
+          path: size-report
+          merge-multiple: true
+
+      # The report below is information only, but this test is not: it
+      # checks that the script still reads small valid and malformed files.
+      - name: Test the code size report
+        run: node sdk/tests/test-report-namespace-sizes.mjs
+
+      # The check below must refuse a file without the names it searches.
+      - name: Test the left-out code check
+        run: node sdk/tests/test-left-out-symbols-check.mjs
+
+      # The function names in that build show code the shipped addon leaves
+      # out, even after LLVM inlines it into a caller.
+      - name: Check that the addon leaves out code libfx never runs
+        run: node sdk/tests/test-left-out-symbols.mjs size-report/libfx.node
+
+      - name: Report code size per area
+        continue-on-error: true
+        run: node sdk/scripts/report-namespace-sizes.mjs size-report/fx-core.wasm size-report/libfx.node
+
+      # The subpaths other than libfx and libfx/node have always been ES
+      # modules only, which require() loads on the Node.js versions libfx
+      # supports.
+      - name: Lint the package and its types
+        run: |
+          sdk/tests/tools/node_modules/.bin/publint "$RUNNER_TEMP/libfx-package.tgz"
+          sdk/tests/tools/node_modules/.bin/attw "$RUNNER_TEMP/libfx-package.tgz" --profile node16 --ignore-rules cjs-resolves-to-esm
+
+  sdk-browser-wasm:
+    name: SDK (Browser + WASM)
+    needs: [plan, sdk-wasm]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'sdk')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Setup Chrome
+        id: setup-chrome
+        uses: browser-actions/setup-chrome@v2
+
+      - name: Download WASM surfaces
+        uses: actions/download-artifact@v4
+        with:
+          name: sdk-wasm
+          path: zig-out/bin
+
+      - name: Test Browser + WASM
+        env:
+          CHROME_PATH: ${{ steps.setup-chrome.outputs.chrome-path }}
+        run: npm run --prefix sdk test:browser-wasm
+
+  examples:
+    name: Examples (${{ matrix.example }})
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.groups), 'examples')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        example: [node-chat, browser-agent, nextjs-agent, nuxt-agent]
+    defaults:
+      run:
+        working-directory: examples/${{ matrix.example }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: examples/${{ matrix.example }}/package-lock.json
+
+      - run: npm ci
+
+      - if: matrix.example == 'node-chat'
+        run: node --experimental-vm-modules --test ../shared/*.test.mjs page.test.mjs
+
+      - if: matrix.example == 'browser-agent'
+        run: node --experimental-vm-modules --test main.test.mjs
+
+      - if: matrix.example == 'nextjs-agent'
+        run: node --experimental-vm-modules --test page.test.mjs route.test.mjs
+
+      - if: matrix.example == 'nuxt-agent'
+        run: node --experimental-vm-modules --test dev.test.mjs app.test.mjs chat.test.mjs
+
+      - if: matrix.example != 'node-chat'
+        run: npm run build
+  # ---- area: sdk ---- end
+
+  # ---- area: product ---- start
+  bench-startup:
+    name: Startup Latency
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      # A cache from main and a retried, checksum-pinned download keep a
+      # brief GitHub releases outage from failing this check by itself.
+      - name: Restore hyperfine
+        id: hyperfine-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/hyperfine
+          key: hyperfine-1.19.0-amd64-5ffe6996aefbbf547f383116eea53569263cc7cf6598ee53f0081e37b702055d
+
+      - name: Install hyperfine
+        run: |
+          mkdir -p "$RUNNER_TEMP/hyperfine"
+          deb="$RUNNER_TEMP/hyperfine/hyperfine_1.19.0_amd64.deb"
+          scripts/download-verified.sh \
+            https://github.com/sharkdp/hyperfine/releases/download/v1.19.0/hyperfine_1.19.0_amd64.deb \
+            5ffe6996aefbbf547f383116eea53569263cc7cf6598ee53f0081e37b702055d \
+            "$deb"
+          sudo dpkg -i "$deb"
+          test "$(hyperfine --version)" = "hyperfine 1.19.0"
+
+      # Only main saves the cache, so pull requests never fill the quota.
+      - name: Save hyperfine
+        if: github.event_name == 'push' && steps.hyperfine-cache.outputs.cache-hit != 'true' && vars.FX_NEW_CI == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/hyperfine
+          key: ${{ steps.hyperfine-cache.outputs.cache-primary-key }}
+
+      - name: Run benchmarks
+        run: ./benchmarks/startup.sh --ci
+
+      - name: Enforce latency budgets
+        run: python3 benchmarks/check_budgets.py
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Install tmux
+        run: |
+          command -v tmux >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y tmux; }
+          tmux -V
+
+      - name: Run interactive terminal performance gate
+        working-directory: tests/e2e
+        env:
+          FX_TUI_PERFORMANCE: "1"
+          FX_TUI_PERFORMANCE_REPORT: ${{ runner.temp }}/tui-performance.json
+        run: bun test tui-performance.test.ts
+
+      - name: Upload interactive terminal performance evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tui-performance
+          path: ${{ runner.temp }}/tui-performance.json
+          if-no-files-found: warn
+
+  bench-ui-activity:
+    name: UI activity progress benchmark
+    if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Run UI activity progress benchmark
+        run: |
+          for _ in 1 2 3; do
+            zig build run-bench-ui-activity -Doptimize=ReleaseSafe
+          done
+
+  bench-shell-overhead:
+    name: Shell command overhead
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      - name: Run shell command overhead benchmark
+        run: python3 benchmarks/shell_command_overhead.py --binary ./zig-out/bin/fx --output ${{ runner.temp }}/shell-command-overhead --calls 100 --timeout 480
+
+      # The 60 ms per-call median budget is provisional, set from local macOS
+      # runs. Linux runners use bash as the login shell, so this job measures bash.
+      - name: Enforce shell command overhead budget
+        run: jq -e '.completed == true and .rc_loads == 1 and .per_call_ms.median <= 60 and .total_ms <= (.rc_delay_ms + 100*60 + 1000)' ${{ runner.temp }}/shell-command-overhead/measurements.json
+
+      - name: Upload shell command overhead evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shell-command-overhead-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/shell-command-overhead/measurements.json
+            ${{ runner.temp }}/shell-command-overhead/stderr.log
+            ${{ runner.temp }}/shell-command-overhead/stdout.json
+            ${{ runner.temp }}/shell-command-overhead/home/rc-loads.log
+          if-no-files-found: warn
+
+      - name: Run shell command overhead benchmark (with MCP)
+        run: python3 benchmarks/shell_command_overhead.py --binary ./zig-out/bin/fx --output ${{ runner.temp }}/shell-command-overhead-with-mcp --calls 100 --timeout 480 --with-mcp
+
+      - name: Enforce shell command overhead budget (with MCP)
+        run: jq -e '.completed == true and .rc_loads == 1 and .per_call_ms.median <= 60 and .total_ms <= (.rc_delay_ms + 100*60 + 1000) and .bridge_registrations == (.calls + 1) and .mcp_owner_starts == 0' ${{ runner.temp }}/shell-command-overhead-with-mcp/measurements.json
+
+      - name: Upload shell command overhead evidence (with MCP)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shell-command-overhead-with-mcp-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/shell-command-overhead-with-mcp/measurements.json
+            ${{ runner.temp }}/shell-command-overhead-with-mcp/stderr.log
+            ${{ runner.temp }}/shell-command-overhead-with-mcp/stdout.json
+            ${{ runner.temp }}/shell-command-overhead-with-mcp/fx-trace.log
+            ${{ runner.temp }}/shell-command-overhead-with-mcp/home/rc-loads.log
+          if-no-files-found: warn
+
+  binary-size:
+    name: ReleaseSafe delta (linux-${{ matrix.arch }})
+    if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    # Long enough for the head and base builds and the size attribution's two
+    # unstripped builds; one aarch64 ReleaseSafe build takes about 11 minutes.
+    timeout-minutes: 60
+    # The PGSO size estimate reads the nightly release dry run's evidence, the
+    # growth label check reads the pull request's labels, and pushes to main
+    # prune stale binary-size base caches.
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: read
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+    env:
+      # BASE_SHA is set by the "Name the base commit" step.
+      HEAD_SHA: ${{ github.sha }}
+      TARGET: ${{ matrix.arch }}-linux
+      SECTION_FORMAT: elf
+      EXPECTED_FILE: ${{ format('ELF 64-bit LSB.*{0}', matrix.arch == 'aarch64' && 'ARM aarch64' || 'x86-64') }}
+      EVIDENCE_NAME: linux-${{ matrix.arch }}-${{ github.event.pull_request.number || github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # A pull request or merge queue commit measures its head against its
+      # diff base (scripts/ci-diff-base.sh): the merge commit's first parent
+      # on a pull request, or merge_group.base_sha on a merge queue entry. A
+      # push to main compares the new main commit with the main commit before
+      # it.
+      - name: Name the base commit
+        shell: bash
+        env:
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] || [ "$GITHUB_EVENT_NAME" = merge_group ]; then
+            base="$(scripts/ci-diff-base.sh)"
+          else
+            base="$PUSH_BEFORE"
+          fi
+          [[ "$base" =~ ^[0-9a-f]{40}$ ]]
+          echo "BASE_SHA=$base" >> "$GITHUB_ENV"
+
+      # Each commit builds with the Zig version it pins, so the base differs
+      # from the head when a change moves the toolchain.
+      - name: Read Zig versions
+        id: zig-versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          pinned() {
+            git show "$1:build.zig.zon" | sed -n 's/^ *\.minimum_zig_version = "\([^"]*\)",$/\1/p'
+          }
+          head_version="$(pinned "$HEAD_SHA")"
+          base_version="$(pinned "$BASE_SHA")"
+          test -n "$head_version"
+          test -n "$base_version"
+          echo "head=$head_version" >> "$GITHUB_OUTPUT"
+          echo "base=$base_version" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ steps.zig-versions.outputs.head }}
+          use-cache: false
+
+      # The size attribution builds the head with this Zig, whichever Zig
+      # the base setup below puts first on PATH.
+      - name: Locate head Zig
+        id: head-zig
+        run: |
+          set -euo pipefail
+          echo "path=$(command -v zig)" >> "$GITHUB_OUTPUT"
+
+      - name: Test size reporter
+        if: github.event_name == 'pull_request'
+        run: python3 -m unittest scripts.tests.test_binary_size scripts.tests.test_pgso_size_estimate -v
+
+      # Binary size measures the stable release channel with -Dtarget, matching
+      # scripts/binary-size-ceilings.json and the cached main base binaries, so
+      # it builds separately from the dev-channel build artifact.
+      - name: Build head binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence_dir="$RUNNER_TEMP/fx-binary-size-evidence"
+          mkdir -p "$evidence_dir"
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          ZIG_GLOBAL_CACHE_DIR="$RUNNER_TEMP/fx-global-cache" zig build \
+            -Dtarget="$TARGET" \
+            -Doptimize=ReleaseSafe \
+            --cache-dir "$RUNNER_TEMP/fx-head-cache"
+          cp zig-out/bin/fx "$evidence_dir/head-fx"
+
+      # The cache version covers the saved path, so the head binary is saved
+      # from the same folder that pull requests restore their base into. The
+      # restore or base build below replaces it, and the base is measured only
+      # after one of them succeeds.
+      - name: Keep head binary for later pull requests
+        if: github.event_name == 'push'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/fx-binary-size-base-bin"
+          cp "$RUNNER_TEMP/fx-binary-size-evidence/head-fx" "$RUNNER_TEMP/fx-binary-size-base-bin/fx"
+
+      - name: Check whether head binary is already cached
+        id: head-cache
+        if: github.event_name == 'push'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/fx-binary-size-base-bin
+          key: binary-size-base-v1-${{ env.TARGET }}-zig-${{ steps.zig-versions.outputs.head }}-${{ env.HEAD_SHA }}
+          lookup-only: true
+
+      - name: Save head binary
+        if: github.event_name == 'push' && steps.head-cache.outputs.cache-hit != 'true' && vars.FX_NEW_CI == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/fx-binary-size-base-bin
+          key: binary-size-base-v1-${{ env.TARGET }}-zig-${{ steps.zig-versions.outputs.head }}-${{ env.HEAD_SHA }}
+
+      - name: Delete old binary-size cache entries
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.FX_NEW_CI == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -m scripts.delete_stale_caches \
+            --prefix "binary-size-base-v1-$TARGET-zig-" \
+            --keep-suffix="-$HEAD_SHA" ||
+            echo "::warning::pruning the $TARGET entries failed; they stay"
+
+      - name: Restore base binary
+        id: base-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/fx-binary-size-base-bin
+          key: binary-size-base-v1-${{ env.TARGET }}-zig-${{ steps.zig-versions.outputs.base }}-${{ env.BASE_SHA }}
+
+      # The base build below needs the base Zig, and so does the size
+      # attribution when the base pins another Zig than the head.
+      - name: Setup base Zig
+        if: steps.base-cache.outputs.cache-hit != 'true' || steps.zig-versions.outputs.head != steps.zig-versions.outputs.base
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ steps.zig-versions.outputs.base }}
+          use-cache: false
+
+      # The first Zig on PATH is now the base's: the one the step above set
+      # up, or the head's when both pin the same version.
+      - name: Locate base Zig
+        id: base-zig
+        run: |
+          set -euo pipefail
+          echo "path=$(command -v zig)" >> "$GITHUB_OUTPUT"
+
+      # A base that does not build, such as a broken main, gives no delta. It
+      # warns instead of failing, because the head is not at fault.
+      - name: Build base binary
+        id: base-build
+        if: steps.base-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          base_worktree="$RUNNER_TEMP/fx-binary-size-base"
+          cleanup() {
+            git worktree remove --force "$base_worktree" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT INT TERM
+          git worktree add --detach "$base_worktree" "$BASE_SHA"
+          test "$(git -C "$base_worktree" rev-parse HEAD)" = "$BASE_SHA"
+          if ! (
+            cd "$base_worktree"
+            ZIG_GLOBAL_CACHE_DIR="$RUNNER_TEMP/fx-base-global-cache" zig build \
+              -Dtarget="$TARGET" \
+              -Doptimize=ReleaseSafe \
+              --cache-dir "$RUNNER_TEMP/fx-base-cache"
+          ); then
+            printf '%s\n' "::warning title=Base commit does not build::${TARGET} base ${BASE_SHA} does not build, so there is no size delta."
+            echo "built=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          mkdir -p "$RUNNER_TEMP/fx-binary-size-base-bin"
+          cp "$base_worktree/zig-out/bin/fx" "$RUNNER_TEMP/fx-binary-size-base-bin/fx"
+          echo "built=true" >> "$GITHUB_OUTPUT"
+
+      - name: Stage base binary
+        id: base-binary
+        if: steps.base-cache.outputs.cache-hit == 'true' || steps.base-build.outputs.built == 'true'
+        run: cp "$RUNNER_TEMP/fx-binary-size-base-bin/fx" "$RUNNER_TEMP/fx-binary-size-evidence/base-fx"
+
+      - name: Record changed files for ceiling checks
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          set -euo pipefail
+          base="$(scripts/ci-diff-base.sh)"
+          git diff --name-status -z "$base" HEAD > "$RUNNER_TEMP/fx-binary-size-evidence/changed-files.txt"
+
+      # Read the labels now: a re-run of the job keeps the old event payload,
+      # so a label added after a failed run would not count.
+      - name: Read the size growth label
+        id: growth-label
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          labels="$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/labels" --jq '.[].name')"
+          if grep -qxF ci:size-growth <<< "$labels"; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Report Linux binary size
+        id: linux-report
+        uses: ./.github/actions/binary-size-report
+        with:
+          has-base: ${{ steps.base-binary.outcome == 'success' }}
+          event-name: ${{ github.event_name }}
+          growth-label: ${{ steps.growth-label.outputs.present == 'true' }}
+          changed-files: ${{ runner.temp }}/fx-binary-size-evidence/changed-files.txt
+          ceilings: scripts/binary-size-ceilings.json
+
+      # An early, informational warning: it estimates each PGSO target's size
+      # from this ReleaseSafe build and the newest passed nightly, and warns
+      # when one would lack PGSO's preferred headroom
+      # (scripts/pgso_size_estimate.py). It never fails the job.
+      - name: Estimate the PGSO size
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python3 -m scripts.pgso_size_estimate
+          --repo "$GITHUB_REPOSITORY"
+          --measured-target "$TARGET"
+          --release-safe-binary "$RUNNER_TEMP/fx-binary-size-evidence/head-fx"
+          --output-json "$RUNNER_TEMP/fx-binary-size-evidence/pgso-estimate.json"
+
+      # On growth warnings or ceiling breaches, build base and head once each
+      # with -Dstrip=false, each with its own Zig, to print the top 10 growing
+      # namespaces and top 15 growing functions in the step summary
+      # (scripts/binary_size_attribution.py). Best-effort only.
+      - name: Attribute Linux size growth
+        if: ${{ !cancelled() && steps.linux-report.outputs.needs_attribution == 'true' }}
+        continue-on-error: true
+        timeout-minutes: 30
+        env:
+          DELTA_BYTES: ${{ steps.linux-report.outputs.delta_bytes }}
+          HEAD_ZIG: ${{ steps.head-zig.outputs.path }}
+          BASE_ZIG: ${{ steps.base-zig.outputs.path }}
+        run: |
+          set -euo pipefail
+          evidence_dir="$RUNNER_TEMP/fx-binary-size-evidence"
+          python3 -m scripts.binary_size_attribution \
+            --target "$TARGET" \
+            --total-delta-bytes "$DELTA_BYTES" \
+            --repo-root "$PWD" \
+            --base-sha "$BASE_SHA" \
+            --head-zig "$HEAD_ZIG" \
+            --base-zig "$BASE_ZIG" \
+            --head-cache-dir "$RUNNER_TEMP/fx-head-cache" \
+            --base-cache-dir "$RUNNER_TEMP/fx-base-cache" \
+            --global-cache-dir "$RUNNER_TEMP/fx-global-cache" \
+            --pgso-estimate-json "$evidence_dir/pgso-estimate.json" \
+            --output-json "$evidence_dir/attribution.json" \
+            --output-markdown "$evidence_dir/attribution.md" \
+            --step-summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload size growth attribution
+        if: ${{ !cancelled() && steps.linux-report.outputs.needs_attribution == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: binary-size-attribution-${{ env.EVIDENCE_NAME }}
+          path: |
+            ${{ runner.temp }}/fx-binary-size-evidence/attribution.json
+            ${{ runner.temp }}/fx-binary-size-evidence/attribution.md
+          if-no-files-found: warn
+          retention-days: 30
+
+  session-compat:
+    name: Session compatibility
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Install E2E dependencies
+        working-directory: tests/e2e
+        run: bun install --frozen-lockfile
+
+      - name: Open sessions across this build and the last stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: tests/e2e/session-compat/run.sh
+
+  real-path-corpus:
+    name: Real-path corpus
+    needs: [plan, build]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'real-path-corpus')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Install tmux
+        run: |
+          command -v tmux >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y tmux; }
+          tmux -V
+
+      - name: Check that every path map glob matches a file
+        run: bun tests/e2e/real-path-corpus/run.ts --check-map
+
+      - name: Select and run the covered cases
+        env:
+          RUN_ALL: ${{ github.event_name == 'push' && 'true' || '' }}
+        run: |
+          set -euo pipefail
+          # run.ts prints `cases=<ids>` on stdout and why on stderr.
+          if [ -n "$RUN_ALL" ]; then
+            selection="$(bun tests/e2e/real-path-corpus/run.ts --select)"
+          else
+            base="$(scripts/ci-diff-base.sh)"
+            selection="$(bun tests/e2e/real-path-corpus/run.ts --select --changed-from "$base")"
+          fi
+          echo "$selection"
+          case "$selection" in
+            cases=*) cases="${selection#cases=}" ;;
+            *) echo "unexpected selection output: $selection" >&2; exit 1 ;;
+          esac
+          if [ -z "$cases" ]; then
+            echo "No real-path corpus case covers this change."
+            exit 0
+          fi
+          bun tests/e2e/real-path-corpus/run.ts --cases "$cases" --jobs 4 --report "$RUNNER_TEMP/real-path-corpus.json"
+
+  e2e-conformance:
+    name: E2E (MCP conformance)
+    needs: [plan, build]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'mcp-conformance')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+      FX_SOUND: "0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install E2E dependencies
+        run: bun install --frozen-lockfile
+        working-directory: tests/e2e
+
+      - name: Install isolated MCP conformance package
+        run: npm ci
+        working-directory: tests/e2e/conformance
+
+      - name: Run isolated MCP conformance baseline
+        run: npm test
+        working-directory: tests/e2e/conformance
+
+  arch-v2:
+    name: arch-v2
+    if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'
+    runs-on: ubuntu-24.04
+    # An architecture pull request waits for the Binary Size run, which takes
+    # up to 45 minutes; the runner stops waiting after 60.
+    timeout-minutes: 75
+    steps:
+      - name: Skip on pushes to main and closed pull requests
+        if: github.event_name != 'pull_request' || github.event.pull_request.state != 'open'
+        run: echo "arch-v2 runs only on open pull requests."
+
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request' && github.event.pull_request.state == 'open'
+
+      # The runner reads the base (the merge commit's first parent), the
+      # head (its second parent) and their merge base, so it needs the merge
+      # commit's history, not every branch and tag.
+      - name: Fetch the history of the merge commit
+        if: github.event_name == 'pull_request' && github.event.pull_request.state == 'open'
+        run: git fetch --quiet --no-tags --unshallow origin "$GITHUB_SHA"
+
+      # Check files that read Zig source, such as the architecture ratchet,
+      # use Zig's own parser (scripts/zig_facts.py). It never builds fx. The
+      # cache is the boundary checks' cache, which main saves.
+      - name: Setup Zig
+        if: github.event_name == 'pull_request' && github.event.pull_request.state == 'open'
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-checks
+
+      - name: Run the arch-v2 checks
+        if: github.event_name == 'pull_request' && github.event.pull_request.state == 'open'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        # The base is main as the merge commit has it, its first parent: the
+        # base the pull request recorded lags behind once main moves.
+        # The runner, the lane check and the ratchet, with the scripts they
+        # import, are the base commit's; the check files, their commands and
+        # the tree are the pull request's. Only the base that came before the
+        # runner took --tree, whose run.py is the blob below, runs the pull
+        # request's runner.
+        run: |
+          base="$(scripts/ci-diff-base.sh)"
+          runner="$RUNNER_TEMP/arch-v2-base"
+          mkdir "$runner"
+          git archive --format=tar "$base" ci/arch-v2 scripts | tar -x -C "$runner"
+          if [ "$(git rev-parse "$base:ci/arch-v2/run.py")" = 4e9d1a5f842ccf02caf3e1e677e9d72253dcb163 ]; then
+            echo "::notice::the base commit's runner has no --tree; running this pull request's runner once"
+            runner="$GITHUB_WORKSPACE"
+          fi
+          python3 "$runner/ci/arch-v2/run.py" ci \
+            --tree "$GITHUB_WORKSPACE" \
+            --base "$base" \
+            --head "$HEAD_SHA" \
+            --event "$GITHUB_EVENT_PATH" \
+            --repo "$GITHUB_REPOSITORY"
+  # ---- area: product ---- end
+
+  # ---- area: platform ---- start
+  # fx and every unit test binary, compiled for each macOS target and run on
+  # none (build.zig `test-compile`), so a macOS compile error fails the pull
+  # request here even when the macOS group is not chosen. Nothing links, so
+  # this does not replace the macOS arm64 build or the macOS x86_64 build.
+  macos-compile:
+    name: macOS compile (${{ matrix.target }})
+    if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-macos, x86_64-macos]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-macos-compile-${{ matrix.target }}
+
+      - name: Compile fx and its unit tests
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          # The list of every test file, as the unit test shards write it.
+          python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig
+          zig build test-compile -Dtarget="$TARGET" -Doptimize=ReleaseSafe --summary all
+
+      - name: Save Zig cache
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
+
+  # Cross-compiled macOS x86_64 link check on Linux. Intel Mac runners are
+  # reserved for post-merge release checks, so pull requests verify that the
+  # x86_64 Mach-O binary builds and links cleanly here.
+  macos-x86_64-build:
+    name: Build fx (macOS x86_64)
+    if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-macos-x86_64-ReleaseSafe
+
+      - name: Build
+        run: zig build -Dtarget=x86_64-macos -Doptimize=ReleaseSafe
+
+      - name: Verify Mach-O binary
+        run: |
+          file zig-out/bin/fx
+          file zig-out/bin/fx | grep -Eq 'Mach-O 64-bit.*x86_64'
+
+      - name: Save Zig cache
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
+
+  linux-arm64-build:
+    name: Build fx (Linux arm64, ReleaseSafe)
+    if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-linux-arm64-ReleaseSafe
+
+      - name: Build
+        run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline -Dupdate-channel=dev
+
+      - name: Smoke test fresh binary
+        run: scripts/smoke-binary.sh zig-out/bin/fx
+
+      - name: Check the binary's static thread-local storage
+        run: python3 -m scripts.check_static_tls zig-out/bin/fx
+
+      - name: Save Zig cache
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
+
+  linux-arm64-unit:
+    name: Unit tests (Linux arm64, ${{ matrix.label }})
+    if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {shard: 0, label: "1/8"}
+          - {shard: 1, label: "2/8"}
+          - {shard: 2, label: "3/8"}
+          - {shard: 3, label: "4/8"}
+          - {shard: 4, label: "5/8"}
+          - {shard: 5, label: "6/8"}
+          - {shard: 6, label: "7/8"}
+          - {shard: 7, label: "8/8"}
+          - {shard: other, label: "other builds"}
+    env:
+      UNIT_SHARD: ${{ matrix.shard }}
+      TEST_TIMEOUT_SECONDS: 2100
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-unit-linux-arm64-ReleaseSafe-${{ matrix.shard }}
+
+      - name: Install zsh
+        run: |
+          command -v zsh >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq zsh; }
+          echo 'skip_global_compinit=1' | sudo tee -a /etc/zsh/zshenv >/dev/null
+
+      - name: Test
+        env:
+          FX_TEST_SHELL_PARITY_ALL_SHELLS: "1"
+        run: |
+          started_at=$SECONDS
+          elapsed() { printf 'Unit tests elapsed: %ss\n' "$((SECONDS - started_at))"; }
+          trap elapsed EXIT
+          if [ "$UNIT_SHARD" = other ]; then
+            printf 'Unit test builds besides fx'"'"'s own: zig build test-other\n'
+            timeout "${TEST_TIMEOUT_SECONDS}s" zig build test-other -Doptimize=ReleaseSafe --summary all --test-timeout 300s
+            exit 0
+          fi
+          python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig
+          filters_file="$RUNNER_TEMP/unit-test-filters"
+          python3 -m scripts.unit_test_shards filters "$UNIT_SHARD" "$UNIT_SHARD_COUNT" > "$filters_file"
+          mapfile -t filters < "$filters_file"
+          test "${#filters[@]}" -gt 0
+          step="test-fx"
+          printf 'Unit test shard %s/%s: zig build %s with %s filters\n' "$((UNIT_SHARD + 1))" "$UNIT_SHARD_COUNT" "$step" "${#filters[@]}"
+          timeout "${TEST_TIMEOUT_SECONDS}s" zig build "$step" -Doptimize=ReleaseSafe "${filters[@]}" --summary all --test-timeout 300s
+
+      - name: Save Zig cache
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
+
+  # macOS arm64 unit tests in shards. Restores main's newest entry, which
+  # maintenance.yml saves.
+  macos-unit:
+    name: macOS arm64 unit tests (shard ${{ matrix.label }})
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'macos')
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+      UNIT_SHARD: ${{ matrix.shard }}
+      UNIT_SHARD_COUNT: ${{ strategy.job-total }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: 0
+            label: "1/4"
+          - shard: 1
+            label: "2/4"
+          - shard: 2
+            label: "3/4"
+          - shard: 3
+            label: "4/4"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: macos-unit-ReleaseSafe-${{ matrix.shard }}
+
+      - name: Test signing and release routing
+        if: matrix.shard == 0
+        run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos -q
+
+      - name: Run unit tests
+        shell: bash
+        run: |
+          started_at=$SECONDS
+          elapsed() { printf 'Unit tests elapsed: %ss\n' "$((SECONDS - started_at))"; }
+          trap elapsed EXIT
+          python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig
+          filters_file="$RUNNER_TEMP/unit-test-filters"
+          python3 -m scripts.unit_test_shards filters "$UNIT_SHARD" "$UNIT_SHARD_COUNT" > "$filters_file"
+          # macOS has bash 3.2, which has no mapfile.
+          filters=()
+          while IFS= read -r filter; do
+            filters+=("$filter")
+          done < "$filters_file"
+          test "${#filters[@]}" -gt 0
+          step="test-fx"
+          if [ "$UNIT_SHARD" = 0 ]; then
+            step="test"
+          fi
+          printf 'Unit test shard %s/%s: zig build %s with %s filters\n' "$((UNIT_SHARD + 1))" "$UNIT_SHARD_COUNT" "$step" "${#filters[@]}"
+          zig build "$step" -Doptimize=ReleaseSafe "${filters[@]}" --summary all --test-timeout 10m
+
+  macos-build:
+    name: macOS arm64 build
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'macos')
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Test the binary size report script with macOS bash
+        run: |
+          /bin/bash --version | head -n 1
+          python3 -m unittest scripts.tests.test_binary_size.CompareStepShellTests -v
+
+      # Restores main's newest entry, which maintenance.yml saves.
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: macos-build-ReleaseSafe-baseline
+
+      - name: Build
+        run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline -Dupdate-channel=dev
+
+      - name: Smoke test fresh binary
+        run: scripts/smoke-binary.sh zig-out/bin/fx
+
+      - name: Share the binary with the E2E shards
+        uses: actions/upload-artifact@v4
+        with:
+          name: fx-macos-arm64
+          path: zig-out/bin/fx
+          retention-days: 1
+          if-no-files-found: error
+
+  # macOS platform E2E shards (split into 6 shards to cut wall time and with
+  # retries disabled so a pass on retry cannot hide a race).
+  macos-e2e:
+    name: macOS arm64 platform E2E (shard ${{ matrix.shard.label }})
+    needs: [plan, macos-build]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'macos')
+    runs-on: macos-15
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard:
+          - index: 0
+            label: "1/6"
+          - index: 1
+            label: "2/6"
+          - index: 2
+            label: "3/6"
+          - index: 3
+            label: "4/6"
+          - index: 4
+            label: "5/6"
+          - index: 5
+            label: "6/6"
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+      FX_REQUIRE_TMUX: "1"
+      SHARD_INDEX: ${{ matrix.shard.index }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download the shared binary
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-macos-arm64
+          path: zig-out/bin
+
+      - name: Restore the executable bit
+        run: chmod +x zig-out/bin/fx
+
+      # Some E2E fixtures build small Zig helpers.
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: "0.17.1"
+          use-cache: false
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Install E2E system dependencies
+        run: |
+          command -v tmux >/dev/null 2>&1 || brew install tmux
+          printf 'set-option -g history-limit 100000\n' > "$HOME/.tmux.conf"
+          tmux -V
+          zsh --version
+
+      - name: Install E2E dependencies
+        run: bun install --frozen-lockfile
+        working-directory: tests/e2e
+
+      - name: Install the GNU tools the runner E2E files need
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: brew install --quiet bash coreutils findutils
+
+      - name: Run this shard of the macOS platform E2E files
+        working-directory: tests/e2e
+        shell: bash
+        env:
+          FX_E2E_ARTIFACT_DIR: ${{ runner.temp }}/fx-e2e-evidence
+          FX_E2E_NO_RETRY: "1"
+        run: |
+          bun ci-shards.ts --shard-count "${{ strategy.job-total }}" --shard-index "$SHARD_INDEX" \
+            --only macos-platform-tests.json --weights macos-shard-weights.json > "$RUNNER_TEMP/fx-macos-shard.txt"
+          files=()
+          while IFS= read -r test_file; do
+            files+=("$test_file")
+          done < "$RUNNER_TEMP/fx-macos-shard.txt"
+          test "${#files[@]}" -gt 0
+          printf 'Running %s macOS platform E2E files:\n' "${#files[@]}"
+          printf '  %s\n' "${files[@]}"
+          ./ci-run-files.sh "${files[@]}"
+
+      - name: Keep what a failing E2E row saw
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fx-macos-e2e-evidence-shard-${{ matrix.shard.index }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fx-e2e-evidence
+          retention-days: 7
+          if-no-files-found: ignore
+
+  # Real fx processes take the MCP credential store's lock on the macOS
+  # Keychain, slowed, frozen, and killed, and TLC checks each run against
+  # tests/tla/mcp_host/StoreLockBudget.tla.
+  macos-store-lock:
+    name: macOS arm64 MCP store lock driver
+    needs: [plan, macos-build]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'macos')
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download the shared binary
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-macos-arm64
+          path: zig-out/bin
+
+      - name: Restore the executable bit
+        run: chmod +x zig-out/bin/fx
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Drive the Keychain store's lock along the model
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          export TLA2TOOLS_JAR="$jar"
+          bun test ./tests/tla/drivers/mcp_host/store-lock-budget.test.ts
+
+  # Native libfx Node-API addon build and load test on macOS arm64.
+  macos-sdk-native:
+    name: macOS arm64 native SDK addon
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'macos-sdk-native')
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: "0.17.1"
+          use-cache: false
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Build and load the native SDK addon
+        run: |
+          zig build libfx-napi -Dnapi-surface=core
+          npm run --prefix sdk test:node-napi
+
+  # ThreadSanitizer unit tests (13 shards splitting ui/resize_tests across 4
+  # sub-shards plus other builds). Reports races in the job summary and uploads
+  # the full log without failing on races.
+  tsan:
+    name: Unit tests with ThreadSanitizer (${{ matrix.label }})
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tsan')
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {shard: 0, label: "1/13"}
+          - {shard: 1, label: "2/13"}
+          - {shard: 2, label: "3/13"}
+          - {shard: 3, label: "4/13"}
+          - {shard: 4, label: "5/13"}
+          - {shard: 5, label: "6/13"}
+          - {shard: 6, label: "7/13"}
+          - {shard: 7, label: "8/13"}
+          - {shard: 8, label: "9/13"}
+          - {shard: 9, label: "10/13"}
+          - {shard: 10, label: "11/13"}
+          - {shard: 11, label: "12/13"}
+          - {shard: 12, label: "13/13"}
+          - {shard: other, label: "other builds"}
+    env:
+      # Split ui/resize_tests (about 32 min alone under TSan) into 4 exact-name
+      # sub-shards and balance all other groups across 9 shards so every TSan
+      # shard finishes in under ~20 minutes.
+      UNIT_SHARD_COUNT: 13
+      UNIT_SHARD: ${{ matrix.shard }}
+      TSAN_OPTIONS: halt_on_error=0:abort_on_error=0:exitcode=0:atexit_sleep_ms=0
+    steps:
+      - uses: actions/checkout@v4
+
+      # Restores main's unit-test cache for the dependencies, compiler_rt, and
+      # libc it keeps. This job never saves a cache.
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-unit-ReleaseSafe-0
+
+      - name: Run the unit tests
+        id: tests
+        timeout-minutes: 80
+        run: |
+          set -o pipefail
+          if [ "$UNIT_SHARD" = other ]; then
+            printf 'Unit test builds besides fx'"'"'s own: zig build test-other\n'
+            zig build test-other -Doptimize=ReleaseSafe -Dsanitize-thread=true --summary all --test-timeout 300s 2>&1 | tee -a tsan.log
+            exit 0
+          fi
+          python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig
+          filters_file="$RUNNER_TEMP/unit-test-filters"
+          python3 -m scripts.unit_test_shards filters "$UNIT_SHARD" "$UNIT_SHARD_COUNT" --split ui/resize_tests:4 > "$filters_file"
+          mapfile -t filters < "$filters_file"
+          test "${#filters[@]}" -gt 0
+          step="test-fx"
+          printf 'Unit test shard %s/%s: zig build %s with %s filters\n' "$((UNIT_SHARD + 1))" "$UNIT_SHARD_COUNT" "$step" "${#filters[@]}"
+          zig build "$step" -Doptimize=ReleaseSafe -Dsanitize-thread=true "${filters[@]}" --summary all --test-timeout 300s 2>&1 | tee -a tsan.log
+        continue-on-error: true
+
+      - name: Summarize races
+        if: always()
+        env:
+          TESTS_OUTCOME: ${{ steps.tests.outcome }}
+        run: |
+          if [ "$TESTS_OUTCOME" != success ]; then
+            echo "::warning title=Unit tests with ThreadSanitizer (${{ matrix.label }})::The unit test step ended with $TESTS_OUTCOME, so some tests may not have run; see the log."
+          fi
+          {
+            echo "## ThreadSanitizer"
+            echo
+            echo "Unit test step: $TESTS_OUTCOME"
+            echo
+            count=$(grep -c 'WARNING: ThreadSanitizer' tsan.log || true)
+            echo "Reports: ${count:-0}"
+            echo
+            if [ "${count:-0}" -gt 0 ]; then
+              echo "| Reports | Race |"
+              echo "|---|---|"
+              (grep 'SUMMARY: ThreadSanitizer' tsan.log || true) \
+                | sed -E 's/^.*SUMMARY: ThreadSanitizer: //; s/ \([^)]*\)//' \
+                | sort | uniq -c | sort -rn \
+                | awk '{ n = $1; $1 = ""; sub(/^ /, ""); printf "| %s | `%s` |\n", n, $0 }'
+            fi
+            echo
+            echo '```'
+            grep -E '^Build Summary' tsan.log || echo "no build summary"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tsan-log-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
+          path: tsan.log
+          if-no-files-found: ignore
+
+  # Verifies that a Debug fuzz search on Linux x86_64 builds with LLVM and
+  # emits non-zero coverage tables.
+  fuzz-debug-search:
+    name: Fuzz debug search
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'fuzz-debug-search')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-unit-ReleaseSafe-0
+
+      - name: Run Debug fuzz search
+        run: python3 -m scripts.fuzz_nightly check --target url_policy --iterations 1000
+
+  # Packs the chosen fuzz:<target> groups into at most 40 jobs for fuzz-search
+  # (about 8 targets per job; 1 job for up to 8 targets), balancing runner setup
+  # against per-target compile time so all 263 targets finish in ~12-16 minutes.
+  # When the fuzz group ran because the fuzzing setup changed (or ci:fuzz was
+  # set) with no specific target group, every target runs 1 round.
+  fuzz-plan:
+    name: Plan fuzz search
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'fuzz')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build fuzz search matrix
+        id: plan
+        env:
+          GROUPS: ${{ needs.plan.outputs.groups }}
+        run: |
+          python3 - <<'EOF' >> "$GITHUB_OUTPUT"
+          import json, math, os
+
+          groups = json.loads(os.environ["GROUPS"])
+          targets = sorted(g[len("fuzz:"):] for g in groups if g.startswith("fuzz:"))
+          if not targets:
+              registry = json.load(open("tests/fuzz/targets.json", encoding="utf-8"))
+              targets = [entry["name"] for entry in registry["targets"]]
+
+          max_jobs = 40
+          targets_per_job = 8
+          job_count = min(max_jobs, max(1, math.ceil(len(targets) / targets_per_job)))
+          buckets = [[] for _ in range(job_count)]
+          for index, name in enumerate(targets):
+              buckets[index % job_count].append(name)
+          include = []
+          for index, bucket in enumerate(buckets):
+              if job_count == 1 and len(bucket) == 1:
+                  label, artifact = bucket[0], bucket[0]
+              elif job_count == 1:
+                  label, artifact = f"{len(bucket)} targets", "batch-1"
+              else:
+                  label, artifact = f"batch {index + 1}/{job_count}", f"batch-{index + 1}"
+              include.append({"label": label, "artifact": artifact, "targets": " ".join(bucket)})
+          print("matrix=" + json.dumps(include))
+          EOF
+
+  # Runs 1 fuzzing round per chosen decoder target sequentially inside each
+  # batch. Targets run one after another because scripts/fuzz_nightly.py owns
+  # `.zig-cache/f/` and `.zig-cache/v/` and each instrumented LLVM build already
+  # uses all CPUs and ~6 GiB RAM. Passing --budget-seconds 1 stops after the
+  # first full round.
+  fuzz-search:
+    name: Fuzz (${{ matrix.label }})
+    needs: [plan, fuzz-plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'fuzz')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.fuzz-plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-unit-ReleaseSafe-0
+
+      # shell_parity compares fx's parse with sh, dash, bash, and zsh.
+      - name: Install zsh
+        if: contains(matrix.targets, 'shell_parity')
+        run: command -v zsh >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq zsh; }
+
+      - name: Fuzz
+        env:
+          TARGETS: ${{ matrix.targets }}
+          FX_TEST_SHELL_PARITY_ALL_SHELLS: "1"
+        run: |
+          read -r -a targets <<< "$TARGETS"
+          test "${#targets[@]}" -gt 0
+          failed=()
+          for target in "${targets[@]}"; do
+            printf '::group::Fuzz %s\n' "$target"
+            printf '=== Fuzz target: %s ===\n' "$target"
+            if python3 -m scripts.fuzz_nightly run \
+              --target "$target" \
+              --out "fuzz-output/$target" \
+              --budget-seconds 1
+            then
+              rm -rf "fuzz-output/$target"
+            else
+              printf '::error title=Fuzz target failed::%s\n' "$target"
+              failed+=("$target")
+            fi
+            printf '::endgroup::\n'
+          done
+          if [ "${#failed[@]}" -gt 0 ]; then
+            printf 'Failed fuzz targets (%s): %s\n' "${#failed[@]}" "${failed[*]}" >&2
+            exit 1
+          fi
+
+      - name: Upload failure evidence
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-${{ matrix.artifact }}-attempt-${{ github.run_attempt }}
+          path: fuzz-output/
+          if-no-files-found: warn
+          retention-days: 30
+
+  # Builds a Linux arm64 PGSO candidate from this commit using the newest
+  # qualified nightly profile (macOS arm64 stale PGSO runs only in nightly.yml).
+  pgso-stale-linux-arm64:
+    name: Stale-profile PGSO candidate (Linux arm64)
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'pgso-stale')
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+      FX_SOUND: "0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Require native arm64 host
+        run: test "$(uname -m)" = aarch64
+
+      - name: Setup pinned tools
+        id: setup
+        uses: ./.github/actions/setup-pgso
+        with:
+          llvm: "true"
+
+      - name: Find the last qualified night's profile
+        id: night
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          night=$(python3 -m scripts.pgso.stale find-profile --repo "$GITHUB_REPOSITORY" --target aarch64-linux)
+          printf '%s\n' "$night"
+          printf 'run-id=%s\n' "$(jq -r .run_id <<<"$night")" >> "$GITHUB_OUTPUT"
+          printf 'artifact=%s\n' "$(jq -r .artifact <<<"$night")" >> "$GITHUB_OUTPUT"
+
+      - name: Download the night's candidate artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ steps.night.outputs.run-id }}
+          ARTIFACT: ${{ steps.night.outputs.artifact }}
+        run: gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$ARTIFACT" --dir "$RUNNER_TEMP/fx-pgso-night"
+
+      - name: Build the candidate from the night's profile
+        run: |
+          python3 -m scripts.pgso.stale candidate \
+            --profile-dir "$RUNNER_TEMP/fx-pgso-night" \
+            --output-dir "$RUNNER_TEMP/fx-pgso-stale" \
+            --llvm-bin "${{ steps.setup.outputs.llvm-bin }}" \
+            --target aarch64-linux
+
+      - name: Smoke test the candidate
+        run: scripts/smoke-binary.sh "$RUNNER_TEMP/fx-pgso-stale/candidate/fx"
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pgso-stale-linux-arm64-${{ github.sha }}-attempt-${{ github.run_attempt }}
+          overwrite: true
+          path: |
+            ${{ runner.temp }}/fx-pgso-stale/manifest.json
+            ${{ runner.temp }}/fx-pgso-stale/logs
+          if-no-files-found: warn
+          retention-days: 7
+  # ---- area: platform ---- end
+
+  # The one check a pull request needs. It passes only when every always-on job
+  # passed, and every chosen group's jobs passed. A group's job may be skipped
+  # only when the plan did not choose its group.
+  ci:
+    name: CI
+    if: always() && (github.event_name != 'pull_request' || github.event.pull_request.state == 'open')
+    needs:
+      - plan
+      - shellcheck
+      - static
+      - script-tests
+      - more-script-tests
+      - deprecated
+      - build
+      - stable
+      - unit
+      - e2e
+      - evals-helpers
+      # ---- area: tla ---- start
+      - tla-recovery-model
+      - tla-recovery-driver
+      - tla-agent-runtime-model
+      - tla-agent-runtime-driver
+      - tla-gateway-open
+      - tla-session-title
+      - tla-compaction-progress
+      - tla-live-steering
+      - tla-talker-model
+      - tla-talker-driver
+      - tla-session-usage
+      - tla-gateway-charge
+      - tla-task-snapshot-model
+      - tla-task-snapshot-driver
+      - tla-agents
+      - tla-hooks
+      - tla-acp-eof
+      - tla-web-fetch-dns
+      - tla-terminal-hangup
+      - tla-tui-close
+      - tla-cli-hangup
+      - tla-terminal
+      - tla-assistant-stream
+      - tla-mcp-engine-models
+      - tla-mcp-engine-driver
+      - tla-mcp-host-models
+      - tla-mcp-host-drivers
+      - tla-transcript-window
+      - tla-login-per-team
+      - tla-subagent-models
+      - tla-subagent-drivers
+      - tla-managed-execution
+      - tla-acp-models
+      - tla-acp-drivers
+      - tla-mcp-call-models
+      - tla-mcp-call-core
+      - tla-mcp-call-spec-mutations
+      - tla-mcp-call-spec-to-code
+      - tla-mcp-call-code-mutations
+      - tla-configured-provider-models
+      - tla-configured-provider-labs
+      - tla-configured-provider-driver
+      # ---- area: tla ---- end
+      # ---- area: sdk ---- start
+      - sdk-wasm
+      - sdk-napi
+      - sdk-napi-pgso
+      - sdk-node-wasm
+      - sdk-node-napi
+      - sdk-bun
+      - sdk-model-tlc
+      - sdk-model
+      - sdk-package-guards
+      - sdk-browser-wasm
+      - examples
+      # ---- area: sdk ---- end
+      # ---- area: product ---- start
+      - bench-startup
+      - bench-ui-activity
+      - bench-shell-overhead
+      - binary-size
+      - session-compat
+      - real-path-corpus
+      - e2e-conformance
+      - arch-v2
+      # ---- area: product ---- end
+      # ---- area: platform ---- start
+      - macos-compile
+      - macos-x86_64-build
+      - linux-arm64-build
+      - linux-arm64-unit
+      - macos-unit
+      - macos-build
+      - macos-e2e
+      - macos-store-lock
+      - macos-sdk-native
+      - tsan
+      - fuzz-debug-search
+      - fuzz-plan
+      - fuzz-search
+      - pgso-stale-linux-arm64
+      # ---- area: platform ---- end
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Require every job
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+          GROUPS: ${{ needs.plan.outputs.groups }}
+        run: python3 -m scripts.ci_gate --workflow .github/workflows/pr.yml

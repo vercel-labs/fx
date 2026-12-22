@@ -52,8 +52,9 @@
 //! watches; on cancel the task is cancelled, which stops the git run in
 //! flight (safe_git ends its process group and passes the cancel on), so the
 //! capture ends within a git spawn rather than at its deadline. A capture
-//! begun after the cancel is recorded as cancelled without running, so a
-//! cancelled turn's end capture is too.
+//! begun after the cancel is recorded as cancelled without running (unless
+//! already skipped as `private_root` or `not_git`), so a cancelled turn's end
+//! capture is too.
 const std = @import("std");
 const experiment_build = @import("../config/experiment_build.zig");
 const fmt_rt = @import("../shared/fmt_rt.zig");
@@ -186,9 +187,9 @@ pub const TurnCapture = struct {
     /// The worktree root holding the session's folder, found as the turn
     /// began; null outside a repository. Owned, `std.heap.c_allocator`.
     main_root: ?[]u8 = null,
-    /// `main_root` is private (`isPrivateRoot`): the turn's own start and
-    /// end are recorded as unavailable without a capture.
-    main_private: bool = false,
+    /// Why the turn's own start and end are recorded as unavailable without
+    /// running a capture (`private_root` or `not_git`); null runs normally.
+    main_skip: ?capture_policy.Reason = null,
     /// Other worktree roots the turn's tools reached, each with a start
     /// capture taken before the first action that reached it (D98).
     reached: std.ArrayList(Reached) = .empty,
@@ -251,16 +252,15 @@ pub const TurnCapture = struct {
         self.start_pending = false;
         self.mutex.unlock(io);
         if (!pending) return;
-        const root = worktreeRoot(context.path);
-        const private = if (root) |value| isPrivateRoot(value, &.{ io_mod.getenv("HOME"), context.home }) else false;
+        const main = inspectMainRoot(context.path, &.{ io_mod.getenv("HOME"), context.home });
         self.mutex.lockUncancelable(io);
-        if (self.current == turn and self.main_root == null) {
-            self.main_root = root;
-            self.main_private = private;
-        } else if (root) |value| std.heap.c_allocator.free(value);
+        if (self.current == turn and self.main_root == null and self.main_skip == null) {
+            self.main_root = main.root;
+            self.main_skip = main.skip;
+        } else if (main.root) |value| std.heap.c_allocator.free(value);
         self.mutex.unlock(io);
-        if (private) debug_trace.logf("workspace", "event=workspace_capture_private session={s} reason=private_root", .{context.session.id()});
-        const skip: ?capture_policy.Reason = if (private) .private_root else null;
+        if (main.skip == .private_root) debug_trace.logf("workspace", "event=workspace_capture_private session={s} reason=private_root", .{context.session.id()});
+        const skip = main.skip;
         const job = StartJob.init(self, context, turn, lock, skip) orelse {
             traceStartInPlace(context, "OutOfMemory");
             return self.capture(context, turn, .start, lock, null, skip);
@@ -389,7 +389,7 @@ pub const TurnCapture = struct {
         // A reached repository's start capture comes before its end.
         while (self.anySavingLocked()) self.settled.waitUncancelable(io, &self.mutex);
         self.ended = true;
-        const private = self.main_private;
+        const skip = self.main_skip;
         var roots: std.ArrayList([]u8) = .empty;
         defer {
             for (roots.items) |root| std.heap.c_allocator.free(root);
@@ -401,8 +401,8 @@ pub const TurnCapture = struct {
         }
         self.mutex.unlock(io);
         debug_trace.logf("workspace", "event=workspace_capture_end session={s} reached={d} thread={d}", .{ context.session.id(), roots.items.len, std.Thread.getCurrentId() });
-        // The end follows the start: a private repository stays uncaptured.
-        self.capture(context, turn, .end, lock, null, if (private) .private_root else null);
+        // The end follows the start: a skipped workspace stays uncaptured.
+        self.capture(context, turn, .end, lock, null, skip);
         for (roots.items) |root| {
             var reached_context = context;
             reached_context.path = root;
@@ -472,7 +472,7 @@ pub const TurnCapture = struct {
     fn forgetLocked(self: *TurnCapture) void {
         if (self.main_root) |root| std.heap.c_allocator.free(root);
         self.main_root = null;
-        self.main_private = false;
+        self.main_skip = null;
         for (self.reached.items) |known| std.heap.c_allocator.free(known.root);
         self.reached.clearRetainingCapacity();
         self.generation +%= 1;
@@ -902,6 +902,102 @@ fn runCapture(arena: Allocator, cancel: ?*const std.atomic.Value(bool), request_
     return outcome;
 }
 
+const MainRoot = struct {
+    /// Realpath of the unresolved worktree root, owned by `std.heap.c_allocator`.
+    root: ?[]u8 = null,
+    skip: ?capture_policy.Reason = null,
+};
+
+/// Inspects `dir` without running git. Returns `.skip = .not_git` only when
+/// `dir` is an openable absolute folder with no `.git` entry along either its
+/// unresolved or real path and no bare-repository ancestor; ambiguous or
+/// invalid entries leave `.skip = null` so `capture_store` classifies them.
+fn inspectMainRoot(dir: []const u8, homes: []const ?[]const u8) MainRoot {
+    if (!std.Io.Dir.path.isAbsolute(dir)) return .{};
+    const lookup = repo_root.findState(std.heap.c_allocator, dir) catch |err| {
+        capture_store.keepCancel(io_mod.getIo(), err);
+        return .{};
+    };
+    switch (lookup) {
+        .found => |found| {
+            defer std.heap.c_allocator.free(found.git_dir);
+            const root = io_mod.realpathAlloc(std.heap.c_allocator, found.root) catch |err| {
+                capture_store.keepCancel(io_mod.getIo(), err);
+                return .{};
+            };
+            return .{
+                .root = root,
+                .skip = if (isPrivateRoot(root, homes)) .private_root else null,
+            };
+        },
+        .invalid => return .{},
+        .missing => return .{
+            .skip = if (isDefinitelyOutsideGit(dir)) .not_git else null,
+        },
+    }
+}
+
+fn isDefinitelyOutsideGit(dir: []const u8) bool {
+    const alloc = std.heap.c_allocator;
+    const real = (io_mod.realFolderAlloc(alloc, dir) catch |err| {
+        capture_store.keepCancel(io_mod.getIo(), err);
+        return false;
+    }) orelse return false;
+    defer alloc.free(real);
+    if (!std.mem.eql(u8, real, dir)) {
+        const resolved = repo_root.findState(alloc, real) catch |err| {
+            capture_store.keepCancel(io_mod.getIo(), err);
+            return false;
+        };
+        switch (resolved) {
+            .missing => {},
+            .found => |found| {
+                alloc.free(found.git_dir);
+                return false;
+            },
+            .invalid => return false,
+        }
+    }
+    return !hasBareGitAncestor(alloc, real);
+}
+
+const EntryKind = enum { missing, file, directory, sym_link, other, assume_present };
+
+fn hasBareGitAncestor(alloc: Allocator, start: []const u8) bool {
+    var candidate = start;
+    while (true) {
+        const head = statEntryKind(alloc, candidate, "HEAD");
+        if (head == .assume_present) return true;
+        if (head == .file or head == .sym_link) {
+            const objects = statEntryKind(alloc, candidate, "objects");
+            if (objects == .assume_present or objects == .directory or objects == .sym_link) return true;
+            const commondir = statEntryKind(alloc, candidate, "commondir");
+            if (commondir == .assume_present or commondir == .file or commondir == .sym_link) return true;
+        }
+        const parent = std.Io.Dir.path.dirname(candidate) orelse return false;
+        if (std.mem.eql(u8, parent, candidate)) return false;
+        candidate = parent;
+    }
+}
+
+fn statEntryKind(alloc: Allocator, dir: []const u8, name: []const u8) EntryKind {
+    const path = std.Io.Dir.path.join(alloc, &.{ dir, name }) catch return .assume_present;
+    defer alloc.free(path);
+    const stat = std.Io.Dir.cwd().statFile(io_mod.getIo(), path, .{ .follow_symlinks = false }) catch |err| {
+        capture_store.keepCancel(io_mod.getIo(), err);
+        return switch (err) {
+            error.FileNotFound, error.NotDir => .missing,
+            else => .assume_present,
+        };
+    };
+    return switch (stat.kind) {
+        .file => .file,
+        .directory => .directory,
+        .sym_link => .sym_link,
+        else => .other,
+    };
+}
+
 /// The worktree root holding `dir`, symlinks resolved, by `repo_root.zig`'s
 /// rules. Reads names and small metadata files only and never runs git, so
 /// a tool's every action can ask. Null outside a repository or for a
@@ -1276,6 +1372,7 @@ const FakeRecorder = struct {
     var max_active: std.atomic.Value(usize) = .init(0);
     var saved: std.atomic.Value(bool) = .init(false);
     var skipped: std.atomic.Value(usize) = .init(0);
+    var last_skip: std.atomic.Value(u8) = .init(0);
     /// Each start capture waits until this many run at once, or 2 s.
     var wait_for: usize = 1;
 
@@ -1286,12 +1383,24 @@ const FakeRecorder = struct {
         max_active.store(0, .seq_cst);
         saved.store(false, .seq_cst);
         skipped.store(0, .seq_cst);
+        last_skip.store(0, .seq_cst);
         wait_for = concurrent;
+    }
+
+    fn lastSkip() ?capture_policy.Reason {
+        const raw = last_skip.load(.seq_cst);
+        if (raw == 0) return null;
+        return @fromBackingInt(@intCast(raw - 1));
     }
 
     fn record(context: Context, turn: Session.CaptureTurn, phase: capture_store.Phase, lock: *std.Io.Mutex, trigger_tool: ?[]const u8, skip: ?capture_policy.Reason) void {
         _ = .{ context, turn, lock, trigger_tool };
-        if (skip != null) _ = skipped.fetchAdd(1, .seq_cst);
+        if (skip) |reason| {
+            _ = skipped.fetchAdd(1, .seq_cst);
+            last_skip.store(@as(u8, @backingInt(reason)) + 1, .seq_cst);
+        } else {
+            last_skip.store(0, .seq_cst);
+        }
         if (phase == .end) {
             _ = ends.fetchAdd(1, .seq_cst);
             return;
@@ -1976,6 +2085,185 @@ test "a session whose folder lies in a private repository records its start and 
     captures.settle();
     _ = captures.end(context, &lock);
     try std.testing.expectEqual(@as(usize, 0), FakeRecorder.skipped.load(.seq_cst));
+}
+
+test "a session outside a git repository skips capture with not_git while falling through for edge cases" {
+    if (!supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var t: TestSession = undefined;
+    try t.init();
+    defer t.deinit();
+
+    // Outside fx's own checkout, which holds std.testing.tmpDir().
+    const base = try alloc.print("/tmp/fx-turn-capture-not-git-{d}", .{io_mod.nanoTimestamp()});
+    defer alloc.free(base);
+    try std.Io.Dir.cwd().createDirPath(io, base);
+    // Best-effort cleanup of the temporary folder outside the checkout.
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
+
+    const plain = try std.Io.Dir.path.join(alloc, &.{ base, "plain" });
+    defer alloc.free(plain);
+    try std.Io.Dir.cwd().createDirPath(io, plain);
+
+    const repo = try std.Io.Dir.path.join(alloc, &.{ base, "repo" });
+    defer alloc.free(repo);
+    const repo_git = try std.Io.Dir.path.join(alloc, &.{ repo, ".git" });
+    defer alloc.free(repo_git);
+    const repo_sub = try std.Io.Dir.path.join(alloc, &.{ repo, "sub" });
+    defer alloc.free(repo_sub);
+    try std.Io.Dir.cwd().createDirPath(io, repo_git);
+    try std.Io.Dir.cwd().createDirPath(io, repo_sub);
+
+    const sym_git_dir = try std.Io.Dir.path.join(alloc, &.{ base, "sym-git" });
+    defer alloc.free(sym_git_dir);
+    const sym_git = try std.Io.Dir.path.join(alloc, &.{ sym_git_dir, ".git" });
+    defer alloc.free(sym_git);
+    try std.Io.Dir.cwd().createDirPath(io, sym_git_dir);
+    try std.Io.Dir.cwd().symLink(io, repo_git, sym_git, .{ .is_directory = true });
+
+    const bad_git_dir = try std.Io.Dir.path.join(alloc, &.{ base, "bad-git" });
+    defer alloc.free(bad_git_dir);
+    const bad_git = try std.Io.Dir.path.join(alloc, &.{ bad_git_dir, ".git" });
+    defer alloc.free(bad_git);
+    try std.Io.Dir.cwd().createDirPath(io, bad_git_dir);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = bad_git, .data = "not a gitdir pointer\n" });
+
+    const bare = try std.Io.Dir.path.join(alloc, &.{ base, "bare.git" });
+    defer alloc.free(bare);
+    const bare_objects = try std.Io.Dir.path.join(alloc, &.{ bare, "objects" });
+    defer alloc.free(bare_objects);
+    const bare_head = try std.Io.Dir.path.join(alloc, &.{ bare, "HEAD" });
+    defer alloc.free(bare_head);
+    try std.Io.Dir.cwd().createDirPath(io, bare_objects);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = bare_head, .data = "ref: refs/heads/main\n" });
+
+    const sym_head_bare = try std.Io.Dir.path.join(alloc, &.{ base, "sym-head.git" });
+    defer alloc.free(sym_head_bare);
+    const sym_head_objects = try std.Io.Dir.path.join(alloc, &.{ sym_head_bare, "objects" });
+    defer alloc.free(sym_head_objects);
+    const sym_head = try std.Io.Dir.path.join(alloc, &.{ sym_head_bare, "HEAD" });
+    defer alloc.free(sym_head);
+    try std.Io.Dir.cwd().createDirPath(io, sym_head_objects);
+    try std.Io.Dir.cwd().symLink(io, "refs/heads/main", sym_head, .{});
+
+    const commondir_git = try std.Io.Dir.path.join(alloc, &.{ base, "wt-gitdir" });
+    defer alloc.free(commondir_git);
+    const commondir_head = try std.Io.Dir.path.join(alloc, &.{ commondir_git, "HEAD" });
+    defer alloc.free(commondir_head);
+    const commondir_file = try std.Io.Dir.path.join(alloc, &.{ commondir_git, "commondir" });
+    defer alloc.free(commondir_file);
+    try std.Io.Dir.cwd().createDirPath(io, commondir_git);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = commondir_head, .data = "ref: refs/heads/main\n" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = commondir_file, .data = "../bare.git\n" });
+
+    const reg_file = try std.Io.Dir.path.join(alloc, &.{ base, "file.txt" });
+    defer alloc.free(reg_file);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = reg_file, .data = "x" });
+
+    const missing_dir = try std.Io.Dir.path.join(alloc, &.{ base, "does-not-exist" });
+    defer alloc.free(missing_dir);
+
+    const link_to_repo_sub = try std.Io.Dir.path.join(alloc, &.{ base, "link-to-repo-sub" });
+    defer alloc.free(link_to_repo_sub);
+    try std.Io.Dir.cwd().symLink(io, repo_sub, link_to_repo_sub, .{ .is_directory = true });
+
+    const link_to_plain = try std.Io.Dir.path.join(alloc, &.{ repo, "link-to-plain" });
+    defer alloc.free(link_to_plain);
+    try std.Io.Dir.cwd().symLink(io, plain, link_to_plain, .{ .is_directory = true });
+
+    var lock: std.Io.Mutex = .init;
+    var captures: TurnCapture = .{ .recorder = &FakeRecorder.record };
+    defer captures.deinit();
+
+    // Plain folder outside any repository skips both start and end with .not_git.
+    {
+        FakeRecorder.reset(1);
+        var context = t.context();
+        context.path = plain;
+        captures.begin(context, true);
+        captures.start(context, &lock);
+        captures.settle();
+        try std.testing.expectEqual(@as(?capture_policy.Reason, .not_git), FakeRecorder.lastSkip());
+        try std.testing.expectEqual(@as(usize, 1), FakeRecorder.skipped.load(.seq_cst));
+        _ = captures.end(context, &lock);
+        try std.testing.expectEqual(@as(?capture_policy.Reason, .not_git), FakeRecorder.lastSkip());
+        try std.testing.expectEqual(@as(usize, 2), FakeRecorder.skipped.load(.seq_cst));
+    }
+
+    // Starting a fresh turn inside a real repo clears main_skip (and does not skip).
+    {
+        FakeRecorder.reset(1);
+        var context = t.context();
+        context.path = repo_sub;
+        captures.begin(context, true);
+        captures.start(context, &lock);
+        captures.settle();
+        _ = captures.end(context, &lock);
+        try std.testing.expectEqual(@as(usize, 0), FakeRecorder.skipped.load(.seq_cst));
+        try std.testing.expectEqual(@as(?capture_policy.Reason, null), FakeRecorder.lastSkip());
+    }
+
+    // Ambiguous, bare, invalid, non-directory, relative, and cross-boundary symlink paths fall through (skip == null).
+    for ([_][]const u8{
+        sym_git_dir,
+        bad_git_dir,
+        bare,
+        bare_objects,
+        sym_head_bare,
+        commondir_git,
+        reg_file,
+        missing_dir,
+        "relative/path",
+        link_to_repo_sub,
+        link_to_plain,
+    }) |path| {
+        FakeRecorder.reset(1);
+        var context = t.context();
+        context.path = path;
+        captures.begin(context, true);
+        captures.start(context, &lock);
+        captures.settle();
+        _ = captures.end(context, &lock);
+        try std.testing.expectEqual(@as(usize, 1), FakeRecorder.starts.load(.seq_cst));
+        try std.testing.expectEqual(@as(usize, 1), FakeRecorder.ends.load(.seq_cst));
+        try std.testing.expectEqual(@as(usize, 0), FakeRecorder.skipped.load(.seq_cst));
+        try std.testing.expectEqual(@as(?capture_policy.Reason, null), FakeRecorder.lastSkip());
+    }
+
+    // A symlink outside a repo into repo/sub must not poison main_root with the target repo.
+    {
+        var context = t.context();
+        context.path = link_to_repo_sub;
+        captures.begin(context, true);
+        captures.start(context, &lock);
+        captures.settle();
+        try std.testing.expect(captures.main_root == null);
+        _ = captures.end(context, &lock);
+    }
+
+    // Real record() with skip = .not_git saves the unavailable not_git record without touching captures/.
+    {
+        var context = t.context();
+        context.home = plain;
+        context.path = plain;
+        var real_captures: TurnCapture = .{};
+        defer real_captures.deinit();
+        real_captures.begin(context, true);
+        real_captures.start(context, &lock);
+        real_captures.settle();
+        _ = real_captures.end(context, &lock);
+        try std.testing.expectEqual(@as(usize, 2), t.session.captures.items.len);
+        for (t.session.captures.items) |saved| {
+            try std.testing.expect(std.mem.find(u8, saved.data, "\"status\":\"unavailable\"") != null);
+            try std.testing.expect(std.mem.find(u8, saved.data, "\"reason\":\"not_git\"") != null);
+        }
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const captures_dir = try std.Io.Dir.path.join(arena, &.{ try profile_paths.rootDir(arena, plain), "captures" });
+        try std.testing.expect(!capture_store.exists(io, captures_dir));
+    }
 }
 
 /// Plain git for the fork test's fixture, isolated from the user's config.

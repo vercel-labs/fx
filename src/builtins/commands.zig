@@ -99,7 +99,7 @@ const usage_option_docs = [_]command_specs.OptionDoc{
 /// Options for `fx doctor`. Its parser in `src/core/cli/cli_surface.zig`
 /// reads this list, so help and parsing can't disagree.
 const doctor_option_docs = [_]command_specs.OptionDoc{
-    .{ .flag = "--all", .description = "Check every area" },
+    .{ .flag = "--all", .description = std.fmt.comptimePrint("Check every area, including network and MCP servers (up to {d} s)", .{doctor_areas.default_deadline_s}) },
     json_option,
     .{ .flag = "--fix", .description = "Check sessions, and remove old terminal and side folders whose session is gone" },
     .{ .flag = "--deep", .description = "Check sessions, reading every saved file of each one, with no time limit; slower" },
@@ -109,7 +109,11 @@ const doctor_option_docs = [_]command_specs.OptionDoc{
 const doctor_area_docs = blk: {
     const areas = std.enums.values(doctor_areas.Area);
     var docs: [areas.len]command_specs.SubcommandDoc = undefined;
-    for (areas, &docs) |area, *doc| doc.* = .{ .usage = @tagName(area), .description = capitalized(area.summary()), .options = &doctor_option_docs };
+    for (areas, &docs) |area, *doc| doc.* = .{
+        .usage = @tagName(area),
+        .description = capitalized(area.summary()) ++ " (" ++ area.reach().label() ++ ")",
+        .options = &doctor_option_docs,
+    };
     const final = docs;
     break :blk final;
 };
@@ -327,25 +331,6 @@ const mcp_approve_option_docs = [_]command_specs.OptionDoc{
     .{ .flag = "--all", .description = "Approve every project server" },
 };
 
-const mod_add_option_docs = [_]command_specs.OptionDoc{
-    .{ .flag = "--yes", .description = "Skip the install or update confirmation prompt" },
-};
-const mod_list_option_docs = [_]command_specs.OptionDoc{json_option};
-const mod_show_option_docs = [_]command_specs.OptionDoc{json_option};
-const mod_option_docs = mod_add_option_docs ++ [_]command_specs.OptionDoc{
-    .{ .flag = "--json", .description = "Print JSON output for list or show" },
-};
-
-const mod_subcommands = [_]command_specs.SubcommandDoc{
-    .{ .usage = "list", .description = "List installed mods", .options = &mod_list_option_docs },
-    .{ .usage = "show NAME", .description = "Show details for an installed mod", .options = &mod_show_option_docs },
-    .{ .usage = "add SOURCE", .description = "Install a mod from a folder or git URL[@ref]", .options = &mod_add_option_docs },
-    .{ .usage = "update [NAME]", .description = "Update one mod, or every installed mod", .options = &mod_add_option_docs },
-    .{ .usage = "enable NAME", .description = "Enable an installed mod (alias: on)" },
-    .{ .usage = "disable NAME", .description = "Disable an installed mod (alias: off)" },
-    .{ .usage = "remove NAME", .description = "Remove an installed mod" },
-};
-
 const permission_modes = [_][]const u8{ "ask", "auto", "full-access" };
 /// The built-in providers. A configured connection's name is also accepted.
 const builtin_providers = provider_catalog.provider_names;
@@ -523,15 +508,6 @@ const top_level_specs_src = [_]TopLevelSpec{
         },
     },
     .{
-        .kind = .mod,
-        .token = "mod",
-        .aliases = &.{"mods"},
-        .usage = "mod <list|show|add|update|enable|disable|remove> ...",
-        .summary = "Install and manage fx mods",
-        .subcommands = &mod_subcommands,
-        .options = &mod_option_docs,
-    },
-    .{
         .kind = .models,
         .token = "models",
         .usage = "models [ls] [--json]",
@@ -554,7 +530,7 @@ const top_level_specs_src = [_]TopLevelSpec{
         .options = &doctor_option_docs,
         .details = &.{
             "Doctor checks only the areas you name, so it waits only on what you asked about:",
-            "fx doctor mcp sessions. auth and git ask a server, and mcp starts each approved server.",
+            std.fmt.comptimePrint("fx doctor mcp sessions. auth and git ask a server, and mcp starts each approved server. Checks share a {d} s time limit (except --deep).", .{doctor_areas.default_deadline_s}),
         },
     },
     .{
@@ -689,10 +665,7 @@ const top_level_specs_src = [_]TopLevelSpec{
         .subcommands = &theme_subcommands,
         .options = &json_only_option_docs,
         .details = &.{
-            if (experiment_build.included)
-                "Themes come from fx, from files in ~/.fx/themes, and from enabled mods. Choose one with /theme or fx theme set <name>."
-            else
-                "Themes come from fx and from files in ~/.fx/themes. Choose one with /theme or fx theme set <name>.",
+            "Themes come from fx and from files in ~/.fx/themes. Choose one with /theme or fx theme set <name>.",
             "In the terminal, /theme opens the list on the theme in use. Each move shows the highlighted theme on the whole screen without saving it; Enter chooses and saves it, and Esc goes back to the theme in use.",
             "set checks the theme first, as fx config set theme does: it refuses a name no theme has or a theme that does not load, and changes nothing then. It saves the theme for every workspace and warns about keys fx ignores.",
             "show names the theme value, where it is set (FX_THEME, ~/.fx/settings.json, or the default), the theme whose colors show, and the light or dark mode with how fx knows it.",
@@ -739,7 +712,6 @@ const top_level_help_groups_src = [_]TopLevelHelpGroup{
         .{ .kind = .doctor, .usage = "doctor <area...|--all>" },
         .{ .kind = .mcp, .usage = "mcp <command> ..." },
         .{ .kind = .hook, .usage = "hook <command> ..." },
-        .{ .kind = .mod, .usage = "mod|mods <command> ..." },
         .{ .kind = .slack, .usage = "slack <install|status|refresh>" },
         .{ .kind = .permissions, .usage = "permissions" },
         .{ .kind = .workspace, .usage = "workspace" },
@@ -921,10 +893,10 @@ fn forBuild(comptime T: type, comptime specs: []const T) []const T {
         for (specs) |spec| {
             if (T == SlashSpec) {
                 switch (spec.kind) {
-                    .hook, .mods, .sandbox, .monitor => continue,
+                    .hook, .sandbox, .monitor => continue,
                     else => {},
                 }
-            } else if (spec.kind == .hook or spec.kind == .mod) continue;
+            } else if (spec.kind == .hook) continue;
             filtered[count] = spec;
             count += 1;
         }
@@ -973,10 +945,6 @@ const top_level_packed = command_specs.packCatalog(.{
     .mcp_show = &mcp_show_option_docs,
     .mcp_login = &mcp_login_option_docs,
     .mcp_approve = &mcp_approve_option_docs,
-    .mod_add = if (experiment_build.included) &mod_add_option_docs else &.{},
-    .mod_list = if (experiment_build.included) &mod_list_option_docs else &.{},
-    .mod_show = if (experiment_build.included) &mod_show_option_docs else &.{},
-    .mod = if (experiment_build.included) &mod_option_docs else &.{},
     .ask = &ask_option_docs,
     .launch_wide = &launch_wide_option_docs,
     .launch = &launch_option_docs,
@@ -1006,22 +974,16 @@ pub const mcp_list_shell_options = top_level_registry.optionRange(top_level_pack
 pub const mcp_show_options = top_level_registry.optionRange(top_level_packed.extra.mcp_show);
 pub const mcp_login_options = top_level_registry.optionRange(top_level_packed.extra.mcp_login);
 pub const mcp_approve_options = top_level_registry.optionRange(top_level_packed.extra.mcp_approve);
-pub const mod_add_options = top_level_registry.optionRange(top_level_packed.extra.mod_add);
-pub const mod_list_options = top_level_registry.optionRange(top_level_packed.extra.mod_list);
-pub const mod_show_options = top_level_registry.optionRange(top_level_packed.extra.mod_show);
-const mod_options = top_level_registry.optionRange(top_level_packed.extra.mod);
 pub const ask_options = top_level_registry.optionRange(top_level_packed.extra.ask);
 pub const launch_wide_options = top_level_registry.optionRange(top_level_packed.extra.launch_wide);
 pub const launch_options = top_level_registry.optionRange(top_level_packed.extra.launch);
 
-/// The commands this process offers. While `experimental.mods` is off, `fx mod`
-/// leaves the registry, so dispatch, typo suggestions, help, and completion all
-/// treat it as an unknown word. While `experimental.child_cooperation` is off,
-/// help and completion leave out `fx session current`, which `fx session` then
-/// reads as a session id.
+/// The commands this process offers. While `experimental.child_cooperation` is
+/// off, help and completion leave out `fx session current`, which `fx session`
+/// then reads as a session id.
 pub fn topLevelRegistry() TopLevelRegistry {
     if (comptime !experiment_build.included) return top_level_registry;
-    var registry = if (experiments.on(.mods)) top_level_registry else top_level_registry.withoutMods();
+    var registry = top_level_registry;
     if (!experiments.on(.child_cooperation)) registry = registry.withoutChildCooperation();
     return registry;
 }
@@ -1077,7 +1039,6 @@ const slash_specs_src = [_]SlashSpec{
     .{ .kind = .undo, .command = "/undo", .help_entry = "/undo", .completion_description = "undo the latest tracked file operation", .presentation_category = .session },
     .{ .kind = .mcp, .command = "/mcp", .help_entry = "/mcp [list|show|add|remove|login|logout|approve|reject]", .completion_description = "manage MCP servers and their logins", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
     .{ .kind = .hook, .command = "/hook", .aliases = &.{"/hooks"}, .help_entry = "/hook [list|show|trust|untrust|enable|disable|test|log]", .completion_description = "list, trust, and test hooks", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
-    .{ .kind = .mods, .command = "/mods", .help_entry = "/mods [list|show|add|update|enable|disable|remove]", .completion_description = "install and manage mods", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
     .{ .kind = .skills, .command = "/skills", .help_entry = "/skills [list|add|install|show|create|remove|path] [name|url|path] ($ opens skill search)", .completion_description = "browse and manage skills", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
     .{ .kind = .copy, .command = "/copy", .help_entry = "/copy [all|target]", .completion_description = "copy the latest reply or a named target from recent replies", .presentation_category = .session, .has_args = true, .accepts_payload = true },
     .{ .kind = .feedback, .command = "/feedback", .help_entry = "/feedback", .completion_description = "open the fx feedback form", .presentation_category = .product, .show_in_welcome = true },
@@ -1112,14 +1073,6 @@ const slash_specs_src = [_]SlashSpec{
 };
 
 pub const slash_registry = SlashRegistry.fromSpecs(forBuild(SlashSpec, &slash_specs_src));
-
-/// The slash commands this process offers. While `experimental.mods` is off,
-/// `/mods` leaves the registry, so the menu, `/help`, and routing treat it as
-/// an unknown command.
-pub fn slashRegistry() SlashRegistry {
-    if (comptime !experiment_build.included) return slash_registry;
-    return if (experiments.on(.mods)) slash_registry else slash_registry.withoutMods();
-}
 
 /// Whether a personal shortcut may bind this fx command line: the same command-kind
 /// rule the key press applies. A refused command is refused when the profile loads,
@@ -1223,7 +1176,6 @@ test "built-in slash commands register exact active order" {
         "/undo",
         "/mcp",
         "/hook",
-        "/mods",
         "/skills",
         "/copy",
         "/feedback",
@@ -1277,22 +1229,6 @@ test "built-in slash registry resolves primary commands and aliases" {
     try std.testing.expect(slash_registry.lookup("/models") == null);
 
     try std.testing.expect(command_specs.matchedSlashPrefix(slash_registry, "/model\nmodel-id", .model) == null);
-}
-
-test "with experimental.mods off, /mods is an unknown slash command and leaves /help" {
-    try std.testing.expect(std.meta.activeTag(command_router.parse(slashRegistry(), "/mods list")) == .mods);
-    const all = command_specs.helpCatalogCount(slashRegistry(), "");
-
-    experiments.forceForTest(.mods, false);
-    defer experiments.forceForTest(.mods, true);
-    const dark = slashRegistry();
-    try std.testing.expectEqual(command_router.ParsedCommand.unknown, command_router.parse(dark, "/mods"));
-    try std.testing.expectEqual(command_router.ParsedCommand.unknown, command_router.parse(dark, "/mods list"));
-    try std.testing.expectEqual(all - 1, command_specs.helpCatalogCount(dark, ""));
-    try std.testing.expectEqual(@as(usize, 0), command_specs.helpCatalogCount(dark, "mods"));
-    for (dark.commands) |spec| if (!dark.skips(spec)) try std.testing.expect(spec.kind != .mods);
-    try std.testing.expect(dark.lookup("/mods") == null);
-    try std.testing.expect(command_router.parse(dark, "/mcp list") == .mcp);
 }
 
 test "retired appearance slash commands are not registered" {
@@ -1476,7 +1412,6 @@ test "packed command registries match source tables entry by entry" {
     try expectPackedOptionsEqual(&config_parse_option_docs, config_parse_options);
     try expectPackedOptionsEqual(&hook_parse_option_docs, hook_parse_options);
     try expectPackedOptionsEqual(&mcp_add_option_docs, mcp_add_options);
-    try expectPackedOptionsEqual(&mod_option_docs, mod_options);
 
     try std.testing.expectEqual(slash_specs_src.len, slash_registry.commands.len);
     for (slash_specs_src, slash_registry.commands) |src, packed_spec| {
