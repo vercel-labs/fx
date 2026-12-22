@@ -168,8 +168,21 @@ pub const Parser = struct {
 
     pub fn noteInputActivity(self: *Parser, now_ms: i64) void {
         switch (self.mode) {
-            .waiting, .discarding_late => {
-                self.deadline_ms = addMillis(now_ms, self.idle_timeout_ms);
+            .waiting => {
+                // Resize probes (`.private`) refresh on any input backlog so a
+                // burst ahead of the reply does not expire them prematurely.
+                // Non-blocking external-clear probes (`.ansi_tagged`) only
+                // refresh while a multi-byte CPR prefix or col-1/col-2 pair is
+                // actively arriving, so ordinary user typing on a silent
+                // terminal cannot keep a probe alive indefinitely (`RULES.md` R2.1).
+                if (self.protocol == .private or self.candidate_len > 1 or self.pending_response_len > 0) {
+                    self.deadline_ms = addMillis(now_ms, self.idle_timeout_ms);
+                }
+            },
+            .discarding_late => {
+                if (self.candidate_len > 1 or self.pending_response_len > 0) {
+                    self.deadline_ms = addMillis(now_ms, self.idle_timeout_ms);
+                }
             },
             .idle, .waiting_for_paste_end, .discarding_late_for_paste_end => {},
         }
@@ -224,11 +237,12 @@ pub const Parser = struct {
             .idle, .waiting_for_paste_end, .discarding_late_for_paste_end => unreachable,
             .waiting => blk: {
                 self.abandoned_csi_tail = self.candidate_len > 0 or self.pending_response_len > 0;
+                const late_window_ms = if (self.abandoned_csi_tail) self.idle_timeout_ms else response_idle_timeout_ms;
                 self.deferProbeBytes();
                 self.discarding_count = self.waiting_count;
                 self.waiting_count = 0;
                 self.mode = .discarding_late;
-                self.deadline_ms = addMillis(now_ms, self.idle_timeout_ms);
+                self.deadline_ms = addMillis(now_ms, late_window_ms);
                 break :blk .probe_timed_out;
             },
             .discarding_late => blk: {
@@ -1076,8 +1090,8 @@ test "native clear probe holds lone Esc and split CPR fragments for full 400 ms 
     // 3. An unanswered probe with a held fragment releases it in original order
     //    at 400 ms and marks any late orphaned CPR tail bytes with replay provenance.
     try probe.beginOrQueueWithTimeout(.ansi_tagged, 3_000, native_clear_idle_timeout_ms);
-    probe.noteInputActivity(3_010);
     for ("\x1b[14;") |byte| try std.testing.expect(probe.feed(byte) == .pending);
+    probe.noteInputActivity(3_010);
     try std.testing.expectEqual(PollResult.none, probe.poll(3_409));
     try std.testing.expectEqual(PollResult.probe_timed_out, probe.poll(3_410));
     var released: [5]u8 = undefined;
@@ -1094,4 +1108,15 @@ test "native clear probe holds lone Esc and split CPR fragments for full 400 ms 
         try std.testing.expectEqual(@as(u8, 1), tail_fwd.len);
         try std.testing.expectEqual(@as(u8, 1), tail_fwd.held_prefix_len);
     }
+
+    // 4. Ordinary typing and lone Esc during `.discarding_late` never extend
+    //    the late-reply deadline, so a second Esc after the window expires is
+    //    not intercepted on a silent terminal.
+    probe.noteInputActivity(3_600);
+    _ = probe.feed(0x15);
+    probe.noteInputActivity(3_750);
+    _ = probe.feed('/');
+    try std.testing.expectEqual(PollResult.none, probe.poll(3_809));
+    try std.testing.expectEqual(PollResult.late_window_expired, probe.poll(3_810));
+    try std.testing.expect(!probe.interceptsInput());
 }

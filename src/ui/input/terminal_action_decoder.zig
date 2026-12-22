@@ -28,14 +28,23 @@ pub const Decoder = struct {
     /// hold past `timeout_ms`.
     control_string_started_ms: i64 = 0,
     cancel_pending: bool = false,
+    /// True if any byte accumulated in the currently pending escape/CSI/SS3/
+    /// Kitty/mouse sequence carried untrusted replay provenance (`RULES.md` R4.1).
+    pending_untrusted: bool = false,
+    /// Provenance bit of the second `0x1b` while in double bare Escape (`\x1b\x1b`).
+    second_escape_untrusted: bool = false,
+    /// Provenance bit of the trailing `0x1b` in `control_string_escape_stage`.
+    control_string_escape_untrusted: bool = false,
     late_marker: LateMarker = .{},
     alt_string_replay: AltStringReplay = .{},
     /// A legacy mouse report whose column or row byte was an Esc, which the
     /// next byte decides (`feedAfterX10Escape`).
     x10_escape: X10Escape = .none,
+    x10_escape_untrusted: bool = false,
     /// Set when flushing a double bare Escape (`\x1b\x1b`) so the replayed
     /// second `0x1b` emits `.escape` immediately without waiting another timeout.
     pending_double_escape: bool = false,
+    pending_double_escape_untrusted: bool = false,
     /// Retains protocol ownership when a control-string introducer (`ESC ]`,
     /// `ESC P`, `ESC _`, `ESC ^`, `ESC X`) stalls on a decision/auth surface so
     /// fragmented tails cannot arrive as raw approval/answer keys (R4.1).
@@ -67,10 +76,15 @@ pub const Decoder = struct {
         /// One extra slot beyond `capacity` holds a trailing `0x1b` when a
         /// control string is interrupted in `control_string_escape_stage`.
         buf: [capacity + 1]u8 = undefined,
+        /// Per-byte provenance for `buf`; every byte buffered in an unclosed
+        /// control string replays as untrusted (`RULES.md` R4.1).
+        buf_untrusted: [capacity + 1]bool = @splat(false),
+        introducer_untrusted: bool = false,
         len: u16 = 0,
         active: bool = false,
         give_back: ?u16 = null,
         then: ?u8 = null,
+        then_untrusted: bool = false,
     };
 
     /// The rest of a bracketed paste's start marker that comes after its
@@ -91,11 +105,14 @@ pub const Decoder = struct {
         /// Esc, 1 after `ESC [`.
         held_from: u8 = 0,
         until_ms: i64 = 0,
+        /// Per-byte provenance for each held byte in `rest[held_from..next]`.
+        held_untrusted: [rest.len]bool = @splat(false),
         /// While held bytes go back as keys: index in `rest` of the next one.
         give_back: ?u8 = null,
         give_back_end: u8 = 0,
         /// The byte that broke the match, decoded after the held bytes.
         then: ?u8 = null,
+        then_untrusted: bool = false,
 
         fn open(at: u8, now_ms: i64) LateMarker {
             return .{ .next = at, .held_from = at, .until_ms = now_ms + paste_framing.paste_stall_ms };
@@ -155,6 +172,7 @@ pub const Decoder = struct {
         context: input_action.TerminalDecodeContext,
         names_chord: bool,
     ) input_action.TerminalInputIngress {
+        const untrusted = context.from_reply_hold;
         var ingress = input_action.TerminalInputIngress{
             .interrupts_pending_text = byte < 0x80 and !context.paste_active,
         };
@@ -170,7 +188,7 @@ pub const Decoder = struct {
                     debug_trace.logf("input", "orphan control string ended bytes={d} reason=st", .{total});
                     self.reset();
                     ingress.discarded = .all;
-                    appendAction(&ingress, .ignore, false, null);
+                    appendAction(&ingress, .ignore, false, null, false);
                     return ingress;
                 }
                 // VT500 model: ESC ended the orphan control string; clear
@@ -198,7 +216,7 @@ pub const Decoder = struct {
                 );
                 self.orphan_control_string = .{};
             } else {
-                self.consumeOrphanControlStringByte(byte, context.now_ms, context.cancel_pending, &ingress);
+                self.consumeOrphanControlStringByte(byte, context.now_ms, context.cancel_pending, untrusted, &ingress);
                 return ingress;
             }
         }
@@ -211,9 +229,11 @@ pub const Decoder = struct {
             self.late_marker = .{};
         }
         if (self.pending_double_escape) {
+            const double_untrusted = self.pending_double_escape_untrusted or untrusted;
             self.pending_double_escape = false;
+            self.pending_double_escape_untrusted = false;
             if (byte == 0x1b) {
-                appendAction(&ingress, .escape, false, null);
+                appendAction(&ingress, .escape, false, null, double_untrusted);
                 return ingress;
             }
         }
@@ -225,14 +245,14 @@ pub const Decoder = struct {
             self.alt_string_replay = .{};
         }
         if (self.stage == 0 and self.late_marker.next != null) {
-            if (self.feedLateMarker(byte, context.now_ms, &ingress)) return ingress;
+            if (self.feedLateMarker(byte, context.now_ms, untrusted, &ingress)) return ingress;
         }
         if (self.x10_escape != .none) {
-            if (self.feedAfterX10Escape(byte, context, &ingress)) return ingress;
+            if (self.feedAfterX10Escape(byte, context, untrusted, &ingress)) return ingress;
         }
 
         if (byte == 0x1b and self.stage == 0) {
-            self.beginEscape(context.now_ms, context.cancel_pending);
+            self.beginEscape(context.now_ms, context.cancel_pending, untrusted);
             return ingress;
         }
 
@@ -245,7 +265,10 @@ pub const Decoder = struct {
                 byte,
             );
             switch (discard) {
-                .pending => self.started_ms = context.now_ms,
+                .pending => {
+                    self.started_ms = context.now_ms;
+                    self.pending_untrusted = self.pending_untrusted or untrusted;
+                },
                 .report_end => {
                     debug_trace.logf("input", "discard pending mouse report reason=report_end", .{});
                     self.finishEscape();
@@ -260,6 +283,8 @@ pub const Decoder = struct {
                     debug_trace.logf("input", "discard pending mouse report reason=restart", .{});
                     self.started_ms = context.now_ms;
                     self.cancel_pending = context.cancel_pending;
+                    self.pending_untrusted = untrusted;
+                    self.second_escape_untrusted = false;
                     ingress.discarded = .before_byte;
                 },
             }
@@ -273,7 +298,7 @@ pub const Decoder = struct {
         if (byte == 0x1b and escape_parser.isLegacyX10PayloadStage(self.stage)) {
             if (escape_parser.isLegacyX10ButtonStage(self.stage)) {
                 debug_trace.logf("input", "discard pending mouse report reason=escape", .{});
-                self.beginEscape(context.now_ms, context.cancel_pending);
+                self.beginEscape(context.now_ms, context.cancel_pending, untrusted);
                 ingress.discarded = .before_byte;
                 return ingress;
             }
@@ -284,6 +309,7 @@ pub const Decoder = struct {
                 _ = escape_parser.consumeKeyReport(&self.stage, &self.param, &self.param2, &self.mouse, byte, &no_chord);
                 self.x10_escape = .column;
             }
+            self.x10_escape_untrusted = untrusted;
             self.started_ms = context.now_ms;
             return ingress;
         }
@@ -299,18 +325,20 @@ pub const Decoder = struct {
                         // VT500 model on decision/auth surfaces: discard the
                         // incomplete control string and decode `ESC + byte`
                         // normally (so `ESC [ 200 ~` or arrow/Kitty keys work).
+                        const esc_untrusted = self.control_string_escape_untrusted;
                         debug_trace.logf(
                             "input",
                             "orphan control string ended bytes={d} reason=escape_interrupt",
                             .{self.alt_string_replay.len},
                         );
                         self.reset();
-                        self.beginEscape(context.now_ms, context.cancel_pending);
+                        self.beginEscape(context.now_ms, context.cancel_pending, esc_untrusted);
                     } else {
                         // Non-ST `ESC` + `byte`: replay the Alt chord, buffered bytes, `ESC`, and `byte`.
                         self.alt_string_replay.buf[self.alt_string_replay.len] = 0x1b;
+                        self.alt_string_replay.buf_untrusted[self.alt_string_replay.len] = true;
                         self.alt_string_replay.len += 1;
-                        self.beginAltStringGiveBack(&ingress, byte);
+                        self.beginAltStringGiveBack(&ingress, byte, untrusted);
                         return ingress;
                     }
                 } else if (escape_parser.isOscStringStage(self.stage) and byte == 0x07) {
@@ -325,10 +353,10 @@ pub const Decoder = struct {
                         );
                         self.reset();
                         ingress.discarded = .all;
-                        appendAction(&ingress, .ignore, false, null);
+                        appendAction(&ingress, .ignore, false, null, false);
                         return ingress;
                     } else {
-                        self.beginAltStringGiveBack(&ingress, byte);
+                        self.beginAltStringGiveBack(&ingress, byte, untrusted);
                         return ingress;
                     }
                 } else if ((byte == 0x18 or byte == 0x1a) and context.orphan_control_string) {
@@ -339,19 +367,22 @@ pub const Decoder = struct {
                     );
                     self.reset();
                     ingress.discarded = .all;
-                    appendAction(&ingress, .ignore, false, null);
+                    appendAction(&ingress, .ignore, false, null, false);
                     return ingress;
-                } else if (byte != 0x1b) {
+                } else if (byte == 0x1b) {
+                    self.control_string_escape_untrusted = untrusted;
+                } else {
                     if (self.alt_string_replay.len == AltStringReplay.capacity) {
                         if (context.orphan_control_string) {
                             self.enterOrphanControlString(context.now_ms, &ingress);
-                            self.consumeOrphanControlStringByte(byte, context.now_ms, context.cancel_pending, &ingress);
+                            self.consumeOrphanControlStringByte(byte, context.now_ms, context.cancel_pending, untrusted, &ingress);
                             return ingress;
                         }
-                        self.beginAltStringGiveBack(&ingress, byte);
+                        self.beginAltStringGiveBack(&ingress, byte, untrusted);
                         return ingress;
                     }
                     self.alt_string_replay.buf[self.alt_string_replay.len] = byte;
+                    self.alt_string_replay.buf_untrusted[self.alt_string_replay.len] = true;
                     self.alt_string_replay.len += 1;
                 }
             }
@@ -368,8 +399,10 @@ pub const Decoder = struct {
 
             if (!escape_parser.isControlStringStage(prior_stage) and escape_parser.isControlStringStage(self.stage)) {
                 self.control_string_started_ms = context.now_ms;
+                self.control_string_escape_untrusted = false;
                 self.alt_string_replay = .{
                     .alt_chord = if (names_chord) escape_parser.controlStringAltChord(self.stage, byte) else null,
+                    .introducer_untrusted = self.pending_untrusted or self.second_escape_untrusted or untrusted,
                     .active = true,
                 };
             }
@@ -381,16 +414,34 @@ pub const Decoder = struct {
                     // immediately while keeping `\x1b\x1b` pending for Option+arrow
                     // or double-Esc flush (F-T7224-01, R3.8).
                     const was_cancel_pending = self.cancel_pending;
+                    const oldest_untrusted = self.pending_untrusted;
                     self.cancel_pending = context.cancel_pending;
-                    appendAction(&ingress, .escape, was_cancel_pending, null);
+                    self.pending_untrusted = self.second_escape_untrusted;
+                    self.second_escape_untrusted = untrusted;
+                    appendAction(&ingress, .escape, was_cancel_pending, null, oldest_untrusted);
+                    return ingress;
+                }
+                if (escape_parser.isDoubleBareEscapeStage(self.stage)) {
+                    // Second consecutive raw ESC (`stage 1 -> double_bare_escape`):
+                    // keep each ESC's provenance bit independently.
+                    self.second_escape_untrusted = untrusted;
+                    self.cancel_pending = context.cancel_pending;
+                    ingress.discarded = .before_byte;
                     return ingress;
                 }
                 self.cancel_pending = context.cancel_pending;
+                self.pending_untrusted = untrusted;
+                self.second_escape_untrusted = false;
                 ingress.discarded = .before_byte;
                 return ingress;
             }
 
-            if (self.stage != 0) self.started_ms = context.now_ms;
+            const seq_untrusted = self.pending_untrusted or self.second_escape_untrusted or untrusted;
+            if (self.stage != 0) {
+                self.started_ms = context.now_ms;
+                self.pending_untrusted = seq_untrusted;
+                self.second_escape_untrusted = false;
+            }
 
             if (prior_stage == 1 and
                 self.stage == 0 and
@@ -398,31 +449,36 @@ pub const Decoder = struct {
                 shouldReplayControlAfterBareEscape(byte))
             {
                 const was_cancel_pending = self.takeCancelPending();
-                appendAction(&ingress, .escape, was_cancel_pending, null);
+                const esc_untrusted = self.pending_untrusted;
+                self.finishEscape();
+                appendAction(&ingress, .escape, was_cancel_pending, null, esc_untrusted);
                 ingress.replay_byte_after_routing = byte;
+                ingress.replay_byte_untrusted = untrusted;
                 return ingress;
             }
 
             if (action) |resolved| {
                 const was_cancel_pending = self.takeCancelPending();
-                appendAction(&ingress, resolved, was_cancel_pending, chord);
+                if (self.stage == 0) self.finishEscape();
+                appendAction(&ingress, resolved, was_cancel_pending, if (seq_untrusted) null else chord, seq_untrusted);
                 return ingress;
             }
 
             if (self.stage != 0 or prior_stage != 0) {
                 if (self.stage == 0) {
                     _ = self.takeCancelPending();
-                    appendAction(&ingress, .ignore, false, null);
+                    self.finishEscape();
+                    appendAction(&ingress, .ignore, false, null, seq_untrusted);
                 }
                 return ingress;
             }
         }
 
-        const control_chord = if (names_chord) shortcut_rules.fromControlByte(byte) else null;
+        const control_chord = if (names_chord and !untrusted) shortcut_rules.fromControlByte(byte) else null;
         if (escape_parser.controlByteFeatureAction(byte)) |resolved| {
-            appendAction(&ingress, resolved, false, control_chord);
+            appendAction(&ingress, resolved, false, control_chord, untrusted);
         } else {
-            appendRaw(&ingress, byte, control_chord);
+            appendRaw(&ingress, byte, control_chord, untrusted);
         }
         return ingress;
     }
@@ -544,6 +600,7 @@ pub const Decoder = struct {
     ) void {
         const allow_bel = escape_parser.isOscStringStage(self.stage) or self.param == ']';
         const saw_escape = escape_parser.isControlStringEscapeStage(self.stage);
+        const esc_untrusted = self.control_string_escape_untrusted;
         const was_cancel_pending = self.cancel_pending;
         const buffered: u32 = self.alt_string_replay.len;
         self.reset();
@@ -558,7 +615,7 @@ pub const Decoder = struct {
         if (saw_escape) {
             // Preserve the trailing ESC across reads so `\` completes ST,
             // `[200~` starts paste, and a quiet timeout emits bare Esc.
-            self.beginEscape(now_ms, was_cancel_pending);
+            self.beginEscape(now_ms, was_cancel_pending, esc_untrusted);
         }
         debug_trace.logf(
             "input",
@@ -566,7 +623,7 @@ pub const Decoder = struct {
             .{ allow_bel, buffered },
         );
         ingress.discarded = .all;
-        if (!saw_escape) appendAction(ingress, .ignore, false, null);
+        if (!saw_escape) appendAction(ingress, .ignore, false, null, false);
     }
 
     fn consumeOrphanControlStringByte(
@@ -574,6 +631,7 @@ pub const Decoder = struct {
         byte: u8,
         now_ms: i64,
         cancel_pending: bool,
+        untrusted: bool,
         ingress: *input_action.TerminalInputIngress,
     ) void {
         var orphan = &self.orphan_control_string;
@@ -583,7 +641,7 @@ pub const Decoder = struct {
             // body; the next byte decides ST (`\`) vs a normal escape sequence
             // (`[200~`, arrows, Kitty CSI-u), or timeout emits bare Esc.
             orphan.saw_escape = true;
-            self.beginEscape(now_ms, cancel_pending);
+            self.beginEscape(now_ms, cancel_pending, untrusted);
             return;
         }
         ingress.discarded = .all;
@@ -591,34 +649,36 @@ pub const Decoder = struct {
             orphan.dropped_bytes = orphan.dropped_bytes +| 1;
             debug_trace.logf("input", "orphan control string ended bytes={d} reason=cancel", .{orphan.dropped_bytes});
             self.orphan_control_string = .{};
-            if (ingress.event == null) appendAction(ingress, .ignore, false, null);
+            if (ingress.event == null) appendAction(ingress, .ignore, false, null, false);
             return;
         }
         if (orphan.allow_bel and byte == 0x07) {
             orphan.dropped_bytes = orphan.dropped_bytes +| 1;
             debug_trace.logf("input", "orphan control string ended bytes={d} reason=bel", .{orphan.dropped_bytes});
             self.orphan_control_string = .{};
-            if (ingress.event == null) appendAction(ingress, .ignore, false, null);
+            if (ingress.event == null) appendAction(ingress, .ignore, false, null, false);
             return;
         }
         orphan.dropped_bytes = orphan.dropped_bytes +| 1;
         debug_trace.logf("input", "orphan control string dropped byte total_bytes={d}", .{orphan.dropped_bytes});
-        if (ingress.event == null) appendAction(ingress, .ignore, false, null);
+        if (ingress.event == null) appendAction(ingress, .ignore, false, null, false);
     }
 
     fn flushControlString(self: *Decoder, ingress: *input_action.TerminalInputIngress) void {
         if (escape_parser.isControlStringEscapeStage(self.stage)) {
             self.alt_string_replay.buf[self.alt_string_replay.len] = 0x1b;
+            self.alt_string_replay.buf_untrusted[self.alt_string_replay.len] = true;
             self.alt_string_replay.len += 1;
         }
         if (self.alt_string_replay.len > 0) {
-            self.beginAltStringGiveBack(ingress, null);
+            self.beginAltStringGiveBack(ingress, null, false);
             return;
         }
         const was_cancel_pending = self.cancel_pending;
-        const alt_chord = self.alt_string_replay.alt_chord;
+        const introducer_untrusted = self.alt_string_replay.introducer_untrusted;
+        const alt_chord = if (introducer_untrusted) null else self.alt_string_replay.alt_chord;
         self.reset();
-        appendAction(ingress, .ignore, was_cancel_pending, alt_chord);
+        appendAction(ingress, .ignore, was_cancel_pending, alt_chord, introducer_untrusted);
     }
 
     pub fn flush(
@@ -651,6 +711,7 @@ pub const Decoder = struct {
             lm.give_back = lm.held_from;
             lm.give_back_end = lm.next.?;
             lm.then = null;
+            lm.then_untrusted = false;
             lm.next = null;
             self.giveBackHeld(&ingress);
             return ingress;
@@ -714,6 +775,8 @@ pub const Decoder = struct {
 
         const was_cancel_pending = self.cancel_pending;
         const was_double = escape_parser.isDoubleBareEscapeStage(self.stage);
+        const first_untrusted = self.pending_untrusted;
+        const second_untrusted = self.second_escape_untrusted;
         if (self.orphan_control_string.active and self.orphan_control_string.saw_escape) {
             debug_trace.logf(
                 "input",
@@ -723,10 +786,12 @@ pub const Decoder = struct {
         }
         self.reset();
         self.late_marker = LateMarker.open(0, now_ms);
-        appendAction(&ingress, .escape, was_cancel_pending, null);
+        appendAction(&ingress, .escape, was_cancel_pending, null, first_untrusted);
         if (was_double) {
             self.pending_double_escape = true;
+            self.pending_double_escape_untrusted = second_untrusted;
             ingress.replay_byte_after_routing = 0x1b;
+            ingress.replay_byte_untrusted = second_untrusted;
         }
         return ingress;
     }
@@ -737,38 +802,59 @@ pub const Decoder = struct {
     /// a column or row of 251: an Esc column takes `byte` as the row, and an
     /// Esc row ends the report and `byte` decodes as the next key. Returns
     /// whether it decoded `byte`; otherwise `byte` decodes as usual.
-    fn feedAfterX10Escape(self: *Decoder, byte: u8, context: input_action.TerminalDecodeContext, ingress: *input_action.TerminalInputIngress) bool {
+    fn feedAfterX10Escape(
+        self: *Decoder,
+        byte: u8,
+        context: input_action.TerminalDecodeContext,
+        untrusted: bool,
+        ingress: *input_action.TerminalInputIngress,
+    ) bool {
         const which = self.x10_escape;
+        const esc_untrusted = self.x10_escape_untrusted;
         self.x10_escape = .none;
+        self.x10_escape_untrusted = false;
         if (byte == '[') {
             debug_trace.logf("input", "discard pending mouse report reason=escape", .{});
-            self.beginEscape(context.now_ms, context.cancel_pending);
+            self.beginEscape(context.now_ms, context.cancel_pending, esc_untrusted);
             ingress.discarded = .before_byte;
             return false;
         }
         switch (which) {
             .none => unreachable,
-            .column => return false,
+            .column => {
+                self.pending_untrusted = self.pending_untrusted or esc_untrusted;
+                return false;
+            },
             .row => {
+                self.pending_untrusted = self.pending_untrusted or esc_untrusted;
                 self.finishX10ReportWithEscapeRow(ingress);
                 ingress.replay_byte_after_routing = byte;
+                ingress.replay_byte_untrusted = untrusted;
                 return true;
             },
         }
     }
 
     fn finishX10ReportWithEscapeRow(self: *Decoder, ingress: *input_action.TerminalInputIngress) void {
+        const seq_untrusted = self.pending_untrusted or self.x10_escape_untrusted;
         self.x10_escape = .none;
+        self.x10_escape_untrusted = false;
         var no_chord: ?shortcut_rules.Chord = null;
         const action = escape_parser.consumeKeyReport(&self.stage, &self.param, &self.param2, &self.mouse, 0x1b, &no_chord) orelse .ignore;
         self.finishEscape();
-        appendAction(ingress, action, false, null);
+        appendAction(ingress, action, false, null, seq_untrusted);
     }
 
     /// Feeds `byte` to an open `LateMarker` window. Returns whether the
     /// window took it: held, the marker's end, or the first of the held bytes
     /// going back. Otherwise the window closed and `byte` decodes as usual.
-    fn feedLateMarker(self: *Decoder, byte: u8, now_ms: i64, ingress: *input_action.TerminalInputIngress) bool {
+    fn feedLateMarker(
+        self: *Decoder,
+        byte: u8,
+        now_ms: i64,
+        untrusted: bool,
+        ingress: *input_action.TerminalInputIngress,
+    ) bool {
         const lm = &self.late_marker;
         const next = lm.next.?;
         if (!lm.holds() and now_ms >= lm.until_ms) {
@@ -777,11 +863,16 @@ pub const Decoder = struct {
         }
         if (byte == LateMarker.rest[next]) {
             if (next + 1 == LateMarker.rest.len) {
+                var any_untrusted = untrusted;
+                for (lm.held_from..next) |idx| {
+                    if (lm.held_untrusted[idx]) any_untrusted = true;
+                }
                 debug_trace.logf("input", "paste start marker finished after its start ended", .{});
                 self.late_marker = .{};
-                appendAction(ingress, .paste_start, false, null);
+                appendAction(ingress, .paste_start, false, null, any_untrusted);
                 return true;
             }
+            lm.held_untrusted[next] = untrusted;
             lm.next = next + 1;
             return true;
         }
@@ -792,22 +883,26 @@ pub const Decoder = struct {
         lm.give_back = lm.held_from;
         lm.give_back_end = next;
         lm.then = byte;
+        lm.then_untrusted = untrusted;
         lm.next = null;
         self.giveBackHeld(ingress);
         return true;
     }
 
     /// Gives back the next held byte as the key it was. The routing replays
-    /// the byte after it, the next held byte or the one that broke the match.
+    /// the byte after it, the next held byte or the one that broke the match,
+    /// carrying each byte's own untrusted provenance bit (`RULES.md` R4.1).
     fn giveBackHeld(self: *Decoder, ingress: *input_action.TerminalInputIngress) void {
         const lm = &self.late_marker;
         const at = lm.give_back.?;
-        appendRaw(ingress, LateMarker.rest[at], null);
+        appendRaw(ingress, LateMarker.rest[at], null, lm.held_untrusted[at]);
         if (at + 1 < lm.give_back_end) {
             lm.give_back = at + 1;
             ingress.replay_byte_after_routing = LateMarker.rest[at + 1];
+            ingress.replay_byte_untrusted = lm.held_untrusted[at + 1];
         } else {
             ingress.replay_byte_after_routing = lm.then;
+            ingress.replay_byte_untrusted = lm.then_untrusted;
             self.late_marker = .{};
         }
     }
@@ -816,53 +911,73 @@ pub const Decoder = struct {
         self: *Decoder,
         ingress: *input_action.TerminalInputIngress,
         trigger_byte: ?u8,
+        trigger_untrusted: bool,
     ) void {
         const replay = self.alt_string_replay;
         const was_cancel_pending = self.cancel_pending;
         self.reset();
         self.alt_string_replay = .{
-            .alt_chord = replay.alt_chord,
+            .alt_chord = if (replay.introducer_untrusted) null else replay.alt_chord,
             .buf = replay.buf,
+            .buf_untrusted = replay.buf_untrusted,
+            .introducer_untrusted = replay.introducer_untrusted,
             .len = replay.len,
             .give_back = 0,
             .then = trigger_byte,
+            .then_untrusted = trigger_untrusted,
         };
-        appendAction(ingress, .ignore, was_cancel_pending, replay.alt_chord);
+        appendAction(
+            ingress,
+            .ignore,
+            was_cancel_pending,
+            self.alt_string_replay.alt_chord,
+            replay.introducer_untrusted,
+        );
         ingress.replay_byte_after_routing = self.alt_string_replay.buf[0];
+        ingress.replay_byte_untrusted = true;
     }
 
     fn giveBackAltString(self: *Decoder, ingress: *input_action.TerminalInputIngress, now_ms: i64) void {
         const replay = &self.alt_string_replay;
         const at = replay.give_back.?;
         const byte = replay.buf[at];
+        const byte_untrusted = true;
         if (byte == 0x1b) {
-            self.beginEscape(now_ms, false);
+            self.beginEscape(now_ms, false, byte_untrusted);
         } else if (escape_parser.controlByteFeatureAction(byte)) |resolved| {
-            appendAction(ingress, resolved, false, null);
+            appendAction(ingress, resolved, false, null, byte_untrusted);
         } else {
-            appendReplayedControlStringRaw(ingress, byte);
+            appendRaw(ingress, byte, null, byte_untrusted);
         }
         if (at + 1 < replay.len) {
             replay.give_back = at + 1;
             ingress.replay_byte_after_routing = replay.buf[at + 1];
+            ingress.replay_byte_untrusted = true;
         } else {
             ingress.replay_byte_after_routing = replay.then;
+            ingress.replay_byte_untrusted = replay.then_untrusted;
             self.alt_string_replay = .{};
         }
     }
 
-    fn beginEscape(self: *Decoder, now_ms: i64, cancel_pending: bool) void {
+    fn beginEscape(self: *Decoder, now_ms: i64, cancel_pending: bool, untrusted: bool) void {
         self.stage = 1;
         self.param = 0;
         self.param2 = 0;
         self.mouse.reset();
         self.started_ms = now_ms;
         self.cancel_pending = cancel_pending;
+        self.pending_untrusted = untrusted;
+        self.second_escape_untrusted = false;
+        self.control_string_escape_untrusted = false;
     }
 
     fn finishEscape(self: *Decoder) void {
         self.started_ms = 0;
         self.cancel_pending = false;
+        self.pending_untrusted = false;
+        self.second_escape_untrusted = false;
+        self.control_string_escape_untrusted = false;
     }
 
     fn takeCancelPending(self: *Decoder) bool {
@@ -876,23 +991,14 @@ fn appendRaw(
     ingress: *input_action.TerminalInputIngress,
     byte: u8,
     chord: ?shortcut_rules.Chord,
+    from_replay: bool,
 ) void {
     ingress.setEvent(.{ .raw = .{
         .byte = byte,
         .composer_shortcut = shortcuts.fromControlByte(byte),
+        .from_control_string_replay = from_replay,
     } });
-    ingress.chord = chord;
-}
-
-fn appendReplayedControlStringRaw(
-    ingress: *input_action.TerminalInputIngress,
-    byte: u8,
-) void {
-    ingress.setEvent(.{ .raw = .{
-        .byte = byte,
-        .composer_shortcut = shortcuts.fromControlByte(byte),
-        .from_control_string_replay = true,
-    } });
+    ingress.chord = if (from_replay) null else chord;
 }
 
 fn appendAction(
@@ -900,13 +1006,15 @@ fn appendAction(
     action: input_action.Action,
     cancel_pending: bool,
     chord: ?shortcut_rules.Chord,
+    from_replay: bool,
 ) void {
     ingress.setEvent(.{ .action = .{
         .action = action,
         .composer_shortcut = shortcuts.fromEscapeAction(action),
         .cancel_pending = cancel_pending,
+        .from_control_string_replay = from_replay,
     } });
-    ingress.chord = chord;
+    ingress.chord = if (from_replay) null else chord;
 }
 
 fn hasOscNumericPrefix(bytes: []const u8) bool {

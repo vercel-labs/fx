@@ -1175,16 +1175,50 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
+        pub const ReplayByte = struct {
+            byte: u8,
+            untrusted: bool = false,
+        };
+
+        fn replayByteFromIngress(ingress: input_action.TerminalInputIngress) ?ReplayByte {
+            const byte = ingress.replay_byte_after_routing orelse return null;
+            return .{
+                .byte = byte,
+                .untrusted = ingress.replay_byte_untrusted,
+            };
+        }
+
+        fn ingressEventFromReplay(ingress: input_action.TerminalInputIngress) bool {
+            const event = ingress.event orelse return false;
+            return switch (event) {
+                .raw => |raw| raw.from_control_string_replay,
+                .action => |decoded| decoded.from_control_string_replay,
+                .paste_byte => false,
+            };
+        }
+
+        fn isUntrustedDecisionBlockedAction(action: input_action.Action) bool {
+            return switch (action) {
+                // Bracketed-paste framing and no-op ignore stay intact so a
+                // paste whose `ESC[200` prefix passed through a cursor probe is
+                // still framed as a paste. Bare `.escape` only ever cancels in
+                // the safe direction and is required for real Esc during an
+                // outstanding probe (`RULES.md` R4.1).
+                .paste_start, .paste_end, .ignore, .escape => false,
+                else => true,
+            };
+        }
+
         pub fn handleTerminalInputIngressWithLimits(
             app: *App,
             ingress: input_action.TerminalInputIngress,
             input_limits: paste_framing.InputLimits,
             max_prompt_history: usize,
-        ) !?u8 {
+        ) !?ReplayByte {
             if (!ingress.has_routing_work()) return null;
             observeComposerClipboardCovers(app);
             defer observeComposerClipboardCovers(app);
-            if (try dropLatePasteEvent(app, ingress)) return ingress.replay_byte_after_routing;
+            if (try dropLatePasteEvent(app, ingress)) return replayByteFromIngress(ingress);
             if (ingress.event) |event| {
                 const user_key = switch (event) {
                     .paste_byte, .raw => true,
@@ -1225,21 +1259,25 @@ pub fn Runtime(comptime App: type) type {
             // The open agent list takes every key first: the agent it shows
             // is a preview.
             if (ingress.event) |event| {
-                if (try routeAgentsMenuInput(app, event, ingress.chord != null)) return ingress.replay_byte_after_routing;
+                if (try routeAgentsMenuInput(app, event, ingress.chord != null)) return replayByteFromIngress(ingress);
             }
 
             // A chord the profile binds claims its key before the original
             // event routes. A replayed byte arrives as its own ingress without
             // a chord, so a byte such as 6 never reads as Ctrl+F here.
             if (ingress.chord) |chord| {
-                if (!ingressCancelPending(ingress) and try routeBoundChord(app, agents.screenAgentOf(app), chord)) return ingress.replay_byte_after_routing;
+                if (!ingressCancelPending(ingress) and !ingressEventFromReplay(ingress) and
+                    try routeBoundChord(app, agents.screenAgentOf(app), chord))
+                {
+                    return replayByteFromIngress(ingress);
+                }
                 // A named key that fx ignores, such as an unbound Alt chord or
                 // a bound one that does not run while a turn runs, is still a
                 // key the person pressed, so it ends every armed double press.
                 if (ingressIgnored(ingress)) endArmedPresses(app, "ignored_key");
             }
 
-            var replay_byte = ingress.replay_byte_after_routing;
+            var replay_byte = replayByteFromIngress(ingress);
             if (ingress.event) |event| {
                 switch (event) {
                     .paste_byte => |byte| {
@@ -1254,6 +1292,27 @@ pub fn Runtime(comptime App: type) type {
                         max_prompt_history,
                     ),
                     .action => |decoded| {
+                        const screen_agent = agents.screenAgentOf(app);
+                        if (decoded.from_control_string_replay and isUntrustedDecisionBlockedAction(decoded.action)) {
+                            if (comptime runtime_profile.allows(App, .native_auth)) {
+                                if (authPickerShows(app, screen_agent)) {
+                                    debug_trace.logf(
+                                        "input",
+                                        "dropped replayed control-string action surface=auth_picker action={s}",
+                                        .{@tagName(decoded.action)},
+                                    );
+                                    return replay_byte;
+                                }
+                            }
+                            if (decisionSurfaceActiveForReplayGuard(app, screen_agent)) {
+                                debug_trace.logf(
+                                    "input",
+                                    "dropped replayed control-string action surface=decision_prompt action={s}",
+                                    .{@tagName(decoded.action)},
+                                );
+                                return replay_byte;
+                            }
+                        }
                         switch (try routeResolvedEscapeAction(
                             app,
                             decoded.action,
@@ -1266,7 +1325,10 @@ pub fn Runtime(comptime App: type) type {
                             .done => {},
                             .remapped_byte => |byte| {
                                 std.debug.assert(replay_byte == null);
-                                replay_byte = byte;
+                                replay_byte = .{
+                                    .byte = byte,
+                                    .untrusted = decoded.from_control_string_replay,
+                                };
                             },
                         }
                     },
@@ -1473,8 +1535,9 @@ pub fn Runtime(comptime App: type) type {
                     input_limits,
                     max_prompt_history,
                 ) orelse return;
-                const context = try prepareTerminalDecode(app, agents.screenAgentOf(app)) orelse return;
-                ingress = app.terminal_input_runtime.decodeReplayedTerminalByte(replay, context);
+                var context = try prepareTerminalDecode(app, agents.screenAgentOf(app)) orelse return;
+                context.from_reply_hold = replay.untrusted;
+                ingress = app.terminal_input_runtime.decodeReplayedTerminalByte(replay.byte, context);
             }
         }
 
