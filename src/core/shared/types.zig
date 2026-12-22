@@ -552,10 +552,25 @@ pub const TurnPhaseUpdate = struct {
     phase: TurnPhase,
 };
 
+pub const HeldBlockProgress = struct {
+    kind: Kind,
+    lines: usize = 0,
+
+    pub const Kind = enum {
+        code,
+        table,
+    };
+
+    pub fn eql(self: HeldBlockProgress, other: HeldBlockProgress) bool {
+        return self.kind == other.kind and self.lines == other.lines;
+    }
+};
+
 pub const StreamState = struct {
     active: bool = false,
     phase: TurnPhase = .working,
     phase_step_id: u64 = 0,
+    held_block: ?HeldBlockProgress = null,
     /// The pieces this reply streamed to the screen: text, tables, code blocks, rules, and tool activities.
     chunks: usize = 0,
     read_count: usize = 0,

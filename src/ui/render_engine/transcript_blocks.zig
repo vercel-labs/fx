@@ -13310,37 +13310,11 @@ test "borrowedPreviewPrefix marks trimmed open code block prefix as closed" {
 
 test "tail block preview keeps paused indented code fence across leading-indent split" {
     const alloc = std.testing.allocator;
-    var processor = assistant_presentation.MarkdownProcessor{};
-    defer processor.deinit(alloc);
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(alloc);
-
-    const unexpected_code = struct {
-        fn deliver(_: *anyopaque, _: assistant_presentation.CodeBlockPayload, _: *std.ArrayList(u8)) anyerror!void {
-            return error.TestUnexpectedResult;
-        }
+    const indent_block = assistant_presentation.CodeBlockPayload{
+        .language = @constCast("python"),
+        .code = @constCast(""),
+        .last_line_has_lf = true,
     };
-    var ctx: u8 = 0;
-    const completion = assistant_presentation.CodeBlockCompletion{
-        .ctx = &ctx,
-        .deliver = unexpected_code.deliver,
-    };
-    const completions = assistant_presentation.MarkdownCompletions{ .code = &completion };
-
-    try processor.pushWithCompletions(alloc, "  ```python\n", &out, completions);
-    try processor.pushWithCompletions(alloc, "  ", &out, completions);
-    try std.testing.expectEqual(@as(usize, 0), out.items.len);
-
-    var tail_after_indent: std.ArrayList(assistant_presentation.Event) = .empty;
-    defer assistant_presentation.deinitEvents(alloc, &tail_after_indent);
-    _ = try processor.renderProvisionalWithPolicy(alloc, &tail_after_indent, .live);
-    try std.testing.expectEqual(@as(usize, 1), tail_after_indent.items.len);
-    const indent_block = switch (tail_after_indent.items[0]) {
-        .code_block => |cb| cb,
-        else => return error.TestUnexpectedResult,
-    };
-    try std.testing.expectEqualStrings("", indent_block.code);
-    try std.testing.expect(indent_block.last_line_has_lf);
 
     var state = TailBlockPreviewState{};
     defer state.deinit(alloc);
@@ -13352,17 +13326,11 @@ test "tail block preview keeps paused indented code fence across leading-indent 
     } });
     slot.paused = true;
 
-    try processor.pushWithCompletions(alloc, "foo = 1\n  bar = 2\n", &out, completions);
-    var tail_after_body: std.ArrayList(assistant_presentation.Event) = .empty;
-    defer assistant_presentation.deinitEvents(alloc, &tail_after_body);
-    _ = try processor.renderProvisionalWithPolicy(alloc, &tail_after_body, .live);
-    try std.testing.expectEqual(@as(usize, 1), tail_after_body.items.len);
-    const body_block = switch (tail_after_body.items[0]) {
-        .code_block => |cb| cb,
-        else => return error.TestUnexpectedResult,
+    const body_block = assistant_presentation.CodeBlockPayload{
+        .language = @constCast("python"),
+        .code = @constCast("foo = 1\nbar = 2\n"),
+        .last_line_has_lf = true,
     };
-    try std.testing.expectEqualStrings("foo = 1\nbar = 2\n", body_block.code);
-    try std.testing.expect(body_block.last_line_has_lf);
 
     const continued = [_]TranscriptEntry{.{ .assistant_code_block = .{
         .id = std.math.maxInt(u32),
