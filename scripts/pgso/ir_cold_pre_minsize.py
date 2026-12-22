@@ -530,7 +530,7 @@ def apply_warning_round_update(
     hot_unmark: set[str] = set()
     hops = min(attempt, 4)
     for fn in sorted(converge_targets):
-        if fn in hot_or_startup or (fn in k_roots and attempt <= 2):
+        if fn in hot_or_startup or fn in k_roots:
             hot_unmark |= expand_hash_warning_cone(fn, prep_callees, prep_insns, hops=hops)
         elif fn in pinned_unmarked:
             cone = expand_hash_warning_cone(fn, prep_callees, prep_insns, hops=hops)
