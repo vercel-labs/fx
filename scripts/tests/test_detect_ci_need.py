@@ -701,14 +701,19 @@ jobs:
         self.commit_each((
             "src/core/execution/quiet_notice.zig",
             "src/core/execution/managed_execution.zig",
-            "src/tools/shell/shell.zig",
-            "src/tools/shell/format.zig",
             "tests/tla/managed_execution/QuietWait.tla",
             "tests/tla/managed_execution/check.sh",
             "tests/tla/drivers/managed_execution/walk.ts",
             "tests/tla/drivers/managed_execution/binary.ts",
             "tests/tla/drivers/managed_execution/lab.zig",
         ), libfx=False, mcp=False, managed_execution=True)
+
+    def test_shell_and_contract_paths_need_managed_execution_and_subagent(self) -> None:
+        self.commit_each((
+            "src/core/execution/managed_execution_contract.zig",
+            "src/tools/shell/shell.zig",
+            "src/tools/shell/format.zig",
+        ), libfx=False, mcp=False, managed_execution=True, subagent=True)
 
     def test_other_execution_and_tool_files_need_no_managed_execution_check(self) -> None:
         self.write("src/core/execution/command_runner.zig", "pub fn run() void {}\n")
