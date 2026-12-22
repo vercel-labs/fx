@@ -54,7 +54,8 @@ pub fn classifyResumeFailure(err: anyerror) ResumeFailure {
 /// or in a notice that names it once the selection moved away.
 pub fn resumeFailureText(failure: ResumeFailure) []const u8 {
     return switch (failure) {
-        .open_elsewhere => "This session is open in another fx. Fork it, or close it there and retry.",
+        // Also another agent in this fx, which holds the lock as well.
+        .open_elsewhere => "Session open elsewhere. Fork it, or close it and retry.",
         .being_updated => "This session is being updated. Wait a moment, then press enter to retry.",
         .connection_changed => "This session's custom connection changed in settings. Change it back, or start a new session.",
         .connection_removed => "This session's custom connection is no longer in settings. Add it back, or start a new session.",
@@ -63,6 +64,17 @@ pub fn resumeFailureText(failure: ResumeFailure) []const u8 {
         .model_not_selected => config_runtime.modelNotSelectedMessage(error.ConfiguredModelNotSelected).?,
         .unavailable => "Unable to resume this session.",
     };
+}
+
+pub fn selectionIsBusy(
+    summaries: []const session_store.SessionSummary,
+    query: []const u8,
+    selected: usize,
+    failure: ?ResumeFailure,
+) bool {
+    if (failure) |reason| return reason == .open_elsewhere;
+    const summary = summaryAt(summaries, query, selected) orelse return false;
+    return summary.busy;
 }
 
 pub fn filteredCount(summaries: []const session_store.SessionSummary, query: []const u8) usize {

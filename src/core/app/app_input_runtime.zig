@@ -3571,19 +3571,18 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        /// While the picker's busy row shows, f forks its session and opens
-        /// the fork, and Enter retries the open, as it does on any row. Other
-        /// text does nothing, so the search behind the row stays; arrows,
-        /// Ctrl+J, Ctrl+K, and Tab go back to the list, as Esc does
-        /// (`clearBusyRowOnEscape`), and Ctrl+C and Ctrl+D act as they do on
-        /// any picker row (`ctrlCComposerMenu`, `ctrlDComposerMenu`).
+        /// A highlighted busy session can be forked before an open fails.
+        /// Only an actual refusal holds the search until navigation or Esc.
         fn routeBusyRowByte(app: *App, agent: *AppAgent, byte: u8) !bool {
             if (comptime !runtime_profile.allows(App, .durable_sessions)) return false;
             if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
-            if (!busyRowShows(agent)) return false;
+            const refused = busyRowShows(agent);
+            if (!refused and (byte != 'f' and byte != 'F')) return false;
             switch (byte) {
                 'f', 'F' => {
-                    app_session_runtime.Runtime(App).forkSelectedSession(app, agent) catch |err| {
+                    const session_rt = app_session_runtime.Runtime(App);
+                    if (composer_menus.top(app, agent) != .sessions or !session_rt.sessionPickerCanFork(app, agent)) return refused;
+                    session_rt.forkSelectedSession(app, agent) catch |err| {
                         debug_trace.logf("session", "event=picker_fork_failed stage=start err={s}", .{@errorName(err)});
                         agent.session_persistence.session_picker.selection_failure = classifyResumeFailure(err);
                     };
