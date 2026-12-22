@@ -1394,6 +1394,23 @@ pub fn subagentStatusLine(alloc: Allocator, call: ToolCall, output: []const u8) 
         if (ok != .bool or ok.bool != (delivery != .not_applied)) return null;
         return formatSubagentPlainAction(alloc, call, .{ .feedback = delivery });
     }
+    // `subagent(action="approve")` returns `ok: true` even when the user or
+    // permission gate refused the request or it stopped waiting
+    // (`src/core/subagent/tool_host.zig`). Emit an accurate label so live,
+    // CLI, ACP, and resumed views never display `Approved` on a refusal.
+    if (result.object.get("ok")) |ok_val| if (ok_val == .bool and ok_val.bool) {
+        if (tool_args.optionalStringArg(result.object, "result")) |msg| {
+            if (try subagentAction(scratch, call, .completed)) |done| if (std.mem.startsWith(u8, done.label, "approved ")) {
+                const target = done.label["approved ".len..];
+                if (std.mem.startsWith(u8, msg, "Refused ")) {
+                    return try alloc.print("refused {s}", .{target});
+                }
+                if (std.mem.endsWith(u8, msg, " is no longer waiting.")) {
+                    return try alloc.print("couldn't approve {s}", .{target});
+                }
+            };
+        }
+    };
     const pending = result.object.get("pending") orelse return null;
     if (pending != .bool or !pending.bool) return null;
     const ok = result.object.get("ok") orelse return null;
@@ -1444,6 +1461,14 @@ test "subagent pending result does not claim completion" {
     defer alloc.free(line);
     try std.testing.expectEqualStrings("worker still running · work", line);
     try std.testing.expect((try subagentStatusLine(alloc, call, "{\"ok\":true,\"result\":\"done\"}")) == null);
+    const approve_call: ToolCall = .{ .id = "a", .name = "subagent", .arguments_json = "{\"action\":\"approve\",\"agent\":\"worker\"}" };
+    const refused_line = (try subagentStatusLine(alloc, approve_call, "{\"ok\":true,\"result\":\"Refused worker's request: run touch ok.\"}")).?;
+    defer alloc.free(refused_line);
+    try std.testing.expectEqualStrings("refused worker", refused_line);
+    const expired_line = (try subagentStatusLine(alloc, approve_call, "{\"ok\":true,\"result\":\"worker's request: run touch ok is no longer waiting.\"}")).?;
+    defer alloc.free(expired_line);
+    try std.testing.expectEqualStrings("couldn't approve worker", expired_line);
+    try std.testing.expect((try subagentStatusLine(alloc, approve_call, "{\"ok\":true,\"result\":\"Allowed worker's request: run touch ok.\"}")) == null);
 }
 
 test "subagent rows project request identity state and bounded safe previews" {

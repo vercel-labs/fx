@@ -3957,9 +3957,24 @@ fn subagentRowPhraseParts(scratch: std.mem.Allocator, phrase: []const u8, record
     if (action == null) return rewordSubagentLead(lead, &report_rewordings) orelse
         namedLeadParts(lead, lead[0 .. findByte(lead, ' ') orelse lead.len]);
     if (stoppedWaitNames(scratch, record, lead)) |names| return .{ .before = "Stopped waiting for ", .names = names };
+    // `subagent(action="approve")` returns `ok: true` even when the user or
+    // permission gate refused the request or the request ended before answering
+    // (`src/core/subagent/tool_host.zig`), so check the recorded result before
+    // showing `Approved`.
+    if (std.mem.startsWith(u8, lead, "approved ")) {
+        if (record.result) |result| if (jsonField(scratch, result, "result")) |field| if (field == .string) {
+            const target = lead["approved ".len..];
+            if (std.mem.startsWith(u8, field.string, "Refused ")) {
+                return .{ .before = "Refused ", .names = try scratch.dupe(u8, target) };
+            }
+            if (std.mem.endsWith(u8, field.string, " is no longer waiting.")) {
+                return .{ .before = "Couldn't approve ", .names = try scratch.dupe(u8, target) };
+            }
+        };
+    }
     // A wait, status, stop, close, approve, or deny leads with its verb, which
     // takes a capital like "Ran" and "Read".
-    const verbs = [_][]const u8{ "waited ", "waiting ", "checked ", "checking ", "stopped ", "stopping ", "closed ", "closing ", "approved ", "approving ", "denied ", "denying ", "couldn't " };
+    const verbs = [_][]const u8{ "waited ", "waiting ", "checked ", "checking ", "stopped ", "stopping ", "closed ", "closing ", "approved ", "approving ", "denied ", "denying ", "refused ", "couldn't " };
     for (verbs) |verb| if (std.mem.startsWith(u8, lead, verb)) {
         const capital = try scratch.dupe(u8, lead);
         capital[0] = std.ascii.toUpper(capital[0]);
@@ -18331,6 +18346,46 @@ test "subagent row parts find the agent names wherever the row puts them" {
     try std.testing.expectEqualStrings("", agentNameStyle(theme, "buil..."));
     try std.testing.expectEqualStrings("", agentNameStyle(theme, "a subagent"));
     try std.testing.expect(agentNameStyle(theme, "builder").len > 0);
+}
+
+test "refused or expired subagent approve never renders as Approved" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const args = @constCast("{\"action\":\"approve\",\"agent\":\"worker\"}");
+
+    const refused: ToolDetailRecord = .{
+        .entry_id = 1,
+        .tool_name = @constCast("subagent"),
+        .activity_kind = .subagent,
+        .arguments_json = args,
+        .result = @constCast("{\"ok\":true,\"result\":\"Refused worker's request: run touch ok. Your permissions did not allow it: declined\"}"),
+    };
+    const refused_parts = (try subagentRowPhraseParts(arena, "approved worker", &refused, false)).?;
+    try std.testing.expectEqualStrings("Refused ", refused_parts.before);
+    try std.testing.expectEqualStrings("worker", refused_parts.names);
+
+    const expired: ToolDetailRecord = .{
+        .entry_id = 2,
+        .tool_name = @constCast("subagent"),
+        .activity_kind = .subagent,
+        .arguments_json = args,
+        .result = @constCast("{\"ok\":true,\"result\":\"worker's request: run touch ok is no longer waiting.\"}"),
+    };
+    const expired_parts = (try subagentRowPhraseParts(arena, "approved worker", &expired, false)).?;
+    try std.testing.expectEqualStrings("Couldn't approve ", expired_parts.before);
+    try std.testing.expectEqualStrings("worker", expired_parts.names);
+
+    const allowed: ToolDetailRecord = .{
+        .entry_id = 3,
+        .tool_name = @constCast("subagent"),
+        .activity_kind = .subagent,
+        .arguments_json = args,
+        .result = @constCast("{\"ok\":true,\"result\":\"Allowed worker's request: run touch ok.\"}"),
+    };
+    const allowed_parts = (try subagentRowPhraseParts(arena, "approved worker", &allowed, false)).?;
+    try std.testing.expectEqualStrings("Approved ", allowed_parts.before);
+    try std.testing.expectEqualStrings("worker", allowed_parts.names);
 }
 
 test "saved arguments that are not usable leave rows unmerged" {

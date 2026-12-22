@@ -1424,6 +1424,7 @@ fn recordAutoReview(
     });
     if (!record_network_calls) return;
     for (trace.attempts, 0..) |attempt, index| {
+        if (attempt.result == .cancelled) continue;
         var net_call: diagnostics.NetworkCall = .{
             .kind = .auto_review,
             .chat = chat,

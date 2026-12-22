@@ -277,7 +277,8 @@ pub const AttemptEvidence = struct {
     }
 
     pub fn setHost(self: *AttemptEvidence, value: []const u8) void {
-        self.host_len = copyInline(&self.host_buf, value);
+        const safe = if (text_utils.textHoldsDelimitedKey(value)) "[redacted]" else value;
+        self.host_len = copyInline(&self.host_buf, safe);
     }
 
     pub fn host(self: *const AttemptEvidence) []const u8 {
@@ -301,7 +302,7 @@ pub const AttemptEvidence = struct {
     }
 
     pub fn setXVercelId(self: *AttemptEvidence, value: []const u8) void {
-        self.x_vercel_id_len = copyInline(&self.x_vercel_id_buf, value);
+        self.x_vercel_id_len = @intCast(text_utils.sanitizeHeaderForTrace(&self.x_vercel_id_buf, value).len);
     }
 
     pub fn xVercelId(self: *const AttemptEvidence) []const u8 {

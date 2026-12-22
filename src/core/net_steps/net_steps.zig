@@ -93,7 +93,7 @@ const Ring = struct {
         self.next_id +%= 1;
         const slot = &self.slots[self.head];
         slot.* = .{ .id = id, .started_awake_ms = started_awake_ms, .step = .{ .kind = kind, .started_at_ms = started_at_ms } };
-        const safe_target = if (kind != .connect and text_utils.hostHoldsKey(target)) redacted_host else target;
+        const safe_target = if (kind != .connect and text_utils.textHoldsDelimitedKey(target)) redacted_host else target;
         const len = @min(safe_target.len, max_target_len);
         @memcpy(slot.step.target_bytes[0..len], safe_target[0..len]);
         slot.step.target_len = @intCast(len);
@@ -322,11 +322,13 @@ test "net steps redact key-bearing hostnames before storage while keeping addres
     _ = steps.begin(.open, "AKIAIOSFODNN7EXAMPLE.example.com:443", 2, 2);
     _ = steps.begin(.connect, "192.0.2.1:443", 3, 3);
     _ = steps.begin(.lookup, "gateway.example", 4, 4);
+    _ = steps.begin(.lookup, "prefix-AKIAIOSFODNN7EXAMPLE.invalid", 5, 5);
 
-    var out: [4]Step = undefined;
-    try std.testing.expectEqual(@as(usize, 4), steps.snapshot(5, &out));
+    var out: [5]Step = undefined;
+    try std.testing.expectEqual(@as(usize, 5), steps.snapshot(6, &out));
     try std.testing.expectEqualStrings("[redacted]", out[0].target());
     try std.testing.expectEqualStrings("[redacted]", out[1].target());
     try std.testing.expectEqualStrings("192.0.2.1:443", out[2].target());
     try std.testing.expectEqualStrings("gateway.example", out[3].target());
+    try std.testing.expectEqualStrings("[redacted]", out[4].target());
 }

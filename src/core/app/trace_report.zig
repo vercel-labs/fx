@@ -2526,6 +2526,7 @@ fn endSubagentRecord(r: *Records, input: SubagentsInput, session_id: []const u8)
         shown += 1;
         try r.writeRecord("subagent_turn", .{
             .session_id = session_id,
+            .name = optText(turn.name()),
             .source = sourceId(turn.subagent_id),
             .outcome = turn.outcome(),
             .model = optText(turn.model()),
@@ -2609,7 +2610,7 @@ noinline fn writeNetworkCallFields(r: *Records, call: *const diagnostics.Network
         .host = optText(redactedHost(call.host())),
         .dns_error = optText(call.dnsError()),
         .so_error = optText(call.soError()),
-        .x_vercel_id = optMasked(call.xVercelId()),
+        .x_vercel_id = optMasked(redactedHost(call.xVercelId())),
         .delivery = maybeText(if (call.delivery) |delivery| @tagName(delivery) else null),
         .backoff_step = optU64(if (call.backoff_step) |step| @as(u64, step) else null),
         .offline_step = optU64(if (call.offline_step) |step| @as(u64, step) else null),
@@ -2745,7 +2746,7 @@ noinline fn writeNetwork(r: *Records, chat: u64, restored_history: bool) !void {
 }
 
 fn redactedHost(value: []const u8) []const u8 {
-    return if (text_utils.hostHoldsKey(value)) "[redacted]" else value;
+    return if (text_utils.textHoldsDelimitedKey(value)) "[redacted]" else value;
 }
 
 fn writeNetSteps(r: *Records) !void {

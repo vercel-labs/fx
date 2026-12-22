@@ -12219,7 +12219,9 @@ fn appendStablePromptContext(
     // SameWorktreeReuse and ContextChangeKeepsStable).
     markCacheBreakpoint(messages.items[start..]);
     if (inputs.session_context) |text| {
-        try messages.append(alloc, .{ .role = .system, .content = text, .cache_breakpoint = true });
+        // Keep at most two manual breakpoints (src/gateway/vercel_protocol.zig);
+        // Gateway auto and OpenAI implicit caching still cover later blocks (Amazon Nova does not).
+        if (text.len > 0) try messages.append(alloc, .{ .role = .system, .content = text });
     }
 }
 
@@ -18245,7 +18247,10 @@ fn processQueuedPromptLoop(
                         .hooks = deps,
                         .turn_id = turn_id,
                         .step_id = step_ctx.step_id,
+                        .credential = activeCredentialLease(active_api_key, job),
                         .root_user_intent_context = parallel_execution_root_user_context,
+                        .root_user_evidence_complete = true,
+                        .authorized_image_catalog = job.authorized_image_catalog,
                         .current_turn_messages = within_turn_suffix.items,
                         .session_grants = local_grants.items,
                         .permission_mode = root_action_permission_mode,

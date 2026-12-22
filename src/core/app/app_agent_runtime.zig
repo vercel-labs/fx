@@ -2432,6 +2432,10 @@ pub fn Runtime(comptime App: type) type {
                 .root_user_messages = if (parent_run) |run| run.root_user_messages else &.{},
                 .root_user_evidence_complete = if (parent_run) |run| run.root_user_evidence_complete else false,
                 .subagent_id = if (parent_run) |run| run.subagent_id else 0,
+                .subagent_name = if (parent_run) |run|
+                    (if (run.turn) |t| t.child_name orelse run.program_agent_path else run.program_agent_path)
+                else
+                    "",
                 .trace_chat = traceChat(app, agent),
             };
         }

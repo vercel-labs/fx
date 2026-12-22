@@ -227,7 +227,7 @@ pub const NetworkCall = struct {
     /// userinfo credentials, path, query, fragment, or port (R4.8).
     pub fn setHost(self: *NetworkCall, value: []const u8) void {
         const clean = hostnameOnly(value);
-        const safe = if (text_utils.hostHoldsKey(clean)) "[redacted]" else clean;
+        const safe = if (text_utils.textHoldsDelimitedKey(clean)) "[redacted]" else clean;
         self.host_len = @intCast(keepPrefix(&self.host_buf, safe));
     }
 
@@ -252,19 +252,11 @@ pub const NetworkCall = struct {
     }
 
     /// Strips ASCII control bytes (`< 0x20` or `0x7f`) so a header value
-    /// cannot inject control characters into `/trace`.
+    /// cannot inject control characters into `/trace`, and checks the full
+    /// sanitized value for embedded secrets *before* truncating to
+    /// `max_x_vercel_id_len` so keys spanning byte 64 cannot leak (R4.8).
     pub fn setXVercelId(self: *NetworkCall, value: []const u8) void {
-        // Keep one extra byte past the cap so `keepPrefix` can see a split
-        // UTF-8 continuation byte and back up to the character boundary.
-        var tmp: [max_x_vercel_id_len + 1]u8 = undefined;
-        var out: usize = 0;
-        for (value) |byte| {
-            if (byte < 0x20 or byte == 0x7f) continue;
-            if (out == tmp.len) break;
-            tmp[out] = byte;
-            out += 1;
-        }
-        self.x_vercel_id_len = @intCast(keepPrefix(&self.x_vercel_id_buf, tmp[0..out]));
+        self.x_vercel_id_len = @intCast(text_utils.sanitizeHeaderForTrace(&self.x_vercel_id_buf, value).len);
     }
 
     /// Keeps `message` as one line the trace can quote: control bytes and
@@ -1317,4 +1309,15 @@ test "setXVercelId strips ASCII control bytes and stays bounded" {
     call.setXVercelId(&long);
     try std.testing.expectEqual(max_x_vercel_id_len - 1, call.xVercelId().len);
     try std.testing.expect(std.unicode.utf8ValidateSlice(call.xVercelId()));
+    // Keys spanning byte 64, after hyphen/underscore, or split by control bytes redact.
+    call.setXVercelId("cle1::" ++ text_utils.repeat("a", 38) ++ "::AKIAIOSFODNN7EXAMPLE");
+    try std.testing.expectEqualStrings("[redacted]", call.xVercelId());
+    call.setXVercelId("cle1::" ++ text_utils.repeat("a", 44) ++ "::vck_SecretToken0123456789abcdef");
+    try std.testing.expectEqualStrings("[redacted]", call.xVercelId());
+    call.setXVercelId("cle1::12345-vck_SecretToken0123456789abcdef");
+    try std.testing.expectEqualStrings("[redacted]", call.xVercelId());
+    call.setXVercelId("cle1::vck_\x01SecretToken0123456789abcdef");
+    try std.testing.expectEqualStrings("[redacted]", call.xVercelId());
+    call.setXVercelId("iad1::cle1::abcde-1234567890-abcdef012345");
+    try std.testing.expectEqualStrings("iad1::cle1::abcde-1234567890-abcdef012345", call.xVercelId());
 }

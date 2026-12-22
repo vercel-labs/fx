@@ -3664,6 +3664,53 @@ pub fn hostHoldsKey(host: []const u8) bool {
     return hostLabelHoldsKey(host[start..]);
 }
 
+/// Whether `value` holds a credential token on its own, a cut-short secret, or
+/// a key-bearing segment starting at byte 0 or immediately after a common
+/// delimiter (`.`, `-`, `_`, `:`, `/`, `=`, `?`, `&`, `,`, or whitespace).
+/// Reuses `hasSecretTokenCutShort` and `hostHoldsKey` so token shapes live in
+/// one place (R1.8, R4.8).
+pub fn textHoldsDelimitedKey(value: []const u8) bool {
+    if (value.len == 0) return false;
+    if (hasSecretTokenCutShort(value)) return true;
+    if (hostHoldsKey(value)) return true;
+    for (value, 0..) |byte, at| {
+        if (at + 1 >= value.len) break;
+        const is_delim = switch (byte) {
+            '-', '_', ':', '/', '=', '?', '&', ',', ' ', '\t', '\r', '\n' => true,
+            else => false,
+        };
+        if (!is_delim) continue;
+        const slice = value[at + 1 .. @min(at + 1 + 256, value.len)];
+        if (hostHoldsKey(slice)) return true;
+    }
+    return false;
+}
+
+/// Strips ASCII control bytes (`< 0x20` or `0x7f`) from `value`, checks the
+/// full sanitized text for delimited or cut-short secrets *before* truncating
+/// to `out.len`, and copies the result into `out` on a UTF-8 boundary (R1.8,
+/// R4.8). Replaces the whole value with `[redacted]` when a secret is found or
+/// when `value` has more than 4096 non-control bytes.
+pub fn sanitizeHeaderForTrace(out: []u8, value: []const u8) []const u8 {
+    var clean: [4096]u8 = undefined;
+    var len: usize = 0;
+    for (value) |byte| {
+        if (byte < 0x20 or byte == 0x7f) continue;
+        if (len == clean.len) {
+            const kept = utf8PrefixByBytes("[redacted]", out.len);
+            @memcpy(out[0..kept.len], kept);
+            return out[0..kept.len];
+        }
+        clean[len] = byte;
+        len += 1;
+    }
+    const sanitized = clean[0..len];
+    const chosen = if (textHoldsDelimitedKey(sanitized)) "[redacted]" else sanitized;
+    const kept = utf8PrefixByBytes(chosen, out.len);
+    @memcpy(out[0..kept.len], kept);
+    return out[0..kept.len];
+}
+
 /// The host of the authority that starts at `start`, right after a `//`, when
 /// it holds a key (`hostHoldsKey`): a URL's own, one nested in a URL, or a
 /// path's `//` authority. The rules for keys read none right after a `.`,
@@ -6181,6 +6228,38 @@ test "hostHoldsKey finds a key in any label of a host, in any case, and leaves n
     var many: std.ArrayList(u8) = .empty;
     for (0..20_000) |_| try many.appendSlice(arena_state.allocator(), "ya29.docs.");
     try std.testing.expect(!hostHoldsKey(many.items));
+}
+
+test "textHoldsDelimitedKey catches secrets after hyphens, underscores, and colons while preserving clean IDs" {
+    for ([_][]const u8{
+        "prefix-AKIAIOSFODNN7EXAMPLE.invalid",
+        "cle1::12345-vck_SecretToken0123456789abcdef",
+        "cle1::12345_vck_SecretToken0123456789abcdef",
+        "cle1::12345.vck_SecretToken0123456789abcdef",
+        "cle1::" ++ repeat("a", 38) ++ "::AKIAIOSFODNN7EXAMPLE",
+        "cle1::" ++ repeat("a", 44) ++ "::vck_SecretToken0123456789abcdef",
+        "cle1::" ++ repeat("a", 38) ++ "::ghp_" ++ repeat("A", 36),
+        "cle1::Bearer " ++ repeat("t", 32),
+        "prefix-sk-proj-abcdefghijklmnopqrstuvwxyz0123456789.invalid",
+    }) |sample| {
+        if (!textHoldsDelimitedKey(sample)) {
+            std.debug.print("expected secret: {s}\n", .{sample});
+            return error.TestUnexpectedResult;
+        }
+    }
+    for ([_][]const u8{
+        "",
+        "127.0.0.1",
+        "ai-gateway.vercel.sh",
+        "sk-docs.example.com",
+        "iad1::cle1::abcde-1234567890-abcdef012345",
+        "cle1::badid",
+    }) |clean| {
+        if (textHoldsDelimitedKey(clean)) {
+            std.debug.print("expected clean: {s}\n", .{clean});
+            return error.TestUnexpectedResult;
+        }
+    }
 }
 
 test "maskSecretsCutShortInto writes a start and maskSecretsCutShortTailInto an end of what maskSecretsCutShort returns" {
