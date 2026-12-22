@@ -953,7 +953,8 @@ fn eventsEqual(a: assistant_presentation.Event, b: assistant_presentation.Event)
         .attempt_restart => |t| std.mem.eql(u8, t, b.attempt_restart),
         .thematic_rule, .attempt_start, .operational_text_shown => true,
         .code_block => |cb| std.mem.eql(u8, cb.language, b.code_block.language) and
-            std.mem.eql(u8, cb.code, b.code_block.code),
+            std.mem.eql(u8, cb.code, b.code_block.code) and
+            cb.last_line_has_lf == b.code_block.last_line_has_lf,
         .table => |t| blk: {
             if (t.column_count != b.table.column_count) break :blk false;
             if (!std.mem.eql(assistant_presentation.TableColumnAlign, t.alignments, b.table.alignments)) break :blk false;
@@ -4043,5 +4044,22 @@ test "recordTextOutput counts a CRLF as one line break, also when it comes in pi
         for (case.chunks) |chunk| stream_ctx.recordTextOutput(chunk);
         try std.testing.expectEqual(case.count, stream_ctx.trailing_newline_count);
         try std.testing.expectEqual(case.ended, stream_ctx.last_byte_was_newline);
+    }
+}
+
+test "eventsEqual distinguishes open and closed code block lines" {
+    for ([_][]const u8{ "a\n", "\n" }) |code| {
+        const open: assistant_presentation.Event = .{ .code_block = .{
+            .language = @constCast("python"),
+            .code = @constCast(code),
+            .last_line_has_lf = false,
+        } };
+        const closed: assistant_presentation.Event = .{ .code_block = .{
+            .language = @constCast("python"),
+            .code = @constCast(code),
+            .last_line_has_lf = true,
+        } };
+        try std.testing.expect(!eventsEqual(open, closed));
+        try std.testing.expect(eventsEqual(closed, closed));
     }
 }
