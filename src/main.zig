@@ -271,7 +271,7 @@ const native_gateway_provider = builtin_gateway.provider;
 const max_history_turns = agents.max_history_turns;
 const max_list_entries: usize = 100;
 const max_read_file_bytes: usize = 50 * 1024;
-const max_read_file_lines: usize = 400;
+const max_read_file_lines: usize = tool_dispatch.default_max_read_file_lines;
 const max_read_file_line_len: usize = 2000;
 const max_command_output_bytes: usize = 64 * 1024;
 const input_escape_timeout_ms: i64 = 30;
@@ -2286,6 +2286,7 @@ const App = struct {
             .input_wake_ms = self.terminal_input_runtime.nextTerminalActionWakeMs(
                 io_mod.milliTimestamp(),
                 InputAppRuntime.terminalActionTimeoutMs(self, input_escape_timeout_ms),
+                InputAppRuntime.pasteMarkerNoIdleTimeoutActive(self, agents.screenAgentOf(self)),
             ),
         };
     }
@@ -4765,11 +4766,26 @@ const App = struct {
         }
     }
 
-    fn noteLaunchCursorFence(self: *App) void {
+    fn noteLaunchCursorFence(self: *App) !void {
         if (comptime host_target.is_wasm) return;
         const launch = &self.terminal_input_runtime.terminal_launch_cursor;
-        if (launch.noteFenceInEventLoop()) {
-            app_lifecycle.traceLaunchCursorUnknown(&self.shell, launch);
+        if (!launch.noteFenceInEventLoop()) return;
+        app_lifecycle.traceLaunchCursorUnknown(&self.shell, launch);
+        // Drain any bytes the launch probe held before the DA1 fence now so
+        // they stay in wire order ahead of bytes that follow the fence in the
+        // same terminal read (such as a bracketed paste).
+        while (launch.takeDeferredEventLoopByte()) |deferred| {
+            std.debug.assert(launch.consumeDeferredEventLoopDispatch());
+            try self.handleAfterLaunchCursorByte(deferred);
+            if (self.should_exit) {
+                var dropped: usize = 0;
+                while (launch.takeDeferredEventLoopByte()) |_| {
+                    std.debug.assert(launch.consumeDeferredEventLoopDispatch());
+                    dropped += 1;
+                }
+                traceForwardedDropAfterExit("launch cursor", dropped);
+                return;
+            }
         }
     }
 
@@ -5554,7 +5570,7 @@ const App = struct {
         self.noteOwnBackground();
         switch (monitor.feed(byte, now_ms)) {
             .pending, .consumed => {
-                if (monitor.takeResponseFence()) self.noteLaunchCursorFence();
+                if (monitor.takeResponseFence()) try self.noteLaunchCursorFence();
             },
             // The WebAssembly hosts never ask for the clipboard.
             .clipboard_packet => if (comptime !host_target.is_wasm) {
@@ -8378,6 +8394,62 @@ test "a resize cursor report for row 55 reaches the cursor probe and types nothi
     try probe.begin(.private, std.math.maxInt(i64));
     for ("\x1b[?55;1;1R\x1b[?55;2;1R") |byte| try app.handleThemeMonitorByte(byte);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+}
+
+test "launch cursor fence drains pending CPR before a bracketed paste in the same read" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = nativeClearProbeExitTestApp(alloc, sink);
+    defer app.deinit();
+    app.terminal_input_runtime.terminal_theme_monitor.start();
+    app.terminal_input_runtime.terminal_theme_monitor.noteDa1Sent();
+    app.terminal_input_runtime.terminal_launch_cursor.noteAsked(io_mod.milliTimestamp());
+
+    // First read: single CPR, DA1 fence, and the start of a bracketed paste in one chunk.
+    for ("\x1b[32;1R\x1b[?62;22;52c\x1b[200~userA") |byte| {
+        try App.loopHandleByte(&app, byte);
+    }
+    while (App.loopNextCollectedByte(&app)) |deferred| {
+        try App.loopHandleByte(&app, deferred);
+    }
+
+    // Second read: end of the bracketed paste.
+    for ("userB\x1b[201~") |byte| {
+        try App.loopHandleByte(&app, byte);
+    }
+    try App.loopSettleInputDeliveryEpoch(&app);
+
+    try std.testing.expect(!app.terminal_input_runtime.terminal_launch_cursor.hasPendingCandidate());
+    try std.testing.expectEqualStrings("userAuserB", app.input_runtime.edit_state.input.items);
+}
+
+test "launch cursor fence drains held candidate bytes in wire order before keys after the fence" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = nativeClearProbeExitTestApp(alloc, sink);
+    defer app.deinit();
+    app.terminal_input_runtime.terminal_theme_monitor.start();
+    app.terminal_input_runtime.terminal_theme_monitor.noteDa1Sent();
+    app.terminal_input_runtime.terminal_launch_cursor.noteAsked(io_mod.milliTimestamp());
+
+    // A bare Esc held by `launch_cursor` followed by DA1 fence and `b` (Alt+B word-left, not literal `b`).
+    try app.input_runtime.insertionState().insertSlice(alloc, "hello world");
+    for ("\x1b\x1b[?62;22;52cb") |byte| {
+        try App.loopHandleByte(&app, byte);
+    }
+    while (App.loopNextCollectedByte(&app)) |deferred| {
+        try App.loopHandleByte(&app, deferred);
+    }
+    try App.loopSettleInputDeliveryEpoch(&app);
+
+    try std.testing.expect(!app.terminal_input_runtime.terminal_launch_cursor.hasPendingCandidate());
+    // Esc arrived before `b`, so `Esc b` moved back one word instead of inserting `b` at the end.
+    try std.testing.expectEqualStrings("hello world", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, "hello ".len), app.input_runtime.edit_state.cursor);
 }
 
 test "active native turn cancels before resize-deferred session handoff" {
