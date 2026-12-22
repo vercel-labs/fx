@@ -12185,7 +12185,9 @@ fn appendStablePromptContext(
     // SameWorktreeReuse and ContextChangeKeepsStable).
     markCacheBreakpoint(messages.items[start..]);
     if (inputs.session_context) |text| {
-        try messages.append(alloc, .{ .role = .system, .content = text, .cache_breakpoint = true });
+        // Keep at most two manual breakpoints (src/gateway/vercel_protocol.zig);
+        // Gateway auto and OpenAI implicit caching still cover later blocks (Amazon Nova does not).
+        if (text.len > 0) try messages.append(alloc, .{ .role = .system, .content = text });
     }
 }
 
