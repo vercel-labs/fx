@@ -4200,6 +4200,8 @@ pub const FinishedPrompt = struct {
     /// The worker's id of the turn this finishes, so the host knows which
     /// turn's end it saved; 0 when unknown.
     turn_id: u64 = 0,
+    synthetic_empty_reply: bool = false,
+    hook_stopped: bool = false,
 };
 
 pub const PermissionMode = enum {
@@ -4675,6 +4677,8 @@ pub fn dupeFinishedPrompt(alloc: std.mem.Allocator, finished: FinishedPrompt) !F
         .snapshot_file_ownership = finished.snapshot_file_ownership,
         .capture_turn = finished.capture_turn,
         .turn_id = finished.turn_id,
+        .synthetic_empty_reply = finished.synthetic_empty_reply,
+        .hook_stopped = finished.hook_stopped,
     };
 }
 
@@ -5886,10 +5890,14 @@ test "HistoryTurn helpers duplicate and free owned turns" {
         .terminal_projection = .assistant_text,
         .terminal_outcome = .completed,
         .presentation_text = try alloc.dupe(u8, "Earlier reply.\nI stopped here."),
+        .synthetic_empty_reply = true,
+        .hook_stopped = true,
     };
     const finished_copy = try dupeFinishedPrompt(alloc, finished_original);
     try std.testing.expectEqual(FinishedPromptProjection.assistant_text, finished_copy.terminal_projection);
     try std.testing.expectEqual(@as(?TurnPresentationOutcome, .completed), finished_copy.terminal_outcome);
+    try std.testing.expect(finished_copy.synthetic_empty_reply);
+    try std.testing.expect(finished_copy.hook_stopped);
     try std.testing.expectEqualStrings(finished_original.presentation_text.?, finished_copy.presentation_text.?);
     try std.testing.expect(finished_original.presentation_text.?.ptr != finished_copy.presentation_text.?.ptr);
     freeFinishedPrompt(alloc, finished_copy);

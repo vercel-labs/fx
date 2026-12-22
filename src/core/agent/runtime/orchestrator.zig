@@ -13808,6 +13808,7 @@ fn processQueuedPromptLoop(
                     &finish_trace,
                     "recovered_assistant",
                     .{ .role = .assistant, .content = checkpoint.assistant_source },
+                    .{},
                 );
                 return;
             }
@@ -16490,6 +16491,7 @@ fn processQueuedPromptLoop(
                     &finish_trace,
                     "http_error",
                     null,
+                    .{},
                 );
                 return;
             }
@@ -16508,6 +16510,7 @@ fn processQueuedPromptLoop(
                     &finish_trace,
                     "http_error",
                     null,
+                    .{},
                 );
                 return;
             }
@@ -16998,6 +17001,7 @@ fn processQueuedPromptLoop(
                     &finish_trace,
                     "provider_length",
                     null,
+                    .{},
                 );
                 return;
             }
@@ -17131,6 +17135,7 @@ fn processQueuedPromptLoop(
                 return;
             }
 
+            const synthetic_empty_reply = !has_content and stop_state.retained_candidate == null;
             if (stopGateClosed(lifecycle, stop_state, &user_hooks)) {
                 if (!has_content) {
                     try deps.push_text(deps.ctx, .{ .saved_reply = rendered });
@@ -17173,6 +17178,7 @@ fn processQueuedPromptLoop(
                     &finish_trace,
                     "assistant",
                     .{ .role = .assistant, .content = history_text, .provider_replay = history_replay },
+                    .{ .synthetic_empty_reply = synthetic_empty_reply },
                 );
                 return;
             }
@@ -17257,6 +17263,7 @@ fn processQueuedPromptLoop(
                         &finish_trace,
                         "assistant",
                         null,
+                        .{ .synthetic_empty_reply = synthetic_empty_reply },
                     );
                     return;
                 },
@@ -19989,6 +19996,7 @@ fn processQueuedPromptLoop(
                     &finish_trace,
                     "tool",
                     null,
+                    .{},
                 );
                 debug_trace.eventf("tool", "after_tool_execution", step_ctx, "call_id={s} name={s} result_kind=finish_turn model_output_bytes={d}", .{ tool_call.id, tool_call.name, safe_tool_output.len });
                 debug_trace.eventf("tool", "execution_result", step_ctx, "call_id={s} name={s} result_kind=finish_turn model_output_bytes={d}", .{ tool_call.id, tool_call.name, safe_tool_output.len });
@@ -20156,6 +20164,7 @@ fn processQueuedPromptLoop(
                 &finish_trace,
                 "hook_stop",
                 null,
+                .{ .hook_stopped = true },
             );
             return;
         }
@@ -20256,6 +20265,7 @@ fn processQueuedPromptLoop(
                     &finish_trace,
                     "assistant",
                     .{ .role = .assistant, .content = history_text, .provider_replay = terminal_replay },
+                    .{},
                 );
                 return;
             }
@@ -20334,6 +20344,7 @@ fn processQueuedPromptLoop(
                         &finish_trace,
                         "assistant",
                         null,
+                        .{},
                     );
                     return;
                 },
@@ -20470,6 +20481,7 @@ fn finishFailedTurnWithNotice(
             finish_trace,
             trace_outcome,
             null,
+            .{},
         );
         return;
     }
@@ -20506,6 +20518,7 @@ pub fn finishCommonAssistantTerminal(
     finish_trace: *PromptFinishTrace,
     trace_outcome: []const u8,
     assistant_response: ?ChatMessage,
+    flags: runtime_finalization.TerminalFlags,
 ) !void {
     const execution_memory = try runtime_execution_memory.buildExecutionMemory(
         arena,
@@ -20537,6 +20550,7 @@ pub fn finishCommonAssistantTerminal(
         trace_outcome,
         replay,
         presentation_text,
+        flags,
     );
 }
 
@@ -20553,6 +20567,7 @@ fn finishCommonAssistantTerminalWithExecution(
     trace_outcome: []const u8,
     replay: ?types.ProviderReplay,
     presentation_text: ?[]const u8,
+    flags: runtime_finalization.TerminalFlags,
 ) !void {
     try runtime_finalization.finishAssistantTerminalWithExecution(
         deps,
@@ -20567,6 +20582,7 @@ fn finishCommonAssistantTerminalWithExecution(
         trace_outcome,
         replay,
         presentation_text,
+        flags,
     );
 }
 

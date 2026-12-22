@@ -778,6 +778,8 @@ pub const FakeAgentRuntimeDeps = struct {
     finish_summary: ?types.TurnSummary = null,
     finish_projection: ?types.FinishedPromptProjection = null,
     finish_terminal_outcome: ?types.TurnPresentationOutcome = null,
+    finish_synthetic_empty_reply: bool = false,
+    finish_hook_stopped: bool = false,
     history_assistant_text: ?[]u8 = null,
     history_propagation_count: usize = 0,
     history_propagation_error: ?anyerror = null,
@@ -2539,6 +2541,8 @@ pub const FakeAgentRuntimeDeps = struct {
                 self.finish_summary = finished.summary;
                 self.finish_projection = finished.terminal_projection;
                 self.finish_terminal_outcome = finished.terminal_outcome;
+                self.finish_synthetic_empty_reply = finished.synthetic_empty_reply;
+                self.finish_hook_stopped = finished.hook_stopped;
                 if (self.finish_presentation_text) |value| self.alloc.free(value);
                 self.finish_presentation_text = null;
                 if (finished.presentation_text) |value| {

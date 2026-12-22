@@ -21252,3 +21252,57 @@ test("fx ask --json clears final_output and sets partial when a late child repor
     rmSync(root.root, { recursive: true, force: true });
   }
 }, 45_000);
+
+test("fx ask --json preserves final_output on empty stop follow-up and replaces on literal Done.", async () => {
+  const finish = (unified: string) => ({ type: "finish", finishReason: { unified, raw: unified } });
+  const text = (id: string, delta: string) => fakeGatewaySse([{ type: "text-delta", id, delta }, finish("stop")]);
+
+  const runCase = async (name: string, reportReply: () => Response) => {
+    const root = createFixtureRoot(name);
+    const tracePath = join(root.root, "trace.log");
+    let releaseChild: () => void = () => {};
+    const childHeld = new Promise<void>((resolve) => { releaseChild = resolve; });
+
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (!body.includes('"name":"subagent"')) {
+        await childHeld;
+        return text("child_answer", "CHILD_EMPTY_STOP_DONE");
+      }
+      if (latestUserIsReport(body)) return reportReply();
+      if (hasCurrentToolResult(body, "send_call")) return text("send_answer", "TURN1_COMPLETED");
+      return fakeGatewaySse([
+        { type: "tool-call", toolCallId: "send_call", toolName: "subagent", input: { request: { action: "message", agent: "worker", message: "Reply CHILD_EMPTY_STOP_DONE." } } },
+        finish("tool-calls"),
+      ]);
+    }, {
+      classifierDecision: "clear",
+      models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+    });
+    const released = (async () => {
+      if (await waitUntil(() => mainTurnsEnded(tracePath) >= 1, 20_000)) releaseChild();
+    })();
+
+    try {
+      const result = await runFx(["ask", "--yolo", "--json", "--", "Delegate the empty stop follow-up task."], {
+        cwd: root.workspace,
+        env: { ...fixtureEnv(root, gateway, tracePath), FX_TRACE_SCOPES: "worker" },
+        timeoutMs: 30_000,
+      });
+      await released;
+      expect(result.code).toBe(0);
+      expect(mainTurnsEnded(tracePath)).toBe(2);
+      return parseAskJson(result.stdout);
+    } finally {
+      releaseChild();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  };
+
+  const emptyStop = await runCase("ask-followup-empty-stop", () => fakeGatewaySse([finish("stop")]));
+  expect(emptyStop.final_output).toBe("TURN1_COMPLETED");
+  expect(emptyStop.partial).toBeUndefined();
+
+  const literalDone = await runCase("ask-followup-literal-done", () => text("report_answer", "Done."));
+  expect(literalDone.final_output).toBe("Done.");
+}, 90_000);

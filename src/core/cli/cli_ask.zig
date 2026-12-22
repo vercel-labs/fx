@@ -4771,8 +4771,10 @@ fn pushEvent(raw_ctx: *anyopaque, event: WorkerEvent) !void {
                     const presentation = @import("../agent/runtime/assistant_stream.zig");
                     const text = finished.presentation_text orelse turn.assistant;
                     if (ctx.active_turn_id != ctx.user_turn_id and
-                        !hasNonWhitespaceByte(turn.assistant) and
-                        !hasNonWhitespaceByte(text)) return;
+                        !finished.hook_stopped and
+                        (finished.synthetic_empty_reply or
+                            (!hasNonWhitespaceByte(turn.assistant) and
+                                !hasNonWhitespaceByte(text)))) return;
                     const normalized = try presentation.normalizeAssistantTextForDisplay(ctx.alloc, text);
                     defer ctx.alloc.free(normalized);
                     clearFinalOutput(ctx);
@@ -13693,6 +13695,136 @@ test "CLI follow-up final output preserves empty completion and clears on replac
         try std.testing.expectEqualStrings("", early.final_source);
         try std.testing.expect(early.isPartial());
     }
+}
+
+test "CLI follow-up empty stop preserves turn 1 final output while literal Done. replaces it" {
+    const alloc = std.testing.allocator;
+    const StubProvider = struct {
+        reply: ?[]const u8,
+
+        fn stream(raw_ctx: ?*anyopaque, _: Allocator, request: agent_stream_provider.ModelRequest) anyerror!agent_stream_provider.Result {
+            try request.admission.admit();
+            const self: *const @This() = @ptrCast(@alignCast(raw_ctx.?));
+            if (self.reply) |text| {
+                if (text.len > 0) request.events.emit(.{ .content_delta = text });
+            }
+            return .{ .completed = .{ .completion = .{
+                .content = self.reply,
+                .finish_reason = .stop,
+            } } };
+        }
+    };
+
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(
+        alloc,
+        testConfig(),
+        testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+        "/tmp/workspace",
+    );
+    defer ctx.deinit();
+    ctx.output_mode = .json;
+
+    const base_deps = agentRuntimeDeps(&ctx);
+    ctx.user_turn_id = 1;
+    ctx.active_turn_id = 1;
+    try base_deps.push_text(base_deps.ctx, .{ .assistant_source = "turn 1 **reply**" });
+    const turn1 = try types.dupeFinishedPrompt(std.heap.c_allocator, .{
+        .turn = .{ .assistant = .{
+            .user = .{ .text = @constCast("prompt") },
+            .assistant = @constCast("turn 1 **reply**"),
+        } },
+        .terminal_outcome = .completed,
+    });
+    try base_deps.push_event(base_deps.ctx, .{ .finish_prompt = try worker_runtime.box(std.heap.c_allocator, turn1) });
+
+    const cfg: agent_runtime.Config = .{
+        .system_prompt = "",
+        .gateway_retry_count = 0,
+        .gateway_chat_url = "http://127.0.0.1:1",
+        .agent_step_limit = 2,
+        .cancel_flag = ctx.cancelFlag(),
+    };
+    const job: worker_runtime.QueuedPrompt = .{
+        .turn_id = 2,
+        .author = .child,
+        .prompt = @constCast("report"),
+        .images = &.{},
+        .model = @constCast(ctx.model),
+        .api_key = @constCast(""),
+        .permission_mode = .auto,
+        .history = &.{},
+        .grants = &.{},
+    };
+
+    ctx.active_turn_id = 2;
+    var empty_provider: StubProvider = .{ .reply = null };
+    var empty_deps = base_deps;
+    empty_deps.agent_stream_provider = .{ .context = &empty_provider, .stream_fn = StubProvider.stream };
+    try agent_runtime.processAgentPrompt(&ctx.session.agent, &empty_deps, null, ctx.lifecycleContext(), cfg, job);
+    try std.testing.expectEqualStrings("turn 1 reply", ctx.final_output.items);
+    try std.testing.expectEqualStrings("turn 1 **reply**", ctx.final_source.items);
+
+    var literal_done_provider: StubProvider = .{ .reply = "Done." };
+    var literal_deps = base_deps;
+    literal_deps.agent_stream_provider = .{ .context = &literal_done_provider, .stream_fn = StubProvider.stream };
+    try agent_runtime.processAgentPrompt(&ctx.session.agent, &literal_deps, null, ctx.lifecycleContext(), cfg, job);
+    try std.testing.expectEqualStrings("Done.", ctx.final_output.items);
+    try std.testing.expectEqualStrings("Done.", ctx.final_source.items);
+
+    const pushFinish = struct {
+        fn call(deps: agent_runtime.AgentRuntimeDeps, source: types.FinishedPrompt) !void {
+            const owned = try types.dupeFinishedPrompt(std.heap.c_allocator, source);
+            try deps.push_event(deps.ctx, .{ .finish_prompt = try worker_runtime.box(std.heap.c_allocator, owned) });
+        }
+    }.call;
+
+    // Re-seed distinct Turn 1 text and verify synthetic_empty_reply preserves it when presentation_text carries "Done."
+    // (the Stop-hook allow shape), while hook_stopped clears prior output (even if synthetic_empty_reply is set).
+    ctx.active_turn_id = 1;
+    try pushFinish(base_deps, .{
+        .turn = .{ .assistant = .{ .user = .{ .text = @constCast("prompt") }, .assistant = @constCast("keep **me**") } },
+        .terminal_outcome = .completed,
+    });
+    ctx.active_turn_id = 2;
+    try pushFinish(base_deps, .{
+        .turn = .{ .assistant = .{ .user = .{ .text = @constCast("report") }, .assistant = @constCast("") } },
+        .presentation_text = "Done.",
+        .terminal_outcome = .completed,
+        .synthetic_empty_reply = true,
+    });
+    try std.testing.expectEqualStrings("keep me", ctx.final_output.items);
+    try std.testing.expectEqualStrings("keep **me**", ctx.final_source.items);
+
+    for ([_]bool{ false, true }) |synthetic| {
+        ctx.active_turn_id = 1;
+        try pushFinish(base_deps, .{
+            .turn = .{ .assistant = .{ .user = .{ .text = @constCast("prompt") }, .assistant = @constCast("keep **me**") } },
+            .terminal_outcome = .completed,
+        });
+        ctx.active_turn_id = 2;
+        try pushFinish(base_deps, .{
+            .turn = .{ .assistant = .{ .user = .{ .text = @constCast("report") }, .assistant = @constCast("") } },
+            .terminal_outcome = .completed,
+            .synthetic_empty_reply = synthetic,
+            .hook_stopped = true,
+        });
+        try std.testing.expectEqual(@as(usize, 0), ctx.final_output.items.len);
+        try std.testing.expectEqual(@as(usize, 0), ctx.final_source.items.len);
+    }
+
+    // Turn 1 itself still records synthetic "Done." instead of keeping stale output.
+    ctx.active_turn_id = 1;
+    try pushFinish(base_deps, .{
+        .turn = .{ .assistant = .{ .user = .{ .text = @constCast("prompt") }, .assistant = @constCast("Done.") } },
+        .terminal_outcome = .completed,
+        .synthetic_empty_reply = true,
+    });
+    try std.testing.expectEqualStrings("Done.", ctx.final_output.items);
+    try std.testing.expectEqualStrings("Done.", ctx.final_source.items);
 }
 
 test "CLI final source keeps only the completed response with its Markdown" {

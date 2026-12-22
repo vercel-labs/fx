@@ -3622,7 +3622,7 @@ test "two standalone compaction cuts retain matching request and finalization hi
     var fixture = PromptFixture{};
     var summary = TurnSummaryAccumulator{ .turn_started_at_ms = io_mod.milliTimestamp() };
     var finish_trace = PromptFinishTrace{ .ctx = .{ .turn_id = 1 } };
-    try finishCommonAssistantTerminal(&runtime_deps, &finalization, arena.allocator(), fixture.job(), &messages, &summary, .{ .history = "final answer" }, .completed, .completed, &finish_trace, "completed", null);
+    try finishCommonAssistantTerminal(&runtime_deps, &finalization, arena.allocator(), fixture.job(), &messages, &summary, .{ .history = "final answer" }, .completed, .completed, &finish_trace, "completed", null, .{});
     const turn = deps.history_turns.items[0].assistant;
     try std.testing.expectEqualStrings("final answer", turn.assistant);
     try std.testing.expectEqual(@as(usize, 1), turn.execution.tool_steps.len);
@@ -3668,7 +3668,7 @@ test "a turn a compaction cut keeps its summarized step in the session log, and 
     var fixture = PromptFixture{};
     var summary = TurnSummaryAccumulator{ .turn_started_at_ms = io_mod.milliTimestamp() };
     var finish_trace = PromptFinishTrace{ .ctx = .{ .turn_id = 1 } };
-    try finishCommonAssistantTerminal(&runtime_deps, &finalization, arena.allocator(), fixture.job(), &messages, &summary, .{ .history = "final answer" }, .completed, .completed, &finish_trace, "completed", null);
+    try finishCommonAssistantTerminal(&runtime_deps, &finalization, arena.allocator(), fixture.job(), &messages, &summary, .{ .history = "final answer" }, .completed, .completed, &finish_trace, "completed", null, .{});
     const live = deps.history_turns.items[0];
     try std.testing.expectEqual(@as(usize, 1), live.assistant.execution.tool_steps.len);
 
@@ -4098,6 +4098,7 @@ test "common Stop terminal payload construction failure leaves guard open for on
             &finish_trace,
             "error",
             null,
+            .{},
         ),
     );
 
@@ -4860,5 +4861,96 @@ test "TurnFinalizationGuard fills kept_failure only for a failed finish with a f
         try std.testing.expectEqual(@as(usize, 1), hook_capture.calls);
         try std.testing.expectEqual(case.expected, hook_capture.dispositions[0]);
         try std.testing.expectEqual(case.outcome, hook_capture.outcomes[0]);
+    }
+}
+
+test "finish_prompt flags synthetic_empty_reply only when synthesizing Done. without a retained candidate, and flags hook_stopped" {
+    const alloc = std.testing.allocator;
+
+    // 1. Empty stop with stop gate closed -> synthetic_empty_reply = true.
+    {
+        var gateway = FakeGateway.init(alloc, &.{.{ .finish_reason = .stop }});
+        defer gateway.deinit();
+        var deps = FakeAgentRuntimeDeps.init(alloc);
+        defer deps.deinit();
+        var fixture = PromptFixture{};
+        try runFakePrompt(&gateway, &deps, fixture.config(), fixture.job());
+        try std.testing.expectEqualStrings("Done.", deps.finish_assistant_text.?);
+        try std.testing.expect(deps.finish_synthetic_empty_reply);
+        try std.testing.expect(!deps.finish_hook_stopped);
+    }
+
+    // 2. Empty stop allowed by a Stop hook (retained_candidate was null before capture) -> synthetic_empty_reply = true.
+    {
+        var gateway = FakeGateway.init(alloc, &.{.{ .finish_reason = .stop }});
+        defer gateway.deinit();
+        var deps = FakeAgentRuntimeDeps.init(alloc);
+        defer deps.deinit();
+        var fixture = PromptFixture{};
+        var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
+        defer lifecycle_runtime.deinit();
+        var handler = StopTestHandler{ .alloc = alloc, .action = .allow };
+        defer handler.deinit();
+        const view = try registerStopTestHandler(&lifecycle_runtime, &handler);
+        try runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), fixture.job(), testLifecycleContext(view, alloc, fixture.workspace_root));
+        try std.testing.expectEqualStrings("Done.", deps.finish_presentation_text.?);
+        try std.testing.expect(deps.finish_synthetic_empty_reply);
+        try std.testing.expect(!deps.finish_hook_stopped);
+    }
+
+    // 3. Literal "Done." reply -> synthetic_empty_reply = false.
+    {
+        var gateway = FakeGateway.init(alloc, &.{.{ .content = "Done.", .finish_reason = .stop }});
+        defer gateway.deinit();
+        var deps = FakeAgentRuntimeDeps.init(alloc);
+        defer deps.deinit();
+        var fixture = PromptFixture{};
+        try runFakePrompt(&gateway, &deps, fixture.config(), fixture.job());
+        try std.testing.expectEqualStrings("Done.", deps.finish_assistant_text.?);
+        try std.testing.expect(!deps.finish_synthetic_empty_reply);
+        try std.testing.expect(!deps.finish_hook_stopped);
+    }
+
+    // 4. Empty stop after Stop hook continue_once (retained_candidate != null) -> synthetic_empty_reply = false.
+    {
+        var gateway = FakeGateway.init(alloc, &.{
+            .{ .content = "draft", .finish_reason = .stop },
+            .{ .finish_reason = .stop },
+        });
+        defer gateway.deinit();
+        var deps = FakeAgentRuntimeDeps.init(alloc);
+        defer deps.deinit();
+        var fixture = PromptFixture{};
+        var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
+        defer lifecycle_runtime.deinit();
+        var handler = StopTestHandler{ .alloc = alloc, .action = .{ .continue_once = "check" } };
+        defer handler.deinit();
+        const view = try registerStopTestHandler(&lifecycle_runtime, &handler);
+        try runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), fixture.job(), testLifecycleContext(view, alloc, fixture.workspace_root));
+        try std.testing.expect(!deps.finish_synthetic_empty_reply);
+        try std.testing.expect(!deps.finish_hook_stopped);
+    }
+
+    // 5. PostToolUse hook stopping the turn -> hook_stopped = true.
+    {
+        var user_fixture = try UserStopFixture.init(alloc);
+        defer user_fixture.deinit(alloc);
+        const hooks_json = try startEventHooksJson(alloc, "PostToolUse", "printf '%s' '{\"continue\":false,\"stopReason\":\"enough\"}'");
+        defer alloc.free(hooks_json);
+        var runtime = try user_fixture.startRuntime(alloc, hooks_json);
+        defer runtime.deinit();
+        const calls = [_]ToolCall{toolCall("call_hook_stop", "terminal", "{\"action\":\"exec\",\"command\":\"echo hi\"}")};
+        var gateway = FakeGateway.init(alloc, &.{.{ .tool_calls = &calls }});
+        defer gateway.deinit();
+        var deps = FakeAgentRuntimeDeps.init(alloc);
+        defer deps.deinit();
+        const plans = [_]FakeExecPlan{.{ .result = .{ .model_output = "hi" } }};
+        deps.exec_plans = &plans;
+        var fixture = PromptFixture{};
+        var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+        lifecycle.user_hooks = &runtime;
+        try runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), fixture.job(), lifecycle);
+        try std.testing.expect(!deps.finish_synthetic_empty_reply);
+        try std.testing.expect(deps.finish_hook_stopped);
     }
 }
