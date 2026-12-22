@@ -807,6 +807,12 @@ pub const Engine = struct {
         e.event_count += 1;
     }
 
+    /// The next event already queued inside the engine, without polling any
+    /// server or waiting; null when none is queued.
+    pub fn pending(e: *Engine) ?Event {
+        return e.take();
+    }
+
     fn take(e: *Engine) ?Event {
         if (e.event_count == 0) return null;
         const event = e.events[0];

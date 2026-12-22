@@ -1315,6 +1315,10 @@ fn ownerLoop(owner: *Owner) void {
             if (taken.items.len == 0) break;
             for (taken.items) |*shell_event| stepOrHold(owner, state, &engine_value, &scratch, &held, shell_event);
         }
+        // Reap connections whose leave just applied before entering a long
+        // `idle_wait_ms` engine wait when a `.gone` and its task-exit wake
+        // coalesced with the wake that resumed this iteration.
+        owner.reapConnections();
         owner.mutex.lockUncancelable(io);
         const open_before = owner.open;
         const last_before = owner.last_open_ms;
@@ -3836,4 +3840,86 @@ test "owner forwards tools_stale from a shared stdio server to registered client
             break;
         }
     }
+}
+
+test "ownerLoop reaps a gone connection with exited tasks without waiting on idle_wait_ms" {
+    const alloc = testing.allocator;
+    const io = testing.io;
+    const ReapSignal = struct {
+        var reaped: std.atomic.Value(usize) = .init(0);
+        var event: std.Io.Event = .unset;
+
+        fn onReaped(hook_io: std.Io, count: usize) void {
+            _ = reaped.fetchAdd(count, .acq_rel);
+            event.set(hook_io);
+        }
+    };
+    ReapSignal.reaped.store(0, .release);
+    ReapSignal.event = .unset;
+    var iterations: std.atomic.Value(usize) = .init(0);
+    owner_test_controls.on_connections_reaped = ReapSignal.onReaped;
+    owner_test_controls.owner_loop_iterations = &iterations;
+    defer {
+        owner_test_controls.on_connections_reaped = null;
+        owner_test_controls.owner_loop_iterations = null;
+    }
+
+    var stop = std.atomic.Value(bool).init(false);
+    var owner: Owner = .{
+        .io = io,
+        .gpa = alloc,
+        .wiping = .init(alloc),
+        .stop = &stop,
+        .client_version = test_client_version,
+        // Keep `open` nonzero so `ownerLoop` waits `idle_wait_ms` (60 s) rather
+        // than `exit_grace_ms`.
+        .open = 1,
+    };
+    defer {
+        owner.closeAll();
+        owner.deinit();
+    }
+    const pair = try testSocketPair("reap-idle");
+    defer pair.peer.close(io);
+    const conn_id: core.ClientId = @fromBackingInt(1);
+    const conn = try alloc.create(Connection);
+    conn.* = .{ .owner = &owner, .id = conn_id, .stream = pair.server, .gone = true, .closed = true };
+    conn.running.store(0, .release);
+    owner.connections[0] = conn;
+
+    const thread = try std.Thread.spawn(.{}, ownerLoop, .{&owner});
+    defer {
+        owner.requestStop();
+        thread.join();
+    }
+    const start_deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 5_000;
+    while (iterations.load(.acquire) == 0) {
+        if (std.Io.Clock.awake.now(io).toMilliseconds() >= start_deadline) return error.Timeout;
+        std.Thread.yield() catch {};
+    }
+    // Wait briefly so `ownerLoop` is parked in `engine_value.next(idle_wait_ms)`
+    // before `.gone` wakes it and consumes the single bell ring.
+    const pause_pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true });
+    defer _ = std.c.close(pause_pipe[0]);
+    defer _ = std.c.close(pause_pipe[1]);
+    var pause_fds = [_]std.posix.pollfd{.{ .fd = pause_pipe[0], .events = std.posix.POLL.IN, .revents = 0 }};
+    _ = std.posix.poll(&pause_fds, 20) catch 0;
+
+    // `poll_ms_override` is intentionally unset: with `running == 0`, `markLeft`
+    // does not ring the bell again, so reaping must happen before `next()`.
+    owner.push(.{ .core = .{ .gone = conn_id } });
+    try ReapSignal.event.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(5_000), .clock = .awake } });
+    try testing.expectEqual(@as(usize, 1), ReapSignal.reaped.load(.acquire));
+
+    owner.mutex.lockUncancelable(io);
+    const slot_cleared = owner.connections[0] == null;
+    owner.mutex.unlock(io);
+    try testing.expect(slot_cleared);
+
+    var peer_fds = [_]std.posix.pollfd{.{ .fd = pair.peer.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    try testing.expect((try std.posix.poll(&peer_fds, 5_000)) > 0);
+    var buffer: [16]u8 = undefined;
+    var data = [_][]u8{buffer[0..]};
+    const read = try pair.peer.readWithControl(io, &data, &.{});
+    try testing.expectEqual(@as(usize, 0), read.data_len);
 }

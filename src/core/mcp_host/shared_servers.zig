@@ -92,6 +92,9 @@ pub const Slot = struct {
     /// The owner refused this key, so the session runs the server itself and
     /// never registers it again.
     refused: bool = false,
+    /// Index of the most recent queued `.tools_stale` event for this slot in
+    /// `Shared.pending` after any intervening `.tools` frame, or null.
+    tools_stale_index: ?usize = null,
 };
 
 pub const Shared = struct {
@@ -105,6 +108,8 @@ pub const Shared = struct {
     next_id: u32 = 1,
     /// Events built from the frame being taken; they share `arena`.
     pending: collections.List(engine.Event) = .empty,
+    /// Read cursor into `pending` so `take` runs in O(1) instead of shifting.
+    pending_head: usize = 0,
     arena: std.heap.ArenaAllocator,
     disconnected: bool = false,
     /// The join after an owner went away, while one waits or runs; null once
@@ -489,16 +494,21 @@ pub const Shared = struct {
     /// like the engine's `next`.
     pub fn take(s: *Shared) ?engine.Event {
         while (true) {
-            if (s.pending.items.len > 0) return s.pending.orderedRemove(0);
+            if (s.pending_head < s.pending.items.len) {
+                const event = s.pending.items[s.pending_head];
+                s.pending_head += 1;
+                if (s.pending_head == s.pending.items.len) s.clearPending();
+                return event;
+            }
             _ = s.arena.reset(.retain_capacity);
-            s.pending.clearRetainingCapacity();
+            s.clearPending();
             var frames: std.ArrayList([]u8) = .empty;
             s.client.takeFrames(&frames);
             defer frames.deinit(s.gpa);
             if (frames.items.len == 0) {
                 s.handleDisconnect();
                 s.driveConnect();
-                if (s.pending.items.len > 0) continue;
+                if (s.pending_head < s.pending.items.len) continue;
                 return null;
             }
             for (frames.items) |payload| {
@@ -506,6 +516,12 @@ pub const Shared = struct {
                 s.frame(payload);
             }
         }
+    }
+
+    fn clearPending(s: *Shared) void {
+        s.pending.clearRetainingCapacity();
+        s.pending_head = 0;
+        for (s.slots.items) |*slot| slot.tools_stale_index = null;
     }
 
     /// The connection ended and the adapter has not taken it in yet: every
@@ -658,6 +674,9 @@ pub const Shared = struct {
                     }
                 }
                 slot.needing = false;
+                // A newer tool list sits after any earlier queued `tools_stale`,
+                // so a subsequent `tools_stale` must still be queued after it.
+                slot.tools_stale_index = null;
                 s.appendPending(.{ .server = slot.name, .kind = .{ .server = .{ .tools = .{ .ok = page.ok, .fresh = page.fresh, .needs_auth = page.needs_auth } } } });
             },
             .called => |called| {
@@ -761,7 +780,14 @@ pub const Shared = struct {
                     debug_trace.logf("mcp", "shared server frame dropped kind=tools_stale reason=unknown key", .{});
                     return;
                 };
-                s.appendPending(.{ .server = s.slots.items[i].name, .kind = .{ .server = .tools_stale } });
+                const slot = &s.slots.items[i];
+                if (slot.tools_stale_index) |idx| {
+                    if (idx >= s.pending_head) return;
+                    slot.tools_stale_index = null;
+                }
+                const idx = s.pending.items.len;
+                s.appendPending(.{ .server = slot.name, .kind = .{ .server = .tools_stale } });
+                if (s.pending.items.len > idx) slot.tools_stale_index = idx;
             },
             .refused => |refused| {
                 // One request refused: a call ends as one the server never
@@ -1533,6 +1559,33 @@ test "a tools_stale frame queues a server tools_stale event for its slot and ign
     try testing.expectEqualStrings("a", event.server);
     try testing.expect(event.kind == .server and event.kind.server == .tools_stale);
     try testing.expect(shared.take() == null);
+
+    // A burst of `tools_stale` frames deduplicates to one pending entry in O(1).
+    for (0..10_000) |_| shared.frame(known_frame[wire.header_bytes..]);
+    try testing.expectEqual(@as(usize, 1), shared.pending.items.len - shared.pending_head);
+    try testing.expect(shared.take() != null);
+    try testing.expect(shared.take() == null);
+    try testing.expectEqual(@as(usize, 0), shared.pending_head);
+
+    // An intervening `tools` frame allows a following `tools_stale` to queue while keeping order.
+    var arena: std.heap.ArenaAllocator = .init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try feedOwner(&shared, a, .{ .tools_stale = .{ .key = known_key } });
+    try feedOwner(&shared, a, .{ .tools_stale = .{ .key = known_key } });
+    try feedOwner(&shared, a, .{ .tools = .{ .key = known_key, .ok = true, .fresh = true, .needs_auth = false, .tools = "[]" } });
+    try feedOwner(&shared, a, .{ .tools_stale = .{ .key = known_key } });
+    try feedOwner(&shared, a, .{ .tools_stale = .{ .key = known_key } });
+    const first = shared.take() orelse return error.MissingToolsStaleEvent;
+    try testing.expect(first.kind == .server and first.kind.server == .tools_stale);
+    // Feeding another `tools_stale` while the trailing one is still pending is ignored.
+    try feedOwner(&shared, a, .{ .tools_stale = .{ .key = known_key } });
+    const second = shared.take() orelse return error.MissingToolsEvent;
+    try testing.expect(second.kind == .server and second.kind.server == .tools);
+    const third = shared.take() orelse return error.MissingToolsStaleEvent;
+    try testing.expect(third.kind == .server and third.kind.server == .tools_stale);
+    try testing.expect(shared.take() == null);
+    try testing.expectEqual(@as(usize, 0), shared.pending_head);
 }
 
 test "an fx home whose socket path is too long cannot share" {
