@@ -1,0 +1,52 @@
+name: Plan one PGSO bisect round
+description: Download earlier bisect verdicts and plans, plan the next round, and upload the round plan
+
+inputs:
+  round:
+    description: Round number (1 to 10)
+    required: true
+  width:
+    description: Probes each round runs side by side (1 to 16)
+    required: true
+  github-token:
+    description: GitHub token with actions read access to download earlier round artifacts
+    required: true
+
+outputs:
+  status:
+    description: Planner status (probe, found, ambiguous, not-reproduced, good-is-bad, endpoint-unknown, or inconsistent)
+    value: ${{ steps.plan.outputs.status }}
+  probes:
+    description: JSON list of commit SHAs to probe in this round
+    value: ${{ steps.plan.outputs.probes }}
+
+runs:
+  using: composite
+  steps:
+    - name: Download the range, the earlier plans, and the verdicts so far
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+      run: python3 -m scripts.pgso.nightly_bisect download --repo "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" --dir "$RUNNER_TEMP/bisect"
+
+    - name: Plan the round
+      id: plan
+      shell: bash
+      env:
+        WIDTH: ${{ inputs.width }}
+      run: |
+        python3 -m scripts.pgso.nightly_bisect plan --commits "$RUNNER_TEMP/bisect/commits.json" --results "$RUNNER_TEMP/bisect/results" \
+          --plans "$RUNNER_TEMP/bisect/plans" --width "$WIDTH" > "$RUNNER_TEMP/plan.json"
+        cat "$RUNNER_TEMP/plan.json"
+        printf 'status=%s\n' "$(jq -r .status "$RUNNER_TEMP/plan.json")" >> "$GITHUB_OUTPUT"
+        printf 'probes=%s\n' "$(jq -c .probes "$RUNNER_TEMP/plan.json")" >> "$GITHUB_OUTPUT"
+
+    # The next round counts a commit this plan names, but whose job wrote no
+    # verdict, as skip.
+    - name: Upload the plan
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: pgso-bisect-plan-round-${{ inputs.round }}
+        path: ${{ runner.temp }}/plan.json
+        if-no-files-found: error
+        retention-days: 14

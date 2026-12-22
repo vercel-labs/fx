@@ -239,26 +239,35 @@ LPT_ACCOUNT_WITNESSES="$LPT-witness-b-account-pause $LPT-witness-b-kept-team
 $LPT-witness-b-kept-turn-token $LPT-witness-b-turn-stop"
 # The planted bugs of the login store itself, which one login key per fx
 # process already has to catch. The others need a key per chat or a resume.
-LPT_STORE_MUTANTS="$LPT-mutant-a-replace-store $LPT-mutant-a-key-lock $LPT-mutant-a-keyed-in-old-item
+# process-account-first runs in its own PR part because it takes about 4.5 min
+# while the other store mutants finish in seconds.
+LPT_STORE_MUTANTS_FAST="$LPT-mutant-a-replace-store $LPT-mutant-a-key-lock $LPT-mutant-a-keyed-in-old-item
 $LPT-mutant-b-stale-index $LPT-mutant-b-stale-pin $LPT-mutant-b-sign-in-writes-other-account $LPT-mutant-b-copy-legacy
 $LPT-mutant-b-move-legacy $LPT-mutant-b-pick-rewrites-legacy $LPT-mutant-b-legacy-fallback-any-key
 $LPT-mutant-b-unreadable-ended $LPT-mutant-b-team-pick-copies-token $LPT-mutant-b-switch-all-every-chat
 $LPT-mutant-b-skip-account-check $LPT-mutant-b-trust-missing-account
 $LPT-mutant-b-mismatch-drops-record $LPT-mutant-b-send-record-team $LPT-mutant-b-pick-skips-learn
-$LPT-mutant-b-process-account-first $LPT-mutant-b-learn-from-record-token $LPT-mutant-b-adopt-on-no-answer
+$LPT-mutant-b-learn-from-record-token $LPT-mutant-b-adopt-on-no-answer
 $LPT-mutant-b-trust-process-check $LPT-mutant-b-mark-record-from-turn
 $LPT-mutant-b-keep-unbound-turn-token $LPT-mutant-b-keep-when-process-differs"
+LPT_PR_1="$LPT-design-b-legacy-account"
+LPT_PR_2="$LPT-design-b-limit"
+LPT_PR_3="$LPT-mutant-b-process-account-first"
+LPT_PR_4="$LPT-design-b-legacy $LPT-design-b-stale-pin $LPT-current-stuck $LPT-current-lost $LPT-current-move $LPT-current-lines $LPT_STORE_MUTANTS_FAST"
 if [ "${1:-}" = "--ci" ]; then
     case "${2:-}" in
-    pr) configs="$LPT-design-b-legacy $LPT-design-b-legacy-account $LPT-design-b-limit $LPT-design-b-stale-pin $LPT-current-stuck $LPT-current-lost
-$LPT-current-move $LPT-current-lines $LPT_STORE_MUTANTS" ;;
+    pr) configs="$LPT_PR_1 $LPT_PR_2 $LPT_PR_3 $LPT_PR_4" ;;
+    pr-1) configs="$LPT_PR_1" ;;
+    pr-2) configs="$LPT_PR_2" ;;
+    pr-3) configs="$LPT_PR_3" ;;
+    pr-4) configs="$LPT_PR_4" ;;
     main-1) configs="$LPT-design-b-legacy $LPT-current-stuck $LPT-current-lost $LPT-current-move
 $LPT-current-lines $LPT-current-hold $LPT-simulate-ideal $LPT-simulate-nonideal $LPT-design-a-limit
 $LPT-design-b-legacy-account" ;;
     main-2) configs="$LPT-design-a-legacy $LPT-design-b-limit" ;;
     main-3) configs="$LPT-design-a $LPT-design-b-chat $LPT_COMPARED $LPT_REFUSAL $LPT_ACCOUNT_WITNESSES $LPT_MUTANTS" ;;
     *)
-        echo "usage: ./check.sh --ci pr|main-1|main-2|main-3" >&2
+        echo "usage: ./check.sh --ci pr|pr-1|pr-2|pr-3|pr-4|main-1|main-2|main-3" >&2
         exit 2
         ;;
     esac
