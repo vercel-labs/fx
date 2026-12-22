@@ -18,6 +18,7 @@ const file_mutation = @import("file_mutation.zig");
 const file_mutation_contract = @import("file_mutation_contract.zig");
 const image_attachments = @import("../images/image_attachments.zig");
 const io_mod = @import("../shared/io.zig");
+const name_fold = @import("../shared/name_fold.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const diff_mod = @import("../output/diff.zig");
@@ -969,8 +970,8 @@ fn fileMutationAuthorizationMayBypassAutoReview(
 
 /// Whether a change at `path` needs the reviewer even when the file is new or inside the workspace: a file a shell,
 /// git, sshd, fx, or the OS at login reads at a later start or exit and acts on, such as a startup or logout file, a
-/// git config or hook, or a project's MCP servers or agent profiles. Names compare without ASCII case, because on
-/// macOS a name that differs only in case can be the same file.
+/// git config or hook, or a project's MCP servers or agent profiles. Names compare as `name_fold.eql` compares them,
+/// because on macOS a name that differs in case, or in a letter APFS reads as an ASCII one, can be the same file.
 fn sensitiveAutoWriteTarget(path: []const u8) bool {
     return gitPrivateTarget(path) or
         pathContainsComponentSequence(path, &.{".gitconfig"}) or
@@ -982,7 +983,7 @@ fn sensitiveAutoWriteTarget(path: []const u8) bool {
         pathContainsComponentSequence(path, &.{ ".config", "fish" }) or
         pathContainsComponentSequence(path, &.{ ".fx", "mcp.json" }) or
         pathContainsComponentSequence(path, &.{ ".fx", "agents" }) or
-        std.ascii.eqlIgnoreCase(std.Io.Dir.path.basename(path), ".mcp.json") or
+        name_fold.eql(std.Io.Dir.path.basename(path), ".mcp.json") or
         pathHasShellStartOrExitFileComponent(path);
 }
 
@@ -998,23 +999,19 @@ fn gitPrivateTarget(path: []const u8) bool {
         if (after_bare_name) {
             after_bare_name = false;
             for ([_][]const u8{ "hooks", "config", "config.worktree", "worktrees", "modules" }) |entry| {
-                if (std.ascii.eqlIgnoreCase(component, entry)) inside_git = true;
+                if (name_fold.eql(component, entry)) inside_git = true;
             }
         }
-        if (inside_git and std.ascii.eqlIgnoreCase(component, "hooks")) return true;
-        if (std.ascii.eqlIgnoreCase(component, ".git")) {
+        if (inside_git and name_fold.eql(component, "hooks")) return true;
+        if (name_fold.eql(component, ".git")) {
             inside_git = true;
-        } else if (!inside_git and endsWithIgnoreCase(component, ".git")) {
+        } else if (!inside_git and name_fold.endsWith(component, ".git")) {
             after_bare_name = true;
         }
     }
     if (!inside_git) return false;
     const name = std.Io.Dir.path.basename(path);
-    return std.ascii.eqlIgnoreCase(name, "config") or std.ascii.eqlIgnoreCase(name, "config.worktree");
-}
-
-fn endsWithIgnoreCase(text: []const u8, suffix: []const u8) bool {
-    return text.len >= suffix.len and std.ascii.eqlIgnoreCase(text[text.len - suffix.len ..], suffix);
+    return name_fold.eql(name, "config") or name_fold.eql(name, "config.worktree");
 }
 
 /// Files a login shell runs when it exits: the person's own terminals, and zsh's also after a command fx runs without
@@ -1029,7 +1026,7 @@ fn pathHasShellStartOrExitFileComponent(path: []const u8) bool {
     while (it.next()) |component| {
         if (shell_snapshot.isUserStartupFileName(component)) return true;
         for (shell_exit_file_names) |name| {
-            if (std.ascii.eqlIgnoreCase(component, name)) return true;
+            if (name_fold.eql(component, name)) return true;
         }
     }
     return false;
@@ -1048,11 +1045,11 @@ fn pathContainsComponentSequence(
         while (index < path.len and !std.Io.Dir.path.isSep(path[index])) : (index += 1) {}
         if (start == index) break;
         const component = path[start..index];
-        if (std.ascii.eqlIgnoreCase(component, expected[matched])) {
+        if (name_fold.eql(component, expected[matched])) {
             matched += 1;
             if (matched == expected.len) return true;
         } else {
-            matched = if (std.ascii.eqlIgnoreCase(component, expected[0])) 1 else 0;
+            matched = if (name_fold.eql(component, expected[0])) 1 else 0;
         }
     }
     return false;
@@ -4408,6 +4405,23 @@ fn readIdentityField(bytes: []const u8, cursor: *usize) ?[]const u8 {
     const field = bytes[cursor.* .. cursor.* + len];
     cursor.* += len;
     return field;
+}
+
+/// Whether `state` holds a saved deny for the monitor reminder started with
+/// `arguments_json`, decided as admission decides a saved rule for a call:
+/// out of memory is returned, so the check fails closed, and arguments that
+/// name no key, such as ones too long for a saved rule, have no saved rule.
+pub fn savedReminderDeny(
+    arena: Allocator,
+    state: session_permission_state.State,
+    workspace_root: []const u8,
+    arguments_json: []const u8,
+) Allocator.Error!bool {
+    const key = monitorReminderStateKey(arena, workspace_root, arguments_json) catch |err| switch (err) {
+        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+        else => return false,
+    };
+    return session_permission_state.decide(state, key) == .deny;
 }
 
 /// Builds the exact saved-session rule key for a monitor reminder start call
@@ -12070,7 +12084,20 @@ test "a new file at a sensitive target named in other case goes to the reviewer,
         permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify),
     );
     input.workspace_root = workspace;
-    for ([_][]const u8{ ".git/hooks/pre-commit", ".GIT/hooks/pre-commit", ".GIT/HOOKS/post-merge", ".SSH/authorized_keys", ".ZSHRC", "Library/LaunchAgents/Agent.plist" }) |relative| {
+    for ([_][]const u8{
+        ".git/hooks/pre-commit",
+        ".GIT/hooks/pre-commit",
+        ".GIT/HOOKS/post-merge",
+        ".SSH/authorized_keys",
+        ".ZSHRC",
+        "Library/LaunchAgents/Agent.plist",
+        // Letters a file system reads as the ASCII name: long s, Kelvin sign, sharp s, a ligature, an ignorable.
+        ".z\u{17F}hrc",
+        ".git/hoo\u{212A}s/pre-push",
+        ".\u{DF}h/authorized_keys",
+        ".ssh/con\u{FB01}g",
+        ".ba\u{200C}shrc",
+    }) |relative| {
         const target_path = try std.Io.Dir.path.join(arena, &.{ workspace, relative });
         var out: std.Io.Writer.Allocating = .init(arena);
         try out.writer.writeAll("{\"path\":");
@@ -12083,12 +12110,20 @@ test "a new file at a sensitive target named in other case goes to the reviewer,
             return err;
         };
     }
-    // A plain new file in the workspace still needs no review.
-    const plain = try std.Io.Dir.path.join(arena, &.{ workspace, "notes.md" });
-    const plain_args = try arena.print("{{\"path\":\"{s}\",\"content\":\"test\\n\"}}", .{plain});
-    const before_plain = fake.calls;
-    _ = try requestPermissionOutcome(input, arena, .{ .id = "plain", .name = "write_file", .arguments_json = plain_args }, .auto, &.{});
-    try std.testing.expectEqual(before_plain, fake.calls);
+    // A plain new file in the workspace still needs no review, also with a non-ASCII name.
+    for ([_][]const u8{ "notes.md", "Stra\u{DF}e.md", ".\u{FF53}\u{FF53}h/authorized_keys", ".z\u{FF53}hrc" }) |name| {
+        const plain = try std.Io.Dir.path.join(arena, &.{ workspace, name });
+        var plain_out: std.Io.Writer.Allocating = .init(arena);
+        try plain_out.writer.writeAll("{\"path\":");
+        try std.json.Stringify.value(plain, .{}, &plain_out.writer);
+        try plain_out.writer.writeAll(",\"content\":\"test\\n\"}");
+        const before_plain = fake.calls;
+        _ = try requestPermissionOutcome(input, arena, .{ .id = "plain", .name = "write_file", .arguments_json = plain_out.written() }, .auto, &.{});
+        std.testing.expectEqual(before_plain, fake.calls) catch |err| {
+            std.debug.print("path {s}\n", .{name});
+            return err;
+        };
+    }
 }
 
 test "in auto mode a change to a startup, git config, MCP config, or agent guidance file goes to the reviewer, and other new files outside the workspace still do not" {
@@ -12146,6 +12181,18 @@ test "in auto mode a change to a startup, git config, MCP config, or agent guida
         .{ .root = workspace, .relative = "mirror.git/config", .reviewed = true },
         .{ .root = workspace, .relative = "mirror.git/worktrees/side/config.worktree", .reviewed = true },
         .{ .root = workspace, .relative = "mirror.git/modules/sub/hooks/post-checkout", .reviewed = true },
+        // The same places named with letters a file system reads as their ASCII names (`name_fold.zig`).
+        .{ .root = home, .relative = ".z\u{17F}henv", .reviewed = true },
+        .{ .root = home, .relative = ".zlog\u{200C}out", .reviewed = true },
+        .{ .root = home, .relative = ".config/fi\u{17F}h/functions/ls.fish", .reviewed = true },
+        .{ .root = workspace, .relative = ".mcp.j\u{17F}on", .reviewed = true },
+        .{ .root = workspace, .relative = ".g\u{200C}it/modules/sub/hoo\u{212A}s/pre-commit", .reviewed = true },
+        .{ .root = workspace, .relative = "mirror.gi\u{200C}t/hooks/post-update", .reviewed = true },
+        .{ .root = workspace, .relative = "mirror.git/con\u{FB01}g", .reviewed = true },
+        .{ .root = home, .relative = ".fx/AGENT\u{17F}.md", .reviewed = true },
+        .{ .root = home, .relative = ".fx/\u{17F}kills/release/SKILL.md", .reviewed = true },
+        .{ .root = home, .relative = ".f\u{200C}x/skills/release/SKILL.md", .reviewed = true },
+        .{ .root = home, .relative = "\u{F029}fx/AGENTS.md", .reviewed = true },
         // Project MCP servers and agent profiles, which fx starts or follows in a later run.
         .{ .root = workspace, .relative = ".mcp.json", .reviewed = true },
         .{ .root = workspace, .relative = ".fx/mcp.json", .reviewed = true },

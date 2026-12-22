@@ -815,7 +815,7 @@ describe("a run that goes somewhere other than the request says why (D2, D3, D7)
           action: "run",
           command: "sleep 2; echo done",
           runner: "remote",
-          yield_time_ms: 200,
+          yield_time_ms: 0,
         }),
         (body: string) =>
           fakeGatewayToolCall("call-2", "shell", {
@@ -4348,7 +4348,7 @@ describe("a placed run's result through the host: the runner's lines pass throug
   test("a placed background run that times out gives N7 once, in the notice of the call that reports its end", async () => {
     await withSandboxFixture(
       [
-        fakeGatewayToolCall("call-1", "shell", { command: "sleep 30", runner: "remote", timeout_ms: 5000, yield_time_ms: 300 }),
+        fakeGatewayToolCall("call-1", "shell", { command: "sleep 30", runner: "remote", timeout_ms: 5000, yield_time_ms: 0 }),
         (body: string) =>
           fakeGatewayToolCall("call-2", "shell", { request: { action: "interact", session_id: lastSessionId(body), yield_time_ms: 8000 } }),
         (body: string) =>
@@ -4370,7 +4370,7 @@ describe("a placed run's result through the host: the runner's lines pass throug
   test("a force stop of a placed background run gives N6 once, and a second force stop gives none", async () => {
     await withSandboxFixture(
       [
-        fakeGatewayToolCall("call-1", "shell", { command: "sleep 30", runner: "remote", yield_time_ms: 300 }),
+        fakeGatewayToolCall("call-1", "shell", { command: "sleep 30", runner: "remote", yield_time_ms: 0 }),
         (body: string) =>
           fakeGatewayToolCall("call-2", "shell", { request: { action: "stop", session_id: lastSessionId(body), force: true } }),
         (body: string) =>
@@ -4387,10 +4387,10 @@ describe("a placed run's result through the host: the runner's lines pass throug
   test("a local background run gets neither N7 nor N6: its own timeout and force stop print no host line", async () => {
     await withSandboxFixture(
       [
-        fakeGatewayToolCall("call-1", "shell", { command: "sleep 30", timeout_ms: 1500, yield_time_ms: 300 }),
+        fakeGatewayToolCall("call-1", "shell", { command: "sleep 30", timeout_ms: 1500, yield_time_ms: 0 }),
         (body: string) =>
           fakeGatewayToolCall("call-2", "shell", { request: { action: "interact", session_id: lastSessionId(body), yield_time_ms: 8000 } }),
-        fakeGatewayToolCall("call-3", "shell", { command: "sleep 30", yield_time_ms: 300 }),
+        fakeGatewayToolCall("call-3", "shell", { command: "sleep 30", yield_time_ms: 0 }),
         (body: string) =>
           fakeGatewayToolCall("call-4", "shell", { request: { action: "stop", session_id: lastSessionId(body), force: true } }),
         fakeGatewayFinalText("done\n"),

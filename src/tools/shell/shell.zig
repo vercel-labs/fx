@@ -901,7 +901,13 @@ pub fn call(
     const owned = erased.as(OwnedInput);
     const input = owned.value;
     return switch (input.action) {
-        .run => callRun(ctx, runInputFor(ctx, input), owned.runner),
+        .run => blk: {
+            const run_input = runInputFor(ctx, input);
+            if (!input.tty and input.yield_time_ms > 0 and input.yield_time_ms < managed_contract.min_captured_run_yield_time_ms) {
+                debug_trace.logf("shell", "shell run yield floored requested_ms={d} effective_ms={d} trailing={}", .{ input.yield_time_ms, run_input.yield_time_ms, ctx.has_trailing_ready_call });
+            }
+            break :blk callRun(ctx, run_input, owned.runner);
+        },
         .interact => callInteract(ctx, input),
         .stop => callStop(ctx, input),
     };
@@ -1310,9 +1316,16 @@ fn runYieldTimeFor(role: terminal_contracts.TransportRole, requested_ms: u32) u3
     };
 }
 
+/// Applies the solo captured non-TTY `run` yield floor (`yield_time_ms > 0`)
+/// and transport ceiling. Leaves `yield_time_ms == 0`, TTY runs, and calls
+/// followed by another ready call in the same batch at their requested wait.
 fn runInputFor(ctx: tool_dispatch.DispatchContext, input: Input) Input {
     var result = input;
-    result.yield_time_ms = runYieldTimeFor(ctx.terminal_transport_role, input.yield_time_ms);
+    const requested_ms = if (!input.tty and input.yield_time_ms > 0 and !ctx.has_trailing_ready_call)
+        @max(input.yield_time_ms, managed_contract.min_captured_run_yield_time_ms)
+    else
+        input.yield_time_ms;
+    result.yield_time_ms = runYieldTimeFor(ctx.terminal_transport_role, requested_ms);
     return result;
 }
 
@@ -4832,6 +4845,54 @@ test "a run keeps the 30 s wait on fx acp and the longer wait elsewhere" {
     try std.testing.expectEqual(@as(u32, 300_000), runYieldTimeFor(.interactive, 300_000));
 }
 
+test "runInputFor applies the 10 s floor only to solo waiting captured runs" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct {
+        role: terminal_contracts.TransportRole = .interactive,
+        tty: bool = false,
+        has_trailing_ready_call: bool = false,
+        requested_ms: u32,
+        expected_ms: u32,
+    }{
+        .{ .requested_ms = 1_000, .expected_ms = 10_000 },
+        .{ .role = .headless, .requested_ms = 1_000, .expected_ms = 10_000 },
+        .{ .requested_ms = 0, .expected_ms = 0 },
+        .{ .requested_ms = 10_000, .expected_ms = 10_000 },
+        .{ .requested_ms = 15_000, .expected_ms = 15_000 },
+        .{ .tty = true, .requested_ms = 1_000, .expected_ms = 1_000 },
+        .{ .has_trailing_ready_call = true, .requested_ms = 1_000, .expected_ms = 1_000 },
+        .{ .role = .acp, .requested_ms = 60_000, .expected_ms = 30_000 },
+        .{ .role = .acp, .has_trailing_ready_call = true, .requested_ms = 60_000, .expected_ms = 30_000 },
+        .{ .role = .acp, .requested_ms = 1_000, .expected_ms = 10_000 },
+        .{ .role = .acp, .requested_ms = 0, .expected_ms = 0 },
+        .{ .role = .acp, .tty = true, .requested_ms = 1_000, .expected_ms = 1_000 },
+        .{ .role = .acp, .has_trailing_ready_call = true, .requested_ms = 1_000, .expected_ms = 1_000 },
+    };
+    for (cases) |case| {
+        var flag = std.atomic.Value(bool).init(false);
+        const ctx: tool_dispatch.DispatchContext = .{
+            .allocator = alloc,
+            .terminal_transport_role = case.role,
+            .has_trailing_ready_call = case.has_trailing_ready_call,
+            .tool_yield_flag = &flag,
+        };
+        const out = runInputFor(ctx, .{
+            .action = .run,
+            .command = "true",
+            .tty = case.tty,
+            .yield_time_ms = case.requested_ms,
+            .timeout_ms = 2_000,
+        });
+        try std.testing.expectEqual(case.expected_ms, out.yield_time_ms);
+        try std.testing.expectEqual(@as(?u64, 2_000), out.timeout_ms);
+        if (case.requested_ms == 0) {
+            try std.testing.expect(withoutSteeringYield(ctx, out.yield_time_ms).tool_yield_flag == null);
+        } else {
+            try std.testing.expect(withoutSteeringYield(ctx, out.yield_time_ms).tool_yield_flag == &flag);
+        }
+    }
+}
+
 test "shell decoder rejects removed handoff and legacy actions" {
     const alloc = std.testing.allocator;
     const ctx = tool_dispatch.DispatchContext{ .allocator = alloc };
@@ -5809,6 +5870,7 @@ const SteeringCancelTest = struct {
     environment_arena: std.heap.ArenaAllocator,
     environment: command_environment.Environment,
     yield_flag: std.atomic.Value(bool),
+    has_trailing_ready_call: bool = false,
 
     const Started = struct { id: []u8, notice: bool, yielded: bool };
 
@@ -5878,6 +5940,7 @@ const SteeringCancelTest = struct {
             .execution_authority = .{ .run_command = authority },
             .max_command_output_bytes = 4096,
             .tool_yield_flag = &self.yield_flag,
+            .has_trailing_ready_call = self.has_trailing_ready_call,
             .yielded_for_steering_sink = &yielded,
             .output_chunk_lifecycle_id = .{ .turn_id = turn_id, .call_id = "steered-call" },
         }, registry, .{ .id = "steered-call", .name = "shell", .arguments_json = arguments });
@@ -5936,7 +5999,9 @@ test "subagent turn cancel stops timeout-yielded commands of that turn and keeps
     var t: SteeringCancelTest = undefined;
     try t.init(alloc);
     defer t.deinit();
+    // Bypass the 10 s solo-run floor so the 20 ms timed yields finish promptly.
     t.yield_flag.store(false, .seq_cst);
+    t.has_trailing_ready_call = true;
 
     // Turn 1: one timeout-yielded command (yield_time_ms=20).
     const earlier = try t.startCommand("sleep 30", 20, 1);
@@ -6006,7 +6071,9 @@ test "shell reports steering yield on run and interact waits, not zero-yield or 
     try std.testing.expect(steered_poll.yielded);
 
     // 4. Normal yield_time_ms timeout without steering reports yielded = false.
+    // Bypass the 10 s solo-run floor so the 20 ms timed yield finishes promptly.
     t.yield_flag.store(false, .seq_cst);
+    t.has_trailing_ready_call = true;
     const normal_run = try t.startCommand("sleep 30", 20, 1);
     defer alloc.free(normal_run.id);
     try std.testing.expect(!normal_run.notice);

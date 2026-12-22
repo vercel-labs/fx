@@ -7098,7 +7098,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     let lost = "";
     let callsInTurn = -1;
     const activeGateway = startFakeGateway([
-      fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 1000 }),
+      fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 0 }),
       async () => {
         // The run call has returned, so no shell call follows the command
         // while its calls run, and the model never interacts.
@@ -7256,7 +7256,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
         return fakeGatewayFinalText("BRIDGE_CHILD_DONE");
       }
       if (body.includes("BRIDGE_CHILD_TASK")) {
-        return fakeGatewayToolCall("child_run", "shell", { action: "run", command: childCommand, yield_time_ms: 1000 });
+        return fakeGatewayToolCall("child_run", "shell", { action: "run", command: childCommand, yield_time_ms: 0 });
       }
       if (body.includes("BRIDGE_PARENT_TASK")) {
         return fakeGatewayToolCall("create_bridge_child", "subagent", {
@@ -7314,7 +7314,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
         return fakeGatewayFinalText("BRIDGE_CHILD_FIRST_DONE");
       }
       if (body.includes("BRIDGE_CHILD_FIRST_TURN")) {
-        return fakeGatewayToolCall("child_run", "shell", { action: "run", command: childCommand, yield_time_ms: 1000 });
+        return fakeGatewayToolCall("child_run", "shell", { action: "run", command: childCommand, yield_time_ms: 0 });
       }
       return fakeGatewayFinalText("unexpected bridge subagent request");
     }, {
@@ -7369,7 +7369,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
         return fakeGatewayFinalText("BRIDGE_CHILD_DONE");
       }
       if (body.includes("BRIDGE_CHILD_TASK")) {
-        return fakeGatewayToolCall("child_run", "shell", { action: "run", command: childCommand, yield_time_ms: 1000 });
+        return fakeGatewayToolCall("child_run", "shell", { action: "run", command: childCommand, yield_time_ms: 0 });
       }
       if (body.includes("BRIDGE_PARENT_TASK")) {
         return fakeGatewayToolCall("create_bridge_child", "subagent", {
@@ -7653,7 +7653,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     let waitedForRoom = false;
     let letGo = false;
     const activeGateway = startFakeGateway([
-      fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 1000 }),
+      fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 0 }),
       async () => {
         await waitUntil(() => startedCalls(root) >= 16, 30_000);
         writeFileSync(join(root.workspace, "start"), "");
@@ -8751,7 +8751,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     const again = twice ? `; ${call} > out2.txt 2> err2.txt; echo $? > call2.code` : "";
     const command = `while [ ! -f go ]; do sleep 0.1; done; ${call} > out.txt 2> err.txt; echo $? > call.code${again}`;
     const activeGateway = startFakeGateway([
-      fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 1000 }),
+      fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 0 }),
       fakeGatewayFinalText(finalText),
     ], {
       models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
@@ -8893,7 +8893,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       // command then writes its exit code.
       const command = `"${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"hello"}' > out.txt 2> err.txt; echo "after code=$?" > after.txt`;
       const activeGateway = startFakeGateway([
-        fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 1000 }),
+        fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 0 }),
         // The model's next step is still under way when the person presses Esc.
         async () => {
           await waitUntil(() => existsSync(escSentPath), 20_000);
@@ -8945,7 +8945,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       let interactResultText = "";
       let goWritten = false;
       const activeGateway = startFakeGateway([
-        fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 1000 }),
+        fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 0 }),
         (body: string) => {
           runResultText = toolResultText(body, "run_call");
           const runResult = JSON.parse(runResultText);
