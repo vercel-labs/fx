@@ -5179,11 +5179,11 @@ test "automatic compaction keeps the newest turns unchanged" {
 }
 
 test "a large fixed part of the request leaves less room for the kept turns" {
-    // The system prompt, about 80,800 tokens, fills most of the compaction
-    // point, 95,846, past what the compacted text's room can give up: the
-    // kept turns get about 3,000 tokens, room for the newest turn of about
-    // 2,000 but not for two.
-    try std.testing.expectEqual(@as(usize, 2), try compactBehindSystemPrompt(323_000));
+    // The system prompt, about 98,100 tokens, fills most of the room
+    // before compaction is due again (about 115,500), past what the
+    // compacted text's room can give up: the kept turns get about 2,900
+    // tokens, room for the newest turn of about 2,000 but not for two.
+    try std.testing.expectEqual(@as(usize, 2), try compactBehindSystemPrompt(392_000));
 }
 
 test "compaction remeasures its rebuilt continuation after calibrated preflight" {

@@ -111,11 +111,23 @@ pub const Size = struct {
         return self.estimate(@max(after -| fixed, after / 4));
     }
 
-    /// The size the request right after compaction stays below: the
-    /// compaction point, and after an overflow the rejected request too, so
-    /// the conversation does not compact again at once.
+    /// The request size at which automatic compaction is due (`due`): the
+    /// conversation fills `compact_at_tokens`' share of the room the fixed
+    /// part leaves. Without a measured fixed part, `compact_at_tokens`.
+    fn duePoint(self: Size) ?usize {
+        const at = self.compact_at_tokens orelse return null;
+        const usable = self.usable_tokens orelse return at;
+        const fixed = self.fixed_tokens orelse return at;
+        if (fixed >= usable) return at;
+        const share = (@as(u128, at) * (usable - fixed) + usable - 1) / usable;
+        return std.math.cast(usize, fixed + share) orelse std.math.maxInt(usize);
+    }
+
+    /// The size the request right after compaction stays below: the point
+    /// where compaction is due, and after an overflow the rejected request
+    /// too, so the conversation does not compact again at once.
     fn afterLimit(self: Size) usize {
-        var limit = self.compact_at_tokens orelse self.request_tokens orelse return std.math.maxInt(usize);
+        var limit = self.duePoint() orelse self.request_tokens orelse return std.math.maxInt(usize);
         if (self.overflow) if (self.request_tokens) |rejected| {
             limit = @min(limit, rejected);
         };
@@ -139,8 +151,11 @@ pub const Size = struct {
 
     /// Estimated tokens the turns kept unchanged may use: what `afterLimit`
     /// leaves after the fixed part and the compacted text's room, so the
-    /// request after compaction stays below it.
+    /// request after compaction stays below it. After an overflow fx's
+    /// estimate ran low by an unknown amount, so they get only the room after
+    /// compaction (`conversationTokens`), as the newest step does.
     fn keptTokens(self: Size) usize {
+        if (self.overflow) return self.conversationTokens();
         const limit = self.afterLimit();
         if (limit == std.math.maxInt(usize)) return limit;
         const fixed = self.fixed_tokens orelse limit / 8;
@@ -154,12 +169,9 @@ pub const Size = struct {
     /// at every turn once the instructions and tools fill most of the room.
     /// Without a measured fixed part, the whole request counts.
     pub fn due(self: Size) bool {
-        const at = self.compact_at_tokens orelse return false;
+        const point = self.duePoint() orelse return false;
         const request = self.request_tokens orelse return false;
-        const usable = self.usable_tokens orelse return request >= at;
-        const fixed = self.fixed_tokens orelse return request >= at;
-        if (fixed >= usable) return request >= at;
-        return @as(u128, request -| fixed) * usable >= @as(u128, at) * (usable - fixed);
+        return request >= point;
     }
 
     /// Compaction must free room: without it the request cannot be sent.
@@ -743,21 +755,29 @@ test "automatic compaction starts when the conversation fills the set share of t
 }
 
 test "the compacted text may use half the compaction point less the fixed part, and the kept turns the rest" {
+    // Compaction is due at 10,000 + 80% of the 115,000 the fixed part leaves:
+    // 102,000.
     const size: Size = .{ .compact_at_tokens = 100_000, .usable_tokens = 125_000, .fixed_tokens = 10_000 };
-    try testing.expectEqual(@as(usize, 40_000), size.compactedTokens());
-    try testing.expectEqual(@as(usize, 50_000), size.keptTokens());
+    try testing.expectEqual(@as(usize, 41_000), size.compactedTokens());
+    try testing.expectEqual(@as(usize, 51_000), size.keptTokens());
     // A fixed part that fills the half leaves the compacted text a quarter of
-    // it, and the kept turns what the compaction point still leaves.
+    // it, and the kept turns what the due point still leaves (due at
+    // 112,000).
     const crowded: Size = .{ .compact_at_tokens = 100_000, .usable_tokens = 125_000, .fixed_tokens = 60_000 };
-    try testing.expectEqual(@as(usize, 12_500), crowded.compactedTokens());
-    try testing.expectEqual(@as(usize, 27_500), crowded.keptTokens());
-    // A fixed part past the compaction point leaves the kept turns nothing.
+    try testing.expectEqual(@as(usize, 14_000), crowded.compactedTokens());
+    try testing.expectEqual(@as(usize, 38_000), crowded.keptTokens());
+    // A fixed part as large as the compaction point still leaves the
+    // conversation its share before compaction is due (at 120,000).
     const full: Size = .{ .compact_at_tokens = 100_000, .usable_tokens = 125_000, .fixed_tokens = 100_000 };
-    try testing.expectEqual(@as(usize, 0), full.keptTokens());
-    // After an overflow, the rejected request bounds them too.
+    try testing.expectEqual(@as(usize, 5_000), full.keptTokens());
+    // After an overflow the rejected request bounds the compacted text, and
+    // the kept turns get only the room after compaction: fx's estimate ran
+    // low, so 20% of the 60,000 rejected, less the fixed part, at least a
+    // quarter of it.
     const rejected: Size = .{ .compact_at_tokens = 100_000, .usable_tokens = 125_000, .fixed_tokens = 10_000, .request_tokens = 60_000, .overflow = true };
     try testing.expectEqual(@as(usize, 20_000), rejected.compactedTokens());
-    try testing.expectEqual(@as(usize, 30_000), rejected.keptTokens());
+    try testing.expectEqual(@as(usize, 3_000), rejected.keptTokens());
+    try testing.expectEqual(rejected.conversationTokens(), rejected.keptTokens());
     const unknown: Size = .{ .compact_at_tokens = null, .usable_tokens = null };
     try testing.expectEqual(std.math.maxInt(usize), unknown.compactedTokens());
     try testing.expectEqual(std.math.maxInt(usize), unknown.keptTokens());
@@ -792,7 +812,7 @@ test "the room after compaction is a fifth of the usable input, less the fixed p
     // The kept turns get what the compaction point leaves after the fixed
     // part and the compacted text's room.
     try testing.expectEqual(large.keptTokens(), window.kept_tokens);
-    try testing.expectEqual(@as(usize, 400_000), window.kept_tokens);
+    try testing.expectEqual(@as(usize, 401_200), window.kept_tokens);
     try testing.expect(window.kept_used > 0 and window.kept_used <= window.kept_tokens);
 }
 
@@ -909,13 +929,13 @@ const long_turn_size: Size = .{
     .correction = .{ .estimated = 53_494, .measured = 66_650 },
 };
 
-/// The same model with instructions and tools filling 56,000 tokens: the
+/// The same model with instructions and tools filling 68,000 tokens: the
 /// kept turns get about 2,200 tokens, less than the room after compaction,
 /// about 3,400.
 const crowded_turn_size: Size = .{
     .compact_at_tokens = 67_200,
     .usable_tokens = 84_000,
-    .fixed_tokens = 56_000,
+    .fixed_tokens = 68_000,
     .request_tokens = 71_197,
     .correction = .{ .estimated = 53_494, .measured = 66_650 },
 };
@@ -1072,6 +1092,29 @@ test "when the 4 latest turns do not fit, the oldest of them is compacted first"
     try testing.expectEqual(@as(usize, 3), window.kept.len);
     // A turn is kept whole or not at all, never from a step inside it.
     try testing.expectEqual(@as(usize, 0), window.cut.tool_steps);
+}
+
+test "a fixed part past the compaction share still leaves the kept turns the room before compaction is due again" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Compacting at 10% of 36,800 usable tokens, with instructions and tools
+    // of 4,659: compaction is due again once the conversation fills 10% of
+    // the 32,141 they leave.
+    const crowded: Size = .{ .compact_at_tokens = 3_680, .usable_tokens = 36_800, .fixed_tokens = 4_659, .request_tokens = 9_959 };
+    const limit = crowded.afterLimit();
+    var at_limit = crowded;
+    at_limit.request_tokens = limit;
+    try testing.expect(at_limit.due());
+    at_limit.request_tokens = limit - 1;
+    try testing.expect(!at_limit.due());
+    try testing.expect(crowded.keptTokens() > 2_000);
+    var history: [5]HistoryTurn = undefined;
+    for (&history) |*turn| turn.* = .{ .assistant = .{ .user = .{ .text = @constCast("TURN: continue") }, .assistant = @constCast("Done.") } };
+    const active: types.AssistantHistoryTurn = .{ .user = .{ .text = @constCast("TURN: continue") }, .assistant = @constCast("") };
+    const window = (try choose(arena, &history, active, crowded, selection, .{})).?;
+    // The small latest turns stay: three finished and the turn in progress.
+    try testing.expectEqual(@as(usize, 4), window.kept.len);
 }
 
 test "nothing is compacted unless it is due or required" {
