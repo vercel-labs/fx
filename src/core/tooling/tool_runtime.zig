@@ -251,7 +251,7 @@ pub const Context = struct {
     command_timeout_started_ms: ?i64 = null,
     command_replay_capture: ?*command_replay_store.Capture = null,
     command_replay_unavailable: bool = false,
-    has_trailing_shell_run: bool = false,
+    has_trailing_ready_call: bool = false,
     tracker: ?*change_tracker.ChangeTracker = null,
     mcp_ctx: ?*anyopaque = null,
     mcp_has_tool: ?tool_mcp_runtime.HasToolFn = null,
@@ -556,7 +556,7 @@ pub fn executeToolCallAuthorized(
     execution_ctx.command_timeout_started_ms = request.command_timeout_started_ms;
     execution_ctx.command_replay_capture = request.command_replay_capture;
     execution_ctx.command_replay_unavailable = request.command_replay_unavailable;
-    execution_ctx.has_trailing_shell_run = request.has_trailing_shell_run;
+    execution_ctx.has_trailing_ready_call = request.has_trailing_ready_call;
 
     const started_at_ms = io_mod.milliTimestamp();
     // The trace lists the call while it runs; its tool record comes when it
@@ -2598,7 +2598,7 @@ fn typedDispatchContext(ctx: Context, arena: Allocator) tool_dispatch.DispatchCo
         .lifecycle_allocator = ctx.session_allocator,
         .cancel_flag = runtimeCancelFlag(ctx),
         .tool_yield_flag = &ctx.worker.tool_yield_requested,
-        .has_trailing_shell_run = ctx.has_trailing_shell_run,
+        .has_trailing_ready_call = ctx.has_trailing_ready_call,
         .output_chunk_lifecycle_id = ctx.output_chunk_lifecycle_id,
         .output_chunk_ctx = ctx.output_chunk_ctx,
         .on_output_chunk = ctx.on_output_chunk,
@@ -7240,16 +7240,16 @@ test "a main call with no saved session still has a session key, so its declines
     try std.testing.expect(main_call.session_key != null);
 }
 
-test "typedDispatchContext forwards has_trailing_shell_run" {
+test "typedDispatchContext forwards has_trailing_ready_call" {
     var rt = TestRuntime{};
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    try std.testing.expect(!typedDispatchContext(rt.context(), arena).has_trailing_shell_run);
+    try std.testing.expect(!typedDispatchContext(rt.context(), arena).has_trailing_ready_call);
     var ctx = rt.context();
-    ctx.has_trailing_shell_run = true;
-    try std.testing.expect(typedDispatchContext(ctx, arena).has_trailing_shell_run);
+    ctx.has_trailing_ready_call = true;
+    try std.testing.expect(typedDispatchContext(ctx, arena).has_trailing_ready_call);
 }
 
 test "typedDispatchContext copies the remote setup values: the flag, the session key and the active turn" {

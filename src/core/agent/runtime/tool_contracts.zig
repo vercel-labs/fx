@@ -212,9 +212,9 @@ pub const ToolExecutionRequest = struct {
     /// call's trace rows link to that reply's `network_call`; 0 when unknown.
     trace_turn_id: u64 = 0,
     trace_step_id: u64 = 0,
-    /// True when a later ready call in the same assistant batch is a `shell`
-    /// run, letting `shell` skip its solo-run yield floor.
-    has_trailing_shell_run: bool = false,
+    /// True when a later ready call in the same assistant batch is still slated
+    /// to execute, letting `shell` skip its solo-run yield floor.
+    has_trailing_ready_call: bool = false,
 };
 
 pub const DiffEntryPayload = diff.DiffEntryPayload;

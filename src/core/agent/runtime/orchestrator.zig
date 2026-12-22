@@ -3083,108 +3083,91 @@ test "shell write retains one internal finalization lease safety edge" {
     )) == null);
 }
 
-fn isShellRunCall(
-    scratch: *std.heap.ArenaAllocator,
-    registry: tool_dispatch.Registry,
-    call: ToolCall,
-) Allocator.Error!bool {
-    if (!std.mem.eql(u8, call.name, "shell")) return false;
-    const tool = registry.lookup(call.name) orelse return false;
-    if (tool.executor_kind != .terminal and tool.executor_kind != .run_command) return false;
-    _ = scratch.reset(.retain_capacity);
-    const outer = tool_args.parseToolArgsObject(scratch.allocator(), call.arguments_json) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return false,
-    };
-    const args = (try tool_args.unwrapRequest(scratch.allocator(), outer)) orelse return false;
-    return tool_args.shellActionIsRun(args);
-}
-
-/// Whether `current_call` is a `shell` run (`tool_args.shellActionIsRun`)
-/// followed by another ready `shell` run in the same assistant batch, so
-/// multi-shell batches keep short yields.
-fn hasTrailingShellRun(
-    alloc: Allocator,
-    registry: tool_dispatch.Registry,
-    current_call: ToolCall,
+/// Whether another ready call later in the same assistant batch is still slated
+/// to execute (excluding pre-classified terminal failures and context-deferred
+/// calls), so a preceding `shell` run does not stall it behind its solo floor.
+/// `null` preparation slots remain eligible because `deps.context_enabled == false`
+/// leaves slots unpopulated.
+fn hasTrailingReadyCall(
     prepared_calls: []const PreparedToolCall,
-    toolbox_subjects: []const ?ToolCall,
+    preparations: []const ?tool_preparation.Result,
+    context_deferred_calls: []const bool,
     current_index: usize,
-) Allocator.Error!bool {
+) bool {
+    std.debug.assert(preparations.len == prepared_calls.len);
+    std.debug.assert(context_deferred_calls.len == prepared_calls.len);
     if (current_index + 1 >= prepared_calls.len) return false;
-    var scratch = std.heap.ArenaAllocator.init(alloc);
-    defer scratch.deinit();
-    if (!try isShellRunCall(&scratch, registry, current_call)) return false;
-    for (prepared_calls[current_index + 1 ..], toolbox_subjects[current_index + 1 ..]) |prepared, subject| {
-        if (prepared != .ready) continue;
-        const call = subject orelse prepared.ready;
-        if (try isShellRunCall(&scratch, registry, call)) return true;
+    const start = current_index + 1;
+    for (
+        prepared_calls[start..],
+        preparations[start..],
+        context_deferred_calls[start..],
+    ) |prepared, maybe_preparation, context_deferred| {
+        const ready_call = switch (prepared) {
+            .ready => |call| call,
+            .blocked, .provider_executed => continue,
+        };
+        if (ready_call.provenance == .provider_executed) continue;
+        if (context_deferred) continue;
+        if (maybe_preparation) |preparation| {
+            if (preparation == .terminal) continue;
+        }
+        return true;
     }
     return false;
 }
 
-test "hasTrailingShellRun detects later ready shell runs in the batch" {
-    const alloc = std.testing.allocator;
-    const shell_tool = tool_dispatch.Tool{
-        .name = "shell",
-        .description = "shell",
-        .model_schema = .{ .name = "shell", .description = "shell" },
-        .executor_kind = .terminal,
-        .decode = undefined,
-        .call = undefined,
-        .reads_only_fn = undefined,
-        .irreversible_fn = undefined,
-    };
-    var host_shell = shell_tool;
-    host_shell.executor_kind = .host;
-    var run_command_shell = shell_tool;
-    run_command_shell.executor_kind = .run_command;
-    const registry = tool_dispatch.Registry{ .tools = &.{shell_tool} };
-    const host_registry = tool_dispatch.Registry{ .tools = &.{host_shell} };
-    const run_command_registry = tool_dispatch.Registry{ .tools = &.{run_command_shell} };
-
+test "hasTrailingReadyCall detects later executable ready calls in the batch" {
     const run_a: ToolCall = .{ .id = "a", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 5\",\"yield_time_ms\":1000}" };
     const run_b: ToolCall = .{ .id = "b", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 5\",\"yield_time_ms\":1000}" };
     const interact: ToolCall = .{ .id = "i", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-1\"}" };
     const stop: ToolCall = .{ .id = "s", .name = "shell", .arguments_json = "{\"action\":\"stop\",\"session_id\":\"shell-1\"}" };
     const read: ToolCall = .{ .id = "r", .name = "read_file", .arguments_json = "{\"path\":\"a.zig\"}" };
-    const wrapped: ToolCall = .{ .id = "w", .name = "shell", .arguments_json = "{\"request\":{\"action\":\"run\",\"command\":\"ls\"}}" };
-    const inferred: ToolCall = .{ .id = "n", .name = "shell", .arguments_json = "{\"command\":\"ls\"}" };
-    const malformed: ToolCall = .{ .id = "m", .name = "shell", .arguments_json = "{not-json" };
-    const toolbox_call: ToolCall = .{ .id = "t", .name = "toolbox", .arguments_json = "{\"run\":\"shell\",\"arguments\":{\"action\":\"run\",\"command\":\"ls\"}}" };
-    const none2 = [_]?ToolCall{ null, null };
-    const none3 = [_]?ToolCall{ null, null, null };
+    const invalid_run: ToolCall = .{ .id = "m", .name = "shell", .arguments_json = "{\"action\":\"run\"}" };
+    const provider_ready: ToolCall = .{ .id = "p", .name = "web_search", .arguments_json = "{}", .provenance = .provider_executed };
 
-    // Single and trailing shell runs.
-    try std.testing.expect(!try hasTrailingShellRun(alloc, registry, run_a, &.{.{ .ready = run_a }}, &.{null}, 0));
+    const none1 = [_]?tool_preparation.Result{null};
+    const none2 = [_]?tool_preparation.Result{ null, null };
+    const none3 = [_]?tool_preparation.Result{ null, null, null };
+    const candidate: ?tool_preparation.Result = .{ .candidate = .{ .kind = .registered } };
+    const terminal_validation: ?tool_preparation.Result = .{ .terminal = .{ .kind = .validation_failure } };
+    const terminal_unsupported: ?tool_preparation.Result = .{ .terminal = .{ .kind = .unsupported } };
+    const no_defer1 = [_]bool{false};
+    const no_defer2 = [_]bool{ false, false };
+    const no_defer3 = [_]bool{ false, false, false };
+    const defer_second = [_]bool{ false, true };
+    const defer_middle = [_]bool{ false, true, false };
+
+    // Single call and pair boundaries (null preparations remain eligible when context is disabled).
+    try std.testing.expect(!hasTrailingReadyCall(&.{.{ .ready = run_a }}, &none1, &no_defer1, 0));
     const pair = [_]PreparedToolCall{ .{ .ready = run_a }, .{ .ready = run_b } };
-    try std.testing.expect(try hasTrailingShellRun(alloc, registry, run_a, &pair, &none2, 0));
-    try std.testing.expect(try hasTrailingShellRun(alloc, run_command_registry, run_a, &pair, &none2, 0));
-    try std.testing.expect(!try hasTrailingShellRun(alloc, registry, run_b, &pair, &none2, 1));
-    try std.testing.expect(!try hasTrailingShellRun(alloc, host_registry, run_a, &pair, &none2, 0));
+    try std.testing.expect(hasTrailingReadyCall(&pair, &none2, &no_defer2, 0));
+    try std.testing.expect(!hasTrailingReadyCall(&pair, &none2, &no_defer2, 1));
+    try std.testing.expect(hasTrailingReadyCall(&pair, &.{ candidate, candidate }, &no_defer2, 0));
+    try std.testing.expect(!hasTrailingReadyCall(&pair, &.{ candidate, candidate }, &no_defer2, 1));
 
-    // Non-run current calls skip scanning trailing runs.
-    try std.testing.expect(!try hasTrailingShellRun(alloc, registry, interact, &.{ .{ .ready = interact }, .{ .ready = run_b } }, &none2, 0));
-    try std.testing.expect(!try hasTrailingShellRun(alloc, registry, stop, &.{ .{ .ready = stop }, .{ .ready = run_b } }, &none2, 0));
-    try std.testing.expect(!try hasTrailingShellRun(alloc, registry, read, &.{ .{ .ready = read }, .{ .ready = run_b } }, &none2, 0));
-    try std.testing.expect(!try hasTrailingShellRun(alloc, registry, malformed, &.{ .{ .ready = malformed }, .{ .ready = run_b } }, &none2, 0));
-    try std.testing.expect(try hasTrailingShellRun(alloc, registry, wrapped, &.{ .{ .ready = wrapped }, .{ .ready = run_b } }, &none2, 0));
-    try std.testing.expect(try hasTrailingShellRun(alloc, registry, inferred, &.{ .{ .ready = inferred }, .{ .ready = run_b } }, &none2, 0));
+    // Any later executable ready call counts, not only another shell run.
+    try std.testing.expect(hasTrailingReadyCall(&.{ .{ .ready = run_a }, .{ .ready = interact } }, &none2, &no_defer2, 0));
+    try std.testing.expect(hasTrailingReadyCall(&.{ .{ .ready = run_a }, .{ .ready = stop } }, &none2, &no_defer2, 0));
+    try std.testing.expect(hasTrailingReadyCall(&.{ .{ .ready = run_a }, .{ .ready = read } }, &none2, &no_defer2, 0));
+    try std.testing.expect(hasTrailingReadyCall(&.{ .{ .ready = read }, .{ .ready = run_b } }, &none2, &no_defer2, 0));
+    try std.testing.expect(!hasTrailingReadyCall(&.{ .{ .ready = read }, .{ .ready = run_b } }, &none2, &no_defer2, 1));
 
-    // Non-run trailing calls do not suppress the floor; a run past them does.
-    try std.testing.expect(!try hasTrailingShellRun(alloc, registry, run_a, &.{ .{ .ready = run_a }, .{ .ready = interact } }, &none2, 0));
-    try std.testing.expect(!try hasTrailingShellRun(alloc, registry, run_a, &.{ .{ .ready = run_a }, .{ .ready = stop } }, &none2, 0));
-    try std.testing.expect(!try hasTrailingShellRun(alloc, registry, run_a, &.{ .{ .ready = run_a }, .{ .ready = read } }, &none2, 0));
-    try std.testing.expect(!try hasTrailingShellRun(alloc, registry, run_a, &.{ .{ .ready = run_a }, .{ .ready = malformed } }, &none2, 0));
-    try std.testing.expect(try hasTrailingShellRun(alloc, registry, run_a, &.{ .{ .ready = run_a }, .{ .ready = read }, .{ .ready = run_b } }, &none3, 0));
-    try std.testing.expect(try hasTrailingShellRun(alloc, registry, run_a, &.{ .{ .ready = run_a }, .{ .ready = interact }, .{ .ready = stop }, .{ .ready = run_b } }, &[_]?ToolCall{ null, null, null, null }, 0));
+    // Pre-classified terminal preparations do not count; a later ready call still does.
+    try std.testing.expect(!hasTrailingReadyCall(&.{ .{ .ready = run_a }, .{ .ready = invalid_run } }, &.{ candidate, terminal_validation }, &no_defer2, 0));
+    try std.testing.expect(!hasTrailingReadyCall(&.{ .{ .ready = run_a }, .{ .ready = read } }, &.{ candidate, terminal_unsupported }, &no_defer2, 0));
+    try std.testing.expect(hasTrailingReadyCall(&.{ .{ .ready = run_a }, .{ .ready = invalid_run }, .{ .ready = read } }, &.{ candidate, terminal_validation, candidate }, &no_defer3, 0));
 
-    // Wrapped, inferred, and toolbox-carried runs count; blocked and provider-executed do not.
-    try std.testing.expect(try hasTrailingShellRun(alloc, registry, run_a, &.{ .{ .ready = run_a }, .{ .ready = wrapped } }, &none2, 0));
-    try std.testing.expect(try hasTrailingShellRun(alloc, registry, run_a, &.{ .{ .ready = run_a }, .{ .ready = inferred } }, &none2, 0));
-    try std.testing.expect(try hasTrailingShellRun(alloc, registry, run_a, &.{ .{ .ready = run_a }, .{ .ready = toolbox_call } }, &.{ null, run_b }, 0));
-    try std.testing.expect(!try hasTrailingShellRun(alloc, registry, run_a, &.{ .{ .ready = run_a }, .{ .blocked = .{ .call = run_b, .model_output = null, .kind = .lifecycle_block } } }, &none2, 0));
-    try std.testing.expect(!try hasTrailingShellRun(alloc, registry, run_a, &.{ .{ .ready = run_a }, .{ .provider_executed = run_b } }, &none2, 0));
+    // Context-deferred calls do not count; a later non-deferred ready call still does.
+    try std.testing.expect(!hasTrailingReadyCall(&.{ .{ .ready = run_a }, .{ .ready = read } }, &.{ candidate, candidate }, &defer_second, 0));
+    try std.testing.expect(!hasTrailingReadyCall(&.{ .{ .ready = run_a }, .{ .ready = read } }, &none2, &defer_second, 0));
+    try std.testing.expect(hasTrailingReadyCall(&.{ .{ .ready = run_a }, .{ .ready = read }, .{ .ready = run_b } }, &none3, &defer_middle, 0));
+
+    // Blocked and provider-executed calls (by tag or provenance) do not count.
+    try std.testing.expect(!hasTrailingReadyCall(&.{ .{ .ready = run_a }, .{ .blocked = .{ .call = run_b, .model_output = null, .kind = .lifecycle_block } } }, &none2, &no_defer2, 0));
+    try std.testing.expect(!hasTrailingReadyCall(&.{ .{ .ready = run_a }, .{ .provider_executed = run_b } }, &none2, &no_defer2, 0));
+    try std.testing.expect(!hasTrailingReadyCall(&.{ .{ .ready = run_a }, .{ .ready = provider_ready } }, &none2, &no_defer2, 0));
+    try std.testing.expect(hasTrailingReadyCall(&.{ .{ .ready = run_a }, .{ .blocked = .{ .call = run_b, .model_output = null, .kind = .lifecycle_block } }, .{ .ready = read } }, &none3, &no_defer3, 0));
 }
 
 fn normalize_terminal_request_tool_calls(
@@ -19613,12 +19596,10 @@ fn processQueuedPromptLoop(
                 .presentation_group_id = stream_ctx.provisional_statuses.presentation_group_id,
                 .trace_turn_id = step_ctx.turn_id,
                 .trace_step_id = step_ctx.step_id,
-                .has_trailing_shell_run = std.mem.eql(u8, execution_call.name, "shell") and try hasTrailingShellRun(
-                    tool_dispatch.presentation_scratch_allocator,
-                    deps.tool_registry,
-                    execution_call,
+                .has_trailing_ready_call = hasTrailingReadyCall(
                     prepared_tool_calls,
-                    toolbox_subjects,
+                    preparation_batch.preparations,
+                    context_deferred_calls,
                     tool_call_index,
                 ),
             }) catch |err| blk: {
