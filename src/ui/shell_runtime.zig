@@ -873,6 +873,23 @@ pub fn writeTurnCancellation(
     try shell.writeTurnCancellation(alloc, metrics, record, question);
 }
 
+pub fn writeTurnCancellationReturningEntryId(
+    alloc: Allocator,
+    shell: anytype,
+    metrics: *Metrics,
+    record: bool,
+    question: CancelQuestion,
+) !u32 {
+    const Shell = @TypeOf(shell.*);
+    if (comptime @hasDecl(Shell, "writeTurnCancellationReturningEntryId")) {
+        return shell.writeTurnCancellationReturningEntryId(alloc, metrics, record, question);
+    }
+    if (comptime @hasDecl(Shell, "writeTurnCancellation")) {
+        try shell.writeTurnCancellation(alloc, metrics, record, question);
+    }
+    return 0;
+}
+
 pub fn requestRedraw(
     shell: *TranscriptRuntime,
     metrics: *Metrics,

@@ -704,3 +704,69 @@ test "beforeToolRow resolves held English prose before tool start so prose stays
     for (hooks.texts.items) |span| try committed.appendSlice(alloc, span);
     try std.testing.expect(std.mem.find(u8, committed.items, "Now I am checking the three workspace commands in pure English.") != null);
 }
+
+test "resolveHeldResponseLanguageOnCancel commits eligible held text once and drops wrong-language text" {
+    const alloc = std.testing.allocator;
+
+    // 1. Eligible/undecidable held text (e.g. code block with no prose evidence) commits once on cancel.
+    {
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var deps = hooks.deps();
+        var capture_state = TailCapture{ .alloc = alloc };
+        defer capture_state.deinit();
+        var stream_ctx = StreamChunkContext{
+            .hooks = &deps,
+            .turn_id = 1,
+            .alloc = alloc,
+            .semantic_presentation = capture_state.sink(),
+            .response_language_expected = .latin,
+            .response_language_hold_until_completion = true,
+        };
+        defer stream_ctx.deinit();
+
+        runtime_assistant_stream.onStreamContentChunk(&stream_ctx, "alpha line\nEXTRA_CANCEL_LINE");
+        try std.testing.expectEqual(@as(usize, 0), hooks.texts.items.len);
+        try std.testing.expectEqual(@as(usize, 0), capture_state.calls);
+
+        try stream_ctx.resolveHeldResponseLanguageOnCancel();
+        try std.testing.expect(stream_ctx.response_language_accepted);
+
+        var committed: std.ArrayList(u8) = .empty;
+        defer committed.deinit(alloc);
+        for (hooks.texts.items) |span| try committed.appendSlice(alloc, span);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, committed.items, "alpha line"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, committed.items, "EXTRA_CANCEL_LINE"));
+    }
+
+    // 2. Wrong-language held text (CJK on English session) is dropped on cancel and never committed.
+    {
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var deps = hooks.deps();
+        var capture_state = TailCapture{ .alloc = alloc };
+        defer capture_state.deinit();
+        var stream_ctx = StreamChunkContext{
+            .hooks = &deps,
+            .turn_id = 1,
+            .alloc = alloc,
+            .semantic_presentation = capture_state.sink(),
+            .response_language_expected = .latin,
+            .response_language_hold_until_completion = false,
+        };
+        defer stream_ctx.deinit();
+
+        runtime_assistant_stream.onStreamContentChunk(
+            &stream_ctx,
+            "我现在检查一下仓库里的文件配置和日志信息，确认为什么会出现这个现象。\n",
+        );
+        try std.testing.expectEqual(@as(usize, 0), hooks.texts.items.len);
+        try std.testing.expectEqual(@as(usize, 0), capture_state.calls);
+
+        try stream_ctx.resolveHeldResponseLanguageOnCancel();
+        try std.testing.expect(!stream_ctx.response_language_accepted);
+        try std.testing.expectEqual(@as(usize, 0), hooks.texts.items.len);
+        try std.testing.expectEqual(@as(usize, 0), capture_state.calls);
+        try std.testing.expectEqualStrings("", stream_ctx.interruption_source_or(""));
+    }
+}

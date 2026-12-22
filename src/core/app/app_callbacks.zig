@@ -2347,7 +2347,7 @@ const FakeWorker = struct {
             switch (event) {
                 .assistant_presentation => |presentation| switch (presentation) {
                     .table, .code_block => return error.TestSemanticPresentationPublicationFailure,
-                    .text, .thematic_rule, .attempt_start, .operational_text_shown, .attempt_restart, .assistant_tail, .staged_assistant_tail => {},
+                    .text, .thematic_rule, .attempt_start, .operational_text_shown, .cancelled_held_begin, .cancelled_held_end, .attempt_restart, .assistant_tail, .staged_assistant_tail => {},
                 },
                 else => {},
             }

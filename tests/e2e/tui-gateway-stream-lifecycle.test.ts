@@ -3684,11 +3684,13 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         expect(sentBytes).toBeGreaterThan(4096);
         send("HELD_AFTER_4K_READY ");
 
-        // While held past 4 KiB, live Generating status shows and zero
-        // unaccepted lines are painted on screen (UI-3.6).
-        await session!.waitForText("Generating", TIMEOUT);
-        await Bun.sleep(150);
-        const heldPane = await session!.capturePane();
+        // While held past 4 KiB, wait deterministically until fx has processed
+        // >4 KiB of chunks (↓1.xk token progress) and verify zero unaccepted
+        // lines were painted on screen (UI-3.6).
+        const heldPane = await session!.waitForPane(
+          (pane) => pane.includes("Generating") && /↓[1-9]\.\dk/.test(pane),
+          TIMEOUT,
+        );
         expect(heldPane).not.toContain("row-001");
         expect(heldPane).not.toContain("HELD_AFTER_4K_READY");
 
@@ -3717,7 +3719,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
   );
 
   test(
-    "held language gate at 155x79 draws no unaccepted 45x105 lines past 4 KiB and leaves zero stale state on cancel",
+    "held language gate at 155x79 withholds undecided 45x105 lines past 4 KiB while streaming and retains partial rows once on cancel",
     async () => {
       const held = heldFakeGatewayFinalText();
       const nextReply = "NEXT_TURN_CLEAN_45X105.";
@@ -3753,9 +3755,10 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         expect(sentBytes).toBeGreaterThan(4096);
         send("EXTRA_VISIBLE_45X105");
 
-        await session!.waitForText("Generating", TIMEOUT);
-        await Bun.sleep(150);
-        const heldPane = await session!.capturePane();
+        const heldPane = await session!.waitForPane(
+          (pane) => pane.includes("Generating") && /↓[1-9]\.\dk/.test(pane),
+          TIMEOUT,
+        );
         expect(heldPane).not.toContain("vis-001");
         expect(heldPane).not.toContain("vis-045");
         expect(heldPane).not.toContain("EXTRA_VISIBLE_45X105");
@@ -3770,9 +3773,11 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         await session!.waitForComposer(TIMEOUT);
 
         const scrollback = await session!.captureFullScrollback();
-        expect(scrollback).not.toContain("vis-001");
-        expect(scrollback).not.toContain("vis-045");
-        expect(scrollback).not.toContain("EXTRA_VISIBLE_45X105");
+        for (let i = 1; i <= 45; i++) {
+          expect(scrollback.split(`vis-${String(i).padStart(3, "0")}`).length - 1).toBe(1);
+        }
+        expect(scrollback.split("EXTRA_VISIBLE_45X105").length - 1).toBe(1);
+        expect(scrollback.indexOf("EXTRA_VISIBLE_45X105")).toBeLessThan(scrollback.indexOf("Cancelled"));
         expect(scrollback.split(nextReply).length - 1).toBe(1);
         expect(session!.isAlive()).toBe(true);
         expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -3818,11 +3823,12 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         expect(sentBytes).toBeGreaterThan(4096);
         held.send("末尾待检行继续检查锁文件。\n");
 
-        // Live Generating status shows while held, and ZERO CJK text is ever
-        // painted on screen before rejection (UI-3.6).
-        await session!.waitForText("Generating", TIMEOUT);
-        await Bun.sleep(150);
-        const heldPane = await session!.capturePane();
+        // Live Generating + token progress proves fx received >4 KiB of chunks
+        // while ZERO CJK text is ever painted on screen (UI-3.6).
+        const heldPane = await session!.waitForPane(
+          (pane) => pane.includes("Generating") && /↓[1-9]\.\dk/.test(pane),
+          TIMEOUT,
+        );
         expect(heldPane).not.toContain("末尾待检行继续检查锁文件");
         expect(heldPane).not.toContain("第001行");
         expect(heldPane).not.toContain("第085行");
@@ -3847,6 +3853,76 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         expect(stored).toContain(accepted);
         expect(stored).not.toContain("末尾待检行继续检查锁文件");
         expect(stored).not.toContain("第001行");
+        expect(session!.isAlive()).toBe(true);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+        await session!.sendText("/quit");
+        expect(await session!.waitForSessionEnd(TIMEOUT)).toBe(true);
+        await session!.kill();
+        session = null;
+      } finally {
+        held.dispose();
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "cancelling held wrong-language CJK text past 4 KiB drops it without ever drawing or saving it",
+    async () => {
+      const held = heldFakeGatewayFinalText();
+      const nextReply = "CLEAN_NEXT_TURN_AFTER_CJK_CANCEL.";
+      try {
+        const { queuedGateway, stderrPath } = await launchRouteRecoveryTui(
+          "fx-tui-staged-4k-cjk-cancel-",
+          [() => held.response, fakeGatewayFinalText(nextReply)],
+        );
+        const home = join(root!, "home");
+
+        await session!.sendText(
+          "The lockfile is broken again. Say what you will inspect next.",
+        );
+        await waitForCondition(
+          () => queuedGateway.requests.length === 1,
+          "staged CJK cancel request",
+        );
+
+        let sentBytes = 0;
+        for (let i = 1; i <= 85; i++) {
+          const id = String(i).padStart(3, "0");
+          const line = `第${id}行：我会先检查锁文件和依赖清单配置。\n`;
+          sentBytes += Buffer.byteLength(line);
+          held.send(line);
+        }
+        expect(sentBytes).toBeGreaterThan(4096);
+
+        const heldPane = await session!.waitForPane(
+          (pane) => pane.includes("Generating") && /↓[1-9]\.\dk/.test(pane),
+          TIMEOUT,
+        );
+        expect(heldPane).not.toContain("第001行");
+        expect(heldPane).not.toContain("第085行");
+
+        await session!.sendInterruptEscapePair(TIMEOUT);
+        await session!.waitForText("Cancelled", TIMEOUT);
+        held.dispose();
+        await session!.waitForComposer(TIMEOUT);
+
+        await session!.sendText("Say hello in one word.");
+        await session!.waitForReplyAndTurnEnd(nextReply, TIMEOUT);
+        await session!.waitForComposer(TIMEOUT);
+
+        const scrollback = await session!.captureFullScrollback();
+        expect(scrollback).not.toContain("第001行");
+        expect(scrollback).not.toContain("第085行");
+        expect(scrollback.split(nextReply).length - 1).toBe(1);
+
+        const sessions = rootSessionIds(home);
+        expect(sessions).toHaveLength(1);
+        const stored = savedText(home, sessions[0]!);
+        expect(stored).not.toContain("第001行");
+        expect(stored).not.toContain("第085行");
+        expect(stored).toContain(nextReply);
         expect(session!.isAlive()).toBe(true);
         expect(readFileSync(stderrPath, "utf8")).toBe("");
 

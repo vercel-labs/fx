@@ -16996,6 +16996,48 @@ pub const TranscriptRuntime = struct {
         return true;
     }
 
+    pub fn insertAssistantTextBeforePinnedLine(self: *TranscriptRuntime, alloc: Allocator, before_entry_id: u32, text: []const u8) !bool {
+        if (before_entry_id == 0) return false;
+        if (!try transcript_store.insertAssistantTextBeforePinnedLineAtomic(self, alloc, before_entry_id, text)) return false;
+        try self.syncTranscriptWindow(alloc);
+        return true;
+    }
+
+    pub fn insertAssistantTableBeforePinnedLine(self: *TranscriptRuntime, alloc: Allocator, before_entry_id: u32, table: assistant_presentation.TablePayload) !bool {
+        if (before_entry_id == 0) return false;
+        const entry: TranscriptEntry = .{ .assistant_table = .{
+            .id = 0,
+            .created_at_ms = io_mod.milliTimestamp(),
+            .table = table,
+        } };
+        if (!try transcript_store.insertAssistantBlockBeforePinnedLineAtomic(self, alloc, before_entry_id, entry)) return false;
+        try self.syncTranscriptWindow(alloc);
+        return true;
+    }
+
+    pub fn insertAssistantCodeBlockBeforePinnedLine(self: *TranscriptRuntime, alloc: Allocator, before_entry_id: u32, block: assistant_presentation.CodeBlockPayload) !bool {
+        if (before_entry_id == 0) return false;
+        const entry: TranscriptEntry = .{ .assistant_code_block = .{
+            .id = 0,
+            .created_at_ms = io_mod.milliTimestamp(),
+            .block = block,
+        } };
+        if (!try transcript_store.insertAssistantBlockBeforePinnedLineAtomic(self, alloc, before_entry_id, entry)) return false;
+        try self.syncTranscriptWindow(alloc);
+        return true;
+    }
+
+    pub fn insertAssistantThematicRuleBeforePinnedLine(self: *TranscriptRuntime, alloc: Allocator, before_entry_id: u32) !bool {
+        if (before_entry_id == 0) return false;
+        const entry: TranscriptEntry = .{ .assistant_thematic_rule = .{
+            .id = 0,
+            .created_at_ms = io_mod.milliTimestamp(),
+        } };
+        if (!try transcript_store.insertAssistantBlockBeforePinnedLineAtomic(self, alloc, before_entry_id, entry)) return false;
+        try self.syncTranscriptWindow(alloc);
+        return true;
+    }
+
     /// Releases the pin of line `entry_id`, for a notice that will never
     /// settle it, and keeps its text.
     pub fn releasePinnedLine(self: *TranscriptRuntime, alloc: Allocator, entry_id: u32) !void {
@@ -17062,9 +17104,19 @@ pub const TranscriptRuntime = struct {
         record: bool,
         question: CancelQuestion,
     ) !void {
+        _ = try self.writeTurnCancellationReturningEntryId(alloc, metrics, record, question);
+    }
+
+    pub fn writeTurnCancellationReturningEntryId(
+        self: *TranscriptRuntime,
+        alloc: Allocator,
+        metrics: *Metrics,
+        record: bool,
+        question: CancelQuestion,
+    ) !u32 {
         const line = try lifecycleTerminalLineAsking(alloc, .cancelled, "Cancelled", question == .ask);
         defer alloc.free(line);
-        try transcript_writer.writeTranscriptClassified(
+        return transcript_writer.writeTranscriptReturningEntryIdClassified(
             self,
             alloc,
             metrics,

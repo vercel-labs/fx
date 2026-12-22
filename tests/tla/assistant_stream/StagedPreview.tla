@@ -140,11 +140,22 @@ Cancel ==
     /\ gate = "staging"
     /\ (Len(rawLines) > 0 \/ openWords > 0)
     /\ gate' = "cancelled"
-    /\ committed' = <<>>
+    /\ committed' = rawLines
     /\ stagedPrefix' = <<>>
     /\ openTail' = 0
     /\ Q' = <<>>
     /\ UNCHANGED << attempt, rawLines, openWords, history, rejectedAttempts >>
+
+CancelRejected ==
+    /\ gate = "staging"
+    /\ (Len(rawLines) > 0 \/ openWords > 0)
+    /\ gate' = "cancelled"
+    /\ rejectedAttempts' = rejectedAttempts \cup {attempt}
+    /\ committed' = <<>>
+    /\ stagedPrefix' = <<>>
+    /\ openTail' = 0
+    /\ Q' = <<>>
+    /\ UNCHANGED << attempt, rawLines, openWords, history >>
 
 ScrollToHistory ==
     /\ history < IF Variant = "mutant_staged_history"
@@ -160,7 +171,7 @@ Done ==
     /\ UNCHANGED vars
 
 Next ==
-    ReceiveLine \/ ReceiveOpenWord \/ Apply \/ GateAccept \/ GateReject \/ Retry \/ Cancel \/ ScrollToHistory \/ Done
+    ReceiveLine \/ ReceiveOpenWord \/ Apply \/ GateAccept \/ GateReject \/ Retry \/ Cancel \/ CancelRejected \/ ScrollToHistory \/ Done
 
 Spec == Init /\ [][Next]_vars
 

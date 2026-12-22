@@ -366,6 +366,26 @@ pub const StreamChunkContext = struct {
         try publishAssistantChunkResolved(self, self.raw_text.items);
     }
 
+    /// Decides held response-language text when a stream is cancelled, using
+    /// the same rule as stream completion and `interruption_source_or`:
+    /// accepted or undecidable text (e.g. an English reply or a fenced code
+    /// block with no prose evidence) commits once before the cancel notice;
+    /// rejected wrong-language text is dropped without ever appearing on screen.
+    pub fn resolveHeldResponseLanguageOnCancel(self: *StreamChunkContext) !void {
+        if (!self.response_language_staging()) return;
+        if (self.raw_text.items.len == 0) return;
+        const actual = response_language.evidence(self.raw_text.items).script;
+        if (actual != null and actual.? != self.response_language_expected.?) {
+            self.drop_staged_response_language_candidate();
+            return;
+        }
+        try self.hooks.push_event(self.hooks.ctx, .{ .assistant_presentation = .cancelled_held_begin });
+        defer self.hooks.push_event(self.hooks.ctx, .{ .assistant_presentation = .cancelled_held_end }) catch {};
+        try self.accept_staged_response_language();
+        try flushAssistantStream(self);
+        try finishAssistantTail(self);
+    }
+
     pub fn drop_staged_response_language_candidate(self: *StreamChunkContext) void {
         if (!self.response_language_staging()) return;
         if (self.raw_text.items.len > 0) {
@@ -819,7 +839,7 @@ fn eventsEqual(a: assistant_presentation.Event, b: assistant_presentation.Event)
     return switch (a) {
         .text => |t| std.mem.eql(u8, t, b.text),
         .attempt_restart => |t| std.mem.eql(u8, t, b.attempt_restart),
-        .thematic_rule, .attempt_start, .operational_text_shown => true,
+        .thematic_rule, .attempt_start, .operational_text_shown, .cancelled_held_begin, .cancelled_held_end => true,
         .code_block => |cb| std.mem.eql(u8, cb.language, b.code_block.language) and
             std.mem.eql(u8, cb.code, b.code_block.code) and
             cb.last_line_has_lf == b.code_block.last_line_has_lf,

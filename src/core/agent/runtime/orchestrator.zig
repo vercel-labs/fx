@@ -1002,6 +1002,7 @@ const StepCancel = struct {
     ) ![]const u8 {
         try request_recovery.cancel();
         try stream_ctx.provisional_statuses.finishTrackedCancelled(self.deps, stream_ctx.alloc, self.arena, self.turn_id);
+        try stream_ctx.resolveHeldResponseLanguageOnCancel();
         const partial_assistant = stream_ctx.interruption_source_or("");
         try runtime_assistant_stream.flushAssistantStream(stream_ctx);
         return partial_assistant;
@@ -1064,6 +1065,7 @@ const StepCancel = struct {
     fn steerInStep(self: *const StepCancel, stream_ctx: *runtime_assistant_stream.StreamChunkContext) !bool {
         runtime_telemetry.traceCancelObserved(self.step_ctx, false);
         try stream_ctx.provisional_statuses.finishTrackedCancelled(self.deps, stream_ctx.alloc, self.arena, self.turn_id);
+        try stream_ctx.resolveHeldResponseLanguageOnCancel();
         try runtime_assistant_stream.flushAssistantStream(stream_ctx);
         if (!try self.joinSteering(stream_ctx.interruption_source_or(""))) return false;
         stream_ctx.forgetInterruptedSource();
@@ -1088,6 +1090,7 @@ const StepCancel = struct {
             .none, .interrupt => return .none,
         };
         try stream_ctx.provisional_statuses.finishTrackedCancelled(self.deps, stream_ctx.alloc, self.arena, self.turn_id);
+        try stream_ctx.resolveHeldResponseLanguageOnCancel();
         try runtime_assistant_stream.flushAssistantStream(stream_ctx);
         const partial_assistant = stream_ctx.interruption_source_or("");
         if (partial_assistant.len > 0) {
@@ -15917,6 +15920,7 @@ fn processQueuedPromptLoop(
                     attempt_completion.tool_calls,
                     advertised_dynamic_tool_names,
                 );
+                try stream_ctx.resolveHeldResponseLanguageOnCancel();
                 // Steering after a reply starts the next step, so it joins
                 // only when another step is allowed. A request that failed,
                 // or whose reply failed or was cut off, gave none: the cancel

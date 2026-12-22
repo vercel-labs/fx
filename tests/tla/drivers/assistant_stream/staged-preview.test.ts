@@ -1,14 +1,17 @@
 // Code-to-spec driver for held response-language checks against
 // StagedPreview.tla / StagedPreviewTrace.tla.
 //
-// Runs the built fx in tmux against a held fake Gateway across three scenarios:
+// Runs the built fx in tmux against a held fake Gateway across four scenarios:
 //   (a) accept past 4 KiB at 155x79: undecided fenced code block stays off screen
-//       while Generating shows in the footer, then all 45x105 lines + trailing
+//       while Generating + token progress show, then all 45x105 lines + trailing
 //       prose commit once with zero truncation on accept
 //   (b) language-mismatch rejection past 4 KiB: held CJK text is NEVER drawn on
 //       screen (UI-3.6), then the clean English retry commits once
-//   (c) double-Esc cancellation past 4 KiB at 155x79: held text is never drawn
-//       or vanished, and the next turn commits cleanly once
+//   (c) double-Esc cancellation of eligible/undecided held text past 4 KiB at
+//       155x79: held text stays off screen while streaming, then commits once
+//       before Cancelled and leaves zero stale state
+//   (d) double-Esc cancellation of wrong-language held CJK text past 4 KiB:
+//       rejected text never appears before or after Cancelled
 // and validates each observed runtime trace with TLC, plus self-checks proving
 // TLC rejects preview-while-staging, trimmed accepted lines, and leaked rejection.
 import { describe, expect, test } from "bun:test";
@@ -27,6 +30,7 @@ type TraceEvent =
   | { type: "reject" }
   | { type: "retry" }
   | { type: "cancel" }
+  | { type: "cancel_rejected" }
   | { type: "check_visible"; lines: number; open: number; rejectedLeaked: number };
 
 function toTlaSeq(events: TraceEvent[]): string {
@@ -142,6 +146,12 @@ async function waitForRequests(gateway: { requests: unknown[] }, count: number) 
   throw new Error(`timed out waiting for ${count} gateway request(s), saw ${gateway.requests.length}`);
 }
 
+// Wait deterministically until fx has received and accounted for >4 KiB of
+// streamed chunks in onStreamContentChunk (token counter reaches ≥1.0k).
+function waitForHeldGeneratingPast4K(session: { waitForPane: (pred: (p: string) => boolean, ms: number) => Promise<string> }) {
+  return session.waitForPane((pane) => pane.includes("Generating") && /↓[1-9]\.\dk/.test(pane), TIMEOUT_MS);
+}
+
 describe("StagedPreview runtime trace against StagedPreview.tla", () => {
   test("accept past 4 KiB at 155x79 withholds undecided code block while Generating and commits all 45x105 lines once", async () => {
     const { heldFakeGatewayFinalText } = await targetHelpers();
@@ -165,12 +175,7 @@ describe("StagedPreview runtime trace against StagedPreview.tla", () => {
       expect(sentBytes).toBeGreaterThan(4096);
       send("STAGED_ACCEPT_OPEN");
 
-      // While held past 4 KiB, the user still sees live Generating status, and
-      // zero unaccepted lines are painted onto the screen.
-      const pane = await ctx.session.waitForText("Generating", TIMEOUT_MS);
-      await Bun.sleep(150);
-      const heldPane = await ctx.session.capturePane();
-      expect(pane.includes("Generating") || heldPane.includes("Generating")).toBe(true);
+      const heldPane = await waitForHeldGeneratingPast4K(ctx.session);
       let visibleLines = 0;
       for (let i = 1; i <= 45; i++) {
         if (heldPane.includes(`vis-${String(i).padStart(3, "0")}`)) visibleLines += 1;
@@ -237,10 +242,7 @@ describe("StagedPreview runtime trace against StagedPreview.tla", () => {
       expect(sentBytes).toBeGreaterThan(4096);
       held.send("末尾待检行继续检查锁文件。\n");
 
-      // While held, the footer shows Generating and ZERO CJK text is drawn on screen (UI-3.6).
-      await ctx.session.waitForText("Generating", TIMEOUT_MS);
-      await Bun.sleep(150);
-      const heldPane = await ctx.session.capturePane();
+      const heldPane = await waitForHeldGeneratingPast4K(ctx.session);
       const heldTailVisible =
         (heldPane.includes("末尾待检行继续检查锁文件") ? 1 : 0) +
         (heldPane.includes("第001行") ? 1 : 0) +
@@ -286,7 +288,7 @@ describe("StagedPreview runtime trace against StagedPreview.tla", () => {
     }
   }, TIMEOUT_MS * 2);
 
-  test("cancel past 4 KiB at 155x79 draws no held lines, leaves zero stale state, and matches TLC", async () => {
+  test("cancel past 4 KiB at 155x79 commits eligible partial rows once before Cancelled and matches TLC", async () => {
     const { heldFakeGatewayFinalText, fakeGatewayFinalText } = await targetHelpers();
     const held = heldFakeGatewayFinalText();
     const nextReply = "STAGED_DRIVER_NEXT_TURN.";
@@ -313,9 +315,7 @@ describe("StagedPreview runtime trace against StagedPreview.tla", () => {
       expect(sentBytes).toBeGreaterThan(4096);
       send("STAGED_CANCEL_OPEN");
 
-      await ctx.session.waitForText("Generating", TIMEOUT_MS);
-      await Bun.sleep(150);
-      const heldPane = await ctx.session.capturePane();
+      const heldPane = await waitForHeldGeneratingPast4K(ctx.session);
       let visibleLines = 0;
       for (let i = 1; i <= 45; i++) {
         if (heldPane.includes(`can-${String(i).padStart(3, "0")}`)) visibleLines += 1;
@@ -336,12 +336,15 @@ describe("StagedPreview runtime trace against StagedPreview.tla", () => {
       const scrollback = await ctx.session.captureFullScrollback();
       let retainedOnce = 0;
       for (let i = 1; i <= 45; i++) {
-        if (scrollback.includes(`can-${String(i).padStart(3, "0")}`)) retainedOnce += 1;
+        if (scrollback.split(`can-${String(i).padStart(3, "0")}`).length - 1 === 1) retainedOnce += 1;
       }
-      expect(retainedOnce).toBe(0);
+      expect(retainedOnce).toBe(45);
+      expect(scrollback.split("STAGED_CANCEL_OPEN").length - 1).toBe(1);
+      expect(scrollback.indexOf("STAGED_CANCEL_OPEN")).toBeLessThan(scrollback.indexOf("Cancelled"));
       expect(scrollback.split(nextReply).length - 1).toBe(1);
       expect(existsSync(ctx.stderrPath) ? readFileSync(ctx.stderrPath, "utf8") : "").toBe("");
 
+      const abstractRetained = retainedOnce === 45 ? 3 : Math.min(2, retainedOnce);
       const trace: TraceEvent[] = [
         { type: "receive_line" },
         { type: "receive_line" },
@@ -349,10 +352,69 @@ describe("StagedPreview runtime trace against StagedPreview.tla", () => {
         { type: "receive_open" },
         { type: "check_visible", lines: visibleLines, open: openVisible, rejectedLeaked: 0 },
         { type: "cancel" },
-        { type: "check_visible", lines: retainedOnce, open: 0, rejectedLeaked: 0 },
+        { type: "check_visible", lines: abstractRetained, open: 0, rejectedLeaked: 0 },
       ];
       const tlc = await checkTraceWithTlc("cancel", trace, 3);
       writeJson(join(artifacts, "staged-cancel.json"), { visibleLines, retainedOnce, violated: tlc.violated });
+      expect(tlc.violated).toBe("NotAllMatched");
+    } finally {
+      held.dispose();
+      await ctx.session.kill();
+      ctx.gateway.stop();
+      rmSync(ctx.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT_MS * 2);
+
+  test("cancel of wrong-language held CJK text past 4 KiB never shows rejected text and matches TLC", async () => {
+    const { heldFakeGatewayFinalText, fakeGatewayFinalText } = await targetHelpers();
+    const held = heldFakeGatewayFinalText();
+    const nextReply = "NEXT_TURN_AFTER_CJK_CANCEL.";
+    const ctx = await launchTui(
+      "cancel-rejected",
+      [() => held.response, fakeGatewayFinalText(nextReply)],
+      { width: 120, height: 36 },
+    );
+    try {
+      await ctx.session.sendText("The lockfile is broken again. Say what you will inspect next.");
+      await waitForRequests(ctx.gateway, 1);
+
+      let sentBytes = 0;
+      for (let i = 1; i <= 85; i++) {
+        const line = `第${String(i).padStart(3, "0")}行：我会先检查锁文件和依赖清单配置。\n`;
+        sentBytes += Buffer.byteLength(line);
+        held.send(line);
+      }
+      expect(sentBytes).toBeGreaterThan(4096);
+
+      const heldPane = await waitForHeldGeneratingPast4K(ctx.session);
+      const heldVisible = (heldPane.includes("第001行") ? 1 : 0) + (heldPane.includes("第085行") ? 1 : 0);
+      expect(heldVisible).toBe(0);
+
+      await ctx.session.sendInterruptEscapePair(TIMEOUT_MS);
+      await ctx.session.waitForText("Cancelled", TIMEOUT_MS);
+      held.dispose();
+      await ctx.session.waitForComposer(TIMEOUT_MS);
+
+      await ctx.session.sendText("Say hello in one word.");
+      await ctx.session.waitForReplyAndTurnEnd(nextReply, TIMEOUT_MS);
+      await ctx.session.waitForComposer(TIMEOUT_MS);
+
+      const scrollback = await ctx.session.captureFullScrollback();
+      const rejectedLeaked = (scrollback.includes("第001行") ? 1 : 0) + (scrollback.includes("第085行") ? 1 : 0);
+      expect(rejectedLeaked).toBe(0);
+      expect(scrollback.split(nextReply).length - 1).toBe(1);
+      expect(existsSync(ctx.stderrPath) ? readFileSync(ctx.stderrPath, "utf8") : "").toBe("");
+
+      const trace: TraceEvent[] = [
+        { type: "receive_line" },
+        { type: "receive_line" },
+        { type: "receive_line" },
+        { type: "check_visible", lines: heldVisible, open: 0, rejectedLeaked: 0 },
+        { type: "cancel_rejected" },
+        { type: "check_visible", lines: 0, open: 0, rejectedLeaked },
+      ];
+      const tlc = await checkTraceWithTlc("cancel-rejected", trace, 3);
+      writeJson(join(artifacts, "staged-cancel-rejected.json"), { heldVisible, rejectedLeaked, violated: tlc.violated });
       expect(tlc.violated).toBe("NotAllMatched");
     } finally {
       held.dispose();

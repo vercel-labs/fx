@@ -39,6 +39,9 @@ Step ==
                [] ev.type = "cancel" ->
                     /\ Cancel
                     /\ runtimeMatched' = TRUE
+               [] ev.type = "cancel_rejected" ->
+                    /\ CancelRejected
+                    /\ runtimeMatched' = TRUE
                [] ev.type = "check_visible" ->
                     /\ UNCHANGED vars
                     /\ runtimeMatched' =
