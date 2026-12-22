@@ -1003,12 +1003,14 @@ test "capability refresh does not retain a catalog for changed access" {
     try std.testing.expectEqual(@as(usize, 2), fake.calls);
 }
 
-test "capability refresh reloads and drops stale catalog when account, team, or credential changes" {
+test "capability refresh reloads and drops stale catalog when account, team, or static key changes" {
     const alloc = std.testing.allocator;
     const acct_1 = credentials.catalogAccessForCredentialAndAccount(.fx_login, "token-a", "team_1", "acct_test_1");
     const acct_2 = credentials.catalogAccessForCredentialAndAccount(.fx_login, "token-a", "team_1", "acct_test_2");
     const team_2 = credentials.catalogAccessForCredentialAndAccount(.fx_login, "token-a", "team_2", "acct_test_1");
-    const token_b = credentials.catalogAccessForCredentialAndAccount(.fx_login, "token-b", "team_1", "acct_test_1");
+    const refreshed_token = credentials.catalogAccessForCredentialAndAccount(.fx_login, "token-b", "team_1", "acct_test_1");
+    const api_key_a = credentials.catalogAccessForCredentialAndAccount(.ai_gateway_api_key, "key-a", null, null);
+    const api_key_b = credentials.catalogAccessForCredentialAndAccount(.ai_gateway_api_key, "key-b", null, null);
 
     var fake = FakeCatalog{ .outcome = .ready };
     var resolver: CapabilityResolver = .{};
@@ -1016,11 +1018,12 @@ test "capability refresh reloads and drops stale catalog when account, team, or 
 
     try resolver.refreshIfDue(alloc, fake.provider(), .{ .endpoint = "https://example.invalid", .access = acct_1 });
     try std.testing.expectEqual(@as(usize, 1), fake.calls);
-    // Identical access reuses the cached catalog.
+    // Identical access and rotated tokens for the same account-scoped OAuth login reuse the cache.
     try resolver.refreshIfDue(alloc, fake.provider(), .{ .endpoint = "https://example.invalid", .access = acct_1 });
+    try resolver.refreshIfDue(alloc, fake.provider(), .{ .endpoint = "https://example.invalid", .access = refreshed_token });
     try std.testing.expectEqual(@as(usize, 1), fake.calls);
 
-    for ([_]credentials.CatalogAccess{ acct_2, team_2, token_b }, 0..) |next_access, index| {
+    for ([_]credentials.CatalogAccess{ acct_2, team_2, api_key_a, api_key_b }, 0..) |next_access, index| {
         fake.outcome = .ready;
         try resolver.refreshIfDue(alloc, fake.provider(), .{ .endpoint = "https://example.invalid", .access = next_access });
         try std.testing.expectEqual(@as(usize, 2 + index * 2), fake.calls);

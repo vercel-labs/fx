@@ -3378,7 +3378,9 @@ test "caller-owned directory rejects unsafe private children" {
         openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "link"),
     );
     if (comptime builtin.target.os.tag != .windows) {
-        var bs = try openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "with\\bs");
+        var parent = try tmp.dir.openDir(getIo(), ".", .{ .iterate = true });
+        defer parent.close(getIo());
+        var bs = try openOrCreateVerifiedPrivateDirFromDir(parent, "with\\bs");
         bs.close();
     }
     try std.testing.expectError(

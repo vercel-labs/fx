@@ -7917,7 +7917,7 @@ test "v2 ended marker is ignored for missing, legacy, or symlinked files and cle
     try std.testing.expect(!home.exists(".fx"));
 
     try home.tmp.dir.createDirPath(std.testing.io, profile_paths.rootName());
-    var fx_dir = try home.tmp.dir.openDir(std.testing.io, profile_paths.rootName(), .{});
+    var fx_dir = try home.tmp.dir.openDir(std.testing.io, profile_paths.rootName(), .{ .iterate = true });
     defer fx_dir.close(std.testing.io);
     if (comptime builtin.target.os.tag != .windows and builtin.target.os.tag != .wasi) {
         try fx_dir.setPermissions(std.testing.io, .fromMode(0o755));
