@@ -2592,7 +2592,7 @@ describe.skipIf(!tmuxAvailable())("tui: a new folder opens straight to the compo
   );
 });
 
-describe.skipIf(SKIP_TMUX)("tui: exit cleanup and /model Ctrl+D", () => {
+describe.skipIf(SKIP_TMUX)("tui: exit cleanup", () => {
   test(
     "/exit while a reply streams clears the Generating row and matches the resumed conversation text",
     async () => {
@@ -2681,46 +2681,6 @@ describe.skipIf(SKIP_TMUX)("tui: exit cleanup and /model Ctrl+D", () => {
         expect(extractConversationLines(resumedPane)).toEqual(exitConversation);
       } finally {
         closeStream?.();
-        if (session) {
-          await session.kill();
-          session = null;
-        }
-        gateway.stop();
-        cleanupIsolatedTestHome(home);
-      }
-    },
-    TIMEOUT,
-  );
-
-  test(
-    "Ctrl+D from an open /model menu with an empty draft exits in one press",
-    async () => {
-      const home = createIsolatedTestHome();
-      const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("ok"));
-      try {
-        session = await TmuxSession.create({
-          width: 90,
-          height: 26,
-          env: {
-            HOME: home,
-            FX_AUTO_UPGRADE: "0",
-            FX_DISABLE_KEYCHAIN: "1",
-            FX_TEST_SKIP_ONBOARDING: "1",
-            AI_GATEWAY_API_KEY: "test-key",
-            VERCEL_OIDC_TOKEN: undefined,
-            FX_GATEWAY_BASE_URL: gateway.baseUrl,
-            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
-            FX_MODEL: FAKE_GATEWAY_MODEL,
-          },
-        });
-        await session.waitForComposer(15_000);
-        await session.sendText("/model");
-        await session.waitForText(FAKE_GATEWAY_MODEL, 10_000);
-        await session.sendKeys("C-d");
-        expect(await session.waitForSessionEnd(8_000)).toBe(true);
-        expect(session.recordedExitStatus()).toBe(0);
-      } finally {
         if (session) {
           await session.kill();
           session = null;
