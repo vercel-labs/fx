@@ -921,6 +921,44 @@ pub fn buildInterruptedExecutionMemory(
     return buildExecutionMemory(alloc, filtered.items);
 }
 
+/// Whether `buildInterruptedExecutionMemory` already emitted the interrupted
+/// step's assistant message carrying `partial_assistant` into
+/// `execution.tool_steps` (because at least one sibling call in that step
+/// completed). When true, saving `partial_assistant` again on
+/// `HistoryTurn.interrupted.assistant` would duplicate that prose and split
+/// the resumed tool group.
+pub fn interruptedStepPersistedAssistant(
+    current_turn_messages: []const ChatMessage,
+    active_tool_call: ?ToolCall,
+    partial_assistant: ?[]const u8,
+) bool {
+    const text = partial_assistant orelse return false;
+    if (text.len == 0) return false;
+    const active = active_tool_call orelse return false;
+    var active_group_index: ?usize = null;
+    for (current_turn_messages, 0..) |message, index| {
+        for (message.tool_calls) |call| {
+            if (std.mem.eql(u8, call.id, active.id)) active_group_index = index;
+        }
+    }
+    const group_index = active_group_index orelse return false;
+    const item = current_turn_messages[group_index];
+    if (item.role != .assistant or item.tool_calls.len == 0) return false;
+    const content = item.content orelse return false;
+    if (!std.mem.eql(u8, content, text)) return false;
+
+    var result_end = group_index + 1;
+    while (result_end < current_turn_messages.len and
+        current_turn_messages[result_end].role == .tool) : (result_end += 1)
+    {}
+    const result_messages = current_turn_messages[group_index + 1 .. result_end];
+    for (item.tool_calls) |call| {
+        if (std.mem.eql(u8, call.id, active.id)) continue;
+        if (hasToolResultForCall(result_messages, call.id)) return true;
+    }
+    return false;
+}
+
 pub fn retainCancelledCommandReplay(
     arena: Allocator,
     result_memory: ?types.ToolResultMemory,
