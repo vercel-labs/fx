@@ -664,6 +664,7 @@ pub const Resolver = struct {
                 self.root_id,
                 current.generation,
                 host_generation,
+                current.decision.mode,
             ),
             .tools = tools,
             .integrations = integrations,
@@ -808,6 +809,7 @@ fn authorityGeneration(
     root_id: []const u8,
     child_generation: u64,
     host_generation: u64,
+    permission_mode: types.PermissionMode,
 ) u64 {
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     hash.update("fx.subagent.live-authority.v2\x00");
@@ -815,6 +817,7 @@ fn authorityGeneration(
     hashString(&hash, root_id);
     hashU64(&hash, child_generation);
     hashU64(&hash, host_generation);
+    hashString(&hash, @tagName(permission_mode));
     var digest: [32]u8 = undefined;
     hash.final(&digest);
     const value = std.mem.readInt(u64, digest[0..8], .little);
@@ -1400,7 +1403,7 @@ test "authority capture permits registry access and rejects changed work" {
                 var host = try HostAuthority.capture(alloc, &.{ "read_file", "subagent" }, &.{}, .{}, &.{});
                 defer host.deinit(alloc);
                 try std.testing.expectEqual(
-                    authorityGeneration("authority-child", parent.parent.id(), current.generation, host.generation),
+                    authorityGeneration("authority-child", parent.parent.id(), current.generation, host.generation, snapshot.permission_mode),
                     snapshot.generation,
                 );
             },
@@ -2352,4 +2355,88 @@ test "a host generation changes when only a grant's shell epoch changes" {
 
     try std.testing.expect(hostGeneration(&tools, &.{}, rules, &made_at_zero, state, null) !=
         hostGeneration(&tools, &.{}, rules, &made_at_one, state, null));
+}
+
+test "authority generation changes when only permission mode changes" {
+    const Host = struct {
+        parent_mode: ?types.PermissionMode = .ask,
+        child_mode: ?types.PermissionMode = null,
+
+        fn resolve(_: ?*anyopaque, alloc: Allocator, _: []const u8) HostResolveError!HostAuthority {
+            return HostAuthority.capture(alloc, &.{"read_file"}, &.{}, .{}, &.{}) catch
+                return error.OutOfMemory;
+        }
+
+        fn parentMode(raw: ?*anyopaque, _: Allocator, _: []const u8) ?types.PermissionMode {
+            const self: *const @This() = @ptrCast(@alignCast(raw.?));
+            return self.parent_mode;
+        }
+
+        fn childMode(raw: ?*anyopaque, _: []const u8) ?types.PermissionMode {
+            const self: *const @This() = @ptrCast(@alignCast(raw.?));
+            return self.child_mode;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const store = parent.stateStore();
+    var registry = try child_state.Registry.init(alloc, parent.parent.id());
+    defer registry.deinit(alloc);
+    var work = child_state.ActiveWork{
+        .id = try alloc.dupe(u8, "work-1"),
+        .message = try alloc.dupe(u8, "check"),
+        .permission_mode = .ask,
+        .created_at_ms = 1,
+    };
+    defer work.deinit(alloc);
+    try registry.appendOneOff(alloc, "mode-child", work);
+    try store.save(alloc, registry);
+
+    var host: Host = .{};
+    var resolver = Resolver{
+        .children = &parent.children,
+        .root_id = parent.parent.id(),
+        .host = .{
+            .context = &host,
+            .resolve_fn = Host.resolve,
+            .child_permission_mode_fn = Host.childMode,
+            .parent_permission_mode_fn = Host.parentMode,
+        },
+    };
+
+    var ask = try resolver.resolve(alloc, "mode-child");
+    defer ask.deinit(alloc);
+    host.parent_mode = .auto;
+    var auto = try resolver.resolve(alloc, "mode-child");
+    defer auto.deinit(alloc);
+    host.parent_mode = .yolo;
+    var yolo = try resolver.resolve(alloc, "mode-child");
+    defer yolo.deinit(alloc);
+
+    try std.testing.expectEqual(types.PermissionMode.ask, ask.permission_mode);
+    try std.testing.expectEqual(types.PermissionMode.auto, auto.permission_mode);
+    try std.testing.expectEqual(types.PermissionMode.yolo, yolo.permission_mode);
+    try std.testing.expect(ask.generation != auto.generation);
+    try std.testing.expect(auto.generation != yolo.generation);
+    try std.testing.expect(ask.generation != yolo.generation);
+
+    host.parent_mode = .ask;
+    var ask_again = try resolver.resolve(alloc, "mode-child");
+    defer ask_again.deinit(alloc);
+    try std.testing.expectEqual(ask.generation, ask_again.generation);
+
+    host.child_mode = .auto;
+    var child_override = try resolver.resolve(alloc, "mode-child");
+    defer child_override.deinit(alloc);
+    try std.testing.expectEqual(types.PermissionMode.auto, child_override.permission_mode);
+    try std.testing.expectEqual(auto.generation, child_override.generation);
+
+    host.parent_mode = null;
+    host.child_mode = null;
+    var user_yolo = try resolver.resolveForUser(alloc, "mode-child", .yolo);
+    defer user_yolo.deinit(alloc);
+    try std.testing.expectEqual(yolo.generation, user_yolo.generation);
 }
