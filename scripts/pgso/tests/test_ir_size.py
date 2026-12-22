@@ -4707,6 +4707,177 @@ class CompressColdRodataTests(LlvmCase):
         run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=15)
         self.assertEqual(0, run.returncode, f"native ptr-chain test failed: rc={run.returncode} stderr={run.stderr}")
 
+    def test_traces_insertvalue_extractvalue_handlers_and_pthread_atfork_callbacks(self) -> None:
+        s_ins, _ = self._compressible_str("s_insert_sig", "insertvalue_sigaction_handler")
+        s_ext, _ = self._compressible_str("s_extract_sig", "extractvalue_signal_handler")
+        s_prep, _ = self._compressible_str("s_atfork_prep", "pthread_atfork_prepare_cb")
+        s_par, _ = self._compressible_str("s_atfork_parent", "pthread_atfork_parent_cb")
+        s_ch, _ = self._compressible_str("s_atfork_child", "pthread_atfork_child_cb")
+        s_cold, _ = self._compressible_str("s_normal_cold", "normal_compressible_cold")
+        ir = (
+            self.INFLATE_RO_STUB
+            + s_ins
+            + s_ext
+            + s_prep
+            + s_par
+            + s_ch
+            + s_cold
+            + "@handler_pair = internal constant { ptr, i64 } { ptr @sig_extract_handler, i64 0 }, align 8\n"
+            + "declare i32 @sigaction(i32, ptr, ptr)\n"
+            + "declare ptr @signal(i32, ptr)\n"
+            + "declare i32 @pthread_atfork(ptr, ptr, ptr)\n"
+            + "declare void @sink(ptr)\n"
+            + "define internal void @sig_insert_handler(i32 %sig) minsize {\n"
+            + "  call void @sink(ptr @s_insert_sig)\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define internal void @sig_extract_handler(i32 %sig) minsize {\n"
+            + "  call void @sink(ptr @s_extract_sig)\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define internal void @atfork_prepare() minsize {\n"
+            + "  call void @sink(ptr @s_atfork_prep)\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define internal void @atfork_parent() minsize {\n"
+            + "  call void @sink(ptr @s_atfork_parent)\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define internal void @atfork_child() minsize {\n"
+            + "  call void @sink(ptr @s_atfork_child)\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define internal void @install_handlers() minsize {\n"
+            + "  %act = alloca { ptr, i64 }, align 8\n"
+            + "  %s0 = insertvalue { ptr, i64 } poison, ptr @sig_insert_handler, 0\n"
+            + "  %s1 = insertvalue { ptr, i64 } %s0, i64 0, 1\n"
+            + "  store { ptr, i64 } %s1, ptr %act, align 8\n"
+            + "  %r1 = call i32 @sigaction(i32 15, ptr %act, ptr null)\n"
+            + "  %loaded = load { ptr, i64 }, ptr @handler_pair, align 8\n"
+            + "  %fn_ptr = extractvalue { ptr, i64 } %loaded, 0\n"
+            + "  %r2 = call ptr @signal(i32 2, ptr %fn_ptr)\n"
+            + "  %r3 = call i32 @pthread_atfork(ptr @atfork_prepare, ptr @atfork_parent, ptr @atfork_child)\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define internal void @normal_cold_fn() minsize {\n"
+            + "  call void @sink(ptr @s_normal_cold)\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define i32 @main() {\n"
+            + "  call void @install_handlers()\n"
+            + "  call void @normal_cold_fn()\n"
+            + "  ret i32 0\n"
+            + "}\n"
+        )
+        source = self.assemble("opcode_and_atfork", ir)
+        result, output = self.run_pass("compress-cold-rodata", source)
+        self.assertEqual(0, result.returncode, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(1, summary["items"], summary)
+        self.assertGreaterEqual(summary["excluded_auto_signal"], 2, summary)
+        self.assertGreaterEqual(summary["excluded_auto_fork"], 3, summary)
+        cleaned = self.cleaned_ir(output)
+        for kept in (
+            "@s_insert_sig =",
+            "@s_extract_sig =",
+            "@s_atfork_prep =",
+            "@s_atfork_parent =",
+            "@s_atfork_child =",
+        ):
+            self.assertIn(kept, cleaned)
+        self.assertNotIn("@s_normal_cold =", cleaned)
+
+    def test_strips_invariant_load_and_constant_tbaa_so_machine_licm_cannot_hoist_above_ensure(self) -> None:
+        s_inv, _ = self._compressible_str("s_loop_inv", "invariant_load_loop_payload")
+        s_tbaa, _ = self._compressible_str("s_loop_tbaa", "const_tbaa_loop_payload")
+        s_mut, _ = self._compressible_str("s_loop_mut", "mut_tbaa_loop_payload")
+        ir = (
+            self.INFLATE_RO_STUB
+            + s_inv
+            + s_tbaa
+            + s_mut
+            + "declare void @sink_i8(i8) noinline nounwind\n"
+            + "define i32 @read_inv_in_loop(i32 %n) minsize {\n"
+            + "entry:\n"
+            + "  br label %loop\n"
+            + "loop:\n"
+            + "  %i = phi i32 [ 0, %entry ], [ %next, %loop ]\n"
+            + "  %v = load i8, ptr @s_loop_inv, align 1, !invariant.load !0\n"
+            + "  call void @sink_i8(i8 %v)\n"
+            + "  %next = add i32 %i, 1\n"
+            + "  %done = icmp eq i32 %next, %n\n"
+            + "  br i1 %done, label %exit, label %loop\n"
+            + "exit:\n"
+            + "  ret i32 0\n"
+            + "}\n"
+            + "define i32 @read_const_tbaa_in_loop(i32 %n) minsize {\n"
+            + "entry:\n"
+            + "  br label %loop\n"
+            + "loop:\n"
+            + "  %i = phi i32 [ 0, %entry ], [ %next, %loop ]\n"
+            + "  %v = load i8, ptr @s_loop_tbaa, align 1, !tbaa !1\n"
+            + "  call void @sink_i8(i8 %v)\n"
+            + "  %next = add i32 %i, 1\n"
+            + "  %done = icmp eq i32 %next, %n\n"
+            + "  br i1 %done, label %exit, label %loop\n"
+            + "exit:\n"
+            + "  ret i32 0\n"
+            + "}\n"
+            + "define i32 @read_mut_tbaa_in_loop(i32 %n) minsize {\n"
+            + "entry:\n"
+            + "  br label %loop\n"
+            + "loop:\n"
+            + "  %i = phi i32 [ 0, %entry ], [ %next, %loop ]\n"
+            + "  %v = load i8, ptr @s_loop_mut, align 1, !tbaa !2\n"
+            + "  call void @sink_i8(i8 %v)\n"
+            + "  %next = add i32 %i, 1\n"
+            + "  %done = icmp eq i32 %next, %n\n"
+            + "  br i1 %done, label %exit, label %loop\n"
+            + "exit:\n"
+            + "  ret i32 0\n"
+            + "}\n"
+            + "!0 = !{}\n"
+            + "!1 = !{!3, !3, i64 0, i64 1}\n"
+            + "!2 = !{!3, !3, i64 0, i64 0}\n"
+            + '!3 = !{!"omnipotent char", !4, i64 0}\n'
+            + '!4 = !{!"Simple C/C++ TBAA"}\n'
+        )
+        source = self.assemble("licm_invariant_tbaa", ir)
+        result, output = self.run_pass("compress-cold-rodata", source)
+        self.assertEqual(0, result.returncode, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(3, summary["items"], summary)
+
+        cleaned = self.cleaned_ir(output)
+        self.assertNotIn("!invariant.load", cleaned)
+        for fn_name, expect_tbaa in (
+            ("read_inv_in_loop", False),
+            ("read_const_tbaa_in_loop", False),
+            ("read_mut_tbaa_in_loop", True),
+        ):
+            match = re.search(rf"define i32 @{fn_name}\(.*?\n\}}", cleaned, re.DOTALL)
+            self.assertIsNotNone(match, cleaned)
+            body = match.group(0)
+            if expect_tbaa:
+                self.assertIn("!tbaa", body)
+            else:
+                self.assertNotIn("!tbaa", body)
+
+        asm = subprocess.check_output(
+            [str(LLVM_BIN / "llc"), "-mtriple=aarch64-unknown-linux-gnu", "-O=2", str(output), "-o", "-"],
+            text=True,
+        )
+        for fn_name in ("read_inv_in_loop", "read_const_tbaa_in_loop", "read_mut_tbaa_in_loop"):
+            with self.subTest(fn_name):
+                fn_match = re.search(rf"^{fn_name}:(.*?)^\.Lfunc_end\d+:", asm, re.MULTILINE | re.DOTALL)
+                self.assertIsNotNone(fn_match, asm)
+                fn_asm = fn_match.group(1)
+                ensure_match = re.search(r"\bbl\s+pgso\.ensure_cold_rodata\.\d+", fn_asm)
+                load_match = re.search(r"\bldrb?\s+\w+,\s*\[[^\]]*pgso\.cold_rodata\.\d+", fn_asm)
+                self.assertIsNotNone(ensure_match, fn_asm)
+                self.assertIsNotNone(load_match, fn_asm)
+                self.assertLess(ensure_match.start(), load_match.start(), fn_asm)
+
 
 @unittest.skipUnless(AVAILABLE, "pinned LLVM 22 tools and libLLVM are required")
 class ColdArm64SchedulingTests(LlvmCase):
