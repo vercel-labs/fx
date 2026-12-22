@@ -3782,8 +3782,9 @@ fn renderAssistantTurnBlockCached(
     text: []const u8,
     cols: u16,
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
+    store_result: bool,
 ) !RenderedBlock {
-    const wrapped = try cache.wrapInterruptible(alloc, entry_id, text, cols, checkpoint);
+    const wrapped = try cache.wrapInterruptible(alloc, entry_id, text, cols, checkpoint, store_result);
     return finalizeAssistantTurnBlock(alloc, wrapped.bytes, wrapped.finalized_prefix_bytes);
 }
 
@@ -4813,22 +4814,18 @@ const RenderEntriesBuilder = struct {
         );
     }
 
-    fn appendBlockProvenance(
+    fn appendBlockProvenanceCount(
         alloc: Allocator,
         provenance: ?*std.ArrayList(LineProvenance),
         entry: TranscriptEntry,
-        block: RenderedBlock,
+        block_lines: usize,
     ) !void {
         const lines = provenance orelse return;
         const source = LineProvenance{ .entry = .{
             .entry_id = entry.id(),
             .entry_class = entryClassForEntry(entry),
         } };
-        var block_line: usize = 0;
-        const block_lines = renderedHardLineCount(block.bytes);
-        while (block_line < block_lines) : (block_line += 1) {
-            try lines.append(alloc, source);
-        }
+        try lines.appendNTimes(alloc, source, block_lines);
     }
 
     fn appendBlock(
@@ -4896,16 +4893,19 @@ const RenderEntriesBuilder = struct {
         }
 
         try self.out.appendSlice(alloc, block.bytes);
+        const block_newlines = std.mem.countScalar(u8, block.bytes, '\n');
+        const block_lines = if (block.bytes.len == 0)
+            0
+        else
+            block_newlines + @intFromBool(block.bytes[block.bytes.len - 1] != '\n');
         if (block_provenance.len > 0) {
             if (options.line_provenance) |lines| {
-                std.debug.assert(block_provenance.len >= renderedHardLineCount(block.bytes));
-                try lines.appendSlice(alloc, block_provenance[0..renderedHardLineCount(block.bytes)]);
+                std.debug.assert(block_provenance.len >= block_lines);
+                try lines.appendSlice(alloc, block_provenance[0..block_lines]);
             }
-        } else try appendBlockProvenance(alloc, options.line_provenance, entry, block);
-        for (block.bytes) |byte| {
-            try build_checkpoint.tick(checkpoint);
-            if (byte == '\n') self.line_index += 1;
-        }
+        } else try appendBlockProvenanceCount(alloc, options.line_provenance, entry, block_lines);
+        try build_checkpoint.consume(checkpoint, block.bytes.len);
+        self.line_index += block_newlines;
         self.sequence.observe(block.kind, false, block.stored_tail_newlines);
     }
 
@@ -5005,6 +5005,7 @@ fn renderEntriesInterruptible(
                 entry.assistant_turn.segments.text.items,
                 cols,
                 checkpoint,
+                options.capture_at == null or entry_index >= options.capture_at.?,
             )
         else
             try renderEntryToBlockForPresentationInterruptible(

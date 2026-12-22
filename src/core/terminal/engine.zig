@@ -2954,11 +2954,11 @@ pub const Grid = struct {
                 }
                 const suffix = next.combiningSuffix(cell.combining_suffix_id);
                 const guard_margin_suffix = !prev.autowrap and
-                    cell.width == 2 and
-                    col + 1 == next.cols and
-                    suffix != null;
-                // With DECAWM disabled, terminals can drop suffix codepoints
-                // from a display unit whose base ends at the right margin.
+                    suffix != null and
+                    col + cell.width - 1 == next.cols;
+                // With DECAWM disabled, terminals (including tmux) can drop
+                // suffix codepoints or attach them to col - 1 when a base cell
+                // ends at the right margin without setting pending wrap.
                 if (guard_margin_suffix) try out.writeAll("\x1b[?7h");
                 const disputed_width = suffix != null and hasVariationSelector(suffix.?);
                 // A terminal that draws this glyph one cell narrow never writes
@@ -3040,9 +3040,8 @@ pub const Grid = struct {
             }
             const suffix = self.combiningSuffix(cell.combining_suffix_id);
             const guard_margin_suffix = !self.autowrap and
-                cell.width == 2 and
-                col + 1 == self.cols and
-                suffix != null;
+                suffix != null and
+                col + cell.width - 1 == self.cols;
             if (guard_margin_suffix) try out.writeAll("\x1b[?7h");
             const disputed_width = suffix != null and hasVariationSelector(suffix.?);
             if (disputed_width and cell.width == 2) try out.writeAll("\x1b[2X");
@@ -6949,4 +6948,31 @@ test "rowsMatchAt and sameVisibleState match identical OSC 8 hyperlinks across g
     try other.feed("\x1b[1;1H\x1b[2K\x1b]8;id=fx-2;https://example.com/2\x1b\\link 2\x1b]8;;\x1b\\");
     try testing.expect(other.cellAt(1, 1).?.style.hyperlink_id != expected.cellAt(1, 1).?.style.hyperlink_id);
     try testing.expect(expected.sameVisibleState(other));
+}
+
+test "long reply burst: diffBand and writeRowRelative guard single-width combining mark at right margin with DECAWM" {
+    const alloc = testing.allocator;
+    var prev = try Grid.init(alloc, 10, 2);
+    defer prev.deinit();
+    prev.autowrap = false;
+
+    var next = try Grid.init(alloc, 10, 2);
+    defer next.deinit();
+    try next.feed("12345678 a\u{0308}");
+
+    var diff: std.Io.Writer.Allocating = .init(alloc);
+    defer diff.deinit();
+    try Grid.diffBand(prev, next, 1, 1, &diff.writer);
+    try testing.expect(std.mem.find(u8, diff.written(), "\x1b[?7ha\u{0308}\x1b[?7l") != null);
+
+    try prev.feed(diff.written());
+    try testing.expectEqual(@as(u21, 'a'), prev.cellAt(1, 10).?.codepoint);
+    try testing.expectEqualStrings("\u{0308}", prev.combiningSuffix(prev.cellAt(1, 10).?.combining_suffix_id).?);
+    try testing.expectEqual(@as(u32, 0), prev.cellAt(1, 9).?.combining_suffix_id);
+
+    next.autowrap = false;
+    var rel: std.Io.Writer.Allocating = .init(alloc);
+    defer rel.deinit();
+    try next.writeRowRelative(1, &rel.writer);
+    try testing.expect(std.mem.find(u8, rel.written(), "\x1b[?7ha\u{0308}\x1b[?7l") != null);
 }

@@ -401,13 +401,15 @@ pub const State = struct {
     }
 
     /// Rebuilds the status line's MCP text, at most every 250 ms since
-    /// servers change on their own; true when it changed. The text lives in
+    /// servers change on their own, or at once when a sign-in or login notice
+    /// marked it dirty; true when it changed. The text lives in
     /// the hint row, which is one row whatever it says, so a change never
     /// moves the footer (`src/ui/resize_tests.zig` "the MCP status line that
     /// names a server needing attention goes from a full screen and leaves the
     /// composer on the bottom row").
     fn refreshHostStatus(self: *State, now_ms: i64) bool {
-        if (self.host_status_at_ms != 0 and now_ms - self.host_status_at_ms < 250) return false;
+        const dirty = if (self.host_sink) |sink| sink.status_dirty.swap(false, .acq_rel) else false;
+        if (!dirty and self.host_status_at_ms != 0 and now_ms - self.host_status_at_ms < 250) return false;
         self.host_status_at_ms = now_ms;
         var next: [120]u8 = undefined;
         const text = self.hostStatusLine(&next, now_ms);
@@ -662,6 +664,10 @@ pub const State = struct {
         /// Any other sign-in's outcome, for the status line, and when it came.
         news: ?[]u8 = null,
         news_at_ms: i64 = 0,
+        /// Set on the host thread when a sign-in or login notice changes what
+        /// the status line shows, so `refreshHostStatus` rebuilds on the next
+        /// pass instead of waiting out its 250 ms throttle.
+        status_dirty: std.atomic.Value(bool) = .init(false),
         /// The menu's tool load still running, so leaving the server cancels
         /// it, and the last one finished, until the UI thread takes it.
         menu_job: ?*MenuToolsJob = null,
@@ -700,6 +706,7 @@ pub const State = struct {
             switch (notice) {
                 .authorize => |n| {
                     sink.waitForSignIn(n.server, n.url);
+                    sink.status_dirty.store(true, .release);
                     // The menu shows the address; a typed login links it.
                     if (!sink.isTyped(n.server)) return;
                     sink.pushLocked(signInText(a, aa, n.server, n.url) catch return, false);
@@ -707,22 +714,26 @@ pub const State = struct {
                 .signed_in => |server| {
                     sink.endSignIn(server);
                     sink.report(server, a.print("Signed in to {s}.", .{safeText(aa, server, 160)}) catch return, false);
+                    sink.status_dirty.store(true, .release);
                 },
                 // The login is kept, but the request that checks it got no answer about the token.
                 .signed_in_unchecked => |server| {
                     sink.endSignIn(server);
                     sink.report(server, a.print("Signed in to {s}, but fx couldn't check the login with it.", .{safeText(aa, server, 160)}) catch return, false);
+                    sink.status_dirty.store(true, .release);
                 },
                 // A refusal carries the server's own error, which can run past 240.
                 .sign_in_failed => |n| {
                     sink.endSignIn(n.server);
                     sink.report(n.server, a.print("Couldn't sign in to {s}: {s}.", .{ safeText(aa, n.server, 160), safeText(aa, n.reason, login_words.max_failure_bytes) }) catch return, true);
+                    sink.status_dirty.store(true, .release);
                 },
                 // The status line says so for as long as it's true.
-                .needs_login => {},
+                .needs_login => sink.status_dirty.store(true, .release),
                 // A login the shell held dropped: the transcript says so once, with the step to log
                 // in again, and the status line keeps its hint until it's fixed (`mcp_menu.unseen`).
                 .login_dropped => |n| {
+                    sink.status_dirty.store(true, .release);
                     const at = if (n.reason.at_ms) |ms| local_time.local(ms) else null;
                     const words = (login_words.droppedNotice(aa, n.server, n.reason, at) catch return) orelse return;
                     sink.pushLocked(a.dupe(u8, words) catch return, true);
@@ -2278,6 +2289,27 @@ test "a reload that lands rebuilds the MCP status line at once, not after its 25
     // servers, so it never names one the reload removed.
     _ = state.refreshHostStatus(1010);
     try std.testing.expectEqual(@as(i64, 1010), state.host_status_at_ms);
+}
+
+test "sign-in news rebuilds the status line at once, not after the 250 ms wait" {
+    try std.testing.expect(mcp_host.retiredGoneWithin(swap_stop_limit_ms));
+    var f: fake_server.Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = swapHostConfigs(&f);
+    MadeHostLoader.host = try mcp_host.Host.create(std.testing.allocator, std.testing.io, &configs, &f.inherited, f.options(), .{});
+    var state: State = .{};
+    defer state.deinit();
+    try state.loadHost(MadeHostLoader.load, std.testing.allocator, f.home, f.home, .{ .tools = &.{} }, .{});
+
+    const now = io_mod.milliTimestamp();
+    _ = state.refreshHostStatus(now);
+    try std.testing.expectEqual(now, state.host_status_at_ms);
+    const notify = state.host_sink.?.notify();
+    notify.notice(notify.context, .{ .signed_in = "fixture" });
+    // 10 ms later, well inside the 250 ms throttle: the sign-in news still shows at once.
+    try std.testing.expect(state.refreshHostStatus(now + 10));
+    try std.testing.expectEqualStrings("Signed in to fixture.", state.hostStatusText());
 }
 
 test "a reload that lands rebuilds the /mcp menu's rows and the /mcp completions at once, not after their waits" {
