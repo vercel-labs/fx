@@ -42,6 +42,7 @@ const hold_marker = @import("../../shared/hold_marker.zig");
 const test_markers = @import("../../shared/test_markers.zig");
 const quiesce = @import("../../quiesce/quiesce.zig");
 const host_target = @import("../../hosts/target.zig");
+const process_group = if (experiment_build.native and !host_target.is_wasm) @import("../../shared/process_group.zig") else struct {};
 const secret = @import("../../auth/secret.zig");
 const auth_transition = @import("../../auth/auth_transition.zig");
 const credentials = @import("../../auth/credentials.zig");
@@ -53,7 +54,6 @@ const tooling_presentation = @import("../../tooling/tool_presentation.zig");
 const tool_result_errors = @import("../../tooling/tool_result_errors.zig");
 const tooling_tool_admission = @import("../../tooling/tool_admission.zig");
 const tool_args = @import("../../tooling/tool_args.zig");
-const hooks = @import("../../hooks/hooks.zig");
 const context_contract = @import("../../workspace/context_contract.zig");
 const pathing = @import("../../workspace/pathing.zig");
 const tool_preparation = @import("../tool_preparation.zig");
@@ -835,10 +835,13 @@ fn steerAfterCancelledStop(
     return true;
 }
 
+const AfterFxStop = enum { continue_turn, finish, interrupted };
+
 /// Whether the turn goes on once fx's own Stop let the reply end: steering
 /// that waited out that Stop, a continue request from the user's Stop hooks,
 /// which run only now, or steering that stopped those hooks, which joins the
-/// turn as steering before them does. False ends the turn with the reply.
+/// turn as steering before them does. `.interrupted` means a cancel without
+/// steering ended the hook run; `.finish` ends the turn with the reply.
 fn continueAfterFxStopAllowed(
     deps: *const AgentRuntimeDeps,
     arena: Allocator,
@@ -850,17 +853,25 @@ fn continueAfterFxStopAllowed(
     user_stop_message: ?[]const u8,
     reply: []const u8,
     can_continue: bool,
-) !bool {
+) !AfterFxStop {
     // While the user's Stop hooks can still continue the turn, this is not its final boundary, so it keeps the turn
     // open to steering and mail (`tests/tla/subagent/MainMail.tla`: only a final boundary closes the turn).
     const user_stop_may_continue = user_stop_message != null or
         user_hooks.stopPending(stop_state.user_stop_continuations, stop_state.user_stop_done);
     const kind: worker_runtime.SteeringBoundaryKind = if (user_stop_may_continue) .model else .finalizing;
-    if (can_continue and try continue_steering_after_stop(deps, arena, within_turn_suffix, finalization, turn_id, stop_state, kind)) return true;
+    if (can_continue and try continue_steering_after_stop(deps, arena, within_turn_suffix, finalization, turn_id, stop_state, kind)) return .continue_turn;
     const message = user_stop_message orelse if (can_continue)
         user_hooks.stop(arena, reply, stop_state.user_stop_continuations)
     else
         null;
+    if (user_hooks.cancel) |flag| {
+        if (flag.load(.seq_cst)) {
+            if (can_continue and try continue_steering_after_stop(deps, arena, within_turn_suffix, finalization, turn_id, stop_state, .cancelled)) {
+                return .continue_turn;
+            }
+            return .interrupted;
+        }
+    }
     if (message) |text| {
         stop_state.user_stop_continuations += 1;
         try within_turn_suffix.append(arena, .{
@@ -868,9 +879,12 @@ fn continueAfterFxStopAllowed(
             .content = text,
             .recovery_prompt = true,
         });
-        return true;
+        return .continue_turn;
     }
-    return can_continue and try continue_steering_after_stop(deps, arena, within_turn_suffix, finalization, turn_id, stop_state, .finalizing);
+    if (can_continue and try continue_steering_after_stop(deps, arena, within_turn_suffix, finalization, turn_id, stop_state, .finalizing)) {
+        return .continue_turn;
+    }
+    return .finish;
 }
 
 /// Settles a cancel that steering asked for as a finished reply's tools phase ended, before the reply's Stop hooks
@@ -1652,7 +1666,7 @@ test "a resumed turn asks its open question as the question tool itself, and a c
         if (cancel == .in_pulse) deps.cooperative_transport_pulse = .{ .ctx = &fixture.cancel_flag, .run = CancellingPulse.run };
         var job = fixture.job();
         job.resumed.checkpoint = session_codec.unsentTurnCheckpoint(.{ .text = @constCast("user prompt") }, .{ .tool_steps = &steps }, .gateway, "model");
-        var finalization = TurnFinalizationGuard.init(&deps, 1, support.testLifecycleContext(hooks.RuntimeView.empty(), std.testing.allocator, fixture.workspace_root));
+        var finalization = TurnFinalizationGuard.init(&deps, 1, support.testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), std.testing.allocator, fixture.workspace_root));
         defer finalization.deinit();
         var suffix: std.ArrayList(ChatMessage) = .empty;
         try session_runtime.appendExecutionMemoryChatMessages(arena, &suffix, job.resumed.checkpoint.?.execution);
@@ -1731,7 +1745,7 @@ test "a cancel only the pulse reads after a stopped question ends asks no next q
         deps.tool_registry = .{ .tools = &.{question_tool} };
         var job = fixture.job();
         job.resumed.checkpoint = session_codec.unsentTurnCheckpoint(.{ .text = @constCast("user prompt") }, .{ .tool_steps = &steps }, .gateway, "model");
-        var finalization = TurnFinalizationGuard.init(&deps, 1, support.testLifecycleContext(hooks.RuntimeView.empty(), std.testing.allocator, fixture.workspace_root));
+        var finalization = TurnFinalizationGuard.init(&deps, 1, support.testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), std.testing.allocator, fixture.workspace_root));
         defer finalization.deinit();
         var suffix: std.ArrayList(ChatMessage) = .empty;
         try session_runtime.appendExecutionMemoryChatMessages(arena, &suffix, job.resumed.checkpoint.?.execution);
@@ -4594,6 +4608,62 @@ fn toolboxSubject(
     return marked;
 }
 
+const ToolboxSubjectKind = enum { none, run, lookup };
+
+const ToolboxRewriteDecision = enum { keep, clear_permission, reject };
+
+fn toolboxSubjectKind(subject: ?ToolCall) ToolboxSubjectKind {
+    const call = subject orelse return .none;
+    if (call.carried_by != null) return .run;
+    if (call.toolbox_lookup != null) return .lookup;
+    return .none;
+}
+
+fn mcpPermissionChanged(prev: ?types.McpPermission, next: ?types.McpPermission) bool {
+    if (prev == null and next == null) return false;
+    const a = prev orelse return true;
+    const b = next orelse return true;
+    return !std.mem.eql(u8, a.name, b.name) or
+        !std.mem.eql(u8, a.alias, b.alias) or
+        !std.mem.eql(u8, a.identity, b.identity);
+}
+
+/// Checks whether a `PreToolUse` `updatedInput` rewrite of a `toolbox` call kept the same
+/// action and tool. Switching kind (`none`/`run`/`lookup`), run target tool, lookup permission
+/// (for example `skill` to `mcp_select_tool` or `capability_search`), or lookup entry kind is
+/// rejected fail-closed; changing only the lookup target or MCP identity clears any carried-over
+/// `allow` decision so the rewritten target is checked fresh.
+fn classifyToolboxRewrite(prev_subject: ?ToolCall, next_subject: ?ToolCall) ToolboxRewriteDecision {
+    const prev_kind = toolboxSubjectKind(prev_subject);
+    const next_kind = toolboxSubjectKind(next_subject);
+    if (prev_kind != next_kind) return .reject;
+    return switch (prev_kind) {
+        .none => .clear_permission,
+        .run => blk: {
+            const prev = prev_subject.?;
+            const next = next_subject.?;
+            if (!std.mem.eql(u8, prev.name, next.name)) break :blk .reject;
+            if (mcpPermissionChanged(prev.mcp_permission, next.mcp_permission)) break :blk .clear_permission;
+            break :blk .keep;
+        },
+        .lookup => blk: {
+            const prev = prev_subject.?;
+            const next = next_subject.?;
+            const prev_lookup = prev.toolbox_lookup.?;
+            const next_lookup = next.toolbox_lookup.?;
+            if (!std.mem.eql(u8, prev_lookup.permission, next_lookup.permission)) break :blk .reject;
+            if (toolbox.entryKind(prev) != toolbox.entryKind(next)) break :blk .reject;
+            if (!std.mem.eql(u8, prev_lookup.target, next_lookup.target) or
+                !std.mem.eql(u8, prev.mcp_server_hint, next.mcp_server_hint) or
+                mcpPermissionChanged(prev.mcp_permission, next.mcp_permission))
+            {
+                break :blk .clear_permission;
+            }
+            break :blk .keep;
+        },
+    };
+}
+
 /// Puts the names of the MCP tool a ready call runs, directly or through a
 /// toolbox run, on that call (`deps.mcp_permission_for_call`), so its tool
 /// hooks match either name and its admission reads the same names. Any other
@@ -7443,7 +7513,7 @@ test "recovery checkpoints do not accumulate temporary history copies in the tur
     deps.recovery_checkpoint = .{ .set = Sink.set, .clear = Sink.clear };
     var fixture: support.PromptFixture = .{};
     var finalization = TurnFinalizationGuard.init(&deps, 1, support.testLifecycleContext(
-        hooks.RuntimeView.empty(),
+        runtime_lifecycle.RuntimeView.empty(),
         std.testing.allocator,
         fixture.workspace_root,
     ));
@@ -7503,7 +7573,7 @@ test "running tool calls reach append_turn_piece before they run" {
     var deps = fake.deps();
     var fixture: support.PromptFixture = .{};
     var finalization = TurnFinalizationGuard.init(&deps, 1, support.testLifecycleContext(
-        hooks.RuntimeView.empty(),
+        runtime_lifecycle.RuntimeView.empty(),
         std.testing.allocator,
         fixture.workspace_root,
     ));
@@ -7560,7 +7630,7 @@ test "each write of a turn's pieces to a session log marks the turn saved" {
         for ([_]bool{ false, true }) |session_log_turns| {
             deps.session_log_turns = session_log_turns;
             var finalization = TurnFinalizationGuard.init(&deps, 1, support.testLifecycleContext(
-                hooks.RuntimeView.empty(),
+                runtime_lifecycle.RuntimeView.empty(),
                 std.testing.allocator,
                 fixture.workspace_root,
             ));
@@ -7585,7 +7655,7 @@ test "each write of a turn's pieces to a session log marks the turn saved" {
     for ([_]bool{ false, true }) |session_log_turns| {
         deps.session_log_turns = session_log_turns;
         var finalization = TurnFinalizationGuard.init(&deps, 1, support.testLifecycleContext(
-            hooks.RuntimeView.empty(),
+            runtime_lifecycle.RuntimeView.empty(),
             std.testing.allocator,
             fixture.workspace_root,
         ));
@@ -10345,7 +10415,7 @@ pub fn processAgentPrompt(
     {
         effective_lifecycle.scope.subagent_id = effective_config.subagent_id;
     }
-    if (comptime experiment_build.included and !host_target.is_wasm) {
+    if (comptime experiment_build.native and !host_target.is_wasm) {
         if (effective_lifecycle.user_hooks) |hooks_runtime| hooks_runtime.refresh();
     }
     agent.startTurn();
@@ -10374,12 +10444,14 @@ pub fn processAgentPrompt(
     defer {
         const outcome = observedTurnOutcome(observed_error, finalization.outcome);
         // The user's Interrupt hooks run once, after the turn has ended, for a cancel the user
-        // made. The cancel flag is no longer read here, so the hooks get no cancel of their own.
-        if (comptime experiment_build.included and !host_target.is_wasm) {
-            if (finalization.ended_by_user) {
+        // made. The turn's own cancel flag is already true, so the hooks receive the runtime's
+        // exit flag and are skipped when process shutdown has already started.
+        if (comptime experiment_build.native and !host_target.is_wasm) {
+            if (finalization.ended_by_user and !process_group.isStopping()) {
                 var interrupt_arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
                 defer interrupt_arena.deinit();
-                var interrupt_hooks = runtime_user_hooks.TurnHooks.init(effective_lifecycle, deps, effective_job.turn_id, null, effective_job.permission_mode);
+                const interrupt_cancel: ?*const std.atomic.Value(bool) = if (effective_lifecycle.user_hooks) |rt| &rt.exiting else null;
+                var interrupt_hooks = runtime_user_hooks.TurnHooks.init(effective_lifecycle, deps, effective_job.turn_id, interrupt_cancel, effective_job.permission_mode);
                 interrupt_hooks.interrupt(interrupt_arena.allocator());
             }
         }
@@ -11239,16 +11311,26 @@ fn processQueuedPromptInner(
 
     // The turn's user hooks. SessionStart and SubagentStart run once per session, before the turn's first
     // request. A person's prompt goes through UserPromptSubmit before the skills and the model read it.
-    // Fx's own turns (subagent, mail, recovery) are not asked. No cancel flag: a cancelled run starts no
-    // hook, so a block would pass unchecked, and a session start lost to a cancel would never run again.
-    var turn_hooks = runtime_user_hooks.TurnHooks.init(lifecycle, deps, turn_id, null, job.permission_mode);
-    turn_hooks.sessionStart(arena, job.history.len > 0);
+    // Fx's own turns (subagent, mail, recovery) are not asked. Passing `config.cancel_flag` aborts the
+    // turn if cancelled; a cancelled `SessionStart` unmarks the session so the next turn retries it.
+    var turn_hooks = runtime_user_hooks.TurnHooks.init(lifecycle, deps, turn_id, config.cancel_flag, job.permission_mode);
+    const is_resumed_turn = job.resumed.checkpoint != null or job.resumed.request != null;
+    const person_prompt = config.origin == .root and job.author == .user and job.mail == .none and !is_resumed_turn;
     var prompt_context: ?[]const u8 = null;
-    if (comptime experiment_build.included and !host_target.is_wasm) {
-        const person_prompt = config.origin == .root and job.author == .user and job.mail == .none and
-            job.resumed.checkpoint == null and job.resumed.request == null;
+    if (comptime experiment_build.native and !host_target.is_wasm) {
+        turn_hooks.sessionStart(arena, job.history.len > 0);
+        if (turn_hooks.active() and config.cancel_flag.load(.seq_cst) and !is_resumed_turn) {
+            try finalization.finish(.interrupted, null, null);
+            finish_trace.finish("interrupted");
+            return;
+        }
         if (person_prompt) {
             const applied = turn_hooks.userPromptSubmit(arena, job.prompt);
+            if (applied.cancelled or (turn_hooks.active() and config.cancel_flag.load(.seq_cst))) {
+                try finalization.finish(.interrupted, null, null);
+                finish_trace.finish("interrupted");
+                return;
+            }
             if (applied.blocked_notice) |notice| {
                 debug_trace.logf("hooks", "a UserPromptSubmit hook blocked the prompt; no model call and no saved turn", .{});
                 deps.pushHookNotice(.warning, notice) catch |err| {
@@ -11261,6 +11343,9 @@ fn processQueuedPromptInner(
             if (applied.prompt) |rewritten| job.prompt = try arena.dupe(u8, rewritten);
             prompt_context = applied.context;
         }
+    }
+    if (person_prompt and !config.cancel_flag.load(.seq_cst)) {
+        if (deps.on_prompt_admitted) |cb| cb(deps.ctx, job.prompt);
     }
 
     if (job.resumed.checkpoint) |checkpoint| {
@@ -12615,7 +12700,7 @@ test "compaction activity automatic error provenance excludes secondary finaliza
             try agent.restoreHistory(alloc, job.history);
             // The conversation's model fails, then the fallback model does too.
             const expected: anyerror = if (secondary_failure) error.ContextCapacityExceeded else error.ModelFailed;
-            try std.testing.expectError(expected, processAgentPrompt(&agent, &deps, null, support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, fixture.config().workspace_root), fixture.config(), job));
+            try std.testing.expectError(expected, processAgentPrompt(&agent, &deps, null, support.testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, fixture.config().workspace_root), fixture.config(), job));
             try std.testing.expectEqual(@as(usize, 2), gateway.index);
             if (bound) {
                 const op = host.activity.snapshot.operation.?;
@@ -12658,7 +12743,7 @@ test "an automatic compaction that cannot reach the provider stops without askin
     var agent: runtime_agent.Agent = .{};
     defer agent.deinit(alloc);
     try agent.restoreHistory(alloc, job.history);
-    const result = processAgentPrompt(&agent, &deps, null, support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, fixture.config().workspace_root), fixture.config(), job);
+    const result = processAgentPrompt(&agent, &deps, null, support.testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, fixture.config().workspace_root), fixture.config(), job);
     for (gateway.request_models.items) |sent| {
         if (!std.mem.eql(u8, sent, model)) std.debug.print("a summary request went to model={s}\n", .{sent});
         try std.testing.expectEqualStrings(model, sent);
@@ -12761,7 +12846,7 @@ test "automatic compaction interruption persists transport cancellation and pres
         var agent: runtime_agent.Agent = .{};
         defer agent.deinit(alloc);
         try agent.restoreHistory(alloc, job.history);
-        const result = processAgentPrompt(&agent, &deps, null, support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, fixture.config().workspace_root), fixture.config(), job);
+        const result = processAgentPrompt(&agent, &deps, null, support.testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, fixture.config().workspace_root), fixture.config(), job);
         if (case.committed) {
             // The compaction stays saved, and the cancelled turn is saved
             // after it with its prompt.
@@ -13434,7 +13519,7 @@ fn processQueuedPromptLoop(
     // step boundary.
     var pending_context_notes: std.ArrayList(ChatMessage) = .empty;
     // The user's InstructionsLoaded hooks decide each folder file that a context selection would load.
-    var instruction_filter_state: runtime_user_hooks.InstructionFilterState = .{ .lifecycle = lifecycle };
+    var instruction_filter_state: runtime_user_hooks.InstructionFilterState = .{ .lifecycle = lifecycle, .cancel = config.cancel_flag };
     // The rules of the folders the turn's attachments come from join the
     // turn's own message at its first boundary.
     if (deps.context_enabled) if (deps.context_registry) |registry| try queueAttachedFolderRules(
@@ -17090,8 +17175,31 @@ fn processQueuedPromptLoop(
             {
                 // A stalled empty reply never reaches Stop: it nudges or fails below. The hooks are not asked,
                 // and marking the reply done gives the steering boundary the value a turn without hooks gets.
-                if (agent_steps.allowsStep(config.agent_step_limit, step + 1) and !empty_other)
+                if (agent_steps.allowsStep(config.agent_step_limit, step + 1) and !empty_other) {
                     user_stop_message = user_hooks.stop(arena, rendered, stop_state.user_stop_continuations);
+                    if (config.cancel_flag.load(.seq_cst)) {
+                        if (try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, finalization, turn_id, history_text, history_replay, .cancelled)) {
+                            try endReply(deps);
+                            continue;
+                        }
+                        runtime_telemetry.traceCancelObserved(step_ctx, false);
+                        try runtime_interruption.persistInterruptedTurnOnce(
+                            deps,
+                            finalization,
+                            job,
+                            partial_assistant,
+                            null,
+                            completed_tool_names.items,
+                            &interrupted_persisted,
+                            step_ctx,
+                            within_turn_suffix.items,
+                            stop_state.retained_candidate,
+                            &stop_state.terminal_materializing,
+                        );
+                        finish_trace.finish("interrupted");
+                        return;
+                    }
+                }
                 if (user_stop_message == null) stop_state.user_stop_done = true;
             }
 
@@ -17203,7 +17311,7 @@ fn processQueuedPromptLoop(
             try endReply(deps);
 
             // fx's own Stop runs only when a Stop hook exists and has not run for this turn.
-            var stop_outcome: hooks.StopOutcome = .allow;
+            var stop_outcome: runtime_lifecycle.StopOutcome = .allow;
             if (lifecycle.view.hasStop() and !stop_state.dispatched) stop_outcome = runtime_lifecycle.dispatchStopCheckpoint(
                 lifecycle,
                 config.cancel_flag,
@@ -17248,8 +17356,28 @@ fn processQueuedPromptLoop(
             stop_state.dispatched = true;
             switch (stop_outcome) {
                 .allow => {
-                    if (try continueAfterFxStopAllowed(deps, arena, &within_turn_suffix, finalization, turn_id, stop_state, &user_hooks, user_stop_message, rendered, agent_steps.allowsStep(config.agent_step_limit, step + 1)))
-                        continue :agent_steps_loop;
+                    switch (try continueAfterFxStopAllowed(deps, arena, &within_turn_suffix, finalization, turn_id, stop_state, &user_hooks, user_stop_message, rendered, agent_steps.allowsStep(config.agent_step_limit, step + 1))) {
+                        .continue_turn => continue :agent_steps_loop,
+                        .interrupted => {
+                            runtime_telemetry.traceCancelObserved(step_ctx, false);
+                            try runtime_interruption.persistInterruptedTurnOnce(
+                                deps,
+                                finalization,
+                                job,
+                                null,
+                                null,
+                                completed_tool_names.items,
+                                &interrupted_persisted,
+                                step_ctx,
+                                within_turn_suffix.items,
+                                stop_state.retained_candidate,
+                                &stop_state.terminal_materializing,
+                            );
+                            finish_trace.finish("interrupted");
+                            return;
+                        },
+                        .finish => {},
+                    }
                     stop_state.user_stop_done = true;
                     stop_state.terminal_materializing = true;
                     try finishCommonAssistantTerminal(
@@ -17272,7 +17400,7 @@ fn processQueuedPromptLoop(
                     return;
                 },
                 .continue_once => |context| {
-                    const synthetic = try hooks.prompt.buildContinuationMessage(
+                    const synthetic = try runtime_lifecycle.buildContinuationMessage(
                         arena,
                         context,
                     );
@@ -17409,14 +17537,117 @@ fn processQueuedPromptLoop(
         // One permission hint per prepared call, by its index; calls that no hook answered keep `.none`.
         const hook_permissions = try arena.alloc(runtime_user_hooks.PermissionHint, prepared_tool_calls.len);
         @memset(hook_permissions, .none);
+        var cancelled_in_pre_tool = false;
         if (user_hooks.active()) {
             for (prepared_tool_calls, toolbox_subjects, 0..) |*prepared, *subject, call_index| {
-                if (try setHookMcpNames(deps, arena, prepared, subject, advertised_dynamic_tool_names) == .cancelled) break;
+                if (try setHookMcpNames(deps, arena, prepared, subject, advertised_dynamic_tool_names) == .cancelled or
+                    config.cancel_flag.load(.seq_cst))
+                {
+                    cancelled_in_pre_tool = true;
+                    break;
+                }
+                const prev_subject = subject.*;
+                const prev_advertised_tools = advertised_dynamic_tools;
+                const prev_advertised_names = advertised_dynamic_tool_names;
                 const applied = try user_hooks.preToolUse(arena, prepared, subject);
-                hook_permissions[call_index] = applied.permission;
-                if (hook_stop_reason == null) hook_stop_reason = applied.stop_reason;
-                if (config.cancel_flag.load(.seq_cst)) break;
+                if (config.cancel_flag.load(.seq_cst)) {
+                    cancelled_in_pre_tool = true;
+                    break;
+                }
+                var permission = applied.permission;
+                if (applied.input_rewritten and prepared.* == .ready) {
+                    subject.* = try toolboxSubject(
+                        deps,
+                        arena,
+                        prepared.call(),
+                        if (skills.catalog) |catalog| &catalog.locations else null,
+                        config.toolbox_mcp_servers,
+                        &advertised_dynamic_tools,
+                        &advertised_dynamic_tool_names,
+                    );
+                    if (try setHookMcpNames(deps, arena, prepared, subject, advertised_dynamic_tool_names) == .cancelled or
+                        config.cancel_flag.load(.seq_cst))
+                    {
+                        cancelled_in_pre_tool = true;
+                        break;
+                    }
+                    if (comptime toolbox.built) {
+                        if (toolbox.isCall(prepared.call().name)) {
+                            const rewrite_decision = classifyToolboxRewrite(prev_subject, subject.*);
+                            switch (rewrite_decision) {
+                                .keep => {},
+                                .clear_permission => {
+                                    debug_trace.logf("hooks", "event=toolbox_rewrite decision={s}", .{@tagName(rewrite_decision)});
+                                    if (permission == .allow) {
+                                        permission = .none;
+                                    }
+                                },
+                                .reject => {
+                                    debug_trace.logf("hooks", "event=toolbox_rewrite decision={s}", .{@tagName(rewrite_decision)});
+                                    advertised_dynamic_tools = prev_advertised_tools;
+                                    advertised_dynamic_tool_names = prev_advertised_names;
+                                    subject.* = prev_subject;
+                                    prepared.* = try runtime_lifecycle.makePreparedBlocked(
+                                        arena,
+                                        prepared.call(),
+                                        .lifecycle_block,
+                                        "PreToolUse updatedInput may not switch a toolbox call to a different action or tool.",
+                                    );
+                                    hook_permissions[call_index] = .none;
+                                    continue;
+                                },
+                            }
+                        }
+                    } else {
+                        _ = .{ prev_subject, prev_advertised_tools, prev_advertised_names };
+                    }
+                }
+                hook_permissions[call_index] = permission;
+                if (applied.stop_reason) |stop_reason| {
+                    if (hook_stop_reason == null) hook_stop_reason = stop_reason;
+                    const halt_reason = try fmt_rt.allocPrint(arena, "A hook ended the turn before this call ran: {s}", .{stop_reason});
+                    for (prepared_tool_calls[call_index + 1 ..]) |*sibling| {
+                        if (sibling.* == .ready) {
+                            sibling.* = try runtime_lifecycle.makePreparedBlocked(arena, sibling.call(), .lifecycle_block, halt_reason);
+                        }
+                    }
+                    break;
+                }
             }
+        }
+        if (cancelled_in_pre_tool) {
+            runtime_telemetry.traceCancelObserved(step_ctx, true);
+            try finishPreparedCallsOnCancellation(
+                deps,
+                &stream_ctx.provisional_statuses,
+                stream_ctx.alloc,
+                arena,
+                config,
+                job.agent_settings.max_tool_result_bytes,
+                turn_id,
+                prepared_tool_calls,
+                &.{},
+                advertised_dynamic_tool_names,
+            );
+            // Pass `null` for `active_tool_call`: user `PreToolUse` runs before
+            // `appendAssistantToolCallStep` / `appendRunningToolCalls`, so no tool
+            // call has started; passing one makes `session_event.zig` emit an
+            // unexecuted `tool_call` item after `turn_cancelling`.
+            try runtime_interruption.persistInterruptedTurnOnce(
+                deps,
+                finalization,
+                job,
+                partial_assistant,
+                null,
+                completed_tool_names.items,
+                &interrupted_persisted,
+                step_ctx,
+                within_turn_suffix.items,
+                stop_state.retained_candidate,
+                &stop_state.terminal_materializing,
+            );
+            finish_trace.finish("interrupted");
+            return;
         }
         const effective_tool_calls = try arena.alloc(
             ToolCall,
@@ -17720,6 +17951,8 @@ fn processQueuedPromptLoop(
             .user_hooks = &user_hooks,
         };
         step_batch.stop_reason = hook_stop_reason;
+        const hook_call_executed = try arena.alloc(bool, prepared_tool_calls.len);
+        @memset(hook_call_executed, false);
         for (user_hooks.pending_notes.items) |note| try runtime_tool_batch.appendToolNotice(arena, &step_batch, note);
         user_hooks.pending_notes.clearRetainingCapacity();
         terminal_validation_retry.beginBatch();
@@ -17804,6 +18037,8 @@ fn processQueuedPromptLoop(
                 @memset(parallel_status_started, false);
                 const parallel_status_terminalized = try arena.alloc(bool, parallel_calls.len);
                 @memset(parallel_status_terminalized, false);
+                const parallel_feedback = try arena.alloc(?[]const u8, parallel_calls.len);
+                @memset(parallel_feedback, null);
                 for (parallel_prepared, 0..) |parallel_prepared_call, group_index| {
                     const parallel_call = parallel_prepared_call.call();
                     last_tool_call_name = parallel_call.name;
@@ -17992,8 +18227,31 @@ fn processQueuedPromptLoop(
                         const reason = permission_outcome.denial_reason orelse
                             decision.denialReason() orelse .user_denied;
                         // A PermissionDenied retry leaves the denial uncached, so the next try is reviewed again.
-                        const hook_retry = (reason == .auto_denied or reason == .review_caution or reason == .review_evidence_incomplete) and
+                        const hook_retry = !config.cancel_flag.load(.seq_cst) and
+                            (reason == .auto_denied or reason == .review_caution or reason == .review_evidence_incomplete) and
                             user_hooks.permissionDenied(arena, parallel_call, permission_outcome.mcp_permission, @tagName(reason));
+                        if (config.cancel_flag.load(.seq_cst)) {
+                            runtime_telemetry.traceCancelObserved(step_ctx, true);
+                            try finishPendingParallelCancelled(
+                                deps,
+                                &stream_ctx.provisional_statuses,
+                                stream_ctx.alloc,
+                                arena,
+                                config,
+                                job.agent_settings.max_tool_result_bytes,
+                                turn_id,
+                                parallel_calls,
+                                precomputed_results,
+                                parallel_status_started,
+                                parallel_status_terminalized,
+                                later_calls,
+                                advertised_dynamic_tool_names,
+                            );
+                            try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
+                            try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, partial_assistant, parallel_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
+                            finish_trace.finish("interrupted");
+                            return;
+                        }
                         if (!hook_retry) try turn_review_cache.remember(
                             arena,
                             parallel_call,
@@ -18005,6 +18263,9 @@ fn processQueuedPromptLoop(
                             reason,
                             permission_outcome,
                         );
+                        // Evict after `permissionDeniedModelOutput`, because `TurnReviewCache.cached` borrows `.rationale`.
+                        if (hook_retry) turn_review_cache.remove(arena, parallel_call);
+                        parallel_feedback[group_index] = permission_outcome.feedback;
                         parallel_status_terminalized[group_index] = try stream_ctx.provisional_statuses.finishDeniedCall(
                             deps,
                             stream_ctx.alloc,
@@ -18244,6 +18505,29 @@ fn processQueuedPromptLoop(
                     advertised_dynamic_tool_names,
                     step_ctx,
                 );
+                for (admitted_parallel_calls, parallel_feedback) |parallel_call, maybe_feedback| {
+                    const feedback = maybe_feedback orelse continue;
+                    try appendPermissionFeedbackAfterToolResult(
+                        deps,
+                        arena,
+                        &step_batch,
+                        parallel_call.id,
+                        &.{feedback},
+                    );
+                }
+                {
+                    const attempts = if (parallel_run.*) |run| run.attempts else &.{};
+                    var attempt_index: usize = 0;
+                    for (admitted_precomputed_results, 0..) |precomputed, group_index| {
+                        if (precomputed != null) continue;
+                        if (attempt_index < attempts.len) {
+                            if (attempts[attempt_index] == .completed) {
+                                hook_call_executed[tool_call_index + group_index] = true;
+                            }
+                            attempt_index += 1;
+                        }
+                    }
+                }
                 debug_trace.eventf(
                     "tool",
                     "parallel_tool_group_finish",
@@ -19126,10 +19410,10 @@ fn processQueuedPromptLoop(
                     const refreshed = switch (resolveLiveToolAuthority(
                         deps,
                         arena,
-                        tool_call,
+                        authorityCall(tool_call),
                         config.workspace_root,
                         advertised_dynamic_tool_names,
-                        live_authority_target,
+                        live_authority_target orelse if (tool_call.toolbox_lookup) |lookup| lookup.target else null,
                     ) catch |err| {
                         if (err != error.Cancelled or !(try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse))) return err;
                         break :checked null;
@@ -19338,8 +19622,49 @@ fn processQueuedPromptLoop(
                 const reason = permission_outcome.denial_reason orelse
                     decision.denialReason() orelse .user_denied;
                 // A PermissionDenied retry leaves the denial uncached, so the next try is reviewed again.
-                const hook_retry = (reason == .auto_denied or reason == .review_caution or reason == .review_evidence_incomplete) and
+                const hook_retry = !config.cancel_flag.load(.seq_cst) and
+                    (reason == .auto_denied or reason == .review_caution or reason == .review_evidence_incomplete) and
                     user_hooks.permissionDenied(arena, execution_call, permission_outcome.mcp_permission, @tagName(reason));
+                if (config.cancel_flag.load(.seq_cst)) {
+                    runtime_telemetry.traceCancelObserved(step_ctx, true);
+                    if (!status_started and (is_file_mutation or defer_auto_command_lifecycle)) {
+                        status_started = try runtime_tool_presentation.startToolVisibleLifecycle(
+                            deps,
+                            call_allocator,
+                            turn_id,
+                            stream_ctx.provisional_statuses.presentation_group_id,
+                            execution_call,
+                            tool_display_target,
+                            advertised_dynamic_tool_names,
+                        );
+                    }
+                    _ = try stream_ctx.provisional_statuses.finishDeniedCall(
+                        deps,
+                        stream_ctx.alloc,
+                        call_allocator,
+                        turn_id,
+                        execution_call,
+                        status_started,
+                        tool_display_target,
+                        "Cancelled",
+                        advertised_dynamic_tool_names,
+                    );
+                    try finishPendingCancelledCalls(
+                        deps,
+                        &stream_ctx.provisional_statuses,
+                        stream_ctx.alloc,
+                        arena,
+                        config,
+                        job.agent_settings.max_tool_result_bytes,
+                        turn_id,
+                        effective_tool_calls[tool_call_index + 1 ..],
+                        advertised_dynamic_tool_names,
+                    );
+                    try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
+                    try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, partial_assistant, identity_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
+                    finish_trace.finish("interrupted");
+                    return;
+                }
                 if (!hook_retry) try turn_review_cache.remember(
                     arena,
                     tool_call,
@@ -19351,6 +19676,16 @@ fn processQueuedPromptLoop(
                     reason,
                     permission_outcome,
                 );
+                // Evict after `permissionDeniedModelOutput`, because `TurnReviewCache.cached` borrows `.rationale`.
+                // Evict both `execution_call` (lookup key) and `tool_call` (remember key) when they differ.
+                if (hook_retry) {
+                    turn_review_cache.remove(arena, execution_call);
+                    if (!std.mem.eql(u8, execution_call.name, tool_call.name) or
+                        !std.mem.eql(u8, execution_call.arguments_json, tool_call.arguments_json))
+                    {
+                        turn_review_cache.remove(arena, tool_call);
+                    }
+                }
                 if (!status_started and (is_file_mutation or defer_auto_command_lifecycle)) {
                     status_started = try runtime_tool_presentation.startToolVisibleLifecycle(
                         deps,
@@ -19820,6 +20155,7 @@ fn processQueuedPromptLoop(
                     advertised_dynamic_tool_names,
                     step_ctx,
                 );
+                hook_call_executed[tool_call_index] = true;
                 if (permission_outcome.feedback) |feedback| {
                     try appendPermissionFeedbackAfterToolResult(
                         deps,
@@ -19979,7 +20315,7 @@ fn processQueuedPromptLoop(
                     }
                 }
                 const assistant_text: runtime_finalization.TerminalText = .{ .history = "", .presentation = if (stop_state.retained_candidate != null)
-                    try hooks.prompt.joinVisibleSegments(
+                    try runtime_lifecycle.joinVisibleSegments(
                         arena,
                         stop_state.retained_candidate,
                         stop_state.latest_partial,
@@ -20033,6 +20369,7 @@ fn processQueuedPromptLoop(
                 prepared.memory,
                 execution,
             );
+            hook_call_executed[tool_call_index] = true;
             if (execution.result_commit) |commit| {
                 try commit.commit();
                 tool_scope.result_commit = null;
@@ -20131,23 +20468,48 @@ fn processQueuedPromptLoop(
         }
 
         if (user_hooks.active()) {
-            // The user's PostToolBatch hooks see every call of this step, named as the per-call hooks name them.
-            const hook_batch_calls = try arena.alloc(ToolCall, effective_tool_calls.len);
-            for (hook_batch_calls, effective_tool_calls, 0..) |*hook_call, effective_call, call_index| {
-                hook_call.* = toolbox_subjects[call_index] orelse effective_call;
+            // The user's PostToolBatch hooks see only calls that actually executed (excluding
+            // halted, blocked, or denied calls), named as the per-call hooks name them.
+            var hook_batch_calls: std.ArrayList(ToolCall) = .empty;
+            for (effective_tool_calls, hook_call_executed, 0..) |effective_call, executed, call_index| {
+                if (!executed) continue;
+                try hook_batch_calls.append(arena, toolbox_subjects[call_index] orelse effective_call);
             }
-            user_hooks.postToolBatch(arena, &step_batch, hook_batch_calls);
+            user_hooks.postToolBatch(arena, &step_batch, hook_batch_calls.items);
         }
         try runtime_tool_batch.drainPendingUserSuffix(
             arena,
             &step_batch,
             &within_turn_suffix,
         );
+        if (config.cancel_flag.load(.seq_cst)) {
+            runtime_telemetry.traceCancelObserved(step_ctx, true);
+            if (step_batch.stop_reason == null and
+                agent_steps.allowsStep(config.agent_step_limit, step + 1) and
+                try append_pending_steering_after_assistant(
+                    deps,
+                    arena,
+                    &within_turn_suffix,
+                    finalization,
+                    turn_id,
+                    terminal_history orelse "",
+                    terminal_replay,
+                    .cancelled,
+                ))
+            {
+                step_cancel.resend.drop();
+                if (terminal_reply != null) try endReply(deps);
+                continue :agent_steps_loop;
+            }
+            try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, partial_assistant, null, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
+            finish_trace.finish("interrupted");
+            return;
+        }
         if (step_batch.stop_reason) |hook_reason| {
             const hook_notice = try runtime_user_hooks.stopNoticeText(arena, hook_reason);
             deps.pushHookNotice(.warning, hook_notice) catch |err| debug_trace.logf("hooks", "dropped hook notice: {s}", .{@errorName(err)});
             const assistant_text: runtime_finalization.TerminalText = .{ .history = "", .presentation = if (stop_state.retained_candidate != null)
-                try hooks.prompt.joinVisibleSegments(
+                try runtime_lifecycle.joinVisibleSegments(
                     arena,
                     stop_state.retained_candidate,
                     stop_state.latest_partial,
@@ -20222,8 +20584,31 @@ fn processQueuedPromptLoop(
             if (!(lifecycle.view.hasStop() and !stop_state.dispatched) and
                 user_hooks.stopPending(stop_state.user_stop_continuations, stop_state.user_stop_done))
             {
-                if (agent_steps.allowsStep(config.agent_step_limit, step + 1))
+                if (agent_steps.allowsStep(config.agent_step_limit, step + 1)) {
                     user_stop_message = user_hooks.stop(arena, rendered, stop_state.user_stop_continuations);
+                    if (config.cancel_flag.load(.seq_cst)) {
+                        if (try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, finalization, turn_id, terminal_history.?, terminal_replay, .cancelled)) {
+                            try endReply(deps);
+                            continue;
+                        }
+                        runtime_telemetry.traceCancelObserved(step_ctx, false);
+                        try runtime_interruption.persistInterruptedTurnOnce(
+                            deps,
+                            finalization,
+                            job,
+                            partial_assistant,
+                            null,
+                            completed_tool_names.items,
+                            &interrupted_persisted,
+                            step_ctx,
+                            within_turn_suffix.items,
+                            stop_state.retained_candidate,
+                            &stop_state.terminal_materializing,
+                        );
+                        finish_trace.finish("interrupted");
+                        return;
+                    }
+                }
                 if (user_stop_message == null) stop_state.user_stop_done = true;
             }
 
@@ -20284,7 +20669,7 @@ fn processQueuedPromptLoop(
             try endReply(deps);
 
             // fx's own Stop runs only when a Stop hook exists and has not run for this turn.
-            var stop_outcome: hooks.StopOutcome = .allow;
+            var stop_outcome: runtime_lifecycle.StopOutcome = .allow;
             if (lifecycle.view.hasStop() and !stop_state.dispatched) stop_outcome = runtime_lifecycle.dispatchStopCheckpoint(
                 lifecycle,
                 config.cancel_flag,
@@ -20329,8 +20714,28 @@ fn processQueuedPromptLoop(
             stop_state.dispatched = true;
             switch (stop_outcome) {
                 .allow => {
-                    if (try continueAfterFxStopAllowed(deps, arena, &within_turn_suffix, finalization, turn_id, stop_state, &user_hooks, user_stop_message, rendered, agent_steps.allowsStep(config.agent_step_limit, step + 1)))
-                        continue :agent_steps_loop;
+                    switch (try continueAfterFxStopAllowed(deps, arena, &within_turn_suffix, finalization, turn_id, stop_state, &user_hooks, user_stop_message, rendered, agent_steps.allowsStep(config.agent_step_limit, step + 1))) {
+                        .continue_turn => continue :agent_steps_loop,
+                        .interrupted => {
+                            runtime_telemetry.traceCancelObserved(step_ctx, false);
+                            try runtime_interruption.persistInterruptedTurnOnce(
+                                deps,
+                                finalization,
+                                job,
+                                null,
+                                null,
+                                completed_tool_names.items,
+                                &interrupted_persisted,
+                                step_ctx,
+                                within_turn_suffix.items,
+                                stop_state.retained_candidate,
+                                &stop_state.terminal_materializing,
+                            );
+                            finish_trace.finish("interrupted");
+                            return;
+                        },
+                        .finish => {},
+                    }
                     stop_state.user_stop_done = true;
                     stop_state.terminal_materializing = true;
                     try finishCommonAssistantTerminal(
@@ -20350,7 +20755,7 @@ fn processQueuedPromptLoop(
                     return;
                 },
                 .continue_once => |context| {
-                    const synthetic = try hooks.prompt.buildContinuationMessage(
+                    const synthetic = try runtime_lifecycle.buildContinuationMessage(
                         arena,
                         context,
                     );
@@ -20736,7 +21141,7 @@ test "eb03: UserTurn carries job.input_id in turn-piece writes, checkpoints, and
     };
     test_deps.give_back_prompt = Capture.giveBack;
 
-    var guard = TurnFinalizationGuard.init(&test_deps, 10, support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, "/tmp"));
+    var guard = TurnFinalizationGuard.init(&test_deps, 10, support.testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, "/tmp"));
     defer guard.deinit();
 
     const job: QueuedPrompt = .{
@@ -20821,7 +21226,7 @@ test "eb03: UserTurn carries job.input_id in turn-piece writes, checkpoints, and
     var notice_fake = support.FakeAgentRuntimeDeps.init(alloc);
     defer notice_fake.deinit();
     var notice_deps = notice_fake.deps();
-    var notice_guard = TurnFinalizationGuard.init(&notice_deps, 11, support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, "/tmp"));
+    var notice_guard = TurnFinalizationGuard.init(&notice_deps, 11, support.testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, "/tmp"));
     defer notice_guard.deinit();
     var summary = runtime_telemetry.TurnSummaryAccumulator.init(0, job.prompt);
     var stop_state: CommonStopState = .{};
@@ -20899,7 +21304,7 @@ test "a prompt with images goes back as one copy that the turn keeps, and a mode
         test_deps.ctx = &capture;
         test_deps.give_back_prompt = Capture.giveBack;
         test_deps.copy_prompt_back = Capture.copyBack;
-        var guard = TurnFinalizationGuard.init(&test_deps, 12, support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, "/tmp"));
+        var guard = TurnFinalizationGuard.init(&test_deps, 12, support.testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, "/tmp"));
         defer guard.deinit();
         var persisted = false;
         var materializing = false;
@@ -21116,6 +21521,96 @@ test "resolveLiveToolAuthority resolves toolbox_lookup calls with target_kind no
     try std.testing.expectEqual(@as(usize, 2), probe.seen_kinds.items.len);
     try std.testing.expectEqual(tool_dispatch.PermissionTargetKind.command_cwd, probe.seen_kinds.items[0]);
     try std.testing.expectEqual(tool_dispatch.PermissionTargetKind.none, probe.seen_kinds.items[1]);
+}
+
+test "classifyToolboxRewrite rejects action or tool switches and clears permission on target changes" {
+    const open_ok = ToolCall{
+        .id = "c1",
+        .name = "toolbox",
+        .arguments_json = "{\"open\":\"ok_skill\"}",
+        .toolbox_lookup = .{ .permission = "skill", .target = "ok_skill" },
+    };
+    const open_ok_offset = ToolCall{
+        .id = "c1",
+        .name = "toolbox",
+        .arguments_json = "{\"open\":\"ok_skill\",\"offset\":10}",
+        .toolbox_lookup = .{ .permission = "skill", .target = "ok_skill" },
+    };
+    const open_other = ToolCall{
+        .id = "c1",
+        .name = "toolbox",
+        .arguments_json = "{\"open\":\"other_skill\"}",
+        .toolbox_lookup = .{ .permission = "skill", .target = "other_skill" },
+    };
+    const open_mcp_server = ToolCall{
+        .id = "c1",
+        .name = "toolbox",
+        .arguments_json = "{\"open\":\"srv\"}",
+        .toolbox_lookup = .{ .permission = "mcp_select_tool", .target = "srv" },
+        .mcp_server_hint = "srv",
+    };
+    const open_mcp_tool = ToolCall{
+        .id = "c1",
+        .name = "toolbox",
+        .arguments_json = "{\"open\":\"mcp_srv_read\"}",
+        .toolbox_lookup = .{ .permission = "mcp_select_tool", .target = "mcp_srv_read" },
+        .mcp_server_hint = "srv",
+    };
+    const search = ToolCall{
+        .id = "c1",
+        .name = "toolbox",
+        .arguments_json = "{\"search\":\"demo\"}",
+        .toolbox_lookup = .{ .permission = "capability_search", .target = "*" },
+    };
+    const run_a = ToolCall{
+        .id = "c1",
+        .name = "install_skill",
+        .arguments_json = "{\"name\":\"a\"}",
+        .carried_by = "toolbox",
+    };
+    const run_a_args = ToolCall{
+        .id = "c1",
+        .name = "install_skill",
+        .arguments_json = "{\"name\":\"b\"}",
+        .carried_by = "toolbox",
+    };
+    const run_b = ToolCall{
+        .id = "c1",
+        .name = "monitor",
+        .arguments_json = "{}",
+        .carried_by = "toolbox",
+    };
+    const run_mcp_a = ToolCall{
+        .id = "c1",
+        .name = "mcp_srv_read",
+        .arguments_json = "{}",
+        .carried_by = "toolbox",
+        .mcp_permission = .{ .name = "mcp_srv_read" },
+    };
+    const run_mcp_b = ToolCall{
+        .id = "c1",
+        .name = "mcp_srv_read",
+        .arguments_json = "{}",
+        .carried_by = "toolbox",
+        .mcp_permission = .{ .name = "mcp_other_read" },
+    };
+
+    try std.testing.expectEqual(ToolboxRewriteDecision.reject, classifyToolboxRewrite(open_ok, run_a));
+    try std.testing.expectEqual(ToolboxRewriteDecision.reject, classifyToolboxRewrite(run_a, open_ok));
+    try std.testing.expectEqual(ToolboxRewriteDecision.reject, classifyToolboxRewrite(open_ok, search));
+    try std.testing.expectEqual(ToolboxRewriteDecision.reject, classifyToolboxRewrite(open_ok, open_mcp_server));
+    try std.testing.expectEqual(ToolboxRewriteDecision.reject, classifyToolboxRewrite(open_mcp_server, open_mcp_tool));
+    try std.testing.expectEqual(ToolboxRewriteDecision.reject, classifyToolboxRewrite(null, run_a));
+    try std.testing.expectEqual(ToolboxRewriteDecision.reject, classifyToolboxRewrite(open_ok, null));
+    try std.testing.expectEqual(ToolboxRewriteDecision.reject, classifyToolboxRewrite(run_a, run_b));
+
+    try std.testing.expectEqual(ToolboxRewriteDecision.clear_permission, classifyToolboxRewrite(open_ok, open_other));
+    try std.testing.expectEqual(ToolboxRewriteDecision.clear_permission, classifyToolboxRewrite(run_mcp_a, run_mcp_b));
+    try std.testing.expectEqual(ToolboxRewriteDecision.clear_permission, classifyToolboxRewrite(null, null));
+
+    try std.testing.expectEqual(ToolboxRewriteDecision.keep, classifyToolboxRewrite(open_ok, open_ok_offset));
+    try std.testing.expectEqual(ToolboxRewriteDecision.keep, classifyToolboxRewrite(run_a, run_a_args));
+    try std.testing.expectEqual(ToolboxRewriteDecision.keep, classifyToolboxRewrite(run_mcp_a, run_mcp_a));
 }
 
 test "a live-authority call whose arguments give no permission target is refused, not an error that ends the turn" {

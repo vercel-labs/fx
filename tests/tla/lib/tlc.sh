@@ -10,7 +10,9 @@
 # requirements.
 #
 # tlc_verdicts reads one check per line from standard input and runs each with
-# TLC from the current directory:
+# TLC against the current directory. It copies the entry module into $tlc_work
+# and passes -DTLA-Library so generated trace modules never land in the spec
+# directory:
 #
 #   <Spec> <config> <expect> [extra TLC flags...]
 #
@@ -53,7 +55,16 @@ tlc_find() {
 
 tlc_verdicts() {
     tlc_find
-    tlc_work="$(mktemp -d "${TMPDIR:-/tmp}/fx-tla-$(basename -- "$(pwd)").XXXXXX")" || {
+    spec_dir="$(pwd)"
+    case "$tlc_jar" in
+    /*) tlc_jar_abs="$tlc_jar" ;;
+    *) tlc_jar_abs="$spec_dir/$tlc_jar" ;;
+    esac
+    case "$tlc_java" in
+    /*) tlc_java_abs="$tlc_java" ;;
+    *) tlc_java_abs="$spec_dir/$tlc_java" ;;
+    esac
+    tlc_work="$(mktemp -d "${TMPDIR:-/tmp}/fx-tla-$(basename -- "$spec_dir").XXXXXX")" || {
         echo "cannot create a private folder under ${TMPDIR:-/tmp}" >&2
         exit 2
     }
@@ -67,14 +78,21 @@ tlc_verdicts() {
         fi
         tlc_ran="$tlc_ran $config"
         log="$tlc_work/$config.log"
-        mkdir -p "$tlc_work/$config.tmp"
-        # $flags is split on purpose: it holds zero or more TLC flags.
-        # shellcheck disable=SC2086
-        # A private java.io.tmpdir per run: TLC unpacks its standard modules
-        # there, and concurrent runs sharing one folder can lose them.
-        if "$tlc_java" -XX:+UseParallelGC -Xss4m "-Djava.io.tmpdir=$tlc_work/$config.tmp" -cp "$tlc_jar" tlc2.TLC \
-            -workers "${TLC_WORKERS:-auto}" -cleanup -metadir "$tlc_work/$config.states" \
-            $flags -config "$config.cfg" "$spec.tla" >"$log" 2>&1; then
+        tlc_run="$tlc_work/$config.tmp"
+        mkdir -p "$tlc_run"
+        cp -- "$spec_dir/$spec.tla" "$tlc_run/"
+        # A private run dir and java.io.tmpdir per check: TLC unpacks its
+        # standard modules into tmpdir (concurrent runs sharing one folder can
+        # lose them) and writes *_TTrace_* beside the entry .tla file.
+        if (
+            CDPATH='' cd -- "$tlc_run"
+            # $flags is split on purpose: it holds zero or more TLC flags.
+            # shellcheck disable=SC2086
+            exec "$tlc_java_abs" -XX:+UseParallelGC -Xss4m "-Djava.io.tmpdir=$tlc_run" "-DTLA-Library=$spec_dir" \
+                -cp "$tlc_jar_abs" tlc2.TLC \
+                -workers "${TLC_WORKERS:-auto}" -cleanup -metadir "$tlc_work/$config.states" \
+                $flags -config "$spec_dir/$config.cfg" "$spec.tla"
+        ) >"$log" 2>&1; then
             code=0
         else
             code=$?
@@ -87,7 +105,7 @@ tlc_verdicts() {
             fi
             ;;
         temporal)
-            if grep -q "Temporal properties were violated" "$log"; then
+            if grep -q -E "Temporal (properties were|property [^ ]+ was) violated" "$log"; then
                 echo "ok    $config: temporal property violated, as required"
                 continue
             fi

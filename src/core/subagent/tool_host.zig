@@ -526,6 +526,10 @@ pub const Runtime = struct {
     child_runner: ChildRunner,
     /// Where this host's children report, set by its runtime.
     report_sink: ?ReportSink = null,
+    /// Optional callback invoked after a child close persists with no error,
+    /// outside `admission_mutex` and the state store lock. `child_id` is borrowed.
+    on_child_closed: ?*const fn (?*anyopaque, []const u8) void = null,
+    on_child_closed_ctx: ?*anyopaque = null,
     approvals: approval_registry.Registry,
     authority_resolver: authority.Resolver,
     /// The profile each child started in, for its authority and prompt.
@@ -4008,6 +4012,7 @@ pub const Runtime = struct {
         if (failure != null) return .failed;
         debug_trace.eventf("mailbox", "closed", .{}, "child={s}", .{owned});
         self.managed.forgetFeedback(owned);
+        if (self.on_child_closed) |cb| cb(self.on_child_closed_ctx, owned);
         return .settled;
     }
 

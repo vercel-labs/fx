@@ -367,6 +367,8 @@ class DetectCiNeedTests(unittest.TestCase):
             "tests/tla/drivers/session/accepted-input.test.ts",
             "tests/tla/session/check.sh",
             "src/core/app/input_submit_runtime.zig",
+            "src/core/app/app_hook_gate_runtime.zig",
+            "src/core/agent/runtime/user_hooks.zig",
             "src/core/session/submission_state.zig",
             "tests/tla/submit_gate/SubmitRecord.tla",
             "tests/tla/submit_gate/record-design.cfg",

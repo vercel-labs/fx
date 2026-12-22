@@ -419,6 +419,13 @@
 //!   `unreadable`, or `oversized`), and for invalid metadata `metadata`, what is wrong with it.
 //!   Every git line, setting key and value, skill name, and path is cut to
 //!   400 bytes; a cut one ends in ` ... (<n> bytes)` with its full size.
+//! - `hooks`: only in native builds that include file hooks, when the app has
+//!   a hooks runtime, and never in a crash report (reading it locks the runtime
+//!   mutex). Captured without refreshing or reading files: `enabled`,
+//!   `trusted`, `waiting`, `changed`, `disabled`, `trust_refused`,
+//!   `v1_migrating`, `newer_version`, and, when active, the static event names
+//!   `in_flight_event` and `in_flight_gate`. Holds no hook commands, output, or
+//!   paths.
 //! - `runtime_context`: `term`, `term_program`, `lang` (each left out when
 //!   unset), `tmux`, `cmux`, `mcp_servers`, `mcp_saved_logins` (`read` or
 //!   `not_read`, left out with no MCP host); then an `mcp_server` per server:
@@ -500,6 +507,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
+const experiment_build = @import("../config/experiment_build.zig");
+const host_target = @import("../hosts/target.zig");
 const agents = @import("../agents/agents.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
@@ -534,6 +543,7 @@ const transcript_blocks = @import("../../ui/render_engine/transcript_blocks.zig"
 const crash_panic = @import("crash_panic.zig");
 
 pub const format_version: u32 = 1;
+const file_hooks_included = experiment_build.native and !host_target.is_wasm;
 
 pub const notice_text = "Private diagnostic report. It may include prompts, file paths, command output, and file snippets.";
 const tool_args_max_bytes: usize = 1200;
@@ -1195,6 +1205,7 @@ fn takeSnapshot(alloc: std.mem.Allocator, app: anytype, fatal: ?anyerror) !Snaps
     holes.add(.git);
     holes.add(.settings);
     try writeSkills(r, app);
+    try writeHooks(r, app, fatal);
     try writeRuntimeContext(r, mcp);
     try writeMcpSignIns(r, app);
     holes.add(.shell);
@@ -3643,6 +3654,33 @@ fn writeSkillRecords(
             }),
         });
     }
+}
+
+/// Compact `hooks` record for `/trace`: counts, status flags, and any active
+/// static event names, with no refresh, I/O, commands, or paths. Omitted when
+/// `fatal` is set because `traceSnapshot` locks the runtime mutex.
+fn writeHooks(r: *Records, app: anytype, fatal: ?anyerror) !void {
+    if (comptime !file_hooks_included) return;
+    if (fatal != null) return;
+    const App = @TypeOf(app.*);
+    if (comptime !@hasField(App, "user_hooks")) return;
+    const snap = if (app.user_hooks) |*rt| rt.traceSnapshot() else return;
+    const in_flight_gate: ?[]const u8 = if (comptime @hasField(App, "hook_gate"))
+        app.hook_gate.gate.inFlightEvent()
+    else
+        null;
+    try r.writeRecord("hooks", .{
+        .enabled = snap.enabled,
+        .trusted = snap.trusted,
+        .waiting = snap.waiting,
+        .changed = snap.changed,
+        .disabled = snap.disabled,
+        .trust_refused = snap.trust_refused,
+        .v1_migrating = snap.v1_migrating,
+        .newer_version = snap.newer_version,
+        .in_flight_event = maybeText(snap.in_flight_event),
+        .in_flight_gate = maybeText(in_flight_gate),
+    });
 }
 
 /// `mcp` as `writeProblems` takes it.
@@ -11359,4 +11397,100 @@ test "the trace's settings come from the home its snapshot took, not the one the
     defer trace.deinit();
     const settings = try trace.one("settings");
     try expectEndsWith(try testString(settings, "unreadable"), "settings.json");
+}
+
+test "hooks record emits snapshot counts and active events, omits nulls, and skips crash reports" {
+    if (comptime !file_hooks_included) return error.SkipZigTest;
+    const hooks_host = @import("../hooks_host/hooks_host.zig");
+    const StubRuntime = struct {
+        snap: hooks_host.TraceSnapshot,
+        calls: usize = 0,
+
+        fn traceSnapshot(self: *@This()) hooks_host.TraceSnapshot {
+            self.calls += 1;
+            return self.snap;
+        }
+    };
+    const StubGate = struct {
+        event: ?[]const u8 = null,
+
+        fn inFlightEvent(self: *const @This()) ?[]const u8 {
+            return self.event;
+        }
+    };
+    const FullApp = struct {
+        user_hooks: ?StubRuntime = null,
+        hook_gate: struct { gate: StubGate = .{} } = .{},
+    };
+
+    var app: FullApp = .{
+        .user_hooks = .{
+            .snap = .{
+                .enabled = true,
+                .trusted = 3,
+                .waiting = 2,
+                .changed = 1,
+                .disabled = 4,
+                .trust_refused = true,
+                .v1_migrating = true,
+                .newer_version = false,
+                .in_flight_event = "PreToolUse",
+            },
+        },
+        .hook_gate = .{ .gate = .{ .event = "PreModelSwitch" } },
+    };
+
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeHooks(&w.records, &app, null);
+    var trace = try w.trace();
+    defer trace.deinit();
+    const record = try trace.one("hooks");
+    try std.testing.expect(try testBool(record, "enabled"));
+    try std.testing.expectEqual(@as(i64, 3), try testInt(record, "trusted"));
+    try std.testing.expectEqual(@as(i64, 2), try testInt(record, "waiting"));
+    try std.testing.expectEqual(@as(i64, 1), try testInt(record, "changed"));
+    try std.testing.expectEqual(@as(i64, 4), try testInt(record, "disabled"));
+    try std.testing.expect(try testBool(record, "trust_refused"));
+    try std.testing.expect(try testBool(record, "v1_migrating"));
+    try std.testing.expect(!(try testBool(record, "newer_version")));
+    try std.testing.expectEqualStrings("PreToolUse", try testString(record, "in_flight_event"));
+    try std.testing.expectEqualStrings("PreModelSwitch", try testString(record, "in_flight_gate"));
+    try std.testing.expectEqual(@as(usize, 1), app.user_hooks.?.calls);
+
+    // Crash reports omit `hooks` without touching the runtime lock.
+    const crash_w = try TestWriter.create();
+    defer crash_w.destroy();
+    try writeHooks(&crash_w.records, &app, error.Unexpected);
+    var crash_trace = try crash_w.trace();
+    defer crash_trace.deinit();
+    try std.testing.expectEqual(@as(usize, 0), crash_trace.count("hooks"));
+    try std.testing.expectEqual(@as(usize, 1), app.user_hooks.?.calls);
+
+    // Minimal apps and idle runtimes emit no null fields and tolerate absent fields or null runtime.
+    const empty: struct {} = .{};
+    var unset: FullApp = .{};
+    var no_gate: struct { user_hooks: ?StubRuntime } = .{
+        .user_hooks = .{ .snap = .{ .enabled = false, .newer_version = true } },
+    };
+    var idle_full: FullApp = .{ .user_hooks = .{ .snap = .{ .enabled = false } } };
+    const idle_w = try TestWriter.create();
+    defer idle_w.destroy();
+    try writeHooks(&idle_w.records, &empty, null);
+    try writeHooks(&idle_w.records, &unset, null);
+    try writeHooks(&idle_w.records, &no_gate, null);
+    try writeHooks(&idle_w.records, &idle_full, null);
+    var idle_trace = try idle_w.trace();
+    defer idle_trace.deinit();
+    try std.testing.expectEqual(@as(usize, 2), idle_trace.count("hooks"));
+    const idle = try idle_trace.nth("hooks", 0);
+    try std.testing.expect(!(try testBool(idle, "enabled")));
+    try std.testing.expectEqual(@as(i64, 0), try testInt(idle, "trusted"));
+    try std.testing.expect(try testBool(idle, "newer_version"));
+    try expectAbsent(idle, "in_flight_event");
+    try expectAbsent(idle, "in_flight_gate");
+    const idle_with_gate = try idle_trace.nth("hooks", 1);
+    try std.testing.expect(!(try testBool(idle_with_gate, "enabled")));
+    try expectAbsent(idle_with_gate, "in_flight_event");
+    try expectAbsent(idle_with_gate, "in_flight_gate");
 }

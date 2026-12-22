@@ -875,9 +875,10 @@ pub fn dangerStatusText(
     ctx: RenderContext,
     width: u16,
 ) []const u8 {
-    // Transient interaction hints own the whole row: the warning is placed at
-    // an absolute column and would overwrite them on narrow terminals.
-    if (approval_active or ctx.question != null or ctx.esc_clear_armed or ctx.esc_interrupt_armed or ctx.ctrl_c_pending) return "";
+    // Transient interaction hints and active gate, hook, or trace job statuses
+    // own the row: yielding here also pauses the warning's visible budget.
+    if (approval_active or ctx.question != null or ctx.esc_clear_armed or ctx.esc_interrupt_armed or ctx.ctrl_c_pending or
+        ctx.gate_status.len > 0 or ctx.hook_status.len > 0 or ctx.trace_status.len > 0 or ctx.status_note.len > 0) return "";
     if (ctx.danger_status.len > 0 and
         display_width.visibleWidth(ctx.danger_status) <= width)
     {
@@ -3039,6 +3040,35 @@ test "compose hint row yields the yolo warning to a pending ctrl+c quit hint" {
     defer resumed.deinit(std.testing.allocator);
     try std.testing.expect(std.mem.find(u8, resumed.items, ctx.danger_status) != null);
     try std.testing.expect(std.mem.find(u8, resumed.items, "press ctrl+c again to exit") == null);
+}
+
+test "compose hint row yields the yolo warning to active gate, hook, and trace status" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    const cases = [_]struct {
+        field: enum { gate, hook, trace },
+        text: []const u8,
+    }{
+        .{ .field = .gate, .text = "Checking hooks for the setting change… Esc twice stops it" },
+        .{ .field = .hook, .text = "Running /hook test… Esc twice stops it" },
+        .{ .field = .trace, .text = "Preparing trace…" },
+    };
+    for (cases) |case| {
+        var ctx = testRenderContext(&input);
+        ctx.permission_mode = .yolo;
+        ctx.danger_status = "Full access enabled: fx permission checks disabled";
+        ctx.danger_status_compact = "Full access";
+        switch (case.field) {
+            .gate => ctx.gate_status = case.text,
+            .hook => ctx.hook_status = case.text,
+            .trace => ctx.trace_status = case.text,
+        }
+        try std.testing.expectEqualStrings("", dangerStatusText(false, ctx, 120));
+        var active = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 120);
+        defer active.deinit(std.testing.allocator);
+        try std.testing.expect(std.mem.find(u8, active.items, case.text) != null);
+        try std.testing.expect(std.mem.find(u8, active.items, "Full access") == null);
+    }
 }
 
 fn syncHintTestQuestion(prompt: *question_prompt.QuestionPrompt) !void {

@@ -20,7 +20,6 @@ const session_runtime = @import("../../../session/session.zig");
 const session_codec = @import("../../../session/session_codec.zig");
 const command_replay_store = @import("../../../session/command_replay_store.zig");
 const session_child_store = @import("../../../session/session_child_store.zig");
-const lifecycle_hooks = @import("../../../hooks/hooks.zig");
 const model_capabilities = @import("../../../config/model_capabilities.zig");
 const model_catalog = @import("../../../gateway/model_catalog.zig");
 const file_mutation = @import("../../../tooling/file_mutation.zig");
@@ -2819,10 +2818,10 @@ pub const PreToolUseTestHandler = struct {
     }
 
     fn run(
-        raw: *anyopaque,
-        input: lifecycle_hooks.PreToolUseInput,
-    ) lifecycle_hooks.HandlerError!lifecycle_hooks.PreToolUseAction {
-        const self: *PreToolUseTestHandler = @ptrCast(@alignCast(raw));
+        raw: ?*anyopaque,
+        input: runtime_lifecycle.PreToolUseInput,
+    ) runtime_lifecycle.HandlerError!runtime_lifecycle.PreToolUseAction {
+        const self: *PreToolUseTestHandler = @ptrCast(@alignCast(raw.?));
         self.calls += 1;
         const arguments = self.alloc.dupe(u8, input.arguments_json) catch
             return error.Failed;
@@ -2872,10 +2871,10 @@ pub const StopTestHandler = struct {
     }
 
     fn run(
-        raw: *anyopaque,
-        input: lifecycle_hooks.StopInput,
-    ) lifecycle_hooks.HandlerError!lifecycle_hooks.StopAction {
-        const self: *StopTestHandler = @ptrCast(@alignCast(raw));
+        raw: ?*anyopaque,
+        input: runtime_lifecycle.StopInput,
+    ) runtime_lifecycle.HandlerError!runtime_lifecycle.StopAction {
+        const self: *StopTestHandler = @ptrCast(@alignCast(raw.?));
         self.calls += 1;
         if (self.seen_text) |text| self.alloc.free(text);
         self.seen_text = self.alloc.dupe(u8, input.assistant_text) catch
@@ -2902,31 +2901,25 @@ pub const StopTestHandler = struct {
 };
 
 pub fn registerPreToolUseTestHandler(
-    runtime: *lifecycle_hooks.Runtime,
     handler: *PreToolUseTestHandler,
-) !lifecycle_hooks.RuntimeView {
-    try runtime.registerPreToolUse(.{
-        .name = "test-pre-tool-use",
-        .ctx = handler,
-        .run = PreToolUseTestHandler.run,
-    });
-    return runtime.freeze();
+) runtime_lifecycle.RuntimeView {
+    return .{
+        .test_pre_tool_use = PreToolUseTestHandler.run,
+        .test_pre_tool_use_ctx = handler,
+    };
 }
 
 pub fn registerStopTestHandler(
-    runtime: *lifecycle_hooks.Runtime,
     handler: *StopTestHandler,
-) !lifecycle_hooks.RuntimeView {
-    try runtime.registerStop(.{
-        .name = "test-stop",
-        .ctx = handler,
-        .run = StopTestHandler.run,
-    });
-    return runtime.freeze();
+) runtime_lifecycle.RuntimeView {
+    return .{
+        .test_stop = StopTestHandler.run,
+        .test_stop_ctx = handler,
+    };
 }
 
 pub fn testLifecycleContext(
-    view: lifecycle_hooks.RuntimeView,
+    view: runtime_lifecycle.RuntimeView,
     alloc: Allocator,
     workspace_root: []const u8,
 ) runtime_lifecycle.LifecycleContext {
@@ -2947,7 +2940,7 @@ pub fn runFakePrompt(gateway: *FakeGateway, hooks: *FakeAgentRuntimeDeps, config
         config,
         job,
         testLifecycleContext(
-            lifecycle_hooks.RuntimeView.empty(),
+            runtime_lifecycle.RuntimeView.empty(),
             hooks.alloc,
             config.workspace_root,
         ),

@@ -157,10 +157,6 @@ pub fn settingsPath(alloc: Allocator, home: []const u8) ![]u8 {
     return rootPath(alloc, home, &.{settings_file_name});
 }
 
-pub fn settingsLockPath(alloc: Allocator, home: []const u8) ![]u8 {
-    return rootPath(alloc, home, &.{settings_lock_file_name});
-}
-
 pub fn mcpConfigPath(alloc: Allocator, home: []const u8) ![]u8 {
     return rootPath(alloc, home, &.{mcp_config_file_name});
 }

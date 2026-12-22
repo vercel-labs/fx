@@ -64,6 +64,10 @@ const Builder = struct {
             .signaled => self.codeOrSignalWhat("was stopped by signal", @intCast(failure.signal.?), detail),
             .invalid_output => self.keep(try self.alloc.print("returned output fx could not read: {s}", .{detail})),
             .output_too_large => "wrote more output than fx reads",
+            .read_failed => if (detail.len > 0)
+                self.keep(try self.alloc.print("output could not be read: {s}", .{detail}))
+            else
+                "output could not be read",
         };
     }
 
@@ -83,14 +87,25 @@ fn accepts(caps: event.Capabilities, decision: answer.Decision) bool {
     };
 }
 
-/// The word a dropped decision is named by in a notice.
-fn decisionWord(decision: answer.Decision) []const u8 {
-    return switch (decision) {
-        .proceed => "proceed",
-        .allow => "allow",
-        .ask => "ask",
-        .deny => "deny",
-    };
+/// Clears every decision and granting field on `outcome`, freeing owned slices,
+/// while keeping `ran`, `changed`, `cancelled`, and `notices`.
+pub fn clearGranting(alloc: std.mem.Allocator, outcome: *answer.Outcome) void {
+    if (outcome.reason) |text| alloc.free(text);
+    if (outcome.decided_by) |text| alloc.free(text);
+    if (outcome.updated_input) |text| alloc.free(text);
+    if (outcome.additional_context) |text| alloc.free(text);
+    if (outcome.continue_reason) |text| alloc.free(text);
+    if (outcome.stop_reason) |text| alloc.free(text);
+    if (outcome.updated_output) |text| alloc.free(text);
+    outcome.decision = .proceed;
+    outcome.reason = null;
+    outcome.decided_by = null;
+    outcome.updated_input = null;
+    outcome.additional_context = null;
+    outcome.continue_reason = null;
+    outcome.stop_reason = null;
+    outcome.updated_output = null;
+    outcome.retry = false;
 }
 
 /// Copies the pending notices into an owned slice. On error nothing is left allocated.
@@ -139,9 +154,10 @@ pub fn merge(
         effective[index] = .{};
         switch (result.result) {
             .failure => |failure| {
-                // fx cancelled the hook, so it did not fail: the cancel already shows where it happened.
+                // fx cancelled the hook, so it did not fail: the cancel already shows where it happened,
+                // and a cancelled run produces a non-granting outcome with no decision or reason.
                 const notes_failure = failure.kind != .cancelled;
-                const blocks = result.on_failure == .block and caps.deny;
+                const blocks = result.on_failure == .block and caps.deny and failure.kind != .cancelled;
                 // Neither a notice nor a block reads the failure text, so it is not built.
                 if (!notes_failure and !blocks) continue;
                 const what = try builder.failureWhat(failure);
@@ -155,8 +171,11 @@ pub fn merge(
             },
             .answer => |given| {
                 var eff = given;
+                if (result.allow_downgraded_tool) |tool| {
+                    try builder.addOwned(.dropped, result.hook_id, try alloc.print("{s} returned allow for {s}, downgraded to proceed", .{ result.hook_id, tool }));
+                }
                 if (given.decision != .proceed and !accepts(caps, given.decision)) {
-                    try builder.addDropped(result.hook_id, decisionWord(given.decision), file_name);
+                    try builder.addDropped(result.hook_id, @tagName(given.decision), file_name);
                     eff.decision = .proceed;
                     eff.reason = null;
                 }
@@ -210,79 +229,6 @@ pub fn merge(
     var outcome = answer.Outcome{};
     errdefer outcome.deinit(alloc);
 
-    // Pass 2: merge the effective answers in order.
-
-    var strongest: answer.Decision = .proceed;
-    for (effective) |eff| {
-        if (eff.decision.strictness() > strongest.strictness()) strongest = eff.decision;
-    }
-    if (strongest != .proceed) {
-        var winner: usize = 0;
-        while (effective[winner].decision != strongest) winner += 1;
-        outcome.decision = strongest;
-        outcome.decided_by = try alloc.dupe(u8, results[winner].hook_id);
-        if (effective[winner].reason) |reason| {
-            const cut = limits.cutChars(reason, limits.text_chars);
-            outcome.reason = try alloc.dupe(u8, cut.text);
-            if (cut.was_cut) try builder.cutNotice(results[winner].hook_id, "reason");
-        }
-    }
-
-    if (outcome.decision != .deny) {
-        for (effective) |eff| {
-            if (eff.updated_input) |text| {
-                outcome.updated_input = try alloc.dupe(u8, text);
-                break;
-            }
-        }
-    }
-
-    var context: std.ArrayList(u8) = .empty;
-    defer context.deinit(alloc);
-    var has_context = false;
-    for (effective, 0..) |eff, index| {
-        if (eff.additional_context) |text| {
-            const cut = limits.cutChars(text, limits.text_chars);
-            if (cut.was_cut) try builder.cutNotice(results[index].hook_id, "added context");
-            if (has_context) try context.appendSlice(alloc, "\n\n");
-            try context.appendSlice(alloc, cut.text);
-            has_context = true;
-        }
-    }
-    if (has_context) outcome.additional_context = try alloc.dupe(u8, context.items);
-
-    for (effective, 0..) |eff, index| {
-        if (eff.continue_reason) |text| {
-            const cut = limits.cutChars(text, limits.text_chars);
-            outcome.continue_reason = try alloc.dupe(u8, cut.text);
-            if (cut.was_cut) try builder.cutNotice(results[index].hook_id, "continue text");
-            break;
-        }
-    }
-
-    for (effective, 0..) |eff, index| {
-        if (eff.stop_reason) |text| {
-            const cut = limits.cutChars(text, limits.text_chars);
-            outcome.stop_reason = try alloc.dupe(u8, cut.text);
-            if (cut.was_cut) try builder.cutNotice(results[index].hook_id, "stop reason");
-            break;
-        }
-    }
-
-    for (effective) |eff| {
-        if (eff.updated_output) |text| {
-            outcome.updated_output = try alloc.dupe(u8, text);
-            break;
-        }
-    }
-
-    for (effective) |eff| {
-        if (eff.retry) {
-            outcome.retry = true;
-            break;
-        }
-    }
-
     // A hook that did not start is not a hook that ran.
     var ran: usize = 0;
     var changed: usize = 0;
@@ -298,6 +244,103 @@ pub fn merge(
     }
     outcome.ran = ran;
     outcome.changed = changed;
+
+    // Pass 2: merge the effective answers in order, unless cancelled (which stays non-granting).
+    if (!outcome.cancelled) {
+        var strongest: answer.Decision = .proceed;
+        for (effective) |eff| {
+            if (eff.decision.strictness() > strongest.strictness()) strongest = eff.decision;
+        }
+        if (strongest != .proceed) {
+            var winner: usize = 0;
+            while (effective[winner].decision != strongest) winner += 1;
+            outcome.decision = strongest;
+            outcome.decided_by = try alloc.dupe(u8, results[winner].hook_id);
+            if (effective[winner].reason) |reason| {
+                const cut = limits.cutChars(reason, limits.text_chars);
+                outcome.reason = try alloc.dupe(u8, cut.text);
+                if (cut.was_cut) try builder.cutNotice(results[winner].hook_id, "reason");
+            }
+        }
+
+        if (outcome.decision != .deny) {
+            for (effective) |eff| {
+                if (eff.updated_input) |text| {
+                    outcome.updated_input = try alloc.dupe(u8, text);
+                    break;
+                }
+            }
+        }
+
+        var context: std.ArrayList(u8) = .empty;
+        defer context.deinit(alloc);
+        var has_context = false;
+        var context_chars: usize = 0;
+        for (effective, 0..) |eff, index| {
+            const text = eff.additional_context orelse continue;
+            const per_hook = limits.cutChars(text, limits.text_chars);
+            const sep_chars: usize = if (has_context) 2 else 0;
+            const remaining = limits.max_merged_context_chars -| context_chars;
+            if (has_context and per_hook.chars == 0) continue;
+            if (has_context and remaining <= sep_chars) {
+                try builder.addOwned(.cut, results[index].hook_id, try alloc.print(
+                    "{s}: combined added context was cut to {d} characters",
+                    .{ results[index].hook_id, limits.max_merged_context_chars },
+                ));
+                break;
+            }
+            const room = remaining - sep_chars;
+            if (per_hook.was_cut and room >= limits.text_chars) {
+                try builder.cutNotice(results[index].hook_id, "added context");
+            }
+            const kept = limits.cutChars(per_hook.text, room);
+            if (has_context) try context.appendSlice(alloc, "\n\n");
+            try context.appendSlice(alloc, kept.text);
+            context_chars += sep_chars + kept.chars;
+            has_context = true;
+            if (kept.was_cut) {
+                try builder.addOwned(.cut, results[index].hook_id, try alloc.print(
+                    "{s}: combined added context was cut to {d} characters",
+                    .{ results[index].hook_id, limits.max_merged_context_chars },
+                ));
+                break;
+            }
+        }
+        if (has_context) outcome.additional_context = try context.toOwnedSlice(alloc);
+
+        for (effective, 0..) |eff, index| {
+            if (eff.continue_reason) |text| {
+                const cut = limits.cutChars(text, limits.text_chars);
+                outcome.continue_reason = try alloc.dupe(u8, cut.text);
+                if (cut.was_cut) try builder.cutNotice(results[index].hook_id, "continue text");
+                break;
+            }
+        }
+
+        for (effective, 0..) |eff, index| {
+            if (eff.stop_reason) |text| {
+                const cut = limits.cutChars(text, limits.text_chars);
+                outcome.stop_reason = try alloc.dupe(u8, cut.text);
+                if (cut.was_cut) try builder.cutNotice(results[index].hook_id, "stop reason");
+                break;
+            }
+        }
+
+        for (effective) |eff| {
+            if (eff.updated_output) |text| {
+                outcome.updated_output = try alloc.dupe(u8, text);
+                break;
+            }
+        }
+
+        for (effective) |eff| {
+            if (eff.retry) {
+                outcome.retry = true;
+                break;
+            }
+        }
+    }
+
     if (builder.pending.items.len > 0) outcome.notices = try buildNotices(alloc, builder.pending.items);
 
     return outcome;
@@ -523,7 +566,7 @@ test "merge gives no failure notice for a hook fx cancelled, and still notes a t
     try std.testing.expectEqualStrings("B failed: timed out", outcome.notices[0].text);
 }
 
-test "merge keeps the deny of a blocking hook that fx cancelled, with no failure notice" {
+test "merge clears the decision of a blocking hook that fx cancelled, with no failure notice" {
     const alloc = std.testing.allocator;
     const results = [_]answer.HandlerResult{
         failed("A", .block, .{ .kind = .cancelled }),
@@ -531,8 +574,10 @@ test "merge keeps the deny of a blocking hook that fx cancelled, with no failure
     var outcome = try merge(alloc, .pre_tool_use, &results);
     defer outcome.deinit(alloc);
 
-    try std.testing.expectEqual(answer.Decision.deny, outcome.decision);
-    try std.testing.expectEqualStrings("A failed and is set to block on failure: was cancelled", outcome.reason.?);
+    try std.testing.expect(outcome.cancelled);
+    try std.testing.expectEqual(answer.Decision.proceed, outcome.decision);
+    try std.testing.expect(outcome.reason == null);
+    try std.testing.expect(outcome.decided_by == null);
     try std.testing.expectEqual(@as(usize, 0), outcome.notices.len);
 }
 
@@ -567,30 +612,51 @@ fn mergeAllocations(name: event.EventName, results: []const answer.HandlerResult
     return counting.allocations;
 }
 
-test "merge builds no failure text for a cancelled hook that neither notes nor blocks" {
+test "merge builds no failure text for a cancelled hook" {
     // A hook that answered nothing is the floor: merge allocates only its own work list for it.
     const floor = try mergeAllocations(.pre_tool_use, &.{answered("A", .{})});
 
     try std.testing.expectEqual(floor, try mergeAllocations(.pre_tool_use, &.{failed("A", .proceed, .{ .kind = .cancelled })}));
-    // PostCompact cannot deny, so a blocking hook that fx cancelled there does not block either.
+    // A cancelled run never grants or denies, even on a blocking hook, so no failure text is built.
+    try std.testing.expectEqual(floor, try mergeAllocations(.pre_tool_use, &.{failed("A", .block, .{ .kind = .cancelled })}));
     try std.testing.expectEqual(floor, try mergeAllocations(.post_compact, &.{failed("A", .block, .{ .kind = .cancelled })}));
-    // A hook that blocks still builds its reason, and a real failure still builds its notice.
-    try std.testing.expect(try mergeAllocations(.pre_tool_use, &.{failed("A", .block, .{ .kind = .cancelled })}) > floor);
+    // A real failure still builds its notice and (when blocking) its reason.
+    try std.testing.expect(try mergeAllocations(.pre_tool_use, &.{failed("A", .block, .{ .kind = .timed_out })}) > floor);
     try std.testing.expect(try mergeAllocations(.pre_tool_use, &.{failed("A", .proceed, .{ .kind = .timed_out })}) > floor);
 }
 
-test "merge marks a run that fx cancelled, and keeps the deny of a blocking hook" {
+test "merge marks a run that fx cancelled and clears all granting fields while keeping notices" {
     const alloc = std.testing.allocator;
     const results = [_]answer.HandlerResult{
-        failed("A", .block, .{ .kind = .cancelled }),
+        answered("A", .{
+            .decision = .allow,
+            .reason = "ok",
+            .updated_input = "{\"x\":1}",
+            .additional_context = "ctx",
+            .stop_reason = "halt",
+            .system_message = "note",
+        }),
+        .{ .hook_id = "B", .result = .changed },
+        failed("C", .block, .{ .kind = .cancelled }),
     };
     var outcome = try merge(alloc, .pre_tool_use, &results);
     defer outcome.deinit(alloc);
 
     try std.testing.expect(outcome.cancelled);
-    try std.testing.expectEqual(answer.Decision.deny, outcome.decision);
-    try std.testing.expectEqualStrings("A failed and is set to block on failure: was cancelled", outcome.reason.?);
-    try std.testing.expectEqual(@as(usize, 1), outcome.ran);
+    try std.testing.expectEqual(answer.Decision.proceed, outcome.decision);
+    try std.testing.expect(outcome.reason == null);
+    try std.testing.expect(outcome.decided_by == null);
+    try std.testing.expect(outcome.updated_input == null);
+    try std.testing.expect(outcome.additional_context == null);
+    try std.testing.expect(outcome.continue_reason == null);
+    try std.testing.expect(outcome.stop_reason == null);
+    try std.testing.expect(outcome.updated_output == null);
+    try std.testing.expect(!outcome.retry);
+    try std.testing.expectEqual(@as(usize, 2), outcome.ran);
+    try std.testing.expectEqual(@as(usize, 1), outcome.changed);
+    try std.testing.expectEqual(@as(usize, 2), outcome.notices.len);
+    try std.testing.expectEqual(answer.NoticeKind.message, outcome.notices[0].kind);
+    try std.testing.expectEqual(answer.NoticeKind.changed, outcome.notices[1].kind);
 }
 
 test "merge does not mark a run whose hook timed out" {
@@ -700,4 +766,215 @@ test "merge keeps a stop reason and drops a continue request on a prompt submit"
     try std.testing.expectEqual(@as(usize, 1), outcome.notices.len);
     try std.testing.expectEqual(answer.NoticeKind.dropped, outcome.notices[0].kind);
     try std.testing.expectEqualStrings("B returned a continue request, which UserPromptSubmit does not accept", outcome.notices[0].text);
+}
+
+test "merge formats read_failed with and without detail and blocks when configured" {
+    const alloc = std.testing.allocator;
+    const results = [_]answer.HandlerResult{
+        failed("reader", .block, .{ .kind = .read_failed, .detail = "I/O error" }),
+        failed("bare", .proceed, .{ .kind = .read_failed }),
+    };
+    var outcome = try merge(alloc, .pre_tool_use, &results);
+    defer outcome.deinit(alloc);
+
+    try std.testing.expectEqual(answer.Decision.deny, outcome.decision);
+    try std.testing.expectEqualStrings("reader", outcome.decided_by.?);
+    try std.testing.expectEqualStrings("reader failed and is set to block on failure: output could not be read: I/O error", outcome.reason.?);
+    try std.testing.expectEqual(@as(usize, 2), outcome.notices.len);
+    try std.testing.expectEqualStrings("reader failed: output could not be read: I/O error", outcome.notices[0].text);
+    try std.testing.expectEqualStrings("bare failed: output could not be read", outcome.notices[1].text);
+}
+
+test "merge emits a dropped notice when allow_downgraded_tool is set" {
+    const alloc = std.testing.allocator;
+    const results = [_]answer.HandlerResult{
+        .{
+            .hook_id = "guard",
+            .result = .{ .answer = .{} },
+            .allow_downgraded_tool = "mcp_my-srv_tool_0123456789abcdef",
+        },
+    };
+    var outcome = try merge(alloc, .pre_tool_use, &results);
+    defer outcome.deinit(alloc);
+
+    try std.testing.expectEqual(answer.Decision.proceed, outcome.decision);
+    try std.testing.expectEqual(@as(usize, 1), outcome.notices.len);
+    try std.testing.expectEqual(answer.NoticeKind.dropped, outcome.notices[0].kind);
+    try std.testing.expectEqualStrings("guard", outcome.notices[0].hook_id);
+    try std.testing.expectEqualStrings("guard returned allow for mcp_my-srv_tool_0123456789abcdef, downgraded to proceed", outcome.notices[0].text);
+}
+
+test "merge caps combined added context at max_merged_context_chars counting separators" {
+    const alloc = std.testing.allocator;
+    const full = try alloc.alloc(u8, limits.text_chars);
+    defer alloc.free(full);
+    @memset(full, 'a');
+
+    // Exact fit: 10000 + 2 + 10000 + 2 + 10000 + 2 + 2762 = 32768.
+    const exact_tail = try alloc.alloc(u8, 2_762);
+    defer alloc.free(exact_tail);
+    @memset(exact_tail, 'b');
+    {
+        const results = [_]answer.HandlerResult{
+            answered("h1", .{ .additional_context = full }),
+            answered("h2", .{ .additional_context = full }),
+            answered("h3", .{ .additional_context = full }),
+            answered("h4", .{ .additional_context = exact_tail }),
+        };
+        var outcome = try merge(alloc, .pre_tool_use, &results);
+        defer outcome.deinit(alloc);
+        try std.testing.expectEqual(limits.max_merged_context_chars, outcome.additional_context.?.len);
+        try std.testing.expectEqual(@as(usize, 0), outcome.notices.len);
+    }
+
+    // Overflow across two trailing hooks: cuts at 32768 and emits a single combined cut notice.
+    {
+        const results = [_]answer.HandlerResult{
+            answered("h1", .{ .additional_context = full }),
+            answered("h2", .{ .additional_context = full }),
+            answered("h3", .{ .additional_context = full }),
+            answered("h4", .{ .additional_context = full }),
+            answered("h5", .{ .additional_context = full }),
+        };
+        var outcome = try merge(alloc, .pre_tool_use, &results);
+        defer outcome.deinit(alloc);
+        try std.testing.expectEqual(limits.max_merged_context_chars, outcome.additional_context.?.len);
+        try std.testing.expectEqual(@as(usize, 1), outcome.notices.len);
+        try std.testing.expectEqual(answer.NoticeKind.cut, outcome.notices[0].kind);
+        try std.testing.expectEqualStrings("h4: combined added context was cut to 32768 characters", outcome.notices[0].text);
+    }
+
+    // When only 2 chars remain, the separator alone would fill the budget, so no dangling separator is added.
+    const near_tail = try alloc.alloc(u8, 2_760);
+    defer alloc.free(near_tail);
+    @memset(near_tail, 'c');
+    {
+        const results = [_]answer.HandlerResult{
+            answered("h1", .{ .additional_context = full }),
+            answered("h2", .{ .additional_context = full }),
+            answered("h3", .{ .additional_context = full }),
+            answered("h4", .{ .additional_context = near_tail }),
+            answered("h5", .{ .additional_context = "extra" }),
+        };
+        var outcome = try merge(alloc, .pre_tool_use, &results);
+        defer outcome.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 32_766), outcome.additional_context.?.len);
+        try std.testing.expect(!std.mem.endsWith(u8, outcome.additional_context.?, "\n\n"));
+        try std.testing.expectEqual(@as(usize, 1), outcome.notices.len);
+        try std.testing.expectEqual(answer.NoticeKind.cut, outcome.notices[0].kind);
+        try std.testing.expectEqualStrings("h5: combined added context was cut to 32768 characters", outcome.notices[0].text);
+    }
+
+    // remaining == 2 with an empty contribution skips it without a dangling separator or notice.
+    {
+        const results = [_]answer.HandlerResult{
+            answered("h1", .{ .additional_context = full }),
+            answered("h2", .{ .additional_context = full }),
+            answered("h3", .{ .additional_context = full }),
+            answered("h4", .{ .additional_context = near_tail }),
+            answered("h5", .{ .additional_context = "" }),
+        };
+        var outcome = try merge(alloc, .pre_tool_use, &results);
+        defer outcome.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 32_766), outcome.additional_context.?.len);
+        try std.testing.expect(!std.mem.endsWith(u8, outcome.additional_context.?, "\n\n"));
+        try std.testing.expectEqual(@as(usize, 0), outcome.notices.len);
+    }
+
+    // remaining == 3 with "" then "x" skips "" so "x" still fits after the separator.
+    const rem3_tail = try alloc.alloc(u8, 2_759);
+    defer alloc.free(rem3_tail);
+    @memset(rem3_tail, 'd');
+    {
+        const results = [_]answer.HandlerResult{
+            answered("h1", .{ .additional_context = full }),
+            answered("h2", .{ .additional_context = full }),
+            answered("h3", .{ .additional_context = full }),
+            answered("h4", .{ .additional_context = rem3_tail }),
+            answered("h5", .{ .additional_context = "" }),
+            answered("h6", .{ .additional_context = "x" }),
+        };
+        var outcome = try merge(alloc, .pre_tool_use, &results);
+        defer outcome.deinit(alloc);
+        try std.testing.expectEqual(limits.max_merged_context_chars, outcome.additional_context.?.len);
+        try std.testing.expect(std.mem.endsWith(u8, outcome.additional_context.?, "\n\nx"));
+        try std.testing.expectEqual(@as(usize, 0), outcome.notices.len);
+    }
+
+    // remaining == 1 cannot fit the separator, so "x" is dropped with one cut notice and no dangling separator.
+    const rem1_tail = try alloc.alloc(u8, 2_761);
+    defer alloc.free(rem1_tail);
+    @memset(rem1_tail, 'e');
+    {
+        const results = [_]answer.HandlerResult{
+            answered("h1", .{ .additional_context = full }),
+            answered("h2", .{ .additional_context = full }),
+            answered("h3", .{ .additional_context = full }),
+            answered("h4", .{ .additional_context = rem1_tail }),
+            answered("h5", .{ .additional_context = "x" }),
+        };
+        var outcome = try merge(alloc, .pre_tool_use, &results);
+        defer outcome.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 32_767), outcome.additional_context.?.len);
+        try std.testing.expect(!std.mem.endsWith(u8, outcome.additional_context.?, "\n\n"));
+        try std.testing.expectEqual(@as(usize, 1), outcome.notices.len);
+        try std.testing.expectEqual(answer.NoticeKind.cut, outcome.notices[0].kind);
+        try std.testing.expectEqualStrings("h5: combined added context was cut to 32768 characters", outcome.notices[0].text);
+    }
+
+    // Multi-byte UTF-8 truncation at the 32_768-char boundary keeps valid UTF-8 and counts codepoints.
+    // 30_006 + 2_758 = 32_764 -> remaining == 4, room == 2 after "\n\n", so "日本語" keeps "日本" (6 bytes).
+    const rem4_tail = try alloc.alloc(u8, 2_758);
+    defer alloc.free(rem4_tail);
+    @memset(rem4_tail, 'f');
+    {
+        const results = [_]answer.HandlerResult{
+            answered("h1", .{ .additional_context = full }),
+            answered("h2", .{ .additional_context = full }),
+            answered("h3", .{ .additional_context = full }),
+            answered("h4", .{ .additional_context = rem4_tail }),
+            answered("h5", .{ .additional_context = "日本語" }),
+        };
+        var outcome = try merge(alloc, .pre_tool_use, &results);
+        defer outcome.deinit(alloc);
+        const merged = outcome.additional_context.?;
+        try std.testing.expect(std.unicode.utf8ValidateSlice(merged));
+        try std.testing.expectEqual(limits.max_merged_context_chars, try std.unicode.utf8CountCodepoints(merged));
+        try std.testing.expectEqual(@as(usize, 32_764 + 2 + 6), merged.len);
+        try std.testing.expect(std.mem.endsWith(u8, merged, "\n\n日本"));
+        try std.testing.expectEqual(@as(usize, 1), outcome.notices.len);
+        try std.testing.expectEqual(answer.NoticeKind.cut, outcome.notices[0].kind);
+        try std.testing.expectEqualStrings("h5: combined added context was cut to 32768 characters", outcome.notices[0].text);
+    }
+}
+
+test "clearGranting frees owned fields without leaking under allocation failure sweeps" {
+    const Sweep = struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            const results = [_]answer.HandlerResult{
+                .{
+                    .hook_id = "h1",
+                    .result = .{ .answer = .{
+                        .decision = .allow,
+                        .reason = "ok",
+                        .updated_input = "{\"a\":1}",
+                        .additional_context = "ctx",
+                        .stop_reason = "halt",
+                        .system_message = "hi",
+                    } },
+                    .allow_downgraded_tool = "mcp_my-srv_tool",
+                },
+                failed("h2", .proceed, .{ .kind = .read_failed, .detail = "I/O error" }),
+            };
+            var outcome = try merge(alloc, .pre_tool_use, &results);
+            defer outcome.deinit(alloc);
+            clearGranting(alloc, &outcome);
+            try std.testing.expectEqual(answer.Decision.proceed, outcome.decision);
+            try std.testing.expect(outcome.updated_input == null);
+            try std.testing.expect(outcome.additional_context == null);
+            try std.testing.expectEqual(@as(usize, 2), outcome.ran);
+        }
+    };
+    var no_resize: CountingAllocator = .{ .backing = std.testing.allocator };
+    try std.testing.checkAllAllocationFailures(no_resize.allocator(), Sweep.run, .{});
 }

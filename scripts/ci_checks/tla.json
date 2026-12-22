@@ -273,7 +273,6 @@
     "tla-hooks": {
       "covers": [
         "src/hooks/",
-        "src/core/hooks/",
         "src/core/hooks_host/"
       ],
       "own": [

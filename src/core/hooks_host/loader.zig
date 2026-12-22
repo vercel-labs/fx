@@ -6,12 +6,15 @@ const collections = @import("../shared/collections.zig");
 const hooks = @import("../../hooks/hooks.zig");
 const trust = @import("trust.zig");
 const io_mod = @import("../shared/io.zig");
+const pathing = @import("../workspace/pathing.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const error_words = @import("../shared/error_words.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const testing_fifo = @import("../shared/testing_fifo.zig");
 
 const max_file_bytes = 1024 * 1024;
+const trace_mask_bytes: usize = 256;
 
 /// The repo's own hook files, relative to the workspace root. Their hooks need the folder's trust, and
 /// `fx hook untrust` forgets their approvals.
@@ -28,8 +31,11 @@ pub const Paths = struct {
 /// What fx saw of one file, so a later check can tell whether it changed.
 pub const Stamp = union(enum) {
     missing,
-    present: struct { size: u64, mtime: i96, ctime: i96, inode: u64 },
+    present: struct { size: u64, mtime: i96, ctime: i96, inode: u64, device: u64 },
 };
+
+/// Which enabled hooks `Snapshot.runnableFiltered` includes when the trust file is neither refused nor newer.
+pub const RunFilter = enum { all, trusted_and_changed, trusted_only };
 
 /// One file the snapshot depends on. Owns `path`.
 const Watched = struct { path: []u8, stamp: Stamp };
@@ -83,6 +89,10 @@ pub const Snapshot = struct {
     folder_trusted: bool = false,
     /// Set when the trust file was refused. No hook runs then, whatever the trust rule or the disabled list.
     trust_refused: bool = false,
+    /// Set when the trust file uses schema version 1 and awaits re-trust upgrade to version 2.
+    trust_v1_migrating: bool = false,
+    /// Set when the trust file uses a schema version newer than `trust.current_version` (opened read-only).
+    trust_newer_version: bool = false,
 
     /// Whether hook `index`'s source runs, waits for trust, or changed since the person approved it.
     pub fn stateOf(self: *const Snapshot, index: usize) trust.FileState {
@@ -110,20 +120,31 @@ pub const Snapshot = struct {
         self.* = undefined;
     }
 
-    /// The hooks to run. With `trust_required`, the hooks whose source runs, and those whose approved source changed,
-    /// so the check right before each start can deny for them (`Runtime` TrustGate); a hook that waits for trust is
-    /// left out. Otherwise all, as a person's `fx hook test` runs them. A refused trust file or a disabled hook runs
-    /// nothing either way.
-    /// The caller frees the returned slice (not the hooks).
-    pub fn runnable(self: *const Snapshot, alloc: std.mem.Allocator, trust_required: bool) std.mem.Allocator.Error![]*const hooks.config.Hook {
+    /// The enabled hooks matching `filter`. A refused or newer-version trust file runs nothing because its disabled
+    /// list cannot be read safely. The caller frees the returned slice (not the hooks).
+    pub fn runnableFiltered(self: *const Snapshot, alloc: std.mem.Allocator, filter: RunFilter) std.mem.Allocator.Error![]*const hooks.config.Hook {
         var list: collections.List(*const hooks.config.Hook) = .empty;
         errdefer list.deinit(alloc);
+        if (self.trust_refused or self.trust_newer_version) return list.toOwnedSlice(alloc);
         for (self.hooks, 0..) |hook, index| {
-            if (self.trust_refused or self.disabled[index]) continue;
-            if (trust_required and self.stateOf(index) == .waits_for_trust) continue;
+            if (self.disabled[index]) continue;
+            switch (filter) {
+                .all => {},
+                .trusted_and_changed => if (self.stateOf(index) == .waits_for_trust) continue,
+                .trusted_only => if (self.stateOf(index) != .runs) continue,
+            }
             try list.append(alloc, hook);
         }
         return list.toOwnedSlice(alloc);
+    }
+
+    /// The hooks to run. With `trust_required`, the hooks whose source runs, and those whose approved source changed,
+    /// so the check right before each start can deny for them (`Runtime` RunHost); a hook that waits for trust is
+    /// left out. Otherwise all, as a person's `fx hook test` runs them. A refused or newer-version trust file or a
+    /// disabled hook runs nothing either way.
+    /// The caller frees the returned slice (not the hooks).
+    pub fn runnable(self: *const Snapshot, alloc: std.mem.Allocator, trust_required: bool) std.mem.Allocator.Error![]*const hooks.config.Hook {
+        return self.runnableFiltered(alloc, if (trust_required) .trusted_and_changed else .all);
     }
 
     /// How many enabled hooks are in `state`. Zero when the trust file was refused, since then nothing waits on trust.
@@ -201,6 +222,9 @@ pub fn load(alloc: std.mem.Allocator, paths: Paths) std.mem.Allocator.Error!Snap
     // A refused trust file stops every hook: its folders, approvals, and disabled list are unknown, and it may have
     // been tampered with.
     var trust_refused = false;
+    var trust_refused_reason: ?[]const u8 = null;
+    var trust_v1_migrating = false;
+    var trust_newer_version = false;
     if (paths.home) |home| {
         const trust_file = try trust.path(alloc, home);
         defer alloc.free(trust_file);
@@ -208,24 +232,22 @@ pub fn load(alloc: std.mem.Allocator, paths: Paths) std.mem.Allocator.Error!Snap
 
         if (trust.load(alloc, trust_file)) |loaded| {
             store = loaded;
-        } else |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.TrustFileUnsafe => {
-                trust_refused = true;
-                try builder.problem(trust_file, "", "other users can write this file; fx runs no hook until you run chmod go-w on it");
-            },
-            error.TrustFileNotRegular => {
-                trust_refused = true;
-                try builder.problem(trust_file, "", "this is not a regular file; fx runs no hook until you replace it with a file");
-            },
-            error.TrustFileInvalid => {
-                trust_refused = true;
-                try builder.problem(trust_file, "", "is not a trust file fx wrote; fx runs no hook until you fix or remove it");
-            },
-            error.TrustFileUnreadable => {
-                trust_refused = true;
-                try builder.problem(trust_file, "", "could not read this file; fx runs no hook until it can");
-            },
+            if (store.version == 1) {
+                trust_v1_migrating = true;
+            } else if (store.version > trust.current_version) {
+                trust_newer_version = true;
+            }
+        } else |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            trust_refused = true;
+            trust_refused_reason = @errorName(err);
+            switch (err) {
+                error.OutOfMemory => unreachable,
+                error.TrustFileUnsafe => try builder.problem(trust_file, "", "other users can write this file; fx runs no hook until you run chmod go-w on it"),
+                error.TrustFileNotRegular => try builder.problem(trust_file, "", "this is not a regular file; fx runs no hook until you replace it with a file"),
+                error.TrustFileInvalid => try builder.problem(trust_file, "", "is not a trust file fx wrote; fx runs no hook until you fix or remove it"),
+                error.TrustFileUnreadable => try builder.problem(trust_file, "", "could not read this file; fx runs no hook until it can"),
+            }
         }
     }
 
@@ -235,36 +257,71 @@ pub fn load(alloc: std.mem.Allocator, paths: Paths) std.mem.Allocator.Error!Snap
     builder.markTrust(&store);
     try builder.markDisabled(&store);
     builder.trust_refused = trust_refused;
-    if (trust_refused) debug_trace.logf("hooks", "the trust file is refused, so no hook runs for {s}", .{paths.workspace_root});
-
-    debug_trace.logf("hooks", "loaded {d} hooks from {d} hook files for {s}: folder trusted={}, {d} problems", .{
-        builder.hooks.items.len,
-        builder.hook_files.items.len,
-        paths.workspace_root,
-        builder.folder_trusted,
-        builder.problems.items.len,
-    });
+    builder.trust_v1_migrating = trust_v1_migrating;
+    builder.trust_newer_version = trust_newer_version;
+    if (debug_trace.isScopeEnabled("hooks")) {
+        var ws_buf: [trace_mask_bytes]u8 = undefined;
+        const masked_ws = text_utils.maskSecretsCutShortInto(trace_mask_bytes, &ws_buf, paths.workspace_root);
+        if (trust_refused) {
+            debug_trace.logf("hooks", "the trust file is refused, reason={s}, so no hook runs for {s}", .{
+                trust_refused_reason orelse "unknown",
+                masked_ws,
+            });
+        }
+        debug_trace.logf("hooks", "loaded {d} hooks from {d} hook files for {s}: folder trusted={}, {d} problems", .{
+            builder.hooks.items.len,
+            builder.hook_files.items.len,
+            masked_ws,
+            builder.folder_trusted,
+            builder.problems.items.len,
+        });
+    }
 
     return builder.finish();
 }
 
-/// The state of hook source `index` now, from its file and the trust file as they are on disk: the check right
+/// The state of hook source `file_index` now, from its file and the trust file as they are on disk: the check right
 /// before a hook starts (`tests/tla/hooks/FolderTrust.tla` CheckBeforeRun). A file whose hooks are not the snapshot's
-/// any more, or that cannot be read now, counts as changed, and a refused trust file holds every hook.
-pub fn stateNow(alloc: std.mem.Allocator, snapshot: *const Snapshot, index: usize) std.mem.Allocator.Error!trust.FileState {
-    const hook_file = snapshot.hook_files[index];
+/// any more, or that cannot be read now, counts as changed. When the trust file cannot be read, a source that was
+/// `.runs` or `.changed` stays `.changed` (fail-closed) rather than downgrading to `.waits_for_trust`.
+fn stateNow(alloc: std.mem.Allocator, snapshot: *const Snapshot, file_index: usize) std.mem.Allocator.Error!trust.FileState {
+    return fileStateNow(alloc, snapshot, file_index, null);
+}
+
+/// Single trust-load check right before starting `snapshot.hooks[hook_index]`: re-hashes its source file, fails
+/// closed on trust-file read errors or missing home, returns `.waits_for_trust` immediately when the hook is disabled
+/// on disk, and otherwise returns `trust.decide`.
+pub fn checkBeforeRun(alloc: std.mem.Allocator, snapshot: *const Snapshot, hook_index: usize) std.mem.Allocator.Error!trust.FileState {
+    return fileStateNow(alloc, snapshot, snapshot.hook_file_of[hook_index], snapshot.hooks[hook_index].id);
+}
+
+fn fileStateNow(
+    alloc: std.mem.Allocator,
+    snapshot: *const Snapshot,
+    file_index: usize,
+    hook_id: ?[]const u8,
+) std.mem.Allocator.Error!trust.FileState {
+    const hook_file = snapshot.hook_files[file_index];
+    const fail_closed: trust.FileState = if (hook_file.state != .waits_for_trust) .changed else .waits_for_trust;
     const now = (try hooksSha256Now(alloc, hook_file.path, hook_file.file_layer, hook_file.layer, snapshot.workspace_root)) orelse return .changed;
     // The snapshot's hooks are the ones that would start, so they must still be the file's hooks: an approval of the
     // file as it is now does not cover the older hooks this snapshot holds.
     if (!std.mem.eql(u8, &now, &hook_file.hooks_sha256)) return .changed;
-    const home = snapshot.home orelse return .waits_for_trust;
+    const home = snapshot.home orelse return fail_closed;
     const trust_file = try trust.path(alloc, home);
     defer alloc.free(trust_file);
     var store = trust.load(alloc, trust_file) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return .waits_for_trust,
+        else => return fail_closed,
     };
     defer store.deinit(alloc);
+    if (store.version != trust.current_version) {
+        debug_trace.logf("hooks", "event=trust_schema_changed expected={d} got={d}", .{ trust.current_version, store.version });
+        return fail_closed;
+    }
+    if (hook_id) |id| {
+        if (store.isDisabled(snapshot.workspace_root, id)) return .waits_for_trust;
+    }
     const folder_trusted = store.isFolderTrusted(snapshot.workspace_root);
     return trust.decide(&store, hook_file.owner(), folder_trusted, hook_file.source(snapshot.workspace_root), now);
 }
@@ -301,23 +358,23 @@ const ReadResult = union(enum) {
 /// or others can write is refused, because someone else could change what runs.
 fn readHookFile(alloc: std.mem.Allocator, file_path: []const u8, check_mode: bool) std.mem.Allocator.Error!ReadResult {
     const io = io_mod.getIo();
-    const stat = io_mod.statFile(std.Io.Dir.cwd(), file_path, .{}) catch |err| switch (err) {
+    // Follow symlinks on hook config files (protected by SHA-256 trust), opening first so kind, size, and mode
+    // checks inspect the opened descriptor instead of a separate pre-open stat.
+    var file = io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), file_path, .follow) catch |err| switch (err) {
         error.FileNotFound => return .missing,
+        error.DurablePathUnsafe => return .{ .refused = "is not a regular file" },
         else => return .{ .failed = err },
     };
+    defer file.close(io);
+    const stat = file.stat(io) catch |err| return .{ .failed = err };
     if (stat.kind != .file) return .{ .refused = "is not a regular file" };
     if (stat.size > max_file_bytes) return .{ .refused = "is larger than 1 MiB; fx ignores it" };
     if (check_mode and stat.permissions.toMode() & trust.group_or_other_write != 0) {
         return .{ .refused = "other users can write this file; fx ignores it until you run chmod go-w on it" };
     }
-    // The stat above is not enough: a file swapped for a FIFO after it can only be refused here, at once.
-    var file = io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), file_path, .follow) catch |err| switch (err) {
-        error.DurablePathUnsafe => return .{ .refused = "is not a regular file" },
-        else => return .{ .failed = err },
-    };
-    defer file.close(io);
     const bytes = io_mod.readFileToEnd(alloc, &file, max_file_bytes + 1) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.StreamTooLong => return .{ .refused = "is larger than 1 MiB; fx ignores it" },
         else => return .{ .failed = err },
     };
     return .{ .bytes = bytes };
@@ -349,7 +406,8 @@ pub fn changed(snapshot: *const Snapshot) bool {
                 if (after.size != before.size or
                     after.mtime != before.mtime or
                     after.ctime != before.ctime or
-                    after.inode != before.inode) return true;
+                    after.inode != before.inode or
+                    after.device != before.device) return true;
             },
         }
     }
@@ -378,6 +436,8 @@ const Builder = struct {
     watched: collections.List(Watched) = .empty,
     folder_trusted: bool = false,
     trust_refused: bool = false,
+    trust_v1_migrating: bool = false,
+    trust_newer_version: bool = false,
 
     fn deinit(self: *Builder) void {
         const alloc = self.alloc;
@@ -404,6 +464,8 @@ const Builder = struct {
         var snapshot = Snapshot{
             .folder_trusted = self.folder_trusted,
             .trust_refused = self.trust_refused,
+            .trust_v1_migrating = self.trust_v1_migrating,
+            .trust_newer_version = self.trust_newer_version,
         };
         errdefer snapshot.deinit(self.alloc);
         snapshot.files = try self.files.toOwnedSlice(self.alloc);
@@ -561,12 +623,13 @@ fn claimId(seen: *collections.List(SeenId), id: []const u8) ?[]const u8 {
     return null;
 }
 
-fn stampOf(stat: std.Io.File.Stat) Stamp {
+fn stampOf(stat: std.Io.File.Stat, device: u64) Stamp {
     return .{ .present = .{
         .size = stat.size,
         .mtime = stat.mtime.nanoseconds,
         .ctime = stat.ctime.nanoseconds,
         .inode = @intCast(stat.inode),
+        .device = device,
     } };
 }
 
@@ -577,7 +640,11 @@ fn statStamp(file_path: []const u8) ?Stamp {
         error.FileNotFound => return .missing,
         else => return null,
     };
-    return stampOf(stat);
+    const identity = pathing.pathIdentity(file_path) catch |err| switch (err) {
+        error.FileNotFound => return .missing,
+        else => return null,
+    };
+    return stampOf(stat, identity.device);
 }
 
 const Fixture = struct {
@@ -611,6 +678,7 @@ fn writeFixture(alloc: std.mem.Allocator, file_path: []const u8, text: []const u
 
 fn writeProfile(alloc: std.mem.Allocator, fixture: *const Fixture, text: []const u8) !void {
     try fixture.tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try fixture.tmp.dir.setFilePermissions(io_mod.getIo(), "home/.fx", .fromMode(0o700), .{});
     const file_path = try profile_paths.rootPath(alloc, fixture.home, &.{"hooks.json"});
     defer alloc.free(file_path);
     try writeFixture(alloc, file_path, text);
@@ -687,7 +755,7 @@ fn approveAll(alloc: std.mem.Allocator, fixture: *const Fixture, folder: ?[]cons
     for (snapshot.hook_files) |hook_file| {
         _ = try store.approve(alloc, hook_file.source(fixture.workspace), hook_file.hooks_sha256);
     }
-    try trust.save(alloc, trust_file, &store);
+    _ = try trust.save(alloc, trust_file, &store);
 }
 
 const profile_hooks = "{\"hooks\":{\"PreToolUse\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"./p.sh\"}]}]}}";
@@ -767,7 +835,7 @@ test "the check before a run holds a hook once the folder's trust is taken back"
     var store = try trust.load(alloc, trust_file);
     defer store.deinit(alloc);
     _ = store.untrustFolder(alloc, fixture.workspace, &.{});
-    try trust.save(alloc, trust_file, &store);
+    _ = try trust.save(alloc, trust_file, &store);
     try std.testing.expectEqual(trust.FileState.waits_for_trust, try stateNow(alloc, &snapshot, 0));
 }
 
@@ -812,6 +880,7 @@ test "a FIFO profile hook file is refused as not a regular file and no writer is
     var fixture = try Fixture.init(alloc);
     defer fixture.deinit(alloc);
     try fixture.tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try fixture.tmp.dir.setFilePermissions(io_mod.getIo(), "home/.fx", .fromMode(0o700), .{});
     const file_path = try profile_paths.rootPath(alloc, fixture.home, &.{"hooks.json"});
     defer alloc.free(file_path);
     const file_path_z = try alloc.dupeSentinel(u8, file_path, 0);
@@ -860,6 +929,7 @@ test "a home reached through a symlink loads each hook file once" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io_mod.getIo(), "base/home/.fx");
+    try tmp.dir.setFilePermissions(io_mod.getIo(), "base/home/.fx", .fromMode(0o700), .{});
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "base/home");
     defer alloc.free(home);
     const base = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "base");
@@ -1043,7 +1113,7 @@ test "a hook disabled for this workspace never runs and does not wait for trust"
     try store.setDisabled(alloc, fixture.workspace, "lint", true);
     const trust_file = try trust.path(alloc, fixture.home);
     defer alloc.free(trust_file);
-    try trust.save(alloc, trust_file, &store);
+    _ = try trust.save(alloc, trust_file, &store);
 
     var snapshot = try load(alloc, .{ .home = fixture.home, .workspace_root = fixture.workspace });
     defer snapshot.deinit(alloc);
@@ -1197,4 +1267,116 @@ test "statStamp returns null when parent or ancestor is a regular file" {
     const ancestor_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "sub", "hooks.json" });
     defer alloc.free(ancestor_blocked);
     try std.testing.expectEqual(@as(?Stamp, null), statStamp(ancestor_blocked));
+}
+
+test "v1 and newer trust files set dedicated flags without refusing, and v3 skips all runnable hooks" {
+    const alloc = std.testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    try fixture.tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try fixture.tmp.dir.setFilePermissions(io_mod.getIo(), "home/.fx", .fromMode(0o700), .{});
+    try writeProject(alloc, &fixture, project_hooks);
+    const trust_file = try trust.path(alloc, fixture.home);
+    defer alloc.free(trust_file);
+
+    try writeFixture(alloc, trust_file, "{\"version\":1,\"trusted\":[],\"folders\":[\"/Users/example\"]}");
+    {
+        var snap = try load(alloc, .{ .home = fixture.home, .workspace_root = fixture.workspace });
+        defer snap.deinit(alloc);
+        try std.testing.expect(snap.trust_v1_migrating);
+        try std.testing.expect(!snap.trust_newer_version);
+        try std.testing.expect(!snap.trust_refused);
+        try std.testing.expectEqual(trust.FileState.waits_for_trust, snap.stateOf(0));
+    }
+
+    try writeFixture(alloc, trust_file, "{\"version\":3,\"unknown\":{\"x\":1}}");
+    {
+        var snap = try load(alloc, .{ .home = fixture.home, .workspace_root = fixture.workspace });
+        defer snap.deinit(alloc);
+        try std.testing.expect(!snap.trust_v1_migrating);
+        try std.testing.expect(snap.trust_newer_version);
+        try std.testing.expect(!snap.trust_refused);
+        try std.testing.expectEqual(trust.FileState.waits_for_trust, snap.stateOf(0));
+        const all = try snap.runnableFiltered(alloc, .all);
+        defer alloc.free(all);
+        try std.testing.expectEqual(@as(usize, 0), all.len);
+    }
+}
+
+test "checkBeforeRun fails closed on corrupt trust file for runs and changed snapshots, and skips disabled hooks" {
+    const alloc = std.testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    try writeProject(alloc, &fixture, "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"id\":\"guard\",\"command\":\"./s.sh\"}]}]}}");
+    try approveAll(alloc, &fixture, fixture.workspace);
+
+    var runs_snap = try load(alloc, .{ .home = fixture.home, .workspace_root = fixture.workspace });
+    defer runs_snap.deinit(alloc);
+    try std.testing.expectEqual(trust.FileState.runs, runs_snap.stateOf(0));
+
+    // Mid-turn disable causes checkBeforeRun to return .waits_for_trust immediately.
+    const trust_file = try trust.path(alloc, fixture.home);
+    defer alloc.free(trust_file);
+    {
+        var store = try trust.load(alloc, trust_file);
+        defer store.deinit(alloc);
+        try store.setDisabled(alloc, fixture.workspace, "guard", true);
+        _ = try trust.save(alloc, trust_file, &store);
+    }
+    try std.testing.expectEqual(trust.FileState.waits_for_trust, try checkBeforeRun(alloc, &runs_snap, 0));
+
+    // Mid-turn schema version changes (v2 -> v1 or v3) fail closed for runs/changed and stay non-blocking for waits_for_trust.
+    for ([_][]const u8{ "{\"version\":1}", "{\"version\":3}" }) |raw| {
+        try writeFixture(alloc, trust_file, raw);
+        runs_snap.hook_files[0].state = .runs;
+        try std.testing.expectEqual(trust.FileState.changed, try stateNow(alloc, &runs_snap, 0));
+        try std.testing.expectEqual(trust.FileState.changed, try checkBeforeRun(alloc, &runs_snap, 0));
+        runs_snap.hook_files[0].state = .changed;
+        try std.testing.expectEqual(trust.FileState.changed, try checkBeforeRun(alloc, &runs_snap, 0));
+        runs_snap.hook_files[0].state = .waits_for_trust;
+        try std.testing.expectEqual(trust.FileState.waits_for_trust, try checkBeforeRun(alloc, &runs_snap, 0));
+    }
+    runs_snap.hook_files[0].state = .runs;
+
+    // Corrupting the trust file fails closed to .changed for both .runs and .changed snapshots.
+    try writeFixture(alloc, trust_file, "{corrupt");
+    try std.testing.expectEqual(trust.FileState.changed, try stateNow(alloc, &runs_snap, 0));
+    try std.testing.expectEqual(trust.FileState.changed, try checkBeforeRun(alloc, &runs_snap, 0));
+    runs_snap.hook_files[0].state = .changed;
+    try std.testing.expectEqual(trust.FileState.changed, try checkBeforeRun(alloc, &runs_snap, 0));
+    runs_snap.hook_files[0].state = .waits_for_trust;
+    try std.testing.expectEqual(trust.FileState.waits_for_trust, try checkBeforeRun(alloc, &runs_snap, 0));
+
+    // Removing the trust file returns .waits_for_trust rather than .changed.
+    runs_snap.hook_files[0].state = .runs;
+    try std.Io.Dir.deleteFileAbsolute(io_mod.getIo(), trust_file);
+    try std.testing.expectEqual(trust.FileState.waits_for_trust, try checkBeforeRun(alloc, &runs_snap, 0));
+}
+
+test "runnableFiltered separates all, trusted_and_changed, and trusted_only, and changed checks device" {
+    const alloc = std.testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    try writeProfile(alloc, &fixture, profile_hooks);
+    try writeProject(alloc, &fixture, project_hooks);
+    try approveAll(alloc, &fixture, fixture.workspace);
+
+    // Edit project file so profile stays .runs and project becomes .changed.
+    try writeProject(alloc, &fixture, "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"./other.sh\"}]}]}}");
+    var snap = try load(alloc, .{ .home = fixture.home, .workspace_root = fixture.workspace });
+    defer snap.deinit(alloc);
+
+    const trusted_only = try snap.runnableFiltered(alloc, .trusted_only);
+    defer alloc.free(trusted_only);
+    try std.testing.expectEqual(@as(usize, 1), trusted_only.len);
+    const trusted_and_changed = try snap.runnableFiltered(alloc, .trusted_and_changed);
+    defer alloc.free(trusted_and_changed);
+    try std.testing.expectEqual(@as(usize, 2), trusted_and_changed.len);
+    const all = try snap.runnableFiltered(alloc, .all);
+    defer alloc.free(all);
+    try std.testing.expectEqual(@as(usize, 2), all.len);
+
+    try std.testing.expect(!changed(&snap));
+    snap.watched[0].stamp.present.device ^= 1;
+    try std.testing.expect(changed(&snap));
 }

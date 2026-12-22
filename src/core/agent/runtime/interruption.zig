@@ -1,5 +1,5 @@
 const std = @import("std");
-const lifecycle_hooks = @import("../../hooks/hooks.zig");
+const runtime_lifecycle = @import("lifecycle.zig");
 const types = @import("../../shared/types.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const execution_memory_helpers = @import("../execution_memory.zig");
@@ -490,7 +490,7 @@ test "eb03: persistInterruptedTurnOnce and persistFailedPartialTurnOnce carry jo
         .history = &.{},
         .grants = &.{},
     };
-    const lc = support.testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, "/tmp");
+    const lc = support.testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, "/tmp");
 
     // 1. retained_candidate branch
     {
@@ -616,7 +616,7 @@ test "mid-step cancel does not duplicate step prose onto interrupted.assistant w
         .history = &.{},
         .grants = &.{},
     };
-    const lc = support.testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, "/tmp");
+    const lc = support.testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, "/tmp");
 
     const c1: ToolCall = .{ .id = @constCast("c1"), .name = @constCast("shell"), .arguments_json = @constCast("{\"action\":\"run\",\"command\":\"echo ok\"}") };
     const c2: ToolCall = .{ .id = @constCast("c2"), .name = @constCast("shell"), .arguments_json = @constCast("{\"action\":\"run\",\"command\":\"false\"}") };

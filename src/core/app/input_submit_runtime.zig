@@ -3,6 +3,7 @@ const agents = @import("../agents/agents.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const paste_blocks = @import("../input/pasted_blocks.zig");
+const own_draft = @import("../input/own_draft.zig");
 const registered_entities = @import("../input/registered_entities.zig");
 const image_attachments = @import("../images/image_attachments.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
@@ -430,10 +431,16 @@ pub fn SubmitRuntime(comptime App: type) type {
                 };
                 pending = &agent.submission.pending.?;
             }
-            // A prompt that parked for a setting change's hook check continues once the check has finished. The gate
-            // clears its pending change only in `take`, and the finish applies the result before this runs (R2.1).
+            // A prompt that parked for a setting change's hook check continues once the check has finished and
+            // allowed the change; if the check was refused or cancelled, restore the parked prompt to the composer
+            // without dispatching it. The gate clears its pending change only in `take`, and the finish
+            // applies the result before this runs (R2.1).
             if (pending.phase == .awaiting_hook_check) {
                 if (holdsForHookCheck(app)) return;
+                if (hookCheckRestoreReason(app)) |outcome| {
+                    restoreParkedPromptAfterHookCheck(app, agent, outcome);
+                    return;
+                }
                 pending.phase = .adopted;
                 pending.wait = null;
                 debug_trace.eventf(
@@ -1361,7 +1368,150 @@ pub fn SubmitRuntime(comptime App: type) type {
         /// without a hook gate never waits.
         fn holdsForHookCheck(app: *App) bool {
             if (comptime !@hasField(App, "hook_gate")) return false;
+            if (comptime @hasDecl(@TypeOf(app.hook_gate), "isGatedPending")) return app.hook_gate.isGatedPending();
             return app.hook_gate.isPending();
+        }
+
+        const HookCheckRestore = enum { refused, cancelled };
+
+        fn hookCheckRestoreReason(app: *App) ?HookCheckRestore {
+            if (comptime !@hasField(App, "hook_gate")) return null;
+            if (comptime !@hasField(@TypeOf(app.hook_gate), "last_outcome")) return null;
+            const outcome = app.hook_gate.last_outcome orelse return null;
+            return switch (outcome) {
+                .allowed => null,
+                .refused => .refused,
+                .cancelled => .cancelled,
+            };
+        }
+
+        /// Restores a prompt parked in `.awaiting_hook_check` and any prompts held behind it into the composer
+        /// when the pending hook check was refused or cancelled, prepending their text and attachments in FIFO
+        /// order ahead of any newer draft the user typed while waiting (`R3.8`), then clears the held list and
+        /// the pending submission so every accepted-input record is withdrawn and the turn-start hold is
+        /// released (`tests/tla/submit_gate/SubmitGate.tla` NoDispatchOnHookStop).
+        fn restoreParkedPromptAfterHookCheck(app: *App, agent: *AppAgent, outcome: HookCheckRestore) void {
+            const reason = switch (outcome) {
+                .refused => "hook_check_refused",
+                .cancelled => "hook_check_cancelled",
+            };
+            var all_text_restored = true;
+            var any_text_restored = false;
+
+            // Prepend held drafts in reverse order so they land in FIFO order ahead of any newer composer draft,
+            // and empty `held` before `clearPendingSubmissionWithSnapshots` so none is promoted out of order.
+            const held_items = agent.submission.held.items;
+            const held_count = held_items.len;
+            var idx = held_items.len;
+            while (idx > 0) {
+                idx -= 1;
+                const held_draft = &held_items[idx];
+                const held_text_ok = restoreDraftTextToComposer(app, held_draft.prompt);
+                if (held_text_ok and held_draft.prompt.len > 0) any_text_restored = true;
+                if (!held_text_ok) all_text_restored = false;
+                const held_images_ok = restoreDraftImagesToAgent(app, agent, held_draft.images);
+                withdrawDraftRecord(agent, held_draft);
+                debug_trace.eventf(
+                    "input",
+                    "held_prompt_hook_check_restored",
+                    .{ .turn_id = held_draft.turn_id },
+                    "reason={s} prompt_bytes={d} images={d} text_restored={} images_restored={}",
+                    .{ reason, held_draft.prompt.len, held_draft.images.len, held_text_ok, held_images_ok },
+                );
+                if (!held_images_ok and !historyClaimsSnapshots(app, held_draft.images)) {
+                    image_attachments.discardImageSnapshots(app.alloc, held_draft.images);
+                }
+                held_draft.deinit(app.alloc);
+            }
+            agent.submission.held.clearAndFree(app.alloc);
+
+            const pending = &agent.submission.pending.?;
+            const draft = &pending.draft;
+            const text_restored = restoreDraftTextToComposer(app, draft.prompt);
+            if (text_restored and draft.prompt.len > 0) any_text_restored = true;
+            if (!text_restored) all_text_restored = false;
+            if (any_text_restored) {
+                if (comptime @hasField(App, "input_runtime")) {
+                    if (comptime @hasField(@TypeOf(app.input_runtime), "edit_state")) {
+                        if (comptime @hasDecl(App, "syncSkillListToDraft")) app.syncSkillListToDraft();
+                    }
+                }
+            }
+            const preserve_snapshots = restoreDraftImagesToAgent(app, agent, draft.images);
+            debug_trace.eventf(
+                "input",
+                "pending_prompt_hook_check_restored",
+                .{ .turn_id = draft.turn_id },
+                "reason={s} prompt_bytes={d} images={d} held={d} text_restored={} images_restored={}",
+                .{ reason, draft.prompt.len, draft.images.len, held_count, text_restored, preserve_snapshots },
+            );
+            clearPendingSubmissionWithSnapshots(app, agent, reason, if (preserve_snapshots) .preserve else .discard);
+            if (comptime @hasDecl(App, "writeDomainNotice")) {
+                const tone: types.NoticeTone = if (!all_text_restored or outcome == .refused) .warning else .information;
+                const body = if (!all_text_restored)
+                    "Your prompt could not be restored to the composer after the pending hook check ended."
+                else switch (outcome) {
+                    .refused => "Your prompt was not sent because a hook refused the pending change. It has been restored to the composer.",
+                    .cancelled => "Your prompt was not sent because the pending hook check was cancelled. It has been restored to the composer.",
+                };
+                app.writeDomainNotice(.{ .topic = "hook", .tone = tone, .body = body }, true) catch |err| {
+                    debug_trace.logf("input", "event=hook_check_restore_notice_dropped reason={s} err={s}", .{ reason, @errorName(err) });
+                };
+            }
+            app.shell.render_requests.request(.footer);
+        }
+
+        fn restoreDraftTextToComposer(app: *App, prompt: []const u8) bool {
+            if (prompt.len == 0) return true;
+            if (comptime !@hasField(App, "input_runtime")) return true;
+            if (comptime !@hasField(@TypeOf(app.input_runtime), "edit_state")) return true;
+            return prependPromptToComposer(app.alloc, &app.input_runtime.edit_state, prompt);
+        }
+
+        fn restoreDraftImagesToAgent(app: *App, agent: *AppAgent, images: []const types.ImageAttachment) bool {
+            if (images.len == 0) return true;
+            if (comptime !agents.hasAgentField(App, "pending_images")) return false;
+            return prependImages(app.alloc, &agent.pending_images, images);
+        }
+
+        fn prependPromptToComposer(alloc: std.mem.Allocator, edit_state: anytype, prompt: []const u8) bool {
+            const existing = edit_state.input.items;
+            if (existing.len == 0) {
+                edit_state.setText(alloc, prompt) catch return false;
+                return true;
+            }
+            const total = std.math.add(usize, prompt.len, own_draft.separator.len) catch return false;
+            const total_len = std.math.add(usize, total, existing.len) catch return false;
+            var combined: std.ArrayList(u8) = .empty;
+            errdefer combined.deinit(alloc);
+            combined.ensureTotalCapacityPrecise(alloc, total_len) catch return false;
+            combined.appendSliceAssumeCapacity(prompt);
+            combined.appendSliceAssumeCapacity(own_draft.separator);
+            combined.appendSliceAssumeCapacity(existing);
+            edit_state.swapInput(&combined);
+            combined.deinit(alloc);
+            return true;
+        }
+
+        fn prependImages(alloc: std.mem.Allocator, dest: *std.ArrayList(types.ImageAttachment), images: []const types.ImageAttachment) bool {
+            const duped = types.dupeImageAttachmentSlice(alloc, images) catch return false;
+            const old_len = dest.items.len;
+            const new_len = std.math.add(usize, duped.len, old_len) catch {
+                types.freeImageAttachmentSlice(alloc, duped);
+                return false;
+            };
+            dest.ensureTotalCapacity(alloc, new_len) catch {
+                types.freeImageAttachmentSlice(alloc, duped);
+                return false;
+            };
+            dest.items.len = new_len;
+            if (old_len > 0) {
+                @memmove(dest.items[duped.len..new_len], dest.items[0..old_len]);
+            }
+            @memcpy(dest.items[0..duped.len], duped);
+            // Ownership of element buffers moved into `dest`; free only the outer slice.
+            alloc.free(duped);
+            return true;
         }
 
         fn preflightPrompt(app: *App, agent: *AppAgent) !bool {
@@ -3046,8 +3196,12 @@ const PendingLifecycleFake = struct {
     /// The agent runs on a configured connection, whose passed check holds only on screen and only while the
     /// credential is its own connection's, as `app_auth_runtime.credentialCheckHolds` says.
     configured: bool = false,
+    input_runtime: struct {
+        edit_state: @import("../input/editor_state.zig").State = .{},
+    } = .{},
     hook_gate: struct {
         pending: bool = false,
+        last_outcome: ?@import("../agent/runtime/user_hooks.zig").HookGate.Outcome = null,
 
         fn isPending(self: *const @This()) bool {
             return self.pending;
@@ -3074,6 +3228,7 @@ const PendingLifecycleFake = struct {
     enqueued_prompt_count: usize = 0,
     last_notice: [256]u8 = undefined,
     last_notice_len: usize = 0,
+    last_notice_tone: ?types.NoticeTone = null,
 
     /// What the worker saw when a held prompt reached it.
     const HeldAdmission = struct {
@@ -3084,6 +3239,7 @@ const PendingLifecycleFake = struct {
 
     fn deinit(self: *PendingLifecycleFake) void {
         _ = SubmitRuntime(PendingLifecycleFake).discardSubmissions(self, self.agent(), "test_deinit");
+        self.input_runtime.edit_state.deinit(self.alloc);
         self.agent().pending_images.deinit(self.alloc);
         self.prompt_history.deinit(self.alloc);
     }
@@ -3204,6 +3360,7 @@ const PendingLifecycleFake = struct {
         _: bool,
     ) !void {
         self.notice_count += 1;
+        self.last_notice_tone = notice.tone;
         self.last_notice_len = @min(notice.body.len, self.last_notice.len);
         @memcpy(self.last_notice[0..self.last_notice_len], notice.body[0..self.last_notice_len]);
     }
@@ -4712,4 +4869,196 @@ test "a session that saves no log records nothing, and its waiting prompts still
     try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
     try std.testing.expectEqual(@as(usize, 1), app.held_admission_count);
     try std.testing.expectEqual(@as(usize, 0), app.agent().worker.log.len);
+}
+
+test "a parked prompt restores text and images before newer composer input when a hook check is refused" {
+    const alloc = std.testing.allocator;
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app: PendingLifecycleFake = .{ .alloc = alloc };
+    defer {
+        Runtime.deinitOwnedImageList(alloc, &app.agent().pending_images);
+        app.deinit();
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "parked.png", .data = "png" });
+    const parked_snap = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "parked.png");
+    defer alloc.free(parked_snap);
+
+    const parked_img = try types.dupeImageAttachmentSlice(alloc, &.{.{
+        .id = 1,
+        .path = @constCast("/Users/example/parked.png"),
+        .media_type = @constCast("image/png"),
+        .snapshot_path = parked_snap,
+    }});
+    try app.agent().pending_images.appendSlice(alloc, parked_img);
+    alloc.free(parked_img);
+
+    app.agent().worker.held = false;
+    app.hook_gate.pending = true;
+    try std.testing.expectEqual(Runtime.PromptAdmission.pending, try Runtime.enqueuePromptForSubmit(&app, app.agent(), "parked prompt", &.{}));
+    Runtime.deinitOwnedImageList(alloc, &app.agent().pending_images);
+    Runtime.noteCommittedFrame(&app, app.agent());
+    Runtime.collectPendingSubmissionFacts(&app, app.agent());
+    try std.testing.expectEqual(PendingPhase.awaiting_hook_check, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().worker.log.len);
+
+    // The user types new text and attaches a newer image while the hook check runs.
+    try app.input_runtime.edit_state.setText(alloc, "newer draft");
+    const newer_img = try types.dupeImageAttachmentSlice(alloc, &.{.{
+        .id = 2,
+        .path = @constCast("/Users/example/newer.png"),
+        .media_type = @constCast("image/png"),
+    }});
+    try app.agent().pending_images.appendSlice(alloc, newer_img);
+    alloc.free(newer_img);
+
+    app.hook_gate.last_outcome = .refused;
+    app.hook_gate.pending = false;
+    Runtime.collectPendingSubmissionFacts(&app, app.agent());
+
+    try std.testing.expect(app.agent().submission.pending == null);
+    try std.testing.expectEqual(@as(usize, 0), app.finalization_count);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().worker.release_count);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().worker.log.all()[0].withdrawn);
+    try std.testing.expectEqualStrings("parked prompt" ++ own_draft.separator ++ "newer draft", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 2), app.agent().pending_images.items.len);
+    try std.testing.expectEqual(@as(u32, 1), app.agent().pending_images.items[0].id);
+    try std.testing.expectEqual(@as(u32, 2), app.agent().pending_images.items[1].id);
+    try tmp.dir.access(io_mod.getIo(), "parked.png", .{});
+    try std.testing.expectEqual(@as(?types.NoticeTone, .warning), app.last_notice_tone);
+}
+
+test "a parked prompt restores to the composer with an information notice when a hook check is cancelled, and dispatches when allowed" {
+    const alloc = std.testing.allocator;
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+
+    {
+        var app: PendingLifecycleFake = .{ .alloc = alloc };
+        defer app.deinit();
+        app.agent().worker.held = false;
+        app.hook_gate.pending = true;
+        try std.testing.expectEqual(Runtime.PromptAdmission.pending, try Runtime.enqueuePromptForSubmit(&app, app.agent(), "wait for check", &.{}));
+        Runtime.noteCommittedFrame(&app, app.agent());
+        Runtime.collectPendingSubmissionFacts(&app, app.agent());
+        try std.testing.expectEqual(PendingPhase.awaiting_hook_check, app.agent().submission.pending.?.phase);
+
+        app.hook_gate.last_outcome = .cancelled;
+        app.hook_gate.pending = false;
+        Runtime.collectPendingSubmissionFacts(&app, app.agent());
+
+        try std.testing.expect(app.agent().submission.pending == null);
+        try std.testing.expectEqual(@as(usize, 0), app.finalization_count);
+        try std.testing.expectEqualStrings("wait for check", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(?types.NoticeTone, .information), app.last_notice_tone);
+    }
+
+    {
+        var app: PendingLifecycleFake = .{ .alloc = alloc };
+        defer app.deinit();
+        app.agent().worker.held = false;
+        app.hook_gate.pending = true;
+        try std.testing.expectEqual(Runtime.PromptAdmission.pending, try Runtime.enqueuePromptForSubmit(&app, app.agent(), "send when ok", &.{}));
+        Runtime.noteCommittedFrame(&app, app.agent());
+        Runtime.collectPendingSubmissionFacts(&app, app.agent());
+        try std.testing.expectEqual(PendingPhase.awaiting_hook_check, app.agent().submission.pending.?.phase);
+
+        app.hook_gate.last_outcome = .allowed;
+        app.hook_gate.pending = false;
+        Runtime.collectPendingSubmissionFacts(&app, app.agent());
+
+        try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+        try std.testing.expectEqual(@as(usize, 1), app.finalization_count);
+        try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    }
+}
+
+test "a parked prompt and held prompts restore in FIFO order ahead of a newer draft when a hook check stops" {
+    const alloc = std.testing.allocator;
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    const Case = struct {
+        outcome: @import("../agent/runtime/user_hooks.zig").HookGate.Outcome,
+        tone: types.NoticeTone,
+    };
+
+    inline for ([_]Case{
+        .{ .outcome = .refused, .tone = .warning },
+        .{ .outcome = .cancelled, .tone = .information },
+    }) |case| {
+        var app: PendingLifecycleFake = .{ .alloc = alloc };
+        defer {
+            Runtime.deinitOwnedImageList(alloc, &app.agent().pending_images);
+            app.deinit();
+        }
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "first.png", .data = "png" });
+        try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "second.png", .data = "png" });
+        const first_snap = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "first.png");
+        defer alloc.free(first_snap);
+        const second_snap = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "second.png");
+        defer alloc.free(second_snap);
+
+        const first_img = try types.dupeImageAttachmentSlice(alloc, &.{.{
+            .id = 1,
+            .path = @constCast("/Users/example/first.png"),
+            .media_type = @constCast("image/png"),
+            .snapshot_path = first_snap,
+        }});
+        try app.agent().pending_images.appendSlice(alloc, first_img);
+        alloc.free(first_img);
+
+        app.agent().worker.held = false;
+        app.hook_gate.pending = true;
+        try std.testing.expectEqual(Runtime.PromptAdmission.pending, try Runtime.enqueuePromptForSubmit(&app, app.agent(), "first parked", &.{}));
+        Runtime.deinitOwnedImageList(alloc, &app.agent().pending_images);
+        Runtime.noteCommittedFrame(&app, app.agent());
+        Runtime.collectPendingSubmissionFacts(&app, app.agent());
+        try std.testing.expectEqual(PendingPhase.awaiting_hook_check, app.agent().submission.pending.?.phase);
+
+        const second_img = try types.dupeImageAttachmentSlice(alloc, &.{.{
+            .id = 2,
+            .path = @constCast("/Users/example/second.png"),
+            .media_type = @constCast("image/png"),
+            .snapshot_path = second_snap,
+        }});
+        try app.agent().pending_images.appendSlice(alloc, second_img);
+        alloc.free(second_img);
+        _ = try holdPrompt(&app, "second held");
+        Runtime.deinitOwnedImageList(alloc, &app.agent().pending_images);
+        try std.testing.expectEqual(@as(usize, 1), app.agent().submission.held.items.len);
+        try std.testing.expectEqual(@as(usize, 2), app.agent().worker.log.len);
+
+        try app.input_runtime.edit_state.setText(alloc, "newer draft");
+        const newer_img = try types.dupeImageAttachmentSlice(alloc, &.{.{
+            .id = 3,
+            .path = @constCast("/Users/example/newer.png"),
+            .media_type = @constCast("image/png"),
+        }});
+        try app.agent().pending_images.appendSlice(alloc, newer_img);
+        alloc.free(newer_img);
+
+        app.hook_gate.last_outcome = case.outcome;
+        app.hook_gate.pending = false;
+        Runtime.collectPendingSubmissionFacts(&app, app.agent());
+
+        try std.testing.expect(app.agent().submission.pending == null);
+        try std.testing.expectEqual(@as(usize, 0), app.agent().submission.held.items.len);
+        try std.testing.expectEqual(@as(usize, 0), app.finalization_count);
+        try std.testing.expectEqual(@as(usize, 0), app.held_admission_count);
+        try std.testing.expectEqual(@as(usize, 1), app.agent().worker.release_count);
+        try std.testing.expectEqual(@as(usize, 1), app.agent().worker.log.all()[0].withdrawn);
+        try std.testing.expectEqual(@as(usize, 1), app.agent().worker.log.all()[1].withdrawn);
+        try std.testing.expectEqualStrings(
+            "first parked" ++ own_draft.separator ++ "second held" ++ own_draft.separator ++ "newer draft",
+            app.input_runtime.edit_state.input.items,
+        );
+        try std.testing.expectEqual(@as(usize, 3), app.agent().pending_images.items.len);
+        try std.testing.expectEqual(@as(u32, 1), app.agent().pending_images.items[0].id);
+        try std.testing.expectEqual(@as(u32, 2), app.agent().pending_images.items[1].id);
+        try std.testing.expectEqual(@as(u32, 3), app.agent().pending_images.items[2].id);
+        try tmp.dir.access(io_mod.getIo(), "first.png", .{});
+        try tmp.dir.access(io_mod.getIo(), "second.png", .{});
+        try std.testing.expectEqual(@as(?types.NoticeTone, case.tone), app.last_notice_tone);
+    }
 }

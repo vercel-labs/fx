@@ -12,6 +12,7 @@ const std = @import("std");
 const experiment_build = @import("../core/config/experiment_build.zig");
 const server = @import("server.zig");
 const host_target = @import("../core/hosts/target.zig");
+const has_user_hooks = experiment_build.native and !host_target.is_wasm;
 const config_runtime = @import("../core/config/config_runtime.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const io_mod = @import("../core/shared/io.zig");
@@ -28,6 +29,7 @@ pub const PrepareError = Allocator.Error || error{
     CwdMissing,
     CwdUnavailable,
     WorkspaceSettingsUnavailable,
+    UnsupportedIsolationSetting,
 };
 
 /// A staged workspace for one session. Nothing on the server changes until
@@ -35,6 +37,7 @@ pub const PrepareError = Allocator.Error || error{
 pub const Binding = struct {
     root: []u8,
     access: workspace_access.WorkspaceAccess,
+    hooks_enabled: bool = false,
 
     pub fn deinit(self: *Binding, alloc: Allocator) void {
         alloc.free(self.root);
@@ -51,6 +54,7 @@ pub fn prepareErrorMessage(err: PrepareError) []const u8 {
         error.CwdNotAbsolute => "cwd must be an absolute path",
         error.CwdMissing, error.CwdUnavailable => "cwd must name an existing directory",
         error.WorkspaceSettingsUnavailable => "Workspace settings for cwd could not be loaded",
+        error.UnsupportedIsolationSetting => "Stable fx cannot apply hooks, sandbox_execution, or remove_env_secrets for cwd. Use the dev build to keep these settings active.",
     };
 }
 
@@ -77,9 +81,9 @@ pub fn prepare(state: *const server.ServerState, alloc: Allocator, params_raw: ?
     var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), root, .{}) catch |err| return cwdFailure(err);
     dir.close(io_mod.getIo());
 
-    const access = try loadAccess(state, alloc, root);
+    const loaded = try loadAccess(state, alloc, root);
     root_owned = false;
-    return .{ .root = root, .access = access };
+    return .{ .root = root, .access = loaded.access, .hooks_enabled = loaded.hooks_enabled };
 }
 
 /// Stages the folder `fx acp` started in, for a restore whose `cwd` names no
@@ -95,8 +99,8 @@ pub fn prepareLaunchFolder(state: *const server.ServerState, alloc: Allocator) P
     if (std.mem.eql(u8, launch_root, state.workspace_root)) return null;
     const root = try alloc.dupe(u8, launch_root);
     errdefer alloc.free(root);
-    const access = try loadAccess(state, alloc, root);
-    return .{ .root = root, .access = access };
+    const loaded = try loadAccess(state, alloc, root);
+    return .{ .root = root, .access = loaded.access, .hooks_enabled = loaded.hooks_enabled };
 }
 
 /// Why `cwd` cannot be the session's folder: it names nothing or a file, so
@@ -119,9 +123,14 @@ test "a cwd that names nothing or a file names no folder, and one fx cannot read
     try std.testing.expectEqualStrings(prepareErrorMessage(error.CwdUnavailable), prepareErrorMessage(error.CwdMissing));
 }
 
+const LoadedAccess = struct {
+    access: workspace_access.WorkspaceAccess,
+    hooks_enabled: bool,
+};
+
 /// Saved directories come from the profile entry for the new root; command
 /// line directories and suppression apply to every session.
-fn loadAccess(state: *const server.ServerState, alloc: Allocator, root: []const u8) PrepareError!workspace_access.WorkspaceAccess {
+fn loadAccess(state: *const server.ServerState, alloc: Allocator, root: []const u8) PrepareError!LoadedAccess {
     // Only the saved directories are read here, so the default provider is
     // not picked, and a stale one does not refuse the workspace.
     var detailed = config_runtime.loadMergedSettingsDetailedFor(alloc, state.cfg.home_override orelse io_mod.homeDir(), root, .chosen_by_caller) catch |err| switch (err) {
@@ -132,8 +141,18 @@ fn loadAccess(state: *const server.ServerState, alloc: Allocator, root: []const 
         },
     };
     defer detailed.deinit(alloc);
+    if (comptime !experiment_build.included) {
+        if (detailed.unsupported_isolation.any()) {
+            debug_trace.logf("acp", "session workspace rejected reason=unsupported_isolation_setting", .{});
+            return error.UnsupportedIsolationSetting;
+        }
+    }
+    const hooks_enabled = if (comptime has_user_hooks)
+        (detailed.settings.experimental_hooks orelse false) and !state.cfg.minimalKernel()
+    else
+        false;
     const saved: []const []const u8 = if (detailed.additional_directory_sources) |paths| paths else &.{};
-    return workspace_access.WorkspaceAccess.init(
+    const access = workspace_access.WorkspaceAccess.init(
         alloc,
         root,
         saved,
@@ -146,28 +165,124 @@ fn loadAccess(state: *const server.ServerState, alloc: Allocator, root: []const 
             return error.CwdUnavailable;
         },
     };
+    return .{ .access = access, .hooks_enabled = hooks_enabled };
 }
 
 /// Installs a staged workspace and leaves `binding` empty, so its owner may
 /// still call `deinit`. The previous session must already be released
 /// because it borrows the server's workspace root. The new root's skills
 /// load beside the request loop, and the session's first prompt waits for
-/// them; a failure to start that load leaves the server unchanged.
+/// them; a failure to start that load or update user hooks leaves the server
+/// unchanged.
 pub fn commit(state: *server.ServerState, binding: *Binding) !void {
     std.debug.assert(state.active_session == null);
-    if (comptime !host_target.is_wasm) try server.startSkillsLoad(state, binding.root);
+    if (comptime has_user_hooks) {
+        if (state.user_hooks) |rt| {
+            const was_enabled = rt.isEnabled();
+            try rt.setWorkspace(binding.root);
+            rt.setEnabled(binding.hooks_enabled);
+            server.startSkillsLoad(state, binding.root) catch |err| {
+                rt.setEnabled(was_enabled);
+                rt.setWorkspace(state.workspace_root) catch |restore_err| {
+                    debug_trace.logf("acp", "failed to restore hooks workspace after skills load error err={s}", .{@errorName(restore_err)});
+                };
+                return err;
+            };
+        } else {
+            try server.startSkillsLoad(state, binding.root);
+        }
+    } else if (comptime !host_target.is_wasm) {
+        try server.startSkillsLoad(state, binding.root);
+    }
     debug_trace.logf("acp", "session workspace rebound bytes={d}", .{binding.root.len});
     if (state.workspace_root.len > 0) state.alloc.free(state.workspace_root);
     state.workspace_root = binding.root;
     binding.root = &.{};
-    if (comptime experiment_build.included and !host_target.is_wasm) {
-        if (state.user_hooks) |*rt| rt.setWorkspace(state.workspace_root) catch |err| {
-            debug_trace.logf("hooks", "could not move hooks to the new workspace: {s}", .{@errorName(err)});
-        };
-    }
     state.workspace_access.deinit(state.alloc);
     state.workspace_access = binding.access;
     binding.access = .{};
     state.context_snapshot.deinit(state.alloc);
     state.context_snapshot = .{};
+}
+
+test "workspace_binding commit toggles user hooks enabled state and leaves state intact on setWorkspace OOM" {
+    try std.testing.expect(prepareErrorMessage(error.UnsupportedIsolationSetting).len > 0);
+    if (comptime !has_user_hooks) return;
+    const hooks_host = @import("../core/hooks_host/hooks_host.zig");
+    const jsonrpc = @import("jsonrpc.zig");
+    const alloc = std.testing.allocator;
+
+    var state = server.ServerState{
+        .alloc = alloc,
+        .cfg = undefined,
+        .writer = jsonrpc.Writer.init(),
+        .workspace_root = try alloc.dupe(u8, "/tmp/fx-ws-a"),
+    };
+    state.cfg.minimal_kernel = true;
+    defer {
+        if (state.user_hooks) |rt| {
+            rt.deinit();
+            alloc.destroy(rt);
+        }
+        if (state.workspace_root.len > 0) alloc.free(state.workspace_root);
+        state.workspace_access.deinit(alloc);
+        state.context_snapshot.deinit(alloc);
+    }
+    const rt1 = try alloc.create(hooks_host.Runtime);
+    rt1.* = hooks_host.Runtime.init(alloc, .{
+        .enabled = false,
+        .home = null,
+        .workspace_root = state.workspace_root,
+    }) catch |err| {
+        alloc.destroy(rt1);
+        return err;
+    };
+    state.user_hooks = rt1;
+
+    var enable_binding: Binding = .{
+        .root = try alloc.dupe(u8, "/tmp/fx-ws-b"),
+        .access = .{},
+        .hooks_enabled = true,
+    };
+    defer enable_binding.deinit(alloc);
+    try commit(&state, &enable_binding);
+    try std.testing.expectEqualStrings("/tmp/fx-ws-b", state.workspace_root);
+    try std.testing.expect(state.user_hooks.?.isEnabled());
+    try std.testing.expectEqual(@as(usize, 0), enable_binding.root.len);
+
+    var disable_binding: Binding = .{
+        .root = try alloc.dupe(u8, "/tmp/fx-ws-c"),
+        .access = .{},
+        .hooks_enabled = false,
+    };
+    defer disable_binding.deinit(alloc);
+    try commit(&state, &disable_binding);
+    try std.testing.expectEqualStrings("/tmp/fx-ws-c", state.workspace_root);
+    try std.testing.expect(!state.user_hooks.?.isEnabled());
+
+    // OOM during rt.setWorkspace leaves state.workspace_root, rt.isEnabled(), and binding unchanged.
+    state.user_hooks.?.deinit();
+    alloc.destroy(state.user_hooks.?);
+    state.user_hooks = null;
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 1 });
+    const rt2 = try alloc.create(hooks_host.Runtime);
+    rt2.* = hooks_host.Runtime.init(failing.allocator(), .{
+        .enabled = true,
+        .home = null,
+        .workspace_root = state.workspace_root,
+    }) catch |err| {
+        alloc.destroy(rt2);
+        return err;
+    };
+    state.user_hooks = rt2;
+    var oom_binding: Binding = .{
+        .root = try alloc.dupe(u8, "/tmp/fx-ws-d"),
+        .access = .{},
+        .hooks_enabled = false,
+    };
+    defer oom_binding.deinit(alloc);
+    try std.testing.expectError(error.OutOfMemory, commit(&state, &oom_binding));
+    try std.testing.expectEqualStrings("/tmp/fx-ws-c", state.workspace_root);
+    try std.testing.expect(state.user_hooks.?.isEnabled());
+    try std.testing.expectEqualStrings("/tmp/fx-ws-d", oom_binding.root);
 }

@@ -43,19 +43,21 @@ pub const LastReport = struct {
     status_buf: [custom_status_max]u8 = undefined,
     status_len: ?usize = null,
 
-    /// Records `state` and `status`, already clamped, and returns whether
-    /// they differ from the last record.
+    /// Records `state` and `status`, clamping `status` to `status_buf.len`, and
+    /// returns whether they differ from the last record.
     pub fn changed(self: *LastReport, state: State, status: ?[]const u8) bool {
         const last_status: ?[]const u8 = if (self.status_len) |len| self.status_buf[0..len] else null;
-        const same_status = if (status) |value|
+        const clamped: ?[]const u8 = if (status) |value| value[0..@min(value.len, self.status_buf.len)] else null;
+        const same_status = if (clamped) |value|
             last_status != null and std.mem.eql(u8, value, last_status.?)
         else
             last_status == null;
         if (self.state == state and same_status) return false;
         self.state = state;
-        if (status) |value| {
-            @memcpy(self.status_buf[0..value.len], value);
-            self.status_len = value.len;
+        if (clamped) |value| {
+            const n = @min(value.len, self.status_buf.len);
+            @memcpy(self.status_buf[0..n], value[0..n]);
+            self.status_len = n;
         } else self.status_len = null;
         return true;
     }
@@ -674,4 +676,12 @@ test "clampStatus caps to 32 bytes and normalizes empty" {
     const long = "0123456789012345678901234567890123456789";
     const clamped = clampStatus(long).?;
     try std.testing.expectEqual(@as(usize, custom_status_max), clamped.len);
+}
+
+test "LastReport.changed clamps statuses longer than 32 bytes" {
+    var last: LastReport = .{};
+    const long = "0123456789012345678901234567890123456789";
+    try std.testing.expect(last.changed(.working, long));
+    try std.testing.expectEqual(@as(?usize, custom_status_max), last.status_len);
+    try std.testing.expect(!last.changed(.working, long));
 }

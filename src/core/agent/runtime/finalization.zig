@@ -1,5 +1,4 @@
 const std = @import("std");
-const hooks = @import("../../hooks/hooks.zig");
 const types = @import("../../shared/types.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const session_event = @import("../../session/session_event.zig");
@@ -459,7 +458,7 @@ pub fn stopTerminalText(
     candidate: ?[]const u8,
     current: ?[]const u8,
 ) Allocator.Error!TerminalText {
-    const presentation = try hooks.prompt.joinVisibleSegments(alloc, candidate, current);
+    const presentation = try lifecycle_runtime.joinVisibleSegments(alloc, candidate, current);
     return .{
         .history = current orelse "",
         .presentation = presentation,
@@ -689,7 +688,7 @@ test "eb03: finishAssistantTerminalWithExecution carries job.input_id to UserTur
     defer fake.deinit();
     var runtime_deps = fake.deps();
 
-    var guard = TurnFinalizationGuard.init(&runtime_deps, 7, support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, "/tmp"));
+    var guard = TurnFinalizationGuard.init(&runtime_deps, 7, support.testLifecycleContext(lifecycle_runtime.RuntimeView.empty(), alloc, "/tmp"));
     defer guard.deinit();
     var summary = TurnSummaryAccumulator.init(0, "hello");
     var trace: PromptFinishTrace = .{ .ctx = .{} };

@@ -16,6 +16,7 @@ const assistant_presentation = @import("../agent/assistant_presentation.zig");
 const tool_admission = @import("../agent/runtime/tool_admission.zig");
 const tool_presentation = @import("../agent/runtime/tool_presentation.zig");
 const runtime_execution_memory = @import("../agent/runtime/execution_memory.zig");
+const runtime_user_hooks = @import("../agent/runtime/user_hooks.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
@@ -6308,6 +6309,24 @@ pub fn Runtime(comptime App: type) type {
             const host = agent.session_persistence.subagent_host orelse return;
             host.rebindHost(app, subagentAuthorityResolver(app));
             bindToolboxBehind(app, host);
+            bindSubagentClosedHook(app, host);
+        }
+
+        /// Points `host`'s child-close callback at `app` so closed subagents evict their hook session
+        /// state. Bound again after the app moves because `tool_host.Runtime.rebindHost` does not
+        /// rewrite `on_child_closed_ctx`.
+        fn bindSubagentClosedHook(app: *App, host: *subagent_tool_host.Runtime) void {
+            if (comptime experiment_build.native and !host_target.is_wasm and @hasField(App, "user_hooks")) {
+                host.on_child_closed = onSubagentChildClosed;
+                host.on_child_closed_ctx = @ptrCast(app);
+            }
+        }
+
+        fn onSubagentChildClosed(raw_ctx: ?*anyopaque, child_id: []const u8) void {
+            if (comptime !(experiment_build.native and !host_target.is_wasm and @hasField(App, "user_hooks"))) return;
+            const ptr = raw_ctx orelse return;
+            const app: *App = @ptrCast(@alignCast(ptr));
+            if (app.user_hooks) |*rt| runtime_user_hooks.closeSubagentSession(rt, child_id);
         }
 
         /// Points `host`'s children at the app's tools behind toolbox, so a
@@ -8739,7 +8758,7 @@ pub fn Runtime(comptime App: type) type {
         /// Ends the writable session in the user's hooks runtime before it closes. Every close goes through
         /// this or `finalizePersistenceWithResumeHandoff`, so each session ends once.
         fn endHookedSession(app: *App, agent: *AppAgent) void {
-            if (comptime experiment_build.included and !host_target.is_wasm and @hasField(App, "user_hooks")) {
+            if (comptime experiment_build.native and !host_target.is_wasm and @hasField(App, "user_hooks")) {
                 app_lifecycle.CloseTrace.begin("session_end_hooks");
                 if (agent.session_persistence.v2) |v2| {
                     // A close while fx exits reports exit; any other close reports other.
@@ -8763,6 +8782,11 @@ pub fn Runtime(comptime App: type) type {
             // A bare `/rename` belongs to the session it names: it ends with
             // it, so the next session can ask for its own.
             agent.session_persistence.title_generation.dropRename("session_closed");
+            if (comptime agents.hasAgentField(App, "worker")) {
+                if (comptime @hasDecl(@TypeOf(agent.worker), "clearPendingTitlePrompt")) {
+                    agent.worker.clearPendingTitlePrompt();
+                }
+            }
             // Clear worker hooks before taking write_mutex to keep lock order worker_mutex -> write_mutex.
             clearAcceptedInputHooks(agent);
             const handoff_intent = agent.session_persistence.resume_handoff_intent;
@@ -8845,6 +8869,7 @@ pub fn Runtime(comptime App: type) type {
             };
             agent.session_persistence.v2_children = children;
             bindToolboxBehind(app, agent.session_persistence.subagent_host.?);
+            bindSubagentClosedHook(app, agent.session_persistence.subagent_host.?);
             // The person answers every agent's prompts in the terminal, so a
             // child's change that only a person may allow can reach them.
             agent.session_persistence.subagent_host.?.managed.person_at_root = true;

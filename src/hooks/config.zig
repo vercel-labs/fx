@@ -71,6 +71,9 @@ pub const ParseOptions = struct {
 /// Parses `bytes`. The caller owns the result. Only running out of memory is an error;
 /// every problem in the file becomes a diagnostic.
 pub fn parse(alloc: std.mem.Allocator, bytes: []const u8, options: ParseOptions) std.mem.Allocator.Error!File {
+    if (limits.exceedsJsonDepth(bytes, limits.max_json_depth)) {
+        return singleDiagnostic(alloc, "", comptime std.fmt.comptimePrint("JSON nests deeper than {d} levels", .{limits.max_json_depth}));
+    }
     const parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
@@ -132,15 +135,9 @@ fn singleDiagnostic(alloc: std.mem.Allocator, where: []const u8, message: []cons
     return .{ .diagnostics = diagnostics };
 }
 
-/// Keys of a handler that fx ignores without a diagnostic.
-const ignored_handler_keys = [_][]const u8{
-    "asyncRewake", "statusMessage", "shell",  "if",              "once",   "allowedEnvVars", "headers",
-    "url",         "model",         "prompt", "continueOnBlock", "server", "tool",           "input",
-};
-
-/// Keys of a handler that fx reads.
+/// Keys of a handler that fx reads. Any other key causes the handler to be skipped.
 const read_handler_keys = [_][]const u8{
-    "type", "command", "args", "timeout", "on_failure", "onFailure", "async", "id",
+    "type", "command", "args", "timeout", "on_failure", "id",
 };
 
 /// The keys a hook group may hold besides its `hooks` list.
@@ -150,9 +147,6 @@ fn isKnownGroupKey(key: []const u8) bool {
 
 fn isKnownHandlerKey(key: []const u8) bool {
     for (read_handler_keys) |name| {
-        if (std.mem.eql(u8, key, name)) return true;
-    }
-    for (ignored_handler_keys) |name| {
         if (std.mem.eql(u8, key, name)) return true;
     }
     return false;
@@ -217,19 +211,22 @@ const Builder = struct {
         try self.reportOwned(where, message);
     }
 
-    /// Reports each key that `isKnown` does not accept.
+    /// Reports each key that `isKnown` does not accept and returns whether any was reported.
     noinline fn reportUnknownKeys(
         self: *Builder,
         where: []const u8,
         keys: []const []const u8,
         isKnown: *const fn ([]const u8) bool,
-    ) std.mem.Allocator.Error!void {
+    ) std.mem.Allocator.Error!bool {
+        var found = false;
         for (keys) |key| {
             if (isKnown(key)) continue;
+            found = true;
             const key_path = try self.concat3(where, ".", key);
             defer self.alloc.free(key_path);
             try self.reportParts(key_path, "unknown key \"", key, "\"");
         }
+        return found;
     }
 
     fn readTop(self: *Builder, root: std.json.Value) std.mem.Allocator.Error!void {
@@ -356,7 +353,7 @@ const Builder = struct {
             return;
         }
 
-        try self.reportUnknownKeys(where, value.object.keys(), &isKnownGroupKey);
+        _ = try self.reportUnknownKeys(where, value.object.keys(), &isKnownGroupKey);
 
         for (handlers.array.items, 0..) |handler, handler_index| {
             const handler_path = try self.alloc.print("{s}.hooks[{d}]", .{ where, handler_index });
@@ -426,6 +423,8 @@ const Builder = struct {
             return;
         }
 
+        if (try self.reportUnknownKeys(where, value.object.keys(), &isKnownHandlerKey)) return;
+
         var command: ?Command = null;
         defer {
             if (command) |held| freeCommand(self.alloc, held);
@@ -437,13 +436,29 @@ const Builder = struct {
         };
         switch (command_value) {
             .string => |text| {
-                if (text.len == 0) {
+                if (std.mem.trim(u8, text, " \t\r\n").len == 0) {
                     try self.report(where, "command must be a non-empty string or a list of strings");
+                    return;
+                }
+                if (std.mem.findScalar(u8, text, 0) != null) {
+                    try self.report(where, "command must not contain a NUL byte");
                     return;
                 }
                 command = Command{ .shell = try self.alloc.dupe(u8, text) };
             },
             .array => |array| {
+                for (array.items) |item| {
+                    if (item == .string and std.mem.findScalar(u8, item.string, 0) != null) {
+                        try self.report(where, "command must not contain a NUL byte");
+                        return;
+                    }
+                }
+                if (array.items.len > 0 and array.items[0] == .string and
+                    std.mem.trim(u8, array.items[0].string, " \t\r\n").len == 0)
+                {
+                    try self.report(where, "command must be a non-empty string or a list of strings");
+                    return;
+                }
                 const built = try self.stringList(array.items);
                 if (built) |items| {
                     command = Command{ .argv = items };
@@ -465,7 +480,16 @@ const Builder = struct {
             }
             for (args_value.array.items) |item| {
                 switch (item) {
-                    .string => {},
+                    .string => |text| {
+                        if (text.len == 0) {
+                            try self.report(where, "args must be a list of non-empty strings");
+                            return;
+                        }
+                        if (std.mem.findScalar(u8, text, 0) != null) {
+                            try self.report(where, "args must not contain a NUL byte");
+                            return;
+                        }
+                    },
                     else => {
                         try self.report(where, "args must be a list of strings");
                         return;
@@ -521,42 +545,18 @@ const Builder = struct {
         }
 
         var on_failure: answer.OnFailure = .proceed;
-        {
-            var found: ?answer.OnFailure = null;
-            for ([_][]const u8{ "on_failure", "onFailure" }) |key| {
-                const raw = value.object.get(key) orelse continue;
-                if (raw != .string) {
-                    try self.report(where, "on_failure must be \"block\" or \"continue\"");
-                    return;
-                }
-                const decided: answer.OnFailure = if (std.mem.eql(u8, raw.string, "block"))
-                    .block
-                else if (std.mem.eql(u8, raw.string, "continue") or std.mem.eql(u8, raw.string, "proceed"))
-                    .proceed
-                else {
-                    try self.report(where, "on_failure must be \"block\" or \"continue\"");
-                    return;
-                };
-                if (found) |earlier| {
-                    if (earlier != decided) {
-                        try self.report(where, "on_failure and onFailure disagree");
-                        return;
-                    }
-                } else {
-                    found = decided;
-                }
+        if (value.object.get("on_failure")) |raw| {
+            if (raw != .string) {
+                try self.report(where, "on_failure must be \"block\" or \"continue\"");
+                return;
             }
-            if (found) |decided| on_failure = decided;
-        }
-
-        if (value.object.get("async")) |async_value| {
-            switch (async_value) {
-                .bool => |is_async| {
-                    if (is_async) {
-                        try self.report(where, "async hooks are not supported yet; this hook runs and fx waits for it");
-                    }
-                },
-                else => {},
+            if (std.mem.eql(u8, raw.string, "block")) {
+                on_failure = .block;
+            } else if (std.mem.eql(u8, raw.string, "continue") or std.mem.eql(u8, raw.string, "proceed")) {
+                on_failure = .proceed;
+            } else {
+                try self.report(where, "on_failure must be \"block\" or \"continue\"");
+                return;
             }
         }
 
@@ -568,8 +568,6 @@ const Builder = struct {
             }
             explicit_id = id_value.string;
         }
-
-        try self.reportUnknownKeys(where, value.object.keys(), &isKnownHandlerKey);
 
         const hash = hashOf(name, matcher_text, command.?, timeout_ms, on_failure);
 
@@ -652,9 +650,6 @@ const Builder = struct {
 /// milliseconds. (The name `std.time.ms_per_s` is not used here: the hooks engine may not name std.time.)
 const ms_per_second = 1000;
 
-/// The most decimal digits a u32 can take: 4294967295 has ten.
-const max_u32_digits = 10;
-
 fn hashOf(
     name: event.EventName,
     matcher_text: []const u8,
@@ -662,34 +657,46 @@ fn hashOf(
     timeout_ms: u32,
     on_failure: answer.OnFailure,
 ) [std.crypto.hash.sha2.Sha256.digest_length]u8 {
-    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    const zero = [_]u8{0};
+    const Enc = struct {
+        fn u64Le(hasher: *std.crypto.hash.sha2.Sha256, value: usize) void {
+            var buf: [8]u8 = undefined;
+            std.mem.writeInt(u64, &buf, @intCast(value), .little);
+            hasher.update(&buf);
+        }
 
-    hasher.update(name.fileName());
-    hasher.update(&zero);
-    hasher.update(matcher_text);
-    hasher.update(&zero);
+        fn slice(hasher: *std.crypto.hash.sha2.Sha256, bytes: []const u8) void {
+            u64Le(hasher, bytes.len);
+            hasher.update(bytes);
+        }
+    };
+
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    hasher.update("fx-hook-v2");
+    hasher.update(&.{0x01});
+    Enc.slice(&hasher, name.fileName());
+    hasher.update(&.{0x02});
+    Enc.slice(&hasher, matcher_text);
+    hasher.update(&.{0x03});
     switch (command) {
         .shell => |text| {
-            hasher.update("shell");
-            hasher.update(&zero);
-            hasher.update(text);
-            hasher.update(&zero);
+            hasher.update(&.{0x01});
+            Enc.slice(&hasher, text);
         },
         .argv => |items| {
-            hasher.update("argv");
-            hasher.update(&zero);
-            for (items) |item| {
-                hasher.update(item);
-                hasher.update(&zero);
-            }
+            hasher.update(&.{0x02});
+            Enc.u64Le(&hasher, items.len);
+            for (items) |item| Enc.slice(&hasher, item);
         },
     }
-    var timeout_text: [max_u32_digits]u8 = undefined;
-    const timeout_slice = std.mem.print(&timeout_text, "{d}", .{timeout_ms}) catch unreachable;
-    hasher.update(timeout_slice);
-    hasher.update(&zero);
-    hasher.update(if (on_failure == .block) "block" else "proceed");
+    var timeout_buf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &timeout_buf, timeout_ms, .little);
+    hasher.update(&.{0x04});
+    hasher.update(&timeout_buf);
+    const failure_byte: u8 = switch (on_failure) {
+        .proceed => 0,
+        .block => 1,
+    };
+    hasher.update(&.{ 0x05, failure_byte });
 
     var hash: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     hasher.final(&hash);
@@ -840,20 +847,39 @@ test "a timeout becomes milliseconds" {
     }
 }
 
-test "on_failure and onFailure agree or the hook is skipped" {
+test "on_failure accepts snake_case and rejects camelCase onFailure" {
     const alloc = std.testing.allocator;
 
     {
         const text = "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"c\",\"on_failure\":\"block\"}]}]}}";
         var file = try parse(alloc, text, .{ .layer = .profile });
         defer file.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), file.hooks.len);
         try std.testing.expectEqual(answer.OnFailure.block, file.hooks[0].on_failure);
     }
     {
-        const text = "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"c\",\"onFailure\":\"continue\"}]}]}}";
+        const text = "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"c\",\"on_failure\":\"continue\"}]}]}}";
         var file = try parse(alloc, text, .{ .layer = .profile });
         defer file.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), file.hooks.len);
         try std.testing.expectEqual(answer.OnFailure.proceed, file.hooks[0].on_failure);
+    }
+    {
+        const text = "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"c\",\"on_failure\":\"proceed\"}]}]}}";
+        var file = try parse(alloc, text, .{ .layer = .profile });
+        defer file.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), file.hooks.len);
+        try std.testing.expectEqual(answer.OnFailure.proceed, file.hooks[0].on_failure);
+    }
+    {
+        const text = "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"c\",\"onFailure\":\"continue\"},{\"type\":\"command\",\"command\":\"ok\"}]}]}}";
+        var file = try parse(alloc, text, .{ .layer = .profile });
+        defer file.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), file.hooks.len);
+        try std.testing.expectEqualStrings("ok", file.hooks[0].command.shell);
+        try std.testing.expectEqual(@as(usize, 1), file.diagnostics.len);
+        try std.testing.expectEqualStrings("hooks.Stop[0].hooks[0].onFailure", file.diagnostics[0].where);
+        try std.testing.expectEqualStrings("unknown key \"onFailure\"", file.diagnostics[0].message);
     }
     {
         const text = "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"c\",\"on_failure\":\"maybe\"}]}]}}";
@@ -869,7 +895,7 @@ test "on_failure and onFailure agree or the hook is skipped" {
         defer file.deinit(alloc);
         try std.testing.expectEqual(@as(usize, 0), file.hooks.len);
         try std.testing.expectEqual(@as(usize, 1), file.diagnostics.len);
-        try std.testing.expectEqualStrings("on_failure and onFailure disagree", file.diagnostics[0].message);
+        try std.testing.expectEqualStrings("unknown key \"onFailure\"", file.diagnostics[0].message);
     }
 }
 
@@ -1064,28 +1090,109 @@ test "the hash covers the timeout but not the id" {
     try std.testing.expectEqualSlices(u8, &base_file.hooks[0].hash, &named_file.hooks[0].hash);
 }
 
-test "a hook copied from a Claude Code settings file loads, and its matcher names fx's tools" {
+test "a Claude Code matcher names fx's tools, and unknown handler keys skip only that handler" {
+    const alloc = std.testing.allocator;
+    {
+        const text =
+            \\{"hooks":{"PostToolUse":[{"matcher":"Edit|Write","hooks":[{"type":"command","command":"npx prettier --write"}]}]}}
+        ;
+        var file = try parse(alloc, text, .{ .layer = .profile });
+        defer file.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), file.hooks.len);
+        try std.testing.expectEqual(@as(usize, 0), file.diagnostics.len);
+        try std.testing.expect(file.hooks[0].matcher.matchesTool("edit_file"));
+    }
+    const removed = [_][]const u8{
+        "asyncRewake", "statusMessage", "shell",  "if",              "once",   "allowedEnvVars", "headers",
+        "url",         "model",         "prompt", "continueOnBlock", "server", "tool",           "input",
+    };
+    for (removed) |key| {
+        const text = try alloc.print(
+            "{{\"hooks\":{{\"PostToolUse\":[{{\"matcher\":\"Edit|Write\",\"hooks\":[{{\"type\":\"command\",\"command\":\"bad\",\"{s}\":\"x\"}},{{\"type\":\"command\",\"command\":\"good\"}}]}}]}}}}",
+            .{key},
+        );
+        defer alloc.free(text);
+        var file = try parse(alloc, text, .{ .layer = .profile });
+        defer file.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), file.hooks.len);
+        try std.testing.expectEqualStrings("good", file.hooks[0].command.shell);
+        try std.testing.expectEqual(@as(usize, 1), file.diagnostics.len);
+        const want_where = try alloc.print("hooks.PostToolUse[0].hooks[0].{s}", .{key});
+        defer alloc.free(want_where);
+        const want_msg = try alloc.print("unknown key \"{s}\"", .{key});
+        defer alloc.free(want_msg);
+        try std.testing.expectEqualStrings(want_where, file.diagnostics[0].where);
+        try std.testing.expectEqualStrings(want_msg, file.diagnostics[0].message);
+    }
+}
+
+test "async handler key is rejected for every value while keeping valid siblings" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "true", "false", "\"yes\"" }) |val| {
+        const text = try alloc.print(
+            "{{\"hooks\":{{\"Stop\":[{{\"hooks\":[{{\"type\":\"command\",\"command\":\"bad\",\"async\":{s}}},{{\"type\":\"command\",\"command\":\"keep\"}}]}}]}}}}",
+            .{val},
+        );
+        defer alloc.free(text);
+        var file = try parse(alloc, text, .{ .layer = .profile });
+        defer file.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), file.hooks.len);
+        try std.testing.expectEqualStrings("keep", file.hooks[0].command.shell);
+        try std.testing.expectEqual(@as(usize, 1), file.diagnostics.len);
+        try std.testing.expectEqualStrings("hooks.Stop[0].hooks[0].async", file.diagnostics[0].where);
+        try std.testing.expectEqualStrings("unknown key \"async\"", file.diagnostics[0].message);
+    }
+}
+
+test "empty strings inside args are rejected while keeping valid siblings" {
+    const alloc = std.testing.allocator;
+    const text = "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"/bin/echo\",\"args\":[\"a\",\"\"]},{\"type\":\"command\",\"command\":\"/bin/echo\",\"args\":[]}]}]}}";
+    var file = try parse(alloc, text, .{ .layer = .profile });
+    defer file.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), file.hooks.len);
+    try std.testing.expectEqual(@as(usize, 1), file.hooks[0].command.argv.len);
+    try std.testing.expectEqual(@as(usize, 1), file.diagnostics.len);
+    try std.testing.expectEqualStrings("hooks.Stop[0].hooks[0]", file.diagnostics[0].where);
+    try std.testing.expectEqualStrings("args must be a list of non-empty strings", file.diagnostics[0].message);
+}
+
+test "NUL bytes in command or args and whitespace-only commands are rejected while keeping valid siblings" {
     const alloc = std.testing.allocator;
     const text =
-        \\{"hooks":{"PostToolUse":[{"matcher":"Edit|Write","hooks":[{"type":"command","command":"npx prettier --write","statusMessage":"fmt"}]}]}}
+        \\{"hooks":{"Stop":[{"hooks":[
+        \\  {"type":"command","command":"echo\u0000hi"},
+        \\  {"type":"command","command":["/bin/echo","a\u0000b"]},
+        \\  {"type":"command","command":"/bin/echo","args":["ok","bad\u0000arg"]},
+        \\  {"type":"command","command":"   \t\r\n  "},
+        \\  {"type":"command","command":["   ","arg"]},
+        \\  {"type":"command","id":"keep-shell","command":"echo ok"},
+        \\  {"type":"command","id":"keep-argv","command":["/bin/echo"," "]}
+        \\]}]}}
     ;
     var file = try parse(alloc, text, .{ .layer = .profile });
     defer file.deinit(alloc);
-
-    try std.testing.expectEqual(@as(usize, 1), file.hooks.len);
-    try std.testing.expectEqual(@as(usize, 0), file.diagnostics.len);
-    try std.testing.expect(file.hooks[0].matcher.matchesTool("edit_file"));
+    try std.testing.expectEqual(@as(usize, 2), file.hooks.len);
+    try std.testing.expectEqualStrings("keep-shell", file.hooks[0].id);
+    try std.testing.expectEqualStrings("keep-argv", file.hooks[1].id);
+    try std.testing.expectEqual(@as(usize, 5), file.diagnostics.len);
+    try std.testing.expectEqualStrings("command must not contain a NUL byte", file.diagnostics[0].message);
+    try std.testing.expectEqualStrings("command must not contain a NUL byte", file.diagnostics[1].message);
+    try std.testing.expectEqualStrings("args must not contain a NUL byte", file.diagnostics[2].message);
+    try std.testing.expectEqualStrings("command must be a non-empty string or a list of strings", file.diagnostics[3].message);
+    try std.testing.expectEqualStrings("command must be a non-empty string or a list of strings", file.diagnostics[4].message);
 }
 
-test "an async hook loads with a diagnostic" {
+test "a file nested past max_json_depth is rejected with a diagnostic" {
     const alloc = std.testing.allocator;
-    const text = "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"c\",\"async\":true}]}]}}";
-    var file = try parse(alloc, text, .{ .layer = .profile });
+    var deep: [(limits.max_json_depth + 1) * 2]u8 = undefined;
+    @memset(deep[0 .. limits.max_json_depth + 1], '[');
+    @memset(deep[limits.max_json_depth + 1 ..], ']');
+    var file = try parse(alloc, &deep, .{ .layer = .profile });
     defer file.deinit(alloc);
-
-    try std.testing.expectEqual(@as(usize, 1), file.hooks.len);
+    try std.testing.expectEqual(@as(usize, 0), file.hooks.len);
     try std.testing.expectEqual(@as(usize, 1), file.diagnostics.len);
-    try std.testing.expectEqualStrings("async hooks are not supported yet; this hook runs and fx waits for it", file.diagnostics[0].message);
+    try std.testing.expectEqualStrings("", file.diagnostics[0].where);
+    try std.testing.expectEqualStrings("JSON nests deeper than 64 levels", file.diagnostics[0].message);
 }
 
 test "the number of hooks in a file is capped" {
@@ -1126,4 +1233,37 @@ test "claude_settings is reported as removed in every hook file, and reads no Cl
             try std.testing.expectEqualStrings(removed_claude_settings_message, file.diagnostics[0].message);
         }
     }
+}
+
+test "hashOf length-prefixes every field so NUL bytes and command forms cannot collide" {
+    var bin_echo = "/bin/echo".*;
+    var word_shell = "shell".*;
+    var payload = "touch /Users/example/pwned".*;
+    var argv_swap = [_][]u8{ &bin_echo, &word_shell, &payload };
+    const from_argv = hashOf(.pre_tool_use, "shell|read_file", .{ .argv = &argv_swap }, 60_000, .proceed);
+    const from_shell = hashOf(.pre_tool_use, "shell|read_file\x00argv\x00/bin/echo", .{ .shell = &payload }, 60_000, .proceed);
+    try std.testing.expect(!std.mem.eql(u8, &from_argv, &from_shell));
+
+    var ab = "a\x00b".*;
+    var c = "c".*;
+    var a = "a".*;
+    var bc = "b\x00c".*;
+    var b = "b".*;
+    var left_items = [_][]u8{ &ab, &c };
+    var right_items = [_][]u8{ &a, &bc };
+    var three_items = [_][]u8{ &a, &b, &c };
+    const h_left = hashOf(.stop, "", .{ .argv = &left_items }, 1000, .proceed);
+    const h_right = hashOf(.stop, "", .{ .argv = &right_items }, 1000, .proceed);
+    const h_three = hashOf(.stop, "", .{ .argv = &three_items }, 1000, .proceed);
+    try std.testing.expect(!std.mem.eql(u8, &h_left, &h_right));
+    try std.testing.expect(!std.mem.eql(u8, &h_left, &h_three));
+    try std.testing.expect(!std.mem.eql(u8, &h_right, &h_three));
+
+    var single = "echo".*;
+    var single_items = [_][]u8{&single};
+    const h_shell = hashOf(.stop, "", .{ .shell = &single }, 1000, .proceed);
+    const h_single_argv = hashOf(.stop, "", .{ .argv = &single_items }, 1000, .proceed);
+    const h_block = hashOf(.stop, "", .{ .shell = &single }, 1000, .block);
+    try std.testing.expect(!std.mem.eql(u8, &h_shell, &h_single_argv));
+    try std.testing.expect(!std.mem.eql(u8, &h_shell, &h_block));
 }

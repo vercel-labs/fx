@@ -7,6 +7,10 @@ const config = @import("config.zig");
 /// One environment variable fx adds for a hook process.
 pub const EnvVar = struct { name: []const u8, value: []const u8 };
 
+/// Why reading a hook process's stdout or stderr failed. Zero-allocation so
+/// out-of-memory can always report a failure instead of returning an error.
+pub const ReadFailureKind = enum { io_error, concurrency_unavailable, out_of_memory };
+
 /// How to start one hook process. All slices are borrowed for one call.
 pub const ProcessRequest = struct {
     /// The program and its arguments. A shell command is {"/bin/sh", "-c", command}.
@@ -25,6 +29,9 @@ pub const ProcessRequest = struct {
     stderr_limit: usize,
     /// When this becomes true, the host stops the process and returns `cancelled`.
     cancel: ?*const std.atomic.Value(bool),
+    /// The hook's id and event file name, for structured start traces.
+    hook_id: []const u8 = "",
+    event_name: []const u8 = "",
 };
 
 /// A process that exited on its own. Buffers are allocated with the allocator passed to `run_process`.
@@ -40,11 +47,13 @@ const Exited = struct {
 pub const ProcessResult = union(enum) {
     exited: Exited,
     /// A signal stopped the process.
-    signaled: struct { signal: u32, stderr: []u8 },
+    signaled: struct { signal: u32, stderr: []u8, stdout_bytes: usize = 0 },
     /// The process could not start; the text says why. Allocated like the buffers above.
     spawn_failed: []u8,
     timed_out,
     cancelled,
+    /// Reading stdout or stderr failed without allocating.
+    read_failed: ReadFailureKind,
 };
 
 /// The services fx gives the engine.
@@ -57,6 +66,8 @@ pub const Host = struct {
     now_ms: *const fn (ctx: *anyopaque) u64,
     /// Writes one debug line. Must not block for long.
     trace: *const fn (ctx: *anyopaque, line: []const u8) void,
+    /// Whether `trace` currently records lines. Null skips formatting trace lines.
+    trace_enabled: ?*const fn (ctx: *anyopaque) bool = null,
     /// Whether a hook may start now. The engine asks right before each hook's process starts. Null when the
     /// host does not check, and then every hook starts. The host reads the files.
     hook_gate: ?*const fn (ctx: *anyopaque, alloc: std.mem.Allocator, hook: *const config.Hook) std.mem.Allocator.Error!Gate = null,

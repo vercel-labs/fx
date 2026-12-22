@@ -1,6 +1,8 @@
 const std = @import("std");
 const agent_runtime = @import("../../core/agent/agent_runtime.zig");
-const hooks = @import("../../core/hooks/hooks.zig");
+const experiment_build = @import("../../core/config/experiment_build.zig");
+const runtime_lifecycle = @import("../../core/agent/runtime/lifecycle.zig");
+const host_target = @import("../../core/hosts/target.zig");
 const notification_contract = @import("../../core/notifications/notification_contract.zig");
 const notification_sound = @import("../../core/notifications/sound.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
@@ -65,7 +67,7 @@ pub const State = struct {
     fn enabledForScope(
         self: *const State,
         kind: Kind,
-        scope: hooks.ScopeKind,
+        scope: runtime_lifecycle.ScopeKind,
     ) bool {
         return scope == .interactive and self.enabled(kind);
     }
@@ -118,24 +120,17 @@ pub const State = struct {
     }
 };
 
-fn Runtime(comptime App: type) type {
+pub fn Runtime(comptime App: type) type {
     return struct {
-        pub fn configure(app: *App) !void {
+        pub fn configure(app: *App) void {
             app.notifications.configure(.{
                 .ctx = app,
                 .emit = emitInteractiveBell,
             });
-            try app.lifecycle_runtime.registerPostTurnEnd(.{
-                .name = "fx.sound.turn_end",
-                .ctx = app,
-                .run = postTurnEndHandler,
-            });
-            try app.lifecycle_runtime.registerAttentionRequired(.{
-                .name = "fx.sound.attention_required",
-                .ctx = app,
-                .run = attentionRequiredHandler,
-            });
-            app.lifecycle_view = app.lifecycle_runtime.freeze();
+            app.lifecycle_view.post_turn_end = postTurnEndHandler;
+            app.lifecycle_view.post_turn_end_ctx = app;
+            app.lifecycle_view.attention_required = attentionRequiredHandler;
+            app.lifecycle_view.attention_required_ctx = app;
         }
 
         pub fn setPreferences(
@@ -228,13 +223,14 @@ fn Runtime(comptime App: type) type {
             deliver(player, .turn_end, .@"error", ready.turn_end_error);
         }
 
-        /// `session_id` is the session of the agent whose turn needs
-        /// attention, which need not be the one on screen.
+        /// `session_id` and `permission_mode` belong to the agent whose turn
+        /// needs attention, which need not be the one on screen.
         pub fn dispatchAttentionRequired(
             app: *App,
             session_id: ?[]const u8,
             turn_id: u64,
-            kind: hooks.AttentionKind,
+            kind: runtime_lifecycle.AttentionKind,
+            permission_mode: []const u8,
         ) void {
             agent_runtime.dispatchAttentionRequiredCheckpoint(.{
                 .view = app.lifecycle_view,
@@ -244,6 +240,11 @@ fn Runtime(comptime App: type) type {
                     .session_id = session_id,
                 },
                 .outcome_allocator = app.alloc,
+                .user_hooks = if (comptime experiment_build.native and !host_target.is_wasm and @hasField(App, "user_hooks"))
+                    if (app.user_hooks) |*rt| rt else null
+                else
+                    null,
+                .permission_mode = permission_mode,
             }, .{
                 .turn_id = turn_id,
                 .kind = kind,
@@ -251,10 +252,21 @@ fn Runtime(comptime App: type) type {
         }
 
         fn postTurnEndHandler(
-            raw: *anyopaque,
-            input: hooks.PostTurnEndInput,
-        ) hooks.HandlerError!void {
-            const app: *App = @ptrCast(@alignCast(raw));
+            raw: ?*anyopaque,
+            input: runtime_lifecycle.PostTurnEndInput,
+        ) void {
+            // `tests/e2e/notifications.test.ts` reads this trace line to confirm dispatch.
+            debug_trace.eventf(
+                "hooks",
+                "handler_start",
+                .{
+                    .turn_id = input.invocation.turn_id orelse 0,
+                    .subagent_id = input.invocation.scope.subagent_id orelse 0,
+                },
+                "lifecycle_event=PostTurnEnd handler=fx.sound.turn_end scope={s}",
+                .{@tagName(input.invocation.scope.kind)},
+            );
+            const app: *App = @ptrCast(@alignCast(raw.?));
             if (!app.notifications.enabledForScope(
                 .turn_end,
                 input.invocation.scope.kind,
@@ -269,10 +281,21 @@ fn Runtime(comptime App: type) type {
         }
 
         fn attentionRequiredHandler(
-            raw: *anyopaque,
-            input: hooks.AttentionRequiredInput,
-        ) hooks.HandlerError!void {
-            const app: *App = @ptrCast(@alignCast(raw));
+            raw: ?*anyopaque,
+            input: runtime_lifecycle.AttentionRequiredInput,
+        ) void {
+            // `tests/e2e/notifications.test.ts` reads this trace line to confirm dispatch.
+            debug_trace.eventf(
+                "hooks",
+                "handler_start",
+                .{
+                    .turn_id = input.invocation.turn_id orelse 0,
+                    .subagent_id = input.invocation.scope.subagent_id orelse 0,
+                },
+                "lifecycle_event=AttentionRequired handler=fx.sound.attention_required scope={s}",
+                .{@tagName(input.invocation.scope.kind)},
+            );
+            const app: *App = @ptrCast(@alignCast(raw.?));
             if (!app.notifications.enabledForScope(
                 .attention_required,
                 input.invocation.scope.kind,
@@ -321,83 +344,6 @@ fn Runtime(comptime App: type) type {
     };
 }
 
-pub fn provider(comptime App: type) notification_contract.Provider {
-    const Adapter = ProviderAdapter(App);
-    return .{
-        .configure = Adapter.configure,
-        .set_preferences = Adapter.setPreferences,
-        .preferences = Adapter.preferences,
-        .max_enabled = Adapter.maxEnabled,
-        .queue = Adapter.queue,
-        .presentation_finished = Adapter.presentationFinished,
-        .flush = Adapter.flush,
-        .play_cue = Adapter.playCue,
-        .play_max_cue = Adapter.playMaxCue,
-        .dispatch_attention_required = Adapter.dispatchAttentionRequired,
-    };
-}
-
-fn ProviderAdapter(comptime App: type) type {
-    return struct {
-        const Concrete = Runtime(App);
-
-        fn configure(raw: *anyopaque) notification_contract.ConfigureError!void {
-            const app: *App = @ptrCast(@alignCast(raw));
-            try Concrete.configure(app);
-        }
-
-        fn setPreferences(raw: *anyopaque, next: Preferences) void {
-            const app: *App = @ptrCast(@alignCast(raw));
-            Concrete.setPreferences(app, next);
-        }
-
-        fn preferences(raw: *const anyopaque) Preferences {
-            const app: *const App = @ptrCast(@alignCast(raw));
-            return Concrete.preferences(app);
-        }
-
-        fn maxEnabled(raw: *const anyopaque) bool {
-            const app: *const App = @ptrCast(@alignCast(raw));
-            return Concrete.maxEnabled(app);
-        }
-
-        fn queue(raw: *anyopaque, notification: Notification) void {
-            const app: *App = @ptrCast(@alignCast(raw));
-            Concrete.queue(app, notification);
-        }
-
-        fn presentationFinished(raw: *anyopaque) void {
-            const app: *App = @ptrCast(@alignCast(raw));
-            Concrete.presentationFinished(app);
-        }
-
-        fn flush(raw: *anyopaque) void {
-            const app: *App = @ptrCast(@alignCast(raw));
-            Concrete.flush(app);
-        }
-
-        fn playCue(raw: *anyopaque, cue: Cue) void {
-            const app: *App = @ptrCast(@alignCast(raw));
-            Concrete.playCue(app, cue);
-        }
-
-        fn playMaxCue(raw: *anyopaque, cue: Cue) void {
-            const app: *App = @ptrCast(@alignCast(raw));
-            Concrete.playMaxCue(app, cue);
-        }
-
-        fn dispatchAttentionRequired(
-            raw: *anyopaque,
-            session_id: ?[]const u8,
-            turn_id: u64,
-            kind: hooks.AttentionKind,
-        ) void {
-            const app: *App = @ptrCast(@alignCast(raw));
-            Concrete.dispatchAttentionRequired(app, session_id, turn_id, kind);
-        }
-    };
-}
-
 test "turn-end delivery waits for paced presentation while attention remains immediate" {
     var state = State{};
     state.setPreferences(.{
@@ -407,7 +353,7 @@ test "turn-end delivery waits for paced presentation while attention remains imm
 
     try std.testing.expect(state.enabled(.turn_end));
     try std.testing.expect(state.enabled(.attention_required));
-    for ([_]hooks.ScopeKind{ .ask, .acp, .subagent }) |scope| {
+    for ([_]runtime_lifecycle.ScopeKind{ .ask, .acp, .subagent }) |scope| {
         try std.testing.expect(!state.enabledForScope(.turn_end, scope));
         try std.testing.expect(!state.enabledForScope(.attention_required, scope));
     }
@@ -518,4 +464,150 @@ test "monitor activity: active run monitors hold turn-end cues, drop monitor-onl
     RT.queue(&app, .{ .kind = .turn_end, .cue = .success, .monitor_events_only = true });
     try std.testing.expectEqual(@as(usize, 3), app.shell.render_requests.notified);
     try std.testing.expectEqual(@as(usize, 1), app.notifications.takeReady(false).turn_end_success);
+}
+
+test "notifications: dispatchAttentionRequired forwards user_hooks when present" {
+    if (comptime !experiment_build.native or host_target.is_wasm) return error.SkipZigTest;
+    const hooks_host = @import("../../core/hooks_host/hooks_host.zig");
+    const io_mod = @import("../../core/shared/io.zig");
+
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.createDirPath(io, "home");
+    try tmp.dir.createDirPath(io, "workspace/.fx");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    const marker = try std.Io.Dir.path.join(alloc, &.{ workspace, "notified.txt" });
+    defer alloc.free(marker);
+    const hooks_json = try alloc.print(
+        "{{\"hooks\":{{\"Notification\":[{{\"hooks\":[{{\"type\":\"command\",\"command\":\"cat > '{s}'\"}}]}}]}}}}",
+        .{marker},
+    );
+    defer alloc.free(hooks_json);
+    try tmp.dir.writeFile(io, .{ .sub_path = "workspace/.fx/hooks.json", .data = hooks_json });
+    var listed = try hooks_host.folder_trust.review(alloc, .{ .home = home, .workspace_root = workspace });
+    defer listed.deinit();
+    _ = try hooks_host.folder_trust.apply(alloc, home, &listed);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("PATH", "/usr/bin:/bin");
+
+    const FakeApp = struct {
+        lifecycle_view: runtime_lifecycle.RuntimeView = runtime_lifecycle.RuntimeView.empty(),
+        workspace_root: []const u8,
+        alloc: std.mem.Allocator,
+        user_hooks: ?hooks_host.Runtime = null,
+    };
+    const MinimalApp = struct {
+        lifecycle_view: runtime_lifecycle.RuntimeView = runtime_lifecycle.RuntimeView.empty(),
+        workspace_root: []const u8,
+        alloc: std.mem.Allocator,
+    };
+
+    var app: FakeApp = .{ .workspace_root = workspace, .alloc = alloc };
+    defer if (app.user_hooks) |*rt| rt.deinit();
+    // Unset optional runtime must stay a no-op.
+    Runtime(FakeApp).dispatchAttentionRequired(&app, "sess-1", 1, .permission, "ask");
+
+    app.user_hooks = try hooks_host.Runtime.init(alloc, .{
+        .enabled = true,
+        .home = home,
+        .workspace_root = workspace,
+    });
+    app.user_hooks.?.native.base_env = &env;
+    // `user_hooks.notification` does not refresh synchronously; turns refresh first.
+    app.user_hooks.?.refresh();
+    try std.testing.expect(app.user_hooks.?.current != null);
+    Runtime(FakeApp).dispatchAttentionRequired(&app, "sess-1", 2, .permission, "full-access");
+    app.user_hooks.?.waitDetached();
+    var marker_file = try tmp.dir.openFile(io, "workspace/notified.txt", .{});
+    defer marker_file.close(io);
+    const payload = try io_mod.readFileToEnd(alloc, &marker_file, 4096);
+    defer alloc.free(payload);
+    try std.testing.expect(std.mem.find(u8, payload, "\"permission_mode\":\"full-access\"") != null);
+
+    // Mock apps without `user_hooks` must still compile and dispatch unchanged.
+    var minimal: MinimalApp = .{ .workspace_root = workspace, .alloc = alloc };
+    Runtime(MinimalApp).dispatchAttentionRequired(&minimal, null, 3, .question, "");
+}
+
+test "notifications runtime binds lifecycle callbacks directly and filters interactive events" {
+    const FakeApp = struct {
+        const WorkerEvent = union(enum) { notification: Notification };
+        notifications: State = .{},
+        lifecycle_view: runtime_lifecycle.RuntimeView = runtime_lifecycle.RuntimeView.empty(),
+        workspace_root: []const u8 = "/Users/example/workspace",
+        alloc: std.mem.Allocator = std.testing.allocator,
+        metrics: struct {} = .{},
+        pacer: struct {
+            pub fn hasPending(_: *const @This()) bool {
+                return false;
+            }
+        } = .{},
+        shell: struct {
+            render_requests: struct {
+                pub fn request(_: *@This(), comptime _: anytype) void {}
+            } = .{},
+            pub fn writeNotificationBell(_: *@This(), _: anytype) void {}
+        } = .{},
+        main_agent: struct {
+            worker: struct {
+                queued: [8]Notification = undefined,
+                len: usize = 0,
+                pub fn pushEvent(self: *@This(), _: std.mem.Allocator, event: WorkerEvent) std.mem.Allocator.Error!void {
+                    self.queued[self.len] = event.notification;
+                    self.len += 1;
+                }
+            } = .{},
+        } = .{},
+    };
+
+    const RT = Runtime(FakeApp);
+    var app: FakeApp = .{};
+    RT.configure(&app);
+    try std.testing.expect(app.lifecycle_view.hasPostTurnEnd());
+    try std.testing.expect(app.lifecycle_view.hasAttentionRequired());
+
+    RT.setPreferences(&app, .{ .turn_end = true, .attention_required = true, .max = true });
+    const prefs = RT.preferences(&app);
+    try std.testing.expect(prefs.turn_end and prefs.attention_required and prefs.max);
+    try std.testing.expect(RT.maxEnabled(&app));
+
+    const interactive_scope: runtime_lifecycle.Scope = .{ .kind = .interactive, .workspace_root = app.workspace_root };
+    app.lifecycle_view.runPostTurnEnd(.{
+        .invocation = .{ .scope = interactive_scope, .turn_id = 1 },
+        .outcome = .completed,
+        .monitor_events_only = true,
+    });
+    app.lifecycle_view.runPostTurnEnd(.{
+        .invocation = .{ .scope = interactive_scope, .turn_id = 2 },
+        .outcome = .failed,
+    });
+    app.lifecycle_view.runPostTurnEnd(.{
+        .invocation = .{ .scope = interactive_scope, .turn_id = 3 },
+        .outcome = .interrupted,
+    });
+    app.lifecycle_view.runPostTurnEnd(.{
+        .invocation = .{ .scope = .{ .kind = .ask, .workspace_root = app.workspace_root }, .turn_id = 4 },
+        .outcome = .completed,
+    });
+    RT.dispatchAttentionRequired(&app, "sess-1", 5, .permission, "auto");
+    app.lifecycle_view.runAttentionRequired(.{
+        .invocation = .{ .scope = .{ .kind = .acp, .workspace_root = app.workspace_root }, .turn_id = 6 },
+        .kind = .question,
+    });
+
+    try std.testing.expectEqual(@as(usize, 3), app.main_agent.worker.len);
+    try std.testing.expectEqual(Kind.turn_end, app.main_agent.worker.queued[0].kind);
+    try std.testing.expectEqual(Cue.success, app.main_agent.worker.queued[0].cue);
+    try std.testing.expect(app.main_agent.worker.queued[0].monitor_events_only);
+    try std.testing.expectEqual(Kind.turn_end, app.main_agent.worker.queued[1].kind);
+    try std.testing.expectEqual(Cue.@"error", app.main_agent.worker.queued[1].cue);
+    try std.testing.expectEqual(Kind.attention_required, app.main_agent.worker.queued[2].kind);
 }

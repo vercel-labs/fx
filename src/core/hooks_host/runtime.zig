@@ -14,23 +14,36 @@ const close_latch = @import("../shared/close_latch.zig");
 const trust = @import("trust.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const process = @import("process.zig");
-const live_groups = @import("live_groups.zig");
 const process_group = @import("../shared/process_group.zig");
-const test_signal = @import("test_signal.zig");
+const testing_hook_signal = if (@import("builtin").is_test)
+    @import("../shared/testing_hook_signal.zig")
+else
+    struct {};
 const testing_fifo = @import("../shared/testing_fifo.zig");
 const testing_pid = @import("../shared/testing_pid.zig");
 
 pub const Options = struct {
-    /// The `experimental.hooks` setting. When false, fx reads no hook file and only builtins run.
+    /// The `experimental.hooks` setting. When false, fx reads no hook file and runs no hook.
     enabled: bool,
     home: ?[]const u8,
     workspace_root: []const u8,
-    /// fx's own in-process handlers. Borrowed; they must outlive the runtime.
-    builtins: []const hooks.Builtin = &.{},
 };
 
 /// Counts for notices, `fx hook list`, and `fx status`.
 pub const Summary = struct { hooks: usize = 0, pending: usize = 0, problems: usize = 0, disabled: usize = 0 };
+
+/// Lock-only snapshot of runtime state for `/trace`; reads no files and allocates nothing.
+pub const TraceSnapshot = struct {
+    enabled: bool = false,
+    trusted: usize = 0,
+    waiting: usize = 0,
+    changed: usize = 0,
+    disabled: usize = 0,
+    trust_refused: bool = false,
+    v1_migrating: bool = false,
+    newer_version: bool = false,
+    in_flight_event: ?[]const u8 = null,
+};
 
 /// What a surface knows about a session when it starts; copied by the runtime.
 const SessionInfo = struct {
@@ -52,6 +65,9 @@ const SessionEntry = struct {
     context: ?[]u8 = null,
     /// The key of the held-hooks notice the person was last told in this session, or 0. Changes only under `mutex`.
     held_notice_key: u64 = 0,
+    /// Whether this session was already told about a v1 or newer trust file. Changes only under `mutex`.
+    warned_v1: bool = false,
+    warned_newer: bool = false,
 };
 
 /// The hook files whose hooks do not run here, as the notices name them: repo files by their path in the workspace,
@@ -81,10 +97,12 @@ const InstructionDecision = struct {
 /// One loaded snapshot and how many threads hold it. `refs` changes only under the runtime's mutex.
 const Shared = struct { snapshot: loader.Snapshot, refs: u32 = 0 };
 
-/// Notes queued for sessions' next turns, across every session. Past the cap a new note is dropped and
+/// Notes queued for sessions' next turns, across every session. Past the cap the oldest note is evicted and
 /// traced. A note waits only for its session's next turn, and a turn takes them all, so a long-lived ACP
 /// server must not grow the queue without bound when some sessions never take theirs.
 const max_pending_notes: usize = 64;
+const trace_mask_bytes: usize = 256;
+const trace_line_mask_bytes: usize = 512;
 
 /// Answers InstructionsLoaded hooks remember, across every session and path. Past the cap the oldest
 /// answer is forgotten. A forgotten answer only makes its hook run again for that file.
@@ -102,22 +120,32 @@ const session_end_exit_budget_ms: i64 = 1500;
 /// Do not copy a Runtime after `init`: the host it gives the engine points into it.
 pub const Runtime = struct {
     alloc: std.mem.Allocator,
-    enabled: bool,
+    enabled: std.atomic.Value(bool),
     home: ?[]u8,
     workspace_root: []u8,
-    builtins: []const hooks.Builtin,
     /// Tests set `native.base_env`.
     native: NativeHost = .{},
     mutex: std.Io.Mutex = .init,
     /// Serializes appends to the run log. Separate from `mutex`, so a slow disk never holds the registry. Changes only under `log_mutex`.
     log_mutex: std.Io.Mutex = .init,
     current: ?*Shared = null,
-    /// The workspace changed; the next refresh reloads whatever the files say.
-    dirty: bool = true,
+    /// Incremented under `mutex` whenever `enabled` or `workspace_root` changes so a concurrent `refresh` drops stale loads.
+    generation: u64 = 1,
+    /// The `generation` that produced `current`, or 0 before the first load. Changes only under `mutex`.
+    loaded_generation: u64 = 0,
     /// Sessions that started here and have not ended. Changes only under `mutex`.
     sessions: collections.List(SessionEntry) = .empty,
     /// The held-hooks notice key last told to a turn with no session (`--no-save`). Changes only under `mutex`.
     process_held_notice_key: u64 = 0,
+    /// Whether a turn with no session (`--no-save`) was already told about a v1 or newer trust file. Changes only under `mutex`.
+    process_warned_v1: bool = false,
+    process_warned_newer: bool = false,
+    /// The file name of the most recently entered event currently executing in `engine.run`, or null when idle.
+    /// Guarded by `in_flight_count` (not LIFO save/restore) so concurrent runs finishing out of order never leave it stale.
+    /// Changes only under `mutex`.
+    in_flight_event: ?[]const u8 = null,
+    /// Number of `engine.run` calls currently executing. Changes only under `mutex`.
+    in_flight_count: usize = 0,
     /// Notes queued for a session's next turn, in the order they were queued. Changes only under `mutex`.
     pending_notes: collections.List(PendingNote) = .empty,
     /// The answers InstructionsLoaded hooks gave, one per session and path. Changes only under `mutex`.
@@ -128,6 +156,8 @@ pub const Runtime = struct {
     detached_group: std.Io.Group = .init,
     /// Set when `deinit` begins. A background run that sees it stops at once, so exit does not wait out its timeout.
     exiting: std.atomic.Value(bool) = .init(false),
+    /// Set when the process is ending on an interrupting signal; exit `SessionEnd` hooks are skipped.
+    interrupted_exit: std.atomic.Value(bool) = .init(false),
     /// The awake-clock time this runtime's exit SessionEnd hooks must finish by. Zero until the first exit sets it.
     exit_deadline_ms: std.atomic.Value(i64) = .init(0),
 
@@ -138,12 +168,36 @@ pub const Runtime = struct {
         const home = if (options.home) |path| try alloc.dupe(u8, path) else null;
         return .{
             .alloc = alloc,
-            .enabled = options.enabled,
+            .enabled = .init(options.enabled),
             .home = home,
             .workspace_root = workspace_root,
-            .builtins = options.builtins,
-            .native = .{ .owner = live_groups.newOwner() },
+            .native = .{ .owner = process_group.newOwner() },
         };
+    }
+
+    pub fn isEnabled(self: *const Runtime) bool {
+        return self.enabled.load(.acquire);
+    }
+
+    /// Updates `experimental.hooks` atomically, bumps the refresh generation, and clears `current` when disabling.
+    pub fn setEnabled(self: *Runtime, on: bool) void {
+        const io = io_mod.getIo();
+        var old: ?*Shared = null;
+        self.mutex.lockUncancelable(io);
+        self.enabled.store(on, .release);
+        self.generation += 1;
+        if (!on) old = self.replaceCurrentLocked(null);
+        self.mutex.unlock(io);
+        if (old) |finished| self.destroyShared(finished);
+    }
+
+    pub fn owner(self: *const Runtime) process_group.Owner {
+        return self.native.owner;
+    }
+
+    /// Marks this runtime's exit as interrupted by a signal so exit `SessionEnd` hooks are skipped.
+    pub fn markInterruptedExit(self: *Runtime) void {
+        self.interrupted_exit.store(true, .release);
     }
 
     /// The awake-clock time an exit's SessionEnd hooks must finish by, or null for a session that does not end
@@ -171,18 +225,23 @@ pub const Runtime = struct {
         self.mutex.lockUncancelable(io);
         self.exiting.store(true, .release);
         self.mutex.unlock(io);
+        // Stop live hook groups this runtime started before awaiting background runs, so exit does not wait on them (R3.9).
+        process_group.killOwned(self.native.owner);
         // A background run still reads this runtime, so wait for it before anything is freed.
         self.waitDetached();
-        self.endOpenSessions();
+        if (!self.interrupted_exit.load(.acquire) and !process_group.isStopping()) {
+            self.endOpenSessions();
+        } else {
+            self.freeOpenSessions();
+        }
         // Stops the hook groups this runtime started and still has live (R3.9). Each runtime stops only its own
         // groups, so a temporary runtime, such as the one `/hook test` makes, leaves the app's hooks running.
-        live_groups.killOwned(self.native.owner);
+        process_group.killOwned(self.native.owner);
         self.freePendingNotes();
         self.freeInstructionDecisions();
         if (self.current) |shared| {
             std.debug.assert(shared.refs == 0);
-            shared.snapshot.deinit(self.alloc);
-            self.alloc.destroy(shared);
+            self.destroyShared(shared);
         }
         if (self.home) |path| self.alloc.free(path);
         self.alloc.free(self.workspace_root);
@@ -193,20 +252,24 @@ pub const Runtime = struct {
     /// watched file changed. Otherwise it only stats files. It never fails: an
     /// allocation failure keeps the old snapshot and writes a trace line.
     pub fn refresh(self: *Runtime) void {
-        if (!self.enabled) return;
+        if (!self.isEnabled()) return;
         const io = io_mod.getIo();
 
-        var dirty = false;
+        var stale = false;
         var current: ?*Shared = null;
         self.mutex.lockUncancelable(io);
-        dirty = self.dirty;
+        if (!self.isEnabled()) {
+            self.mutex.unlock(io);
+            return;
+        }
+        stale = self.loaded_generation != self.generation;
         current = self.current;
         if (current) |shared| shared.refs += 1;
         self.mutex.unlock(io);
 
         var need = false;
         if (current) |shared| {
-            need = dirty or loader.changed(&shared.snapshot);
+            need = stale or loader.changed(&shared.snapshot);
             self.release(shared);
         } else {
             need = true;
@@ -217,7 +280,13 @@ pub const Runtime = struct {
         // them while the files are read.
         var home_copy: ?[]u8 = null;
         var root_copy: ?[]u8 = null;
+        var gen: u64 = 0;
         self.mutex.lockUncancelable(io);
+        if (!self.isEnabled()) {
+            self.mutex.unlock(io);
+            return;
+        }
+        gen = self.generation;
         copyPaths(self.alloc, self.home, self.workspace_root, &home_copy, &root_copy) catch {
             self.mutex.unlock(io);
             debug_trace.logf("hooks", "could not reload hook files: out of memory; keeping the last ones", .{});
@@ -238,19 +307,16 @@ pub const Runtime = struct {
         var dropped = false;
         var out_of_memory = false;
         var old: ?*Shared = null;
-        var free_old = false;
         self.mutex.lockUncancelable(io);
-        if (!std.mem.eql(u8, self.workspace_root, root_copy.?)) {
+        if (!self.isEnabled() or self.generation != gen) {
             dropped = true;
         } else if (self.alloc.create(Shared)) |shared| {
             shared.* = .{ .snapshot = snapshot };
-            old = self.current;
-            self.current = shared;
-            self.dirty = false;
             // Decided under the lock: at zero references no thread can take a new
             // one, since the snapshot is no longer current. Above zero, the last
             // release frees it.
-            free_old = if (old) |value| value.refs == 0 else false;
+            old = self.replaceCurrentLocked(shared);
+            self.loaded_generation = gen;
         } else |_| {
             out_of_memory = true;
         }
@@ -265,37 +331,35 @@ pub const Runtime = struct {
             debug_trace.logf("hooks", "could not reload hook files: out of memory; keeping the last ones", .{});
             return;
         }
-        if (free_old) {
-            const finished = old.?;
-            finished.snapshot.deinit(self.alloc);
-            self.alloc.destroy(finished);
-        }
+        if (old) |finished| self.destroyShared(finished);
     }
 
-    /// Points the runtime at another workspace; the next refresh reloads.
+    /// Points the runtime at another workspace; clears the active snapshot and cached instruction answers so the next refresh reloads.
     pub fn setWorkspace(self: *Runtime, workspace_root: []const u8) std.mem.Allocator.Error!void {
         const copy = try self.alloc.dupe(u8, workspace_root);
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         const old = self.workspace_root;
         self.workspace_root = copy;
-        self.dirty = true;
+        self.generation += 1;
+        const old_shared = self.replaceCurrentLocked(null);
         self.mutex.unlock(io);
         self.alloc.free(old);
+        if (old_shared) |finished| self.destroyShared(finished);
     }
 
-    /// Whether any builtin or runnable hook listens for this event.
+    /// Whether any runnable hook listens for this event.
     pub fn wants(self: *Runtime, name: hooks.EventName, match_value: ?[]const u8, trust_required: bool) bool {
         return self.wantsEvent(.{ .name = name, .scope = match_only_scope, .match_value = match_value }, trust_required);
     }
 
-    /// Whether any builtin or runnable hook listens for `ev`, by the engine's
-    /// own check before a run (`Engine.wantsEvent`): each of its names, and a
-    /// name an older fx gave its tool.
+    /// Whether any runnable hook listens for `ev`, by the engine's own check
+    /// before a run (`Engine.wantsEvent`): each of its names, and a name an
+    /// older fx gave its tool.
     pub fn wantsEvent(self: *Runtime, ev: hooks.Event, trust_required: bool) bool {
-        if (!self.enabled) return builtinWants(self.builtins, ev.name);
+        if (!self.isEnabled()) return false;
 
-        const shared = self.acquire() orelse return builtinWants(self.builtins, ev.name);
+        const shared = self.acquire() orelse return false;
         defer self.release(shared);
 
         const runnable = shared.snapshot.runnable(self.alloc, trust_required) catch {
@@ -304,37 +368,11 @@ pub const Runtime = struct {
         };
         defer self.alloc.free(runnable);
 
-        var engine = hooks.Engine{ .host = self.native.host(), .builtins = self.builtins };
+        const engine = hooks.Engine{ .host = self.native.host() };
         return engine.wantsEvent(runnable, ev);
     }
 
-    /// Whether an enabled hook the person trusted, or one that changed since, listens for this event, so a run would
-    /// wait for its answer; a changed hook answers `changed`, which can deny. Builtins are left out,
-    /// since they never wait. Reuses the matching in `Engine.countMatching`, as `countWaiting` does.
-    pub fn hasTrustedMatch(self: *Runtime, name: hooks.EventName, match_value: ?[]const u8) std.mem.Allocator.Error!bool {
-        if (!self.enabled) return false;
-        const shared = self.acquire() orelse return false;
-        defer self.release(shared);
-        const trusted = try shared.snapshot.runnable(self.alloc, true);
-        defer self.alloc.free(trusted);
-        return hooks.Engine.countMatching(trusted, name, match_value) > 0;
-    }
-
-    /// How many hooks that fit this event wait for trust: they match, and a run that needs trust skips
-    /// them. Zero when hooks are off or nothing is loaded.
-    pub fn countWaiting(self: *Runtime, name: hooks.EventName, match_value: ?[]const u8) std.mem.Allocator.Error!usize {
-        const shared = if (self.enabled) self.acquire() else null;
-        defer if (shared) |value| self.release(value);
-        const value = shared orelse return 0;
-
-        const all = try value.snapshot.runnable(self.alloc, false);
-        defer self.alloc.free(all);
-        const trusted = try value.snapshot.runnable(self.alloc, true);
-        defer self.alloc.free(trusted);
-        return hooks.Engine.countMatching(all, name, match_value) - hooks.Engine.countMatching(trusted, name, match_value);
-    }
-
-    /// Runs every builtin and runnable hook for `ev` and merges their answers.
+    /// Runs every runnable hook for `ev` and merges their answers.
     /// Null when nothing listens. The caller owns the outcome, allocated with `alloc`.
     pub fn dispatch(
         self: *Runtime,
@@ -343,41 +381,69 @@ pub const Runtime = struct {
         trust_required: bool,
         cancel: ?*const std.atomic.Value(bool),
     ) std.mem.Allocator.Error!?hooks.Outcome {
-        return self.dispatchOn(alloc, ev, trust_required, cancel, self.native.host());
+        return self.dispatchOn(alloc, ev, trust_required, cancel, null);
     }
 
-    /// `dispatch` through `host`, which starts the hook processes. The exit path passes an `ExitBudget` host.
+    /// Runs every matching hook in `snapshot` allowed by `filter`, without checking `isEnabled()` or `exiting`
+    /// (used by `fx hook test` on one pre-loaded snapshot and by pinned `dispatchDetached` runs).
+    /// Null when nothing listens. The caller owns the outcome, allocated with `alloc`.
+    pub fn dispatchWithSnapshot(
+        self: *Runtime,
+        alloc: std.mem.Allocator,
+        snapshot: *const loader.Snapshot,
+        ev: hooks.Event,
+        filter: loader.RunFilter,
+        cancel: ?*const std.atomic.Value(bool),
+    ) std.mem.Allocator.Error!?hooks.Outcome {
+        close_latch.holdWhileClosing("hook");
+        return self.dispatchSnapshot(alloc, snapshot, ev, filter, cancel, null);
+    }
+
+    /// `dispatch` with an optional awake-clock deadline. The exit path passes `exitDeadline`.
     ///
-    /// Every hook fx runs, a user's or a builtin, in the foreground or the background, runs here. So once a
-    /// close saved the turns, no hook runs: each dispatch holds here, before it takes any lock, until the
-    /// closer ends fx (`tests/tla/recovery/HeadlessClose.tla` NoStepAfterClose).
+    /// Every hook fx runs, in the foreground or the background, passes `close_latch.holdWhileClosing` before taking
+    /// any lock, so once a close saved the turns, no hook runs (`tests/tla/recovery/HeadlessClose.tla` NoStepAfterClose).
     fn dispatchOn(
         self: *Runtime,
         alloc: std.mem.Allocator,
         ev: hooks.Event,
         trust_required: bool,
         cancel: ?*const std.atomic.Value(bool),
-        host: hooks.Host,
+        deadline_ms: ?i64,
     ) std.mem.Allocator.Error!?hooks.Outcome {
         close_latch.holdWhileClosing("hook");
-        const shared = if (self.enabled) self.acquire() else null;
-        defer if (shared) |value| self.release(value);
+        if (!self.isEnabled()) return null;
+        const shared = self.acquire() orelse return null;
+        defer self.release(shared);
+        const filter: loader.RunFilter = if (trust_required) .trusted_and_changed else .all;
+        return self.dispatchSnapshot(alloc, &shared.snapshot, ev, filter, cancel, deadline_ms);
+    }
 
-        var runnable: []*const hooks.config.Hook = &.{};
-        var allocated = false;
-        if (shared) |value| {
-            runnable = try value.snapshot.runnable(alloc, trust_required);
-            allocated = true;
-        }
-        defer if (allocated) alloc.free(runnable);
+    fn dispatchSnapshot(
+        self: *Runtime,
+        alloc: std.mem.Allocator,
+        snapshot: *const loader.Snapshot,
+        ev: hooks.Event,
+        filter: loader.RunFilter,
+        cancel: ?*const std.atomic.Value(bool),
+        deadline_ms: ?i64,
+    ) std.mem.Allocator.Error!?hooks.Outcome {
+        const runnable = try snapshot.runnableFiltered(alloc, filter);
+        defer alloc.free(runnable);
 
-        var gate = TrustGate{
-            .inner = host,
-            .snapshot = if (shared) |value| &value.snapshot else null,
-            .trust_required = trust_required,
+        var run_host = RunHost{
+            .native = &self.native,
+            .deadline_ms = deadline_ms,
+            .snapshot = snapshot,
+            .trust_required = filter != .all,
+            .cancel = cancel,
         };
-        var engine = hooks.Engine{ .host = gate.host(), .builtins = self.builtins };
+        const engine = hooks.Engine{ .host = run_host.host() };
         if (!engine.wantsEvent(runnable, ev)) return null;
+
+        self.enterInFlight(ev.name.fileName());
+        defer self.leaveInFlight();
+
         const outcome = try engine.run(alloc, runnable, ev, cancel);
         // Background runs come through here too, so one call logs both.
         if (outcome.ran > 0 or outcome.changed > 0) self.logRun(ev, &outcome);
@@ -400,30 +466,31 @@ pub const Runtime = struct {
         const io = io_mod.getIo();
         self.log_mutex.lockUncancelable(io);
         defer self.log_mutex.unlock(io);
-        appendRunLog(self.alloc, home, line) catch |err| {
+        appendRunLog(home, line) catch |err| {
             if (err == error.TrustFileBusy) {
                 debug_trace.logf("hooks", "dropped kind=run log line bytes={d} reason=busy", .{line.len});
                 return;
             }
             if (err == error.DurablePathUnsafe) {
-                debug_trace.logf("hooks", "dropped kind=run log line bytes={d} reason=not a regular file", .{line.len});
+                debug_trace.logf("hooks", "dropped kind=run log line bytes={d} reason=unsafe path or permissions", .{line.len});
                 return;
             }
             debug_trace.logf("hooks", "dropped hook run log line: {s}", .{@errorName(err)});
         };
     }
 
-    /// Runs the hooks for an observe-only event as a background `std.Io` task and returns at once. The
-    /// outcome is not used; its notices are traced. `deinit` waits for every run started here.
+    /// Runs the hooks for an observe-only event as a background `std.Io` task against the pinned current snapshot
+    /// and returns at once. The outcome is not used; its notices are traced. `deinit` waits for every run started here.
     pub fn dispatchDetached(self: *Runtime, ev: hooks.Event, trust_required: bool) void {
-        if (!self.wants(ev.name, ev.match_value, trust_required)) return;
+        if (!self.wantsEvent(ev, trust_required)) return;
         const label = ev.name.fileName();
 
-        // The exit check, the cap, and the group call share one lock hold. `deinit` sets `exiting` under the same
-        // lock before it awaits the group, so every run this call starts is one that `deinit` waits for.
+        // The enabled/exit check, the cap, the snapshot pin, and the group call share one lock hold. `deinit` sets
+        // `exiting` under the same lock before it awaits the group, so every run this call starts is one `deinit` waits for.
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
+        if (!self.isEnabled()) return;
         if (self.exiting.load(.acquire)) {
             debug_trace.logf("hooks", "dropped background {s} hooks: the runtime is exiting", .{label});
             return;
@@ -432,6 +499,7 @@ pub const Runtime = struct {
             debug_trace.logf("hooks", "dropped kind=background hook run event={s} bytes={d} reason=too many running", .{ label, eventBytes(ev) });
             return;
         }
+        const shared = self.current orelse return;
 
         // The job copies every string the event borrows, so the caller's buffers may go away.
         const job = self.alloc.create(DetachedJob) catch {
@@ -445,13 +513,15 @@ pub const Runtime = struct {
             debug_trace.logf("hooks", "dropped background {s} hooks: out of memory", .{label});
             return;
         };
-        job.trust_required = trust_required;
+        job.snapshot = shared;
+        job.filter = if (trust_required) .trusted_and_changed else .all;
 
-        // The count is taken before the task starts, so the cap sees this run. A task that cannot start is
-        // dropped the way a failed spawn was: its copies are freed, and the run is traced.
+        // Pin the snapshot and take the running slot before the task starts. On error both unwind under the same lock.
+        shared.refs += 1;
         self.detached_running += 1;
         self.detached_group.concurrent(io, detachedMain, .{ self, job }) catch |err| {
             self.detached_running -= 1;
+            shared.refs -= 1;
             job.arena.deinit();
             self.alloc.destroy(job);
             debug_trace.logf("hooks", "dropped background {s} hooks: {s}", .{ label, @errorName(err) });
@@ -461,15 +531,23 @@ pub const Runtime = struct {
 
     /// Waits until every background run started by `dispatchDetached` has finished.
     pub fn waitDetached(self: *Runtime) void {
-        // Only a task that is itself cancelled gets error.Canceled from `await`, and this caller is never one.
-        self.detached_group.await(io_mod.getIo()) catch {};
+        const io = io_mod.getIo();
+        const prev = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(prev);
+        self.detached_group.await(io) catch |err| {
+            debug_trace.logf("hooks", "waitDetached failed: {s}", .{@errorName(err)});
+        };
     }
 
     /// Keeps `note` for the session's next turn only. It works whether or not the session has had a
-    /// turn yet. The note is cut to the text limit, with a trace when it is cut.
+    /// turn yet. The note is cut to the text limit, with a trace when it is cut. When the queue is
+    /// full, the oldest queued note is evicted.
     pub fn queueSessionNote(self: *Runtime, session_id: []const u8, note: []const u8) std.mem.Allocator.Error!void {
         const cut = hooks.limits.cutChars(note, hooks.limits.text_chars);
-        if (cut.was_cut) debug_trace.logf("hooks", "note for {s} cut to {d} characters", .{ session_id, hooks.limits.text_chars });
+        if (cut.was_cut and debug_trace.isScopeEnabled("hooks")) {
+            var id_buf: [trace_mask_bytes]u8 = undefined;
+            debug_trace.logf("hooks", "note for {s} cut to {d} characters", .{ maskTrace(&id_buf, session_id), hooks.limits.text_chars });
+        }
         const owned_id = try self.alloc.dupe(u8, session_id);
         errdefer self.alloc.free(owned_id);
         const owned_text = try self.alloc.dupe(u8, cut.text);
@@ -479,37 +557,67 @@ pub const Runtime = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         if (self.pending_notes.items.len >= max_pending_notes) {
-            self.alloc.free(owned_id);
-            self.alloc.free(owned_text);
-            debug_trace.logf("hooks", "dropped kind=queued hook note bytes={d} reason=queue full", .{note.len});
+            const oldest = self.pending_notes.orderedRemove(0);
+            debug_trace.logf("hooks", "dropped kind=queued hook note bytes={d} reason=queue full", .{oldest.text.len});
+            freePendingNote(self.alloc, oldest);
+            self.pending_notes.appendAssumeCapacity(.{ .session_id = owned_id, .text = owned_text });
             return;
         }
         try self.pending_notes.append(self.alloc, .{ .session_id = owned_id, .text = owned_text });
     }
 
-    /// Takes every note queued for `session_id`, joined by a blank line in the order they were
-    /// queued. Null when there are none. The taken notes leave the queue, so each reaches one turn.
+    /// Removes and frees every note queued for `session_id`.
+    pub fn clearSessionNotes(self: *Runtime, session_id: []const u8) void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        _ = self.removeSessionNotesLocked(session_id);
+    }
+
+    /// Takes the newest notes queued for `session_id` that fit within `hooks.limits.max_merged_context_chars`,
+    /// joined by a blank line in the order they were queued. Null when there are none. All queued notes for
+    /// `session_id` leave the queue, so each reaches at most one turn.
     pub fn takeSessionNotes(self: *Runtime, alloc: std.mem.Allocator, session_id: []const u8) std.mem.Allocator.Error!?[]u8 {
+        comptime std.debug.assert(hooks.limits.text_chars <= hooks.limits.max_merged_context_chars);
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
-        // The text is built before any note leaves the queue, so an allocation failure keeps them all.
+        // Walk backward to select the newest notes that fit within the combined character cap,
+        // then build the joined text in queue order before removing any note so OOM keeps them all.
+        var total_chars: usize = 0;
+        var first_kept_index: ?usize = null;
+        var dropped_older = false;
+        var rev = self.pending_notes.items.len;
+        while (rev > 0) {
+            rev -= 1;
+            const note = self.pending_notes.items[rev];
+            if (!std.mem.eql(u8, note.session_id, session_id)) continue;
+            const note_chars = hooks.limits.cutChars(note.text, hooks.limits.max_merged_context_chars).chars;
+            const sep_chars: usize = if (first_kept_index != null) 2 else 0;
+            if (total_chars + sep_chars + note_chars > hooks.limits.max_merged_context_chars) {
+                dropped_older = true;
+                break;
+            }
+            total_chars += sep_chars + note_chars;
+            first_kept_index = rev;
+        }
+        const start = first_kept_index orelse return null;
+
         var joined: std.ArrayList(u8) = .empty;
         errdefer joined.deinit(alloc);
         var found = false;
-        for (self.pending_notes.items) |note| {
+        for (self.pending_notes.items[start..]) |note| {
             if (!std.mem.eql(u8, note.session_id, session_id)) continue;
             if (found) try joined.appendSlice(alloc, "\n\n");
             try joined.appendSlice(alloc, note.text);
             found = true;
         }
-        if (!found) {
-            joined.deinit(alloc);
-            return null;
-        }
         const text = try joined.toOwnedSlice(alloc);
         _ = self.removeSessionNotesLocked(session_id);
+        if (dropped_older) {
+            debug_trace.logf("hooks", "dropped older queued hook notes past {d} character cap", .{hooks.limits.max_merged_context_chars});
+        }
         return text;
     }
 
@@ -597,6 +705,12 @@ pub const Runtime = struct {
         }
     }
 
+    /// Frees every remembered instruction answer while keeping the backing list. Caller holds `mutex`.
+    fn clearInstructionDecisionsLocked(self: *Runtime) void {
+        for (self.instruction_decisions.items) |decision| freeInstructionDecision(self.alloc, decision);
+        self.instruction_decisions.clearRetainingCapacity();
+    }
+
     /// Frees the answers InstructionsLoaded hooks gave. Only `deinit` calls it, after the background runs finish.
     fn freeInstructionDecisions(self: *Runtime) void {
         for (self.instruction_decisions.items) |decision| freeInstructionDecision(self.alloc, decision);
@@ -612,7 +726,7 @@ pub const Runtime = struct {
     /// The hook files whose hooks wait for trust or changed since the person approved them, for the notices. Empty when
     /// hooks are off, nothing is loaded, or the trust file was refused (a problem says so). Runs no hook.
     pub fn heldHooks(self: *Runtime, arena: std.mem.Allocator) std.mem.Allocator.Error!Held {
-        if (!self.enabled) return .{};
+        if (!self.isEnabled()) return .{};
         const shared = self.acquire() orelse return .{};
         defer self.release(shared);
         const snapshot = &shared.snapshot;
@@ -653,8 +767,46 @@ pub const Runtime = struct {
         return key != 0 and key != was;
     }
 
+    /// True once per session (or once per process when `session_id` is null or empty) while the loaded trust file is
+    /// schema version 1 and awaits re-trust upgrade. Resets if a later snapshot is no longer migrating.
+    pub fn shouldWarnV1Migration(self: *Runtime, session_id: ?[]const u8) bool {
+        return self.shouldWarnTrustVersion(session_id, .v1);
+    }
+
+    /// True once per session (or once per process when `session_id` is null or empty) while the loaded trust file uses
+    /// a schema version newer than this fx knows. Resets if a later snapshot is no longer newer.
+    pub fn shouldWarnNewerVersion(self: *Runtime, session_id: ?[]const u8) bool {
+        return self.shouldWarnTrustVersion(session_id, .newer);
+    }
+
+    fn shouldWarnTrustVersion(self: *Runtime, session_id: ?[]const u8, comptime kind: enum { v1, newer }) bool {
+        if (!self.isEnabled()) return false;
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const shared = self.current orelse return false;
+        const active = switch (kind) {
+            .v1 => shared.snapshot.trust_v1_migrating,
+            .newer => shared.snapshot.trust_newer_version,
+        };
+        const id = session_id orelse "";
+        const warned: *bool = if (id.len == 0) switch (kind) {
+            .v1 => &self.process_warned_v1,
+            .newer => &self.process_warned_newer,
+        } else blk: {
+            const index = self.sessionIndexLocked(id) orelse return false;
+            break :blk switch (kind) {
+                .v1 => &self.sessions.items[index].warned_v1,
+                .newer => &self.sessions.items[index].warned_newer,
+            };
+        };
+        const was = warned.*;
+        warned.* = active;
+        return active and !was;
+    }
+
     pub fn summary(self: *Runtime) Summary {
-        if (!self.enabled) return .{};
+        if (!self.isEnabled()) return .{};
         const shared = self.acquire() orelse return .{};
         defer self.release(shared);
         return .{
@@ -663,6 +815,38 @@ pub const Runtime = struct {
             .problems = shared.snapshot.problems.len,
             .disabled = shared.snapshot.disabledCount(),
         };
+    }
+
+    /// Whether a snapshot is either still unloaded/stale for the latest generation or loaded with zero hooks.
+    pub fn mayBeEmptySnapshot(self: *Runtime) bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.current == null or self.loaded_generation != self.generation) return true;
+        return self.current.?.snapshot.hooks.len == 0;
+    }
+
+    /// Returns a point-in-time view of loaded counts and any event executing right now. Performs no I/O or refresh.
+    pub fn traceSnapshot(self: *Runtime) TraceSnapshot {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const enabled = self.isEnabled();
+        var out: TraceSnapshot = .{
+            .enabled = enabled,
+            .in_flight_event = self.in_flight_event,
+        };
+        if (!enabled) return out;
+        const shared = self.current orelse return out;
+        const snapshot = &shared.snapshot;
+        out.trusted = snapshot.countInState(.runs);
+        out.waiting = snapshot.countInState(.waits_for_trust);
+        out.changed = snapshot.countInState(.changed);
+        out.disabled = snapshot.disabledCount();
+        out.trust_refused = snapshot.trust_refused;
+        out.v1_migrating = snapshot.trust_v1_migrating;
+        out.newer_version = snapshot.trust_newer_version;
+        return out;
     }
 
     /// Records that `info.session_id` started in this process. True only the first time for an id.
@@ -688,14 +872,20 @@ pub const Runtime = struct {
     /// start here gets no context, and the drop is traced.
     pub fn setSessionContext(self: *Runtime, session_id: []const u8, context: []const u8) std.mem.Allocator.Error!void {
         const cut = hooks.limits.cutChars(context, hooks.limits.text_chars);
-        if (cut.was_cut) debug_trace.logf("hooks", "session context for {s} cut to {d} characters", .{ session_id, hooks.limits.text_chars });
+        if (cut.was_cut and debug_trace.isScopeEnabled("hooks")) {
+            var id_buf: [trace_mask_bytes]u8 = undefined;
+            debug_trace.logf("hooks", "session context for {s} cut to {d} characters", .{ maskTrace(&id_buf, session_id), hooks.limits.text_chars });
+        }
         const copy = try self.alloc.dupe(u8, cut.text);
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         const index = self.sessionIndexLocked(session_id) orelse {
             self.mutex.unlock(io);
             self.alloc.free(copy);
-            debug_trace.logf("hooks", "dropped session context: {s} did not start in this process", .{session_id});
+            if (debug_trace.isScopeEnabled("hooks")) {
+                var id_buf: [trace_mask_bytes]u8 = undefined;
+                debug_trace.logf("hooks", "dropped session context: {s} did not start in this process", .{maskTrace(&id_buf, session_id)});
+            }
             return;
         };
         const old = self.sessions.items[index].context;
@@ -714,12 +904,9 @@ pub const Runtime = struct {
         return try alloc.dupe(u8, text);
     }
 
-    /// Ends a session that started here: removes it and what it left in the queued notes and the
-    /// instruction answers, runs its SessionEnd hooks with `reason`, and frees it. An exit runs them under
-    /// the exit budget and waits for them; any other reason (a switch) runs them in the background and returns
-    /// at once. An unknown session does nothing. The hooks report `permission_mode`, the mode the session
-    /// works in as it ends.
-    pub fn endSession(self: *Runtime, session_id: []const u8, reason: []const u8, permission_mode: []const u8) void {
+    /// Removes a started-session record without firing `SessionEnd` and without dropping queued notes or instruction
+    /// answers (used when `SessionStart` is cancelled so the next turn retries it while preserving `PostModelSwitch` notes).
+    pub fn unmarkSession(self: *Runtime, session_id: []const u8) void {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         const index = self.sessionIndexLocked(session_id) orelse {
@@ -727,11 +914,58 @@ pub const Runtime = struct {
             return;
         };
         const entry = self.sessions.swapRemove(index);
+        self.mutex.unlock(io);
+        freeSession(self.alloc, entry);
+    }
+
+    /// Removes a session record (if present) and drops its queued notes and instruction answers without firing `SessionEnd`.
+    pub fn evictSession(self: *Runtime, session_id: []const u8) void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        const entry: ?SessionEntry = if (self.sessionIndexLocked(session_id)) |index|
+            self.sessions.swapRemove(index)
+        else
+            null;
         self.dropSessionStateLocked(session_id);
+        self.mutex.unlock(io);
+        if (entry) |removed| freeSession(self.alloc, removed);
+    }
+
+    /// Ends a session that started here: removes it and what it left in the queued notes and the
+    /// instruction answers, runs its SessionEnd hooks with `reason`, and frees it. An exit runs them under
+    /// the exit budget and waits for them (unless exit was interrupted or process shutdown began); any other
+    /// reason (a switch) runs them in the background and returns at once. An unknown session does nothing.
+    /// The hooks report `permission_mode`, the mode the session works in as it ends.
+    pub fn endSession(self: *Runtime, session_id: []const u8, reason: []const u8, permission_mode: []const u8) void {
+        const io = io_mod.getIo();
+        const skip_exit_hook = std.mem.eql(u8, reason, "exit") and
+            (self.interrupted_exit.load(.acquire) or process_group.isStopping());
+        self.mutex.lockUncancelable(io);
+        const index = self.sessionIndexLocked(session_id) orelse {
+            self.mutex.unlock(io);
+            return;
+        };
+        const entry = self.sessions.swapRemove(index);
+        self.dropSessionStateLocked(session_id);
+        if (skip_exit_hook) {
+            self.mutex.unlock(io);
+            freeSession(self.alloc, entry);
+            return;
+        }
         const project_dir = self.alloc.dupe(u8, self.workspace_root);
         self.mutex.unlock(io);
         defer if (project_dir) |text| self.alloc.free(text) else |_| {};
         self.finishSession(entry, project_dir, reason, self.exitDeadline(reason), permission_mode);
+    }
+
+    /// Idempotently ends every still-open session with reason "exit" (for callers such as `fx ask` that flush stdout
+    /// before running `SessionEnd`). Skips spawning hooks when exit was interrupted or process shutdown began.
+    pub fn endOpenSessionsNow(self: *Runtime) void {
+        if (self.interrupted_exit.load(.acquire) or process_group.isStopping()) {
+            self.freeOpenSessions();
+            return;
+        }
+        self.endOpenSessions();
     }
 
     /// Ends every session still open, with reason "exit". The list and the workspace copy are taken
@@ -750,6 +984,17 @@ pub const Runtime = struct {
         for (open.items) |entry| self.finishSession(entry, project_dir, "exit", deadline, entry.info.permission_mode);
     }
 
+    /// Removes and frees every open session entry without spawning `SessionEnd`.
+    fn freeOpenSessions(self: *Runtime) void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        var open = self.sessions;
+        self.sessions = .empty;
+        self.mutex.unlock(io);
+        for (open.items) |entry| freeSession(self.alloc, entry);
+        open.deinit(self.alloc);
+    }
+
     /// Runs SessionEnd for an ended session, then frees it. `project_dir` is the workspace copy the caller
     /// made under the lock; it is borrowed here.
     /// `deadline` is the exit budget's end on the awake clock, or null when the session does not end at exit, in
@@ -765,9 +1010,9 @@ pub const Runtime = struct {
         defer freeSession(self.alloc, entry);
         // Subagent sessions end with SubagentStop, not SessionEnd.
         if (entry.info.surface == .subagent) return;
-        if (!self.enabled) return;
+        if (!self.isEnabled()) return;
         const project = project_dir catch |err| {
-            debug_trace.logf("hooks", "dropped SessionEnd hooks for {s}: {s}", .{ entry.info.session_id, @errorName(err) });
+            traceSessionEndErr(entry.info.session_id, err);
             return;
         };
         var arena = std.heap.ArenaAllocator.init(self.alloc);
@@ -792,14 +1037,20 @@ pub const Runtime = struct {
             return;
         }
         // Only an exit reaches here: the early return above took every other end, so the deadline is set.
-        var budget = ExitBudget{ .inner = self.native.host(), .deadline_ms = deadline.? };
-        const outcome = self.dispatchOn(arena.allocator(), event, entry.info.trust_required, null, budget.host()) catch |err| {
-            debug_trace.logf("hooks", "dropped SessionEnd hooks for {s}: {s}", .{ entry.info.session_id, @errorName(err) });
+        // Check interrupted/stopping here and pass `&self.interrupted_exit` so a mid-exit interrupt stops
+        // the current session's hook and skips remaining open sessions.
+        if (self.interrupted_exit.load(.acquire) or process_group.isStopping()) return;
+        const outcome = self.dispatchOn(arena.allocator(), event, entry.info.trust_required, &self.interrupted_exit, deadline.?) catch |err| {
+            traceSessionEndErr(entry.info.session_id, err);
             return;
         };
         // No surface can show a notice once its session has ended, so each notice is traced instead.
         if (outcome) |value| {
-            for (value.notices) |notice| debug_trace.logf("hooks", "SessionEnd notice for {s}: kind={s} bytes={d}", .{ entry.info.session_id, @tagName(notice.kind), notice.text.len });
+            if (debug_trace.isScopeEnabled("hooks")) {
+                var id_buf: [trace_mask_bytes]u8 = undefined;
+                const masked_id = maskTrace(&id_buf, entry.info.session_id);
+                for (value.notices) |notice| debug_trace.logf("hooks", "SessionEnd notice for {s}: kind={s} bytes={d}", .{ masked_id, @tagName(notice.kind), notice.text.len });
+            }
         }
     }
 
@@ -811,6 +1062,22 @@ pub const Runtime = struct {
         return null;
     }
 
+    fn enterInFlight(self: *Runtime, event_name: []const u8) void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        self.in_flight_count += 1;
+        self.in_flight_event = event_name;
+        self.mutex.unlock(io);
+    }
+
+    fn leaveInFlight(self: *Runtime) void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        self.in_flight_count -= 1;
+        if (self.in_flight_count == 0) self.in_flight_event = null;
+        self.mutex.unlock(io);
+    }
+
     fn acquire(self: *Runtime) ?*Shared {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -820,36 +1087,48 @@ pub const Runtime = struct {
         return shared;
     }
 
+    fn replaceCurrentLocked(self: *Runtime, next: ?*Shared) ?*Shared {
+        const old = self.current;
+        self.current = next;
+        self.clearInstructionDecisionsLocked();
+        return if (old) |value| if (value.refs == 0) value else null else null;
+    }
+
+    fn destroyShared(self: *Runtime, shared: *Shared) void {
+        shared.snapshot.deinit(self.alloc);
+        self.alloc.destroy(shared);
+    }
+
     fn release(self: *Runtime, shared: *Shared) void {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         shared.refs -= 1;
         const free_now = shared.refs == 0 and shared != self.current;
         self.mutex.unlock(io);
-        if (free_now) {
-            shared.snapshot.deinit(self.alloc);
-            self.alloc.destroy(shared);
-        }
+        if (free_now) self.destroyShared(shared);
     }
 };
 
-/// One background run: its event, with every string the event borrows copied into `arena`.
+/// One background run: its event, with every string copied into `arena`, and its pinned snapshot reference.
 const DetachedJob = struct {
     arena: std.heap.ArenaAllocator,
     event: hooks.Event,
-    trust_required: bool,
+    snapshot: *Shared,
+    filter: loader.RunFilter,
 };
 
-/// The background thread's body. Runs one job's hooks, traces their notices, and releases the job.
 /// The run log is kept at most about this size. Past it, the log moves to `hooks.jsonl.1` before the next line.
 const run_log_max_bytes: u64 = 1024 * 1024;
 const run_log_name = "hooks.jsonl";
+const run_log_lock_name = "hooks.jsonl.lock";
 /// How long a run log line waits for the log lock. Zero means one try, and a busy log drops the
 /// line with a trace. A hook run can happen on the UI loop, which never waits on another process.
 const run_log_lock_wait_ms: u32 = 0;
 const run_log_old_name = "hooks.jsonl.1";
-/// How many characters of a decision's reason one log line keeps.
+/// How many characters of a decision's reason one log line keeps (after secret masking).
 const run_log_reason_chars: usize = 200;
+/// How many characters of `match`, `decided_by`, or each `changed` entry one log line keeps (after secret masking).
+const run_log_field_chars: usize = 200;
 
 /// `<profile>/logs/hooks.jsonl`: one JSON line for each event where at least one user hook ran.
 pub fn logPath(alloc: std.mem.Allocator, home: []const u8) ![]u8 {
@@ -866,15 +1145,18 @@ pub fn oldLogPath(alloc: std.mem.Allocator, home: []const u8) ![]u8 {
 }
 
 /// One JSON line for a run: when it happened, the event and match, what decided it, the hooks that changed since they
-/// were trusted and did not start, and how many notices.
+/// were trusted and did not start, and how many notices. Secrets are masked before truncation.
 fn runLogLine(alloc: std.mem.Allocator, ev: hooks.Event, outcome: *const hooks.Outcome) ![]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     const w = &out.writer;
     try fmt_rt.print(w, "{{\"time_ms\":{d},\"event\":", .{io_mod.milliTimestamp()});
     try text_utils.writeJsonCompact(ev.name.fileName(), w);
     try w.writeAll(",\"match\":");
-    try writeOptionalJsonText(w, ev.match_value);
+    try writeOptionalMaskedJsonText(arena, w, ev.match_value, run_log_field_chars);
     try fmt_rt.print(w, ",\"surface\":\"{s}\",\"session_id\":", .{@tagName(ev.scope.surface)});
     try writeOptionalJsonText(w, ev.scope.session_id);
     // A cancelled run has no decision of its own: fx stopped its hooks, and a block on failure is not a deny.
@@ -883,23 +1165,33 @@ fn runLogLine(alloc: std.mem.Allocator, ev: hooks.Event, outcome: *const hooks.O
     const decider: ?[]const u8 = if (decided) outcome.decided_by else null;
     const reason: ?[]const u8 = if (decided) outcome.reason else null;
     try fmt_rt.print(w, ",\"ran\":{d},\"decision\":\"{s}\",\"decided_by\":", .{ outcome.ran, decision });
-    try writeOptionalJsonText(w, decider);
+    try writeOptionalMaskedJsonText(arena, w, decider, run_log_field_chars);
     try w.writeAll(",\"reason\":");
-    if (reason) |text| {
-        try text_utils.writeJsonCompact(hooks.limits.cutChars(text, run_log_reason_chars).text, w);
-    } else {
-        try w.writeAll("null");
-    }
+    try writeOptionalMaskedJsonText(arena, w, reason, run_log_reason_chars);
     try w.writeAll(",\"changed\":[");
     var first_changed = true;
     for (outcome.notices) |notice| {
         if (notice.kind != .changed) continue;
         if (!first_changed) try w.writeAll(",");
         first_changed = false;
-        try text_utils.writeJsonCompact(notice.hook_id, w);
+        try writeMaskedJsonText(arena, w, notice.hook_id, run_log_field_chars);
     }
     try fmt_rt.print(w, "],\"notices\":{d}}}\n", .{outcome.notices.len});
     return try out.toOwnedSlice();
+}
+
+/// Writes `text` as JSON after masking secrets (strictly before truncation) and bounding to `max_chars`.
+fn writeMaskedJsonText(arena: std.mem.Allocator, writer: *std.Io.Writer, text: []const u8, max_chars: usize) !void {
+    const masked = try text_utils.maskSecretsCutShort(arena, text);
+    try text_utils.writeJsonCompact(hooks.limits.cutChars(masked, max_chars).text, writer);
+}
+
+fn writeOptionalMaskedJsonText(arena: std.mem.Allocator, writer: *std.Io.Writer, text: ?[]const u8, max_chars: usize) !void {
+    if (text) |value| {
+        try writeMaskedJsonText(arena, writer, value, max_chars);
+    } else {
+        try writer.writeAll("null");
+    }
 }
 
 /// Writes a string as JSON, or `null` when it is absent.
@@ -912,38 +1204,52 @@ fn writeOptionalJsonText(writer: *std.Io.Writer, text: ?[]const u8) !void {
 }
 
 /// Appends `line` to the run log in the profile. When the log is past the cap, it moves to `hooks.jsonl.1`
-/// first, replacing the older file. A failed move skips the line, so the cap always holds.
-fn appendRunLog(alloc: std.mem.Allocator, home: []const u8, line: []const u8) !void {
+/// first, replacing the older file. A failed check or move skips the line, so the cap and symlink policy hold.
+fn appendRunLog(home: []const u8, line: []const u8) !void {
     const io = io_mod.getIo();
-    const dir = try profile_paths.logsDir(alloc, home);
-    defer alloc.free(dir);
-    try io_mod.makeDirRecursive(dir);
-    const log_path = try std.Io.Dir.path.join(alloc, &.{ dir, run_log_name });
-    defer alloc.free(log_path);
+    var logs_dir = try trust.openLogsDir(home);
+    defer logs_dir.close();
 
     // One lock covers the size check, the move to the old file, and the append, so
     // two fx processes never rotate or write the log at the same time. `log_mutex`
     // already keeps the threads of this process apart.
-    const lock = try trust.lockWriters(alloc, log_path, run_log_lock_wait_ms);
+    var lock = io_mod.acquireTimedAdvisoryLock(&logs_dir, run_log_lock_name, run_log_lock_wait_ms) catch |err| switch (err) {
+        error.LockBusy => return error.TrustFileBusy,
+        else => return err,
+    };
     defer lock.release();
 
-    if (runLogTooLarge(io, log_path)) {
-        const old_path = try std.Io.Dir.path.join(alloc, &.{ dir, run_log_old_name });
-        defer alloc.free(old_path);
-        try std.Io.Dir.renameAbsolute(log_path, old_path, io);
+    if (runLogTooLarge(io, logs_dir.dir, run_log_name)) {
+        if (try validateLogEntry(io, logs_dir.dir, run_log_name)) |stat| {
+            if (stat.size > run_log_max_bytes) {
+                _ = try validateLogEntry(io, logs_dir.dir, run_log_old_name);
+                try logs_dir.dir.rename(run_log_name, logs_dir.dir, run_log_old_name, io);
+            }
+        }
     }
-    // The append open never waits on a FIFO. A log that is not a regular file fails with DurablePathUnsafe.
-    var file = try io_mod.openRegularFileForAppendAbsolute(log_path, .follow);
+    // The append open never follows symlinks and never waits on a FIFO; non-regular or group/world-writable files fail with DurablePathUnsafe.
+    var file = try io_mod.openAppendNoFollow(logs_dir.dir, run_log_name);
     defer file.close(io);
-    _ = std.c.lseek(file.handle, 0, std.posix.SEEK.END);
+    const stat = try file.stat(io);
+    if (stat.kind != .file or stat.nlink != 1 or io_mod.othersCanWrite(stat.permissions)) return error.DurablePathUnsafe;
     try file.writeStreamingAll(io, line);
 }
 
-/// Whether the run log is past the cap. A log that cannot be read is treated as small, and the append decides.
-fn runLogTooLarge(io: std.Io, path: []const u8) bool {
+/// Verifies `name` in `dir` is absent or an owner-only single-link regular file (without following symlinks).
+fn validateLogEntry(io: std.Io, dir: std.Io.Dir, name: []const u8) !?std.Io.File.Stat {
+    const stat = dir.statFile(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    if (stat.kind != .file or stat.nlink != 1 or io_mod.othersCanWrite(stat.permissions)) return error.DurablePathUnsafe;
+    return stat;
+}
+
+/// Whether the run log is past the cap. A log that cannot be read or is not a regular file returns false, and the append decides.
+fn runLogTooLarge(io: std.Io, dir: std.Io.Dir, name: []const u8) bool {
     // A stat never opens the file, so a FIFO here cannot block fx.
-    const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch return false;
-    return stat.size > run_log_max_bytes;
+    const stat = dir.statFile(io, name, .{ .follow_symlinks = false }) catch return false;
+    return stat.kind == .file and stat.size > run_log_max_bytes;
 }
 
 /// The bytes of text an event carries: its match value, and each field's key and text. A trace reports
@@ -960,65 +1266,28 @@ fn eventBytes(ev: hooks.Event) usize {
     return total;
 }
 
-/// Caps the hook processes of one exit's SessionEnd runs at a shared deadline (R2.5). A process that would
-/// start after the deadline does not start, and one that runs past it is stopped there. The engine reaches
-/// processes only through `Host.run_process`, so this host wraps the native one and changes no engine code.
-const ExitBudget = struct {
-    inner: hooks.Host,
-    /// The awake-clock time, in milliseconds, when the budget ends.
-    deadline_ms: i64,
-
-    fn host(self: *ExitBudget) hooks.Host {
-        return .{ .ctx = self, .run_process = runProcess, .now_ms = nowMs, .trace = trace };
-    }
-
-    fn runProcess(
-        ctx: *anyopaque,
-        alloc: std.mem.Allocator,
-        request: hooks.host.ProcessRequest,
-    ) std.mem.Allocator.Error!hooks.host.ProcessResult {
-        const self: *ExitBudget = @ptrCast(@alignCast(ctx));
-        const left_ms = self.deadline_ms - awakeMs();
-        if (left_ms <= 0) {
-            debug_trace.logf("hooks", "dropped kind=session end hook bytes={d} reason=exit budget spent", .{process.argvBytes(request.argv)});
-            return .timed_out;
-        }
-        var capped = request;
-        capped.timeout_ms = @intCast(@min(left_ms, request.timeout_ms));
-        return self.inner.run_process(self.inner.ctx, alloc, capped);
-    }
-
-    fn nowMs(ctx: *anyopaque) u64 {
-        const self: *ExitBudget = @ptrCast(@alignCast(ctx));
-        return self.inner.now_ms(self.inner.ctx);
-    }
-
-    fn trace(ctx: *anyopaque, line: []const u8) void {
-        const self: *ExitBudget = @ptrCast(@alignCast(ctx));
-        self.inner.trace(self.inner.ctx, line);
-    }
-};
-
-/// Checks each hook right before the engine starts its process (`loader.stateNow`): a hook whose folder lost its trust
-/// waits and does not start, and a hook whose approved file changed does not start either, and denies on an event that
-/// can deny. The engine asks through `Host`, so this host wraps the one it was given and changes no engine code, as
-/// `ExitBudget` does. A run that does not need trust, such as a person's `fx hook test`, is not gated: the person asked
-/// for that hook, so it runs. (`tests/tla/hooks/FolderTrust.tla` CheckBeforeRun.)
-const TrustGate = struct {
-    inner: hooks.Host,
-    /// The snapshot this run uses, which says which source each hook came from. Null when there is none.
-    snapshot: ?*const loader.Snapshot,
-    /// Whether this run needs trust, so a hook that does not run now must not start. False for a person's
-    /// `fx hook test`.
+/// Stack-local host wrapping `NativeHost` for one `dispatchSnapshot` run: optionally enforces a shared awake-clock
+/// exit deadline (R2.5) and, when `trust_required` is true, re-checks each hook right before launch with
+/// `loader.checkBeforeRun` (`tests/tla/hooks/FolderTrust.tla` CheckBeforeRun).
+const RunHost = struct {
+    native: *NativeHost,
+    /// The awake-clock time, in milliseconds, when the exit budget ends, or null when unbounded by an exit budget.
+    deadline_ms: ?i64 = null,
+    /// The snapshot this run uses, which maps each hook pointer to its exact index and source.
+    snapshot: *const loader.Snapshot,
+    /// Whether each hook must pass `loader.checkBeforeRun` before starting. False for `RunFilter.all`.
     trust_required: bool,
+    /// Cooperative cancel flag for this dispatch, used to mark interrupted `end` traces as cancelled.
+    cancel: ?*const std.atomic.Value(bool) = null,
 
-    fn host(self: *TrustGate) hooks.Host {
+    fn host(self: *RunHost) hooks.Host {
         return .{
             .ctx = self,
             .run_process = runProcess,
             .now_ms = nowMs,
             .trace = trace,
-            .hook_gate = if (self.snapshot != null and self.trust_required) &hookGate else null,
+            .trace_enabled = traceEnabled,
+            .hook_gate = if (self.trust_required) &hookGate else null,
         };
     }
 
@@ -1027,36 +1296,83 @@ const TrustGate = struct {
         alloc: std.mem.Allocator,
         request: hooks.host.ProcessRequest,
     ) std.mem.Allocator.Error!hooks.host.ProcessResult {
-        const self: *TrustGate = @ptrCast(@alignCast(ctx));
-        return self.inner.run_process(self.inner.ctx, alloc, request);
+        const self: *RunHost = @ptrCast(@alignCast(ctx));
+        var capped = request;
+        if (self.deadline_ms) |deadline| {
+            const left_ms = deadline - awakeMs();
+            if (left_ms <= 0) {
+                debug_trace.logf("hooks", "dropped kind=session end hook bytes={d} reason=exit budget spent", .{process.argvBytes(request.argv)});
+                return .timed_out;
+            }
+            capped.timeout_ms = @intCast(@min(left_ms, @as(i64, request.timeout_ms)));
+        }
+        const inner = self.native.host();
+        return inner.run_process(inner.ctx, alloc, capped);
     }
 
     fn nowMs(ctx: *anyopaque) u64 {
-        const self: *TrustGate = @ptrCast(@alignCast(ctx));
-        return self.inner.now_ms(self.inner.ctx);
+        const self: *RunHost = @ptrCast(@alignCast(ctx));
+        const inner = self.native.host();
+        return inner.now_ms(inner.ctx);
     }
 
     fn trace(ctx: *anyopaque, line: []const u8) void {
-        const self: *TrustGate = @ptrCast(@alignCast(ctx));
-        self.inner.trace(self.inner.ctx, line);
+        const self: *RunHost = @ptrCast(@alignCast(ctx));
+        const inner = self.native.host();
+        var mask_buf: [trace_line_mask_bytes]u8 = undefined;
+        const masked = text_utils.maskSecretsCutShortInto(trace_line_mask_bytes, &mask_buf, line);
+        const cancelled = if (self.cancel) |flag| flag.load(.acquire) else false;
+        var verdict_buf: [trace_line_mask_bytes]u8 = undefined;
+        const final = if (cancelled) withCancelledVerdict(&verdict_buf, masked) else masked;
+        inner.trace(inner.ctx, final);
+    }
+
+    fn traceEnabled(ctx: *anyopaque) bool {
+        _ = ctx;
+        return debug_trace.isScopeEnabled("hooks");
     }
 
     fn hookGate(ctx: *anyopaque, alloc: std.mem.Allocator, hook: *const hooks.config.Hook) std.mem.Allocator.Error!hooks.host.Gate {
-        const self: *TrustGate = @ptrCast(@alignCast(ctx));
-        return gateNow(alloc, self.snapshot.?, hook);
+        const self: *RunHost = @ptrCast(@alignCast(ctx));
+        const hook_index = for (self.snapshot.hooks, 0..) |candidate, position| {
+            if (candidate == hook) break position;
+        } else return .waits;
+        return switch (try loader.checkBeforeRun(alloc, self.snapshot, hook_index)) {
+            .runs => .run,
+            .waits_for_trust => .waits,
+            .changed => .changed,
+        };
     }
 };
 
-/// What `hook` may do now, from its source as the files are on disk now. A hook that is not in the snapshot waits.
-fn gateNow(alloc: std.mem.Allocator, snapshot: *const loader.Snapshot, hook: *const hooks.config.Hook) std.mem.Allocator.Error!hooks.host.Gate {
-    const index = for (snapshot.hooks, 0..) |candidate, position| {
-        if (candidate == hook) break position;
-    } else return .waits;
-    return switch (try loader.stateNow(alloc, snapshot, snapshot.hook_file_of[index])) {
-        .runs => .run,
-        .waits_for_trust => .waits,
-        .changed => .changed,
-    };
+fn maskTrace(buf: *[trace_mask_bytes]u8, text: []const u8) []const u8 {
+    return text_utils.maskSecretsCutShortInto(trace_mask_bytes, buf, text);
+}
+
+fn traceSessionEndErr(session_id: []const u8, err: anyerror) void {
+    if (!debug_trace.isScopeEnabled("hooks")) return;
+    var id_buf: [trace_mask_bytes]u8 = undefined;
+    debug_trace.logf("hooks", "dropped SessionEnd hooks for {s}: {s}", .{ maskTrace(&id_buf, session_id), @errorName(err) });
+}
+
+/// Rewrites ` verdict=<old>` to ` verdict=cancelled` on an engine `end ` trace line when
+/// cancellation fired before the hook completed. Returns `line` unchanged otherwise or if the
+/// rewritten line would exceed `buf.len`.
+fn withCancelledVerdict(buf: *[trace_line_mask_bytes]u8, line: []const u8) []const u8 {
+    if (!std.mem.startsWith(u8, line, "end ")) return line;
+    const marker = " verdict=";
+    const start = std.mem.findLast(u8, line, marker) orelse return line;
+    const val_start = start + marker.len;
+    const val_end = std.mem.findScalarPos(u8, line, val_start, ' ') orelse line.len;
+    if (std.mem.eql(u8, line[val_start..val_end], "cancelled")) return line;
+    const replacement = "cancelled";
+    const tail = line[val_end..];
+    const needed = val_start + replacement.len + tail.len;
+    if (needed > buf.len) return line;
+    @memcpy(buf[0..val_start], line[0..val_start]);
+    @memcpy(buf[val_start..][0..replacement.len], replacement);
+    @memcpy(buf[val_start + replacement.len ..][0..tail.len], tail);
+    return buf[0..needed];
 }
 
 fn containsText(items: []const []const u8, wanted: []const u8) bool {
@@ -1075,8 +1391,10 @@ fn detachedMain(self: *Runtime, job: *DetachedJob) void {
     const io = io_mod.getIo();
     const label = job.event.name.fileName();
     defer {
+        const snapshot = job.snapshot;
         job.arena.deinit();
         self.alloc.destroy(job);
+        self.release(snapshot);
         self.mutex.lockUncancelable(io);
         self.detached_running -= 1;
         self.mutex.unlock(io);
@@ -1085,7 +1403,7 @@ fn detachedMain(self: *Runtime, job: *DetachedJob) void {
     var run_arena = std.heap.ArenaAllocator.init(self.alloc);
     defer run_arena.deinit();
     // The exit cancels a background run (see `deinit`), so exit does not wait out the hook's timeout.
-    const maybe_outcome = self.dispatch(run_arena.allocator(), job.event, job.trust_required, &self.exiting) catch |err| {
+    const maybe_outcome = self.dispatchWithSnapshot(run_arena.allocator(), &job.snapshot.snapshot, job.event, job.filter, &self.exiting) catch |err| {
         debug_trace.logf("hooks", "dropped background {s} hooks: {s}", .{ label, @errorName(err) });
         return;
     };
@@ -1093,32 +1411,68 @@ fn detachedMain(self: *Runtime, job: *DetachedJob) void {
     for (outcome.notices) |notice| debug_trace.logf("hooks", "{s} notice: kind={s} bytes={d}", .{ label, @tagName(notice.kind), notice.text.len });
 }
 
-/// Copies every string an event borrows, so the copy does not depend on the caller's memory.
-fn copyEvent(alloc: std.mem.Allocator, ev: hooks.Event) std.mem.Allocator.Error!hooks.Event {
+/// Copies every string and field slice an event borrows into `alloc`, so the copy does not depend on the caller's
+/// memory. Release it by freeing an owning arena.
+pub fn copyEvent(alloc: std.mem.Allocator, ev: hooks.Event) std.mem.Allocator.Error!hooks.Event {
     const fields = try alloc.alloc(hooks.Field, ev.fields.len);
-    for (ev.fields, fields) |source, *target| {
-        // check_alloc_literals: `alloc` is the job's arena, `job.arena.allocator()` in this function's only caller.
-        target.* = .{ .key = try alloc.dupe(u8, source.key), .value = try copyValue(alloc, source.value) };
+    var copied_fields: usize = 0;
+    errdefer {
+        for (fields[0..copied_fields]) |field| freeField(alloc, field);
+        alloc.free(fields);
     }
-    // check_alloc_literals: `alloc` is the job's arena, `job.arena.allocator()` in this function's only caller.
+    for (ev.fields, fields) |source, *target| {
+        const key = try alloc.dupe(u8, source.key);
+        errdefer alloc.free(key);
+        const value = try copyValue(alloc, source.value);
+        target.* = .{ .key = key, .value = value };
+        copied_fields += 1;
+    }
+    const session_id = try dupeOptional(alloc, ev.scope.session_id);
+    errdefer if (session_id) |text| alloc.free(text);
+    const chat_session_id = try dupeOptional(alloc, ev.scope.chat_session_id);
+    errdefer if (chat_session_id) |text| alloc.free(text);
+    const agent = try dupeOptional(alloc, ev.scope.agent);
+    errdefer if (agent) |text| alloc.free(text);
+    const cwd = try alloc.dupe(u8, ev.scope.cwd);
+    errdefer alloc.free(cwd);
+    const project_dir = try alloc.dupe(u8, ev.scope.project_dir);
+    errdefer alloc.free(project_dir);
+    const permission_mode = try alloc.dupe(u8, ev.scope.permission_mode);
+    errdefer alloc.free(permission_mode);
+    const transcript_path = try dupeOptional(alloc, ev.scope.transcript_path);
+    errdefer if (transcript_path) |text| alloc.free(text);
+    const match_value = try dupeOptional(alloc, ev.match_value);
+    errdefer if (match_value) |text| alloc.free(text);
+    const alt_match_value = try dupeOptional(alloc, ev.alt_match_value);
     return .{
         .name = ev.name,
-        // check_alloc_literals: `alloc` is the job's arena, `job.arena.allocator()` in this function's only caller.
         .scope = .{
             .surface = ev.scope.surface,
-            .session_id = try dupeOptional(alloc, ev.scope.session_id),
-            .chat_session_id = try dupeOptional(alloc, ev.scope.chat_session_id),
-            .agent = try dupeOptional(alloc, ev.scope.agent),
+            .session_id = session_id,
+            .chat_session_id = chat_session_id,
+            .agent = agent,
             .turn_id = ev.scope.turn_id,
             .subagent_id = ev.scope.subagent_id,
-            .cwd = try alloc.dupe(u8, ev.scope.cwd),
-            .project_dir = try alloc.dupe(u8, ev.scope.project_dir),
-            .permission_mode = try alloc.dupe(u8, ev.scope.permission_mode),
-            .transcript_path = try dupeOptional(alloc, ev.scope.transcript_path),
+            .cwd = cwd,
+            .project_dir = project_dir,
+            .permission_mode = permission_mode,
+            .transcript_path = transcript_path,
         },
-        .match_value = try dupeOptional(alloc, ev.match_value),
+        .match_value = match_value,
+        .alt_match_value = alt_match_value,
+        .older_name = ev.older_name,
+        .allow_stands = ev.allow_stands,
         .fields = fields,
+        .updated_input_max_depth = ev.updated_input_max_depth,
     };
+}
+
+fn freeField(alloc: std.mem.Allocator, field: hooks.Field) void {
+    alloc.free(field.key);
+    switch (field.value) {
+        .string, .json => |text| alloc.free(text),
+        .boolean, .integer, .null_value => {},
+    }
 }
 
 fn copyValue(alloc: std.mem.Allocator, value: hooks.Value) std.mem.Allocator.Error!hooks.Value {
@@ -1172,13 +1526,6 @@ fn freeSession(alloc: std.mem.Allocator, entry: SessionEntry) void {
 /// an event's name and match values, never its scope.
 const match_only_scope: hooks.Scope = .{ .surface = .ask, .cwd = "", .project_dir = "", .permission_mode = "" };
 
-fn builtinWants(builtins: []const hooks.Builtin, name: hooks.EventName) bool {
-    for (builtins) |builtin| {
-        if (builtin.events.contains(name)) return true;
-    }
-    return false;
-}
-
 /// Copies the two paths under the caller's lock. Sets both outputs only on success.
 fn copyPaths(
     alloc: std.mem.Allocator,
@@ -1229,7 +1576,11 @@ fn writeFixture(alloc: std.mem.Allocator, file_path: []const u8, text: []const u
 }
 
 fn writeProfile(alloc: std.mem.Allocator, fixture: *const Fixture, text: []const u8) !void {
-    try fixture.tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    const io = io_mod.getIo();
+    try fixture.tmp.dir.createDirPath(io, "home/.fx");
+    var fx_dir = try fixture.tmp.dir.openDir(io, "home/.fx", .{});
+    defer fx_dir.close(io);
+    try fx_dir.setPermissions(io, .fromMode(0o700));
     const file_path = try profilePath(alloc, fixture);
     defer alloc.free(file_path);
     try writeFixture(alloc, file_path, text);
@@ -1271,7 +1622,7 @@ const profile_deny_text =
     \\{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"printf '%s' '{\"hookSpecificOutput\":{\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"no\"}}'"}]}]}}
 ;
 
-test "a disabled runtime runs only builtins" {
+test "a disabled runtime loads and runs no hooks" {
     const alloc = std.testing.allocator;
     var fixture = try Fixture.init(alloc);
     defer fixture.deinit(alloc);
@@ -1290,46 +1641,6 @@ test "a disabled runtime runs only builtins" {
     try std.testing.expectEqual(@as(usize, 0), counts.hooks);
     try std.testing.expectEqual(@as(usize, 0), counts.pending);
     try std.testing.expectEqual(@as(usize, 0), counts.problems);
-}
-
-fn dingRun(ctx: *anyopaque, ev: *const hooks.Event) hooks.Answer {
-    _ = ctx;
-    _ = ev;
-    return .{ .system_message = "ding" };
-}
-
-test "a disabled runtime still runs its builtins" {
-    const alloc = std.testing.allocator;
-    var fixture = try Fixture.init(alloc);
-    defer fixture.deinit(alloc);
-
-    const builtins = [_]hooks.Builtin{
-        .{
-            .name = "fx.ding",
-            .events = std.EnumSet(hooks.EventName).initOne(.notification),
-            .ctx = undefined,
-            .run = dingRun,
-        },
-    };
-    var runtime = try Runtime.init(alloc, .{
-        .enabled = false,
-        .home = fixture.home,
-        .workspace_root = fixture.workspace,
-        .builtins = &builtins,
-    });
-    defer runtime.deinit();
-
-    const fields = [_]hooks.Field{
-        .{ .key = "message", .value = .{ .string = "hello" } },
-    };
-    var event = testEvent(fixture.workspace, &fields);
-    event.name = .notification;
-    event.match_value = null;
-
-    var outcome = (try runtime.dispatch(alloc, event, true, null)).?;
-    defer outcome.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 1), outcome.notices.len);
-    try std.testing.expectEqualStrings("ding", outcome.notices[0].text);
 }
 
 test "held hooks name each waiting file once, in any layer" {
@@ -1383,7 +1694,7 @@ fn trustFolderNow(alloc: std.mem.Allocator, fixture: *const Fixture) !void {
     for (snapshot.hook_files) |hook_file| {
         _ = try store.approve(alloc, hook_file.source(fixture.workspace), hook_file.hooks_sha256);
     }
-    try trust.save(alloc, trust_file, &store);
+    _ = try trust.save(alloc, trust_file, &store);
 }
 
 test "trust decides which hooks run" {
@@ -1416,7 +1727,7 @@ test "trust decides which hooks run" {
     try std.testing.expectEqualStrings("no", trusted_only.reason.?);
     try std.testing.expectEqual(@as(usize, 1), trusted_only.ran);
     // The project file came after the trust step, so its hook waits: a run that needs trust skips it.
-    try std.testing.expectEqual(@as(usize, 1), try runtime.countWaiting(event.name, event.match_value));
+    try std.testing.expectEqual(@as(usize, 1), runtime.traceSnapshot().waiting);
 
     var everything = (try runtime.dispatch(alloc, event, false, null)).?;
     defer everything.deinit(alloc);
@@ -1656,7 +1967,7 @@ test "a run log line is not written while another writer holds the log lock" {
 
     const held = try trust.lockWriters(alloc, log, 0);
     defer held.release();
-    try std.testing.expectError(error.TrustFileBusy, appendRunLog(alloc, home, "line\n"));
+    try std.testing.expectError(error.TrustFileBusy, appendRunLog(home, "line\n"));
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.openFileAbsolute(io, log, .{}));
 }
 
@@ -1678,7 +1989,7 @@ test "a FIFO run log fails the append at once, and the lock is still released" {
     try guard.start(fifo.ptr);
     defer guard.finish();
 
-    const appended = appendRunLog(alloc, home, "line\n");
+    const appended = appendRunLog(home, "line\n");
     if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
     try std.testing.expectError(error.DurablePathUnsafe, appended);
     const again = try trust.lockWriters(alloc, log, 0);
@@ -1692,8 +2003,8 @@ test "a regular run log takes each appended line in order, and its lock is relea
     defer tmp.cleanup();
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(home);
-    try appendRunLog(alloc, home, "first\n");
-    try appendRunLog(alloc, home, "second\n");
+    try appendRunLog(home, "first\n");
+    try appendRunLog(home, "second\n");
 
     const log = try logPath(alloc, home);
     defer alloc.free(log);
@@ -1714,7 +2025,7 @@ test "a run log append holds a lock beside the log, so two processes never rotat
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(home);
 
-    try appendRunLog(alloc, home, "first\n");
+    try appendRunLog(home, "first\n");
 
     const log = try logPath(alloc, home);
     defer alloc.free(log);
@@ -1739,7 +2050,7 @@ test "a FIFO run log is not opened to measure it, and a large log still counts" 
     try guard.start(fifo.ptr);
     defer guard.finish();
 
-    const fifo_too_large = runLogTooLarge(io_mod.getIo(), fifo);
+    const fifo_too_large = runLogTooLarge(io_mod.getIo(), tmp.dir, "hooks.jsonl");
     if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
     try std.testing.expect(!fifo_too_large);
 
@@ -1749,9 +2060,7 @@ test "a FIFO run log is not opened to measure it, and a large log still counts" 
     var big = try tmp.dir.createFile(io_mod.getIo(), "big.jsonl", .{});
     defer big.close(io_mod.getIo());
     try big.writeStreamingAll(io_mod.getIo(), filler);
-    const big_path = try std.Io.Dir.path.join(alloc, &.{ root, "big.jsonl" });
-    defer alloc.free(big_path);
-    try std.testing.expect(runLogTooLarge(io_mod.getIo(), big_path));
+    try std.testing.expect(runLogTooLarge(io_mod.getIo(), tmp.dir, "big.jsonl"));
 }
 
 test "the run log is cut at 1 MiB" {
@@ -2165,7 +2474,7 @@ test "a background run for an event nothing listens to starts no thread" {
     try std.testing.expectEqual(@as(usize, 0), running);
 }
 
-test "a queued note past the cap is dropped, and the earlier notes stay" {
+test "a queued note past the cap evicts the oldest note, and the newer notes stay" {
     const alloc = std.testing.allocator;
     var fixture = try Fixture.init(alloc);
     defer fixture.deinit(alloc);
@@ -2182,9 +2491,9 @@ test "a queued note past the cap is dropped, and the earlier notes stay" {
 
     const taken = (try runtime.takeSessionNotes(alloc, "s")).?;
     defer alloc.free(taken);
-    try std.testing.expect(std.mem.find(u8, taken, "note 0\n\n") != null);
-    try std.testing.expect(std.mem.find(u8, taken, "note 63") != null);
-    try std.testing.expect(std.mem.find(u8, taken, "note 64") == null);
+    try std.testing.expect(std.mem.find(u8, taken, "note 0\n\n") == null);
+    try std.testing.expect(std.mem.startsWith(u8, taken, "note 1\n\n"));
+    try std.testing.expect(std.mem.endsWith(u8, taken, "\n\nnote 64"));
 }
 
 test "the instruction answer cache forgets its oldest answer past the cap" {
@@ -2273,7 +2582,7 @@ const exit_limit_ms = 5000;
 
 /// The pid that a hook wrote to `signal` with `echo $$ > path`. Gives up after `hook_start_deadline_ms`, so a
 /// hook that never starts fails the test instead of hanging it.
-fn waitForHookPid(signal: *test_signal.Signal) !std.posix.pid_t {
+fn waitForHookPid(signal: *testing_hook_signal.Signal) !std.posix.pid_t {
     var buf: [64]u8 = undefined;
     const line = signal.waitLine(&buf, hook_start_deadline_ms) catch |err| switch (err) {
         error.Timeout => return error.HookDidNotStart,
@@ -2300,7 +2609,7 @@ test "deinit stops a background run at once, and its group is gone" {
     const io = io_mod.getIo();
     var fixture = try Fixture.init(alloc);
     defer fixture.deinit(alloc);
-    var pid_signal = try test_signal.Signal.create(alloc, fixture.workspace, "background.pid");
+    var pid_signal = try testing_hook_signal.Signal.create(alloc, fixture.workspace, "background.pid");
     defer pid_signal.deinit(alloc);
     const command = try std.mem.concat(alloc, u8, &.{ "echo $$ > '", pid_signal.path, "'; exec sleep 30" });
     defer alloc.free(command);
@@ -2335,10 +2644,10 @@ test "deinit stops a background run at once, and its group is gone" {
     const elapsed = std.Io.Clock.awake.now(io).toMilliseconds() - started;
 
     try std.testing.expect(elapsed < exit_limit_ms);
-    try std.testing.expect(test_signal.groupGone(pid));
+    try std.testing.expect(testing_hook_signal.groupGone(pid));
 }
 
-fn spawnGroupSleeper(io: std.Io, owner: live_groups.Owner) !process_group.Spawned {
+fn spawnGroupSleeper(io: std.Io, owner: process_group.Owner) !process_group.Spawned {
     return process_group.spawn(io, .{
         .argv = &.{ "/bin/sh", "-c", "exec sleep 30" },
         .stdin = .ignore,
@@ -2384,7 +2693,7 @@ test "a SessionEnd hook that outlives the exit budget is stopped at it, and its 
     const io = io_mod.getIo();
     var fixture = try Fixture.init(alloc);
     defer fixture.deinit(alloc);
-    var pid_signal = try test_signal.Signal.create(alloc, fixture.workspace, "session_end.pid");
+    var pid_signal = try testing_hook_signal.Signal.create(alloc, fixture.workspace, "session_end.pid");
     defer pid_signal.deinit(alloc);
     try writeSleepingSessionEnd(alloc, &fixture, pid_signal.path);
 
@@ -2398,7 +2707,7 @@ test "a SessionEnd hook that outlives the exit budget is stopped at it, and its 
 
     const pid = try waitForHookPid(&pid_signal);
     try std.testing.expect(elapsed < exit_limit_ms);
-    try std.testing.expect(test_signal.groupGone(pid));
+    try std.testing.expect(testing_hook_signal.groupGone(pid));
 }
 
 test "endSession with reason exit runs its SessionEnd hook under the same budget" {
@@ -2406,7 +2715,7 @@ test "endSession with reason exit runs its SessionEnd hook under the same budget
     const io = io_mod.getIo();
     var fixture = try Fixture.init(alloc);
     defer fixture.deinit(alloc);
-    var pid_signal = try test_signal.Signal.create(alloc, fixture.workspace, "session_end_exit.pid");
+    var pid_signal = try testing_hook_signal.Signal.create(alloc, fixture.workspace, "session_end_exit.pid");
     defer pid_signal.deinit(alloc);
     try writeSleepingSessionEnd(alloc, &fixture, pid_signal.path);
 
@@ -2420,7 +2729,7 @@ test "endSession with reason exit runs its SessionEnd hook under the same budget
 
     const pid = try waitForHookPid(&pid_signal);
     try std.testing.expect(elapsed < exit_limit_ms);
-    try std.testing.expect(test_signal.groupGone(pid));
+    try std.testing.expect(testing_hook_signal.groupGone(pid));
 }
 
 test "endSession with reason other returns at once, and deinit stops its SessionEnd hook" {
@@ -2428,7 +2737,7 @@ test "endSession with reason other returns at once, and deinit stops its Session
     const io = io_mod.getIo();
     var fixture = try Fixture.init(alloc);
     defer fixture.deinit(alloc);
-    var pid_signal = try test_signal.Signal.create(alloc, fixture.workspace, "switch_session_end.pid");
+    var pid_signal = try testing_hook_signal.Signal.create(alloc, fixture.workspace, "switch_session_end.pid");
     defer pid_signal.deinit(alloc);
     try writeSleepingSessionEnd(alloc, &fixture, pid_signal.path);
 
@@ -2446,7 +2755,7 @@ test "endSession with reason other returns at once, and deinit stops its Session
 
     // The hook does run: it writes its pid, then sleeps, so its group is alive when the switch has returned.
     const pid = try waitForHookPid(&pid_signal);
-    try std.testing.expect(!test_signal.groupGone(pid));
+    try std.testing.expect(!testing_hook_signal.groupGone(pid));
 
     // Exit cancels the background run at once, and the hook's group is gone.
     const started = std.Io.Clock.awake.now(io).toMilliseconds();
@@ -2454,7 +2763,7 @@ test "endSession with reason other returns at once, and deinit stops its Session
     runtime_live = false;
     const exit_elapsed = std.Io.Clock.awake.now(io).toMilliseconds() - started;
     try std.testing.expect(exit_elapsed < exit_limit_ms);
-    try std.testing.expect(test_signal.groupGone(pid));
+    try std.testing.expect(testing_hook_signal.groupGone(pid));
 }
 
 /// What the shared-budget test allows on top of one budget, for the hook's start-up and the trace lines.
@@ -2465,7 +2774,7 @@ test "exit SessionEnd runs of one runtime share one budget, not one budget each"
     const io = io_mod.getIo();
     var fixture = try Fixture.init(alloc);
     defer fixture.deinit(alloc);
-    var pid_signal = try test_signal.Signal.create(alloc, fixture.workspace, "shared_budget.pid");
+    var pid_signal = try testing_hook_signal.Signal.create(alloc, fixture.workspace, "shared_budget.pid");
     defer pid_signal.deinit(alloc);
     try writeSleepingSessionEnd(alloc, &fixture, pid_signal.path);
 
@@ -2482,7 +2791,7 @@ test "exit SessionEnd runs of one runtime share one budget, not one budget each"
 
     const pid = try waitForHookPid(&pid_signal);
     try std.testing.expect(elapsed < session_end_exit_budget_ms + exit_budget_margin_ms);
-    try std.testing.expect(test_signal.groupGone(pid));
+    try std.testing.expect(testing_hook_signal.groupGone(pid));
 }
 
 test "queued session notes reach one session's next turn, in order, and are taken once" {
@@ -2571,4 +2880,491 @@ test "a queued session note is cut to the text limit" {
     const taken = (try runtime.takeSessionNotes(alloc, "s-1")) orelse return error.MissingNotes;
     defer alloc.free(taken);
     try std.testing.expectEqual(@as(usize, hooks.limits.text_chars), taken.len);
+}
+
+test "v1 and newer trust file warnings fire once per session or process" {
+    const alloc = std.testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    try writeProfile(alloc, &fixture, "{\"hooks\":{}}");
+    const trust_file = try trust.path(alloc, fixture.home);
+    defer alloc.free(trust_file);
+    try writeFixture(alloc, trust_file, "{\"version\":1}");
+
+    var runtime = try Runtime.init(alloc, .{ .enabled = true, .home = fixture.home, .workspace_root = fixture.workspace });
+    defer runtime.deinit();
+    runtime.refresh();
+
+    const v1_snap = runtime.traceSnapshot();
+    try std.testing.expect(v1_snap.enabled);
+    try std.testing.expect(v1_snap.v1_migrating);
+    try std.testing.expect(!v1_snap.newer_version);
+    try std.testing.expect(runtime.shouldWarnV1Migration(null));
+    try std.testing.expect(!runtime.shouldWarnV1Migration(null));
+    try std.testing.expect(!runtime.shouldWarnV1Migration(""));
+    try std.testing.expect(!runtime.shouldWarnV1Migration("not-started"));
+    _ = try runtime.beginSession(testSession("s-1", fixture.workspace, true));
+    _ = try runtime.beginSession(testSession("s-2", fixture.workspace, true));
+    try std.testing.expect(runtime.shouldWarnV1Migration("s-1"));
+    try std.testing.expect(!runtime.shouldWarnV1Migration("s-1"));
+    try std.testing.expect(runtime.shouldWarnV1Migration("s-2"));
+    try std.testing.expect(!runtime.shouldWarnNewerVersion(null));
+    try std.testing.expect(!runtime.shouldWarnNewerVersion("s-1"));
+
+    try writeFixture(alloc, trust_file, "{\"version\":3}");
+    runtime.refresh();
+
+    const v3_snap = runtime.traceSnapshot();
+    try std.testing.expect(!v3_snap.v1_migrating);
+    try std.testing.expect(v3_snap.newer_version);
+    try std.testing.expect(!runtime.shouldWarnV1Migration(null));
+    try std.testing.expect(!runtime.shouldWarnV1Migration("s-1"));
+    try std.testing.expect(runtime.shouldWarnNewerVersion(null));
+    try std.testing.expect(!runtime.shouldWarnNewerVersion(""));
+    try std.testing.expect(runtime.shouldWarnNewerVersion("s-1"));
+    try std.testing.expect(!runtime.shouldWarnNewerVersion("s-1"));
+    try std.testing.expect(runtime.shouldWarnNewerVersion("s-2"));
+}
+
+test "runLogLine masks secrets across the 200-char boundary and in all text fields without leaking" {
+    const alloc = std.testing.allocator;
+    const prefix: [190]u8 = @splat('a');
+    const body_a: [36]u8 = @splat('A');
+    const body_b: [36]u8 = @splat('B');
+    const body_c: [36]u8 = @splat('C');
+    const body_d: [36]u8 = @splat('D');
+    const reason = try std.mem.concat(alloc, u8, &.{ &prefix, " ghp_", &body_a, " tail" });
+    defer alloc.free(reason);
+    const match_val = try std.mem.concat(alloc, u8, &.{ "tool ghp_", &body_b });
+    defer alloc.free(match_val);
+    const decider = try std.mem.concat(alloc, u8, &.{ "hook ghp_", &body_c });
+    defer alloc.free(decider);
+    const changed_id = try std.mem.concat(alloc, u8, &.{ "chg ghp_", &body_d });
+    defer alloc.free(changed_id);
+
+    var notices = [_]hooks.answer.Notice{.{
+        .kind = .changed,
+        .hook_id = changed_id,
+        .text = @constCast(""),
+    }};
+    var ev = testEvent("/Users/example/p", &.{});
+    ev.match_value = match_val;
+    const outcome: hooks.Outcome = .{
+        .decision = .deny,
+        .reason = reason,
+        .decided_by = decider,
+        .notices = &notices,
+        .ran = 1,
+        .changed = 1,
+    };
+    const line = try runLogLine(alloc, ev, &outcome);
+    defer alloc.free(line);
+
+    try std.testing.expect(std.mem.find(u8, line, "ghp_") == null);
+    try std.testing.expect(std.mem.find(u8, line, "AAAA") == null);
+    try std.testing.expect(std.mem.find(u8, line, "BBBB") == null);
+    try std.testing.expect(std.mem.find(u8, line, "CCCC") == null);
+    try std.testing.expect(std.mem.find(u8, line, "DDDD") == null);
+    try std.testing.expect(std.mem.find(u8, line, "redacted") != null);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, std.mem.trimEnd(u8, line, "\n"), .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try std.testing.expect(obj.get("reason").?.string.len <= run_log_reason_chars);
+    try std.testing.expect(std.mem.find(u8, obj.get("match").?.string, "[redacted]") != null);
+    try std.testing.expect(std.mem.find(u8, obj.get("decided_by").?.string, "[redacted]") != null);
+    try std.testing.expectEqual(@as(usize, 1), obj.get("changed").?.array.items.len);
+    try std.testing.expect(std.mem.find(u8, obj.get("changed").?.array.items[0].string, "[redacted]") != null);
+}
+
+test "appendRunLog refuses symlink and hardlink run logs and rotation targets" {
+    if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home");
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside.txt", .data = "keep" });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const outside = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "outside.txt");
+    defer alloc.free(outside);
+
+    var logs_dir = try trust.openLogsDir(home);
+    defer logs_dir.close();
+
+    // Symlink at hooks.jsonl.
+    try logs_dir.dir.symLink(io, outside, run_log_name, .{ .is_directory = false });
+    try std.testing.expectError(error.DurablePathUnsafe, appendRunLog(home, "line\n"));
+    try logs_dir.dir.deleteFile(io, run_log_name);
+
+    // Hardlink at hooks.jsonl.
+    try std.testing.expectEqual(@as(c_int, 0), std.c.linkat(tmp.dir.handle, "outside.txt", logs_dir.dir.handle, run_log_name, 0));
+    try std.testing.expectError(error.DurablePathUnsafe, appendRunLog(home, "line\n"));
+    try logs_dir.dir.deleteFile(io, run_log_name);
+
+    // World-writable regular hooks.jsonl (0666).
+    {
+        var writable = try logs_dir.dir.createFile(io, run_log_name, .{ .permissions = .fromMode(0o600) });
+        defer writable.close(io);
+        try writable.writeStreamingAll(io, "orig\n");
+    }
+    try logs_dir.dir.setFilePermissions(io, run_log_name, .fromMode(0o666), .{});
+    try std.testing.expectError(error.DurablePathUnsafe, appendRunLog(home, "line\n"));
+    {
+        const log = try logPath(alloc, home);
+        defer alloc.free(log);
+        const contents = try readRunLog(alloc, log);
+        defer alloc.free(contents);
+        try std.testing.expectEqualStrings("orig\n", contents);
+    }
+    try logs_dir.dir.deleteFile(io, run_log_name);
+
+    // Oversized hooks.jsonl with symlinked hooks.jsonl.1.
+    const filler = try alloc.alloc(u8, run_log_max_bytes + 1);
+    defer alloc.free(filler);
+    @memset(filler, 'x');
+    {
+        var big = try logs_dir.dir.createFile(io, run_log_name, .{ .permissions = .fromMode(0o600) });
+        defer big.close(io);
+        try big.writeStreamingAll(io, filler);
+    }
+    try logs_dir.dir.symLink(io, outside, run_log_old_name, .{ .is_directory = false });
+    try std.testing.expectError(error.DurablePathUnsafe, appendRunLog(home, "line\n"));
+    try logs_dir.dir.deleteFile(io, run_log_old_name);
+
+    // Oversized hooks.jsonl with hardlinked hooks.jsonl.1.
+    try std.testing.expectEqual(@as(c_int, 0), std.c.linkat(tmp.dir.handle, "outside.txt", logs_dir.dir.handle, run_log_old_name, 0));
+    try std.testing.expectError(error.DurablePathUnsafe, appendRunLog(home, "line\n"));
+
+    const kept = try readRunLog(alloc, outside);
+    defer alloc.free(kept);
+    try std.testing.expectEqualStrings("keep", kept);
+}
+
+test "setWorkspace and refresh clear cached instruction decisions and setEnabled clears current" {
+    const alloc = std.testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    try writeProfile(alloc, &fixture, "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"exit 0\"}]}]}}");
+    try fixture.tmp.dir.createDirPath(io_mod.getIo(), "second");
+    const second = try io_mod.dirRealpathAlloc(alloc, fixture.tmp.dir, "second");
+    defer alloc.free(second);
+
+    var runtime = try Runtime.init(alloc, .{ .enabled = true, .home = fixture.home, .workspace_root = fixture.workspace });
+    defer runtime.deinit();
+    runtime.refresh();
+    try std.testing.expect(runtime.current != null);
+    try runtime.rememberInstructionDecision("s-1", "/Users/example/AGENTS.md", 1, true);
+    try std.testing.expectEqual(@as(?bool, true), runtime.instructionDecision("s-1", "/Users/example/AGENTS.md", 1));
+
+    try runtime.setWorkspace(second);
+    try std.testing.expect(runtime.current == null);
+    try std.testing.expectEqual(@as(?bool, null), runtime.instructionDecision("s-1", "/Users/example/AGENTS.md", 1));
+
+    runtime.refresh();
+    try std.testing.expect(runtime.current != null);
+    try runtime.rememberInstructionDecision("s-1", "/Users/example/AGENTS.md", 2, false);
+    try writeProfile(alloc, &fixture, "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"exit 0 # v2\"}]}]}}");
+    runtime.refresh();
+    try std.testing.expectEqual(@as(?bool, null), runtime.instructionDecision("s-1", "/Users/example/AGENTS.md", 2));
+
+    try runtime.rememberInstructionDecision("s-1", "/Users/example/AGENTS.md", 3, true);
+    runtime.setEnabled(false);
+    try std.testing.expect(!runtime.isEnabled());
+    try std.testing.expect(runtime.current == null);
+    try std.testing.expectEqual(@as(?bool, null), runtime.instructionDecision("s-1", "/Users/example/AGENTS.md", 3));
+}
+
+test "in_flight_event clears to null when overlapping runs finish out of order" {
+    const alloc = std.testing.allocator;
+    var runtime = try Runtime.init(alloc, .{ .enabled = false, .home = null, .workspace_root = "/Users/example/ws" });
+    defer runtime.deinit();
+
+    try std.testing.expectEqual(@as(?[]const u8, null), runtime.traceSnapshot().in_flight_event);
+    runtime.enterInFlight("PreToolUse");
+    runtime.enterInFlight("Notification");
+    try std.testing.expectEqualStrings("Notification", runtime.traceSnapshot().in_flight_event.?);
+    // First caller exits before second: count stays non-zero until both exit, avoiding stale LIFO restore.
+    runtime.leaveInFlight();
+    try std.testing.expectEqual(@as(usize, 1), runtime.in_flight_count);
+    try std.testing.expect(runtime.traceSnapshot().in_flight_event != null);
+    runtime.leaveInFlight();
+    try std.testing.expectEqual(@as(usize, 0), runtime.in_flight_count);
+    try std.testing.expectEqual(@as(?[]const u8, null), runtime.traceSnapshot().in_flight_event);
+}
+
+test "interrupted exit skips SessionEnd in deinit and endSession without leaking" {
+    const alloc = std.testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    const out = try std.Io.Dir.path.join(alloc, &.{ fixture.workspace, "session_end.txt" });
+    defer alloc.free(out);
+    try writeSessionEndProfile(alloc, &fixture, out);
+
+    {
+        var runtime = try Runtime.init(alloc, .{ .enabled = true, .home = fixture.home, .workspace_root = fixture.workspace });
+        runtime.refresh();
+        _ = try runtime.beginSession(testSession("s-1", fixture.workspace, false));
+        try runtime.setSessionContext("s-1", "ctx");
+        try runtime.queueSessionNote("s-1", "note");
+        try runtime.rememberInstructionDecision("s-1", "/Users/example/AGENTS.md", 1, true);
+        runtime.markInterruptedExit();
+        runtime.deinit();
+    }
+
+    {
+        var runtime = try Runtime.init(alloc, .{ .enabled = true, .home = fixture.home, .workspace_root = fixture.workspace });
+        defer runtime.deinit();
+        runtime.refresh();
+        _ = try runtime.beginSession(testSession("s-2", fixture.workspace, false));
+        try runtime.setSessionContext("s-2", "ctx-2");
+        try runtime.queueSessionNote("s-2", "note-2");
+        try runtime.rememberInstructionDecision("s-2", "/Users/example/AGENTS.md", 1, true);
+        runtime.markInterruptedExit();
+        runtime.endSession("s-2", "exit", "auto");
+        try std.testing.expectEqual(@as(usize, 0), runtime.sessions.items.len);
+        try std.testing.expect((try runtime.takeSessionNotes(alloc, "s-2")) == null);
+        try std.testing.expectEqual(@as(?bool, null), runtime.instructionDecision("s-2", "/Users/example/AGENTS.md", 1));
+    }
+
+    const written = try readSessionEndOutput(alloc, &fixture);
+    defer alloc.free(written);
+    try std.testing.expectEqualStrings("", written);
+}
+
+test "unmarkSession preserves pending notes and evictSession drops them without SessionEnd" {
+    const alloc = std.testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    const out = try std.Io.Dir.path.join(alloc, &.{ fixture.workspace, "session_end.txt" });
+    defer alloc.free(out);
+    try writeSessionEndProfile(alloc, &fixture, out);
+
+    var runtime = try Runtime.init(alloc, .{ .enabled = true, .home = fixture.home, .workspace_root = fixture.workspace });
+    defer runtime.deinit();
+    runtime.refresh();
+
+    try std.testing.expect(try runtime.beginSession(testSession("s-1", fixture.workspace, false)));
+    try runtime.setSessionContext("s-1", "ctx");
+    try runtime.queueSessionNote("s-1", "after model switch");
+    runtime.unmarkSession("s-1");
+    try std.testing.expect((try runtime.sessionContext(alloc, "s-1")) == null);
+    try std.testing.expect(try runtime.beginSession(testSession("s-1", fixture.workspace, false)));
+    const kept = (try runtime.takeSessionNotes(alloc, "s-1")) orelse return error.MissingNotes;
+    defer alloc.free(kept);
+    try std.testing.expectEqualStrings("after model switch", kept);
+
+    try runtime.queueSessionNote("s-1", "drop me");
+    try runtime.rememberInstructionDecision("s-1", "/Users/example/AGENTS.md", 4, true);
+    runtime.evictSession("s-1");
+    try std.testing.expectEqual(@as(usize, 0), runtime.sessions.items.len);
+    try std.testing.expect((try runtime.takeSessionNotes(alloc, "s-1")) == null);
+    try std.testing.expectEqual(@as(?bool, null), runtime.instructionDecision("s-1", "/Users/example/AGENTS.md", 4));
+
+    const written = try readSessionEndOutput(alloc, &fixture);
+    defer alloc.free(written);
+    try std.testing.expectEqualStrings("", written);
+}
+
+fn testOlderName(_: []const u8, _: []const u8) bool {
+    return true;
+}
+
+fn testAllowStands(_: bool, _: bool, _: bool) bool {
+    return false;
+}
+
+test "copyEvent copies every field including matcher callbacks and depth into an owning arena" {
+    const alloc = std.testing.allocator;
+    const cwd = try alloc.dupe(u8, "/Users/example/ws");
+    defer alloc.free(cwd);
+    const project = try alloc.dupe(u8, "/Users/example/ws");
+    defer alloc.free(project);
+    const mode = try alloc.dupe(u8, "auto");
+    defer alloc.free(mode);
+    const sid = try alloc.dupe(u8, "sess-1");
+    defer alloc.free(sid);
+    const csid = try alloc.dupe(u8, "chat-1");
+    defer alloc.free(csid);
+    const agent = try alloc.dupe(u8, "reviewer");
+    defer alloc.free(agent);
+    const transcript = try alloc.dupe(u8, "/Users/example/log.jsonl");
+    defer alloc.free(transcript);
+    const match_val = try alloc.dupe(u8, "mcp_srv_tool");
+    defer alloc.free(match_val);
+    const alt_match = try alloc.dupe(u8, "mcp__srv__tool");
+    defer alloc.free(alt_match);
+    const fkey = try alloc.dupe(u8, "tool_input");
+    defer alloc.free(fkey);
+    const fval = try alloc.dupe(u8, "{\"a\":1}");
+    defer alloc.free(fval);
+
+    const fields = [_]hooks.Field{.{ .key = fkey, .value = .{ .json = fval } }};
+    const ev: hooks.Event = .{
+        .name = .pre_tool_use,
+        .scope = .{
+            .surface = .acp,
+            .session_id = sid,
+            .chat_session_id = csid,
+            .agent = agent,
+            .turn_id = 7,
+            .subagent_id = 3,
+            .cwd = cwd,
+            .project_dir = project,
+            .permission_mode = mode,
+            .transcript_path = transcript,
+        },
+        .match_value = match_val,
+        .alt_match_value = alt_match,
+        .older_name = &testOlderName,
+        .allow_stands = &testAllowStands,
+        .fields = &fields,
+        .updated_input_max_depth = 63,
+    };
+
+    var copy_arena = std.heap.ArenaAllocator.init(alloc);
+    defer copy_arena.deinit();
+    const copied = try copyEvent(copy_arena.allocator(), ev);
+    for ([_][]u8{ cwd, project, mode, sid, csid, agent, transcript, match_val, alt_match, fkey, fval }) |buf| @memset(buf, 'x');
+
+    try std.testing.expectEqualStrings("/Users/example/ws", copied.scope.cwd);
+    try std.testing.expectEqualStrings("sess-1", copied.scope.session_id.?);
+    try std.testing.expectEqualStrings("chat-1", copied.scope.chat_session_id.?);
+    try std.testing.expectEqualStrings("reviewer", copied.scope.agent.?);
+    try std.testing.expectEqual(@as(?u64, 7), copied.scope.turn_id);
+    try std.testing.expectEqual(@as(?u64, 3), copied.scope.subagent_id);
+    try std.testing.expectEqualStrings("/Users/example/log.jsonl", copied.scope.transcript_path.?);
+    try std.testing.expectEqualStrings("mcp_srv_tool", copied.match_value.?);
+    try std.testing.expectEqualStrings("mcp__srv__tool", copied.alt_match_value.?);
+    try std.testing.expectEqual(@as(@TypeOf(copied.older_name), &testOlderName), copied.older_name);
+    try std.testing.expectEqual(@as(@TypeOf(copied.allow_stands), &testAllowStands), copied.allow_stands);
+    try std.testing.expectEqual(@as(usize, 63), copied.updated_input_max_depth);
+    try std.testing.expectEqual(@as(usize, 1), copied.fields.len);
+    try std.testing.expectEqualStrings("tool_input", copied.fields[0].key);
+    try std.testing.expectEqualStrings("{\"a\":1}", copied.fields[0].value.json);
+}
+
+test "dispatchWithSnapshot ignores enabled and traceSnapshot tracks changed hooks" {
+    const alloc = std.testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    try writeProject(alloc, &fixture, "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"id\":\"g\",\"command\":\"exit 0\"}]}]}}");
+    try trustFolderNow(alloc, &fixture);
+    try writeProject(alloc, &fixture, "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"id\":\"g\",\"command\":\"exit 0 # edited\"}]}]}}");
+
+    var env = try testEnv(alloc);
+    defer env.deinit();
+    var runtime = try Runtime.init(alloc, .{ .enabled = true, .home = fixture.home, .workspace_root = fixture.workspace });
+    defer runtime.deinit();
+    runtime.native.base_env = &env;
+    try std.testing.expect(runtime.mayBeEmptySnapshot());
+    runtime.refresh();
+    try std.testing.expect(!runtime.mayBeEmptySnapshot());
+
+    try std.testing.expectEqual(@as(usize, 1), runtime.traceSnapshot().changed);
+
+    runtime.setEnabled(false);
+    try std.testing.expect(runtime.mayBeEmptySnapshot());
+    try std.testing.expectEqual(@as(usize, 0), runtime.traceSnapshot().changed);
+
+    var snap = try loader.load(alloc, .{ .home = fixture.home, .workspace_root = fixture.workspace });
+    defer snap.deinit(alloc);
+    var outcome = (try runtime.dispatchWithSnapshot(alloc, &snap, testEvent(fixture.workspace, &.{}), .all, null)).?;
+    defer outcome.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), outcome.ran);
+
+    runtime.setEnabled(true);
+    const trust_file = try trust.path(alloc, fixture.home);
+    defer alloc.free(trust_file);
+    try writeFixture(alloc, trust_file, "{not-json");
+    runtime.refresh();
+    try std.testing.expect(runtime.traceSnapshot().trust_refused);
+    try std.testing.expectEqual(@as(usize, 0), runtime.traceSnapshot().changed);
+}
+
+test "takeSessionNotes keeps newest notes within max_merged_context_chars, and clearSessionNotes and mayBeEmptySnapshot work" {
+    const alloc = std.testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    var runtime = try Runtime.init(alloc, .{ .enabled = true, .home = fixture.home, .workspace_root = fixture.workspace });
+    defer runtime.deinit();
+
+    try std.testing.expect(runtime.mayBeEmptySnapshot());
+    runtime.refresh();
+    try std.testing.expect(runtime.mayBeEmptySnapshot());
+    try runtime.setWorkspace(fixture.workspace);
+    try std.testing.expect(runtime.mayBeEmptySnapshot());
+    runtime.refresh();
+    try std.testing.expect(runtime.mayBeEmptySnapshot());
+
+    const block = try alloc.alloc(u8, hooks.limits.text_chars);
+    defer alloc.free(block);
+    @memset(block, 'a');
+    const tiny = try alloc.alloc(u8, 2_762);
+    defer alloc.free(tiny);
+    @memset(tiny, '0');
+
+    // Exact fit: 2_762 + 3 * 10_000 + 3 * 2 separators = 32_768.
+    try runtime.queueSessionNote("s", tiny);
+    try runtime.queueSessionNote("s", block);
+    try runtime.queueSessionNote("other", "keep-me");
+    try runtime.queueSessionNote("s", block);
+    try runtime.queueSessionNote("s", block);
+    const exact = (try runtime.takeSessionNotes(alloc, "s")).?;
+    defer alloc.free(exact);
+    try std.testing.expectEqual(hooks.limits.max_merged_context_chars, exact.len);
+    try std.testing.expect(std.mem.startsWith(u8, exact, "000"));
+    try std.testing.expect((try runtime.takeSessionNotes(alloc, "s")) == null);
+
+    // Overflow: 100 + 4 * 10_000 keeps only the newest 3 blocks (30_004 chars) and stops before the 4th.
+    const b1 = try alloc.dupe(u8, block);
+    defer alloc.free(b1);
+    @memset(b1, '1');
+    const b2 = try alloc.dupe(u8, block);
+    defer alloc.free(b2);
+    @memset(b2, '2');
+    const b3 = try alloc.dupe(u8, block);
+    defer alloc.free(b3);
+    @memset(b3, '3');
+    const b4 = try alloc.dupe(u8, block);
+    defer alloc.free(b4);
+    @memset(b4, '4');
+    try runtime.queueSessionNote("s", "oldest-short");
+    try runtime.queueSessionNote("s", b1);
+    try runtime.queueSessionNote("s", b2);
+    try runtime.queueSessionNote("s", b3);
+    try runtime.queueSessionNote("s", b4);
+    const capped = (try runtime.takeSessionNotes(alloc, "s")).?;
+    defer alloc.free(capped);
+    try std.testing.expectEqual(@as(usize, 3 * hooks.limits.text_chars + 4), capped.len);
+    try std.testing.expectEqual(@as(u8, '2'), capped[0]);
+    try std.testing.expectEqual(@as(u8, '4'), capped[capped.len - 1]);
+    try std.testing.expect(std.mem.find(u8, capped, "oldest-short") == null);
+    try std.testing.expect((try runtime.takeSessionNotes(alloc, "s")) == null);
+
+    // Other session's note stayed, and clearSessionNotes removes only its own session.
+    runtime.clearSessionNotes("missing");
+    try runtime.queueSessionNote("drop", "bye");
+    runtime.clearSessionNotes("drop");
+    try std.testing.expect((try runtime.takeSessionNotes(alloc, "drop")) == null);
+    const other = (try runtime.takeSessionNotes(alloc, "other")).?;
+    defer alloc.free(other);
+    try std.testing.expectEqualStrings("keep-me", other);
+}
+
+test "withCancelledVerdict rewrites end trace verdict only on end lines" {
+    var buf: [trace_line_mask_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "end event=Stop hook_id=h exit=143 signal=0 verdict=cancelled ms=5 stdout_bytes=0 stderr_bytes=0",
+        withCancelledVerdict(&buf, "end event=Stop hook_id=h exit=143 signal=0 verdict=exit_code ms=5 stdout_bytes=0 stderr_bytes=0"),
+    );
+    try std.testing.expectEqualStrings(
+        "end event=Stop hook_id=h exit=-1 signal=0 verdict=cancelled ms=5",
+        withCancelledVerdict(&buf, "end event=Stop hook_id=h exit=-1 signal=0 verdict=cancelled ms=5"),
+    );
+    try std.testing.expectEqualStrings(
+        "other verdict=exit_code",
+        withCancelledVerdict(&buf, "other verdict=exit_code"),
+    );
 }

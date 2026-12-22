@@ -4,6 +4,13 @@
 const std = @import("std");
 const event = @import("event.zig");
 const answer = @import("answer.zig");
+const limits = @import("limits.zig");
+
+/// Nesting added by the outer `{"hookSpecificOutput": {...}}` wrapper around
+/// `updatedInput` and `updatedToolOutput`, so payloads at `limits.max_json_depth`
+/// still parse before `nestsBeyond` checks them individually.
+const output_envelope_depth: usize = 2;
+const max_output_json_depth: usize = limits.max_json_depth + output_envelope_depth;
 
 /// What a command hook left behind when it exited.
 const Exit = struct {
@@ -22,6 +29,24 @@ pub fn buildInput(alloc: std.mem.Allocator, ev: event.Event) std.mem.Allocator.E
         error.WriteFailed => return error.OutOfMemory,
     };
     return out.toOwnedSlice();
+}
+
+const always_written_envelope_keys = [_][]const u8{
+    "session_id",
+    "transcript_path",
+    "cwd",
+    "permission_mode",
+    "hook_event_name",
+    "fx_surface",
+};
+
+fn isWrittenEnvelopeKey(scope: event.Scope, key: []const u8) bool {
+    for (always_written_envelope_keys) |name| {
+        if (std.mem.eql(u8, key, name)) return true;
+    }
+    if (scope.turn_id != null and std.mem.eql(u8, key, "fx_turn_id")) return true;
+    if (scope.subagent_id != null and std.mem.eql(u8, key, "agent_id")) return true;
+    return false;
 }
 
 fn writeInputObject(json: *std.json.Stringify, ev: event.Event) std.Io.Writer.Error!void {
@@ -49,6 +74,7 @@ fn writeInputObject(json: *std.json.Stringify, ev: event.Event) std.Io.Writer.Er
         try json.write(text);
     }
     for (ev.fields) |field| {
+        if (isWrittenEnvelopeKey(ev.scope, field.key)) continue;
         try json.objectField(field.key);
         switch (field.value) {
             .string => |text| try json.write(text),
@@ -84,31 +110,35 @@ fn namesMissingScript(err: []const u8) bool {
     return false;
 }
 
-/// Reads what a command hook printed, following Claude Code's rules for `name`.
+/// Reads what a command hook printed, following the strict exit-code and stdout rules for `name`.
 /// Slices in the result borrow `exit` or memory from `arena`, which must outlive the result.
 pub fn readOutput(
     arena: std.mem.Allocator,
     name: event.EventName,
-    on_failure: answer.OnFailure,
     updated_input_max_depth: usize,
     exit: Exit,
 ) std.mem.Allocator.Error!answer.Result {
+    // ASCII whitespace only: never strip a UTF-8 BOM or NUL byte.
     const out = std.mem.trim(u8, exit.stdout, " \t\r\n");
     const err = std.mem.trim(u8, exit.stderr, " \t\r\n");
     const first_line = firstLine(err);
-    const looks_json = out.len >= 2 and out[0] == '{' and out[out.len - 1] == '}';
 
     if (exit.code == 2) {
         if ((name == .stop or name == .subagent_stop) and out.len == 0 and namesMissingScript(err)) {
             return exitFailure(2, first_line);
         }
-        return .{ .answer = exit2Answer(name, err) };
+        return exit2Result(name, err, first_line);
     }
 
     if (exit.code == 0) {
-        if (looks_json) {
-            const value = std.json.parseFromSliceLeaky(std.json.Value, arena, out, .{}) catch |caught| switch (caught) {
+        if (out.len > 0 and out[0] == '{') {
+            if (std.mem.findScalar(u8, out, 0) != null) return invalidOutput("stdout contains a NUL byte");
+            if (limits.exceedsJsonDepth(out, max_output_json_depth)) return invalidOutput("stdout JSON nests too deeply");
+            const value = std.json.parseFromSliceLeaky(std.json.Value, arena, out, .{
+                .duplicate_field_behavior = .@"error",
+            }) catch |caught| switch (caught) {
                 error.OutOfMemory => return error.OutOfMemory,
+                error.DuplicateField => return invalidOutput("stdout JSON has duplicate keys"),
                 else => return invalidOutput("stdout is not valid JSON"),
             };
             return jsonResult(arena, name, updated_input_max_depth, value);
@@ -119,35 +149,26 @@ pub fn readOutput(
         return .{ .answer = .{} };
     }
 
-    if (on_failure == .block) return exitFailure(exit.code, first_line);
-    if (looks_json) {
-        if (std.json.parseFromSliceLeaky(std.json.Value, arena, out, .{})) |value| {
-            return jsonResult(arena, name, updated_input_max_depth, value);
-        } else |caught| switch (caught) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => {},
-        }
-    }
     return exitFailure(exit.code, first_line);
 }
 
-/// The answer an exit code of 2 stands for on this event.
-fn exit2Answer(name: event.EventName, err: []const u8) answer.Answer {
-    switch (name) {
-        .pre_tool_use, .permission_request, .user_prompt_submit, .instructions_loaded, .pre_compact, .config_change, .pre_model_switch => {
-            return .{ .decision = .deny, .reason = if (err.len > 0) err else "blocked by a hook" };
+/// The result an exit code of 2 stands for on this event.
+fn exit2Result(name: event.EventName, err: []const u8, first_line: []const u8) answer.Result {
+    return switch (name) {
+        .pre_tool_use, .permission_request, .user_prompt_submit, .instructions_loaded, .pre_compact, .config_change, .pre_model_switch => .{
+            .answer = .{ .decision = .deny, .reason = if (err.len > 0) err else "blocked by a hook" },
         },
-        .stop, .subagent_stop => {
-            return .{ .continue_reason = if (err.len > 0) err else "A Stop hook asked fx to keep going." };
+        .stop, .subagent_stop => .{
+            .answer = .{ .continue_reason = if (err.len > 0) err else "A Stop hook asked fx to keep going." },
         },
-        .post_tool_use, .post_tool_use_failure => {
-            return .{ .additional_context = if (err.len > 0) err else null };
+        .post_tool_use, .post_tool_use_failure => .{
+            .answer = .{ .additional_context = if (err.len > 0) err else null },
         },
-        .post_tool_batch => {
-            return .{ .stop_reason = if (err.len > 0) err else "A hook stopped the turn." };
+        .post_tool_batch => .{
+            .answer = .{ .stop_reason = if (err.len > 0) err else "A hook stopped the turn." },
         },
-        else => return .{ .system_message = if (err.len > 0) err else null },
-    }
+        else => exitFailure(2, first_line),
+    };
 }
 
 /// Whether plain stdout text becomes added context for this event.
@@ -196,14 +217,19 @@ fn jsonResult(
 
     // "suppressOutput" is accepted and ignored.
 
+    var has_top_decision = false;
     if (object.get("decision")) |field| {
         if (field != .string) return invalidOutput("decision must be a string");
+        if (name == .permission_request) {
+            return invalidOutput("PermissionRequest must use hookSpecificOutput.decision, not top-level decision");
+        }
         var reason: ?[]const u8 = null;
         if (object.get("reason")) |reason_field| {
             if (reason_field != .string) return invalidOutput("reason must be a string");
             reason = reason_field.string;
         }
         if (std.mem.eql(u8, field.string, "block")) {
+            has_top_decision = true;
             switch (name) {
                 .user_prompt_submit, .instructions_loaded, .config_change, .pre_compact, .pre_model_switch, .pre_tool_use => {
                     a.decision = .deny;
@@ -214,9 +240,6 @@ fn jsonResult(
                 },
                 .post_tool_batch => a.stop_reason = reason orelse "A hook stopped the turn.",
                 .stop, .subagent_stop => a.continue_reason = reason orelse "A Stop hook asked fx to keep going.",
-                // A permission request takes its decision only from hookSpecificOutput.decision,
-                // so a top-level block there is ignored.
-                .permission_request => {},
                 // Any other event that cannot deny gets the deny here, and the merge drops it
                 // with a notice, as it does for every answer the event does not accept.
                 else => {
@@ -225,11 +248,11 @@ fn jsonResult(
                 },
             }
         } else if (std.mem.eql(u8, field.string, "approve")) {
-            // Same rule as block: a permission request reads only hookSpecificOutput.decision.
-            if (name != .permission_request) {
-                a.decision = .allow;
-                a.reason = reason;
-            }
+            has_top_decision = true;
+            a.decision = .allow;
+            a.reason = reason;
+        } else {
+            return invalidOutput("decision must be block or approve");
         }
     }
 
@@ -251,17 +274,20 @@ fn jsonResult(
         if (name == .pre_tool_use or name == .pre_model_switch) {
             if (inner.get("permissionDecision")) |field| {
                 if (field != .string) return invalidOutput("permissionDecision must be a string");
-                if (std.mem.eql(u8, field.string, "allow")) {
-                    a.decision = .allow;
-                } else if (std.mem.eql(u8, field.string, "deny")) {
-                    a.decision = .deny;
-                } else if (std.mem.eql(u8, field.string, "ask")) {
-                    a.decision = .ask;
-                } else if (std.mem.eql(u8, field.string, "defer")) {
-                    a.decision = .proceed;
-                } else {
+                const permission_decision: answer.Decision = if (std.mem.eql(u8, field.string, "allow"))
+                    .allow
+                else if (std.mem.eql(u8, field.string, "deny"))
+                    .deny
+                else if (std.mem.eql(u8, field.string, "ask"))
+                    .ask
+                else if (std.mem.eql(u8, field.string, "defer"))
+                    .proceed
+                else
                     return invalidOutput("permissionDecision must be allow, deny, ask, or defer");
+                if (has_top_decision and a.decision != permission_decision) {
+                    return invalidOutput("decision and hookSpecificOutput.permissionDecision conflict");
                 }
+                a.decision = permission_decision;
             }
             if (inner.get("permissionDecisionReason")) |field| {
                 if (field != .string) return invalidOutput("permissionDecisionReason must be a string");
@@ -272,8 +298,7 @@ fn jsonResult(
         if (name == .pre_tool_use) {
             if (inner.get("updatedInput")) |field| {
                 if (field != .object) return invalidOutput("updatedInput must be an object");
-                // writeJson stringifies at most stringify_max_depth levels, so a larger caller limit cannot allow more.
-                if (nestsBeyond(field, @min(updated_input_max_depth, stringify_max_depth))) return invalidOutput("updatedInput nests too deeply");
+                if (nestsBeyond(field, @min(updated_input_max_depth, limits.max_json_depth))) return invalidOutput("updatedInput nests too deeply");
                 a.updated_input = try writeJson(arena, field);
             }
             if (inner.get("additionalContext")) |field| {
@@ -314,11 +339,16 @@ fn jsonResult(
                 if (field != .string) return invalidOutput("additionalContext must be a string");
                 a.additional_context = field.string;
             }
-            if (inner.get("updatedToolOutput") orelse inner.get("updatedMCPToolOutput")) |output| {
+            const tool_output = inner.get("updatedToolOutput");
+            const mcp_output = inner.get("updatedMCPToolOutput");
+            if (tool_output != null and mcp_output != null and !jsonValuesEqual(tool_output.?, mcp_output.?)) {
+                return invalidOutput("updatedToolOutput and updatedMCPToolOutput conflict");
+            }
+            if (tool_output orelse mcp_output) |output| {
                 if (output == .string) {
                     a.updated_output = output.string;
                 } else {
-                    if (nestsBeyond(output, stringify_max_depth)) return invalidOutput("updatedToolOutput nests too deeply");
+                    if (nestsBeyond(output, limits.max_json_depth)) return invalidOutput("updatedToolOutput nests too deeply");
                     a.updated_output = try writeJson(arena, output);
                 }
             }
@@ -356,12 +386,33 @@ fn jsonResult(
     return .{ .answer = a };
 }
 
-/// The most arrays and objects one value may nest and still be stringified:
-/// std.json.Stringify asserts this depth in safe builds (its private
-/// `checked_to_fixed_depth` is 256). src/core/shared/json_depth.zig keeps the
-/// same number for the rest of fx, but the hooks engine may not import it, so
-/// it keeps its own copy here.
-const stringify_max_depth: usize = 256;
+/// Whether two parsed JSON values are equal regardless of source whitespace or object key order.
+/// Depth is already bounded by `max_output_json_depth` before parsing.
+fn jsonValuesEqual(lhs: std.json.Value, rhs: std.json.Value) bool {
+    return switch (lhs) {
+        .null => rhs == .null,
+        .bool => |v| rhs == .bool and v == rhs.bool,
+        .integer => |v| rhs == .integer and v == rhs.integer,
+        .float => |v| rhs == .float and v == rhs.float,
+        .number_string => |v| rhs == .number_string and std.mem.eql(u8, v, rhs.number_string),
+        .string => |v| rhs == .string and std.mem.eql(u8, v, rhs.string),
+        .array => |arr| blk: {
+            if (rhs != .array or arr.items.len != rhs.array.items.len) break :blk false;
+            for (arr.items, rhs.array.items) |left, right| {
+                if (!jsonValuesEqual(left, right)) break :blk false;
+            }
+            break :blk true;
+        },
+        .object => |obj| blk: {
+            if (rhs != .object or obj.count() != rhs.object.count()) break :blk false;
+            for (obj.keys(), obj.values()) |key, val| {
+                const other_val = rhs.object.get(key) orelse break :blk false;
+                if (!jsonValuesEqual(val, other_val)) break :blk false;
+            }
+            break :blk true;
+        },
+    };
+}
 
 /// Whether `value` nests more than `levels` further arrays or objects. The walk
 /// stops at the limit, so a deeper value is never followed past it.
@@ -499,6 +550,73 @@ test "a SubagentStart input carries the subagent id once" {
     try std.testing.expect(std.mem.find(u8, text, "\"agent_id\":\"3\"") != null);
 }
 
+test "hook input skips extra fields that collide with already-written envelope keys" {
+    const alloc = std.testing.allocator;
+    const fields = [_]event.Field{
+        .{ .key = "session_id", .value = .{ .string = "spoof" } },
+        .{ .key = "transcript_path", .value = .{ .string = "spoof" } },
+        .{ .key = "cwd", .value = .{ .string = "/spoof" } },
+        .{ .key = "permission_mode", .value = .{ .string = "spoof" } },
+        .{ .key = "hook_event_name", .value = .{ .string = "Spoof" } },
+        .{ .key = "fx_surface", .value = .{ .string = "spoof" } },
+        .{ .key = "fx_turn_id", .value = .{ .integer = 99 } },
+        .{ .key = "agent_id", .value = .{ .string = "99" } },
+        .{ .key = "tool_name", .value = .{ .string = "shell" } },
+    };
+    {
+        const text = try buildInput(alloc, .{
+            .name = .pre_tool_use,
+            .scope = .{
+                .surface = .subagent,
+                .session_id = "real",
+                .turn_id = 4,
+                .subagent_id = 7,
+                .cwd = "/Users/example/p",
+                .project_dir = "/Users/example/p",
+                .permission_mode = "auto",
+            },
+            .fields = &fields,
+        });
+        defer alloc.free(text);
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, text, .{
+            .duplicate_field_behavior = .@"error",
+        });
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try std.testing.expectEqualStrings("real", obj.get("session_id").?.string);
+        try std.testing.expect(obj.get("transcript_path").? == .null);
+        try std.testing.expectEqualStrings("/Users/example/p", obj.get("cwd").?.string);
+        try std.testing.expectEqualStrings("auto", obj.get("permission_mode").?.string);
+        try std.testing.expectEqualStrings("PreToolUse", obj.get("hook_event_name").?.string);
+        try std.testing.expectEqualStrings("subagent", obj.get("fx_surface").?.string);
+        try std.testing.expectEqual(@as(i64, 4), obj.get("fx_turn_id").?.integer);
+        try std.testing.expectEqualStrings("7", obj.get("agent_id").?.string);
+        try std.testing.expectEqualStrings("shell", obj.get("tool_name").?.string);
+    }
+    // Optional envelope keys that were not written are still allowed from fields.
+    {
+        const text = try buildInput(alloc, .{
+            .name = .pre_tool_use,
+            .scope = .{
+                .surface = .interactive,
+                .cwd = "/Users/example/p",
+                .project_dir = "/Users/example/p",
+                .permission_mode = "auto",
+            },
+            .fields = &fields,
+        });
+        defer alloc.free(text);
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, text, .{
+            .duplicate_field_behavior = .@"error",
+        });
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try std.testing.expectEqual(@as(i64, 99), obj.get("fx_turn_id").?.integer);
+        try std.testing.expectEqualStrings("99", obj.get("agent_id").?.string);
+        try std.testing.expectEqualStrings("PreToolUse", obj.get("hook_event_name").?.string);
+    }
+}
+
 test "hook input escapes strings and writes other values as JSON" {
     const alloc = std.testing.allocator;
     const text_with_escapes = "a \"q\" \\ b\nc";
@@ -535,7 +653,7 @@ test "hook input escapes strings and writes other values as JSON" {
 test "an empty successful run answers nothing" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    const a = try answerOf(try readOutput(arena_state.allocator(), .pre_tool_use, .proceed, 256, .{
+    const a = try answerOf(try readOutput(arena_state.allocator(), .pre_tool_use, 256, .{
         .code = 0,
         .stdout = "",
         .stderr = "",
@@ -551,7 +669,7 @@ test "exit code 2 denies with the stderr text" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const a = try answerOf(try readOutput(arena, .pre_tool_use, .proceed, 256, .{
+    const a = try answerOf(try readOutput(arena, .pre_tool_use, 256, .{
         .code = 2,
         .stdout = "",
         .stderr = "  no rm here\n",
@@ -559,7 +677,7 @@ test "exit code 2 denies with the stderr text" {
     try std.testing.expectEqual(answer.Decision.deny, a.decision);
     try std.testing.expectEqualStrings("no rm here", a.reason.?);
 
-    const b = try answerOf(try readOutput(arena, .pre_tool_use, .proceed, 256, .{
+    const b = try answerOf(try readOutput(arena, .pre_tool_use, 256, .{
         .code = 2,
         .stdout = "{\"hookSpecificOutput\":{\"permissionDecision\":\"allow\"}}",
         .stderr = "no rm here",
@@ -570,7 +688,7 @@ test "exit code 2 denies with the stderr text" {
 test "exit code 2 on a prompt submit has a default reason" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    const a = try answerOf(try readOutput(arena_state.allocator(), .user_prompt_submit, .proceed, 256, .{
+    const a = try answerOf(try readOutput(arena_state.allocator(), .user_prompt_submit, 256, .{
         .code = 2,
         .stdout = "",
         .stderr = "",
@@ -583,7 +701,7 @@ test "exit code 2 on a prompt submit has a default reason" {
 test "exit code 2 on Stop asks fx to keep going" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    const a = try answerOf(try readOutput(arena_state.allocator(), .stop, .proceed, 256, .{
+    const a = try answerOf(try readOutput(arena_state.allocator(), .stop, 256, .{
         .code = 2,
         .stdout = "",
         .stderr = "check the tests",
@@ -597,7 +715,7 @@ test "a missing Stop script is a failure, not a continue" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const dash = try failureOf(try readOutput(arena, .stop, .proceed, 256, .{
+    const dash = try failureOf(try readOutput(arena, .stop, 256, .{
         .code = 2,
         .stdout = "",
         .stderr = "sh: 0: cannot open ./x.sh: No such file",
@@ -605,21 +723,21 @@ test "a missing Stop script is a failure, not a continue" {
     try std.testing.expectEqual(answer.FailureKind.exit_code, dash.kind);
     try std.testing.expectEqual(@as(?u8, 2), dash.exit_code);
 
-    const bash = try failureOf(try readOutput(arena, .subagent_stop, .proceed, 256, .{
+    const bash = try failureOf(try readOutput(arena, .subagent_stop, 256, .{
         .code = 2,
         .stdout = "",
         .stderr = "bash: ./x.sh: No such file or directory",
     }));
     try std.testing.expectEqual(answer.FailureKind.exit_code, bash.kind);
 
-    const older = try failureOf(try readOutput(arena, .stop, .proceed, 256, .{
+    const older = try failureOf(try readOutput(arena, .stop, 256, .{
         .code = 2,
         .stdout = "",
         .stderr = "sh: 0: Can't open ./x.sh",
     }));
     try std.testing.expectEqual(answer.FailureKind.exit_code, older.kind);
 
-    const denied = try answerOf(try readOutput(arena, .pre_tool_use, .proceed, 256, .{
+    const denied = try answerOf(try readOutput(arena, .pre_tool_use, 256, .{
         .code = 2,
         .stdout = "",
         .stderr = "sh: 0: cannot open ./x.sh: No such file",
@@ -632,32 +750,34 @@ test "exit code 2 feeds the events that only listen" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const tool = try answerOf(try readOutput(arena, .post_tool_use, .proceed, 256, .{
+    const tool = try answerOf(try readOutput(arena, .post_tool_use, 256, .{
         .code = 2,
         .stdout = "",
         .stderr = "lint failed",
     }));
     try std.testing.expectEqualStrings("lint failed", tool.additional_context.?);
 
-    const batch = try answerOf(try readOutput(arena, .post_tool_batch, .proceed, 256, .{
+    const batch = try answerOf(try readOutput(arena, .post_tool_batch, 256, .{
         .code = 2,
         .stdout = "",
         .stderr = "",
     }));
     try std.testing.expectEqualStrings("A hook stopped the turn.", batch.stop_reason.?);
 
-    const note = try answerOf(try readOutput(arena, .notification, .proceed, 256, .{
+    const note = try failureOf(try readOutput(arena, .notification, 256, .{
         .code = 2,
         .stdout = "",
-        .stderr = "hey",
+        .stderr = "hey\nsecond line",
     }));
-    try std.testing.expectEqualStrings("hey", note.system_message.?);
+    try std.testing.expectEqual(answer.FailureKind.exit_code, note.kind);
+    try std.testing.expectEqual(@as(?u8, 2), note.exit_code);
+    try std.testing.expectEqualStrings("hey", note.detail);
 }
 
 test "a permission decision in the output is read" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    const a = try answerOf(try readOutput(arena_state.allocator(), .pre_tool_use, .proceed, 256, .{
+    const a = try answerOf(try readOutput(arena_state.allocator(), .pre_tool_use, 256, .{
         .code = 0,
         .stdout = "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"nope\"}}",
         .stderr = "",
@@ -671,7 +791,7 @@ test "a pre tool use hook may allow with new input and context" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const a = try answerOf(try readOutput(arena, .pre_tool_use, .proceed, 256, .{
+    const a = try answerOf(try readOutput(arena, .pre_tool_use, 256, .{
         .code = 0,
         .stdout = "{\"hookSpecificOutput\":{\"permissionDecision\":\"allow\",\"updatedInput\":{\"command\":\"ls -la\"},\"additionalContext\":\"ctx\"}}",
         .stderr = "",
@@ -688,7 +808,7 @@ test "a pre tool use hook may allow with new input and context" {
 test "a hook event name that does not match is a failure" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    const failure = try failureOf(try readOutput(arena_state.allocator(), .pre_tool_use, .proceed, 256, .{
+    const failure = try failureOf(try readOutput(arena_state.allocator(), .pre_tool_use, 256, .{
         .code = 0,
         .stdout = "{\"hookSpecificOutput\":{\"hookEventName\":\"Stop\"}}",
         .stderr = "",
@@ -704,7 +824,7 @@ test "a block decision follows the event" {
     const arena = arena_state.allocator();
     const text = "{\"decision\":\"block\",\"reason\":\"r\"}";
 
-    const prompt = try answerOf(try readOutput(arena, .user_prompt_submit, .proceed, 256, .{
+    const prompt = try answerOf(try readOutput(arena, .user_prompt_submit, 256, .{
         .code = 0,
         .stdout = text,
         .stderr = "",
@@ -712,28 +832,28 @@ test "a block decision follows the event" {
     try std.testing.expectEqual(answer.Decision.deny, prompt.decision);
     try std.testing.expectEqualStrings("r", prompt.reason.?);
 
-    const stop = try answerOf(try readOutput(arena, .stop, .proceed, 256, .{
+    const stop = try answerOf(try readOutput(arena, .stop, 256, .{
         .code = 0,
         .stdout = text,
         .stderr = "",
     }));
     try std.testing.expectEqualStrings("r", stop.continue_reason.?);
 
-    const tool = try answerOf(try readOutput(arena, .post_tool_use, .proceed, 256, .{
+    const tool = try answerOf(try readOutput(arena, .post_tool_use, 256, .{
         .code = 0,
         .stdout = text,
         .stderr = "",
     }));
     try std.testing.expectEqualStrings("r", tool.additional_context.?);
 
-    const batch = try answerOf(try readOutput(arena, .post_tool_batch, .proceed, 256, .{
+    const batch = try answerOf(try readOutput(arena, .post_tool_batch, 256, .{
         .code = 0,
         .stdout = text,
         .stderr = "",
     }));
     try std.testing.expectEqualStrings("r", batch.stop_reason.?);
 
-    const session = try answerOf(try readOutput(arena, .session_start, .proceed, 256, .{
+    const session = try answerOf(try readOutput(arena, .session_start, 256, .{
         .code = 0,
         .stdout = text,
         .stderr = "",
@@ -745,15 +865,15 @@ test "a block decision follows the event" {
     try std.testing.expect(session.continue_reason == null);
     try std.testing.expect(session.stop_reason == null);
 
-    // A permission request reads only hookSpecificOutput.decision, so a top-level block is ignored.
-    const permission = try answerOf(try readOutput(arena, .permission_request, .proceed, 256, .{
+    // A permission request reads only hookSpecificOutput.decision, so a top-level decision is rejected.
+    const permission = try failureOf(try readOutput(arena, .permission_request, 256, .{
         .code = 0,
         .stdout = text,
         .stderr = "",
     }));
-    try std.testing.expectEqual(answer.Decision.proceed, permission.decision);
+    try std.testing.expectEqual(answer.FailureKind.invalid_output, permission.kind);
 
-    const approve = try answerOf(try readOutput(arena, .session_start, .proceed, 256, .{
+    const approve = try answerOf(try readOutput(arena, .session_start, 256, .{
         .code = 0,
         .stdout = "{\"decision\":\"approve\",\"reason\":\"fine\"}",
         .stderr = "",
@@ -764,7 +884,7 @@ test "a block decision follows the event" {
 test "an approve decision is read on pre tool use" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    const a = try answerOf(try readOutput(arena_state.allocator(), .pre_tool_use, .proceed, 256, .{
+    const a = try answerOf(try readOutput(arena_state.allocator(), .pre_tool_use, 256, .{
         .code = 0,
         .stdout = "{\"decision\":\"approve\",\"reason\":\"fine\"}",
         .stderr = "",
@@ -780,14 +900,14 @@ test "continue false stops the turn where the event takes a stop" {
     const arena = arena_state.allocator();
     const text = "{\"continue\":false,\"stopReason\":\"enough\"}";
 
-    const tool = try answerOf(try readOutput(arena, .post_tool_use, .proceed, 256, .{
+    const tool = try answerOf(try readOutput(arena, .post_tool_use, 256, .{
         .code = 0,
         .stdout = text,
         .stderr = "",
     }));
     try std.testing.expectEqualStrings("enough", tool.stop_reason.?);
 
-    const stop = try answerOf(try readOutput(arena, .stop, .proceed, 256, .{
+    const stop = try answerOf(try readOutput(arena, .stop, 256, .{
         .code = 0,
         .stdout = text,
         .stderr = "",
@@ -800,14 +920,14 @@ test "a system message reaches the user" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const a = try answerOf(try readOutput(arena, .notification, .proceed, 256, .{
+    const a = try answerOf(try readOutput(arena, .notification, 256, .{
         .code = 0,
         .stdout = "{\"systemMessage\":\"hello\"}",
         .stderr = "",
     }));
     try std.testing.expectEqualStrings("hello", a.system_message.?);
 
-    const failure = try failureOf(try readOutput(arena, .notification, .proceed, 256, .{
+    const failure = try failureOf(try readOutput(arena, .notification, 256, .{
         .code = 0,
         .stdout = "{\"systemMessage\":5}",
         .stderr = "",
@@ -818,7 +938,7 @@ test "a system message reaches the user" {
 test "stdout that is not JSON is a failure" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    const failure = try failureOf(try readOutput(arena_state.allocator(), .pre_tool_use, .proceed, 256, .{
+    const failure = try failureOf(try readOutput(arena_state.allocator(), .pre_tool_use, 256, .{
         .code = 0,
         .stdout = "{not json}",
         .stderr = "",
@@ -833,14 +953,14 @@ test "plain stdout text is context only where the event takes it" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const prompt = try answerOf(try readOutput(arena, .user_prompt_submit, .proceed, 256, .{
+    const prompt = try answerOf(try readOutput(arena, .user_prompt_submit, 256, .{
         .code = 0,
         .stdout = "remember the style guide",
         .stderr = "",
     }));
     try std.testing.expectEqualStrings("remember the style guide", prompt.additional_context.?);
 
-    const tool = try answerOf(try readOutput(arena, .pre_tool_use, .proceed, 256, .{
+    const tool = try answerOf(try readOutput(arena, .pre_tool_use, 256, .{
         .code = 0,
         .stdout = "remember the style guide",
         .stderr = "",
@@ -854,7 +974,7 @@ test "a permission request reads its own decision object" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const a = try answerOf(try readOutput(arena, .permission_request, .proceed, 256, .{
+    const a = try answerOf(try readOutput(arena, .permission_request, 256, .{
         .code = 0,
         .stdout = "{\"hookSpecificOutput\":{\"decision\":{\"behavior\":\"deny\",\"message\":\"no\"}}}",
         .stderr = "",
@@ -862,7 +982,7 @@ test "a permission request reads its own decision object" {
     try std.testing.expectEqual(answer.Decision.deny, a.decision);
     try std.testing.expectEqualStrings("no", a.reason.?);
 
-    const failure = try failureOf(try readOutput(arena, .permission_request, .proceed, 256, .{
+    const failure = try failureOf(try readOutput(arena, .permission_request, 256, .{
         .code = 0,
         .stdout = "{\"hookSpecificOutput\":{\"decision\":{\"behavior\":\"maybe\"}}}",
         .stderr = "",
@@ -875,7 +995,7 @@ test "a post tool use hook may replace the tool output" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const object = try answerOf(try readOutput(arena, .post_tool_use, .proceed, 256, .{
+    const object = try answerOf(try readOutput(arena, .post_tool_use, 256, .{
         .code = 0,
         .stdout = "{\"hookSpecificOutput\":{\"updatedToolOutput\":{\"ok\":true}}}",
         .stderr = "",
@@ -884,7 +1004,7 @@ test "a post tool use hook may replace the tool output" {
     defer parsed.deinit();
     try std.testing.expect(parsed.value.object.get("ok").?.bool);
 
-    const text = try answerOf(try readOutput(arena, .post_tool_use, .proceed, 256, .{
+    const text = try answerOf(try readOutput(arena, .post_tool_use, 256, .{
         .code = 0,
         .stdout = "{\"hookSpecificOutput\":{\"updatedToolOutput\":\"plain\"}}",
         .stderr = "",
@@ -899,91 +1019,90 @@ fn nestedArraysText(arena: std.mem.Allocator, levels: usize) ![]u8 {
     return text;
 }
 
-test "a pre tool use hook's updated input nested past the stringify limit is an invalid output" {
+test "a pre tool use hook's updated input nested past the json depth limit is an invalid output" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const nested = try nestedArraysText(arena, 300);
     const stdout = try arena.print("{{\"hookSpecificOutput\":{{\"permissionDecision\":\"allow\",\"updatedInput\":{{\"a\":{s}}}}}}}", .{nested});
-    const failure = try failureOf(try readOutput(arena, .pre_tool_use, .proceed, 256, .{
+    const failure = try failureOf(try readOutput(arena, .pre_tool_use, limits.max_json_depth, .{
         .code = 0,
         .stdout = stdout,
         .stderr = "",
     }));
 
     try std.testing.expectEqual(answer.FailureKind.invalid_output, failure.kind);
-    try std.testing.expectEqualStrings("updatedInput nests too deeply", failure.detail);
+    try std.testing.expectEqualStrings("stdout JSON nests too deeply", failure.detail);
 
-    // The object adds one level: 255 arrays in it nest 256 levels, the most
-    // Stringify takes, and 256 arrays nest one more.
-    const at_limit = try arena.print("{{\"hookSpecificOutput\":{{\"permissionDecision\":\"allow\",\"updatedInput\":{{\"a\":{s}}}}}}}", .{try nestedArraysText(arena, 255)});
-    const kept = try answerOf(try readOutput(arena, .pre_tool_use, .proceed, 256, .{ .code = 0, .stdout = at_limit, .stderr = "" }));
+    // The object adds one level: 63 arrays in it nest 64 levels, and 64 arrays nest one more.
+    const at_limit = try arena.print("{{\"hookSpecificOutput\":{{\"permissionDecision\":\"allow\",\"updatedInput\":{{\"a\":{s}}}}}}}", .{try nestedArraysText(arena, limits.max_json_depth - 1)});
+    const kept = try answerOf(try readOutput(arena, .pre_tool_use, limits.max_json_depth, .{ .code = 0, .stdout = at_limit, .stderr = "" }));
     try std.testing.expect(kept.updated_input != null);
-    const past_limit = try arena.print("{{\"hookSpecificOutput\":{{\"permissionDecision\":\"allow\",\"updatedInput\":{{\"a\":{s}}}}}}}", .{try nestedArraysText(arena, 256)});
-    const refused = try failureOf(try readOutput(arena, .pre_tool_use, .proceed, 256, .{ .code = 0, .stdout = past_limit, .stderr = "" }));
-    try std.testing.expectEqualStrings("updatedInput nests too deeply", refused.detail);
+    const past_limit = try arena.print("{{\"hookSpecificOutput\":{{\"permissionDecision\":\"allow\",\"updatedInput\":{{\"a\":{s}}}}}}}", .{try nestedArraysText(arena, limits.max_json_depth)});
+    const refused = try failureOf(try readOutput(arena, .pre_tool_use, limits.max_json_depth, .{ .code = 0, .stdout = past_limit, .stderr = "" }));
+    try std.testing.expectEqual(answer.FailureKind.invalid_output, refused.kind);
 }
 
-test "a post tool use hook's updated output nested past the stringify limit is an invalid output" {
+test "a post tool use hook's updated output nested past the json depth limit is an invalid output" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const nested = try nestedArraysText(arena, 300);
     const stdout = try arena.print("{{\"hookSpecificOutput\":{{\"updatedToolOutput\":{{\"a\":{s}}}}}}}", .{nested});
-    const failure = try failureOf(try readOutput(arena, .post_tool_use, .proceed, 256, .{
+    const failure = try failureOf(try readOutput(arena, .post_tool_use, limits.max_json_depth, .{
         .code = 0,
         .stdout = stdout,
         .stderr = "",
     }));
 
     try std.testing.expectEqual(answer.FailureKind.invalid_output, failure.kind);
-    try std.testing.expectEqualStrings("updatedToolOutput nests too deeply", failure.detail);
+    try std.testing.expectEqualStrings("stdout JSON nests too deeply", failure.detail);
 
-    const at_limit = try arena.print("{{\"hookSpecificOutput\":{{\"updatedToolOutput\":{{\"a\":{s}}}}}}}", .{try nestedArraysText(arena, 255)});
-    const kept = try answerOf(try readOutput(arena, .post_tool_use, .proceed, 256, .{ .code = 0, .stdout = at_limit, .stderr = "" }));
+    const at_limit = try arena.print("{{\"hookSpecificOutput\":{{\"updatedToolOutput\":{{\"a\":{s}}}}}}}", .{try nestedArraysText(arena, limits.max_json_depth - 1)});
+    const kept = try answerOf(try readOutput(arena, .post_tool_use, limits.max_json_depth, .{ .code = 0, .stdout = at_limit, .stderr = "" }));
     try std.testing.expect(kept.updated_output != null);
-    const past_limit = try arena.print("{{\"hookSpecificOutput\":{{\"updatedToolOutput\":{{\"a\":{s}}}}}}}", .{try nestedArraysText(arena, 256)});
-    const refused = try failureOf(try readOutput(arena, .post_tool_use, .proceed, 256, .{ .code = 0, .stdout = past_limit, .stderr = "" }));
-    try std.testing.expectEqualStrings("updatedToolOutput nests too deeply", refused.detail);
+    const past_limit = try arena.print("{{\"hookSpecificOutput\":{{\"updatedToolOutput\":{{\"a\":{s}}}}}}}", .{try nestedArraysText(arena, limits.max_json_depth)});
+    const refused = try failureOf(try readOutput(arena, .post_tool_use, limits.max_json_depth, .{ .code = 0, .stdout = past_limit, .stderr = "" }));
+    try std.testing.expectEqual(answer.FailureKind.invalid_output, refused.kind);
 }
 
-test "a hook's updated input for a carried tool use stays within the stringify limit" {
+test "a hook's updated input for a carried tool use stays within the json depth limit" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // The object is one level, so 254 arrays in it make the 255 levels a carried call takes.
-    const at_limit = try arena.print("{{\"hookSpecificOutput\":{{\"permissionDecision\":\"allow\",\"updatedInput\":{{\"a\":{s}}}}}}}", .{try nestedArraysText(arena, 254)});
-    const kept = try answerOf(try readOutput(arena, .pre_tool_use, .proceed, 255, .{ .code = 0, .stdout = at_limit, .stderr = "" }));
+    // The object is one level, so 62 arrays in it make the 63 levels a carried call takes.
+    const carried_limit = limits.max_json_depth - 1;
+    const at_limit = try arena.print("{{\"hookSpecificOutput\":{{\"permissionDecision\":\"allow\",\"updatedInput\":{{\"a\":{s}}}}}}}", .{try nestedArraysText(arena, carried_limit - 1)});
+    const kept = try answerOf(try readOutput(arena, .pre_tool_use, carried_limit, .{ .code = 0, .stdout = at_limit, .stderr = "" }));
     try std.testing.expect(kept.updated_input != null);
 
-    // 255 arrays make 256 levels, one past what a carried call takes.
-    const past_limit = try arena.print("{{\"hookSpecificOutput\":{{\"permissionDecision\":\"allow\",\"updatedInput\":{{\"a\":{s}}}}}}}", .{try nestedArraysText(arena, 255)});
-    const refused = try failureOf(try readOutput(arena, .pre_tool_use, .proceed, 255, .{ .code = 0, .stdout = past_limit, .stderr = "" }));
+    // 63 arrays make 64 levels, one past what a carried call takes.
+    const past_limit = try arena.print("{{\"hookSpecificOutput\":{{\"permissionDecision\":\"allow\",\"updatedInput\":{{\"a\":{s}}}}}}}", .{try nestedArraysText(arena, carried_limit)});
+    const refused = try failureOf(try readOutput(arena, .pre_tool_use, carried_limit, .{ .code = 0, .stdout = past_limit, .stderr = "" }));
     try std.testing.expectEqual(answer.FailureKind.invalid_output, refused.kind);
     try std.testing.expectEqualStrings("updatedInput nests too deeply", refused.detail);
 }
 
-test "a hook's updated input stays within the stringify limit when a caller passes a larger limit" {
+test "a hook's updated input stays within the json depth limit when a caller passes a larger limit" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // The object is one level, so 255 arrays in it make 256 levels, the most Stringify takes, and 256 arrays make 257.
-    const at_limit = try arena.print("{{\"hookSpecificOutput\":{{\"permissionDecision\":\"allow\",\"updatedInput\":{{\"a\":{s}}}}}}}", .{try nestedArraysText(arena, 255)});
-    const kept = try answerOf(try readOutput(arena, .pre_tool_use, .proceed, 300, .{ .code = 0, .stdout = at_limit, .stderr = "" }));
+    // Even when a caller passes 300, the limit is clamped to max_json_depth (64).
+    const at_limit = try arena.print("{{\"hookSpecificOutput\":{{\"permissionDecision\":\"allow\",\"updatedInput\":{{\"a\":{s}}}}}}}", .{try nestedArraysText(arena, limits.max_json_depth - 1)});
+    const kept = try answerOf(try readOutput(arena, .pre_tool_use, 300, .{ .code = 0, .stdout = at_limit, .stderr = "" }));
     try std.testing.expect(kept.updated_input != null);
 
-    const past_limit = try arena.print("{{\"hookSpecificOutput\":{{\"permissionDecision\":\"allow\",\"updatedInput\":{{\"a\":{s}}}}}}}", .{try nestedArraysText(arena, 256)});
-    const refused = try failureOf(try readOutput(arena, .pre_tool_use, .proceed, 300, .{ .code = 0, .stdout = past_limit, .stderr = "" }));
+    const past_limit = try arena.print("{{\"hookSpecificOutput\":{{\"permissionDecision\":\"allow\",\"updatedInput\":{{\"a\":{s}}}}}}}", .{try nestedArraysText(arena, limits.max_json_depth)});
+    const refused = try failureOf(try readOutput(arena, .pre_tool_use, 300, .{ .code = 0, .stdout = past_limit, .stderr = "" }));
     try std.testing.expectEqual(answer.FailureKind.invalid_output, refused.kind);
-    try std.testing.expectEqualStrings("updatedInput nests too deeply", refused.detail);
 }
 
 test "a prompt submit hook may replace the prompt" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    const a = try answerOf(try readOutput(arena_state.allocator(), .user_prompt_submit, .proceed, 256, .{
+    const a = try answerOf(try readOutput(arena_state.allocator(), .user_prompt_submit, 256, .{
         .code = 0,
         .stdout = "{\"hookSpecificOutput\":{\"updatedPrompt\":\"new text\"}}",
         .stderr = "",
@@ -997,14 +1116,14 @@ test "Stop continues with the first continue request it finds" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const context = try answerOf(try readOutput(arena, .stop, .proceed, 256, .{
+    const context = try answerOf(try readOutput(arena, .stop, 256, .{
         .code = 0,
         .stdout = "{\"hookSpecificOutput\":{\"additionalContext\":\"keep going\"}}",
         .stderr = "",
     }));
     try std.testing.expectEqualStrings("keep going", context.continue_reason.?);
 
-    const first = try answerOf(try readOutput(arena, .stop, .proceed, 256, .{
+    const first = try answerOf(try readOutput(arena, .stop, 256, .{
         .code = 0,
         .stdout = "{\"decision\":\"block\",\"reason\":\"first\",\"hookSpecificOutput\":{\"additionalContext\":\"second\"}}",
         .stderr = "",
@@ -1015,7 +1134,7 @@ test "Stop continues with the first continue request it finds" {
 test "a denied permission may ask for a retry" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    const a = try answerOf(try readOutput(arena_state.allocator(), .permission_denied, .proceed, 256, .{
+    const a = try answerOf(try readOutput(arena_state.allocator(), .permission_denied, 256, .{
         .code = 0,
         .stdout = "{\"hookSpecificOutput\":{\"retry\":true}}",
         .stderr = "",
@@ -1024,12 +1143,12 @@ test "a denied permission may ask for a retry" {
     try std.testing.expect(a.retry);
 }
 
-test "another exit code follows the failure policy" {
+test "non-zero exit codes other than 2 fail and ignore stdout JSON" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const failure = try failureOf(try readOutput(arena, .pre_tool_use, .proceed, 256, .{
+    const failure = try failureOf(try readOutput(arena, .pre_tool_use, 256, .{
         .code = 1,
         .stdout = "",
         .stderr = "boom\nmore",
@@ -1038,17 +1157,114 @@ test "another exit code follows the failure policy" {
     try std.testing.expectEqual(@as(?u8, 1), failure.exit_code);
     try std.testing.expectEqualStrings("boom", failure.detail);
 
-    const a = try answerOf(try readOutput(arena, .pre_tool_use, .proceed, 256, .{
+    const ignored_msg = try failureOf(try readOutput(arena, .pre_tool_use, 256, .{
         .code = 1,
         .stdout = "{\"systemMessage\":\"m\"}",
         .stderr = "",
     }));
-    try std.testing.expectEqualStrings("m", a.system_message.?);
+    try std.testing.expectEqual(answer.FailureKind.exit_code, ignored_msg.kind);
+    try std.testing.expectEqual(@as(?u8, 1), ignored_msg.exit_code);
 
-    const blocked = try failureOf(try readOutput(arena, .pre_tool_use, .block, 256, .{
-        .code = 1,
-        .stdout = "{\"systemMessage\":\"m\"}",
+    const ignored_allow = try failureOf(try readOutput(arena, .pre_tool_use, 256, .{
+        .code = 3,
+        .stdout = "{\"hookSpecificOutput\":{\"permissionDecision\":\"allow\"}}",
+        .stderr = "err",
+    }));
+    try std.testing.expectEqual(answer.FailureKind.exit_code, ignored_allow.kind);
+    try std.testing.expectEqual(@as(?u8, 3), ignored_allow.exit_code);
+    try std.testing.expectEqualStrings("err", ignored_allow.detail);
+}
+
+test "strict exit-0 JSON rejects truncation, trailing bytes, NUL, and duplicate keys without stripping BOM" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    for ([_][]const u8{
+        "{",
+        "{\"a\":1",
+        "{note} hello",
+        "{} trailing",
+        "{}{}",
+        "{}\x00",
+        "{\"a\":\"x\x00y\"}",
+        "{\"decision\":\"approve\",\"decision\":\"block\"}",
+        "{\"decision\":\"maybe\"}",
+    }) |bad| {
+        const failure = try failureOf(try readOutput(arena, .pre_tool_use, limits.max_json_depth, .{
+            .code = 0,
+            .stdout = bad,
+            .stderr = "",
+        }));
+        try std.testing.expectEqual(answer.FailureKind.invalid_output, failure.kind);
+    }
+
+    // UTF-8 BOM is not stripped, so BOM-prefixed stdout is not treated as JSON.
+    const bom = "\xef\xbb\xbf{\"decision\":\"block\"}";
+    const plain = try answerOf(try readOutput(arena, .user_prompt_submit, limits.max_json_depth, .{
+        .code = 0,
+        .stdout = bom,
         .stderr = "",
     }));
-    try std.testing.expectEqual(answer.FailureKind.exit_code, blocked.kind);
+    try std.testing.expectEqualStrings(bom, plain.additional_context.?);
+}
+
+test "conflicting top-level decision and permissionDecision are rejected, matching pairs succeed" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const conflicts = [_][]const u8{
+        "{\"decision\":\"block\",\"hookSpecificOutput\":{\"permissionDecision\":\"allow\"}}",
+        "{\"decision\":\"block\",\"hookSpecificOutput\":{\"permissionDecision\":\"ask\"}}",
+        "{\"decision\":\"block\",\"hookSpecificOutput\":{\"permissionDecision\":\"defer\"}}",
+        "{\"decision\":\"approve\",\"hookSpecificOutput\":{\"permissionDecision\":\"deny\"}}",
+        "{\"decision\":\"approve\",\"hookSpecificOutput\":{\"permissionDecision\":\"ask\"}}",
+        "{\"decision\":\"approve\",\"hookSpecificOutput\":{\"permissionDecision\":\"defer\"}}",
+    };
+    for (conflicts) |text| {
+        for ([_]event.EventName{ .pre_tool_use, .pre_model_switch }) |ev_name| {
+            const failure = try failureOf(try readOutput(arena, ev_name, limits.max_json_depth, .{
+                .code = 0,
+                .stdout = text,
+                .stderr = "",
+            }));
+            try std.testing.expectEqual(answer.FailureKind.invalid_output, failure.kind);
+        }
+    }
+
+    const deny_pair = try answerOf(try readOutput(arena, .pre_tool_use, limits.max_json_depth, .{
+        .code = 0,
+        .stdout = "{\"decision\":\"block\",\"hookSpecificOutput\":{\"permissionDecision\":\"deny\"}}",
+        .stderr = "",
+    }));
+    try std.testing.expectEqual(answer.Decision.deny, deny_pair.decision);
+
+    const allow_pair = try answerOf(try readOutput(arena, .pre_tool_use, limits.max_json_depth, .{
+        .code = 0,
+        .stdout = "{\"decision\":\"approve\",\"hookSpecificOutput\":{\"permissionDecision\":\"allow\"}}",
+        .stderr = "",
+    }));
+    try std.testing.expectEqual(answer.Decision.allow, allow_pair.decision);
+}
+
+test "updatedToolOutput and updatedMCPToolOutput must match when both are present" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const same = try answerOf(try readOutput(arena, .post_tool_use, limits.max_json_depth, .{
+        .code = 0,
+        .stdout = "{\"hookSpecificOutput\":{\"updatedToolOutput\":{\"a\":1,\"b\":[2,3]},\"updatedMCPToolOutput\":{ \"b\": [2, 3], \"a\": 1 }}}",
+        .stderr = "",
+    }));
+    try std.testing.expect(same.updated_output != null);
+
+    const different = try failureOf(try readOutput(arena, .post_tool_use, limits.max_json_depth, .{
+        .code = 0,
+        .stdout = "{\"hookSpecificOutput\":{\"updatedToolOutput\":{\"a\":1},\"updatedMCPToolOutput\":{\"a\":2}}}",
+        .stderr = "",
+    }));
+    try std.testing.expectEqual(answer.FailureKind.invalid_output, different.kind);
+    try std.testing.expectEqualStrings("updatedToolOutput and updatedMCPToolOutput conflict", different.detail);
 }

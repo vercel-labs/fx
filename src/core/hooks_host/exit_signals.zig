@@ -1,8 +1,7 @@
 //! Stops every child a signal stops, the hook process groups among them,
-//! when a CLI surface ends by a signal (R3.9). The handler calls only
-//! async-signal-safe functions: `killLive`, which loads atomics and calls
-//! `kill(2)`, then `sigaction(2)` and `raise(3)`. It allocates nothing, takes
-//! no lock, and writes no trace.
+//! when a CLI surface ends by a signal (R3.9). The handler delegates to
+//! `process_group.stopAndEndBySignal`, which calls only async-signal-safe
+//! operations, allocates nothing, takes no lock, and writes no trace.
 
 const std = @import("std");
 const process_group = @import("../shared/process_group.zig");
@@ -27,14 +26,7 @@ fn slotOf(sig: std.posix.SIG) usize {
 /// its default on to its group itself, but this handler replaces the default, so it stops those groups too,
 /// as the TUI's abnormal-exit handler does. `fx ask`'s closer ends with it after its save (`closer.zig`).
 pub fn exitBySignal(sig: std.posix.SIG) callconv(.c) void {
-    process_group.killLive();
-    const default_action: std.posix.Sigaction = .{
-        .handler = .{ .handler = std.posix.SIG.DFL },
-        .mask = std.posix.sigemptyset(),
-        .flags = 0,
-    };
-    std.posix.sigaction(sig, &default_action, null);
-    _ = std.c.raise(sig);
+    process_group.stopAndEndBySignal(sig);
 }
 
 /// Installs `exitBySignal` for each signal in `signals`, and keeps the previous dispositions. A signal that starts

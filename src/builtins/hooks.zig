@@ -5,7 +5,7 @@
 //! the Core hook harness.
 
 const std = @import("std");
-const hooks = @import("../core/hooks/hooks.zig");
+const runtime_lifecycle = @import("../core/agent/runtime/lifecycle.zig");
 const herdr = @import("hooks/herdr.zig");
 
 pub const notifications = @import("hooks/notifications.zig");
@@ -48,7 +48,7 @@ pub fn Runtime(comptime App: type) type {
             app.herdr.reportStateIfChanged(report.state, report.status);
         }
 
-        fn attentionStatus(kind: hooks.AttentionKind) []const u8 {
+        fn attentionStatus(kind: runtime_lifecycle.AttentionKind) []const u8 {
             return switch (kind) {
                 .permission => "permission",
                 .question => "question",
@@ -105,7 +105,7 @@ const TestBusiest = enum { needs_approval, has_question, needs_you, working, idl
 test "an app that knows its busiest agent reports the pane state only on a change" {
     const TestApp = struct {
         alloc: std.mem.Allocator,
-        lifecycle_runtime: hooks.Runtime,
+        lifecycle_view: runtime_lifecycle.RuntimeView = runtime_lifecycle.RuntimeView.empty(),
         herdr: RecordingClient = .{},
         busiest: TestBusiest = .idle,
 
@@ -121,12 +121,10 @@ test "an app that knows its busiest agent reports the pane state only on a chang
 
     var app = TestApp{
         .alloc = std.testing.allocator,
-        .lifecycle_runtime = hooks.Runtime.init(std.testing.allocator),
     };
-    defer app.lifecycle_runtime.deinit();
 
     try Provider.configure(&app, null);
-    const view = app.lifecycle_runtime.freeze();
+    const view = app.lifecycle_view;
     // One agent's turn ending says nothing about the others, so no
     // lifecycle hook reports.
     try std.testing.expect(!view.hasPostTurnEnd());
@@ -157,7 +155,6 @@ test "an app that knows its busiest agent reports the pane state only on a chang
 test "a turn that went on and ended between two passes reports working before idle" {
     const TestApp = struct {
         alloc: std.mem.Allocator,
-        lifecycle_runtime: hooks.Runtime,
         herdr: RecordingClient = .{},
         busiest: TestBusiest = .idle,
         began_work: bool = false,
@@ -175,9 +172,7 @@ test "a turn that went on and ended between two passes reports working before id
 
     var app = TestApp{
         .alloc = std.testing.allocator,
-        .lifecycle_runtime = hooks.Runtime.init(std.testing.allocator),
     };
-    defer app.lifecycle_runtime.deinit();
     try Provider.configure(&app, null);
 
     // A question waits; the user answers it, and the turn ends before the
@@ -206,18 +201,16 @@ test "a turn that went on and ended between two passes reports working before id
 test "disabled built-in Herdr provider registers no lifecycle hooks" {
     const TestApp = struct {
         alloc: std.mem.Allocator,
-        lifecycle_runtime: hooks.Runtime,
+        lifecycle_view: runtime_lifecycle.RuntimeView = runtime_lifecycle.RuntimeView.empty(),
         herdr: RecordingClient = .{ .enable_on_init = false },
     };
 
     var app = TestApp{
         .alloc = std.testing.allocator,
-        .lifecycle_runtime = hooks.Runtime.init(std.testing.allocator),
     };
-    defer app.lifecycle_runtime.deinit();
 
     try Runtime(TestApp).configure(&app, "session-42");
-    const view = app.lifecycle_runtime.freeze();
+    const view = app.lifecycle_view;
     try std.testing.expect(app.herdr.initialized);
     try std.testing.expect(!app.herdr.announced);
     try std.testing.expect(app.herdr.session_id == null);

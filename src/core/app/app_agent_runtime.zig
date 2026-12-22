@@ -28,7 +28,6 @@ const auth_runtime = @import("../auth/auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
 const oauth_transport = @import("../auth/oauth_transport.zig");
 const change_tracker = @import("../workspace/change_tracker.zig");
-const hooks = @import("../hooks/hooks.zig");
 const io_mod = @import("../shared/io.zig");
 const cond_wait = @import("../shared/cond_wait.zig");
 const settings_catalog = @import("../config/settings_catalog.zig");
@@ -97,7 +96,7 @@ const ToolPermissionDecision = types.ToolPermissionDecision;
 /// applies the change now. A refusal arrives when the check finishes (`finishGatedSetting`). An App without a hook gate
 /// never asks. The gate copies the change, so its strings may go away once this returns.
 pub fn holdConfigChange(app: anytype, agent: anytype, change: setting_change.SettingChange) !bool {
-    if (comptime !experiment_build.included or !@hasField(@TypeOf(app.*), "hook_gate")) return false;
+    if (comptime !experiment_build.native or host_target.is_wasm or !@hasField(@TypeOf(app.*), "hook_gate")) return false;
     const lifecycle = Runtime(@TypeOf(app.*)).lifecycleContext(app, agent);
     const session_id = app_session_runtime.Runtime(@TypeOf(app.*)).activeSessionId(agent);
     const started = app.hook_gate.begin(lifecycle, .{ .setting = change }, @intFromPtr(agent), session_id) catch |err| {
@@ -116,7 +115,7 @@ pub fn holdConfigChange(app: anytype, agent: anytype, change: setting_change.Set
 /// `holdConfigChange` for the screen agent, which the settings, statusline, sound, and history commands act on. The guard
 /// comes first, so an App without a hook gate never reaches `screenAgentOf`.
 pub fn holdScreenConfigChange(app: anytype, change: setting_change.SettingChange) !bool {
-    if (comptime !experiment_build.included or !@hasField(@TypeOf(app.*), "hook_gate")) return false;
+    if (comptime !experiment_build.native or host_target.is_wasm or !@hasField(@TypeOf(app.*), "hook_gate")) return false;
     return holdConfigChange(app, agents.screenAgentOf(app), change);
 }
 
@@ -1169,10 +1168,10 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasField(App, "lifecycle_view")) {
                 if (app.lifecycle_view.hasPreToolUse()) return true;
             }
-            if (comptime !host_target.is_wasm and @hasField(App, "user_hooks")) {
+            if (comptime experiment_build.native and !host_target.is_wasm and @hasField(App, "user_hooks")) {
                 // A missing native runtime means setup failed, not that hooks are off.
                 const rt = userHooks(app) orelse return true;
-                return rt.enabled or rt.wants(.pre_tool_use, "monitor", true);
+                return rt.isEnabled();
             }
             return false;
         }
@@ -1993,7 +1992,7 @@ pub fn Runtime(comptime App: type) type {
             const root_mode = app_permission_runtime.Runtime(App).livePermissionSnapshot(app, agent).mode;
             var user_hooks = runtime_user_hooks.TurnHooks.init(lifecycleContext(app, agent), &deps, job.turn_id, &agent.worker.worker_cancel_requested, root_mode);
             // The manual compaction runs outside a turn, so it reads the hook files itself (no turn's refresh ran yet).
-            if (comptime experiment_build.included and !host_target.is_wasm) {
+            if (comptime experiment_build.native and !host_target.is_wasm) {
                 if (user_hooks.runtime) |rt| rt.refresh();
             }
             const pre_compact = user_hooks.preCompact(arena, "manual");
@@ -2086,7 +2085,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// The app's hooks runtime, or null when this build or host has none.
         fn userHooks(app: *App) ?*runtime_lifecycle.UserHooksRuntime {
-            if (comptime !experiment_build.included or host_target.is_wasm) {
+            if (comptime !experiment_build.native or host_target.is_wasm) {
                 return null;
             } else if (comptime @hasField(App, "user_hooks")) {
                 return if (app.user_hooks) |*rt| rt else null;
@@ -2917,20 +2916,15 @@ const FakeApp = struct {
         .provider = test_builtin_gateway.default_web_search_provider,
     }),
     web_search_models_path: []const u8 = "/models",
-    lifecycle_runtime: hooks.Runtime,
-    lifecycle_view: hooks.RuntimeView,
+    lifecycle_view: runtime_lifecycle.RuntimeView = runtime_lifecycle.RuntimeView.empty(),
     tool_registry: tool_dispatch.Registry = test_tool_registry,
     context_registry: context_contract.Registry = test_context_registry,
     /// Holds what a test's tool contexts copy, until the app ends.
     context_arena: std.heap.ArenaAllocator,
 
     fn init(alloc: Allocator) !FakeApp {
-        var lifecycle_runtime = hooks.Runtime.init(alloc);
-        const lifecycle_view = lifecycle_runtime.freeze();
         var app = FakeApp{
             .alloc = alloc,
-            .lifecycle_runtime = lifecycle_runtime,
-            .lifecycle_view = lifecycle_view,
             .main_agent = .{ .context_snapshot = try makeTestContextSnapshot(alloc, "test.default_context", "project context") },
             .context_arena = std.heap.ArenaAllocator.init(alloc),
         };
@@ -3023,7 +3017,6 @@ const FakeApp = struct {
         self.web_search_runtime.deinit();
         self.agent().session.deinit(self.alloc);
         self.agent().change_tracker.deinit(self.alloc);
-        self.lifecycle_runtime.deinit();
         self.context_arena.deinit();
     }
 
@@ -5947,20 +5940,13 @@ test "monitor readmission app adapter restarts without a rule, an agent, or a re
 
     // 5. Active PreToolUse hooks are never bypassed: even exact approval or yolo mode holds.
     const PreHook = struct {
-        fn run(_: *anyopaque, _: hooks.PreToolUseInput) hooks.HandlerError!hooks.PreToolUseAction {
+        fn run(_: ?*anyopaque, _: runtime_lifecycle.PreToolUseInput) runtime_lifecycle.HandlerError!runtime_lifecycle.PreToolUseAction {
             return .continue_;
         }
     };
-    var hook_ctx: u8 = 0;
-    var hooked_runtime = hooks.Runtime.init(alloc);
-    defer hooked_runtime.deinit();
-    try hooked_runtime.registerPreToolUse(.{
-        .name = "guard",
-        .ctx = @ptrCast(&hook_ctx),
-        .run = PreHook.run,
-    });
     const saved_view = app.lifecycle_view;
-    app.lifecycle_view = hooked_runtime.freeze();
+    app.lifecycle_view.test_pre_tool_use = PreHook.run;
+    app.lifecycle_view.test_pre_tool_use_ctx = null;
     defer app.lifecycle_view = saved_view;
 
     const hook_held = try Runtime(FakeApp).monitorStartReadmissionOutcome(&app, app.agent(), arena, sched_5m, null);

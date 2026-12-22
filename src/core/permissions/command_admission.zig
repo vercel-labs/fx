@@ -172,10 +172,16 @@ pub const HumanApprovalProvenance = struct {
 
 pub const no_human_approval: HumanApprovalProvenance = .{ .kind = .none, .shell_epoch = 0 };
 
+/// Whether a permission prompt was answered by a person or by a user hook.
+pub const ApprovalSource = enum { none, human, hook };
+
 pub const PermissionOutcome = struct {
     decision: types.ToolPermissionDecision = .policy_denied,
     execution_authority: ?ToolExecutionAuthority = null,
     human_approval: HumanApprovalProvenance = no_human_approval,
+    approval_source: ApprovalSource = .none,
+    /// Shell approval epoch under which a hook approved this call once.
+    hook_approved_shell_epoch: ?u64 = null,
     denial_reason: ?types.ToolPermissionDenialReason = null,
     requirement: ?PermissionRequirement = null,
     tool_failure: ?[]const u8 = null,

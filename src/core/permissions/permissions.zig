@@ -476,6 +476,25 @@ fn controlRootPlace(alloc: std.mem.Allocator, target: []const u8) !ControlRootPl
     return .outside;
 }
 
+/// Whether `written` or `resolved` names the hooks trust file, lies inside (or
+/// cannot be checked against) `--control-dir`, or classifies as a control file
+/// (`control_file_targets.classify != .none`). All underlying checks fail closed
+/// on non-OOM filesystem errors (returning `.unchecked` / `true`).
+pub fn isProtectedTrustOrControlPath(
+    alloc: std.mem.Allocator,
+    workspace_root: []const u8,
+    written: ?[]const u8,
+    resolved: []const u8,
+) std.mem.Allocator.Error!bool {
+    if (written) |path| {
+        if (try namesHooksTrustFile(alloc, path)) return true;
+        if (try controlRootPlace(alloc, path) != .outside) return true;
+    }
+    if (try namesHooksTrustFile(alloc, resolved)) return true;
+    if (try controlRootPlace(alloc, resolved) != .outside) return true;
+    return (try control_file_targets.classify(alloc, workspace_root, written, resolved)) != .none;
+}
+
 /// The kind of control file that needs more from the person, of two spellings of one target.
 fn stricterControlFile(a: file_mutation_contract.ControlFile, b: file_mutation_contract.ControlFile) file_mutation_contract.ControlFile {
     const rank = struct {

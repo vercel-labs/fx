@@ -1,7 +1,9 @@
 //! The one step that trusts a folder's hooks: what it would turn on (`review`), recording exactly that (`apply`), and
-//! taking a folder's trust back (`untrust`). `fx hook trust` and the TUI's `/trust` both call it, so the two record the
-//! same thing (R1.4). The step lists every hook it turns on, and `apply` refuses when a listed file's hooks changed in
-//! between, so the person trusts only what they were shown.
+//! taking a folder's trust back (`untrust`). `fx hook trust` and `fx hook untrust` (and TUI `/hook trust` and
+//! `/hook untrust`) are one-step, non-interactive, and hooks-only; they never modify `.mcp.json` server approval.
+//! TUI `/trust` runs a two-step review and confirm flow (`/trust` then `/trust yes`) that can also approve `.mcp.json`
+//! servers. Both share this module for hook trust (R1.4). `apply` refuses when any listed file's hooks changed after
+//! `review`, so the person trusts only what they were shown.
 
 const std = @import("std");
 const collections = @import("../shared/collections.zig");
@@ -16,6 +18,22 @@ const debug_trace = @import("../shared/debug_trace.zig");
 /// How long the step waits for another fx process to release the trust file. Past it, the step says the file is busy
 /// and changes nothing.
 pub const trust_lock_wait_ms: u32 = 3000;
+const trace_mask_bytes: usize = 256;
+
+/// Outcome of `apply` or `untrust`.
+pub const ApplyResult = struct {
+    saved: bool = false,
+    upgraded_v1: bool = false,
+    backup_written: bool = false,
+};
+
+/// User-facing warning printed after upgrading a version 1 trust file to version 2.
+pub fn v1UpgradeWarning(backed_up_v1: bool) []const u8 {
+    return if (backed_up_v1)
+        "warning: upgraded hooks trust file from v1 to v2 (backup saved to hooks-trust.json.v1.bak). Other-workspace v1 approvals and prior disabled entries were cleared; re-apply any `fx hook disable` rules you still need."
+    else
+        "warning: upgraded hooks trust file from v1 to v2 (existing hooks-trust.json.v1.bak kept). Other-workspace v1 approvals and prior disabled entries were cleared; re-apply any `fx hook disable` rules you still need.";
+}
 
 /// One hook as the step lists it. Strings are owned by the review's arena.
 pub const ListedHook = struct {
@@ -46,6 +64,10 @@ pub const Review = struct {
     refusal: ?trust.FolderRefusal = null,
     /// Set when the trust file was refused. Then the step records nothing until the person fixes it.
     trust_refused: bool = false,
+    /// Set when the trust file uses a schema version newer than `trust.current_version`.
+    trust_newer_version: bool = false,
+    /// Set when the trust file uses schema version 1 and awaits upgrade to version 2.
+    trust_v1_migrating: bool = false,
 
     pub fn deinit(self: *Review) void {
         self.arena.deinit();
@@ -83,7 +105,9 @@ pub fn review(gpa: std.mem.Allocator, paths: loader.Paths) std.mem.Allocator.Err
     var snapshot = try loader.load(gpa, paths);
     defer snapshot.deinit(gpa);
     result.trust_refused = snapshot.trust_refused;
-    result.refusal = try trust.resolvedFolderRefusal(arena, paths.workspace_root);
+    result.trust_newer_version = snapshot.trust_newer_version;
+    result.trust_v1_migrating = snapshot.trust_v1_migrating;
+    result.refusal = try trust.resolvedFolderRefusalInHome(arena, paths.home, paths.workspace_root);
     if (result.trust_refused or result.refusal != null) return result;
 
     var files: collections.List(ListedFile) = .empty;
@@ -128,14 +152,21 @@ pub const ApplyError = std.mem.Allocator.Error || error{
     TrustFileBusy,
     /// A listed file's hooks are not what the review listed any more.
     HooksChanged,
+    /// The trust file uses a newer schema version than this build writes; it was left untouched.
+    TrustFileNewerVersion,
+    /// A trust-file list reached `trust.max_entries`; run `fx hook untrust` in old folders first.
+    TrustFileTooManyEntries,
+    /// The encoded trust file exceeds the 1 MiB limit; run `fx hook untrust` in old folders first.
+    TrustFileTooLarge,
     /// The trust file could not be locked or saved; the trace names why.
     TrustFileNotSaved,
 };
 
 /// Records what `listed` lists: the folder, when it must be, and each listed source with the hash it was listed with.
 /// Each file is read again first, under the trust file's lock, and a file whose hooks changed since the review refuses
-/// the whole step (`tests/tla/hooks/FolderTrust.tla` NoHookFromChangedFile). Returns whether the trust file changed.
-pub fn apply(gpa: std.mem.Allocator, home: []const u8, listed: *const Review) ApplyError!bool {
+/// the whole step (`tests/tla/hooks/FolderTrust.tla` NoHookFromChangedFile). Returns whether the trust file changed
+/// (including upgrading an on-disk version 1 trust file to version 2) and whether a `.v1.bak` backup was written.
+pub fn apply(gpa: std.mem.Allocator, home: []const u8, listed: *const Review) ApplyError!ApplyResult {
     if (listed.refusal != null or listed.trust_refused) return error.TrustRefused;
     const trust_file = try trust.path(gpa, home);
     defer gpa.free(trust_file);
@@ -143,6 +174,8 @@ pub fn apply(gpa: std.mem.Allocator, home: []const u8, listed: *const Review) Ap
     defer lock.release();
     var store = try loadForChange(gpa, trust_file);
     defer store.deinit(gpa);
+    if (store.version > trust.current_version) return error.TrustFileNewerVersion;
+    const upgrading_v1 = store.version == 1;
 
     for (listed.files) |file| {
         const hook_file = file.hook_file;
@@ -154,19 +187,29 @@ pub fn apply(gpa: std.mem.Allocator, home: []const u8, listed: *const Review) Ap
     for (listed.files) |file| {
         if (try store.approve(gpa, file.hook_file.source(listed.workspace_root), file.hook_file.hooks_sha256)) changed = true;
     }
-    if (changed) try saveStore(gpa, trust_file, &store);
-    return changed;
+    const wrote = changed or upgrading_v1;
+    if (!wrote) return .{};
+    const save_res = try saveStore(gpa, trust_file, &store);
+    return .{
+        .saved = true,
+        .upgraded_v1 = upgrading_v1,
+        .backup_written = save_res.backed_up_v1,
+    };
 }
 
 /// Takes back the trust of `workspace_root`: forgets the folder and the approvals of its own hook files. The person's
-/// own files keep their approvals. Returns whether the trust file changed.
-pub fn untrust(gpa: std.mem.Allocator, home: []const u8, workspace_root: []const u8) ApplyError!bool {
+/// own files keep their approvals. `saved` reports whether the folder's trust changed (an on-disk version 1 file is
+/// still backed up and upgraded to version 2 with `upgraded_v1 = true` without claiming the folder was previously
+/// trusted under version 2).
+pub fn untrust(gpa: std.mem.Allocator, home: []const u8, workspace_root: []const u8) ApplyError!ApplyResult {
     const trust_file = try trust.path(gpa, home);
     defer gpa.free(trust_file);
     const lock = try lockTrustFile(gpa, trust_file);
     defer lock.release();
     var store = try loadForChange(gpa, trust_file);
     defer store.deinit(gpa);
+    if (store.version > trust.current_version) return error.TrustFileNewerVersion;
+    const upgrading_v1 = store.version == 1;
 
     var repo_files: [loader.repo_hook_files.len][]u8 = undefined;
     var made: usize = 0;
@@ -176,14 +219,28 @@ pub fn untrust(gpa: std.mem.Allocator, home: []const u8, workspace_root: []const
         made += 1;
     }
     const changed = store.untrustFolder(gpa, workspace_root, &repo_files);
-    if (changed) try saveStore(gpa, trust_file, &store);
-    return changed;
+    if (!changed and !upgrading_v1) return .{};
+    const save_res = try saveStore(gpa, trust_file, &store);
+    return .{
+        .saved = changed,
+        .upgraded_v1 = upgrading_v1,
+        .backup_written = save_res.backed_up_v1,
+    };
 }
 
 fn lockTrustFile(gpa: std.mem.Allocator, trust_file: []const u8) ApplyError!trust.WriteLock {
     return trust.lockWriters(gpa, trust_file, trust_lock_wait_ms) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
-        error.TrustFileBusy => error.TrustFileBusy,
+        error.TrustFileBusy => {
+            if (debug_trace.isScopeEnabled("hooks")) {
+                var path_buf: [trace_mask_bytes]u8 = undefined;
+                debug_trace.logf("hooks", "the trust step could not lock {s}: TrustFileBusy wait_ms={d}", .{
+                    text_utils.maskSecretsCutShortInto(trace_mask_bytes, &path_buf, trust_file),
+                    trust_lock_wait_ms,
+                });
+            }
+            return error.TrustFileBusy;
+        },
         else => {
             traceNotSaved("lock", err);
             return error.TrustFileNotSaved;
@@ -198,9 +255,12 @@ fn loadForChange(gpa: std.mem.Allocator, trust_file: []const u8) ApplyError!trus
     };
 }
 
-fn saveStore(gpa: std.mem.Allocator, trust_file: []const u8, store: *const trust.Store) ApplyError!void {
-    trust.save(gpa, trust_file, store) catch |err| switch (err) {
+fn saveStore(gpa: std.mem.Allocator, trust_file: []const u8, store: *const trust.Store) ApplyError!trust.SaveResult {
+    return trust.save(gpa, trust_file, store) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.TrustFileNewerVersion => return error.TrustFileNewerVersion,
+        error.TrustFileTooManyEntries => return error.TrustFileTooManyEntries,
+        error.TrustFileTooLarge => return error.TrustFileTooLarge,
         else => {
             traceNotSaved("save", err);
             return error.TrustFileNotSaved;
@@ -286,13 +346,13 @@ test "a review lists each waiting source with its hooks, and apply records exact
     try writeListing(&listing.writer, first.files);
     try std.testing.expectEqualStrings("  .fx/hooks.json\n    guard  PreToolUse shell: ./guard.sh\n", listing.written());
 
-    try std.testing.expect(try apply(alloc, home, &first));
+    try std.testing.expectEqual(ApplyResult{ .saved = true }, try apply(alloc, home, &first));
 
     var after = try review(alloc, .{ .home = home, .workspace_root = workspace });
     defer after.deinit();
     try std.testing.expect(after.isEmpty());
 
-    try std.testing.expect(try untrust(alloc, home, workspace));
+    try std.testing.expectEqual(ApplyResult{ .saved = true }, try untrust(alloc, home, workspace));
     var again = try review(alloc, .{ .home = home, .workspace_root = workspace });
     defer again.deinit();
     try std.testing.expect(again.trust_folder);
@@ -324,4 +384,107 @@ test "apply refuses a listing whose file changed after the review, and records n
     var store = try trust.load(alloc, trust_file);
     defer store.deinit(alloc);
     try std.testing.expect(!store.isFolderTrusted(workspace));
+}
+
+test "apply and untrust upgrade v1 files cleanly and refuse newer schema versions even on no-op" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.fx");
+    try tmp.dir.setFilePermissions(io, "home/.fx", .fromMode(0o700), .{});
+    try tmp.dir.createDirPath(io, "ws-a/.fx");
+    try tmp.dir.createDirPath(io, "ws-b/.fx");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const ws_a = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "ws-a");
+    defer alloc.free(ws_a);
+    const ws_b = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "ws-b");
+    defer alloc.free(ws_b);
+    const project_a = try std.Io.Dir.path.join(alloc, &.{ ws_a, ".fx/hooks.json" });
+    defer alloc.free(project_a);
+    try io_mod.writeFileAtomic(alloc, project_a, "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"id\":\"ga\",\"command\":\"true\"}]}]}}");
+
+    const trust_file = try trust.path(alloc, home);
+    defer alloc.free(trust_file);
+    const v1_raw = try alloc.print(
+        "{{\"version\":1,\"trusted\":[],\"folders\":[\"{s}\",\"{s}\"],\"approved\":[{{\"path\":\"{s}\",\"hooks_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}],\"disabled\":[{{\"workspace\":\"{s}\",\"id\":\"gb\"}}]}}",
+        .{ ws_a, ws_b, project_a, ws_b },
+    );
+    defer alloc.free(v1_raw);
+    try io_mod.writeFileAtomic(alloc, trust_file, v1_raw);
+    try std.Io.Dir.cwd().setFilePermissions(io, trust_file, .fromMode(0o600), .{});
+
+    var listed = try review(alloc, .{ .home = home, .workspace_root = ws_a });
+    defer listed.deinit();
+    try std.testing.expect(listed.trust_v1_migrating);
+    try std.testing.expect(!listed.trust_newer_version);
+    try std.testing.expectEqual(
+        ApplyResult{ .saved = true, .upgraded_v1 = true, .backup_written = true },
+        try apply(alloc, home, &listed),
+    );
+    try std.testing.expect(std.mem.find(u8, v1UpgradeWarning(true), "backup saved to hooks-trust.json.v1.bak") != null);
+    try std.testing.expect(std.mem.find(u8, v1UpgradeWarning(false), "existing hooks-trust.json.v1.bak kept") != null);
+
+    const backup_path = try alloc.print("{s}.v1.bak", .{trust_file});
+    defer alloc.free(backup_path);
+    {
+        var bak = try std.Io.Dir.openFileAbsolute(io, backup_path, .{});
+        defer bak.close(io);
+        const bak_bytes = try io_mod.readFileToEnd(alloc, &bak, 4096);
+        defer alloc.free(bak_bytes);
+        try std.testing.expectEqualStrings(v1_raw, bak_bytes);
+    }
+    {
+        var upgraded = try trust.load(alloc, trust_file);
+        defer upgraded.deinit(alloc);
+        try std.testing.expectEqual(trust.current_version, upgraded.version);
+        try std.testing.expect(upgraded.isFolderTrusted(ws_a));
+        try std.testing.expect(!upgraded.isFolderTrusted(ws_b));
+        try std.testing.expectEqual(@as(usize, 0), upgraded.disabled.items.len);
+    }
+
+    // Untrust on v1 returns saved=false while still upgrading the file to version 2.
+    try std.Io.Dir.deleteFileAbsolute(io, backup_path);
+    try io_mod.writeFileAtomic(alloc, trust_file, v1_raw);
+    try std.Io.Dir.cwd().setFilePermissions(io, trust_file, .fromMode(0o600), .{});
+    try std.testing.expectEqual(
+        ApplyResult{ .saved = false, .upgraded_v1 = true, .backup_written = true },
+        try untrust(alloc, home, ws_a),
+    );
+    try std.Io.Dir.cwd().access(io, backup_path, .{});
+    {
+        var upgraded = try trust.load(alloc, trust_file);
+        defer upgraded.deinit(alloc);
+        try std.testing.expectEqual(trust.current_version, upgraded.version);
+        try std.testing.expectEqual(@as(usize, 0), upgraded.folders.items.len);
+    }
+
+    // Re-running apply/untrust when .v1.bak already exists reports backup_written=false.
+    try io_mod.writeFileAtomic(alloc, trust_file, v1_raw);
+    try std.Io.Dir.cwd().setFilePermissions(io, trust_file, .fromMode(0o600), .{});
+    try std.testing.expectEqual(
+        ApplyResult{ .saved = false, .upgraded_v1 = true, .backup_written = false },
+        try untrust(alloc, home, ws_a),
+    );
+
+    // Version 3 is refused on both apply (even with an empty review) and untrust, untouched.
+    const v3_raw = "{\"version\":3,\"future\":[1,2,3]}";
+    try io_mod.writeFileAtomic(alloc, trust_file, v3_raw);
+    try std.Io.Dir.cwd().setFilePermissions(io, trust_file, .fromMode(0o600), .{});
+    var v3_review = try review(alloc, .{ .home = home, .workspace_root = ws_a });
+    defer v3_review.deinit();
+    try std.testing.expect(v3_review.trust_newer_version);
+    try std.testing.expect(!v3_review.trust_v1_migrating);
+    var empty_review: Review = .{ .arena = .init(alloc), .workspace_root = ws_a };
+    defer empty_review.deinit();
+    try std.testing.expectError(error.TrustFileNewerVersion, apply(alloc, home, &empty_review));
+    try std.testing.expectError(error.TrustFileNewerVersion, untrust(alloc, home, ws_a));
+    {
+        var kept = try std.Io.Dir.openFileAbsolute(io, trust_file, .{});
+        defer kept.close(io);
+        const kept_bytes = try io_mod.readFileToEnd(alloc, &kept, 4096);
+        defer alloc.free(kept_bytes);
+        try std.testing.expectEqualStrings(v3_raw, kept_bytes);
+    }
 }

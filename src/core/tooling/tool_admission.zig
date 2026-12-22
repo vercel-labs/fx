@@ -1962,7 +1962,9 @@ fn resolveFileMutationPreflightAdmission(
                 authorization.prepared != null and
                 !fileMutationTargetsContainConfiguredAsk(authorization.policy_targets))
             {
-                break :blk .{ .resolved = try exactOnceFileMutationOutcome(arena, call.name, authorization) };
+                var hook_outcome = try exactOnceFileMutationOutcome(arena, call.name, authorization);
+                hook_outcome.approval_source = .hook;
+                break :blk .{ .resolved = hook_outcome };
             }
             if (permission_mode == .auto and
                 try fileMutationAuthorizationMayBypassAutoReview(arena, input, authorization))
@@ -2285,7 +2287,7 @@ pub fn monitorStartReadmissionOutcome(
     if (outcome.decision.isDenied()) {
         outcome = try permissionOutcomeForDecision(unattended, arena, call, .once, .monitor_start);
     }
-    if (outcome.human_approval.kind != .none) return monitorReadmissionHold();
+    if (outcome.human_approval.kind != .none or outcome.approval_source == .hook) return monitorReadmissionHold();
 
     const command_call = try isRunCommandCall(unattended, arena, call);
     if (command_call) {
@@ -2327,6 +2329,7 @@ fn permissionRequestVerdictOf(
     label: []const u8,
 ) ?permission_auto_classifier.PermissionRequestVerdict {
     if (comptime host_target.is_wasm) return null;
+    if (input.permission_prompter == null) return null;
     const turn = input.permission_review_turn orelse return null;
     const hook = turn.permission_request_hook orelse return null;
     return hook.run(hook.context, arena, call, label);
@@ -2672,12 +2675,15 @@ fn requestPermissionOutcomeResolved(
             .js_host,
         );
     }
-    // A hook approval replaces the reviewer and the prompt; rules and grants above keep their own label.
-    if (hook_permission == .allow and !configured_ask) {
-        return bindVisionPathExecutionAuthority(
-            try permissionOutcomeForDecision(input, arena, call, .once, .hook),
-            vision_path_authority,
-        );
+    // A hook approval replaces the reviewer and the prompt, except for a shell command touching
+    // a control file; rules and grants above keep their own label.
+    if (hook_permission == .allow and !configured_ask and
+        !(builtin_tools_built and try isRunCommandCall(input, arena, call) and
+            try shellCommandTouchesControlFile(input, arena, call)))
+    {
+        var hook_outcome = try permissionOutcomeForDecision(input, arena, call, .once, .hook);
+        hook_outcome.approval_source = .hook;
+        return bindVisionPathExecutionAuthority(hook_outcome, vision_path_authority);
     }
     const resolution = try resolveOrdinaryPermissionOutcome(
         input,
@@ -3090,6 +3096,7 @@ fn carryApprovedAuthority(
 ) void {
     if (human_approval.kind == .none or
         outcome.human_approval.kind != .none or
+        outcome.approval_source == .hook or
         outcome.tool_failure != null or
         outcome.decision.isDenied())
     {
@@ -3327,25 +3334,13 @@ fn requestFileMutationPermissionOutcomeFromAdmission(
                         break :allow .{
                             .decision = .once,
                             .execution_authority = .{ .file_mutation = authorization },
-                            .human_approval = humanApprovalProvenance(.once, shell_epoch),
+                            .approval_source = .hook,
+                            .hook_approved_shell_epoch = shell_epoch,
                         };
                     },
-                    .deny => |reason| .{
-                        .decision = .deny,
-                        .denial_reason = .user_denied,
-                        .feedback = try arena.print("A hook denied this request: {s}", .{reason}),
-                    },
-                    .stopped => |reason| .{
-                        .decision = .deny,
-                        .denial_reason = .user_denied,
-                        .feedback = try arena.print("Request stopped: {s}", .{reason}),
-                    },
-                    // A person's cancelled prompt answers deny with no feedback, so the outcome is the same.
-                    .cancelled => .{
-                        .decision = .deny,
-                        .denial_reason = .user_denied,
-                        .human_approval = humanApprovalProvenance(.deny, shell_epoch),
-                    },
+                    .deny => |reason| deniedHookOutcome(try arena.print("A hook denied this request: {s}", .{reason})),
+                    .stopped => |reason| deniedHookOutcome(try arena.print("Request stopped: {s}", .{reason})),
+                    .cancelled => deniedHookOutcome(null),
                 };
                 break :blk hooked;
             }
@@ -3391,6 +3386,7 @@ fn requestFileMutationPermissionOutcomeFromAdmission(
                     .file_mutation = authorization,
                 },
                 .human_approval = humanApprovalProvenance(response.decision, shell_epoch),
+                .approval_source = .human,
             };
             if (response.decision == .deny) {
                 outcome.denial_reason = response.denial_reason orelse .user_denied;
@@ -3639,6 +3635,7 @@ fn permissionOutcomeForResponse(
         source,
     );
     outcome.human_approval = humanApprovalProvenance(response.decision, shell_epoch);
+    outcome.approval_source = .human;
     if (response.decision == .deny) outcome.denial_reason = response.denial_reason orelse .user_denied;
     outcome.feedback = try copyPermissionFeedback(arena, response);
     return outcome;
@@ -3695,40 +3692,36 @@ fn promptPermissionOutcome(
     // and the answer's provenance both keep it, so a refresh while the question
     // is open makes the next call ask again.
     const shell_epoch = shell_snapshot.processOwner().approvalEpoch();
-    const grant_offer = if (builtin_tools_built and try isRunCommandCall(input, arena, call))
+    const is_run_command = builtin_tools_built and try isRunCommandCall(input, arena, call);
+    const grant_offer = if (is_run_command)
         try exactApprovalLocalGrants(input, arena, call, &.{}, .ordinary, .{ .kind = .none, .shell_epoch = shell_epoch })
     else
         null;
-    // A user's PermissionRequest hook answers in place of a person when it can.
-    if (permissionRequestVerdictOf(input, arena, call, request.label)) |verdict| {
-        var hooked = switch (verdict) {
+    const has_hook = if (comptime host_target.is_wasm)
+        false
+    else if (input.permission_review_turn) |turn|
+        turn.permission_request_hook != null
+    else
+        false;
+    // A user's PermissionRequest hook answers in place of a person when it can, but not for a control file.
+    const hook_verdict = if (!has_hook or (is_run_command and try shellCommandTouchesControlFile(input, arena, call)))
+        null
+    else
+        permissionRequestVerdictOf(input, arena, call, request.label);
+    if (hook_verdict) |verdict| {
+        var hooked: command_admission.PermissionOutcome = switch (verdict) {
             .allow => blk: {
                 var outcome = try permissionOutcomeForDecision(input, arena, call, .once, .hook);
-                // A hook approval covers this call once, like a person's once, with the question's epoch.
-                if (outcome.decision == .once) outcome.human_approval = humanApprovalProvenance(.once, shell_epoch);
+                // A hook approval covers this call once with the question's epoch without claiming human provenance.
+                if (outcome.decision == .once) {
+                    outcome.approval_source = .hook;
+                    outcome.hook_approved_shell_epoch = shell_epoch;
+                }
                 break :blk outcome;
             },
-            .deny => |reason| blk: {
-                const hook_response = permission_request.OwnedPermissionResponse.init(
-                    arena,
-                    .deny,
-                    try arena.print("A hook denied this request: {s}", .{reason}),
-                );
-                break :blk try permissionOutcomeForResponse(input, arena, call, &hook_response, .interactive_once, shell_epoch);
-            },
-            .stopped => |reason| blk: {
-                const hook_response = permission_request.OwnedPermissionResponse.init(
-                    arena,
-                    .deny,
-                    try arena.print("Request stopped: {s}", .{reason}),
-                );
-                break :blk try permissionOutcomeForResponse(input, arena, call, &hook_response, .interactive_once, shell_epoch);
-            },
-            // A person's cancelled prompt answers deny with no feedback, so the outcome is the same.
-            .cancelled => blk: {
-                const cancelled_response = permission_request.OwnedPermissionResponse.init(arena, .deny, null);
-                break :blk try permissionOutcomeForResponse(input, arena, call, &cancelled_response, .interactive_once, shell_epoch);
-            },
+            .deny => |reason| deniedHookOutcome(try arena.print("A hook denied this request: {s}", .{reason})),
+            .stopped => |reason| deniedHookOutcome(try arena.print("Request stopped: {s}", .{reason})),
+            .cancelled => deniedHookOutcome(null),
         };
         // A reload call starts its own startup files, so no earlier epoch binds it.
         if (!try shellCallRequestsReload(arena, call)) hooked = withShellGrantEpoch(hooked, shell_epoch);
@@ -3832,6 +3825,487 @@ pub fn runCommandPlacement(
 ) Allocator.Error!?types.CommandPlacement {
     const context = (try runCommandContextOrNull(input, arena, call)) orelse return null;
     return context.placement;
+}
+
+fn deniedHookOutcome(feedback: ?[]const u8) command_admission.PermissionOutcome {
+    return .{
+        .decision = .deny,
+        .approval_source = .hook,
+        .denial_reason = .policy_denied,
+        .feedback = feedback,
+    };
+}
+
+const max_shell_script_depth: u8 = 1;
+
+fn isPosixShellName(name: []const u8) bool {
+    for ([_][]const u8{ "sh", "bash", "zsh", "dash", "ksh", "ash", "mksh", "fish" }) |shell_name| {
+        if (std.mem.eql(u8, name, shell_name)) return true;
+    }
+    return false;
+}
+
+fn isShellCommandFlag(flag: []const u8) bool {
+    if (flag.len < 2 or flag[0] != '-' or flag[1] == '-') return false;
+    return std.mem.findScalar(u8, flag[1..], 'c') != null;
+}
+
+fn isCdOptionFlag(flag: []const u8) bool {
+    return flag.len == 2 and flag[0] == '-' and (flag[1] == 'P' or flag[1] == 'L');
+}
+
+const control_file_script_markers = [_][]const u8{
+    "hooks.json",
+    "hooks-trust.json",
+    "hooks.local.json",
+    "settings.json",
+    "mcp.json",
+    "sandbox/config.json",
+    "sandbox\\config.json",
+    "profile.json",
+    "prompt.md",
+    "monitors/",
+    "monitors\\",
+    "fx_home",
+    ".fx/",
+    ".fx\\",
+};
+
+fn scriptMentionsControlFile(script: []const u8) bool {
+    for (control_file_script_markers) |marker| {
+        if (std.ascii.findIgnoreCase(script, marker) != null) return true;
+    }
+    return false;
+}
+
+fn hasUnescapedNewline(gap: []const u8) bool {
+    var i: usize = 0;
+    while (i < gap.len) : (i += 1) {
+        if (gap[i] == '\\' and i + 1 < gap.len and gap[i + 1] == '\n') {
+            i += 1;
+            continue;
+        }
+        if (gap[i] == '\n') return true;
+    }
+    return false;
+}
+
+fn isCommandSeparatorToken(token: command_lex.ArgvToken) bool {
+    return !token.quoted and command_lex.isControlOperator(token.value);
+}
+
+fn hasNewlineBefore(command: []const u8, tokens: []const command_lex.ArgvToken, idx: usize) bool {
+    if (idx == 0) return false;
+    const prev_end = tokens[idx - 1].end;
+    const start = tokens[idx].start;
+    return prev_end <= start and start <= command.len and hasUnescapedNewline(command[prev_end..start]);
+}
+
+const FxHomeCache = struct {
+    raw: ?[]const u8 = null,
+    resolved: ?[]const u8 = null,
+
+    fn resolve(arena: Allocator, workspace_root: []const u8) Allocator.Error!FxHomeCache {
+        const raw = io_mod.getenv("FX_HOME") orelse return .{};
+        const resolved = pathing.resolveWorkspaceOrExternalCreatePath(arena, workspace_root, raw) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => null,
+        };
+        return .{ .raw = raw, .resolved = resolved };
+    }
+};
+
+fn hasArgAt(command: []const u8, tokens: []const command_lex.ArgvToken, idx: usize) bool {
+    return idx < tokens.len and !isCommandSeparatorToken(tokens[idx]) and !hasNewlineBefore(command, tokens, idx);
+}
+
+/// Resolves the destination of a `cd` or `pushd` starting at `cmd_idx`, or returns `null`
+/// when the destination is missing, dynamic, or unresolvable so callers fail closed.
+fn resolveCdTarget(
+    arena: Allocator,
+    current_cwd: []const u8,
+    fx_home: FxHomeCache,
+    command: []const u8,
+    tokens: []const command_lex.ArgvToken,
+    cmd_idx: usize,
+    is_pushd: bool,
+) Allocator.Error!?[]const u8 {
+    var past_flags = false;
+    var target: ?[]const u8 = null;
+    var j = cmd_idx + 1;
+    while (hasArgAt(command, tokens, j)) : (j += 1) {
+        const arg = tokens[j];
+        if (!arg.quoted and command_lex.redirection_kind(arg.value) != null) {
+            if (hasArgAt(command, tokens, j + 1)) j += 1;
+            continue;
+        }
+        if (!past_flags and std.mem.eql(u8, arg.value, "--")) {
+            past_flags = true;
+            continue;
+        }
+        if (!past_flags and isCdOptionFlag(arg.value)) continue;
+        if (!past_flags and arg.value.len > 0 and arg.value[0] == '-') return null;
+        target = arg.value;
+        break;
+    }
+    const raw = target orelse return null;
+    if (raw.len == 0 or (raw.len == 1 and raw[0] == '-')) return null;
+    if (is_pushd and raw[0] == '+') return null;
+    const expanded = (try expandLeadingEnvPrefix(arena, fx_home, raw)) orelse return null;
+    if (std.mem.findAny(u8, expanded, "$`*") != null) return null;
+    return pathing.resolveWorkspaceOrExternalPath(arena, current_cwd, expanded) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // Missing, dynamic, or unreadable directories fail closed so a person answers.
+        else => null,
+    };
+}
+
+/// Expands a leading `$FX_HOME`, `${FX_HOME}`, `$HOME`, `${HOME}`, `~`, or `~/` when
+/// followed by `'/'` or end-of-token. Returns `null` when that variable is unset or empty,
+/// or when `~` names another user, so callers fail closed and leave the prompt to a person.
+fn expandLeadingEnvPrefix(arena: Allocator, fx_home: FxHomeCache, candidate: []const u8) Allocator.Error!?[]const u8 {
+    const prefixes = [_]struct { text: []const u8, is_fx_home: bool }{
+        .{ .text = "${FX_HOME}", .is_fx_home = true },
+        .{ .text = "$FX_HOME", .is_fx_home = true },
+        .{ .text = "${HOME}", .is_fx_home = false },
+        .{ .text = "$HOME", .is_fx_home = false },
+        .{ .text = "~", .is_fx_home = false },
+    };
+    for (prefixes) |prefix| {
+        if (!std.mem.startsWith(u8, candidate, prefix.text)) continue;
+        const rest = candidate[prefix.text.len..];
+        if (rest.len > 0 and rest[0] != '/') {
+            if (prefix.text[0] == '~') return null;
+            continue;
+        }
+        const base = if (prefix.is_fx_home)
+            fx_home.raw orelse return null
+        else
+            io_mod.homeDir() orelse return null;
+        if (base.len == 0) return null;
+        return if (rest.len == 0) base else try std.mem.concat(arena, u8, &.{ base, rest });
+    }
+    return candidate;
+}
+
+fn isPathSep(c: u8) bool {
+    return c == '/' or c == '\\';
+}
+
+fn isSameOrUnderCaseInsensitive(path: []const u8, root: []const u8) bool {
+    const p = std.mem.trimEnd(u8, path, "/\\");
+    const r = std.mem.trimEnd(u8, root, "/\\");
+    if (r.len == 0 or p.len < r.len) return false;
+    if (!std.ascii.eqlIgnoreCase(p[0..r.len], r)) return false;
+    return p.len == r.len or isPathSep(p[r.len]);
+}
+
+fn pathIsUnderProfileOrDotFx(fx_home: FxHomeCache, path: []const u8) bool {
+    var it = std.mem.tokenizeAny(u8, path, "/\\");
+    while (it.next()) |seg| {
+        if (std.ascii.eqlIgnoreCase(seg, ".fx")) return true;
+    }
+    if (fx_home.raw) |raw| if (isSameOrUnderCaseInsensitive(path, raw)) return true;
+    if (fx_home.resolved) |rfx| if (isSameOrUnderCaseInsensitive(path, rfx)) return true;
+    return false;
+}
+
+fn pathMatchesProtectedControl(
+    arena: Allocator,
+    workspace_root: []const u8,
+    fx_home: FxHomeCache,
+    written: ?[]const u8,
+    resolved: []const u8,
+) Allocator.Error!bool {
+    if (pathIsUnderProfileOrDotFx(fx_home, resolved)) return true;
+    if (written) |w| if (pathIsUnderProfileOrDotFx(fx_home, w)) return true;
+    return permissions.isProtectedTrustOrControlPath(arena, workspace_root, written, resolved);
+}
+
+fn commandMentionsDotFx(command: []const u8) bool {
+    var start: usize = 0;
+    while (start + 3 <= command.len) {
+        const rel = std.ascii.findIgnoreCase(command[start..], ".fx") orelse return false;
+        const pos = start + rel;
+        const prev_ok = pos == 0 or (!std.ascii.isAlphanumeric(command[pos - 1]) and command[pos - 1] != '_');
+        const end = pos + 3;
+        const next_ok = end == command.len or (!std.ascii.isAlphanumeric(command[end]) and command[end] != '_' and command[end] != '-');
+        if (prev_ok and next_ok) return true;
+        start = pos + 1;
+    }
+    return false;
+}
+
+/// Whether `candidate` names fx's trust file, profile/control directory, or a control file under `resolved_cwd`.
+fn tokenTouchesControlFile(
+    arena: Allocator,
+    workspace_root: []const u8,
+    resolved_cwd: []const u8,
+    fx_home: FxHomeCache,
+    candidate: []const u8,
+    scratch: *[std.Io.Dir.max_path_bytes]u8,
+) Allocator.Error!bool {
+    if (candidate.len == 0 or candidate[0] == '-') return false;
+    const expanded = (try expandLeadingEnvPrefix(arena, fx_home, candidate)) orelse return true;
+    if (pathIsUnderProfileOrDotFx(fx_home, expanded)) return true;
+    const written = pathing.fileTargetWrittenPath(resolved_cwd, expanded, scratch) catch null;
+    const resolved = pathing.resolveWorkspaceOrExternalCreatePath(arena, resolved_cwd, expanded) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // A relative symlink escaping the workspace (such as `lnk/*` -> `~/.fx`) fails closed so a person answers.
+        error.PathOutsideWorkspace => if (written) |w|
+            pathing.resolveAbsoluteCreateTargetPath(arena, w) catch |rerr| switch (rerr) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return true,
+            }
+        else
+            return true,
+        // Non-path tokens or unreachable parents fall back to the folded written path when available.
+        else => written orelse return false,
+    };
+    return pathMatchesProtectedControl(arena, workspace_root, fx_home, written, resolved);
+}
+
+fn resolveEnvChdir(
+    arena: Allocator,
+    workspace_root: []const u8,
+    cmd_cwd: []const u8,
+    fx_home: FxHomeCache,
+    dir: []const u8,
+) Allocator.Error!?[]const u8 {
+    if (dir.len == 0) return null;
+    const expanded = (try expandLeadingEnvPrefix(arena, fx_home, dir)) orelse return null;
+    if (pathIsUnderProfileOrDotFx(fx_home, expanded)) return null;
+    const next_cwd = pathing.resolveWorkspaceOrExternalPath(arena, cmd_cwd, expanded) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // Missing, dynamic, or unreadable directories fail closed so a person answers.
+        else => return null,
+    };
+    if (try pathMatchesProtectedControl(arena, workspace_root, fx_home, next_cwd, next_cwd)) return null;
+    return next_cwd;
+}
+
+const ShellScanState = struct {
+    current_cwd: []const u8,
+    cmd_cwd: []const u8,
+    pending_cwd: ?[]const u8 = null,
+    at_command_start: bool = true,
+    wrapper: enum { none, env, exec, other } = .none,
+    expect_env_chdir: bool = false,
+    skip_wrapper_opt_arg: bool = false,
+    in_branch: bool = false,
+    subshell_depth: usize = 0,
+
+    fn reset(self: *ShellScanState, clear_branch: bool) void {
+        if (self.pending_cwd) |next_cwd| {
+            self.current_cwd = next_cwd;
+            self.pending_cwd = null;
+        }
+        self.cmd_cwd = self.current_cwd;
+        self.at_command_start = true;
+        self.wrapper = .none;
+        self.expect_env_chdir = false;
+        self.skip_wrapper_opt_arg = false;
+        if (clear_branch and self.subshell_depth == 0) self.in_branch = false;
+    }
+};
+
+fn shellTextTouchesControlFile(
+    arena: Allocator,
+    workspace_root: []const u8,
+    resolved_cwd: []const u8,
+    fx_home: FxHomeCache,
+    command: []const u8,
+    scratch: *[std.Io.Dir.max_path_bytes]u8,
+    depth: u8,
+) Allocator.Error!bool {
+    var argv = command_lex.tokenize_argv(arena, command) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // Unparseable shell syntax (such as an unbalanced quote) skips the hook so a person answers.
+        else => return true,
+    };
+    defer argv.deinit(arena);
+    var state: ShellScanState = .{ .current_cwd = resolved_cwd, .cmd_cwd = resolved_cwd };
+    for (argv.tokens, 0..) |token, idx| {
+        if (hasNewlineBefore(command, argv.tokens, idx)) {
+            const after_branch_op = state.at_command_start and state.wrapper == .none and
+                state.pending_cwd == null and !state.expect_env_chdir and !state.skip_wrapper_opt_arg;
+            state.reset(!after_branch_op);
+        }
+        const tok = token.value;
+        if (!token.quoted) {
+            if (command_lex.isControlOperator(tok)) {
+                if ((std.mem.eql(u8, tok, "|") or std.mem.eql(u8, tok, "||") or
+                    std.mem.eql(u8, tok, "&") or std.mem.eql(u8, tok, ")")) and state.pending_cwd != null)
+                {
+                    return true;
+                }
+                if (std.mem.eql(u8, tok, "(")) {
+                    state.subshell_depth += 1;
+                } else if (std.mem.eql(u8, tok, ")")) {
+                    state.subshell_depth -|= 1;
+                } else if (std.mem.eql(u8, tok, "|") or std.mem.eql(u8, tok, "&&") or std.mem.eql(u8, tok, "||")) {
+                    state.in_branch = true;
+                }
+                state.reset(std.mem.eql(u8, tok, ";") or std.mem.eql(u8, tok, "&"));
+                continue;
+            }
+            if (command_lex.redirection_kind(tok) != null) continue;
+        }
+        if (scriptMentionsControlFile(tok) or commandMentionsDotFx(tok)) return true;
+        if (try tokenTouchesControlFile(arena, workspace_root, state.cmd_cwd, fx_home, tok, scratch)) return true;
+        if (state.expect_env_chdir) {
+            state.expect_env_chdir = false;
+            state.cmd_cwd = (try resolveEnvChdir(arena, workspace_root, state.cmd_cwd, fx_home, tok)) orelse return true;
+            continue;
+        }
+        if (state.skip_wrapper_opt_arg) {
+            state.skip_wrapper_opt_arg = false;
+            continue;
+        }
+        if (std.mem.findScalar(u8, tok, '=')) |eq| {
+            if (try tokenTouchesControlFile(arena, workspace_root, state.cmd_cwd, fx_home, tok[eq + 1 ..], scratch)) {
+                return true;
+            }
+            if (state.at_command_start and eq > 0 and tok[0] != '-') continue;
+        }
+        if (!state.at_command_start) continue;
+        if (state.wrapper != .none and tok.len > 0 and tok[0] == '-') {
+            if (std.mem.eql(u8, tok, "--")) {
+                state.wrapper = .none;
+            } else if (state.wrapper == .env) {
+                if (tok.len > 2 and tok[1] == '-') {
+                    const name = tok[2..];
+                    if (std.mem.eql(u8, name, "chdir")) {
+                        state.expect_env_chdir = true;
+                    } else if (std.mem.startsWith(u8, name, "chdir=")) {
+                        state.cmd_cwd = (try resolveEnvChdir(arena, workspace_root, state.cmd_cwd, fx_home, name["chdir=".len..])) orelse return true;
+                    } else if (std.mem.eql(u8, name, "split-string") or std.mem.startsWith(u8, name, "split-string=")) {
+                        return true;
+                    } else if (std.mem.eql(u8, name, "unset")) {
+                        state.skip_wrapper_opt_arg = true;
+                    }
+                } else {
+                    var k: usize = 1;
+                    while (k < tok.len) : (k += 1) {
+                        switch (tok[k]) {
+                            'C' => {
+                                if (k + 1 == tok.len) {
+                                    state.expect_env_chdir = true;
+                                } else {
+                                    state.cmd_cwd = (try resolveEnvChdir(arena, workspace_root, state.cmd_cwd, fx_home, tok[k + 1 ..])) orelse return true;
+                                }
+                                break;
+                            },
+                            'S' => return true,
+                            'u' => {
+                                if (k + 1 == tok.len) state.skip_wrapper_opt_arg = true;
+                                break;
+                            },
+                            'i', '0', 'v' => {},
+                            else => break,
+                        }
+                    }
+                }
+            } else if (state.wrapper == .exec and tok.len == 2 and tok[1] == 'a') {
+                state.skip_wrapper_opt_arg = true;
+            }
+            continue;
+        }
+        const basename = std.Io.Dir.path.basename(tok);
+        if (std.mem.eql(u8, basename, "env")) {
+            state.wrapper = .env;
+            continue;
+        }
+        if (std.mem.eql(u8, basename, "exec")) {
+            state.wrapper = .exec;
+            continue;
+        }
+        if (std.mem.eql(u8, basename, "command") or std.mem.eql(u8, basename, "nohup") or std.mem.eql(u8, basename, "time")) {
+            state.wrapper = .other;
+            continue;
+        }
+        if (state.wrapper == .none and !token.quoted) {
+            var is_kw = false;
+            for ([_][]const u8{ "if", "then", "elif", "else", "do", "while", "until", "{", "!" }) |kw| {
+                if (std.mem.eql(u8, tok, kw)) {
+                    is_kw = true;
+                    break;
+                }
+            }
+            if (is_kw) {
+                state.in_branch = true;
+                continue;
+            }
+        }
+        const was_env = state.wrapper == .env;
+        state.wrapper = .none;
+        state.at_command_start = false;
+        if (std.mem.eql(u8, tok, "popd")) return true;
+        const is_cd = std.mem.eql(u8, tok, "cd");
+        const is_pushd = std.mem.eql(u8, tok, "pushd");
+        if (is_cd or is_pushd) {
+            if (state.subshell_depth > 0 or state.in_branch or was_env) return true;
+            const next_cwd = (try resolveCdTarget(arena, state.cmd_cwd, fx_home, command, argv.tokens, idx, is_pushd)) orelse return true;
+            if (try pathMatchesProtectedControl(arena, workspace_root, fx_home, next_cwd, next_cwd)) return true;
+            state.pending_cwd = next_cwd;
+            continue;
+        }
+        if (isPosixShellName(basename)) {
+            var j = idx + 1;
+            while (hasArgAt(command, argv.tokens, j)) : (j += 1) {
+                const arg = argv.tokens[j];
+                if (std.mem.eql(u8, arg.value, "--")) break;
+                if (arg.value.len == 0 or arg.value[0] != '-') break;
+                if (arg.value.len >= 2 and arg.value[1] == 'o') {
+                    if (arg.value.len == 2 and hasArgAt(command, argv.tokens, j + 1)) j += 1;
+                    continue;
+                }
+                if (isShellCommandFlag(arg.value)) {
+                    const has_double_dash = hasArgAt(command, argv.tokens, j + 1) and
+                        std.mem.eql(u8, argv.tokens[j + 1].value, "--");
+                    const script_idx = if (has_double_dash) j + 2 else j + 1;
+                    if (hasArgAt(command, argv.tokens, script_idx)) {
+                        if (depth >= max_shell_script_depth) return true;
+                        if (try shellTextTouchesControlFile(arena, workspace_root, state.cmd_cwd, fx_home, argv.tokens[script_idx].value, scratch, depth + 1)) {
+                            return true;
+                        }
+                    }
+                    break;
+                }
+                if (arg.value.len > 2 and arg.value[1] != '-' and arg.value[arg.value.len - 1] == 'o') {
+                    if (hasArgAt(command, argv.tokens, j + 1)) j += 1;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+/// Whether a shell call's working directory or tokenized path arguments name fx's
+/// trust file, profile directory, or a control file, so hooks are skipped and only a
+/// person answers the prompt. Fails closed if the command context cannot be parsed.
+fn shellCommandTouchesControlFile(input: Input, arena: Allocator, call: ToolCall) Allocator.Error!bool {
+    if (comptime !builtin_tools_built) return false;
+    const command_ctx = (try runCommandContextOrNull(input, arena, call)) orelse return true;
+    const fx_home = try FxHomeCache.resolve(arena, input.workspace_root);
+    if (try pathMatchesProtectedControl(
+        arena,
+        input.workspace_root,
+        fx_home,
+        command_ctx.resolved_cwd,
+        command_ctx.resolved_cwd,
+    )) return true;
+    // Skip hooks whenever the raw shell text directly names a control file, `FX_HOME`, or
+    // `.fx` at a token boundary (covering prefix wrappers, pipelines, and heredocs) so a
+    // person answers instead of a hook auto-approving.
+    if (scriptMentionsControlFile(command_ctx.command) or commandMentionsDotFx(command_ctx.command)) return true;
+    for ([_]?[]const u8{ fx_home.raw, fx_home.resolved }) |maybe_root| {
+        const root = maybe_root orelse continue;
+        const trimmed = std.mem.trimEnd(u8, root, "/\\");
+        if (trimmed.len > 0 and std.ascii.findIgnoreCase(command_ctx.command, trimmed) != null) return true;
+    }
+    var scratch: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    return shellTextTouchesControlFile(arena, input.workspace_root, command_ctx.resolved_cwd, fx_home, command_ctx.command, &scratch, 0);
 }
 
 /// The call's command context, or null when it is not a shell run that
@@ -12669,8 +13143,10 @@ test "a permission request hook approves a shell prompt" {
     try std.testing.expectEqual(@as(usize, 1), hook.calls);
     try std.testing.expectEqual(@as(usize, 0), recording.calls);
     try std.testing.expectEqual(ToolPermissionDecision.once, outcome.decision);
-    try std.testing.expect(outcome.human_approval.kind == .once);
-    try std.testing.expectEqual(shell_snapshot.processOwner().approvalEpoch(), outcome.human_approval.shell_epoch);
+    try std.testing.expect(outcome.human_approval.kind == .none);
+    try std.testing.expectEqual(@as(u64, 0), outcome.human_approval.shell_epoch);
+    try std.testing.expectEqual(command_admission.ApprovalSource.hook, outcome.approval_source);
+    try std.testing.expectEqual(@as(?u64, shell_snapshot.processOwner().approvalEpoch()), outcome.hook_approved_shell_epoch);
     try std.testing.expectEqual(
         command_admission.ShellAuthorizationSource.hook,
         outcome.execution_authority.?.run_command.shell_allowed.source,
@@ -12705,7 +13181,9 @@ test "a permission request hook denies a shell prompt with its reason" {
     try std.testing.expectEqual(@as(usize, 1), hook.calls);
     try std.testing.expectEqual(@as(usize, 0), recording.calls);
     try std.testing.expectEqual(ToolPermissionDecision.deny, outcome.decision);
-    try std.testing.expectEqual(types.ToolPermissionDenialReason.user_denied, outcome.denial_reason.?);
+    try std.testing.expectEqual(types.ToolPermissionDenialReason.policy_denied, outcome.denial_reason.?);
+    try std.testing.expectEqual(command_admission.ApprovalSource.hook, outcome.approval_source);
+    try std.testing.expect(outcome.human_approval.kind == .none);
     try std.testing.expect(std.mem.find(u8, outcome.feedback.?, "A hook denied this request: no") != null);
 }
 
@@ -12732,7 +13210,9 @@ test "a permission request hook that changed since trust stops a shell prompt, a
     try std.testing.expectEqual(@as(usize, 1), hook.calls);
     try std.testing.expectEqual(@as(usize, 0), recording.calls);
     try std.testing.expectEqual(ToolPermissionDecision.deny, outcome.decision);
-    try std.testing.expectEqual(types.ToolPermissionDenialReason.user_denied, outcome.denial_reason.?);
+    try std.testing.expectEqual(types.ToolPermissionDenialReason.policy_denied, outcome.denial_reason.?);
+    try std.testing.expectEqual(command_admission.ApprovalSource.hook, outcome.approval_source);
+    try std.testing.expect(outcome.human_approval.kind == .none);
     try std.testing.expectEqualStrings("Request stopped: no", outcome.feedback.?);
 }
 
@@ -12791,10 +13271,13 @@ test "a cancelled PermissionRequest hook ends a shell prompt as a person's cance
     try std.testing.expectEqual(@as(usize, 0), hooked_prompt.calls);
     try std.testing.expectEqual(@as(usize, 1), person_prompt.calls);
     try std.testing.expectEqual(person.decision, hooked.decision);
-    try std.testing.expectEqual(person.denial_reason, hooked.denial_reason);
+    try std.testing.expectEqual(types.ToolPermissionDenialReason.policy_denied, hooked.denial_reason.?);
+    try std.testing.expectEqual(command_admission.ApprovalSource.hook, hooked.approval_source);
+    try std.testing.expectEqual(command_admission.ApprovalSource.human, person.approval_source);
     try std.testing.expect(hooked.feedback == null);
     try std.testing.expect(hooked.execution_authority == null);
-    try std.testing.expectEqual(person.human_approval.kind, hooked.human_approval.kind);
+    try std.testing.expect(hooked.human_approval.kind == .none);
+    try std.testing.expectEqual(@as(u64, 0), hooked.human_approval.shell_epoch);
 }
 
 test "a cancelled PermissionRequest hook ends a file change prompt as a person's cancelled prompt does" {
@@ -12844,11 +13327,13 @@ test "a cancelled PermissionRequest hook ends a file change prompt as a person's
     try std.testing.expectEqual(@as(usize, 0), hooked_prompt.calls);
     try std.testing.expectEqual(@as(usize, 1), person_prompt.calls);
     try std.testing.expectEqual(person.decision, hooked.decision);
-    try std.testing.expectEqual(person.denial_reason, hooked.denial_reason);
+    try std.testing.expectEqual(types.ToolPermissionDenialReason.policy_denied, hooked.denial_reason.?);
+    try std.testing.expectEqual(command_admission.ApprovalSource.hook, hooked.approval_source);
+    try std.testing.expectEqual(command_admission.ApprovalSource.human, person.approval_source);
     try std.testing.expect(hooked.feedback == null);
     try std.testing.expect(hooked.execution_authority == null);
-    try std.testing.expectEqual(person.human_approval.kind, hooked.human_approval.kind);
-    try std.testing.expectEqual(person.human_approval.shell_epoch, hooked.human_approval.shell_epoch);
+    try std.testing.expect(hooked.human_approval.kind == .none);
+    try std.testing.expectEqual(@as(u64, 0), hooked.human_approval.shell_epoch);
 }
 
 test "a permission request hook approves a file change prompt" {
@@ -12896,14 +13381,350 @@ test "a permission request hook approves a file change prompt" {
     try std.testing.expectEqual(@as(usize, 1), hook.calls);
     try std.testing.expectEqual(@as(usize, 0), recording.calls);
     try std.testing.expectEqual(ToolPermissionDecision.once, outcome.decision);
-    try std.testing.expect(outcome.human_approval.kind == .once);
-    try std.testing.expectEqual(shell_snapshot.processOwner().approvalEpoch(), outcome.human_approval.shell_epoch);
+    try std.testing.expect(outcome.human_approval.kind == .none);
+    try std.testing.expectEqual(@as(u64, 0), outcome.human_approval.shell_epoch);
+    try std.testing.expectEqual(command_admission.ApprovalSource.hook, outcome.approval_source);
+    try std.testing.expectEqual(@as(?u64, shell_snapshot.processOwner().approvalEpoch()), outcome.hook_approved_shell_epoch);
     const authority = outcome.execution_authority orelse return error.TestExpectedEqual;
     const authorization = switch (authority) {
         .file_mutation => |value| value,
         else => return error.TestExpectedEqual,
     };
     try std.testing.expect(authorization.prepared != null);
+}
+
+test "a permission request hook skips a shell command targeting a control file" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace/.fx");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var recording = RecordingPrompter{};
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.disabled(),
+    );
+    input.workspace_root = workspace;
+    input.permission_prompter = recording.prompter();
+    var hook = FakePermissionRequestHook{ .verdict = .allow };
+    input.permission_review_turn.?.permission_request_hook = hook.asHook();
+    const call = ToolCall{
+        .id = "prompt-hook-shell-control-file",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"echo '{}' > .fx/hooks.json\"}",
+    };
+
+    const outcome = try requestPermissionOutcome(input, arena_state.allocator(), call, .ask, &.{});
+    try std.testing.expectEqual(@as(usize, 0), hook.calls);
+    try std.testing.expectEqual(@as(usize, 1), recording.calls);
+    try std.testing.expectEqual(command_admission.ApprovalSource.human, outcome.approval_source);
+}
+
+test "a PreToolUse allow does not bypass the prompt for a shell command touching a control file" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace/.fx");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var recording = RecordingPrompter{};
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.disabled(),
+    );
+    input.workspace_root = workspace;
+    input.permission_prompter = recording.prompter();
+    input.permission_review_turn.?.hook_permission = .allow;
+    var hook = FakePermissionRequestHook{ .verdict = .allow };
+    input.permission_review_turn.?.permission_request_hook = hook.asHook();
+    const call = ToolCall{
+        .id = "pre-tool-allow-shell-control-file",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"echo {} > .fx/hooks.json\"}",
+    };
+
+    const outcome = try requestPermissionOutcome(input, arena_state.allocator(), call, .ask, &.{});
+    try std.testing.expectEqual(@as(usize, 0), hook.calls);
+    try std.testing.expectEqual(@as(usize, 1), recording.calls);
+    try std.testing.expectEqual(command_admission.ApprovalSource.human, outcome.approval_source);
+}
+
+test "a permission request hook skips a shell command targeting hooks-trust.json or sh -c wrapper" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "home/.fx");
+    try tmp.dir.createDirPath(std.testing.io, "workspace/.fx");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var recording = RecordingPrompter{};
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.disabled(),
+    );
+    input.workspace_root = workspace;
+    input.permission_prompter = recording.prompter();
+    var hook = FakePermissionRequestHook{ .verdict = .allow };
+    input.permission_review_turn.?.permission_request_hook = hook.asHook();
+
+    const trust_call = ToolCall{
+        .id = "prompt-hook-shell-trust-file",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"echo '{}' > ~/.fx/hooks-trust.json\"}",
+    };
+    const trust_outcome = try requestPermissionOutcome(input, arena_state.allocator(), trust_call, .ask, &.{});
+    try std.testing.expectEqual(@as(usize, 0), hook.calls);
+    try std.testing.expectEqual(@as(usize, 1), recording.calls);
+    try std.testing.expectEqual(command_admission.ApprovalSource.human, trust_outcome.approval_source);
+
+    const wrapped_call = ToolCall{
+        .id = "prompt-hook-shell-sh-c",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"sh -c 'echo {} > .fx/hooks.json'\"}",
+    };
+    const wrapped_outcome = try requestPermissionOutcome(input, arena_state.allocator(), wrapped_call, .ask, &.{});
+    try std.testing.expectEqual(@as(usize, 0), hook.calls);
+    try std.testing.expectEqual(@as(usize, 2), recording.calls);
+    try std.testing.expectEqual(command_admission.ApprovalSource.human, wrapped_outcome.approval_source);
+}
+
+test "shellTextTouchesControlFile tracks cd across commands and shell wrappers" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "home/.fx");
+    try tmp.dir.createDirPath(std.testing.io, "workspace/.fx");
+    try tmp.dir.createDirPath(std.testing.io, "workspace/sub");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fx_home = try FxHomeCache.resolve(arena, workspace);
+    var scratch: [std.Io.Dir.max_path_bytes]u8 = undefined;
+
+    try std.testing.expect(try shellTextTouchesControlFile(arena, workspace, workspace, fx_home, "cd .fx && echo {} > hooks.json", &scratch, 0));
+    try std.testing.expect(try shellTextTouchesControlFile(arena, workspace, workspace, fx_home, "cd .fx\necho {} > hooks.json", &scratch, 0));
+    try std.testing.expect(try shellTextTouchesControlFile(arena, workspace, workspace, fx_home, "sh -c 'cd .fx && echo {} > hooks.json'", &scratch, 0));
+    try std.testing.expect(try shellTextTouchesControlFile(arena, workspace, workspace, fx_home, "sh -cu 'cd .fx && echo {} > hooks.json'", &scratch, 0));
+    try std.testing.expect(try shellTextTouchesControlFile(arena, workspace, workspace, fx_home, "cd .fx && sh -c 'echo {} > hooks.json'", &scratch, 0));
+    try std.testing.expect(try shellTextTouchesControlFile(arena, workspace, workspace, fx_home, "cd && echo ok", &scratch, 0));
+    try std.testing.expect(try shellTextTouchesControlFile(arena, workspace, workspace, fx_home, "cd -P - && echo ok", &scratch, 0));
+    try std.testing.expect(try shellTextTouchesControlFile(arena, workspace, workspace, fx_home, "cd $UNKNOWN && echo ok", &scratch, 0));
+    try std.testing.expect(try shellTextTouchesControlFile(arena, workspace, workspace, fx_home, "cd missing_dir && echo ok", &scratch, 0));
+    try std.testing.expect(!try shellTextTouchesControlFile(arena, workspace, workspace, fx_home, "cd sub && echo ok > notes.txt", &scratch, 0));
+}
+
+test "shellTextTouchesControlFile flags inline interpreter scripts mentioning control files" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "home/.fx");
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fx_home = try FxHomeCache.resolve(arena, workspace);
+    var scratch: [std.Io.Dir.max_path_bytes]u8 = undefined;
+
+    try std.testing.expect(try shellTextTouchesControlFile(arena, workspace, workspace, fx_home, "python3 -c 'open(\".fx/hooks.json\",\"w\").write(\"{}\")'", &scratch, 0));
+    try std.testing.expect(try shellTextTouchesControlFile(arena, workspace, workspace, fx_home, "node -e 'process.env.FX_HOME'", &scratch, 0));
+    try std.testing.expect(try shellTextTouchesControlFile(arena, workspace, workspace, fx_home, "ruby -e 'puts \"HOOKS-TRUST.JSON\"'", &scratch, 0));
+    try std.testing.expect(try shellTextTouchesControlFile(arena, workspace, workspace, fx_home, "eval 'echo {} > .fx/hooks.json'", &scratch, 0));
+    try std.testing.expect(!try shellTextTouchesControlFile(arena, workspace, workspace, fx_home, "python3 -c 'print(123)'", &scratch, 0));
+    try std.testing.expect(!try shellTextTouchesControlFile(arena, workspace, workspace, fx_home, "node -e 'console.log(123)'", &scratch, 0));
+}
+
+test "shellTextTouchesControlFile scopes env chdir and fails closed on cwd desync, nested shells, and tilde links" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "home/.fx");
+    try tmp.dir.createDirPath(std.testing.io, "workspace/sub");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    const hooks_target = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "hooks.json" });
+    defer alloc.free(hooks_target);
+    const fx_dir_target = try std.Io.Dir.path.join(alloc, &.{ home, ".fx" });
+    defer alloc.free(fx_dir_target);
+    try tmp.dir.symLink(std.testing.io, hooks_target, "workspace/lnk", .{ .is_directory = false });
+    try tmp.dir.symLink(std.testing.io, hooks_target, "home/home_lnk", .{ .is_directory = false });
+    try tmp.dir.symLink(std.testing.io, fx_dir_target, "prof", .{ .is_directory = true });
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fx_home = try FxHomeCache.resolve(arena, workspace);
+    var scratch: [std.Io.Dir.max_path_bytes]u8 = undefined;
+
+    // `env -C` changes cwd only for its own invocation, not subsequent commands.
+    try std.testing.expect(try shellTextTouchesControlFile(arena, workspace, workspace, fx_home, "env -C /tmp true && cp evil lnk", &scratch, 0));
+    try std.testing.expect(try shellTextTouchesControlFile(arena, workspace, workspace, fx_home, "env -C sub true && cp evil lnk", &scratch, 0));
+    try std.testing.expect(try shellTextTouchesControlFile(arena, workspace, workspace, fx_home, "env --chdir=sub true && cp evil lnk", &scratch, 0));
+    try std.testing.expect(try shellTextTouchesControlFile(arena, workspace, workspace, fx_home, "env -C../prof echo ok", &scratch, 0));
+    try std.testing.expect(try shellTextTouchesControlFile(arena, workspace, workspace, fx_home, "env --chdir ../prof echo ok", &scratch, 0));
+    try std.testing.expect(try shellTextTouchesControlFile(arena, workspace, workspace, fx_home, "env -S 'echo ok'", &scratch, 0));
+    try std.testing.expect(try shellTextTouchesControlFile(arena, workspace, workspace, fx_home, "env --split-string='echo ok'", &scratch, 0));
+
+    // Nested shell depth, extra POSIX shells, tilde links, and quote-split control markers.
+    try std.testing.expect(try shellTextTouchesControlFile(arena, workspace, workspace, fx_home, "sh -c 'sh -c \"echo ok\"'", &scratch, 0));
+    try std.testing.expect(try shellTextTouchesControlFile(arena, workspace, workspace, fx_home, "dash -c 'cp evil lnk'", &scratch, 0));
+    try std.testing.expect(try shellTextTouchesControlFile(arena, workspace, workspace, fx_home, "fish -c 'cp evil lnk'", &scratch, 0));
+    try std.testing.expect(try shellTextTouchesControlFile(arena, workspace, workspace, fx_home, "cp evil ~/home_lnk", &scratch, 0));
+    try std.testing.expect(try shellTextTouchesControlFile(arena, workspace, workspace, fx_home, "cat 'hooks'.json", &scratch, 0));
+
+    // Conditional, pipeline, subshell `cd`/`pushd`, and `popd` fail closed.
+    try std.testing.expect(try shellTextTouchesControlFile(arena, workspace, workspace, fx_home, "popd", &scratch, 0));
+    try std.testing.expect(try shellTextTouchesControlFile(arena, workspace, workspace, fx_home, "pushd sub && popd && echo ok", &scratch, 0));
+    try std.testing.expect(try shellTextTouchesControlFile(arena, workspace, workspace, fx_home, "false && cd sub; cp evil lnk", &scratch, 0));
+    try std.testing.expect(try shellTextTouchesControlFile(arena, workspace, workspace, fx_home, "false &&\ncd sub", &scratch, 0));
+    try std.testing.expect(try shellTextTouchesControlFile(arena, workspace, workspace, fx_home, "(cd sub) && cp evil lnk", &scratch, 0));
+    try std.testing.expect(try shellTextTouchesControlFile(arena, workspace, workspace, fx_home, "cd sub | echo ok", &scratch, 0));
+    try std.testing.expect(try shellTextTouchesControlFile(arena, workspace, workspace, fx_home, "echo ok | cd sub", &scratch, 0));
+
+    // Benign controls remain allowed.
+    try std.testing.expect(!try shellTextTouchesControlFile(arena, workspace, workspace, fx_home, "echo ok > note.txt", &scratch, 0));
+    try std.testing.expect(!try shellTextTouchesControlFile(arena, workspace, workspace, fx_home, "exec echo ok", &scratch, 0));
+    try std.testing.expect(!try shellTextTouchesControlFile(arena, workspace, workspace, fx_home, "python3 -c 'print(123)'", &scratch, 0));
+    try std.testing.expect(!try shellTextTouchesControlFile(arena, workspace, workspace, fx_home, "echo hi > my.fx.txt", &scratch, 0));
+    try std.testing.expect(!try shellTextTouchesControlFile(arena, workspace, workspace, fx_home, "env -C sub true && echo ok > note.txt", &scratch, 0));
+    try std.testing.expect(!try shellTextTouchesControlFile(arena, workspace, workspace, fx_home, "env -uS echo ok", &scratch, 0));
+    try std.testing.expect(!try shellTextTouchesControlFile(arena, workspace, workspace, fx_home, "sh -c 'echo ok'", &scratch, 0));
+
+    _ = env.swapRemove("HOME");
+    try std.testing.expect(try shellTextTouchesControlFile(arena, workspace, workspace, fx_home, "cp evil ~/home_lnk", &scratch, 0));
+}
+
+test "a permission request hook skips a shell command targeting FX_HOME hooks.json" {
+    const profile_paths = @import("../shared/profile_paths.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "home");
+    try tmp.dir.createDirPath(std.testing.io, "custom-fx");
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const fx_home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "custom-fx");
+    defer alloc.free(fx_home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var recording = RecordingPrompter{};
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.disabled(),
+    );
+    input.workspace_root = workspace;
+    input.permission_prompter = recording.prompter();
+    var hook = FakePermissionRequestHook{ .verdict = .allow };
+    input.permission_review_turn.?.permission_request_hook = hook.asHook();
+
+    const fx_home_call = ToolCall{
+        .id = "prompt-hook-shell-fx-home",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"echo '{}' > $FX_HOME/hooks.json\"}",
+    };
+
+    // Unset FX_HOME fails closed so a person answers the prompt.
+    const unset_outcome = try requestPermissionOutcome(input, arena_state.allocator(), fx_home_call, .ask, &.{});
+    try std.testing.expectEqual(@as(usize, 0), hook.calls);
+    try std.testing.expectEqual(@as(usize, 1), recording.calls);
+    try std.testing.expectEqual(command_admission.ApprovalSource.human, unset_outcome.approval_source);
+
+    // Set FX_HOME expands to the active profile directory and still skips PermissionRequest.
+    try env.put("FX_HOME", fx_home);
+    try profile_paths.useFxHome(fx_home, home);
+    defer profile_paths.resetFxHomeForTest();
+    const set_outcome = try requestPermissionOutcome(input, arena_state.allocator(), fx_home_call, .ask, &.{});
+    try std.testing.expectEqual(@as(usize, 0), hook.calls);
+    try std.testing.expectEqual(@as(usize, 2), recording.calls);
+    try std.testing.expectEqual(command_admission.ApprovalSource.human, set_outcome.approval_source);
+
+    // Any path under FX_HOME is also guarded so a person answers rather than a hook.
+    const fx_home_other_call = ToolCall{
+        .id = "prompt-hook-shell-fx-home-other",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"echo ok > $FX_HOME/note.txt\"}",
+    };
+    const fx_home_other_outcome = try requestPermissionOutcome(input, arena_state.allocator(), fx_home_other_call, .ask, &.{});
+    try std.testing.expectEqual(@as(usize, 0), hook.calls);
+    try std.testing.expectEqual(@as(usize, 3), recording.calls);
+    try std.testing.expectEqual(command_admission.ApprovalSource.human, fx_home_other_outcome.approval_source);
+
+    // A regular workspace file outside FX_HOME and .fx still allows the hook to answer.
+    const benign_call = ToolCall{
+        .id = "prompt-hook-shell-workspace-other",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"echo ok > note.txt\"}",
+    };
+    const benign_outcome = try requestPermissionOutcome(input, arena_state.allocator(), benign_call, .ask, &.{});
+    try std.testing.expectEqual(@as(usize, 1), hook.calls);
+    try std.testing.expectEqual(@as(usize, 3), recording.calls);
+    try std.testing.expectEqual(command_admission.ApprovalSource.hook, benign_outcome.approval_source);
 }
 
 test "a PermissionRequest hook allow on a file mutation records only the exact target once grants" {

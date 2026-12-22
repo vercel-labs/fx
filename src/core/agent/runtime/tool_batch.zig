@@ -39,7 +39,9 @@ pub const StepBatchState = struct {
     /// Turn-scoped identical-failure tracker owned by the orchestrator step
     /// loop. Null disables escalation (tests and non-turn callers).
     identical_failure_escalation: ?*runtime_tool_admission.IdenticalFailureEscalationState = null,
-    /// Set when a hook asked to end the turn; the turn ends after this step.
+    /// Set when a hook asked to end the turn (`continue: false` / `stopReason`).
+    /// When set during `PreToolUse`, remaining unstarted sibling calls in this step
+    /// are halted and excluded from `PostToolBatch`, and the turn ends after this step.
     stop_reason: ?[]const u8 = null,
     /// The turn's user hooks, which see each executed tool's result; null in tests and outside a turn.
     user_hooks: ?*runtime_user_hooks.TurnHooks = null,

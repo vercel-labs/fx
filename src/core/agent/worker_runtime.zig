@@ -1452,6 +1452,9 @@ pub const WorkerRuntime = struct {
     typed_turn_id: u64 = 0,
     pending_question_shared: ?OwnedQuestionBatch = null,
     pending_question_response: QuestionResponse = .pending,
+    /// Admitted root user prompt waiting for the UI thread to start session title
+    /// generation. Guarded by `worker_mutex`; owned by `std.heap.c_allocator`.
+    pending_title_prompt: ?[]u8 = null,
     /// The settings the next turns start with. Only this file reads or
     /// changes them, under `worker_mutex`, because the worker thread changes
     /// them while a turn runs (`settleLaunchEffort`); hosts use the locked
@@ -1559,6 +1562,35 @@ pub const WorkerRuntime = struct {
             @intFromBool(self.queued_context_compaction != null);
     }
 
+    /// Stores the admitted root prompt so the UI thread can start session title
+    /// generation on its next tick. Replaces and frees any previous value.
+    pub fn setPendingTitlePrompt(self: *WorkerRuntime, prompt: []const u8) std.mem.Allocator.Error!void {
+        const copy = try std.heap.c_allocator.dupe(u8, prompt);
+        const io = io_mod.getIo();
+        self.worker_mutex.lockUncancelable(io);
+        const previous = self.pending_title_prompt;
+        self.pending_title_prompt = copy;
+        self.worker_mutex.unlock(io);
+        if (previous) |old| std.heap.c_allocator.free(old);
+        loop_wake.notify();
+    }
+
+    /// Takes the admitted root prompt waiting for title generation, or null.
+    /// Caller owns the returned slice and frees it with `std.heap.c_allocator`.
+    pub fn takePendingTitlePrompt(self: *WorkerRuntime) ?[]u8 {
+        const io = io_mod.getIo();
+        self.worker_mutex.lockUncancelable(io);
+        const prompt = self.pending_title_prompt;
+        self.pending_title_prompt = null;
+        self.worker_mutex.unlock(io);
+        return prompt;
+    }
+
+    /// Drops any pending admitted root prompt without starting title generation.
+    pub fn clearPendingTitlePrompt(self: *WorkerRuntime) void {
+        if (self.takePendingTitlePrompt()) |old| std.heap.c_allocator.free(old);
+    }
+
     pub fn deinit(self: *WorkerRuntime, alloc: std.mem.Allocator) void {
         self.stopped_turns.deinit(std.heap.c_allocator);
         if (self.pending_permission_response) |response| {
@@ -1572,6 +1604,10 @@ pub const WorkerRuntime = struct {
         self.pending_question_shared = null;
         freeQuestionResponse(alloc, self.pending_question_response);
         self.pending_question_response = .pending;
+        if (self.pending_title_prompt) |prompt| {
+            std.heap.c_allocator.free(prompt);
+            self.pending_title_prompt = null;
+        }
 
         for (self.queued_prompts.items) |prompt| discardQueuedPrompt(alloc, prompt, &.{});
         self.queued_prompts.deinit(alloc);
@@ -17125,4 +17161,23 @@ test "a later turn began after an earlier turn, and after no turn never" {
     // (`tests/tla/turn_cancel/TurnCancel.tla` HeldNoticesSettle).
     try std.testing.expect(!worker.laterTurnBegan(0));
     worker.finishProcessing();
+}
+
+test "pending_title_prompt stores, overwrites, takes, clears, and frees on deinit" {
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+
+    try std.testing.expectEqual(@as(?[]u8, null), worker.takePendingTitlePrompt());
+    try worker.setPendingTitlePrompt("first");
+    try worker.setPendingTitlePrompt("rewritten");
+    const taken = worker.takePendingTitlePrompt() orelse return error.MissingPendingTitlePrompt;
+    defer std.heap.c_allocator.free(taken);
+    try std.testing.expectEqualStrings("rewritten", taken);
+    try std.testing.expectEqual(@as(?[]u8, null), worker.takePendingTitlePrompt());
+
+    try worker.setPendingTitlePrompt("dropped");
+    worker.clearPendingTitlePrompt();
+    try std.testing.expectEqual(@as(?[]u8, null), worker.takePendingTitlePrompt());
+
+    try worker.setPendingTitlePrompt("left-at-deinit");
 }

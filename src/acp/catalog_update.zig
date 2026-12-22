@@ -110,8 +110,9 @@ pub fn loadEndedFd(state: *const server.ServerState, client_applies_updates: boo
     return state.catalog_wake.fds[1];
 }
 
-/// The file the launch credential read writes to when it ends, so the
-/// reader takes the read at once (`waitForInputOrLoad`).
+/// The wake pipe write end for background work that wakes the reader
+/// regardless of `client_config_option_updates`, such as the launch credential
+/// read or off-thread config hooks (`waitForInputOrLoad`).
 pub fn startupReadEndedFd(state: *const server.ServerState) ?std.posix.fd_t {
     if (!state.catalog_wake.isOpen()) return null;
     return state.catalog_wake.fds[1];
@@ -247,6 +248,8 @@ const WaitFacts = struct {
     /// `sendLanded` keeps the follow-up, and the host writes the pipe when
     /// the subagents go quiet (`tool_host.Runtime.quiet_wake`).
     may_refresh_catalog: bool,
+    /// Off-thread ACP config/model-switch hook job progress.
+    config_hook: Progress = .none,
 };
 
 /// Pure: whether the reader waits for more than input. A launch credential
@@ -255,21 +258,29 @@ const WaitFacts = struct {
 /// waits for the turn's end (`wakeReader`); a reply it sends meanwhile reads
 /// it under `lockAdoption`. A follow-up whose load ended, or that a turn
 /// already took, waits only for the subagents: `sendLanded` ends it once they
-/// are quiet, so going round at once cannot spin.
+/// are quiet, so going round at once cannot spin. An ended config hook always
+/// takes immediately (even while a prompt runs), while a running config hook
+/// promotes `.read_input` to `.wait_both` only after checking `startup_read`
+/// and `load` so an already-ended read or load is never delayed.
 fn waitPlan(facts: WaitFacts) WaitPlan {
     if (!facts.wake_open) return .read_input;
-    switch (facts.startup_read) {
-        .running => return .wait_both,
-        .ended => return if (facts.prompt_runs) .wait_both else .take_now,
-        .none => {},
-    }
-    if (!facts.follow_up) return .read_input;
-    if (facts.prompt_runs) return .wait_both;
-    if (facts.startup_credential_pending) return .read_input;
-    return switch (facts.load) {
-        .running => .wait_both,
-        .ended, .none => if (facts.may_refresh_catalog) .take_now else .wait_both,
+    if (facts.config_hook == .ended) return .take_now;
+    const hook_running = facts.config_hook == .running;
+    const base: WaitPlan = base: {
+        switch (facts.startup_read) {
+            .running => break :base .wait_both,
+            .ended => break :base if (facts.prompt_runs) .wait_both else .take_now,
+            .none => {},
+        }
+        if (!facts.follow_up) break :base .read_input;
+        if (facts.prompt_runs) break :base .wait_both;
+        if (facts.startup_credential_pending) break :base .read_input;
+        break :base switch (facts.load) {
+            .running => .wait_both,
+            .ended, .none => if (facts.may_refresh_catalog) .take_now else .wait_both,
+        };
     };
+    return if (hook_running and base == .read_input) .wait_both else base;
 }
 
 test "the reader waits for every read or load it has not taken, and loops at once for one that already ended" {
@@ -299,6 +310,39 @@ test "the reader waits for every read or load it has not taken, and loops at onc
     unsettled.startup_credential_pending = true;
     try std.testing.expectEqual(WaitPlan.read_input, waitPlan(unsettled));
     var closed = read;
+    closed.wake_open = false;
+    try std.testing.expectEqual(WaitPlan.read_input, waitPlan(closed));
+}
+
+test "waitPlan takes ended config hooks immediately and promotes running config hooks without delaying ended reads or loads" {
+    const base: WaitFacts = .{ .wake_open = true, .startup_read = .none, .follow_up = false, .prompt_runs = false, .startup_credential_pending = false, .load = .none, .may_refresh_catalog = true };
+
+    var running = base;
+    running.config_hook = .running;
+    try std.testing.expectEqual(WaitPlan.wait_both, waitPlan(running));
+
+    var ended = base;
+    ended.config_hook = .ended;
+    try std.testing.expectEqual(WaitPlan.take_now, waitPlan(ended));
+    // An ended config hook takes even while a prompt runs or subagents block catalog refresh.
+    ended.prompt_runs = true;
+    ended.may_refresh_catalog = false;
+    try std.testing.expectEqual(WaitPlan.take_now, waitPlan(ended));
+
+    // A running config hook must not demote an already-ended startup read or catalog load from .take_now.
+    var read_ended = running;
+    read_ended.startup_read = .ended;
+    try std.testing.expectEqual(WaitPlan.take_now, waitPlan(read_ended));
+    read_ended.prompt_runs = true;
+    try std.testing.expectEqual(WaitPlan.wait_both, waitPlan(read_ended));
+
+    var load_ended = running;
+    load_ended.follow_up = true;
+    load_ended.load = .ended;
+    try std.testing.expectEqual(WaitPlan.take_now, waitPlan(load_ended));
+
+    // When wake pipe is closed, always fall back to read_input.
+    var closed = ended;
     closed.wake_open = false;
     try std.testing.expectEqual(WaitPlan.read_input, waitPlan(closed));
 }
@@ -364,6 +408,7 @@ fn waitFacts(state: *const server.ServerState) WaitFacts {
         .startup_credential_pending = server.startupCredentialPending(state),
         .load = if (readsLoad(follow_up, prompt_runs)) loadProgress(&state.capability_resolver) else .none,
         .may_refresh_catalog = server.mayRefreshCatalog(state),
+        .config_hook = server.configHookProgress(state),
     };
 }
 

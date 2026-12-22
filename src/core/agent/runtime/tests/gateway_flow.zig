@@ -25,7 +25,7 @@ const runtime_deps = @import("../deps.zig");
 const runtime_tool_contracts = @import("../tool_contracts.zig");
 const vision_executor = @import("../vision_executor.zig");
 const diagnostics = @import("../../../workspace/diagnostics.zig");
-const lifecycle_hooks = @import("../../../hooks/hooks.zig");
+const runtime_lifecycle = @import("../lifecycle.zig");
 const tool_dispatch = @import("../../../tooling/tool_dispatch.zig");
 const model_tool_schema = @import("../../../tooling/model_tool_schema.zig");
 const prompt_context = @import("../prompt_context.zig");
@@ -204,7 +204,7 @@ test "processQueuedPrompt projects lifecycle session identity to the provider" {
     var fixture = PromptFixture{};
     const config = fixture.config();
     var lifecycle = test_support.testLifecycleContext(
-        lifecycle_hooks.RuntimeView.empty(),
+        runtime_lifecycle.RuntimeView.empty(),
         alloc,
         config.workspace_root,
     );
@@ -238,7 +238,7 @@ fn runWarmedTurn(
     errdefer warmer.destroy();
     hooks.cache_warmer = warmer;
     var lifecycle = test_support.testLifecycleContext(
-        lifecycle_hooks.RuntimeView.empty(),
+        runtime_lifecycle.RuntimeView.empty(),
         hooks.alloc,
         config.workspace_root,
     );
@@ -1601,17 +1601,12 @@ test "required Vision rejects non-Vision before effects and stays required until
     defer vision_runtime.deinit();
     var executor = VisionAndReadExecutor{ .vision = vision_runtime.delegate() };
     hooks.execute_delegate = executor.delegate();
-    var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
-    defer lifecycle_runtime.deinit();
     var pre_tool = test_support.PreToolUseTestHandler{
         .alloc = alloc,
         .action = .continue_,
     };
     defer pre_tool.deinit();
-    const lifecycle_view = try test_support.registerPreToolUseTestHandler(
-        &lifecycle_runtime,
-        &pre_tool,
-    );
+    const lifecycle_view = test_support.registerPreToolUseTestHandler(&pre_tool);
     var fixture = PromptFixture{};
     var job = fixture.job();
     job.model = @constCast("zai/glm-5.2");
@@ -1736,17 +1731,12 @@ test "required Vision mixed response executes Vision and rejects non-Vision sibl
     defer vision_runtime.deinit();
     var executor = VisionAndReadExecutor{ .vision = vision_runtime.delegate() };
     hooks.execute_delegate = executor.delegate();
-    var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
-    defer lifecycle_runtime.deinit();
     var pre_tool = test_support.PreToolUseTestHandler{
         .alloc = alloc,
         .action = .continue_,
     };
     defer pre_tool.deinit();
-    const lifecycle_view = try test_support.registerPreToolUseTestHandler(
-        &lifecycle_runtime,
-        &pre_tool,
-    );
+    const lifecycle_view = test_support.registerPreToolUseTestHandler(&pre_tool);
     var fixture = PromptFixture{};
     var job = fixture.job();
     job.model = @constCast("zai/glm-5.2");
@@ -3796,7 +3786,7 @@ test "in-turn automatic compaction counts summary usage once in turn_usage and r
             job.history = &history;
             var agent: runtime_agent.Agent = .{};
             defer agent.deinit(alloc);
-            const lifecycle = test_support.testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, config.workspace_root);
+            const lifecycle = test_support.testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, config.workspace_root);
             try test_support.runFakePromptOnAgent(&agent, &gateway, &hooks, config, job, lifecycle);
             try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
             if (main_fails) {
@@ -3850,7 +3840,7 @@ test "in-turn provider compaction counts once without double-counting the cut re
     job.history = &history;
     var agent: runtime_agent.Agent = .{};
     defer agent.deinit(alloc);
-    const lifecycle = test_support.testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, config.workspace_root);
+    const lifecycle = test_support.testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, config.workspace_root);
     try test_support.runFakePromptOnAgent(&agent, &gateway, &hooks, config, job, lifecycle);
     try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
     try std.testing.expectEqual(types.Usage{ .input_tokens = 530_000, .output_tokens = 5_200 }, agent.turn_usage);
@@ -3912,7 +3902,7 @@ test "in-turn automatic compaction records a stopped confirmed price only with p
         job.history = &history;
         var agent: runtime_agent.Agent = .{};
         defer agent.deinit(alloc);
-        const lifecycle = test_support.testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, config.workspace_root);
+        const lifecycle = test_support.testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, config.workspace_root);
         try test_support.runFakePromptOnAgent(&agent, &gateway, &hooks, config, job, lifecycle);
         try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
         try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
@@ -5303,7 +5293,7 @@ test "provider-executed tool calls do not poison calibration or trigger compacti
     };
     var fixture = PromptFixture{};
     const config = fixture.config();
-    const lifecycle = test_support.testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, config.workspace_root);
+    const lifecycle = test_support.testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, config.workspace_root);
     var agent: runtime_agent.Agent = .{};
     defer agent.deinit(alloc);
 
@@ -5426,7 +5416,7 @@ test "filtered duplicate provider-executed call after recovery does not poison c
     var fixture = PromptFixture{};
     var config = fixture.config();
     config.gateway_retry_count = 2;
-    const lifecycle = test_support.testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, config.workspace_root);
+    const lifecycle = test_support.testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, config.workspace_root);
     var agent: runtime_agent.Agent = .{};
     defer agent.deinit(alloc);
     var prior_calls = [_]types.ModelCallRecord{.{
@@ -5476,7 +5466,7 @@ test "provider-executed tool steps skip context meter report_usage while keeping
     }};
     var fixture = PromptFixture{};
     const config = fixture.config();
-    const lifecycle = test_support.testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, config.workspace_root);
+    const lifecycle = test_support.testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, config.workspace_root);
 
     // Provider-executed tool_calls followed by a clean stop: only the clean step reaches report_usage.
     {
@@ -5613,7 +5603,7 @@ test "filtered duplicate provider-executed call after recovery skips context met
     var fixture = PromptFixture{};
     var config = fixture.config();
     config.gateway_retry_count = 2;
-    const lifecycle = test_support.testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, config.workspace_root);
+    const lifecycle = test_support.testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, config.workspace_root);
     var agent: runtime_agent.Agent = .{};
     defer agent.deinit(alloc);
     var job = fixture.job();
@@ -5847,7 +5837,7 @@ test "a context window learned from a bare refusal compacts the next turn before
     var prior_steps = [_]types.ToolExecutionStep{.{ .tool_calls = &prior_calls, .tool_results = &prior_results }};
     var history = [_]HistoryTurn{takenRequestHistory(&calls, &prior_steps)};
     job.history = &history;
-    const lifecycle = test_support.testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, config.workspace_root);
+    const lifecycle = test_support.testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, config.workspace_root);
 
     var agent: runtime_agent.Agent = .{};
     defer agent.deinit(alloc);
@@ -9762,7 +9752,7 @@ fn runFakeSubagentPrompt(gateway: *FakeGateway, hooks: *FakeAgentRuntimeDeps, fi
     var config = fixture.config();
     config.origin = .subagent;
     var lifecycle = test_support.testLifecycleContext(
-        lifecycle_hooks.RuntimeView.empty(),
+        runtime_lifecycle.RuntimeView.empty(),
         hooks.alloc,
         config.workspace_root,
     );
@@ -12404,11 +12394,9 @@ test "a paragraph break after a tool with no row never moves the provider's sign
         var hooks = FakeAgentRuntimeDeps.init(alloc);
         defer hooks.deinit();
         var fixture = PromptFixture{};
-        var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
-        defer lifecycle_runtime.deinit();
         var handler = test_support.StopTestHandler{ .alloc = alloc, .action = .{ .continue_once = "verify the answer" } };
         defer handler.deinit();
-        const view = try test_support.registerStopTestHandler(&lifecycle_runtime, &handler);
+        const view = test_support.registerStopTestHandler(&handler);
 
         try test_support.runFakePromptWithLifecycle(&gateway, &hooks, fixture.config(), fixture.job(), test_support.testLifecycleContext(view, alloc, fixture.workspace_root));
 

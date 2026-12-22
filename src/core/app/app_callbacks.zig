@@ -618,7 +618,17 @@ pub fn Bindings(comptime App: type) type {
             }
             if (comptime @hasDecl(@TypeOf(agent.worker), "handedOff")) deps.turn_handed_off = agentTurnHandedOff;
             if (comptime @hasDecl(@TypeOf(agent.worker), "cancelQuestion")) deps.cancel_question = agentCancelQuestion;
+            if (comptime @hasDecl(@TypeOf(agent.worker), "setPendingTitlePrompt")) {
+                deps.on_prompt_admitted = agentOnPromptAdmitted;
+            }
             return deps;
+        }
+
+        fn agentOnPromptAdmitted(ctx: *anyopaque, prompt: []const u8) void {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            agent.worker.setPendingTitlePrompt(prompt) catch |err| {
+                debug_trace.logf("session", "event=pending_title_prompt_dropped err={s}", .{@errorName(err)});
+            };
         }
 
         fn agentReleaseTerminalLease(ctx: *anyopaque, session_id: []const u8) !void {

@@ -83,7 +83,7 @@ const core_input_runtime = @import("core/input/runtime.zig");
 const app_bootstrap_runtime = @import("core/app/app_bootstrap_runtime.zig");
 const sandbox_policy = @import("core/runner/runner.zig");
 const rex_rename = @import("core/rex_rename/rex_rename.zig");
-const app_notification_runtime = @import("core/app/app_notification_runtime.zig");
+const notification_contract = @import("core/notifications/notification_contract.zig");
 const app_permission_runtime = @import("core/app/app_permission_runtime.zig");
 const app_process_runtime = @import("core/app/app_process_runtime.zig");
 const prompt_history_runtime = @import("core/app/prompt_history_runtime.zig");
@@ -156,7 +156,7 @@ const app_hook_gate_runtime = @import("core/app/app_hook_gate_runtime.zig");
 const skill_commands = @import("core/skills/skill_commands.zig");
 const skill_runtime = @import("core/skills/skill_runtime.zig");
 const cli_surface = @import("core/cli/cli_surface.zig");
-const hooks = @import("core/hooks/hooks.zig");
+const runtime_lifecycle = @import("core/agent/runtime/lifecycle.zig");
 const subagent_domain = @import("core/subagent/domain.zig");
 const subagent_execution = @import("core/subagent/execution.zig");
 const subagent_reports = @import("core/subagent/reports.zig");
@@ -435,7 +435,10 @@ test "skill submit snapshot keeps display spans exact while agent bindings dedup
 var resize_interlock = shell_runtime.ResizeApprovalInterlock{};
 const default_context_registry = context_contract.Registry{ .default_provider = builtin_context.provider };
 const WorkspaceHostRuntime = if (host_target.is_wasm) js_host_workspace.Runtime else struct {};
-const UserHooksSlot = if (host_target.is_wasm) void else ?hooks_host.Runtime;
+const UserHooksSlot = if (experiment_build.native and !host_target.is_wasm) ?hooks_host.Runtime else void;
+/// Cap for mutating `/hook` and `/trust` jobs during process exit handover so a held trust lock stays
+/// comfortably inside the 750 ms `exitHandoverMs` / 1000 ms `exitCutMs` shutdown budget (`R6.3`).
+const hook_mutating_exit_wait_ms: i64 = 450;
 const selected_host_profile = host_runtime_profile.host;
 const app_api_key_validator = if (host_target.is_wasm)
     api_key_validator.unavailable_provider
@@ -482,10 +485,7 @@ const App = struct {
     const InputAppRuntime = app_input_runtime.Runtime(Self);
     const InputFullTranscriptRuntime = input_full_transcript_runtime.Runtime(Self);
     const InputSubmitRuntime = input_submit_runtime.SubmitRuntime(Self);
-    const NotificationAppRuntime = app_notification_runtime.Runtime(
-        Self,
-        builtin_hooks.notifications.provider(Self),
-    );
+    const NotificationAppRuntime = builtin_hooks.notifications.Runtime(Self);
     const HerdrAppRuntime = builtin_hooks.Runtime(Self);
     const RenderAppRuntime = app_render_runtime.Runtime(Self);
     const SessionAppRuntime = app_session_runtime.Runtime(Self);
@@ -772,10 +772,9 @@ const App = struct {
         .provider = if (host_profile.web_search) builtin_providers.native.gateway.fx_search else null,
     }),
     web_search_models_path: []const u8 = builtin_gateway.models_path,
-    lifecycle_runtime: hooks.Runtime = hooks.Runtime.init(std.heap.c_allocator),
-    lifecycle_view: hooks.RuntimeView = hooks.RuntimeView.empty(),
+    lifecycle_view: runtime_lifecycle.RuntimeView = runtime_lifecycle.RuntimeView.empty(),
     /// The user's hooks runtime for this process, or null when hooks are off or on Wasm.
-    user_hooks: UserHooksSlot = if (host_target.is_wasm) {} else null,
+    user_hooks: UserHooksSlot = if (experiment_build.native and !host_target.is_wasm) null else {},
     notifications: builtin_hooks.notifications.State = .{},
     herdr: builtin_hooks.Client = .{},
     program_status: ui_program_status.Reporter = .{},
@@ -969,7 +968,6 @@ const App = struct {
             .usage_dashboard = undefined,
             .input_runtime = undefined,
             .shell = TranscriptRuntime.init(),
-            .lifecycle_runtime = hooks.Runtime.init(alloc),
             .terminal_client = terminal_client_runtime.Runtime.init(if (comptime host_target.is_wasm)
                 process_provider.unavailable_provider
             else
@@ -1175,10 +1173,8 @@ const App = struct {
     }
 
     pub fn configureNotifications(self: *App, agent: *agents.Agent) !void {
-        // Register herdr hooks before NotificationAppRuntime.configure freezes
-        // the lifecycle runtime (its call to freeze() is the sole freeze site).
         try HerdrAppRuntime.configure(self, SessionAppRuntime.activeSessionId(agent));
-        try NotificationAppRuntime.configure(self);
+        NotificationAppRuntime.configure(self);
     }
 
     pub fn installCooperativePulse(_: *App, agent: *agents.Agent) void {
@@ -1353,7 +1349,7 @@ const App = struct {
         return RenderAppRuntime.keepsTerminalBackground(self);
     }
 
-    pub fn notificationPreferences(self: *const App) app_notification_runtime.Preferences {
+    pub fn notificationPreferences(self: *const App) notification_contract.Preferences {
         return NotificationAppRuntime.preferences(self);
     }
 
@@ -1363,7 +1359,7 @@ const App = struct {
 
     pub fn queueNotification(
         self: *App,
-        notification: app_notification_runtime.Notification,
+        notification: notification_contract.Notification,
     ) void {
         NotificationAppRuntime.queue(self, notification);
     }
@@ -1478,9 +1474,15 @@ const App = struct {
         self: *App,
         agent: *agents.Agent,
         turn_id: u64,
-        kind: hooks.AttentionKind,
+        kind: runtime_lifecycle.AttentionKind,
     ) void {
-        NotificationAppRuntime.dispatchAttentionRequired(self, SessionAppRuntime.activeSessionId(agent), turn_id, kind);
+        NotificationAppRuntime.dispatchAttentionRequired(
+            self,
+            SessionAppRuntime.activeSessionId(agent),
+            turn_id,
+            kind,
+            app_permission_runtime.Runtime(App).modeOf(self, agent).label(),
+        );
     }
 
     /// Must be called after init() returns so the AutoUpgrade thread
@@ -1613,7 +1615,7 @@ const App = struct {
             .restart = restart,
         });
         const handover_ms = closer.exitHandoverMs() orelse io_mod.awakeMilliTimestamp();
-        if (comptime experiment_build.included and !host_target.is_wasm) {
+        if (comptime experiment_build.native and !host_target.is_wasm) {
             if (self.user_hooks) |*rt| rt.setExitDeadline(handover_ms);
         }
         // Hand the terminal back first; nothing below renders. Keep close
@@ -1710,15 +1712,33 @@ const App = struct {
         self.auth.waitForExit(self.alloc, handover_ms);
         self.token_pass_check.waitForExit(handover_ms);
         shutdown_trace.begin("hook_job_join");
-        self.hook_gate.deinit();
-        if (comptime experiment_build.included and !host_target.is_wasm) {
-            // The check above holds the hook runtime, so the runtime ends after it. Its deinit ends the SessionEnd
-            // hooks of the sessions still open, within the exit's deadline, and stops the hook processes still
-            // running, such as a SessionEnd hook from /new (R3.9).
-            if (self.user_hooks) |*rt| rt.deinit();
-            self.user_hooks = null;
+        if (comptime experiment_build.native and !host_target.is_wasm) {
+            const gate_done = self.hook_gate.leaveForExit(handover_ms);
+            if (self.user_hooks) |*rt| {
+                if (gate_done and !self.hook_gate.running()) {
+                    rt.setExitDeadline(handover_ms);
+                    // The check above holds the hook runtime, so the runtime ends after it. Its deinit ends the SessionEnd
+                    // hooks of the sessions still open, within the exit's deadline, and stops the hook processes still
+                    // running, such as a SessionEnd hook from /new (R3.9).
+                    rt.deinit();
+                    self.user_hooks = null;
+                } else {
+                    // `HookGate` still borrows `*UserHooksRuntime`; skip `rt.deinit()` to avoid UAF on process exit.
+                    debug_trace.logf("shutdown", "hook_gate left running past exit handover event={s}", .{self.hook_gate.inFlightEvent() orelse "unknown"});
+                    rt.exiting.store(true, .release);
+                    hooks_host.killOwnedGroups(rt.owner());
+                }
+            }
         }
-        self.hook_job.deinit();
+        const mutating_deadline_ms = @min(handover_ms, io_mod.awakeMilliTimestamp() + hook_mutating_exit_wait_ms);
+        self.hook_job.leaveForExit(mutating_deadline_ms);
+        if (self.hook_job.running()) {
+            debug_trace.logf("hooks", "event=exit_job_left job={s} reason=exit_deadline", .{"hook_job"});
+        }
+        self.folder_trust.leaveForExit(mutating_deadline_ms);
+        if (self.folder_trust.running()) {
+            debug_trace.logf("hooks", "event=exit_job_left job={s} reason=exit_deadline", .{"folder_trust"});
+        }
         // The `/trace` job that its cancel above did not end gets until the
         // handover, then is left: its git and `ps` stop with every other
         // child below, and the close latch holds its write.
@@ -1911,7 +1931,7 @@ const App = struct {
         shutdown_trace.begin("skills_install_join");
         self.skills_install_job.deinit();
         shutdown_trace.begin("folder_trust_stop");
-        if (comptime experiment_build.included) self.folder_trust.deinit();
+        if (comptime experiment_build.native and !host_target.is_wasm) self.folder_trust.deinit();
         shutdown_trace.begin("mcp_children_terminate");
         self.mcp.deinit();
         if (comptime !build_options.libfx) self.theme_source.deinit(self.alloc);
@@ -1925,8 +1945,7 @@ const App = struct {
         shutdown_trace.begin("file_index_join");
         self.file_index.deinit(std.heap.c_allocator);
         shutdown_trace.begin("hook_runtimes_stop");
-        self.lifecycle_runtime.deinit();
-        if (comptime experiment_build.included and !host_target.is_wasm) {
+        if (comptime experiment_build.native and !host_target.is_wasm) {
             // The check holds the hook runtime, so it ends first (cancel, then join).
             self.hook_gate.deinit();
             if (self.user_hooks) |*rt| rt.deinit();
@@ -2904,7 +2923,15 @@ const App = struct {
         // choice.
         const child_run = agent.child_run;
         const titled_like_main = if (child_run) |current| current.credential == null else true;
-        if (recovery_checkpoint == null and titled_like_main) {
+        // When user hooks are enabled, defer root user-prompt title generation until
+        // `UserPromptSubmit` admits (and possibly rewrites) the prompt. The worker
+        // stores the admitted prompt via `deps.on_prompt_admitted` and the UI tick drains it.
+        const hooks_enabled = if (comptime experiment_build.native and !host_target.is_wasm)
+            if (self.user_hooks) |*rt| rt.isEnabled() else false
+        else
+            false;
+        const defer_title_to_admission = child_run == null and author == .user and hooks_enabled;
+        if (recovery_checkpoint == null and titled_like_main and !defer_title_to_admission) {
             SessionAppRuntime.maybeStartSessionTitleGeneration(self, agent, prompt);
         }
         const source_images = if (recovery_checkpoint) |checkpoint|
@@ -6469,7 +6496,6 @@ test "poll timeout is not 1 ms while only a held restore result waits" {
     defer {
         app.main_agent.session_persistence.pending_input_restore.deinit();
         sess.close();
-        app.lifecycle_runtime.deinit();
     }
     try app.main_agent.session_persistence.pending_input_restore.queue(
         sess.id(),
@@ -6487,7 +6513,6 @@ test "poll timeout is not 1 ms while only a held restore result waits" {
 
 test "poll timeout stays active 8 ms while theme monitor buffers an escape byte" {
     var app = App{ .alloc = std.testing.allocator };
-    defer app.lifecycle_runtime.deinit();
     defer loop_wake.disarm();
 
     app.terminal_input_runtime.terminal_theme_monitor.start();
@@ -6524,7 +6549,6 @@ test "inside tmux, a report read right after a frame set fx's background is drop
 
 test "poll timeout stays idle 250 ms while the turn waits for the person's answer to a question" {
     var app = App{ .alloc = std.testing.allocator };
-    defer app.lifecycle_runtime.deinit();
     // The worker runs the turn, blocked on the question, and the open
     // question keeps the stream active.
     app.main_agent.worker.worker_processing = true;
@@ -6541,7 +6565,6 @@ test "poll timeout stays idle 250 ms while the turn waits for the person's answe
 
 test "poll timeout stays idle 250 ms while the turn waits for the person's approval" {
     var app = App{ .alloc = std.testing.allocator };
-    defer app.lifecycle_runtime.deinit();
     app.main_agent.worker.worker_processing = true;
     app.main_agent.stream.active = true;
     _ = app.main_agent.worker.permission_waits.fetchAdd(1, .release);
@@ -6554,7 +6577,6 @@ test "poll timeout stays idle 250 ms while the turn waits for the person's appro
 
 test "a running turn polls at the active rate and arms no wake, so its events write no wake byte" {
     var app = App{ .alloc = std.testing.allocator };
-    defer app.lifecycle_runtime.deinit();
     defer loop_wake.disarm();
     loop_wake.disarm();
     app.main_agent.worker.worker_processing = true;
@@ -6567,7 +6589,6 @@ test "a ready frame checks input without waiting, but a blocked frame still slee
     var fixture: NullSinkApp = undefined;
     try fixture.init(std.testing.allocator);
     defer fixture.deinit();
-    defer fixture.app.lifecycle_runtime.deinit();
     defer loop_wake.disarm();
     const app = &fixture.app;
     const requests = &app.shell.render_requests;
@@ -6646,7 +6667,6 @@ test "a ready frame skips the wait for the first chunk but batches the rest of a
     var fixture: NullSinkApp = undefined;
     try fixture.init(std.testing.allocator);
     defer fixture.deinit();
-    defer fixture.app.lifecycle_runtime.deinit();
     defer loop_wake.disarm();
     const app = &fixture.app;
     app.main_agent.stream.active = true;
@@ -6666,7 +6686,6 @@ test "a ready frame with the last word of a reply skips only this poll's wait" {
     var fixture: NullSinkApp = undefined;
     try fixture.init(std.testing.allocator);
     defer fixture.deinit();
-    defer fixture.app.lifecycle_runtime.deinit();
     defer loop_wake.disarm();
     const app = &fixture.app;
     try app.pacer.enqueue(app.alloc, "done");
@@ -6683,7 +6702,6 @@ test "a reply that finishes after its text is out skips only this poll's wait" {
     var fixture: NullSinkApp = undefined;
     try fixture.init(std.testing.allocator);
     defer fixture.deinit();
-    defer fixture.app.lifecycle_runtime.deinit();
     defer loop_wake.disarm();
     const app = &fixture.app;
     const agent = &app.main_agent;
@@ -6713,7 +6731,6 @@ test "polling for a frame does not start the file picker's wait before input" {
     var fixture: NullSinkApp = undefined;
     try fixture.init(std.testing.allocator);
     defer fixture.deinit();
-    defer fixture.app.lifecycle_runtime.deinit();
     defer loop_wake.disarm();
     const app = &fixture.app;
     app.main_agent.stream.active = true;
@@ -6730,7 +6747,6 @@ test "polling for a frame does not start the file picker's wait before input" {
 test "a child agent's event queued before the loop arms its sleep is drawn at once" {
     const alloc = std.testing.allocator;
     var app = App{ .alloc = alloc };
-    defer app.lifecycle_runtime.deinit();
     defer App.AgentsAppRuntime.deinitChildren(&app);
     defer loop_wake.disarm();
     loop_wake.disarm();
@@ -6744,7 +6760,6 @@ test "a child agent's event queued before the loop arms its sleep is drawn at on
 test "an event queued before the loop arms its sleep is drawn at once, not slept on" {
     const alloc = std.testing.allocator;
     var app = App{ .alloc = alloc };
-    defer app.lifecycle_runtime.deinit();
     defer app.main_agent.worker.deinit(alloc);
     defer loop_wake.disarm();
     loop_wake.disarm();
@@ -6753,7 +6768,6 @@ test "an event queued before the loop arms its sleep is drawn at once, not slept
     try std.testing.expectEqual(@as(?*const fn () void, null), loop_wake.armedWake());
     // With no event waiting, the same sleep stays long and armed.
     var empty = App{ .alloc = alloc };
-    defer empty.lifecycle_runtime.deinit();
     try std.testing.expectEqual(@as(i32, 250), empty.armedPollTimeout(250));
     try std.testing.expectEqual(@as(?*const fn () void, shell_runtime.wakeLoop), loop_wake.armedWake());
 }
@@ -6786,7 +6800,6 @@ const ApprovalAsker = struct {
 test "an approval asked before the loop arms its sleep is drawn at once, not slept on" {
     const alloc = std.testing.allocator;
     var app = App{ .alloc = alloc };
-    defer app.lifecycle_runtime.deinit();
     defer app.main_agent.worker.deinit(alloc);
     defer loop_wake.disarm();
     loop_wake.disarm();
@@ -6807,7 +6820,6 @@ test "an approval asked before the loop arms its sleep is drawn at once, not sle
 test "poll timeout stays active 8 ms while a waiting turn has events to draw" {
     const alloc = std.testing.allocator;
     var app = App{ .alloc = alloc };
-    defer app.lifecycle_runtime.deinit();
     defer app.main_agent.worker.deinit(alloc);
     app.main_agent.worker.worker_processing = true;
     _ = app.main_agent.worker.question_waits.fetchAdd(1, .release);
@@ -7497,7 +7509,6 @@ test "a /new handoff that is the first frame to keep the terminal's background o
 
 test "poll timeout stays active 8 ms while session picker loads" {
     var app = App{ .alloc = std.testing.allocator };
-    defer app.lifecycle_runtime.deinit();
     defer loop_wake.disarm();
 
     try std.testing.expectEqual(@as(i32, 250), App.loopPollTimeoutMs(&app, 8));
@@ -7517,7 +7528,6 @@ test "poll timeout stays active 8 ms while session picker loads" {
 test "poll timeout is idle 250 ms while the picker's folder question waits on the person, and active while an open is queued" {
     const SessionPickerOpen = @import("core/session/session_persistence.zig").SessionPickerOpen;
     var app = App{ .alloc = std.testing.allocator };
-    defer app.lifecycle_runtime.deinit();
     defer loop_wake.disarm();
     const persistence = &app.screenAgent().session_persistence;
     persistence.session_picker.active = true;
@@ -7542,7 +7552,6 @@ test "footer runtime compatibility facade exports composeFooterFrame" {
 
 test "interactive app keeps notification handlers registered for live preference changes" {
     var app = App{ .alloc = std.testing.allocator };
-    defer app.lifecycle_runtime.deinit();
 
     try app.configureNotifications(app.screenAgent());
 
@@ -9061,7 +9070,6 @@ test {
     _ = @import("mcp/mcp.zig");
     _ = @import("hooks/hooks.zig");
     _ = @import("core/hooks_host/hooks_host.zig");
-    _ = @import("core/hooks_host/decoder_tests.zig");
     _ = @import("core/mcp_host/host.zig");
     _ = @import("core/mcp_host/runtime.zig");
     _ = @import("core/app/app_mcp_runtime.zig");
@@ -9266,10 +9274,6 @@ test {
     _ = @import("core/hosts/host.zig");
     _ = @import("core/hosts/native_keychain_reply_tests.zig");
     _ = @import("core/hosts/native.zig");
-    _ = @import("core/hooks/common.zig");
-    _ = @import("core/hooks/definitions.zig");
-    _ = @import("core/hooks/prompt.zig");
-    _ = @import("core/hooks/runtime.zig");
     _ = @import("core/images/clipboard_read.zig");
     _ = @import("core/images/image_attachments.zig");
     _ = @import("core/images/image_commands.zig");
@@ -27524,9 +27528,7 @@ test "wait card: a subagent's pick that a ConfigChange hook allows reaches the s
     // Simulates the next tick after the picker closes while the hook gate still waits.
     App.AgentsAppRuntime.settleModelChoiceTarget(&app);
 
-    const job = app.hook_gate.gate.current orelse return error.HookGateNotStarted;
-    try std.testing.expect(@import("core/shared/testing_listener.zig").waitFor(&job.done, 10_000));
-    try app_commands.Handlers(App).collectHookGateFacts(&app);
+    try drainHookGate(&app);
     try std.testing.expect(app.hook_gate.pending == null);
 
     try std.testing.expectEqualStrings("openai/gpt-5-mini", payer.agent.session_persistence.session_preferences.?.model);
@@ -27536,6 +27538,32 @@ test "wait card: a subagent's pick that a ConfigChange hook allows reaches the s
     const settings = try readUserSettings(alloc, home);
     defer if (settings) |text| alloc.free(text);
     try std.testing.expect(settings == null);
+}
+
+const max_hook_gate_drain_steps: usize = 8;
+
+fn stepHookGate(app: *App) !void {
+    const job = app.hook_gate.gate.job.task orelse return error.HookGateNotStarted;
+    try std.testing.expect(@import("core/shared/testing_listener.zig").waitFor(&job.done, 10_000));
+    try app_commands.Handlers(App).collectHookGateFacts(app);
+}
+
+fn drainHookGate(app: *App) !void {
+    var steps: usize = 0;
+    while (app.hook_gate.pending != null) : (steps += 1) {
+        try std.testing.expect(steps < max_hook_gate_drain_steps);
+        try stepHookGate(app);
+    }
+}
+
+fn advanceHookGateTo(app: *App, comptime kind: std.meta.Tag(app_hook_gate_runtime.Change)) !void {
+    var steps: usize = 0;
+    while (true) : (steps += 1) {
+        try std.testing.expect(steps < max_hook_gate_drain_steps);
+        const pending = app.hook_gate.pending orelse return error.HookGateNotStarted;
+        if (std.meta.activeTag(pending.change) == kind) return;
+        try stepHookGate(app);
+    }
 }
 
 const HookHeldOutcome = enum { allow, deny, abort };
@@ -27669,13 +27697,14 @@ const HookHeldFixture = struct {
     }
 
     /// Lets the waiting hook check answer, Esc stopping it for `.abort`, and
-    /// runs the tick that takes the answer.
+    /// runs the tick that takes the answer. With hooks enabled, an allowed gate
+    /// chains into follow-up checks (such as `PreModelSwitch` and observe-only
+    /// `PostModelSwitch`) that settle off the UI thread even when no hook matches.
     fn answer(self: *HookHeldFixture, outcome: HookHeldOutcome) !void {
         // Esc twice; a close may already have stopped the check.
         if (outcome == .abort) _ = self.app.hook_gate.cancel();
-        const job = self.app.hook_gate.gate.current orelse return error.HookGateNotStarted;
-        try std.testing.expect(@import("core/shared/testing_listener.zig").waitFor(&job.done, 10_000));
-        try app_commands.Handlers(App).collectHookGateFacts(&self.app);
+        try stepHookGate(&self.app);
+        if (outcome == .allow) try drainHookGate(&self.app);
     }
 
     /// Closes `payer` as the agent list or its parent does (`dropHosted`),
@@ -28002,7 +28031,7 @@ test "closing a subagent while a hook checks its card pick ends the check, and t
     try std.testing.expect(try app.answerWaitCard(.change_model));
     app.input_runtime.inputResetState().clearCurrent(alloc);
     try fixture.submitPick();
-    const job = app.hook_gate.gate.current orelse return error.HookGateNotStarted;
+    const job = app.hook_gate.gate.job.task orelse return error.HookGateNotStarted;
     App.AgentsAppRuntime.lendPrompt(app);
     try std.testing.expect(app.wait_card_lender == null);
 
@@ -28047,7 +28076,12 @@ fn runDropAfterClose(alloc: Allocator, kind: DroppedKind) !void {
         .permission_mode => "The permission mode change was dropped: its agent closed while its hooks ran.",
     };
     switch (kind) {
-        .model_pick, .setting_pick => {
+        .model_pick => {
+            try fixture.submitPickFor(&fixture.payer.agent);
+            try advanceHookGateTo(app, .model);
+            fixture.closePayer();
+        },
+        .setting_pick => {
             try fixture.submitPickFor(&fixture.payer.agent);
             try std.testing.expect(app.hook_gate.pending != null);
             fixture.closePayer();
@@ -28100,8 +28134,7 @@ test "a PostModelSwitch result of a first instance that closed is dropped, not s
     try std.testing.expect(app_session_runtime.Runtime(App).activeSessionId(&app.main_agent) == null);
 
     try fixture.submitPick();
-    const pending = app.hook_gate.pending orelse return error.PostModelSwitchNotStarted;
-    try std.testing.expect(pending.change == .model_switched);
+    try advanceHookGateTo(app, .model_switched);
     try App.AgentsAppRuntime.closeFirstInstance(app);
     try std.testing.expect(app.screenAgent() == &second.agent);
     try fixture.answer(.allow);
@@ -28129,16 +28162,17 @@ fn runObservedSwitch(alloc: Allocator, who: SwitchedAgent) !void {
     switch (who) {
         .subagent_from_main => {
             try fixture.submitPickFor(&fixture.payer.agent);
+            try advanceHookGateTo(app, .model_switched);
             try std.testing.expectEqualStrings("openai/gpt-5-mini", fixture.payerModel());
         },
         .main_then_shows_subagent => {
             try fixture.submitPick();
+            try advanceHookGateTo(app, .model_switched);
             try std.testing.expectEqualStrings("openai/gpt-5-mini", provider_runtime.modelOf(app, &app.main_agent));
         },
     }
-    // No PreModelSwitch hook runs, so the switch applied; its PostModelSwitch check runs now.
-    const pending = app.hook_gate.pending orelse return error.PostModelSwitchNotStarted;
-    try std.testing.expect(pending.change == .model_switched);
+    // Preceding ConfigChange/PreModelSwitch checks found no matching hook, so the switch applied;
+    // its PostModelSwitch check runs now.
     if (who == .main_then_shows_subagent) try App.AgentsAppRuntime.show(app, fixture.payer);
     try fixture.answer(.allow);
     try std.testing.expect(app.hook_gate.pending == null);

@@ -8,7 +8,10 @@ const acp_runner = @import("../core/cli/acp_runner.zig");
 const config_runtime = @import("../core/config/config_runtime.zig");
 const io_mod = @import("../core/shared/io.zig");
 const host_target = @import("../core/hosts/target.zig");
-const hooks_host = @import("../core/hooks_host/hooks_host.zig");
+const has_user_hooks = experiment_build.native and !host_target.is_wasm;
+const hooks_host = if (has_user_hooks) @import("../core/hooks_host/hooks_host.zig") else struct {};
+const loop_job = if (has_user_hooks) @import("../core/shared/loop_job.zig") else struct {};
+const process_group = if (has_user_hooks) @import("../core/shared/process_group.zig") else struct {};
 const closer = @import("../core/agent/runtime/closer.zig");
 const runtime_user_hooks = @import("../core/agent/runtime/user_hooks.zig");
 const runtime_lifecycle = @import("../core/agent/runtime/lifecycle.zig");
@@ -41,7 +44,6 @@ const token_pass_check = @import("../core/gateway/token_pass_check.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
 const catalog_failure_text = @import("../core/gateway/catalog_failure_text.zig");
 const model_capabilities = @import("../core/config/model_capabilities.zig");
-const hooks = @import("../core/hooks/hooks.zig");
 const mcp_host = @import("../core/mcp_host/host.zig");
 const mcp_call_bridge = @import("../core/tool_bridge/tool_bridge.zig").bridge;
 pub const mcp_call_lease = @import("mcp_call_lease.zig");
@@ -327,6 +329,9 @@ pub const ActiveSessionState = struct {
     /// so the turn's workspace captures, which watch this, keep running (D98).
     /// Cleared as each prompt starts.
     turn_cancel: std.atomic.Value(bool) = .init(false),
+    /// Set only by an explicit client cancel of a running prompt (`handleUserCancel`),
+    /// never by EOF, `session/close`, or a steer. Cleared when each prompt starts.
+    explicit_cancel: std.atomic.Value(bool) = .init(false),
     /// The turns whose cancel this session's log keeps: only the client's
     /// own cancel of the running prompt asks for its mark
     /// (`handleUserCancel`), never the end of input, a close, or a session
@@ -393,7 +398,134 @@ const ActivePrompt = struct {
     reapable: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 };
 
-const UserHooksSlot = if (host_target.is_wasm) void else ?hooks_host.Runtime;
+const UserHooksSlot = if (has_user_hooks) ?*hooks_host.Runtime else void;
+
+const config_hook_discard_wait_ms: i64 = 150;
+const config_hook_dispatch_drain_ms: i64 = 100;
+const config_hook_empty_snapshot_wait_ms: i64 = 50;
+const config_hook_empty_snapshot_poll_ms: u64 = 1;
+const post_model_switch_discard_wait_ms: i64 = 100;
+const config_hook_exit_fallback_ms: i64 = 500;
+const has_config_hook_wake_fd = @import("builtin").target.os.tag != .windows and @import("builtin").target.os.tag != .wasi;
+
+const ConfigHookGateSlot = if (has_user_hooks) runtime_user_hooks.HookGate else void;
+const PendingConfigHookSlot = if (has_user_hooks) ?PendingConfigHook else void;
+const PendingPostModelSwitchSlot = if (has_user_hooks) ?PendingPostModelSwitch else void;
+
+const ConfigHookReplyKind = enum {
+    /// `session/set_mode` replies `"null"`.
+    set_mode,
+    /// `session/set_config_option` replies `{"configOptions":...}` and calls `catalog_update.noteSent`.
+    set_config_option,
+};
+
+const ConfigHookEventInput = union(enum) {
+    config_change: SettingHookFields,
+    pre_model_switch: struct { old_model: []const u8, new_model: []const u8 },
+};
+
+const PendingConfigHook = struct {
+    const ProviderPayload = struct {
+        target: model_provider.ProviderId,
+        catalog_provider: model_catalog.Provider,
+        staged_credential: ?credentials.Credential,
+        catalog: std.ArrayList(model_catalog.ModelCatalogEntry),
+        selected_model: []u8,
+        old_model: []u8,
+
+        fn deinit(self: *ProviderPayload, alloc: Allocator) void {
+            if (self.staged_credential) |*cred| cred.deinit(alloc);
+            model_catalog.freeModelCatalog(alloc, &self.catalog);
+            alloc.free(self.selected_model);
+            alloc.free(self.old_model);
+        }
+
+        fn catalogAccess(self: *const ProviderPayload) credentials.CatalogAccess {
+            const cred = self.staged_credential orelse return .host_managed;
+            return credentials.catalogAccessForCredentialAndAccount(
+                cred.source,
+                cred.token,
+                cred.gatewayTeam(),
+                cred.accountId(),
+            );
+        }
+    };
+
+    const Payload = union(enum) {
+        mode: []u8,
+        model: struct {
+            old_model: []u8,
+            new_model: []u8,
+        },
+        provider: ProviderPayload,
+        speed: struct {
+            setting: settings_catalog.SettingId,
+            enabled: bool,
+        },
+        effort: types.ReasoningEffort,
+
+        fn deinit(self: *Payload, alloc: Allocator) void {
+            switch (self.*) {
+                .mode => |mode_id| alloc.free(mode_id),
+                .model => |m| {
+                    alloc.free(m.old_model);
+                    alloc.free(m.new_model);
+                },
+                .provider => |*p| p.deinit(alloc),
+                .speed, .effort => {},
+            }
+        }
+
+        fn blocksPrompt(self: Payload) bool {
+            return switch (self) {
+                .mode => false,
+                .model, .provider, .speed, .effort => true,
+            };
+        }
+    };
+
+    request_id: ?jsonrpc.RequestId = null,
+    session_id: []u8,
+    session_generation: u64,
+    reply_kind: ConfigHookReplyKind,
+    discarded: bool = false,
+    payload: Payload,
+
+    fn cloneRequestId(alloc: Allocator, id: ?jsonrpc.RequestId) Allocator.Error!?jsonrpc.RequestId {
+        const value = id orelse return null;
+        return switch (value) {
+            .integer => |n| .{ .integer = n },
+            .string => |s| .{ .string = try alloc.dupe(u8, s) },
+            .null => .null,
+        };
+    }
+
+    fn freeRequestId(alloc: Allocator, id: ?jsonrpc.RequestId) void {
+        const value = id orelse return;
+        switch (value) {
+            .string => |s| alloc.free(s),
+            .integer, .null => {},
+        }
+    }
+
+    fn deinit(self: *PendingConfigHook, alloc: Allocator) void {
+        freeRequestId(alloc, self.request_id);
+        alloc.free(self.session_id);
+        self.payload.deinit(alloc);
+        self.* = undefined;
+    }
+};
+
+const PendingPostModelSwitch = struct {
+    session_id: []u8,
+    session_generation: u64,
+    discarded: bool = false,
+
+    fn deinit(self: *PendingPostModelSwitch, alloc: Allocator) void {
+        alloc.free(self.session_id);
+        self.* = undefined;
+    }
+};
 
 /// A startup note from config, such as a refused `FX_GATEWAY_BASE_URL`, owned by `ServerState` until a session shows it.
 pub const StartupNote = struct {
@@ -538,10 +670,20 @@ pub const ServerState = struct {
     terminate_connection: bool = false,
     web_fetch_runtime: web_fetch_runtime.Runtime = web_fetch_runtime.Runtime.init(.{}),
     web_search_runtime: web_search_runtime.Runtime = web_search_runtime.Runtime.init(.{}),
-    lifecycle_runtime: hooks.Runtime = hooks.Runtime.init(std.heap.c_allocator),
-    lifecycle_view: hooks.RuntimeView = hooks.RuntimeView.empty(),
-    /// The user's hooks runtime for this connection, or null when hooks are off or on Wasm.
-    user_hooks: UserHooksSlot = if (host_target.is_wasm) {} else null,
+    lifecycle_view: runtime_lifecycle.RuntimeView = runtime_lifecycle.RuntimeView.empty(),
+    /// The user's hooks runtime for this connection (heap-allocated so it remains valid if a hook
+    /// worker outlives `ServerState.deinit` past the exit deadline), or null when hooks are off or on Wasm/libfx.
+    user_hooks: UserHooksSlot = if (has_user_hooks) null else {},
+    /// Single-slot off-thread gate running gated `ConfigChange` or `PreModelSwitch`.
+    config_hook: ConfigHookGateSlot = if (has_user_hooks) .{ .alloc = std.heap.c_allocator } else {},
+    /// Reader-thread state for the in-flight `config_hook`; never touched by the worker task.
+    pending_config_hook: PendingConfigHookSlot = if (has_user_hooks) null else {},
+    /// Dedicated observe-only off-thread gate running `PostModelSwitch` so it never blocks gated changes or prompts.
+    post_model_switch_hook: ConfigHookGateSlot = if (has_user_hooks) .{ .alloc = std.heap.c_allocator } else {},
+    /// Reader-thread fence for the in-flight `post_model_switch_hook`; never touched by the worker task.
+    pending_post_model_switch: PendingPostModelSwitchSlot = if (has_user_hooks) null else {},
+    /// Incremented whenever the active session is released or closed so stale hook finishes drop.
+    session_generation: u64 = 0,
     /// Set when the connection ends, so the sessions it closes report the reason exit.
     ending: bool = false,
     host_tools: host_tool_runtime.Runtime = .{},
@@ -557,12 +699,12 @@ pub const ServerState = struct {
     /// prompter its running prompt turn lends them.
     mcp_call_lease: mcp_call_lease.TurnLease = .{},
 
-    /// The hooks runtime this connection owns, or null (also on Wasm, which runs none).
+    /// The hooks runtime this connection owns, or null (also on Wasm/libfx/stable, which run none).
     pub fn hooksRuntime(self: *ServerState) ?*runtime_lifecycle.UserHooksRuntime {
-        if (comptime !experiment_build.included or host_target.is_wasm) {
+        if (comptime !has_user_hooks) {
             return null;
         } else {
-            return if (self.user_hooks) |*rt| rt else null;
+            return self.user_hooks;
         }
     }
 
@@ -580,6 +722,13 @@ pub const ServerState = struct {
 
     pub fn deinit(self: *ServerState) void {
         self.ending = true;
+        if (comptime has_user_hooks) {
+            if (closer.closeTaken() or process_group.isStopping()) {
+                if (self.hooksRuntime()) |rt| rt.markInterruptedExit();
+            }
+            discardPendingConfigHook(self, false);
+            discardPendingPostModelSwitch(self);
+        }
         dropStartupCredential(self);
         self.clearStartupNotes();
         self.clearStoreNotices();
@@ -645,15 +794,41 @@ pub const ServerState = struct {
         self.report_calls.deinit(std.heap.c_allocator);
         self.web_fetch_runtime.deinit(self.alloc);
         self.web_search_runtime.deinit();
-        self.lifecycle_runtime.deinit();
-        if (comptime experiment_build.included and !host_target.is_wasm) {
-            if (self.user_hooks) |*rt| rt.deinit();
-        }
+        const hook_left_running = if (comptime has_user_hooks) blk: {
+            if (!self.owns_process) {
+                self.config_hook.deinit();
+                self.post_model_switch_hook.deinit();
+            } else {
+                const handover_ms = closer.exitHandoverMs() orelse (io_mod.awakeMilliTimestamp() + config_hook_exit_fallback_ms);
+                _ = self.config_hook.leaveForExit(handover_ms);
+                _ = self.post_model_switch_hook.leaveForExit(handover_ms);
+            }
+            if (self.pending_config_hook) |*pending| {
+                pending.deinit(self.alloc);
+                self.pending_config_hook = null;
+            }
+            if (self.pending_post_model_switch) |*pending| {
+                pending.deinit(self.alloc);
+                self.pending_post_model_switch = null;
+            }
+            const left_running = self.config_hook.isOpen() or self.post_model_switch_hook.isOpen();
+            if (left_running) {
+                if (self.hooksRuntime()) |rt| {
+                    rt.exiting.store(true, .release);
+                    hooks_host.killOwnedGroups(rt.owner());
+                }
+            } else if (self.user_hooks) |rt| {
+                rt.deinit();
+                self.alloc.destroy(rt);
+                self.user_hooks = null;
+            }
+            break :blk left_running;
+        } else false;
         self.host_tools.deinit();
         if (self.host_instructions.len > 0) self.alloc.free(self.host_instructions);
         self.capability_resolver.deinit(self.alloc);
         // The resolver joined every load that writes to it.
-        self.catalog_wake.close();
+        if (!hook_left_running) self.catalog_wake.close();
         catalog_update.clear(self);
         var pending = self.pending_outbound.valueIterator();
         while (pending.next()) |entry| {
@@ -1101,12 +1276,18 @@ pub fn sessionsStore(state: *ServerState) ?*session_adapter.Store {
 
 pub fn releaseActiveSession(state: *ServerState) !void {
     clearPendingLegacyUrls(state);
+    discardPendingConfigHook(state, !state.ending);
+    discardPendingPostModelSwitch(state);
+    state.session_generation +%= 1;
     if (state.active_session == null) return;
     disableSubagentHost(state);
     destroyActiveSession(state);
 }
 
 fn closeActiveSession(state: *ServerState) !void {
+    discardPendingConfigHook(state, !state.ending);
+    discardPendingPostModelSwitch(state);
+    state.session_generation +%= 1;
     if (state.active_session == null) return;
     disableSubagentHost(state);
     destroyActiveSession(state);
@@ -1217,7 +1398,7 @@ fn destroyActiveSession(state: *ServerState) void {
     const active = if (state.active_session) |*session| session else return;
     // Every ACP session end comes here, including a session that a new one replaces. The user's
     // SessionEnd hooks see it while its id is still alive.
-    if (comptime experiment_build.included and !host_target.is_wasm) {
+    if (comptime has_user_hooks) {
         if (state.hooksRuntime()) |rt| rt.endSession(active.session_id, if (state.ending) "exit" else "other", active.permission_mode.label());
     }
     if (active.title_task) |task| {
@@ -1296,9 +1477,19 @@ fn enableSubagentHostV2(state: *ServerState, active: *ActiveSessionState, childr
     state.subagent_host.?.managed.person_at_root = true;
     state.subagent_host.?.report_sink = .{ .context = state, .post_fn = postAcpReport };
     state.subagent_host.?.quiet_wake = catalog_update.subagentsQuietWakeFd(state);
+    if (comptime has_user_hooks) {
+        state.subagent_host.?.on_child_closed_ctx = state;
+        state.subagent_host.?.on_child_closed = closeSubagentHookSession;
+    }
     state.subagent_v2_children = children;
     // What a restart left owed reaches the session as its next turns.
     if (owed == .now) resumeOwedReports(state, children);
+}
+
+fn closeSubagentHookSession(raw: ?*anyopaque, child_id: []const u8) void {
+    if (comptime !has_user_hooks) return;
+    const state: *ServerState = @ptrCast(@alignCast(raw orelse return));
+    if (state.hooksRuntime()) |rt| runtime_user_hooks.closeSubagentSession(rt, child_id);
 }
 
 /// Posts the reports the log behind `children` still owes. The notice of a
@@ -1525,8 +1716,6 @@ fn serve(
         try debug_trace.configure(.{ .file_path = path });
     }
 
-    var lifecycle_runtime = hooks.Runtime.init(alloc);
-    const lifecycle_view = lifecycle_runtime.freeze();
     var state = ServerState{
         .alloc = alloc,
         .cfg = cfg,
@@ -1539,8 +1728,7 @@ fn serve(
             cfg.process_provider,
         ),
         .managed_executions = managed_execution.Runtime.init(alloc),
-        .lifecycle_runtime = lifecycle_runtime,
-        .lifecycle_view = lifecycle_view,
+        .lifecycle_view = runtime_lifecycle.RuntimeView.empty(),
     };
     defer state.deinit();
     // The wasm host keeps its sessions in the JS host's store (D63), and
@@ -1555,6 +1743,7 @@ fn serve(
     catalog_update.openWake(&state, &reader);
     while (!state.terminate_connection) {
         reapActivePrompt(&state, false);
+        takeEndedConfigHook(&state, alloc);
         takeEndedStartupRead(&state);
         catalog_update.sendLanded(&state, alloc);
         if (catalog_update.waitForInputOrLoad(&state, &reader)) continue;
@@ -1629,6 +1818,18 @@ fn answerDispatchFailure(state: *ServerState, alloc: Allocator, id: ?jsonrpc.Req
 
 /// The reader's last step, once the client's input ends.
 fn endOfInput(state: *ServerState) void {
+    debug_trace.logf("acp", "event=eof_shutdown active_session={} active_prompt={} terminate={}", .{
+        state.active_session != null,
+        state.active_prompt != null,
+        state.terminate_connection,
+    });
+    if (comptime has_user_hooks) {
+        if (closer.closeTaken() or process_group.isStopping()) {
+            if (state.hooksRuntime()) |rt| rt.markInterruptedExit();
+        }
+        discardPendingConfigHook(state, false);
+        discardPendingPostModelSwitch(state);
+    }
     if (comptime !host_target.is_wasm) {
         if (state.owns_process and promptRuns(state)) closeOnEndOfInput();
     }
@@ -2177,6 +2378,7 @@ fn dispatchNotification(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Mes
 
 fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
     reapActivePrompt(state, false);
+    takeEndedConfigHook(state, alloc);
     const method = AcpMethod.parse(msg.method);
     takeTokenPassAnswer(state);
 
@@ -2214,6 +2416,45 @@ fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void 
         !(method == .session_set_config_option and isModeConfigChange(alloc, msg.params_raw)))
     {
         return writePromptInProgress(state, alloc, msg.id);
+    }
+
+    if (comptime has_user_hooks) {
+        if (method == .session_prompt and hasBlockingPendingConfigHook(state)) {
+            if (state.hooksRuntime()) |rt| {
+                if (rt.mayBeEmptySnapshot()) {
+                    const deadline_ms = io_mod.awakeMilliTimestamp() + config_hook_empty_snapshot_wait_ms;
+                    while (state.config_hook.isOpen() and !state.config_hook.isDone() and rt.mayBeEmptySnapshot() and io_mod.awakeMilliTimestamp() < deadline_ms) {
+                        io_mod.sleep(config_hook_empty_snapshot_poll_ms * std.time.ns_per_ms);
+                    }
+                    takeEndedConfigHook(state, alloc);
+                }
+            }
+            if (hasBlockingPendingConfigHook(state)) {
+                return state.writer.writeError(alloc, msg.id, .{
+                    .code = ErrorCode.invalid_request,
+                    .message = "A configuration change is in progress",
+                });
+            }
+        }
+        if ((method == .session_set_mode or method == .session_set_config_option) and state.config_hook.isOpen()) {
+            const only_discarded = if (state.pending_config_hook) |*pending| pending.discarded else true;
+            if (only_discarded) {
+                cancelAndDrainHookGate(&state.config_hook, config_hook_dispatch_drain_ms);
+                if (!state.config_hook.isOpen()) clearPendingConfigHook(state);
+                takeEndedConfigHook(state, alloc);
+            } else if (state.hooksRuntime()) |rt| {
+                if (rt.mayBeEmptySnapshot()) {
+                    const deadline_ms = io_mod.awakeMilliTimestamp() + config_hook_empty_snapshot_wait_ms;
+                    while (state.config_hook.isOpen() and !state.config_hook.isDone() and rt.mayBeEmptySnapshot() and io_mod.awakeMilliTimestamp() < deadline_ms) {
+                        io_mod.sleep(config_hook_empty_snapshot_poll_ms * std.time.ns_per_ms);
+                    }
+                    takeEndedConfigHook(state, alloc);
+                }
+            }
+            if (state.config_hook.isOpen()) {
+                return writeConfigHookBusy(state, alloc, msg.id);
+            }
+        }
     }
 
     if (comptime host_target.is_wasm) {
@@ -2353,6 +2594,18 @@ fn handleRequestCancellation(
                 // `$/cancel_request` is a notification: no answer either way.
                 _ = handleUserCancel(state);
                 return;
+            }
+        }
+    }
+    if (comptime has_user_hooks) {
+        if (state.pending_config_hook) |*pending| {
+            if (!pending.discarded) {
+                if (pending.request_id) |pending_id| {
+                    if (requestIdsEqual(pending_id, requested)) {
+                        discardPendingConfigHook(state, true);
+                        return;
+                    }
+                }
             }
         }
     }
@@ -3420,6 +3673,7 @@ fn startPromptWithInputId(
     errdefer jsonrpc.freeMessage(alloc, &active.msg);
 
     session.turn_cancel.store(false, .seq_cst);
+    session.explicit_cancel.store(false, .release);
     session.prompt_turn +|= 1;
     session.sink.turnBegins(session.prompt_turn);
     session.cancel_flag.store(false, .seq_cst);
@@ -3545,6 +3799,7 @@ fn promptWorkerMain(active: *ActivePrompt) void {
                 @errorName(err),
         },
     };
+    defer outcome.deinit(active.alloc);
     const finished_steering: ?libfx_steering.Finished = if (active.state.active_session) |*session| blk: {
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer session.session_write_mutex.unlock(io_mod.getIo());
@@ -3660,7 +3915,7 @@ fn publishPromptOutcome(active: *ActivePrompt, outcome: prompt_handler.TerminalO
             );
             try active.state.writer.writeResponse(active.alloc, active.msg.id, response.writer.buffered());
         },
-        .rpc_error => |rpc_error| {
+        .rpc_error, .owned_rpc_error => |rpc_error| {
             try active.state.writer.writeError(active.alloc, active.msg.id, rpc_error);
         },
     }
@@ -3707,7 +3962,7 @@ fn writeSteeringOutcome(
             );
             try active.state.writer.writeResponse(active.alloc, id, response.written());
         },
-        .rpc_error => |rpc_error| try active.state.writer.writeError(active.alloc, id, rpc_error),
+        .rpc_error, .owned_rpc_error => |rpc_error| try active.state.writer.writeError(active.alloc, id, rpc_error),
     }
 }
 
@@ -4169,6 +4424,7 @@ const TokenPassFixture = struct {
         var active: ActiveSessionState = undefined;
         active.cancel_flag = .init(false);
         active.turn_cancel = .init(false);
+        active.explicit_cancel = .init(false);
         self.state.active_session = active;
         return &self.state.active_session.?;
     }
@@ -4604,15 +4860,27 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     state.workspace_access.deinit(state.alloc);
     state.workspace_access = startup.takeWorkspaceAccess();
 
-    if (comptime experiment_build.included and !host_target.is_wasm) {
-        if (state.user_hooks) |*old| old.deinit();
-        state.user_hooks = hooks_host.Runtime.init(std.heap.c_allocator, .{
-            .enabled = startup.experimental_hooks and !state.cfg.minimalKernel(),
-            .home = state.cfg.home_override orelse io_mod.homeDir(),
-            .workspace_root = state.workspace_root,
-        }) catch |err| blk: {
-            debug_trace.logf("hooks", "could not start hooks: {s}", .{@errorName(err)});
-            break :blk null;
+    if (comptime has_user_hooks) {
+        if (state.user_hooks) |old| {
+            old.deinit();
+            state.alloc.destroy(old);
+            state.user_hooks = null;
+        }
+        state.user_hooks = blk: {
+            const rt = state.alloc.create(hooks_host.Runtime) catch |err| {
+                debug_trace.logf("hooks", "could not start hooks: {s}", .{@errorName(err)});
+                break :blk null;
+            };
+            rt.* = hooks_host.Runtime.init(std.heap.c_allocator, .{
+                .enabled = startup.experimental_hooks and !state.cfg.minimalKernel(),
+                .home = state.cfg.home_override orelse io_mod.homeDir(),
+                .workspace_root = state.workspace_root,
+            }) catch |err| {
+                state.alloc.destroy(rt);
+                debug_trace.logf("hooks", "could not start hooks: {s}", .{@errorName(err)});
+                break :blk null;
+            };
+            break :blk rt;
         };
     }
 
@@ -4995,6 +5263,24 @@ pub fn startupReadProgress(state: *const ServerState) catalog_update.Progress {
     const pending = state.startup_credential orelse return .none;
     const read = pending.read orelse return .none;
     return if (read.isFinished()) .ended else .running;
+}
+
+fn hookGateProgress(gate: *const ConfigHookGateSlot) catalog_update.Progress {
+    if (comptime !has_user_hooks) return .none;
+    if (gate.isDone()) return .ended;
+    if (gate.isOpen()) return .running;
+    return .none;
+}
+
+/// Where the off-thread config/model-switch hook gates are, for the reader loop's wait
+/// (`catalog_update.waitForInputOrLoad`). Reports `.ended` whenever either slot needs draining.
+pub fn configHookProgress(state: *const ServerState) catalog_update.Progress {
+    if (comptime !has_user_hooks) return .none;
+    const gated = hookGateProgress(&state.config_hook);
+    const observed = hookGateProgress(&state.post_model_switch_hook);
+    if (gated == .ended or observed == .ended) return .ended;
+    if (gated == .running or observed == .running) return .running;
+    return .none;
 }
 
 fn startupReadRunning(state: *const ServerState) bool {
@@ -5839,6 +6125,7 @@ fn handleUserCancel(state: *ServerState) bool {
     }
     if (state.active_session) |*session| {
         if (state.active_prompt != null) {
+            session.explicit_cancel.store(true, .release);
             session.turn_marks.request(session.prompt_turn);
             markCancelling(session);
         }
@@ -6015,38 +6302,34 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
         defer model_arena.deinit();
         const old_model = try model_arena.allocator().dupe(u8, session.model);
         if (!std.mem.eql(u8, old_model, value)) {
+            if (comptime has_user_hooks) {
+                if (shouldRunConfigHookAsync(state)) {
+                    const owned_old = try state.alloc.dupe(u8, old_model);
+                    var owned_old_live = true;
+                    defer if (owned_old_live) state.alloc.free(owned_old);
+                    const owned_new = try state.alloc.dupe(u8, value);
+                    var owned_new_live = true;
+                    defer if (owned_new_live) state.alloc.free(owned_new);
+                    var payload: PendingConfigHook.Payload = .{ .model = .{ .old_model = owned_old, .new_model = owned_new } };
+                    switch (try startConfigHook(state, session, msg.id, .set_config_option, .{ .pre_model_switch = .{ .old_model = old_model, .new_model = value } }, &payload)) {
+                        .started => {
+                            owned_old_live = false;
+                            owned_new_live = false;
+                            return;
+                        },
+                        .busy => return writeConfigHookBusy(state, alloc, msg.id),
+                        .failed => return writeConfigHookStartFailed(state, alloc, msg.id),
+                        .fallback_sync => {},
+                    }
+                }
+            }
             const decision = modelSwitchDecision(state, model_arena.allocator(), alloc, session, old_model, value);
             prompt_handler.sendSettingsHookNotices(state, alloc, session.session_id, decision.notices);
             if (decision.refusal) |notice| {
                 return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = notice });
             }
         }
-        // A subagent's turn reads the session's model route under this lock, from its own copy.
-        const speeds_kept: anyerror!bool = blk: {
-            state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
-            defer state.subagent_authority_mutex.unlock(io_mod.getIo());
-            commitActiveSessionModel(
-                alloc,
-                session,
-                value,
-            ) catch |err| {
-                return state.writer.writeError(alloc, msg.id, .{
-                    .code = if (err == error.InvalidDurableField)
-                        ErrorCode.invalid_params
-                    else
-                        ErrorCode.internal_error,
-                    .message = if (err == error.InvalidDurableField)
-                        "Invalid session model"
-                    else
-                        "Failed to persist session model",
-                });
-            };
-            pointWebSearchAtSession(state);
-            break :blk dropUnsupportedSpeeds(state, alloc, msg, session);
-        };
-        // The write succeeded: the model has changed, so the PostModelSwitch hooks hear of it.
-        if (!std.mem.eql(u8, old_model, value)) announceModelSwitch(state, alloc, session, old_model, value);
-        if (!try speeds_kept) return;
+        if (!try commitModelSwitch(state, alloc, msg.id, session, old_model, value)) return;
     } else if (std.mem.eql(u8, config_id, "provider")) {
         const parsed_provider = model_provider.parse(value) orelse
             return state.writer.writeError(alloc, msg.id, .{
@@ -6164,44 +6447,56 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                     selected_model = saved;
                 }
             };
-            // A subagent's turn copies the session's model route under this lock when it starts,
-            // so what the switch frees here is nobody's but the server's.
-            state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
-            defer state.subagent_authority_mutex.unlock(io_mod.getIo());
-            commitActiveSessionProvider(
-                alloc,
-                session,
-                target,
-                selected_model,
-            ) catch {
-                return state.writer.writeError(alloc, msg.id, .{
-                    .code = ErrorCode.internal_error,
-                    .message = "Failed to persist session provider",
-                });
-            };
-            state.capability_resolver.adoptOwnedCatalog(alloc, catalog_provider, access, &catalog);
-            supersedeStartupCredential(state);
-            if (staged_credential) |*credential| {
-                adoptServerCredential(state, credential);
-                // The switch loaded the catalog with this sign-in; when it is
-                // the first for the server's provider, the team's Token Pass
-                // check starts as well (`adoptFirstSignIn`).
-                if (takeAwaitedSignIn(state, target)) |model_source| startTokenPassCheck(state, state.alloc, model_source);
-            } else {
-                state.credential_source = .host_managed;
-                session.credential_source = .host_managed;
-                session.api_key = &.{};
-                session.account_id = null;
+            var provider_arena = std.heap.ArenaAllocator.init(alloc);
+            defer provider_arena.deinit();
+            const old_model = try provider_arena.allocator().dupe(u8, session.model);
+            const selected_model_copy = try provider_arena.allocator().dupe(u8, selected_model);
+            const old_provider = session.provider;
+            if (!std.mem.eql(u8, old_model, selected_model_copy) or !old_provider.eql(target)) {
+                if (comptime has_user_hooks) {
+                    if (shouldRunConfigHookAsync(state)) {
+                        const owned_old = try state.alloc.dupe(u8, old_model);
+                        var owned_old_live = true;
+                        defer if (owned_old_live) state.alloc.free(owned_old);
+                        const owned_selected = try state.alloc.dupe(u8, selected_model_copy);
+                        var owned_selected_live = true;
+                        defer if (owned_selected_live) state.alloc.free(owned_selected);
+                        var payload: PendingConfigHook.Payload = .{ .provider = .{
+                            .target = target,
+                            .catalog_provider = catalog_provider,
+                            .staged_credential = staged_credential,
+                            .catalog = catalog,
+                            .selected_model = owned_selected,
+                            .old_model = owned_old,
+                        } };
+                        switch (try startConfigHook(state, session, msg.id, .set_config_option, .{ .pre_model_switch = .{ .old_model = old_model, .new_model = selected_model_copy } }, &payload)) {
+                            .started => {
+                                staged_credential = null;
+                                catalog = .empty;
+                                owned_old_live = false;
+                                owned_selected_live = false;
+                                return;
+                            },
+                            .busy => return writeConfigHookBusy(state, alloc, msg.id),
+                            .failed => return writeConfigHookStartFailed(state, alloc, msg.id),
+                            .fallback_sync => {},
+                        }
+                    }
+                }
+                const decision = modelSwitchDecision(state, provider_arena.allocator(), alloc, session, old_model, selected_model_copy);
+                prompt_handler.sendSettingsHookNotices(state, alloc, session.session_id, decision.notices);
+                if (decision.refusal) |notice| {
+                    return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = notice });
+                }
             }
-            pointWebSearchAtSession(state);
-            if (!try dropUnsupportedSpeeds(state, alloc, msg, session)) return;
+            if (!try commitProviderSwitch(state, alloc, msg.id, session, target, catalog_provider, access, &staged_credential, &catalog, selected_model_copy, old_model)) return;
         }
     } else if (std.mem.eql(u8, config_id, "mode")) {
         const session = if (state.active_session) |*active| active else return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_request,
             .message = "No active session",
         });
-        if (!try selectSessionMode(state, alloc, msg, session, value)) return;
+        if (!try selectSessionMode(state, alloc, msg, session, value, .set_config_option)) return;
     } else if (std.mem.eql(u8, config_id, "ultrafast")) {
         const session = if (state.active_session) |*active| active else return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_request,
@@ -6267,7 +6562,11 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
         });
     }
 
-    if (!during_turn) try refreshModelCatalogForOptions(state);
+    try writeSetConfigOptionResponse(state, alloc, msg.id);
+}
+
+fn writeSetConfigOptionResponse(state: *ServerState, alloc: Allocator, req_id: ?jsonrpc.RequestId) !void {
+    if (state.active_prompt == null) try refreshModelCatalogForOptions(state);
     var options: std.Io.Writer.Allocating = .init(alloc);
     defer options.deinit();
     {
@@ -6283,7 +6582,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
     try out.writer.writeAll("{\"configOptions\":");
     try out.writer.writeAll(options.writer.buffered());
     try out.writer.writeAll("}");
-    try state.writer.writeResponse(alloc, msg.id, out.writer.buffered());
+    try state.writer.writeResponse(alloc, req_id, out.writer.buffered());
     catalog_update.noteSent(state, options.writer.buffered());
 }
 
@@ -6722,7 +7021,7 @@ fn handleSetMode(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !
         .code = ErrorCode.invalid_request,
         .message = "No active session",
     });
-    if (!try selectSessionMode(state, alloc, msg, session, mode_id)) return;
+    if (!try selectSessionMode(state, alloc, msg, session, mode_id, .set_mode)) return;
 
     try state.writer.writeResponse(alloc, msg.id, "null");
 }
@@ -6737,7 +7036,7 @@ pub fn applySessionMode(registry: mode_registry.Registry, session: *ActiveSessio
 }
 
 /// The lifecycle for a setting or model change on `session`, built the way a turn builds its own.
-pub fn connectionLifecycle(state: *ServerState, session: *ActiveSessionState, alloc: Allocator) runtime_lifecycle.LifecycleContext {
+pub fn connectionLifecycle(state: *ServerState, session: *const ActiveSessionState, alloc: Allocator) runtime_lifecycle.LifecycleContext {
     return .{
         .view = state.lifecycle_view,
         .scope = .{
@@ -6749,11 +7048,12 @@ pub fn connectionLifecycle(state: *ServerState, session: *ActiveSessionState, al
         .user_hooks = state.hooksRuntime(),
         .trust_required = true,
         .libfx = state.cfg.minimalKernel(),
+        .permission_mode = if (livePermissionMode(state, session.session_id)) |mode| permissions.permissionModeLabel(mode) else "",
     };
 }
 
 /// What the PreModelSwitch hooks decided for a model change on this connection, with their notices.
-/// Both live in `arena`. Wasm runs no hooks.
+/// Both live in `arena`. Non-native and Wasm builds run no hooks.
 fn modelSwitchDecision(
     state: *ServerState,
     arena: Allocator,
@@ -6762,13 +7062,13 @@ fn modelSwitchDecision(
     old_model: []const u8,
     new_model: []const u8,
 ) runtime_user_hooks.ChangeDecision {
-    if (comptime host_target.is_wasm) return .{};
+    if (comptime !has_user_hooks) return .{};
     return runtime_user_hooks.preModelSwitch(connectionLifecycle(state, session, alloc), arena, old_model, new_model);
 }
 
 /// Tells the PostModelSwitch hooks that a model change on this connection was made.
 fn announceModelSwitch(state: *ServerState, alloc: Allocator, session: *ActiveSessionState, old_model: []const u8, new_model: []const u8) void {
-    if (comptime host_target.is_wasm) return;
+    if (comptime !has_user_hooks) return;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const notices = runtime_user_hooks.postModelSwitch(connectionLifecycle(state, session, alloc), arena_state.allocator(), old_model, new_model);
@@ -6776,7 +7076,7 @@ fn announceModelSwitch(state: *ServerState, alloc: Allocator, session: *ActiveSe
 }
 
 /// What the ConfigChange hooks decided for a permission-mode change on this connection, with their
-/// notices. Both live in `arena`. Wasm runs no hooks.
+/// notices. Both live in `arena`. Non-native and Wasm builds run no hooks.
 fn permissionModeDecision(
     state: *ServerState,
     arena: Allocator,
@@ -6785,7 +7085,7 @@ fn permissionModeDecision(
     old: types.PermissionMode,
     new: types.PermissionMode,
 ) runtime_user_hooks.ChangeDecision {
-    if (comptime host_target.is_wasm) return .{};
+    if (comptime !has_user_hooks) return .{};
     return runtime_user_hooks.configChange(
         connectionLifecycle(state, session, alloc),
         arena,
@@ -6817,7 +7117,7 @@ fn speedHookFields(setting: settings_catalog.SettingId, enabled: bool) SettingHo
 }
 
 /// What the ConfigChange hooks decided for a setting change on this connection, with their notices.
-/// Both live in `arena`. Wasm runs no hooks.
+/// Both live in `arena`. Non-native and Wasm builds run no hooks.
 fn settingChangeDecision(
     state: *ServerState,
     arena: Allocator,
@@ -6825,7 +7125,7 @@ fn settingChangeDecision(
     session: *ActiveSessionState,
     fields: SettingHookFields,
 ) runtime_user_hooks.ChangeDecision {
-    if (comptime host_target.is_wasm) return .{};
+    if (comptime !has_user_hooks) return .{};
     return runtime_user_hooks.configChange(
         connectionLifecycle(state, session, alloc),
         arena,
@@ -6863,9 +7163,27 @@ fn speedChangeAllowed(
     };
     if (enabled == current) return true;
     if (enabled and !try speedSupported(state, alloc, msg, session, setting)) return false;
+    const fields = speedHookFields(setting, enabled);
+    if (comptime has_user_hooks) {
+        if (shouldRunConfigHookAsync(state)) {
+            var payload: PendingConfigHook.Payload = .{ .speed = .{ .setting = setting, .enabled = enabled } };
+            switch (try startConfigHook(state, session, msg.id, .set_config_option, .{ .config_change = fields }, &payload)) {
+                .started => return false,
+                .busy => {
+                    try writeConfigHookBusy(state, alloc, msg.id);
+                    return false;
+                },
+                .failed => {
+                    try writeConfigHookStartFailed(state, alloc, msg.id);
+                    return false;
+                },
+                .fallback_sync => {},
+            }
+        }
+    }
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const decision = settingChangeDecision(state, arena_state.allocator(), alloc, session, speedHookFields(setting, enabled));
+    const decision = settingChangeDecision(state, arena_state.allocator(), alloc, session, fields);
     prompt_handler.sendSettingsHookNotices(state, alloc, session.session_id, decision.notices);
     if (decision.refusal) |notice| {
         try state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = notice });
@@ -6917,6 +7235,24 @@ fn effortChangeAllowed(
         break :blk session.turn_settings.effort;
     };
     if (std.mem.eql(u8, effort.label(), current.label())) return true;
+    const fields = effortHookFields(current.label(), effort.label());
+    if (comptime has_user_hooks) {
+        if (shouldRunConfigHookAsync(state)) {
+            var payload: PendingConfigHook.Payload = .{ .effort = effort };
+            switch (try startConfigHook(state, session, msg.id, .set_config_option, .{ .config_change = fields }, &payload)) {
+                .started => return false,
+                .busy => {
+                    try writeConfigHookBusy(state, alloc, msg.id);
+                    return false;
+                },
+                .failed => {
+                    try writeConfigHookStartFailed(state, alloc, msg.id);
+                    return false;
+                },
+                .fallback_sync => {},
+            }
+        }
+    }
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const decision = settingChangeDecision(
@@ -6924,7 +7260,7 @@ fn effortChangeAllowed(
         arena_state.allocator(),
         alloc,
         session,
-        effortHookFields(current.label(), effort.label()),
+        fields,
     );
     prompt_handler.sendSettingsHookNotices(state, alloc, session.session_id, decision.notices);
     if (decision.refusal) |notice| {
@@ -6936,13 +7272,16 @@ fn effortChangeAllowed(
 
 /// Applies a client's mode choice to the active session and saves it as the
 /// profile's permission mode, like the CLI's /permissions. Writes an error
-/// and returns false for a mode the registry does not list.
+/// and returns false for a mode the registry does not list, when a hook
+/// refuses, or when the check was queued off-thread (so the caller skips
+/// sending an immediate reply).
 fn selectSessionMode(
     state: *ServerState,
     alloc: Allocator,
     msg: *jsonrpc.Message,
     session: *ActiveSessionState,
     id: []const u8,
+    reply_kind: ConfigHookReplyKind,
 ) !bool {
     // Naming the mode changes nothing, so an unknown or refused mode leaves the session as it was.
     const spec = state.cfg.mode_registry.lookup(id) orelse {
@@ -6956,6 +7295,35 @@ fn selectSessionMode(
         break :blk session.permission_mode;
     };
     if (spec.permission_mode != current) {
+        if (comptime has_user_hooks) {
+            if (shouldRunConfigHookAsync(state)) {
+                const owned_mode = try state.alloc.dupe(u8, id);
+                var owned_mode_live = true;
+                defer if (owned_mode_live) state.alloc.free(owned_mode);
+                var payload: PendingConfigHook.Payload = .{ .mode = owned_mode };
+                const fields: SettingHookFields = .{
+                    .source = "permissions",
+                    .key = "permission_mode",
+                    .old_value = permissions.permissionModeLabel(current),
+                    .new_value = permissions.permissionModeLabel(spec.permission_mode),
+                };
+                switch (try startConfigHook(state, session, msg.id, reply_kind, .{ .config_change = fields }, &payload)) {
+                    .started => {
+                        owned_mode_live = false;
+                        return false;
+                    },
+                    .busy => {
+                        try writeConfigHookBusy(state, alloc, msg.id);
+                        return false;
+                    },
+                    .failed => {
+                        try writeConfigHookStartFailed(state, alloc, msg.id);
+                        return false;
+                    },
+                    .fallback_sync => {},
+                }
+            }
+        }
         var arena_state = std.heap.ArenaAllocator.init(alloc);
         defer arena_state.deinit();
         const decision = permissionModeDecision(state, arena_state.allocator(), alloc, session, current, spec.permission_mode);
@@ -6976,6 +7344,801 @@ fn selectSessionMode(
     };
     saveSessionPermissionMode(state, alloc, mode.permission_mode);
     return true;
+}
+
+const ConfigHookStart = enum { started, busy, failed, fallback_sync };
+
+fn writeConfigHookBusy(state: *ServerState, alloc: Allocator, id: ?jsonrpc.RequestId) !void {
+    return state.writer.writeError(alloc, id, .{
+        .code = ErrorCode.invalid_request,
+        .message = "Another configuration change is already in progress",
+    });
+}
+
+fn writeConfigHookStartFailed(state: *ServerState, alloc: Allocator, id: ?jsonrpc.RequestId) !void {
+    return state.writer.writeError(alloc, id, .{
+        .code = ErrorCode.internal_error,
+        .message = "Hook check failed to start; configuration change was not applied.",
+    });
+}
+
+fn shouldRunConfigHookAsync(state: *ServerState) bool {
+    if (comptime !has_user_hooks or @import("builtin").single_threaded or @import("builtin").target.os.tag == .windows) return false;
+    if (!state.catalog_wake.isOpen()) return false;
+    const rt = state.hooksRuntime() orelse return false;
+    return rt.isEnabled();
+}
+
+fn hasBlockingPendingConfigHook(state: *const ServerState) bool {
+    if (comptime !has_user_hooks) return false;
+    const pending = if (state.pending_config_hook) |*p| p else return false;
+    if (pending.discarded) return false;
+    return pending.payload.blocksPrompt();
+}
+
+fn prepareHookGate(state: *const ServerState, gate: *ConfigHookGateSlot) void {
+    if (comptime !has_user_hooks) return;
+    gate.alloc = state.alloc;
+    const wake_fd: loop_job.WakeFd = if (comptime has_config_hook_wake_fd)
+        catalog_update.startupReadEndedFd(state)
+    else
+        loop_job.no_wake_fd;
+    gate.setWakeFd(wake_fd);
+}
+
+fn startConfigHook(
+    state: *ServerState,
+    session: *const ActiveSessionState,
+    request_id: ?jsonrpc.RequestId,
+    reply_kind: ConfigHookReplyKind,
+    event_input: ConfigHookEventInput,
+    payload: *PendingConfigHook.Payload,
+) Allocator.Error!ConfigHookStart {
+    if (comptime !has_user_hooks) return .fallback_sync;
+    const rt = state.hooksRuntime() orelse return .fallback_sync;
+    if (!rt.isEnabled()) return .fallback_sync;
+    if (state.config_hook.isOpen()) return .busy;
+
+    const hook_alloc = state.alloc;
+    const cloned_id = try PendingConfigHook.cloneRequestId(hook_alloc, request_id);
+    var id_owned = true;
+    defer if (id_owned) PendingConfigHook.freeRequestId(hook_alloc, cloned_id);
+    const pending_session_id = try hook_alloc.dupe(u8, session.session_id);
+    var session_id_owned = true;
+    defer if (session_id_owned) hook_alloc.free(pending_session_id);
+
+    const lifecycle = connectionLifecycle(state, session, hook_alloc);
+    prepareHookGate(state, &state.config_hook);
+    const started = switch (event_input) {
+        .config_change => |cc| runtime_user_hooks.beginConfigChange(&state.config_hook, lifecycle, cc.source, cc.key, cc.old_value, cc.new_value),
+        .pre_model_switch => |ms| runtime_user_hooks.beginPreModelSwitch(&state.config_hook, lifecycle, ms.old_model, ms.new_model),
+    } catch |err| switch (err) {
+        error.HookGateBusy => return .busy,
+        else => {
+            debug_trace.logf("acp", "config hook start failed kind={s} err={s}", .{ @tagName(payload.*), @errorName(err) });
+            return .failed;
+        },
+    };
+    if (!started) return .fallback_sync;
+    debug_trace.logf("acp", "config hook started kind={s} session={s}", .{ @tagName(payload.*), session.session_id });
+    state.pending_config_hook = .{
+        .request_id = cloned_id,
+        .session_id = pending_session_id,
+        .session_generation = state.session_generation,
+        .reply_kind = reply_kind,
+        .payload = payload.*,
+    };
+    id_owned = false;
+    session_id_owned = false;
+    return .started;
+}
+
+fn clearPendingConfigHook(state: *ServerState) void {
+    if (comptime !has_user_hooks) return;
+    if (state.pending_config_hook) |*pending| {
+        pending.deinit(state.alloc);
+        state.pending_config_hook = null;
+    }
+}
+
+fn clearPendingPostModelSwitch(state: *ServerState) void {
+    if (comptime !has_user_hooks) return;
+    if (state.pending_post_model_switch) |*pending| {
+        pending.deinit(state.alloc);
+        state.pending_post_model_switch = null;
+    }
+}
+
+/// Cancels and waits briefly for a single-slot `HookGate` to unwind,
+/// freeing its task and result when it finishes within `wait_ms`.
+fn cancelAndDrainHookGate(gate: *ConfigHookGateSlot, wait_ms: i64) void {
+    if (comptime !has_user_hooks) return;
+    _ = gate.requestCancel();
+    if (wait_ms > 0 and gate.isOpen()) {
+        _ = gate.leaveForExit(io_mod.awakeMilliTimestamp() + wait_ms);
+    }
+    if (gate.isDone()) {
+        if (gate.take()) |taken| {
+            var res = taken;
+            res.deinit();
+        }
+    }
+}
+
+fn discardPendingConfigHook(state: *ServerState, reply_cancelled: bool) void {
+    if (comptime !has_user_hooks) return;
+    const wait_ms: i64 = if (state.ending) 0 else config_hook_discard_wait_ms;
+    const pending = if (state.pending_config_hook) |*p| p else {
+        cancelAndDrainHookGate(&state.config_hook, wait_ms);
+        return;
+    };
+    const was_discarded = pending.discarded;
+    const should_reply = reply_cancelled and !was_discarded;
+    pending.discarded = true;
+    if (!was_discarded) {
+        debug_trace.logf("acp", "config hook cancelled kind={s} reply={}", .{ @tagName(pending.payload), should_reply });
+    }
+    // Wait briefly before replying `-32800` or returning to session lifecycle callers so
+    // an immediate follow-up config change does not observe `-32600` while the cancelled
+    // worker finishes unwinding (`tests/tla/acp/AcpConfigHook.tla` SingleSlot, AtMostOneReply).
+    cancelAndDrainHookGate(&state.config_hook, wait_ms);
+    if (should_reply) {
+        state.writer.writeError(state.alloc, pending.request_id, .{
+            .code = ErrorCode.request_cancelled,
+            .message = "Request cancelled",
+        }) catch |err| {
+            debug_trace.logf("acp", "config hook cancel reply failed err={s}", .{@errorName(err)});
+        };
+    }
+    if (!state.config_hook.isOpen()) {
+        clearPendingConfigHook(state);
+    }
+}
+
+fn discardPendingPostModelSwitch(state: *ServerState) void {
+    if (comptime !has_user_hooks) return;
+    _ = state.post_model_switch_hook.requestCancel();
+    if (state.pending_post_model_switch) |*pending| pending.discarded = true;
+}
+
+fn takeEndedPostModelSwitchHook(state: *ServerState, alloc: Allocator) void {
+    if (comptime !has_user_hooks) return;
+    var res = state.post_model_switch_hook.take() orelse return;
+    defer res.deinit();
+    var pending_opt = state.pending_post_model_switch;
+    state.pending_post_model_switch = null;
+    defer if (pending_opt) |*p| p.deinit(state.alloc);
+    const pending = if (pending_opt) |*p| p else return;
+    resolvePostModelSwitchResult(state, alloc, &res, pending);
+}
+
+fn resolvePostModelSwitchResult(
+    state: *ServerState,
+    alloc: Allocator,
+    res: *const runtime_user_hooks.HookGate.Result,
+    pending: *const PendingPostModelSwitch,
+) void {
+    if (comptime !has_user_hooks) return;
+    if (pending.discarded) return;
+    if (state.session_generation != pending.session_generation) return;
+    const session = if (state.active_session) |*active| active else return;
+    if (!std.mem.eql(u8, session.session_id, pending.session_id)) return;
+    prompt_handler.sendSettingsHookNotices(state, alloc, session.session_id, res.notices);
+    if (res.outcome == .cancelled) return;
+    if (res.context) |framed| {
+        if (state.hooksRuntime()) |rt| runtime_user_hooks.queueObservedContext(rt, pending.session_id, framed);
+    }
+}
+
+fn replyConfigHookFailure(state: *ServerState, alloc: Allocator, req_id: ?jsonrpc.RequestId, err: anyerror, label: []const u8) void {
+    debug_trace.logf("acp", "config hook {s} failed err={s}", .{ label, @errorName(err) });
+    answerDispatchFailure(state, alloc, req_id, err) catch |reply_err| {
+        // Fallback error frame could not be written (transport closed or OOM); no further reply is possible.
+        debug_trace.logf("acp", "config hook {s} fallback error reply failed err={s}", .{ label, @errorName(reply_err) });
+    };
+}
+
+fn takeEndedConfigHook(state: *ServerState, alloc: Allocator) void {
+    if (comptime !has_user_hooks) return;
+    takeEndedPostModelSwitchHook(state, alloc);
+    var res = state.config_hook.take() orelse return;
+    defer res.deinit();
+    var pending_opt = state.pending_config_hook;
+    state.pending_config_hook = null;
+    defer if (pending_opt) |*p| p.deinit(state.alloc);
+    const pending = if (pending_opt) |*p| p else return;
+    resolveConfigHookResult(state, alloc, &res, pending);
+}
+
+fn resolveConfigHookResult(
+    state: *ServerState,
+    alloc: Allocator,
+    res: *const runtime_user_hooks.HookGate.Result,
+    pending: *PendingConfigHook,
+) void {
+    if (comptime !has_user_hooks) return;
+    if (pending.discarded) return;
+    if (state.session_generation != pending.session_generation) return;
+    const session = if (state.active_session) |*active| active else return;
+    if (!std.mem.eql(u8, session.session_id, pending.session_id)) return;
+
+    prompt_handler.sendSettingsHookNotices(state, alloc, session.session_id, res.notices);
+    switch (res.outcome) {
+        .allowed => {},
+        .cancelled => {
+            state.writer.writeError(alloc, pending.request_id, .{
+                .code = ErrorCode.request_cancelled,
+                .message = "Request cancelled",
+            }) catch |err| {
+                debug_trace.logf("acp", "config hook cancelled reply failed err={s}", .{@errorName(err)});
+            };
+            return;
+        },
+        .refused => {
+            const notice = res.refusal orelse "A hook refused this change.";
+            state.writer.writeError(alloc, pending.request_id, .{
+                .code = ErrorCode.invalid_params,
+                .message = notice,
+            }) catch |err| {
+                debug_trace.logf("acp", "config hook refusal reply failed err={s}", .{@errorName(err)});
+            };
+            return;
+        },
+    }
+
+    switch (pending.payload) {
+        .mode => |mode_id| {
+            const applied = blk: {
+                state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+                defer state.subagent_authority_mutex.unlock(io_mod.getIo());
+                break :blk applySessionMode(state.cfg.mode_registry, session, mode_id);
+            };
+            const mode = applied orelse {
+                state.writer.writeError(alloc, pending.request_id, .{
+                    .code = ErrorCode.invalid_params,
+                    .message = "Unknown mode",
+                }) catch |err| {
+                    debug_trace.logf("acp", "config hook mode error reply failed err={s}", .{@errorName(err)});
+                };
+                return;
+            };
+            saveSessionPermissionMode(state, alloc, mode.permission_mode);
+            switch (pending.reply_kind) {
+                .set_mode => state.writer.writeResponse(alloc, pending.request_id, "null") catch |err| {
+                    replyConfigHookFailure(state, alloc, pending.request_id, err, "mode reply");
+                },
+                .set_config_option => writeSetConfigOptionResponse(state, alloc, pending.request_id) catch |err| {
+                    replyConfigHookFailure(state, alloc, pending.request_id, err, "mode configOptions reply");
+                },
+            }
+        },
+        .model => |m| {
+            const ok = commitModelSwitch(state, alloc, pending.request_id, session, m.old_model, m.new_model) catch |err| {
+                replyConfigHookFailure(state, alloc, pending.request_id, err, "model commit");
+                return;
+            };
+            if (ok) writeSetConfigOptionResponse(state, alloc, pending.request_id) catch |err| {
+                replyConfigHookFailure(state, alloc, pending.request_id, err, "model reply");
+            };
+        },
+        .provider => |*p| {
+            const access = p.catalogAccess();
+            const ok = commitProviderSwitch(state, alloc, pending.request_id, session, p.target, p.catalog_provider, access, &p.staged_credential, &p.catalog, p.selected_model, p.old_model) catch |err| {
+                replyConfigHookFailure(state, alloc, pending.request_id, err, "provider commit");
+                return;
+            };
+            if (ok) writeSetConfigOptionResponse(state, alloc, pending.request_id) catch |err| {
+                replyConfigHookFailure(state, alloc, pending.request_id, err, "provider reply");
+            };
+        },
+        .speed => |sp| {
+            var stub_msg: jsonrpc.Message = .{ .id = pending.request_id, .method = "session/set_config_option" };
+            const ok = blk: {
+                state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+                defer state.subagent_authority_mutex.unlock(io_mod.getIo());
+                break :blk switch (sp.setting) {
+                    .ultrafast_mode => applyActiveSessionUltrafast(state, alloc, &stub_msg, session, sp.enabled),
+                    .fast_mode => applyActiveSessionFast(state, alloc, &stub_msg, session, sp.enabled),
+                    else => false,
+                };
+            } catch |err| {
+                replyConfigHookFailure(state, alloc, pending.request_id, err, "speed commit");
+                return;
+            };
+            if (ok) writeSetConfigOptionResponse(state, alloc, pending.request_id) catch |err| {
+                replyConfigHookFailure(state, alloc, pending.request_id, err, "speed reply");
+            };
+        },
+        .effort => |effort| {
+            const ok = blk: {
+                state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+                defer state.subagent_authority_mutex.unlock(io_mod.getIo());
+                commitActiveSessionEffort(alloc, session, effort) catch {
+                    state.writer.writeError(alloc, pending.request_id, .{
+                        .code = ErrorCode.internal_error,
+                        .message = "Failed to persist session effort",
+                    }) catch |err| {
+                        debug_trace.logf("acp", "config hook effort error reply failed err={s}", .{@errorName(err)});
+                    };
+                    break :blk false;
+                };
+                break :blk true;
+            };
+            if (ok) writeSetConfigOptionResponse(state, alloc, pending.request_id) catch |err| {
+                replyConfigHookFailure(state, alloc, pending.request_id, err, "effort reply");
+            };
+        },
+    }
+}
+
+fn commitModelSwitch(
+    state: *ServerState,
+    alloc: Allocator,
+    req_id: ?jsonrpc.RequestId,
+    session: *ActiveSessionState,
+    old_model: []const u8,
+    new_model: []const u8,
+) !bool {
+    var stub_msg: jsonrpc.Message = .{ .id = req_id, .method = "session/set_config_option" };
+    // A subagent's turn reads the session's model route under this lock, from its own copy.
+    const speeds_kept: anyerror!bool = blk: {
+        state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+        defer state.subagent_authority_mutex.unlock(io_mod.getIo());
+        commitActiveSessionModel(
+            alloc,
+            session,
+            new_model,
+        ) catch |err| {
+            try state.writer.writeError(alloc, req_id, .{
+                .code = if (err == error.InvalidDurableField)
+                    ErrorCode.invalid_params
+                else
+                    ErrorCode.internal_error,
+                .message = if (err == error.InvalidDurableField)
+                    "Invalid session model"
+                else
+                    "Failed to persist session model",
+            });
+            return false;
+        };
+        pointWebSearchAtSession(state);
+        break :blk dropUnsupportedSpeeds(state, alloc, &stub_msg, session);
+    };
+    // The write succeeded: the model has changed, so clear any queued notes and
+    // supersede any earlier PostModelSwitch before notifying hooks of the new model.
+    if (!std.mem.eql(u8, old_model, new_model)) {
+        if (comptime has_user_hooks) {
+            if (state.hooksRuntime()) |rt| rt.clearSessionNotes(session.session_id);
+        }
+        dispatchPostModelSwitch(state, alloc, session, old_model, new_model);
+    }
+    return try speeds_kept;
+}
+
+fn commitProviderSwitch(
+    state: *ServerState,
+    alloc: Allocator,
+    req_id: ?jsonrpc.RequestId,
+    session: *ActiveSessionState,
+    target: model_provider.ProviderId,
+    catalog_provider: model_catalog.Provider,
+    access: credentials.CatalogAccess,
+    staged_credential: *?credentials.Credential,
+    catalog: *std.ArrayList(model_catalog.ModelCatalogEntry),
+    selected_model: []const u8,
+    old_model: []const u8,
+) !bool {
+    const old_provider = session.provider;
+    var stub_msg: jsonrpc.Message = .{ .id = req_id, .method = "session/set_config_option" };
+    const speeds_kept: anyerror!bool = blk: {
+        // A subagent's turn copies the session's model route under this lock when it starts,
+        // so what the switch frees here is nobody's but the server's.
+        state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+        defer state.subagent_authority_mutex.unlock(io_mod.getIo());
+        commitActiveSessionProvider(
+            alloc,
+            session,
+            target,
+            selected_model,
+        ) catch {
+            try state.writer.writeError(alloc, req_id, .{
+                .code = ErrorCode.internal_error,
+                .message = "Failed to persist session provider",
+            });
+            return false;
+        };
+        state.capability_resolver.adoptOwnedCatalog(alloc, catalog_provider, access, catalog);
+        supersedeStartupCredential(state);
+        if (staged_credential.*) |*credential| {
+            adoptServerCredential(state, credential);
+            // The switch loaded the catalog with this sign-in; when it is
+            // the first for the server's provider, the team's Token Pass
+            // check starts as well (`adoptFirstSignIn`).
+            if (takeAwaitedSignIn(state, target)) |model_source| startTokenPassCheck(state, state.alloc, model_source);
+        } else {
+            state.credential_source = .host_managed;
+            session.credential_source = .host_managed;
+            session.api_key = &.{};
+            session.account_id = null;
+        }
+        pointWebSearchAtSession(state);
+        break :blk dropUnsupportedSpeeds(state, alloc, &stub_msg, session);
+    };
+    if (!std.mem.eql(u8, old_model, selected_model) or !old_provider.eql(target)) {
+        if (comptime has_user_hooks) {
+            if (state.hooksRuntime()) |rt| rt.clearSessionNotes(session.session_id);
+        }
+        dispatchPostModelSwitch(state, alloc, session, old_model, selected_model);
+    }
+    return try speeds_kept;
+}
+
+fn dispatchPostModelSwitch(
+    state: *ServerState,
+    alloc: Allocator,
+    session: *ActiveSessionState,
+    old_model: []const u8,
+    new_model: []const u8,
+) void {
+    if (comptime !has_user_hooks) return;
+    if (state.hooksRuntime()) |rt| rt.clearSessionNotes(session.session_id);
+    if (!shouldRunConfigHookAsync(state)) {
+        discardPendingPostModelSwitch(state);
+        announceModelSwitch(state, alloc, session, old_model, new_model);
+        return;
+    }
+    // A newer model switch supersedes any earlier PostModelSwitch (still running or
+    // waiting to be taken) so stale additionalContext cannot queue onto the new model.
+    if (state.post_model_switch_hook.isOpen()) {
+        discardPendingPostModelSwitch(state);
+        takeEndedPostModelSwitchHook(state, alloc);
+    }
+    if (state.post_model_switch_hook.isOpen()) {
+        cancelAndDrainHookGate(&state.post_model_switch_hook, post_model_switch_discard_wait_ms);
+        if (!state.post_model_switch_hook.isOpen()) {
+            clearPendingPostModelSwitch(state);
+        }
+    }
+    if (state.post_model_switch_hook.isOpen()) {
+        debug_trace.logf("hooks", "dropped async PostModelSwitch reason=post_model_switch_busy", .{});
+        return;
+    }
+    clearPendingPostModelSwitch(state);
+    const rt = state.hooksRuntime() orelse return;
+    if (!rt.isEnabled()) return;
+    const hook_alloc = state.alloc;
+    const pending_session_id = hook_alloc.dupe(u8, session.session_id) catch |err| {
+        debug_trace.logf("hooks", "dropped async PostModelSwitch err={s}", .{@errorName(err)});
+        return;
+    };
+    var session_id_owned = true;
+    defer if (session_id_owned) hook_alloc.free(pending_session_id);
+    const lifecycle = connectionLifecycle(state, session, hook_alloc);
+    prepareHookGate(state, &state.post_model_switch_hook);
+    const started = runtime_user_hooks.beginPostModelSwitch(&state.post_model_switch_hook, lifecycle, old_model, new_model) catch |err| {
+        debug_trace.logf("hooks", "dropped async PostModelSwitch err={s}", .{@errorName(err)});
+        return;
+    };
+    if (!started) {
+        announceModelSwitch(state, alloc, session, old_model, new_model);
+        return;
+    }
+    state.pending_post_model_switch = .{
+        .session_id = pending_session_id,
+        .session_generation = state.session_generation,
+    };
+    session_id_owned = false;
+}
+
+test "PendingConfigHook.Payload.blocksPrompt blocks only non-mode gated mutations" {
+    try std.testing.expect(!(@as(PendingConfigHook.Payload, .{ .mode = @constCast("auto") })).blocksPrompt());
+    try std.testing.expect((@as(PendingConfigHook.Payload, .{ .effort = .auto })).blocksPrompt());
+    try std.testing.expect((@as(PendingConfigHook.Payload, .{ .speed = .{ .setting = .fast_mode, .enabled = true } })).blocksPrompt());
+}
+
+test "discardPendingConfigHook replies -32800 once and post_model_switch slot stays separate and silent" {
+    if (comptime !has_user_hooks) return;
+    const alloc = std.testing.allocator;
+    const Output = struct {
+        bytes: std.ArrayList(u8) = .empty,
+        fn write(raw: ?*anyopaque, frame: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try self.bytes.appendSlice(std.testing.allocator, frame);
+        }
+    };
+    var output: Output = .{};
+    defer output.bytes.deinit(alloc);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ws = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(ws);
+
+    var rt = try hooks_host.Runtime.init(alloc, .{ .enabled = true, .home = ws, .workspace_root = ws });
+    defer rt.deinit();
+
+    var state = ServerState{
+        .alloc = alloc,
+        .cfg = undefined,
+        .writer = jsonrpc.Writer.initCallback(&output, Output.write),
+    };
+    state.cfg.minimal_kernel = false;
+    state.user_hooks = &rt;
+    defer {
+        state.config_hook.deinit();
+        state.post_model_switch_hook.deinit();
+        if (state.pending_config_hook) |*p| p.deinit(alloc);
+        if (state.pending_post_model_switch) |*p| p.deinit(alloc);
+    }
+
+    var active: ActiveSessionState = undefined;
+    active.session_id = @constCast("s1");
+    active.workspace_root = ws;
+    active.permission_mode = .ask;
+    active.sink = .none;
+    active.session_write_mutex = .init;
+    state.active_session = active;
+
+    const sid1 = try alloc.dupe(u8, "s1");
+    errdefer alloc.free(sid1);
+    const mode1 = try alloc.dupe(u8, "auto");
+    state.pending_config_hook = .{
+        .request_id = .{ .integer = 42 },
+        .session_id = sid1,
+        .session_generation = 0,
+        .reply_kind = .set_mode,
+        .payload = .{ .mode = mode1 },
+    };
+    discardPendingConfigHook(&state, true);
+    const after_first = output.bytes.items.len;
+    try std.testing.expect(std.mem.find(u8, output.bytes.items, "\"id\":42") != null);
+    try std.testing.expect(std.mem.find(u8, output.bytes.items, "-32800") != null);
+    // Calling discard again does not write a second reply.
+    discardPendingConfigHook(&state, true);
+    try std.testing.expectEqual(after_first, output.bytes.items.len);
+
+    // A pending observe-only PostModelSwitch occupies its own slot, does not block config_hook or prompts,
+    // drives configHookProgress, drains via takeEndedConfigHook, and emits no JSON-RPC reply on discard.
+    const sid2 = try alloc.dupe(u8, "s1");
+    state.pending_post_model_switch = .{
+        .session_id = sid2,
+        .session_generation = 0,
+    };
+    const lifecycle = connectionLifecycle(&state, &state.active_session.?, alloc);
+    prepareHookGate(&state, &state.post_model_switch_hook);
+    try std.testing.expect(try runtime_user_hooks.beginPostModelSwitch(&state.post_model_switch_hook, lifecycle, "a", "b"));
+    try std.testing.expect(configHookProgress(&state) != .none);
+    try std.testing.expect(!state.config_hook.isOpen());
+    try std.testing.expect(!hasBlockingPendingConfigHook(&state));
+    discardPendingPostModelSwitch(&state);
+    try std.testing.expect(state.pending_post_model_switch.?.discarded);
+    while (configHookProgress(&state) != .ended) std.atomic.spinLoopHint();
+    takeEndedConfigHook(&state, alloc);
+    try std.testing.expectEqual(catalog_update.Progress.none, configHookProgress(&state));
+    try std.testing.expect(state.pending_post_model_switch == null);
+    try std.testing.expectEqual(after_first, output.bytes.items.len);
+}
+
+test "resolveConfigHookResult fails closed on cancelled and refused without mutating session" {
+    if (comptime !has_user_hooks) return;
+    const alloc = std.testing.allocator;
+    const Output = struct {
+        bytes: std.ArrayList(u8) = .empty,
+        fn write(raw: ?*anyopaque, frame: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try self.bytes.appendSlice(std.testing.allocator, frame);
+        }
+    };
+    var output: Output = .{};
+    defer output.bytes.deinit(alloc);
+
+    var state = ServerState{
+        .alloc = alloc,
+        .cfg = undefined,
+        .writer = jsonrpc.Writer.initCallback(&output, Output.write),
+    };
+    state.cfg.minimal_kernel = true;
+    var active: ActiveSessionState = undefined;
+    active.session_id = @constCast("s1");
+    active.workspace_root = @constCast("/tmp/fx-ws");
+    active.permission_mode = .auto;
+    active.turn_settings.fast_mode = false;
+    active.sink = .none;
+    active.session_write_mutex = .init;
+    state.active_session = active;
+
+    // Cancelled gate result replies -32800 without mutating the session.
+    var cancelled_res: runtime_user_hooks.HookGate.Result = .{
+        .outcome = .cancelled,
+        .arena = std.heap.ArenaAllocator.init(alloc),
+    };
+    defer cancelled_res.deinit();
+    var pending_cancel = PendingConfigHook{
+        .request_id = .{ .integer = 7 },
+        .session_id = @constCast("s1"),
+        .session_generation = 0,
+        .reply_kind = .set_config_option,
+        .payload = .{ .speed = .{ .setting = .fast_mode, .enabled = true } },
+    };
+    resolveConfigHookResult(&state, alloc, &cancelled_res, &pending_cancel);
+    try std.testing.expect(!state.active_session.?.turn_settings.fast_mode);
+    try std.testing.expect(std.mem.find(u8, output.bytes.items, "\"id\":7") != null);
+    try std.testing.expect(std.mem.find(u8, output.bytes.items, "-32800") != null);
+
+    // Refused gate result replies -32602 with the refusal text and does not commit.
+    output.bytes.clearRetainingCapacity();
+    var refused_res: runtime_user_hooks.HookGate.Result = .{
+        .outcome = .refused,
+        .refusal = "blocked by policy",
+        .arena = std.heap.ArenaAllocator.init(alloc),
+    };
+    defer refused_res.deinit();
+    var pending_refused = PendingConfigHook{
+        .request_id = .{ .integer = 8 },
+        .session_id = @constCast("s1"),
+        .session_generation = 0,
+        .reply_kind = .set_config_option,
+        .payload = .{ .speed = .{ .setting = .fast_mode, .enabled = true } },
+    };
+    resolveConfigHookResult(&state, alloc, &refused_res, &pending_refused);
+    try std.testing.expect(!state.active_session.?.turn_settings.fast_mode);
+    try std.testing.expect(std.mem.find(u8, output.bytes.items, "\"id\":8") != null);
+    try std.testing.expect(std.mem.find(u8, output.bytes.items, "-32602") != null);
+    try std.testing.expect(std.mem.find(u8, output.bytes.items, "blocked by policy") != null);
+
+    // Start failure replies -32603 with the fail-closed message.
+    output.bytes.clearRetainingCapacity();
+    try writeConfigHookStartFailed(&state, alloc, .{ .integer = 9 });
+    try std.testing.expect(std.mem.find(u8, output.bytes.items, "\"id\":9") != null);
+    try std.testing.expect(std.mem.find(u8, output.bytes.items, "-32603") != null);
+    try std.testing.expect(std.mem.find(u8, output.bytes.items, "Hook check failed to start; configuration change was not applied.") != null);
+
+    // Discarded pending work writes nothing.
+    output.bytes.clearRetainingCapacity();
+    pending_refused.discarded = true;
+    resolveConfigHookResult(&state, alloc, &refused_res, &pending_refused);
+    try std.testing.expectEqual(@as(usize, 0), output.bytes.items.len);
+
+    // Disabled runtime falls back to synchronous application.
+    var disabled_rt = try hooks_host.Runtime.init(alloc, .{ .enabled = false, .home = null, .workspace_root = "/tmp/fx-ws" });
+    defer disabled_rt.deinit();
+    state.user_hooks = &disabled_rt;
+    var payload: PendingConfigHook.Payload = .{ .speed = .{ .setting = .fast_mode, .enabled = true } };
+    try std.testing.expectEqual(
+        ConfigHookStart.fallback_sync,
+        try startConfigHook(&state, &state.active_session.?, .{ .integer = 10 }, .set_config_option, .{ .config_change = speedHookFields(.fast_mode, true) }, &payload),
+    );
+}
+
+test "connectionLifecycle exposes active session permission mode label" {
+    const alloc = std.testing.allocator;
+    var state = ServerState{
+        .alloc = alloc,
+        .cfg = undefined,
+        .writer = jsonrpc.Writer.init(),
+    };
+    state.cfg.minimal_kernel = true;
+    var active: ActiveSessionState = undefined;
+    active.session_id = @constCast("s1");
+    active.workspace_root = @constCast("/tmp/fx-ws");
+    active.permission_mode = .auto;
+    try std.testing.expectEqualStrings("", connectionLifecycle(&state, &active, alloc).permission_mode);
+    state.active_session = active;
+    try std.testing.expectEqualStrings("auto", connectionLifecycle(&state, &state.active_session.?, alloc).permission_mode);
+    state.active_session.?.permission_mode = .yolo;
+    try std.testing.expectEqualStrings("full-access", connectionLifecycle(&state, &state.active_session.?, alloc).permission_mode);
+}
+
+test "configHookProgress reports none when idle and session release increments generation" {
+    const alloc = std.testing.allocator;
+    var state = ServerState{
+        .alloc = alloc,
+        .cfg = undefined,
+        .writer = jsonrpc.Writer.init(),
+    };
+    state.cfg.minimal_kernel = true;
+    try std.testing.expectEqual(catalog_update.Progress.none, configHookProgress(&state));
+    try std.testing.expectEqual(@as(u64, 0), state.session_generation);
+    try releaseActiveSession(&state);
+    try std.testing.expectEqual(@as(u64, 1), state.session_generation);
+    try closeActiveSession(&state);
+    try std.testing.expectEqual(@as(u64, 2), state.session_generation);
+}
+
+test "dispatchPostModelSwitch discards stale context and starts newer switch" {
+    if (comptime !has_user_hooks or @import("builtin").single_threaded or @import("builtin").target.os.tag == .windows) return;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ws = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(ws);
+
+    var rt = try hooks_host.Runtime.init(alloc, .{ .enabled = true, .home = ws, .workspace_root = ws });
+    defer rt.deinit();
+
+    var state = ServerState{
+        .alloc = alloc,
+        .cfg = undefined,
+        .writer = jsonrpc.Writer.init(),
+    };
+    state.cfg.minimal_kernel = false;
+    state.user_hooks = &rt;
+    const fds = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true });
+    state.catalog_wake = .{ .fds = fds };
+    defer {
+        state.post_model_switch_hook.deinit();
+        if (state.pending_post_model_switch) |*p| p.deinit(alloc);
+        state.catalog_wake.close();
+    }
+
+    var active: ActiveSessionState = undefined;
+    active.session_id = @constCast("s1");
+    active.workspace_root = ws;
+    active.permission_mode = .ask;
+    active.sink = .none;
+    active.session_write_mutex = .init;
+    state.active_session = active;
+
+    // Dispatch A -> B and simulate its queued note landing before B -> C starts.
+    if (state.active_session) |*session| {
+        dispatchPostModelSwitch(&state, alloc, session, "a", "b");
+    }
+    while (configHookProgress(&state) != .ended) std.atomic.spinLoopHint();
+    runtime_user_hooks.queueObservedContext(&rt, "s1", "STALE_CTX_FOR_B");
+
+    // Superseding with B -> C clears queued notes and takes the gate cleanly.
+    if (state.active_session) |*session| {
+        dispatchPostModelSwitch(&state, alloc, session, "b", "c");
+    }
+    if (try rt.takeSessionNotes(alloc, "s1")) |leaked| {
+        alloc.free(leaked);
+        return error.UnexpectedObservedContext;
+    }
+    try std.testing.expect(state.post_model_switch_hook.isOpen());
+    try std.testing.expect(state.pending_post_model_switch != null);
+    try std.testing.expect(!state.pending_post_model_switch.?.discarded);
+    while (configHookProgress(&state) != .ended) std.atomic.spinLoopHint();
+    takeEndedConfigHook(&state, alloc);
+    try std.testing.expectEqual(catalog_update.Progress.none, configHookProgress(&state));
+    try std.testing.expect(state.pending_post_model_switch == null);
+
+    // Discarded or cancelled results do not queue; a fresh allowed result queues its context.
+    var stale_res: runtime_user_hooks.HookGate.Result = .{
+        .outcome = .allowed,
+        .context = "STALE_CTX_FOR_B",
+        .arena = std.heap.ArenaAllocator.init(alloc),
+    };
+    defer stale_res.deinit();
+    const discarded_pending: PendingPostModelSwitch = .{ .session_id = @constCast("s1"), .session_generation = 0, .discarded = true };
+    resolvePostModelSwitchResult(&state, alloc, &stale_res, &discarded_pending);
+    if (try rt.takeSessionNotes(alloc, "s1")) |leaked| {
+        alloc.free(leaked);
+        return error.UnexpectedObservedContext;
+    }
+
+    var cancelled_res: runtime_user_hooks.HookGate.Result = .{
+        .outcome = .cancelled,
+        .context = "CANCELLED_CTX",
+        .arena = std.heap.ArenaAllocator.init(alloc),
+    };
+    defer cancelled_res.deinit();
+    const live_pending: PendingPostModelSwitch = .{ .session_id = @constCast("s1"), .session_generation = 0 };
+    resolvePostModelSwitchResult(&state, alloc, &cancelled_res, &live_pending);
+    if (try rt.takeSessionNotes(alloc, "s1")) |leaked| {
+        alloc.free(leaked);
+        return error.UnexpectedObservedContext;
+    }
+
+    var fresh_res: runtime_user_hooks.HookGate.Result = .{
+        .outcome = .allowed,
+        .context = "FRESH_CTX_FOR_C",
+        .arena = std.heap.ArenaAllocator.init(alloc),
+    };
+    defer fresh_res.deinit();
+    resolvePostModelSwitchResult(&state, alloc, &fresh_res, &live_pending);
+    const note = (try rt.takeSessionNotes(alloc, "s1")) orelse return error.MissingObservedContext;
+    defer alloc.free(note);
+    try std.testing.expectEqualStrings("FRESH_CTX_FOR_C", note);
 }
 
 /// Saves a chosen permission mode to the profile so new sessions, here and

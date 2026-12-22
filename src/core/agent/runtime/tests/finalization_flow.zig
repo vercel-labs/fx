@@ -4,7 +4,6 @@ const types = @import("../../../shared/types.zig");
 const debug_trace = @import("../../../shared/debug_trace.zig");
 const io_mod = @import("../../../shared/io.zig");
 const tool_result_errors = @import("../../../tooling/tool_result_errors.zig");
-const lifecycle_hooks = @import("../../../hooks/hooks.zig");
 const session_runtime = @import("../../../session/session.zig");
 const worker_runtime = @import("../../worker_runtime.zig");
 const builtin_tools = @import("../../../../builtins/tools.zig");
@@ -57,7 +56,7 @@ const toolCall = test_support.toolCall;
 const PostTurnEndFinalizationCapture = struct {
     calls: usize = 0,
     turn_ids: [8]u64 = undefined,
-    scope_kinds: [8]lifecycle_hooks.ScopeKind = undefined,
+    scope_kinds: [8]runtime_lifecycle.ScopeKind = undefined,
     workspace_matches: [8]bool = undefined,
     outcomes: [8]types.TurnPresentationOutcome = undefined,
     dispositions: [8]?types.ProviderCompletionDisposition = undefined,
@@ -65,8 +64,8 @@ const PostTurnEndFinalizationCapture = struct {
     monitor_events_only: [8]bool = undefined,
     deps: ?*FakeAgentRuntimeDeps = null,
 
-    fn run(raw: *anyopaque, input: lifecycle_hooks.PostTurnEndInput) lifecycle_hooks.HandlerError!void {
-        const self: *PostTurnEndFinalizationCapture = @ptrCast(@alignCast(raw));
+    fn run(raw: ?*anyopaque, input: runtime_lifecycle.PostTurnEndInput) void {
+        const self: *PostTurnEndFinalizationCapture = @ptrCast(@alignCast(raw.?));
         const index = self.calls;
         self.calls += 1;
         self.turn_ids[index] = input.invocation.turn_id orelse 0;
@@ -679,7 +678,7 @@ test "an Interrupt hook runs once when the user stops the turn" {
     // The host says the cancel came from the user, not from steering.
     deps.steering_detached_explicit_cancel = true;
     var fixture = PromptFixture{};
-    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    var lifecycle = testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, user_fixture.workspace);
     lifecycle.user_hooks = &runtime;
 
     try runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), fixture.job(), lifecycle);
@@ -714,7 +713,7 @@ test "an Interrupt hook does not run for a steering interruption" {
     // The host says steering ended the turn, so the cancel is not the user's.
     deps.steering_detached_explicit_cancel = false;
     var fixture = PromptFixture{};
-    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    var lifecycle = testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, user_fixture.workspace);
     lifecycle.user_hooks = &runtime;
 
     try runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), fixture.job(), lifecycle);
@@ -753,7 +752,7 @@ test "steering the pulse learns of after a call a hook stopped the turn on stays
     deps.immediate_steering_cancel_flag = &fixture.cancel_flag;
     var pulse: test_support.SteerAfterExecutionsPulse = .{ .cancel_flag = &fixture.cancel_flag, .hooks = &deps, .executions = 1 };
     deps.cooperative_transport_pulse = .{ .ctx = &pulse, .run = test_support.SteerAfterExecutionsPulse.run };
-    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    var lifecycle = testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, user_fixture.workspace);
     lifecycle.user_hooks = &runtime;
 
     try runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), fixture.job(), lifecycle);
@@ -934,11 +933,9 @@ test "a failed turn answers kept_failure exactly when fx saves it, for every end
         var config = fixture.config();
         config.gateway_retry_count = 0;
         if (case.step_limit) |limit| config.agent_step_limit = limit;
-        var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
-        defer lifecycle_runtime.deinit();
         var handler = StopTestHandler{ .alloc = alloc, .action = .{ .continue_once = "verify" } };
         defer handler.deinit();
-        const view = try registerStopTestHandler(&lifecycle_runtime, &handler);
+        const view = registerStopTestHandler(&handler);
 
         const result = if (case.stop_hook)
             runFakePromptWithLifecycle(&gateway, &hooks, config, fixture.job(), testLifecycleContext(view, alloc, fixture.workspace_root))
@@ -1093,14 +1090,12 @@ test "common Stop sees a cut answer joined with the reply that finished it" {
     var deps = FakeAgentRuntimeDeps.init(alloc);
     defer deps.deinit();
     var fixture = PromptFixture{};
-    var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
-    defer lifecycle_runtime.deinit();
     var handler = StopTestHandler{
         .alloc = alloc,
         .action = .allow,
     };
     defer handler.deinit();
-    const view = try registerStopTestHandler(&lifecycle_runtime, &handler);
+    const view = registerStopTestHandler(&handler);
 
     try runFakePromptWithLifecycle(
         &gateway,
@@ -1142,11 +1137,9 @@ test "common Stop cancellation and failure preserve original replay" {
         var deps = FakeAgentRuntimeDeps.init(alloc);
         defer deps.deinit();
         var fixture = PromptFixture{};
-        var runtime = lifecycle_hooks.Runtime.init(alloc);
-        defer runtime.deinit();
         var handler = StopTestHandler{ .alloc = alloc, .action = .{ .continue_once = "verify" } };
         defer handler.deinit();
-        const view = try registerStopTestHandler(&runtime, &handler);
+        const view = registerStopTestHandler(&handler);
         const config = fixture.config();
         runFakePromptWithLifecycle(&gateway, &deps, config, fixture.job(), testLifecycleContext(view, alloc, fixture.workspace_root)) catch |err| {
             if (err != error.TestProviderFailure) return err;
@@ -1197,11 +1190,9 @@ test "common Stop preserves both original replies with optional replay" {
         var deps = FakeAgentRuntimeDeps.init(alloc);
         defer deps.deinit();
         var fixture = PromptFixture{};
-        var hooks_runtime = lifecycle_hooks.Runtime.init(alloc);
-        defer hooks_runtime.deinit();
         var handler = StopTestHandler{ .alloc = alloc, .action = .{ .continue_once = "verify the answer" } };
         defer handler.deinit();
-        const view = try registerStopTestHandler(&hooks_runtime, &handler);
+        const view = registerStopTestHandler(&handler);
         try runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), fixture.job(), testLifecycleContext(view, alloc, fixture.workspace_root));
         const turn = deps.history_turns.items[0].assistant;
         var pass = gateway.request_bodies.items.len == 2 and handler.calls == 1 and
@@ -1230,14 +1221,12 @@ test "common Stop continues once with original history and joined presentation" 
     var deps = FakeAgentRuntimeDeps.init(alloc);
     defer deps.deinit();
     var fixture = PromptFixture{};
-    var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
-    defer lifecycle_runtime.deinit();
     var handler = StopTestHandler{
         .alloc = alloc,
         .action = .{ .continue_once = "verify the answer" },
     };
     defer handler.deinit();
-    const view = try registerStopTestHandler(&lifecycle_runtime, &handler);
+    const view = registerStopTestHandler(&handler);
 
     try runFakePromptWithLifecycle(
         &gateway,
@@ -1408,7 +1397,7 @@ test "a PreCompact hook blocks an automatic compaction" {
     defer gateway.deinit();
     var deps = FakeAgentRuntimeDeps.init(alloc);
     defer deps.deinit();
-    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    var lifecycle = testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, user_fixture.workspace);
     lifecycle.user_hooks = &runtime;
     lifecycle.scope.session_id = "session-1";
 
@@ -1481,7 +1470,7 @@ test "a cancel during PreCompact hooks keeps the reply text an attempt wrote bef
             deps.immediate_steering_messages = &steering;
             deps.immediate_steering_cancel_flag = &fixture.cancel_flag;
         }
-        var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+        var lifecycle = testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, user_fixture.workspace);
         lifecycle.user_hooks = &runtime;
         lifecycle.scope.session_id = "session-1";
         var canceller: CancelWhenHookStarts = .{ .dir = user_fixture.tmp.dir, .started = "workspace/started", .cancel = &fixture.cancel_flag };
@@ -1519,7 +1508,7 @@ test "PreCompact context reaches the summary request" {
     defer gateway.deinit();
     var deps = FakeAgentRuntimeDeps.init(alloc);
     defer deps.deinit();
-    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    var lifecycle = testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, user_fixture.workspace);
     lifecycle.user_hooks = &runtime;
     lifecycle.scope.session_id = "session-1";
 
@@ -1544,7 +1533,7 @@ test "a PostCompact hook runs once after a compaction" {
     defer gateway.deinit();
     var deps = FakeAgentRuntimeDeps.init(alloc);
     defer deps.deinit();
-    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    var lifecycle = testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, user_fixture.workspace);
     lifecycle.user_hooks = &runtime;
     lifecycle.scope.session_id = "session-1";
 
@@ -1571,7 +1560,7 @@ test "a PostModelSwitch note reaches the next turn once" {
     defer alloc.free(hooks_json);
     var runtime = try user_fixture.startRuntime(alloc, hooks_json);
     defer runtime.deinit();
-    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    var lifecycle = testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, user_fixture.workspace);
     lifecycle.user_hooks = &runtime;
     lifecycle.scope.session_id = "session-1";
 
@@ -1645,7 +1634,7 @@ test "a user Stop hook makes the turn continue once" {
     var deps = FakeAgentRuntimeDeps.init(alloc);
     defer deps.deinit();
     var fixture = PromptFixture{};
-    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    var lifecycle = testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, user_fixture.workspace);
     lifecycle.user_hooks = &runtime;
 
     try runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), fixture.job(), lifecycle);
@@ -1677,7 +1666,7 @@ test "a user Stop hook continues at most three times per turn" {
     var deps = FakeAgentRuntimeDeps.init(alloc);
     defer deps.deinit();
     var fixture = PromptFixture{};
-    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    var lifecycle = testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, user_fixture.workspace);
     lifecycle.user_hooks = &runtime;
 
     try runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), fixture.job(), lifecycle);
@@ -1720,7 +1709,7 @@ test "a user Stop hook makes a terminal completion continue once" {
     var deps = FakeAgentRuntimeDeps.init(alloc);
     defer deps.deinit();
     var fixture = PromptFixture{};
-    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    var lifecycle = testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, user_fixture.workspace);
     lifecycle.user_hooks = &runtime;
 
     try runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), fixture.job(), lifecycle);
@@ -1748,7 +1737,7 @@ test "a UserPromptSubmit hook blocks a prompt before the model" {
     var deps = FakeAgentRuntimeDeps.init(alloc);
     defer deps.deinit();
     var fixture = PromptFixture{};
-    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    var lifecycle = testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, user_fixture.workspace);
     lifecycle.user_hooks = &runtime;
 
     try runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), fixture.job(), lifecycle);
@@ -1775,7 +1764,7 @@ test "a UserPromptSubmit hook rewrites the prompt the model sees" {
     var fixture = PromptFixture{};
     var job = fixture.job();
     job.prompt = @constCast("ORIGINAL_PROMPT_42");
-    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    var lifecycle = testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, user_fixture.workspace);
     lifecycle.user_hooks = &runtime;
 
     try runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), job, lifecycle);
@@ -1800,7 +1789,7 @@ test "a UserPromptSubmit hook adds context only to the model's message" {
     var fixture = PromptFixture{};
     var job = fixture.job();
     job.prompt = @constCast("my prompt");
-    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    var lifecycle = testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, user_fixture.workspace);
     lifecycle.user_hooks = &runtime;
 
     try runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), job, lifecycle);
@@ -1834,7 +1823,7 @@ test "Esc on a first request's 404 gives the prompt back when a UserPromptSubmit
     var job = fixture.job();
     job.model = @constCast("alpha-provider/model-alpha");
     job.prompt = @constCast("my prompt");
-    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    var lifecycle = testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, user_fixture.workspace);
     lifecycle.user_hooks = &runtime;
 
     try runFakePromptWithLifecycle(&gateway, &deps, config, job, lifecycle);
@@ -1861,7 +1850,7 @@ test "UserPromptSubmit does not run for a subagent turn" {
     var fixture = PromptFixture{};
     var config = fixture.config();
     config.origin = .subagent;
-    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    var lifecycle = testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, user_fixture.workspace);
     lifecycle.user_hooks = &runtime;
 
     try runFakePromptWithLifecycle(&gateway, &deps, config, fixture.job(), lifecycle);
@@ -1885,7 +1874,7 @@ test "a UserPromptSubmit hook blocks a prompt with its reason" {
     var fake = FakeAgentRuntimeDeps.init(alloc);
     defer fake.deinit();
     var runtime_deps = fake.deps();
-    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    var lifecycle = testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, user_fixture.workspace);
     lifecycle.user_hooks = &runtime;
     var hooks = runtime_user_hooks.TurnHooks.init(lifecycle, &runtime_deps, 1, null, .auto);
 
@@ -1910,7 +1899,7 @@ test "a UserPromptSubmit hook rewrites a prompt" {
     var fake = FakeAgentRuntimeDeps.init(alloc);
     defer fake.deinit();
     var runtime_deps = fake.deps();
-    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    var lifecycle = testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, user_fixture.workspace);
     lifecycle.user_hooks = &runtime;
     var hooks = runtime_user_hooks.TurnHooks.init(lifecycle, &runtime_deps, 1, null, .auto);
 
@@ -1935,7 +1924,7 @@ test "a UserPromptSubmit hook adds framed context to the prompt" {
     var fake = FakeAgentRuntimeDeps.init(alloc);
     defer fake.deinit();
     var runtime_deps = fake.deps();
-    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    var lifecycle = testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, user_fixture.workspace);
     lifecycle.user_hooks = &runtime;
     var hooks = runtime_user_hooks.TurnHooks.init(lifecycle, &runtime_deps, 1, null, .auto);
 
@@ -1970,7 +1959,7 @@ test "a StopFailure hook sees a failed model request" {
     var deps = FakeAgentRuntimeDeps.init(alloc);
     defer deps.deinit();
     var fixture = PromptFixture{};
-    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    var lifecycle = testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, user_fixture.workspace);
     lifecycle.user_hooks = &runtime;
 
     try runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), fixture.job(), lifecycle);
@@ -2023,14 +2012,12 @@ test "the next turn extends the request that carried a Stop hook's message" {
         var deps = FakeAgentRuntimeDeps.init(alloc);
         defer deps.deinit();
         var fixture = PromptFixture{};
-        var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
-        defer lifecycle_runtime.deinit();
         var handler = StopTestHandler{
             .alloc = alloc,
             .action = .{ .continue_once = "verify the answer" },
         };
         defer handler.deinit();
-        const view = try registerStopTestHandler(&lifecycle_runtime, &handler);
+        const view = registerStopTestHandler(&handler);
 
         try runFakePromptWithLifecycle(
             &gateway,
@@ -2069,14 +2056,12 @@ test "common Stop continuation normalizes to allow without remaining budget" {
     var fixture = PromptFixture{};
     var config = fixture.config();
     config.agent_step_limit = 1;
-    var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
-    defer lifecycle_runtime.deinit();
     var handler = StopTestHandler{
         .alloc = alloc,
         .action = .{ .continue_once = "verify" },
     };
     defer handler.deinit();
-    const view = try registerStopTestHandler(&lifecycle_runtime, &handler);
+    const view = registerStopTestHandler(&handler);
 
     try runFakePromptWithLifecycle(
         &gateway,
@@ -2104,15 +2089,13 @@ test "common Stop cancellation during dispatch persists interrupted candidate" {
     var deps = FakeAgentRuntimeDeps.init(alloc);
     defer deps.deinit();
     var fixture = PromptFixture{};
-    var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
-    defer lifecycle_runtime.deinit();
     var handler = StopTestHandler{
         .alloc = alloc,
         .action = .{ .cancel_continue = "ignored" },
         .cancel_flag = &fixture.cancel_flag,
     };
     defer handler.deinit();
-    const view = try registerStopTestHandler(&lifecycle_runtime, &handler);
+    const view = registerStopTestHandler(&handler);
 
     try runFakePromptWithLifecycle(
         &gateway,
@@ -2169,12 +2152,10 @@ test "steering that cancels the Stop hooks of the last allowed step's reply stay
         const steering = [_][]const u8{"STEER_DURING_STOP"};
         deps.immediate_steering_messages = &steering;
         deps.immediate_steering_cancel_flag = &fixture.cancel_flag;
-        var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
-        defer lifecycle_runtime.deinit();
         // Steering sets the cancel while the Stop hook runs.
         var handler = StopTestHandler{ .alloc = alloc, .action = .cancel_allow, .cancel_flag = &fixture.cancel_flag };
         defer handler.deinit();
-        const view = try registerStopTestHandler(&lifecycle_runtime, &handler);
+        const view = registerStopTestHandler(&handler);
         var config = fixture.config();
         config.agent_step_limit = 1;
 
@@ -2200,14 +2181,12 @@ test "common Stop pre-dispatch cancellation retains candidate without calling ha
     var fixture = PromptFixture{};
     deps.cancel_on_text = &fixture.cancel_flag;
     deps.cancel_on_text_match = "\n";
-    var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
-    defer lifecycle_runtime.deinit();
     var handler = StopTestHandler{
         .alloc = alloc,
         .action = .allow,
     };
     defer handler.deinit();
-    const view = try registerStopTestHandler(&lifecycle_runtime, &handler);
+    const view = registerStopTestHandler(&handler);
 
     try runFakePromptWithLifecycle(
         &gateway,
@@ -2244,14 +2223,12 @@ test "common Stop later provider failure ends on Esc with candidate still visibl
     deps.enable_recovery_checkpoint = true;
     defer deps.deinit();
     var fixture = PromptFixture{};
-    var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
-    defer lifecycle_runtime.deinit();
     var handler = StopTestHandler{
         .alloc = alloc,
         .action = .{ .continue_once = "verify" },
     };
     defer handler.deinit();
-    const view = try registerStopTestHandler(&lifecycle_runtime, &handler);
+    const view = registerStopTestHandler(&handler);
 
     const config = fixture.config();
     // Esc while the request waits to retry ends the turn.
@@ -2293,14 +2270,12 @@ test "common Stop later stream failure persists copied partial text" {
     var deps = FakeAgentRuntimeDeps.init(alloc);
     defer deps.deinit();
     var fixture = PromptFixture{};
-    var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
-    defer lifecycle_runtime.deinit();
     var handler = StopTestHandler{
         .alloc = alloc,
         .action = .{ .continue_once = "verify" },
     };
     defer handler.deinit();
-    const view = try registerStopTestHandler(&lifecycle_runtime, &handler);
+    const view = registerStopTestHandler(&handler);
 
     try std.testing.expectError(
         error.TestProviderFailure,
@@ -2353,14 +2328,12 @@ test "common Stop step limit retains candidate and current-turn execution" {
     var fixture = PromptFixture{};
     var config = fixture.config();
     config.agent_step_limit = 2;
-    var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
-    defer lifecycle_runtime.deinit();
     var handler = StopTestHandler{
         .alloc = alloc,
         .action = .{ .continue_once = "verify" },
     };
     defer handler.deinit();
-    const view = try registerStopTestHandler(&lifecycle_runtime, &handler);
+    const view = registerStopTestHandler(&handler);
 
     try runFakePromptWithLifecycle(
         &gateway,
@@ -2408,14 +2381,12 @@ test "common Stop length-limited tool failure retains candidate" {
     var deps = FakeAgentRuntimeDeps.init(alloc);
     defer deps.deinit();
     var fixture = PromptFixture{};
-    var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
-    defer lifecycle_runtime.deinit();
     var handler = StopTestHandler{
         .alloc = alloc,
         .action = .{ .continue_once = "verify" },
     };
     defer handler.deinit();
-    const view = try registerStopTestHandler(&lifecycle_runtime, &handler);
+    const view = registerStopTestHandler(&handler);
 
     var config = fixture.config();
     config.agent_step_limit = 2;
@@ -2453,14 +2424,12 @@ test "common Stop handler errors fail open" {
         var deps = FakeAgentRuntimeDeps.init(alloc);
         defer deps.deinit();
         var fixture = PromptFixture{};
-        var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
-        defer lifecycle_runtime.deinit();
         var handler = StopTestHandler{
             .alloc = alloc,
             .action = action,
         };
         defer handler.deinit();
-        const view = try registerStopTestHandler(&lifecycle_runtime, &handler);
+        const view = registerStopTestHandler(&handler);
 
         try runFakePromptWithLifecycle(
             &gateway,
@@ -2629,10 +2598,10 @@ const SteerDuringStop = struct {
     cut_short: bool = false,
 
     fn run(
-        raw: *anyopaque,
-        _: lifecycle_hooks.StopInput,
-    ) lifecycle_hooks.HandlerError!lifecycle_hooks.StopAction {
-        const self: *SteerDuringStop = @ptrCast(@alignCast(raw));
+        raw: ?*anyopaque,
+        _: runtime_lifecycle.StopInput,
+    ) runtime_lifecycle.HandlerError!runtime_lifecycle.StopAction {
+        const self: *SteerDuringStop = @ptrCast(@alignCast(raw.?));
         self.calls += 1;
         if (self.calls == 1) {
             const steer = ownedWorkerPrompt(self.alloc, "also check the docs") catch return error.Failed;
@@ -2690,17 +2659,15 @@ test "common Stop steer submitted during the hook joins the turn for every final
         config.cancel_flag = &worker.worker_cancel_requested;
         var job = fixture.job();
         job.turn_id = work.prompt.turn_id;
-        var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
-        defer lifecycle_runtime.deinit();
         var handler = SteerDuringStop{ .alloc = alloc, .worker = &worker };
-        try lifecycle_runtime.registerStop(.{ .name = "steer-during-stop", .ctx = &handler, .run = SteerDuringStop.run });
+        const view: runtime_lifecycle.RuntimeView = .{ .test_stop = SteerDuringStop.run, .test_stop_ctx = &handler };
 
         try runFakePromptWithLifecycle(
             &gateway,
             &deps,
             config,
             job,
-            testLifecycleContext(lifecycle_runtime.freeze(), alloc, fixture.workspace_root),
+            testLifecycleContext(view, alloc, fixture.workspace_root),
         );
         worker.finishProcessing();
 
@@ -2780,7 +2747,7 @@ const WorkerTurn = struct {
     deps: FakeAgentRuntimeDeps,
     user_fixture: UserStopFixture,
     user_runtime: ?runtime_lifecycle.UserHooksRuntime = null,
-    lifecycle_runtime: lifecycle_hooks.Runtime,
+    lifecycle_view: runtime_lifecycle.RuntimeView = runtime_lifecycle.RuntimeView.empty(),
     stop_handler: StopTestHandler,
     /// The turn's step limit, as `FX_MAX_AGENT_STEPS` sets it; null keeps the fixture's.
     step_limit: ?usize = null,
@@ -2790,17 +2757,15 @@ const WorkerTurn = struct {
         self.* = .{
             .deps = FakeAgentRuntimeDeps.init(alloc),
             .user_fixture = undefined,
-            .lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc),
             .stop_handler = .{ .alloc = alloc, .action = .allow },
         };
-        errdefer self.lifecycle_runtime.deinit();
         errdefer self.deps.deinit();
         errdefer self.worker.deinit(alloc);
         self.user_fixture = try UserStopFixture.init(alloc);
         errdefer self.user_fixture.deinit(alloc);
         if (stop_hooks.runsUser()) try self.startUserStop(alloc, "cat >> stop-hooks.log");
         errdefer if (self.user_runtime) |*runtime| runtime.deinit();
-        if (stop_hooks.runsFx()) _ = try registerStopTestHandler(&self.lifecycle_runtime, &self.stop_handler);
+        if (stop_hooks.runsFx()) self.lifecycle_view = registerStopTestHandler(&self.stop_handler);
         try self.worker.admitInteractivePrompt(alloc, try ownedWorkerPrompt(alloc, "user prompt"));
         self.work = (try self.worker.tryTakeNextWork(alloc)) orelse return error.TestExpectedQueuedWork;
         self.deps.steering_worker = &self.worker;
@@ -2834,7 +2799,6 @@ const WorkerTurn = struct {
         worker_runtime.freeWorkItem(alloc, self.work);
         if (self.user_runtime) |*runtime| runtime.deinit();
         self.stop_handler.deinit();
-        self.lifecycle_runtime.deinit();
         self.user_fixture.deinit(alloc);
         self.deps.deinit();
         self.worker.deinit(alloc);
@@ -2846,7 +2810,7 @@ const WorkerTurn = struct {
         if (self.step_limit) |limit| config.agent_step_limit = limit;
         var job = self.fixture.job();
         job.turn_id = self.work.prompt.turn_id;
-        var lifecycle = testLifecycleContext(self.lifecycle_runtime.freeze(), alloc, self.user_fixture.workspace);
+        var lifecycle = testLifecycleContext(self.lifecycle_view, alloc, self.user_fixture.workspace);
         if (self.user_runtime) |*runtime| lifecycle.user_hooks = runtime;
         try runFakePromptWithLifecycle(gateway, &self.deps, config, job, lifecycle);
         self.worker.finishProcessing();
@@ -3253,14 +3217,12 @@ test "common Stop does not run for silent-tool auto-continuation" {
     var deps = FakeAgentRuntimeDeps.init(alloc);
     defer deps.deinit();
     var fixture = PromptFixture{};
-    var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
-    defer lifecycle_runtime.deinit();
     var handler = StopTestHandler{
         .alloc = alloc,
         .action = .allow,
     };
     defer handler.deinit();
-    const view = try registerStopTestHandler(&lifecycle_runtime, &handler);
+    const view = registerStopTestHandler(&handler);
 
     try runFakePromptWithLifecycle(
         &gateway,
@@ -3295,14 +3257,12 @@ test "common Stop HTTP failure ends on Esc with candidate still visible" {
     var deps = FakeAgentRuntimeDeps.init(alloc);
     defer deps.deinit();
     var fixture = PromptFixture{};
-    var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
-    defer lifecycle_runtime.deinit();
     var handler = StopTestHandler{
         .alloc = alloc,
         .action = .{ .continue_once = "verify" },
     };
     defer handler.deinit();
-    const view = try registerStopTestHandler(&lifecycle_runtime, &handler);
+    const view = registerStopTestHandler(&handler);
 
     const config = fixture.config();
     // Esc while the request waits to retry ends the turn.
@@ -3348,14 +3308,12 @@ test "common Stop finish_turn retains candidate and execution memory" {
     } }};
     defer deps.deinit();
     var fixture = PromptFixture{};
-    var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
-    defer lifecycle_runtime.deinit();
     var handler = StopTestHandler{
         .alloc = alloc,
         .action = .{ .continue_once = "verify" },
     };
     defer handler.deinit();
-    const view = try registerStopTestHandler(&lifecycle_runtime, &handler);
+    const view = registerStopTestHandler(&handler);
 
     try runFakePromptWithLifecycle(
         &gateway,
@@ -3407,14 +3365,12 @@ test "common Stop cancellation excludes active call and keeps typed failed peer"
     var fixture = PromptFixture{};
     deps.cancel_on_permission = &fixture.cancel_flag;
     deps.cancel_on_permission_name = "read_file";
-    var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
-    defer lifecycle_runtime.deinit();
     var handler = StopTestHandler{
         .alloc = alloc,
         .action = .{ .continue_once = "verify" },
     };
     defer handler.deinit();
-    const view = try registerStopTestHandler(&lifecycle_runtime, &handler);
+    const view = registerStopTestHandler(&handler);
 
     try runFakePromptWithLifecycle(
         &gateway,
@@ -3488,14 +3444,12 @@ test "common Stop interruption keeps only completed calls from a partially attem
     deps.cancel_on_execute_name = "browser_snapshot";
     var config = fixture.config();
     config.tool_result_dir = result_dir;
-    var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
-    defer lifecycle_runtime.deinit();
     var handler = StopTestHandler{
         .alloc = alloc,
         .action = .{ .continue_once = "verify" },
     };
     defer handler.deinit();
-    const view = try registerStopTestHandler(&lifecycle_runtime, &handler);
+    const view = registerStopTestHandler(&handler);
 
     try runFakePromptWithLifecycle(
         &gateway,
@@ -3616,7 +3570,7 @@ test "two standalone compaction cuts retain matching request and finalization hi
     var deps = FakeAgentRuntimeDeps.init(alloc);
     defer deps.deinit();
     const runtime_deps = deps.deps();
-    var finalization = TurnFinalizationGuard.init(&runtime_deps, 1, testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, "/tmp/workspace"));
+    var finalization = TurnFinalizationGuard.init(&runtime_deps, 1, testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, "/tmp/workspace"));
     defer finalization.deinit();
     finalization.compacted_execution = boundary;
     var fixture = PromptFixture{};
@@ -3661,7 +3615,7 @@ test "a turn a compaction cut keeps its summarized step in the session log, and 
     var deps = FakeAgentRuntimeDeps.init(alloc);
     defer deps.deinit();
     const runtime_deps = deps.deps();
-    var finalization = TurnFinalizationGuard.init(&runtime_deps, 1, testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, "/tmp/workspace"));
+    var finalization = TurnFinalizationGuard.init(&runtime_deps, 1, testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, "/tmp/workspace"));
     defer finalization.deinit();
     // A compaction inside the turn summarized its first step.
     finalization.compacted_execution = .{ .tool_steps = 1 };
@@ -3758,7 +3712,7 @@ test "a cancelled or failed turn a compaction cut hands the session its whole tu
         var deps = FakeAgentRuntimeDeps.init(alloc);
         defer deps.deinit();
         const runtime_deps = deps.deps();
-        var finalization = TurnFinalizationGuard.init(&runtime_deps, 1, testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, "/tmp/workspace"));
+        var finalization = TurnFinalizationGuard.init(&runtime_deps, 1, testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, "/tmp/workspace"));
         defer finalization.deinit();
         finalization.compacted_execution = .{ .tool_steps = 1 };
         var fixture = PromptFixture{};
@@ -3797,14 +3751,12 @@ test "common Stop parallel cancellation preserves ordinary cancelled peer as com
     deps.cancel_on_execute = &fixture.cancel_flag;
     deps.cancel_on_execute_name = "grep_files";
     deps.cancel_on_execute_delay_ms = 50;
-    var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
-    defer lifecycle_runtime.deinit();
     var handler = StopTestHandler{
         .alloc = alloc,
         .action = .{ .continue_once = "verify" },
     };
     defer handler.deinit();
-    const view = try registerStopTestHandler(&lifecycle_runtime, &handler);
+    const view = registerStopTestHandler(&handler);
     var job = fixture.job();
     job.permission_mode = .auto;
 
@@ -3872,14 +3824,12 @@ test "common Stop failure excludes a later call without a result" {
     deps.fail_status_finished = true;
     defer deps.deinit();
     var fixture = PromptFixture{};
-    var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
-    defer lifecycle_runtime.deinit();
     var handler = StopTestHandler{
         .alloc = alloc,
         .action = .{ .continue_once = "verify" },
     };
     defer handler.deinit();
-    const view = try registerStopTestHandler(&lifecycle_runtime, &handler);
+    const view = registerStopTestHandler(&handler);
 
     try std.testing.expectError(
         error.TestStatusPublicationFailure,
@@ -3937,14 +3887,12 @@ test "common Stop history propagation failure preserves recovery checkpoint" {
     deps.enable_recovery_checkpoint = true;
     defer deps.deinit();
     var fixture = PromptFixture{};
-    var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
-    defer lifecycle_runtime.deinit();
     var handler = StopTestHandler{
         .alloc = alloc,
         .action = .{ .continue_once = "verify" },
     };
     defer handler.deinit();
-    const view = try registerStopTestHandler(&lifecycle_runtime, &handler);
+    const view = registerStopTestHandler(&handler);
 
     try std.testing.expectError(
         error.TestHistoryPropagationFailed,
@@ -3976,14 +3924,12 @@ test "common Stop finalization failure wins and is not retried" {
     deps.finalization_error = error.TestFinalizationFailed;
     defer deps.deinit();
     var fixture = PromptFixture{};
-    var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
-    defer lifecycle_runtime.deinit();
     var handler = StopTestHandler{
         .alloc = alloc,
         .action = .{ .continue_once = "verify" },
     };
     defer handler.deinit();
-    const view = try registerStopTestHandler(&lifecycle_runtime, &handler);
+    const view = registerStopTestHandler(&handler);
 
     try std.testing.expectError(
         error.TestFinalizationFailed,
@@ -4013,14 +3959,12 @@ test "common Stop finish event failure wins and is not retried" {
     deps.finish_event_error = error.TestFinishEventFailed;
     defer deps.deinit();
     var fixture = PromptFixture{};
-    var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
-    defer lifecycle_runtime.deinit();
     var handler = StopTestHandler{
         .alloc = alloc,
         .action = .{ .continue_once = "verify" },
     };
     defer handler.deinit();
-    const view = try registerStopTestHandler(&lifecycle_runtime, &handler);
+    const view = registerStopTestHandler(&handler);
 
     try std.testing.expectError(
         error.TestFinishEventFailed,
@@ -4068,7 +4012,7 @@ test "common Stop terminal payload construction failure leaves guard open for on
         &runtime_deps,
         1,
         testLifecycleContext(
-            lifecycle_hooks.RuntimeView.empty(),
+            runtime_lifecycle.RuntimeView.empty(),
             alloc,
             "/tmp/workspace",
         ),
@@ -4114,20 +4058,16 @@ test "common Stop terminal payload construction failure leaves guard open for on
 test "TurnFinalizationGuard runs PostTurnEnd once for every terminal outcome and scope" {
     const alloc = std.testing.allocator;
     var hook_capture = PostTurnEndFinalizationCapture{};
-    var hook_runtime = lifecycle_hooks.Runtime.init(alloc);
-    defer hook_runtime.deinit();
-    try hook_runtime.registerPostTurnEnd(.{
-        .name = "capture",
-        .ctx = &hook_capture,
-        .run = PostTurnEndFinalizationCapture.run,
-    });
 
     var deps = FakeAgentRuntimeDeps.init(alloc);
     defer deps.deinit();
     const runtime_deps = deps.deps();
-    const view = hook_runtime.freeze();
+    const view: runtime_lifecycle.RuntimeView = .{
+        .post_turn_end = PostTurnEndFinalizationCapture.run,
+        .post_turn_end_ctx = &hook_capture,
+    };
     const cases = [_]struct {
-        scope_kind: lifecycle_hooks.ScopeKind,
+        scope_kind: runtime_lifecycle.ScopeKind,
         outcome: types.TurnPresentationOutcome,
         disposition: ?types.ProviderCompletionDisposition,
     }{
@@ -4184,9 +4124,7 @@ test "a monitor's turn counts as one only while every message it answers is a mo
     };
     for (cases) |case| {
         var hook_capture = PostTurnEndFinalizationCapture{};
-        var hook_runtime = lifecycle_hooks.Runtime.init(alloc);
-        defer hook_runtime.deinit();
-        try hook_runtime.registerPostTurnEnd(.{ .name = "capture", .ctx = &hook_capture, .run = PostTurnEndFinalizationCapture.run });
+        const hook_view: runtime_lifecycle.RuntimeView = .{ .post_turn_end = PostTurnEndFinalizationCapture.run, .post_turn_end_ctx = &hook_capture };
         const completions = [_]FakeCompletion{.{ .content = "answered" }};
         var gateway = FakeGateway.init(alloc, &completions);
         defer gateway.deinit();
@@ -4200,7 +4138,7 @@ test "a monitor's turn counts as one only while every message it answers is a mo
         job.author = .child;
         job.prompt = @constCast(monitor_event);
 
-        try runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), job, testLifecycleContext(hook_runtime.freeze(), alloc, "/tmp/workspace"));
+        try runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), job, testLifecycleContext(hook_view, alloc, "/tmp/workspace"));
 
         if (case.steering.len > 0) try expectBodyContains(&gateway, 0, case.steering[0][0..12]);
         try std.testing.expectEqual(@as(usize, 1), hook_capture.calls);
@@ -4228,9 +4166,7 @@ test "a resumed monitor's turn counts as one only while every message it saved i
     };
     for (cases) |case| {
         var hook_capture = PostTurnEndFinalizationCapture{};
-        var hook_runtime = lifecycle_hooks.Runtime.init(alloc);
-        defer hook_runtime.deinit();
-        try hook_runtime.registerPostTurnEnd(.{ .name = "capture", .ctx = &hook_capture, .run = PostTurnEndFinalizationCapture.run });
+        const hook_view: runtime_lifecycle.RuntimeView = .{ .post_turn_end = PostTurnEndFinalizationCapture.run, .post_turn_end_ctx = &hook_capture };
         const completions = [_]FakeCompletion{.{ .content = "answered" }};
         var gateway = FakeGateway.init(alloc, &completions);
         defer gateway.deinit();
@@ -4258,7 +4194,7 @@ test "a resumed monitor's turn counts as one only while every message it saved i
             .consumed_provider_attempts = 0,
         };
 
-        try runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), job, testLifecycleContext(hook_runtime.freeze(), alloc, "/tmp/workspace"));
+        try runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), job, testLifecycleContext(hook_view, alloc, "/tmp/workspace"));
 
         for (case.saved) |text| {
             if (text.len > 0 and recovery_prompt.fromSaved(text) == null) try expectBodyContains(&gateway, 0, text[0..12]);
@@ -4288,10 +4224,8 @@ test "one message from someone else keeps a monitor's turn theirs, whatever orde
     var deps = FakeAgentRuntimeDeps.init(alloc);
     defer deps.deinit();
     const runtime_deps = deps.deps();
-    var hook_runtime = lifecycle_hooks.Runtime.init(alloc);
-    defer hook_runtime.deinit();
     for (cases) |case| {
-        var finalization = TurnFinalizationGuard.init(&runtime_deps, 1, testLifecycleContext(hook_runtime.freeze(), alloc, "/tmp/workspace"));
+        var finalization = TurnFinalizationGuard.init(&runtime_deps, 1, testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, "/tmp/workspace"));
         defer finalization.deinit();
         var fixture = PromptFixture{};
         var job = fixture.job();
@@ -4306,20 +4240,17 @@ test "one message from someone else keeps a monitor's turn theirs, whatever orde
 test "TurnFinalizationGuard leaves a yielded turn open and still releases its terminal leases" {
     const alloc = std.testing.allocator;
     var hook_capture = PostTurnEndFinalizationCapture{};
-    var hook_runtime = lifecycle_hooks.Runtime.init(alloc);
-    defer hook_runtime.deinit();
-    try hook_runtime.registerPostTurnEnd(.{
-        .name = "capture",
-        .ctx = &hook_capture,
-        .run = PostTurnEndFinalizationCapture.run,
-    });
+    const hook_view: runtime_lifecycle.RuntimeView = .{
+        .post_turn_end = PostTurnEndFinalizationCapture.run,
+        .post_turn_end_ctx = &hook_capture,
+    };
     var deps = FakeAgentRuntimeDeps.init(alloc);
     defer deps.deinit();
     const runtime_deps = deps.deps();
     var finalization = TurnFinalizationGuard.init(
         &runtime_deps,
         1,
-        testLifecycleContext(hook_runtime.freeze(), alloc, "/tmp/workspace"),
+        testLifecycleContext(hook_view, alloc, "/tmp/workspace"),
     );
     defer finalization.deinit();
     try finalization.track_agent_terminal_lease("terminal-owned");
@@ -4349,7 +4280,7 @@ test "TurnFinalizationGuard attempts every tracked lease without replacing accep
     var finalization = TurnFinalizationGuard.init(
         &runtime_deps,
         41,
-        testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, "/tmp/workspace"),
+        testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, "/tmp/workspace"),
     );
     defer finalization.deinit();
 
@@ -4383,7 +4314,7 @@ test "TurnFinalizationGuard removes explicit release without cleanup" {
     var finalization = TurnFinalizationGuard.init(
         &runtime_deps,
         42,
-        testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, "/tmp/workspace"),
+        testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, "/tmp/workspace"),
     );
     defer finalization.deinit();
 
@@ -4398,13 +4329,10 @@ test "TurnFinalizationGuard removes explicit release without cleanup" {
 test "TurnFinalizationGuard skips PostTurnEnd when terminal finalization fails" {
     const alloc = std.testing.allocator;
     var hook_capture = PostTurnEndFinalizationCapture{};
-    var hook_runtime = lifecycle_hooks.Runtime.init(alloc);
-    defer hook_runtime.deinit();
-    try hook_runtime.registerPostTurnEnd(.{
-        .name = "capture",
-        .ctx = &hook_capture,
-        .run = PostTurnEndFinalizationCapture.run,
-    });
+    const hook_view: runtime_lifecycle.RuntimeView = .{
+        .post_turn_end = PostTurnEndFinalizationCapture.run,
+        .post_turn_end_ctx = &hook_capture,
+    };
 
     var deps = FakeAgentRuntimeDeps.init(alloc);
     deps.finalization_error = error.TestFinalizationFailed;
@@ -4413,7 +4341,7 @@ test "TurnFinalizationGuard skips PostTurnEnd when terminal finalization fails" 
     var finalization = TurnFinalizationGuard.init(
         &runtime_deps,
         7,
-        testLifecycleContext(hook_runtime.freeze(), alloc, "/tmp/workspace"),
+        testLifecycleContext(hook_view, alloc, "/tmp/workspace"),
     );
 
     try std.testing.expectError(
@@ -4433,19 +4361,16 @@ test "TurnFinalizationGuard runs PostTurnEnd after failed finish prompt publicat
     defer deps.deinit();
 
     var hook_capture = PostTurnEndFinalizationCapture{ .deps = &deps };
-    var hook_runtime = lifecycle_hooks.Runtime.init(alloc);
-    defer hook_runtime.deinit();
-    try hook_runtime.registerPostTurnEnd(.{
-        .name = "capture",
-        .ctx = &hook_capture,
-        .run = PostTurnEndFinalizationCapture.run,
-    });
+    const hook_view: runtime_lifecycle.RuntimeView = .{
+        .post_turn_end = PostTurnEndFinalizationCapture.run,
+        .post_turn_end_ctx = &hook_capture,
+    };
 
     const runtime_deps = deps.deps();
     var finalization = TurnFinalizationGuard.init(
         &runtime_deps,
         9,
-        testLifecycleContext(hook_runtime.freeze(), alloc, "/tmp/workspace"),
+        testLifecycleContext(hook_view, alloc, "/tmp/workspace"),
     );
     const finished = try types.dupeFinishedPrompt(std.heap.c_allocator, .{
         .turn = .{ .assistant = .{
@@ -4507,7 +4432,7 @@ test "a SessionStart hook adds context to every request of the session" {
     var deps = FakeAgentRuntimeDeps.init(alloc);
     defer deps.deinit();
     var fixture = PromptFixture{};
-    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    var lifecycle = testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, user_fixture.workspace);
     lifecycle.user_hooks = &runtime;
     lifecycle.scope.session_id = "session-1";
 
@@ -4538,7 +4463,7 @@ test "SessionStart reports resume for a session that has history" {
     var deps = FakeAgentRuntimeDeps.init(alloc);
     defer deps.deinit();
     var fixture = PromptFixture{};
-    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    var lifecycle = testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, user_fixture.workspace);
     lifecycle.user_hooks = &runtime;
 
     // The first turn of session-1 saves one history turn. Session-2 then starts with that history.
@@ -4575,7 +4500,7 @@ test "a SubagentStart hook runs for a subagent turn" {
     var fixture = PromptFixture{};
     var config = fixture.config();
     config.origin = .subagent;
-    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    var lifecycle = testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, user_fixture.workspace);
     lifecycle.user_hooks = &runtime;
     lifecycle.scope.kind = .subagent;
     lifecycle.scope.session_id = "child-1";
@@ -4620,7 +4545,7 @@ test "model request hooks run around each model request" {
     var deps = FakeAgentRuntimeDeps.init(alloc);
     defer deps.deinit();
     var fixture = PromptFixture{};
-    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    var lifecycle = testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, user_fixture.workspace);
     lifecycle.user_hooks = &runtime;
 
     try runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), fixture.job(), lifecycle);
@@ -4653,7 +4578,7 @@ test "a PostModelRequest hook sees a failed model request" {
     var deps = FakeAgentRuntimeDeps.init(alloc);
     defer deps.deinit();
     var fixture = PromptFixture{};
-    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    var lifecycle = testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, user_fixture.workspace);
     lifecycle.user_hooks = &runtime;
 
     try runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), fixture.job(), lifecycle);
@@ -4729,7 +4654,7 @@ test "a closed window runs no PreModelRequest hook for the request a refreshed s
     // Another fx process stored a new token, so the request is sent again
     // with it.
     deps.credential_refresh_tokens = &.{ "read-before-401", "stored-by-other-fx", "must-not-use" };
-    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    var lifecycle = testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), alloc, user_fixture.workspace);
     lifecycle.user_hooks = &runtime;
     var prompt = ClosingHookedPrompt{ .gateway = &gateway, .deps = &deps, .lifecycle = lifecycle };
     const thread = try std.Thread.spawn(.{}, ClosingHookedPrompt.run, .{&prompt});
@@ -4783,17 +4708,15 @@ test "eb03: full turn carries job.input_id to UserTurn.input_id and steering bou
     config.cancel_flag = &worker.worker_cancel_requested;
     var job = work.prompt;
     job.grants = &.{};
-    var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
-    defer lifecycle_runtime.deinit();
     var handler = SteerDuringStop{ .alloc = alloc, .worker = &worker };
-    try lifecycle_runtime.registerStop(.{ .name = "steer-during-stop", .ctx = &handler, .run = SteerDuringStop.run });
+    const view: runtime_lifecycle.RuntimeView = .{ .test_stop = SteerDuringStop.run, .test_stop_ctx = &handler };
 
     try runFakePromptWithLifecycle(
         &gateway,
         &deps,
         config,
         job,
-        testLifecycleContext(lifecycle_runtime.freeze(), alloc, fixture.workspace_root),
+        testLifecycleContext(view, alloc, fixture.workspace_root),
     );
     worker.finishProcessing();
 
@@ -4834,17 +4757,14 @@ test "TurnFinalizationGuard fills kept_failure only for a failed finish with a f
 
     for (cases, 0..) |case, index| {
         var hook_capture = PostTurnEndFinalizationCapture{};
-        var hook_runtime = lifecycle_hooks.Runtime.init(alloc);
-        defer hook_runtime.deinit();
-        try hook_runtime.registerPostTurnEnd(.{
-            .name = "capture",
-            .ctx = &hook_capture,
-            .run = PostTurnEndFinalizationCapture.run,
-        });
+        const hook_view: runtime_lifecycle.RuntimeView = .{
+            .post_turn_end = PostTurnEndFinalizationCapture.run,
+            .post_turn_end_ctx = &hook_capture,
+        };
         var finalization = TurnFinalizationGuard.init(
             &runtime_deps,
             @intCast(index + 1),
-            testLifecycleContext(hook_runtime.freeze(), alloc, "/tmp/workspace"),
+            testLifecycleContext(hook_view, alloc, "/tmp/workspace"),
         );
         defer finalization.deinit();
         const finished: ?types.FinishedPrompt = if (case.finished) try types.dupeFinishedPrompt(std.heap.c_allocator, .{

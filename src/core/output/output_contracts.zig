@@ -688,6 +688,7 @@ pub const HookLogEntry = struct {
     decided_by: ?[]const u8,
     reason: ?[]const u8,
     notices: usize,
+    changed: []const []const u8 = &.{},
 };
 
 /// `fx hook log`: the most recent hook runs, oldest first. Text and JSON come from this one snapshot.
@@ -803,8 +804,14 @@ pub const HookTestSnapshot = struct {
     match: ?[]const u8 = null,
     ran: usize,
     trust_refused: bool,
+    /// Set when the trust file uses a schema version newer than this build writes (opened read-only).
+    trust_newer_version: bool = false,
     /// Matching hooks that waited for trust and did not run, because fx's own agent runs only trusted hooks.
     skipped_waiting: usize = 0,
+    /// Matching hooks whose hook file changed and that did not run, because fx's own agent runs only trusted hooks.
+    skipped_changed: usize = 0,
+    /// Untrusted or changed matching hooks that ran when a person invoked `fx hook test`.
+    untrusted_or_changed_ran: []const []const u8 = &.{},
     decision: []const u8,
     reason: ?[]const u8 = null,
     decided_by: ?[]const u8 = null,
@@ -860,7 +867,10 @@ pub const HookTestSnapshot = struct {
         try j.endArray();
         try j.fields(.{
             .trust_refused = self.trust_refused,
+            .trust_newer_version = self.trust_newer_version,
             .skipped_waiting = self.skipped_waiting,
+            .skipped_changed = self.skipped_changed,
+            .untrusted_or_changed_ran = self.untrusted_or_changed_ran,
         });
         try j.endObj();
         return try out.toOwnedSlice();
@@ -870,6 +880,14 @@ pub const HookTestSnapshot = struct {
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
         const w = &out.writer;
+        if (self.trust_refused) {
+            try w.writeAll("The trust file was refused, so no hook runs.\n");
+            return try out.toOwnedSlice();
+        }
+        if (self.trust_newer_version) {
+            try w.writeAll("The trust file was written by a newer version of fx and is opened read-only, so no hook runs.\n");
+            return try out.toOwnedSlice();
+        }
         if (self.ran == 0) {
             try w.writeAll("No hook matched ");
             try w.writeAll(self.event);
@@ -879,8 +897,8 @@ pub const HookTestSnapshot = struct {
                 try w.writeByte('"');
             }
             try w.writeAll(".\n");
-            if (self.trust_refused) try w.writeAll("The trust file was refused, so no hook runs.\n");
             try writeSkippedWaiting(w, self.skipped_waiting);
+            try writeSkippedChanged(w, self.skipped_changed);
             return try out.toOwnedSlice();
         }
         try w.writeAll("Ran ");
@@ -889,6 +907,7 @@ pub const HookTestSnapshot = struct {
         try w.writeAll(self.event);
         try w.writeAll(".\n");
         try writeSkippedWaiting(w, self.skipped_waiting);
+        try writeSkippedChanged(w, self.skipped_changed);
         try writeKv(w, alloc, "", ": ", .{
             .decision = self.decision,
             .reason = omitSafeStr(self.reason),
@@ -921,16 +940,28 @@ noinline fn writeSkippedWaiting(writer: *std.Io.Writer, count: usize) !void {
     try writer.writeAll(if (count == 1) " waiting hook: fx's own agent runs only trusted hooks.\n" else " waiting hooks: fx's own agent runs only trusted hooks.\n");
 }
 
-/// `fx hook trust`: the folder, each hook file this call turned on with its hooks, whether it trusted the folder's MCP
-/// servers too, and the trust file. Text lists them; JSON carries the same, with the ids of the hooks it turned on.
+/// Says how many matching hooks fx's own agent skipped because their hook file changed. Writes nothing for zero.
+noinline fn writeSkippedChanged(writer: *std.Io.Writer, count: usize) !void {
+    if (count == 0) return;
+    try writer.writeAll("Skipped ");
+    try writeDecU64(writer, count);
+    try writer.writeAll(if (count == 1) " changed hook: fx's own agent runs only trusted hooks.\n" else " changed hooks: fx's own agent runs only trusted hooks.\n");
+}
+
+/// `fx hook trust`: the folder, each hook file this call turned on with its hooks, and the trust file.
+/// Hooks-only; `.mcp.json` server approval is owned by `fx mcp approve` and `/trust`.
 pub const HookTrustSnapshot = struct {
     trusted: []const []const u8,
     /// The trust file, as fx reads and writes it.
     file: []const u8,
     folder: []const u8,
     files: []const folder_trust.ListedFile = &.{},
-    /// Set when the folder has a `.mcp.json` and this call trusted its servers as well.
+    /// Kept for additive JSON compatibility; `fx hook trust` is hooks-only, so this is always false.
     mcp: bool = false,
+    /// Whether `hooks-trust.json` was actually written by this call.
+    saved: bool = true,
+    /// Text-only: whether to include the hook listing here. False when the caller printed it before `apply()`.
+    include_listing: bool = true,
 
     pub fn render(self: HookTrustSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
         return switch (format) {
@@ -969,7 +1000,7 @@ pub const HookTrustSnapshot = struct {
             try j.endObj();
         }
         try j.endArray();
-        try j.fields(.{ .mcp = self.mcp });
+        try j.fields(.{ .mcp = self.mcp, .saved = self.saved });
         try j.endObj();
         return try out.toOwnedSlice();
     }
@@ -978,17 +1009,27 @@ pub const HookTrustSnapshot = struct {
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
         const w = &out.writer;
-        if (self.files.len == 0 and !self.mcp) {
+        if (self.files.len == 0) {
             try w.writeAll("No hooks in this folder wait for trust: ");
             try writeSafePath(alloc, w, self.folder);
-            try w.writeAll("\n");
+            try w.writeByte('\n');
+            if (self.saved) {
+                try w.writeAll("Saved to ");
+                try writeSafePath(alloc, w, self.file);
+                try w.writeAll(".\n");
+            }
+            return try out.toOwnedSlice();
+        }
+        if (!self.saved) {
+            try w.writeAll("No changes saved for this folder: ");
+            try writeSafePath(alloc, w, self.folder);
+            try w.writeAll(".\n");
             return try out.toOwnedSlice();
         }
         try w.writeAll("Trusted this folder: ");
         try writeSafePath(alloc, w, self.folder);
         try w.writeByte('\n');
-        try folder_trust.writeListing(w, self.files);
-        if (self.mcp) try w.writeAll("Trusted the servers in .mcp.json.\n");
+        if (self.include_listing) try folder_trust.writeListing(w, self.files);
         try w.writeAll("Saved to ");
         try writeSafePath(alloc, w, self.file);
         try w.writeAll(".\n");
@@ -996,11 +1037,12 @@ pub const HookTrustSnapshot = struct {
     }
 };
 
-/// `fx hook untrust`: whether this call took back the folder's trust, and the trust file.
+/// `fx hook untrust`: whether this call took back the folder's hook trust, and the trust file.
+/// Hooks-only; `.mcp.json` server approval is owned by `fx mcp approve` and `/trust`.
 pub const HookUntrustSnapshot = struct {
     folder: []const u8,
     removed: bool,
-    /// Whether the step also took back the trust of every server in the folder's .mcp.json.
+    /// Kept for additive JSON compatibility; `fx hook untrust` is hooks-only, so this is always false.
     mcp: bool = false,
     /// The trust file, as fx reads and writes it.
     file: []const u8,
@@ -1033,14 +1075,6 @@ pub const HookUntrustSnapshot = struct {
         if (!self.removed) {
             try w.writeAll("This folder was not trusted: ");
             try writeSafePath(alloc, w, self.folder);
-            try w.writeAll(".\n");
-            return try out.toOwnedSlice();
-        }
-        if (self.mcp) {
-            try w.writeAll("Removed the trust of this folder: its hooks and the servers in .mcp.json. They wait for trust again in ");
-            try writeSafePath(alloc, w, self.folder);
-            try w.writeAll(". Saved to ");
-            try writeSafePath(alloc, w, self.file);
             try w.writeAll(".\n");
             return try out.toOwnedSlice();
         }
@@ -7695,24 +7729,39 @@ test "hook trust, untrust, and state render text and JSON" {
         .hooks = &listed_hooks,
     }};
 
-    const one: HookTrustSnapshot = .{ .trusted = &.{"lint"}, .file = file, .folder = "/work/app", .files = &listed, .mcp = true };
+    const one: HookTrustSnapshot = .{ .trusted = &.{"lint"}, .file = file, .folder = "/work/app", .files = &listed, .mcp = false, .saved = true };
     const one_text = try one.render(alloc, .text);
     defer alloc.free(one_text);
     try std.testing.expectEqualStrings(
-        "Trusted this folder: /work/app\n  .fx/hooks.json\n    lint  PreToolUse shell: ./check.sh\nTrusted the servers in .mcp.json.\nSaved to /home/visitor/.fx/hooks-trust.json.\n",
+        "Trusted this folder: /work/app\n  .fx/hooks.json\n    lint  PreToolUse shell: ./check.sh\nSaved to /home/visitor/.fx/hooks-trust.json.\n",
         one_text,
     );
+    const one_no_list: HookTrustSnapshot = .{ .trusted = &.{"lint"}, .file = file, .folder = "/work/app", .files = &listed, .mcp = false, .saved = true, .include_listing = false };
+    const one_no_list_text = try one_no_list.render(alloc, .text);
+    defer alloc.free(one_no_list_text);
+    try std.testing.expectEqualStrings(
+        "Trusted this folder: /work/app\nSaved to /home/visitor/.fx/hooks-trust.json.\n",
+        one_no_list_text,
+    );
+    const unsaved: HookTrustSnapshot = .{ .trusted = &.{"lint"}, .file = file, .folder = "/work/app", .files = &listed, .mcp = false, .saved = false };
+    const unsaved_text = try unsaved.render(alloc, .text);
+    defer alloc.free(unsaved_text);
+    try std.testing.expectEqualStrings("No changes saved for this folder: /work/app.\n", unsaved_text);
     const one_json = try one.render(alloc, .json);
     defer alloc.free(one_json);
     try std.testing.expectEqualStrings(
-        "{\"kind\":\"hook_trust\",\"trusted\":[\"lint\"],\"file\":\"/home/visitor/.fx/hooks-trust.json\",\"folder\":\"/work/app\",\"files\":[{\"path\":\"/work/app/.fx/hooks.json\",\"hooks\":[{\"id\":\"lint\",\"event\":\"PreToolUse\",\"matcher\":\"shell\",\"command\":\"./check.sh\"}]}],\"mcp\":true}",
+        "{\"kind\":\"hook_trust\",\"trusted\":[\"lint\"],\"file\":\"/home/visitor/.fx/hooks-trust.json\",\"folder\":\"/work/app\",\"files\":[{\"path\":\"/work/app/.fx/hooks.json\",\"hooks\":[{\"id\":\"lint\",\"event\":\"PreToolUse\",\"matcher\":\"shell\",\"command\":\"./check.sh\"}]}],\"mcp\":false,\"saved\":true}",
         one_json,
     );
 
-    const none: HookTrustSnapshot = .{ .trusted = &.{}, .file = file, .folder = "/work/app" };
+    const none: HookTrustSnapshot = .{ .trusted = &.{}, .file = file, .folder = "/work/app", .saved = false };
     const none_text = try none.render(alloc, .text);
     defer alloc.free(none_text);
     try std.testing.expectEqualStrings("No hooks in this folder wait for trust: /work/app\n", none_text);
+    const none_saved: HookTrustSnapshot = .{ .trusted = &.{}, .file = file, .folder = "/work/app", .saved = true };
+    const none_saved_text = try none_saved.render(alloc, .text);
+    defer alloc.free(none_saved_text);
+    try std.testing.expectEqualStrings("No hooks in this folder wait for trust: /work/app\nSaved to /home/visitor/.fx/hooks-trust.json.\n", none_saved_text);
 
     const removed: HookUntrustSnapshot = .{ .folder = "/work/app", .removed = true, .file = file };
     const removed_text = try removed.render(alloc, .text);
@@ -7722,12 +7771,12 @@ test "hook trust, untrust, and state render text and JSON" {
     const kept_json = try kept.render(alloc, .json);
     defer alloc.free(kept_json);
     try std.testing.expectEqualStrings("{\"kind\":\"hook_untrust\",\"folder\":\"/work/app\",\"removed\":false,\"mcp\":false,\"file\":\"/home/visitor/.fx/hooks-trust.json\"}", kept_json);
-    const with_servers: HookUntrustSnapshot = .{ .folder = "/work/app", .removed = true, .mcp = true, .file = file };
-    const with_servers_text = try with_servers.render(alloc, .text);
-    defer alloc.free(with_servers_text);
+    const hooks_only: HookUntrustSnapshot = .{ .folder = "/work/app", .removed = true, .mcp = false, .file = file };
+    const hooks_only_text = try hooks_only.render(alloc, .text);
+    defer alloc.free(hooks_only_text);
     try std.testing.expectEqualStrings(
-        "Removed the trust of this folder: its hooks and the servers in .mcp.json. They wait for trust again in /work/app. Saved to /home/visitor/.fx/hooks-trust.json.\n",
-        with_servers_text,
+        "Removed the trust of this folder: /work/app. Its hooks wait for trust again. Saved to /home/visitor/.fx/hooks-trust.json.\n",
+        hooks_only_text,
     );
 
     const off: HookStateSnapshot = .{ .id = "lint", .disabled = true, .file = file };
@@ -7804,7 +7853,7 @@ test "hook test renders a deny with its notice as text and JSON" {
     const json = try snapshot.render(alloc, .json);
     defer alloc.free(json);
     try std.testing.expectEqualStrings(
-        "{\"kind\":\"hook_test\",\"event\":\"PreToolUse\",\"ran\":1,\"decision\":\"deny\",\"reason\":\"no rm\",\"decided_by\":\"lint\",\"updated_input\":null,\"additional_context\":null,\"continue_reason\":null,\"stop_reason\":null,\"updated_output\":null,\"retry\":false,\"notices\":[{\"kind\":\"message\",\"hook_id\":\"lint\",\"text\":\"no rm\"}],\"trust_refused\":false,\"skipped_waiting\":0}",
+        "{\"kind\":\"hook_test\",\"event\":\"PreToolUse\",\"ran\":1,\"decision\":\"deny\",\"reason\":\"no rm\",\"decided_by\":\"lint\",\"updated_input\":null,\"additional_context\":null,\"continue_reason\":null,\"stop_reason\":null,\"updated_output\":null,\"retry\":false,\"notices\":[{\"kind\":\"message\",\"hook_id\":\"lint\",\"text\":\"no rm\"}],\"trust_refused\":false,\"trust_newer_version\":false,\"skipped_waiting\":0,\"skipped_changed\":0,\"untrusted_or_changed_ran\":[]}",
         json,
     );
 }
@@ -7819,27 +7868,46 @@ test "hook test with no matching hook says so, and says why when trust is refuse
     const refused: HookTestSnapshot = .{ .event = "PreToolUse", .ran = 0, .trust_refused = true, .decision = "proceed" };
     const refused_text = try refused.render(alloc, .text);
     defer alloc.free(refused_text);
-    try std.testing.expectEqualStrings("No hook matched PreToolUse.\nThe trust file was refused, so no hook runs.\n", refused_text);
+    try std.testing.expectEqualStrings("The trust file was refused, so no hook runs.\n", refused_text);
     const refused_json = try refused.render(alloc, .json);
     defer alloc.free(refused_json);
     try std.testing.expectEqualStrings(
-        "{\"kind\":\"hook_test\",\"event\":\"PreToolUse\",\"ran\":0,\"decision\":\"proceed\",\"reason\":null,\"decided_by\":null,\"updated_input\":null,\"additional_context\":null,\"continue_reason\":null,\"stop_reason\":null,\"updated_output\":null,\"retry\":false,\"notices\":[],\"trust_refused\":true,\"skipped_waiting\":0}",
+        "{\"kind\":\"hook_test\",\"event\":\"PreToolUse\",\"ran\":0,\"decision\":\"proceed\",\"reason\":null,\"decided_by\":null,\"updated_input\":null,\"additional_context\":null,\"continue_reason\":null,\"stop_reason\":null,\"updated_output\":null,\"retry\":false,\"notices\":[],\"trust_refused\":true,\"trust_newer_version\":false,\"skipped_waiting\":0,\"skipped_changed\":0,\"untrusted_or_changed_ran\":[]}",
         refused_json,
     );
+
+    const newer: HookTestSnapshot = .{ .event = "PreToolUse", .ran = 0, .trust_refused = false, .trust_newer_version = true, .decision = "proceed" };
+    const newer_text = try newer.render(alloc, .text);
+    defer alloc.free(newer_text);
+    try std.testing.expectEqualStrings("The trust file was written by a newer version of fx and is opened read-only, so no hook runs.\n", newer_text);
+    const newer_json = try newer.render(alloc, .json);
+    defer alloc.free(newer_json);
+    try std.testing.expect(std.mem.endsWith(u8, newer_json, ",\"trust_refused\":false,\"trust_newer_version\":true,\"skipped_waiting\":0,\"skipped_changed\":0,\"untrusted_or_changed_ran\":[]}"));
 }
 
 test "hook test says how many waiting hooks fx's own agent skipped, in text and in JSON" {
     const alloc = std.testing.allocator;
-    const skipped: HookTestSnapshot = .{ .event = "PreToolUse", .match = "shell", .ran = 0, .trust_refused = false, .decision = "proceed", .skipped_waiting = 2 };
+    const skipped: HookTestSnapshot = .{ .event = "PreToolUse", .match = "shell", .ran = 0, .trust_refused = false, .decision = "proceed", .skipped_waiting = 2, .skipped_changed = 1 };
     const text = try skipped.render(alloc, .text);
     defer alloc.free(text);
     try std.testing.expectEqualStrings(
-        "No hook matched PreToolUse for \"shell\".\nSkipped 2 waiting hooks: fx's own agent runs only trusted hooks.\n",
+        "No hook matched PreToolUse for \"shell\".\nSkipped 2 waiting hooks: fx's own agent runs only trusted hooks.\nSkipped 1 changed hook: fx's own agent runs only trusted hooks.\n",
         text,
     );
     const json = try skipped.render(alloc, .json);
     defer alloc.free(json);
-    try std.testing.expect(std.mem.endsWith(u8, json, ",\"trust_refused\":false,\"skipped_waiting\":2}"));
+    try std.testing.expect(std.mem.endsWith(u8, json, ",\"trust_refused\":false,\"trust_newer_version\":false,\"skipped_waiting\":2,\"skipped_changed\":1,\"untrusted_or_changed_ran\":[]}"));
+
+    const ran_untrusted: HookTestSnapshot = .{
+        .event = "PreToolUse",
+        .ran = 1,
+        .trust_refused = false,
+        .decision = "proceed",
+        .untrusted_or_changed_ran = &.{"lint"},
+    };
+    const ran_untrusted_json = try ran_untrusted.render(alloc, .json);
+    defer alloc.free(ran_untrusted_json);
+    try std.testing.expect(std.mem.endsWith(u8, ran_untrusted_json, ",\"untrusted_or_changed_ran\":[\"lint\"]}"));
 }
 
 test "hook text escapes control bytes from the hook's own text in each text render, and JSON keeps them escaped" {
@@ -7983,11 +8051,18 @@ test "hook log renders text and JSON from one snapshot" {
     defer alloc.free(json);
     try std.testing.expectEqualStrings(
         "{\"kind\":\"hook_log\",\"file\":\"/home/visitor/.fx/logs/hooks.jsonl\",\"entries\":[" ++
-            "{\"time_ms\":1700000000000,\"event\":\"PreToolUse\",\"match\":\"shell\",\"surface\":\"ask\",\"session_id\":null,\"ran\":1,\"decision\":\"deny\",\"decided_by\":\"guard\",\"reason\":\"no rm\",\"notices\":0}," ++
-            "{\"time_ms\":1700000060000,\"event\":\"Stop\",\"match\":null,\"surface\":\"interactive\",\"session_id\":\"s1\",\"ran\":2,\"decision\":\"proceed\",\"decided_by\":null,\"reason\":null,\"notices\":1}" ++
+            "{\"time_ms\":1700000000000,\"event\":\"PreToolUse\",\"match\":\"shell\",\"surface\":\"ask\",\"session_id\":null,\"ran\":1,\"decision\":\"deny\",\"decided_by\":\"guard\",\"reason\":\"no rm\",\"notices\":0,\"changed\":[]}," ++
+            "{\"time_ms\":1700000060000,\"event\":\"Stop\",\"match\":null,\"surface\":\"interactive\",\"session_id\":\"s1\",\"ran\":2,\"decision\":\"proceed\",\"decided_by\":null,\"reason\":null,\"notices\":1,\"changed\":[]}" ++
             "],\"skipped_lines\":1}",
         json,
     );
+
+    const changed_entry = [_]HookLogEntry{
+        .{ .time_ms = 1_700_000_000_000, .event = "PreToolUse", .match = "shell", .surface = "ask", .session_id = null, .ran = 0, .decision = "proceed", .decided_by = null, .reason = null, .notices = 1, .changed = &.{"guard"} },
+    };
+    const changed_json = try (HookLogSnapshot{ .file = "/home/visitor/.fx/logs/hooks.jsonl", .entries = &changed_entry }).render(alloc, .json);
+    defer alloc.free(changed_json);
+    try std.testing.expect(std.mem.find(u8, changed_json, "\"changed\":[\"guard\"]") != null);
 }
 
 test "hook log with no run says so, names the log, and counts lines it could not read" {
@@ -8337,14 +8412,14 @@ test "golden byte-exact text and JSON for output_contracts snapshots" {
             .skipped_waiting = 1,
         },
         "Ran 1 hook for pre_tool_use.\nSkipped 1 waiting hook: fx's own agent runs only trusted hooks.\ndecision: allow\nreason: clean\ndecided_by: h1\nupdated_input: {\"x\":1}\nretry: true\nnotice: warn from h1: heads up\n",
-        "{\"kind\":\"hook_test\",\"event\":\"pre_tool_use\",\"ran\":1,\"decision\":\"allow\",\"reason\":\"clean\",\"decided_by\":\"h1\",\"updated_input\":{\"x\":1},\"additional_context\":null,\"continue_reason\":null,\"stop_reason\":null,\"updated_output\":null,\"retry\":true,\"notices\":[{\"kind\":\"warn\",\"hook_id\":\"h1\",\"text\":\"heads up\"}],\"trust_refused\":false,\"skipped_waiting\":1}",
+        "{\"kind\":\"hook_test\",\"event\":\"pre_tool_use\",\"ran\":1,\"decision\":\"allow\",\"reason\":\"clean\",\"decided_by\":\"h1\",\"updated_input\":{\"x\":1},\"additional_context\":null,\"continue_reason\":null,\"stop_reason\":null,\"updated_output\":null,\"retry\":true,\"notices\":[{\"kind\":\"warn\",\"hook_id\":\"h1\",\"text\":\"heads up\"}],\"trust_refused\":false,\"trust_newer_version\":false,\"skipped_waiting\":1,\"skipped_changed\":0,\"untrusted_or_changed_ran\":[]}",
     );
 
     // 4. HookUntrustSnapshot + HookStateSnapshot
     try expect.pair(
-        HookUntrustSnapshot{ .folder = "/Users/example/w", .removed = true, .mcp = true, .file = "/Users/example/.fx/trust.json" },
-        "Removed the trust of this folder: its hooks and the servers in .mcp.json. They wait for trust again in /Users/example/w. Saved to /Users/example/.fx/trust.json.\n",
-        "{\"kind\":\"hook_untrust\",\"folder\":\"/Users/example/w\",\"removed\":true,\"mcp\":true,\"file\":\"/Users/example/.fx/trust.json\"}",
+        HookUntrustSnapshot{ .folder = "/Users/example/w", .removed = true, .mcp = false, .file = "/Users/example/.fx/trust.json" },
+        "Removed the trust of this folder: /Users/example/w. Its hooks wait for trust again. Saved to /Users/example/.fx/trust.json.\n",
+        "{\"kind\":\"hook_untrust\",\"folder\":\"/Users/example/w\",\"removed\":true,\"mcp\":false,\"file\":\"/Users/example/.fx/trust.json\"}",
     );
     try expect.pair(
         HookStateSnapshot{ .id = "h1", .disabled = true, .file = "/Users/example/.fx/trust.json" },

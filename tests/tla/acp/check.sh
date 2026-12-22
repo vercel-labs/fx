@@ -20,6 +20,13 @@
 # while fx appends to the log or rewrites it. Its planted bugs must each fail
 # on the rule they name.
 #
+# AcpConfigHook: off-thread ACP config and model-switch hooks (src/acp/server.zig,
+# src/acp/catalog_update.zig, src/core/shared/loop_job.zig): single-slot worker,
+# wake_fd written after done, $/cancel_request (-32800), session/close and
+# session_generation fence, concurrent rejection (-32600), at-most-once reply,
+# and no commit after cancel or close. Its planted bugs must each fail on the
+# rule they name.
+#
 # AcpStopReasons: ACP v1 stop reasons for fx acp, fx's own names for libfx, and
 # a stop reason that agrees with what the next prompt holds, for every cause: a
 # failed turn that fx keeps in its history ends with end_turn, one it leaves out
@@ -136,6 +143,13 @@ AcpHistoryPages MCAcpHistoryPagesNoSeqCheck PagesAreTheReplay
 AcpHistoryPages MCAcpHistoryPagesAnyStart PagesAreTheReplay
 AcpHistoryPages MCAcpHistoryPagesPartPlusOne PagesAreTheReplay
 AcpHistoryPages MCAcpHistoryPagesCutLost TopIsWhole
+# AcpConfigHook: off-thread ACP config and model-switch hooks. MCAcpConfigHook
+# must pass; the four planted bugs must each be caught by the rule named.
+AcpConfigHook MCAcpConfigHook -
+AcpConfigHook MCAcpConfigHookWakeBeforeDone NoLostWake
+AcpConfigHook MCAcpConfigHookNoGenFence NoStaleCommit
+AcpConfigHook MCAcpConfigHookNoDiscardCheck AtMostOneReply
+AcpConfigHook MCAcpConfigHookAllowConcurrent SingleSlot
 MCAcpSubagents AcpSubagentsToday-ids WorkReachesClient
 MCAcpSubagents AcpSubagentsToday-replay ReplayComplete
 MCAcpSubagents AcpSubagentsToday-stop ParentStopStopsChildren

@@ -223,7 +223,7 @@ function allowShellHooks() {
 }
 
 // A PreToolUse hook for read_file that cats an answer: an updatedInput that moves the read to other.txt and
-// nests `arrays` arrays under `a`. The updatedInput object is one level, so 255 arrays make 256 levels. The
+// nests `arrays` arrays under `a`. The updatedInput object is one level, so 63 arrays make 64 levels. The
 // answer sits in a file, so the command stays short.
 function deepReadHooks(root: Root, arrays: number) {
   const nested = "[".repeat(arrays) + "]".repeat(arrays);
@@ -1443,10 +1443,10 @@ describe("fx ask with hooks in a subagent", () => {
 // The updatedInput limit for a call that toolbox carries is one level less than for a direct call.
 describe("fx ask with a deep updatedInput", () => {
   const OTHER_MARK = "OTHER-BODY-MARK-4";
-  // 255 arrays under the object nest 256 levels, one past the 255 a carried call takes.
-  const TOO_DEEP_FOR_CARRIED = 255;
-  // 254 arrays nest 255 levels, the most a carried call takes.
-  const FITS_CARRIED = 254;
+  // 63 arrays under the object nest 64 levels, one past the 63 a carried call takes.
+  const TOO_DEEP_FOR_CARRIED = 63;
+  // 62 arrays nest 63 levels, the most a carried call takes.
+  const FITS_CARRIED = 62;
 
   function rootWithNoteAndOther(arrays: number): Root {
     const root = createRoot({ experimental: { hooks: true } });
@@ -1456,7 +1456,7 @@ describe("fx ask with a deep updatedInput", () => {
     return root;
   }
 
-  test("a toolbox run whose hook input nests 256 levels fails with a notice, keeps its input, and fx does not crash", async () => {
+  test("a toolbox run whose hook input nests 64 levels fails with a notice, keeps its input, and fx does not crash", async () => {
     const root = rootWithNoteAndOther(TOO_DEEP_FOR_CARRIED);
 
     const { result, bodies } = await ask(root, "Read the note.", [
@@ -1477,7 +1477,7 @@ describe("fx ask with a deep updatedInput", () => {
   // that the hook's input, and not the model's, reached the tool.
   const HOOK_INPUT_REFUSED = "read_file has no field \"a\"; its fields are path, start_line, line_count, for_edit";
 
-  test("a toolbox run whose hook input nests 255 levels reaches read_file with the hook's input", async () => {
+  test("a toolbox run whose hook input nests 63 levels reaches read_file with the hook's input", async () => {
     const root = rootWithNoteAndOther(FITS_CARRIED);
 
     const { result, bodies } = await ask(root, "Read the note.", [
@@ -1493,7 +1493,7 @@ describe("fx ask with a deep updatedInput", () => {
     expect(sent).not.toContain("hello world");
   }, TIMEOUT);
 
-  test("a direct read_file whose hook input nests 256 levels reaches read_file with the hook's input", async () => {
+  test("a direct read_file whose hook input nests 64 levels reaches read_file with the hook's input", async () => {
     const root = rootWithNoteAndOther(TOO_DEEP_FOR_CARRIED);
 
     const { result, bodies } = await ask(root, "Read the note.", [
@@ -1999,11 +1999,9 @@ describe("fx ask hooks on toolbox opens and searches", () => {
     expect(bodies.at(-1)).not.toContain("DEMO_SKILL_BODY");
   }, TIMEOUT);
 
-  // A call that PreToolUse denies or stops keeps the name its hooks gave it, so PostToolBatch names it the same way.
-  const batchNames = (file: string) => readFileSync(file, "utf8").split("\n").filter(Boolean).map((line) =>
-    JSON.parse(line).tool_calls.map((call: { tool_name: string; tool_input: unknown }) => `${call.tool_name}:${JSON.stringify(call.tool_input)}`));
-
-  test("a skill open that a PreToolUse hook denies is still skill in PostToolBatch, and does not run", async () => {
+  // PostToolBatch receives only calls that actually executed; a call PreToolUse denies or stops does not run
+  // and is omitted from PostToolBatch (while PreToolUse still matched it under its normalized tool name).
+  test("a skill open that a PreToolUse hook denies does not run and is omitted from PostToolBatch", async () => {
     const root = withSkill();
     const batches = join(root.workspace, "..", "seen-batch.jsonl");
     writeProjectHooks(root, { hooks: {
@@ -2017,10 +2015,10 @@ describe("fx ask hooks on toolbox opens and searches", () => {
     expect(result.code).toBe(0);
     expect(bodies.at(-1)).toContain("no skills here");
     expect(bodies.at(-1)).not.toContain("DEMO_SKILL_BODY");
-    expect(batchNames(batches)).toEqual([['skill:{"open":"demo"}']]);
+    expect(existsSync(batches)).toBe(false);
   }, TIMEOUT);
 
-  test("a skill open whose PreToolUse hook stops the turn is still skill in PostToolBatch, and does not run", async () => {
+  test("a skill open whose PreToolUse hook stops the turn does not run and is omitted from PostToolBatch", async () => {
     const root = withSkill();
     const batches = join(root.workspace, "..", "seen-batch.jsonl");
     const stop = `printf '%s' '{"continue":false,"stopReason":"skills are off today"}'`;
@@ -2034,10 +2032,10 @@ describe("fx ask hooks on toolbox opens and searches", () => {
     ]), ["--yolo", "--no-save"]);
     expect(result.code).toBe(0);
     expect(bodies.every((body) => !body.includes("DEMO_SKILL_BODY"))).toBe(true);
-    expect(batchNames(batches)).toEqual([['skill:{"open":"demo"}']]);
+    expect(existsSync(batches)).toBe(false);
   }, TIMEOUT);
 
-  test("a toolbox run that a PreToolUse hook denies is its real tool in PostToolBatch, and does not run", async () => {
+  test("a toolbox run that a PreToolUse hook denies does not run and is omitted from PostToolBatch", async () => {
     const root = withSkill();
     writeFileSync(join(root.workspace, "note.txt"), "NOTE_BODY\n");
     const batches = join(root.workspace, "..", "seen-batch.jsonl");
@@ -2052,7 +2050,7 @@ describe("fx ask hooks on toolbox opens and searches", () => {
     expect(result.code).toBe(0);
     expect(bodies.at(-1)).toContain("no reading");
     expect(bodies.at(-1)).not.toContain("NOTE_BODY");
-    expect(batchNames(batches)).toEqual([['read_file:{"path":"note.txt"}']]);
+    expect(existsSync(batches)).toBe(false);
   }, TIMEOUT);
 });
 
@@ -2205,4 +2203,115 @@ describe("fx ask StopFailure hooks and provider keys", () => {
       expect(payload.error.startsWith(filler)).toBe(true);
     }
   }, TIMEOUT * 3);
+});
+
+describe("fx ask lifecycle, batch halt, and signal hook coverage", () => {
+  test("PostToolUseFailure and PostModelRequest receive their event payloads", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    const failurePayload = join(root.workspace, "post-tool-failure.json");
+    const modelLog = join(root.workspace, "post-model-request.jsonl");
+    writeProjectHooks(root, {
+      hooks: {
+        PostToolUseFailure: [
+          { matcher: "read_file", hooks: [{ type: "command", command: `cat > '${failurePayload}.part' && mv '${failurePayload}.part' '${failurePayload}'` }] },
+        ],
+        PostModelRequest: [
+          { hooks: [{ type: "command", command: `{ cat; echo; } >> '${modelLog}'` }] },
+        ],
+      },
+    });
+
+    const { result } = await ask(root, "Read the missing file.", [
+      fakeGatewayToolCall("missing_read_1", "read_file", { path: "does-not-exist.txt" }),
+      fakeGatewayFinalText("could not find it"),
+    ]);
+
+    expect(result.code, result.stderr).toBe(0);
+    const failed = JSON.parse(readFileSync(failurePayload, "utf8")) as { hook_event_name: string; tool_name: string; error: string };
+    expect(failed.hook_event_name).toBe("PostToolUseFailure");
+    expect(failed.tool_name).toBe("read_file");
+    expect(failed.error).toContain("does-not-exist.txt");
+
+    const modelEvents = readFileSync(modelLog, "utf8").trim().split("\n").map((line) => JSON.parse(line) as { hook_event_name: string; model: string });
+    expect(modelEvents.length).toBeGreaterThanOrEqual(2);
+    expect(modelEvents[0]).toMatchObject({ hook_event_name: "PostModelRequest", model: FAKE_GATEWAY_MODEL });
+  }, TIMEOUT);
+
+  test("PreToolUse continue: false halts unstarted sibling tool calls in the same step", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    writeFileSync(join(root.workspace, "first.txt"), "first body\n");
+    const secondFile = join(root.workspace, "second-ran.txt");
+    const secondPre = join(root.workspace, "second-pre-ran");
+    const postRan = join(root.workspace, "post-ran");
+    writeProjectHooks(root, {
+      hooks: {
+        PreToolUse: [
+          { matcher: "read_file", hooks: [{ type: "command", command: `printf '%s' '{"continue":false,"stopReason":"stop batch"}'` }] },
+          { matcher: "write_file", hooks: [{ type: "command", command: `touch '${secondPre}'` }] },
+        ],
+        PostToolUse: [
+          { matcher: "read_file|write_file", hooks: [{ type: "command", command: `touch '${postRan}'` }] },
+        ],
+      },
+    });
+
+    const { result, bodies } = await ask(root, "Read first and write second.", [
+      fakeGatewaySse([
+        { type: "tool-call", toolCallId: "sib_read", toolName: "read_file", input: { path: "first.txt" } },
+        { type: "tool-call", toolCallId: "sib_write", toolName: "write_file", input: { path: secondFile, content: "should not run\n" } },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]),
+      fakeGatewayFinalText("unused"),
+    ]);
+
+    expect(result.code, result.stderr).toBe(0);
+    expect(existsSync(secondFile)).toBe(false);
+    expect(existsSync(secondPre)).toBe(false);
+    expect(existsSync(postRan)).toBe(false);
+    expect(bodies).toHaveLength(1);
+  }, TIMEOUT);
+
+  test("SIGINT skips SessionEnd and Interrupt while normal exit flushes --json and runs SessionEnd", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    const endMarker = join(root.workspace, "session-end-normal");
+    writeProjectHooks(root, {
+      hooks: {
+        SessionEnd: [{ hooks: [{ type: "command", command: `echo ended > '${endMarker}'` }] }],
+      },
+    });
+    const normal = await ask(root, "Say ok.", [fakeGatewayFinalText("ok")], ["--yolo"]);
+    expect(normal.result.code, normal.result.stderr).toBe(0);
+    expect(askJson(normal.result.stdout).output).toContain("ok");
+    expect(existsSync(endMarker)).toBe(true);
+
+    const sigRoot = createRoot({ experimental: { hooks: true } });
+    const pidFile = join(sigRoot.workspace, "pre.pid");
+    const fifo = join(sigRoot.workspace, "pre.fifo");
+    const sigEnd = join(sigRoot.workspace, "session-end-sigint");
+    const sigInterrupt = join(sigRoot.workspace, "interrupt-sigint");
+    makeFifo(fifo);
+    writeProjectHooks(sigRoot, {
+      hooks: {
+        PreToolUse: [{ matcher: "shell", hooks: [{ type: "command", command: `exec 3> '${fifo}'; echo $$ > '${pidFile}'; exec sleep 60` }] }],
+        SessionEnd: [{ hooks: [{ type: "command", command: `echo ended > '${sigEnd}'` }] }],
+        Interrupt: [{ hooks: [{ type: "command", command: `echo interrupted > '${sigInterrupt}'` }] }],
+      },
+    });
+    await trustProjectHooks(sigRoot);
+    const gateway = startFakeGateway([fakeShellRun("sigint_shell", "true"), fakeGatewayFinalText("unused")]);
+    const hookGone = untilWritersGone(fifo);
+    const child = spawnAsk(sigRoot, "Run shell.", gateway);
+    const fxExited = childExited(child);
+    try {
+      await untilChange(sigRoot.workspace, () => pidWritten(pidFile));
+      child.kill("SIGINT");
+      expect(await fxExited).toBe(true);
+      expect(await hookGone).toBe(true);
+      expect(existsSync(sigEnd)).toBe(false);
+      expect(existsSync(sigInterrupt)).toBe(false);
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      gateway.stop();
+    }
+  }, TIMEOUT);
 });

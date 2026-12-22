@@ -13,7 +13,7 @@ const app_agents_runtime = @import("app_agents_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const app_agent_runtime = @import("app_agent_runtime.zig");
 const app_hook_gate_runtime = @import("app_hook_gate_runtime.zig");
-const app_hook_job_runtime = if (experiment_build.included) @import("app_hook_job_runtime.zig") else struct {};
+const app_hook_job_runtime = if (experiment_build.native and !host_target.is_wasm) @import("app_hook_job_runtime.zig") else struct {};
 const app_monitor_runtime = if (experiment_build.included) @import("app_monitor_runtime.zig") else struct {};
 const app_trace_job_runtime = @import("app_trace_job_runtime.zig");
 const app_host_calls = @import("app_host_calls.zig");
@@ -476,7 +476,7 @@ pub fn Handlers(comptime App: type) type {
                 .show_usage = commandShowUsage,
                 .undo_last = commandUndoLast,
                 .handle_mcp = commandHandleMcp,
-                .handle_hook = if (comptime experiment_build.included) commandHandleHook else commandUnknown,
+                .handle_hook = if (comptime experiment_build.native and !host_target.is_wasm) commandHandleHook else commandUnknown,
                 .trust = commandTrustFolder,
                 .handle_skills = commandHandleSkills,
                 .copy_last = commandCopyLast,
@@ -504,7 +504,7 @@ pub fn Handlers(comptime App: type) type {
         /// Applies or shows a finished hook check (R2.1). Each kind finishes where its change is applied. The tick calls it,
         /// after the `/hook` job.
         pub fn collectHookGateFacts(app: *App) !void {
-            if (comptime !experiment_build.included or !@hasField(App, "hook_gate")) return;
+            if (comptime !experiment_build.native or host_target.is_wasm or !@hasField(App, "hook_gate")) return;
             var taken = app.hook_gate.take() orelse return;
             defer taken.deinit();
             switch (taken.change) {
@@ -518,7 +518,7 @@ pub fn Handlers(comptime App: type) type {
 
         /// Shows what a finished `/hook` job printed, as the verbs always printed it in the transcript. The tick calls it.
         pub fn collectHookVerbFacts(app: *App) !void {
-            if (comptime !experiment_build.included or !@hasField(App, "hook_job")) return;
+            if (comptime !experiment_build.native or host_target.is_wasm or !@hasField(App, "hook_job")) return;
             const output = app.hook_job.finished() orelse return;
             defer {
                 const finished_wait = input_loop_guard.beginFinishedWait(app.hook_job.finished() != null);
@@ -1388,7 +1388,8 @@ pub fn Handlers(comptime App: type) type {
 
         /// Whether this app runs hooks: the `experimental.hooks` setting that `fx hook list` reads.
         fn hooksEnabled(app: *App) bool {
-            if (app.user_hooks) |*hooks_runtime| return hooks_runtime.enabled;
+            if (comptime !experiment_build.native or host_target.is_wasm or !@hasField(App, "user_hooks")) return false;
+            if (app.user_hooks) |*hooks_runtime| return hooks_runtime.isEnabled();
             return false;
         }
 
@@ -1442,7 +1443,7 @@ pub fn Handlers(comptime App: type) type {
             // person, not fx's own agent, asks.
             if (comptime !@hasField(App, "folder_trust")) return;
             // The hook part runs on its own thread, and the tick shows what it found (collectFolderTrustFacts).
-            try app_folder_trust_runtime.run(app, &app.folder_trust, std.heap.c_allocator, rest, if (comptime experiment_build.included) hooksEnabled(app) else false);
+            try app_folder_trust_runtime.run(app, &app.folder_trust, std.heap.c_allocator, rest, if (comptime experiment_build.native and !host_target.is_wasm) hooksEnabled(app) else false);
             app.shell.render_requests.request(.footer);
         }
 
@@ -3380,7 +3381,7 @@ test "a /hook test whose cancel flag lands after its last check shows the cancel
     defer app.deinit();
     const test_words = [_][:0]const u8{ "test", "PreToolUse", "--match", "shell" };
     try app.hook_job.start(alloc, home, home, true, &test_words);
-    const job = app.hook_job.job.?;
+    const job = app.hook_job.job.task.?;
     if (!waitFor(&job.done, 5000)) return error.JobDidNotFinish;
     // The run printed its result, and Esc's flag arrives before the tick takes the job: the window the fix closes.
     job.cancel.store(true, .seq_cst);

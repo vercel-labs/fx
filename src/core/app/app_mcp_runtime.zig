@@ -22,7 +22,7 @@ const HostState = @import("../mcp_host/runtime.zig").State;
 const login_words = @import("../mcp_host/login_words.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
-const hooks_trust = @import("../hooks_host/trust.zig");
+const hooks_host = @import("../hooks_host/hooks_host.zig");
 const editor_state = @import("../input/editor_state.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
@@ -1009,7 +1009,7 @@ pub const State = struct {
         job.* = .{
             .state = self,
             .report = report,
-            .agent_is_fx = hooks_trust.refusedForAgent(io_mod.getenv("AI_AGENT")),
+            .agent_is_fx = hooks_host.trust.refusedForAgent(io_mod.getenv("AI_AGENT")),
             .reloads_before = self.host_reloads_started +% @intFromBool(self.host_reload_again != null or self.host_reload_due != null),
         };
         errdefer job.free();
@@ -1571,7 +1571,7 @@ pub const State = struct {
         self.trust_line_checked = true;
         const servers = lease.host.runtime.servers();
         if (!needsTrustLine(servers)) return null;
-        if (try hooks_trust.resolvedFolderRefusal(alloc, workspace_root) != null) return null;
+        if (try hooks_host.trust.resolvedFolderRefusalInHome(alloc, io_mod.homeDir(), workspace_root) != null) return null;
         return startup_trust_notice;
     }
 };
@@ -1588,7 +1588,7 @@ pub fn trustRefusal(
     profile_root: ?[]const u8,
     servers: []const mcp_config.Server,
 ) ?TrustRefusal {
-    if (hooks_trust.folderRefusal(workspace_root, home, profile_root) != null) return .special_folder;
+    if (hooks_host.trust.folderRefusal(workspace_root, home, profile_root) != null) return .special_folder;
     if (hasWorkspaceServer(servers)) return null;
     return .no_servers;
 }
@@ -1602,7 +1602,7 @@ fn hasWorkspaceServer(servers: []const mcp_config.Server) bool {
 
 /// Whether the .mcp.json on disk now has servers for `/trust` to trust, read from that file as it is now. The host
 /// loads the change in the background, as for /mcp; nothing waits for that reload.
-pub fn hasProjectServers(app: anytype) bool {
+fn hasProjectServers(app: anytype) bool {
     _ = app.refreshMcpHostFromFiles(app.screenAgent());
     return projectFileHasServers(app.alloc, app.workspace_root);
 }
@@ -1625,7 +1625,7 @@ pub fn needsTrustLine(servers: []const mcp_config.Server) bool {
 
 /// `/trust` for a folder whose hooks need no trust: trusts the servers of its .mcp.json in one step.
 pub fn trustFolder(app: anytype) !void {
-    if (try hooks_trust.resolvedFolderRefusal(app.alloc, app.workspace_root) != null) {
+    if (try hooks_host.trust.resolvedFolderRefusalInHome(app.alloc, io_mod.homeDir(), app.workspace_root) != null) {
         try writeTrustRefusal(app, .special_folder);
         return;
     }
@@ -1637,7 +1637,7 @@ pub fn trustFolder(app: anytype) !void {
 }
 
 /// Trusts every server in the folder's .mcp.json, and says so.
-pub fn trustProjectServers(app: anytype) !void {
+fn trustProjectServers(app: anytype) !void {
     try trustFolderWithAttempt(app, config_runtime.attemptProjectMcpMutation(app.alloc, app.workspace_root, .approve_all));
 }
 
