@@ -38,6 +38,7 @@ const std = @import("std");
 const collections = @import("../shared/collections.zig");
 const atomic_value = @import("../mcp/atomic_value.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
+const testing_event = @import("../shared/testing_event.zig");
 const builtin = @import("builtin");
 const sm = @import("session_manager");
 /// A line boundary in a session log, for hosts that walk it.
@@ -7310,6 +7311,7 @@ const Conversion = struct {
         const kind = v1_conversion.kindOf(&v1, c.alloc, root_id) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => {
+                // `kindProblem` always returns `InvalidSessionFormat` after populating `store.problem`.
                 v1_conversion.kindProblem(&v1, c.alloc, root_id, err, &store.problem) catch {};
                 c.traceUnreadable(root_id, root_id);
                 return error.InvalidSessionFormat;
@@ -11727,14 +11729,14 @@ const WireUser = struct {
         return .{ .text = user.text, .images = images, .work_id = user.work_id };
     }
 
-    fn toUser(wire: WireUser, a: Allocator) !session_event.ConversationUser {
-        return .{ .text = wire.text, .images = try wire.toImages(a), .work_id = wire.work_id };
+    fn toUser(wire: WireUser, arena: Allocator) !session_event.ConversationUser {
+        return .{ .text = wire.text, .images = try wire.toImages(arena), .work_id = wire.work_id };
     }
 
     /// The images, without the bytes of those in blobs: `Source.decodeUser`
-    /// reads those.
-    fn toImages(wire: WireUser, a: Allocator) ![]types.ImageAttachment {
-        const images = try a.alloc(types.ImageAttachment, wire.images.len);
+    /// reads those. `arena` owns all allocations and frees them on error.
+    fn toImages(wire: WireUser, arena: Allocator) ![]types.ImageAttachment {
+        const images = try arena.alloc(types.ImageAttachment, wire.images.len);
         for (wire.images, images) |image, *out| {
             if (image.source_ref) |value| {
                 if (!image_data.validSourceRef(value)) return error.InvalidSessionFormat;
@@ -11743,26 +11745,26 @@ const WireUser = struct {
                 if (image.inline_data != null or image.snapshot_path != null or image.snapshot_sha256 != null) return error.InvalidSessionFormat;
                 out.* = .{
                     .id = image.id,
-                    .path = try a.dupe(u8, image.path),
-                    .media_type = try a.dupe(u8, image.media_type),
-                    .snapshot_sha256 = try a.dupe(u8, hash),
-                    .source_ref = if (image.source_ref) |value| try a.dupe(u8, value) else null,
+                    .path = try arena.dupe(u8, image.path),
+                    .media_type = try arena.dupe(u8, image.media_type),
+                    .snapshot_sha256 = try arena.dupe(u8, hash),
+                    .source_ref = if (image.source_ref) |value| try arena.dupe(u8, value) else null,
                 };
                 continue;
             }
             out.* = .{
                 .id = image.id,
-                .path = try a.dupe(u8, image.path),
-                .media_type = try a.dupe(u8, image.media_type),
-                .snapshot_path = if (image.snapshot_path) |value| try a.dupe(u8, value) else null,
-                .snapshot_sha256 = if (image.snapshot_sha256) |value| try a.dupe(u8, value) else null,
+                .path = try arena.dupe(u8, image.path),
+                .media_type = try arena.dupe(u8, image.media_type),
+                .snapshot_path = if (image.snapshot_path) |value| try arena.dupe(u8, value) else null,
+                .snapshot_sha256 = if (image.snapshot_sha256) |value| try arena.dupe(u8, value) else null,
                 .inline_data = if (image.inline_data) |encoded| blk: {
                     const size = codec.Decoder.calcSizeForSlice(encoded) catch return error.InvalidSessionFormat;
-                    const bytes = try a.alloc(u8, size);
+                    const bytes = try arena.alloc(u8, size);
                     codec.Decoder.decode(bytes, encoded) catch return error.InvalidSessionFormat;
                     break :blk bytes;
                 } else null,
-                .source_ref = if (image.source_ref) |value| try a.dupe(u8, value) else null,
+                .source_ref = if (image.source_ref) |value| try arena.dupe(u8, value) else null,
             };
         }
         return images;
@@ -24721,17 +24723,17 @@ const HeldWrite = struct {
         go.waitUncancelable(io_mod.getIo());
     }
 
-    fn write(session: *Session, text: []const u8, done: *std.atomic.Value(bool), failed: *std.atomic.Value(bool)) void {
+    fn write(session: *Session, text: []const u8, done: *std.Io.Event, failed: *std.atomic.Value(bool)) void {
         session.setClientPrompt(text) catch failed.store(true, .seq_cst);
-        done.store(true, .seq_cst);
+        done.set(io_mod.getIo());
     }
 
     /// A subagent's line, as when one is spawned or finishes: unlike
     /// `setClientPrompt`, it doesn't take `Session.mutex`, so only the write
     /// lock makes it wait.
-    fn childLine(session: *Session, child: []const u8, done: *std.atomic.Value(bool), failed: *std.atomic.Value(bool)) void {
+    fn childLine(session: *Session, child: []const u8, done: *std.Io.Event, failed: *std.atomic.Value(bool)) void {
         session.appendChildLines(&.{.{ .spawned = .{ .child = child, .work_id = "w1", .data = "{\"kind\":\"persistent\"}" } }}) catch failed.store(true, .seq_cst);
-        done.store(true, .seq_cst);
+        done.set(io_mod.getIo());
     }
 };
 
@@ -24750,8 +24752,8 @@ test "a write that took due records makes the session's other writes wait, and a
     try records.write(testing.allocator, "compacted-T2.txt", "T2 second\n");
     HeldWrite.arm();
     defer HeldWrite.disarm();
-    var first_done = std.atomic.Value(bool).init(false);
-    var second_done = std.atomic.Value(bool).init(false);
+    var first_done: std.Io.Event = .unset;
+    var second_done: std.Io.Event = .unset;
     var failed = std.atomic.Value(bool).init(false);
     const first = try std.Thread.spawn(.{}, HeldWrite.write, .{ s, "first", &first_done, &failed });
     HeldWrite.held.waitUncancelable(io_mod.getIo());
@@ -24761,9 +24763,10 @@ test "a write that took due records makes the session's other writes wait, and a
     // The compactor keeps a record meanwhile, after the first write took
     // its records.
     try records.write(testing.allocator, "compacted-T3.txt", "T3 third\n");
-    io_mod.sleep(50 * std.time.ns_per_ms);
-    try testing.expect(!first_done.load(.seq_cst));
-    try testing.expect(!second_done.load(.seq_cst));
+    const blocked_check_ms: u32 = 50;
+    try testing.expect(!testing_event.setWithin(&second_done, blocked_check_ms));
+    try testing.expect(!first_done.isSet());
+    try testing.expect(!second_done.isSet());
     HeldWrite.go.set(io_mod.getIo());
     first.join();
     second.join();

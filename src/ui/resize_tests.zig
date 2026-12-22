@@ -15143,7 +15143,7 @@ fn fuzzResumedHistoryFill(_: void, smith: *std.testing.Smith) !void {
                 // busy one does; the next steps run while fx recovers from
                 // it, and the frames after them finish the work
                 // (`tests/tla/flow_ledger/FlowLedger.tla` FramePartial,
-                // Recover). The top bit also refuses the cleanup after the
+                // WholeFrame). The top bit also refuses the cleanup after the
                 // cut.
                 const cut = in.next();
                 var partial = PartialFrameSink{ .file = h.file, .block_cleanup = cut & 0x80 != 0, .shell = &h.shell };

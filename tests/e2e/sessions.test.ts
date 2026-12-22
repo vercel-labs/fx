@@ -4435,19 +4435,19 @@ test.skipIf(!tmuxAvailable())("a copy of a subagent whose turn runs across the f
   const typed = ["Long prompt one.", "Long prompt two."];
   const releases: Array<() => void> = [];
   let held = false;
+  let resolveHeld!: () => void;
+  const heldReady = new Promise<void>((resolve) => { resolveHeld = resolve; });
   const gateway = startDynamicFakeGateway((body) => {
     if (isAppChildRequest(body, typed)) {
       held = true;
+      resolveHeld();
       return new Promise<Response>((resolve) => releases.push(() => resolve(fakeGatewayFinalText("LONG_CHILD_DONE"))));
     }
     if (isReportTurn(body)) return fakeGatewayFinalText("LONG_REPORT");
     // The first turn ends once runner's turn is open, so the fork point
     // falls inside it.
     if (answeredCall(body) === "long-one") {
-      return (async () => {
-        while (!held) await Bun.sleep(10);
-        return fakeGatewayFinalText("LONG_PARENT_ONE");
-      })();
+      return heldReady.then(() => fakeGatewayFinalText("LONG_PARENT_ONE"));
     }
     const latest = latestUserText(body);
     if (latest.includes("Long prompt one.")) return delegate("long-one", "runner", "Work on LONG_TASK for a long time.");
@@ -4493,6 +4493,7 @@ test.skipIf(!tmuxAvailable())("a copy of a subagent whose turn runs across the f
     app = undefined;
     for (const id of savedSessionIds(fixture.home)) expectWholeLog(fixture, id);
   } finally {
+    resolveHeld();
     for (const release of releases) release();
     await app?.session.kill();
     gateway.stop();
@@ -5302,8 +5303,6 @@ function notedImagePaths(body: string): string[] {
   }
   return paths;
 }
-
-const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
 test("fx ask saves an image as its session's blob, names it to the model, and resume sends it again (D89)", async () => {
   const fixture = createFixture("fx-v2-image-");

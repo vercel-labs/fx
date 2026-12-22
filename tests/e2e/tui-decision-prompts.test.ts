@@ -2164,9 +2164,15 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       expect(initialRows[initialChoiceThreeRow + 1]!.trim()).toBe("");
       expect(initialRows[initialChoiceThreeRow + 2]!.trim()).toMatch(/^─+$/);
       expect(initialControlsRow).toBe(initialChoiceThreeRow + 3);
-      await sleep(250);
-      const initialFrames = Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload));
-      expect(initialFrames.includes(Buffer.from("\x1b[?1000h\x1b[?1006h"))).toBe(true);
+      const mouseEnable = Buffer.from("\x1b[?1000h\x1b[?1006h");
+      const mouseDeadline = Date.now() + TIMEOUT;
+      let initialFrames = Buffer.alloc(0);
+      while (Date.now() < mouseDeadline) {
+        initialFrames = Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload));
+        if (initialFrames.includes(mouseEnable)) break;
+        await sleep(25);
+      }
+      expect(initialFrames.includes(mouseEnable)).toBe(true);
 
       await ctx.session.sendHexBytes(completeWheel);
       const completePane = await ctx.session.capturePane();
@@ -3613,7 +3619,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
         await ctx.session.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
         await ctx.session.waitForComposer(TIMEOUT);
         await ctx.session.sendText("Answer right away.");
-        await ctx.session.waitForText("HERDR_SECOND_DONE", TIMEOUT);
+        await ctx.session.waitForReplyAndTurnEnd("HERDR_SECOND_DONE", TIMEOUT);
         await ctx.session.waitForComposer(TIMEOUT);
         await sleep(500);
         expect(herdr.reports).toEqual(["idle", "working"]);

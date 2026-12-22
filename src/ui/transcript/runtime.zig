@@ -13790,7 +13790,7 @@ pub const TranscriptRuntime = struct {
             // 0), also when a footer change replays them with the rows it
             // displaces, so a recovery from such a frame has no view to catch up:
             // live rows that land meanwhile grow the debt, never a scroll
-            // (`tests/tla/flow_ledger/FlowLedger.tla` Recover).
+            // (`tests/tla/flow_ledger/FlowLedger.tla` WholeFrame, RecoverHolds).
             .recovery_tracks_semantic_progress = !writes_behind_live_view and (source_compatible or geometry_rebase),
             .recovery_projection_deferred = false,
             .history_behind_live_view = writes_behind_live_view and semantic_rows > 0,

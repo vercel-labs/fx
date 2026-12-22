@@ -220,7 +220,7 @@ scenario("a monitor's output wakes an idle agent, at most once every ten seconds
   expect(monitorRequests(profile)[0]).not.toContain("Subagent message");
   expect(await shell.session.capturePane()).toContain("from poll");
   // The next event waits out the gap and holds what came meanwhile.
-  await shell.session.waitForText("SAW_SECOND_EVENT", 40_000);
+  await shell.session.waitForReplyAndTurnEnd("SAW_SECOND_EVENT", 40_000);
   expect(Date.now() - firstAt).toBeGreaterThanOrEqual(9_000);
   const second = monitorRequests(profile)[1]!;
   expect(second).toContain("tick-6");
@@ -994,14 +994,14 @@ scenario("a monitor start asks like a shell run, and a refused start runs nothin
   // The prompt shows the command, as it does for the shell tool.
   expect(pane).toContain(QUIET);
   await shell.session.sendKeys("3");
-  await shell.session.waitForText("START_REFUSED", 30_000);
+  await shell.session.waitForReplyAndTurnEnd("START_REFUSED", 30_000);
   expect(existsSync(join(profile.workspace, "pid.txt"))).toBe(false);
   expect(monitorTrace(profile, "event=start")).toHaveLength(0);
 
   await shell.session.sendText("Try the job again.");
   await shell.session.waitForText("Would you like to run the following command?", 30_000);
   await shell.session.sendKeys("1");
-  await shell.session.waitForText("START_ALLOWED", 30_000);
+  await shell.session.waitForReplyAndTurnEnd("START_ALLOWED", 30_000);
   expect(processAlive(await pidOf(profile))).toBe(true);
   expect(monitorTrace(profile, "event=start id=mon-1")).toHaveLength(1);
   await shell.quit();
@@ -1342,7 +1342,7 @@ scenario("the shell tool refuses to read or stop a monitor's command", async (pr
   ]);
   const shell = await profile.launch({ env: TRACED });
   await shell.session.sendText("Watch the quiet job.");
-  await shell.session.waitForText("QUIET_STARTED", 30_000);
+  await shell.session.waitForReplyAndTurnEnd("QUIET_STARTED", 30_000);
   const pid = await pidOf(profile);
   await shell.session.sendText("Poke the monitor with the shell.");
   await shell.session.waitForText("POKED", 30_000);

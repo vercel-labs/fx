@@ -1655,6 +1655,7 @@ pub const Runtime = struct {
         const fetch = self.fetch orelse return;
         self.fetch = null;
         fetch.cancel.store(true, .seq_cst);
+        if (comptime @import("builtin").is_test) FetchWake.note();
         fetch.next = self.retired_fetches;
         self.retired_fetches = fetch;
     }
@@ -1874,11 +1875,20 @@ const TestEnv = struct {
 };
 
 fn waitForFetchToSettle(runtime: *Runtime) !void {
-    var remaining_ms: u64 = 5000;
-    while (fetchInFlight(runtime) and remaining_ms > 0) : (remaining_ms -= 1) {
-        io_mod.sleep(std.time.ns_per_ms);
+    const deadline_ms = io_mod.awakeMilliTimestamp() + 5_000;
+    while (true) {
+        const seen = FetchesEnded.count.load(.seq_cst);
+        if (!fetchInFlight(runtime)) return;
+        const left_ms = deadline_ms - io_mod.awakeMilliTimestamp();
+        if (left_ms <= 0) return error.TestFetchNeverEnded;
+        io_mod.getIo().futexWaitTimeout(u32, &FetchesEnded.count.raw, seen, .{ .duration = .{
+            .clock = .awake,
+            .raw = .fromMilliseconds(left_ms),
+        } }) catch |err| switch (err) {
+            // The loop rechecks `fetchInFlight` and the deadline either way.
+            error.Canceled => {},
+        };
     }
-    try std.testing.expect(!fetchInFlight(runtime));
 }
 
 /// Waits for the running fetch, then crosses the publication boundary the UI
@@ -1962,17 +1972,23 @@ const AuthChangeCatalog = struct {
 };
 
 const StaleCatalog = struct {
-    started: std.atomic.Value(bool) = .init(false),
+    started: std.Io.Event = .unset,
     observed_cancel: std.atomic.Value(bool) = .init(false),
 
     fn fetch(raw: ?*anyopaque, alloc: Allocator, input: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
         const self: *StaleCatalog = @ptrCast(@alignCast(raw.?));
         const cancel_flag = input.cancel_flag orelse return .{ .failure = .{ .category = .runtime } };
-        self.started.store(true, .seq_cst);
+        self.started.set(io_mod.getIo());
         // Bounded, so a load that is never cancelled fails its test instead
         // of hanging it.
         const deadline_ms = io_mod.awakeMilliTimestamp() + 5_000;
-        while (!cancel_flag.load(.seq_cst) and io_mod.awakeMilliTimestamp() < deadline_ms) io_mod.sleep(std.time.ns_per_ms);
+        while (!cancel_flag.load(.seq_cst)) {
+            const seen = FetchWake.count.load(.seq_cst);
+            if (cancel_flag.load(.seq_cst)) break;
+            const left_ms = deadline_ms - io_mod.awakeMilliTimestamp();
+            if (left_ms <= 0) break;
+            FetchWake.waitAfter(seen, left_ms);
+        }
         self.observed_cancel.store(cancel_flag.load(.seq_cst), .seq_cst);
         return .{ .catalog = try testCatalog(alloc, "public/stale") };
     }
@@ -2415,14 +2431,24 @@ const GatedCatalog = struct {
     calls: std.atomic.Value(usize) = .init(0),
     open: std.atomic.Value(bool) = .init(true),
 
+    fn setOpen(self: *GatedCatalog, value: bool) void {
+        self.open.store(value, .seq_cst);
+        if (value) FetchWake.note();
+    }
+
     fn fetch(raw: ?*anyopaque, alloc: Allocator, input: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
         const self: *GatedCatalog = @ptrCast(@alignCast(raw.?));
         _ = self.calls.fetchAdd(1, .seq_cst);
+        const deadline_ms = io_mod.awakeMilliTimestamp() + 5_000;
         while (!self.open.load(.seq_cst)) {
+            const seen = FetchWake.count.load(.seq_cst);
+            if (self.open.load(.seq_cst)) break;
             if (input.cancel_flag) |flag| {
                 if (flag.load(.seq_cst)) return .{ .failure = .{ .category = .cancellation } };
             }
-            io_mod.sleep(std.time.ns_per_ms);
+            const left_ms = deadline_ms - io_mod.awakeMilliTimestamp();
+            if (left_ms <= 0) return .{ .failure = .{ .category = .runtime } };
+            FetchWake.waitAfter(seen, left_ms);
         }
         if (self.fail) return .{ .failure = .{
             .category = .gateway_unavailable,
@@ -2434,6 +2460,27 @@ const GatedCatalog = struct {
 
     fn provider(self: *GatedCatalog) model_catalog.Provider {
         return .{ .context = self, .fetch_fn = fetch, .refresh_interval_ms = self.refresh_interval_ms };
+    }
+};
+
+/// Tests only: wakes held test fetches when `retireFetch` cancels a fetch or a
+/// `GatedCatalog` opens.
+const FetchWake = struct {
+    var count: std.atomic.Value(u32) = .init(0);
+
+    fn note() void {
+        _ = count.fetchAdd(1, .seq_cst);
+        io_mod.getIo().futexWake(u32, &count.raw, std.math.maxInt(u32));
+    }
+
+    fn waitAfter(seen: u32, left_ms: i64) void {
+        io_mod.getIo().futexWaitTimeout(u32, &count.raw, seen, .{ .duration = .{
+            .clock = .awake,
+            .raw = .fromMilliseconds(left_ms),
+        } }) catch |err| switch (err) {
+            // The caller rechecks its predicate and deadline either way.
+            error.Canceled => {},
+        };
     }
 };
 
@@ -2572,7 +2619,7 @@ test "model cache serves the cached catalog while it revalidates and adopts the 
     try waitForWarmup(&runtime);
 
     source.model_id = "second";
-    source.open.store(false, .seq_cst);
+    source.setOpen(false);
     runtime.last_attempt_ms -= 60_000;
     runtime.startWarmup(source.provider(), public, .activity);
     try std.testing.expect(fetchInFlight(&runtime));
@@ -2588,7 +2635,7 @@ test "model cache serves the cached catalog while it revalidates and adopts the 
     // Another trigger joins the running fetch instead of starting one.
     runtime.last_attempt_ms -= picker_revalidate_floor_ms;
     runtime.startWarmup(source.provider(), public, .picker_open);
-    source.open.store(true, .seq_cst);
+    source.setOpen(true);
     try waitForFetchToSettle(&runtime);
     try std.testing.expectEqual(@as(usize, 2), source.calls.load(.seq_cst));
 
@@ -2656,7 +2703,7 @@ test "model cache retries a failed catalog behind the failed state so requests w
     try std.testing.expect(runtime.isFailed());
 
     source.fail = false;
-    source.open.store(false, .seq_cst);
+    source.setOpen(false);
     runtime.retry_not_before_ms = model_catalog.clockMs();
     runtime.startWarmup(source.provider(), public, .activity);
     try std.testing.expect(fetchInFlight(&runtime));
@@ -2677,7 +2724,7 @@ test "model cache retries a failed catalog behind the failed state so requests w
     try runtime.openMenu();
     try std.testing.expectEqual(ModelMenuLoadState.loading, runtime.menu.load_state);
 
-    source.open.store(true, .seq_cst);
+    source.setOpen(true);
     try waitForFetchToSettle(&runtime);
     try std.testing.expect(try runtime.pollLoadTransition(""));
     try std.testing.expectEqual(ModelMenuLoadState.ready, runtime.menu.load_state);
@@ -2690,7 +2737,7 @@ test "a slow first catalog load holds a request only for the bound, then the cat
     var runtime = Runtime.init(std.testing.allocator, "/v1/models");
     defer runtime.deinit();
     var source = GatedCatalog{};
-    source.open.store(false, .seq_cst);
+    source.setOpen(false);
     runtime.startWarmup(source.provider(), public, .activity);
     try std.testing.expectEqual(ModelCacheState.loading, runtime.state);
 
@@ -2710,7 +2757,7 @@ test "a slow first catalog load holds a request only for the bound, then the cat
     try std.testing.expect(fetchInFlight(&runtime));
     try std.testing.expect(runtime.isLoading());
 
-    source.open.store(true, .seq_cst);
+    source.setOpen(true);
     try waitForFetchToSettle(&runtime);
     _ = try runtime.pollLoadTransition("");
     try std.testing.expectEqual(ModelCacheState.ready, runtime.state);
@@ -2725,12 +2772,12 @@ test "model catalog loading follows each fetch: first load, failed retry, and ba
     var source = GatedCatalog{ .fail = true };
 
     // The first load is loading while it runs, then fails with no retry in flight.
-    source.open.store(false, .seq_cst);
+    source.setOpen(false);
     runtime.startWarmup(source.provider(), public, .activity);
     try std.testing.expectEqual(ModelCacheState.loading, runtime.state);
     try std.testing.expect(runtime.isLoading());
     try std.testing.expect(!runtime.isFailed());
-    source.open.store(true, .seq_cst);
+    source.setOpen(true);
     try waitForFetchToSettle(&runtime);
     _ = try runtime.pollLoadTransition("");
     try std.testing.expectEqual(ModelCacheState.failed, runtime.state);
@@ -2739,14 +2786,14 @@ test "model catalog loading follows each fetch: first load, failed retry, and ba
 
     // A retry from failed keeps the failed state, so requests keep their bounded
     // wait, and the picker shows loading while it runs. The retry fails again.
-    source.open.store(false, .seq_cst);
+    source.setOpen(false);
     runtime.retry_not_before_ms = model_catalog.clockMs();
     runtime.startWarmup(source.provider(), public, .activity);
     try std.testing.expect(fetchInFlight(&runtime));
     try std.testing.expectEqual(ModelCacheState.failed, runtime.state);
     try std.testing.expect(runtime.isLoading());
     try std.testing.expect(runtime.isFailed());
-    source.open.store(true, .seq_cst);
+    source.setOpen(true);
     try waitForFetchToSettle(&runtime);
     _ = try runtime.pollLoadTransition("");
     try std.testing.expectEqual(ModelCacheState.failed, runtime.state);
@@ -2756,11 +2803,11 @@ test "model catalog loading follows each fetch: first load, failed retry, and ba
 
     // The next retry succeeds: the catalog lands and the picker stops loading.
     source.fail = false;
-    source.open.store(false, .seq_cst);
+    source.setOpen(false);
     runtime.retry_not_before_ms = model_catalog.clockMs();
     runtime.startWarmup(source.provider(), public, .activity);
     try std.testing.expect(runtime.isLoading());
-    source.open.store(true, .seq_cst);
+    source.setOpen(true);
     try waitForFetchToSettle(&runtime);
     try std.testing.expect(try runtime.pollLoadTransition(""));
     try std.testing.expectEqual(ModelCacheState.ready, runtime.state);
@@ -2771,14 +2818,14 @@ test "model catalog loading follows each fetch: first load, failed retry, and ba
     // A background refresh of the ready catalog is not loading: the loaded models
     // stay on screen until the refresh lands.
     source.model_id = "second";
-    source.open.store(false, .seq_cst);
+    source.setOpen(false);
     runtime.last_attempt_ms -= picker_revalidate_floor_ms;
     runtime.startWarmup(source.provider(), public, .picker_open);
     try std.testing.expect(fetchInFlight(&runtime));
     try std.testing.expectEqual(ModelCacheState.ready, runtime.state);
     try std.testing.expect(!runtime.isLoading());
     try std.testing.expectEqualStrings("first", runtime.catalogModelCompletion("first").?);
-    source.open.store(true, .seq_cst);
+    source.setOpen(true);
     try waitForFetchToSettle(&runtime);
     try std.testing.expect(try runtime.pollLoadTransition(""));
     try std.testing.expectEqualStrings("second", runtime.catalogModelCompletion("second").?);
@@ -2837,14 +2884,14 @@ test "model cache reloads a public catalog whose public reason changes while a r
     runtime.startWarmup(source.provider(), .{ .public_only = .fx_login_refresh_required }, .activity);
     try waitForWarmup(&runtime);
 
-    source.open.store(false, .seq_cst);
+    source.setOpen(false);
     runtime.last_attempt_ms -= picker_revalidate_floor_ms;
     runtime.startWarmup(source.provider(), .{ .public_only = .fx_login_refresh_required }, .picker_open);
     try std.testing.expect(fetchInFlight(&runtime));
 
     // The refresh started under the old reason must not land over the new one.
     runtime.startWarmup(source.provider(), credentials.catalogAccessAfterRefreshFailure(.fx_login), .activity);
-    source.open.store(true, .seq_cst);
+    source.setOpen(true);
     try waitForWarmup(&runtime);
     try std.testing.expectEqual(@as(usize, 3), source.calls.load(.seq_cst));
     try std.testing.expectEqual(
@@ -3179,11 +3226,7 @@ test "model cache auth change prevents a stale load from replacing the newer cat
     var stale = StaleCatalog{};
     runtime.startWarmup(stale.provider(), .{ .public_only = .no_credential }, .activity);
 
-    var remaining_ms: u64 = 5000;
-    while (!stale.started.load(.seq_cst) and remaining_ms > 0) : (remaining_ms -= 1) {
-        io_mod.sleep(std.time.ns_per_ms);
-    }
-    try std.testing.expect(stale.started.load(.seq_cst));
+    try stale.started.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
 
     const ended_before = FetchesEnded.count.load(.seq_cst);
     runtime.reset();
@@ -3290,11 +3333,7 @@ fn runRepeatedAuthChangeCycle(iteration: usize) !void {
 
     var stale = StaleCatalog{};
     runtime.startWarmup(stale.provider(), .{ .public_only = .no_credential }, .activity);
-    var remaining_ms: u64 = 5000;
-    while (!stale.started.load(.seq_cst) and remaining_ms > 0) : (remaining_ms -= 1) {
-        io_mod.sleep(std.time.ns_per_ms);
-    }
-    try std.testing.expect(stale.started.load(.seq_cst));
+    try stale.started.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
 
     const ended_before = FetchesEnded.count.load(.seq_cst);
     runtime.reset();
@@ -3749,13 +3788,8 @@ test "model cache completion hydrates an open menu and reports once" {
     try runtime.openMenu();
     try std.testing.expectEqual(ModelMenuLoadState.loading, runtime.menu.load_state);
 
-    var changed = false;
-    var remaining_ms: u64 = 5000;
-    while (!changed and remaining_ms > 0) : (remaining_ms -= 1) {
-        changed = try runtime.pollLoadTransition("");
-        if (!changed) io_mod.sleep(std.time.ns_per_ms);
-    }
-    try std.testing.expect(changed);
+    try waitForFetchToSettle(&runtime);
+    try std.testing.expect(try runtime.pollLoadTransition(""));
     try std.testing.expectEqual(ModelMenuLoadState.ready, runtime.menu.load_state);
     try std.testing.expectEqual(model_catalog.AccessLevel.authenticated, runtime.menu.catalog_state.access_level.?);
     try std.testing.expect(runtime.menu.catalog_state.public_only_reason == null);

@@ -1598,6 +1598,7 @@ fn serve(
         }
 
         if (!shouldRespondToMessage(&msg)) {
+            // JSON-RPC notifications have no id to reply to; ignore dispatch errors.
             dispatchNotification(&state, alloc, &msg) catch {};
             if (state.terminate_connection) break;
             continue;
@@ -2085,6 +2086,7 @@ fn publishLegacyUrlCompletion(state: *ServerState, id: []u8) void {
     params.writer.writeAll("{\"elicitationId\":") catch return;
     text_utils.writeJsonCompact(id, &params.writer) catch return;
     params.writer.writeByte('}') catch return;
+    // Best-effort completion notification on a void callback.
     state.writer.writeNotification(
         state.alloc,
         "elicitation/complete",
@@ -3429,6 +3431,9 @@ fn startPromptWithInputId(
     if (accepts_steering) {
         session.steering.open(state.alloc);
     }
+    errdefer if (accepts_steering) {
+        session.steering.close(state.alloc, "spawn_failed");
+    };
     if (comptime host_target.is_wasm) {
         unused_v2_input_id = null;
         promptWorkerMain(active);
@@ -3566,6 +3571,7 @@ fn promptWorkerMain(active: *ActivePrompt) void {
     } else null;
     defer if (finished_steering) |finished| finished.deinit(active.alloc);
     active.reapable.store(true, .seq_cst);
+    // The turn is already reapable; a write error means the client transport is gone.
     publishPromptOutcome(active, outcome) catch {};
     if (finished_steering) |finished| publishSteeringOutcomes(active, outcome, finished) catch {};
     catalog_update.wakeReader(active.state);
@@ -5691,18 +5697,15 @@ test "ultrafastOverrideRejection accepts only Gateway models with the catalog ca
 
 test "ACP answers an ultrafast override without waiting out a model catalog that cannot connect" {
     // A Gateway catalog on a dead network: its request never connects, and
-    // it fails only when cancelled or once a stalled DNS lookup would give up.
+    // it fails only when released at teardown or once a stalled DNS lookup would give up.
     const UnconnectableCatalog = struct {
-        give_up_ms: i64 = 6_000,
+        give_up_ms: u32 = 6_000,
+        release: std.Io.Event = .unset,
 
-        fn fetch(raw: ?*anyopaque, _: Allocator, input: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
+        fn fetch(raw: ?*anyopaque, _: Allocator, _: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
-            const started_ms = model_catalog.clockMs();
-            while (model_catalog.clockMs() - started_ms < self.give_up_ms) {
-                if (input.cancel_flag) |flag| if (flag.load(.seq_cst)) {
-                    return .{ .failure = .{ .category = .cancellation } };
-                };
-                io_mod.sleep(std.time.ns_per_ms);
+            if (@import("../core/shared/testing_event.zig").setWithin(&self.release, self.give_up_ms)) {
+                return .{ .failure = .{ .category = .cancellation } };
             }
             return .{ .failure = .{ .category = .transport } };
         }
@@ -5727,6 +5730,8 @@ test "ACP answers an ultrafast override without waiting out a model catalog that
         .selected_model = &model,
     };
     defer state.capability_resolver.deinit(state.alloc);
+    // Unblock `fetch` before `capability_resolver.deinit` joins its abandoned thread.
+    defer catalog.release.set(io_mod.getIo());
     state.cfg.auth_mode = .host_managed;
     state.cfg.gateway_models_path = "/v1/models";
     state.cfg.provider_set = @import("../core/gateway/provider_set.zig").gateway_only(.{
@@ -5747,11 +5752,12 @@ test "ACP answers an ultrafast override without waiting out a model catalog that
 
 test "ACP keeps its model catalog when a due refresh cannot connect" {
     // A Gateway catalog that answers, then goes behind a dead network: its
-    // request never connects, and it fails only when cancelled or once a
-    // stalled DNS lookup would give up.
+    // request never connects, and it fails only when released at teardown or
+    // once a stalled DNS lookup would give up.
     const RefreshingCatalog = struct {
         answers: std.atomic.Value(bool) = .init(true),
-        give_up_ms: i64 = 6_000,
+        give_up_ms: u32 = 6_000,
+        release: std.Io.Event = .unset,
 
         fn fetch(raw: ?*anyopaque, alloc: Allocator, input: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
@@ -5766,12 +5772,8 @@ test "ACP keeps its model catalog when a due refresh cannot connect" {
                 try entries.append(alloc, .{ .id = id, .model_type = model_type });
                 return .{ .catalog = entries };
             }
-            const started_ms = model_catalog.clockMs();
-            while (model_catalog.clockMs() - started_ms < self.give_up_ms) {
-                if (input.cancel_flag) |flag| if (flag.load(.seq_cst)) {
-                    return .{ .failure = .{ .category = .cancellation } };
-                };
-                io_mod.sleep(std.time.ns_per_ms);
+            if (@import("../core/shared/testing_event.zig").setWithin(&self.release, self.give_up_ms)) {
+                return .{ .failure = .{ .category = .cancellation } };
             }
             return .{ .failure = .{ .category = .transport } };
         }
@@ -5785,6 +5787,8 @@ test "ACP keeps its model catalog when a due refresh cannot connect" {
         .selected_model = &model,
     };
     defer state.capability_resolver.deinit(state.alloc);
+    // Unblock `fetch` before `capability_resolver.deinit` joins its abandoned thread.
+    defer catalog.release.set(io_mod.getIo());
     state.cfg.minimal_kernel = false;
     state.cfg.auth_mode = .host_managed;
     state.cfg.gateway_models_path = "/v1/models";

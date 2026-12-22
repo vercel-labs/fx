@@ -718,7 +718,21 @@ export function heldFakeGatewayFinalText() {
     if (closed) return;
     closed = true;
     stopTimer();
-    controller?.close();
+    try {
+      controller?.close();
+    } catch {
+      // Stream already closed concurrently (for example when the server stops).
+    }
+  };
+  const enqueue = (target: ReadableStreamDefaultController<Uint8Array>, chunk: Uint8Array) => {
+    if (closed) return;
+    try {
+      target.enqueue(chunk);
+    } catch {
+      // Stream closed concurrently; stop the keep-alive timer so it cannot leak.
+      closed = true;
+      stopTimer();
+    }
   };
   const finish = (text: string) => {
     if (closed) return;
@@ -727,7 +741,7 @@ export function heldFakeGatewayFinalText() {
       return;
     }
     stopTimer();
-    controller.enqueue(encoder.encode(
+    enqueue(controller, encoder.encode(
       `data: ${JSON.stringify({ type: "text-delta", id: "answer_1", delta: text })}\n\n` +
         `data: ${JSON.stringify({
           type: "finish",
@@ -748,7 +762,7 @@ export function heldFakeGatewayFinalText() {
       pendingParts.push(frame);
       return;
     }
-    controller.enqueue(encoder.encode(frame));
+    enqueue(controller, encoder.encode(frame));
   };
   const createResponse = () => new Response(
     new ReadableStream<Uint8Array>({
@@ -759,11 +773,11 @@ export function heldFakeGatewayFinalText() {
           return;
         }
         const keepAlive = () => {
-          if (!closed) value.enqueue(encoder.encode(": hold-response\n\n"));
+          enqueue(value, encoder.encode(": hold-response\n\n"));
         };
         keepAlive();
-        timer = setInterval(keepAlive, 50);
-        for (const frame of pendingParts.splice(0)) value.enqueue(encoder.encode(frame));
+        if (!closed) timer = setInterval(keepAlive, 50);
+        for (const frame of pendingParts.splice(0)) enqueue(value, encoder.encode(frame));
         if (pendingText !== undefined) finish(pendingText);
       },
       cancel() {
@@ -1571,7 +1585,12 @@ export class TmuxSession {
           });
         } catch {}
         killSetupSession();
+        if (keepServerAlive && !keepAliveServers.has(resolvedSocketName)) {
+          rearmServerExitEmpty(resolvedSocketName);
+        }
         if (String(err).includes("value is")) {
+          rmSync(exitStatusPath, { force: true });
+          rmSync(launchScriptPath, { force: true });
           throw new Error(
             `tmux history limit ${serverHistoryLines} is below required minimum ${minimumHistoryLines}`,
             { cause: err },
@@ -1898,8 +1917,7 @@ export class TmuxSession {
 
   /**
    * Grid snapshot of the pane as an array of row strings (ANSI stripped).
-   * Rows are right-padded to the pane width so positional assertions are
-   * stable.
+   * `tmux capture-pane -p` trims trailing spaces on each row.
    */
   async capturePaneGrid(): Promise<string[]> {
     const raw = await this.capturePane();

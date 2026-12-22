@@ -3,8 +3,7 @@
 // happened on disk, or in the gateway's log of requests.
 import { afterEach, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { closeSync, constants, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { closeSync, constants, cpSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, makeSkillFixtureRoot, runFx, runTeardown, runTeardownSync } from "../evals/eval-helpers";
 import { processAlive, processGroupAlive } from "./process-alive";
@@ -265,7 +264,7 @@ test.skipIf(!tmuxAvailable())(
 
     await session.sendText("Create the marker.");
     await session.waitForText(WAITING_NOTICE, TIMEOUT);
-    await session.waitForText("FIRST_ANSWER", TIMEOUT);
+    await session.waitForReplyAndTurnEnd("FIRST_ANSWER", TIMEOUT);
     await session.waitForComposer(TIMEOUT);
 
     // The shell call ran, and the waiting hook did not.

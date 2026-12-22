@@ -2957,16 +2957,22 @@ fn replaceWithFifo(repos: TestRepos, absolute: []const u8) !void {
 const FifoGuard = struct {
     path: [:0]const u8,
     after_ms: i64,
-    done: std.atomic.Value(bool) = .init(false),
+    done: std.Io.Event = .unset,
 
     fn run(self: *FifoGuard) void {
-        const started: std.Io.Clock.Timestamp = .now(testing.io, .awake);
-        while (!self.done.load(.acquire)) {
-            if (started.durationTo(.now(testing.io, .awake)).raw.toMilliseconds() >= self.after_ms) {
-                const fd = std.c.open(self.path, .{ .ACCMODE = .WRONLY, .NONBLOCK = true });
-                if (fd >= 0) _ = std.c.close(fd);
-            }
-            io_mod.sleep(20 * std.time.ns_per_ms);
+        if (self.after_ms > 0) {
+            self.done.waitTimeout(testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(self.after_ms) } }) catch |err| switch (err) {
+                error.Timeout => {},
+                error.Canceled => return,
+            };
+        }
+        while (!self.done.isSet()) {
+            const fd = std.c.open(self.path, .{ .ACCMODE = .WRONLY, .NONBLOCK = true });
+            if (fd >= 0) _ = std.c.close(fd);
+            self.done.waitTimeout(testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(20) } }) catch |err| switch (err) {
+                error.Timeout => {},
+                error.Canceled => return,
+            };
         }
     }
 };
@@ -2982,7 +2988,7 @@ fn captureBesideFifo(repos: TestRepos, repo: Repository, fifo: []const u8, budge
     var guard: FifoGuard = .{ .path = try repos.arena.dupeSentinel(u8, fifo, 0), .after_ms = guard_ms };
     const thread = try std.Thread.spawn(.{}, FifoGuard.run, .{&guard});
     defer {
-        guard.done.store(true, .release);
+        guard.done.set(testing.io);
         thread.join();
     }
     var request = repos.request(repo, "pipe", .{});
@@ -3751,8 +3757,8 @@ test "capture store: captures of two worktrees running at the same time each rec
     const side = try repos.repository("wt-side");
     // The store and both capture indexes exist before the race: this test is
     // about per-worktree intermediates, not store creation. The API has no
-    // hook to pause a capture, so unlike run.sh's barrier the interleaving is
-    // left to the scheduler over several rounds.
+    // hook to pause a capture, so the interleaving is left to the scheduler
+    // over several rounds.
     _ = try expectComplete(try repos.captureRepo(main, "wm"));
     _ = try expectComplete(try repos.captureRepo(side, "ws"));
 

@@ -204,7 +204,7 @@ jobs:
           ARTIFACT_ID: ${{ matrix.artifact-id }}
           EXTERNAL: ${{ needs.select.outputs.external }}
         run: |
-          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]] || exit 1
           if [ "$EXTERNAL" = true ]; then
             test "$GITHUB_RUN_ATTEMPT" = 1
           fi
@@ -286,7 +286,7 @@ jobs:
           ARTIFACT_ID: ${{ needs.build-macos-arm64.outputs.artifact-id || needs.receive-macos-arm64.outputs.artifact-id }}
           EXTERNAL: ${{ needs.select.outputs.external }}
         run: |
-          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]] || exit 1
           if [ "$EXTERNAL" = true ]; then
             test "$GITHUB_RUN_ATTEMPT" = 1
           fi

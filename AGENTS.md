@@ -212,7 +212,7 @@ CI can skip a model or omit its planted defects. Check these cases explicitly:
 
 ## Reproducing render bugs
 
-Rendering stays inline except for interactive file-approval review and the full transcript. Use `AlternateScreenOwner` in `src/ui/shell_runtime.zig` for exclusive ownership. Check that exit restores the grid, composer, cursor, paste, mouse, focus, and keyboard modes (R1.6).
+Rendering stays inline except for interactive file-approval review, the full transcript, and the catalog menu. Use `AlternateScreenOwner` in `src/ui/shell_runtime.zig` for exclusive ownership. Check that exit restores the grid, composer, cursor, paste, mouse, focus, and keyboard modes (R1.6).
 
 * For real resize events, use `tests/e2e/tmux-helpers.ts` and `cd tests/e2e && FX_SOUND=0 bun test tui-resize.test.ts`. Use the helpers' isolated server, never the developer's tmux session.
 * For deterministic replay, set `FX_DEBUG_RECORD=1` to write a private tape under `~/.fx/recordings/`, or set `FX_RECORD` to an exact file path. Replay it with `./zig-out/bin/fx replay recording.fxtape`. Use `--frames`, `--cells`, `--json`, or `--golden out.txt` as needed. Tapes contain terminal output. Recreate the failure with synthetic inputs before sharing any fixture.

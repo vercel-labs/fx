@@ -1755,6 +1755,10 @@ function startLocalGatewayFixture(expectedPromptTail: string): LocalGatewayFixtu
       releaseResponseGate();
     },
     stop() {
+      if (!responseReleased) {
+        responseReleased = true;
+        releaseResponseGate();
+      }
       server.stop(true);
       endPending(pending);
     },
@@ -1767,16 +1771,43 @@ function startLocalGatewayFixture(expectedPromptTail: string): LocalGatewayFixtu
 function heldCompletionResponse(gate: Promise<void>): Response {
   const encoder = new TextEncoder();
   const event = (value: object) => encoder.encode(`data: ${JSON.stringify(value)}\n\n`);
+  let closed = false;
+  let keepAlive: ReturnType<typeof setInterval> | undefined;
+  const stopKeepAlive = () => {
+    if (keepAlive !== undefined) clearInterval(keepAlive);
+    keepAlive = undefined;
+  };
   return new Response(new ReadableStream<Uint8Array>({
     async start(controller) {
-      controller.enqueue(event({ type: "text-delta", id: "render-lab", delta: `${LOCAL_GATEWAY_COMPLETION}\n` }));
+      const enqueue = (chunk: Uint8Array) => {
+        if (closed) return;
+        try {
+          controller.enqueue(chunk);
+        } catch {
+          // Stream closed concurrently (for example when the fixture server stops).
+          closed = true;
+          stopKeepAlive();
+        }
+      };
+      enqueue(event({ type: "text-delta", id: "render-lab", delta: `${LOCAL_GATEWAY_COMPLETION}\n` }));
       // Comments keep the held stream alive past the server's idle timeout.
-      const keepAlive = setInterval(() => controller.enqueue(encoder.encode(": hold\n\n")), 1_000);
+      if (!closed) keepAlive = setInterval(() => enqueue(encoder.encode(": hold\n\n")), 1_000);
       await gate;
-      clearInterval(keepAlive);
-      controller.enqueue(event({ type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: 1 }, outputTokens: { total: 1 } } }));
-      controller.enqueue(encoder.encode("data: [DONE]\n\n"));
-      controller.close();
+      stopKeepAlive();
+      if (closed) return;
+      enqueue(event({ type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: 1 }, outputTokens: { total: 1 } } }));
+      enqueue(encoder.encode("data: [DONE]\n\n"));
+      if (closed) return;
+      closed = true;
+      try {
+        controller.close();
+      } catch {
+        // Stream already closed concurrently.
+      }
+    },
+    cancel() {
+      closed = true;
+      stopKeepAlive();
     },
   }), { headers: { "content-type": "text/event-stream" } });
 }
@@ -1847,6 +1878,10 @@ function startActiveToolGatewayFixture(): LocalGatewayFixture {
       releaseResponseGate();
     },
     stop() {
+      if (!responseReleased) {
+        responseReleased = true;
+        releaseResponseGate();
+      }
       server.stop(true);
       endPending(pending);
     },
@@ -1967,6 +2002,10 @@ function startObservabilityGatewayFixture(
       releaseResponseGate();
     },
     stop() {
+      if (!responseReleased) {
+        responseReleased = true;
+        releaseResponseGate();
+      }
       server.stop(true);
       endPending(pending);
     },
