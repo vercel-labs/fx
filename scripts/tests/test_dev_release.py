@@ -639,6 +639,28 @@ class DevReleaseStepTests(unittest.TestCase):
         self.assertIn("needed=false", self.outputs())
         self.assertEqual(self.calls("curl"), 0)
 
+    def test_plan_skips_for_a_legacy_unnamed_publish_and_refuses_blank_or_malformed_publish_names(self) -> None:
+        # A legacy unnamed `publish` job published its run's own head commit.
+        self.runs_answer({"803": (BUILD_SHA, [("2026-12-22T10:16:49Z", "success")])})
+        result = self.plan([OLD_SHA])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("needed=false", self.outputs())
+        self.assertEqual(self.calls("curl"), 0)
+
+        # A trailing space ("publish ") or malformed commit suffix must not be
+        # mistaken for a legacy publish of the run's head commit.
+        for suffix in ("", "main", "1234", "G" * 40, BUILD_SHA + " "):
+            with self.subTest(suffix=suffix):
+                self.output.unlink(missing_ok=True)
+                (self.root / "curl_calls").unlink(missing_ok=True)
+                self.runs_answer(
+                    {"803": (BUILD_SHA, [("2026-12-22T10:16:49Z", "success")])},
+                    published={"803": suffix},
+                )
+                result = self.plan([OLD_SHA])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("needed=true", self.outputs())
+
     def test_plan_skips_when_another_run_for_this_commit_is_in_progress_and_ignores_itself(self) -> None:
         # Its own run being in_progress must not make it skip itself.
         self.write_answers({

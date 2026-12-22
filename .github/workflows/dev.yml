@@ -68,13 +68,16 @@ jobs:
               exit 0
             fi
             pointed=$(timeout 60 gh api --paginate "repos/${REPO}/actions/runs/${id}/jobs?filter=all&per_page=100" --jq '.jobs[] | select(.name == "publish" or (.name | startswith("publish "))) | select(any(.steps[]?; .name == "Point dev channel at this commit" and .conclusion == "success" and .completed_at != null)) | .name' < /dev/null) || continue
-            while read -r job; do
+            while IFS= read -r job; do
               if [ -z "$job" ]; then
                 continue
               fi
               published_sha=$sha
               if [ "$job" != publish ]; then
                 published_sha=${job#publish }
+              fi
+              if ! [[ "$published_sha" =~ ^[0-9a-f]{40}$ ]]; then
+                continue
               fi
               if [ "$published_sha" = "$BUILD_SHA" ]; then
                 echo "Run ${id} already pointed the dev channel at ${BUILD_SHA}."
