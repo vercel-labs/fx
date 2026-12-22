@@ -4256,17 +4256,42 @@ pub const TailBlockPreviewState = struct {
         for (self.slots.items, 0..) |*slot, i| {
             const next_kind = previewKindOf(tail[i]);
             if (slot.kind != next_kind) {
+                if (slot.paused or slot.preview_entry != null) {
+                    logPreviewReset(i, "kind_changed", slot.preview_entry);
+                }
                 slot.reset(slot_alloc, next_kind);
                 continue;
             }
             if (slot.paused) {
                 if (slot.preview_entry) |saved| {
                     if (!sameBlockContinuation(saved, tail[i])) {
+                        logPreviewReset(i, "continuation_mismatch", saved);
                         slot.reset(slot_alloc, next_kind);
                     }
                 }
             }
         }
+    }
+
+    fn logPreviewReset(index: usize, reason: []const u8, saved: ?TranscriptEntry) void {
+        if (!debug_trace.isScopeEnabled("transcript")) return;
+        var cur_len: usize = 0;
+        var open = false;
+        if (saved) |entry| switch (entry) {
+            .assistant_code_block => |cb| {
+                cur_len = cb.block.code.len;
+                open = !cb.block.last_line_has_lf;
+            },
+            .assistant_table => |tbl| {
+                cur_len = tbl.table.rows.len;
+            },
+            else => {},
+        };
+        debug_trace.logf(
+            "transcript",
+            "tail block preview reset index={d} reason={s} cur_len={d} open={}",
+            .{ index, reason, cur_len, open },
+        );
     }
 
     /// Whether `cand` continues the same streaming table as `cur`.
@@ -4283,12 +4308,13 @@ pub const TailBlockPreviewState = struct {
     }
 
     /// Whether `cand` continues the same streaming code block as `cur`.
-    /// A provisional code block flushes an open partial line with a trailing
-    /// `\n` (`src/core/agent/assistant_presentation.zig` `appendCodeLine`), so
-    /// the next chunk on that line extends `cur.code` before its final `\n`.
+    /// `appendCodeLine` ends an open partial line with a synthetic `\n`
+    /// (`last_line_has_lf == false`), so only that trailing `\n` is trimmed
+    /// before checking the prefix. Closed lines keep their trailing `\n`, and
+    /// an empty block (`code.len == 0`) stays matchable until its first line arrives.
     pub fn isCodeBlockContinuation(cur: assistant_presentation.CodeBlockPayload, cand: assistant_presentation.CodeBlockPayload) bool {
         if (!std.mem.eql(u8, cur.language, cand.language)) return false;
-        const cur_prefix = if (cur.code.len > 0 and cur.code[cur.code.len - 1] == '\n')
+        const cur_prefix = if (!cur.last_line_has_lf and cur.code.len > 0 and cur.code[cur.code.len - 1] == '\n')
             cur.code[0 .. cur.code.len - 1]
         else
             cur.code;
@@ -4394,14 +4420,18 @@ fn borrowedPreviewPrefix(saved: TranscriptEntry, count: usize) TranscriptEntry {
                 .column_count = e.table.column_count,
             },
         } },
-        .assistant_code_block => |e| .{ .assistant_code_block = .{
-            .id = e.id,
-            .created_at_ms = e.created_at_ms,
-            .block = .{
-                .language = e.block.language,
-                .code = e.block.code[0..codePrefixEndForLines(e.block.code, count)],
-            },
-        } },
+        .assistant_code_block => |e| blk: {
+            const prefix_end = codePrefixEndForLines(e.block.code, count);
+            break :blk .{ .assistant_code_block = .{
+                .id = e.id,
+                .created_at_ms = e.created_at_ms,
+                .block = .{
+                    .language = e.block.language,
+                    .code = e.block.code[0..prefix_end],
+                    .last_line_has_lf = prefix_end < e.block.code.len or e.block.last_line_has_lf,
+                },
+            } };
+        },
         else => unreachable,
     };
 }
@@ -13173,6 +13203,7 @@ test "tail block preview continuation survives partial open code line" {
         .block = .{
             .language = @constCast("python"),
             .code = @constCast("L001 code line\nL002 co\n"),
+            .last_line_has_lf = false,
         },
     } };
     const slot = try state.ensureSlot(alloc, 0, .assistant_code_block);
@@ -13204,4 +13235,141 @@ test "tail block preview continuation survives partial open code line" {
     const after_unrelated = state.slotAt(0) orelse return error.TestUnexpectedResult;
     try std.testing.expect(!after_unrelated.paused);
     try std.testing.expect(after_unrelated.preview_entry == null);
+}
+
+test "tail block preview continuation rejects blank-only wildcard previews" {
+    const payload = struct {
+        fn make(code: []const u8) assistant_presentation.CodeBlockPayload {
+            return makeLang("python", code);
+        }
+        fn makeOpen(code: []const u8) assistant_presentation.CodeBlockPayload {
+            return .{ .language = @constCast("python"), .code = @constCast(code), .last_line_has_lf = false };
+        }
+        fn makeLang(lang: []const u8, code: []const u8) assistant_presentation.CodeBlockPayload {
+            return .{ .language = @constCast(lang), .code = @constCast(code) };
+        }
+    };
+
+    // An empty code block arrives right after an opening fence line and must
+    // still match same-language continuations (including staged tail lines on
+    // cancel), without matching a different language.
+    try std.testing.expect(TailBlockPreviewState.isCodeBlockContinuation(payload.make(""), payload.make("")));
+    try std.testing.expect(TailBlockPreviewState.isCodeBlockContinuation(payload.make(""), payload.make("OTHER = 1\n")));
+    try std.testing.expect(!TailBlockPreviewState.isCodeBlockContinuation(payload.make(""), payload.makeLang("rust", "fn main() {}\n")));
+
+    // Closed lines keep their trailing newline and reject unrelated blocks.
+    try std.testing.expect(!TailBlockPreviewState.isCodeBlockContinuation(payload.make("\n"), payload.make("")));
+    try std.testing.expect(!TailBlockPreviewState.isCodeBlockContinuation(payload.make("\n"), payload.make("OTHER = 1\n")));
+    try std.testing.expect(TailBlockPreviewState.isCodeBlockContinuation(payload.make("\n"), payload.make("\n")));
+    try std.testing.expect(TailBlockPreviewState.isCodeBlockContinuation(payload.make("\n"), payload.make("\nOTHER = 1\n")));
+    try std.testing.expect(!TailBlockPreviewState.isCodeBlockContinuation(payload.make("\n"), payload.makeLang("rust", "\n")));
+    try std.testing.expect(!TailBlockPreviewState.isCodeBlockContinuation(payload.make("a\n"), payload.make("alpha\n")));
+    try std.testing.expect(!TailBlockPreviewState.isCodeBlockContinuation(payload.make("a\n"), payload.make("beta\n")));
+    try std.testing.expect(TailBlockPreviewState.isCodeBlockContinuation(payload.make("a\n"), payload.make("a\nb\n")));
+    try std.testing.expect(!TailBlockPreviewState.isCodeBlockContinuation(payload.make("\n\n"), payload.make("\nOTHER = 1\n")));
+    try std.testing.expect(TailBlockPreviewState.isCodeBlockContinuation(payload.make("\n\n"), payload.make("\n\nOTHER = 1\n")));
+    try std.testing.expect(!TailBlockPreviewState.isCodeBlockContinuation(payload.make(" \n"), payload.make(" x\n")));
+
+    // Open partial lines trim their synthetic trailing newline before matching.
+    try std.testing.expect(TailBlockPreviewState.isCodeBlockContinuation(payload.makeOpen("\n"), payload.make("foo = 1\n")));
+    try std.testing.expect(TailBlockPreviewState.isCodeBlockContinuation(payload.makeOpen("\n"), payload.make("\n")));
+    try std.testing.expect(!TailBlockPreviewState.isCodeBlockContinuation(payload.makeOpen("\n"), payload.makeLang("rust", "fn main() {}\n")));
+    try std.testing.expect(TailBlockPreviewState.isCodeBlockContinuation(payload.makeOpen("a\n"), payload.make("alpha\n")));
+    try std.testing.expect(!TailBlockPreviewState.isCodeBlockContinuation(payload.makeOpen("a\n"), payload.make("beta\n")));
+    try std.testing.expect(TailBlockPreviewState.isCodeBlockContinuation(payload.make("x"), payload.make("xy")));
+    try std.testing.expect(TailBlockPreviewState.isCodeBlockContinuation(payload.makeOpen("\n\n"), payload.make("\nOTHER = 1\n")));
+    try std.testing.expect(!TailBlockPreviewState.isCodeBlockContinuation(payload.makeOpen("\n\n"), payload.make("OTHER = 1\n")));
+    try std.testing.expect(TailBlockPreviewState.isCodeBlockContinuation(payload.makeOpen(" \n"), payload.make(" x\n")));
+    try std.testing.expect(!TailBlockPreviewState.isCodeBlockContinuation(payload.makeOpen(" \n"), payload.make("OTHER = 1\n")));
+}
+
+test "borrowedPreviewPrefix marks trimmed open code block prefix as closed" {
+    const saved = TranscriptEntry{ .assistant_code_block = .{
+        .id = 1,
+        .created_at_ms = 0,
+        .block = .{
+            .language = @constCast("python"),
+            .code = @constCast("\nline2\n"),
+            .last_line_has_lf = false,
+        },
+    } };
+    const trimmed = borrowedPreviewPrefix(saved, 1).assistant_code_block.block;
+    try std.testing.expectEqualStrings("python", trimmed.language);
+    try std.testing.expectEqualStrings("\n", trimmed.code);
+    try std.testing.expect(trimmed.last_line_has_lf);
+    try std.testing.expect(!TailBlockPreviewState.isCodeBlockContinuation(trimmed, .{
+        .language = @constCast("python"),
+        .code = @constCast("OTHER = 1\n"),
+    }));
+
+    const full = borrowedPreviewPrefix(saved, 2).assistant_code_block.block;
+    try std.testing.expectEqualStrings("\nline2\n", full.code);
+    try std.testing.expect(!full.last_line_has_lf);
+}
+
+test "tail block preview keeps paused indented code fence across leading-indent split" {
+    const alloc = std.testing.allocator;
+    var processor = assistant_presentation.MarkdownProcessor{};
+    defer processor.deinit(alloc);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+
+    const unexpected_code = struct {
+        fn deliver(_: *anyopaque, _: assistant_presentation.CodeBlockPayload, _: *std.ArrayList(u8)) anyerror!void {
+            return error.TestUnexpectedResult;
+        }
+    };
+    var ctx: u8 = 0;
+    const completion = assistant_presentation.CodeBlockCompletion{
+        .ctx = &ctx,
+        .deliver = unexpected_code.deliver,
+    };
+    const completions = assistant_presentation.MarkdownCompletions{ .code = &completion };
+
+    try processor.pushWithCompletions(alloc, "  ```python\n", &out, completions);
+    try processor.pushWithCompletions(alloc, "  ", &out, completions);
+    try std.testing.expectEqual(@as(usize, 0), out.items.len);
+
+    var tail_after_indent: std.ArrayList(assistant_presentation.Event) = .empty;
+    defer assistant_presentation.deinitEvents(alloc, &tail_after_indent);
+    _ = try processor.renderProvisionalWithPolicy(alloc, &tail_after_indent, .live);
+    try std.testing.expectEqual(@as(usize, 1), tail_after_indent.items.len);
+    const indent_block = switch (tail_after_indent.items[0]) {
+        .code_block => |cb| cb,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("", indent_block.code);
+    try std.testing.expect(indent_block.last_line_has_lf);
+
+    var state = TailBlockPreviewState{};
+    defer state.deinit(alloc);
+    const slot = try state.ensureSlot(alloc, 0, .assistant_code_block);
+    try state.replacePreview(alloc, slot, .{ .assistant_code_block = .{
+        .id = std.math.maxInt(u32),
+        .created_at_ms = 0,
+        .block = indent_block,
+    } });
+    slot.paused = true;
+
+    try processor.pushWithCompletions(alloc, "foo = 1\n  bar = 2\n", &out, completions);
+    var tail_after_body: std.ArrayList(assistant_presentation.Event) = .empty;
+    defer assistant_presentation.deinitEvents(alloc, &tail_after_body);
+    _ = try processor.renderProvisionalWithPolicy(alloc, &tail_after_body, .live);
+    try std.testing.expectEqual(@as(usize, 1), tail_after_body.items.len);
+    const body_block = switch (tail_after_body.items[0]) {
+        .code_block => |cb| cb,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("foo = 1\nbar = 2\n", body_block.code);
+    try std.testing.expect(body_block.last_line_has_lf);
+
+    const continued = [_]TranscriptEntry{.{ .assistant_code_block = .{
+        .id = std.math.maxInt(u32),
+        .created_at_ms = 0,
+        .block = body_block,
+    } }};
+    state.syncWithTail(alloc, &continued);
+    const kept = state.slotAt(0) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(kept.paused);
+    try std.testing.expect(kept.preview_entry != null);
 }
