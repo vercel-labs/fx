@@ -83,6 +83,8 @@ pub const HangUpProbe = struct {
 };
 
 pub const Context = struct {
+    /// Optional terminal version banner emitted before human CLI text output.
+    banner: []const u8 = "",
     gpa: Allocator,
     out: *Writer,
     err: *Writer,
@@ -722,12 +724,24 @@ fn runParsed(c: Context, arena: Allocator, args: []const []const u8) !u8 {
     };
     switch (command) {
         .help => |verb| {
+            if (c.banner.len > 0) try c.out.writeAll(c.banner);
             try writeUsage(c.out, c.surface, verb);
             return 0;
         },
         else => if (!std.Io.Dir.path.isAbsolute(c.home)) return error.HomeNotSet,
     }
     const root = try profile_paths.modsDir(arena, c.home);
+    const show_banner = switch (command) {
+        .help => false,
+        .list => |l| !l.json,
+        .show => |s| !s.json,
+        else => true,
+    };
+    if (show_banner and c.banner.len > 0) {
+        try failIfStdioHungUp(c);
+        try c.out.writeAll(c.banner);
+        try c.out.flush();
+    }
     return switch (command) {
         .help => unreachable,
         .list => |l| runList(c, arena, root, l.json),

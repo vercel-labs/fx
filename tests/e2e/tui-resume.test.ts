@@ -8466,7 +8466,7 @@ test.skipIf(!tmuxAvailable())(
       expect(scrollback).toContain("upgraded to v9.9.9");
       expect(scrollback).not.toContain("Run /help for commands");
       const escaped = await session.captureFullScrollbackEscapes();
-      expect(escaped).toMatch(/\x1b\[1m𝒇x\x1b\[0m v/);
+      expect(escaped).toMatch(/\x1b\[1m𝒇x\x1b\[0m(?: \x1b\[38;5;243m|\x1b\[38;5;243m )v/);
     } finally {
       if (session) await session.kill();
       release.stop();

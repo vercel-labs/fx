@@ -696,6 +696,7 @@ const RunDeps = struct {
     store_gemini_interactive: StoreGeminiInteractiveFn = storeGeminiInteractiveDefault,
     store_gemini_key: StoreGeminiKeyFn = storeGeminiKeyDefault,
     stdout_is_tty: ?bool = null,
+    stderr_is_tty: ?bool = null,
 };
 
 fn stdoutIsTerminal(deps: RunDeps) bool {
@@ -1569,6 +1570,7 @@ fn runNoConfigIfRequestedWithDeps(
 fn writeCommandHelp(alloc: Allocator, catalog: CommandCatalog, deps: RunDeps, kind: TopLevelKind) !void {
     const text = try command_specs.renderTopLevelCommandHelp(alloc, catalog, kind);
     defer alloc.free(text);
+    try writeVersionBanner(deps, .stdout);
     try writeStdout(deps, text);
 }
 
@@ -2157,6 +2159,7 @@ fn activateProviderSelectionFallible(
             },
             error.ConfiguredProviderChanged, error.ConfiguredProviderRemoved => return err,
         };
+        if (caller == .provider_command) try writeVersionBanner(deps, .stdout);
         const definition = if (settings.providers) |*registry| registry.get(bound.label()) else null;
         const selected_model = settings.models.get(bound) orelse
             (if (definition) |found| configured_provider.firstDeclaredModel(found) else null) orelse
@@ -2185,6 +2188,7 @@ fn activateProviderSelectionFallible(
     defer hangup_watch.stop();
     var sign_in_transport = hangup_watch.signInTransport(cfg.gateway_provider.oauth_transport);
     const preferred_source = exact_source orelse settings.credential_source;
+    if (caller == .provider_command) try writeVersionBanner(deps, .stdout);
     var prepared_credential = if (cfg.auth_mode == .host_managed)
         null
     else
@@ -2677,6 +2681,7 @@ fn runNonInteractiveWithDeps(
                 }
                 return usage_failure;
             };
+            try writeVersionBanner(deps, .stdout);
             if (cfg.auth_mode == .host_managed) {
                 try writeHostManagedAuthResult(deps);
                 return .handled_success;
@@ -2805,6 +2810,7 @@ fn runNonInteractiveWithDeps(
                 try writeStderr(deps, "usage: fx teams\n");
                 return usage_failure;
             }
+            try writeVersionBanner(deps, .stdout);
             if (cfg.auth_mode == .host_managed) {
                 try writeHostManagedAuthResult(deps);
                 return .handled_success;
@@ -3024,9 +3030,7 @@ fn runNonInteractiveWithDeps(
         },
         .slack => |rest| {
             if (rest.len == 0) {
-                const help = try command_specs.renderTopLevelCommandHelp(alloc, cfg.command_catalog, .slack);
-                defer alloc.free(help);
-                try writeStdout(deps, help);
+                try writeCommandHelp(alloc, cfg.command_catalog, deps, .slack);
                 return .handled_success;
             }
             const opts = slack_install.parse(rest) catch |err| {
@@ -3504,12 +3508,7 @@ fn runNonInteractiveWithDeps(
             try writeConfigDiagnostics(alloc, deps, startup.config_diagnostics);
 
             const channel = opts.channel orelse startup.update_channel;
-            if (opts.format == .text and stdoutIsTerminal(deps)) {
-                const header = try output_contracts.oneOffHeaderMessageStyled(alloc, !terminal_env.colorDisabled());
-                defer alloc.free(header);
-                try writeStdout(deps, header);
-                try writeStdout(deps, "\n");
-            }
+            if (opts.format == .text) try writeVersionBanner(deps, .stdout);
             if (opts.channel) |selected| {
                 var outcome = config_runtime.setUserPreferences(alloc, .{ .update_channel = selected }) catch |err| {
                     if (opts.format == .json) {
@@ -3860,6 +3859,8 @@ fn runLoginCommand(alloc: Allocator, cfg: Config, deps: RunDeps, rest: []const [
         }
         return usage_failure;
     };
+    if (!builtin.is_test) try failIfLoginTerminalHungUp();
+    try writeVersionBanner(deps, .stdout);
     if (cfg.auth_mode == .host_managed) {
         try writeHostManagedAuthResult(deps);
         return .handled_success;
@@ -4359,8 +4360,155 @@ fn writeConfigDiagnostics(
 
 fn writeFormattedOutput(deps: RunDeps, text: []const u8, format: output_contracts.OutputFormat) !void {
     switch (format) {
-        .text => try writeStdout(deps, text),
+        .text => {
+            try writeVersionBanner(deps, .stdout);
+            try writeStdout(deps, text);
+        },
         .json => try writeJsonLine(deps, text),
+    }
+}
+
+const VersionBannerBuf = [output_contracts.one_off_header_bytes + 1]u8;
+
+fn formatVersionBanner(buf: *VersionBannerBuf, deps: RunDeps, destination: TopLevelHelpDestination) ![]const u8 {
+    const terminal = switch (destination) {
+        .stdout => stdoutIsTerminal(deps),
+        .stderr => deps.stderr_is_tty orelse (!builtin.is_test and stderrIsTerminal()),
+    };
+    if (!terminal) return "";
+    var line: std.Io.Writer = .fixed(buf);
+    try output_contracts.writeOneOffHeader(&line, !terminal_env.colorDisabled());
+    try line.writeByte('\n');
+    return line.buffered();
+}
+
+/// On a terminal, a command's text output starts with fx's build in gray, so a
+/// screenshot shows which fx wrote it. Piped, redirected, and `--json` output
+/// stays only the command's own.
+fn writeVersionBanner(deps: RunDeps, destination: TopLevelHelpDestination) !void {
+    var buf: VersionBannerBuf = undefined;
+    const banner = try formatVersionBanner(&buf, deps, destination);
+    if (banner.len == 0) return;
+    switch (destination) {
+        .stdout => try writeStdout(deps, banner),
+        .stderr => try writeStderr(deps, banner),
+    }
+}
+
+test "text output on a terminal starts with fx's build, and json or piped output does not" {
+    var header_buf: [output_contracts.one_off_header_bytes]u8 = undefined;
+    var header: std.Io.Writer = .fixed(&header_buf);
+    try output_contracts.writeOneOffHeader(&header, !terminal_env.colorDisabled());
+    const expected = try std.mem.concat(std.testing.allocator, u8, &.{ header.buffered(), "\nreport\n" });
+    defer std.testing.allocator.free(expected);
+
+    var capture = CaptureOutput.init(std.testing.allocator);
+    defer capture.deinit();
+    var deps = capture.deps();
+    deps.stdout_is_tty = true;
+    try writeFormattedOutput(deps, "report\n", .text);
+    try std.testing.expectEqualStrings(expected, capture.stdout.written());
+    try std.testing.expect(std.mem.find(u8, capture.stdout.written(), "𝒇x") != null);
+
+    var json_capture = CaptureOutput.init(std.testing.allocator);
+    defer json_capture.deinit();
+    var json_deps = json_capture.deps();
+    json_deps.stdout_is_tty = true;
+    try writeFormattedOutput(json_deps, "{}", .json);
+    try std.testing.expectEqualStrings("{}\n", json_capture.stdout.written());
+
+    var piped_capture = CaptureOutput.init(std.testing.allocator);
+    defer piped_capture.deinit();
+    var piped_deps = piped_capture.deps();
+    piped_deps.stdout_is_tty = false;
+    try writeFormattedOutput(piped_deps, "report\n", .text);
+    try std.testing.expectEqualStrings("report\n", piped_capture.stdout.written());
+}
+
+test "terminal version banner covers help, login, mcp, hook, and mod while skipping config get and json" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    var environ = std.process.Environ.Map.init(alloc);
+    defer environ.deinit();
+    try environ.put("HOME", home);
+    io_mod.setEnvironMap(&environ);
+    defer io_mod.resetEnvironForTest();
+
+    var cfg = testConfig();
+    cfg.auth_mode = .host_managed;
+
+    const Case = struct {
+        args: []const [:0]const u8,
+        stdout_tty: bool = true,
+        expect_banner: bool,
+        expect_result: RunResult = .handled_success,
+    };
+    const cases = [_]Case{
+        // Per-command help gets the banner on a TTY, never in a pipe.
+        .{ .args = &.{ "status", "--help" }, .expect_banner = true },
+        .{ .args = &.{ "status", "--help" }, .stdout_tty = false, .expect_banner = false },
+        .{ .args = &.{"slack"}, .expect_banner = true },
+        // `fx config get` emits a raw value (or nothing when unset), never a banner.
+        .{ .args = &.{ "config", "get", "permission_mode" }, .expect_banner = false },
+        .{ .args = &.{ "config", "get", "model", "--global" }, .expect_banner = false, .expect_result = .handled_failure },
+        .{ .args = &.{ "config", "list" }, .expect_banner = true },
+        // `fx login` / `fx logout` / `fx teams` get the banner on a TTY; usage errors do not.
+        .{ .args = &.{"login"}, .expect_banner = true },
+        .{ .args = &.{ "login", "nonsense" }, .expect_banner = false, .expect_result = usage_failure },
+        .{ .args = &.{"logout"}, .expect_banner = true },
+        .{ .args = &.{"teams"}, .expect_banner = true },
+        // `fx mcp` text/help get the banner on a TTY; `--json` and `mcp call` do not.
+        .{ .args = &.{ "mcp", "list" }, .expect_banner = true },
+        .{ .args = &.{ "mcp", "--help" }, .expect_banner = true },
+        .{ .args = &.{ "mcp", "list", "--json" }, .expect_banner = false },
+        .{ .args = &.{ "mcp", "call", "list", "demo" }, .expect_banner = false, .expect_result = .{ .handled_exit = 3 } },
+    };
+
+    for (cases) |case| {
+        var capture = CaptureOutput.init(alloc);
+        defer capture.deinit();
+        var deps = capture.deps();
+        deps.stdout_is_tty = case.stdout_tty;
+        const result = try runIfRequestedWithDeps(alloc, case.args, cfg, deps);
+        try std.testing.expectEqual(case.expect_result, result);
+        const expected_count: usize = if (case.expect_banner) 1 else 0;
+        try std.testing.expectEqual(expected_count, std.mem.count(u8, capture.stdout.written(), "𝒇x"));
+    }
+
+    // Unset `fx config get` must write zero bytes to stdout even on a TTY.
+    {
+        var capture = CaptureOutput.init(alloc);
+        defer capture.deinit();
+        var deps = capture.deps();
+        deps.stdout_is_tty = true;
+        const result = try runIfRequestedWithDeps(alloc, &.{ "config", "get", "model", "--global" }, cfg, deps);
+        try std.testing.expectEqual(RunResult.handled_failure, result);
+        try std.testing.expectEqualStrings("", capture.stdout.written());
+    }
+
+    // Dev-gated `fx hook` and `fx mod` follow the same text vs `--json` rule.
+    if (comptime experiment_build.included) {
+        const exp_cases = [_]Case{
+            .{ .args = &.{ "hook", "list" }, .expect_banner = true },
+            .{ .args = &.{ "hook", "list", "--json" }, .expect_banner = false },
+            .{ .args = &.{ "mod", "list" }, .expect_banner = true },
+            .{ .args = &.{ "mod", "help" }, .expect_banner = true },
+            .{ .args = &.{ "mod", "list", "--json" }, .expect_banner = false },
+        };
+        for (exp_cases) |case| {
+            var capture = CaptureOutput.init(alloc);
+            defer capture.deinit();
+            var deps = capture.deps();
+            deps.stdout_is_tty = true;
+            const result = try runIfRequestedWithDeps(alloc, case.args, cfg, deps);
+            try std.testing.expectEqual(case.expect_result, result);
+            const expected_count: usize = if (case.expect_banner) 1 else 0;
+            try std.testing.expectEqual(expected_count, std.mem.count(u8, capture.stdout.written(), "𝒇x"));
+        }
     }
 }
 
@@ -4598,7 +4746,11 @@ fn printHookRun(
             .agent_is_fx = agent_is_fx,
         }, rest);
     };
-    try writeStdout(deps, stdout_text.written());
+    if (stdout_text.written().len > 0) {
+        const show_banner = if (hook_verbs.parseHookArgs(rest)) |opts| !opts.json else |_| false;
+        if (show_banner) try writeVersionBanner(deps, .stdout);
+        try writeStdout(deps, stdout_text.written());
+    }
     try writeStderr(deps, stderr_text.written());
     return switch (code) {
         0 => .handled_success,
@@ -4741,7 +4893,10 @@ fn runModVerbs(alloc: Allocator, rest: []const [:0]const u8, deps: RunDeps) !Run
     // An error message after stdout hung up would show after the hang-up.
     err.quiet_after = &out;
     var hang_up: ModVerbsHangUp = .{ .err = &err, .deps = deps };
+    var banner_buf: VersionBannerBuf = undefined;
+    const banner = try formatVersionBanner(&banner_buf, deps, .stdout);
     const code = mod_verbs.run(.{
+        .banner = banner,
         .gpa = alloc,
         .out = &out.interface,
         .err = &err.interface,
@@ -4785,7 +4940,10 @@ fn runMcpVerbs(alloc: Allocator, rest: []const [:0]const u8, cfg: Config, deps: 
     defer hangup_watch.stop();
     var kept_transport = hangup_watch.signInTransport(cfg.gateway_provider.oauth_transport);
     var kept_hang_up: McpKeptSignOutHangUp = .quietAfterStdout(&err, &out, &hangup_watch);
+    var banner_buf: VersionBannerBuf = undefined;
+    const banner = try formatVersionBanner(&banner_buf, deps, .stdout);
     const code = mcp_verbs.run(.{
+        .banner = banner,
         .gpa = alloc,
         .out = &out.interface,
         .err = &err.interface,
@@ -6778,7 +6936,16 @@ fn runConfig(alloc: Allocator, cfg: Config, deps: RunDeps, opts: cli_config.Opti
     }
     const text = try snapshot.render(alloc, opts.format);
     defer alloc.free(text);
-    try writeFormattedOutput(deps, text, opts.format);
+    // `fx config get` emits a single value (or nothing when unset), so it never
+    // carries a banner even on a terminal.
+    if (opts.action == .get) {
+        switch (opts.format) {
+            .text => try writeStdout(deps, text),
+            .json => try writeJsonLine(deps, text),
+        }
+    } else {
+        try writeFormattedOutput(deps, text, opts.format);
+    }
     return if (opts.key != null and entries.len == 0) .handled_failure else .handled_success;
 }
 
@@ -6982,6 +7149,7 @@ fn writeDoctorAreaProblem(alloc: Allocator, cfg: Config, deps: RunDeps, problem:
     }
     const text = try usage_error.renderText(alloc);
     defer alloc.free(text);
+    try writeVersionBanner(deps, .stderr);
     try writeStderr(deps, text);
 }
 
@@ -7423,6 +7591,8 @@ fn appendMcpAreaChecks(
 fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) !RunResult {
     const workspace_root = try io_mod.realpathAlloc(alloc, ".");
     defer alloc.free(workspace_root);
+    const banner_written = opts.format == .text and stdoutIsTerminal(deps);
+    if (banner_written) try writeVersionBanner(deps, .stdout);
     const stderr_tty = !builtin.is_test and stderrIsTerminal();
     var progress: DoctorProgress = .{
         .deps = deps,
@@ -7546,7 +7716,7 @@ fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) 
         mcp_view.results = server_results.items;
     }
     output_snapshot.mcp = mcp_view;
-    try writeDoctorReport(alloc, deps, output_snapshot, opts.format);
+    try writeDoctorReportWithBanner(alloc, deps, output_snapshot, opts.format, banner_written);
     return if (failed) .handled_failure else .handled_success;
 }
 
@@ -7752,14 +7922,61 @@ test "DoctorProgress writes plain throttled lines without erase and cuts wide gl
 }
 
 fn writeDoctorReport(alloc: Allocator, deps: RunDeps, snapshot: output_contracts.DoctorSnapshot, format: output_contracts.OutputFormat) !void {
+    try writeDoctorReportWithBanner(alloc, deps, snapshot, format, false);
+}
+
+fn writeDoctorReportWithBanner(
+    alloc: Allocator,
+    deps: RunDeps,
+    snapshot: output_contracts.DoctorSnapshot,
+    format: output_contracts.OutputFormat,
+    already_bannered: bool,
+) !void {
     if (format == .json) return writeDoctorJsonLine(alloc, deps, snapshot);
-    const terminal = !builtin.is_test and terminal_env.stdoutIsTerminal();
-    const text = try snapshot.renderTextStyled(alloc, .{
+    const terminal = stdoutIsTerminal(deps);
+    // On a terminal the version banner above the report names fx's build, so
+    // the heading drops its own copy. A piped report keeps it.
+    var shown = snapshot;
+    if (terminal) shown.version = "";
+    const text = try shown.renderTextStyled(alloc, .{
         .color = terminal and !terminal_env.colorDisabled(),
         .columns = if (terminal) terminal_env.stdoutColumns() else null,
     });
     defer alloc.free(text);
-    try writeFormattedOutput(deps, text, format);
+    if (already_bannered) {
+        try writeStdout(deps, text);
+    } else {
+        try writeFormattedOutput(deps, text, format);
+    }
+}
+
+test "doctor names its version once: in the banner on a terminal, in the heading when piped" {
+    const snapshot: output_contracts.DoctorSnapshot = .{
+        .version = "0.0.16",
+        .workspace_root = "/tmp/fx",
+        .model = "alpha",
+        .auth = .{ .active_source = .ai_gateway_api_key },
+        .permission_mode = .ask,
+        .agent_step_limit = 24,
+        .checks = &.{},
+    };
+
+    var terminal_capture = CaptureOutput.init(std.testing.allocator);
+    defer terminal_capture.deinit();
+    var terminal_deps = terminal_capture.deps();
+    terminal_deps.stdout_is_tty = true;
+    try writeDoctorReport(std.testing.allocator, terminal_deps, snapshot, .text);
+    const shown = terminal_capture.stdout.written();
+    try std.testing.expect(std.mem.startsWith(u8, shown, if (terminal_env.colorDisabled()) "𝒇x v" else "\x1b[1m𝒇x\x1b[0m\x1b[38;5;243m v"));
+    try std.testing.expect(std.mem.find(u8, shown, "fx 0.0.16") == null);
+    try std.testing.expect(std.mem.find(u8, shown, "fx doctor") != null);
+
+    var piped_capture = CaptureOutput.init(std.testing.allocator);
+    defer piped_capture.deinit();
+    var piped_deps = piped_capture.deps();
+    piped_deps.stdout_is_tty = false;
+    try writeDoctorReport(std.testing.allocator, piped_deps, snapshot, .text);
+    try std.testing.expect(std.mem.startsWith(u8, piped_capture.stdout.written(), "fx doctor  fx 0.0.16\n\n"));
 }
 
 const UpgradeFlag = enum { channel, json };
