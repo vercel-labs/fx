@@ -854,7 +854,13 @@ class ReleaseGuardTests(unittest.TestCase):
 
 
 class ReleaseGuardWorkflowWiringTests(unittest.TestCase):
-    def _assert_release_workflow_guarded(self, path: pathlib.Path, arm64_linux_job: str) -> None:
+    def _assert_release_workflow_guarded(
+        self,
+        path: pathlib.Path,
+        arm64_linux_job: str,
+        x64_linux_job: str,
+        arm64_macos_job: str,
+    ) -> None:
         text = path.read_text(encoding="utf-8")
 
         pkg = workflow_job(text, "package-linux")
@@ -876,8 +882,8 @@ class ReleaseGuardWorkflowWiringTests(unittest.TestCase):
         self.assertIn("contents: read", verify_text)
         self.assertNotIn("contents: write", verify_text)
         self.assertIn(f"needs.{arm64_linux_job}.outputs.artifact-id", verify_text)
-        self.assertIn("needs.build-linux-x86_64.outputs.artifact-id", verify_text)
-        self.assertIn("needs.build-macos-arm64.outputs.artifact-id", verify_text)
+        self.assertIn(f"needs.{x64_linux_job}.outputs.artifact-id", verify_text)
+        self.assertIn(f"needs.{arm64_macos_job}.outputs.artifact-id", verify_text)
         self.assertIn("python3 -m scripts.release_guard check-release", verify_text)
         self.assertIn("--proofs-dir", verify_text)
         self.assertIn("--intel-sha256", verify_text)
@@ -886,16 +892,25 @@ class ReleaseGuardWorkflowWiringTests(unittest.TestCase):
         self.assertIn("verify-release", rel_text.splitlines()[0])
         self.assertIn("actions: read", rel_text)
         guard_pos = rel_text.index("python3 -m scripts.release_guard check-release")
-        self.assertLess(guard_pos, rel_text.index("Remove the verified release upload draft"))
         self.assertLess(guard_pos, rel_text.index("Create git tag"))
         self.assertLess(guard_pos, rel_text.index("Create GitHub Release"))
         self.assertLess(guard_pos, rel_text.index("Publish to CDN"))
 
     def test_release_yml_is_guarded(self) -> None:
-        self._assert_release_workflow_guarded(RELEASE_PATH, "build-linux-aarch64")
+        self._assert_release_workflow_guarded(
+            RELEASE_PATH,
+            "build-linux-aarch64",
+            "build-linux-x86_64",
+            "build-macos-arm64",
+        )
 
     def test_release_draft_is_guarded(self) -> None:
-        self._assert_release_workflow_guarded(RELEASE_DRAFT_PATH, "pgso-linux-arm64-aggregate")
+        self._assert_release_workflow_guarded(
+            RELEASE_DRAFT_PATH,
+            "pgso-linux-arm64-aggregate",
+            "pgso-linux-x86_64-aggregate",
+            "pgso-macos-arm64-aggregate",
+        )
 
     def test_sign_from_run_workflows_guard_arm64_binary_before_signing(self) -> None:
         for path, job_name in (

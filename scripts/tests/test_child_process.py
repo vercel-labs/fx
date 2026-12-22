@@ -378,12 +378,11 @@ class ChildProcessTests(Scratch):
             """
             import sys
             from scripts import child_process
-            from scripts.pgso.model import PgsoError
-            from scripts.pgso.runner import cancellation_guard
+            from scripts.pgso.runner import PipelineCancelled, cancellation_guard
             with cancellation_guard():
                 try:
                     child_process.run(["sh", "-c", sys.argv[1], "sh", sys.argv[2]], timeout_s=60)
-                except PgsoError as error:
+                except PipelineCancelled as error:
                     print(error)
             """,
             CHILD,
@@ -999,15 +998,14 @@ class SnapshotTests(Scratch):
         import pathlib, sys
         from scripts import child_process
         from scripts.pgso import repository_copy
-        from scripts.pgso.model import PgsoError
-        from scripts.pgso.runner import cancellation_guard
+        from scripts.pgso.runner import PipelineCancelled, cancellation_guard
         child_process.STOP_GRACE_SECONDS = float(sys.argv[2])
         child_process._step_hook = lambda step: step == "stopping" and print("stopping", flush=True)
         folder = pathlib.Path(sys.argv[1])
         try:
             with cancellation_guard():
                 repository_copy._extract(folder, "HEAD", folder / "tree")
-        except PgsoError as error:
+        except PipelineCancelled as error:
             print(error)
         """
     GITS = {
@@ -1033,6 +1031,8 @@ class SnapshotTests(Scratch):
                         output, _ = script.communicate(timeout=END_SECONDS)
                     except subprocess.TimeoutExpired:
                         self.fail(f"the snapshot still read after {END_SECONDS} s")
+                    self.assertEqual(0, script.returncode)
+                    self.assertNotIn("Traceback", output)
                     self.assertIn("pipeline cancelled by SIGINT", output)
                     self.assertLess(time.monotonic() - began, (grace if count == 1 else 0) + 3)
                     self.assertTrue(gone(pid), "git's group still runs")
