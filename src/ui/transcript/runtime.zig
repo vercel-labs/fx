@@ -8619,6 +8619,7 @@ pub const TranscriptRuntime = struct {
         }
         self.pending_session_scrollback_handoff = null;
         self.committed_frame_layout = render_engine.frame_layout.CommittedLayoutSnapshot.fromPaintPlan(plan);
+        self.footer_viewport.has_frame = false;
         self.cursor_row = 1;
         self.cursor_col = 1;
         debug_trace.logf("scroll", "session_scrollback_handoff rows={d} owned_top={d}", .{ pending.total_rows, scroll_plan.prior_owned_top });

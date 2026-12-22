@@ -4443,6 +4443,8 @@ const App = struct {
             self.auth.apiKeyEntryActive() or
             !self.shell.has_committed_frame or
             !self.shell.footer_viewport.has_frame or
+            self.shell.terminal_reset_pending or
+            self.shell.sessionScrollbackHandoffPending() or
             // After a frame a busy terminal cut, its cursor is not where the
             // footer says until the recovery commits, so a probe would see a
             // clear that never happened.
@@ -4486,6 +4488,13 @@ const App = struct {
             input_limits,
             max_prompt_history,
         );
+    }
+
+    fn handleTerminalInputByteWithReplay(self: *App, byte: u8, from_probe_replay: bool) !void {
+        const previous = self.terminal_input_runtime.cursor_probe_replay_active;
+        self.terminal_input_runtime.cursor_probe_replay_active = from_probe_replay;
+        defer self.terminal_input_runtime.cursor_probe_replay_active = previous;
+        try self.handleTerminalInputByte(byte);
     }
 
     /// Starts a non-blocking external-clear cursor check ahead of the key's
@@ -4547,8 +4556,9 @@ const App = struct {
             },
             .forward => |forwarded| {
                 for (forwarded.slice(), 0..) |fwd_byte, index| {
-                    self.beginNativeClearProbe(fwd_byte);
-                    try self.handleTerminalInputByte(fwd_byte);
+                    const is_replay = index < forwarded.held_prefix_len;
+                    if (!is_replay) self.beginNativeClearProbe(fwd_byte);
+                    try self.handleTerminalInputByteWithReplay(fwd_byte, is_replay);
                     if (self.should_exit) {
                         traceForwardedDropAfterExit("cursor probe", forwarded.slice().len - index - 1);
                         return;
@@ -5348,7 +5358,10 @@ const App = struct {
     }
 
     fn handleCursorDeferredInputByte(self: *App, byte: u8) !void {
-        try self.handleTerminalInputByte(byte);
+        // Every byte deferred by `terminal_cursor_probe` was previously held
+        // as a partial CPR candidate; mark replay provenance so raw bytes can
+        // never authorize a decision or auth surface (`RULES.md` R4.1).
+        try self.handleTerminalInputByteWithReplay(byte, true);
     }
 
     fn routeActivePasteTransportByte(self: *App, byte: u8) !bool {
@@ -5418,12 +5431,24 @@ const App = struct {
                     debug_trace.logf("resize", "cursor_measure_late_response_discarded", .{});
                 }
             },
-            .forward => |forwarded| try self.handleForwardedProbeInput(forwarded.slice()),
+            .forward => |forwarded| try self.handleForwardedProbeBatch(forwarded),
         }
     }
 
-    /// Handles the bytes a cursor probe forwards, and traces the rest once
-    /// one of them ends fx.
+    /// Handles the bytes a cursor probe forwards, preserving replay provenance
+    /// on held prefix bytes and tracing any remaining bytes once one ends fx.
+    fn handleForwardedProbeBatch(self: *App, forwarded: cursor_probe.ForwardBytes) !void {
+        const batch = forwarded.slice();
+        for (batch, 0..) |byte, index| {
+            try self.handleTerminalInputByteWithReplay(byte, index < forwarded.held_prefix_len);
+            if (self.should_exit) {
+                traceForwardedDropAfterExit("cursor probe", batch.len - index - 1);
+                return;
+            }
+        }
+    }
+
+    /// Handles a plain slice of forwarded probe bytes (used by unit tests).
     fn handleForwardedProbeInput(self: *App, batch: []const u8) !void {
         for (batch, 0..) |byte, index| {
             try self.handleTerminalInputByte(byte);
@@ -8450,6 +8475,238 @@ test "approval surface visible with split CPR reply consumes CPR without approvi
     for ("\x1b[?5522;2$y\x1b[?62;22c") |byte| try app.handleThemeMonitorByte(byte);
     try std.testing.expectEqual(@as(u64, 1), monitor.da1_received);
     try std.testing.expectEqual(@as(?u64, null), monitor.decision_fence_target);
+}
+
+test "split CPR after ESC at 60 120 and 300 ms while probe is outstanding never approves or answers" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var written_file = try tmp.dir.createFile(io, "written", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    for ([_]i64{ 60, 120, 300 }) |gap_ms| {
+        for ([_]enum { command_approval, file_approval, question }{ .command_approval, .file_approval, .question }) |surface| {
+            var app = nativeClearProbeExitTestApp(alloc, written_file);
+            defer app.deinit();
+            app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+            try app.shell.initBacking(alloc);
+            app.shell.has_committed_frame = true;
+            app.shell.footer_viewport.has_frame = true;
+            app.shell.footer_viewport.cursor = .{ .row = 1, .col = 3 };
+
+            // Start an outstanding pre-frame cursor probe before the decision surface renders.
+            try app.handleAfterLaunchCursorByte('a');
+            try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
+
+            switch (surface) {
+                .command_approval => try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{ .label = "shell.run rm -rf /tmp/test" })),
+                .file_approval => try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{ .label = "edit_file notes.txt" })),
+                .question => {
+                    const options = [_]types.QuestionOption{
+                        .{ .label = "Yes", .description = "" },
+                        .{ .label = "No", .description = "" },
+                    };
+                    const entries = [_]types.QuestionBatchEntry{
+                        .{ .question = "Proceed?", .options = &options },
+                    };
+                    try app.main_agent.question_prompt.syncFrom(alloc, &entries);
+                },
+            }
+
+            // CPR reply for row 1 split right after ESC (`0x1b` | `[1;1R\x1b[1;2R`) by `gap_ms`.
+            try app.handleAfterLaunchCursorByte(0x1b);
+            const probe = &app.terminal_input_runtime.terminal_cursor_probe;
+            const t0 = probe.deadline_ms - cursor_probe.native_clear_idle_timeout_ms;
+            _ = probe.poll(t0 + gap_ms);
+            while (probe.takeDeferredByte()) |deferred| {
+                std.debug.assert(probe.consumeDeferredInputDispatch());
+                try app.handleCursorDeferredInputByte(deferred);
+            }
+            // Also flush decoder past its 30 ms escape timeout as happens between reads.
+            if (app.terminal_input_runtime.terminal_action_decoder.flush(t0 + gap_ms + 40, input_escape_timeout_ms, false).event) |_| {}
+
+            for ("[1;1R\x1b[1;2R") |byte| try app.handleAfterLaunchCursorByte(byte);
+
+            // Must consume the CPR and NEVER approve or answer the decision prompt.
+            try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.active());
+            switch (surface) {
+                .command_approval, .file_approval => {
+                    try std.testing.expect(app.main_agent.approval_prompt.isActive());
+                },
+                .question => {
+                    try std.testing.expect(app.main_agent.question_prompt.isActive());
+                },
+            }
+        }
+    }
+}
+
+test "split CPR inside digits that times out never approves a visible approval prompt" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var written_file = try tmp.dir.createFile(io, "written", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var trace_log = try ExitDropTrace.start(alloc, "input");
+    defer trace_log.deinit(alloc);
+
+    var app = nativeClearProbeExitTestApp(alloc, written_file);
+    defer app.deinit();
+    app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    app.shell.has_committed_frame = true;
+    app.shell.footer_viewport.has_frame = true;
+    app.shell.footer_viewport.cursor = .{ .row = 1, .col = 3 };
+
+    try app.handleAfterLaunchCursorByte('a');
+    try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{ .label = "shell.run echo hi" }));
+    app.shell.render_requests.request(.modal);
+    try flushFrameForTest(&app);
+
+    // Partial CPR `ESC[1` arrives, then stalls past the 400 ms probe timeout.
+    for ("\x1b[1") |byte| try app.handleAfterLaunchCursorByte(byte);
+    const probe = &app.terminal_input_runtime.terminal_cursor_probe;
+    const deadline = probe.deadline_ms;
+    try std.testing.expectEqual(cursor_probe.PollResult.probe_timed_out, probe.poll(deadline));
+    app.terminal_input_runtime.native_clear_probe.disable(true);
+    while (probe.takeDeferredByte()) |deferred| {
+        std.debug.assert(probe.consumeDeferredInputDispatch());
+        try app.handleCursorDeferredInputByte(deferred);
+    }
+    // Decoder expires the partial CSI; then the late orphaned tail `;1R` arrives.
+    _ = app.terminal_input_runtime.terminal_action_decoder.flush(deadline + 40, input_escape_timeout_ms, false);
+    for (";1R") |byte| try app.handleAfterLaunchCursorByte(byte);
+
+    // Neither the released fragment nor the orphaned `;1R` tail may grant approval,
+    // and the replayed tail bytes are dropped with a decision-prompt trace.
+    try std.testing.expect(app.main_agent.approval_prompt.isActive());
+    const trace = try trace_log.read(alloc);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "dropped replayed control-string byte surface=decision_prompt") != null);
+}
+
+test "real Esc during an outstanding probe cancels approval once and works on model menu and active stream" {
+    const InputAppRuntime = App.InputAppRuntime;
+    const input_limits = App.input_limits;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var written_file = try tmp.dir.createFile(io, "written", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    const idle_stdin = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (idle_stdin) |fd| {
+        _ = std.c.close(fd);
+    };
+
+    // 1. Approval visible + outstanding probe -> user presses real Esc ->
+    //    CPR reply releases Esc in ~1 RTT -> routeQuietTerminalAction cancels approval ONCE.
+    {
+        var trace_log = try ExitDropTrace.start(alloc, "input");
+        defer trace_log.deinit(alloc);
+
+        var app = nativeClearProbeExitTestApp(alloc, written_file);
+        defer app.deinit();
+        app.terminal.stdin_fd = idle_stdin[0];
+        app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+        try app.shell.initBacking(alloc);
+        app.shell.has_committed_frame = true;
+        app.shell.footer_viewport.has_frame = true;
+        app.shell.footer_viewport.cursor = .{ .row = 14, .col = 3 };
+
+        app.main_agent.stream.active = true;
+        try app.handleAfterLaunchCursorByte('a');
+        try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{ .label = "shell.run npm test" }));
+        try app.handleAfterLaunchCursorByte(0x1b);
+        // Terminal replies to the probe, releasing the user's real Esc immediately.
+        for ("\x1b[14;1R\x1b[14;2R") |byte| try app.handleAfterLaunchCursorByte(byte);
+        try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.active());
+        try InputAppRuntime.routeQuietTerminalAction(
+            &app,
+            io_mod.milliTimestamp() + input_escape_timeout_ms + 5,
+            input_escape_timeout_ms,
+            input_limits,
+            max_prompt_history,
+        );
+        try std.testing.expect(!app.main_agent.approval_prompt.isActive());
+        const trace = try trace_log.read(alloc);
+        defer alloc.free(trace);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "cancel approval operation"));
+    }
+
+    // 2. `/model` inline picker open + outstanding probe -> real Esc + CPR reply dismisses picker.
+    {
+        var app = nativeClearProbeExitTestApp(alloc, written_file);
+        defer app.deinit();
+        app.terminal.stdin_fd = idle_stdin[0];
+        app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+        try app.shell.initBacking(alloc);
+        app.shell.has_committed_frame = true;
+        app.shell.footer_viewport.has_frame = true;
+        app.shell.footer_viewport.cursor = .{ .row = 14, .col = 3 };
+
+        try app.input_runtime.edit_state.setText(alloc, "/model ");
+        try app.handleAfterLaunchCursorByte('g');
+        try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
+        try app.handleAfterLaunchCursorByte(0x1b);
+        for ("\x1b[14;1R\x1b[14;2R") |byte| try app.handleAfterLaunchCursorByte(byte);
+        try InputAppRuntime.routeQuietTerminalAction(
+            &app,
+            io_mod.milliTimestamp() + input_escape_timeout_ms + 5,
+            input_escape_timeout_ms,
+            input_limits,
+            max_prompt_history,
+        );
+        errdefer std.debug.print("subcase 2: dismissed={}\n", .{app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state)});
+        try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
+    }
+
+    // 3. Active stream + outstanding probe -> real Esc + CPR reply arms stream interrupt.
+    {
+        var app = nativeClearProbeExitTestApp(alloc, written_file);
+        defer app.deinit();
+        app.terminal.stdin_fd = idle_stdin[0];
+        app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+        try app.shell.initBacking(alloc);
+        app.shell.has_committed_frame = true;
+        app.shell.footer_viewport.has_frame = true;
+        app.shell.footer_viewport.cursor = .{ .row = 14, .col = 3 };
+
+        app.main_agent.stream.active = true;
+        try app.handleAfterLaunchCursorByte('a');
+        try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
+        try app.handleAfterLaunchCursorByte(0x1b);
+        for ("\x1b[14;1R\x1b[14;2R") |byte| try app.handleAfterLaunchCursorByte(byte);
+        try InputAppRuntime.routeQuietTerminalAction(
+            &app,
+            io_mod.milliTimestamp() + input_escape_timeout_ms + 5,
+            input_escape_timeout_ms,
+            input_limits,
+            max_prompt_history,
+        );
+        errdefer std.debug.print("subcase 3: armed={?}\n", .{app.input_runtime.gestures.escape_interrupt_armed_ms});
+        try std.testing.expect(app.input_runtime.gestures.escape_interrupt_armed_ms != null);
+    }
 }
 
 test "active native turn cancels before resize-deferred session handoff" {

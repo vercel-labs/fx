@@ -651,6 +651,10 @@ pub const Runtime = struct {
     deferred_session_input_index: usize = 0,
     deferred_session_completed_end: usize = 0,
     native_clear_probe: native_clear_probe_runtime.Runtime = .{},
+    /// Set while dispatching held bytes released by `terminal_cursor_probe`
+    /// so any resulting raw byte carries `from_control_string_replay = true`
+    /// and cannot authorize a decision or auth surface (`RULES.md` R4.1).
+    cursor_probe_replay_active: bool = false,
     terminal_action_decoder: terminal_action_decoder.Decoder = .{},
     /// One-shot flag set when a quiet escape timeout flushes a user action
     /// inside `collect_facts`, so `loopPollTimeoutMs` paints the resulting
@@ -797,7 +801,16 @@ pub const Runtime = struct {
         context: input_action.TerminalDecodeContext,
     ) input_action.TerminalInputIngress {
         if (context.paste_active) return terminal_action_decoder.pasteByteIngress(byte);
-        return withTerminalInputEnrichment(self.terminal_action_decoder.feed(byte, context), context);
+        var ingress = self.terminal_action_decoder.feed(byte, context);
+        if (self.cursor_probe_replay_active) {
+            if (ingress.event) |*event| {
+                switch (event.*) {
+                    .raw => |*raw| raw.from_control_string_replay = true,
+                    .action, .paste_byte => {},
+                }
+            }
+        }
+        return withTerminalInputEnrichment(ingress, context);
     }
 
     /// Decodes a byte that core replays after routing a `remapped_byte`. It takes

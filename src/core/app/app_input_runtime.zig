@@ -19828,9 +19828,9 @@ test "app_input_runtime preserves wire order for typed text followed by a fragme
     try std.testing.expectEqualStrings("a", launch.heldBytes());
     try std.testing.expect(launch.hasPendingCandidate());
 
-    // Advance past the candidate idle window so the probe flushes `\x1b[20`.
+    // Advance past the multi-byte CPR candidate idle window so the probe flushes `\x1b[20`.
     _ = launch.pollEventLoop(1_005);
-    _ = launch.pollEventLoop(1_100);
+    _ = launch.pollEventLoop(1_005 + cursor_probe.native_clear_idle_timeout_ms);
 
     // Drain every deferred byte through `takeDeferredTerminalInputByte`, then
     // feed the rest of the bracketed paste containing a carriage return.

@@ -29,13 +29,13 @@ pub const response_idle_timeout_ms: i64 = 100;
 /// so they wait 400 ms of silence to keep external-clear detection alive across
 /// 120-300 ms SSH links and split CPR reads without leaking fragments.
 pub const native_clear_idle_timeout_ms: i64 = 400;
-/// A lone 0x1b byte (not yet `ESC [`) flushes quickly as a standalone Esc key
-/// without cancelling an outstanding probe.
-const lone_escape_idle_timeout_ms: i64 = 50;
 
 pub const ForwardBytes = struct {
     storage: [max_forward_bytes]u8 = undefined,
     len: u8 = 0,
+    /// Leading bytes in `storage[0..len]` that were held as a partial CPR
+    /// candidate or orphaned late CPR tail before release (`RULES.md` R4.1).
+    held_prefix_len: u8 = 0,
 
     pub fn slice(self: *const ForwardBytes) []const u8 {
         return self.storage[0..self.len];
@@ -74,10 +74,12 @@ pub const Parser = struct {
     protocol: Protocol = .private,
     deadline_ms: i64 = 0,
     idle_timeout_ms: i64 = response_idle_timeout_ms,
-    last_input_ms: i64 = 0,
-    lone_escape_deadline_ms: i64 = 0,
     waiting_count: u8 = 0,
     discarding_count: u8 = 0,
+    /// Set when a probe timed out while holding a partial candidate so trailing
+    /// CPR-tail bytes arriving during `.discarding_late` carry replay provenance
+    /// and can never authorize a decision or auth surface (`RULES.md` R4.1).
+    abandoned_csi_tail: bool = false,
     candidate: [max_candidate_bytes]u8 = undefined,
     candidate_len: u8 = 0,
     pending_response: [max_response_bytes]u8 = undefined,
@@ -94,10 +96,9 @@ pub const Parser = struct {
         self.protocol = protocol;
         self.deadline_ms = deadline_ms;
         self.idle_timeout_ms = response_idle_timeout_ms;
-        self.last_input_ms = 0;
-        self.lone_escape_deadline_ms = 0;
         self.waiting_count = 1;
         self.discarding_count = 0;
+        self.abandoned_csi_tail = false;
         self.candidate_len = 0;
         self.pending_response_len = 0;
         self.pending_position = null;
@@ -135,10 +136,9 @@ pub const Parser = struct {
         self.mode = .idle;
         self.deadline_ms = 0;
         self.idle_timeout_ms = response_idle_timeout_ms;
-        self.last_input_ms = 0;
-        self.lone_escape_deadline_ms = 0;
         self.waiting_count = 0;
         self.discarding_count = 0;
+        self.abandoned_csi_tail = false;
     }
 
     /// Moves any held candidate bytes into the deferred queue without leaving
@@ -167,7 +167,6 @@ pub const Parser = struct {
     }
 
     pub fn noteInputActivity(self: *Parser, now_ms: i64) void {
-        self.last_input_ms = now_ms;
         switch (self.mode) {
             .waiting, .discarding_late => {
                 self.deadline_ms = addMillis(now_ms, self.idle_timeout_ms);
@@ -190,7 +189,6 @@ pub const Parser = struct {
         };
 
         self.deadline_ms = 0;
-        self.lone_escape_deadline_ms = 0;
         return interrupted_measurement;
     }
 
@@ -210,15 +208,9 @@ pub const Parser = struct {
         return resumed_measurement;
     }
 
-    /// Whether `poll` acts at `now_ms`: a lone Escape candidate, a probe, or
-    /// its late window has reached its deadline.
+    /// Whether `poll` acts at `now_ms`: a probe or its late window has
+    /// reached its deadline.
     pub fn due(self: *const Parser, now_ms: i64) bool {
-        if (self.mode == .waiting and
-            self.lone_escape_deadline_ms != 0 and
-            now_ms >= self.lone_escape_deadline_ms)
-        {
-            return true;
-        }
         return switch (self.mode) {
             .idle, .waiting_for_paste_end, .discarding_late_for_paste_end => false,
             .waiting, .discarding_late => now_ms >= self.deadline_ms,
@@ -228,21 +220,11 @@ pub const Parser = struct {
     pub fn poll(self: *Parser, now_ms: i64) PollResult {
         if (!self.due(now_ms)) return .none;
 
-        if (self.mode == .waiting and
-            now_ms < self.deadline_ms and
-            self.lone_escape_deadline_ms != 0 and
-            now_ms >= self.lone_escape_deadline_ms)
-        {
-            self.deferProbeBytes();
-            self.lone_escape_deadline_ms = 0;
-            return .none;
-        }
-
         return switch (self.mode) {
             .idle, .waiting_for_paste_end, .discarding_late_for_paste_end => unreachable,
             .waiting => blk: {
+                self.abandoned_csi_tail = self.candidate_len > 0 or self.pending_response_len > 0;
                 self.deferProbeBytes();
-                self.lone_escape_deadline_ms = 0;
                 self.discarding_count = self.waiting_count;
                 self.waiting_count = 0;
                 self.mode = .discarding_late;
@@ -251,7 +233,7 @@ pub const Parser = struct {
             },
             .discarding_late => blk: {
                 self.deferProbeBytes();
-                self.lone_escape_deadline_ms = 0;
+                self.abandoned_csi_tail = false;
                 self.discarding_count = 0;
                 self.mode = .idle;
                 self.deadline_ms = 0;
@@ -263,8 +245,8 @@ pub const Parser = struct {
 
     pub fn expire(self: *Parser, now_ms: i64) bool {
         if (self.mode != .waiting) return false;
+        self.abandoned_csi_tail = self.candidate_len > 0 or self.pending_response_len > 0;
         self.deferProbeBytes();
-        self.lone_escape_deadline_ms = 0;
         self.discarding_count = self.waiting_count;
         self.waiting_count = 0;
         self.mode = .discarding_late;
@@ -272,22 +254,31 @@ pub const Parser = struct {
         return true;
     }
 
+    fn isCprTailByte(byte: u8) bool {
+        return byte == '[' or byte == '?' or byte == ';' or byte == 'R' or (byte >= '0' and byte <= '9');
+    }
+
     pub fn feed(self: *Parser, byte: u8) FeedResult {
         if (!self.interceptsInput()) return forwardByte(byte);
-        const result = switch (self.protocol) {
+        if (self.mode == .discarding_late and
+            self.abandoned_csi_tail and
+            self.candidate_len == 0 and
+            self.pending_response_len == 0)
+        {
+            if (isCprTailByte(byte)) {
+                if (byte == 'R') self.abandoned_csi_tail = false;
+                var forwarded = ForwardBytes{};
+                forwarded.storage[0] = byte;
+                forwarded.len = 1;
+                forwarded.held_prefix_len = 1;
+                return .{ .forward = forwarded };
+            }
+            if (byte != 0x1b) self.abandoned_csi_tail = false;
+        }
+        return switch (self.protocol) {
             .private => self.feedPrivate(byte),
             .ansi_tagged => self.feedAnsiTagged(byte),
         };
-        if (self.mode == .waiting and
-            self.last_input_ms != 0 and
-            self.candidate_len == 1 and
-            self.pending_response_len == 0)
-        {
-            self.lone_escape_deadline_ms = addMillis(self.last_input_ms, lone_escape_idle_timeout_ms);
-        } else {
-            self.lone_escape_deadline_ms = 0;
-        }
-        return result;
     }
 
     pub fn takeDeferredByte(self: *Parser) ?u8 {
@@ -364,6 +355,7 @@ pub const Parser = struct {
                 forwarded.len += self.candidate_len;
                 self.candidate_len = 0;
             }
+            forwarded.held_prefix_len = forwarded.len;
             return .{ .forward = forwarded };
         }
 
@@ -408,10 +400,12 @@ pub const Parser = struct {
 
     fn forwardInvalidCandidate(self: *Parser, protocol: Protocol) FeedResult {
         const bytes = self.candidate[0..self.candidate_len];
+        const prior_held_candidate_len: u8 = self.candidate_len - 1;
         const suffix_start = prefixSuffixStart(bytes, protocol);
         const forward_len = suffix_start orelse bytes.len;
 
         var forwarded = ForwardBytes{};
+        const prior_pending_len = self.pending_response_len;
         if (self.pending_response_len > 0) {
             @memcpy(
                 forwarded.storage[0..self.pending_response_len],
@@ -426,6 +420,11 @@ pub const Parser = struct {
             bytes[0..forward_len],
         );
         forwarded.len += @intCast(forward_len);
+        // Every byte that was previously held (pending first-half reply or
+        // earlier candidate bytes) carries replay provenance; a single fresh
+        // non-ESC pass-through byte (`prior_pending_len == 0` and
+        // `prior_held_candidate_len == 0`) does not.
+        forwarded.held_prefix_len = prior_pending_len + @min(prior_held_candidate_len, @as(u8, @intCast(forward_len)));
 
         if (suffix_start) |start| {
             const retained_len = bytes.len - start;
@@ -457,6 +456,7 @@ pub const Parser = struct {
             self.candidate[0..self.candidate_len],
         );
         forwarded.len += self.candidate_len;
+        forwarded.held_prefix_len = forwarded.len;
         forwarded.storage[forwarded.len] = byte;
         forwarded.len += 1;
         self.candidate_len = 0;
@@ -1029,30 +1029,21 @@ test "pipelined cursor probes match replies in FIFO order and discard all late r
     try std.testing.expect(!probe.interceptsInput());
 }
 
-test "native clear probe holds split CPR fragments up to 400 ms while flushing lone Esc quickly" {
+test "native clear probe holds lone Esc and split CPR fragments for full 400 ms window and marks released fragments" {
     var probe = Parser{};
     try probe.beginOrQueueWithTimeout(.ansi_tagged, 1_000, native_clear_idle_timeout_ms);
 
-    // 1. A real standalone Esc key flushes after lone_escape_idle_timeout_ms (50 ms)
-    // without expiring the 400 ms probe.
+    // 1. A lone 0x1b stays owned by the probe across 60/120/300 ms gaps so a
+    //    split `ESC | [1;1R` reply can never be split into a raw digit.
     probe.noteInputActivity(1_010);
     try std.testing.expect(probe.feed(0x1b) == .pending);
-    try std.testing.expectEqual(PollResult.none, probe.poll(1_010 + lone_escape_idle_timeout_ms - 1));
-    try std.testing.expectEqual(@as(?u8, null), probe.takeDeferredByte());
-    try std.testing.expectEqual(PollResult.none, probe.poll(1_010 + lone_escape_idle_timeout_ms));
-    try std.testing.expectEqual(@as(?u8, 0x1b), probe.takeDeferredByte());
-    try std.testing.expect(probe.consumeDeferredInputDispatch());
-    try std.testing.expect(probe.interceptsInput());
-
-    // 2. A multi-byte partial CPR (`ESC[14;`) stays held across a 200 ms gap and
-    // completes cleanly when `1R` arrives.
+    for ([_]i64{ 60, 120, 300 }) |gap_ms| {
+        try std.testing.expectEqual(PollResult.none, probe.poll(1_010 + gap_ms));
+        try std.testing.expectEqual(@as(?u8, null), probe.takeDeferredByte());
+    }
     var pos: ?Position = null;
-    probe.noteInputActivity(1_070);
-    for ("\x1b[14;") |byte| try std.testing.expect(probe.feed(byte) == .pending);
-    try std.testing.expectEqual(PollResult.none, probe.poll(1_270));
-    try std.testing.expectEqual(@as(?u8, null), probe.takeDeferredByte());
-    probe.noteInputActivity(1_270);
-    for ("1R\x1b[14;2R") |byte| {
+    probe.noteInputActivity(1_310);
+    for ("[14;1R\x1b[14;2R") |byte| {
         switch (probe.feed(byte)) {
             .pending => {},
             .position => |p| pos = p,
@@ -1062,16 +1053,45 @@ test "native clear probe holds split CPR fragments up to 400 ms while flushing l
     try std.testing.expectEqual(Position{ .row = 14, .col = 1 }, pos.?);
     try std.testing.expect(!probe.interceptsInput());
 
-    // 3. An unanswered probe with a held fragment releases it in original order at 400 ms.
+    // 2. A real Esc pressed while a probe is waiting is released as soon as a
+    //    non-`[` byte (including the CPR reply's own leading ESC) arrives.
     try probe.beginOrQueueWithTimeout(.ansi_tagged, 2_000, native_clear_idle_timeout_ms);
-    probe.noteInputActivity(2_010);
+    try std.testing.expect(probe.feed(0x1b) == .pending);
+    const esc_fwd = switch (probe.feed(0x1b)) {
+        .forward => |fwd| fwd,
+        else => return error.TestUnexpectedFeedResult,
+    };
+    try std.testing.expectEqualStrings("\x1b", esc_fwd.slice());
+    try std.testing.expectEqual(@as(u8, 1), esc_fwd.held_prefix_len);
+    var pos2: ?Position = null;
+    for ("[14;1R\x1b[14;2R") |byte| {
+        switch (probe.feed(byte)) {
+            .pending => {},
+            .position => |p| pos2 = p,
+            else => return error.TestUnexpectedFeedResult,
+        }
+    }
+    try std.testing.expectEqual(Position{ .row = 14, .col = 1 }, pos2.?);
+
+    // 3. An unanswered probe with a held fragment releases it in original order
+    //    at 400 ms and marks any late orphaned CPR tail bytes with replay provenance.
+    try probe.beginOrQueueWithTimeout(.ansi_tagged, 3_000, native_clear_idle_timeout_ms);
+    probe.noteInputActivity(3_010);
     for ("\x1b[14;") |byte| try std.testing.expect(probe.feed(byte) == .pending);
-    try std.testing.expectEqual(PollResult.none, probe.poll(2_409));
-    try std.testing.expectEqual(PollResult.probe_timed_out, probe.poll(2_410));
+    try std.testing.expectEqual(PollResult.none, probe.poll(3_409));
+    try std.testing.expectEqual(PollResult.probe_timed_out, probe.poll(3_410));
     var released: [5]u8 = undefined;
     for (&released) |*slot| {
         slot.* = probe.takeDeferredByte().?;
         try std.testing.expect(probe.consumeDeferredInputDispatch());
     }
     try std.testing.expectEqualStrings("\x1b[14;", &released);
+    for ("1R") |tail_byte| {
+        const tail_fwd = switch (probe.feed(tail_byte)) {
+            .forward => |fwd| fwd,
+            else => return error.TestUnexpectedFeedResult,
+        };
+        try std.testing.expectEqual(@as(u8, 1), tail_fwd.len);
+        try std.testing.expectEqual(@as(u8, 1), tail_fwd.held_prefix_len);
+    }
 }
