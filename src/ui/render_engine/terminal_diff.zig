@@ -779,10 +779,15 @@ fn flushProvisionalRelativeFrame(
     const frame_owed_tail = switch (sink_result) {
         .complete => false,
         .partial => |partial| owed_tail: {
+            const sink_accepted = try acceptedBytesForSinkResult(wire_frame_bytes, sink_result);
             if (partial.err == error.WouldBlock) {
                 if (input.sink.owe_frame_bytes) |owe_frame| {
-                    const sink_accepted = try acceptedBytesForSinkResult(wire_frame_bytes, sink_result);
                     if (sink_accepted == 0) {
+                        debug_trace.logf(
+                            "frame_commit",
+                            "wire_frame bytes={d} accepted_bytes=0 applied_scroll_rows=0 cleanup={s} err=WouldBlock reset=none",
+                            .{ wire_frame_bytes.len, @tagName(CleanupState.none) },
+                        );
                         return retry_result(
                             .terminal_partial_write,
                             input.surface.plan,
@@ -798,10 +803,32 @@ fn flushProvisionalRelativeFrame(
                     }
                     if (sink_accepted == wire_frame_bytes.len) break :owed_tail false;
                     if (owe_frame(input.sink.ctx, alloc, wire_frame_bytes[sink_accepted..])) {
+                        if (input.sink.hold_screen) |hold| hold(input.sink.ctx, input.previous, target.cols, target.rows, wire_frame_bytes, sink_accepted);
+                        debug_trace.logf(
+                            "frame_commit",
+                            "wire_frame bytes={d} accepted_bytes={d} applied_scroll_rows={d} cleanup={s} err=WouldBlock owed_bytes={d} reset=none",
+                            .{
+                                wire_frame_bytes.len,
+                                sink_accepted,
+                                terminal_scroll_rows,
+                                @tagName(CleanupState.none),
+                                wire_frame_bytes.len - sink_accepted,
+                            },
+                        );
                         break :owed_tail true;
                     }
+                    debug_trace.logf(
+                        "frame_commit",
+                        "owed frame tail refused bytes={d} accepted_bytes={d}: falling back to cut recovery",
+                        .{ wire_frame_bytes.len, sink_accepted },
+                    );
                 }
             }
+            debug_trace.logf(
+                "frame_commit",
+                "wire_frame bytes={d} accepted_bytes={d} applied_scroll_rows=0 cleanup={s} err={s} reset=none",
+                .{ wire_frame_bytes.len, sink_accepted, @tagName(CleanupState.none), @errorName(partial.err) },
+            );
             return retry_result(
                 .terminal_partial_write,
                 input.surface.plan,
@@ -816,7 +843,6 @@ fn flushProvisionalRelativeFrame(
             );
         },
     };
-    _ = frame_owed_tail;
 
     var next_shadow = try cloneAuthoritativeShadow(alloc, &target, target.cols, target.rows);
     errdefer next_shadow.deinit();
@@ -835,8 +861,20 @@ fn flushProvisionalRelativeFrame(
         state.force_full_repaint = false;
     }
 
+    if (!frame_owed_tail) {
+        debug_trace.logf(
+            "frame_commit",
+            "wire_frame bytes={d} accepted_bytes={d} applied_scroll_rows={d} cleanup={s} reset=none",
+            .{ wire_frame_bytes.len, wire_frame_bytes.len, terminal_scroll_rows, @tagName(CleanupState.none) },
+        );
+    }
+
+    const reported_bytes = if (frame_owed_tail) switch (sink_result) {
+        .partial => |partial| partial.accepted_bytes,
+        .complete => wire_frame_bytes.len,
+    } else wire_frame_bytes.len;
     return committed_result(
-        wire_frame_bytes.len,
+        reported_bytes,
         @as(usize, new_band_rows) * target.cols,
         true,
         input.scroll_plan.commit(terminal_scroll_rows),
@@ -7753,4 +7791,60 @@ test "provisional relative frame diffs unchanged rows on animation ticks" {
     try std.testing.expect(std.mem.find(u8, sink3.bytes.items, "fx welcome line") == null);
     try std.testing.expect(std.mem.find(u8, sink3.bytes.items, "auto · model") == null);
     try std.testing.expect(sink3.bytes.items.len < sink1.bytes.items.len / 2);
+}
+
+test "provisional relative frame traces WouldBlock and owed tail on busy terminal" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(tmp_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+
+    const cases = [_]struct { take: usize, owes: bool, want: []const u8 }{
+        .{ .take = 5, .owes = true, .want = "err=WouldBlock owed_bytes=" },
+        .{ .take = 0, .owes = true, .want = "accepted_bytes=0 applied_scroll_rows=0 cleanup=none err=WouldBlock" },
+        .{ .take = 5, .owes = false, .want = "err=WouldBlock" },
+    };
+    for (cases, 0..) |case, idx| {
+        var name_buf: [32]u8 = undefined;
+        const name = try std.mem.print(&name_buf, "prov-wouldblock-{d}.log", .{idx});
+        const trace_file = try std.Io.Dir.path.join(alloc, &.{ tmp_path, name });
+        defer alloc.free(trace_file);
+        try debug_trace.configureForTestWithScopes(alloc, trace_file, "frame_commit");
+
+        var shadow = try vt_emulator.Grid.init(alloc, 80, 14);
+        defer shadow.deinit();
+        const plan = cutTestPlan(80, 14, true);
+        var surface = try frame_surface.FrameSurface.initFromShadow(alloc, plan, shadow);
+        defer surface.deinit();
+        _ = try surface.writeAnsiBand(1, 1, "fx welcome line", .transcript, .same_owner);
+        surface.cursor_target = .{ .row = 3, .col = 1, .visible = true };
+
+        var sink: OwingSink = .{ .take = case.take, .owes = case.owes };
+        var metrics: Metrics = .{};
+        var provisional: ?ProvisionalRelativeState = .{};
+        const result = try flushFrame(.{
+            .previous = &shadow,
+            .surface = &surface,
+            .repaint_window = paint_plan.FrameRepaintWindow.fromPlan(plan, .{ .include_transcript = true }),
+            .synchronized_update = true,
+            .scroll_plan = frame_scroll_plan.FrameScrollPlan.none(14, 1),
+            .sink = sink.frameSink(),
+            .metrics = &metrics,
+            .provisional_launch = &provisional,
+        });
+        if (case.take > 0 and case.owes) {
+            try std.testing.expect(result.is_committed());
+            try std.testing.expectEqual(case.take, result.bytes_written);
+        } else {
+            try std.testing.expectEqual(ShadowCommitState.terminal_partial_write, result.shadow_state);
+        }
+
+        debug_trace.resetForTest();
+        const trace_bytes = try tmp.dir.readFileAlloc(io_mod.getIo(), name, alloc, .limited(64 * 1024));
+        defer alloc.free(trace_bytes);
+        try std.testing.expect(std.mem.find(u8, trace_bytes, case.want) != null);
+    }
 }
