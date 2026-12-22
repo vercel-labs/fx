@@ -10,7 +10,7 @@ import re
 import tempfile
 import unittest
 
-from scripts import select_checks
+from scripts import select_checks, zig_text
 
 OWN = {
     "e2e:resume.test.ts": {"tests/e2e/resume.test.ts", "tests/e2e/tmux-helpers.ts"},
@@ -459,7 +459,7 @@ def _strip_zig_comments_and_strings(text: str) -> str:
     """Return Zig source with line comments, string literals, and multiline
     string lines replaced by empty quotes so code-marker scans ignore prose."""
     lines: list[str] = []
-    for line in text.splitlines():
+    for line in zig_text.lines(text):
         if line.lstrip().startswith("\\\\"):
             lines.append("")
             continue
@@ -538,7 +538,7 @@ class MacosCoverageSelfCheckTests(unittest.TestCase):
         hits: dict[str, list[str]] = {}
         for path in sorted(src_root.rglob("*.zig")):
             rel = path.relative_to(select_checks.REPO_ROOT).as_posix()
-            text = path.read_text(encoding="utf-8", errors="replace")
+            text = zig_text.read(path)
             code = _strip_zig_comments_and_strings(text)
             matched = [name for name, pat in self.CODE_MARKERS.items() if pat.search(code)]
             matched.extend(name for name, pat in self.TEXT_MARKERS.items() if pat.search(text))
