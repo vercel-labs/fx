@@ -2917,7 +2917,6 @@ pub fn Runtime(comptime App: type) type {
                 .ctx = @ptrCast(app),
                 .collect_facts = App.loopCollectFacts,
                 .next_collected_byte = App.loopNextCollectedByte,
-                .begin_input_delivery = if (comptime @hasDecl(App, "loopBeginInputDelivery")) App.loopBeginInputDelivery else null,
                 .handle_byte = loopHandleInputByte,
                 .settle_delivery_epoch = App.loopSettleInputDeliveryEpoch,
                 .commit_frame = App.loopCommitFrame,

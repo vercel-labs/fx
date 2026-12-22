@@ -10,9 +10,6 @@ pub const EventLoopCallbacks = struct {
     ctx: *anyopaque,
     collect_facts: *const fn (*anyopaque) anyerror!void,
     next_collected_byte: *const fn (*anyopaque) ?u8,
-    /// Optional hook invoked once per terminal `read(2)` with the raw slice
-    /// before its bytes are dispatched to `handle_byte`.
-    begin_input_delivery: ?*const fn (*anyopaque, []const u8) void = null,
     handle_byte: *const fn (*anyopaque, u8) anyerror!void,
     settle_delivery_epoch: *const fn (*anyopaque) anyerror!void,
     commit_frame: *const fn (*anyopaque) anyerror!void,
@@ -206,7 +203,6 @@ pub fn run(terminal: anytype, should_exit: *bool, poll_timeout_ms: i32, callback
 
             const end_settles = try typeaheadEndSettles(terminal);
             record_tape.recordStdin(buf[0..read_len]);
-            if (callbacks.begin_input_delivery) |begin| begin(callbacks.ctx, buf[0..read_len]);
             {
                 const input = loop_trace.span(.input);
                 defer input.end();

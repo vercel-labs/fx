@@ -1225,7 +1225,6 @@ pub fn Runtime(comptime App: type) type {
             // is a preview.
             if (ingress.event) |event| {
                 if (try routeAgentsMenuInput(app, event, ingress.chord != null)) return ingress.replay_byte_after_routing;
-                if (dropMultiKeyOnDecisionSurface(app, agents.screenAgentOf(app), event)) return ingress.replay_byte_after_routing;
             }
 
             // A chord the profile binds claims its key before the original
@@ -1321,17 +1320,6 @@ pub fn Runtime(comptime App: type) type {
             }
             try routeTerminalIngress(app, ingress, input_limits, max_prompt_history);
             try settleLatePasteAtDeliveryEnd(app);
-        }
-
-        /// Classifies one terminal `read(2)` delivery before its bytes are
-        /// dispatched so single-key decision surfaces can drop multi-key bursts
-        /// and fragmented protocol tails without losing single keypresses (R4.1).
-        pub fn beginInputDelivery(app: *App, bytes: []const u8) void {
-            app.terminal_input_runtime.beginInputDelivery(
-                bytes,
-                terminalPasteActive(app),
-                io_mod.milliTimestamp(),
-            );
         }
 
         /// When no terminal query that answers with a control string is in
@@ -2443,86 +2431,6 @@ pub fn Runtime(comptime App: type) type {
                 try app.applyReadyUpgradeShortcut(agent);
             }
             return true;
-        }
-
-        /// Names the active single-key decision/confirmation surface, or null
-        /// when the composer, a search box, or a freeform/amendment text field
-        /// owns input.
-        fn singleKeyDecisionSurfaceName(app: *App, agent: *AppAgent) ?[]const u8 {
-            if (agentsMenuActive(app)) return null;
-            if (comptime runtime_profile.allows(App, .native_auth)) {
-                if (authPickerShows(app, agent) and !provider_picker_runtime.Runtime(App).keyEntryHoldsComposer(app)) {
-                    return "auth_picker";
-                }
-            }
-            if (agent.question_prompt.isActive()) {
-                return if (agent.question_prompt.isFreeformSelected()) null else "question_prompt";
-            }
-            if (comptime agents.hasAgentField(App, "wait_card_prompt")) {
-                if (agent.wait_card_prompt.isActive()) return "wait_card";
-            }
-            if (approvalOwnsCurrentSurface(app, agent)) {
-                return if (agent.approval_prompt.isAmending()) null else "approval_prompt";
-            }
-            if (comptime @hasDecl(App, "mcpHostMenuKey")) {
-                if (mcpHostMenuActive(app) and app.mcp.host_menu.screen != .list) return "mcp_host_menu";
-            }
-            if (forkMenuAsking(agent)) return "fork_question";
-            if (pickerRowAsks(agent)) return "picker_question";
-            if (activeCompactCommandMenu(app) != null) return "compact_command_menu";
-            return null;
-        }
-
-        fn dropMultiKeyOnDecisionSurface(
-            app: *App,
-            agent: *AppAgent,
-            event: input_action.TerminalInputEvent,
-        ) bool {
-            const guard = &app.terminal_input_runtime.delivery_key_guard;
-            if (!guard.multi_key) return false;
-            switch (event) {
-                .paste_byte => return false,
-                .action => |decoded| switch (decoded.action) {
-                    .ignore, .mouse_wheel, .mouse_pointer, .paste_start, .paste_end => return false,
-                    else => {},
-                },
-                .raw => {},
-            }
-            if (singleKeyDecisionSurfaceName(app, agent)) |surface| {
-                if (!guard.traced) {
-                    guard.traced = true;
-                    debug_trace.logf(
-                        "input",
-                        "decision prompt dropped multi-key delivery surface={s} bytes={d} keys={d} reason=multi_key_delivery",
-                        .{ surface, guard.bytes, guard.key_events },
-                    );
-                }
-                return true;
-            }
-            // Even when a decision prompt's freeform/amendment text field is
-            // focused, a multi-key burst must never submit or cancel it (R4.1).
-            const in_decision_text = !agentsMenuActive(app) and
-                ((approvalOwnsCurrentSurface(app, agent) and agent.approval_prompt.isAmending()) or
-                    (agent.question_prompt.isActive() and agent.question_prompt.isFreeformSelected()));
-            if (in_decision_text) {
-                const submits_or_cancels = switch (event) {
-                    .raw => |raw| raw.byte == '\r' or raw.byte == 3,
-                    .action => |decoded| decoded.action == .escape,
-                    .paste_byte => false,
-                };
-                if (submits_or_cancels) {
-                    if (!guard.traced) {
-                        guard.traced = true;
-                        debug_trace.logf(
-                            "input",
-                            "decision prompt dropped multi-key submit bytes={d} keys={d} reason=multi_key_delivery",
-                            .{ guard.bytes, guard.key_events },
-                        );
-                    }
-                    return true;
-                }
-            }
-            return false;
         }
 
         /// Whether any decision, approval, question, or confirmation surface
@@ -30291,101 +30199,4 @@ test "fragmented OSC 5522 control-string replay cannot approve command or file a
         try std.testing.expectEqual(@as(usize, 0), app.agent().worker.submitted_question_answer_len);
         try std.testing.expect(app.agent().question_prompt.isActive());
     }
-}
-
-test "multi-key delivery (slow-split OSC 5522 tail or burst) cannot answer approvals or questions while single keys still work" {
-    const alloc = std.testing.allocator;
-    const slow_split_tail = "5522;type=read:pw=abc";
-
-    // 1. Slow-split OSC 5522 tail (>75 ms after ESC ]) against rendered command approval.
-    {
-        var app = try RoutingFakeApp.init(alloc);
-        defer app.deinit();
-        try installRoutingCommandApproval(&app);
-        showRoutingApproval(&app);
-
-        try feedRoutingDelivery(&app, slow_split_tail);
-        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
-        try std.testing.expect(app.agent().approval_prompt.isActive());
-    }
-
-    // 2. Slow-split OSC 5522 tail against rendered file approval.
-    {
-        var app = try RoutingFakeApp.init(alloc);
-        defer app.deinit();
-        try installReadyRoutingFileApproval(&app);
-
-        try feedRoutingDelivery(&app, slow_split_tail);
-        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
-        try std.testing.expect(app.agent().approval_prompt.isActive());
-    }
-
-    // 3. Slow-split OSC 5522 tail against active question prompt.
-    {
-        const opts = [_]types.QuestionOption{
-            .{ .label = "Alpha", .description = null },
-            .{ .label = "Beta", .description = null },
-            .{ .label = "Gamma", .description = null },
-        };
-        const entries = [_]types.QuestionBatchEntry{
-            .{ .question = "Continue?", .options = &opts },
-        };
-        var app = try RoutingFakeApp.init(alloc);
-        defer app.deinit();
-        try app.agent().question_prompt.syncFrom(alloc, &entries);
-        app.agent().question_prompt.entries.items[0].choice_index = 0;
-
-        try feedRoutingDelivery(&app, slow_split_tail);
-        try std.testing.expectEqual(@as(u8, 0), currentQuestionChoiceForRoutingTest(&app.agent().question_prompt));
-        try std.testing.expectEqual(@as(usize, 0), app.agent().worker.submitted_question_answer_len);
-        try std.testing.expect(app.agent().question_prompt.isActive());
-    }
-
-    // 4. Burst "2\r" in one delivery must NOT approve.
-    {
-        var app = try RoutingFakeApp.init(alloc);
-        defer app.deinit();
-        try installRoutingCommandApproval(&app);
-        showRoutingApproval(&app);
-
-        try feedRoutingDelivery(&app, "2\r");
-        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
-        try std.testing.expect(app.agent().approval_prompt.isActive());
-
-        // Single real "2" keypress in its own delivery STILL approves.
-        try feedRoutingDelivery(&app, "2");
-        try std.testing.expectEqual(ToolPermissionDecision.always, app.agent().worker.submitted_permission.?);
-    }
-
-    // 5. Single Kitty CSI-u keypad digit 2 ("\x1b[57401u", 8 bytes, 1 key event)
-    //    and Kitty CSI-u Enter ("\x1b[13u", 5 bytes, 1 key event) STILL approve.
-    {
-        var app = try RoutingFakeApp.init(alloc);
-        defer app.deinit();
-        try installRoutingCommandApproval(&app);
-        showRoutingApproval(&app);
-
-        try feedRoutingDelivery(&app, "\x1b[57401u");
-        try std.testing.expectEqual(ToolPermissionDecision.always, app.agent().worker.submitted_permission.?);
-    }
-    {
-        var app = try RoutingFakeApp.init(alloc);
-        defer app.deinit();
-        try installRoutingCommandApproval(&app);
-        showRoutingApproval(&app);
-
-        try feedRoutingDelivery(&app, "\x1b[13u");
-        try std.testing.expectEqual(ToolPermissionDecision.once, app.agent().worker.submitted_permission.?);
-    }
-}
-
-fn feedRoutingDelivery(app: *RoutingFakeApp, bytes: []const u8) !void {
-    Runtime(RoutingFakeApp).beginInputDelivery(app, bytes);
-    defer app.terminal_input_runtime.noteDeliverySettled();
-    try feedRoutingBytes(app, bytes);
-    try Runtime(RoutingFakeApp).settlePendingControlStringAtDeliveryEnd(
-        app,
-        inputLimitsForApp(RoutingFakeApp),
-        100,
-    );
 }

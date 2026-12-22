@@ -645,18 +645,6 @@ pub const Runtime = struct {
     /// inside `collect_facts`, so `loopPollTimeoutMs` paints the resulting
     /// frame immediately (`0 ms`) instead of sleeping another `active_ms` tick.
     quiet_input_frame_due: bool = false,
-    delivery_key_guard: DeliveryKeyGuard = .{},
-
-    /// Tracks whether the current terminal `read(2)` delivery decoded more than
-    /// one user key event. Single-key decision prompts (approvals, questions,
-    /// confirmations) reject multi-key deliveries so fragmented protocol tails
-    /// or bursts cannot grant permissions or submit answers (R4.1, R3.8).
-    const DeliveryKeyGuard = struct {
-        multi_key: bool = false,
-        key_events: usize = 0,
-        bytes: usize = 0,
-        traced: bool = false,
-    };
 
     /// True while the terminal has shown paste-event support and fx has not
     /// turned paste events off after a denial.
@@ -804,105 +792,6 @@ pub const Runtime = struct {
             self.terminal_clipboard_reader.pending();
     }
 
-    /// Classifies one terminal `read(2)` delivery before its bytes are
-    /// dispatched, counting decoded user key events (not raw bytes) on stack
-    /// copies of the monitor and decoder so multi-key bursts and fragmented
-    /// protocol tails are blocked on single-key decision surfaces (R4.1).
-    pub fn beginInputDelivery(self: *Runtime, bytes: []const u8, paste_active: bool, now_ms: i64) void {
-        if (paste_active or self.terminal_clipboard_reader.ownsInput()) {
-            self.delivery_key_guard = .{};
-            return;
-        }
-        var monitor = self.terminal_theme_monitor;
-        var decoder = self.terminal_action_decoder;
-        var sim_paste = false;
-        var key_events: usize = 0;
-        var in_utf8_scalar = false;
-        const context: input_action.TerminalDecodeContext = .{
-            .now_ms = now_ms,
-            .paste_active = false,
-            .cancel_pending = false,
-        };
-
-        const Counter = struct {
-            fn drain(
-                dec: *terminal_action_decoder.Decoder,
-                first: input_action.TerminalInputIngress,
-                ctx: input_action.TerminalDecodeContext,
-                events: *usize,
-                utf8: *bool,
-                in_paste: *bool,
-            ) void {
-                var ingress = first;
-                var steps: usize = 0;
-                while (steps < 300) : (steps += 1) {
-                    if (ingress.event) |event| {
-                        switch (event) {
-                            .paste_byte => {
-                                utf8.* = false;
-                            },
-                            .raw => |raw| {
-                                if (raw.byte >= 0x80 and raw.byte <= 0xbf and utf8.*) {
-                                    // Continuation byte of the same UTF-8 scalar.
-                                } else {
-                                    utf8.* = raw.byte >= 0xc0;
-                                    events.* += 1;
-                                }
-                            },
-                            .action => |decoded| {
-                                utf8.* = false;
-                                switch (decoded.action) {
-                                    .paste_start => {
-                                        if (events.* > 0) events.* += 1;
-                                        in_paste.* = true;
-                                    },
-                                    .paste_end => in_paste.* = false,
-                                    .mouse_wheel, .mouse_pointer => {},
-                                    .ignore => if (ingress.chord != null) {
-                                        events.* += 1;
-                                    },
-                                    else => events.* += 1,
-                                }
-                            },
-                        }
-                    }
-                    const replay = ingress.replay_byte_after_routing orelse break;
-                    ingress = dec.feedReplay(replay, ctx);
-                }
-            }
-        };
-
-        for (bytes) |byte| {
-            if (sim_paste) continue;
-            if (monitor.enabled) {
-                switch (monitor.feed(byte, now_ms)) {
-                    .pending, .consumed, .clipboard_mode, .image_support => {},
-                    .clipboard_packet => break,
-                    .forward => |forwarded| {
-                        for (forwarded.slice()) |fb| {
-                            if (sim_paste) break;
-                            Counter.drain(&decoder, decoder.feed(fb, context), context, &key_events, &in_utf8_scalar, &sim_paste);
-                        }
-                    },
-                }
-            } else {
-                Counter.drain(&decoder, decoder.feed(byte, context), context, &key_events, &in_utf8_scalar, &sim_paste);
-            }
-        }
-        if (!sim_paste and !self.expectsControlStringReply()) {
-            const flushed = decoder.flushPendingControlString();
-            if (flushed.event != null or flushed.replay_byte_after_routing != null) {
-                Counter.drain(&decoder, flushed, context, &key_events, &in_utf8_scalar, &sim_paste);
-            }
-        }
-        self.delivery_key_guard = .{
-            .multi_key = key_events > 1,
-            .key_events = key_events,
-            .bytes = bytes.len,
-            .traced = false,
-        };
-    }
-
     pub fn flushPendingControlString(
         self: *Runtime,
         question_freeform_selected: bool,
@@ -940,7 +829,6 @@ pub const Runtime = struct {
     /// reply that the terminal owed fx's launch queries can follow a paste's
     /// end in it any more (`owed_replies.zig`).
     pub fn noteDeliverySettled(self: *Runtime) void {
-        self.delivery_key_guard = .{};
         if (self.terminal_launch_cursor.heldBytes().len == 0) self.terminal_launch_cursor.owed.end();
     }
 

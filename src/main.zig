@@ -5479,11 +5479,6 @@ const App = struct {
         }
     }
 
-    pub fn loopBeginInputDelivery(ctx: *anyopaque, bytes: []const u8) void {
-        const self: *App = @ptrCast(@alignCast(ctx));
-        InputAppRuntime.beginInputDelivery(self, bytes);
-    }
-
     pub fn loopHandleByte(ctx: *anyopaque, byte: u8) !void {
         const self: *App = @ptrCast(@alignCast(ctx));
         if (!try WorkerAppRuntime.authorizeInteractiveAdmission(self, self.screenAgent())) return;
