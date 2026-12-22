@@ -2476,7 +2476,13 @@ describe("mods change a running fx", () => {
       // Every frame until the request goes out.
       const panes: string[] = [];
       const deadline = Date.now() + TIMEOUT_MS;
-      while (chatMessagesSince(f, first).length === 0 && Date.now() < deadline) panes.push(await session.capturePane());
+      while (chatMessagesSince(f, first).length === 0 && Date.now() < deadline) {
+        panes.push(await session.capturePane());
+        // `capturePane()` wraps synchronous `execFileSync`, so yield once per
+        // tick to let `Bun.serve`'s request callback run instead of starving it
+        // on the microtask queue.
+        await new Promise((resolve) => setImmediate(resolve));
+      }
       expect(chatMessagesSince(f, first).length).toBe(1);
       await session.waitForReplyAndTurnEnd("draft reply 1", TIMEOUT_MS);
 
