@@ -406,7 +406,6 @@ pub fn acknowledgeFrameCommit(shell: anytype, commit: FrameCommit) void {
             if (observation.phase != .reset_queued) return;
             shell.pending_resize_observation = null;
             shell.resize_history_row_delta = null;
-            shell.resize_scrollback_state = .unclassified;
             shell.render_requests.acknowledgeSettledResizeCommit();
             debug_trace.logf("resize", "settled_reset_committed", .{});
         },
@@ -464,7 +463,6 @@ fn observeDirtyResize(
         // at the bottom when they grow back. So the screen owes the settled
         // replay a new size owes (`tests/tla/resize_runtime/ResizeLifecycle.tla`
         // RepaintsAfterBurst).
-        shell.disqualifyInPlaceResize();
         shell.render_requests.oweSettledReplay();
     }
     if (!size_changed and recovering_invalid_dimensions) {
@@ -530,7 +528,6 @@ fn prepareResizeObservation(
         try probe.begin(protocol, deadline_ms);
         terminal.requestResizeCursorPosition(protocol) catch |err| {
             probe.cancel();
-            shell.disqualifyInPlaceResize();
             debug_trace.logf("resize", "cursor_measure_failed err={s}", .{@errorName(err)});
             shell.pending_resize_observation = .{
                 .layout = next_layout,
@@ -554,14 +551,11 @@ fn prepareResizeObservation(
             },
         );
     } else if (expected_row != null and next_layout.cols < cursor_probe.confirmation_tag_column) {
-        shell.disqualifyInPlaceResize();
         debug_trace.logf(
             "resize",
             "cursor_measure_skipped reason=terminal_too_narrow cols={d}",
             .{next_layout.cols},
         );
-    } else {
-        shell.disqualifyInPlaceResize();
     }
     shell.pending_resize_observation = .{
         .layout = next_layout,
@@ -695,7 +689,6 @@ fn finishPendingResizeProbe(
     else
         .unavailable;
     shell.resize_history_row_delta = row_delta;
-    if (row_delta == null) shell.disqualifyInPlaceResize();
     debug_trace.logf(
         "resize",
         "cursor_measure expected_reflow_row={d} actual_row={d} actual_col={d} history_row_delta={d} valid={s}",
@@ -732,7 +725,6 @@ fn handleInvalidResize(shell: *TranscriptRuntime, err: anyerror) !void {
     if (!ui_terminal.isInvalidLayoutError(err)) return err;
     if (!shell.has_committed_frame) return err;
     shell.terminal_dimensions_invalid = true;
-    shell.disqualifyInPlaceResize();
     try recordOwnedBandInvalidation(shell, .resize);
     shell.footer_viewport.invalidateAfterExternalClear();
     debug_trace.logf(
@@ -822,25 +814,6 @@ fn applyResizeWithLayoutResolved(
         try recordOwnedBandInvalidation(shell, .resize);
     }
     metrics.debounced_resizes += 1;
-
-    if (!reset_queued and !size_changed and !recovering_invalid_dimensions and shell.canSettleResizeInPlace()) {
-        const needs_catchup = shell.transcriptHistoryCatchupPending();
-        shell.pending_resize_observation = null;
-        shell.resize_history_row_delta = null;
-        shell.resize_scrollback_state = .unclassified;
-        shell.render_requests.acknowledgeSettledResizeCommit();
-        if (needs_catchup) {
-            shell.markTranscriptDirty();
-            shell.render_requests.request(.transcript);
-            shell.render_requests.request(.footer);
-        }
-        debug_trace.logf(
-            "resize",
-            "settled_in_place layout={d}x{d} catchup={s}",
-            .{ new_layout.cols, new_layout.rows, if (needs_catchup) "true" else "false" },
-        );
-        return;
-    }
 
     if (shell.render_requests.pending_settled_width_reflow or reset_queued) {
         if (shell.pending_resize_observation) |*observation| {

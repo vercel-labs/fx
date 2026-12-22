@@ -1220,12 +1220,6 @@ const MaterializedEndpoint = struct {
     flow_at_visual_row: bool = false,
 };
 
-pub const ResizeScrollbackState = enum {
-    unclassified,
-    preserved,
-    reset_required,
-};
-
 pub const TranscriptTransition = struct {
     scroll_plan: render_engine.frame_scroll_plan.FrameScrollPlan,
     document_append: render_engine.frame_scroll_plan.FrameDocumentAppend,
@@ -1286,8 +1280,6 @@ pub const TranscriptTransition = struct {
     row_provenance: []transcript_blocks.RowProvenance = &.{},
     normal_buffer_recovery_pending: bool,
     history_catchup_pending: bool,
-    live_resize_evaluated: bool = false,
-    resize_scrollback_preserved: bool = false,
     consumed: bool = false,
 
     pub fn deinit(self: *TranscriptTransition, alloc: Allocator) void {
@@ -7138,7 +7130,6 @@ const transcript_screen_fields = [_][:0]const u8{
     "min_visible_viewport_rows",
     "reflow_clear_guard_rows",
     "resize_history_row_delta",
-    "resize_scrollback_state",
     "pending_resize_observation",
     "viewport_clear_pending",
     "terminal_reset_pending",
@@ -7360,10 +7351,6 @@ pub const TranscriptRuntime = struct {
     /// Signed cursor displacement measured across the current settled
     /// resize. Positive rows entered history; negative rows returned.
     resize_history_row_delta: ?i32 = null,
-    /// Single-owner scrollback preservation verdict for the active resize burst
-    /// (`RULES.md` R1.8). Stays `.preserved` only while every step in the burst
-    /// proved native scrollback remains valid at the new layout.
-    resize_scrollback_state: ResizeScrollbackState = .unclassified,
     /// Pre-paint cursor evidence retained from live geometry through the
     /// matching canonical reset commit.
     pending_resize_observation: ?ResizeObservation = null,
@@ -12111,30 +12098,8 @@ pub const TranscriptRuntime = struct {
             .{ @tagName(before.state), before.visual_offset, before.history_visual_offset, self.layout.cols, self.layout.rows, self.owned_top_row, self.cursor_row, self.cursor_col },
         );
         self.forgetScreenPaintCut(.terminal_reset);
-        self.resize_scrollback_state = .unclassified;
         self.terminal_reset_pending = true;
         try self.anchorViewportForReset(metrics);
-    }
-
-    pub fn disqualifyInPlaceResize(self: *TranscriptRuntime) void {
-        self.resize_scrollback_state = .reset_required;
-    }
-
-    pub fn canSettleResizeInPlace(self: *const TranscriptRuntime) bool {
-        return self.resize_scrollback_state == .preserved and
-            self.owned_top_row == 1 and
-            self.has_committed_frame and
-            !self.terminal_reset_pending and
-            self.transcript_commit_state == .stable and
-            self.committed_frame_layout.terminal_cols == self.layout.cols and
-            self.committed_frame_layout.terminal_rows == self.layout.rows;
-    }
-
-    pub fn transcriptHistoryCatchupPending(self: *const TranscriptRuntime) bool {
-        return switch (self.transcript_commit_state) {
-            .stable => |anchor| anchor.history_catchup_pending,
-            .invalid, .recovering => false,
-        };
     }
 
     pub fn committedStableHistoryVisualOffset(self: *const TranscriptRuntime) ?u32 {
@@ -15883,84 +15848,6 @@ pub const TranscriptRuntime = struct {
         );
     }
 
-    fn flowLinesStrictlyNarrowerThan(flow: []const u8, limit_cols: u16) bool {
-        if (limit_cols == 0) return false;
-        var pos: usize = 0;
-        while (pos < flow.len) {
-            const nl = std.mem.findScalarPos(u8, flow, pos, '\n') orelse return false;
-            const line = flow[pos..nl];
-            // Any byte sequence without tabs has visual width <= byte_len.
-            if (line.len >= limit_cols or std.mem.findScalar(u8, line, '\t') != null) {
-                if (display_width.visibleWidthIgnoringAnsi(line) >= limit_cols) return false;
-            }
-            pos = nl + 1;
-        }
-        return true;
-    }
-
-    /// Returns the exact post-resize native scrollback row count when this live
-    /// resize step leaves terminal scrollback 100% valid at the new layout so
-    /// settling needs no `ESC[3J]` clear-and-replay (`RULES.md` R1.8).
-    fn measuredPreservedResizeHistory(
-        self: *const TranscriptRuntime,
-        prepared: *const transcript_painter.PreparedTranscriptSurfacePaint,
-        target_flow: []const u8,
-        target_visual_offset: u32,
-        target_total_visual_rows: u32,
-        body_rows: u16,
-        row_delta: i32,
-    ) ?u32 {
-        if (self.owned_top_row != 1 or !self.has_committed_frame or self.terminal_reset_pending) return null;
-        if (self.resize_scrollback_state == .reset_required) return null;
-        const old_cols = self.committed_frame_layout.terminal_cols;
-        const new_cols = self.layout.cols;
-        if (old_cols == 0 or new_cols == 0) return null;
-        const anchor = switch (self.transcript_commit_state) {
-            .stable => |value| value,
-            .invalid, .recovering => return null,
-        };
-        if (anchor.history_catchup_pending or
-            anchor.normal_buffer_recovery_pending or
-            anchor.selection.split_active)
-        {
-            return null;
-        }
-        const signed_measured: i64 = @as(i64, anchor.history_visual_offset) + @as(i64, row_delta);
-        if (signed_measured < 0) return null;
-        const measured_history: u32 = @intCast(signed_measured);
-        if (measured_history > anchor.total_visual_rows or
-            measured_history > target_total_visual_rows)
-        {
-            return null;
-        }
-        // Never settle in place if the visible screen already repainted rows
-        // that remain inside native scrollback.
-        if (measured_history > target_visual_offset) return null;
-        // Allow up to 2 rows of slack above the natural bottom-pinned viewport
-        // (for example when a full-width status bar wraps on a 1-2 col shrink
-        // and pushes 1 row into scrollback), never leaving a short screen sparse.
-        const max_in_place_slack: u32 = 2;
-        const natural_target = target_total_visual_rows -| body_rows;
-        if (measured_history > natural_target) {
-            const slack = measured_history - natural_target;
-            if (slack > max_in_place_slack or body_rows <= slack + 2) return null;
-        }
-        if (measured_history > 0) {
-            const prefix_end = transcript_painter.preparedTranscriptFlowOffsetForVisualOffset(
-                prepared,
-                new_cols,
-                measured_history,
-            ) orelse return null;
-            if (prefix_end > anchor.flow.len or prefix_end > target_flow.len) return null;
-            if (!std.mem.eql(u8, anchor.flow[0..prefix_end], target_flow[0..prefix_end])) return null;
-            if (old_cols != new_cols) {
-                const min_cols = @min(old_cols, new_cols);
-                if (!flowLinesStrictlyNarrowerThan(target_flow[0..prefix_end], min_cols)) return null;
-            }
-        }
-        return measured_history;
-    }
-
     pub fn sealTranscriptTransition(
         self: *TranscriptRuntime,
         alloc: Allocator,
@@ -16356,43 +16243,23 @@ pub const TranscriptRuntime = struct {
             .stable => |anchor| anchor.history_visual_offset,
             .recovering => |receipt| receipt.accepted_history_visual_offset,
         };
-        const live_resize_frame = !plan.reset_terminal and
-            self.pending_resize_observation != null and
-            self.pending_resize_observation.?.phase == .live;
-        const preserved_resize_history: ?u32 = if (live_resize_frame) blk: {
-            const delta = self.resize_history_row_delta orelse break :blk null;
-            break :blk self.measuredPreservedResizeHistory(
-                prepared,
-                target_flow,
-                target.visual_offset,
-                target.total_visual_rows,
-                target_layout.transcript_area.height(),
-                delta,
+        const planned_history = resolvePlannedHistoryMaterialization(
+            source_history_visual_offset,
+            target.history_visual_offset,
+            target.visual_offset,
+            plan.reset_terminal or !document_append.isEmpty(),
+            target.normal_buffer_recovery_pending,
+        );
+        if (planned_history.visual_offset != target.history_visual_offset) {
+            debug_trace.logf(
+                "scroll",
+                "transcript_history_materialization_deferred source_visual_offset={d} target_visual_offset={d}",
+                .{ source_history_visual_offset, target.history_visual_offset },
             );
-        } else null;
-        if (preserved_resize_history) |measured_history| {
-            target.history_visual_offset = measured_history;
-            target.history_catchup_pending = measured_history < target.visual_offset;
-            target.measured_history_origin = null;
-        } else {
-            const planned_history = resolvePlannedHistoryMaterialization(
-                source_history_visual_offset,
-                target.history_visual_offset,
-                target.visual_offset,
-                plan.reset_terminal or !document_append.isEmpty(),
-                target.normal_buffer_recovery_pending,
-            );
-            if (planned_history.visual_offset != target.history_visual_offset) {
-                debug_trace.logf(
-                    "scroll",
-                    "transcript_history_materialization_deferred source_visual_offset={d} target_visual_offset={d}",
-                    .{ source_history_visual_offset, target.history_visual_offset },
-                );
-            }
-            target.history_visual_offset = planned_history.visual_offset;
-            target.normal_buffer_recovery_pending =
-                planned_history.normal_buffer_recovery_pending;
         }
+        target.history_visual_offset = planned_history.visual_offset;
+        target.normal_buffer_recovery_pending =
+            planned_history.normal_buffer_recovery_pending;
         var materialized = resolveMaterializedEndpoint(
             target,
             append_base,
@@ -16538,8 +16405,6 @@ pub const TranscriptRuntime = struct {
             .row_provenance = row_provenance,
             .normal_buffer_recovery_pending = target.normal_buffer_recovery_pending,
             .history_catchup_pending = target.history_catchup_pending,
-            .live_resize_evaluated = live_resize_frame,
-            .resize_scrollback_preserved = preserved_resize_history != null,
         };
     }
 
@@ -16735,26 +16600,16 @@ pub const TranscriptRuntime = struct {
                 // its view in place and owes every row above it.
                 self.transcript_commit_state.deinit(alloc);
                 self.flow_unwritten = true;
-                if (transition.live_resize_evaluated) self.resize_scrollback_state = .reset_required;
-            } else {
-                if (transition.live_resize_evaluated) {
-                    if (transition.resize_scrollback_preserved and self.resize_scrollback_state != .reset_required) {
-                        self.resize_scrollback_state = .preserved;
-                    } else {
-                        self.resize_scrollback_state = .reset_required;
-                    }
+            } else if (self.flow_unwritten) {
+                self.flow_unwritten = false;
+                if (comptime @import("builtin").is_test) {
+                    if (transition.visual_offset > transition.history_visual_offset) self.test_first_commits_owing_rows += 1;
                 }
-                if (self.flow_unwritten) {
-                    self.flow_unwritten = false;
-                    if (comptime @import("builtin").is_test) {
-                        if (transition.visual_offset > transition.history_visual_offset) self.test_first_commits_owing_rows += 1;
-                    }
-                    debug_trace.logf(
-                        "session",
-                        "unwritten flow owed rows={d} viewport={d}",
-                        .{ transition.visual_offset -| transition.history_visual_offset, transition.visual_offset },
-                    );
-                }
+                debug_trace.logf(
+                    "session",
+                    "unwritten flow owed rows={d} viewport={d}",
+                    .{ transition.visual_offset -| transition.history_visual_offset, transition.visual_offset },
+                );
             }
             if (!retained_body and !self.fullTranscriptActive()) {
                 self.last_visible_transcript_top_row = transition.selection.top_row;

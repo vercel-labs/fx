@@ -6168,7 +6168,6 @@ const CoordinatorFaultTestApp = struct {
         terminal_dimensions_invalid: bool = false,
         terminal_reset_pending: bool = false,
         resize_history_row_delta: ?i32 = null,
-        resize_scrollback_state: transcript_runtime.ResizeScrollbackState = .unclassified,
         pending_resize_observation: ?transcript_runtime.ResizeObservation = null,
         layout: struct {
             rows: u16 = 24,
