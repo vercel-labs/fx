@@ -1029,7 +1029,10 @@ def _newest_refresh_artifact(
     """Newest non-expired stale-only refreshed profile artifact from a passed
     `check.refresh_job` run on main. Queries repository artifacts by exact
     artifact name so refreshes stay visible across their full retention window
-    (> 36h) in one listing call instead of fanning out over `nightly.yml` runs."""
+    (> 36h) in one listing call instead of fanning out over `nightly.yml` runs,
+    then authenticates the producer workflow run (same repository, expected
+    workflow path, schedule/workflow_dispatch event, and main head branch)
+    before trusting its artifact."""
     artifacts = api(
         f"repos/{repo}/actions/artifacts?name={check.refresh_artifact_name}&per_page={REFRESH_ARTIFACTS_SEARCHED}"
     ).get("artifacts", [])
@@ -1042,18 +1045,34 @@ def _newest_refresh_artifact(
             and isinstance(artifact.get("workflow_run"), Mapping)
             and artifact["workflow_run"].get("head_branch") == "main"
             and artifact["workflow_run"].get("id") is not None
+            and artifact["workflow_run"].get("repository_id") is not None
+            and artifact["workflow_run"].get("head_repository_id") is not None
+            and artifact["workflow_run"].get("head_repository_id") == artifact["workflow_run"].get("repository_id")
         ),
         key=lambda artifact: str(artifact.get("created_at", "")),
         reverse=True,
     )
+    expected_workflow_path = f".github/workflows/{check.workflow}"
     for artifact in candidates:
         workflow_run = artifact["workflow_run"]
         run_id = workflow_run["id"]
+        run = api(f"repos/{repo}/actions/runs/{run_id}")
+        if not isinstance(run, Mapping):
+            continue
+        head_repo = run.get("head_repository")
+        if (
+            run.get("path") != expected_workflow_path
+            or run.get("event") not in ("schedule", "workflow_dispatch")
+            or run.get("head_branch") != "main"
+            or not isinstance(head_repo, Mapping)
+            or head_repo.get("full_name") != repo
+        ):
+            continue
         jobs = api(f"repos/{repo}/actions/runs/{run_id}/jobs?filter=latest&per_page=100", key="jobs")["jobs"]
         if any(job.get("name") == check.refresh_job and job.get("conclusion") == "success" for job in jobs):
             return {
                 "run_id": run_id,
-                "head_sha": workflow_run.get("head_sha", ""),
+                "head_sha": run.get("head_sha") or workflow_run.get("head_sha", ""),
                 "artifact": artifact["name"],
                 "created_at": artifact.get("created_at", ""),
             }

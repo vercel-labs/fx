@@ -1121,8 +1121,10 @@ class ProfileStaleRefreshDesignTests(unittest.TestCase):
             active_runs: list[dict],
             jobs_by_run: dict[int, list[dict]],
             artifacts_by_run: dict[int, list[dict]],
+            runs_by_id: dict[int, dict] | None = None,
         ):
             calls: list[str] = []
+            run_meta = runs_by_id or {}
 
             def api(path: str, key: str | None = None) -> object:
                 calls.append(path)
@@ -1143,6 +1145,8 @@ class ProfileStaleRefreshDesignTests(unittest.TestCase):
                     return {"jobs": jobs_by_run.get(run_id, [])}
                 if "/artifacts" in path:
                     return {"artifacts": artifacts_by_run.get(run_id, [])}
+                if path.endswith(f"/actions/runs/{run_id}"):
+                    return run_meta[run_id]
                 raise AssertionError(f"unexpected path: {path}")
 
             api.calls = calls  # type: ignore[attr-defined]
@@ -1200,28 +1204,32 @@ class ProfileStaleRefreshDesignTests(unittest.TestCase):
                     "name": target.refresh_artifact_name,
                     "expired": False,
                     "created_at": "2026-12-22T16:00:00Z",
-                    "workflow_run": {"id": 33, "head_branch": "feature/branch", "head_sha": "b" * 40},
+                    "workflow_run": {"id": 33, "head_branch": "feature/branch", "head_sha": "b" * 40, "repository_id": 1, "head_repository_id": 1},
                 },
                 {
                     "name": target.refresh_artifact_name,
                     "expired": True,
                     "created_at": "2026-12-22T15:00:00Z",
-                    "workflow_run": {"id": 32, "head_branch": "main", "head_sha": "c" * 40},
+                    "workflow_run": {"id": 32, "head_branch": "main", "head_sha": "c" * 40, "repository_id": 1, "head_repository_id": 1},
                 },
                 {
                     "name": target.refresh_artifact_name,
                     "expired": False,
                     "created_at": "2026-12-22T14:00:00Z",
-                    "workflow_run": {"id": 31, "head_branch": "main", "head_sha": "d" * 40},
+                    "workflow_run": {"id": 31, "head_branch": "main", "head_sha": "d" * 40, "repository_id": 1, "head_repository_id": 1},
                 },
                 {
                     "name": target.refresh_artifact_name,
                     "expired": False,
                     "created_at": "2026-12-21T12:00:00Z",
-                    "workflow_run": {"id": 30, "head_branch": "main", "head_sha": "3" * 40},
+                    "workflow_run": {"id": 30, "head_branch": "main", "head_sha": "3" * 40, "repository_id": 1, "head_repository_id": 1},
                 },
             ],
             active_runs=[],
+            runs_by_id={
+                31: {"id": 31, "path": ".github/workflows/nightly.yml", "event": "schedule", "head_branch": "main", "head_sha": "d" * 40, "head_repository": {"full_name": "o/r"}},
+                30: {"id": 30, "path": ".github/workflows/nightly.yml", "event": "schedule", "head_branch": "main", "head_sha": "3" * 40, "head_repository": {"full_name": "o/r"}},
+            },
             jobs_by_run={
                 10: [{"name": target.aggregate_job, "conclusion": "success"}],
                 31: [{"name": target.refresh_job, "conclusion": "failure"}],
@@ -1239,7 +1247,7 @@ class ProfileStaleRefreshDesignTests(unittest.TestCase):
         self.assertEqual(30.0, found_ref["age_hours"])
         self.assertFalse(found_ref["needs_refresh"])
         # No fan-out over completed nightly.yml runs.
-        self.assertLessEqual(len(api_refreshed.calls), 8)
+        self.assertLessEqual(len(api_refreshed.calls), 10)
 
         # Case 4: newer nightly (1h ago) automatically supersedes earlier refresh (4h ago).
         api_recovered = make_api(
@@ -1249,10 +1257,13 @@ class ProfileStaleRefreshDesignTests(unittest.TestCase):
                     "name": target.refresh_artifact_name,
                     "expired": False,
                     "created_at": "2026-12-22T14:00:00Z",
-                    "workflow_run": {"id": 30, "head_branch": "main", "head_sha": "3" * 40},
+                    "workflow_run": {"id": 30, "head_branch": "main", "head_sha": "3" * 40, "repository_id": 1, "head_repository_id": 1},
                 }
             ],
             active_runs=[],
+            runs_by_id={
+                30: {"id": 30, "path": ".github/workflows/nightly.yml", "event": "workflow_dispatch", "head_branch": "main", "head_sha": "3" * 40, "head_repository": {"full_name": "o/r"}},
+            },
             jobs_by_run={
                 40: [{"name": target.aggregate_job, "conclusion": "success"}],
                 30: [{"name": target.refresh_job, "conclusion": "success"}],
@@ -1286,6 +1297,223 @@ class ProfileStaleRefreshDesignTests(unittest.TestCase):
         self.assertEqual("profile_stale", payload["status"])
         self.assertTrue(payload["needs_refresh"])
         self.assertEqual("https://github.com/o/r/actions/runs/20", payload["failing_nightly_url"])
+
+    def test_refresh_artifact_lookup_rejects_fork_main_pull_request_and_other_workflows(self) -> None:
+        target = stale.TARGETS["aarch64-linux"]
+
+        def run_lookup(artifacts: list[dict], runs_by_id: dict[int, dict], jobs_by_run: dict[int, list[dict]]) -> dict | None:
+            def api(path: str, key: str | None = None) -> object:
+                if f"/actions/artifacts?name={target.refresh_artifact_name}" in path:
+                    return {"artifacts": artifacts}
+                run_id = int(path.split("/runs/")[1].split("/")[0])
+                if "/jobs" in path:
+                    return {"jobs": jobs_by_run.get(run_id, [])}
+                if path.endswith(f"/actions/runs/{run_id}"):
+                    return runs_by_id[run_id]
+                raise AssertionError(f"unexpected path: {path}")
+
+            return stale._newest_refresh_artifact("o/r", target, api)
+
+        legit_artifact = {
+            "name": target.refresh_artifact_name,
+            "expired": False,
+            "created_at": "2026-12-22T10:00:00Z",
+            "workflow_run": {
+                "id": 100,
+                "head_branch": "main",
+                "head_sha": "a" * 40,
+                "repository_id": 1,
+                "head_repository_id": 1,
+            },
+        }
+        legit_run = {
+            "id": 100,
+            "path": ".github/workflows/nightly.yml",
+            "event": "workflow_dispatch",
+            "head_branch": "main",
+            "head_sha": "a" * 40,
+            "head_repository": {"full_name": "o/r"},
+        }
+        legit_jobs = [{"name": target.refresh_job, "conclusion": "success"}]
+
+        # Every forged artifact is newer than legit_artifact (12:00 > 10:00) and has a job
+        # matching check.refresh_job=success, yet must be rejected in favor of run 100.
+        forged_cases = (
+            (
+                "fork PR from fork branch named main (mismatched head_repository_id)",
+                {
+                    "name": target.refresh_artifact_name,
+                    "expired": False,
+                    "created_at": "2026-12-22T12:00:00Z",
+                    "workflow_run": {
+                        "id": 201,
+                        "head_branch": "main",
+                        "head_sha": "f" * 40,
+                        "repository_id": 1,
+                        "head_repository_id": 999,
+                    },
+                },
+                {
+                    "id": 201,
+                    "path": ".github/workflows/pr.yml",
+                    "event": "pull_request",
+                    "head_branch": "main",
+                    "head_sha": "f" * 40,
+                    "head_repository": {"full_name": "attacker/r"},
+                },
+            ),
+            (
+                "missing repository_id / head_repository_id",
+                {
+                    "name": target.refresh_artifact_name,
+                    "expired": False,
+                    "created_at": "2026-12-22T12:00:00Z",
+                    "workflow_run": {"id": 202, "head_branch": "main", "head_sha": "f" * 40},
+                },
+                {
+                    "id": 202,
+                    "path": ".github/workflows/nightly.yml",
+                    "event": "schedule",
+                    "head_branch": "main",
+                    "head_sha": "f" * 40,
+                    "head_repository": {"full_name": "o/r"},
+                },
+            ),
+            (
+                "mismatched head_repository.full_name on run metadata",
+                {
+                    "name": target.refresh_artifact_name,
+                    "expired": False,
+                    "created_at": "2026-12-22T12:00:00Z",
+                    "workflow_run": {
+                        "id": 203,
+                        "head_branch": "main",
+                        "head_sha": "f" * 40,
+                        "repository_id": 1,
+                        "head_repository_id": 1,
+                    },
+                },
+                {
+                    "id": 203,
+                    "path": ".github/workflows/nightly.yml",
+                    "event": "schedule",
+                    "head_branch": "main",
+                    "head_sha": "f" * 40,
+                    "head_repository": {"full_name": "attacker/r"},
+                },
+            ),
+            (
+                "pull_request event",
+                {
+                    "name": target.refresh_artifact_name,
+                    "expired": False,
+                    "created_at": "2026-12-22T12:00:00Z",
+                    "workflow_run": {
+                        "id": 204,
+                        "head_branch": "main",
+                        "head_sha": "f" * 40,
+                        "repository_id": 1,
+                        "head_repository_id": 1,
+                    },
+                },
+                {
+                    "id": 204,
+                    "path": ".github/workflows/nightly.yml",
+                    "event": "pull_request",
+                    "head_branch": "main",
+                    "head_sha": "f" * 40,
+                    "head_repository": {"full_name": "o/r"},
+                },
+            ),
+            (
+                "push event",
+                {
+                    "name": target.refresh_artifact_name,
+                    "expired": False,
+                    "created_at": "2026-12-22T12:00:00Z",
+                    "workflow_run": {
+                        "id": 205,
+                        "head_branch": "main",
+                        "head_sha": "f" * 40,
+                        "repository_id": 1,
+                        "head_repository_id": 1,
+                    },
+                },
+                {
+                    "id": 205,
+                    "path": ".github/workflows/nightly.yml",
+                    "event": "push",
+                    "head_branch": "main",
+                    "head_sha": "f" * 40,
+                    "head_repository": {"full_name": "o/r"},
+                },
+            ),
+            (
+                "another workflow path",
+                {
+                    "name": target.refresh_artifact_name,
+                    "expired": False,
+                    "created_at": "2026-12-22T12:00:00Z",
+                    "workflow_run": {
+                        "id": 206,
+                        "head_branch": "main",
+                        "head_sha": "f" * 40,
+                        "repository_id": 1,
+                        "head_repository_id": 1,
+                    },
+                },
+                {
+                    "id": 206,
+                    "path": ".github/workflows/pr.yml",
+                    "event": "workflow_dispatch",
+                    "head_branch": "main",
+                    "head_sha": "f" * 40,
+                    "head_repository": {"full_name": "o/r"},
+                },
+            ),
+            (
+                "non-main head_branch in run metadata",
+                {
+                    "name": target.refresh_artifact_name,
+                    "expired": False,
+                    "created_at": "2026-12-22T12:00:00Z",
+                    "workflow_run": {
+                        "id": 207,
+                        "head_branch": "main",
+                        "head_sha": "f" * 40,
+                        "repository_id": 1,
+                        "head_repository_id": 1,
+                    },
+                },
+                {
+                    "id": 207,
+                    "path": ".github/workflows/nightly.yml",
+                    "event": "workflow_dispatch",
+                    "head_branch": "feature/evil",
+                    "head_sha": "f" * 40,
+                    "head_repository": {"full_name": "o/r"},
+                },
+            ),
+        )
+
+        for label, forged_artifact, forged_run in forged_cases:
+            with self.subTest(case=label):
+                forged_id = forged_run["id"]
+                found = run_lookup(
+                    [forged_artifact, legit_artifact],
+                    {forged_id: forged_run, 100: legit_run},
+                    {forged_id: legit_jobs, 100: legit_jobs},
+                )
+                self.assertIsNotNone(found)
+                self.assertEqual(100, found["run_id"])
+                self.assertEqual("a" * 40, found["head_sha"])
+                # Without the legitimate artifact, the forged one alone returns None.
+                only_forged = run_lookup(
+                    [forged_artifact],
+                    {forged_id: forged_run},
+                    {forged_id: legit_jobs},
+                )
+                self.assertIsNone(only_forged)
 
     def test_refresh_builds_workloads_only_profile_lists_and_ineligible_manifest(self) -> None:
         for target in ("aarch64-linux", "aarch64-macos"):
