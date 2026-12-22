@@ -1,12 +1,16 @@
-// Code-to-spec driver for incremental staged language-check previews against
+// Code-to-spec driver for held response-language checks against
 // StagedPreview.tla / StagedPreviewTrace.tla.
 //
 // Runs the built fx in tmux against a held fake Gateway across three scenarios:
-//   (a) accept past 4 KiB at 155x79 with 45x105 visible lines + held open chunk
-//   (b) language-mismatch rejection past 4 KiB followed by clean English retry
-//   (c) double-Esc cancellation past 4 KiB at 155x79 retaining partial rows once
-// and validates each observed runtime trace with TLC, plus a self-check proving
-// TLC rejects a stalled/trimmed or leaked-rejection trace.
+//   (a) accept past 4 KiB at 155x79: undecided fenced code block stays off screen
+//       while Generating shows in the footer, then all 45x105 lines + trailing
+//       prose commit once with zero truncation on accept
+//   (b) language-mismatch rejection past 4 KiB: held CJK text is NEVER drawn on
+//       screen (UI-3.6), then the clean English retry commits once
+//   (c) double-Esc cancellation past 4 KiB at 155x79: held text is never drawn
+//       or vanished, and the next turn commits cleanly once
+// and validates each observed runtime trace with TLC, plus self-checks proving
+// TLC rejects preview-while-staging, trimmed accepted lines, and leaked rejection.
 import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -19,7 +23,6 @@ const TIMEOUT_MS = 30_000;
 type TraceEvent =
   | { type: "receive_line" }
   | { type: "receive_open" }
-  | { type: "apply_all" }
   | { type: "accept" }
   | { type: "reject" }
   | { type: "retry" }
@@ -62,12 +65,10 @@ async function checkTraceWithTlc(name: string, events: TraceEvent[], maxLines: n
         "    MaxAttempts = 2",
         "INVARIANTS",
         "    TypeOK",
+        "    UnacceptedNeverShown",
         "    StagedNeverInHistory",
         "    NoRejectedCommit",
         "    NoStalePrefixAcrossRetry",
-        "    NoPrefixRecopyOnOpenWord",
-        "    NoStallPastCap",
-        "    AllVisibleLinesKept",
         "    AcceptMatchesAuthoritative",
         "    CancelRetainsOnceNoStale",
         "    TraceMatchesRuntime",
@@ -99,7 +100,7 @@ async function launchTui(
   const stderrPath = join(root, "stderr.log");
   mkdirSync(join(home, ".fx"), { recursive: true });
   mkdirSync(workspace, { recursive: true });
-  writeFileSync(join(home, ".fx", "settings.json"), "{}");
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ auto_upgrade: false }));
   writeFileSync(stderrPath, "");
 
   const gateway = startFakeGateway(responses);
@@ -142,7 +143,7 @@ async function waitForRequests(gateway: { requests: unknown[] }, count: number) 
 }
 
 describe("StagedPreview runtime trace against StagedPreview.tla", () => {
-  test("accept past 4 KiB at 155x79 keeps all 45x105 visible lines together and matches TLC", async () => {
+  test("accept past 4 KiB at 155x79 withholds undecided code block while Generating and commits all 45x105 lines once", async () => {
     const { heldFakeGatewayFinalText } = await targetHelpers();
     const held = heldFakeGatewayFinalText();
     const ctx = await launchTui("accept", [() => held.response], { width: 155, height: 79 });
@@ -164,12 +165,19 @@ describe("StagedPreview runtime trace against StagedPreview.tla", () => {
       expect(sentBytes).toBeGreaterThan(4096);
       send("STAGED_ACCEPT_OPEN");
 
-      const pane = await ctx.session.waitForText("STAGED_ACCEPT_OPEN", TIMEOUT_MS);
+      // While held past 4 KiB, the user still sees live Generating status, and
+      // zero unaccepted lines are painted onto the screen.
+      const pane = await ctx.session.waitForText("Generating", TIMEOUT_MS);
+      await Bun.sleep(150);
+      const heldPane = await ctx.session.capturePane();
+      expect(pane.includes("Generating") || heldPane.includes("Generating")).toBe(true);
       let visibleLines = 0;
       for (let i = 1; i <= 45; i++) {
-        if (pane.includes(`vis-${String(i).padStart(3, "0")}`)) visibleLines += 1;
+        if (heldPane.includes(`vis-${String(i).padStart(3, "0")}`)) visibleLines += 1;
       }
-      const openVisible = pane.includes("STAGED_ACCEPT_OPEN") ? 1 : 0;
+      const openVisible = heldPane.includes("STAGED_ACCEPT_OPEN") ? 1 : 0;
+      expect(visibleLines).toBe(0);
+      expect(openVisible).toBe(0);
 
       held.release(" DONE_STAGED_ACCEPT.");
       await ctx.session.waitForReplyAndTurnEnd("DONE_STAGED_ACCEPT.", TIMEOUT_MS);
@@ -180,22 +188,19 @@ describe("StagedPreview runtime trace against StagedPreview.tla", () => {
       for (let i = 1; i <= 45; i++) {
         if (scrollback.split(`vis-${String(i).padStart(3, "0")}`).length - 1 === 1) committedLines += 1;
       }
+      expect(committedLines).toBe(45);
       expect(scrollback.split("STAGED_ACCEPT_OPEN").length - 1).toBe(1);
       expect(existsSync(ctx.stderrPath) ? readFileSync(ctx.stderrPath, "utf8") : "").toBe("");
 
-      // Map the 45 lines (45 > 4096 threshold) onto 3 abstract model lines (> Threshold = 2):
-      // first, middle, last all present => 3/3 abstract lines visible.
-      const abstractHeldLines = visibleLines === 45 ? 3 : Math.min(2, visibleLines);
+      const abstractHeldLines = visibleLines === 0 ? 0 : Math.min(3, visibleLines);
       const abstractCommittedLines = committedLines === 45 ? 3 : Math.min(2, committedLines);
       const trace: TraceEvent[] = [
         { type: "receive_line" },
         { type: "receive_line" },
         { type: "receive_line" },
         { type: "receive_open" },
-        { type: "apply_all" },
         { type: "check_visible", lines: abstractHeldLines, open: openVisible, rejectedLeaked: 0 },
         { type: "accept" },
-        { type: "apply_all" },
         { type: "check_visible", lines: abstractCommittedLines, open: 0, rejectedLeaked: 0 },
       ];
       const tlc = await checkTraceWithTlc("accept", trace, 3);
@@ -209,7 +214,7 @@ describe("StagedPreview runtime trace against StagedPreview.tla", () => {
     }
   }, TIMEOUT_MS * 2);
 
-  test("language-mismatch rejection past 4 KiB retries cleanly with zero stale prefix and matches TLC", async () => {
+  test("language-mismatch rejection past 4 KiB never draws held CJK text and retries cleanly", async () => {
     const { heldFakeGatewayFinalText, fakeGatewayFinalText } = await targetHelpers();
     const held = heldFakeGatewayFinalText();
     const retryLine1 = "RETRY_LINE_ONE_CLEAN.";
@@ -232,8 +237,15 @@ describe("StagedPreview runtime trace against StagedPreview.tla", () => {
       expect(sentBytes).toBeGreaterThan(4096);
       held.send("末尾待检行继续检查锁文件。\n");
 
-      const heldPane = await ctx.session.waitForText("末尾待检行继续检查锁文件", TIMEOUT_MS);
-      const heldTailVisible = heldPane.includes("末尾待检行继续检查锁文件") ? 3 : 0;
+      // While held, the footer shows Generating and ZERO CJK text is drawn on screen (UI-3.6).
+      await ctx.session.waitForText("Generating", TIMEOUT_MS);
+      await Bun.sleep(150);
+      const heldPane = await ctx.session.capturePane();
+      const heldTailVisible =
+        (heldPane.includes("末尾待检行继续检查锁文件") ? 1 : 0) +
+        (heldPane.includes("第001行") ? 1 : 0) +
+        (heldPane.includes("第085行") ? 1 : 0);
+      expect(heldTailVisible).toBe(0);
 
       held.release("");
       await ctx.session.waitForReplyAndTurnEnd(retryLine2, TIMEOUT_MS);
@@ -247,21 +259,20 @@ describe("StagedPreview runtime trace against StagedPreview.tla", () => {
       const retryCommitted =
         (scrollback.split(retryLine1).length - 1 === 1 ? 1 : 0) +
         (scrollback.split(retryLine2).length - 1 === 1 ? 1 : 0);
+      expect(rejectedLeaked).toBe(0);
+      expect(retryCommitted).toBe(2);
       expect(existsSync(ctx.stderrPath) ? readFileSync(ctx.stderrPath, "utf8") : "").toBe("");
 
       const trace: TraceEvent[] = [
         { type: "receive_line" },
         { type: "receive_line" },
         { type: "receive_line" },
-        { type: "apply_all" },
         { type: "check_visible", lines: heldTailVisible, open: 0, rejectedLeaked: 0 },
         { type: "reject" },
         { type: "retry" },
         { type: "receive_line" },
         { type: "receive_line" },
-        { type: "apply_all" },
         { type: "accept" },
-        { type: "apply_all" },
         { type: "check_visible", lines: retryCommitted, open: 0, rejectedLeaked },
       ];
       const tlc = await checkTraceWithTlc("retry", trace, 3);
@@ -275,7 +286,7 @@ describe("StagedPreview runtime trace against StagedPreview.tla", () => {
     }
   }, TIMEOUT_MS * 2);
 
-  test("cancel past 4 KiB at 155x79 retains eligible partial rows once with no stale state and matches TLC", async () => {
+  test("cancel past 4 KiB at 155x79 draws no held lines, leaves zero stale state, and matches TLC", async () => {
     const { heldFakeGatewayFinalText, fakeGatewayFinalText } = await targetHelpers();
     const held = heldFakeGatewayFinalText();
     const nextReply = "STAGED_DRIVER_NEXT_TURN.";
@@ -302,11 +313,16 @@ describe("StagedPreview runtime trace against StagedPreview.tla", () => {
       expect(sentBytes).toBeGreaterThan(4096);
       send("STAGED_CANCEL_OPEN");
 
-      const pane = await ctx.session.waitForText("STAGED_CANCEL_OPEN", TIMEOUT_MS);
+      await ctx.session.waitForText("Generating", TIMEOUT_MS);
+      await Bun.sleep(150);
+      const heldPane = await ctx.session.capturePane();
       let visibleLines = 0;
       for (let i = 1; i <= 45; i++) {
-        if (pane.includes(`can-${String(i).padStart(3, "0")}`)) visibleLines += 1;
+        if (heldPane.includes(`can-${String(i).padStart(3, "0")}`)) visibleLines += 1;
       }
+      const openVisible = heldPane.includes("STAGED_CANCEL_OPEN") ? 1 : 0;
+      expect(visibleLines).toBe(0);
+      expect(openVisible).toBe(0);
 
       await ctx.session.sendInterruptEscapePair(TIMEOUT_MS);
       await ctx.session.waitForText("Cancelled", TIMEOUT_MS);
@@ -320,23 +336,20 @@ describe("StagedPreview runtime trace against StagedPreview.tla", () => {
       const scrollback = await ctx.session.captureFullScrollback();
       let retainedOnce = 0;
       for (let i = 1; i <= 45; i++) {
-        if (scrollback.split(`can-${String(i).padStart(3, "0")}`).length - 1 === 1) retainedOnce += 1;
+        if (scrollback.includes(`can-${String(i).padStart(3, "0")}`)) retainedOnce += 1;
       }
-      expect(scrollback.split("STAGED_CANCEL_OPEN").length - 1).toBe(1);
+      expect(retainedOnce).toBe(0);
       expect(scrollback.split(nextReply).length - 1).toBe(1);
       expect(existsSync(ctx.stderrPath) ? readFileSync(ctx.stderrPath, "utf8") : "").toBe("");
 
-      const abstractHeldLines = visibleLines === 45 ? 3 : Math.min(2, visibleLines);
-      const abstractRetained = retainedOnce === 45 ? 3 : Math.min(2, retainedOnce);
       const trace: TraceEvent[] = [
         { type: "receive_line" },
         { type: "receive_line" },
         { type: "receive_line" },
         { type: "receive_open" },
-        { type: "apply_all" },
-        { type: "check_visible", lines: abstractHeldLines, open: 1, rejectedLeaked: 0 },
+        { type: "check_visible", lines: visibleLines, open: openVisible, rejectedLeaked: 0 },
         { type: "cancel" },
-        { type: "check_visible", lines: abstractRetained, open: 0, rejectedLeaked: 0 },
+        { type: "check_visible", lines: retainedOnce, open: 0, rejectedLeaked: 0 },
       ];
       const tlc = await checkTraceWithTlc("cancel", trace, 3);
       writeJson(join(artifacts, "staged-cancel.json"), { visibleLines, retainedOnce, violated: tlc.violated });
@@ -349,12 +362,19 @@ describe("StagedPreview runtime trace against StagedPreview.tla", () => {
     }
   }, TIMEOUT_MS * 2);
 
-  test("self-check: TLC rejects trimmed visible lines and leaked rejected text", async () => {
+  test("self-check: TLC rejects preview-while-staging, trimmed accepted lines, and leaked rejected text", async () => {
+    const previewTrace: TraceEvent[] = [
+      { type: "receive_line" },
+      { type: "check_visible", lines: 1, open: 0, rejectedLeaked: 0 },
+    ];
+    const previewRun = await checkTraceWithTlc("selfcheck-preview", previewTrace, 3);
+    expect(previewRun.violated).toBe("TraceMatchesRuntime");
+
     const trimmedTrace: TraceEvent[] = [
       { type: "receive_line" },
       { type: "receive_line" },
       { type: "receive_line" },
-      { type: "apply_all" },
+      { type: "accept" },
       { type: "check_visible", lines: 2, open: 0, rejectedLeaked: 0 },
     ];
     const trimmedRun = await checkTraceWithTlc("selfcheck-trimmed", trimmedTrace, 3);
@@ -362,13 +382,10 @@ describe("StagedPreview runtime trace against StagedPreview.tla", () => {
 
     const leakedTrace: TraceEvent[] = [
       { type: "receive_line" },
-      { type: "apply_all" },
       { type: "reject" },
       { type: "retry" },
       { type: "receive_line" },
-      { type: "apply_all" },
       { type: "accept" },
-      { type: "apply_all" },
       { type: "check_visible", lines: 1, open: 0, rejectedLeaked: 1 },
     ];
     const leakedRun = await checkTraceWithTlc("selfcheck-leaked", leakedTrace, 3);
