@@ -1011,6 +1011,7 @@ pub const ProfileStore = struct {
                     break :blk &detached.?;
                 };
                 defer if (detached) |*value| value.deinit();
+                if (session.commit_indeterminate) continue;
                 try session.retry_journal_cleanup();
                 try session.retry_checkpoint_cleanup();
                 try session.retry_event_cleanup_locked();
@@ -2603,6 +2604,7 @@ pub const DurableSession = struct {
     record: Record,
     journal: ?session_child_store.ManagedFile,
     journal_hasher: ?std.crypto.hash.sha2.Sha256 = null,
+    commit_indeterminate: bool = false,
     registered: bool = false,
 
     pub fn create(profile: *ProfileStore, input: CreateInput) !DurableSession {
@@ -2778,6 +2780,7 @@ pub const DurableSession = struct {
         const zio = io_mod.getIo();
         self.profile.mutex.lockUncancelable(zio);
         defer self.profile.mutex.unlock(zio);
+        try self.require_consistent_commit();
         if (self.record.lifecycle != .starting or self.record.pid != null) {
             return error.InvalidLifecycle;
         }
@@ -2806,7 +2809,18 @@ pub const DurableSession = struct {
         );
     }
 
+    fn require_consistent_commit(self: *const DurableSession) !void {
+        if (self.commit_indeterminate) return error.SessionChildCommitIndeterminate;
+    }
+
     fn state_capability(
+        self: *DurableSession,
+    ) !*session_child_store.SessionChildCapability {
+        try self.require_consistent_commit();
+        return self.open_state_capability();
+    }
+
+    fn open_state_capability(
         self: *DurableSession,
     ) !*session_child_store.SessionChildCapability {
         if (self.state == null) {
@@ -2888,6 +2902,7 @@ pub const DurableSession = struct {
         const zio = io_mod.getIo();
         self.profile.mutex.lockUncancelable(zio);
         defer self.profile.mutex.unlock(zio);
+        try self.require_consistent_commit();
         if (self.record.timed_out) return;
         if (self.record.timeout_at_ms == null) return error.InvalidLifecycle;
         const previous_timed_out = self.record.timed_out;
@@ -2909,6 +2924,7 @@ pub const DurableSession = struct {
         const zio = io_mod.getIo();
         self.profile.mutex.lockUncancelable(zio);
         defer self.profile.mutex.unlock(zio);
+        try self.require_consistent_commit();
         if (bytes.len == 0) return;
         if (self.profile.options.fail_at == .append) return error.InjectedFailure;
         const appended_len = std.math.cast(u64, bytes.len) orelse
@@ -2985,6 +3001,7 @@ pub const DurableSession = struct {
         const zio = io_mod.getIo();
         self.profile.mutex.lockUncancelable(zio);
         defer self.profile.mutex.unlock(zio);
+        try self.require_consistent_commit();
         if (!is_live(self.record.lifecycle)) return error.InvalidLifecycle;
         const next_segment = std.math.add(
             u64,
@@ -3139,29 +3156,38 @@ pub const DurableSession = struct {
         ) catch |err| {
             if (replacement) |*file| file.deinit();
             if (err != error.InjectedCrash) {
-                if (replacement_name) |name| {
-                    const capability = self.state_capability() catch |cleanup_err| blk: {
-                        debug_trace.logf(
-                            "terminal_store",
-                            "journal rollback open failed file={s} err={s}",
-                            .{ name, @errorName(cleanup_err) },
-                        );
-                        break :blk null;
-                    };
-                    if (capability) |value| {
-                        value.delete(.terminal_state, name) catch |cleanup_err| {
+                if (err != error.SessionChildCommitIndeterminate) {
+                    if (replacement_name) |name| {
+                        const capability = self.state_capability() catch |cleanup_err| blk: {
                             debug_trace.logf(
                                 "terminal_store",
-                                "journal rollback delete failed file={s} err={s}",
+                                "journal rollback open failed file={s} err={s}",
                                 .{ name, @errorName(cleanup_err) },
                             );
+                            break :blk null;
                         };
+                        if (capability) |value| {
+                            value.delete(.terminal_state, name) catch |cleanup_err| {
+                                debug_trace.logf(
+                                    "terminal_store",
+                                    "journal rollback delete failed file={s} err={s}",
+                                    .{ name, @errorName(cleanup_err) },
+                                );
+                            };
+                        }
+                    } else if (wrote_in_place) {
+                        if (self.journal) |*journal| {
+                            // Best-effort trim of uncommitted bytes only when
+                            // the record rename did not become indeterminate (R3.1).
+                            journal.truncate(previous_file_bytes) catch {};
+                        }
                     }
-                } else if (wrote_in_place) {
+                }
+                if (wrote_in_place) {
                     if (self.journal) |*journal| {
-                        // Best-effort trim of uncommitted bytes; dropping the open
-                        // handle forces rotation to a fresh segment on next append (R3.1).
-                        journal.truncate(previous_file_bytes) catch {};
+                        // Drop the open handle so any later append rotates to a
+                        // fresh segment instead of appending past uncommitted or
+                        // indeterminate bytes.
                         journal.deinit();
                         self.journal = null;
                         self.journal_hasher = null;
@@ -3206,12 +3232,15 @@ pub const DurableSession = struct {
                 .checksum = contracts.checkpoint_checksum(""),
             };
             const name = try journal_name(alloc, self.record.session_id, next_id);
-            replacement_name.* = name;
+            var name_owned = true;
+            defer if (name_owned) alloc.free(name);
             replacement.* = try (try self.state_capability()).createExclusiveFile(
                 alloc,
                 .terminal_state,
                 name,
             );
+            replacement_name.* = name;
+            name_owned = false;
             if (resumes_reopened_journal) {
                 debug_trace.logf(
                     "terminal_store",
@@ -3275,11 +3304,15 @@ pub const DurableSession = struct {
             alloc,
             try self.state_capability(),
             self.record,
-        ) catch {
+        ) catch |err| {
             self.record.journal_files = previous_files;
             self.record.output_cursor = previous_output_cursor;
             self.record.journal_payload_bytes = previous_journal_bytes;
             self.record.updated_at_ms = previous_updated_at_ms;
+            if (err == error.SessionChildCommitIndeterminate) {
+                self.commit_indeterminate = true;
+                return error.SessionChildCommitIndeterminate;
+            }
             return error.TerminalStoreFailed;
         };
         alloc.free(previous_files);
@@ -3362,7 +3395,7 @@ pub const DurableSession = struct {
             );
             const name = try journal_name(alloc, self.record.session_id, extent.file_id);
             defer alloc.free(name);
-            var file = (try self.state_capability()).openFileReadOnly(
+            var file = (try self.open_state_capability()).openFileReadOnly(
                 alloc,
                 .terminal_state,
                 name,
@@ -3442,7 +3475,7 @@ pub const DurableSession = struct {
                 extent.file_id,
             );
             defer self.profile.alloc.free(name);
-            var file = (try self.state_capability()).openFileReadOnly(
+            var file = (try self.open_state_capability()).openFileReadOnly(
                 self.profile.alloc,
                 .terminal_state,
                 name,
@@ -3484,6 +3517,7 @@ pub const DurableSession = struct {
         const zio = io_mod.getIo();
         self.profile.mutex.lockUncancelable(zio);
         defer self.profile.mutex.unlock(zio);
+        try self.require_consistent_commit();
         try self.retry_checkpoint_cleanup();
         try envelope.validate(payload);
         if (contracts.compare_raw_cursors(
@@ -3585,7 +3619,7 @@ pub const DurableSession = struct {
             self.record.checkpoint_generation,
         );
         defer alloc.free(name);
-        var file = (try self.state_capability()).openFileReadOnly(
+        var file = (try self.open_state_capability()).openFileReadOnly(
             alloc,
             .terminal_state,
             name,
@@ -3646,6 +3680,7 @@ pub const DurableSession = struct {
         kind: contracts.HostEvent,
         now_ms: i64,
     ) !u64 {
+        try self.require_consistent_commit();
         const event_id = self.record.next_event_id;
         try self.write_event_locked(kind, now_ms);
         if (self.profile.options.fail_at == .after_event_write) {
@@ -3726,6 +3761,7 @@ pub const DurableSession = struct {
         const zio = io_mod.getIo();
         self.profile.mutex.lockUncancelable(zio);
         defer self.profile.mutex.unlock(zio);
+        try self.require_consistent_commit();
         if (event_id <= self.record.acknowledged_event_id) {
             try self.retry_event_cleanup_locked();
             return;
@@ -3805,7 +3841,7 @@ pub const DurableSession = struct {
         while (id < self.record.next_event_id and events.items.len < max_events) : (id += 1) {
             const event = try load_event(
                 alloc,
-                try self.state_capability(),
+                try self.open_state_capability(),
                 self.record.session_id,
                 id,
             );
@@ -3825,6 +3861,7 @@ pub const DurableSession = struct {
         const zio = io_mod.getIo();
         self.profile.mutex.lockUncancelable(zio);
         defer self.profile.mutex.unlock(zio);
+        try self.require_consistent_commit();
         try self.retry_checkpoint_cleanup();
         try self.check_resize_capacity_locked(dimensions);
         const previous_reserve = if (is_live(self.record.lifecycle))
@@ -4001,6 +4038,7 @@ pub const DurableSession = struct {
     }
 
     fn revoke_locked(self: *DurableSession, now_ms: i64) !void {
+        try self.require_consistent_commit();
         if (self.record.authority_revoked) {
             try self.persist_attention_locked(.{}, now_ms);
             return;
@@ -4064,6 +4102,9 @@ pub const DurableSession = struct {
         const zio = io_mod.getIo();
         self.profile.mutex.lockUncancelable(zio);
         defer self.profile.mutex.unlock(zio);
+        if (self.commit_indeterminate) {
+            return .{ .indeterminate = error.SessionChildCommitIndeterminate };
+        }
         claim.validate() catch |err| return .{ .previous = err };
         const capability = self.state_capability() catch |err| {
             return .{ .previous = err };
@@ -4138,6 +4179,7 @@ pub const DurableSession = struct {
         const zio = io_mod.getIo();
         self.profile.mutex.lockUncancelable(zio);
         defer self.profile.mutex.unlock(zio);
+        try self.require_consistent_commit();
         if (try self.reconcile_close_transaction_locked(now_ms, true)) return;
         if (self.record.lifecycle != .closed) return error.CloseIntentNotFound;
         self.release_completed_handles_locked();
@@ -4273,7 +4315,7 @@ pub const DurableSession = struct {
         defer self.profile.mutex.unlock(zio);
         var transaction = try load_close_transaction(
             self.profile.alloc,
-            try self.state_capability(),
+            try self.open_state_capability(),
             self.record.session_id,
         );
         defer if (transaction) |*value| value.deinit();
@@ -4701,6 +4743,7 @@ pub const DurableSession = struct {
         takeover_owner_process_token: ?[]const u8,
         now_ms: i64,
     ) !void {
+        try self.require_consistent_commit();
         try attention.validate();
         const owner_complete = takeover_owner_pid != null and
             takeover_owner_process_token != null;
@@ -4833,6 +4876,7 @@ pub const DurableSession = struct {
         reason: contracts.ScreenUnavailableReason,
         now_ms: i64,
     ) !void {
+        try self.require_consistent_commit();
         if (self.record.checkpoint_generation == 0) {
             switch (self.record.screen_recovery) {
                 .unavailable => |current| if (current == reason) return,
@@ -4872,6 +4916,7 @@ pub const DurableSession = struct {
         const zio = io_mod.getIo();
         self.profile.mutex.lockUncancelable(zio);
         defer self.profile.mutex.unlock(zio);
+        try self.require_consistent_commit();
         try self.retry_checkpoint_cleanup();
         switch (self.record.screen_recovery) {
             .unavailable => return,
@@ -5193,6 +5238,7 @@ pub const DurableSession = struct {
     }
 
     fn evict_completed_output(self: *DurableSession) !void {
+        try self.require_consistent_commit();
         if (!is_completed(self.record.lifecycle) or
             self.record.journal_payload_bytes == 0)
         {
@@ -5202,6 +5248,7 @@ pub const DurableSession = struct {
     }
 
     fn evict_completed_checkpoint(self: *DurableSession) !void {
+        try self.require_consistent_commit();
         if (!is_completed(self.record.lifecycle) or
             self.record.checkpoint_payload_bytes == 0)
         {
@@ -5233,6 +5280,7 @@ pub const DurableSession = struct {
     }
 
     fn evict_live_covered_journals(self: *DurableSession) !void {
+        try self.require_consistent_commit();
         if (!is_live(self.record.lifecycle)) return error.InvalidEviction;
         const checkpoint = switch (self.record.screen_recovery) {
             .unavailable => return error.InvalidEviction,
@@ -5258,6 +5306,7 @@ pub const DurableSession = struct {
         self: *DurableSession,
         remove_count: usize,
     ) !void {
+        try self.require_consistent_commit();
         if (remove_count == 0 or remove_count > self.record.journal_files.len) {
             return error.InvalidEviction;
         }
@@ -8155,6 +8204,246 @@ test "incremental journal checksum matches sha256 and rolls back on in-place sav
         &contracts.checkpoint_checksum("kl"),
         &session.record.journal_files[2].checksum,
     );
+}
+
+test "indeterminate journal commit leaves in-place and rotated segments intact for recovery" {
+    const alloc = std.testing.allocator;
+    const FailSyncDirOnce = struct {
+        armed: bool = false,
+
+        fn syncDir(raw: ?*anyopaque, dir: std.Io.Dir) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.armed) {
+                self.armed = false;
+                return error.InjectedDirSyncFailure;
+            }
+            try io_mod.syncVerifiedDir(dir);
+        }
+    };
+
+    const install_fail_sync_dir = struct {
+        fn call(
+            a: Allocator,
+            fixture: *TestStoreFixture,
+            session: *DurableSession,
+            fail: *FailSyncDirOnce,
+        ) !void {
+            var owner_dir = try fixture.profile.sessions_dir.dir.openDir(
+                io_mod.getIo(),
+                "terminal-store-owner",
+                .{ .iterate = true, .follow_symlinks = false },
+            );
+            defer owner_dir.close(io_mod.getIo());
+            const display_path = try session_layout.sessionDirPath(
+                a,
+                fixture.profile.display_sessions_path,
+                "terminal-store-owner",
+            );
+            defer a.free(display_path);
+            if (session.state) |*old| old.deinit();
+            session.state = null;
+            session.state = try session_child_store.SessionChildCapability.initForTesting(
+                a,
+                owner_dir,
+                display_path,
+                .writable,
+                .{ .replace_ops = .{ .ctx = fail, .sync_dir = FailSyncDirOnce.syncDir } },
+            );
+        }
+    }.call;
+
+    // In-place append: post-rename dir sync failure must not truncate the
+    // segment behind the already-renamed record.
+    {
+        var options = test_options();
+        options.segment_bytes = 8;
+        var fixture = try TestStoreFixture.init(alloc, options);
+        defer fixture.deinit();
+        var fail: FailSyncDirOnce = .{};
+
+        var session = try fixture.create("terminal-indeterminate-inplace");
+        var session_owned = true;
+        defer if (session_owned) session.deinit();
+        try install_fail_sync_dir(alloc, &fixture, &session, &fail);
+
+        try session.append("ab", 2);
+        const lifecycle_before = session.record.lifecycle;
+        fail.armed = true;
+        try std.testing.expectError(
+            error.SessionChildCommitIndeterminate,
+            session.append("cd", 3),
+        );
+        try std.testing.expect(session.journal == null);
+        try std.testing.expect(session.journal_hasher == null);
+        try std.testing.expect(session.commit_indeterminate);
+
+        // Even after sync_dir recovers (`fail.armed == false`), live follow-up
+        // mutations must fail closed without clearing the marker or overwriting
+        // the renamed record with stale state.
+        try std.testing.expectError(
+            error.SessionChildCommitIndeterminate,
+            session.append("zz", 4),
+        );
+        try std.testing.expectError(
+            error.SessionChildCommitIndeterminate,
+            session.persist_lost(5),
+        );
+        try std.testing.expectEqual(lifecycle_before, session.record.lifecycle);
+        switch (session.begin_close(test_claim(test_persistence()), 6)) {
+            .indeterminate => |err| try std.testing.expect(err == error.SessionChildCommitIndeterminate),
+            else => return error.TestExpectedEqual,
+        }
+        try std.testing.expectError(
+            error.SessionChildCommitIndeterminate,
+            session.finish_close(7),
+        );
+        try std.testing.expectError(
+            error.SessionChildCommitIndeterminate,
+            session.append("ww", 8),
+        );
+        try std.testing.expectError(
+            error.SessionChildCommitIndeterminate,
+            session.state_capability(),
+        );
+        try std.testing.expect(session.state.?.indeterminateEntryName(.terminal_state) != null);
+        {
+            var confirmed = try session.read(alloc, .{ .segment = 1, .offset = 0 }, 64);
+            defer confirmed.deinit(alloc);
+            try std.testing.expectEqualStrings("ab", confirmed.output);
+        }
+        {
+            const first_name = try journal_name(alloc, session.record.session_id, 1);
+            defer alloc.free(first_name);
+            var first_file = try (try session.open_state_capability()).openFileReadOnly(
+                alloc,
+                .terminal_state,
+                first_name,
+            );
+            defer first_file.deinit();
+            try std.testing.expectEqual(@as(u64, 4), (try first_file.stat()).size);
+        }
+
+        session.deinit();
+        session_owned = false;
+        try fixture.reopen();
+        var recovered = try recover_profile_for_test(&fixture.profile, 9);
+        defer recovered.deinit();
+        try std.testing.expectEqual(@as(usize, 1), recovered.sessions.items.len);
+        try std.testing.expectEqual(@as(usize, 0), recovered.diagnostics.items.len);
+        var page = try recovered.sessions.items[0].read(
+            alloc,
+            .{ .segment = 1, .offset = 0 },
+            64,
+        );
+        defer page.deinit(alloc);
+        try std.testing.expectEqualStrings("abcd", page.output);
+        try std.testing.expect(page.gap == null);
+    }
+
+    // Rotated append: a transient post-rename dir sync failure must not delete
+    // the new segment, and follow-up append/persist_lost must fail closed.
+    {
+        var options = test_options();
+        options.segment_bytes = 8;
+        var fixture = try TestStoreFixture.init(alloc, options);
+        defer fixture.deinit();
+        var fail: FailSyncDirOnce = .{};
+
+        var session = try fixture.create("terminal-indeterminate-rotated");
+        var session_owned = true;
+        defer if (session_owned) session.deinit();
+        try install_fail_sync_dir(alloc, &fixture, &session, &fail);
+
+        try session.append("12345678", 2);
+        const lifecycle_before = session.record.lifecycle;
+        fail.armed = true;
+        try std.testing.expectError(
+            error.SessionChildCommitIndeterminate,
+            session.append("xy", 3),
+        );
+        try std.testing.expect(session.commit_indeterminate);
+
+        try std.testing.expectError(
+            error.SessionChildCommitIndeterminate,
+            session.append("zz", 4),
+        );
+        try std.testing.expectError(
+            error.SessionChildCommitIndeterminate,
+            session.persist_lost(5),
+        );
+        try std.testing.expectEqual(lifecycle_before, session.record.lifecycle);
+        try std.testing.expectError(
+            error.SessionChildCommitIndeterminate,
+            session.finish_close(6),
+        );
+        try std.testing.expectError(
+            error.SessionChildCommitIndeterminate,
+            session.append("ww", 7),
+        );
+        try std.testing.expect(session.state.?.indeterminateEntryName(.terminal_state) != null);
+        {
+            const second_name = try journal_name(alloc, session.record.session_id, 2);
+            defer alloc.free(second_name);
+            var second_file = try (try session.open_state_capability()).openFileReadOnly(
+                alloc,
+                .terminal_state,
+                second_name,
+            );
+            defer second_file.deinit();
+            try std.testing.expectEqual(@as(u64, 2), (try second_file.stat()).size);
+        }
+
+        session.deinit();
+        session_owned = false;
+        try fixture.reopen();
+        var recovered = try recover_profile_for_test(&fixture.profile, 8);
+        defer recovered.deinit();
+        try std.testing.expectEqual(@as(usize, 1), recovered.sessions.items.len);
+        try std.testing.expectEqual(@as(usize, 0), recovered.diagnostics.items.len);
+        var page = try recovered.sessions.items[0].read(
+            alloc,
+            .{ .segment = 1, .offset = 0 },
+            64,
+        );
+        defer page.deinit(alloc);
+        try std.testing.expectEqualStrings("12345678xy", page.output);
+        try std.testing.expect(page.gap == null);
+    }
+}
+
+test "rotated journal append does not delete pre-existing segment on PathAlreadyExists" {
+    const alloc = std.testing.allocator;
+    var options = test_options();
+    options.segment_bytes = 8;
+    var fixture = try TestStoreFixture.init(alloc, options);
+    defer fixture.deinit();
+
+    var session = try fixture.create("terminal-rotate-exists");
+    defer session.deinit();
+    try session.append("12345678", 2);
+
+    const second_name = try journal_name(alloc, session.record.session_id, 2);
+    defer alloc.free(second_name);
+    {
+        var existing = try (try session.state_capability()).createExclusiveFile(
+            alloc,
+            .terminal_state,
+            second_name,
+        );
+        defer existing.deinit();
+        try existing.writeAll("keep");
+    }
+
+    try std.testing.expectError(error.PathAlreadyExists, session.append("xy", 3));
+    var kept = try (try session.state_capability()).openFileReadOnly(
+        alloc,
+        .terminal_state,
+        second_name,
+    );
+    defer kept.deinit();
+    const contents = try kept.readToEnd(alloc, 16);
+    defer alloc.free(contents);
+    try std.testing.expectEqualStrings("keep", contents);
 }
 
 test "checkpoint cadence follows the journal byte boundary" {
