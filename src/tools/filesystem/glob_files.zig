@@ -303,7 +303,7 @@ fn resolveStaticBaseRoot(
         return .{ .absolute = requested_root, .is_directory = true };
     }
     // Match pathing.resolvePath trimming before the lexical containment check
-    // so whitespace-prefixed or missing external bases never probe realpathAlloc.
+    // so whitespace-prefixed or external bases collapse non-OOM errors below.
     const cleaned = std.mem.trim(u8, static_base, path_entry_whitespace);
     if (cleaned.len == 0) return error.InvalidPath;
     const lexical = if (std.Io.Dir.path.isAbsolute(cleaned))
@@ -315,15 +315,17 @@ fn resolveStaticBaseRoot(
             pathing.pathInside(lexical_root, lexical)
         else
             false;
-    if (!inside_requested) return error.PathOutsideWorkspace;
-    normalized_base_out.* = lexical;
+    if (inside_requested) normalized_base_out.* = lexical;
     // Pass `cleaned` instead of `lexical` so pathing does not trim a second time
     // after `resolveAlloc` strips trailing slashes or folds `a/..` onto a root
     // ending in whitespace.
-    const absolute = pathing.resolveWorkspacePath(arena, requested_root, cleaned, .existing) catch |err| switch (err) {
-        error.FileNotFound => return null,
-        else => return err,
+    const absolute = pathing.resolveWorkspacePath(arena, requested_root, cleaned, .existing) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        if (!inside_requested) return error.PathOutsideWorkspace;
+        if (err == error.FileNotFound) return null;
+        return err;
     };
+    normalized_base_out.* = absolute;
     var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), absolute, .{ .iterate = true }) catch |err| switch (err) {
         error.NotDir => return null,
         else => return err,
@@ -1297,8 +1299,14 @@ test "glob_files closes lexical existence oracle and attributes static base fail
     const sibling_prefix = try alloc.print("{s}-evil", .{workspace});
     defer alloc.free(sibling_prefix);
 
+    const external_file_child = try std.Io.Dir.path.join(alloc, &.{ external_file, "child" });
+    defer alloc.free(external_file_child);
+
     const outside_bases = [_][]const u8{
         external,
+        external_file,
+        external_file_child,
+        "/nonexistent_xyz_oracle",
         missing_abs,
         "../missing",
         leading_space_missing,
@@ -1315,6 +1323,11 @@ test "glob_files closes lexical existence oracle and attributes static base fail
         defer alloc.free(expected);
         try std.testing.expectEqualStrings(expected, result.body);
     }
+
+    var missing_inside = try dispatchGlobFiles(alloc, workspace, "missing/*.txt", ".");
+    defer missing_inside.deinit(alloc);
+    try std.testing.expectEqual(.success, missing_inside.status);
+    try std.testing.expectEqualStrings("[glob] no matches for missing/*.txt\n", missing_inside.body);
 
     var blank_base = try dispatchGlobFiles(alloc, workspace, "   /*.txt", ".");
     defer blank_base.deinit(alloc);
@@ -1460,6 +1473,16 @@ test "glob_files accepts absolute static base inside symlinked requested root" {
     defer alloc.free(expected_canonical);
     try std.testing.expectEqualStrings(expected_canonical, via_canonical_ws.body);
 
+    var via_omitted_path = try dispatchGlobFiles(alloc, real_ws, inside_pattern, null);
+    defer via_omitted_path.deinit(alloc);
+    try std.testing.expectEqual(.success, via_omitted_path.status);
+    try std.testing.expectEqualStrings(expected_canonical, via_omitted_path.body);
+
+    var via_dot_path = try dispatchGlobFiles(alloc, real_ws, inside_pattern, ".");
+    defer via_dot_path.deinit(alloc);
+    try std.testing.expectEqual(.success, via_dot_path.status);
+    try std.testing.expectEqualStrings(expected_canonical, via_dot_path.body);
+
     var via_rel_link = try dispatchGlobFiles(alloc, real_root, inside_pattern, "link_ws");
     defer via_rel_link.deinit(alloc);
     try std.testing.expectEqual(.success, via_rel_link.status);
@@ -1497,8 +1520,17 @@ test "glob_files reports normalized workspace-relative path for blocked static b
     };
 
     try std.Io.Dir.cwd().createDirPath(io_mod.getIo(), root);
-    const workspace = try io_mod.realpathAlloc(alloc, root);
+    const real_root = try io_mod.realpathAlloc(alloc, root);
+    defer alloc.free(real_root);
+    const workspace = try std.Io.Dir.path.join(alloc, &.{ real_root, "ws" });
     defer alloc.free(workspace);
+    const link_ws = try std.Io.Dir.path.join(alloc, &.{ real_root, "link_ws" });
+    defer alloc.free(link_ws);
+    const outside_blocked = try std.Io.Dir.path.join(alloc, &.{ real_root, "outside_blocked" });
+    defer alloc.free(outside_blocked);
+    try std.Io.Dir.cwd().createDirPath(io_mod.getIo(), workspace);
+    try std.Io.Dir.cwd().createDirPath(io_mod.getIo(), outside_blocked);
+    try std.Io.Dir.cwd().symLink(io_mod.getIo(), workspace, link_ws, .{ .is_directory = true });
 
     const blocked = try std.Io.Dir.path.join(alloc, &.{ workspace, "blocked" });
     defer alloc.free(blocked);
@@ -1524,10 +1556,20 @@ test "glob_files reports normalized workspace-relative path for blocked static b
         if (!tool_result_errors.isFilesystemAccessDenied(err)) return err;
     }
 
+    std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), outside_blocked, std.Io.File.Permissions.fromMode(0), .{}) catch return error.SkipZigTest;
+    defer std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), outside_blocked, std.Io.File.Permissions.fromMode(0o700), .{}) catch {
+        // Best-effort permission restore so deleteTree can clean up (R3.1).
+    };
+
+    const link_blocked_pattern = try alloc.print("{s}/blocked/*.zig", .{link_ws});
+    defer alloc.free(link_blocked_pattern);
     const cases = [_]struct { path: []const u8, pattern: []const u8, expected_path: []const u8 }{
         .{ .path = ".", .pattern = "blocked/*.zig", .expected_path = "blocked" },
         .{ .path = "sub", .pattern = "blocked/*.zig", .expected_path = "sub/blocked" },
         .{ .path = "sub", .pattern = "a/../a/../blocked/*.zig", .expected_path = "sub/blocked" },
+        .{ .path = link_ws, .pattern = link_blocked_pattern, .expected_path = "blocked" },
+        .{ .path = ".", .pattern = link_blocked_pattern, .expected_path = "blocked" },
+        .{ .path = ".", .pattern = "blocked/nested/*.zig", .expected_path = "blocked/nested" },
     };
     for (cases) |case| {
         var denied = try dispatchGlobFiles(alloc, workspace, case.pattern, case.path);
@@ -1539,6 +1581,18 @@ test "glob_files reports normalized workspace-relative path for blocked static b
         const details = parsed.value.object.get("error").?.object.get("details").?.object;
         try std.testing.expectEqualStrings("AccessDenied", details.get("error").?.string);
         try std.testing.expectEqualStrings(case.expected_path, details.get("path").?.string);
+    }
+
+    const outside_blocked_pattern = try alloc.print("{s}/nested/*.zig", .{outside_blocked});
+    defer alloc.free(outside_blocked_pattern);
+    const link_nested_pattern = try alloc.print("{s}/blocked/nested/*.zig", .{link_ws});
+    defer alloc.free(link_nested_pattern);
+    for ([_][]const u8{ outside_blocked_pattern, link_nested_pattern }) |pattern| {
+        var outside_denied = try dispatchGlobFiles(alloc, workspace, pattern, ".");
+        defer outside_denied.deinit(alloc);
+        try std.testing.expectEqual(.failure, outside_denied.status);
+        try std.testing.expect(std.mem.find(u8, outside_denied.body, "PathOutsideWorkspace") != null);
+        try std.testing.expect(!tool_result_errors.isToolExecutionFailedOutput(outside_denied.body));
     }
 }
 
@@ -1614,7 +1668,7 @@ test "glob_files encodes control bytes and quotes in candidate discovery failure
 }
 
 test "glob_files permission denied directory returns structured recovery" {
-    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const root = try alloc.print("/tmp/fx-glob-files-access-{d}", .{io_mod.nanoTimestamp()});
     defer alloc.free(root);
