@@ -4282,51 +4282,62 @@ fn unprofiledCommandContext(command: command_admission.CommandContext) ?command_
     };
 }
 
-/// Whether `state` holds a saved deny for `command`, under its key or under
-/// its key with no profile, which rules saved before keys named the shell
-/// profile and remembered denies have (`unprofiledCommandContext`). A command
-/// with no key, such as one too long to name, has no saved rule, as in
-/// admission.
-fn savedCommandDeny(
-    arena: Allocator,
-    state: session_permission_state.State,
-    command: command_admission.CommandContext,
-) Allocator.Error!bool {
-    if (try savedDenyUnder(arena, state, command)) return true;
-    const unprofiled = unprofiledCommandContext(command) orelse return false;
-    return savedDenyUnder(arena, state, unprofiled);
-}
-
-/// Whether `state` holds a saved deny for the run `command`. A monitor's run is
-/// checked under its plain-run key first, so a saved deny on the underlying
-/// shell command stops it, then under its own key; each key also as a rule
-/// saved before keys named the shell profile has it, and as a remembered deny,
-/// which names no profile (`PreparedPermissionStateAction.keyFor`). Admission
-/// and a scheduled monitor's recheck both decide with it, so deny wins on both.
+/// Whether `state` holds a saved deny for the run `command`, under any key of
+/// `savedRunDenyKeys`. Admission and a scheduled monitor's recheck both decide
+/// with it, so deny wins on both.
 pub fn savedRunDeny(
     arena: Allocator,
     state: session_permission_state.State,
     command: command_admission.CommandContext,
 ) Allocator.Error!bool {
+    for (try savedRunDenyKeys(arena, command)) |key| {
+        if (session_permission_state.decide(state, key) == .deny) return true;
+    }
+    return false;
+}
+
+/// The keys a saved deny refuses the run `command` under, in the order
+/// `savedRunDeny` checks them. A monitor's run has its plain-run keys first, so
+/// a saved deny on the underlying shell command stops it, then its own; each
+/// run has its key and its key with no profile, which rules saved before keys
+/// named the shell profile and remembered denies have
+/// (`unprofiledCommandContext`). A key fx can't build, such as one for a
+/// command too long to name, can hold no saved rule and is left out, as in
+/// admission.
+fn savedRunDenyKeys(
+    arena: Allocator,
+    command: command_admission.CommandContext,
+) Allocator.Error![]const session_permission_state.RuleKey {
+    var keys: std.ArrayList(session_permission_state.RuleKey) = .empty;
     if (command.monitor_kind != .none) {
         var plain = command;
         plain.monitor_kind = .none;
         plain.monitor_every = null;
-        if (try savedCommandDeny(arena, state, plain)) return true;
+        try appendCommandDenyKeys(arena, &keys, plain);
     }
-    return savedCommandDeny(arena, state, command);
+    try appendCommandDenyKeys(arena, &keys, command);
+    return keys.items;
 }
 
-fn savedDenyUnder(
+fn appendCommandDenyKeys(
     arena: Allocator,
-    state: session_permission_state.State,
+    keys: *std.ArrayList(session_permission_state.RuleKey),
     command: command_admission.CommandContext,
-) Allocator.Error!bool {
+) Allocator.Error!void {
+    try appendCommandDenyKey(arena, keys, command);
+    if (unprofiledCommandContext(command)) |unprofiled| try appendCommandDenyKey(arena, keys, unprofiled);
+}
+
+fn appendCommandDenyKey(
+    arena: Allocator,
+    keys: *std.ArrayList(session_permission_state.RuleKey),
+    command: command_admission.CommandContext,
+) Allocator.Error!void {
     const key = commandStateKeyForContext(arena, command) catch |err| switch (err) {
         error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
-        else => return false,
+        else => return,
     };
-    return session_permission_state.decide(state, key) == .deny;
+    try keys.append(arena, key);
 }
 
 fn structuredToolStateKey(
@@ -4554,9 +4565,12 @@ pub const PreparedPermissionStateAction = struct {
     key: session_permission_state.RuleKey,
     /// The key a remembered deny saves under. For a captured command run in a
     /// clean or user profile it names no profile, so the deny refuses the
-    /// command in every profile and with any login shell (`savedCommandDeny`);
+    /// command in every profile and with any login shell (`savedRunDeny`);
     /// an allow stays bound to the profile it was given for.
     deny_key: session_permission_state.RuleKey,
+    /// The keys a saved deny refuses this action under (`savedRunDenyKeys`),
+    /// empty for an action that is not a command run.
+    deny_keys: []const session_permission_state.RuleKey = &.{},
     display_identity: []const u8,
 
     pub fn keyFor(self: PreparedPermissionStateAction, decision: session_permission_state.Decision) session_permission_state.RuleKey {
@@ -4572,14 +4586,17 @@ pub fn preparePermissionStateAction(
     if (!file_mutation_contract.isToolName(call.name)) {
         const request = try interactivePermissionRequest(input, arena, call, null);
         const key = try permissionStateKeyForCall(input, arena, call);
-        const deny_key = if (builtin_tools_built and try isRunCommandCall(input, arena, call)) deny: {
+        var deny_key = key;
+        var deny_keys: []const session_permission_state.RuleKey = &.{};
+        if (builtin_tools_built and try isRunCommandCall(input, arena, call)) {
             const command = try runCommandContext(input, arena, call);
-            const unprofiled = unprofiledCommandContext(command) orelse break :deny key;
-            break :deny try commandStateKeyForContext(arena, unprofiled);
-        } else key;
+            if (unprofiledCommandContext(command)) |unprofiled| deny_key = try commandStateKeyForContext(arena, unprofiled);
+            deny_keys = try savedRunDenyKeys(arena, command);
+        }
         return .{
             .key = key,
             .deny_key = deny_key,
+            .deny_keys = deny_keys,
             .display_identity = try arena.dupe(u8, request.label),
         };
     }
@@ -10709,6 +10726,37 @@ test "a saved command allow covers only the shell profile and startup files it w
         try std.testing.expectEqual(ToolPermissionDecision.policy_denied, denied.decision);
         try std.testing.expectEqual(before, recording.calls);
     }
+}
+
+test "the keys a saved deny refuses a run under name the plain run's deny for a monitor, and never the allow's own key alone" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    const input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    const shell_call: ToolCall = .{ .id = "run", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"gh pr checks 1\",\"profile\":\"user\"}" };
+    const monitor_call: ToolCall = .{ .id = "watch", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"command\":\"gh pr checks 1\",\"profile\":\"user\"}" };
+    const shell = preparePermissionStateAction(input, arena, shell_call) catch |err| switch (err) {
+        error.MissingLoginShell, error.UnsupportedShell => return error.SkipZigTest,
+        else => return err,
+    };
+    const monitor = try preparePermissionStateAction(input, arena, monitor_call);
+
+    const contains = struct {
+        fn key(keys: []const session_permission_state.RuleKey, wanted: session_permission_state.RuleKey) bool {
+            for (keys) |candidate| if (candidate.eql(wanted)) return true;
+            return false;
+        }
+    }.key;
+    // A run's own deny keys: its exact key, and the key a remembered deny saves under.
+    try std.testing.expect(contains(shell.deny_keys, shell.keyFor(.allow)));
+    try std.testing.expect(contains(shell.deny_keys, shell.keyFor(.deny)));
+    // A monitor is refused by a deny remembered on its plain run, so an allow for it would never apply.
+    try std.testing.expect(contains(monitor.deny_keys, shell.keyFor(.deny)));
+    try std.testing.expect(contains(monitor.deny_keys, monitor.keyFor(.allow)));
+    try std.testing.expect(!contains(shell.deny_keys, monitor.keyFor(.allow)));
 }
 
 test "a remembered command deny refuses the command in every shell profile" {

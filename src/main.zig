@@ -18271,6 +18271,86 @@ test "a saved-session rule prompt forgets what the screen showed and waits for i
     }
 }
 
+test "remembering an allow that a saved deny overrides refuses and names the deny to revoke" {
+    const alloc = std.testing.allocator;
+    const session_permission_state = @import("core/permissions/session_permission_state.zig");
+    const child_state = @import("core/subagent/child_state.zig");
+    var tp: child_state.TestParent = undefined;
+    try tp.init(alloc);
+    defer tp.deinit();
+    const arguments = "{\"action\":\"run\",\"command\":\"echo rule-fixture\",\"profile\":\"user\"}";
+    const Case = enum { deny_in_every_shell, deny_under_the_same_key, deny_over_an_allow };
+    for ([_]Case{ .deny_in_every_shell, .deny_under_the_same_key, .deny_over_an_allow }) |case| {
+        var fixture: EndsFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const app = &fixture.app;
+        const agent = agents.screenAgentOf(app);
+        agent.session_persistence.v2 = tp.parent;
+        defer agent.session_persistence.v2 = null;
+        defer agent.session.deinit(alloc);
+        defer agent.approval_prompt.deinit(alloc);
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const prepared = app.preparePermissionStateAction(agent, arena_state.allocator(), .{
+            .id = "remember-fixture",
+            .name = "shell",
+            .arguments_json = arguments,
+        }) catch |err| switch (err) {
+            error.MissingLoginShell, error.UnsupportedShell => return error.SkipZigTest,
+            else => return err,
+        };
+        try std.testing.expect(!prepared.keyFor(.deny).eql(prepared.keyFor(.allow)));
+        _ = try agent.session.applyPermissionEvent(alloc, .{ .set = .{
+            .key = switch (case) {
+                .deny_in_every_shell => prepared.keyFor(.deny),
+                .deny_under_the_same_key, .deny_over_an_allow => prepared.keyFor(.allow),
+            },
+            .display_identity = "echo rule-fixture",
+            .decision = if (case == .deny_over_an_allow) .allow else .deny,
+            .expected_generation = null,
+        } });
+        var before = try agent.session.snapshotPermissionState(alloc);
+        defer before.deinit(alloc);
+        const saved_id = before.rules.items[0].id.value;
+        const notices_before = app.shell.notebook.entries.items.len;
+
+        try app.handleCommand(if (case == .deny_over_an_allow)
+            "/permissions remember deny shell " ++ arguments
+        else
+            "/permissions remember allow shell " ++ arguments);
+
+        switch (case) {
+            // The deny refuses the command in every shell, so an allow for one shell would never apply, and
+            // would apply with no new question once the deny is revoked: fx saves nothing and says which rule to revoke.
+            .deny_in_every_shell => {
+                try std.testing.expect(!agent.approval_prompt.isActive());
+                var after = try agent.session.snapshotPermissionState(alloc);
+                defer after.deinit(alloc);
+                try std.testing.expectEqual(@as(usize, 1), after.rules.items.len);
+                try std.testing.expectEqual(session_permission_state.Decision.deny, after.rules.items[0].decision);
+                try std.testing.expect(app.shell.notebook.entries.items.len > notices_before);
+                const entry = app.shell.notebook.entries.items[app.shell.notebook.entries.items.len - 1];
+                try std.testing.expect(entry == .semantic_notice);
+                const notice = entry.semantic_notice;
+                try std.testing.expectEqualStrings("permissions", notice.topic);
+                try std.testing.expectEqual(types.NoticeTone.warning, notice.tone);
+                var rule_buf: [64]u8 = undefined;
+                const rule_text = try std.mem.print(&rule_buf, "rule {d} ", .{saved_id});
+                try std.testing.expect(std.mem.find(u8, notice.body, rule_text) != null);
+                var revoke_buf: [64]u8 = undefined;
+                const revoke_text = try std.mem.print(&revoke_buf, "/permissions revoke {d}", .{saved_id});
+                try std.testing.expect(std.mem.find(u8, notice.body, revoke_text) != null);
+            },
+            // A rule under the same key is replaced, and a deny wins over an allow, so each still asks to confirm.
+            .deny_under_the_same_key, .deny_over_an_allow => {
+                try std.testing.expect(agent.approval_prompt.isActive());
+                try std.testing.expect(agent.approval_prompt.request.?.confirmation_only);
+            },
+        }
+    }
+}
+
 test "a subagent's record in /trace says failed or stopped as its row does" {
     const alloc = std.testing.allocator;
     var fixture: EndsFixture = undefined;
