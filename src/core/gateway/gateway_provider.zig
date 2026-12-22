@@ -5,12 +5,14 @@ const oauth_transport = @import("../auth/oauth_transport.zig");
 const secret = @import("../auth/secret.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const model_provider = @import("../config/model_provider.zig");
+const model_catalog_cache = @import("../model_catalog_cache/model_catalog_cache.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const model_catalog = @import("model_catalog.zig");
 const model_catalog_metadata = @import("model_catalog_metadata.zig");
 const token_pass_team = @import("token_pass_team.zig");
+const disk_copies_supported = !@import("build_options").libfx_kernel and builtin.target.os.tag != .wasi and builtin.target.os.tag != .freestanding;
 
 const Allocator = std.mem.Allocator;
 
@@ -161,12 +163,31 @@ const CapabilityResolverState = enum {
     failed,
 };
 
+const CatalogSource = enum { none, disk_copy, live };
+
+/// Ref-counted generation + leaf write mutex shared with disk-saving loads so
+/// loads abandoned past `discardForExit` never UAF and stale loads never overwrite disk.
+const CopyGeneration = struct {
+    refs: std.atomic.Value(u32) = .init(1),
+    value: std.atomic.Value(u64) = .init(0),
+    save_mutex: std.Io.Mutex = .init,
+    /// Highest generation durably written to disk; guarded by `save_mutex`.
+    last_written: u64 = 0,
+    fn release(self: *CopyGeneration, alloc: Allocator) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) alloc.destroy(self);
+    }
+};
+
 pub const CapabilityResolver = struct {
     catalog: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty,
     state: CapabilityResolverState = .idle,
+    catalog_source: CatalogSource = .none,
+    live_attempted: bool = false,
     last_attempt_ms: i64 = 0,
     requested_access: ?model_catalog.AccessMetadata = null,
     provider_id: ?model_provider.ProviderId = null,
+    copy_home: ?[]const u8 = null,
+    copy_generation: ?*CopyGeneration = null,
     /// A load `resolveWithin` or `refreshWithin` started whose wait was
     /// cancelled, kept for the next call to wait on.
     pending_load: ?*CatalogLoad = null,
@@ -192,12 +213,14 @@ pub const CapabilityResolver = struct {
     /// overwrite a newer load or adoption.
     latest_generation: u64 = 0,
     /// Guards `pending_load`, `abandoned_loads`, `latest_generation`,
-    /// `CatalogLoad.waiters`, and `CatalogLoad.claiming`. Strict lock order
-    /// when both mutexes are held: `load_mutex -> adoption_mutex`. Never held
-    /// across `waitLoadPoll`, `thread.join`, or I/O.
+    /// `copy_generation`, `CatalogLoad.waiters`, and `CatalogLoad.claiming`.
+    /// Strict lock order: `load_mutex -> adoption_mutex`. `CopyGeneration.save_mutex`
+    /// is a leaf lock, never nested with `load_mutex` or `adoption_mutex`.
+    /// Never held across `waitLoadPoll`, `thread.join`, or I/O.
     load_mutex: std.Io.Mutex = .init,
 
     pub fn deinit(self: *CapabilityResolver, alloc: Allocator) void {
+        var copy_gen: ?*CopyGeneration = null;
         const to_free = blk: {
             self.load_mutex.lockUncancelable(io_mod.getIo());
             defer self.load_mutex.unlock(io_mod.getIo());
@@ -210,9 +233,12 @@ pub const CapabilityResolver = struct {
             }
             const head = self.abandoned_loads;
             self.abandoned_loads = null;
+            copy_gen = self.copy_generation;
+            self.copy_generation = null;
             break :blk head;
         };
         discardLoadList(alloc, to_free);
+        if (copy_gen) |gen| gen.release(alloc);
         model_catalog.freeModelCatalog(alloc, &self.catalog);
         self.catalog = .empty;
     }
@@ -227,9 +253,12 @@ pub const CapabilityResolver = struct {
 
     fn discardWithin(self: *CapabilityResolver, alloc: Allocator, budget_ms: i64) void {
         const io = io_mod.getIo();
+        var copy_gen: ?*CopyGeneration = null;
         var remaining = blk: {
             self.load_mutex.lockUncancelable(io);
             defer self.load_mutex.unlock(io);
+            copy_gen = self.copy_generation;
+            self.copy_generation = null;
             if (self.pending_load) |load| {
                 self.pending_load = null;
                 if (!load.claiming) {
@@ -281,8 +310,38 @@ pub const CapabilityResolver = struct {
             self.abandoned_loads = left;
             debug_trace.logf("gateway", "model catalog load left running reason=process_exit", .{});
         }
+        if (copy_gen) |gen| gen.release(alloc);
         model_catalog.freeModelCatalog(alloc, &self.catalog);
         self.catalog = .empty;
+    }
+
+    /// Keeps a copy of each fetched catalog under `home` (must outlive resolver).
+    pub fn keepCopiesUnder(self: *CapabilityResolver, home: []const u8) void {
+        self.copy_home = home;
+    }
+
+    /// Read-only adopt of a fresh saved copy while idle; never bumps `latest_generation`.
+    pub fn adoptSavedCatalog(self: *CapabilityResolver, alloc: Allocator, home: []const u8, provider: model_catalog.Provider, endpoint: []const u8, access: credentials.CatalogAccess) bool {
+        if (comptime !disk_copies_supported) return false;
+        if (!self.isIdle()) return false;
+        const requested = model_catalog.AccessMetadata.init(access);
+        const scope = (provider.copyScope(alloc, endpoint, access) catch return false) orelse return false;
+        defer alloc.free(scope);
+        const name = model_catalog_cache.fileName(scope, requested);
+        var copy = (model_catalog_cache.read(alloc, home, &name) catch return false) orelse return false;
+        self.lockAdoption();
+        defer self.unlockAdoption();
+        if (self.state != .idle or copy.items.len == 0) {
+            model_catalog.freeModelCatalog(alloc, &copy);
+            return false;
+        }
+        self.catalog = copy;
+        self.state = .ready;
+        self.catalog_source = .disk_copy;
+        self.requested_access = requested;
+        self.provider_id = provider.provider_id;
+        if (provider.provider_id == .gateway) token_pass_team.publishSavedCatalog(self.catalog.items);
+        return true;
     }
 
     /// A copy of this resolver that a reader owns: it shares no memory with
@@ -297,6 +356,8 @@ pub const CapabilityResolver = struct {
         return .{
             .catalog = try model_catalog.cloneModelCatalog(alloc, self.catalog.items),
             .state = self.state,
+            .catalog_source = self.catalog_source,
+            .live_attempted = self.live_attempted,
             .last_attempt_ms = self.last_attempt_ms,
             .requested_access = self.requested_access,
             .provider_id = self.provider_id,
@@ -332,8 +393,20 @@ pub const CapabilityResolver = struct {
         return self.last_failure orelse .runtime;
     }
 
+    fn retainCopyGenerationLocked(self: *CapabilityResolver, alloc: Allocator) Allocator.Error!*CopyGeneration {
+        const gen = self.copy_generation orelse blk: {
+            const created = try alloc.create(CopyGeneration);
+            created.* = .{ .value = .init(self.latest_generation) };
+            self.copy_generation = created;
+            break :blk created;
+        };
+        _ = gen.refs.fetchAdd(1, .monotonic);
+        return gen;
+    }
+
     fn nextGenerationLocked(self: *CapabilityResolver) u64 {
         self.latest_generation += 1;
+        if (self.copy_generation) |gen| gen.value.store(self.latest_generation, .release);
         return self.latest_generation;
     }
 
@@ -367,14 +440,23 @@ pub const CapabilityResolver = struct {
         var adopted = false;
         defer if (!adopted) freeFetchResult(alloc, &result);
         defer discardLoadList(alloc, to_free);
+        var locked = true;
         self.load_mutex.lockUncancelable(io);
-        defer self.load_mutex.unlock(io);
+        defer if (locked) self.load_mutex.unlock(io);
         if (generation != self.latest_generation) return;
         self.abandonPendingLoadLocked();
         self.collectEndedAbandonedLocked(&to_free);
-        _ = self.nextGenerationLocked();
+        const saved_gen = self.nextGenerationLocked();
+        const copy_home: ?[]const u8 = if (comptime disk_copies_supported) self.copy_home else null;
+        const encoded = if (copy_home != null) encodeCatalogCopy(alloc, provider, input.endpoint, input.access, &result) else null;
+        defer if (encoded) |copy| alloc.free(copy.bytes);
+        const copy_gen = if (encoded != null) self.retainCopyGenerationLocked(alloc) catch null else null;
+        defer if (copy_gen) |g| g.release(alloc);
         adopted = true;
         try self.adopt(alloc, provider, requested, now, result);
+        locked = false;
+        self.load_mutex.unlock(io);
+        if (copy_gen) |g| writeCatalogCopy(alloc, copy_home.?, &encoded.?, saved_gen, g, input.cancel_flag);
     }
 
     /// Whether the catalog needs a load for `requested` access at `now`: it
@@ -397,6 +479,7 @@ pub const CapabilityResolver = struct {
         requested: model_catalog.AccessMetadata,
         now: i64,
     ) bool {
+        if (self.catalog_source == .disk_copy and !self.live_attempted) return true;
         const expired = if (provider.refresh_interval_ms) |interval|
             now < self.last_attempt_ms or now - self.last_attempt_ms >= interval
         else
@@ -422,6 +505,13 @@ pub const CapabilityResolver = struct {
         return self.state != .idle and !self.accessChangedLocked(provider, .init(access));
     }
 
+    fn holdsLiveCatalogFor(self: *const CapabilityResolver, provider: model_catalog.Provider, access: credentials.CatalogAccess) bool {
+        const mutex = @constCast(&self.adoption_mutex);
+        mutex.lockUncancelable(io_mod.getIo());
+        defer mutex.unlock(io_mod.getIo());
+        return self.state != .idle and !self.accessChangedLocked(provider, .init(access)) and self.live_attempted;
+    }
+
     /// Whether `refreshWithin` for `provider` and `access` loads the catalog
     /// now, rather than returning at once.
     pub fn refreshDue(self: *const CapabilityResolver, provider: model_catalog.Provider, access: credentials.CatalogAccess) bool {
@@ -445,6 +535,7 @@ pub const CapabilityResolver = struct {
             .loaded => |loaded| loaded,
             .failed => |failed| {
                 if (failed.failure.category == .cancellation) return error.Cancelled;
+                self.live_attempted = true;
                 self.last_attempt_ms = attempt_ms;
                 self.requested_access = requested;
                 self.provider_id = provider.provider_id;
@@ -453,9 +544,13 @@ pub const CapabilityResolver = struct {
                     if (self.catalog.items.len > 0) debug_trace.logf("gateway", "dropping model catalog after access changed entries={d}", .{self.catalog.items.len});
                     model_catalog.freeModelCatalog(alloc, &self.catalog);
                     self.catalog = .empty;
+                    self.catalog_source = .none;
                     publishTokenPassModels(provider, self.catalog.items);
                 }
-                if (self.catalog.items.len == 0) self.state = .failed;
+                if (self.catalog.items.len == 0) {
+                    self.state = .failed;
+                    self.catalog_source = .none;
+                }
                 debug_trace.logf("gateway", "model catalog refresh failed category={t} retained={}", .{ failed.failure.category, self.state == .ready });
                 return;
             },
@@ -464,6 +559,8 @@ pub const CapabilityResolver = struct {
         self.catalog = loaded.catalog;
         publishTokenPassModels(provider, self.catalog.items);
         self.state = .ready;
+        self.catalog_source = .live;
+        self.live_attempted = true;
         self.last_attempt_ms = attempt_ms;
         self.requested_access = requested;
         self.provider_id = provider.provider_id;
@@ -485,8 +582,17 @@ pub const CapabilityResolver = struct {
     ) model_capabilities.ResolveError!model_capabilities.Capabilities {
         // A load for other access, such as one before sign-in that failed for
         // want of a credential, is not the answer for this access.
-        if (!self.holdsCatalogFor(provider, input.access)) try self.loadWithin(alloc, provider, input, wait_ms);
+        if (!self.holdsLiveCatalogFor(provider, input.access)) try self.loadWithin(alloc, provider, input, wait_ms);
         return self.resolve(alloc, provider, input, model, fallback);
+    }
+
+    fn startPendingLoadLocked(self: *CapabilityResolver, alloc: Allocator, provider: model_catalog.Provider, input: model_catalog.FetchInput) !*CatalogLoad {
+        const home: ?[]const u8 = if (comptime disk_copies_supported) self.copy_home else null;
+        const copy_gen = if (home != null) try self.retainCopyGenerationLocked(alloc) else null;
+        errdefer if (copy_gen) |gen| gen.release(alloc);
+        const started = try CatalogLoad.start(alloc, provider, input, self.load_ended_fd, self.latest_generation + 1, home, copy_gen);
+        _ = self.nextGenerationLocked();
+        return started;
     }
 
     /// Starts the load that `resolveWithin` or `refreshWithin` would run, on
@@ -510,12 +616,10 @@ pub const CapabilityResolver = struct {
         defer self.load_mutex.unlock(io_mod.getIo());
         self.leaveLoadForOtherAccessLocked(provider, input.access, &to_free);
         if (self.pending_load != null) return;
-        const generation = self.latest_generation + 1;
-        self.pending_load = CatalogLoad.start(alloc, provider, input, self.load_ended_fd, generation) catch |err| {
+        self.pending_load = self.startPendingLoadLocked(alloc, provider, input) catch |err| {
             debug_trace.logf("gateway", "model catalog load not started early err={s}", .{@errorName(err)});
             return;
         };
-        _ = self.nextGenerationLocked();
     }
 
     /// Whether the first load runs, from `startLoad` or a wait that was
@@ -691,14 +795,12 @@ pub const CapabilityResolver = struct {
         defer if (locked) self.load_mutex.unlock(io);
         self.leaveLoadForOtherAccessLocked(provider, input.access, &to_free);
         const load = self.pending_load orelse started: {
-            const generation = self.latest_generation + 1;
-            const started = CatalogLoad.start(alloc, provider, input, self.load_ended_fd, generation) catch |err| {
+            const started = self.startPendingLoadLocked(alloc, provider, input) catch |err| {
                 self.load_mutex.unlock(io);
                 locked = false;
                 debug_trace.logf("gateway", "model catalog {s} runs inline err={s}", .{ kind, @errorName(err) });
                 return self.refreshIfDue(alloc, provider, input);
             };
-            _ = self.nextGenerationLocked();
             self.pending_load = started;
             break :started started;
         };
@@ -833,7 +935,7 @@ pub const CapabilityResolver = struct {
         model: []const u8,
         fallback: model_capabilities.Capabilities,
     ) model_capabilities.ResolveError!model_capabilities.Capabilities {
-        if (!self.holdsCatalogFor(provider, input.access)) {
+        if (!self.holdsLiveCatalogFor(provider, input.access)) {
             try self.refreshIfDue(alloc, provider, input);
         }
 
@@ -886,7 +988,7 @@ pub const CapabilityResolver = struct {
     }
 
     pub fn catalogEntries(self: *const CapabilityResolver) ?[]const model_catalog.ModelCatalogEntry {
-        if (self.state != .ready) return null;
+        if (self.state != .ready or self.catalog_source != .live) return null;
         return self.catalog.items;
     }
 
@@ -927,9 +1029,12 @@ pub const CapabilityResolver = struct {
         owned_catalog.* = .empty;
         publishTokenPassModels(provider, self.catalog.items);
         self.state = .ready;
+        self.catalog_source = .live;
+        self.live_attempted = true;
         self.last_attempt_ms = model_catalog.clockMs();
         self.requested_access = .init(access);
         self.provider_id = provider.provider_id;
+        self.last_failure = null;
     }
 };
 
@@ -1040,14 +1145,19 @@ const CatalogLoad = struct {
     claiming: bool = false,
     /// `CapabilityResolver.load_ended_fd` when the load started.
     ended_fd: ?std.posix.fd_t,
+    /// Owned duplicate of `copy_home` and retained generation (safe past `discardForExit`).
+    copy_home: ?[]u8 = null,
+    copy_generation: ?*CopyGeneration = null,
 
-    fn start(alloc: Allocator, provider: model_catalog.Provider, input: model_catalog.FetchInput, ended_fd: ?std.posix.fd_t, generation: u64) !*CatalogLoad {
+    fn start(alloc: Allocator, provider: model_catalog.Provider, input: model_catalog.FetchInput, ended_fd: ?std.posix.fd_t, generation: u64, copy_home: ?[]const u8, copy_generation: ?*CopyGeneration) !*CatalogLoad {
         const load = try alloc.create(CatalogLoad);
         errdefer alloc.destroy(load);
         const endpoint = try alloc.dupe(u8, input.endpoint);
         errdefer alloc.free(endpoint);
         const access = try dupeCatalogAccess(alloc, input.access);
         errdefer freeCatalogAccess(alloc, access);
+        const owned_home = if (copy_home) |home| try alloc.dupe(u8, home) else null;
+        errdefer if (owned_home) |home| alloc.free(home);
         load.* = .{
             .provider = provider,
             .input = .{
@@ -1060,6 +1170,8 @@ const CatalogLoad = struct {
             .started_ms = model_catalog.clockMs(),
             .generation = generation,
             .ended_fd = ended_fd,
+            .copy_home = owned_home,
+            .copy_generation = copy_generation,
         };
         load.thread = try std.Thread.spawn(.{}, run, .{ load, alloc });
         return load;
@@ -1067,6 +1179,14 @@ const CatalogLoad = struct {
 
     fn run(self: *CatalogLoad, alloc: Allocator) void {
         self.result = model_catalog.fetchWithPublicFallback(self.provider, alloc, self.input);
+        if (self.copy_home) |home| {
+            if (!self.cancel_requested.load(.seq_cst) and self.copy_generation.?.value.load(.acquire) <= self.generation) {
+                if (encodeCatalogCopy(alloc, self.provider, self.input.endpoint, self.input.access, &self.result)) |copy| {
+                    defer alloc.free(copy.bytes);
+                    writeCatalogCopy(alloc, home, &copy, self.generation, self.copy_generation.?, &self.cancel_requested);
+                }
+            }
+        }
         const ended_fd = self.ended_fd;
         self.finished.store(true, .release);
         // Safe: the waiter frees the load only after joining this thread.
@@ -1096,11 +1216,41 @@ const CatalogLoad = struct {
     }
 
     fn destroy(self: *CatalogLoad, alloc: Allocator) void {
+        if (self.copy_home) |home| alloc.free(home);
+        if (self.copy_generation) |gen| gen.release(alloc);
         freeCatalogAccess(alloc, self.input.access);
         alloc.free(self.input.endpoint);
         alloc.destroy(self);
     }
 };
+
+const EncodedCopy = struct { name: model_catalog_cache.FileName, bytes: []u8 };
+
+fn encodeCatalogCopy(alloc: Allocator, provider: model_catalog.Provider, endpoint: []const u8, access: credentials.CatalogAccess, result: *const model_catalog.FetchResult) ?EncodedCopy {
+    if (comptime !disk_copies_supported) return null;
+    if (result.* != .loaded) return null;
+    const loaded = result.loaded;
+    const requested = model_catalog.AccessMetadata.init(access);
+    if (loaded.provenance.anonymous_fallback_used or loaded.catalog.items.len == 0 or !std.meta.eql(loaded.provenance.access, requested)) return null;
+    const scope = (provider.copyScope(alloc, endpoint, access) catch return null) orelse return null;
+    defer alloc.free(scope);
+    const bytes = model_catalog_cache.encodeAlloc(alloc, loaded.catalog.items) catch return null;
+    return .{ .name = model_catalog_cache.fileName(scope, requested), .bytes = bytes };
+}
+
+fn writeCatalogCopy(alloc: Allocator, home: []const u8, copy: *const EncodedCopy, generation: u64, copy_gen: *CopyGeneration, cancel_requested: ?*const std.atomic.Value(bool)) void {
+    if (comptime !disk_copies_supported) return;
+    if (copy_gen.value.load(.acquire) > generation) return;
+    copy_gen.save_mutex.lockUncancelable(io_mod.getIo());
+    defer copy_gen.save_mutex.unlock(io_mod.getIo());
+    if (copy_gen.value.load(.acquire) > generation or copy_gen.last_written >= generation) return;
+    if (cancel_requested) |flag| if (flag.load(.seq_cst)) return;
+    model_catalog_cache.writeBytes(alloc, home, &copy.name, copy.bytes) catch |err| {
+        debug_trace.logf("gateway", "model catalog copy not saved err={s}", .{@errorName(err)});
+        return;
+    };
+    copy_gen.last_written = generation;
+}
 
 fn freeFetchResult(alloc: Allocator, result: *model_catalog.FetchResult) void {
     switch (result.*) {
@@ -2538,4 +2688,258 @@ test "CapabilityResolver stale same-access load cannot overwrite newer adoption 
         try std.testing.expect(resolver.pending_load == null);
         try std.testing.expectEqual(CapabilityResolverState.idle, resolver.state);
     }
+}
+
+fn testCopyScope(alloc: Allocator, _: []const u8, access: credentials.CatalogAccess) Allocator.Error!?[]u8 {
+    if (access == .host_managed) return null;
+    return try alloc.dupe(u8, "test-scope");
+}
+
+test "CapabilityResolver.adoptSavedCatalog keeps catalogEntries live-only and leaves generation unchanged" {
+    if (comptime !disk_copies_supported or builtin.target.os.tag == .windows) return error.SkipZigTest;
+    defer token_pass_team.clear();
+    token_pass_team.clear();
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    const access: credentials.CatalogAccess = .{ .public_only = .no_credential };
+    const requested = model_catalog.AccessMetadata.init(access);
+    const name = model_catalog_cache.fileName("test-scope", requested);
+    var saved = try testCatalogOf(alloc, &.{"provider/saved"});
+    defer model_catalog.freeModelCatalog(alloc, &saved);
+    saved.items[0].context_window = 123_000;
+    saved.items[0].token_pass = true;
+    try model_catalog_cache.write(alloc, home, &name, saved.items);
+
+    var fake: FakeCatalog = .{ .outcome = .ready };
+    var provider = fake.provider();
+    provider.copy_scope_fn = testCopyScope;
+
+    var resolver: CapabilityResolver = .{};
+    defer resolver.deinit(alloc);
+    resolver.keepCopiesUnder(home);
+    try std.testing.expect(resolver.adoptSavedCatalog(alloc, home, provider, "/v1/models", access));
+    try std.testing.expectEqual(CapabilityResolverState.ready, resolver.state);
+    try std.testing.expectEqual(CatalogSource.disk_copy, resolver.catalog_source);
+    try std.testing.expect(!resolver.live_attempted);
+    try std.testing.expectEqual(@as(u64, 0), resolver.latest_generation);
+    try std.testing.expect(resolver.catalogEntries() == null);
+    try std.testing.expect(!resolver.answered());
+    try std.testing.expect(resolver.listedModelId("provider/saved") == null);
+    try std.testing.expect(resolver.catalogEntriesFor(.gateway) == null);
+    try std.testing.expect(!token_pass_team.catalogAnswers());
+    try std.testing.expect(token_pass_team.snapshot().models.contains("provider/saved"));
+    try std.testing.expect(resolver.loadDueLocked(provider, requested, 0));
+    try std.testing.expect(!resolver.holdsLiveCatalogFor(provider, access));
+
+    const caps = resolver.available("provider/saved", .{});
+    try std.testing.expect(caps.catalog_listed);
+    try std.testing.expect(caps.supports_vision);
+    try std.testing.expectEqual(@as(?u32, 123_000), caps.context_window);
+
+    var snap = try resolver.snapshot(alloc);
+    defer snap.deinit(alloc);
+    try std.testing.expect(snap.copy_home == null);
+    try std.testing.expect(snap.copy_generation == null);
+    try std.testing.expect(!snap.answered());
+    try std.testing.expect(snap.available("provider/saved", .{}).catalog_listed);
+
+    // Not idle: a second adoptSavedCatalog is ignored.
+    try std.testing.expect(!resolver.adoptSavedCatalog(alloc, home, provider, "/v1/models", access));
+
+    // `.host_managed`, null scope, empty, expired, future-skew, and corrupt copies are ignored.
+    var other: CapabilityResolver = .{};
+    defer other.deinit(alloc);
+    try std.testing.expect(!other.adoptSavedCatalog(alloc, home, provider, "/v1/models", .host_managed));
+    try std.testing.expect(!other.adoptSavedCatalog(alloc, home, fake.provider(), "/v1/models", access));
+
+    const rel = try alloc.print(".fx/model-catalog/{s}", .{&name});
+    defer alloc.free(rel);
+    const now_ns = std.Io.Clock.real.now(io).nanoseconds;
+    const expired_ns = now_ns - @as(i96, model_catalog_cache.default_ttl_ms + 60_000) * std.time.ns_per_ms;
+    try tmp.dir.setTimestamps(io, rel, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = expired_ns } } });
+    try std.testing.expect(!other.adoptSavedCatalog(alloc, home, provider, "/v1/models", access));
+
+    const future_ns = now_ns + @as(i96, 120_000) * std.time.ns_per_ms;
+    try tmp.dir.setTimestamps(io, rel, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = future_ns } } });
+    try std.testing.expect(!other.adoptSavedCatalog(alloc, home, provider, "/v1/models", access));
+
+    try model_catalog_cache.writeBytes(alloc, home, &name, "{\"version\":1,\"models\":[]}");
+    try std.testing.expect(!other.adoptSavedCatalog(alloc, home, provider, "/v1/models", access));
+    try model_catalog_cache.writeBytes(alloc, home, &name, "{bad");
+    try std.testing.expect(!other.adoptSavedCatalog(alloc, home, provider, "/v1/models", access));
+    try std.testing.expectEqual(CapabilityResolverState.idle, other.state);
+}
+
+test "CapabilityResolver tracks live_attempted at clockMs 0 and clears last_failure on adoptOwnedCatalog" {
+    if (comptime !disk_copies_supported or builtin.target.os.tag == .windows) return error.SkipZigTest;
+    defer token_pass_team.clear();
+    token_pass_team.clear();
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    const access: credentials.CatalogAccess = .{ .public_only = .no_credential };
+    const requested = model_catalog.AccessMetadata.init(access);
+    const name = model_catalog_cache.fileName("test-scope", requested);
+    var saved = try testCatalogOf(alloc, &.{"provider/saved"});
+    defer model_catalog.freeModelCatalog(alloc, &saved);
+    try model_catalog_cache.write(alloc, home, &name, saved.items);
+
+    var fake: FakeCatalog = .{ .outcome = .unavailable };
+    var provider = fake.provider();
+    provider.copy_scope_fn = testCopyScope;
+    provider.refresh_interval_ms = 60_000;
+
+    var resolver: CapabilityResolver = .{};
+    defer resolver.deinit(alloc);
+    try std.testing.expect(resolver.adoptSavedCatalog(alloc, home, provider, "/v1/models", access));
+    try std.testing.expect(resolver.loadDueLocked(provider, requested, 0));
+
+    // A live failure at clockMs == 0 sets live_attempted, stops looping at 0,
+    // and keeps the disk_copy without promoting it to live.
+    try resolver.adopt(alloc, provider, requested, 0, .{ .failed = .{
+        .access = requested,
+        .anonymous_fallback_used = false,
+        .failure = .{ .category = .transport },
+    } });
+    try std.testing.expect(resolver.live_attempted);
+    try std.testing.expectEqual(@as(i64, 0), resolver.last_attempt_ms);
+    try std.testing.expectEqual(CatalogSource.disk_copy, resolver.catalog_source);
+    try std.testing.expect(!resolver.answered());
+    try std.testing.expect(resolver.available("provider/saved", .{}).catalog_listed);
+    try std.testing.expect(!resolver.loadDueLocked(provider, requested, 0));
+    try std.testing.expect(resolver.loadDueLocked(provider, requested, 60_000));
+    try std.testing.expect(resolver.holdsLiveCatalogFor(provider, access));
+    try std.testing.expect(!resolver.holdsLiveCatalogFor(provider, .host_managed));
+
+    // A failure after access changed drops the disk_copy; adoptOwnedCatalog clears last_failure.
+    try resolver.adopt(alloc, provider, .init(.host_managed), 0, .{ .failed = .{
+        .access = .init(.host_managed),
+        .anonymous_fallback_used = false,
+        .failure = .{ .category = .transport },
+    } });
+    try std.testing.expectEqual(CapabilityResolverState.failed, resolver.state);
+    try std.testing.expectEqual(CatalogSource.none, resolver.catalog_source);
+    try std.testing.expectEqual(model_catalog.FailureCategory.transport, resolver.last_failure.?);
+
+    var owned = try testCatalogOf(alloc, &.{"provider/owned"});
+    resolver.adoptOwnedCatalog(alloc, provider, .host_managed, &owned);
+    try std.testing.expect(resolver.last_failure == null);
+    try std.testing.expectEqual(CatalogSource.live, resolver.catalog_source);
+    try std.testing.expect(resolver.live_attempted);
+    try std.testing.expect(resolver.answered());
+}
+
+test "CapabilityResolver waits live over disk_copy and skips saving invalid, cancelled, or stale generations" {
+    if (comptime !disk_copies_supported or builtin.single_threaded or builtin.target.os.tag == .windows) return error.SkipZigTest;
+    defer token_pass_team.clear();
+    token_pass_team.clear();
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    const access = credentials.catalogAccessForCredential(.ai_gateway_api_key, "test-key", null);
+    const requested = model_catalog.AccessMetadata.init(access);
+    const name = model_catalog_cache.fileName("test-scope", requested);
+    var fake: FakeCatalog = .{ .outcome = .ready };
+    var provider = fake.provider();
+    provider.copy_scope_fn = testCopyScope;
+
+    // encodeCatalogCopy skips anonymous fallback, empty, mismatched access, and alternate_id.
+    var one = try testCatalogOf(alloc, &.{"provider/one"});
+    defer model_catalog.freeModelCatalog(alloc, &one);
+    const anon_res: model_catalog.FetchResult = .{ .loaded = .{ .catalog = one, .provenance = .{ .access = requested, .anonymous_fallback_used = true } } };
+    try std.testing.expect(encodeCatalogCopy(alloc, provider, "/v1/models", access, &anon_res) == null);
+    const mismatch_res: model_catalog.FetchResult = .{ .loaded = .{ .catalog = one, .provenance = .{ .access = .init(.host_managed) } } };
+    try std.testing.expect(encodeCatalogCopy(alloc, provider, "/v1/models", access, &mismatch_res) == null);
+    const empty_res: model_catalog.FetchResult = .{ .loaded = .{ .catalog = .empty, .provenance = .{ .access = requested } } };
+    try std.testing.expect(encodeCatalogCopy(alloc, provider, "/v1/models", access, &empty_res) == null);
+    one.items[0].alternate_id = "alias";
+    const alt_res: model_catalog.FetchResult = .{ .loaded = .{ .catalog = one, .provenance = .{ .access = requested } } };
+    try std.testing.expect(encodeCatalogCopy(alloc, provider, "/v1/models", access, &alt_res) == null);
+    one.items[0].alternate_id = null;
+
+    // writeCatalogCopy skips cancelled writes and stale L1 writes over newer L2.
+    var two = try testCatalogOf(alloc, &.{"provider/two"});
+    defer model_catalog.freeModelCatalog(alloc, &two);
+    const res1: model_catalog.FetchResult = .{ .loaded = .{ .catalog = one, .provenance = .{ .access = requested } } };
+    const res2: model_catalog.FetchResult = .{ .loaded = .{ .catalog = two, .provenance = .{ .access = requested } } };
+    const enc1 = encodeCatalogCopy(alloc, provider, "/v1/models", access, &res1).?;
+    defer alloc.free(enc1.bytes);
+    const enc2 = encodeCatalogCopy(alloc, provider, "/v1/models", access, &res2).?;
+    defer alloc.free(enc2.bytes);
+
+    var copy_gen: CopyGeneration = .{ .value = .init(2) };
+    var cancelled = std.atomic.Value(bool).init(true);
+    writeCatalogCopy(alloc, home, &enc2, 2, &copy_gen, &cancelled);
+    try std.testing.expect((try model_catalog_cache.read(alloc, home, &name)) == null);
+
+    var not_cancelled = std.atomic.Value(bool).init(false);
+    writeCatalogCopy(alloc, home, &enc2, 2, &copy_gen, &not_cancelled);
+    // Stale L1 (gen 1) must not overwrite L2 (gen 2) even when cancel_requested is false.
+    writeCatalogCopy(alloc, home, &enc1, 1, &copy_gen, &not_cancelled);
+    var on_disk = (try model_catalog_cache.read(alloc, home, &name)).?;
+    defer model_catalog.freeModelCatalog(alloc, &on_disk);
+    try std.testing.expectEqualStrings("provider/two", on_disk.items[0].id);
+
+    // Even while copy_gen.value is still 1 (e.g. L2 spawned before nextGenerationLocked),
+    // once gen=2 is written, last_written blocks stale gen=1 from overwriting it.
+    try model_catalog_cache.writeBytes(alloc, home, &name, enc1.bytes);
+    var race_gen: CopyGeneration = .{ .value = .init(1) };
+    writeCatalogCopy(alloc, home, &enc2, 2, &race_gen, null);
+    try std.testing.expectEqual(@as(u64, 2), race_gen.last_written);
+    writeCatalogCopy(alloc, home, &enc1, 1, &race_gen, null);
+    var still_two = (try model_catalog_cache.read(alloc, home, &name)).?;
+    defer model_catalog.freeModelCatalog(alloc, &still_two);
+    try std.testing.expectEqualStrings("provider/two", still_two.items[0].id);
+
+    // resolveWithin waits live over disk_copy, promotes to live, and updates disk.
+    var resolver: CapabilityResolver = .{};
+    defer resolver.deinit(alloc);
+    resolver.keepCopiesUnder(home);
+    try std.testing.expect(resolver.adoptSavedCatalog(alloc, home, provider, "/v1/models", access));
+    var gated: GatedCatalog = .{ .connects = true, .released = .init(true) };
+    var live_provider = gated.provider();
+    live_provider.copy_scope_fn = testCopyScope;
+    const caps = try resolver.resolveWithin(alloc, live_provider, .{ .endpoint = "/v1/models", .access = access }, "provider/model", .{}, 5_000);
+    try std.testing.expect(caps.catalog_listed);
+    try std.testing.expect(resolver.answered());
+    try std.testing.expectEqual(CatalogSource.live, resolver.catalog_source);
+    var updated = (try model_catalog_cache.read(alloc, home, &name)).?;
+    defer model_catalog.freeModelCatalog(alloc, &updated);
+    try std.testing.expectEqualStrings("provider/model", updated.items[0].id);
+}
+
+test "CapabilityResolver.discardWithin dupes copy_home so abandoned loads outlive caller home" {
+    if (comptime !disk_copies_supported or builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const home_buf = try alloc.dupe(u8, "/tmp/fx-b2-ephemeral-home");
+    var stuck: GatedCatalog = .{ .connects = true, .honors_cancel = false };
+    var resolver: CapabilityResolver = .{};
+    defer {
+        stuck.released.store(true, .seq_cst);
+        resolver.deinit(alloc);
+    }
+    resolver.keepCopiesUnder(home_buf);
+    resolver.startLoad(alloc, stuck.provider(), .{ .endpoint = "/v1/models" });
+    const load = resolver.pending_load.?;
+    try std.testing.expect(load.copy_home != null);
+    try std.testing.expect(load.copy_home.?.ptr != home_buf.ptr);
+    try std.testing.expectEqualStrings(home_buf, load.copy_home.?);
+    @memset(home_buf, 'X');
+    alloc.free(home_buf);
+
+    resolver.discardWithin(alloc, 10);
+    try std.testing.expect(resolver.copy_generation == null);
+    try std.testing.expect(load.cancel_requested.load(.seq_cst));
+    try std.testing.expectEqualStrings("/tmp/fx-b2-ephemeral-home", load.copy_home.?);
 }
