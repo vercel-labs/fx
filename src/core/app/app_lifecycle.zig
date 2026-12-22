@@ -1557,14 +1557,18 @@ pub fn suspendTerminalForJobControl(
         .mouse_tracking = terminal.alternate_mouse_tracking_active,
     };
     leaveAlternateScreens(terminal, shell, metrics);
-    const erase_uncommitted_primary = shell.captureResumeCommittedHistory() and
-        primaryScreenCleanupAnchorValid(shell);
+    const suspend_cleanup: transcript_runtime.SuspendPrimaryCleanup = if (primaryScreenCleanupAnchorValid(shell))
+        shell.captureResumeCommittedHistory()
+    else blk: {
+        _ = shell.captureResumeCommittedHistory();
+        break :blk .keep_committed;
+    };
     restoreTerminalModesOnLeave(
         shell,
         metrics,
         normalExitRestoreSequenceWithProgress(io_mod.getenv("TMUX"), terminal_progress.supported()),
     );
-    finishLeavingInteractiveModeForSuspend(terminal, shell, metrics, erase_uncommitted_primary);
+    finishLeavingInteractiveModeForSuspend(terminal, shell, metrics, suspend_cleanup);
     return suspended;
 }
 
@@ -1624,27 +1628,28 @@ fn finishLeavingInteractiveModeForSuspend(
     terminal: *TerminalState,
     shell: *TranscriptRuntime,
     metrics: *Metrics,
-    erase_uncommitted_primary: bool,
+    suspend_cleanup: transcript_runtime.SuspendPrimaryCleanup,
 ) void {
-    if (!erase_uncommitted_primary) {
-        finishLeavingInteractiveMode(terminal, shell, metrics);
-        return;
-    }
+    const erase_top = switch (suspend_cleanup) {
+        .keep_committed => {
+            finishLeavingInteractiveMode(terminal, shell, metrics);
+            return;
+        },
+        .erase_from_row => |row| row,
+    };
     shell.footer_viewport.eraseCurrentFrame(shell, metrics) catch {};
     terminal.disableRawMode();
     if (shell.sync_updates_enabled) {
         _ = writeLifecycleTerminalBytes(shell, metrics, "\x1b[?2026l") catch {};
     }
     _ = writeLifecycleTerminalBytes(shell, metrics, "\x1b[?7h\x1b[0m") catch {};
-    // When rows `0..H-1` are already in native scrollback, erase the visible
-    // uncommitted primary viewport (`owned_top_row..rows`, which may hold an
-    // out-of-order mid-drain tail preview or partial line) line-by-line with
-    // `EL 2` (`\x1b[2K`) instead of `ED 0` from `(1,1)` (which tmux treats like
-    // `ED 2` and pushes the whole screen into scrollback) so the shell starts
-    // cleanly without pushing visible rows into scrollback ahead of the rows
-    // still owed on `fg` (`RULES.md` R1.8).
+    // Erase only uncommitted primary rows (`erase_top..rows`: provisional live
+    // tail or an out-of-order mid-drain preview) line-by-line with `EL 2`
+    // (`\x1b[2K`) instead of `ED 0` from `(1,1)` (which tmux treats like `ED 2`
+    // and pushes into scrollback), leaving every committed row above `erase_top`
+    // readable in the shell (`RULES.md` R1.8).
     var cursor_buf: [32]u8 = undefined;
-    const top_row = @max(shell.owned_top_row, 1);
+    const top_row = @max(erase_top, 1);
     const bottom_row = @max(shell.layout.rows, top_row);
     var row: u16 = top_row;
     while (row <= bottom_row) : (row += 1) {

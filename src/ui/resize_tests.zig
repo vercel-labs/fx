@@ -21011,3 +21011,169 @@ test "job-control suspend and resume during scrollback drain and idle keeps ever
     try std.testing.expect(has_shell_idle);
     try std.testing.expectEqual(line_count, found);
 }
+
+test "job-control suspend leaves committed reply rows readable on screen and fg does not duplicate them" {
+    const app_lifecycle = @import("../core/app/app_lifecycle.zig");
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 80, 24, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(80, 24);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try screen.feed("SHELL_BEFORE_IDLE\r\n");
+    try h.shell.initViewport(&h.metrics, 2);
+
+    const line_count: usize = 80;
+    var reply: std.ArrayList(u8) = .empty;
+    defer reply.deinit(alloc);
+    for (0..line_count) |i| {
+        try reply.print(alloc, "[K{d:03}] Committed visible reply line {d:03} readable while suspended.\n", .{ i, i });
+    }
+    try reply.appendSlice(alloc, "END-REPLY\n");
+    try h.shell.writeTranscript(alloc, &h.metrics, reply.items, true);
+    try fillFrame(&h, &screen, &input, &approval);
+    var drain: usize = 0;
+    while (h.shell.transcript_commit_state == .stable and
+        h.shell.transcript_commit_state.stable.history_catchup_pending and
+        drain < 32) : (drain += 1)
+    {
+        try fillFrame(&h, &screen, &input, &approval);
+    }
+
+    var terminal = shell_runtime.TerminalState{};
+    _ = app_lifecycle.suspendTerminalForJobControl(&terminal, &h.shell, &h.metrics);
+    try capturePhysicalFrameInto(&h, &screen);
+
+    // While suspended in the shell, the committed end of the reply must remain
+    // readable on screen (not wiped to a blank screen).
+    var screen_text: std.ArrayList(u8) = .empty;
+    defer screen_text.deinit(alloc);
+    var row_buf: std.ArrayList(u8) = .empty;
+    defer row_buf.deinit(alloc);
+    var r: u16 = 1;
+    while (r <= screen.grid.rows) : (r += 1) {
+        row_buf.clearRetainingCapacity();
+        try screen.grid.rowTextTrimmed(r, &row_buf);
+        try screen_text.appendSlice(alloc, row_buf.items);
+        try screen_text.append(alloc, '\n');
+    }
+    try std.testing.expect(std.mem.find(u8, screen_text.items, "[K079]") != null);
+    try std.testing.expect(std.mem.find(u8, screen_text.items, "END-REPLY") != null);
+
+    // Shell prints during suspend and fg resumes: every line appears once.
+    try screen.feed("SHELL_DURING_IDLE\r\n");
+    try h.shell.reanchorAfterJobControlResume(&h.metrics, screen.grid.cursor_row);
+    try fillFrame(&h, &screen, &input, &approval);
+
+    var all = try screen.allRows(alloc, h.shell.committed_frame_layout.footer_area.top -| 1);
+    defer freeFillRows(alloc, &all);
+    var found: usize = 0;
+    var end_count: usize = 0;
+    var has_shell_during = false;
+    for (all.items) |row| {
+        if (std.mem.find(u8, row, "SHELL_DURING_IDLE") != null) has_shell_during = true;
+        if (std.mem.find(u8, row, "END-REPLY") != null) end_count += 1;
+        if (std.mem.find(u8, row, "[K") == null) continue;
+        var want_buf: [16]u8 = undefined;
+        const want = try std.mem.print(&want_buf, "[K{d:03}]", .{found});
+        try std.testing.expect(std.mem.find(u8, row, want) != null);
+        found += 1;
+    }
+    try std.testing.expect(has_shell_during);
+    try std.testing.expectEqual(@as(usize, 1), end_count);
+    try std.testing.expectEqual(line_count, found);
+}
+
+test "job-control suspend and resize narrower while stopped reflows without duplicating rows" {
+    const app_lifecycle = @import("../core/app/app_lifecycle.zig");
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 80, 24, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(80, 24);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    h.shell.inline_burst_defer_bytes = 512;
+    h.shell.history_slice_bytes = 1024;
+    try screen.feed("SHELL_BEFORE_NARROW\r\n");
+    try h.shell.initViewport(&h.metrics, 2);
+
+    // 68-col assistant lines: fit on 1 row at 80 cols, wrap into 2 indented rows
+    // (+2 bytes per line from assistant_wrap) at 60 and 50 cols.
+    const line_count: usize = 120;
+    var reply: std.ArrayList(u8) = .empty;
+    defer reply.deinit(alloc);
+    for (0..line_count) |i| {
+        try reply.print(
+            alloc,
+            "[N{d:03}] Sixty eight column reply line {d:03} wraps when narrowed ok.\n",
+            .{ i, i },
+        );
+    }
+    _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, reply.items);
+
+    // Frame 1 paints live viewport; drain 3 slices so scrollback has >= 20 lines
+    // while catch-up is still pending (mid-drain).
+    for (0..4) |_| try fillFrame(&h, &screen, &input, &approval);
+    try std.testing.expect(h.shell.transcript_commit_state == .stable);
+    try std.testing.expect(h.shell.transcript_commit_state.stable.history_catchup_pending);
+    try std.testing.expect(h.shell.transcript_commit_state.stable.history_visual_offset >= 20);
+
+    // Suspend mid-drain, narrow 80x24 -> 60x18 while stopped, then fg and drain.
+    var terminal = shell_runtime.TerminalState{};
+    _ = app_lifecycle.suspendTerminalForJobControl(&terminal, &h.shell, &h.metrics);
+    try capturePhysicalFrameInto(&h, &screen);
+    try screen.feed("SHELL_NARROW_MID\r\n");
+    const narrow60 = layoutFor(60, 18, 4);
+    h.shell.layout = narrow60;
+    try h.vt.resize(60, 18);
+    try screen.grid.resize(60, 18);
+    try h.shell.reanchorAfterJobControlResume(&h.metrics, screen.grid.cursor_row);
+    try fillFrame(&h, &screen, &input, &approval);
+    var drain60: usize = 0;
+    while (h.shell.transcript_commit_state == .stable and
+        h.shell.transcript_commit_state.stable.history_catchup_pending and
+        drain60 < 64) : (drain60 += 1)
+    {
+        try fillFrame(&h, &screen, &input, &approval);
+    }
+    try std.testing.expect(!h.shell.transcript_commit_state.stable.history_catchup_pending);
+
+    // Now suspend while idle at 60x18, narrow further 60x18 -> 50x18, then fg.
+    _ = app_lifecycle.suspendTerminalForJobControl(&terminal, &h.shell, &h.metrics);
+    try capturePhysicalFrameInto(&h, &screen);
+    try screen.feed("SHELL_NARROW_IDLE\r\n");
+    const narrow50 = layoutFor(50, 18, 4);
+    h.shell.layout = narrow50;
+    try h.vt.resize(50, 18);
+    try screen.grid.resize(50, 18);
+    try h.shell.reanchorAfterJobControlResume(&h.metrics, screen.grid.cursor_row);
+    try fillFrame(&h, &screen, &input, &approval);
+    var drain50: usize = 0;
+    while (h.shell.transcript_commit_state == .stable and
+        h.shell.transcript_commit_state.stable.history_catchup_pending and
+        drain50 < 64) : (drain50 += 1)
+    {
+        try fillFrame(&h, &screen, &input, &approval);
+    }
+    try std.testing.expect(!h.shell.transcript_commit_state.stable.history_catchup_pending);
+
+    var all = try screen.allRows(alloc, h.shell.committed_frame_layout.footer_area.top -| 1);
+    defer freeFillRows(alloc, &all);
+    var found: usize = 0;
+    for (all.items) |row| {
+        if (std.mem.find(u8, row, "[N") == null) continue;
+        var want_buf: [16]u8 = undefined;
+        const want = try std.mem.print(&want_buf, "[N{d:03}]", .{found});
+        try std.testing.expect(std.mem.find(u8, row, want) != null);
+        found += 1;
+    }
+    try std.testing.expectEqual(line_count, found);
+}
