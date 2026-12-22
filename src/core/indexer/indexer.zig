@@ -39,6 +39,8 @@ pub const parseConfigBool = git_config.parseBool;
 /// matches and `options.skipped_names`. See `scan.zig` for the rules. `alloc`
 /// must be safe to use from several threads.
 pub const scan = scan_mod.scan;
+pub const nowForStopCheck = scan_mod.nowForStopCheck;
+pub const setStopClockForTest = scan_mod.setStopClockForTest;
 pub const listImmediateFiles = scan_mod.listImmediateFiles;
 
 pub const Tree = tree_mod.Tree;

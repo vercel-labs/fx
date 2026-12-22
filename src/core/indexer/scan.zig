@@ -11,6 +11,7 @@
 //! `collect_factor`). A listing cut there is marked incomplete, and which
 //! folders it holds can vary between runs.
 
+const builtin = @import("builtin");
 const std = @import("std");
 
 const io_mod = @import("../shared/io.zig");
@@ -38,6 +39,26 @@ pub const FileFilter = struct {
     context: ?*const anyopaque = null,
     matches: *const fn (context: ?*const anyopaque, relative_path: []const u8) bool,
 };
+
+/// Test-only clock override for `stop_at_ns` checks so deadline tests advance
+/// time deterministically without wall-clock bounds.
+var test_stop_clock: ?*const fn () i64 = null;
+
+/// Current monotonic timestamp in nanoseconds for `Options.stop_at_ns`
+/// comparisons and callers deriving `stop_at_ns` from the same clock.
+pub fn nowForStopCheck() i64 {
+    if (comptime builtin.is_test) {
+        if (test_stop_clock) |clock| return clock();
+    }
+    return tree_mod.nowNs();
+}
+
+pub fn setStopClockForTest(clock: ?*const fn () i64) ?*const fn () i64 {
+    comptime std.debug.assert(builtin.is_test);
+    const prev = test_stop_clock;
+    test_stop_clock = clock;
+    return prev;
+}
 
 pub const Options = struct {
     /// At most this many matching files are returned. Folder rows do not count;
@@ -248,7 +269,7 @@ const Shared = struct {
         if (self.expired.load(.acquire)) return true;
         // A clock read on every entry would cost more than the entry.
         if (self.checks.fetchAdd(1, .monotonic) % 64 != 0) return false;
-        if (tree_mod.nowNs() < at) return false;
+        if (nowForStopCheck() < at) return false;
         self.expired.store(true, .release);
         return true;
     }
@@ -259,7 +280,7 @@ const Shared = struct {
         if (self.stop) |flag| if (flag.load(.acquire)) return true;
         const at = self.stop_at_ns orelse return false;
         if (self.expired.load(.acquire)) return true;
-        if (tree_mod.nowNs() < at) return false;
+        if (nowForStopCheck() < at) return false;
         self.expired.store(true, .release);
         return true;
     }
@@ -324,7 +345,7 @@ pub fn scan(alloc: Allocator, root: []const u8, options: Options, stop: ?*const 
 
     if (options.max_depth == 0) {
         if (stop) |flag| if (flag.load(.acquire)) return error.Canceled;
-        if (options.stop_at_ns) |at| if (scan_started_ns >= at) return error.Canceled;
+        if (options.stop_at_ns) |at| if (nowForStopCheck() >= at) return error.Canceled;
         const skipped_names = try dupeStrings(arena, options.skipped_names);
         const root_copy = try arena.dupe(u8, root);
         return .{
