@@ -1,5 +1,5 @@
 stateDiagram-v2
-    [*] --> Running : monitor start (mints mon-N, validates until)
+    [*] --> Running : monitor start (mints monitor-N, validates until)
 
     Running --> Reading : 1s poll sees output or exit
     Reading --> Running : incomplete line stays in preview until newline or exit
@@ -25,7 +25,7 @@ stateDiagram-v2
     end note
     note right of Running
         Worker capture runs ahead of the 1 MiB preview:
-        writes mon-N.log once (pipe backpressure on slow
+        writes monitor-N.log once (pipe backpressure on slow
         storage, write error surfaced once) and latches
         the first whole `until` line across preview clip
         and poll retry. Left out of chart: clock ticks,

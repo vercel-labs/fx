@@ -1156,12 +1156,13 @@ pub fn Runtime(comptime App: type) type {
             else
                 @import("app_agents_runtime.zig").SubagentWait{};
             // A waiting note takes the subagents' count's place, and the
-            // monitors stay beside it.
+            // shells and monitors stay beside it.
             const background: render_input.BackgroundWork = .{
                 .working_subagents = if (comptime @hasDecl(App, "hiddenSubagentsWorking"))
                     (if (waiting_note.len == 0) app.hiddenSubagentsWorking() else 0)
                 else
                     0,
+                .shells = if (comptime agents.hasAgentField(App, "managed_executions")) agent.managed_executions.runningShellCount() else 0,
                 .monitors = subagent_wait.monitors.count,
                 .reminders = subagent_wait.monitors.reminders,
             };

@@ -260,6 +260,7 @@ const OrderedMutations = struct {
 const Backend = struct {
     store: terminal_store.ProfileStore,
     registry: native_session.Registry,
+    command_change: std.atomic.Value(bool),
     owner_identity_bytes: [terminal_store.max_owner_identity_bytes]u8,
     process_owner: contracts.ProcessOwner,
     /// In `open_backends` from its open until its runtime's `deinit`.
@@ -458,6 +459,39 @@ pub const Runtime = struct {
         return self.projection.snapshot(alloc);
     }
 
+    /// Borrowed until deinit. The host reconciles managed tty entries only
+    /// after a command ends or a new entry becomes visible.
+    pub const CommandChanges = struct {
+        backend: *Backend,
+
+        pub fn ended(self: CommandChanges, session_id: []const u8) bool {
+            return self.backend.registry.commandEnded(session_id) orelse {
+                self.retry();
+                return false;
+            };
+        }
+
+        pub fn retry(self: CommandChanges) void {
+            self.backend.command_change.store(true, .release);
+        }
+    };
+
+    pub fn takeCommandChanges(self: *Runtime) ?CommandChanges {
+        if (!self.backend_mutex.tryLock()) return null;
+        defer self.backend_mutex.unlock(io_mod.getIo());
+        const backend = self.backend orelse return null;
+        if (!backend.command_change.swap(false, .acq_rel)) return null;
+        return .{ .backend = backend };
+    }
+
+    /// Exit may have been observed before the managed index was populated.
+    pub fn noteTtyIndexed(self: *Runtime) void {
+        const zio = io_mod.getIo();
+        self.backend_mutex.lockUncancelable(zio);
+        defer self.backend_mutex.unlock(zio);
+        if (self.backend) |backend| backend.command_change.store(true, .release);
+    }
+
     /// Ends the in-flight mark that a start with `retain_in_flight` left on
     /// `session_id`, once its caller has indexed the terminal or given up.
     /// The backend mutex is held only to read the backend, which `deinit`
@@ -543,6 +577,16 @@ pub const Runtime = struct {
         self.backend_mutex.unlock(zio);
         if (backend) |value| return value.registry.hasLiveSession();
         return false;
+    }
+
+    /// Finish every launcher notification before a test drains the change flag.
+    pub fn waitForCommandsForTest(self: *Runtime, timeout_ms: i64) !void {
+        const zio = io_mod.getIo();
+        self.backend_mutex.lockUncancelable(zio);
+        const backend = self.backend;
+        self.backend_mutex.unlock(zio);
+        const value = backend orelse return error.TestUnexpectedResult;
+        if (!value.registry.joinDrainingBackendsBefore(io_mod.milliTimestamp() + timeout_ms)) return error.TestCommandTimedOut;
     }
 
     /// Waits until `timeout_ms` for backend threads that the exit close left
@@ -758,9 +802,10 @@ pub const Runtime = struct {
             home,
             self.process_provider,
         );
+        backend.command_change = .init(false);
         backend.registry = native_session.Registry.init(
             alloc,
-            .{ .context = null, .update_fn = ignoreLiveWork },
+            .{ .context = null, .update_fn = ignoreLiveWork, .command_change = &backend.command_change },
             &backend.store,
             owner_identity,
         );

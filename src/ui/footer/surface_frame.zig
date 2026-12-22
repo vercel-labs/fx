@@ -667,12 +667,11 @@ fn buildFooterSurfaceProjection(
         banner_rows,
         effort_menu_presentation.max_inline_rows,
     );
-    const agents_picker_row_budget = picker_presentation.inlinePickerRowBudgetCapped(
+    const agents_picker_row_budget = agents_menu_presentation.RowBudget.init(
         shell.layout.rows,
         geometry.input_extra,
         banner_rows,
-        agents_menu_presentation.max_inline_rows,
-    );
+    ).forMenu(ctx.agents_menu);
     const picker_rows: u16 = if (sizing_request) |request|
         if (request.file) |request_file|
             approval_ui.fileApprovalPickerRows(request_file)

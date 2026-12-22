@@ -10181,7 +10181,7 @@ test "slash main page renders title categories selection and a more row" {
     try expectGridNotContains(&h, "Commands ");
     try expectGridContains(&h, "commands");
     try expectGridNotContains(&h, "type to filter");
-    try expectGridContains(&h, "↓ 41 more");
+    try expectGridContains(&h, "↓ 43 more");
     try expectGridContains(&h, "/help");
     try expectGridContains(&h, "General");
     try expectGridContains(&h, "↑↓ navigate     enter use     esc close");
@@ -10190,7 +10190,7 @@ test "slash main page renders title categories selection and a more row" {
     h.frame_redraw = true;
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
-    try expectGridContains(&h, "↓ 39 more");
+    try expectGridContains(&h, "↓ 41 more");
 
     input.inputResetState().clearCurrent(alloc);
     try input.edit_state.input.appendSlice(alloc, "/permissions ");
@@ -20070,7 +20070,7 @@ test "agents menu empty search renders cleanly in 5 to 11 row terminals and afte
         h.frame_redraw = true;
         try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
         try h.flush();
-        try expectGridContains(&h, "Agents 0");
+        try expectGridContains(&h, "Activities 0");
     }
 
     // Start roomy at 80x24 with the empty search open, then resize into 60x11 and 20x5.
@@ -20080,12 +20080,12 @@ test "agents menu empty search renders cleanly in 5 to 11 row terminals and afte
     h.frame_redraw = true;
     try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
     try h.flush();
-    try expectGridContains(&h, "Agents 0");
+    try expectGridContains(&h, "Activities 0");
 
     try resizeLiveThenSettled(&h, &approval, ctx, 60, 11);
-    try expectGridContains(&h, "Agents 0");
+    try expectGridContains(&h, "Activities 0");
     try resizeLiveThenSettled(&h, &approval, ctx, 20, 5);
-    try expectGridContains(&h, "Agents 0");
+    try expectGridContains(&h, "Activities 0");
 }
 
 const FullTranscriptCloseAfterResizeCase = struct {

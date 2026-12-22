@@ -176,6 +176,31 @@ pub const ChildAgent = struct {
 /// above a closed agent: a subagent, or an instance with null for the first.
 const ListedAgent = struct { agent: ?*ChildAgent };
 
+// IDs are only unique within their owner. Keep a value copy across snapshots.
+const ActivityKey = struct {
+    agent: ?*ChildAgent,
+    kind: render_input.ActivityKind = .agent,
+    id: [64]u8 = @splat(0),
+
+    fn work(agent: ?*ChildAgent, row: render_input.AgentsMenuRow) !ActivityKey {
+        var key: ActivityKey = .{ .agent = agent, .kind = row.kind };
+        const id = workId(row);
+        if (id.len > key.id.len) return error.ActivityIdTooLong;
+        @memcpy(key.id[0..id.len], id);
+        return key;
+    }
+};
+
+fn workId(row: render_input.AgentsMenuRow) []const u8 {
+    return row.preview_name orelse row.name;
+}
+
+const ActivityItem = struct {
+    key: ActivityKey,
+    can_stop: bool = true,
+    work: ?render_input.ActivityWork = null,
+};
+
 /// How a subagent's last turn ended, which its row and its footer name once
 /// no turn is going. The tag names are the footer's words. A turn the user
 /// typed on its screen counts, as it does in the report to its parent.
@@ -236,6 +261,45 @@ pub const SwitchStop = struct { working: usize = 0, dropped: DroppedPrompts = .{
 /// Backspace, in any encoding of it, or forward Delete.
 pub const CloseKey = enum { backspace, delete };
 
+/// All rows use one wall-clock sample, even if projection crosses a second.
+pub const ActivityClock = struct {
+    now_ms: i64,
+    now_s: i64,
+
+    pub fn init(now_ms: i64) ActivityClock {
+        return .{ .now_ms = now_ms, .now_s = seconds(now_ms) };
+    }
+
+    fn seconds(ms: i64) i64 {
+        return @divFloor(ms, std.time.ms_per_s);
+    }
+
+    pub fn elapsed(self: ActivityClock, start_ms: i64) i64 {
+        return @max(0, self.now_s - seconds(start_ms));
+    }
+
+    pub fn remaining(self: ActivityClock, next_ms: i64) i64 {
+        return @max(0, @divCeil(next_ms, std.time.ms_per_s) - self.now_s);
+    }
+
+    /// Freeze a paused turn at the same whole-second boundary as the other rows.
+    fn turnElapsed(self: ActivityClock, state: InstanceState, started_ms: i64, waiting_since_ms: i64) ?i64 {
+        switch (state) {
+            .working, .waiting, .needs_approval, .has_question, .needs_you => {},
+            .monitoring, .idle, .finished, .stopped, .failed => return null,
+        }
+        const elapsed_ms = @import("../output/turn_clock.zig").elapsedMs(.{
+            .started_ms = started_ms,
+            .waiting_since_ms = waiting_since_ms,
+        }, self.now_ms) orelse return null;
+        return ActivityClock.init(started_ms + elapsed_ms).elapsed(started_ms);
+    }
+
+    fn nextTick(self: ActivityClock) i64 {
+        return (self.now_s + 1) *| std.time.ms_per_s;
+    }
+};
+
 /// The agent list ↓, Ctrl+X, and `/agents` open. Its rows are every open
 /// agent in switch order, built each time it is drawn so each shows what it
 /// is doing now. It opens on the agent on screen, and its highlight is a
@@ -243,6 +307,8 @@ pub const CloseKey = enum { backspace, delete };
 /// and Esc or Ctrl+X go back to `origin`. Up on the first row closes it with
 /// the agent shown kept (`tests/tla/agents_menu/spec/AgentsMenu.tla`).
 pub const AgentsMenu = struct {
+    pub const default_tab: render_input.ActivityTab = .all;
+
     open: bool = false,
     /// The highlighted agent's place in the switch list, from 0, as
     /// `switchList` last found `highlight` there.
@@ -259,7 +325,13 @@ pub const AgentsMenu = struct {
     origin: Highlight = .on_screen,
     /// The agent whose close the first Delete armed, until the second
     /// closes it or another key disarms it. Compared by address only.
-    close_armed: ?ListedAgent = null,
+    close_armed: ?ActivityKey = null,
+    tab: render_input.ActivityTab = default_tab,
+    work_highlight: ?ActivityKey = null,
+    clock_refresh_ms: ?i64 = null,
+    shell_stopping: bool = false,
+    snapshot: ?std.heap.ArenaAllocator = null,
+    items: std.ArrayList(ActivityItem) = .empty,
     /// The close key whose presses have edited the search since a key other
     /// than it was last pressed in the list. While it is set, that key does
     /// nothing on an empty search, so one held down to clear a search never
@@ -273,77 +345,57 @@ pub const AgentsMenu = struct {
     rows: std.ArrayList(render_input.AgentsMenuRow) = .empty,
     /// Backs the instance names in `rows`, such as "fx 12". Owned.
     names: std.ArrayList(u8) = .empty,
-    /// Backs each subagent row's state with the time its turn has run, such
-    /// as "working 12s". Owned.
-    activities: std.ArrayList(u8) = .empty,
-    /// The originating top-level instance whose running monitors appear below
-    /// the agent rows while `open`. Kept stable while arrowing previews other
-    /// agents; closing that instance invalidates it to `.none` so a same-named
-    /// monitor in another instance is never reused.
-    monitor_owner: MonitorOwner = .none,
-    /// Stable ID of the highlighted monitor row (such as "mon-1"), or null
-    /// when an agent row is highlighted. Owned.
-    selected_monitor_id: ?[]u8 = null,
-    /// Backs the monitor row strings in `rows` from the last projection. Owned.
-    monitor_rows: []monitor.menu.Row = &.{},
-    /// Backs each monitor row's formatted summary, such as "every 5m · 4/100".
-    /// Owned.
-    monitor_summaries: std.ArrayList(u8) = .empty,
-    /// Context kept while the monitor detail screen is open from this picker,
-    /// so Esc returns to this picker and a second Esc restores `origin`. Owned.
     monitor_detail_return: ?MonitorDetailReturn = null,
+    /// An owner closed after the last paint. Do not apply its key to a fallback row.
+    work_owner_closed: bool = false,
+
+    fn cycleTab(self: *AgentsMenu, delta: i32, monitors_enabled: bool) bool {
+        if (!self.open) return false;
+        const count: i64 = @intCast(render_input.ActivityTab.count(monitors_enabled));
+        const index = @mod(@as(i64, @backingInt(self.tab)) + delta, count);
+        const next: render_input.ActivityTab = @fromBackingInt(@intCast(index));
+        if (next == self.tab) return false;
+        self.tab = next;
+        return true;
+    }
+
+    pub fn clockWakeMs(self: *const AgentsMenu, now_ms: i64) ?i32 {
+        if (!self.open) return null;
+        const due = self.clock_refresh_ms orelse return null;
+        return @intCast(std.math.clamp(due -| now_ms, 0, std.time.ms_per_s));
+    }
+
+    fn clockDue(self: *const AgentsMenu, now_ms: i64) bool {
+        return self.clockWakeMs(now_ms) == 0;
+    }
 
     pub fn deinit(self: *AgentsMenu, alloc: Allocator) void {
+        if (self.snapshot) |arena| arena.deinit();
+        self.items.deinit(alloc);
         self.rows.deinit(alloc);
         self.names.deinit(alloc);
-        self.activities.deinit(alloc);
-        self.clearSelectedMonitor(alloc);
-        self.replaceMonitorRows(alloc, &.{});
-        self.monitor_summaries.deinit(alloc);
-        self.clearMonitorDetailReturn(alloc);
         if (self.draft) |*draft| draft.deinit(alloc);
         self.* = .{};
     }
 
-    pub fn clearSelectedMonitor(self: *AgentsMenu, alloc: Allocator) void {
-        if (self.selected_monitor_id) |id| alloc.free(id);
-        self.selected_monitor_id = null;
-    }
-
-    pub fn setSelectedMonitor(self: *AgentsMenu, alloc: Allocator, id: []const u8) Allocator.Error!void {
-        if (self.selected_monitor_id) |current| {
-            if (std.mem.eql(u8, current, id)) return;
-        }
-        const copy = try alloc.dupe(u8, id);
-        self.clearSelectedMonitor(alloc);
-        self.selected_monitor_id = copy;
-    }
-
-    pub fn replaceMonitorRows(self: *AgentsMenu, alloc: Allocator, next: []monitor.menu.Row) void {
-        for (self.monitor_rows) |row| row.deinit(alloc);
-        if (self.monitor_rows.len > 0) alloc.free(self.monitor_rows);
-        self.monitor_rows = next;
-    }
-
-    pub fn clearMonitorDetailReturn(self: *AgentsMenu, alloc: Allocator) void {
-        if (self.monitor_detail_return) |ret| alloc.free(ret.monitor_id);
-        self.monitor_detail_return = null;
-    }
-
-    /// The originating top-level instance whose monitors this menu shows.
-    /// Invalidated to `.none` when that instance closes, never rebound to a
-    /// different instance.
-    pub const MonitorOwner = union(enum) {
-        none,
-        first,
-        instance: *ChildAgent,
-    };
-
-    pub const MonitorDetailReturn = struct {
+    const MonitorDetailReturn = struct {
         origin: Highlight,
-        monitor_owner: MonitorOwner,
-        monitor_id: []u8,
+        work: ?ActivityKey,
+        tab: render_input.ActivityTab,
     };
+
+    fn dropOwner(self: *AgentsMenu, owner: ?*ChildAgent) void {
+        if (self.work_highlight) |work| if (work.agent == owner) {
+            self.work_highlight = null;
+            self.work_owner_closed = true;
+        };
+        if (self.monitor_detail_return) |*ret| {
+            if (ret.origin == .agent and ret.origin.agent == owner) ret.origin = .on_screen;
+            if (ret.work) |work| if (work.agent == owner) {
+                ret.work = null;
+            };
+        }
+    }
 
     /// One agent the list keeps, null for the first instance, compared by
     /// address only; or the agent on screen, once that agent closed.
@@ -358,12 +410,13 @@ pub const AgentsMenu = struct {
 
 /// Room for an instance's name in the agent list, such as "fx 12".
 const instance_name_bytes = 24;
-/// Room for a subagent row's state with the time its turn has run, such
-/// as "working 59m59s".
-const activity_bytes = 32;
-/// Room for a monitor row's formatted summary, such as
-/// "every 5m · until ^MAIN GREEN$ · 4/100".
-const monitor_summary_bytes = 96;
+/// The Activity snapshot arena owns the formatted duration.
+pub fn activityTime(arena: Allocator, seconds: i64) ![]const u8 {
+    var buf: [32]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buf);
+    try activity_status.writeElapsed(&writer, seconds);
+    return arena.dupe(u8, writer.buffered());
+}
 
 /// What an instance is doing, as the instance list shows it, most urgent
 /// first.
@@ -411,15 +464,6 @@ const InstanceState = enum {
             .needs_approval, .has_question, .needs_you, .waiting => .attention,
             .working, .monitoring => .working,
             .finished, .idle, .failed, .stopped => .idle,
-        };
-    }
-
-    /// How bright the agent list draws it.
-    fn tone(self: InstanceState) render_input.AgentStateTone {
-        return switch (self) {
-            .needs_approval, .has_question, .needs_you => .needs_user,
-            .waiting, .working, .monitoring, .finished => .active,
-            .idle, .failed, .stopped => .idle,
         };
     }
 };
@@ -696,7 +740,6 @@ test "a failed or stopped row asks no more of the user than an idle one and sort
     try std.testing.expectEqualStrings("stopped", InstanceState.stopped.label());
     for ([_]InstanceState{ .failed, .stopped }) |state| {
         try std.testing.expectEqual(InstanceState.idle.urgency(), state.urgency());
-        try std.testing.expectEqual(InstanceState.idle.tone(), state.tone());
         try std.testing.expect(busyAs(state) == null);
         // Never more urgent than another state that is not busy, so it never
         // stands for the busiest agent.
@@ -1279,6 +1322,9 @@ test "the dropped event kinds join in declaration order and leave out a name tha
 
 pub fn Runtime(comptime App: type) type {
     return struct {
+        // Browser workspace commands finish in one call. Only native tools
+        // can leave managed shells or monitors behind.
+        const background_tools = runtime_profile.allows(App, .tools);
         const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
         /// Runs `body` in `child`'s context: the loop's agent in context is
         /// `child`, and its transcript and pacer are on the screen. Both are
@@ -2238,19 +2284,20 @@ pub fn Runtime(comptime App: type) type {
             return openAgentCount(app) > 1;
         }
 
-        /// Whether the originating top-level instance for the current screen
-        /// has any running monitors to inspect in the combined picker.
-        pub fn hasActiveMonitors(app: *App) bool {
-            if (comptime !monitor.supported or !@hasField(AppAgent, "monitors")) return false;
-            const owner = monitorOwnerAgent(app, monitorOwnerOf(app, app.agent_on_screen)) orelse return false;
-            return owner.monitors.totalCount() > 0;
+        fn hasBackgroundActivity(app: *App) bool {
+            if (comptime !background_tools) return false;
+            const agent = agents.screenAgentOf(app);
+            if (comptime agents.hasAgentField(App, "managed_executions")) {
+                if (agent.managed_executions.runningShellCount() != 0) return true;
+            }
+            if (comptime monitor.supported and agents.hasAgentField(App, "monitors")) {
+                if (monitorsEnabled(app) and agent.monitors.totalCount() != 0) return true;
+            }
+            return false;
         }
 
-        /// Whether ↓ (on an idle composer) or Ctrl+X can open the combined
-        /// agent and monitor picker: either another agent is open or the
-        /// originating instance has active monitors.
-        pub fn canOpenMenu(app: *App) bool {
-            return hasAnotherAgent(app) or hasActiveMonitors(app);
+        pub fn hasActivity(app: *App) bool {
+            return hasAnotherAgent(app) or hasBackgroundActivity(app);
         }
 
         /// Puts the subagents of every instance's session in the switch
@@ -2385,139 +2432,9 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// The top-level instance that owns monitors for `target` (the
-        /// instance itself, or a subagent's `rootInstance`).
-        fn monitorOwnerOf(app: *App, target: ?*ChildAgent) AgentsMenu.MonitorOwner {
-            const owner_target: ?*ChildAgent = if (target) |child|
-                (if (child.agent.role == .subagent) hostedOf(app, rootInstance(app, child)) else child)
-            else
-                null;
-            if (owner_target) |child| return .{ .instance = child };
-            return if (firstOpen(app)) .first else .none;
-        }
-
-        fn resolveMonitorOwnerTarget(app: *App, owner: AgentsMenu.MonitorOwner) ?ListedAgent {
-            return switch (owner) {
-                .none => null,
-                .first => if (firstOpen(app)) .{ .agent = null } else null,
-                .instance => |child| if (std.mem.findScalar(*ChildAgent, app.child_agents.items, child) != null)
-                    .{ .agent = child }
-                else
-                    null,
-            };
-        }
-
-        fn monitorOwnerAgent(app: *App, owner: AgentsMenu.MonitorOwner) ?*AppAgent {
-            const resolved = resolveMonitorOwnerTarget(app, owner) orelse return null;
-            return targetAgent(app, resolved.agent);
-        }
-
         fn isAgentOpen(app: *App, target: ?*ChildAgent) bool {
             const child = target orelse return firstOpen(app);
             return std.mem.findScalar(*ChildAgent, app.child_agents.items, child) != null;
-        }
-
-        fn freeMonitorRows(alloc: Allocator, rows: []monitor.menu.Row) void {
-            for (rows) |row| row.deinit(alloc);
-            if (rows.len > 0) alloc.free(rows);
-        }
-
-        /// Snapshots the originating instance's running monitors without
-        /// hitting disk for log paths (R2.1). Caller owns the slice and frees
-        /// it with `freeMonitorRows`.
-        fn snapshotOriginMonitors(app: *App, owner: AgentsMenu.MonitorOwner) Allocator.Error![]monitor.menu.Row {
-            if (comptime !monitor.supported or !@hasField(AppAgent, "monitors")) return &.{};
-            const agent = monitorOwnerAgent(app, owner) orelse return &.{};
-            return agent.monitors.snapshotMenuRows(app.alloc, null, null);
-        }
-
-        fn findMonitorIndex(rows: []const monitor.menu.Row, id: []const u8) ?usize {
-            for (rows, 0..) |row, idx| {
-                if (std.mem.eql(u8, row.id, id)) return idx;
-            }
-            return null;
-        }
-
-        const SelectionStatus = enum {
-            kept,
-            /// A highlighted monitor row disappeared between the last paint
-            /// and this action; submit/close must consume the key without
-            /// acting on the fallback agent.
-            monitor_gone,
-        };
-
-        /// Single owned snapshot of the open combined list: filtered agents,
-        /// owned originating-instance monitors, filtered monitor slice, and
-        /// resolved selection status.
-        const CombinedList = struct {
-            agents: std.ArrayList(?*ChildAgent) = .empty,
-            monitors: []monitor.menu.Row = &.{},
-            filtered_buf: [if (monitor.supported) monitor.max_monitors else 0]monitor.menu.Row = undefined,
-            filtered_count: usize = 0,
-            selection_status: SelectionStatus = .kept,
-
-            fn deinit(self: *CombinedList, alloc: Allocator) void {
-                self.agents.deinit(alloc);
-                freeMonitorRows(alloc, self.monitors);
-                self.monitors = &.{};
-                self.filtered_count = 0;
-            }
-
-            fn filteredMonitors(self: *const CombinedList) []const monitor.menu.Row {
-                if (comptime !monitor.supported) return &.{};
-                return self.filtered_buf[0..self.filtered_count];
-            }
-
-            fn totalLen(self: *const CombinedList) usize {
-                return self.agents.items.len + self.filteredMonitors().len;
-            }
-
-            /// Transfers ownership of `monitors` into `menu` so projection row
-            /// slices stay backed without re-snapshotting.
-            fn transferMonitorsToMenu(self: *CombinedList, alloc: Allocator, menu: *AgentsMenu) void {
-                menu.replaceMonitorRows(alloc, self.monitors);
-                self.monitors = &.{};
-            }
-        };
-
-        /// Collects filtered agents and monitors once and resolves
-        /// `menu.selected` against them. Caller owns `out` and calls
-        /// `out.deinit(app.alloc)`.
-        fn collectCombinedList(app: *App, out: *CombinedList) !void {
-            if (comptime !monitor.supported) return switchList(app, &out.agents);
-            const menu = &app.instances.agents_menu;
-            try filteredAgentList(app, &out.agents);
-            out.monitors = try snapshotOriginMonitors(app, menu.monitor_owner);
-            out.filtered_count = monitor.menu.filterRows(out.monitors, searchText(app), &out.filtered_buf).len;
-            out.selection_status = try resolveCombinedSelection(app, out.agents.items, out.filteredMonitors());
-        }
-
-        /// Resolves `menu.selected` across `agents_list` followed by
-        /// `filtered_monitors`, keeping a monitor selection pinned by stable
-        /// ID and reporting `.monitor_gone` if a previously selected monitor
-        /// vanished.
-        fn resolveCombinedSelection(
-            app: *App,
-            agents_list: []const ?*ChildAgent,
-            filtered_monitors: []const monitor.menu.Row,
-        ) Allocator.Error!SelectionStatus {
-            const menu = &app.instances.agents_menu;
-            var status: SelectionStatus = .kept;
-            if (menu.selected_monitor_id) |id| {
-                if (findMonitorIndex(filtered_monitors, id)) |mon_idx| {
-                    menu.selected = agents_list.len + mon_idx;
-                    return .kept;
-                }
-                menu.clearSelectedMonitor(app.alloc);
-                status = .monitor_gone;
-            }
-            if (agents_list.len == 0 and filtered_monitors.len > 0) {
-                try menu.setSelectedMonitor(app.alloc, filtered_monitors[0].id);
-                menu.selected = 0;
-                return status;
-            }
-            resolveAgentHighlight(app, agents_list);
-            return status;
         }
 
         /// Every open agent in switch order, whatever the agent list's search.
@@ -2984,15 +2901,22 @@ pub fn Runtime(comptime App: type) type {
             return agentMonitorActivity(app, screenRunRoot(app)).count > 0;
         }
 
-        /// Notes, after each tick, every instance one of whose turns ended
-        /// while it wasn't on screen, until it is shown. Redraws the footer
-        /// when one starts or ends a turn, for its note and the list.
+        /// A shell can outlive the turn that launched it. Its settlement
+        /// changes Activity even when no worker event redraws the transcript.
         pub fn noteFinishedTurns(app: *App) void {
-            var changed = false;
-            if (firstOpen(app)) changed = noteFinished(app, &app.main_agent, app.agent_on_screen == null) or changed;
+            const menu = &app.instances.agents_menu;
+            if (comptime background_tools) if (app.terminal_client.takeCommandChanges()) |changes| {
+                if (firstOpen(app)) app.main_agent.managed_executions.reconcileTtyCommands(changes);
+                for (app.child_agents.items) |child| child.agent.managed_executions.reconcileTtyCommands(changes);
+            };
+            var changed = menu.clockDue(io_mod.milliTimestamp());
+            if (firstOpen(app)) {
+                changed = noteFinished(app, &app.main_agent, app.agent_on_screen == null) or changed;
+                if (background_tools and (menu.open or app.agent_on_screen == null)) changed = app.main_agent.managed_executions.takeShellListChange() or changed;
+            }
             for (app.child_agents.items) |child| {
-                if (child.agent.role != .instance) continue;
-                changed = noteFinished(app, &child.agent, child == app.agent_on_screen) or changed;
+                if (background_tools and (menu.open or child == app.agent_on_screen)) changed = child.agent.managed_executions.takeShellListChange() or changed;
+                if (child.agent.role == .instance) changed = noteFinished(app, &child.agent, child == app.agent_on_screen) or changed;
             }
             if (changed) app.shell.render_requests.request(.footer);
         }
@@ -3304,19 +3228,24 @@ pub fn Runtime(comptime App: type) type {
         /// Opens the agent list on the agent on screen, which Esc and Ctrl+X
         /// go back to.
         pub fn openMenu(app: *App) !void {
+            try openMenuTab(app, AgentsMenu.default_tab);
+        }
+
+        pub fn openMenuTab(app: *App, tab: render_input.ActivityTab) !void {
             if (comptime !@hasField(App, "instances")) return;
             listRestoredSubagents(app);
             var order: std.ArrayList(?*ChildAgent) = .empty;
             defer order.deinit(app.alloc);
             try filteredAgentList(app, &order);
             const menu = &app.instances.agents_menu;
+            menu.tab = tab;
+            menu.work_highlight = null;
             menu.selected = positionIn(order.items, app.agent_on_screen) orelse 0;
             menu.window_start = 0;
             menu.highlight = .{ .agent = app.agent_on_screen };
             menu.origin = .{ .agent = app.agent_on_screen };
-            menu.monitor_owner = monitorOwnerOf(app, app.agent_on_screen);
-            menu.clearSelectedMonitor(app.alloc);
-            menu.clearMonitorDetailReturn(app.alloc);
+            menu.monitor_detail_return = null;
+            menu.work_owner_closed = false;
             menu.close_armed = null;
             menu.edit_run = null;
             setDraftAside(app);
@@ -3341,13 +3270,12 @@ pub fn Runtime(comptime App: type) type {
         fn endMenu(app: *App) void {
             const menu = &app.instances.agents_menu;
             menu.open = false;
+            if (menu.snapshot) |*arena| _ = arena.reset(.free_all);
+            menu.work_highlight = null;
             menu.highlight = .on_screen;
             menu.origin = .on_screen;
-            menu.monitor_owner = .none;
-            menu.clearSelectedMonitor(app.alloc);
-            menu.replaceMonitorRows(app.alloc, &.{});
-            menu.monitor_summaries.clearRetainingCapacity();
-            menu.clearMonitorDetailReturn(app.alloc);
+            menu.monitor_detail_return = null;
+            menu.work_owner_closed = false;
             menu.close_armed = null;
             menu.edit_run = null;
             putDraftBack(app);
@@ -3401,14 +3329,28 @@ pub fn Runtime(comptime App: type) type {
         /// When a monitor row is highlighted or nothing matches, no agent is
         /// previewed and the agent shown stays.
         fn previewHighlight(app: *App) !void {
+            try refreshActivity(app);
             const menu = &app.instances.agents_menu;
-            var list: CombinedList = .{};
-            defer list.deinit(app.alloc);
-            try collectCombinedList(app, &list);
-            if (menu.selected_monitor_id != null or list.agents.items.len == 0) return;
-            const target = list.agents.items[@min(menu.selected, list.agents.items.len - 1)];
-            menu.highlight = .{ .agent = target };
-            if (target != app.agent_on_screen) try show(app, target);
+            if (menu.items.items.len > 0) try previewItem(app, menu.items.items[menu.selected].key);
+        }
+
+        fn previewItem(app: *App, key: ActivityKey) !void {
+            const menu = &app.instances.agents_menu;
+            if (key.kind != .agent) {
+                menu.work_highlight = key;
+                return;
+            }
+            menu.work_highlight = null;
+            menu.highlight = .{ .agent = key.agent };
+            if (key.agent != app.agent_on_screen) try show(app, key.agent);
+        }
+
+        pub fn cycleActivityTab(app: *App, delta: i32) bool {
+            if (comptime !@hasField(App, "instances")) return false;
+            const menu = &app.instances.agents_menu;
+            if (!menu.cycleTab(delta, monitorsEnabled(app))) return false;
+            if (comptime @hasDecl(App, "openAgentsMenu")) searchChanged(app);
+            return true;
         }
 
         fn restoreOrigin(app: *App, origin: AgentsMenu.Highlight) !void {
@@ -3443,40 +3385,29 @@ pub fn Runtime(comptime App: type) type {
         /// agent. Up on the first row closes the list and keeps the agent
         /// shown (UpOnTopCloses); Down on the last row stays there.
         pub fn moveMenu(app: *App, delta: i32, row_budget: u16) !bool {
+            return moveMenuWithBudget(app, delta, .{ .list = row_budget, .preview = row_budget });
+        }
+
+        pub fn moveMenuWithBudget(app: *App, delta: i32, budget: agents_menu_presentation.RowBudget) !bool {
             if (!menuActive(app)) return false;
             disarmClose(app);
             const menu = &app.instances.agents_menu;
-            var list: CombinedList = .{};
-            defer list.deinit(app.alloc);
-            try collectCombinedList(app, &list);
-            const total = list.totalLen();
-            if (total == 0) return true;
-            // The move starts from the rows the terminal draws, which differ
-            // from `window_start` after it shrinks.
-            menu.window_start = agents_menu_presentation.windowStartForCount(menu.window_start, total, menu.selected, row_budget);
-            const current = @min(menu.selected, total - 1);
+            const projection = menuProjection(app);
+            if (projection.rows.len == 0) return true;
+            menu.window_start = agents_menu_presentation.windowStart(projection, budget.forMenu(projection));
+            const current = menu.selected;
             if (delta < 0 and current == 0) {
                 endMenu(app);
                 debug_trace.eventf("host", "agents_menu_closed", .{}, "agent={s} reason=first_row", .{nameOf(app.agent_on_screen)});
                 return true;
             }
-            const last: i64 = @intCast(total - 1);
+            const last: i64 = @intCast(projection.rows.len - 1);
             menu.selected = @intCast(std.math.clamp(@as(i64, @intCast(current)) + delta, 0, last));
-            if (!monitor.supported or menu.selected < list.agents.items.len) {
-                menu.clearSelectedMonitor(app.alloc);
-                const target = list.agents.items[menu.selected];
-                menu.highlight = .{ .agent = target };
-                if (target != app.agent_on_screen) try show(app, target);
-                menu.window_start = agents_menu_presentation.windowStartForCount(menu.window_start, total, menu.selected, row_budget);
-                app.shell.render_requests.request(.footer);
-                debug_trace.eventf("host", "agents_menu_previewed", .{}, "position={d} agent={s}", .{ menu.selected + 1, nameOf(target) });
-            } else {
-                const mon_row = list.filteredMonitors()[menu.selected - list.agents.items.len];
-                try menu.setSelectedMonitor(app.alloc, mon_row.id);
-                menu.window_start = agents_menu_presentation.windowStartForCount(menu.window_start, total, menu.selected, row_budget);
-                app.shell.render_requests.request(.footer);
-                debug_trace.eventf("host", "agents_menu_monitor_highlighted", .{}, "position={d} monitor={s}", .{ menu.selected + 1, monitor.traceId(mon_row.id) });
-            }
+            try previewItem(app, menu.items.items[menu.selected].key);
+            const next = menuProjection(app);
+            menu.window_start = agents_menu_presentation.windowStart(next, budget.forMenu(next));
+            app.shell.render_requests.request(.footer);
+            debug_trace.eventf("host", "agents_menu_previewed", .{}, "position={d} agent={s}", .{ menu.selected + 1, nameOf(app.agent_on_screen) });
             return true;
         }
 
@@ -3488,173 +3419,76 @@ pub fn Runtime(comptime App: type) type {
         /// selecting another target.
         pub fn submitMenu(app: *App) !bool {
             if (!menuActive(app)) return false;
-            const menu = &app.instances.agents_menu;
-            var list: CombinedList = .{};
-            defer list.deinit(app.alloc);
-            try collectCombinedList(app, &list);
-
-            if (monitor.supported and list.selection_status == .monitor_gone) {
-                debug_trace.eventf("host", "agents_menu_submit_ignored", .{}, "reason=monitor_gone", .{});
-                app.shell.render_requests.request(.footer);
-                return true;
-            }
-
-            const selected_monitor: ?[]const u8 = if (monitor.supported) menu.selected_monitor_id else null;
-            if (selected_monitor) |selected_id| {
-                const owner_resolved = resolveMonitorOwnerTarget(app, menu.monitor_owner) orelse {
-                    debug_trace.eventf("host", "agents_menu_submit_ignored", .{}, "reason=monitor_owner_closed", .{});
-                    app.shell.render_requests.request(.footer);
-                    return true;
-                };
-                if (findMonitorIndex(list.filteredMonitors(), selected_id) == null) {
-                    app.shell.render_requests.request(.footer);
-                    return true;
-                }
-                const origin = menu.origin;
-                const monitor_owner = menu.monitor_owner;
-                const id_copy = try app.alloc.dupe(u8, selected_id);
-                errdefer app.alloc.free(id_copy);
-
-                endMenu(app);
-                if (owner_resolved.agent != app.agent_on_screen) try show(app, owner_resolved.agent);
-                if (comptime @hasField(App, "input_runtime") and @hasDecl(@FieldType(App, "input_runtime"), "setDraftAsideForQueryMenu")) {
-                    app.input_runtime.setDraftAsideForQueryMenu();
-                }
-                const opened = if (comptime @hasDecl(App, "openMonitorDetail"))
-                    app.openMonitorDetail(id_copy) catch |err| {
-                        _ = app_commands.Handlers(App).giveBackQueryMenuDraft(app, "monitor_detail_failed");
-                        restoreOrigin(app, origin) catch |restore_err| {
-                            debug_trace.logf("host", "monitor detail error restore origin failed err={s}", .{@errorName(restore_err)});
-                        };
-                        return err;
+            const chosen = try actionTarget(app) orelse return true;
+            switch (chosen.kind) {
+                .shell => return true,
+                .monitor => {
+                    if (comptime monitor.supported and background_tools and @hasDecl(App, "openMonitorDetail")) {
+                        try openActivityMonitor(app, chosen);
                     }
-                else
-                    false;
-                if (opened) {
-                    menu.clearMonitorDetailReturn(app.alloc);
-                    menu.monitor_detail_return = .{
-                        .origin = origin,
-                        .monitor_owner = monitor_owner,
-                        .monitor_id = id_copy,
-                    };
-                    debug_trace.eventf("host", "agents_menu_monitor_opened", .{}, "monitor={s}", .{monitor.traceId(id_copy)});
                     return true;
-                }
-                _ = app_commands.Handlers(App).giveBackQueryMenuDraft(app, "monitor_detail_not_opened");
-                try restoreOrigin(app, origin);
-                app.alloc.free(id_copy);
-                return true;
+                },
+                .agent => {},
             }
-
-            const selected = menu.selected;
             endMenu(app);
-            if (list.agents.items.len > 0) {
-                const chosen = list.agents.items[@min(selected, list.agents.items.len - 1)];
-                if (chosen != app.agent_on_screen) try show(app, chosen);
-            }
+            if (chosen.agent != app.agent_on_screen) try show(app, chosen.agent);
             debug_trace.eventf("host", "agents_menu_chosen", .{}, "agent={s}", .{nameOf(app.agent_on_screen)});
             return true;
         }
 
-        /// The combined agent and monitor list as the footer draws it now, or
-        /// an inactive one.
-        pub fn menuProjection(app: *App) render_input.AgentsMenuProjection {
-            if (!menuActive(app)) return .{};
+        /// Enter and Delete act on the work the user saw, never the row that
+        /// happens to take its place when a command ends or its owner closes.
+        fn actionTarget(app: *App) !?ActivityKey {
             const menu = &app.instances.agents_menu;
-            var list: CombinedList = .{};
-            defer list.deinit(app.alloc);
-            collectCombinedList(app, &list) catch return .{};
-            list.transferMonitorsToMenu(app.alloc, menu);
-            const search = searchText(app);
-            const filtered_monitors = list.filteredMonitors();
-
-            const total = list.agents.items.len + filtered_monitors.len;
-            menu.rows.clearRetainingCapacity();
-            menu.rows.ensureTotalCapacity(app.alloc, total) catch return .{};
-            menu.names.clearRetainingCapacity();
-            menu.names.ensureTotalCapacity(app.alloc, list.agents.items.len * instance_name_bytes) catch return .{};
-            menu.activities.clearRetainingCapacity();
-            menu.activities.ensureTotalCapacity(app.alloc, list.agents.items.len * activity_bytes) catch return .{};
-            menu.monitor_summaries.clearRetainingCapacity();
-            menu.monitor_summaries.ensureTotalCapacity(app.alloc, filtered_monitors.len * monitor_summary_bytes) catch return .{};
-
-            const now_ms = io_mod.milliTimestamp();
-            for (list.agents.items) |target| {
-                const agent = targetAgent(app, target);
-                const subagent: ?*ChildAgent = if (target) |child| (if (child.agent.role == .subagent) child else null) else null;
-                const model = provider_runtime.modelOf(app, agent);
-                const state = stateOf(app, target);
-                const name = noteName(app, target, menu.names.addManyAsArrayAssumeCapacity(instance_name_bytes));
-                const activity_state = rowActivityState(subagent, state, now_ms, menu.activities.addManyAsArrayAssumeCapacity(activity_bytes));
-                menu.rows.appendAssumeCapacity(.{
-                    .kind = .agent,
-                    .name = name,
-                    .subagent = subagent != null,
-                    // A search lists its matches flat, since their parents may not match.
-                    .nested = if (subagent) |child| search.len == 0 and parentSubagent(app, child) != null else false,
-                    .title = agent.session_title.items,
-                    .purpose = purposeOf(target),
-                    // A subagent's own agent never loads its profile; its
-                    // host's list says which one it runs in.
-                    .profile = listedProfile(if (subagent) |child| child.profile else agent.profile.profile.name),
-                    .state = activity_state orelse state.label(),
-                    .state_tone = state.tone(),
-                    .model = model,
-                    .effort = effortLabel(app, agent, model),
-                });
+            const previous = menu.work_highlight;
+            const owner_closed = menu.work_owner_closed;
+            try refreshActivity(app);
+            // In All a vanished agent can also leave a work row in its place.
+            const check_work = previous != null or menu.tab == .all;
+            if (owner_closed or (check_work and !std.meta.eql(previous, menu.work_highlight))) {
+                menu.close_armed = null;
+                app.shell.render_requests.request(.footer);
+                return null;
             }
-            if (comptime monitor.supported) for (filtered_monitors) |mon_row| {
-                const summary = monitor.menu.formatSummary(
-                    menu.monitor_summaries.addManyAsArrayAssumeCapacity(monitor_summary_bytes),
-                    mon_row,
-                );
-                menu.rows.appendAssumeCapacity(.{
-                    .kind = .monitor,
-                    .name = mon_row.id,
-                    .title = mon_row.label,
-                    .purpose = mon_row.body,
-                    .state = monitor.menu.kindLabel(mon_row.kind),
-                    .state_tone = .active,
-                    .monitor_summary = summary,
-                });
-            };
-            if (menu.selected >= menu.rows.items.len) menu.selected = menu.rows.items.len -| 1;
-            if (menu.rows.items.len == 0) return .{ .rows = menu.rows.items, .search = search };
-            if (monitor.supported and (menu.selected_monitor_id != null or menu.selected >= list.agents.items.len)) {
-                return .{
-                    .rows = menu.rows.items,
-                    .selected = menu.selected,
-                    .window_start = menu.window_start,
-                    .selected_closable = false,
-                    .selected_instance = false,
-                    .selected_monitor = true,
-                    .close_armed = false,
-                    .search = search,
+            if (menu.items.items.len == 0) return null;
+            return menu.items.items[menu.selected].key;
+        }
+
+        fn openActivityMonitor(app: *App, chosen: ActivityKey) !void {
+            const menu = &app.instances.agents_menu;
+            const origin = menu.origin;
+            const tab = menu.tab;
+            // The key owns the ID bytes, unlike the snapshot freed by endMenu.
+            const id = std.mem.sliceTo(&chosen.id, 0);
+            endMenu(app);
+            defer if (!hasMonitorDetailReturn(app)) {
+                restoreOrigin(app, origin) catch |err| {
+                    debug_trace.logf("host", "monitor detail restore origin failed err={s}", .{@errorName(err)});
                 };
-            }
-            const chosen = list.agents.items[menu.selected];
-            const closable = deleteCloses(app, chosen);
-            return .{
-                .rows = menu.rows.items,
-                .selected = menu.selected,
-                .window_start = menu.window_start,
-                .selected_closable = closable,
-                .selected_instance = isInstance(chosen),
-                .selected_monitor = false,
-                .close_armed = closable and armedFor(menu, chosen),
-                .search = search,
             };
+            if (chosen.agent != app.agent_on_screen) try show(app, chosen.agent);
+            app.input_runtime.setDraftAsideForQueryMenu();
+            const opened = app.openMonitorDetail(id) catch |err| {
+                _ = app_commands.Handlers(App).giveBackQueryMenuDraft(app, "monitor_detail_failed");
+                return err;
+            };
+            if (!opened) {
+                _ = app_commands.Handlers(App).giveBackQueryMenuDraft(app, "monitor_detail_not_opened");
+                return;
+            }
+            menu.monitor_detail_return = .{ .origin = origin, .work = chosen, .tab = tab };
+            debug_trace.eventf("host", "agents_menu_monitor_opened", .{}, "monitor={s}", .{monitor.traceId(id)});
         }
 
         fn hasFullAgentsMenu() bool {
-            if (!monitor.supported or !@hasField(App, "instances")) return false;
+            if (!monitor.supported or !@hasField(App, "instances") or !@hasField(App, "child_agents") or !@hasField(App, "agent_on_screen")) return false;
             const Instances = @FieldType(App, "instances");
             if (!@hasField(Instances, "agents_menu")) return false;
             return @FieldType(Instances, "agents_menu") == AgentsMenu;
         }
 
         /// Whether the currently open monitor detail view was entered from the
-        /// combined picker and should return there on Esc.
+        /// Activity list and should return there on Esc.
         pub fn hasMonitorDetailReturn(app: *const App) bool {
             if (comptime !hasFullAgentsMenu()) return false;
             return app.instances.agents_menu.monitor_detail_return != null;
@@ -3662,27 +3496,19 @@ pub fn Runtime(comptime App: type) type {
 
         pub fn clearMonitorDetailReturn(app: *App) void {
             if (comptime !hasFullAgentsMenu()) return;
-            app.instances.agents_menu.clearMonitorDetailReturn(app.alloc);
+            app.instances.agents_menu.monitor_detail_return = null;
         }
 
-        /// Returns from monitor detail opened via the combined picker: reopens
-        /// the combined picker with the saved `origin`, `monitor_owner`, and
-        /// stable monitor highlight when targets remain, else restores
-        /// `origin`. Expects the caller to have closed `monitor_menu` and
-        /// restored any stashed query-menu draft into the composer first.
+        /// The detail menu has given the owner its draft back. Reopen the
+        /// same tab and highlight by owner and ID, not by the old row index.
         pub fn returnFromMonitorDetail(app: *App) void {
             if (comptime !hasFullAgentsMenu()) return;
             const menu = &app.instances.agents_menu;
             const ret = menu.monitor_detail_return orelse return;
             menu.monitor_detail_return = null;
-            defer app.alloc.free(ret.monitor_id);
-
-            const has_owner_monitors = blk: {
-                if (comptime !@hasField(AppAgent, "monitors")) break :blk false;
-                const owner = monitorOwnerAgent(app, ret.monitor_owner) orelse break :blk false;
-                break :blk owner.monitors.totalCount() > 0;
-            };
-            if (!hasAnotherAgent(app) and !has_owner_monitors) {
+            // The explicit Monitors tab can stay open when its last row leaves.
+            // All still requires another agent or background work.
+            if (ret.work == null or (ret.tab != .monitors and !hasActivity(app))) {
                 restoreOrigin(app, ret.origin) catch |err| {
                     debug_trace.logf("host", "monitor detail return restore origin failed err={s}", .{@errorName(err)});
                 };
@@ -3692,13 +3518,10 @@ pub fn Runtime(comptime App: type) type {
             menu.window_start = 0;
             menu.highlight = .{ .agent = app.agent_on_screen };
             menu.origin = ret.origin;
-            menu.monitor_owner = ret.monitor_owner;
+            menu.tab = ret.tab;
+            menu.work_highlight = ret.work;
             menu.close_armed = null;
             menu.edit_run = null;
-            menu.setSelectedMonitor(app.alloc, ret.monitor_id) catch |err| {
-                debug_trace.logf("host", "monitor detail return highlight failed err={s}", .{@errorName(err)});
-                menu.clearSelectedMonitor(app.alloc);
-            };
             setDraftAside(app);
             menu.open = true;
             _ = menuProjection(app);
@@ -3712,7 +3535,7 @@ pub fn Runtime(comptime App: type) type {
             const menu = &app.instances.agents_menu;
             const ret = menu.monitor_detail_return orelse return null;
             const origin = ret.origin;
-            menu.clearMonitorDetailReturn(app.alloc);
+            menu.monitor_detail_return = null;
             return origin;
         }
 
@@ -3723,9 +3546,173 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
-        /// The profile the agent list names: none for the main one.
-        fn listedProfile(name: []const u8) []const u8 {
-            return if (std.mem.eql(u8, name, profiles.main_name)) "" else name;
+        pub fn menuProjection(app: *App) render_input.AgentsMenuProjection {
+            if (!menuActive(app)) return .{};
+            refreshActivity(app) catch |err| {
+                debug_trace.logf("host", "activity snapshot failed err={s}", .{@errorName(err)});
+                return .{};
+            };
+            const menu = &app.instances.agents_menu;
+            var projection: render_input.AgentsMenuProjection = .{
+                .rows = menu.rows.items,
+                .selected = menu.selected,
+                .window_start = menu.window_start,
+                .search = searchText(app),
+                .tab = menu.tab,
+                .monitors_enabled = monitorsEnabled(app),
+            };
+            if (menu.items.items.len == 0) return projection;
+            const item = menu.items.items[menu.selected];
+            projection.selected_closable = if (item.key.kind == .agent) deleteCloses(app, item.key.agent) else item.can_stop;
+            projection.selected_instance = item.key.kind == .agent and isInstance(item.key.agent);
+            projection.close_armed = projection.selected_closable and armedFor(menu, item.key);
+            if (comptime background_tools) if (item.work) |work| {
+                projection.preview = agents_menu_presentation.preparePreview(menu.snapshot.?.allocator(), work, app.shell.layout.cols) catch |err| blk: {
+                    debug_trace.logf("host", "activity preview failed err={s}", .{@errorName(err)});
+                    break :blk null;
+                };
+            };
+            return projection;
+        }
+
+        fn appendWork(app: *App, owner: ?*ChildAgent, row: render_input.AgentsMenuRow, work: render_input.ActivityWork, can_stop: bool) !void {
+            const menu = &app.instances.agents_menu;
+            const search = searchText(app);
+            if (search.len != 0 and !matchesSearchText(row.name, row.title, row.preview_name orelse "", search)) return;
+            var child = row;
+            child.subagent = true;
+            child.nested = !isInstance(owner);
+            const key = try ActivityKey.work(owner, row);
+            try menu.items.append(app.alloc, .{ .key = key, .work = work, .can_stop = can_stop });
+            try menu.rows.append(app.alloc, child);
+        }
+
+        fn scheduleActivityRefresh(menu: *AgentsMenu, due_ms: i64) void {
+            menu.clock_refresh_ms = @min(menu.clock_refresh_ms orelse due_ms, due_ms);
+        }
+
+        fn appendShells(app: *App, owner: ?*ChildAgent, agent: *AppAgent, arena: Allocator, clock: ActivityClock, refresh_ms: i64) !void {
+            const menu = &app.instances.agents_menu;
+            for (try agent.managed_executions.runningShells(arena)) |shell| {
+                const row: render_input.AgentsMenuRow = .{
+                    .kind = .shell,
+                    .name = shell.execution_id,
+                    .title = shell.command,
+                    .state = if (shell.stopping) "stopping" else "running",
+                    .duration = try activityTime(arena, clock.elapsed(shell.started_ms)),
+                };
+                // A tty stop also needs the terminal host's bridge revocation and settlement.
+                const can_stop = shell.backend == .captured and !shell.stopping;
+                var facts: std.ArrayList(render_input.ActivityWork.Fact) = .empty;
+                try facts.append(arena, .{ .label = "folder", .value = shell.folder });
+                if (shell.output.len != 0) {
+                    const quiet = try activityTime(arena, clock.elapsed(shell.last_output_ms));
+                    try facts.append(arena, .{ .label = "quiet", .value = quiet });
+                }
+                const previous_len = menu.items.items.len;
+                try appendWork(app, owner, row, .{
+                    .status = try arena.print("{s} {s}", .{ row.state, row.duration }),
+                    .facts = facts.items,
+                    .command = shell.command,
+                    .output = shell.output,
+                }, can_stop);
+                if (menu.items.items.len != previous_len) {
+                    scheduleActivityRefresh(menu, refresh_ms);
+                    menu.shell_stopping = menu.shell_stopping or shell.stopping;
+                }
+            }
+        }
+
+        fn refreshActivity(app: *App) !void {
+            const menu = &app.instances.agents_menu;
+            if (menu.snapshot == null) menu.snapshot = .init(app.alloc);
+            _ = menu.snapshot.?.reset(.retain_capacity);
+            const arena = menu.snapshot.?.allocator();
+            var order: std.ArrayList(?*ChildAgent) = .empty;
+            defer order.deinit(app.alloc);
+            try fullSwitchList(app, &order);
+            menu.clock_refresh_ms = null;
+            menu.shell_stopping = false;
+            menu.items.clearRetainingCapacity();
+            menu.rows.clearRetainingCapacity();
+            try menu.rows.ensureTotalCapacity(app.alloc, order.items.len);
+            menu.names.clearRetainingCapacity();
+            try menu.names.ensureTotalCapacity(app.alloc, order.items.len * instance_name_bytes);
+            const clock = ActivityClock.init(io_mod.milliTimestamp());
+            // Shell entries measure time awake. The footer wake deadline and
+            // monitor schedules still use wall time.
+            const shell_clock = if (comptime background_tools) ActivityClock.init(io_mod.awakeMilliTimestamp()) else clock;
+            const shell_refresh_ms = clock.now_ms +| (shell_clock.nextTick() -| shell_clock.now_ms);
+            for (order.items) |target| {
+                const agent = targetAgent(app, target);
+                if ((menu.tab == .all or menu.tab == .agents) and (searchText(app).len == 0 or matchesSearch(app, target, searchText(app)))) {
+                    const subagent: ?*ChildAgent = if (target) |child| (if (child.agent.role == .subagent) child else null) else null;
+                    const state = stateOf(app, target);
+                    const name = noteName(app, target, menu.names.addManyAsArrayAssumeCapacity(instance_name_bytes));
+                    const elapsed = clock.turnElapsed(state, agent.stream.turn_started_ms, agent.stream.waiting_since_ms);
+                    if (elapsed != null and agent.stream.waiting_since_ms <= 0) scheduleActivityRefresh(menu, clock.nextTick());
+                    try menu.items.append(app.alloc, .{ .key = .{ .agent = target } });
+                    try menu.rows.append(app.alloc, .{
+                        .name = name,
+                        .subagent = subagent != null,
+                        // A search lists its matches flat, since their parents may not match.
+                        .nested = if (subagent) |child| searchText(app).len == 0 and parentSubagent(app, child) != null else false,
+                        .title = agent.session_title.items,
+                        .purpose = purposeOf(target),
+                        .state = state.label(),
+                        .duration = if (elapsed) |seconds| try activityTime(arena, seconds) else "",
+                    });
+                }
+                if (comptime background_tools and agents.hasAgentField(App, "managed_executions")) {
+                    if (menu.tab == .all or menu.tab == .shells) {
+                        try appendShells(app, target, agent, arena, shell_clock, shell_refresh_ms);
+                    }
+                }
+                if (comptime background_tools and monitor.supported and agents.hasAgentField(App, "monitors")) {
+                    if (monitorsEnabled(app) and (menu.tab == .all or menu.tab == .monitors)) {
+                        for (try @import("app_monitor_runtime.zig").Runtime(App).activityRows(agent, arena, clock)) |entry| {
+                            const previous_len = menu.items.items.len;
+                            try appendWork(app, target, entry.row, entry.work, true);
+                            if (entry.ticking and menu.items.items.len != previous_len) scheduleActivityRefresh(menu, clock.nextTick());
+                        }
+                    }
+                }
+            }
+            menu.work_owner_closed = false;
+            const wanted = menu.work_highlight orelse ActivityKey{ .agent = switch (menu.highlight) {
+                .on_screen => app.agent_on_screen,
+                .agent => |agent| agent,
+            } };
+            var fallback: usize = 0;
+            for (menu.items.items, 0..) |item, idx| {
+                if (std.meta.eql(item.key, wanted)) {
+                    menu.selected = idx;
+                    return;
+                }
+                if (item.key.kind == .agent and item.key.agent == app.agent_on_screen) fallback = idx;
+            }
+            menu.selected = fallback;
+            menu.close_armed = null;
+            menu.work_highlight = null;
+            menu.highlight = .on_screen;
+            if (menu.items.items.len != 0) {
+                const key = menu.items.items[fallback].key;
+                if (key.kind == .agent) menu.highlight = .{ .agent = key.agent } else menu.work_highlight = key;
+            }
+        }
+
+        fn stopActivity(app: *App, key: ActivityKey) !void {
+            if (comptime !background_tools) return;
+            const menu = &app.instances.agents_menu;
+            if (!menu.items.items[menu.selected].can_stop) return;
+            const id = workId(menu.rows.items[menu.selected]);
+            const agent = targetAgent(app, key.agent);
+            switch (key.kind) {
+                .shell => if (comptime agents.hasAgentField(App, "managed_executions")) try agent.managed_executions.requestStop(id, false),
+                .monitor => if (comptime monitor.supported and agents.hasAgentField(App, "monitors")) try @import("app_monitor_runtime.zig").Runtime(App).stopActivityMonitor(app, agent, id),
+                .agent => return,
+            }
+            app.shell.render_requests.request(.footer);
         }
 
         /// A key was pressed in the open list. A run of close key presses
@@ -3763,32 +3750,21 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.eventf("host", "agents_menu_close_ignored", .{}, "key={s} reason=search_run", .{@tagName(key)});
                 return true;
             }
-            var list: CombinedList = .{};
-            defer list.deinit(app.alloc);
-            try collectCombinedList(app, &list);
-            if (monitor.supported and list.selection_status == .monitor_gone) {
-                menu.close_armed = null;
-                debug_trace.eventf("host", "agents_menu_close_ignored", .{}, "key={s} reason=monitor_gone", .{@tagName(key)});
-                app.shell.render_requests.request(.footer);
-                return true;
-            }
-            if (monitor.supported and (menu.selected_monitor_id != null or menu.selected >= list.agents.items.len)) {
-                menu.close_armed = null;
-                debug_trace.eventf("host", "agents_menu_close_ignored", .{}, "key={s} reason=monitor_row", .{@tagName(key)});
-                return true;
-            }
-            if (list.agents.items.len == 0) return true;
-            const target = list.agents.items[menu.selected];
-            if (!deleteCloses(app, target)) return true;
-            if (!armedFor(menu, target)) {
-                menu.close_armed = .{ .agent = target };
+            const selected = try actionTarget(app) orelse return true;
+            if (!menu.items.items[menu.selected].can_stop) return true;
+            const target = selected.agent;
+            if (selected.kind == .agent and !deleteCloses(app, target)) return true;
+            if (!armedFor(menu, selected)) {
+                menu.close_armed = selected;
                 debug_trace.eventf("host", "agents_menu_close_armed", .{}, "agent={s}", .{if (target) |child| child.id else "first"});
                 // Its warning shows now, not at the next frame something else asks for.
                 app.shell.render_requests.request(.footer);
                 return true;
             }
             menu.close_armed = null;
-            if (isInstance(target)) {
+            if (selected.kind != .agent) {
+                try stopActivity(app, selected);
+            } else if (isInstance(target)) {
                 try closeInstanceFromMenu(app, target);
             } else {
                 try closeSubagent(app, target.?);
@@ -3808,9 +3784,9 @@ pub fn Runtime(comptime App: type) type {
             return !isInstance(target) or openInstanceCount(app) > 1;
         }
 
-        fn armedFor(menu: *const AgentsMenu, target: ?*ChildAgent) bool {
+        fn armedFor(menu: *const AgentsMenu, target: ActivityKey) bool {
             const armed = menu.close_armed orelse return false;
-            return armed.agent == target;
+            return std.meta.eql(armed, target);
         }
 
         /// Closes instance `target`, null for the first, and every subagent in
@@ -4103,9 +4079,9 @@ pub fn Runtime(comptime App: type) type {
         /// and the key that opens the agent list, such as "fx 2/3 ↓", or
         /// "fx 2/3 · ctrl+x" while the composer holds a draft. A subagent
         /// shows its own label. A single instance shows "main" when the
-        /// picker offers subagents or monitors. Valid until the next call.
+        /// picker offers subagents, shells, or monitors. Valid until the next call.
         pub fn footerIndicator(app: *App) []const u8 {
-            if (openAgentCount(app) <= 1 and !hasActiveMonitors(app)) return "";
+            if (openAgentCount(app) <= 1 and !hasBackgroundActivity(app)) return "";
             var name_buf: [32]u8 = undefined;
             const name = footerName(app, &name_buf);
             const key = switchKey(app);
@@ -4495,20 +4471,6 @@ pub fn Runtime(comptime App: type) type {
 
         fn screenOf(app: *App, child: ?*ChildAgent) *ScreenSlot {
             return if (child) |value| &value.screen else &app.main_screen;
-        }
-
-        /// A working subagent's state with the time its turn has run, such as
-        /// "working 12m3s", written into `buf`. It reads the clock the
-        /// subagent's own status row shows, which holds while the turn waits
-        /// on the user. Null for any other row, and for a turn not timed yet.
-        fn rowActivityState(subagent: ?*ChildAgent, state: InstanceState, now_ms: i64, buf: *[activity_bytes]u8) ?[]const u8 {
-            if (state != .working) return null;
-            const child = subagent orelse return null;
-            const seconds = activity_status.turnSeconds(child.agent.stream, now_ms) orelse return null;
-            var writer = std.Io.Writer.fixed(buf);
-            writer.print("{s} ", .{state.label()}) catch return null;
-            activity_status.writeElapsed(&writer, seconds) catch return null;
-            return writer.buffered();
         }
 
         /// Whether the turn `child`'s worker has finished is still being
@@ -5343,13 +5305,7 @@ pub fn Runtime(comptime App: type) type {
             app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
             app.instances.first_open = false;
             app.permission_state.authority_mutex.unlock(io_mod.getIo());
-            if (comptime hasFullAgentsMenu()) {
-                const menu = &app.instances.agents_menu;
-                if (menu.monitor_owner == .first) menu.monitor_owner = .none;
-                if (menu.monitor_detail_return) |*ret| {
-                    if (ret.monitor_owner == .first) ret.monitor_owner = .none;
-                }
-            }
+            if (comptime @hasField(App, "instances")) app.instances.agents_menu.dropOwner(null);
             forgetAgent(app, first, first_screen);
             app_session_runtime.Runtime(App).noteDroppedPrompts(app, dropped);
         }
@@ -5628,11 +5584,7 @@ pub fn Runtime(comptime App: type) type {
                 const menu = &app.instances.agents_menu;
                 if (menu.highlight == .agent and menu.highlight.agent == child) menu.highlight = .on_screen;
                 if (menu.origin == .agent and menu.origin.agent == child) menu.origin = .on_screen;
-                if (menu.monitor_owner == .instance and menu.monitor_owner.instance == child) menu.monitor_owner = .none;
-                if (menu.monitor_detail_return) |*ret| {
-                    if (ret.origin == .agent and ret.origin.agent == child) ret.origin = .on_screen;
-                    if (ret.monitor_owner == .instance and ret.monitor_owner.instance == child) ret.monitor_owner = .none;
-                }
+                menu.dropOwner(child);
             }
             forgetAgent(app, &child.agent, screen_id);
             if (!released) return dropped;
@@ -6857,6 +6809,98 @@ test "only an approval main is to answer waits for main before the person hears 
     }
 }
 
+test "Activity clock refreshes only an open view with ticking rows" {
+    var menu = AgentsMenu{ .open = true };
+    try std.testing.expect(!menu.clockDue(1000));
+    menu.clock_refresh_ms = 1000;
+    try std.testing.expect(!menu.clockDue(999));
+    try std.testing.expect(menu.clockDue(1000));
+    try std.testing.expect(menu.clockDue(1001));
+    menu.open = false;
+    try std.testing.expect(!menu.clockDue(1001));
+}
+
+test "Activity cycles both ways and skips disabled monitors at the wrap" {
+    for ([_]bool{ false, true }) |enabled| {
+        var menu = AgentsMenu{ .open = true };
+        const tabs = [_]render_input.ActivityTab{ .all, .agents, .shells, .monitors };
+        const count: usize = if (enabled) 4 else 3;
+        for (0..count) |i| {
+            try std.testing.expect(menu.cycleTab(1, enabled));
+            try std.testing.expectEqual(tabs[(i + 1) % count], menu.tab);
+        }
+        for (0..count) |i| {
+            try std.testing.expect(menu.cycleTab(-1, enabled));
+            try std.testing.expectEqual(tabs[count - 1 - i], menu.tab);
+        }
+        try std.testing.expect(!menu.cycleTab(0, enabled));
+        menu.open = false;
+        try std.testing.expect(!menu.cycleTab(-1, enabled));
+        try std.testing.expect(!menu.cycleTab(1, enabled));
+    }
+}
+
+test "Activity elapsed times 300ms apart tick together on the next whole second" {
+    const before = ActivityClock.init(2999);
+    const after = ActivityClock.init(3000);
+    for ([_]i64{ 1100, 1400 }) |started| {
+        try std.testing.expectEqual(1, before.elapsed(started));
+        try std.testing.expectEqual(2, after.elapsed(started));
+    }
+    try std.testing.expectEqual(3000, ActivityClock.init(2301).nextTick());
+    try std.testing.expectEqual(3000, before.nextTick());
+    try std.testing.expectEqual(4000, after.nextTick());
+    const menu = AgentsMenu{ .open = true, .clock_refresh_ms = before.nextTick() };
+    try std.testing.expectEqual(1, menu.clockWakeMs(2999).?);
+    try std.testing.expect(menu.clockDue(3000));
+}
+
+test "Activity shell and turn durations tick together and pause for waits" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const before = ActivityClock.init(46999);
+    const after = ActivityClock.init(47000);
+    try std.testing.expectEqualStrings("45s", try activityTime(arena, before.elapsed(1750)));
+    try std.testing.expectEqualStrings("46s", try activityTime(arena, after.elapsed(1750)));
+    try std.testing.expectEqualStrings("46s", try activityTime(arena, after.turnElapsed(.working, 1450, 0).?));
+    try std.testing.expectEqualStrings("6m2s", try activityTime(arena, 362));
+    for ([_]InstanceState{ .working, .waiting, .needs_approval, .has_question, .needs_you }) |state| {
+        try std.testing.expectEqual(45, after.turnElapsed(state, 1450, 46999).?);
+    }
+    try std.testing.expect(after.turnElapsed(.idle, 1450, 0) == null);
+    try std.testing.expect(after.turnElapsed(.working, 0, 0) == null);
+}
+
+test "Activity monitor identity follows the preview ID rather than the label" {
+    const row: render_input.AgentsMenuRow = .{ .kind = .monitor, .name = "daily", .preview_name = "monitor-2", .title = "check status", .state = "running" };
+    const key = try ActivityKey.work(null, row);
+    try std.testing.expectEqualStrings("monitor-2", std.mem.sliceTo(&key.id, 0));
+    try std.testing.expectEqualStrings("monitor-2", workId(row));
+}
+
+test "Activity drops a closed monitor owner without rebinding its ID to another instance" {
+    const child = try std.testing.allocator.create(ChildAgent);
+    defer std.testing.allocator.destroy(child);
+    const row: render_input.AgentsMenuRow = .{ .kind = .monitor, .name = "watch", .preview_name = "monitor-1", .title = "check", .state = "running" };
+    const first = try ActivityKey.work(null, row);
+    const second = try ActivityKey.work(child, row);
+    try std.testing.expect(!std.meta.eql(first, second));
+    var menu: AgentsMenu = .{ .work_highlight = second };
+    menu.dropOwner(null);
+    try std.testing.expectEqual(second, menu.work_highlight.?);
+    menu.dropOwner(child);
+    try std.testing.expect(menu.work_highlight == null);
+    try std.testing.expect(menu.work_owner_closed);
+
+    menu.monitor_detail_return = .{ .origin = .{ .agent = child }, .work = first, .tab = .monitors };
+    menu.dropOwner(child);
+    try std.testing.expect(menu.monitor_detail_return.?.origin == .on_screen);
+    try std.testing.expectEqual(first, menu.monitor_detail_return.?.work.?);
+    menu.dropOwner(null);
+    try std.testing.expect(menu.monitor_detail_return.?.work == null);
+}
+
 test "monitor activity: instanceState reports monitoring with lower priority than working and user waits, and excludes reminders" {
     const alloc = std.testing.allocator;
     var agent: agents.Agent = .{ .monitors = .{ .alloc = alloc } };
@@ -6865,7 +6909,7 @@ test "monitor activity: instanceState reports monitoring with lower priority tha
 
     try std.testing.expectEqualStrings("monitoring", InstanceState.monitoring.label());
     try std.testing.expectEqual(Urgency.working, InstanceState.monitoring.urgency());
-    try std.testing.expectEqual(render_input.AgentStateTone.active, InstanceState.monitoring.tone());
+    try std.testing.expect(ActivityClock.init(5000).turnElapsed(.monitoring, 1000, 0) == null);
     try std.testing.expectEqual(Busiest.working, busyAs(.monitoring).?);
     try std.testing.expect(waitsForUserAs(.monitoring) == null);
     try std.testing.expectEqual(InstanceState.working, moreUrgent(.working, .monitoring));

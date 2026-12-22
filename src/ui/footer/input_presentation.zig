@@ -714,8 +714,8 @@ fn joinStatusParts(buf: []u8, parts: []const []const u8) []const u8 {
     return writer.buffered();
 }
 
-/// Three counts of up to 20 digits and their labels.
-const max_background_note_len: usize = 112;
+/// Room for the background note: four counts of up to 20 digits and their words.
+const max_background_note_len: usize = 144;
 
 /// How the right side names the background work: whole, or without the
 /// subagents' verb when the row is short.
@@ -729,6 +729,10 @@ fn backgroundNote(work: render_input.BackgroundWork, form: BackgroundForm, buf: 
     if (work.working_subagents > 0) {
         writer.print("{d} subagent{s}", .{ work.working_subagents, if (work.working_subagents == 1) "" else "s" }) catch return "";
         if (form == .whole) writer.writeAll(" working") catch return "";
+    }
+    if (work.shells > 0) {
+        if (writer.end > 0) writer.writeAll(" · ") catch return "";
+        writer.print("{d} shell{s}", .{ work.shells, if (work.shells == 1) "" else "s" }) catch return "";
     }
     if (experiment_build.included and work.monitors > 0) {
         if (writer.end > 0) writer.writeAll(" · ") catch return "";
@@ -909,6 +913,15 @@ pub fn composeResumeMenuHintRow(alloc: Allocator, width: u16, ctrl_c_pending: bo
 /// fx's hint line: the widest of `variants` that fits, or the warning that
 /// a second Ctrl+C exits.
 pub fn composeVariantHintRow(alloc: Allocator, width: u16, ctrl_c_pending: bool, variants: []const []const u8) !std.ArrayList(u8) {
+    return composeStyledVariantHintRow(alloc, width, ctrl_c_pending, variants, ui_render.dim_style);
+}
+
+pub fn composeActivityHintRow(alloc: Allocator, width: u16, ctrl_c_pending: bool, activity: render_input.AgentsMenuProjection) !std.ArrayList(u8) {
+    const variants = @import("agents_menu_presentation.zig").hintVariants(activity);
+    return composeStyledVariantHintRow(alloc, width, ctrl_c_pending, variants, if (activity.close_armed) ui_render.red_style else ui_render.dim_style);
+}
+
+fn composeStyledVariantHintRow(alloc: Allocator, width: u16, ctrl_c_pending: bool, variants: []const []const u8, style: []const u8) !std.ArrayList(u8) {
     var row: std.ArrayList(u8) = .empty;
     errdefer row.deinit(alloc);
     if (ctrl_c_pending) {
@@ -917,7 +930,7 @@ pub fn composeVariantHintRow(alloc: Allocator, width: u16, ctrl_c_pending: bool,
         try row.appendSlice(alloc, ui_render.reset_style);
         return row;
     }
-    try row.appendSlice(alloc, ui_render.dim_style);
+    try row.appendSlice(alloc, style);
     try row_text.appendClipped(alloc, &row, widestFittingHint(variants, width), width);
     try row.appendSlice(alloc, ui_render.reset_style);
     return row;
@@ -2540,12 +2553,14 @@ test "compose hint row joins the subagent count to hook and trace statuses and w
     try std.testing.expectEqualStrings("update ready: ctrl+g to reload", hintRowRightText(short.items, &right_buf));
 }
 
-test "the background note names the working subagents and the monitors, whole and short" {
+test "the background note names working subagents, shells, monitors and reminders, whole and short" {
     var buf: [max_background_note_len]u8 = undefined;
     const cases = [_]struct { work: render_input.BackgroundWork, whole: []const u8, short: []const u8 }{
         .{ .work = .{}, .whole = "", .short = "" },
         .{ .work = .{ .working_subagents = 1 }, .whole = "1 subagent working", .short = "1 subagent" },
         .{ .work = .{ .working_subagents = 3 }, .whole = "3 subagents working", .short = "3 subagents" },
+        .{ .work = .{ .shells = 1 }, .whole = "1 shell", .short = "1 shell" },
+        .{ .work = .{ .working_subagents = 1, .shells = 2, .monitors = 1 }, .whole = "1 subagent working · 2 shells · 1 monitor", .short = "1 subagent · 2 shells · 1 monitor" },
         .{ .work = .{ .monitors = 1 }, .whole = "1 monitor", .short = "1 monitor" },
         .{ .work = .{ .monitors = 2 }, .whole = "2 monitors", .short = "2 monitors" },
         .{ .work = .{ .reminders = 1 }, .whole = "1 reminder", .short = "1 reminder" },
@@ -2560,13 +2575,13 @@ test "the background note names the working subagents and the monitors, whole an
     // The largest counts still fit, whatever the width of `usize`.
     const most = std.math.maxInt(usize);
     var want_buf: [max_background_note_len]u8 = undefined;
-    const largest: render_input.BackgroundWork = .{ .working_subagents = most, .monitors = most };
+    const largest: render_input.BackgroundWork = .{ .working_subagents = most, .shells = most, .monitors = most, .reminders = most };
     try std.testing.expectEqualStrings(
-        try std.mem.print(&want_buf, "{d} subagents working · {d} monitors", .{ most, most }),
+        try std.mem.print(&want_buf, "{d} subagents working · {d} shells · {d} monitors · {d} reminders", .{ most, most, most, most }),
         backgroundNote(largest, .whole, &buf),
     );
     try std.testing.expectEqualStrings(
-        try std.mem.print(&want_buf, "{d} subagents · {d} monitors", .{ most, most }),
+        try std.mem.print(&want_buf, "{d} subagents · {d} shells · {d} monitors · {d} reminders", .{ most, most, most, most }),
         backgroundNote(largest, .short, &buf),
     );
 }

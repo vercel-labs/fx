@@ -119,6 +119,7 @@ pub fn steerYieldDue(
 }
 
 pub const StartCapturedInput = struct {
+    monitor_owned: bool = false,
     monitor_output: ?monitor_capture.Config = null,
     execution_id: []const u8,
     command: []const u8,
@@ -422,6 +423,20 @@ pub fn modelOutputDelta(
     return try alloc.dupe(u8, output_delta);
 }
 
+const shell_tail_bytes = 2048;
+
+/// Both timestamps use the awake clock, including for TTY sessions.
+const RunningShell = struct {
+    execution_id: []const u8,
+    command: []const u8,
+    folder: []const u8,
+    output: []const u8,
+    started_ms: i64,
+    last_output_ms: i64,
+    backend: contract.Backend,
+    stopping: bool,
+};
+
 const ListItem = struct {
     execution_id: []u8,
     command: []u8,
@@ -441,6 +456,8 @@ const CapturedAuthority = struct {
 };
 
 const TtyAuthority = struct {
+    /// The launcher can report exit before the last output is ready to deliver.
+    command_ended: bool = false,
     session_id: []const u8,
     cursor: TtyCursor,
 };
@@ -452,6 +469,7 @@ const BackendState = union(enum) {
 };
 
 const Entry = struct {
+    monitor_owned: bool = false,
     runtime: *Runtime,
     arena: *std.heap.ArenaAllocator,
     execution_id: []const u8,
@@ -471,6 +489,9 @@ const Entry = struct {
     /// dropped, `output.items[0..output_gap_at]` is its start, the rest its
     /// newest bytes, and `output_dropped` bytes between them were left out.
     output: std.ArrayList(u8) = .empty,
+    // Delivery consumes output, but Activity still needs the most recent bytes.
+    shell_tail: [shell_tail_bytes]u8 = undefined,
+    shell_tail_len: usize = 0,
     output_gap_at: usize = 0,
     output_dropped: u64 = 0,
     output_tail_starts_line: bool = false,
@@ -618,6 +639,8 @@ const Entry = struct {
             .timeout_ms = input.timeout_ms,
             .command_artifact_dir = command_artifact_dir,
             .backend_kind = .captured,
+            // Restored monitors launch directly with their admitted kind, not through the shell tool.
+            .monitor_owned = input.monitor_owned or command_ctx.monitor_kind != .none,
             .persistence_kind = .process,
             .backend_state = .{ .captured = .{ .route = route } },
             .placement = command_ctx.placement,
@@ -697,6 +720,8 @@ const Entry = struct {
             .stdout_bytes = raw_output.len,
             .error_name = error_name,
         };
+        entry.started_ms = io_mod.awakeMilliTimestamp();
+        entry.last_output_ms = entry.started_ms;
         errdefer entry.output.deinit(runtime.alloc);
         try entry.appendBoundedOutput(input.output);
         if (entry.isTerminal()) entry.finalizeReplayLocked();
@@ -741,6 +766,10 @@ const Entry = struct {
         };
     }
 
+    fn shellRunning(self: *Entry) bool {
+        return !self.isTerminal() and !(self.backend_state == .tty and self.backend_state.tty.command_ended);
+    }
+
     fn isTerminal(self: *Entry) bool {
         return self.state.isTerminal();
     }
@@ -759,6 +788,12 @@ const Entry = struct {
     /// (`command_runner.StreamPreview` splits the same way).
     fn appendBoundedOutput(self: *Entry, chunk: []const u8) !void {
         if (chunk.len == 0) return;
+        const recent = chunk[chunk.len -| shell_tail_bytes..];
+        const keep = @min(self.shell_tail_len, shell_tail_bytes - recent.len);
+        if (keep != self.shell_tail_len) @memmove(self.shell_tail[0..keep], self.shell_tail[self.shell_tail_len - keep .. self.shell_tail_len]);
+        @memcpy(self.shell_tail[keep..][0..recent.len], recent);
+        self.shell_tail_len = keep + recent.len;
+        if (self.backend() == .tty) self.last_output_ms = io_mod.awakeMilliTimestamp();
         const alloc = self.runtime.alloc;
         if (self.output_dropped == 0 and
             chunk.len <= self.max_output_bytes -| self.output.items.len)
@@ -903,6 +938,10 @@ const Entry = struct {
         return target == ctx;
     }
 
+    fn noteShellChange(self: *Entry) void {
+        if (!self.monitor_owned) self.runtime.shell_list_changed.store(true, .release);
+    }
+
     fn workerMain(self: *Entry) void {
         self.start_gate.waitUncancelable(io_mod.getIo());
         const captured = switch (self.backend_state) {
@@ -945,6 +984,7 @@ const Entry = struct {
             );
             self.barrier.output_drained = true;
             self.mutex.unlock(zio);
+            self.noteShellChange();
             self.worker_done.set(zio);
             if (self.end_notice) |notice| notice.send();
             return;
@@ -966,6 +1006,7 @@ const Entry = struct {
         self.state = next.state;
         self.barrier = next.barrier;
         self.mutex.unlock(zio);
+        self.noteShellChange();
         self.worker_done.set(zio);
         if (self.end_notice) |notice| notice.send();
     }
@@ -1062,12 +1103,17 @@ const Entry = struct {
 };
 
 pub const Runtime = struct {
+    test_before_tty_index: if (builtin.is_test) ?struct {
+        context: *anyopaque,
+        run: *const fn (*anyopaque, []const u8) anyerror!void,
+    } else void = if (builtin.is_test) null else {},
     alloc: Allocator,
     mutex: std.Io.Mutex = .init,
     entries: [max_entries]?*Entry = @splat(null),
     next_reservation_id: u64 = 1,
     next_generated_id: u64 = 1,
     next_tombstone_sequence: std.atomic.Value(u32) = .init(1),
+    shell_list_changed: std.atomic.Value(bool) = .init(false),
     shutting_down: bool = false,
     replay_store: command_replay_store.EphemeralStore,
     pending_admissions: usize = 0,
@@ -1285,6 +1331,7 @@ pub const Runtime = struct {
         alloc: Allocator,
         input: TtyUpdate,
     ) !PreparedSnapshot {
+        if (builtin.is_test) if (self.test_before_tty_index) |hook| try hook.run(hook.context, input.execution_id);
         const zio = io_mod.getIo();
         self.mutex.lockUncancelable(zio);
         if (self.shutting_down) {
@@ -1322,6 +1369,7 @@ pub const Runtime = struct {
         };
         entry.active_operations = 1;
         self.entries[slot] = entry;
+        if (!entry.isTerminal()) entry.noteShellChange();
         if (input.capacity_reserved) self.pending_admissions -= 1;
         self.mutex.unlock(zio);
         defer self.releaseEntry(entry);
@@ -1372,7 +1420,9 @@ pub const Runtime = struct {
             entry.mutex.unlock(zio);
             return;
         }
+        const was_terminal = entry.isTerminal();
         entry.state = contractStateFromSnapshot(state);
+        if (was_terminal != entry.isTerminal()) entry.noteShellChange();
         entry.mutex.unlock(zio);
     }
 
@@ -1683,15 +1733,16 @@ pub const Runtime = struct {
         );
     }
 
-    fn stop_with_ceiling(
-        self: *Runtime,
-        alloc: Allocator,
-        execution_id: []const u8,
-        force: bool,
-        settle_timeout_ms: i64,
-    ) !PreparedSnapshot {
-        const entry = self.acquireEntry(execution_id) orelse return error.ExecutionNotFound;
-        defer self.releaseEntry(entry);
+    /// Signals cancellation without waiting for the worker or reserving output.
+    pub fn requestStop(self: *Runtime, execution_id: []const u8, force: bool) !void {
+        const zio = io_mod.getIo();
+        self.mutex.lockUncancelable(zio);
+        defer self.mutex.unlock(zio);
+        const entry = self.findEntryLocked(execution_id) orelse return error.ExecutionNotFound;
+        try signalStop(entry, force);
+    }
+
+    fn signalStop(entry: *Entry, force: bool) !void {
         const zio = io_mod.getIo();
         entry.mutex.lockUncancelable(zio);
         if (entry.backend() != .captured) {
@@ -1713,6 +1764,89 @@ pub const Runtime = struct {
             }
         }
         entry.mutex.unlock(zio);
+    }
+
+    /// Coalesce changes until the host requests a new snapshot. Snapshot data
+    /// still comes from the locked entries, not from the notification.
+    pub fn takeShellListChange(self: *Runtime) bool {
+        if (!self.shell_list_changed.load(.acquire)) return false;
+        return self.shell_list_changed.swap(false, .acq_rel);
+    }
+
+    /// A command exit removes the live row, but does not settle output or
+    /// advance the cursor. The terminal observer still owns final delivery.
+    pub fn reconcileTtyCommands(self: *Runtime, changes: anytype) void {
+        const zio = io_mod.getIo();
+        if (!self.mutex.tryLock()) return changes.retry();
+        defer self.mutex.unlock(zio);
+        for (self.entries) |candidate| {
+            const entry = candidate orelse continue;
+            if (entry.backend_kind != .tty) continue;
+            if (!entry.mutex.tryLock()) {
+                changes.retry();
+                continue;
+            }
+            defer entry.mutex.unlock(zio);
+            if (entry.backend_state != .tty or !entry.shellRunning()) continue;
+            if (changes.ended(entry.execution_id)) {
+                entry.backend_state.tty.command_ended = true;
+                entry.noteShellChange();
+            }
+        }
+    }
+
+    pub fn runningShellCount(self: *Runtime) usize {
+        const zio = io_mod.getIo();
+        self.mutex.lockUncancelable(zio);
+        defer self.mutex.unlock(zio);
+        var count: usize = 0;
+        for (self.entries) |candidate| {
+            const entry = candidate orelse continue;
+            if (entry.monitor_owned) continue;
+            entry.mutex.lockUncancelable(zio);
+            defer entry.mutex.unlock(zio);
+            if (entry.shellRunning()) count += 1;
+        }
+        return count;
+    }
+
+    /// The caller's frame arena owns the rows and all their strings.
+    pub fn runningShells(self: *Runtime, arena: Allocator) ![]RunningShell {
+        const zio = io_mod.getIo();
+        self.mutex.lockUncancelable(zio);
+        defer self.mutex.unlock(zio);
+        var rows: std.ArrayList(RunningShell) = .empty;
+        for (self.entries) |candidate| {
+            const entry = candidate orelse continue;
+            if (entry.monitor_owned) continue;
+            entry.mutex.lockUncancelable(zio);
+            defer entry.mutex.unlock(zio);
+            if (!entry.shellRunning()) continue;
+            try rows.append(arena, .{
+                .execution_id = try arena.dupe(u8, entry.execution_id),
+                .command = try arena.dupe(u8, entry.command),
+                .folder = try arena.dupe(u8, entry.cwd[0..@min(entry.cwd.len, std.Io.Dir.max_path_bytes)]),
+                .output = try arena.dupe(u8, entry.shell_tail[0..entry.shell_tail_len]),
+                .started_ms = entry.started_ms,
+                .last_output_ms = entry.last_output_ms,
+                .backend = entry.backend(),
+                .stopping = entry.state == .stopping,
+            });
+        }
+        return rows.items;
+    }
+
+    fn stop_with_ceiling(
+        self: *Runtime,
+        alloc: Allocator,
+        execution_id: []const u8,
+        force: bool,
+        settle_timeout_ms: i64,
+    ) !PreparedSnapshot {
+        const entry = self.acquireEntry(execution_id) orelse return error.ExecutionNotFound;
+        defer self.releaseEntry(entry);
+        try signalStop(entry, force);
+        const zio = io_mod.getIo();
         const started_ms = io_mod.awakeMilliTimestamp();
         const poll_ms = capturedWaitPollMs();
         while (true) {
@@ -2113,6 +2247,7 @@ pub const Runtime = struct {
         const next = contract.transition(entry.state, entry.barrier, .child_started);
         entry.state = next.state;
         entry.barrier = next.barrier;
+        entry.noteShellChange();
         return .{ .entry = entry, .created = true };
     }
 
@@ -2436,6 +2571,7 @@ fn applyTtyUpdateLocked(entry: *Entry, input: TtyUpdate) !void {
     }
     if (!entry.state.isTerminal()) {
         entry.state = contractStateFromSnapshot(input.state);
+        if (entry.isTerminal()) entry.noteShellChange();
     }
     entry.published_running = entry.published_running or input.published_running;
     const replay_output = input.replay_output orelse input.output;
@@ -4842,6 +4978,180 @@ test "Entry.onProcessStarted resets activity_tracker so a rerun samples the new 
         _ = entry.sampleProcessActivityLocked() orelse return error.TestExpectedEqual;
         try std.testing.expectEqual(second.id.?, entry.activity_tracker.?.root.?.pid);
     }
+}
+
+test "running shell snapshots reflect stop before worker settlement" {
+    const alloc = std.testing.allocator;
+    var runtime = Runtime.init(alloc);
+    defer runtime.deinit();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var input: StartCapturedInput = .{
+        .execution_id = "shell-1",
+        .command = "true",
+        .cwd = "/tmp",
+        .environment = .legacy,
+        .authority = undefined,
+        .max_output_bytes = 4096,
+        .timeout_ms = null,
+        .command_artifact_dir = null,
+        .yield_time_ms = 0,
+    };
+    input.authority = testAuthority(input);
+    const entry = try Entry.init(&runtime, input);
+    defer entry.deinit();
+    runtime.entries[0] = entry;
+    defer runtime.entries[0] = null;
+    entry.active_waiter = 3;
+    try runtime.requestStop(input.execution_id, false);
+    try std.testing.expect(entry.cancel.load(.seq_cst));
+    try std.testing.expectEqual(3, entry.preempted_waiter.?);
+    try std.testing.expect(!entry.force_cancel.load(.seq_cst));
+    try runtime.requestStop(input.execution_id, true);
+    try runtime.requestStop(input.execution_id, false);
+    try std.testing.expect(entry.force_cancel.load(.seq_cst));
+    const rows = try runtime.runningShells(arena.allocator());
+    try std.testing.expectEqual(1, rows.len);
+    try std.testing.expect(rows[0].stopping);
+    input.monitor_owned = true;
+    input.execution_id = "shell-2";
+    input.authority = testAuthority(input);
+    const monitor = try Entry.init(&runtime, input);
+    defer monitor.deinit();
+    runtime.entries[0] = monitor;
+    try std.testing.expectEqual(0, runtime.runningShellCount());
+    try std.testing.expectEqual(0, (try runtime.runningShells(arena.allocator())).len);
+}
+
+test "running shell snapshots drop ended tty commands without consuming final output" {
+    const CommandChanges = struct {
+        busy: bool = false,
+        pub fn retry(self: *@This()) void {
+            self.busy = true;
+        }
+        pub fn ended(_: *@This(), id: []const u8) bool {
+            return std.mem.eql(u8, id, "shell-1");
+        }
+    };
+    const alloc = std.testing.allocator;
+    var runtime = Runtime.init(alloc);
+    defer runtime.deinit();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var input: TtyUpdate = .{ .execution_id = "shell-1", .command = "watch", .state = .running, .output = "", .max_output_bytes = 4096, .published_running = true };
+    var started = try runtime.registerTty(alloc, input);
+    defer started.deinit(alloc);
+    try runtime.commitDelivery(input.execution_id, started.reservation_id);
+    try std.testing.expect(runtime.takeShellListChange());
+    var changes: CommandChanges = .{};
+    runtime.mutex.lockUncancelable(std.testing.io);
+    runtime.reconcileTtyCommands(&changes);
+    runtime.mutex.unlock(std.testing.io);
+    try std.testing.expect(changes.busy);
+    changes.busy = false;
+    const entry = runtime.acquireEntry(input.execution_id) orelse return error.TestUnexpectedResult;
+    {
+        defer runtime.releaseEntry(entry);
+        entry.mutex.lockUncancelable(std.testing.io);
+        defer entry.mutex.unlock(std.testing.io);
+        runtime.reconcileTtyCommands(&changes);
+    }
+    try std.testing.expectEqual(true, changes.busy);
+    try std.testing.expectEqual(1, runtime.runningShellCount());
+    runtime.reconcileTtyCommands(&changes);
+    try std.testing.expect(runtime.takeShellListChange());
+    try std.testing.expectEqual(0, runtime.runningShellCount());
+    try std.testing.expectEqual(0, (try runtime.runningShells(arena.allocator())).len);
+    try std.testing.expect(runtime.stateFor(input.execution_id).? == .running);
+    input.state = .{ .stopped = null };
+    input.output = "last line";
+    var final = try runtime.updateTty(alloc, input);
+    defer final.deinit(alloc);
+    try std.testing.expectEqualStrings("last line", final.snapshot.output_delta);
+    try runtime.commitDelivery(input.execution_id, final.reservation_id);
+}
+
+test "running shell snapshots retain bounded output without consuming delivery" {
+    const alloc = std.testing.allocator;
+    var runtime = Runtime.init(alloc);
+    defer runtime.deinit();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const output: [shell_tail_bytes + 1]u8 = @splat('x');
+    const command: [8193]u8 = @splat('x');
+    var input: TtyUpdate = .{ .execution_id = "shell-1", .command = &command, .cwd = "/tmp", .state = .running, .output = &output, .max_output_bytes = output.len, .published_running = true };
+    const before_ms = io_mod.awakeMilliTimestamp();
+    var prepared = try runtime.registerTty(alloc, input);
+    defer prepared.deinit(alloc);
+    try runtime.commitDelivery(input.execution_id, prepared.reservation_id);
+    const rows = try runtime.runningShells(arena.allocator());
+    try std.testing.expectEqual(1, runtime.runningShellCount());
+    try std.testing.expectEqual(1, rows.len);
+    try std.testing.expectEqual(command.len, rows[0].command.len);
+    try std.testing.expectEqual(shell_tail_bytes, rows[0].output.len);
+    try std.testing.expect(rows[0].started_ms >= before_ms);
+    try std.testing.expect(rows[0].last_output_ms >= rows[0].started_ms);
+    try std.testing.expect(rows[0].last_output_ms <= io_mod.awakeMilliTimestamp());
+    try std.testing.expectEqualStrings("/tmp", rows[0].folder);
+    try std.testing.expectError(error.TtyEffectRequired, runtime.requestStop(input.execution_id, false));
+    try std.testing.expectError(error.ExecutionNotFound, runtime.requestStop("missing", true));
+    input.state = .lost;
+    input.output = "done";
+    var ended = try runtime.updateTty(alloc, input);
+    defer ended.deinit(alloc);
+    try std.testing.expectEqual(0, runtime.runningShellCount());
+    try std.testing.expectEqual(0, (try runtime.runningShells(arena.allocator())).len);
+    try std.testing.expectEqualStrings(output[1..], rows[0].output);
+}
+
+test "running shell snapshots omit monitors launched directly with admitted authority" {
+    const alloc = std.testing.allocator;
+    var runtime = Runtime.init(alloc);
+    defer runtime.deinit();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    _ = try insertTestCapturedEntry(&runtime, 0, "shell-1", .stream, .running);
+    _ = try insertTestCapturedEntry(&runtime, 1, "shell-2", .scheduled, .running);
+    _ = try insertTestCapturedEntry(&runtime, 2, "shell-3", .none, .running);
+    try std.testing.expectEqual(1, runtime.runningShellCount());
+    const rows = try runtime.runningShells(arena.allocator());
+    try std.testing.expectEqual(1, rows.len);
+    try std.testing.expectEqualStrings("shell-3", rows[0].execution_id);
+}
+
+fn insertTestCapturedEntry(
+    runtime: *Runtime,
+    slot_index: usize,
+    execution_id: []const u8,
+    monitor_kind: command_environment.MonitorKind,
+    state: contract.State,
+) !*Entry {
+    const command_ctx: command_admission.CommandContext = .{
+        .command = "true",
+        .resolved_cwd = "/tmp",
+        .target_os = builtin.target.os.tag,
+        .environment = .legacy,
+        .monitor_kind = monitor_kind,
+        .monitor_every = if (monitor_kind == .scheduled) "1m" else null,
+    };
+    const input: StartCapturedInput = .{
+        .execution_id = execution_id,
+        .command = "true",
+        .cwd = "/tmp",
+        .environment = .legacy,
+        .authority = .{ .shell_allowed = .{
+            .fingerprint = .init(command_ctx),
+            .source = .yolo,
+        } },
+        .max_output_bytes = 4096,
+        .timeout_ms = null,
+        .command_artifact_dir = null,
+        .yield_time_ms = 0,
+    };
+    const entry = try Entry.init(runtime, input);
+    entry.state = state;
+    runtime.entries[slot_index] = entry;
+    return entry;
 }
 
 test "captured waits, stop settle, and quiet durations ignore wall clock jumps" {

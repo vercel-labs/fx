@@ -1,3 +1,4 @@
+import { activityAgentRows } from "./tmux-helpers";
 import { expect, test } from "bun:test";
 import {
   chmodSync,
@@ -498,15 +499,7 @@ async function withSubagentRun(
 const AGENT_LIST_HINT = "enter switch";
 
 // The agent list's rows, by name, and whether each is the highlighted one.
-function agentRows(paneEscapes: string): Array<{ name: string; selected: boolean }> {
-  const rows: Array<{ name: string; selected: boolean }> = [];
-  for (const line of paneEscapes.split("\n")) {
-    const plain = line.replace(/\x1b\[[0-9;]*m/g, "");
-    const row = /^ {2}(?:(main)|(?:[\u2502 ] )?[\u251c\u2514] (\S+)) {2,}\S/.exec(plain);
-    if (row) rows.push({ name: (row[1] ?? row[2])!, selected: line.includes("\x1b[1m") });
-  }
-  return rows;
-}
+const agentRows = activityAgentRows;
 
 // Shows `agent` through the agent list: Ctrl+X opens it, each arrow moves the
 // highlight one row, and Enter keeps the highlighted agent.

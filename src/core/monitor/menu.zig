@@ -45,6 +45,7 @@ const RowWarning = union(enum) {
 pub const Row = struct {
     id: []const u8,
     label: []const u8,
+    explicit_label: bool = false,
     kind: monitor.SourceKind,
     live_state: ?LiveState = null,
     /// Command text for `.stream` / `.scheduled_command`, or prompt text for `.reminder`.
@@ -471,7 +472,7 @@ pub fn formatWarning(buf: []u8, row: Row, compact: bool) []const u8 {
 }
 
 /// Builds the short list-row summary for active, stopping, and paused rows.
-pub fn formatSummary(buf: []u8, row: Row) []const u8 {
+fn formatSummary(buf: []u8, row: Row) []const u8 {
     var writer = std.Io.Writer.fixed(buf);
     var has_prefix = false;
     if (row.status == .stopping) {

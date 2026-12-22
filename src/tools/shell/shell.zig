@@ -898,10 +898,18 @@ pub fn call(
     ctx: tool_dispatch.DispatchContext,
     erased: tool_dispatch.ToolInput,
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+    return callWithOwner(ctx, erased, false);
+}
+
+pub fn callForMonitor(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+    return callWithOwner(ctx, erased, true);
+}
+
+fn callWithOwner(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput, monitor_owned: bool) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const owned = erased.as(OwnedInput);
     const input = owned.value;
     return switch (input.action) {
-        .run => callRun(ctx, runInputFor(ctx, input), owned.runner),
+        .run => callRun(ctx, runInputFor(ctx, input), owned.runner, monitor_owned),
         .interact => callInteract(ctx, input),
         .stop => callStop(ctx, input),
     };
@@ -911,6 +919,7 @@ fn callRun(
     ctx: tool_dispatch.DispatchContext,
     input: Input,
     runner: ?sandbox_runner.Request,
+    monitor_owned: bool,
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     if (input.tty) {
         return callTtyRun(ctx, input, runner);
@@ -976,6 +985,7 @@ fn callRun(
     const bridge_registration = if (bridgeServes(placed_ctx.placement)) registerWithBridge(ctx) else null;
     defer if (comptime mcp_call_bridge.supported) if (bridge_registration) |registration| mcp_call_bridge.unfollow(registration);
     var prepared = runtime.startCaptured(ctx.allocator, .{
+        .monitor_owned = monitor_owned,
         .execution_id = execution_id,
         .command = command,
         .cwd = cwd,
@@ -2236,6 +2246,7 @@ fn callTtyRun(
         .replay_capability = ctx.session_child_capability,
     }) catch |err| return runtimeFailure(ctx, err);
     capacity_reserved = false;
+    if (observed.state == .running) if (ctx.terminal_client) |client| client.noteTtyIndexed();
     session_owned = false;
     endTtyStartMark(ctx, started.session.session_id);
     start_marked = false;
@@ -6612,6 +6623,64 @@ fn forgetIndex(t: *TtySteeringCancelTest) void {
     t.runtime = managed_execution.Runtime.init(t.alloc);
 }
 
+const ExitBeforeIndex = struct {
+    fixture: *TtySteeringCancelTest,
+    signal: *GoSignal,
+    consumed: bool = false,
+
+    fn releaseCommand(raw: *anyopaque, id: []const u8) !void {
+        const self: *ExitBeforeIndex = @ptrCast(@alignCast(raw));
+        const t = self.fixture;
+        try std.testing.expect(t.runtime.stateFor(id) == null);
+        try self.signal.send();
+        try t.client.waitForCommandsForTest(StartGate.max_wait_ms);
+        const changes = t.client.takeCommandChanges() orelse return error.TestMissingExit;
+        try std.testing.expect(changes.ended(id));
+        t.runtime.reconcileTtyCommands(changes);
+        try std.testing.expect(t.client.takeCommandChanges() == null);
+        self.consumed = true;
+    }
+};
+
+fn expectExitBeforeIndex(path: enum { run, sync }) !void {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    var t: TtySteeringCancelTest = undefined;
+    try t.init();
+    defer t.deinit();
+    var signal: GoSignal = undefined;
+    try signal.init(t.home);
+    defer signal.deinit();
+    const command = "read -r _ < ./" ++ GoSignal.name;
+    if (path == .sync) {
+        const result = try t.dispatchRun(command, 5, 0, false);
+        defer t.alloc.free(result);
+        try std.testing.expectEqual(1, t.runtime.runningShellCount());
+        forgetIndex(&t);
+        _ = t.client.takeCommandChanges();
+    }
+    var gate = ExitBeforeIndex{ .fixture = &t, .signal = &signal };
+    t.runtime.test_before_tty_index = .{ .context = &gate, .run = ExitBeforeIndex.releaseCommand };
+    switch (path) {
+        .run => {
+            const result = try t.dispatchRun(command, 5, 0, false);
+            defer t.alloc.free(result);
+        },
+        .sync => _ = try ensureOwnedTtyIndexed(t.context(), &t.runtime, unknown_terminal_id),
+    }
+    try std.testing.expect(gate.consumed);
+    try std.testing.expectEqual(1, t.runtime.runningShellCount());
+    if (t.client.takeCommandChanges()) |changes| t.runtime.reconcileTtyCommands(changes);
+    try std.testing.expectEqual(0, t.runtime.runningShellCount());
+}
+
+test "Activity catches tty exit before shell run indexes its entry" {
+    try expectExitBeforeIndex(.run);
+}
+
+test "Activity catches tty exit before observer sync indexes its entry" {
+    try expectExitBeforeIndex(.sync);
+}
+
 /// Once the call has returned, the terminal is listed like any other: a
 /// runtime that forgot it indexes it again.
 fn expectVisibleAgain(t: *TtySteeringCancelTest, session_id: []const u8) !void {
@@ -7539,7 +7608,7 @@ test "captured shell run exports the chat and the agent of its call, not the ses
         .action = .run,
         .command = command,
         .profile = .clean,
-    }, null);
+    }, null, false);
     defer with_session.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, with_session.success, "ids=chat-42/reviewer/helper") != null);
 
@@ -7555,7 +7624,7 @@ test "captured shell run exports the chat and the agent of its call, not the ses
         .action = .run,
         .command = command,
         .profile = .clean,
-    }, null);
+    }, null, false);
     defer without_session.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, without_session.success, "ids=unset/unset") != null);
 }

@@ -910,8 +910,16 @@ pub fn inlinePickerRowBudgetCapped(
     banner_rows: u16,
     max_picker_rows: u16,
 ) u16 {
+    return pickerBudget(terminal_rows, input_extra, banner_rows, max_picker_rows, 5);
+}
+
+/// The card can cover the last lines of transcript, but never the list.
+pub fn previewPickerRowBudget(terminal_rows: u16, input_extra: u16, banner_rows: u16, max_picker_rows: u16) u16 {
+    return pickerBudget(terminal_rows, input_extra, banner_rows, max_picker_rows, 1);
+}
+
+fn pickerBudget(terminal_rows: u16, input_extra: u16, banner_rows: u16, max_picker_rows: u16, minimum_transcript_rows: u16) u16 {
     const fixed_rows: u16 = 5 +| input_extra +| banner_rows;
-    const minimum_transcript_rows: u16 = 5;
     const available_picker_rows = (terminal_rows -| fixed_rows) -| minimum_transcript_rows;
     return @min(max_picker_rows, @max(available_picker_rows, 1));
 }

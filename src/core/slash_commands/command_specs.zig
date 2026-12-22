@@ -50,7 +50,9 @@ pub const SlashKind = enum {
     new_session,
     launch_instance,
     close_instance,
+    show_activities,
     show_agents,
+    show_shells,
     reset_session,
     resume_session,
     rename_session,
@@ -2885,20 +2887,29 @@ test "/theme completes the app's theme list with its descriptions" {
 test "help catalog groups visible commands and searches all command metadata" {
     const registry = testSlashRegistry();
 
-    try std.testing.expectEqual(@as(usize, 46), helpCatalogCount(registry, ""));
-    try std.testing.expectEqual(@as(usize, 45), helpCatalogCount(registry.withoutMonitorInMenu(), ""));
+    try std.testing.expectEqual(@as(usize, 48), helpCatalogCount(registry, ""));
+    try std.testing.expectEqual(@as(usize, 47), helpCatalogCount(registry.withoutMonitorInMenu(), ""));
     try std.testing.expectEqualStrings("/help", registry.commandText(helpCatalogSpecAt(registry, "", 0).?.*));
     try std.testing.expectEqual(@as(usize, 5), helpCatalogCategoryCount(registry, "", .general));
     try std.testing.expectEqual(@as(usize, 4), helpCatalogCount(registry, "appearance"));
     try std.testing.expectEqualStrings("/paste", registry.commandText(helpCatalogSpecAt(registry, "clipboard", 0).?.*));
 }
 
+test "Activities has one exact command and no singular alias" {
+    const registry = testSlashRegistry();
+    const match = registry.matchExact("/activities") orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(SlashKind.show_activities, match.command.kind);
+    try std.testing.expect(registry.matchExact("/activity") == null);
+    try std.testing.expectEqual(@as(usize, 1), slashCompletionCount(registry, "/activities"));
+}
+
 test "withoutMonitorInMenu hides /monitor from /help and completion while still routing /monitor" {
     const full = testSlashRegistry();
     const hidden = full.withoutMonitorInMenu();
 
-    try std.testing.expectEqual(@as(usize, 1), helpCatalogCount(full, "monitor"));
-    try std.testing.expectEqual(@as(usize, 0), helpCatalogCount(hidden, "monitor"));
+    try std.testing.expectEqual(@as(usize, 2), helpCatalogCount(full, "monitor"));
+    try std.testing.expectEqual(@as(usize, 1), helpCatalogCount(hidden, "monitor"));
+    try std.testing.expectEqualStrings("/activities", hidden.commandText(helpCatalogSpecAt(hidden, "monitor", 0).?.*));
     try std.testing.expectEqual(@as(usize, 0), slashCompletionCount(hidden, "/mon"));
     try std.testing.expect(firstSlashCompletion(hidden, "/mon") == null);
     try std.testing.expect(!slashCompletionHasArgs(hidden, "/monitor"));

@@ -1971,11 +1971,11 @@ test.skipIf(!tmuxAvailable())("B1881 E1: a failed prompt that fx gives back clos
   await session.sendText("first question");
   await session.waitForText("Working", 10_000);
   await session.sendHexBytes(["18"]);
-  await session.waitForText("Agents 2", 5_000);
+  await session.waitForText("Activities 2", 5_000);
   await session.sendLiteral("pro");
-  await session.waitForPane((pane) => pane.includes("Agents ") && /^┃ pro$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => pane.includes("Activities ") && /^┃ pro$/m.test(pane), 5_000);
   release();
-  const restored = await session.waitForPane((pane) => lastComposerLine(pane) === "┃ first question" && !pane.includes("Agents "), 20_000);
+  const restored = await session.waitForPane((pane) => lastComposerLine(pane) === "┃ first question" && !pane.includes("Activities "), 20_000);
   expect(lastComposerLine(restored)).toBe("┃ first question");
   expect(attempts).toBe(2);
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
@@ -2015,16 +2015,16 @@ test.skipIf(!tmuxAvailable())("in the agent list, Space after a model name switc
   const current = await launch();
   const { session } = current;
   await session.sendText("/agents");
-  await session.waitForText("Agents ", 5_000);
+  await session.waitForText("Activities ", 5_000);
   await session.sendLiteral(`/model ${PLAIN_MODEL}`);
   await session.waitForPane((pane) => pane.includes(`┃ /model ${PLAIN_MODEL}`), 5_000);
   await session.sendLiteral(" x");
-  await session.waitForPane((pane) => pane.includes(`┃ /model ${PLAIN_MODEL} x`) && pane.includes("Agents "), 5_000);
+  await session.waitForPane((pane) => pane.includes(`┃ /model ${PLAIN_MODEL} x`) && pane.includes("Activities "), 5_000);
   // The first Esc clears the search, the second closes the list.
   await session.sendKeys("Escape");
-  await session.waitForPane((pane) => pane.includes("Agents ") && /^┃ *$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => pane.includes("Activities ") && /^┃ *$/m.test(pane), 5_000);
   await session.sendKeys("Escape");
-  await session.waitForPane((pane) => !pane.includes("Agents "), 5_000);
+  await session.waitForPane((pane) => !pane.includes("Activities "), 5_000);
   const pane = await session.capturePane();
   expect(pane).not.toContain("Switched to");
   expect(pane).toMatch(/^auto · thinker/m);
@@ -2042,13 +2042,13 @@ test.skipIf(!tmuxAvailable())("in the agent list, a typed $skill opens no skill 
   });
   const { session } = current;
   await session.sendText("/agents");
-  await session.waitForText("Agents ", 5_000);
+  await session.waitForText("Activities ", 5_000);
   await session.sendLiteral("$demo");
-  await session.waitForPane((pane) => pane.includes("Agents ") && /^┃ \$demo$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => pane.includes("Activities ") && /^┃ \$demo$/m.test(pane), 5_000);
   await session.sendKeys("Escape");
-  await session.waitForPane((pane) => pane.includes("Agents ") && /^┃ *$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => pane.includes("Activities ") && /^┃ *$/m.test(pane), 5_000);
   await session.sendKeys("Escape");
-  await session.waitForPane((pane) => !pane.includes("Agents ") && /^┃ *$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => !pane.includes("Activities ") && /^┃ *$/m.test(pane), 5_000);
   expect(catalogMenuItemCount((await session.capturePane()).split("\n"), "skills")).toBeNull();
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
   await quit(current);
@@ -2071,9 +2071,9 @@ test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the ope
   await session.sendText("first question");
   await session.waitForText("Working", 10_000);
   await session.sendText("/agents");
-  await session.waitForPane((pane) => pane.includes("Agents ") && /^┃ *$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => pane.includes("Activities ") && /^┃ *$/m.test(pane), 5_000);
   release();
-  const restored = await session.waitForPane((pane) => lastComposerLine(pane) === "┃ first question" && !pane.includes("Agents "), 20_000);
+  const restored = await session.waitForPane((pane) => lastComposerLine(pane) === "┃ first question" && !pane.includes("Activities "), 20_000);
   expect(lastComposerLine(restored)).toBe("┃ first question");
   expect(attempts).toBe(2);
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
@@ -2117,9 +2117,9 @@ test.skipIf(!tmuxAvailable())("Ctrl+X over a card's model picker gives the draft
   await openCardModelPicker(session, "quota question", "KEEP MY DRAFT", release);
   await session.sendKeys("C-x");
   // The list's search box starts empty and lists both instances.
-  await session.waitForPane((pane) => pane.includes("Agents 2") && /^┃ *$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => pane.includes("Activities 2") && /^┃ *$/m.test(pane), 5_000);
   await session.sendKeys("Escape");
-  await session.waitForPane((pane) => !pane.includes("Agents ") && /^┃ KEEP MY DRAFT$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => !pane.includes("Activities ") && /^┃ KEEP MY DRAFT$/m.test(pane), 5_000);
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
 }, TIMEOUT);
 
@@ -2337,20 +2337,20 @@ test.skipIf(!tmuxAvailable())("Right on /provider codex opens no picker under /e
     const current = await launch({ args: "--instances 2" });
     const { session } = current;
     await session.sendHexBytes(["18"]);
-    await session.waitForText("Agents 2", 5_000);
+    await session.waitForText("Activities 2", 5_000);
     await session.sendLiteral("/provider codex");
-    await session.waitForPane((pane) => pane.includes("Agents ") && /^┃ \/provider codex$/m.test(pane), 5_000);
+    await session.waitForPane((pane) => pane.includes("Activities ") && /^┃ \/provider codex$/m.test(pane), 5_000);
     await session.sendKeys("Right");
     await session.sendLiteral("!");
     const kept = await session.waitForPane(
-      (pane) => pane.includes("Agents ") && /^┃ \/provider codex!$/m.test(pane),
+      (pane) => pane.includes("Activities ") && /^┃ \/provider codex!$/m.test(pane),
       5_000,
     );
     expect(kept).not.toContain("Switched");
     await session.sendKeys("Escape");
-    await session.waitForPane((pane) => pane.includes("Agents ") && /^┃ *$/m.test(pane), 5_000);
+    await session.waitForPane((pane) => pane.includes("Activities ") && /^┃ *$/m.test(pane), 5_000);
     await session.sendKeys("Escape");
-    await session.waitForPane((pane) => !pane.includes("Agents ") && /^┃ *$/m.test(pane), 5_000);
+    await session.waitForPane((pane) => !pane.includes("Activities ") && /^┃ *$/m.test(pane), 5_000);
     expect(readFileSync(current.stderrPath, "utf8")).toBe("");
     await quit(current);
   }

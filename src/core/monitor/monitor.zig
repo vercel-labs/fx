@@ -1,6 +1,6 @@
 //! Monitors: commands an agent starts once and hears from only when they
 //! print. A monitor is a managed shell command (`managed_execution.zig`) the
-//! agent started with the `monitor` tool. This module owns stable `mon-N` IDs,
+//! agent started with the `monitor` tool. This module owns stable `monitor-N` IDs,
 //! the mapping to each backing execution, `until` line matching, the 100-event
 //! cap, and the events' text and pace (`event.zig`). The app's loop reads the
 //! commands' output and posts each event directly to the worker's mail queue
@@ -91,15 +91,15 @@ pub const PersistResult = union(enum) {
 
 /// A monitor's or its backing execution's id as a trace writes it. A trace
 /// (`debug_trace`: `FX_TRACE_LOG`, `FX_TRACE_STDERR`) can leave the machine in
-/// a person's report, so it holds no label, command, or prompt text: `mon-N`
+/// a person's report, so it holds no label, command, or prompt text: `monitor-N`
 /// and `shell-N` show as they are, and any other id, such as one an older fx
 /// made from a label and a saved session still holds, shows as `mon-?`.
 pub noinline fn traceId(id: []const u8) []const u8 {
-    return if (isNumberedId(id, "mon-") or isNumberedId(id, "shell-")) id else masked_trace_id;
+    return if (saved.parseMonitorNumber(id) != null or isNumberedId(id, "shell-")) id else masked_trace_id;
 }
 
-/// What a trace writes for an id that is not `mon-N` or `shell-N`.
-const masked_trace_id = "mon-?";
+/// What a trace writes for an id that is not `monitor-N` or `shell-N`.
+const masked_trace_id = saved.legacy_id_prefix ++ "?";
 
 /// Whether `id` is `prefix` and then 1 to 20 decimal digits.
 fn isNumberedId(id: []const u8, prefix: []const u8) bool {
@@ -200,6 +200,7 @@ pub const AdmissionRequest = struct {
     monitor_id: []const u8,
     kind: SourceKind,
     label: []const u8,
+    explicit_label: bool = false,
     body: []const u8,
     start_args_json: ?[]const u8 = null,
     current_every: ?[]const u8 = null,
@@ -213,6 +214,7 @@ pub const AdmissionRequest = struct {
             .id = self.monitor_id,
             .kind = self.kind,
             .label = self.label,
+            .explicit_label = self.explicit_label,
             .command = if (self.kind == .reminder) "" else self.body,
             .prompt = if (self.kind == .reminder) self.body else null,
             .every = self.current_every,
@@ -378,6 +380,7 @@ pub fn launchCommand(
         .sandbox = run_cfg.sandbox,
         .identity = run_cfg.identity,
         .max_output_bytes = max_unread_output_bytes,
+        .monitor_owned = true,
         .monitor_output = options.output,
         .timeout_ms = options.timeout_ms,
         .command_artifact_dir = run_cfg.command_artifact_dir,
@@ -540,12 +543,13 @@ fn cloneIdentity(alloc: Allocator, id: child_env.Identity) Allocator.Error!child
 /// by the registry.
 pub const Item = struct {
     kind: SourceKind = .stream,
-    /// Stable monitor ID minted by the registry, such as `mon-3`.
+    /// Stable monitor ID minted by the registry, such as `monitor-3`.
     id: []u8,
     /// Active backing `managed_execution` ID, such as `shell-7`, or empty when
     /// a scheduled command is between runs or for a reminder.
     exec_id: []u8,
     label: []u8,
+    explicit_label: bool = false,
     command: []u8,
     /// Optional `until` regex source text and compiled program.
     until_pattern: ?[]u8 = null,
@@ -609,7 +613,7 @@ pub const Item = struct {
     preview_tail: std.ArrayList(u8) = .empty,
     /// Bounded, terminal-safe preview of the latest command output retained in memory (R3.7, R4.6).
     latest_output: ?[]u8 = null,
-    /// Whether `mon-N.log` has been written for this monitor in the active session.
+    /// Whether `monitor-N.log` has been written for this monitor in the active session.
     has_log_file: bool = false,
     log_failure_reported: bool = false,
     /// Whether the one-time 10/100 remaining events warning has been emitted.
@@ -830,7 +834,7 @@ pub const Registry = struct {
     pause_outcomes: collections.List(PauseOutcome) = .empty,
     /// Owner-bound deferred control actions queued on input and drained on tick.
     pending_actions: collections.List(DeferredAction) = .empty,
-    /// Monotonic counter for `mon-N` IDs within the active session.
+    /// Monotonic counter for `monitor-N` IDs within the active session.
     next_id: u64 = 1,
     last_poll_ms: i64 = 0,
     /// Counts each add and remove, so the loop saves the record only when it
@@ -887,7 +891,7 @@ pub const Registry = struct {
         if (self.session) |id| mem_utils.free(self.alloc, id);
     }
 
-    /// Raises the next minted `mon-N` number to at least `min_next`, so a
+    /// Raises the next minted `monitor-N` number to at least `min_next`, so a
     /// resumed session never collides with IDs or logs from before a restart.
     pub fn raiseNextId(self: *Registry, min_next: u64) void {
         const io = io_mod.getIo();
@@ -904,10 +908,10 @@ pub const Registry = struct {
         defer self.mutex.unlock(io);
         const number = @max(self.next_id, 1);
         self.next_id = number +| 1;
-        return std.mem.print(buf, "mon-{d}", .{number}) catch unreachable;
+        return std.mem.print(buf, saved.id_prefix ++ "{d}", .{number}) catch unreachable;
     }
 
-    /// Registers a running command under a newly minted `mon-N` ID. An empty
+    /// Registers a running command under a newly minted `monitor-N` ID. An empty
     /// `until_pattern` counts as no `until`. Caller owns the returned ID copy
     /// allocated with `alloc`.
     pub fn add(
@@ -929,7 +933,7 @@ pub const Registry = struct {
     /// Registers a scheduled command monitor whose first run (`initial_exec_id`)
     /// has already launched. Stores a cloned copy of the start-time execution
     /// config so subsequent runs reuse the exact approval, runner, and sandbox.
-    /// Caller owns the returned `mon-N` ID allocated with `alloc`.
+    /// Caller owns the returned `monitor-N` ID allocated with `alloc`.
     pub fn addScheduledCommand(
         self: *Registry,
         alloc: Allocator,
@@ -958,7 +962,7 @@ pub const Registry = struct {
 
     /// Registers a recurring reminder (`every` + `prompt`, no command). First
     /// firing happens at `next_run_ms` (one interval after `start`). Caller
-    /// owns the returned `mon-N` ID allocated with `alloc`.
+    /// owns the returned `monitor-N` ID allocated with `alloc`.
     pub fn addReminder(
         self: *Registry,
         alloc: Allocator,
@@ -990,6 +994,7 @@ pub const Registry = struct {
             .id = if (kind == .stream) definition.id else "",
             .kind = kind,
             .label = definition.label,
+            .explicit_label = definition.explicit_label,
             .command = definition.command,
             .until = definition.until,
             .every = definition.every,
@@ -1025,7 +1030,7 @@ pub const Registry = struct {
 
         const minted_num = if (self.next_id == 0) 1 else self.next_id;
         var id_buf: [32]u8 = undefined;
-        const minted_id = if (definition.id.len != 0) definition.id else std.mem.print(&id_buf, "mon-{d}", .{minted_num}) catch unreachable;
+        const minted_id = if (definition.id.len != 0) definition.id else std.mem.print(&id_buf, saved.id_prefix ++ "{d}", .{minted_num}) catch unreachable;
         var spec = definition;
         spec.id = minted_id;
         if (spec.started_at_ms <= 0) spec.started_at_ms = io_mod.milliTimestamp();
@@ -1073,7 +1078,9 @@ pub const Registry = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         if (self.items.items.len >= max_monitors) return error.TooManyMonitors;
-        if (self.indexOfLocked(entry.id) != null) return error.DuplicateId;
+        for (self.items.items) |existing| {
+            if (saved.parseMonitorNumber(existing.id) == number) return error.DuplicateId;
+        }
         var spec = entry;
         spec.paused = paused;
         spec.pause_reason = pause_reason;
@@ -1152,7 +1159,7 @@ pub const Registry = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         for (self.items.items, 0..) |item, index| {
-            if (!std.mem.eql(u8, item.id, id)) continue;
+            if (!matchesInput(item.id, id)) continue;
             const removed = self.items.orderedRemove(index);
             freeItem(self.alloc, &removed);
             self.version += 1;
@@ -1169,7 +1176,7 @@ pub const Registry = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         for (self.items.items, 0..) |item, index| {
-            if (!std.mem.eql(u8, item.id, id)) continue;
+            if (!matchesInput(item.id, id)) continue;
             self.queueNoticeLocked(item.id, item.label, .{ .unexpected_stop = .unknown }, noticeFingerprint(.unexpected_stop, 0)) catch |err|
                 debug_trace.logf("monitor", "event=notice_dropped id={s} reason={s}", .{ traceId(item.id), @errorName(err) });
             const removed = self.items.orderedRemove(index);
@@ -1202,7 +1209,7 @@ pub const Registry = struct {
         return true;
     }
 
-    /// Notes that `mon-N.log` now exists on disk so an open menu refreshes once.
+    /// Notes that `monitor-N.log` now exists on disk so an open menu refreshes once.
     pub fn noteLogWritten(self: *Registry, id: []const u8) void {
         self.noteSessionLogWritten(null, id);
     }
@@ -1251,7 +1258,7 @@ pub const Registry = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         for (self.items.items, 0..) |item, index| {
-            if (!std.mem.eql(u8, item.id, id)) continue;
+            if (!matchesInput(item.id, id)) continue;
             const kept = self.items.orderedRemove(index);
             self.version += 1;
             return kept;
@@ -1280,19 +1287,19 @@ pub const Registry = struct {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        for (self.items.items) |item| if (std.mem.eql(u8, item.id, id)) return true;
+        for (self.items.items) |item| if (matchesInput(item.id, id)) return true;
         return false;
     }
 
-    /// Returns an owned copy of the monitor ID (`mon-N`) that owns
-    /// `exec_or_mon_id` (matching either its `mon-N` ID or backing `shell-K`),
+    /// Returns an owned copy of the monitor ID (`monitor-N`) that owns
+    /// `exec_or_mon_id` (matching either its `monitor-N` ID or backing `shell-K`),
     /// or null when it is not a monitor. Caller frees the result with `alloc`.
     pub fn monitorIdForExecution(self: *Registry, alloc: Allocator, exec_or_mon_id: []const u8) Allocator.Error!?[]u8 {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         for (self.items.items) |item| {
-            if (std.mem.eql(u8, item.id, exec_or_mon_id) or (item.exec_id.len > 0 and std.mem.eql(u8, item.exec_id, exec_or_mon_id))) {
+            if (matchesInput(item.id, exec_or_mon_id) or (item.exec_id.len > 0 and std.mem.eql(u8, item.exec_id, exec_or_mon_id))) {
                 return try dupeText(alloc, item.id);
             }
         }
@@ -1399,7 +1406,7 @@ pub const Registry = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
-        const index = self.indexOfLocked(id) orelse return .not_found;
+        const index = self.inputIndexLocked(id) orelse return .not_found;
         const item = &self.items.items[index];
         if (item.stopping) return .already_stopping;
         if (item.paused) return .already_paused;
@@ -1450,7 +1457,7 @@ pub const Registry = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
-        const index = self.indexOfLocked(id) orelse return;
+        const index = self.inputIndexLocked(id) orelse return;
         const item = &self.items.items[index];
         if (!item.stopping or !std.mem.eql(u8, item.exec_id, exec_id)) return;
 
@@ -1523,7 +1530,13 @@ pub const Registry = struct {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        return self.enqueueLocked(action);
+        const index = self.inputIndexLocked(action.monitorId()) orelse return self.enqueueLocked(action);
+        const id = self.items.items[index].id;
+        return self.enqueueLocked(switch (action) {
+            .check_now => .{ .check_now = id },
+            .confirm_stop => .{ .confirm_stop = id },
+            .admission => action,
+        });
     }
 
     fn enqueueLocked(self: *Registry, action: DeferredAction) Allocator.Error!bool {
@@ -1560,7 +1573,7 @@ pub const Registry = struct {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        const index = self.indexOfLocked(id) orelse return .not_found;
+        const index = self.inputIndexLocked(id) orelse return .not_found;
         const item = &self.items.items[index];
         if (item.stopping) return .stopping;
         if (!item.paused) return .not_paused;
@@ -1642,12 +1655,12 @@ pub const Registry = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
-        const index = self.indexOfLocked(id) orelse return .not_found;
+        const index = self.inputIndexLocked(id) orelse return .not_found;
         const item = &self.items.items[index];
         if (item.kind != .scheduled_command) return .not_scheduled;
         if (item.stopping) return .stopping;
         if (item.paused) return .paused;
-        if (item.exec_id.len > 0 or item.in_flight or self.hasPendingActionLocked(id)) return .already_running;
+        if (item.exec_id.len > 0 or item.in_flight or self.hasPendingActionLocked(item.id)) return .already_running;
         const launch = try prepareLaunch(alloc, item) orelse return .missing_run_config;
         self.version += 1;
         return .{ .launch = launch };
@@ -1924,7 +1937,7 @@ pub const Registry = struct {
         item.next_run_ms = advanced;
         self.version += 1;
         // Skip overlapping tick while the previous run or a pending control action is active.
-        if (item.exec_id.len > 0 or item.in_flight or self.hasPendingActionLocked(id)) return null;
+        if (item.exec_id.len > 0 or item.in_flight or self.hasPendingActionLocked(item.id)) return null;
         return prepareLaunch(alloc, item);
     }
 
@@ -2291,9 +2304,23 @@ pub const Registry = struct {
         } };
     }
 
+    fn matchesInput(id: []const u8, input: []const u8) bool {
+        if (std.mem.eql(u8, id, input)) return true;
+        return std.mem.startsWith(u8, input, saved.legacy_id_prefix) and
+            std.mem.startsWith(u8, id, saved.id_prefix) and
+            std.mem.eql(u8, id[saved.id_prefix.len..], input[saved.legacy_id_prefix.len..]);
+    }
+
     fn indexOfLocked(self: *const Registry, id: []const u8) ?usize {
         for (self.items.items, 0..) |item, index| {
             if (std.mem.eql(u8, item.id, id)) return index;
+        }
+        return null;
+    }
+
+    fn inputIndexLocked(self: *const Registry, id: []const u8) ?usize {
+        for (self.items.items, 0..) |item, index| {
+            if (matchesInput(item.id, id)) return index;
         }
         return null;
     }
@@ -2790,7 +2817,7 @@ pub const Registry = struct {
 
     /// Snapshots all running, paused, and stopping monitors for the inline
     /// `/monitor` menu and the picker without performing disk I/O (derives log
-    /// paths purely from `has_log_file`, `home`, `session_id`, and `mon-N` ID).
+    /// paths purely from `has_log_file`, `home`, `session_id`, and monitor ID).
     /// Caller owns the slice and each row (`row.deinit(alloc)`).
     pub fn snapshotMenuRows(
         self: *Registry,
@@ -2811,6 +2838,7 @@ pub const Registry = struct {
             out[built] = try snapshotRow(alloc, home, session_id, .{
                 .id = item.id,
                 .label = item.label,
+                .explicit_label = item.explicit_label,
                 .kind = item.kind,
                 .live_state = liveStateOf(item.*),
                 .body = if (item.kind == .reminder) item.prompt orelse "" else item.command,
@@ -2993,6 +3021,7 @@ fn snapshotDefinition(arena: Allocator, item: *const Item) Allocator.Error!saved
     return .{
         .id = try dupeText(arena, item.id),
         .label = try dupeText(arena, item.label),
+        .explicit_label = item.explicit_label,
         .kind = item.kind,
         .command = try dupeText(arena, item.command),
         .until = try dupeOptional(arena, item.until_pattern),
@@ -3059,6 +3088,7 @@ fn requestForItem(item: *const Item) AdmissionRequest {
         .monitor_id = item.id,
         .kind = item.kind,
         .label = item.label,
+        .explicit_label = item.explicit_label,
         .body = if (item.kind == .reminder) item.prompt orelse "" else item.command,
         .start_args_json = item.start_args_json,
         .current_every = item.every_text,
@@ -3249,6 +3279,7 @@ fn buildItem(alloc: Allocator, spec: saved.Entry, exec_id: []const u8, every_ms:
         .command = &.{},
         .every_ms = every_ms,
         .started_at_ms = spec.started_at_ms,
+        .explicit_label = spec.explicit_label,
         .next_run_ms = spec.next_run_ms,
         .baseline = if (spec.baseline) |v| .{ .output_hash = v.output_hash, .exit_code = v.exit_code } else null,
         .first_run_done = spec.first_run_done,
@@ -3373,17 +3404,19 @@ test "a monitor's trace id holds no text of its label, command, or prompt" {
     defer alloc.free(reminder);
     const stream = try registry.add(alloc, "shell-4", command, command, null);
     defer alloc.free(stream);
-    try std.testing.expectEqualStrings("mon-1", reminder);
-    try std.testing.expectEqualStrings("mon-2", stream);
+    try std.testing.expectEqualStrings("monitor-1", reminder);
+    try std.testing.expectEqualStrings("monitor-2", stream);
 
     var line: std.Io.Writer.Allocating = .init(alloc);
     defer line.deinit();
     try line.writer.print("event=start id={s} event=start id={s} exec_id={s}", .{ traceId(reminder), traceId(stream), traceId("shell-4") });
-    try std.testing.expectEqualStrings("event=start id=mon-1 event=start id=mon-2 exec_id=shell-4", line.written());
+    try std.testing.expectEqualStrings("event=start id=monitor-1 event=start id=monitor-2 exec_id=shell-4", line.written());
+
+    try std.testing.expectEqualStrings("mon-4", traceId("mon-4"));
 
     // An id an older fx made from a label, as a saved session may still hold
     // one, or any other text an id field can carry, shows only as mon-?.
-    for ([_][]const u8{ "1-415-867-5309-call-back", "secret-token-sk-live", "fx-main-ci", "mon-", "mon-1x", "shell-", "mon-123456789012345678901", "", "mon-1\x1b[31m" }) |id| {
+    for ([_][]const u8{ "1-415-867-5309-call-back", "secret-token-sk-live", "fx-main-ci", "monitor-", "monitor-1x", "monitor-1\x1b[31m", "mon-", "mon-1x", "shell-", "mon-123456789012345678901", "", "mon-1\x1b[31m" }) |id| {
         line.clearRetainingCapacity();
         try line.writer.print("{s}", .{traceId(id)});
         try std.testing.expectEqualStrings(masked_trace_id, line.written());
@@ -3395,37 +3428,87 @@ test "a monitor's trace id holds no text of its label, command, or prompt" {
     try std.testing.expect(std.mem.find(u8, listed, "+1 415 867 5309") != null);
 }
 
-test "a registry mints mon-N ids, maps exec_ids, and raises next_id past old ids" {
+test "monitor picker preserves explicit labels and canonical IDs across legacy controls" {
+    const alloc = std.testing.allocator;
+    var registry: Registry = .{ .alloc = alloc };
+    defer registry.deinit();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var buf: [32]u8 = undefined;
+    const reserved = registry.reserveStreamId(&buf);
+    try std.testing.expectEqualStrings("monitor-1", reserved);
+    const stream = try registry.start(scratch, .{ .id = reserved, .label = "watch", .explicit_label = true, .command = "watch" }, .{ .stream = "shell-1" }, 1000);
+    const rows = try registry.snapshotMenuRows(scratch, null, null);
+    try std.testing.expectEqual(1, rows.len);
+    try std.testing.expect(rows[0].explicit_label and rows[0].status == .running);
+    try std.testing.expectEqual(1000, rows[0].started_at_ms);
+    try std.testing.expectEqual(null, rows[0].next_run_ms);
+    const paused = try registry.pause(scratch, "mon-1");
+    try std.testing.expect(paused == .stopping);
+    registry.finishPauseStop("mon-1", "shell-1", null);
+    const held = try registry.snapshotMenuRows(scratch, null, null);
+    try std.testing.expect(held[0].status == .paused);
+    try std.testing.expectEqual(QueueResumeResult.queued, try registry.queueResume("mon-1"));
+    var actions = registry.drainDeferredActions();
+    defer actions.deinit();
+    const req = actions.items()[0].admission;
+    try std.testing.expectEqualStrings(stream, req.monitor_id);
+    try std.testing.expect(req.definition().explicit_label);
+    try std.testing.expect(try registry.completeResume(req, .{ .stream = "shell-2" }, 2000));
+    const change = (try registry.takeChange(alloc)).?;
+    defer change.deinit(alloc);
+    try std.testing.expect(change.entries[0].explicit_label);
+    const scheduled = try registry.addScheduledCommand(scratch, "shell-3", "health", "echo ok", "1m", 60_000, 100_000, null, testRunConfig());
+    try std.testing.expect(try registry.enqueueDeferredAction(.{ .check_now = "mon-2" }));
+    try std.testing.expect(!try registry.enqueueDeferredAction(.{ .check_now = scheduled }));
+    var checks = registry.drainDeferredActions();
+    defer checks.deinit();
+    try std.testing.expectEqualStrings(scheduled, checks.items()[0].check_now);
+    const active = try registry.snapshotMenuRows(scratch, null, null);
+    try std.testing.expect(active[1].run_active and !active[1].explicit_label);
+    try std.testing.expectEqual(@as(?i64, 100_000), active[1].next_run_ms);
+}
+
+test "a registry mints monitor-N ids, maps exec_ids, and raises next_id past old ids" {
     const alloc = std.testing.allocator;
     var registry: Registry = .{ .alloc = alloc };
     defer registry.deinit();
 
     const m1 = try registry.add(alloc, "shell-7", "ci", "gh pr checks 1 --watch", null);
     defer alloc.free(m1);
-    try std.testing.expectEqualStrings("mon-1", m1);
-    try std.testing.expect(registry.contains("mon-1"));
+    try std.testing.expectEqualStrings("monitor-1", m1);
+    try std.testing.expect(registry.contains("monitor-1"));
     try std.testing.expect(!registry.contains("shell-7"));
 
-    // Both the backing shell-7 and mon-1 resolve to mon-1 for shell refusal.
+    // Both the backing shell-7 and monitor-1 resolve to monitor-1 for shell refusal.
     const by_exec = (try registry.monitorIdForExecution(alloc, "shell-7")).?;
     defer alloc.free(by_exec);
-    try std.testing.expectEqualStrings("mon-1", by_exec);
-    const by_mon = (try registry.monitorIdForExecution(alloc, "mon-1")).?;
+    try std.testing.expectEqualStrings("monitor-1", by_exec);
+    const by_mon = (try registry.monitorIdForExecution(alloc, "monitor-1")).?;
     defer alloc.free(by_mon);
-    try std.testing.expectEqualStrings("mon-1", by_mon);
+    try std.testing.expectEqualStrings("monitor-1", by_mon);
     try std.testing.expect((try registry.monitorIdForExecution(alloc, "shell-8")) == null);
 
-    // A failed add (invalid until) never burns a mon-N id.
+    const legacy = (try registry.monitorIdForExecution(alloc, "mon-1")) orelse return error.TestUnexpectedResult;
+    defer alloc.free(legacy);
+    try std.testing.expectEqualStrings(m1, legacy);
+    try std.testing.expect(registry.removeKeeping("mon-1x") == null);
+    const kept = registry.removeKeeping("mon-1") orelse return error.TestUnexpectedResult;
+    registry.restore(kept);
+    try std.testing.expect(registry.contains(m1));
+
+    // A failed add (invalid until) never burns a monitor-N id.
     try std.testing.expectError(error.InvalidUntil, registry.add(alloc, "shell-8", "bad", "true", "("));
     const m2 = try registry.add(alloc, "shell-9", "ok", "true", "");
     defer alloc.free(m2);
-    try std.testing.expectEqualStrings("mon-2", m2);
+    try std.testing.expectEqualStrings("monitor-2", m2);
 
     // Resume raises next_id past saved records and logs.
     registry.raiseNextId(10);
     const m10 = try registry.add(alloc, "shell-10", "after", "true", null);
     defer alloc.free(m10);
-    try std.testing.expectEqualStrings("mon-10", m10);
+    try std.testing.expectEqualStrings("monitor-10", m10);
 }
 
 test "the record is taken only when the monitors changed and carries next_id and until" {
@@ -3439,7 +3522,7 @@ test "the record is taken only when the monitors changed and carries next_id and
     defer first.deinit(alloc);
     try std.testing.expectEqual(@as(u64, 2), first.next_id);
     try std.testing.expectEqual(@as(usize, 1), first.entries.len);
-    try std.testing.expectEqualStrings("mon-1", first.entries[0].id);
+    try std.testing.expectEqualStrings("monitor-1", first.entries[0].id);
     try std.testing.expectEqualStrings("merged", first.entries[0].until.?);
     try std.testing.expect((try registry.takeChange(alloc)) == null);
     try std.testing.expect(registry.remove(id));
@@ -3464,7 +3547,7 @@ test "removeKeeping and restore preserve exec_id, until, pending, and event coun
     try std.testing.expect(registry.contains(id));
     const list = try registry.listText(alloc);
     defer alloc.free(list);
-    try std.testing.expectEqualStrings("mon-1\tci\tgh pr checks 9 --watch\tuntil: merged (1/100 events)\n", list);
+    try std.testing.expectEqualStrings("monitor-1\tci\tgh pr checks 9 --watch\tuntil: merged (1/100 events)\n", list);
 }
 
 test "monitor preview: every split of a stream has the same terminal-safe preview" {
@@ -3833,10 +3916,10 @@ test "a switch to another session hands back backing exec_ids and resets next_id
     try std.testing.expectEqual(@as(usize, 2), departed.exec_ids.len);
     try std.testing.expectEqualStrings("shell-1", departed.exec_ids[0]);
     try std.testing.expectEqualStrings("shell-2", departed.exec_ids[1]);
-    // New session starts from mon-1 again.
+    // New session starts from monitor-1 again.
     const fresh = try registry.add(alloc, "shell-3", "new", "true", null);
     defer alloc.free(fresh);
-    try std.testing.expectEqualStrings("mon-1", fresh);
+    try std.testing.expectEqualStrings("monitor-1", fresh);
 }
 
 test "a registry refuses monitors past the cap" {
@@ -3875,7 +3958,7 @@ test "the list names each monitor with its end conditions, and says so when none
     defer alloc.free(id1);
     const one = try registry.listText(alloc);
     defer alloc.free(one);
-    try std.testing.expectEqualStrings("mon-1\tci\tgh pr checks 9 --watch\t0/100 events\n", one);
+    try std.testing.expectEqualStrings("monitor-1\tci\tgh pr checks 9 --watch\t0/100 events\n", one);
 }
 
 test "flushForSession flushes unsaved changes immediately, respects session ownership, and keeps logs while monitors exist" {
@@ -3900,7 +3983,7 @@ test "flushForSession flushes unsaved changes immediately, respects session owne
     try std.testing.expectEqual(Registry.CloseLogAction.keep, plan1.log_action);
     try std.testing.expect(plan1.change != null);
     try std.testing.expectEqual(@as(usize, 1), plan1.change.?.entries.len);
-    try std.testing.expectEqualStrings("mon-1", plan1.change.?.entries[0].id);
+    try std.testing.expectEqualStrings("monitor-1", plan1.change.?.entries[0].id);
     try std.testing.expect(!registry.hasUnsaved());
 
     // Switching to sess-b stops sess-a's monitors without leaving sess-b marked unsaved.
@@ -4108,7 +4191,7 @@ test "restoreEntry restores reminder with id, started_at_ms, next_run_ms, events
     // Next minted monitor starts after mon-4.
     const next_id = try registry.addReminder(alloc, "fresh", "Fresh", "1d", 86_400_000, 1_800_000_000_000, null);
     defer alloc.free(next_id);
-    try std.testing.expectEqualStrings("mon-5", next_id);
+    try std.testing.expectEqualStrings("monitor-5", next_id);
 
     // takeChange preserves kind, started_at_ms, events_emitted, workspace_root, start_args_json, and atomic details.
     const change = (try registry.takeChange(alloc)).?;
@@ -4226,6 +4309,18 @@ test "restoreEntry handles active scheduled, active stream, config rules, and pa
     try std.testing.expect(std.mem.find(u8, listed, "[paused: paused by you]") != null);
 }
 
+test "monitor recovery: a legacy control alias cannot grant approval" {
+    const alloc = std.testing.allocator;
+    var registry: Registry = .{ .alloc = alloc };
+    defer registry.deinit();
+    var entry: saved.Entry = .{ .id = "monitor-7", .kind = .reminder, .label = "check", .every = "1d", .prompt = "Check", .next_run_ms = 5 };
+    try registry.restoreEntry(entry, null, null);
+    registry.markApproved("mon-7");
+    try std.testing.expect(!registry.isApproved(entry.id));
+    entry.id = "mon-7";
+    try std.testing.expectError(error.DuplicateId, registry.restoreEntry(entry, null, null));
+}
+
 test "monitor recovery: only a monitor fx started, or one whose approval a reopen found, is saved as approved" {
     const alloc = std.testing.allocator;
     var registry: Registry = .{ .alloc = alloc };
@@ -4234,6 +4329,7 @@ test "monitor recovery: only a monitor fx started, or one whose approval a reope
     defer alloc.free(started);
     try registry.restoreEntry(.{ .id = "mon-7", .kind = .reminder, .label = "r", .every = "1d", .prompt = "Check", .next_run_ms = 5 }, null, null);
     try std.testing.expect(registry.isApproved(started));
+    try std.testing.expect(!registry.isApproved("mon-1"));
     try std.testing.expect(!registry.isApproved("mon-7"));
     {
         const change = (try registry.takeChange(alloc)).?;
@@ -4328,7 +4424,7 @@ test "monitor save snapshot shares storage across fields and outlives the regist
             const id = try registry.addReminder(alloc, "status", "check the build", "5m", 300_000, 400_000, "{}");
             defer alloc.free(id);
         }
-        try std.testing.expect(registry.remove("mon-4"));
+        try std.testing.expect(registry.remove("monitor-4"));
         break :blk (try registry.takeChange(counted.allocator())).?;
     };
     defer snapshot.deinit(counted.allocator());
@@ -4750,7 +4846,7 @@ test "monitor controls: deferred action enqueue and transfer drain handle alloca
             var drained = registry.drainDeferredActions();
             defer drained.deinit();
             try std.testing.expectEqual(@as(usize, 1), drained.items().len);
-            try std.testing.expectEqualStrings("mon-1", drained.items()[0].monitorId());
+            try std.testing.expectEqualStrings("monitor-1", drained.items()[0].monitorId());
         }
     };
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{});
@@ -4795,7 +4891,7 @@ test "monitor details: snapshot captures live states, timing, bounded safe lates
     try std.testing.expectEqual(IngestResult{ .skipped = .baseline_ok }, done1);
     try std.testing.expect(registry.takeMenuChange());
 
-    // Create the log file on disk for mon-1 and notify registry.
+    // Create the log file on disk for monitor-1 and notify registry.
     try output_log.append(alloc, home, "sess-1", s_id, "logged line\n");
     registry.noteLogWritten(s_id);
     try std.testing.expect(registry.takeMenuChange());
@@ -4810,7 +4906,7 @@ test "monitor details: snapshot captures live states, timing, bounded safe lates
     try std.testing.expectEqual(@as(?i64, 0), rows1[0].last_exit_code);
     try std.testing.expect(!rows1[0].last_timed_out);
     try std.testing.expect(rows1[0].log_path != null);
-    try std.testing.expect(std.mem.endsWith(u8, rows1[0].log_path.?, "mon-1.log"));
+    try std.testing.expect(std.mem.endsWith(u8, rows1[0].log_path.?, "monitor-1.log"));
     const latest = rows1[0].latest_output.?;
     try std.testing.expect(latest.len <= max_latest_output_bytes);
     try std.testing.expect(std.mem.findScalar(u8, latest, 0x1b) == null);
@@ -4874,7 +4970,7 @@ test "monitor details: warnings fire once at 10/100 remaining, dedupe identical 
             try std.testing.expectEqual(NoticeKind{ .low_events = 10 }, drained.items()[0].kind);
             const body = try formatNoticeBody(alloc, drained.items()[0]);
             defer alloc.free(body);
-            try std.testing.expectEqualStrings("Monitor mon-1 (noisy) has 10/100 events remaining.", body);
+            try std.testing.expectEqualStrings("Monitor monitor-1 (noisy) has 10/100 events remaining.", body);
             low_count += 1;
         } else {
             try std.testing.expectEqual(@as(usize, 0), drained.items().len);
@@ -4903,7 +4999,7 @@ test "monitor details: warnings fire once at 10/100 remaining, dedupe identical 
     try std.testing.expectEqual(NoticeKind{ .failed = 7 }, fail_notices.items()[0].kind);
     const fail_body = try formatNoticeBody(alloc, fail_notices.items()[0]);
     defer alloc.free(fail_body);
-    try std.testing.expectEqualStrings("Monitor mon-2 (flaky) check failed (exit 7); retrying on schedule.", fail_body);
+    try std.testing.expectEqualStrings("Monitor monitor-2 (flaky) check failed (exit 7); retrying on schedule.", fail_body);
 
     // Recovery (exit 0) clears dedup so a later exit 7 warns again, and a queued timeout replaces lower-priority failure.
     const ok1 = try registry.completeScheduledRun(alloc, sched_id, "ok\n", 0, false, 221_000, true);
@@ -4944,7 +5040,7 @@ test "monitor details: warnings fire once at 10/100 remaining, dedupe identical 
     try std.testing.expectEqual(@as(usize, 1), crash_notices.items().len);
     const crash_body = try formatNoticeBody(alloc, crash_notices.items()[0]);
     defer alloc.free(crash_body);
-    try std.testing.expectEqualStrings("Monitor mon-3 (crasher) stopped unexpectedly (exit 3).", crash_body);
+    try std.testing.expectEqualStrings("Monitor monitor-3 (crasher) stopped unexpectedly (exit 3).", crash_body);
 
     const clean_id = try registry.add(alloc, "shell-4", "clean", "cmd", null);
     defer alloc.free(clean_id);
@@ -5073,7 +5169,7 @@ test "monitor log: snapshot derives the retained path without disk access" {
         alloc.free(rows1);
     }
     try std.testing.expect(rows1[0].has_log_file);
-    try std.testing.expect(std.mem.endsWith(u8, rows1[0].log_path.?, "mon-1.log"));
+    try std.testing.expect(std.mem.endsWith(u8, rows1[0].log_path.?, "monitor-1.log"));
 
     // A stopped monitor leaves the list.
     const kept = registry.removeKeeping(id).?;

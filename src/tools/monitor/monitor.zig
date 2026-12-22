@@ -36,6 +36,7 @@ pub const Input = struct {
     action: Action,
     command: []u8 = &.{},
     label: []u8 = &.{},
+    explicit_label: bool = false,
     id: []u8 = &.{},
     until: []u8 = &.{},
     every: []u8 = &.{},
@@ -120,7 +121,8 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
     errdefer input.deinit(ctx.allocator);
     input.command = try ctx.allocator.dupe(u8, if (has_command) command else "");
     const default_label = if (has_command) command else prompt;
-    input.label = try cleanLabel(ctx.allocator, ctx.scratch_allocator, if (label.len > 0) label else default_label);
+    input.explicit_label = label.len > 0;
+    input.label = try cleanLabel(ctx.allocator, ctx.scratch_allocator, if (input.explicit_label) label else default_label);
     input.id = try ctx.allocator.dupe(u8, id);
     input.until = try ctx.allocator.dupe(u8, until);
     input.every = try ctx.allocator.dupe(u8, if (every_present) every_raw else "");
@@ -291,6 +293,7 @@ fn startDefinition(ctx: tool_dispatch.DispatchContext, input: *const Input) moni
     return .{
         .command = input.command,
         .label = input.label,
+        .explicit_label = input.explicit_label,
         .until = if (input.until.len > 0) input.until else null,
         .every = if (input.every.len > 0) input.every else null,
         .prompt = if (input.prompt.len > 0) input.prompt else null,
@@ -585,7 +588,7 @@ fn runShell(ctx: tool_dispatch.DispatchContext, shell_args: []const u8) tool_dis
         .failure => |text| return .{ .failure = text },
         .input => |shell_input| {
             defer shell_input.deinit(ctx.allocator);
-            return shell_impl.call(ctx, shell_input);
+            return shell_impl.callForMonitor(ctx, shell_input);
         },
     }
 }
@@ -727,6 +730,10 @@ test "start reads its command and label, and a missing label is the command" {
     const plain = try testDecode("{\"action\":\"start\",\"command\":\"tail -f build.log\"}");
     defer plain.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("tail -f build.log", plain.as(Input).label);
+    try std.testing.expect(!plain.as(Input).explicit_label);
+    const same = try testDecode("{\"action\":\"start\",\"command\":\"watch\",\"label\":\"watch\"}");
+    defer same.deinit(std.testing.allocator);
+    try std.testing.expect(same.as(Input).explicit_label);
 }
 
 test "a reminder start's row names a reminder, also when its command is a null placeholder" {
@@ -821,19 +828,27 @@ test "list and stop work on the registry, and stop of an unknown id fails" {
     defer registry.deinit();
     const id = try registry.add(alloc, "shell-7", "ci", "gh pr checks 1 --watch", "merged");
     defer alloc.free(id);
-    try std.testing.expectEqualStrings("mon-1", id);
+    try std.testing.expectEqualStrings("monitor-1", id);
     const ctx: tool_dispatch.DispatchContext = .{ .allocator = alloc, .monitors = &registry };
     const list = try testDecode("{\"action\":\"list\"}");
     defer list.deinit(alloc);
     const listed = try call(ctx, list);
     defer listed.deinit(alloc);
-    try std.testing.expectEqualStrings("mon-1\tci\tgh pr checks 1 --watch\tuntil: merged (0/100 events)\n", listed.success);
+    try std.testing.expectEqualStrings("monitor-1\tci\tgh pr checks 1 --watch\tuntil: merged (0/100 events)\n", listed.success);
     const stop = try testDecode("{\"action\":\"stop\",\"id\":\"mon-9\"}");
     defer stop.deinit(alloc);
     const refused = try call(ctx, stop);
     defer refused.deinit(alloc);
     try std.testing.expect(refused == .failure);
-    try std.testing.expect(registry.contains("mon-1"));
+    try std.testing.expect(registry.contains("monitor-1"));
+    const reminder = try registry.addReminder(alloc, "break", "walk", "1d", std.time.ms_per_day, 0, null);
+    defer alloc.free(reminder);
+    const alias = try testDecode("{\"action\":\"stop\",\"id\":\"mon-2\"}");
+    defer alias.deinit(alloc);
+    const stopped = try call(ctx, alias);
+    defer stopped.deinit(alloc);
+    try std.testing.expect(stopped == .success);
+    try std.testing.expect(!registry.contains(reminder));
 }
 
 test "the session id comes from a running shell result" {

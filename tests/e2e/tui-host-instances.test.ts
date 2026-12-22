@@ -1,3 +1,4 @@
+import { activityAgentRows } from "./tmux-helpers";
 import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -34,25 +35,17 @@ const LIST_HINT = "enter switch";
 // The agent list's row for instance `number`, and for subagent `name`, which
 // sits under its instance behind a branch.
 function instanceRow(number: number): RegExp {
-  return new RegExp(`^ {2}fx ${number} {2,}`, "m");
+  return new RegExp(`^ {2}fx ${number} {2,}agent {2,}`, "m");
 }
 
 function subagentRow(name: string): RegExp {
-  return new RegExp(`^ {2}[\u251c\u2514] ${name} {2,}`, "m");
+  return new RegExp(`^ {2}[\u251c\u2514] ${name} {2,}agent {2,}`, "m");
 }
 
 // The agent list's rows, top to bottom, from a capture with its escapes: each
 // one's name, such as "fx 2" or a subagent's own, and whether it is the
 // selected row, which the list draws bold and the others dim.
-function agentRows(paneEscapes: string): Array<{ name: string; selected: boolean }> {
-  const rows: Array<{ name: string; selected: boolean }> = [];
-  for (const line of paneEscapes.split("\n")) {
-    const plain = line.replace(/\x1b\[[0-9;]*m/g, "");
-    const row = /^ {2}(?:(fx \d+|main)|(?:[\u2502 ] )?[\u251c\u2514] (\S+)) {2,}\S/.exec(plain);
-    if (row) rows.push({ name: (row[1] ?? row[2])!, selected: line.includes("\x1b[1m") });
-  }
-  return rows;
-}
+const agentRows = activityAgentRows;
 
 // Waits until the agent list draws `name`'s row selected, then returns the
 // pane as text.
@@ -66,15 +59,21 @@ async function waitForSelected(session: TmuxSession, name: string, ms = 10_000):
   }
 }
 
-// Directions follow the list's order: the instances as they started, each
-// followed by its own subagents. A number selects that fx instance.
+// Arrow counts below use only agent rows. All also includes each agent's
+// running shells and monitors, which can appear or end while switching.
+async function openAgentsTab(session: TmuxSession) {
+  await session.sendKeys("C-x");
+  await session.waitForText(LIST_HINT, 10_000);
+  await session.sendKeys("Tab");
+  await session.waitForText("[Agents]", 10_000);
+}
+
 // Opens the agent list and selects `name`, an instance's or a subagent's row.
 // A subagent's row appears once its parent has started it, which can be a
 // moment after the parent's turn shows it did.
 async function showNamedAgent(session: TmuxSession, name: string) {
   const deadline = Date.now() + 30_000;
-  await session.sendKeys("C-x");
-  await session.waitForText(LIST_HINT, 10_000);
+  await openAgentsTab(session);
   // The list redraws as agents come, so its pane is the signal that a row a
   // parent started a moment ago is drawn.
   await session.waitForPane(
@@ -88,7 +87,7 @@ async function showNamedAgent(session: TmuxSession, name: string) {
   if (from < 0 || to < 0) throw new Error(`no ${name} row in the agent list:\n${pane}`);
   for (let step = 0; step < Math.abs(to - from); step += 1) await session.sendKeys(to > from ? "Down" : "Up");
   await session.sendKeys("Enter");
-  await session.waitForPane((value) => !value.includes(LIST_HINT), 10_000);
+  await session.waitForPane((value) => !value.includes(LIST_HINT) && !value.includes("[Agents]"), 10_000);
 }
 
 // Opens the agent list and selects the row `name` that follows `anchor`, for a
@@ -98,8 +97,7 @@ async function showAgentAfter(session: TmuxSession, anchor: string, name: string
     const under = rows.findIndex((row) => row.name === anchor);
     return under < 0 ? -1 : rows.findIndex((row, index) => index > under && row.name === name);
   };
-  await session.sendKeys("C-x");
-  await session.waitForText(LIST_HINT, 10_000);
+  await openAgentsTab(session);
   // As in showNamedAgent, the row of a subagent the parent started a moment
   // ago is drawn when the list redraws.
   await waitShows(session, `${name}'s row after ${anchor}`, (pane) => rowAfter(agentRows(pane)) >= 0);
@@ -109,7 +107,7 @@ async function showAgentAfter(session: TmuxSession, anchor: string, name: string
   if (to < 0) throw new Error(`no ${name} row after ${anchor}`);
   for (let step = 0; step < Math.abs(to - from); step += 1) await session.sendKeys(to > from ? "Down" : "Up");
   await session.sendKeys("Enter");
-  await session.waitForPane((value) => !value.includes(LIST_HINT), 10_000);
+  await session.waitForPane((value) => !value.includes(LIST_HINT) && !value.includes("[Agents]"), 10_000);
 }
 
 // The parent's row for its message to subagent `name` once the message is
@@ -130,8 +128,7 @@ async function typeChildTask(session: TmuxSession, agent: string, ready: string,
 }
 
 async function switchAgent(session: TmuxSession, target: "next" | "previous" | number) {
-  await session.sendKeys("C-x");
-  await session.waitForText(LIST_HINT, 10_000);
+  await openAgentsTab(session);
   const pane = await session.capturePaneEscapes();
   const rows = agentRows(pane);
   const from = rows.findIndex((row) => row.selected);
@@ -142,7 +139,7 @@ async function switchAgent(session: TmuxSession, target: "next" | "previous" | n
   if (to < 0) throw new Error(`no fx ${target} row in:\n${pane}`);
   for (let step = 0; step < Math.abs(to - from); step += 1) await session.sendKeys(to > from ? "Down" : "Up");
   await session.sendKeys("Enter");
-  await session.waitForPane((value) => !value.includes(LIST_HINT), 10_000);
+  await session.waitForPane((value) => !value.includes(LIST_HINT) && !value.includes("[Agents]"), 10_000);
 }
 
 function text(id: string, delta: string): Response {
@@ -968,7 +965,7 @@ describe.skipIf(!tmuxAvailable())("[dev-experiment:monitor] monitors and host in
           const record = join(home, ".fx", "monitors", `${closedId}.json`);
           expect(existsSync(record)).toBe(true);
           const savedRecord = JSON.parse(readFileSync(record, "utf8"));
-          expect(savedRecord.monitors[0].id).toBe("mon-1");
+          expect(savedRecord.monitors[0].id).toBe("monitor-1");
           expect(savedRecord.monitors[0].label).toBe("sleeper");
           if (!(await waitForCondition(() => !processAlive(pid), 15_000, 50))) {
             throw new Error(`monitor process ${pid} still running after /close`);
@@ -990,7 +987,7 @@ describe.skipIf(!tmuxAvailable())("[dev-experiment:monitor] monitors and host in
           await session.waitForPane((pane) => pane.includes("1 monitor"), 15_000);
           const kept = JSON.parse(readFileSync(join(home, ".fx", "monitors", `${closedId}.json`), "utf8"));
           expect(kept.schema_version).toBe(2);
-          expect(kept.monitors.map((m: { id: string; label: string }) => [m.id, m.label])).toEqual([["mon-1", "sleeper"]]);
+          expect(kept.monitors.map((m: { id: string; label: string }) => [m.id, m.label])).toEqual([["monitor-1", "sleeper"]]);
         });
         expect(resumeBodies).toHaveLength(0);
         if (!(await waitForCondition(() => !processAlive(restartedPid), 15_000, 50))) {
@@ -1006,7 +1003,7 @@ describe.skipIf(!tmuxAvailable())("[dev-experiment:monitor] monitors and host in
   );
 
   test(
-    "two instances start independent mon-1 monitors, isolate events, track footer counts per screen, and keep running across switches",
+    "two instances start independent monitor-1 monitors, isolate events, track footer counts per screen, and keep running across switches",
     async () => {
       const cmd1 = "echo $$ > pid1.txt; while [ ! -e go1 ]; do sleep 0.05; done; printf 'INST1_FIRED_%s\\n' NOW; sleep 600";
       const cmd2 = "echo $$ > pid2.txt; while [ ! -e go2 ]; do sleep 0.05; done; printf 'INST2_FIRED_%s\\n' NOW; sleep 600";
@@ -1030,7 +1027,7 @@ describe.skipIf(!tmuxAvailable())("[dev-experiment:monitor] monitors and host in
         settings: { experimental: { monitor: true } },
         env: { FX_PERMISSION_MODE: "full-access" },
       }, async ({ workspace, session }) => {
-        // Instance 1 starts mon-1 and shows 1 monitor in its footer.
+        // Instance 1 starts monitor-1 and shows 1 monitor in its footer.
         await session.sendText("START_INST_1");
         await session.waitForReplyAndTurnEnd("INST1_MONITOR_READY", 30_000);
         const pid1 = await pidWrittenTo(join(workspace, "pid1.txt"));
@@ -1041,7 +1038,7 @@ describe.skipIf(!tmuxAvailable())("[dev-experiment:monitor] monitors and host in
         await session.waitForPane((pane) => pane.includes("fx 2/2") && !pane.includes("1 monitor"), 15_000);
         expect(processAlive(pid1)).toBe(true);
 
-        // Instance 2 starts its own mon-1 and shows 1 monitor in its footer.
+        // Instance 2 starts its own monitor-1 and shows 1 monitor in its footer.
         await session.sendText("START_INST_2");
         await session.waitForReplyAndTurnEnd("INST2_MONITOR_READY", 30_000);
         const pid2 = await pidWrittenTo(join(workspace, "pid2.txt"));
@@ -1061,9 +1058,9 @@ describe.skipIf(!tmuxAvailable())("[dev-experiment:monitor] monitors and host in
 
       const inst1Reqs = bodies.filter((b) => b.includes("START_INST_1"));
       const inst2Reqs = bodies.filter((b) => b.includes("START_INST_2"));
-      expect(inst1Reqs.some((b) => b.includes("mon-1") && b.includes("INST1_FIRED_NOW"))).toBe(true);
+      expect(inst1Reqs.some((b) => b.includes("monitor-1") && b.includes("INST1_FIRED_NOW"))).toBe(true);
       expect(inst1Reqs.some((b) => b.includes("INST2_FIRED_NOW"))).toBe(false);
-      expect(inst2Reqs.some((b) => b.includes("mon-1") && b.includes("INST2_FIRED_NOW"))).toBe(true);
+      expect(inst2Reqs.some((b) => b.includes("monitor-1") && b.includes("INST2_FIRED_NOW"))).toBe(true);
       expect(inst2Reqs.some((b) => b.includes("INST1_FIRED_NOW"))).toBe(false);
     },
     120_000,
@@ -1119,7 +1116,7 @@ describe.skipIf(!tmuxAvailable())("[dev-experiment:monitor] monitors and host in
           const record2 = join(home, ".fx", "monitors", `${secondId}.json`);
           expect(existsSync(record2)).toBe(true);
           const saved2 = JSON.parse(readFileSync(record2, "utf8"));
-          expect(saved2.monitors[0].id).toBe("mon-1");
+          expect(saved2.monitors[0].id).toBe("monitor-1");
           expect(saved2.monitors[0].label).toBe("second-job");
         });
 
@@ -1139,10 +1136,10 @@ describe.skipIf(!tmuxAvailable())("[dev-experiment:monitor] monitors and host in
             restartedPid = await pidWrittenTo(marker, { stale: previous });
             expect(processAlive(restartedPid)).toBe(true);
             await session.sendText("/monitor");
-            const pane = await session.waitForPane(p => p.includes("Monitors 1") && p.includes("second-job"), 15_000);
-            const rows = pane.slice(pane.lastIndexOf("Monitors 1"));
-            expect(rows).toContain("mon-1");
-            expect(rows).toContain("second-job");
+            const pane = await session.waitForPane((p) => p.includes("Activities 1") && p.includes("[Monitors]") && p.includes("running"), 15_000);
+            expect(pane).toContain("─ monitor-1 ─");
+            const rows = pane.slice(pane.lastIndexOf("Activities 1"));
+            expect(rows).toMatch(/^  second-job {2,}monitor {2,}echo \$\$ > c2-pid\.txt; sleep 600 {2,}running {2,}\d+s$/m);
             expect(rows).not.toContain("first-job");
             expect(rows).not.toContain("paused");
             expect(pane).not.toContain("Would you like");
@@ -1189,7 +1186,7 @@ describe.skipIf(!tmuxAvailable())("[dev-experiment:monitor] monitors and host in
         writeFileSync(join(workspace, "go-after"), "1");
         await session.waitForText("SECOND_GOT_AFTER_CLOSE", 30_000);
       });
-      expect(bodies.some((b) => b.includes("mon-1") && b.includes("AFTER_CLOSE_FIRED"))).toBe(true);
+      expect(bodies.some((b) => b.includes("monitor-1") && b.includes("AFTER_CLOSE_FIRED"))).toBe(true);
     },
     120_000,
   );
@@ -1276,12 +1273,14 @@ describe.skipIf(!tmuxAvailable())("[dev-experiment:monitor] monitors and host in
             const pid = await pidWrittenTo(join(workspace, `cb${number}-pid.txt`), { stale: number === 1 ? pid1 : pid2 });
             expect(processAlive(pid)).toBe(true);
             restarted.push(pid);
-            await session.sendText("/monitor");
-            const pane = await session.waitForPane(p => p.includes("Monitors 1") && p.includes(`crash-${number}`), 15_000);
-            const rows = pane.slice(pane.lastIndexOf("Monitors 1"));
-            expect(rows).toContain("mon-1");
-            expect(rows).toContain(`crash-${number}`);
-            expect(rows).not.toContain(`crash-${3 - number}`);
+            await session.sendText(number === 1 ? "/monitor" : "/monitor list");
+            const pane = await session.waitForPane((p) => p.includes("Activities 2") && p.includes("[Monitors]") && p.includes("running"), 15_000);
+            expect(pane).toContain("─ monitor-1 ─");
+            const rows = pane.slice(pane.lastIndexOf("Activities 2"));
+            // IDs are local to an owner. Each label must stay paired with its own command.
+            for (const owner of [1, 2]) {
+              expect(rows).toMatch(new RegExp(`^  crash-${owner} {2,}monitor {2,}echo \\$\\$ > cb${owner}-pid\\.txt; sleep 600 {2,}running {2,}\\d+s$`, "m"));
+            }
             expect(rows).not.toContain("paused");
             await session.sendKeys("Escape");
             await session.waitForComposer(15_000);
@@ -2355,7 +2354,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
         writeProfile(home, "reviewer", { description: "Reviews code for bugs", model: "anthropic/claude-opus-4-7", effort: "high", tools: ["*"] });
         writeProfile(home, "installer", { description: "Installs skills", tools: ["install_skill"] });
         await session.sendLiteral("/launch ");
-        // Each row shows the model and effort the instance would start with, as the agent list does, not its
+        // Each row shows the model and effort the instance would start with, not its
         // description. FX_MODEL wins over the profile's model, as it does at launch; the effort stays the profile's.
         const listed = await session.waitForPane((pane) => /reviewer\s+gpt-5\s+high/.test(pane), 15_000);
         expect(listed).not.toContain("Reviews code for bugs");
@@ -2366,11 +2365,10 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
         await session.waitForPane((pane) => /reviewer\s+gpt-5\s+high/.test(pane) && !/^\s*main\b/m.test(pane), 10_000);
         await session.sendKeys("Enter");
         await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
-        // The agent list names each instance's profile, and opens on the
-        // launched one, which is on screen.
+        // The launched instance is selected, without a profile or model lane.
         await session.sendKeys("C-x");
         const list = await session.waitForText(LIST_HINT, 10_000);
-        expect(list).toMatch(/^ {2}fx 2 {2,}.* {2,}reviewer(?: {2,}|$)/m);
+        expect(list).toMatch(/^ {2}fx 2 {2,}agent {2,}new session {2,}idle *$/m);
         expect(agentRows(await session.capturePaneEscapes()).find((row) => row.selected)?.name).toBe("fx 2");
       });
     },
@@ -2392,7 +2390,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
         await waitForSelected(session, "fx 2");
         expect(await waitForAnswers(session, [])).toContain("delete close");
         await session.sendKeys("BSpace");
-        await session.waitForText("press delete again to close this instance", 10_000);
+        await session.waitForText("press delete again to close this session", 10_000);
         await session.sendKeys("BSpace");
         // fx 2 closes, and the row above it, the first, comes back on screen.
         // The list stays open on it, and Delete no longer offers to close it:
@@ -2424,7 +2422,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
         await session.sendKeys("C-x");
         await session.waitForText("delete close", 10_000);
         await session.sendKeys("BSpace");
-        await session.waitForText("press delete again to close this instance", 10_000);
+        await session.waitForText("press delete again to close this session", 10_000);
         await session.sendKeys("BSpace");
         const closed = await session.waitForPane((pane) => shownAnswers(pane).length === 0 && pane.includes("esc back"), 15_000);
         expect(closed).not.toContain("delete close");
@@ -4931,10 +4929,10 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         await session.sendKeys("C-x");
         const list = await session.waitForPane((pane) => instanceRow(3).test(pane), 15_000);
         expect(list).not.toContain("Step limit");
-        expect(list).toContain("Agents 3");
+        expect(list).toContain("Activities 3  [All]  Agents  Shells");
         expect(list).toMatch(instanceRow(1));
-        expect(list).toMatch(/^ {2}fx 2 {2,}new session {2,}idle {2,}\S+\s*$/m);
-        expect(list).toMatch(/^ {2}fx 3 {2,}new session {2,}idle {2,}\S+\s*$/m);
+        expect(list).toMatch(/^ {2}fx 2 {2,}agent {2,}new session {2,}idle *$/m);
+        expect(list).toMatch(/^ {2}fx 3 {2,}agent {2,}new session {2,}idle *$/m);
         expect(list).toContain(LIST_HINT);
         // The list opens on the agent on screen.
         expect(agentRows(await session.capturePaneEscapes())).toEqual([
@@ -5109,7 +5107,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         await session.sendKeys("C-x");
         await waitForSelected(session, "fx 1");
         await session.sendLiteral("f 3");
-        await session.waitForPane((pane) => pane.includes("Agents 0") && composerContains(pane, "f 3"), 10_000);
+        await session.waitForPane((pane) => pane.includes("Activities 0") && composerContains(pane, "f 3"), 10_000);
 
         // Left twice puts the cursor after the f, and an x there makes "fx 3",
         // whose one match the list shows at once. The cursor stays after the
@@ -5117,7 +5115,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         await session.sendKeys("Left");
         await session.sendKeys("Left");
         await session.sendLiteral("x");
-        await session.waitForPane((pane) => pane.includes("Agents 1") && composerContains(pane, "fx 3") && shownAnswers(pane).length === 0, 10_000);
+        await session.waitForPane((pane) => pane.includes("Activities 1") && composerContains(pane, "fx 3") && shownAnswers(pane).length === 0, 10_000);
         await session.sendLiteral("Z");
         const typed = await session.waitForPane((pane) => composerContains(pane, "fxZ 3") || composerContains(pane, "fx 3Z"), 10_000);
         expect(composerContains(typed, "fxZ 3")).toBe(true);
@@ -5185,7 +5183,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
           await session.sendKeys("Down");
           await waitForSelected(session, "fx 2");
           await session.sendKeys("BSpace");
-          await session.waitForText("press delete again to close this instance", 10_000);
+          await session.waitForText("press delete again to close this session", 10_000);
           await session.sendKeys("BSpace");
           await session.waitForPane((pane) => !instanceRow(2).test(pane) && pane.includes(LIST_HINT), 15_000);
           await session.sendKeys("Escape");
@@ -5234,7 +5232,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         await session.sendKeys("Down");
         await waitForSelected(session, "fx 4");
         await session.sendKeys("BSpace");
-        await session.waitForText("press delete again to close this instance", 10_000);
+        await session.waitForText("press delete again to close this session", 10_000);
         await session.sendKeys("BSpace");
         await session.waitForPane((pane) => !instanceRow(4).test(pane) && pane.includes(LIST_HINT), 15_000);
         await waitForSelected(session, "fx 3");
@@ -5242,7 +5240,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
 
         // Closing fx 3 then shows fx 2.
         await session.sendKeys("BSpace");
-        await session.waitForText("press delete again to close this instance", 10_000);
+        await session.waitForText("press delete again to close this session", 10_000);
         await session.sendKeys("BSpace");
         await session.waitForPane((pane) => !instanceRow(3).test(pane) && pane.includes(LIST_HINT), 15_000);
         await waitForSelected(session, "fx 2");
@@ -5331,9 +5329,9 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         await session.waitForPane((pane) => pane.includes("helper \u00b7 "), 15_000);
         await session.sendKeys("C-x");
         const list = await session.waitForPane((pane) => subagentRow("helper").test(pane) && pane.includes(LIST_HINT), 15_000);
-        expect(list).toContain("Agents 3");
+        expect(list).toContain("Activities 3");
         // The helper's branch ends at it: fx 1 has no other subagent.
-        expect(list).toMatch(/^ {2}\u2514 helper {2,}/m);
+        expect(list).toMatch(/^ {2}\u2514 helper {2,}agent {2,}/m);
         expect(agentRows(await session.capturePaneEscapes())).toEqual([
           { name: "fx 1", selected: false },
           { name: "helper", selected: true },
@@ -5364,7 +5362,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         await session.waitForPane((pane) => pane.includes("fx 2 finished · fx 1/2 \u2193"), 15_000);
         await session.sendText("/agents");
         const list = await session.waitForPane((pane) => instanceRow(2).test(pane), 15_000);
-        expect(list).toMatch(/^ {2}fx 2 {2,}.* {2,}finished {2,}\S+\s*$/m);
+        expect(list).toMatch(/^ {2}fx 2 {2,}agent {2,}.* {2,}finished *$/m);
         await session.sendKeys("Escape");
         // Showing it clears the note.
         await switchAgent(session, "next");
@@ -5396,7 +5394,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         await session.waitForPane((pane) => pane.includes("fx 1/2") && pane.includes("fx 2 needs you · fx 1/2 \u2193"), 15_000);
         await session.sendText("/agents");
         const list = await session.waitForPane((pane) => instanceRow(2).test(pane), 15_000);
-        expect(list).toMatch(/^ {2}fx 2 {2,}.* {2,}needs you {2,}\S+\s*$/m);
+        expect(list).toMatch(/^ {2}fx 2 {2,}agent {2,}.* {2,}needs you(?: {2,}\d+(?:h\d+m\d+s|m\d+s|s))? *$/m);
         await session.sendKeys("Escape");
         // Esc on its own screen ends the request, and the note goes.
         await switchAgent(session, "next");
