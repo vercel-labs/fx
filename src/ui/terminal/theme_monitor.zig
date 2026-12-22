@@ -121,12 +121,9 @@ const FencedProbe = struct {
     saw_scheme_echo_drop: bool = false,
     had_held_scheme: bool = false,
     saw_paste_during_probe: bool = false,
-    /// True when a `DA1` arrived after an `OSC 11` sample while the monotonic
-    /// ledger lagged behind `da1_target`, so timeout settles the sample instead
-    /// of dropping it when an earlier `DA1` was permanently lost.
-    saw_unmatched_da1: bool = false,
     /// Monotonic `da1_sent` target stamped by `noteDa1Sent` once this probe's
-    /// `DA1` write succeeds; earlier stale `DA1` replies do not close it.
+    /// `DA1` write succeeds; earlier stale `DA1` replies do not mark capabilities
+    /// `.unsupported` or close an unanswered probe early.
     da1_target: ?u64 = null,
     background: ?ThemeUpdate = null,
 };
@@ -134,8 +131,6 @@ const FencedProbe = struct {
 const DrainFence = struct {
     deadline_ms: i64,
     saw_paste_during_probe: bool = false,
-    saw_unmatched_da1: bool = false,
-    da1_target: ?u64 = null,
 };
 
 const ProbeState = union(enum) {
@@ -712,10 +707,7 @@ pub const Monitor = struct {
             .awaiting_fence => |*p| if (p.da1_target == null) {
                 p.da1_target = self.da1_sent;
             },
-            .awaiting_drain_fence => |*d| if (d.da1_target == null) {
-                d.da1_target = self.da1_sent;
-            },
-            .idle, .background_ready, .awaiting_report => {},
+            .idle, .awaiting_drain_fence, .background_ready, .awaiting_report => {},
         }
     }
 
@@ -1120,19 +1112,9 @@ pub const Monitor = struct {
                 .awaiting_fence => |p| {
                     if (p.expects_osc11) self.last_check_end_ms = now_ms;
                     if (p.saw_paste_during_probe) self.noteDa1WriteUncertain();
-                    if (!p.from_launch_probe and p.saw_unmatched_da1) {
-                        if (p.background) |update| {
-                            self.settleBackgroundSample(update);
-                            return;
-                        }
-                    }
                 },
-                .awaiting_drain_fence => |d| {
-                    if (d.saw_paste_during_probe) self.noteDa1WriteUncertain();
-                    if (d.saw_unmatched_da1) {
-                        self.probe = .background_ready;
-                        return;
-                    }
+                .awaiting_drain_fence => |d| if (d.saw_paste_during_probe) {
+                    self.noteDa1WriteUncertain();
                 },
                 else => {},
             }
@@ -1313,37 +1295,41 @@ pub const Monitor = struct {
 
     fn finishResponseFence(self: *Monitor, now_ms: i64) void {
         switch (self.probe) {
-            .awaiting_drain_fence => |*d| {
-                if (self.fenceMatchesLedger(d.da1_target) or self.da1_ledger_unknown) {
-                    self.probe = .background_ready;
-                } else {
-                    d.saw_unmatched_da1 = true;
-                }
+            .awaiting_drain_fence => {
+                // Advance drain fences on any DA1 so a single lost earlier DA1
+                // never stalls future 997 flips for a full query timeout.
+                self.probe = .background_ready;
             },
-            .awaiting_fence => |*p_ptr| {
-                const p = p_ptr.*;
+            .awaiting_fence => |p| {
                 if (!self.fenceMatchesLedger(p.da1_target)) {
-                    // Never mark capabilities `.unsupported` or close a bare-DA1
-                    // probe while the ledger lags or is unknown, but preserve
-                    // liveness for answered probes so a lost/uncertain DA1 cannot
-                    // permanently halt `OSC 11` updates.
-                    if (p.expects_osc11 and p.from_launch_probe and p.background_answered) {
-                        self.last_check_end_ms = now_ms;
-                        self.probe = .idle;
-                        if (self.pending.probe == .none and !self.pending.read_owed_after_hold) {
-                            self.unanswered_light = null;
-                        }
-                        return;
-                    }
+                    // Never mark capabilities `.unsupported` or close an
+                    // unanswered probe while the ledger lags or is unknown, but
+                    // settle/close immediately once the probe already has its
+                    // answer so a single lost earlier DA1 never turns a 15 ms
+                    // flip into a 2 s timeout.
                     if (p.expects_osc11) {
-                        if (p.background) |update| {
-                            if (self.da1_ledger_unknown) {
-                                self.last_check_end_ms = now_ms;
-                                self.settleBackgroundSample(update);
-                            } else {
-                                p_ptr.saw_unmatched_da1 = true;
+                        if (p.from_launch_probe and p.background_answered) {
+                            self.last_check_end_ms = now_ms;
+                            self.probe = .idle;
+                            if (self.pending.probe == .none and !self.pending.read_owed_after_hold) {
+                                self.unanswered_light = null;
                             }
+                        } else if (p.background) |update| {
+                            self.last_check_end_ms = now_ms;
+                            self.settleBackgroundSample(update);
+                        } else if (self.osc11_support == .unsupported and !p.from_launch_probe) {
+                            self.last_check_end_ms = now_ms;
+                            self.settleNotificationFallback();
                         }
+                    } else if (!p.expects_scheme or self.scheme_reports == .supported) {
+                        self.probe = .idle;
+                        if (!self.own_background and
+                            (self.osc11_support != .unsupported or self.pending.probe.allowsWhenOsc11Unsupported()) and
+                            (self.pending.probe != .none or self.pending.read_owed_after_hold))
+                        {
+                            return;
+                        }
+                        self.settleNotificationFallback();
                     }
                     return;
                 }
@@ -3909,17 +3895,20 @@ test "no-DA1 periodic rearm without fallback, tmux own-bg rearm, and manual refr
     for ("\x1b]11;rgb:ffff/ffff/ffff\x07" ++ response_fence) |b| _ = m3.feed(b, 14);
     try std.testing.expect(m3.takeSettledUpdate().?.light);
 
-    // Permanent DA1 lag settles an answered probe at timeout once an unmatched DA1 was seen.
+    // Permanent DA1 lag settles an answered probe (and drain fence) immediately
+    // on DA1 instead of stalling 1,000 ms per phase.
     var m4 = Monitor{};
     m4.start();
     m4.configure(.{ .fallback_allowed = true });
     m4.osc11_support = .supported;
+    m4.scheme_reports = .supported;
     m4.noteDa1Sent(); // Permanently lost earlier DA1 #1.
-    m4.requestManualRefresh();
-    try std.testing.expectEqual(WireProbe.background, m4.plan(50, .{}).probe);
-    m4.noteDa1Sent(); // DA1 #2 (target = 2).
-    for ("\x1b]11;rgb:0000/0000/0000\x07" ++ response_fence) |b| _ = m4.feed(b, 55);
-    try std.testing.expectEqual(@as(?ThemeUpdate, null), m4.takeSettledUpdate());
-    m4.poll(50 + background_response_timeout_ms);
-    try std.testing.expect(!m4.takeSettledUpdate().?.light);
+    for (light_response) |b| _ = m4.feed(b, 50);
+    try std.testing.expectEqual(WireProbe.fence, m4.plan(51, .{}).probe);
+    m4.noteDa1Sent();
+    for (response_fence) |b| _ = m4.feed(b, 52);
+    try std.testing.expectEqual(WireProbe.background, m4.plan(53, .{}).probe);
+    m4.noteDa1Sent();
+    for ("\x1b]11;rgb:ffff/ffff/ffff\x07" ++ response_fence) |b| _ = m4.feed(b, 55);
+    try std.testing.expect(m4.takeSettledUpdate().?.light);
 }
