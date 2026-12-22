@@ -1483,10 +1483,19 @@ pub fn Runtime(comptime App: type) type {
             } else if (app.terminal.alternate_screen_owner != .none) {
                 return;
             } else if (app.shell.terminal_reset_pending or
-                (!app.shell.flow_unwritten and !app.shell.historyCatchupPending()))
+                (!app.shell.flow_unwritten and
+                    !app.shell.historyCatchupPending() and
+                    app.shell.tail_block_previews.pausedBlock() == null))
             {
                 return;
             }
+
+            // Process exit ends all live streaming; freeze any already-shown
+            // provisional tail and release finality-held rows into scrollback
+            // before handing the terminal back (UI-7.1, R1.8).
+            app.shell.freezeAssistantTail(app.alloc, "exit") catch {};
+            app.shell.notebook.transcript_release.policy = .append_only;
+            app.shell.notebook.transcript_release.assistant_tail_writable = false;
 
             app.shell.render_requests.input_awaits_frame = false;
             if (!app.shell.render_requests.hasPending()) {
@@ -1923,9 +1932,10 @@ pub fn Runtime(comptime App: type) type {
             // Frame-fresh producer fact for the finality floor: the trailing
             // assistant entry stays non-final while the stream is open or
             // the pacer still holds undelivered output.
+            const exiting = if (comptime @hasField(App, "should_exit")) app.should_exit else false;
             set_transcript_assistant_tail_writable(
                 &app.shell,
-                agent.stream.active or app.pacer.hasPending(),
+                !exiting and (agent.stream.active or app.pacer.hasPending()),
             );
             // A terminal reset clears the screen and replays the transcript,
             // so the entries the transcript window kept only because a row of
@@ -11406,4 +11416,138 @@ test "the waiting row runs on a switch's clock only while no prompt waits, so th
     app.main_agent.stream.active = false;
     app.auth.started_ms = null;
     try std.testing.expectEqual(@as(?turn_clock.Marks, null), R.waitingRowClock(&app, &app.main_agent));
+}
+
+test "tiny terminal scrollback: flushOwedTranscriptForExit freezes provisional tail and flushes held rows on 30x8" {
+    const alloc = std.testing.allocator;
+    const assistant_presentation = @import("../agent/assistant_presentation.zig");
+    const ExitFlushApp = struct {
+        alloc: std.mem.Allocator,
+        should_exit: bool = false,
+        stream_active: bool = true,
+        terminal: shell_runtime.TerminalState = .{},
+        shell: transcript_runtime.TranscriptRuntime = .{},
+        metrics: types.Metrics = .{},
+        flushes: usize = 0,
+
+        fn flushFrame(self: *@This()) !void {
+            self.flushes += 1;
+            const area = render_engine.frame_layout.FrameRect{ .top = 1, .bottom = self.shell.layout.content_bottom };
+            var source = try self.shell.prepareTranscriptSource(self.alloc, null);
+            defer source.deinit(self.alloc);
+            var prepared = try self.shell.prepareTranscriptSurfacePaintFromSourceForArea(
+                self.alloc,
+                &self.metrics,
+                &source,
+                area,
+            );
+            defer prepared.deinit(self.alloc);
+            const facts = try self.shell.prepareTranscriptScrollFactsForFrame(self.alloc, &prepared, false, false);
+            const footer_top = self.shell.layout.content_bottom + 1;
+            var plan = render_engine.paint_plan.PaintPlan{
+                .layout = self.shell.layout,
+                .viewport = prepared.selection,
+                .footer = .{
+                    .top = footer_top,
+                    .top_divider = footer_top,
+                    .banner = footer_top,
+                    .banner_active = false,
+                    .input_base = @min(footer_top + 1, self.shell.layout.rows),
+                    .picker_divider = @min(footer_top + 2, self.shell.layout.rows),
+                    .picker_start = self.shell.layout.rows,
+                    .bottom_divider = @min(footer_top + 2, self.shell.layout.rows),
+                    .hint = self.shell.layout.rows,
+                    .total_rows = self.shell.layout.rows - footer_top + 1,
+                },
+                .activity = .none,
+                .preserved_band = render_engine.paint_plan.FrameBand.empty(.preserved_shell),
+                .transcript_band = .{
+                    .top = self.shell.owned_top_row,
+                    .bottom = self.shell.layout.content_bottom,
+                    .owner = .transcript,
+                },
+                .activity_band = render_engine.paint_plan.FrameBand.empty(.activity),
+                .footer_band = .{
+                    .top = footer_top,
+                    .bottom = self.shell.layout.rows,
+                    .owner = .footer,
+                },
+                .invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
+                .footer_clean_allowed = true,
+                .synchronized_update = true,
+                .cursor_target = .{ .row = prepared.selection.bottom_row, .col = 1, .visible = true },
+                .bottom_reserved_rows = 0,
+                .preserve_scrollback = true,
+            };
+            const target_layout = render_engine.frame_layout.CommittedLayoutSnapshot.fromPaintPlan(plan);
+            const scroll_plan = render_engine.frame_scroll_plan.merge(
+                self.shell.layout.rows,
+                self.shell.owned_top_row,
+                0,
+                facts.planned_rows,
+            );
+            var transition = try self.shell.finalizeTranscriptTransitionForFrame(
+                self.alloc,
+                &source,
+                &prepared,
+                target_layout,
+                &plan,
+                scroll_plan,
+                false,
+                false,
+            );
+            defer transition.deinit(self.alloc);
+            self.shell.consumeTranscriptTransition(self.alloc, &transition, .{
+                .bytes_written = 1,
+                .changed_cells = 1,
+                .full_repaint = true,
+                .terminal_scroll_rows_committed = scroll_plan.terminal_scroll_rows,
+                .document_append_committed = !transition.document_append.isEmpty(),
+                .committed_cursor_row = transition.cursor_row,
+                .committed_cursor_col = transition.cursor_col,
+                .shadow_state = .committed,
+                .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
+            });
+            self.shell.transcript_band_dirty = false;
+            self.shell.render_requests = .{};
+        }
+    };
+
+    var app = ExitFlushApp{ .alloc = alloc };
+    defer app.shell.deinit(alloc);
+    app.shell.layout = .{
+        .rows = 8,
+        .cols = 30,
+        .content_bottom = 2,
+        .divider_top_row = 3,
+        .input_row = 6,
+        .divider_bottom_row = 7,
+        .hint_row = 8,
+    };
+    app.shell.owned_top_row = 1;
+    app.shell.has_committed_frame = true;
+
+    _ = try app.shell.streamAssistantChunk(alloc, &app.metrics, "STREAM-LINE-A first\nSTREAM-LINE-B second\n");
+    try app.flushFrame();
+
+    const tail_events = try alloc.alloc(assistant_presentation.Event, 1);
+    tail_events[0] = .{ .text = try alloc.dupe(u8, "STREAM-PARTIAL-MID one two three four five six seven eight nine ten WRAPTAIL") };
+    const staged_id = app.shell.stageAssistantTail(alloc, tail_events);
+    app.shell.applyStagedAssistantTail(alloc, staged_id);
+
+    // Frame 2: provisional assistant_tail grows taller than the 2-row viewport on 30x8,
+    // leaving held rows above the viewport (`history_visual_offset < visual_offset`).
+    try app.flushFrame();
+    const before = app.shell.transcriptCommitDiagnostic();
+    try std.testing.expect(before.visual_offset > before.history_visual_offset);
+    try std.testing.expect(app.shell.historyCatchupPending());
+
+    // Process exit mid-stream must freeze the provisional tail and flush every held row into scrollback.
+    app.should_exit = true;
+    Runtime(ExitFlushApp).flushOwedTranscriptForExit(&app, ExitFlushApp.flushFrame);
+
+    const after = app.shell.transcriptCommitDiagnostic();
+    try std.testing.expectEqual(@as(usize, 0), app.shell.assistant_tail.items.len);
+    try std.testing.expectEqual(after.visual_offset, after.history_visual_offset);
+    try std.testing.expect(!app.shell.historyCatchupPending());
 }

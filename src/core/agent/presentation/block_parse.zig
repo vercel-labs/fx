@@ -121,6 +121,30 @@ pub fn isSetextCandidate(line: []const u8) bool {
         parseSetextUnderline(line) == null;
 }
 
+/// Whether `prefix` of the next open line could still become a setext heading
+/// underline (`===` / `---`) or a definition marker (`: ...`) that depends on
+/// `pending_top_level_line`. Once false, the completed pending line can commit
+/// immediately instead of staying held behind the open line's provisional tail.
+pub fn couldWaitOnPendingTopLevelLine(prefix: []const u8) bool {
+    if (prefix.len == 0) return true;
+    if (prefix[0] == ':') return true;
+    var level: ?usize = null;
+    for (prefix) |byte| {
+        if (byte == ' ' or byte == '\t' or byte == '\r') continue;
+        const next_level: usize = switch (byte) {
+            '=' => 1,
+            '-' => 2,
+            else => return false,
+        };
+        if (level) |existing| {
+            if (existing != next_level) return false;
+        } else {
+            level = next_level;
+        }
+    }
+    return true;
+}
+
 pub fn definitionMarkerBody(line: []const u8) ?[]const u8 {
     if (line.len < 2 or line[0] != ':') return null;
     var body_start: usize = 1;

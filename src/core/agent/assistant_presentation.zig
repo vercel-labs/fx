@@ -733,6 +733,13 @@ pub const MarkdownProcessor = struct {
                 self.line_buf.clearRetainingCapacity();
             } else {
                 try self.line_buf.append(alloc, byte);
+                if (completions.thematic_rule != null and
+                    self.pending_top_level_line.items.len > 0 and
+                    !bp.couldWaitOnPendingTopLevelLine(self.line_buf.items))
+                {
+                    self.active_definition = false;
+                    try self.flushPendingTopLevelLine(alloc, out);
+                }
             }
         }
     }
@@ -6550,10 +6557,17 @@ test "an open marker-only line never previews as a rule" {
         var tail: std.ArrayList(Event) = .empty;
         defer deinitEvents(alloc, &tail);
         _ = try processor.renderProvisional(alloc, &tail);
+        for (committed.items) |event| {
+            if (std.meta.activeTag(event) == .thematic_rule) return error.RulePreviewed;
+        }
         for (tail.items) |event| {
             if (std.meta.activeTag(event) == .thematic_rule) return error.RulePreviewed;
         }
-        const shown = try displayOf(alloc, tail.items);
+        const shown_committed = try displayOf(alloc, committed.items);
+        defer alloc.free(shown_committed);
+        const shown_tail = try displayOf(alloc, tail.items);
+        defer alloc.free(shown_tail);
+        const shown = try std.mem.concat(alloc, u8, &.{ shown_committed, shown_tail });
         defer alloc.free(shown);
         try std.testing.expectEqualStrings("w1\n", shown);
     }
@@ -6599,10 +6613,17 @@ test "an open marker line that gains text previews as text, not as a rule" {
     var tail: std.ArrayList(Event) = .empty;
     defer deinitEvents(alloc, &tail);
     _ = try processor.renderProvisional(alloc, &tail);
+    for (committed.items) |event| {
+        try std.testing.expect(std.meta.activeTag(event) != .thematic_rule);
+    }
     for (tail.items) |event| {
         try std.testing.expect(std.meta.activeTag(event) != .thematic_rule);
     }
-    const shown = try displayOf(alloc, tail.items);
+    const shown_committed = try displayOf(alloc, committed.items);
+    defer alloc.free(shown_committed);
+    const shown_tail = try displayOf(alloc, tail.items);
+    defer alloc.free(shown_tail);
+    const shown = try std.mem.concat(alloc, u8, &.{ shown_committed, shown_tail });
     defer alloc.free(shown);
     // "****w5" opens emphasis with no partner yet, so it waits.
     try std.testing.expect(std.mem.find(u8, shown, "w5") == null);
@@ -6934,5 +6955,78 @@ test "provisional code block tracks open line termination and skips empty open i
         try std.testing.expectEqualStrings("python", block.language);
         try std.testing.expectEqualStrings(case.code, block.code);
         try std.testing.expectEqual(case.last_line_has_lf, block.last_line_has_lf);
+    }
+}
+
+test "tiny terminal scrollback: pending top-level line flushes as soon as open line rules out setext and definition" {
+    const alloc = std.testing.allocator;
+
+    // 1. Completed line followed by an open prose line must flush immediately without waiting for `\n`.
+    {
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var committed: std.ArrayList(Event) = .empty;
+        defer deinitEvents(alloc, &committed);
+        try commitCollect(
+            alloc,
+            &processor,
+            "STREAM-LINE-A first\nSTREAM-LINE-B second\nSTREAM-PARTIAL-MID long open tail",
+            &committed,
+        );
+        var joined: std.ArrayList(u8) = .empty;
+        defer joined.deinit(alloc);
+        for (committed.items) |ev| switch (ev) {
+            .text => |t| try joined.appendSlice(alloc, t),
+            else => {},
+        };
+        try std.testing.expect(std.mem.find(u8, joined.items, "STREAM-LINE-A first\n") != null);
+        try std.testing.expect(std.mem.find(u8, joined.items, "STREAM-LINE-B second\n") != null);
+    }
+
+    // 2. A valid setext prefix (`---` or `===`) keeps the pending line held until `\n` turns it into a heading.
+    {
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var committed: std.ArrayList(Event) = .empty;
+        defer deinitEvents(alloc, &committed);
+        try commitCollect(alloc, &processor, "Heading Title\n---", &committed);
+        try std.testing.expectEqual(@as(usize, 0), committed.items.len);
+        try commitCollect(alloc, &processor, "\n", &committed);
+        var joined: std.ArrayList(u8) = .empty;
+        defer joined.deinit(alloc);
+        for (committed.items) |ev| switch (ev) {
+            .text => |t| try joined.appendSlice(alloc, t),
+            else => {},
+        };
+        try std.testing.expect(std.mem.find(u8, joined.items, "Heading Title") != null);
+        try std.testing.expect(std.mem.find(u8, joined.items, "---") == null);
+    }
+
+    // 3. A definition list marker (`: `) keeps pending term held until `\n` renders it as a definition.
+    {
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var committed: std.ArrayList(Event) = .empty;
+        defer deinitEvents(alloc, &committed);
+        try commitCollect(alloc, &processor, "Term\n: def", &committed);
+        try std.testing.expectEqual(@as(usize, 0), committed.items.len);
+        try commitCollect(alloc, &processor, "\n", &committed);
+        try std.testing.expect(committed.items.len > 0);
+    }
+
+    // 4. A dash followed by non-dash text (`- item`) rules out setext on `'i'` and flushes the pending line immediately.
+    {
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var committed: std.ArrayList(Event) = .empty;
+        defer deinitEvents(alloc, &committed);
+        try commitCollect(alloc, &processor, "Para line\n- item", &committed);
+        var joined: std.ArrayList(u8) = .empty;
+        defer joined.deinit(alloc);
+        for (committed.items) |ev| switch (ev) {
+            .text => |t| try joined.appendSlice(alloc, t),
+            else => {},
+        };
+        try std.testing.expect(std.mem.find(u8, joined.items, "Para line\n") != null);
     }
 }
