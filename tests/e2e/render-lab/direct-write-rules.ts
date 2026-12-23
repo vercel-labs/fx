@@ -68,6 +68,7 @@ export const allowlist: AllowRule[] = [
   rule("src/core/cli/cli_surface.zig", "failIfLoginTerminalHungUp", /fixed_descriptor/, "terminal_probe", "fx login hang-up probe of stdin and stdout before it sends kept sign-outs"),
   rule("src/core/cli/cli_surface.zig", "sawHangUp", /fixed_descriptor/, "terminal_probe", "fx login, fx logout, fx provider, fx models, fx teams, fx credits, fx usage, fx slack, fx mcp, and fx doctor hang-up probe of stdout before, while, and right after a request waits"),
   rule("src/core/auth/login_flow.zig", "(?:canUseInteractiveTeamPicker|enable)", /fixed_descriptor/, "terminal_probe", "auth login team-picker TTY probe"),
+  rule("src/core/auth/login_flow.zig", "handle", /^fixed_fd_write$/, "crash_recovery", "async-signal-safe terminal restore outside the frame when a close signal ends the standalone login picker"),
   rule("src/core/auth/login_flow.zig", "writeStdout", /(?:stdio_acquisition_write|fixed_descriptor)/, "noninteractive_output", "CLI auth login output"),
   rule("src/core/auth/chatgpt_oauth.zig", "writeStdout", /(?:stdio_acquisition_write|fixed_descriptor)/, "noninteractive_output", "Codex CLI login output"),
   rule("src/core/auth/grok_oauth.zig", "writeStdout", /(?:stdio_acquisition_write|fixed_descriptor)/, "noninteractive_output", "Grok CLI login output"),

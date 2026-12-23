@@ -23,7 +23,6 @@ import {
 } from "./tmux-helpers";
 import {
   bearer,
-  FX_LOGIN_TEAM_ID,
   rotateFxLogin,
   signInFxLoginToTeam,
   startFakeIssuer as startSharedFakeIssuer,

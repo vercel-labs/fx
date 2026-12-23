@@ -120,7 +120,7 @@ jobs:
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
         run: |
           if [ "$EVENT_NAME" = "push" ]; then
-            python3 -m scripts.select_checks --all > "$RUNNER_TEMP/plan.json"
+            python3 -m scripts.select_checks --all --exclude-group macos-e2e > "$RUNNER_TEMP/plan.json"
           else
             base="$BASE_SHA"
             head="$HEAD_SHA"
@@ -4258,7 +4258,7 @@ jobs:
   macos-e2e:
     name: macOS arm64 platform E2E (shard ${{ matrix.shard.label }})
     needs: [plan, macos-build]
-    if: contains(fromJSON(needs.plan.outputs.groups), 'macos')
+    if: contains(fromJSON(needs.plan.outputs.groups), 'macos-e2e')
     runs-on: macos-15
     timeout-minutes: 60
     strategy:
@@ -4688,12 +4688,32 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set +e
           night=$(python3 -m scripts.pgso.stale find-profile --repo "$GITHUB_REPOSITORY" --target aarch64-linux)
+          rc=$?
+          set -e
           printf '%s\n' "$night"
-          printf 'run-id=%s\n' "$(jq -r .run_id <<<"$night")" >> "$GITHUB_OUTPUT"
-          printf 'artifact=%s\n' "$(jq -r .artifact <<<"$night")" >> "$GITHUB_OUTPUT"
+          if [ "$rc" -eq 75 ]; then
+            status=$(jq -r '.status // empty' <<<"$night")
+            if [ "$status" != "profile_stale" ]; then
+              echo "::error::find-profile exited 75 without status=profile_stale"
+              exit 75
+            fi
+            echo "::notice::No fresh PGSO stale profile is available yet; skipping PR stale check until the profile refreshes."
+            printf 'outcome=profile_stale\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          elif [ "$rc" -ne 0 ]; then
+            exit "$rc"
+          fi
+          {
+            printf 'outcome=ok\n'
+            printf 'run-id=%s\n' "$(jq -r .run_id <<<"$night")"
+            printf 'artifact=%s\n' "$(jq -r .artifact <<<"$night")"
+            printf 'head-sha=%s\n' "$(jq -r .head_sha <<<"$night")"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Download the night's candidate artifact
+        if: steps.night.outputs.outcome == 'ok'
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ steps.night.outputs.run-id }}
@@ -4701,14 +4721,33 @@ jobs:
         run: gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$ARTIFACT" --dir "$RUNNER_TEMP/fx-pgso-night"
 
       - name: Build the candidate from the night's profile
+        id: build
+        if: steps.night.outputs.outcome == 'ok'
         run: |
+          set +e
           python3 -m scripts.pgso.stale candidate \
             --profile-dir "$RUNNER_TEMP/fx-pgso-night" \
             --output-dir "$RUNNER_TEMP/fx-pgso-stale" \
             --llvm-bin "${{ steps.setup.outputs.llvm-bin }}" \
             --target aarch64-linux
+          rc=$?
+          set -e
+          if [ "$rc" -eq 75 ]; then
+            manifest="$RUNNER_TEMP/fx-pgso-stale/manifest.json"
+            if [ ! -f "$manifest" ] || [ "$(jq -r '.status // empty' "$manifest")" != "profile_stale" ]; then
+              echo "::error::stale candidate exited 75 without a status=profile_stale manifest"
+              exit 75
+            fi
+            echo "::notice::PGSO profile (${{ steps.night.outputs.head-sha }}) drifted past the 10% cap; skipping PR failure until the profile refreshes."
+            printf 'outcome=profile_stale\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          elif [ "$rc" -ne 0 ]; then
+            exit "$rc"
+          fi
+          printf 'outcome=success\n' >> "$GITHUB_OUTPUT"
 
       - name: Smoke test the candidate
+        if: steps.build.outputs.outcome == 'success'
         run: scripts/smoke-binary.sh "$RUNNER_TEMP/fx-pgso-stale/candidate/fx"
 
       - name: Upload evidence

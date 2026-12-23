@@ -204,10 +204,21 @@
         "macos-unit-build",
         "macos-unit",
         "macos-build",
-        "macos-e2e",
         "macos-store-lock"
       ],
-      "why": "macOS arm64 unit tests, build, platform E2E shards, and Keychain store lock driver."
+      "why": "macOS arm64 unit tests, build, and Keychain store lock driver."
+    },
+    "macos-e2e": {
+      "covers": [],
+      "own": [],
+      "labels": [
+        "macos",
+        "ci:macos"
+      ],
+      "jobs": [
+        "macos-e2e"
+      ],
+      "why": "macOS arm64 platform E2E shards (runs with group macos on pull_request and merge_group; skipped on push to main where nightly.yml runs full macOS E2E)."
     },
     "macos-sdk-native": {
       "covers": [
@@ -1273,6 +1284,19 @@
         "zig-test": "gateway_event_class"
       },
       "why": "Fuzz target gateway_event_class covering src/gateway/client.zig."
+    },
+    "fuzz:gateway_initial_prompt_tokens": {
+      "covers": [
+        "src/gateway/client.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/gateway_initial_prompt_tokens/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "gateway_initial_prompt_tokens"
+      },
+      "why": "Fuzz target gateway_initial_prompt_tokens covering src/gateway/client.zig."
     },
     "fuzz:gateway_json_decode": {
       "covers": [
@@ -3314,6 +3338,19 @@
         "zig-test": "teams_page"
       },
       "why": "Fuzz target teams_page covering src/core/auth/login_flow.zig."
+    },
+    "fuzz:login_picker_keys": {
+      "covers": [
+        "src/core/auth/login_flow.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/login_picker_keys/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "login_picker_keys"
+      },
+      "why": "Fuzz target login_picker_keys covering src/core/auth/login_flow.zig."
     },
     "fuzz:terminal_clipboard_reply": {
       "covers": [

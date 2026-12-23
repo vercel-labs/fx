@@ -13,6 +13,8 @@ import {
   assert,
   assertEqual,
   assertIncludes,
+  recordTuiExit,
+  recordTuiPane,
   runFxWorkload,
   runWorkload,
   tmuxFxCommand,
@@ -124,6 +126,7 @@ await runWorkload("permissions-prompts", async (ctx) => {
 
   await askSession.sendText("/quit");
   assert(await askSession.waitForSessionEnd(15_000), "ask TUI session did not exit");
+  recordTuiExit("permissions-ask", askSession.recordedExitStatus());
   assertEqual(askSession.recordedExitStatus(), 0, "ask TUI exit status");
 
   // Phase 3: Auto-mode classifier (`caution` holds outside-workspace edit, `clear` allows reviewed command).
@@ -172,6 +175,7 @@ await runWorkload("permissions-prompts", async (ctx) => {
   await autoSession.waitForComposer(20_000);
   await autoSession.sendText("Run auto-reviewed operations.");
   await autoSession.waitForReplyAndTurnEnd("TUI_AUTO_CLASSIFIER_OK", 30_000);
+  await recordTuiPane("permissions-prompts", "after-auto-classifier", autoSession);
 
   assertEqual(readFileSync(cautionPlan, "utf8"), "original-plan\n", "held outside-workspace edit stayed unchanged");
   assert(existsSync(clearMarker), "auto-clear command must create auto-clear.txt");
@@ -183,5 +187,6 @@ await runWorkload("permissions-prompts", async (ctx) => {
 
   await autoSession.sendText("/quit");
   assert(await autoSession.waitForSessionEnd(15_000), "auto TUI session did not exit");
+  recordTuiExit("permissions-auto", autoSession.recordedExitStatus());
   assertEqual(autoSession.recordedExitStatus(), 0, "auto TUI exit status");
 });

@@ -63,6 +63,7 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 const io_mod = @import("../shared/io.zig");
 const input_loop_guard = @import("../shared/input_loop_guard.zig");
+const testing_event = @import("../shared/testing_event.zig");
 const testing_threads = @import("../shared/testing_threads.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const capture_store = @import("capture_store.zig");
@@ -578,6 +579,7 @@ pub const ForkCopy = struct {
     plan: ForkPlan,
     cancel: std.atomic.Value(bool) = .init(false),
     finished: std.atomic.Value(bool) = .init(false),
+    test_done: if (builtin.is_test) std.Io.Event else void = if (builtin.is_test) .unset else {},
     future: std.Io.Future(void) = undefined,
     /// The next copy in `left_copies`, while this one is there.
     left_next: ?*ForkCopy = null,
@@ -624,7 +626,10 @@ pub const ForkCopy = struct {
     }
 
     fn run(self: *ForkCopy) void {
-        defer self.finished.store(true, .release);
+        defer {
+            self.finished.store(true, .release);
+            if (comptime builtin.is_test) self.test_done.set(io_mod.getIo());
+        }
         if (builtin.is_test) if (test_hold.load(.acquire)) |hold| hold.waitUncancelable(io_mod.getIo());
         for (self.plan.pairs) |pair| {
             if (self.cancel.load(.acquire)) {
@@ -1373,6 +1378,8 @@ const FakeRecorder = struct {
     var saved: std.atomic.Value(bool) = .init(false);
     var skipped: std.atomic.Value(usize) = .init(0);
     var last_skip: std.atomic.Value(u8) = .init(0);
+    var started: std.Io.Event = .unset;
+    var reached_wait: std.Io.Event = .unset;
     /// Each start capture waits until this many run at once, or 2 s.
     var wait_for: usize = 1;
 
@@ -1384,6 +1391,8 @@ const FakeRecorder = struct {
         saved.store(false, .seq_cst);
         skipped.store(0, .seq_cst);
         last_skip.store(0, .seq_cst);
+        started = .unset;
+        reached_wait = .unset;
         wait_for = concurrent;
     }
 
@@ -1406,10 +1415,16 @@ const FakeRecorder = struct {
             return;
         }
         _ = starts.fetchAdd(1, .seq_cst);
+        started.set(io_mod.getIo());
         const now = active.fetchAdd(1, .seq_cst) + 1;
         _ = max_active.fetchMax(now, .seq_cst);
-        var waited: usize = 0;
-        while (active.load(.seq_cst) < wait_for and waited < 2000) : (waited += 1) io_mod.sleep(std.time.ns_per_ms);
+        if (wait_for > 1) {
+            if (now >= wait_for) {
+                reached_wait.set(io_mod.getIo());
+            } else {
+                _ = testing_event.setWithin(&reached_wait, 2000);
+            }
+        }
         saved.store(true, .seq_cst);
         _ = active.fetchSub(1, .seq_cst);
     }
@@ -1793,7 +1808,7 @@ test "a parallel reach of the same repository waits for its one start capture" {
     {
         const first = try std.Thread.spawn(.{}, reachIn, .{ &captures, context, a, &lock });
         defer first.join();
-        while (FakeRecorder.starts.load(.seq_cst) == 0) io_mod.sleep(std.time.ns_per_ms);
+        try std.testing.expect(testing_event.setInTime(&FakeRecorder.started));
         captures.reach(context, a, "write_file", &lock);
         // Read before the first thread joins: an early return from the second
         // call would show here, while the first thread saves later.
@@ -1818,9 +1833,10 @@ test "a reach racing the turn's commit leaves no repository behind" {
     captures.begin(context, true);
     const turn = captures.current;
     const racer = try std.Thread.spawn(.{}, reachIn, .{ &captures, context, a, &lock });
-    while (FakeRecorder.starts.load(.seq_cst) == 0) io_mod.sleep(std.time.ns_per_ms);
+    const did_start = testing_event.setInTime(&FakeRecorder.started);
     captures.committed(turn);
     racer.join();
+    try std.testing.expect(did_start);
     try std.testing.expect(captures.current == null);
     try std.testing.expectEqual(@as(usize, 0), captures.reached.items.len);
     // A reach after the commit has no turn to capture for.
@@ -2503,8 +2519,7 @@ test "a fork keeps the source's and a copied subagent's captures, even once the 
     try fork.appendChildLines(&.{.{ .spawned = .{ .child = fork_child, .work_id = "w1" } }});
     // The app's fork copy: started as a task, finished once done.
     const task = ForkCopy.start(t.home, t.session.id(), fork, &.{.{ .id = source_child, .work_id = "w1", .outcome = .ok }}) orelse return error.TestUnexpectedResult;
-    var waited: usize = 0;
-    while (!task.done() and waited < 60_000) : (waited += 1) io_mod.sleep(std.time.ns_per_ms);
+    _ = testing_event.setWithin(&task.test_done, 60_000);
     try std.testing.expect(task.done());
     task.finish();
 
@@ -2591,43 +2606,50 @@ test "workspace capture maintenance finds a session made after its first catalog
 /// cancelled, then removes `filler` and runs retention's own.
 const TestMaintenance = struct {
     var runs: std.atomic.Value(usize) = .init(0);
-    var release: std.atomic.Value(bool) = .init(false);
+    var entered_event: std.Io.Event = .unset;
+    var release: std.Io.Event = .unset;
     var saw_cancel: std.atomic.Value(bool) = .init(false);
 
     fn reset() void {
         runs.store(0, .seq_cst);
-        release.store(false, .seq_cst);
+        entered_event = .unset;
+        release = .unset;
         saw_cancel.store(false, .seq_cst);
     }
 
     fn work(arena: Allocator, config: capture_retention.Config) Allocator.Error!capture_retention.Admission {
+        const io = io_mod.getIo();
         _ = runs.fetchAdd(1, .seq_cst);
-        var waited: usize = 0;
-        while (!release.load(.seq_cst) and waited < 10_000) : (waited += 1) {
-            if (config.cancel.?.load(.acquire)) {
+        entered_event.set(io);
+        if (config.cancel.?.load(.acquire)) {
+            saw_cancel.store(true, .seq_cst);
+            return .{ .admit = false, .refusal = .over_budget, .maintained = true };
+        }
+        release.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } }) catch |err| switch (err) {
+            error.Canceled => {
                 saw_cancel.store(true, .seq_cst);
                 return .{ .admit = false, .refusal = .over_budget, .maintained = true };
-            }
-            io_mod.sleep(std.time.ns_per_ms);
-        }
+            },
+            error.Timeout => {},
+        };
         const filler = try std.Io.Dir.path.join(arena, &.{ config.profile_root, "captures", "filler" });
         std.Io.Dir.deleteFileAbsolute(std.testing.io, filler) catch {};
         return capture_retention.admit(arena, config);
     }
 
-    /// Waits up to 5 s for `done`.
-    fn waitFor(comptime done: fn (*Maintenance) bool, maintenance: *Maintenance) bool {
-        var waited: usize = 0;
-        while (!done(maintenance) and waited < 5000) : (waited += 1) io_mod.sleep(std.time.ns_per_ms);
-        return done(maintenance);
+    fn waitEntered() bool {
+        return testing_event.setInTime(&entered_event);
     }
 
-    fn entered(_: *Maintenance) bool {
-        return runs.load(.seq_cst) > 0;
-    }
-
-    fn stopped(maintenance: *Maintenance) bool {
-        return !maintenance.running();
+    fn waitStopped(maintenance: *Maintenance) bool {
+        const io = io_mod.getIo();
+        maintenance.mutex.lockUncancelable(io);
+        const task = maintenance.task orelse {
+            maintenance.mutex.unlock(io);
+            return true;
+        };
+        maintenance.mutex.unlock(io);
+        return testing_event.setInTime(&task.done);
     }
 };
 
@@ -2665,7 +2687,7 @@ test "an over-budget capture is refused at once while one maintenance runs in th
     const began = io_mod.milliTimestamp();
     try std.testing.expectEqual(@as(?capture_policy.Reason, .budget), admitCapture(arena, &maintenance, request));
     try std.testing.expect(io_mod.milliTimestamp() - began < 500);
-    try std.testing.expect(TestMaintenance.waitFor(TestMaintenance.entered, &maintenance));
+    try std.testing.expect(TestMaintenance.waitEntered());
     // A capture while it runs is refused too, and starts no other.
     try std.testing.expectEqual(@as(?capture_policy.Reason, .budget), admitCapture(arena, &maintenance, request));
     try std.testing.expectEqual(maintenance.start(t.home, profile_root, "k"), .already_running);
@@ -2673,8 +2695,8 @@ test "an over-budget capture is refused at once while one maintenance runs in th
 
     // Once it brings the space under the target, the next capture is
     // admitted, and no maintenance runs again.
-    TestMaintenance.release.store(true, .seq_cst);
-    try std.testing.expect(TestMaintenance.waitFor(TestMaintenance.stopped, &maintenance));
+    TestMaintenance.release.set(io_mod.getIo());
+    try std.testing.expect(TestMaintenance.waitStopped(&maintenance));
     try std.testing.expectEqual(@as(?capture_policy.Reason, null), admitCapture(arena, &maintenance, request));
     try std.testing.expectEqual(@as(usize, 1), TestMaintenance.runs.load(.seq_cst));
 }
@@ -2691,7 +2713,7 @@ test "finishing maintenance at teardown cancels one still running and frees it" 
     TestMaintenance.reset();
     var maintenance: Maintenance = .{ .budget = 16 * 1024, .target = 16 * 1024, .work = &TestMaintenance.work };
     try std.testing.expectEqual(Started.started, maintenance.start(t.home, profile_root, try capture_store.sessionKey(arena, t.session.id())));
-    try std.testing.expect(TestMaintenance.waitFor(TestMaintenance.entered, &maintenance));
+    try std.testing.expect(TestMaintenance.waitEntered());
     const began = io_mod.milliTimestamp();
     maintenance.finish(50);
     try std.testing.expect(io_mod.milliTimestamp() - began < 1000);
@@ -2711,7 +2733,7 @@ test "a maintenance that finishes within the grace is awaited, not cancelled" {
     const arena = arena_state.allocator();
     const profile_root = try overBudgetProfile(arena, t.home);
     TestMaintenance.reset();
-    TestMaintenance.release.store(true, .seq_cst);
+    TestMaintenance.release.set(io_mod.getIo());
     var maintenance: Maintenance = .{ .budget = 16 * 1024, .target = 16 * 1024, .work = &TestMaintenance.work };
     try std.testing.expectEqual(Started.started, maintenance.start(t.home, profile_root, try capture_store.sessionKey(arena, t.session.id())));
     maintenance.finish(exit_grace_ms);
@@ -2721,26 +2743,31 @@ test "a maintenance that finishes within the grace is awaited, not cancelled" {
     try std.Io.Dir.accessAbsolute(std.testing.io, usage, .{});
 }
 
-/// A capture that takes 10 s unless its task is cancelled, which it reports
+/// A capture that waits 10 s unless its task is cancelled, which it reports
 /// as an I/O failure, as a git run a cancel stopped can.
 const SlowCapture = struct {
     var saw_cancel: std.atomic.Value(bool) = .init(false);
     var calls: std.atomic.Value(usize) = .init(0);
+    var started: std.Io.Event = .unset;
 
     fn capture(arena: Allocator, request: capture_store.Request) Allocator.Error!capture_store.Outcome {
         _ = .{ arena, request };
+        const io = io_mod.getIo();
         _ = calls.fetchAdd(1, .seq_cst);
-        std.testing.io.sleep(.fromSeconds(10), .awake) catch |err| switch (err) {
+        started.set(io);
+        var never: std.Io.Event = .unset;
+        never.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } }) catch |err| switch (err) {
             error.Canceled => {
                 saw_cancel.store(true, .seq_cst);
                 return .{ .status = .failed, .reason = .io_error };
             },
+            error.Timeout => {},
         };
         return .{ .status = .complete, .commit = "0123456789abcdef0123456789abcdef01234567" };
     }
 
     fn cancelSoon(flag: *std.atomic.Value(bool)) void {
-        io_mod.sleep(50 * std.time.ns_per_ms);
+        _ = testing_event.setInTime(&started);
         flag.store(true, .seq_cst);
     }
 };
@@ -2750,9 +2777,13 @@ test "a cancel ends a capture in flight, recorded as unavailable with reason can
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     SlowCapture.saw_cancel.store(false, .seq_cst);
+    SlowCapture.started = .unset;
     var cancel: std.atomic.Value(bool) = .init(false);
     const thread = try std.Thread.spawn(.{}, SlowCapture.cancelSoon, .{&cancel});
-    defer thread.join();
+    defer {
+        SlowCapture.started.set(io_mod.getIo());
+        thread.join();
+    }
     const began = io_mod.milliTimestamp();
     const outcome = try runCapture(arena_state.allocator(), &cancel, .{
         .profile_root = "/p",
@@ -2770,13 +2801,24 @@ test "a cancel ends a capture in flight, recorded as unavailable with reason can
     try std.testing.expectEqual(@as(?capture_policy.Reason, .cancelled), outcome.reason);
 }
 
-/// A capture that takes 300 ms unless its task is cancelled, for a turn
-/// whose worker a test steers or cancels meanwhile.
+/// A capture that signals `started` and waits for `acted` (plus a short poll
+/// window) unless its task is cancelled, for a turn whose worker a test steers
+/// or cancels meanwhile.
 const BriefCapture = struct {
+    var started: std.Io.Event = .unset;
+    var acted: std.Io.Event = .unset;
+
     fn capture(arena: Allocator, request: capture_store.Request) Allocator.Error!capture_store.Outcome {
         _ = .{ arena, request };
-        std.testing.io.sleep(.fromMilliseconds(300), .awake) catch |err| switch (err) {
+        const io = io_mod.getIo();
+        started.set(io);
+        acted.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } }) catch |err| switch (err) {
+            error.Canceled, error.Timeout => return .{ .status = .failed, .reason = .io_error },
+        };
+        var hold: std.Io.Event = .unset;
+        hold.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(cancel_poll_ms * 3) } }) catch |err| switch (err) {
             error.Canceled => return .{ .status = .failed, .reason = .io_error },
+            error.Timeout => {},
         };
         return .{ .status = .complete, .commit = "0123456789abcdef0123456789abcdef01234567" };
     }
@@ -2788,7 +2830,8 @@ test "a follow-up sent during a capture leaves it running, and the user's cancel
     const types = @import("../shared/types.zig");
     const Turn = struct {
         fn followUp(worker: *worker_runtime.WorkerRuntime) void {
-            io_mod.sleep(50 * std.time.ns_per_ms);
+            defer BriefCapture.acted.set(io_mod.getIo());
+            _ = testing_event.setInTime(&BriefCapture.started);
             const alloc = std.testing.allocator;
             const history = alloc.alloc(types.HistoryTurn, 0) catch return;
             const grants = alloc.alloc(types.PermissionGrant, 0) catch return;
@@ -2805,7 +2848,7 @@ test "a follow-up sent during a capture leaves it running, and the user's cancel
         }
 
         fn cancel(worker: *worker_runtime.WorkerRuntime) void {
-            io_mod.sleep(50 * std.time.ns_per_ms);
+            _ = testing_event.setInTime(&BriefCapture.started);
             worker.requestInteractiveCancel(.ask);
         }
     };
@@ -2816,6 +2859,8 @@ test "a follow-up sent during a capture leaves it running, and the user's cancel
         defer worker.finishProcessing();
         var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena_state.deinit();
+        BriefCapture.started = .unset;
+        BriefCapture.acted = .unset;
         const thread = try std.Thread.spawn(.{}, if (user_cancels) Turn.cancel else Turn.followUp, .{&worker});
         const outcome = runCapture(arena_state.allocator(), &worker.turn_cancel_requested, .{
             .profile_root = "/p",
@@ -2826,6 +2871,7 @@ test "a follow-up sent during a capture leaves it running, and the user's cancel
             .deadline = .fromNow(std.testing.io, .{ .clock = .awake, .raw = .fromMilliseconds(deadline_ms) }),
             .scan_allocator = std.testing.allocator,
         }, &BriefCapture.capture);
+        BriefCapture.started.set(io_mod.getIo());
         thread.join();
         const finished = try outcome;
         // The follow-up did interrupt the model.
