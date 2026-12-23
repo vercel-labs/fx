@@ -2371,7 +2371,7 @@ const AskExitScope = struct {
     owned_prompt: ?[]u8 = null,
     startup: ?*startup_state.StartupState = null,
     shutdown_command_auth: bool = false,
-    gateway_pool: ?*http_pool.HttpPool = null,
+    gateway_pool: ?*http_pool.PoolPair = null,
     owned_resumed_model: ?[]u8 = null,
     presenter: ?*?ask_presentation.Runtime = null,
     ctx: ?*AskContext = null,
@@ -2492,12 +2492,12 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     // still be on AI Gateway. Warm one connection in the background only when
     // the run starts there.
     if (io_mod.getenv("FX_BENCH") == null) {
-        if (alloc.create(http_pool.HttpPool)) |pool| {
+        if (alloc.create(http_pool.PoolPair)) |pool| {
             pool.init(alloc);
             scope.gateway_pool = pool;
-            cfg.provider_set.useGatewayHttpPool(pool);
+            cfg.provider_set.useGatewayHttpPools(pool);
             if (startup.provider == .gateway) {
-                if (gateway_client.resolveChatUrlForWarmup(cfg.gateway_chat_url)) |url| pool.warmAsync(url);
+                if (gateway_client.resolveChatUrlForWarmup(cfg.gateway_chat_url)) |url| pool.warmForegroundAsync(url);
             }
         } else |_| {}
     }

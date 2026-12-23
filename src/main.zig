@@ -1111,7 +1111,7 @@ const App = struct {
             app.provider_selection.ensureGatewayHttpPool();
             if (app.provider_selection.selection().provider == .gateway) {
                 if (app.provider_selection.gateway_http_pool) |pool| {
-                    if (gateway_client.resolveChatUrlForWarmup(builtin_gateway.agentChatUrl())) |url| pool.warmAsync(url);
+                    if (gateway_client.resolveChatUrlForWarmup(builtin_gateway.agentChatUrl())) |url| pool.warmForegroundAsync(url);
                 }
             }
         }
@@ -3614,7 +3614,7 @@ const App = struct {
         }
         var providers = builtin_providers.native;
         providers.definitions = self.provider_selection.definitions.definitions;
-        if (self.provider_selection.gateway_http_pool) |pool| providers.useGatewayHttpPool(pool);
+        if (self.provider_selection.gateway_http_pool) |pool| providers.useGatewayHttpPools(pool);
         if (comptime !host_profile.tools) {
             providers.gateway.permission_reviewer = null;
             providers.codex.permission_reviewer = null;
@@ -8120,11 +8120,11 @@ fn runAcpServer(_: ?*anyopaque, alloc: Allocator, cfg: acp_runner.Config) anyerr
     // `fx acp` lives as long as its client, as the TUI does, so its gateway chat requests share one pool of
     // keep-alive connections across turns and sessions. The server returns only after its prompts,
     // subagents, title calls, and cache pings have stopped, so nothing uses the pool once it is freed.
-    const pool = try alloc.create(http_pool.HttpPool);
+    const pool = try alloc.create(http_pool.PoolPair);
     pool.init(alloc);
     defer if (pool.deinit() == .destroyed) alloc.destroy(pool);
     var pooled = cfg;
-    pooled.provider_set.useGatewayHttpPool(pool);
+    pooled.provider_set.useGatewayHttpPools(pool);
     return acp_server.run(alloc, pooled);
 }
 
