@@ -130,6 +130,17 @@ pub const EventSink = struct {
     }
 };
 
+pub const TransportStage = enum(u8) { connecting, sending, waiting_for_reply };
+
+pub const StageSink = struct {
+    context: *anyopaque,
+    emit_fn: *const fn (context: *anyopaque, stage: TransportStage) void,
+
+    pub fn emit(self: StageSink, stage: TransportStage) void {
+        self.emit_fn(self.context, stage);
+    }
+};
+
 pub const Admission = struct {
     context: ?*anyopaque = null,
     admit_fn: ?*const fn (context: *anyopaque) anyerror!void = null,
@@ -255,7 +266,93 @@ pub const AttemptEvidence = struct {
     /// that reply confirmed, so fx can still record it. Only AI Gateway's
     /// native transport sets it; the host transport returns such a reply.
     stopped_receipt: ?session_usage.Receipt = null,
+    host_buf: [255]u8 = undefined,
+    host_len: u8 = 0,
+    dns_error_buf: [24]u8 = undefined,
+    dns_error_len: u8 = 0,
+    so_error_buf: [24]u8 = undefined,
+    so_error_len: u8 = 0,
+    x_vercel_id_buf: [64]u8 = undefined,
+    x_vercel_id_len: u8 = 0,
+    request_bytes: u32 = 0,
+
+    fn copyInline(buf: []u8, value: []const u8) u8 {
+        const len = @min(value.len, buf.len);
+        @memcpy(buf[0..len], value[0..len]);
+        return @intCast(len);
+    }
+
+    pub fn setHost(self: *AttemptEvidence, value: []const u8) void {
+        const safe = if (text_utils.textHoldsDelimitedKey(value)) "[redacted]" else value;
+        self.host_len = copyInline(&self.host_buf, safe);
+    }
+
+    pub fn host(self: *const AttemptEvidence) []const u8 {
+        return self.host_buf[0..self.host_len];
+    }
+
+    pub fn setDnsError(self: *AttemptEvidence, value: []const u8) void {
+        self.dns_error_len = copyInline(&self.dns_error_buf, value);
+    }
+
+    pub fn dnsError(self: *const AttemptEvidence) []const u8 {
+        return self.dns_error_buf[0..self.dns_error_len];
+    }
+
+    pub fn setSoError(self: *AttemptEvidence, value: []const u8) void {
+        self.so_error_len = copyInline(&self.so_error_buf, value);
+    }
+
+    pub fn soError(self: *const AttemptEvidence) []const u8 {
+        return self.so_error_buf[0..self.so_error_len];
+    }
+
+    pub fn setXVercelId(self: *AttemptEvidence, value: []const u8) void {
+        self.x_vercel_id_len = @intCast(text_utils.sanitizeHeaderForTrace(&self.x_vercel_id_buf, value).len);
+    }
+
+    pub fn xVercelId(self: *const AttemptEvidence) []const u8 {
+        return self.x_vercel_id_buf[0..self.x_vercel_id_len];
+    }
 };
+
+test "AttemptEvidence stores inline fields with truncation and copies by value" {
+    var ev: AttemptEvidence = .{};
+    try std.testing.expectEqualStrings("", ev.host());
+    try std.testing.expectEqualStrings("", ev.dnsError());
+    try std.testing.expectEqualStrings("", ev.soError());
+    try std.testing.expectEqualStrings("", ev.xVercelId());
+
+    ev.setHost("ai-gateway.vercel.sh");
+    ev.setDnsError("EAI_NONAME");
+    ev.setSoError("ECONNRESET");
+    ev.setXVercelId("sfo1::abc-123");
+    ev.request_bytes = 4096;
+
+    const copy = ev;
+    ev.setHost("changed.example");
+    try std.testing.expectEqualStrings("ai-gateway.vercel.sh", copy.host());
+    try std.testing.expectEqualStrings("EAI_NONAME", copy.dnsError());
+    try std.testing.expectEqualStrings("ECONNRESET", copy.soError());
+    try std.testing.expectEqualStrings("sfo1::abc-123", copy.xVercelId());
+    try std.testing.expectEqual(@as(u32, 4096), copy.request_bytes);
+
+    const long_id: [80]u8 = @splat('x');
+    ev.setXVercelId(&long_id);
+    try std.testing.expectEqual(@as(usize, 64), ev.xVercelId().len);
+
+    const Capture = struct {
+        last: ?TransportStage = null,
+        fn emit(raw: *anyopaque, stage: TransportStage) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.last = stage;
+        }
+    };
+    var cap: Capture = .{};
+    const sink: StageSink = .{ .context = &cap, .emit_fn = Capture.emit };
+    sink.emit(.waiting_for_reply);
+    try std.testing.expectEqual(@as(?TransportStage, .waiting_for_reply), cap.last);
+}
 
 /// The words that name the connection, the bound, and the setting to raise,
 /// written to `buf`: the retry status shows them, and the failure text
@@ -682,6 +779,7 @@ pub const ModelRequest = struct {
     delivery: *DeliveryCertainty,
     attempt_evidence: *AttemptEvidence,
     events: EventSink,
+    stage: ?StageSink = null,
     admission: Admission = .{},
     cancel_flag: *std.atomic.Value(bool),
     provider_attempt_owner: ProviderAttemptOwner = .transport,

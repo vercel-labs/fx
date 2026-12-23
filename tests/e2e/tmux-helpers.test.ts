@@ -2512,7 +2512,11 @@ test("turnSettled is false for every live turn row and true once settled or on p
     "• Gateway error · retrying (try 2) · 3s\n\n┃",
     "  Gateway error · retrying (try 2) · 3s\n\n┃",
     "• Gateway error · retrying (try 4) · 1m 20s\n\n┃",
-    "⚠ Connection lost · retrying in 4s (try 2) · 3s\n\n┃",
+    "⚠ Connection lost · in 4s (try 2) · 3s\n\n┃",
+    "• Connecting (0s) · try 2\n\n┃",
+    "• Sending (1s) · try 2\n\n┃",
+    "• Waiting for reply (0s) · try 2\n\n┃",
+    "  Waiting for reply (0s) · try 2\n\n┃",
     "• Working (0s)\n\n┃",
     "  Working (12s)\n\n┃",
     "• Working (1m5s)\n\n┃",
@@ -2636,11 +2640,11 @@ test("turnSettled is false for every recovery.zig live row across blink forms an
   const clocks = ["1s", "1m 12s", "1h 02m"];
 
   const warningRows: Array<{ name: string; label: string; shortLabel?: string }> = [
-    { name: "waiting Offline", label: "⚠ Offline · retrying in 12s (try 2)" },
+    { name: "waiting Offline", label: "⚠ Offline · in 12s (try 2)" },
     ...reasons.flatMap((reason) =>
       clocks.map((clock) => ({
         name: `waiting ${reason} (${clock})`,
-        label: `⚠ ${reason} · retrying in ${clock} (try 3)`,
+        label: `⚠ ${reason} · in ${clock} (try 3)`,
       }))
     ),
     {
@@ -2666,6 +2670,12 @@ test("turnSettled is false for every recovery.zig live row across blink forms an
       name: `retrying ${reason}`,
       label: `• ${reason} · retrying (try 2)`,
     })),
+    ...["Connecting", "Sending", "Waiting for reply"].flatMap((stage) =>
+      ["0s", ...clocks].map((clock) => ({
+        name: `retrying stage ${stage} (${clock})`,
+        label: `• ${stage} (${clock}) · try 2`,
+      }))
+    ),
   ];
 
   const failures: Array<{ name: string; cols: number; blinkOff: boolean; rendered: string }> = [];
@@ -2686,7 +2696,7 @@ test("turnSettled is false for every recovery.zig live row across blink forms an
     for (const cols of [80, 40, 32]) {
       for (const blinkOff of [false, true]) {
         const rendered = wrapStaticActivityRow(row.label, cols, {
-          preserveTrailingContext: false,
+          preserveTrailingContext: true,
           blinkOff,
         });
         if (turnSettled(`${rendered}\n\n┃`)) {
@@ -2887,7 +2897,7 @@ test("turnSettled keeps without_effort_updates and cause_text live rows unsettle
   for (const cols of widths) {
     for (const blinkOff of [false, true]) {
       const noEffort = wrapStaticActivityRow("• Retrying without the effort change", cols, {
-        preserveTrailingContext: false,
+        preserveTrailingContext: true,
         blinkOff,
       });
       if (turnSettled(`${noEffort}\n\n┃`)) {
@@ -2895,7 +2905,7 @@ test("turnSettled keeps without_effort_updates and cause_text live rows unsettle
       }
 
       const causeRetry = wrapStaticActivityRow(`• ${causeText} · retrying (try 1)`, cols, {
-        preserveTrailingContext: false,
+        preserveTrailingContext: true,
         blinkOff,
       });
       if (turnSettled(`${causeRetry}\n\n┃`)) {
@@ -2904,7 +2914,7 @@ test("turnSettled keeps without_effort_updates and cause_text live rows unsettle
     }
 
     for (const clock of clocks) {
-      const causeWait = wrapStaticActivityRow(`⚠ ${causeText} · retrying in ${clock} (try 2)`, cols, {
+      const causeWait = wrapStaticActivityRow(`⚠ ${causeText} · in ${clock} (try 2)`, cols, {
         preserveTrailingContext: true,
       });
       if (turnSettled(`${causeWait}\n\n┃`)) {
@@ -2950,14 +2960,14 @@ test.skipIf(!tmuxAvailable())(
       await tui.sendKeys("Enter");
 
       const widePane = await tui.waitForPane(
-        (pane) => /⚠ local did not send a first response within 500 ms; raise timeouts\.first_response_ms · retrying in \d+s \(try \d+\)/.test(pane),
+        (pane) => /⚠ local did not send a first response within 500 ms; raise timeouts\.first_response_ms · in \d+s \(try \d+\)/.test(pane),
         20_000,
       );
       expect(turnSettled(widePane)).toBe(false);
 
       await tui.resizeWindow(60, 30);
       const narrowPane = await tui.waitForPane(
-        (pane) => /⚠ local did not send a first response within 500 ms; raise\s*\n\s*timeouts\.first_response_ms · retrying in \d+s \(try \d+\)/.test(pane),
+        (pane) => /⚠ local did not send a first response within 500 ms; raise\s*\n\s*timeouts\.first_response_ms · in \d+s \(try \d+\)/.test(pane),
         20_000,
       );
       expect(turnSettled(narrowPane)).toBe(false);
@@ -2989,7 +2999,7 @@ test("turnSettled stays true when a finished reply quotes live waiting or retryi
     "  • ollama did not send a first response within 120 s; raise timeouts.first_response_ms for this connection in settings",
     "",
     "  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
-    "  local did not send a first response within 500 ms; raise timeouts.first_response_ms · retrying in 1s (try 2)",
+    "  local did not send a first response within 500 ms; raise timeouts.first_response_ms · in 1s (try 2)",
     "",
     "  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
     "",
@@ -3018,8 +3028,8 @@ test("turnSettled stays true when a finished reply quotes live waiting or retryi
     "  ──────────────────────────────",
     "  local did not send a first res",
     "  ponse within 500 ms; raise tim",
-    "  eouts.first_response_ms · retr",
-    "  ying in 1s (try 2)",
+    "  eouts.first_response_ms · in 1",
+    "  s (try 2)",
     "",
     "  ──────────────────────────────",
     "",
@@ -3070,10 +3080,10 @@ test("turnSettled stays false on live cause_text rows for every connection name 
       for (const cols of CAUSE_ROW_WIDTHS) {
         const rows = [
           ...["1s", "1m 12s", "1h 02m"].map((clock) =>
-            wrapStaticActivityRow(`⚠ ${cause} · retrying in ${clock} (try 2)`, cols, { preserveTrailingContext: true })
+            wrapStaticActivityRow(`⚠ ${cause} · in ${clock} (try 2)`, cols, { preserveTrailingContext: true })
           ),
           ...[false, true].map((blinkOff) =>
-            wrapStaticActivityRow(`• ${cause} · retrying (try 2)`, cols, { preserveTrailingContext: false, blinkOff })
+            wrapStaticActivityRow(`• ${cause} · retrying (try 2)`, cols, { preserveTrailingContext: true, blinkOff })
           ),
         ];
         for (const row of rows) {
@@ -3124,7 +3134,7 @@ test.skipIf(!tmuxAvailable())(
     const cases = [
       // Each width breaks the cause row inside its words. A word that ends
       // right at the width stays on its row.
-      { name: "local-test-proxy", firstResponseMs: 1234, width: 60, row: /⚠ local-test-proxy did not send a first response within[\s\S]*· retrying in\s+\d+s\s+\(try \d+\)/ },
+      { name: "local-test-proxy", firstResponseMs: 1234, width: 60, row: /⚠ local-test-proxy did not send a first response within[\s\S]*· in\s+\d+s\s+\(try \d+\)/ },
       { name: "localhost", firstResponseMs: 2000, width: 32, row: /^(?:• |  )localhost did not send a first\s*$/m },
       { name: "local-ollama-node", firstResponseMs: 2000, width: 40, row: /^(?:• |  )local-ollama-node did not send a first\s*$/m },
     ];

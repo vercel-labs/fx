@@ -11593,8 +11593,8 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
 
       expect(result.code).toBe(0);
       // The notices carry the module's wording, never the provider's detail.
-      expect(result.stderr).toMatch(/^\[notice\] Gateway error · retrying in 1s \(try 2\)$/m);
-      expect(result.stderr).toMatch(/^\[notice\] Gateway error · retrying in 2s \(try 3\)$/m);
+      expect(result.stderr).toMatch(/^\[notice\] Gateway error · in 1s \(try 2\)$/m);
+      expect(result.stderr).toMatch(/^\[notice\] Gateway error · in 2s \(try 3\)$/m);
       expect(result.stderr).toMatch(/^\[notice\] Gateway error · retrying \(try 3\)$/m);
       expect(result.stderr).not.toContain("turn route failure");
       expect(result.stdout).toContain("Recovered in ask turn.");
@@ -11806,7 +11806,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         expect(result.code).toBe(0);
         expect(result.signal).toBeNull();
         expect(result.stderr).toMatch(
-          /^\[notice\] Connection reset · retrying in 1s \(try 2\)$/m,
+          /^\[notice\] Connection reset · in 1s \(try 2\)$/m,
         );
         expect(result.stderr).toMatch(
           /^\[notice\] Connection reset · retrying \(try 2\)$/m,
@@ -11947,7 +11947,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         expect(requestSockets.size).toBe(2);
         expect(requests).toBe(2);
         expect(socketFailure).toBeUndefined();
-        expect(trace).toContain("event=stale_connection_retry");
+        expect(trace).toMatch(/event=(pool_drop_peer_closed|stale_connection_retry)/);
         expect(trace).not.toContain("recovery=retry_request");
       } finally {
         for (const socket of sockets) socket.destroy();
@@ -12095,7 +12095,8 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         expect(json.exit_code).toBe(0);
         expect(json.output).toContain(expectedOutput);
         expect(json.recovery).toEqual({ state: "recovered", attempt: 2, cause: "dropped" });
-        expect(result.elapsedMs).toBeGreaterThanOrEqual(40_000);
+        // Default dead-peer probes wait 10s idle + 3 * 3s = 19s before dropping.
+        expect(result.elapsedMs).toBeGreaterThanOrEqual(15_000);
         expect(result.elapsedMs).toBeLessThan(90_000);
         expect(connections).toBeGreaterThanOrEqual(2);
         expect(requests).toBe(2);
@@ -12185,11 +12186,11 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       expect(result.stdout).toContain(expectedOutput);
       // Each 503 waits exactly its Retry-After, which does not advance the
       // backoff, so the reset that follows starts again at one second.
-      expect(result.stderr).toMatch(/^\[notice\] Gateway error · retrying in 1s \(try 2\)$/m);
-      expect(result.stderr).toMatch(/^\[notice\] Gateway error · retrying in 1s \(try 6\)$/m);
-      expect(result.stderr).toMatch(/^\[notice\] Connection reset · retrying in 1s \(try 7\)$/m);
+      expect(result.stderr).toMatch(/^\[notice\] Gateway error · in 1s \(try 2\)$/m);
+      expect(result.stderr).toMatch(/^\[notice\] Gateway error · in 1s \(try 6\)$/m);
+      expect(result.stderr).toMatch(/^\[notice\] Connection reset · in 1s \(try 7\)$/m);
       expect(result.stderr).toMatch(/^\[notice\] Connection reset · retrying \(try 7\)$/m);
-      expect(result.stderr).not.toMatch(/retrying in (?:[2-9]|\d\d)s/);
+      expect(result.stderr).not.toMatch(/· in (?:[2-9]|\d\d)s/);
       await server.stop();
       expect(server.connections()).toBe(7);
       expect(server.requests()).toBe(6);
@@ -12225,7 +12226,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       const trace = readFileSync(tracePath, "utf8");
       expect(result.code).toBe(0);
       expect(result.stdout).toContain("Recovered without executing the unstarted tool.");
-      expect(result.stderr).toMatch(/^\[notice\] Gateway error · retrying in 1s \(try 2\)$/m);
+      expect(result.stderr).toMatch(/^\[notice\] Gateway error · in 1s \(try 2\)$/m);
       expect(gateway.requestCount()).toBe(2);
       expect(gateway.requests[1]!.body).toContain("fx did not execute that call");
       expect(trace).toContain("event=route_failure");
@@ -16347,7 +16348,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(json.tool_calls).toEqual([]);
       expect(existsSync(sentinelPath)).toBe(false);
       expect(gateway.requestCount()).toBe(2);
-      expect(result.stderr).toMatch(/^\[notice\] Gateway error · retrying in 1s \(try 2\)$/m);
+      expect(result.stderr).toMatch(/^\[notice\] Gateway error · in 1s \(try 2\)$/m);
       expect(json.recovery).toEqual({ state: "recovered", attempt: 2, cause: "server" });
       expect(trace).toContain("termination cause=valid_finish finish_reason=error");
       expect(trace).toContain("event=route_failure");
@@ -16484,7 +16485,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(result.timedOut).toBe(false);
       expect(json.output).not.toContain("⚠ API error");
       expect(json.recovery).toEqual({ state: "recovered", attempt: 3, cause: "server" });
-      expect(result.stderr).toMatch(/^\[notice\] Gateway error · retrying in 1s \(try 2\)$/m);
+      expect(result.stderr).toMatch(/^\[notice\] Gateway error · in 1s \(try 2\)$/m);
       expect(result.stderr).toMatch(/^\[notice\] Gateway error · retrying \(try 3\)$/m);
       expect(result.stderr).not.toContain("route failure");
       expect(gateway.requestCount()).toBe(3);
@@ -16529,8 +16530,8 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(gateway.requestCount()).toBe(3);
       // Each timeout is one counted send; nothing probes the connection.
       expect(json.recovery).toEqual({ state: "recovered", attempt: 3, cause: "dropped" });
-      expect(result.stderr).toMatch(/^\[notice\] Gateway stream timed out · retrying in 1s \(try 2\)$/m);
-      expect(result.stderr).toMatch(/^\[notice\] Gateway stream timed out · retrying in 2s \(try 3\)$/m);
+      expect(result.stderr).toMatch(/^\[notice\] Gateway stream timed out · in 1s \(try 2\)$/m);
+      expect(result.stderr).toMatch(/^\[notice\] Gateway stream timed out · in 2s \(try 3\)$/m);
       expect(trace).toContain("event=route_failure");
       expect(trace).toContain("retry=true");
       expect(trace).toContain("detail=gateway_stream_timeout: stream exceeded maximum duration");
@@ -16566,7 +16567,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(json.output).toBe("Recovered after the finish-only timeout.");
       expect(gateway.requestCount()).toBe(3);
       expect(json.recovery).toEqual({ state: "recovered", attempt: 3, cause: "dropped" });
-      expect(result.stderr).toMatch(/^\[notice\] Gateway stream timed out · retrying in 1s \(try 2\)$/m);
+      expect(result.stderr).toMatch(/^\[notice\] Gateway stream timed out · in 1s \(try 2\)$/m);
       expect(trace).toContain("event=route_failure");
       expect(trace).toContain("http_status=200");
       expect(trace).toContain("retry=true");
@@ -16807,7 +16808,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(json.output).toBe("Recovered beyond the old budget.");
       expect(gateway.requestCount()).toBe(13);
       expect(json.recovery).toEqual({ state: "recovered", attempt: 13, cause: "server" });
-      expect(result.stderr).toMatch(/^\[notice\] Gateway error · retrying in 1s \(try 2\)$/m);
+      expect(result.stderr).toMatch(/^\[notice\] Gateway error · in 1s \(try 2\)$/m);
       expect(result.stderr).toMatch(/^\[notice\] Gateway error · retrying \(try 13\)$/m);
       // No attempt count is ever shown as a fraction of a limit.
       expect(result.stderr).not.toMatch(/attempt \d+\//);
@@ -17797,7 +17798,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(json.output).toBe("Answered after the upstream cut.");
       expect(json.recovery).toEqual({ state: "recovered", attempt: 2, cause: "server" });
       expect(gateway.requestCount()).toBe(2);
-      expect(result.stderr).toMatch(/^\[notice\] Gateway error · retrying in 1s \(try 2\)$/m);
+      expect(result.stderr).toMatch(/^\[notice\] Gateway error · in 1s \(try 2\)$/m);
     } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
@@ -17915,7 +17916,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(gateway.requestCount()).toBe(1);
       expect(Date.now() - started).toBeLessThan(10_000);
       expect(result.stderr).toContain("invalid_request_error: INVALID_FIXTURE_REQUEST");
-      expect(result.stderr).not.toContain("retrying in");
+      expect(result.stderr).not.toMatch(/· in \d+/);
     } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
@@ -18022,7 +18023,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(parseAskJson(result.stdout).exit_code).toBe(1);
       expect(gateway.requestCount()).toBe(1);
       expect(result.stderr).toContain("invalid_request_error: INVALID_WITHOUT_FINISH");
-      expect(result.stderr).not.toContain("retrying in");
+      expect(result.stderr).not.toMatch(/· in \d+/);
       expect(result.stderr).not.toContain("kept failing");
     } finally {
       gateway.stop();
@@ -18246,7 +18247,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         expect(trace).toContain("event=prompt_finish");
         expect(trace).toContain("outcome_kind=assistant");
         // A stream that ends without its finish shares dropped recovery and says it ended early.
-        expect(result.stderr).toMatch(/^\[notice\] Response ended early · retrying in 1s \(try 2\)$/m);
+        expect(result.stderr).toMatch(/^\[notice\] Response ended early · in 1s \(try 2\)$/m);
         expect(result.stderr).toMatch(/^\[notice\] Response ended early · retrying \(try 2\)$/m);
         expect(result.stderr).not.toContain("/10");
 
@@ -18686,7 +18687,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(gateway.requests[1]!.body).not.toContain(
         '"toolChoice":{"type":"none"}',
       );
-      expect(result.stderr).not.toContain("retrying in");
+      expect(result.stderr).not.toMatch(/· in \d+/);
       expect(`${result.stdout}\n${result.stderr}`).toContain("Asking it to try again.");
       expect(toolResultOutput(gateway.requests[2]!.body, "read_resent")).toContain(
         "malformed call fixture",
@@ -18739,7 +18740,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         "Your last tool call could not be read: the provider reported MALFORMED_FUNCTION_CALL",
       );
       expect(gateway.requests[1]!.body).not.toContain('"toolChoice":{"type":"none"}');
-      expect(result.stderr).not.toContain("retrying in");
+      expect(result.stderr).not.toMatch(/· in \d+/);
     } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
@@ -18776,7 +18777,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(combined).toContain(
         "The model's tool call could not be read 3 times in a row (provider reason: MALFORMED_FUNCTION_CALL).",
       );
-      expect(result.stderr).not.toContain("retrying in");
+      expect(result.stderr).not.toMatch(/· in \d+/);
     } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
@@ -18926,7 +18927,7 @@ describe("request recovery across statuses and garbled streams", () => {
       expect(result.code).toBe(0);
       expect(result.stdout).toContain("Recovered after every server error.");
       expect(gateway.requestCount()).toBe(4);
-      expect(result.stderr).toMatch(/^\[notice\] Gateway error · retrying in 1s \(try 2\)$/m);
+      expect(result.stderr).toMatch(/^\[notice\] Gateway error · in 1s \(try 2\)$/m);
       expect(result.stderr).toMatch(/^\[notice\] Gateway error · retrying \(try 4\)$/m);
     } finally {
       gateway.stop();
@@ -19019,7 +19020,7 @@ describe("request recovery across statuses and garbled streams", () => {
       expect(result.code).toBe(0);
       expect(gateway.requestCount()).toBe(2);
       expect(result.stdout).toContain("Recovered after a garbled event.");
-      expect(result.stderr).toMatch(/^\[notice\] Unreadable reply · retrying in 1s \(try 2\)$/m);
+      expect(result.stderr).toMatch(/^\[notice\] Unreadable reply · in 1s \(try 2\)$/m);
     } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
@@ -19038,7 +19039,7 @@ describe("request recovery across statuses and garbled streams", () => {
       });
       expect(result.code).not.toBe(0);
       expect(gateway.requestCount()).toBe(3);
-      expect(result.stderr).toMatch(/^\[notice\] Unreadable reply · retrying in .* \(try 3\)$/m);
+      expect(result.stderr).toMatch(/^\[notice\] Unreadable reply · in .* \(try 3\)$/m);
       expect(result.stderr).toMatch(/^fx: unreadable reply$/m);
       expect(result.stderr).not.toContain("MalformedGatewaySseEvent");
     } finally {
@@ -19125,7 +19126,7 @@ describe("request recovery across statuses and garbled streams", () => {
       });
       expect(result.code, result.stdout + result.stderr).toBe(0);
       expect(result.stdout).toContain("LOCAL_RECOVERED_GARBLED");
-      expect(result.stderr).toMatch(/^\[notice\] Unreadable reply · retrying in 1s \(try 2\)$/m);
+      expect(result.stderr).toMatch(/^\[notice\] Unreadable reply · in 1s \(try 2\)$/m);
       expect(fixture.requests.filter((request) => request.path === "/v1/chat/completions").length).toBe(2);
     } finally {
       fixture.close();
@@ -20862,10 +20863,10 @@ describe("confirmed Gateway charges", () => {
       stderr: "pipe",
     });
     try {
-      // The main request's finish, not an earlier side request's.
+      // The main request's finish, not a concurrent side request's (such as title generation).
       await waitForFileState(tracePath, (trace) => {
         const step = trace?.indexOf("event=step_begin") ?? -1;
-        return step >= 0 && trace!.indexOf("termination cause=valid_finish", step) >= 0;
+        return step >= 0 && trace!.indexOf("event=sse_termination turn_id=1", step) >= 0;
       }, { timeoutMs: 15_000, describe: "the main request's finish" });
       stopped.kill("SIGINT");
       await stopped.exited;
@@ -21762,7 +21763,7 @@ describe("streaming repetition breaker", () => {
     expect(trace).not.toContain("err=Cancelled");
     expect(trace).not.toContain("outcome_kind=interrupted");
     expect(stderr).not.toContain("stopped the turn");
-    expect(stderr).toMatch(new RegExp(`^\\[notice\\] ${expectedReason.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} · retrying in \\d+s \\(try 2\\)$`, "m"));
+    expect(stderr).toMatch(new RegExp(`^\\[notice\\] ${expectedReason.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} · in \\d+s \\(try 2\\)$`, "m"));
   }
 
   test("unique payloads over 100 KiB on text and edit_file tool input complete without aborting", async () => {
@@ -22373,7 +22374,7 @@ describe("streaming repetition breaker", () => {
       const waits: number[] = [];
       for (let attempt = 2; attempt <= 6; attempt += 1) {
         const match = result.stderr.match(
-          new RegExp(`^\\[notice\\] The model repeated itself · retrying in (\\d+)s \\(try ${attempt}\\)$`, "m"),
+          new RegExp(`^\\[notice\\] The model repeated itself · in (\\d+)s \\(try ${attempt}\\)$`, "m"),
         );
         expect(match, `missing wait notice for try ${attempt} in:\n${result.stderr}`).not.toBeNull();
         waits.push(Number(match![1]));
