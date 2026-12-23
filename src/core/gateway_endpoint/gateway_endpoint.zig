@@ -210,8 +210,12 @@ fn fromProfile(alloc: Allocator, bytes: []const u8, base_url_override: ?[]const 
         else => return .off,
     };
     defer parsed.deinit();
-    if (parsed.value != .object) return .off;
-    const value = parsed.value.object.get("gateway_endpoint") orelse return .off;
+    return fromProfileValue(alloc, parsed.value, base_url_override, chat_override);
+}
+
+fn fromProfileValue(alloc: Allocator, root: std.json.Value, base_url_override: ?[]const u8, chat_override: ?[]const u8) Allocator.Error!Setting {
+    if (root != .object) return .off;
+    const value = root.object.get("gateway_endpoint") orelse return .off;
     const config = parse(value) catch |err| return .{ .unusable = err };
     if (config.source == .bearer_file) {
         var chat: [max_base_url_bytes + chat_path.len]u8 = undefined;
@@ -233,6 +237,11 @@ fn fromProfile(alloc: Allocator, bytes: []const u8, base_url_override: ?[]const 
         .chat_url = chat_url,
         .unreachable_text = try std.mem.concat(alloc, u8, &.{ text_unreachable_prefix, originOf(base_url), text_unreachable_suffix }),
     } };
+}
+
+fn processAllocator() Allocator {
+    if (comptime builtin.link_libc) return std.heap.c_allocator;
+    return std.heap.page_allocator;
 }
 
 /// The scheme and address of `url`, with no path, query or fragment: what fx
@@ -263,7 +272,7 @@ pub fn current() *const Setting {
     while (true) switch (cache_state.load(.acquire)) {
         cache_ready => return &cached,
         cache_empty => if (cache_state.cmpxchgStrong(cache_empty, cache_filling, .acquire, .monotonic) == null) {
-            cached = readSetting(std.heap.page_allocator);
+            cached = readSetting(processAllocator());
             cache_state.store(cache_ready, .release);
             return &cached;
         },
@@ -271,15 +280,39 @@ pub fn current() *const Setting {
     };
 }
 
+/// Seeds the one-time process cache from the already-parsed active profile
+/// `settings.json` root (or `null` when the file is absent), avoiding a second
+/// read and JSON parse of `settings.json` during startup.
+pub fn seedFromProfileValue(root: ?std.json.Value) void {
+    if (comptime build_options.libfx) return;
+    if (builtin.is_test) return;
+    if (cache_state.load(.acquire) != cache_empty) return;
+    if (cache_state.cmpxchgStrong(cache_empty, cache_filling, .acquire, .monotonic) != null) return;
+    cached = blk: {
+        if (io_mod.getenv("FX_AUTH_MODE")) |mode| if (std.mem.eql(u8, mode, "host-managed")) break :blk .off;
+        const value = root orelse break :blk .off;
+        break :blk fromProfileValue(
+            processAllocator(),
+            value,
+            io_mod.getenv(gateway_base_url.env_name),
+            io_mod.getenv("FX_GATEWAY_CHAT_URL"),
+        ) catch .{ .unusable = error.GatewayEndpointInvalid };
+    };
+    cache_state.store(cache_ready, .release);
+}
+
 fn readSetting(alloc: Allocator) Setting {
     // A host that manages auth supplies the Gateway credential itself.
     if (io_mod.getenv("FX_AUTH_MODE")) |mode| if (std.mem.eql(u8, mode, "host-managed")) return .off;
     const config_runtime = @import("../config/config_runtime.zig");
-    const bytes = config_runtime.readProfileSettings(alloc) catch return .off;
+    var scratch: std.heap.ArenaAllocator = .init(alloc);
+    defer scratch.deinit();
+    const bytes = config_runtime.readProfileSettings(scratch.allocator()) catch return .off;
     const text = bytes orelse return .off;
-    defer alloc.free(text);
+    var parsed = std.json.parseFromSlice(std.json.Value, scratch.allocator(), text, .{}) catch return .off;
+    defer parsed.deinit();
     // The addresses live as long as the process.
-    return fromProfile(alloc, text, io_mod.getenv(gateway_base_url.env_name), io_mod.getenv("FX_GATEWAY_CHAT_URL")) catch .{ .unusable = error.GatewayEndpointInvalid };
+    return fromProfileValue(alloc, parsed.value, io_mod.getenv(gateway_base_url.env_name), io_mod.getenv("FX_GATEWAY_CHAT_URL")) catch .{ .unusable = error.GatewayEndpointInvalid };
 }
 
 /// Whether the setting is in the profile, usable or not.
