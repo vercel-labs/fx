@@ -3253,8 +3253,9 @@ pub fn pickRow(alloc: Allocator, heading: []const u8, rows: []const []const u8, 
     var drawn_cols: ?usize = null;
     try renderPickerRows(alloc, rows, selected, &drawn_cols);
 
+    var key_decoder = TeamPickerKeyDecoder{};
     while (true) {
-        switch (try readTeamPickerKey()) {
+        switch (try readTeamPickerKey(&key_decoder)) {
             .up => {
                 selected = if (selected == 0) rows.len - 1 else selected - 1;
                 try renderPickerRows(alloc, rows, selected, &drawn_cols);
@@ -3573,25 +3574,180 @@ const TeamPickerKey = union(enum) {
     ignored,
 };
 
-fn readTeamPickerKey() !TeamPickerKey {
-    return readTeamPickerKeyFromFd(std.posix.STDIN_FILENO);
+const TeamPickerKeyDecoder = struct {
+    const paste_end = "\x1b[201~";
+
+    state: enum { idle, esc, ss3, csi, in_paste } = .idle,
+    csi_buf: [16]u8 = undefined,
+    csi_len: usize = 0,
+    csi_overflow: bool = false,
+    paste_end_match: usize = 0,
+    paste_dropped_bytes: usize = 0,
+
+    fn needsEscapeTimeout(self: *const TeamPickerKeyDecoder) bool {
+        return self.state == .esc;
+    }
+
+    fn flushEscapeTimeout(self: *TeamPickerKeyDecoder) ?TeamPickerKey {
+        if (self.state != .esc) return null;
+        self.state = .idle;
+        return .cancel;
+    }
+
+    fn feed(self: *TeamPickerKeyDecoder, byte: u8) ?TeamPickerKey {
+        switch (self.state) {
+            .idle => return switch (byte) {
+                0x1b => {
+                    self.state = .esc;
+                    return null;
+                },
+                '\r', '\n' => .enter,
+                3, 4 => .cancel,
+                '1'...'9' => .{ .number = @intCast(byte - '0') },
+                else => .ignored,
+            },
+            .esc => switch (byte) {
+                '[' => {
+                    self.state = .csi;
+                    self.csi_len = 0;
+                    self.csi_overflow = false;
+                    return null;
+                },
+                'O' => {
+                    self.state = .ss3;
+                    return null;
+                },
+                0x1b, 3, 4 => {
+                    self.state = .idle;
+                    return .cancel;
+                },
+                else => {
+                    self.state = .idle;
+                    return .ignored;
+                },
+            },
+            .ss3 => {
+                self.state = .idle;
+                return switch (byte) {
+                    'A' => .up,
+                    'B' => .down,
+                    3, 4 => .cancel,
+                    0x1b => {
+                        self.state = .esc;
+                        return null;
+                    },
+                    else => .ignored,
+                };
+            },
+            .csi => switch (byte) {
+                3, 4 => {
+                    debug_trace.logf(
+                        "auth",
+                        "login picker discarded pending csi bytes={d} reason=ctrl_c",
+                        .{self.csi_len},
+                    );
+                    self.state = .idle;
+                    self.csi_len = 0;
+                    self.csi_overflow = false;
+                    return .cancel;
+                },
+                0x1b => {
+                    debug_trace.logf(
+                        "auth",
+                        "login picker discarded pending csi bytes={d} reason=escape",
+                        .{self.csi_len},
+                    );
+                    self.state = .esc;
+                    self.csi_len = 0;
+                    self.csi_overflow = false;
+                    return null;
+                },
+                0x20...0x3f => {
+                    if (self.csi_len < self.csi_buf.len) {
+                        self.csi_buf[self.csi_len] = byte;
+                        self.csi_len += 1;
+                    } else {
+                        self.csi_overflow = true;
+                    }
+                    return null;
+                },
+                0x40...0x7e => {
+                    const len = self.csi_len;
+                    const overflow = self.csi_overflow;
+                    self.csi_len = 0;
+                    self.csi_overflow = false;
+                    self.state = .idle;
+                    if (!overflow and len == 0) {
+                        if (byte == 'A') return .up;
+                        if (byte == 'B') return .down;
+                    }
+                    if (!overflow and byte == '~' and std.mem.eql(u8, self.csi_buf[0..len], "200")) {
+                        self.state = .in_paste;
+                        self.paste_end_match = 0;
+                        self.paste_dropped_bytes = 0;
+                        return null;
+                    }
+                    return .ignored;
+                },
+                else => {
+                    self.state = .idle;
+                    self.csi_len = 0;
+                    self.csi_overflow = false;
+                    return .ignored;
+                },
+            },
+            .in_paste => {
+                if (byte == 3 or byte == 4) {
+                    debug_trace.logf(
+                        "auth",
+                        "login picker dropped pasted bytes={d} reason=ctrl_c",
+                        .{self.paste_dropped_bytes + self.paste_end_match},
+                    );
+                    self.state = .idle;
+                    self.paste_end_match = 0;
+                    self.paste_dropped_bytes = 0;
+                    return .cancel;
+                }
+                if (byte == paste_end[self.paste_end_match]) {
+                    self.paste_end_match += 1;
+                    if (self.paste_end_match == paste_end.len) {
+                        debug_trace.logf(
+                            "auth",
+                            "login picker dropped pasted bytes={d} reason=bracketed_paste",
+                            .{self.paste_dropped_bytes},
+                        );
+                        self.state = .idle;
+                        self.paste_end_match = 0;
+                        self.paste_dropped_bytes = 0;
+                        return .ignored;
+                    }
+                    return null;
+                }
+                self.paste_dropped_bytes += self.paste_end_match;
+                if (byte == paste_end[0]) {
+                    self.paste_end_match = 1;
+                } else {
+                    self.paste_end_match = 0;
+                    self.paste_dropped_bytes += 1;
+                }
+                return null;
+            },
+        }
+    }
+};
+
+fn readTeamPickerKey(decoder: *TeamPickerKeyDecoder) !TeamPickerKey {
+    return readTeamPickerKeyFromFdWithDecoder(std.posix.STDIN_FILENO, decoder);
 }
 
 fn readTeamPickerKeyFromFd(fd: std.posix.fd_t) !TeamPickerKey {
-    var buf: [8]u8 = undefined;
-    const first_read = std.posix.read(fd, buf[0..1]) catch |err| {
-        if (terminal_hangup.terminalGone(fd, err)) return error.TerminalHungUp;
-        return err;
-    };
-    if (first_read == 0) {
-        if (terminal_hangup.terminalInputGone(fd)) return error.TerminalHungUp;
-        return .ignored;
-    }
+    var decoder = TeamPickerKeyDecoder{};
+    return readTeamPickerKeyFromFdWithDecoder(fd, &decoder);
+}
 
-    var len = first_read;
-    if (buf[0] == 0x1b) {
-        while (len < buf.len) {
-            if (escapeSequenceComplete(buf[0..len])) break;
+fn readTeamPickerKeyFromFdWithDecoder(fd: std.posix.fd_t, decoder: *TeamPickerKeyDecoder) !TeamPickerKey {
+    while (true) {
+        if (decoder.needsEscapeTimeout()) {
             var fds = [_]std.posix.pollfd{.{
                 .fd = fd,
                 .events = std.posix.POLL.IN,
@@ -3601,56 +3757,101 @@ fn readTeamPickerKeyFromFd(fd: std.posix.fd_t) !TeamPickerKey {
                 if (terminal_hangup.terminalGone(fd, err)) return error.TerminalHungUp;
                 return err;
             };
-            if (ready == 0) break;
+            if (ready == 0) {
+                if (decoder.flushEscapeTimeout()) |key| return key;
+                continue;
+            }
             if ((fds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0 and
                 terminal_hangup.terminalInputGone(fd))
             {
                 return error.TerminalHungUp;
             }
-            if ((fds[0].revents & std.posix.POLL.IN) == 0) break;
-            const n = std.posix.read(fd, buf[len .. len + 1]) catch |err| {
-                if (terminal_hangup.terminalGone(fd, err)) return error.TerminalHungUp;
-                return err;
-            };
-            if (n == 0) {
+            if ((fds[0].revents & std.posix.POLL.IN) == 0) {
                 if (terminal_hangup.terminalInputGone(fd)) return error.TerminalHungUp;
-                break;
+                if (decoder.flushEscapeTimeout()) |key| return key;
+                continue;
             }
-            len += n;
+        }
+
+        var byte_buf: [1]u8 = undefined;
+        const n = std.posix.read(fd, byte_buf[0..1]) catch |err| {
+            if (terminal_hangup.terminalGone(fd, err)) return error.TerminalHungUp;
+            return err;
+        };
+        if (n == 0) {
+            if (terminal_hangup.terminalInputGone(fd)) return error.TerminalHungUp;
+            return .ignored;
+        }
+        if (decoder.feed(byte_buf[0])) |key| return key;
+    }
+}
+
+const paste_mode_on = "\x1b[?2004h";
+const paste_mode_off = "\x1b[?2004l";
+
+const picker_close_signal_list = [_]std.posix.SIG{ .TERM, .HUP, .INT };
+
+fn pickerCloseSignalMask() std.posix.sigset_t {
+    var mask = std.posix.sigemptyset();
+    for (picker_close_signal_list) |sig| std.posix.sigaddset(&mask, sig);
+    return mask;
+}
+
+/// Restores bracketed paste mode and the original terminal attributes when
+/// SIGTERM, SIGHUP, or an outside SIGINT terminates the process while
+/// `TeamPickerRawMode` is active, leaving ignored signals ignored
+/// (`signal_disposition.zig`).
+const picker_close_signals = if (supports_cli_interrupt) struct {
+    const signals = picker_close_signal_list;
+    var saved_termios: std.posix.termios = undefined;
+    var active: std.atomic.Value(bool) = .init(false);
+    var old: [signals.len]?std.posix.Sigaction = @splat(null);
+
+    fn install(original: std.posix.termios) void {
+        saved_termios = original;
+        active.store(true, .release);
+        const action: std.posix.Sigaction = .{
+            .handler = .{ .handler = handle },
+            .mask = pickerCloseSignalMask(),
+            .flags = 0,
+        };
+        for (signals, &old) |sig, *slot| {
+            slot.* = signal_disposition.installUnlessIgnored(sig, &action);
         }
     }
 
-    return parseTeamPickerKey(buf[0..len]);
-}
-
-fn escapeSequenceComplete(bytes: []const u8) bool {
-    if (bytes.len < 3 or bytes[0] != 0x1b) return false;
-    if (bytes[1] != '[' and bytes[1] != 'O') return true;
-    const final = bytes[bytes.len - 1];
-    return (final >= 'A' and final <= 'Z') or final == '~';
-}
-
-fn parseTeamPickerKey(bytes: []const u8) TeamPickerKey {
-    if (bytes.len == 0) return .ignored;
-    return switch (bytes[0]) {
-        '\r', '\n' => .enter,
-        3, 4 => .cancel,
-        '1'...'9' => .{ .number = @intCast(bytes[0] - '0') },
-        0x1b => parseEscapeTeamPickerKey(bytes),
-        else => .ignored,
-    };
-}
-
-fn parseEscapeTeamPickerKey(bytes: []const u8) TeamPickerKey {
-    if (bytes.len >= 3 and (bytes[1] == '[' or bytes[1] == 'O')) {
-        return switch (bytes[2]) {
-            'A' => .up,
-            'B' => .down,
-            else => .ignored,
-        };
+    fn uninstall() void {
+        for (signals, &old) |sig, *slot| {
+            const previous = slot.* orelse continue;
+            std.posix.sigaction(sig, &previous, null);
+            slot.* = null;
+        }
+        active.store(false, .release);
     }
-    return .cancel;
-}
+
+    /// Async-signal-safe: atomic swap, write(2), tcsetattr(3), sigaction(2),
+    /// sigprocmask(2), and raise(3).
+    fn handle(sig: std.posix.SIG) callconv(.c) void {
+        if (active.swap(false, .acq_rel)) {
+            // Signal context cannot recover from a failed write or tcsetattr.
+            _ = std.c.write(std.posix.STDOUT_FILENO, paste_mode_off.ptr, paste_mode_off.len);
+            _ = std.c.tcsetattr(std.posix.STDIN_FILENO, .NOW, &saved_termios);
+        }
+        const default_action: std.posix.Sigaction = .{
+            .handler = .{ .handler = std.posix.SIG.DFL },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        };
+        std.posix.sigaction(sig, &default_action, null);
+        var unblock = std.posix.sigemptyset();
+        std.posix.sigaddset(&unblock, sig);
+        std.posix.sigprocmask(std.posix.SIG.UNBLOCK, &unblock, null);
+        _ = std.c.raise(sig);
+    }
+} else struct {
+    fn install(_: std.posix.termios) void {}
+    fn uninstall() void {}
+};
 
 const TeamPickerRawMode = struct {
     original: std.posix.termios = undefined,
@@ -3687,14 +3888,21 @@ const TeamPickerRawMode = struct {
             raw.cc[vtime_idx] = 0;
         }
 
+        picker_close_signals.install(self.original);
+        errdefer picker_close_signals.uninstall();
         try terminal_hangup.tcsetattrOrHangUp(std.posix.STDIN_FILENO, raw);
+        // Best-effort bracketed-paste enable: if stdout hangs up, the next frame write surfaces the error.
+        writeStdout(paste_mode_on) catch {};
         self.active = true;
         return self;
     }
 
     fn disable(self: *TeamPickerRawMode) void {
         if (!self.active) return;
+        // Best-effort cleanup on exit: terminal may already be gone during hangup/cancel.
+        writeStdout(paste_mode_off) catch {};
         io_mod.setTerminalMode(std.posix.STDIN_FILENO, self.original) catch {};
+        picker_close_signals.uninstall();
         self.active = false;
     }
 };
@@ -3846,6 +4054,75 @@ test "a teams page gives teams with valid names and a positive cursor, or an err
 
 test "every saved input of the teams_page fuzz target starts with the length of the bytes it holds, within its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").teams_page, teams_page_buffer_bytes);
+}
+
+const login_picker_keys_buffer_bytes = 512;
+
+fn fuzzTeamPickerKeyDecoder(_: void, smith: *std.testing.Smith) anyerror!void {
+    var buffer: [login_picker_keys_buffer_bytes]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    const input = buffer[0..len];
+
+    // 1. Arbitrary byte stream + escape-timeout firing stays bounded and valid.
+    var raw_dec: TeamPickerKeyDecoder = .{};
+    for (input, 0..) |b, idx| {
+        if (raw_dec.feed(b)) |key| {
+            switch (key) {
+                .number => |n| try std.testing.expect(n >= 1 and n <= 9),
+                else => {},
+            }
+        }
+        try std.testing.expect(raw_dec.csi_len <= raw_dec.csi_buf.len);
+        try std.testing.expect(raw_dec.paste_end_match <= TeamPickerKeyDecoder.paste_end.len);
+        if (raw_dec.needsEscapeTimeout() and (idx & 3) == 0) {
+            try std.testing.expectEqual(@as(?TeamPickerKey, .cancel), raw_dec.flushEscapeTimeout());
+            try std.testing.expectEqual(@as(usize, 0), raw_dec.csi_len);
+        }
+    }
+    if (raw_dec.needsEscapeTimeout()) {
+        try std.testing.expectEqual(@as(?TeamPickerKey, .cancel), raw_dec.flushEscapeTimeout());
+    }
+
+    // 2. Bracketed-paste isolation: no fuzzed bytes inside `\x1b[200~ ... \x1b[201~`
+    // (scrubbing embedded end-marker bytes and Ctrl+C/D) can ever emit a selection or
+    // navigation key, and partial paste start markers never arm the 25 ms Esc timeout.
+    var paste_dec: TeamPickerKeyDecoder = .{};
+    const paste_start = "\x1b[200~";
+    for (paste_start, 0..) |b, idx| {
+        try std.testing.expectEqual(@as(?TeamPickerKey, null), paste_dec.feed(b));
+        if (idx >= 1) try std.testing.expect(!paste_dec.needsEscapeTimeout());
+    }
+    for (input) |raw_b| {
+        // Keep payload inside the paste by scrubbing `~` (cannot form `\x1b[201~`)
+        // and Ctrl+C/D (which intentionally cancel out of an open paste).
+        const b: u8 = if (raw_b == '~' or raw_b == 0x03 or raw_b == 0x04) '1' else raw_b;
+        try std.testing.expectEqual(@as(?TeamPickerKey, null), paste_dec.feed(b));
+        try std.testing.expect(!paste_dec.needsEscapeTimeout());
+    }
+    for (TeamPickerKeyDecoder.paste_end, 0..) |b, idx| {
+        const expected: ?TeamPickerKey = if (idx + 1 == TeamPickerKeyDecoder.paste_end.len) .ignored else null;
+        try std.testing.expectEqual(expected, paste_dec.feed(b));
+    }
+    // After the paste ends cleanly, navigation keys work immediately.
+    try std.testing.expectEqual(@as(?TeamPickerKey, null), paste_dec.feed(0x1b));
+    try std.testing.expectEqual(@as(?TeamPickerKey, null), paste_dec.feed('['));
+    try std.testing.expectEqual(@as(?TeamPickerKey, .down), paste_dec.feed('B'));
+}
+
+test "TeamPickerKeyDecoder keeps bracketed paste isolated and CSI state bounded on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzTeamPickerKeyDecoder, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "\x1b[200~1\r\x1b[201~",
+            "\x1b[200~123\n\x1b[A\x1b[201~\x1b[B",
+            "\x1b[200",
+            "\x1b[",
+            "\x1b[?2004h\x1b[1;5A\x1bOA\x03",
+        }) ++ @import("fuzz_corpus").login_picker_keys.*),
+    });
+}
+
+test "every saved input of the login_picker_keys fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").login_picker_keys, login_picker_keys_buffer_bytes);
 }
 
 fn check_parse_teams_allocation_failures(alloc: Allocator) !void {
@@ -6671,6 +6948,116 @@ test "login team picker readLineFromFile and readTeamPickerKeyFromFd return Term
     try std.testing.expectError(error.TerminalHungUp, readTeamPickerKeyFromFd(slave.handle));
 }
 
+test "login picker ignores bracketed paste and split paste start markers instead of selecting row 1" {
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+
+    const pty = try test_pty.TestPty.open();
+    const master: std.Io.File = .{ .handle = pty.master, .flags = .{ .nonblocking = false } };
+    defer master.close(io_mod.getIo());
+    const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
+    defer slave.close(io_mod.getIo());
+    var raw = try io_mod.tcgetattr(slave.handle);
+    raw.lflag.ICANON = false;
+    raw.lflag.ECHO = false;
+    raw.lflag.ISIG = false;
+    try terminal_hangup.tcsetattrOrHangUp(slave.handle, raw);
+
+    // 1. Complete bracketed paste "\x1b[200~1\r\x1b[201~" followed by Down arrow "\x1b[B":
+    //    must ignore the pasted '1' and '\r' and return .down.
+    try master.writeStreamingAll(io_mod.getIo(), "\x1b[200~1\r\x1b[201~\x1b[B");
+    var decoder = TeamPickerKeyDecoder{};
+    var got: TeamPickerKey = .ignored;
+    for (0..16) |_| {
+        got = try readTeamPickerKeyFromFdWithDecoder(slave.handle, &decoder);
+        if (got != .ignored) break;
+    }
+    try std.testing.expectEqual(TeamPickerKey.down, got);
+}
+
+test "TeamPickerKeyDecoder handles split paste start markers, stalled CSI replies, traces drops, and preserves keys" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "login-picker-paste.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "auth");
+
+    // 1. Split paste start marker at every split point 1..5 with quiet pauses.
+    const marker = "\x1b[200~";
+    for (1..marker.len) |split| {
+        var decoder = TeamPickerKeyDecoder{};
+        for (marker[0..split]) |byte| {
+            try std.testing.expectEqual(@as(?TeamPickerKey, null), decoder.feed(byte));
+        }
+        if (split == 1) {
+            // Bare Esc times out safely as .cancel (never selects a row).
+            try std.testing.expect(decoder.needsEscapeTimeout());
+            try std.testing.expectEqual(@as(?TeamPickerKey, .cancel), decoder.flushEscapeTimeout());
+        } else {
+            // Partial CSI paste start markers (ESC[, ESC[2, ESC[20, ESC[200) never quiet-expire.
+            try std.testing.expect(!decoder.needsEscapeTimeout());
+            try std.testing.expectEqual(@as(?TeamPickerKey, null), decoder.flushEscapeTimeout());
+            for (marker[split..]) |byte| {
+                try std.testing.expectEqual(@as(?TeamPickerKey, null), decoder.feed(byte));
+            }
+            for ("1\r\x1b[201") |byte| {
+                try std.testing.expectEqual(@as(?TeamPickerKey, null), decoder.feed(byte));
+            }
+            try std.testing.expectEqual(@as(?TeamPickerKey, .ignored), decoder.feed('~'));
+            // Following Down arrow works normally.
+            try std.testing.expectEqual(@as(?TeamPickerKey, null), decoder.feed(0x1b));
+            try std.testing.expectEqual(@as(?TeamPickerKey, null), decoder.feed('['));
+            try std.testing.expectEqual(@as(?TeamPickerKey, .down), decoder.feed('B'));
+        }
+    }
+
+    // 2. Stalled DECRPM / DA1 CSI replies split after "\x1b[?" never select row 1 or 2.
+    for ([_][]const u8{ "5522;2$y", "62;22c" }) |tail| {
+        var decoder = TeamPickerKeyDecoder{};
+        for ("\x1b[?") |byte| try std.testing.expectEqual(@as(?TeamPickerKey, null), decoder.feed(byte));
+        try std.testing.expect(!decoder.needsEscapeTimeout());
+        for (tail[0 .. tail.len - 1]) |byte| try std.testing.expectEqual(@as(?TeamPickerKey, null), decoder.feed(byte));
+        try std.testing.expectEqual(@as(?TeamPickerKey, .ignored), decoder.feed(tail[tail.len - 1]));
+    }
+
+    // 3. Ctrl+C cancels cleanly inside pending CSI and inside bracketed paste.
+    {
+        var decoder = TeamPickerKeyDecoder{};
+        for ("\x1b[2") |byte| try std.testing.expectEqual(@as(?TeamPickerKey, null), decoder.feed(byte));
+        try std.testing.expectEqual(@as(?TeamPickerKey, .cancel), decoder.feed(0x03));
+    }
+    {
+        var decoder = TeamPickerKeyDecoder{};
+        for ("\x1b[200~12") |byte| try std.testing.expectEqual(@as(?TeamPickerKey, null), decoder.feed(byte));
+        try std.testing.expectEqual(@as(?TeamPickerKey, .cancel), decoder.feed(0x03));
+    }
+
+    // 4. Normal picker keys remain unchanged.
+    {
+        var decoder = TeamPickerKeyDecoder{};
+        try std.testing.expectEqual(@as(?TeamPickerKey, .enter), decoder.feed('\r'));
+        try std.testing.expectEqual(@as(?TeamPickerKey, .{ .number = 2 }), decoder.feed('2'));
+        try std.testing.expectEqual(@as(?TeamPickerKey, null), decoder.feed(0x1b));
+        try std.testing.expectEqual(@as(?TeamPickerKey, null), decoder.feed('O'));
+        try std.testing.expectEqual(@as(?TeamPickerKey, .up), decoder.feed('A'));
+    }
+
+    debug_trace.shutdown();
+    var file = try std.Io.Dir.openFileAbsolute(std.testing.io, trace_path, .{});
+    defer file.close(std.testing.io);
+    const trace = try io_mod.readFileToEnd(alloc, &file, 64 * 1024);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "login picker dropped pasted bytes=2 reason=bracketed_paste") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "login picker discarded pending csi bytes=1 reason=ctrl_c") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "login picker dropped pasted bytes=2 reason=ctrl_c") != null);
+}
+
 test "the words for a kept login name the team, why AI Gateway will not serve it, and that the earlier login stays" {
     const alloc = std.testing.allocator;
     const Case = struct { state: team_readiness.State, want: []const u8 };
@@ -6773,4 +7160,12 @@ test "a pasted code loses its bracketed paste markers, and other bytes stay" {
     try std.testing.expectEqualStrings("plain\x1b[2Jcode", withoutPasteMarkers(&buffer, "plain\x1b[2Jcode"));
     const long: [65]u8 = @splat('a');
     try std.testing.expectEqual(@as(usize, 65), withoutPasteMarkers(&buffer, &long).len);
+}
+
+test "picker_close_signals action mask blocks SIGTERM, SIGHUP, and SIGINT" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const mask = pickerCloseSignalMask();
+    try std.testing.expect(std.posix.sigismember(&mask, std.posix.SIG.TERM));
+    try std.testing.expect(std.posix.sigismember(&mask, std.posix.SIG.HUP));
+    try std.testing.expect(std.posix.sigismember(&mask, std.posix.SIG.INT));
 }

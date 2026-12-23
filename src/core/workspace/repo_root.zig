@@ -20,8 +20,14 @@ pub const Found = struct {
     root: []const u8,
     /// The repository's git directory: `<root>/.git`, or the folder a
     /// `.git` file names, resolved against `root` when relative. Owned by
-    /// the allocator passed to `find`.
+    /// the allocator passed to `find` or `findState`.
     git_dir: []u8,
+};
+
+pub const Lookup = union(enum) {
+    found: Found,
+    missing,
+    invalid,
 };
 
 const Resolution = union(enum) {
@@ -32,19 +38,30 @@ const Resolution = union(enum) {
 
 /// The worktree holding `start`, which need not exist yet: a folder a
 /// mutation is about to create counts as its nearest existing ancestor's.
-/// Null outside a repository or at an invalid `.git` entry.
-pub fn find(alloc: std.mem.Allocator, start: []const u8) error{OutOfMemory}!?Found {
+/// Distinguishes no `.git` entry at any ancestor (`.missing`) from an invalid
+/// or unreadable `.git` entry that stopped the walk (`.invalid`).
+pub fn findState(alloc: std.mem.Allocator, start: []const u8) error{OutOfMemory}!Lookup {
     var candidate = start;
     while (true) {
         switch (try resolveAt(alloc, candidate)) {
-            .found => |git_dir| return .{ .root = candidate, .git_dir = git_dir },
-            .invalid => return null,
+            .found => |git_dir| return .{ .found = .{ .root = candidate, .git_dir = git_dir } },
+            .invalid => return .invalid,
             .missing => {},
         }
-        const parent = std.Io.Dir.path.dirname(candidate) orelse return null;
-        if (std.mem.eql(u8, parent, candidate)) return null;
+        const parent = std.Io.Dir.path.dirname(candidate) orelse return .missing;
+        if (std.mem.eql(u8, parent, candidate)) return .missing;
         candidate = parent;
     }
+}
+
+/// The worktree holding `start`, which need not exist yet: a folder a
+/// mutation is about to create counts as its nearest existing ancestor's.
+/// Null outside a repository or at an invalid `.git` entry.
+pub fn find(alloc: std.mem.Allocator, start: []const u8) error{OutOfMemory}!?Found {
+    return switch (try findState(alloc, start)) {
+        .found => |found| found,
+        .missing, .invalid => null,
+    };
 }
 
 fn resolveAt(alloc: std.mem.Allocator, candidate: []const u8) error{OutOfMemory}!Resolution {
@@ -181,4 +198,41 @@ test "a gitdir file of exactly max_metadata_bytes is read, as its size check all
 
     try expectRoot(base, "full/src", "full");
     try expectRoot(base, "over/src", null);
+}
+
+test "findState distinguishes missing from invalid and found" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const base = try alloc.print("/tmp/fx-repo-root-state-{d}", .{io_mod.nanoTimestamp()});
+    defer alloc.free(base);
+    try std.Io.Dir.cwd().createDirPath(io, base);
+    // Best-effort cleanup of the temporary folder outside the checkout.
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
+
+    const plain = try std.Io.Dir.path.join(alloc, &.{ base, "plain" });
+    defer alloc.free(plain);
+    try std.Io.Dir.cwd().createDirPath(io, plain);
+
+    const repo = try std.Io.Dir.path.join(alloc, &.{ base, "repo" });
+    defer alloc.free(repo);
+    const repo_git = try std.Io.Dir.path.join(alloc, &.{ repo, ".git" });
+    defer alloc.free(repo_git);
+    try std.Io.Dir.cwd().createDirPath(io, repo_git);
+
+    const bad = try std.Io.Dir.path.join(alloc, &.{ base, "bad" });
+    defer alloc.free(bad);
+    const bad_git = try std.Io.Dir.path.join(alloc, &.{ bad, ".git" });
+    defer alloc.free(bad_git);
+    try std.Io.Dir.cwd().createDirPath(io, bad);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = bad_git, .data = "nope\n" });
+
+    try std.testing.expectEqual(Lookup.missing, try findState(alloc, plain));
+    try std.testing.expectEqual(Lookup.invalid, try findState(alloc, bad));
+    switch (try findState(alloc, repo)) {
+        .found => |found| {
+            defer alloc.free(found.git_dir);
+            try std.testing.expectEqualStrings(repo, found.root);
+        },
+        else => return error.TestUnexpectedResult,
+    }
 }

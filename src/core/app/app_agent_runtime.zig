@@ -1925,6 +1925,23 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
+        /// Asks `compaction_note.local_compaction_question`. True only for
+        /// its Yes: No, or a dismissed question, leaves the conversation as
+        /// it was.
+        fn askLocalCompaction(agent: *AppAgent) !bool {
+            const options = [_]types.QuestionOption{
+                .{ .label = agent_runtime.local_compaction_yes },
+                .{ .label = agent_runtime.local_compaction_no },
+            };
+            const entry: types.QuestionBatchEntry = .{ .question = agent_runtime.local_compaction_question, .options = &options };
+            const answers = try agent.worker.requestCompactionAnswerBlocking(std.heap.c_allocator, &.{entry}) orelse return false;
+            defer {
+                for (answers) |label| std.heap.c_allocator.free(label);
+                std.heap.c_allocator.free(answers);
+            }
+            return answers.len > 0 and std.mem.eql(u8, answers[0], agent_runtime.local_compaction_yes);
+        }
+
         fn compactWithActivity(
             app: *App,
             agent: *AppAgent,
@@ -1944,16 +1961,11 @@ pub fn Runtime(comptime App: type) type {
                 deps.agent_stream_provider = bundle.agent_stream_or_unavailable();
                 break :blk bundle.capabilities;
             } else .{};
-            // A model whose provider writes the compaction block compacts
-            // right before the next message is sent: only that request can
-            // go to the provider exactly as the conversation went before.
-            if (job.provider == .gateway and deps.agent_stream_provider.providerCompaction(job.model) != null) {
-                // A /compact that repeats the one waiting on the same model adds no compaction, so no second note.
-                if (!agent.session.agent.compactionRequestedFor(job.model)) showManualCompactionNote(arena, &deps, job.model);
-                agent.session.agent.requestCompaction(job.model);
-                agent.worker.settleCompactionActivity(operation_id, .{ .outcome = .no_op, .scheduled = true });
-                return;
-            }
+            // A model whose provider writes the compaction block compacts by
+            // itself as requests go. A typed /compact there writes fx's own
+            // summary instead, so fx asks first, and the question replaces
+            // the note about saved thinking.
+            const asked = job.provider == .gateway and deps.agent_stream_provider.providerCompaction(job.model) != null;
             const capabilities = agent_runtime.manualCompactionCapabilities(&deps, arena, job.model);
             const settings = agent.worker.effectiveAgentTurnSettings();
             var provider_options = model_capabilities.resolveProviderOptionsForCapabilities(capabilities, settings.effort, settings.fast_mode);
@@ -1996,6 +2008,26 @@ pub fn Runtime(comptime App: type) type {
             if (comptime experiment_build.included and !host_target.is_wasm) {
                 if (user_hooks.runtime) |rt| rt.refresh();
             }
+            // Raw turns fx's own summary kept with reasoning this route binds
+            // go into a new summary with every other turn, however small, as
+            // the next turn would compact them.
+            const refold = try agent_runtime.keptReasoningToRefold(arena, deps.agent_stream_provider, job.history);
+            // Restores the conversation's calibration, which tells the size
+            // of the last request its model took.
+            const size = try agent_runtime.manualCompactionSize(arena, &agent.session.agent, job.history, capabilities, settings.auto_compact_percent, job.provider, job.model);
+            if (asked) {
+                // A /compact with nothing to compact says so, and asks nothing.
+                if (!try agent_runtime.compactionFindsTurns(arena, job.history, size, .{ .provider = job.provider, .model = job.model }, refold != null, .{ .turn_id = job.turn_id, .chat = traceChat(app, agent) })) {
+                    agent.worker.settleCompactionActivity(operation_id, .{ .outcome = .no_op });
+                    return;
+                }
+                if (!try askLocalCompaction(agent)) {
+                    if (agent.worker.isCancelRequested()) return;
+                    agent.worker.settleCompactionActivity(operation_id, .{ .outcome = .no_op, .declined = true });
+                    return;
+                }
+                if (agent.worker.isCancelRequested()) return;
+            }
             const pre_compact = user_hooks.preCompact(arena, "manual");
             // A cancel stops the PreCompact hooks early, so their answer is not a check, and the compaction does not start.
             // This matches the quiet return on a cancelled compaction below.
@@ -2009,21 +2041,14 @@ pub fn Runtime(comptime App: type) type {
                 agent.worker.settleCompactionActivity(operation_id, .{ .outcome = .no_op, .stopped_by_hook = true });
                 return;
             }
-            // Raw turns fx's own summary kept with reasoning this route binds
-            // go into a new summary with every other turn, however small, as
-            // the next turn would compact them.
-            const refold = try agent_runtime.keptReasoningToRefold(arena, deps.agent_stream_provider, job.history);
             var note: ManualCompactionNote = .{ .arena = arena, .deps = &deps, .model = job.model };
-            // Restores the conversation's calibration, which tells the size
-            // of the last request its model took.
-            const size = try agent_runtime.manualCompactionSize(arena, &agent.session.agent, job.history, capabilities, settings.auto_compact_percent, job.provider, job.model);
             summary_model.last_taken_bytes = agent.session.agent.lastTakenRequestBytes(job.provider.label(), job.model);
             // The summary works in the allocator under the arena, which
             // frees as the summary goes (`compactor.compact`).
             const result = agent_runtime.compactContext(arena, std.heap.c_allocator, &deps, .{
                 .operation_id = operation_id,
                 .activity_origin = .manual,
-                .before_summary = .{ .context = &note, .run_fn = ManualCompactionNote.show },
+                .before_summary = if (asked) null else .{ .context = &note, .run_fn = ManualCompactionNote.show },
                 .instructions = pre_compact.instructions,
                 .compactor = .{
                     .history = job.history,
@@ -2043,14 +2068,7 @@ pub fn Runtime(comptime App: type) type {
                 return @as(anyerror!void, err);
             };
             if (result) |value| user_hooks.postCompact(arena, "manual", value.cut.turns, value.model_text.len);
-            if (result == null) {
-                // This `/compact` is the newest request and found nothing to
-                // compact, so it also answers an earlier `/compact` that
-                // waited for the next turn.
-                if (agent.session.agent.requested_compaction != null) debug_trace.logf("agent", "dropping the requested compaction: /compact found nothing to compact", .{});
-                agent.session.agent.requested_compaction = null;
-                agent.worker.settleCompactionActivity(operation_id, .{ .outcome = .no_op });
-            }
+            if (result == null) agent.worker.settleCompactionActivity(operation_id, .{ .outcome = .no_op });
         }
 
         pub fn lifecycleContext(app: *App, agent: *AppAgent) agent_runtime.LifecycleContext {
@@ -2162,6 +2180,7 @@ pub fn Runtime(comptime App: type) type {
         const ChildRunBase = struct {
             admission: subagent_domain.AdmissionSnapshot,
             system_prompt: []u8,
+            subagent_context: []u8,
             credential: ?credentials.Credential,
         };
 
@@ -2211,19 +2230,27 @@ pub fn Runtime(comptime App: type) type {
             }
             var prompt_arena = std.heap.ArenaAllocator.init(alloc);
             defer prompt_arena.deinit();
-            const system_prompt = try alloc.dupe(u8, try subagent_agent_adapter.childSystemPrompt(
+            const child_prompt = try subagent_agent_adapter.childPrompt(
                 prompt_arena.allocator(),
                 subagent_agent_adapter.childProfile(resolver, child_id),
                 app.promptPolicy(root).system_prompt,
                 try childRole(app, prompt_arena.allocator(), child_id, resolver, turn),
                 overlay,
-            ));
+            );
+            const system_prompt = try alloc.dupe(u8, child_prompt.system_prompt);
             errdefer alloc.free(system_prompt);
+            const subagent_context = try alloc.dupe(u8, child_prompt.subagent_context);
+            errdefer alloc.free(subagent_context);
             const owned_admission = admission.clone(alloc) catch |err| return switch (err) {
                 error.OutOfMemory => error.OutOfMemory,
                 else => error.AdmissionFailed,
             };
-            return .{ .admission = owned_admission, .system_prompt = system_prompt, .credential = credential };
+            return .{
+                .admission = owned_admission,
+                .system_prompt = system_prompt,
+                .subagent_context = subagent_context,
+                .credential = credential,
+            };
         }
 
         /// The instance at the top of child `child_id`'s tree, or the first
@@ -2269,6 +2296,7 @@ pub fn Runtime(comptime App: type) type {
         fn freeChildRunBase(alloc: Allocator, base: *ChildRunBase) void {
             base.admission.deinit(alloc);
             alloc.free(base.system_prompt);
+            alloc.free(base.subagent_context);
             if (base.credential) |*value| value.deinit(alloc);
         }
 
@@ -2310,6 +2338,7 @@ pub fn Runtime(comptime App: type) type {
                 .admission = base.admission,
                 .authority_resolver = resolver,
                 .system_prompt = base.system_prompt,
+                .subagent_context = base.subagent_context,
                 .credential = base.credential,
                 .root_user_intent_context = intent,
                 .root_user_messages = messages,
@@ -2337,6 +2366,7 @@ pub fn Runtime(comptime App: type) type {
                 .admission = base.admission,
                 .authority_resolver = resolver,
                 .system_prompt = base.system_prompt,
+                .subagent_context = base.subagent_context,
                 .credential = base.credential,
             };
         }
@@ -2391,6 +2421,7 @@ pub fn Runtime(comptime App: type) type {
                     if (run.system_prompt.len > 0) run.system_prompt else prompt_policy.system_prompt
                 else
                     prompt_policy.system_prompt,
+                .subagent_context = if (child_run) |run| run.subagent_context else "",
                 .model_prompt_overlay = prompt_policy.modelPromptOverlay(job.model),
                 .skill_catalog = catalog,
                 .skill_bindings = bindings,
@@ -4304,9 +4335,6 @@ test "manual compaction worker call commits a checkpoint without a continuation"
         .assistant = @constCast("second response"),
     } });
     for (job.history) |turn| try app.agent().session.appendHistoryEntry(alloc, turn);
-    // An earlier `/compact` on a model whose provider compacts asked the next
-    // turn to compact; this one, after a switch to this model, does it.
-    app.agent().session.agent.requestCompaction("fixture/model");
 
     const Worker = struct {
         returned: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -4365,14 +4393,10 @@ test "manual compaction worker call commits a checkpoint without a continuation"
     const pending_activity = app.agent().worker.compactionActivitySnapshot();
     try std.testing.expectEqual(compaction_activity.Stage.publication, pending_activity.operation.?.phase.running);
     try std.testing.expectEqual(@as(usize, 2), app.agent().session.historyLen());
-    try std.testing.expect(app.agent().session.agent.requested_compaction != null);
     app.agent().worker.resolveContextCompaction(std.heap.c_allocator, events.items[0].context_compaction.*, &app, Worker.commit);
     thread.join();
     joined = true;
     if (worker.failure) |err| return err;
-    // The committed compaction did what was asked: the next turn does not
-    // compact again.
-    try std.testing.expect(app.agent().session.agent.requested_compaction == null);
     try std.testing.expectEqual(@as(usize, 2), app.agent().session.historyLen());
     var tail_events = app.agent().worker.takeEvents();
     defer tail_events.deinit(std.heap.c_allocator);
@@ -4794,72 +4818,6 @@ test "a manual compaction summarizes the one turn fx's summary kept with reasoni
     try std.testing.expectEqual(@as(usize, 0), events.items[0].context_compaction.summary.kept_turns);
     try std.testing.expectEqual(@as(usize, 1), app.agent().session.historyLen());
     app.agent().worker.finishProcessing();
-}
-
-test "a manual compaction that finds nothing to compact settles an earlier pending /compact and says so" {
-    const Gateway = struct {
-        requests: usize = 0,
-
-        fn stream(raw: ?*anyopaque, _: Allocator, _: agent_stream_provider.ModelRequest) !agent_stream_provider.Result {
-            const self: *@This() = @ptrCast(@alignCast(raw.?));
-            self.requests += 1;
-            return error.UnexpectedRequest;
-        }
-    };
-    const alloc = std.testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const trace_path = try std.Io.Dir.path.join(arena, &.{ try io_mod.dirRealpathAlloc(arena, tmp.dir, "."), "trace.log" });
-    debug_trace.resetForTest();
-    defer debug_trace.resetForTest();
-    try debug_trace.configureForTest(alloc, trace_path);
-
-    var app = try FakeApp.init(alloc);
-    defer app.deinit();
-    var gateway = Gateway{};
-    var provider = testAgentStreamProvider(Gateway.stream);
-    provider.context = &gateway;
-    app.agent_stream_provider = provider;
-
-    // One short turn: a compaction keeps the newest turns, so it finds
-    // nothing to compact.
-    var job = worker_runtime.ContextCompactionTask{
-        .model = try alloc.dupe(u8, "google/gemini-3-flash"),
-        .api_key = try alloc.dupe(u8, "api-key"),
-        .credential_source = .ai_gateway_api_key,
-        .history = try alloc.alloc(types.HistoryTurn, 1),
-    };
-    defer worker_runtime.freeContextCompactionTask(alloc, job);
-    job.history[0] = try types.dupeHistoryTurn(alloc, .{ .assistant = .{
-        .user = .{ .text = @constCast("TURN 1 Short.") },
-        .assistant = @constCast("Turn 1 done."),
-    } });
-    try app.agent().session.appendHistoryEntry(alloc, job.history[0]);
-
-    // An earlier `/compact` on a model whose provider compacts asked the next
-    // turn to compact. This `/compact`, after a switch to a model without
-    // provider compaction, answers it, though it finds nothing to compact.
-    app.agent().session.agent.requestCompaction("fixture/model");
-    try Runtime(FakeApp).processContextCompaction(&app, app.agent(), job, 1, null);
-    try std.testing.expect(app.agent().session.agent.requested_compaction == null);
-    try std.testing.expectEqual(compaction_activity.Outcome.no_op, app.agent().worker.compactionActivitySnapshot().operation.?.phase.terminal.outcome);
-
-    // With no request pending, nothing is dropped and nothing is traced.
-    try Runtime(FakeApp).processContextCompaction(&app, app.agent(), job, 1, null);
-    try std.testing.expect(app.agent().session.agent.requested_compaction == null);
-    try std.testing.expectEqual(@as(usize, 0), gateway.requests);
-    try std.testing.expectEqual(@as(usize, 1), app.agent().session.historyLen());
-    var events = app.agent().worker.takeEvents();
-    defer events.deinit(std.heap.c_allocator);
-    defer for (events.items) |event| worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
-    app.agent().worker.finishProcessing();
-
-    debug_trace.shutdown();
-    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", arena, .limited(1 << 16));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "[agent] dropping the requested compaction: /compact found nothing to compact\n"));
 }
 
 test "app agent runtime processes a cancelled queued prompt" {
@@ -5748,6 +5706,80 @@ test "a turn on a subagent that carries no work id of its parent's run is a root
     other.work_id = try alloc.dupe(u8, "work-0");
     const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), other, .{ .skills = &.{} }, &.{}, 1, test_gateway_chat_url, &tool_projection, null);
     try std.testing.expect(config.origin == .root);
+}
+
+test "subagent ChildRun splits and forwards subagent_context for parent and user turns" {
+    const alloc = std.testing.allocator;
+    const authority = @import("../subagent/authority.zig");
+    const child_state = @import("../subagent/child_state.zig");
+    const Host = struct {
+        fn resolve(_: ?*anyopaque, a: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
+            return authority.HostAuthority.capture(a, &.{}, &.{}, .{}, &.{});
+        }
+    };
+    var app = try FakeApp.init(alloc);
+    defer app.deinit();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var resolver = authority.Resolver{
+        .children = &parent.children,
+        .root_id = parent.parent.id(),
+        .host = .{ .resolve_fn = Host.resolve },
+    };
+    var admission = try subagent_domain.captureAdmission(alloc, .{
+        .parent_id = "parent",
+        .source_id = "parent",
+        .model = "test-model",
+        .effort = .auto,
+        .permission_mode = .auto,
+        .provider = .gateway,
+        .rules = .{},
+    });
+    defer admission.deinit(alloc);
+    var tool_projection = tool_projection_mod.EffectiveToolProjection{
+        .advertised_names = try alloc.alloc([]const u8, 0),
+        .advertised_functions = try alloc.alloc(model_tool_schema.FunctionSchema, 0),
+        .custom_guidance = try alloc.dupe(u8, ""),
+        .toolbox_builtins = try alloc.alloc([]const u8, 0),
+    };
+    defer tool_projection.deinit(alloc);
+
+    const root_job = try makeQueuedPrompt(alloc);
+    defer worker_runtime.freeQueuedPrompt(alloc, root_job);
+    const root_cfg = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), root_job, .{ .skills = &.{} }, &.{}, 1, test_gateway_chat_url, &tool_projection, null);
+    try std.testing.expectEqualStrings("", root_cfg.subagent_context);
+
+    var base = try Runtime(FakeApp).prepareChildRunBase(&app, "worker-1", &resolver, "focus on tests", admission, null, null);
+    try std.testing.expectEqualStrings(test_prompt_policy.system_prompt, base.system_prompt);
+    try std.testing.expect(std.mem.find(u8, base.subagent_context, "<subagent_role>") != null);
+    Runtime(FakeApp).freeChildRunBase(alloc, &base);
+
+    app.main_agent.child_run = try Runtime(FakeApp).prepareOwnTurnRun(&app, "worker-1", &resolver, "focus on tests", admission);
+    defer {
+        app.main_agent.child_run.?.deinit(alloc);
+        app.main_agent.child_run = null;
+    }
+    const expected_ctx = app.main_agent.child_run.?.subagent_context;
+    try std.testing.expectEqualStrings(test_prompt_policy.system_prompt, app.main_agent.child_run.?.system_prompt);
+    try std.testing.expect(std.mem.find(u8, expected_ctx, "You are the subagent \"worker-1\", started by \"main\".") != null);
+    try std.testing.expect(std.mem.find(u8, expected_ctx, "<subagent_instructions>\nfocus on tests\n</subagent_instructions>") != null);
+
+    app.main_agent.child_run.?.work_id = try alloc.dupe(u8, "work-1");
+    var parent_job = try makeQueuedPrompt(alloc);
+    defer worker_runtime.freeQueuedPrompt(alloc, parent_job);
+    parent_job.author = .parent;
+    parent_job.work_id = try alloc.dupe(u8, "work-1");
+    const parent_cfg = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), parent_job, .{ .skills = &.{} }, &.{}, 1, test_gateway_chat_url, &tool_projection, null);
+    try std.testing.expectEqualStrings(test_prompt_policy.system_prompt, parent_cfg.system_prompt);
+    try std.testing.expectEqualStrings(expected_ctx, parent_cfg.subagent_context);
+
+    var user_job = try makeQueuedPrompt(alloc);
+    defer worker_runtime.freeQueuedPrompt(alloc, user_job);
+    user_job.author = .user;
+    const user_cfg = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), user_job, .{ .skills = &.{} }, &.{}, 1, test_gateway_chat_url, &tool_projection, null);
+    try std.testing.expectEqualStrings(test_prompt_policy.system_prompt, user_cfg.system_prompt);
+    try std.testing.expectEqualStrings(expected_ctx, user_cfg.subagent_context);
 }
 
 test "app agent runtime highlights shell command rows over the tool text base" {

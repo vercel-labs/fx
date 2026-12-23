@@ -11,7 +11,6 @@ import {
   chmodSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readFileSync,
   readdirSync,
   realpathSync,
@@ -30,7 +29,6 @@ import { LineQueue } from "./line-queue";
 import { commandReplays, onlySessionId, parseCompleteJsonlLines, savedSessionIds, savedText, storeRoot } from "./saved-sessions";
 import { latestTraceReportPath, readTraceReport, runFailingTrace, runTrace, traceReportNames, type TraceReport, waitForNewTraceReport } from "./trace-report";
 import {
-  canonicalSubagentIdForStore,
   confirmationReplay,
   fakeGatewayHeldDecision,
   fakeGatewayPermissionDecision,
@@ -918,9 +916,13 @@ describe("effect-aware command permissions", () => {
       const scrollback = await activeSession.captureFullScrollback();
       const expectBatchBeforeFeedback = (text: string) => {
         const lines = text.split("\n");
-        const batch = "● Ran touch, printf · 2 calls ✓";
-        expect(lines.filter((line) => /^[●├└] Ran /.test(line))).toEqual([batch]);
-        expect(lines.findIndex((line) => line.includes(feedback))).toBeGreaterThan(lines.indexOf(batch));
+        const header = "● Ran commands ✓";
+        expect(lines.filter((line) => /^[●├└] Ran /.test(line))).toEqual([
+          header,
+          "├ Ran touch, printf",
+          "└ Ran touch, printf",
+        ]);
+        expect(lines.findIndex((line) => line.includes(feedback))).toBeGreaterThan(lines.indexOf(header));
       };
       expectBatchBeforeFeedback(scrollback);
       const rawAnsiScrollback = await activeSession.captureFullScrollbackEscapes();
@@ -1196,12 +1198,13 @@ describe("effect-aware command permissions", () => {
       await activeSession.waitForReplyAndTurnEnd("direct auto complete", TIMEOUT);
 
       const scrollback = await activeSession.captureFullScrollback();
-      // The group's only call is its header.
+      // The provisional tool row was drawn before the streamed text; per UI-4.13
+      // a drawn group never moves below prose that arrives later in the step.
       const completedIndex = scrollback.indexOf("● Ran pwd");
       const streamTextIndex = scrollback.indexOf(streamText);
       expect(completedIndex).toBeGreaterThanOrEqual(0);
       expect(streamTextIndex).toBeGreaterThanOrEqual(0);
-      expect(completedIndex).toBeGreaterThan(streamTextIndex);
+      expect(completedIndex).toBeLessThan(streamTextIndex);
       expect(scrollback).not.toContain("Preparing command");
       expect(scrollback).not.toContain("Auto agent approved this request");
       expect(gateway.requests).toHaveLength(2);
@@ -1321,20 +1324,31 @@ describe("effect-aware command permissions", () => {
       } finally {
         batch.close();
       }
-      const runningRow = "● Running ./tst110-fast.sh, ./tst110-stream.sh · 2 calls";
+      const runningRow = "├ Running ./tst110-stream.sh";
       await activeSession.waitForText(runningRow, TIMEOUT);
       const running = await activeSession.captureFullScrollback();
-      expect(running).toContain(runningRow);
-      expect(running).not.toContain("└ Writing a command");
+      // While command 2 runs and command 3 awaits serial execution, command 3
+      // is shown once as its pending row (not double-counted as `· preparing 1 call`
+      // in the header, UI-4.1 / UI-4.14).
+      expect(running).toContain([
+        "● Ran commands",
+        "├ Ran ./tst110-fast.sh",
+        runningRow,
+        "└ Writing a command: ./tst110-failed.sh",
+      ].join("\n"));
+      expect(running).not.toContain("· preparing ");
       expectNoOutputRows(running);
 
-      // The last command failed, so the group ends in ✗, and its row shows
-      // one line of the error after the command while the full output stays
-      // in Ctrl-O.
-      const header = "● Ran commands ✗";
+      // The last command failed, so the group ends in ✗ · 1 failed, and each
+      // command keeps its own row in call order while full output stays in Ctrl-O.
+      const header = "● Ran commands ✗ · 1 failed";
       await activeSession.waitForText(header, TIMEOUT);
       const completed = await activeSession.captureFullScrollback();
-      expect(completed).toContain("├ Ran ./tst110-fast.sh, ./tst110-stream.sh · 2 calls\n└ Exited 7 ./tst110-failed.sh · TST110_FAILED_STDERR");
+      expect(completed).toContain([
+        "├ Ran ./tst110-fast.sh",
+        "├ Ran ./tst110-stream.sh",
+        "└ Exited 7 ./tst110-failed.sh · TST110_FAILED_STDERR",
+      ].join("\n"));
       expect(completed).not.toContain("✗ exit 7");
       for (const script of scripts) expect(completed).toContain(script.name);
       expectNoOutputRows(completed);
@@ -1374,7 +1388,8 @@ describe("effect-aware command permissions", () => {
       const resumedCompact = await activeSession.captureFullScrollback();
       expect(resumedCompact).toContain([
         header,
-        "├ Ran ./tst110-fast.sh, ./tst110-stream.sh · 2 calls",
+        "├ Ran ./tst110-fast.sh",
+        "├ Ran ./tst110-stream.sh",
         "└ Exited 7 ./tst110-failed.sh · TST110_FAILED_STDERR",
       ].join("\n"));
       expectNoOutputRows(resumedCompact);
@@ -1384,8 +1399,18 @@ describe("effect-aware command permissions", () => {
       await activeSession.waitForText("TST110_FAILED_STDERR", TIMEOUT);
       let resumedFull = await activeSession.capturePane();
       await activeSession.sendHexBytes(["1b", "5b", "35", "7e"]);
-      await Bun.sleep(100);
-      resumedFull += `\n${await activeSession.capturePane()}`;
+      const scrolledPane = await activeSession.waitForPane(
+        (pane) => {
+          const combined = `${resumedFull}\n${pane}`;
+          return (
+            combined.includes("TST110_FAST_STDOUT") &&
+            combined.includes("TST110_STREAM_STDOUT") &&
+            combined.includes("TST110_STREAM_STDERR")
+          );
+        },
+        TIMEOUT,
+      );
+      resumedFull += `\n${scrolledPane}`;
       expect(resumedFull).toContain("TST110_FAST_STDOUT");
       expect(resumedFull).toContain("TST110_STREAM_STDOUT");
       expect(resumedFull).toContain("TST110_STREAM_STDERR");

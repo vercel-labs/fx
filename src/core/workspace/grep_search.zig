@@ -19,7 +19,7 @@ pub const collection_cap: usize = 2000;
 /// place; a longer one is matched piece by piece, and a match keeps only its
 /// first `chunk_bytes` bytes plus one, enough for the output to mark the cut.
 /// Files of any size are searched with this one buffer.
-const chunk_bytes: usize = 64 * 1024;
+pub const chunk_bytes: usize = 64 * 1024;
 
 /// Filesystem match collected by grep search.
 pub const Match = struct {

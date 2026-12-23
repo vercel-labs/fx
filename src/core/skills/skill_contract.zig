@@ -37,8 +37,10 @@ pub const Skill = struct {
     source: SkillSource,
     /// Owned with discovered entries. Null keeps managed skills strict.
     read_authority: ?[]const u8 = null,
-    /// Owned with discovered entries: "mod <name>" for a skill a mod ships.
-    mod_label: ?[]const u8 = null,
+    /// Owned with discovered entries when the skill's root directory itself
+    /// may traverse a symlink inside an authority (for example `~/.fx/skills`
+    /// symlinked inside `$HOME` while candidate symlinks stay `link_not_followed`).
+    root_read_authority: ?[]const u8 = null,
     metadata_inode: std.Io.File.INode = 0,
     metadata_size: u64 = 0,
     metadata_mtime: std.Io.Timestamp = .zero,
@@ -47,7 +49,7 @@ pub const Skill = struct {
 pub const SkillDiagnosticCause = union(enum) {
     invalid_metadata: InvalidMetadataCause,
     linked_candidate_unavailable,
-    /// A link in a root that follows no links: fx's own skills folder or a mod's.
+    /// A link in a root that follows no links, such as fx's own skills folder.
     link_not_followed,
     unreadable,
     oversized,
@@ -60,6 +62,8 @@ pub const SkillDiagnostic = struct {
     source: SkillSource,
     scope: SkillDiagnosticScope,
     cause: SkillDiagnosticCause,
+    /// Optional static reason string (for example "permission denied"); borrowed, never owned.
+    reason: ?[]const u8 = null,
 };
 
 pub const PreparedSkill = struct {
@@ -132,8 +136,6 @@ pub const SkillSource = enum {
     workspace_agents,
     global_fx,
     global_agents,
-    /// A skill a mod ships. Its `Skill.mod_label` names the mod.
-    mod,
 };
 
 test "a skill's location resolves back to its path" {

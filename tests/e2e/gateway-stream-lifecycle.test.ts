@@ -8,7 +8,6 @@ import {
   copyFileSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   openSync,
   readdirSync,
   readFileSync,
@@ -20,7 +19,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { userInfo } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { join } from "node:path";
 import { latestTraceReportPath, readTraceReport } from "./trace-report";
 import { FX_BIN, fxChildEnv, makeSkillFixtureRoot, runFx, runTeardownSync } from "../evals/eval-helpers";
 import {
@@ -638,20 +637,6 @@ function gatewayStreamTimeoutResponse(): Response {
   );
 }
 
-function gatewayStreamTimeoutWithFinishResponse(): Response {
-  return sse(
-    `data: ${JSON.stringify({
-      type: "error",
-      error: {
-        code: "gateway_stream_timeout",
-        message: "stream exceeded maximum duration",
-      },
-    })}\n\n` +
-      'data: {"type":"finish","finishReason":{"unified":"error","raw":"gateway_stream_timeout"}}\n\n' +
-      "data: [DONE]\n\n",
-  );
-}
-
 function finishOnlyGatewayStreamTimeoutResponse(): Response {
   return sse(
     'data: {"type":"finish","finishReason":{"unified":"error","raw":"gateway_stream_timeout"}}\n\n',
@@ -762,6 +747,7 @@ function parseAskJson(stdout: string): {
   output: string;
   final_output: string;
   exit_code: number;
+  partial?: boolean;
   error?: string;
   session_id: string;
   tool_calls: Array<{ name: string; status: string }>;
@@ -1006,12 +992,6 @@ function toolboxSkillSearch(text: string): {
   counts: { skills: number; mcp_tools: number };
 } {
   return JSON.parse(text);
-}
-
-function turnContextWorkspaceRoot(body: string): string {
-  const match = /^workspace_root: (.+)$/m.exec(promptText(body));
-  if (!match) throw new Error("Missing workspace_root in the turn context");
-  return match[1]!;
 }
 
 // A provider's prompt cache covers a request only up to the first message that
@@ -1645,7 +1625,7 @@ describe("gateway stream lifecycle", () => {
       expectOnlyLeadingSystemMessages(gateway.requests[0]!.body);
       expect(contentText(request.prompt[1]?.content)).toBe(WEB_SEARCH_GUIDANCE);
       expect(toolByName(oracleRequest, "shell")?.description).toBe(
-        `Run a shell command. Each call starts a new shell with the user's startup files, so cd and export do not carry over. If the command is still running after yield_time_ms, you get a session_id: call again with action=interact to wait for more output, or action=stop to end it. Never rerun it. Owned sessions end when fx exits; & and nohup jobs end with their command. To keep a service running, use \`${DETACH_COMMAND}\` and check it is ready in that call. In zsh, quote globs meant for another program. To list, find, or read files, use glob_files, grep_files, and read_file, not ls, find, grep, or cat.`,
+        `Run a shell command. Each call starts a new shell with the user's startup files, so cd and export do not carry over. If the command is still running after yield_time_ms, you get a session_id: call again with action=interact to wait for more output, or action=stop to end it. Never rerun it. Owned sessions end when fx exits; & and nohup jobs end with their command. To keep a service running, use \`${DETACH_COMMAND}\` and check it is ready in that call. In zsh, quote globs meant for another program. To list, find, or read files, use glob_files, grep_files, and read_file, not ls, find, grep, or cat; use ls only for gitignored or hidden entries, or metadata.`,
       );
       expect(toolByName(oracleRequest, "toolbox")?.description).toContain(
         "Pass exactly one of open, run, or search.",
@@ -5413,7 +5393,7 @@ describe("gateway stream lifecycle", () => {
       expect(globOutput).toContain("made-in-batch/found.txt");
       expect(globOutput).not.toContain("Not executed");
       const grepOutput = toolResultOutput(gateway.requests[1]!.body, "grep_made");
-      expect(grepOutput).toContain(`made-in-batch/found.txt:1: ${marker}`);
+      expect(grepOutput).toContain(`made-in-batch/found.txt\n  1: ${marker}`);
       expect(grepOutput).not.toContain("Not executed");
       expect(withoutCallDetails(parseAskJson(result.stdout).tool_calls)).toEqual([
         expect.objectContaining({ name: "shell", status: "success" }),
@@ -8239,11 +8219,12 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     steps: Array<(body: string) => Response>,
     finalText: string,
     limitMs = QUIET_LIMIT_MS,
+    timeoutMs = 40_000,
   ): Promise<void> {
     const root = createFixtureRoot(label);
     const { gateway, failures } = scriptedGateway(steps);
     try {
-      const result = await runFx(args, { cwd: root.workspace, env: quietEnv(root, gateway, limitMs), timeoutMs: 40_000 });
+      const result = await runFx(args, { cwd: root.workspace, env: quietEnv(root, gateway, limitMs), timeoutMs });
       expect(failures).toEqual([]);
       expect(result.code, result.stderr).toBe(0);
       expect(parseAskJson(result.stdout).output).toContain(finalText);
@@ -8273,6 +8254,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
   test("a quiet shell command runs an interact to its requested time and asks the model to check it", async () => {
     const arrivals: number[] = [];
     let sessionId = "";
+    let startedOutput = "";
     const at = (body: string, index: number) => {
       arrivals[index] = Date.now();
       return body;
@@ -8283,13 +8265,13 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       [
         (body) => {
           at(body, 0);
-          return fakeShellRun("shell_quiet_run", "printf 'QUIET-READY\\n'; sleep 30", { profile: "clean", yield_time_ms: 300 });
+          return fakeShellRun("shell_quiet_run", "printf 'QUIET-READY\\n'; sleep 120", { profile: "clean", yield_time_ms: 0 });
         },
         (body) => {
           at(body, 1);
           const started = shellResult(body, "shell_quiet_run");
           expect(started.state).toBe("running");
-          expect(started.output_delta).toContain("QUIET-READY");
+          startedOutput = started.output_delta ?? "";
           expect(typeof started.running_ms).toBe("number");
           expect(typeof started.quiet_ms).toBe("number");
           expect(started.quiet_ms!).toBeLessThan(QUIET_LIMIT_MS);
@@ -8300,11 +8282,12 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         (body) => {
           at(body, 2);
           // The wait started before the limit, so it still runs to its
-          // 5 second ceiling and asks the model to check the command.
-          expect(arrivals[2]! - arrivals[1]!).toBeGreaterThanOrEqual(5_000);
-          expect(arrivals[2]! - arrivals[1]!).toBeLessThanOrEqual(10_000);
+          // 30 second floor and asks the model to check the command.
+          expect(arrivals[2]! - arrivals[1]!).toBeGreaterThanOrEqual(30_000);
+          expect(arrivals[2]! - arrivals[1]!).toBeLessThanOrEqual(40_000);
           const crossed = shellResult(body, "shell_quiet_first_wait");
           expect(crossed.state).toBe("running");
+          expect(startedOutput + (crossed.output_delta ?? "")).toContain("QUIET-READY");
           expect(crossed.quiet_ms!).toBeGreaterThanOrEqual(QUIET_LIMIT_MS);
           expect(crossed.running_ms!).toBeGreaterThanOrEqual(crossed.quiet_ms!);
           expect(crossed.quiet_notice).toContain("still working or has hung");
@@ -8312,12 +8295,12 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         },
         (body) => {
           at(body, 3);
-          // Already past the limit, the wait runs its whole yield as well.
-          expect(arrivals[3]! - arrivals[2]!).toBeGreaterThanOrEqual(5_000);
-          expect(arrivals[3]! - arrivals[2]!).toBeLessThanOrEqual(10_000);
+          // Already past the limit, the wait runs its whole floor as well.
+          expect(arrivals[3]! - arrivals[2]!).toBeGreaterThanOrEqual(30_000);
+          expect(arrivals[3]! - arrivals[2]!).toBeLessThanOrEqual(40_000);
           const later = shellResult(body, "shell_quiet_later_wait");
           expect(later.state).toBe("running");
-          expect(later.quiet_ms!).toBeGreaterThanOrEqual(QUIET_LIMIT_MS + 5_000);
+          expect(later.quiet_ms!).toBeGreaterThanOrEqual(QUIET_LIMIT_MS + 30_000);
           expect(later.quiet_notice).toContain("still working or has hung");
           return shellStop("shell_quiet_stop", sessionId);
         },
@@ -8329,8 +8312,10 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         },
       ],
       "Quiet command checked.",
+      QUIET_LIMIT_MS,
+      90_000,
     );
-  }, 60_000);
+  }, 120_000);
 
   test("a long run waits its requested time and still asks the model to check a quiet command", async () => {
     const arrivals: number[] = [];
@@ -8341,17 +8326,17 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       [
         () => {
           arrivals[0] = Date.now();
-          return fakeShellRun("shell_quiet_long_run", "sleep 30", { profile: "clean", yield_time_ms: 3_500 });
+          return fakeShellRun("shell_quiet_long_run", "sleep 30", { profile: "clean", yield_time_ms: 10_000 });
         },
         (body) => {
           arrivals[1] = Date.now();
-          // The run waits its full 3.5 second yield past the quiet limit.
-          expect(arrivals[1]! - arrivals[0]!).toBeGreaterThanOrEqual(3_500);
-          expect(arrivals[1]! - arrivals[0]!).toBeLessThanOrEqual(8_500);
+          // The run waits its full 10 second yield past the quiet limit.
+          expect(arrivals[1]! - arrivals[0]!).toBeGreaterThanOrEqual(10_000);
+          expect(arrivals[1]! - arrivals[0]!).toBeLessThanOrEqual(15_000);
           const crossed = shellResult(body, "shell_quiet_long_run");
           expect(crossed.state).toBe("running");
           expect(crossed.quiet_ms!).toBeGreaterThanOrEqual(QUIET_LIMIT_MS);
-          expect(crossed.running_ms!).toBeGreaterThanOrEqual(3_500);
+          expect(crossed.running_ms!).toBeGreaterThanOrEqual(10_000);
           expect(crossed.quiet_notice).toContain("still working or has hung");
           sessionId = crossed.session_id ?? "";
           return shellStop("shell_quiet_long_run_stop", sessionId);
@@ -8376,8 +8361,8 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         () =>
           fakeShellRun(
             "shell_quiet_reset_run",
-            "printf 'QUIET-A\\n'; sleep 1; printf 'QUIET-B\\n'; sleep 30",
-            { profile: "clean", yield_time_ms: 200 },
+            "printf 'QUIET-A\\n'; sleep 1; printf 'QUIET-B\\n'; sleep 60",
+            { profile: "clean", yield_time_ms: 0 },
           ),
         (body) => {
           arrivals[1] = Date.now();
@@ -8389,15 +8374,15 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         },
         (body) => {
           arrivals[2] = Date.now();
-          // The wait runs its full 5 second ceiling; QUIET-B came ~1 s in, so
+          // The wait runs its full 30 second floor; QUIET-B came ~1 s in, so
           // quiet_ms restarted there and still crossed the limit by the end.
-          expect(arrivals[2]! - arrivals[1]!).toBeGreaterThanOrEqual(5_000);
-          expect(arrivals[2]! - arrivals[1]!).toBeLessThanOrEqual(10_000);
+          expect(arrivals[2]! - arrivals[1]!).toBeGreaterThanOrEqual(30_000);
+          expect(arrivals[2]! - arrivals[1]!).toBeLessThanOrEqual(40_000);
           const crossed = shellResult(body, "shell_quiet_reset_wait");
           expect(crossed.state).toBe("running");
           expect(crossed.output_delta).toContain("QUIET-B");
           expect(crossed.quiet_ms!).toBeGreaterThanOrEqual(QUIET_LIMIT_MS);
-          expect(crossed.running_ms!).toBeGreaterThanOrEqual(5_000);
+          expect(crossed.running_ms!).toBeGreaterThanOrEqual(30_000);
           expect(crossed.running_ms! - crossed.quiet_ms!).toBeGreaterThanOrEqual(800);
           expect(crossed.quiet_notice).toContain("still working or has hung");
           return shellStop("shell_quiet_reset_stop", resetSession);
@@ -8408,20 +8393,22 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         },
       ],
       "Quiet reset checked.",
+      QUIET_LIMIT_MS,
+      60_000,
     );
-  }, 60_000);
+  }, 90_000);
 
   test("a quiet shell command that never printed counts from its start, and waits run their requested time", async () => {
-    // A longer limit than the other quiet tests, so the shortest wait an
-    // interact takes, 5 seconds, ends well before it.
-    const limitMs = 8_000;
+    // A longer limit than the other quiet tests, so the shortest wait a
+    // captured interact takes, 30 seconds, ends well before it.
+    const limitMs = 35_000;
     const arrivals: number[] = [];
     let silentSession = "";
     await runQuietFixture(
       "shell-quiet-silent",
       ["ask", "--json", "--yolo", "--no-save", "Run the silent command fixture."],
       [
-        () => fakeShellRun("shell_quiet_silent_run", "sleep 30", { profile: "clean", yield_time_ms: 200 }),
+        () => fakeShellRun("shell_quiet_silent_run", "sleep 120", { profile: "clean", yield_time_ms: 0 }),
         (body) => {
           arrivals[1] = Date.now();
           // A command that never printed has been quiet since it started.
@@ -8433,9 +8420,9 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         },
         (body) => {
           arrivals[2] = Date.now();
-          // A yield shorter than the time left ends at the yield.
-          expect(arrivals[2]! - arrivals[1]!).toBeGreaterThanOrEqual(5_000);
-          expect(arrivals[2]! - arrivals[1]!).toBeLessThanOrEqual(10_000);
+          // A yield shorter than the time left ends at the floor.
+          expect(arrivals[2]! - arrivals[1]!).toBeGreaterThanOrEqual(30_000);
+          expect(arrivals[2]! - arrivals[1]!).toBeLessThanOrEqual(40_000);
           const short = shellResult(body, "shell_quiet_short_wait");
           expect(short.state).toBe("running");
           expect(short.quiet_ms!).toBeLessThan(limitMs);
@@ -8444,8 +8431,8 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         },
         (body) => {
           arrivals[3] = Date.now();
-          expect(arrivals[3]! - arrivals[2]!).toBeGreaterThanOrEqual(5_000);
-          expect(arrivals[3]! - arrivals[2]!).toBeLessThanOrEqual(10_000);
+          expect(arrivals[3]! - arrivals[2]!).toBeGreaterThanOrEqual(30_000);
+          expect(arrivals[3]! - arrivals[2]!).toBeLessThanOrEqual(40_000);
           const crossed = shellResult(body, "shell_quiet_silent_wait");
           expect(crossed.state).toBe("running");
           expect(crossed.quiet_ms!).toBeGreaterThanOrEqual(limitMs);
@@ -8460,8 +8447,9 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       ],
       "Silent command checked.",
       limitMs,
+      90_000,
     );
-  }, 60_000);
+  }, 120_000);
 
   test("a shell command that keeps printing, finishes, or exits during a wait carries no quiet notice", async () => {
     const arrivals: number[] = [];
@@ -8497,7 +8485,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           return fakeShellRun(
             "shell_quiet_chatty_run",
             "while :; do printf 'tick\\n'; sleep 0.2; done",
-            { profile: "clean", yield_time_ms: 300 },
+            { profile: "clean", yield_time_ms: 0 },
           );
         },
         (body) => {
@@ -8527,8 +8515,10 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         },
       ],
       "Chatty command checked.",
+      QUIET_LIMIT_MS,
+      60_000,
     );
-  }, 60_000);
+  }, 90_000);
 
   test("a quiet terminal session carries no quiet notice", async () => {
     let sessionId = "";
@@ -8572,16 +8562,16 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       [
         (body) => {
           at(body, 0);
-          return fakeShellRun("eb30_quiet_run", "sleep 30", { profile: "clean", yield_time_ms: 3_500 });
+          return fakeShellRun("eb30_quiet_run", "sleep 30", { profile: "clean", yield_time_ms: 10_000 });
         },
         (body) => {
           at(body, 1);
-          expect(arrivals[1]! - arrivals[0]!).toBeGreaterThanOrEqual(3_500);
-          expect(arrivals[1]! - arrivals[0]!).toBeLessThanOrEqual(8_500);
+          expect(arrivals[1]! - arrivals[0]!).toBeGreaterThanOrEqual(10_000);
+          expect(arrivals[1]! - arrivals[0]!).toBeLessThanOrEqual(15_000);
           const runResult = shellResult(body, "eb30_quiet_run");
           expect(runResult.state).toBe("running");
           expect(runResult.quiet_ms!).toBeGreaterThanOrEqual(QUIET_LIMIT_MS);
-          expect(runResult.running_ms!).toBeGreaterThanOrEqual(3_500);
+          expect(runResult.running_ms!).toBeGreaterThanOrEqual(10_000);
           expect(runResult.quiet_ms).toBe(runResult.running_ms);
           expect(runResult.quiet_notice).toContain("still working or has hung");
           firstSession = runResult.session_id ?? "";
@@ -8589,7 +8579,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         },
         (body) => {
           expect(shellResult(body, "eb30_quiet_stop_1").state).toBe("stopped");
-          return fakeShellRun("eb30_quiet_run_2", "sleep 30", { profile: "clean", yield_time_ms: 200 });
+          return fakeShellRun("eb30_quiet_run_2", "sleep 60", { profile: "clean", yield_time_ms: 0 });
         },
         (body) => {
           at(body, 3);
@@ -8601,12 +8591,12 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         },
         (body) => {
           at(body, 4);
-          expect(arrivals[4]! - arrivals[3]!).toBeGreaterThanOrEqual(5_000);
-          expect(arrivals[4]! - arrivals[3]!).toBeLessThanOrEqual(10_000);
+          expect(arrivals[4]! - arrivals[3]!).toBeGreaterThanOrEqual(30_000);
+          expect(arrivals[4]! - arrivals[3]!).toBeLessThanOrEqual(40_000);
           const waitResult = shellResult(body, "eb30_quiet_interact");
           expect(waitResult.state).toBe("running");
           expect(waitResult.quiet_ms!).toBeGreaterThanOrEqual(QUIET_LIMIT_MS);
-          expect(waitResult.running_ms!).toBeGreaterThanOrEqual(5_000);
+          expect(waitResult.running_ms!).toBeGreaterThanOrEqual(30_000);
           expect(waitResult.quiet_ms).toBe(waitResult.running_ms);
           expect(waitResult.quiet_notice).toContain("still working or has hung");
           return shellStop("eb30_quiet_stop_2", secondSession);
@@ -8617,8 +8607,10 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         },
       ],
       "Requested yield checked.",
+      QUIET_LIMIT_MS,
+      60_000,
     );
-  }, 60_000);
+  }, 90_000);
 
   test("a silent CPU-busy shell command reports still active in quiet_notice", async () => {
     let sessionId = "";
@@ -8685,7 +8677,23 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     let sessionId = "";
     const root = createFixtureRoot("shell-direct-quiet-active");
     const { gateway, failures } = scriptedGateway([
-      () => fakeShellRun("direct_cpu_busy_run", "git diff --check", { profile: "clean", yield_time_ms: yieldMs }),
+      () =>
+        fakeGatewaySse([
+          {
+            type: "tool-call",
+            toolCallId: "direct_cpu_busy_run",
+            toolName: "shell",
+            input: { request: { action: "run", command: "git diff --check", profile: "clean", yield_time_ms: yieldMs } },
+          },
+          // Pair with a trailing shell run so the 10 s solo-run yield floor keeps the 800 ms wait.
+          {
+            type: "tool-call",
+            toolCallId: "direct_cpu_busy_trailing",
+            toolName: "shell",
+            input: { request: { action: "run", command: "true", profile: "clean" } },
+          },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]),
       (body) => {
         const result = shellResult(body, "direct_cpu_busy_run");
         expect(result.state).toBe("running");
@@ -9226,6 +9234,11 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       finishReason: { unified, raw: unified },
       usage: { inputTokens: { total: input, cacheRead }, outputTokens: { total: output } },
     });
+    const parentReplies: string[] = [];
+    const parentText = (id: string, delta: string, end: object) => {
+      parentReplies.push(delta);
+      return fakeGatewaySse([{ type: "text-delta", id, delta }, end]);
+    };
     const gateway = startDynamicFakeGateway((body) => {
       if (!body.includes('"name":"subagent"')) {
         return fakeGatewaySse([{ type: "text-delta", id: "child_answer", delta: "CHILD_DONE" }, finish("stop", 7000, 700, 70)]);
@@ -9234,10 +9247,10 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       // the turn that is still running, so the reply that carries it ends the
       // run either way, and the reply between them uses no tokens.
       if (body.includes("Subagent report")) {
-        return fakeGatewaySse([{ type: "text-delta", id: "parent_answer", delta: "PARENT_DONE" }, finish("stop", 200, 20, 2)]);
+        return parentText("parent_answer", "PARENT_DONE", finish("stop", 200, 20, 2));
       }
       if (hasCurrentToolResult(body, "usage_child")) {
-        return fakeGatewaySse([{ type: "text-delta", id: "parent_wait", delta: "PARENT_WAITING" }, finish("stop", 0, 0, 0)]);
+        return parentText("parent_wait", "PARENT_WAITING", finish("stop", 0, 0, 0));
       }
       return fakeGatewaySse([
         { type: "tool-call", toolCallId: "usage_child", toolName: "subagent", input: { request: { action: "message", agent: "usage", message: "Reply CHILD_DONE." } } },
@@ -9260,7 +9273,8 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         timeoutMs: 30_000,
       });
       expect(result.code).toBe(0);
-      expect(parseAskJson(result.stdout).final_output).toBe("PARENT_DONE");
+      expect(parentReplies.at(-1)).toBe("PARENT_DONE");
+      expect(parseAskJson(result.stdout).final_output).toBe(parentReplies.join("\n\n"));
       const [parent] = rootSessionIds(root.home);
       const children = savedSessionIds(root.home).filter((id) => id !== parent);
       expect(children.length).toBe(1);
@@ -9282,6 +9296,11 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     // The child's requests are the ones whose tools lack `subagent`. Its first
     // fails with a 503, and its retry gets the reply.
     let childRequests = 0;
+    const parentReplies: string[] = [];
+    const parentText = (id: string, delta: string, end: object) => {
+      parentReplies.push(delta);
+      return fakeGatewaySse([{ type: "text-delta", id, delta }, end]);
+    };
     const gateway = startDynamicFakeGateway((body) => {
       if (!body.includes('"name":"subagent"')) {
         childRequests += 1;
@@ -9292,10 +9311,10 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       // the turn that is still running, so the reply that carries it ends the
       // run either way.
       if (body.includes("Subagent report")) {
-        return fakeGatewaySse([{ type: "text-delta", id: "parent_answer", delta: "PARENT_DONE" }, finish("stop", 200, 20, 2)]);
+        return parentText("parent_answer", "PARENT_DONE", finish("stop", 200, 20, 2));
       }
       if (hasCurrentToolResult(body, "usage_child")) {
-        return fakeGatewaySse([{ type: "text-delta", id: "parent_wait", delta: "PARENT_WAITING" }, finish("stop", 0, 0, 0)]);
+        return parentText("parent_wait", "PARENT_WAITING", finish("stop", 0, 0, 0));
       }
       return fakeGatewaySse([
         { type: "tool-call", toolCallId: "usage_child", toolName: "subagent", input: { request: { action: "message", agent: "usage", message: "Reply CHILD_DONE." } } },
@@ -9313,7 +9332,8 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         timeoutMs: 30_000,
       });
       expect(result.code).toBe(0);
-      expect(parseAskJson(result.stdout).final_output).toBe("PARENT_DONE");
+      expect(parentReplies.at(-1)).toBe("PARENT_DONE");
+      expect(parseAskJson(result.stdout).final_output).toBe(parentReplies.join("\n\n"));
       const [parent] = rootSessionIds(root.home);
       const children = savedSessionIds(root.home).filter((id) => id !== parent);
       expect(children.length).toBe(1);
@@ -9392,7 +9412,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       await released;
       expect(result.code).toBe(0);
       const json = parseAskJson(result.stdout);
-      expect(json.final_output).toBe("USAGE_REPORT_READ");
+      expect(json.final_output).toBe("USAGE_DISPATCHED\n\nUSAGE_REPORT_READ");
       expect(mainTurnsEnded(tracePath)).toBe(2);
       expect(json.usage).toEqual({ input_tokens: 700, output_tokens: 7, cache_read_tokens: 70 });
       // The subagent's own usage is listed apart, under its saved id.
@@ -9467,7 +9487,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       await released;
       expect(result.code).toBe(0);
       const json = parseAskJson(result.stdout);
-      expect(json.final_output).toBe("USAGE_ALL_DONE");
+      expect(json.final_output).toBe("USAGE_FIRST_SENT\n\nUSAGE_SECOND_SENT\n\nUSAGE_ALL_DONE");
       expect(mainTurnsEnded(tracePath)).toBe(3);
       expect(json.usage).toEqual({ input_tokens: 3100, output_tokens: 31, cache_read_tokens: 310 });
       // One subagent did both works, so it has one entry that holds both.
@@ -9502,6 +9522,11 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     const alphaRunning = new Promise<void>((resolve) => { alphaStarted = resolve; });
     const betaReported = new Promise<void>((resolve) => { betaRead = resolve; });
     const answered: string[] = [];
+    const parentReplies: string[] = [];
+    const parentText = (id: string, delta: string, ...rest: object[]) => {
+      parentReplies.push(delta);
+      return text(id, delta, ...rest);
+    };
     const gateway = startDynamicFakeGateway(async (body) => {
       if (!body.includes('"name":"subagent"')) {
         if (body.includes("ORDER_ALPHA_DONE")) {
@@ -9513,7 +9538,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         answered.push("beta");
         return text("beta_answer", "ORDER_BETA_DONE", finishWithUsage("stop", 3000, 300, 30));
       }
-      if (hasCurrentToolResult(body, "order_beta")) return text("both_sent", "ORDER_BOTH_SENT", finishWithUsage("stop", 200, 20, 2));
+      if (hasCurrentToolResult(body, "order_beta")) return parentText("both_sent", "ORDER_BOTH_SENT", finishWithUsage("stop", 200, 20, 2));
       if (hasCurrentToolResult(body, "order_alpha")) {
         // Beta starts only once alpha's turn has begun.
         await alphaRunning;
@@ -9522,7 +9547,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       const reports = allReports(body);
       if (reports.length > 0) {
         if (reports.some((report) => String(report.output).includes("ORDER_BETA_DONE"))) betaRead();
-        return text("reports_read", "ORDER_REPORTS_READ", finishWithUsage("stop", 400, 40, 4));
+        return parentText("reports_read", "ORDER_REPORTS_READ", finishWithUsage("stop", 400, 40, 4));
       }
       return send("order_alpha", "alpha", "Reply exactly ORDER_ALPHA_DONE without using tools.");
     }, {
@@ -9538,7 +9563,8 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       });
       expect(result.code).toBe(0);
       const json = parseAskJson(result.stdout);
-      expect(json.final_output).toBe("ORDER_REPORTS_READ");
+      expect(parentReplies.at(-1)).toBe("ORDER_REPORTS_READ");
+      expect(json.final_output).toBe(parentReplies.join("\n\n"));
       // Beta ended before alpha, yet alpha is listed first.
       expect(answered).toEqual(["beta", "alpha"]);
       const ids = childIdsByName(root.home, json.session_id);
@@ -9560,6 +9586,11 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
   test("fx ask --json lists a subagent that reported no token counts with null counts", async () => {
     const root = createFixtureRoot("ask-subagents-null-usage");
     const text = (id: string, delta: string, ...rest: object[]) => fakeGatewaySse([{ type: "text-delta", id, delta }, ...rest]);
+    const parentReplies: string[] = [];
+    const parentText = (id: string, delta: string, ...rest: object[]) => {
+      parentReplies.push(delta);
+      return text(id, delta, ...rest);
+    };
     const gateway = startDynamicFakeGateway((body) => {
       if (!body.includes('"name":"subagent"')) {
         return fakeGatewaySse([
@@ -9567,8 +9598,8 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
         ]);
       }
-      if (hasCurrentToolResult(body, "quiet_send")) return text("quiet_sent", "QUIET_SENT", finishWithUsage("stop", 200, 20, 2));
-      if (allReports(body).length > 0) return text("quiet_read", "QUIET_REPORT_READ", finishWithUsage("stop", 400, 40, 4));
+      if (hasCurrentToolResult(body, "quiet_send")) return parentText("quiet_sent", "QUIET_SENT", finishWithUsage("stop", 200, 20, 2));
+      if (allReports(body).length > 0) return parentText("quiet_read", "QUIET_REPORT_READ", finishWithUsage("stop", 400, 40, 4));
       return fakeGatewaySse([messageCall("quiet_send", "Reply exactly QUIET_CHILD_DONE without using tools."), finishWithUsage("tool-calls", 100, 10, 1)]);
     }, {
       classifierDecision: "clear",
@@ -9583,7 +9614,8 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       });
       expect(result.code).toBe(0);
       const json = parseAskJson(result.stdout);
-      expect(json.final_output).toBe("QUIET_REPORT_READ");
+      expect(parentReplies.at(-1)).toBe("QUIET_REPORT_READ");
+      expect(json.final_output).toBe(parentReplies.join("\n\n"));
       expect(json.subagents).toEqual([
         { name: "worker", id: childIdsByName(root.home, json.session_id).worker, usage: { input_tokens: null, output_tokens: null } },
       ]);
@@ -9634,6 +9666,8 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       expect(result.code).toBe(1);
       const json = parseAskJson(result.stdout);
       expect(json.exit_code).toBe(1);
+      expect(json.final_output).toBe("ERROR_DISPATCHED");
+      expect(json.partial).toBeUndefined();
       expect(json.usage).toEqual({ input_tokens: 300, output_tokens: 3, cache_read_tokens: 30 });
       expect(json.subagents).toEqual([
         {
@@ -10689,7 +10723,9 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
             case 2: {
               const page = toolResultOutput(body, "retrieval-page");
               expect(page).toContain(token);
-              expect(page).toContain("tool result truncated");
+              expect(page).toContain("stopped at 65536-byte limit after 1 matches");
+              expect(page).toContain("</command_output_query>");
+              expect(page.length).toBeLessThanOrEqual(65536);
               expect(page).not.toContain(tail);
               return fakeGatewaySse([
                 { type: "reasoning-start", id: "retained_reasoning" },
@@ -10755,15 +10791,29 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           const latest = await runFx(["session", "last", "--json"], { cwd: root.workspace, env });
           expect(latest.code).toBe(0);
           const sessionId = JSON.parse(latest.stdout).id;
-          // The clipped page keeps its whole copy as one of the session's blobs,
-          // beside the command's own output, and the session names it.
+          // The capped query page fits within 64 KiB as one of the session's
+          // blobs beside the command's own output, with no secondary overflow spill.
           const blobs = join(sessionDir(root.home, sessionId), "blobs");
-          const pages = readdirSync(blobs)
+          const savedBlobs = readdirSync(blobs)
             .filter((hash) => !sourceHandle.includes(hash))
-            .map((hash) => ({ hash, body: readFileSync(join(blobs, hash), "utf8") }))
-            .filter((page) => Buffer.byteLength(page.body) > 65536 && page.body.includes(token) && page.body.includes(tail));
+            .map((hash) => ({ hash, body: readFileSync(join(blobs, hash), "utf8") }));
+          const pages = savedBlobs.filter(
+            (page) =>
+              page.body.startsWith("<command_output_query ") &&
+              Buffer.byteLength(page.body) <= 65536 &&
+              page.body.includes(token) &&
+              page.body.includes("stopped at 65536-byte limit after 1 matches") &&
+              page.body.includes("</command_output_query>") &&
+              !page.body.includes(tail),
+          );
           expect(pages).toHaveLength(1);
-          expect(savedText(root.home, sessionId)).toContain(pages[0]!.hash);
+          const overflowPages = savedBlobs.filter(
+            (page) => Buffer.byteLength(page.body) > 65536 && page.body.includes(token) && page.body.includes(tail),
+          );
+          expect(overflowPages).toHaveLength(0);
+          const saved = savedText(root.home, sessionId);
+          expect(saved).toContain(pages[0]!.hash);
+          expect(saved).not.toContain("result-read_tool_result");
           // The compacted command is saved as T1 with the handle of its whole output.
           expect(readFileSync(compactionRecordPath(root.home, sessionId, "compacted-T1.txt")!, "utf8")).toContain(sourceHandle);
           const resumed = await runFx(["ask", "--json", "--resume", sessionId, "Recover the clipped tail from the saved retrieval without rerunning the command."], { cwd: root.workspace, env, timeoutMs: 30000 });
@@ -12695,15 +12745,20 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       { id: "loop-search", name: "glob_files", input: { path: "loop/child", pattern: "*" }, expected: 'Cannot resolve path "loop/child": SymLinkLoop' },
     ];
     let childRequests = 0;
+    const parentReplies: string[] = [];
+    const parentFinal = (text: string) => {
+      parentReplies.push(text);
+      return fakeGatewayFinalText(text);
+    };
     const gateway = startDynamicFakeGateway((body) => {
       // The child's report starts the parent's next turn.
       if (latestUserIsReport(body)) {
         expect(body).toContain("CHILD_RECOVERED");
-        return fakeGatewayFinalText("SEARCH_RECOVERY_COMPLETE");
+        return parentFinal("SEARCH_RECOVERY_COMPLETE");
       }
       if (hasCurrentToolResult(body, "recover-child")) {
         expect(JSON.parse(toolResultOutput(body, "recover-child")).ok).toBe(true);
-        return fakeGatewayFinalText("SEARCH_RECOVERY_SENT");
+        return parentFinal("SEARCH_RECOVERY_SENT");
       }
       if (!body.includes('"name":"subagent"')) {
         childRequests++;
@@ -12729,7 +12784,8 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         timeoutMs: 20_000,
       });
       expect(result.code).toBe(0);
-      expect(parseAskJson(result.stdout).final_output).toBe("SEARCH_RECOVERY_COMPLETE");
+      expect(parentReplies.at(-1)).toBe("SEARCH_RECOVERY_COMPLETE");
+      expect(parseAskJson(result.stdout).final_output).toBe(parentReplies.join("\n\n"));
       expect(childRequests).toBe(2);
       // The parent's call, two child requests, the parent after its receipt,
       // and the report's turn.
@@ -19590,7 +19646,7 @@ test("a quiet subagent command wakes main's wait once, and status names the call
           request: { action: "interact", session_id: result.session_id, yield_time_ms: 5_000 },
         });
       }
-      return fakeShellRun("child-run", command, { yield_time_ms: 300 });
+      return fakeShellRun("child-run", command, { yield_time_ms: 0 });
     }
     // Main. A turn that the report started comes first.
     const latest = latestUserMessage(body);
@@ -19608,7 +19664,7 @@ test("a quiet subagent command wakes main's wait once, and status names the call
       if (isQuietRelay(latest) && !state.relayTurns.includes(latest)) state.relayTurns.push(latest);
       // Status once the subagent is in its second wait: between two calls
       // it has no current call to name. The pause after the gateway sends
-      // that wait lets fx start it; the wait lasts 5 s.
+      // that wait lets fx start it; the wait lasts 30 s.
       return (async () => {
         const deadline = Date.now() + 10_000;
         while (state.childWaits === 0 && Date.now() < deadline) await Bun.sleep(25);
@@ -19635,7 +19691,7 @@ test("a quiet subagent command wakes main's wait once, and status names the call
         FX_TEST_SHELL_QUIET_NOTICE_MS: String(RELAY_QUIET_MS),
         FX_TRACE_SCOPES: RELAY_TRACE_SCOPES,
       },
-      timeoutMs: 40_000,
+      timeoutMs: 90_000,
     });
     const context = relayContext(result, tracePath);
     // Main's wait woke while the subagent still waited on its command, and
@@ -19646,8 +19702,8 @@ test("a quiet subagent command wakes main's wait once, and status names the call
     expect(state.waitResult, context).toContain("A report or message arrived. It follows this result.");
     expect(failures, context).toEqual([]);
     expect(result.code, context).toBe(0);
-    expect(state.childWait1Ms, context).toBeGreaterThanOrEqual(5_000);
-    expect(state.childWait1Ms, context).toBeLessThanOrEqual(10_000);
+    expect(state.childWait1Ms, context).toBeGreaterThanOrEqual(30_000);
+    expect(state.childWait1Ms, context).toBeLessThanOrEqual(40_000);
     // One note, which names the subagent and the command.
     expect(state.relayTurns.length, context).toBe(1);
     expect(state.relayTurns[0]).toContain('"agent":"worker"');
@@ -19660,14 +19716,14 @@ test("a quiet subagent command wakes main's wait once, and status names the call
     gateway.stop();
     rmSync(root.root, { recursive: true, force: true });
   }
-}, 60_000);
+}, 120_000);
 
 test("a subagent command that prints and goes quiet again is relayed again", async () => {
   const root = createFixtureRoot("quiet-relay-again");
   const tracePath = join(root.root, "trace.log");
-  // A first spell during the first 5 s wait, output at 7 s during the second
+  // A first spell during the first 30 s wait, output at 35 s during the second
   // wait, then a second spell past the limit by the end of the second wait.
-  const command = "sh -c 'printf QUIET-AGAIN-A; sleep 7; printf QUIET-AGAIN-B; exec sleep 600'";
+  const command = "sh -c 'printf QUIET-AGAIN-A; sleep 35; printf QUIET-AGAIN-B; exec sleep 600'";
   const failures: string[] = [];
   const state = {
     relayTurns: [] as string[],
@@ -19705,7 +19761,7 @@ test("a subagent command that prints and goes quiet again is relayed again", asy
           request: { action: "interact", session_id: session, yield_time_ms: 5_000 },
         });
       }
-      return fakeShellRun("child-run", command, { yield_time_ms: 300 });
+      return fakeShellRun("child-run", command, { yield_time_ms: 0 });
     }
     const latest = latestUserMessage(body);
     if (latest.includes(REPORT_HEADER)) {
@@ -19736,14 +19792,14 @@ test("a subagent command that prints and goes quiet again is relayed again", asy
         FX_TEST_SHELL_QUIET_NOTICE_MS: String(RELAY_QUIET_MS),
         FX_TRACE_SCOPES: RELAY_TRACE_SCOPES,
       },
-      timeoutMs: 40_000,
+      timeoutMs: 90_000,
     });
     const context = relayContext(result, tracePath);
-    // Both waits ran to their 5 s ceiling, and each spell sent one note.
-    expect(state.childWait1Ms, context).toBeGreaterThanOrEqual(5_000);
-    expect(state.childWait1Ms, context).toBeLessThanOrEqual(10_000);
-    expect(state.childWait2Ms, context).toBeGreaterThanOrEqual(5_000);
-    expect(state.childWait2Ms, context).toBeLessThanOrEqual(10_000);
+    // Both waits ran to their 30 s floor, and each spell sent one note.
+    expect(state.childWait1Ms, context).toBeGreaterThanOrEqual(30_000);
+    expect(state.childWait1Ms, context).toBeLessThanOrEqual(40_000);
+    expect(state.childWait2Ms, context).toBeGreaterThanOrEqual(30_000);
+    expect(state.childWait2Ms, context).toBeLessThanOrEqual(40_000);
     expect(state.childWait2Delta, context).toContain("QUIET-AGAIN-B");
     expect(state.relayTurns.length, context).toBe(2);
     expect(failures, context).toEqual([]);
@@ -19753,7 +19809,7 @@ test("a subagent command that prints and goes quiet again is relayed again", asy
     gateway.stop();
     rmSync(root.root, { recursive: true, force: true });
   }
-}, 60_000);
+}, 120_000);
 
 test("a subagent command that ends before the quiet limit is never relayed", async () => {
   const root = createFixtureRoot("quiet-relay-ends");
@@ -19769,7 +19825,7 @@ test("a subagent command that ends before the quiet limit is never relayed", asy
         });
       }
       // Ends at about half the limit.
-      return fakeShellRun("child-run", "sh -c 'printf QUIET-ENDS; sleep 0.7'", { yield_time_ms: 300 });
+      return fakeShellRun("child-run", "sh -c 'printf QUIET-ENDS; sleep 0.7'", { yield_time_ms: 0 });
     }
     const latest = latestUserMessage(body);
     if (latest.includes(REPORT_HEADER)) {
@@ -19836,7 +19892,7 @@ test("main's own quiet command gets the notice and no relay, since main has no p
         request: { action: "interact", session_id: session, yield_time_ms: 5_000 },
       });
     }
-    return fakeShellRun("main-run", "sh -c 'printf QUIET-MAIN; exec sleep 600'", { yield_time_ms: 300 });
+    return fakeShellRun("main-run", "sh -c 'printf QUIET-MAIN; exec sleep 600'", { yield_time_ms: 0 });
   }, {
     classifierDecision: "clear",
     models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
@@ -19850,13 +19906,13 @@ test("main's own quiet command gets the notice and no relay, since main has no p
         FX_TEST_SHELL_QUIET_NOTICE_MS: String(RELAY_QUIET_MS),
         FX_TRACE_SCOPES: RELAY_TRACE_SCOPES,
       },
-      timeoutMs: 30_000,
+      timeoutMs: 60_000,
     });
     const context = relayContext(result, tracePath);
     expect(result.code, context).toBe(0);
     expect(parseAskJson(result.stdout).output).toContain("QUIET-MAIN-DONE");
-    expect(mainWaitMs, context).toBeGreaterThanOrEqual(5_000);
-    expect(mainWaitMs, context).toBeLessThanOrEqual(10_000);
+    expect(mainWaitMs, context).toBeGreaterThanOrEqual(30_000);
+    expect(mainWaitMs, context).toBeLessThanOrEqual(40_000);
     expect(mainWaitResult?.state, context).toBe("running");
     expect(mainWaitResult?.quiet_ms ?? 0, context).toBeGreaterThanOrEqual(RELAY_QUIET_MS);
     expect(mainWaitResult?.quiet_notice, context).toContain("still working or has hung");
@@ -19868,7 +19924,7 @@ test("main's own quiet command gets the notice and no relay, since main has no p
     gateway.stop();
     rmSync(root.root, { recursive: true, force: true });
   }
-}, 45_000);
+}, 90_000);
 
 test("a subagent started with its own model names that child model in its turn context", async () => {
   const root = createFixtureRoot("subagent-own-model");
@@ -19951,6 +20007,11 @@ test("a repeated subagent message with the same model and effort is delivered an
       },
       finishWithUsage("tool-calls", 100, 10, 1),
     ]);
+  const parentReplies: string[] = [];
+  const parentFinal = (text: string) => {
+    parentReplies.push(text);
+    return fakeGatewayFinalText(text);
+  };
   const gateway = startDynamicFakeGateway((body) => {
     if (!body.includes('"name":"subagent"')) {
       if (body.includes("SECOND_REVIEW_TASK")) return fakeGatewayFinalText("REVIEW_TWO_DONE");
@@ -19958,16 +20019,16 @@ test("a repeated subagent message with the same model and effort is delivered an
     }
     if (hasCurrentToolResult(body, "send_two")) {
       secondSendToolResult = toolResultOutput(body, "send_two");
-      return fakeGatewayFinalText("SECOND_DISPATCHED");
+      return parentFinal("SECOND_DISPATCHED");
     }
     const reports = allReports(body);
     if (reports.some((report) => String(report.output).includes("REVIEW_TWO_DONE"))) {
-      return fakeGatewayFinalText("ALL_REVIEWS_DONE");
+      return parentFinal("ALL_REVIEWS_DONE");
     }
     if (reports.some((report) => String(report.output).includes("REVIEW_ONE_DONE"))) {
       return sendWithSettings("send_two", "SECOND_REVIEW_TASK");
     }
-    if (hasCurrentToolResult(body, "send_one")) return fakeGatewayFinalText("FIRST_DISPATCHED");
+    if (hasCurrentToolResult(body, "send_one")) return parentFinal("FIRST_DISPATCHED");
     return sendWithSettings("send_one", "FIRST_REVIEW_TASK");
   }, {
     classifierDecision: "clear",
@@ -19987,7 +20048,8 @@ test("a repeated subagent message with the same model and effort is delivered an
     expect(secondSendToolResult).toContain('"ok":true');
     expect(secondSendToolResult).not.toContain("override_after_create");
     const json = parseAskJson(result.stdout);
-    expect(json.final_output).toBe("ALL_REVIEWS_DONE");
+    expect(parentReplies.at(-1)).toBe("ALL_REVIEWS_DONE");
+    expect(json.final_output).toBe(parentReplies.join("\n\n"));
   } finally {
     gateway.stop();
     rmSync(root.root, { recursive: true, force: true });
@@ -20086,7 +20148,7 @@ test("fx ask --json encodes control bytes once in grep_files and glob_files path
     expect(globOutput).not.toContain("\n");
     expect(globOutput).not.toContain("&amp;#x1b;");
     expect(globOutput).not.toContain("&amp;#x0a;");
-    expect(globOutput).toContain("Unable to resolve glob search root: bad&#x1b;&#x0a;dir (PathOutsideWorkspace)");
+    expect(globOutput).toContain("Unable to resolve glob pattern base: ../escape under bad&#x1b;&#x0a;dir (PathOutsideWorkspace)");
   } finally {
     gateway.stop();
     rmSync(root.root, { recursive: true, force: true });
@@ -21022,3 +21084,127 @@ test.skipIf(!tmuxAvailable())(
   },
   150_000,
 );
+
+test("fx ask --json and --stream-events join a completed answer with a late delivery=waits addendum and ignore synthetic empty stops", async () => {
+  for (const mode of ["json", "stream-events"] as const) {
+    const root = createFixtureRoot(`ask-join-waits-${mode}`);
+    const tracePath = join(root.root, "trace.log");
+    let aborted = false;
+    let releaseFirst: () => void = () => {};
+    let releaseSecond: () => void = () => {};
+    const firstHeld = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    const secondHeld = new Promise<void>((resolve) => { releaseSecond = resolve; });
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (!body.includes('"name":"subagent"')) {
+        if (body.includes("WAIT_TWO_TASK")) {
+          await secondHeld;
+          return fakeGatewayFinalText("CHILD_TWO_DONE");
+        }
+        await firstHeld;
+        return fakeGatewayFinalText("CHILD_ONE_DONE");
+      }
+      if (latestUserIsReport(body)) {
+        if (String(latestReport(body)?.output).includes("CHILD_TWO_DONE")) {
+          return fakeGatewaySse([{ type: "finish", finishReason: { unified: "stop", raw: "stop" } }]);
+        }
+        return fakeGatewayFinalText("LATE_ADDENDUM");
+      }
+      if (hasCurrentToolResult(body, "wait_two")) {
+        return fakeGatewayFinalText("MAIN_ANSWER");
+      }
+      return fakeGatewaySse([
+        { type: "tool-call", toolCallId: "wait_one", toolName: "subagent", input: { request: { action: "message", agent: "alpha", message: "WAIT_ONE_TASK" } } },
+        { type: "tool-call", toolCallId: "wait_two", toolName: "subagent", input: { request: { action: "message", agent: "beta", message: "WAIT_TWO_TASK" } } },
+        finishWithUsage("tool-calls", 100, 10, 1),
+      ]);
+    }, {
+      classifierDecision: "clear",
+      models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+    });
+    const released = (async () => {
+      if (await waitUntil(() => aborted || mainTurnsEnded(tracePath) >= 1, 20_000)) releaseFirst();
+      if (await waitUntil(() => aborted || mainTurnsEnded(tracePath) >= 2, 20_000)) releaseSecond();
+    })();
+
+    try {
+      const result = await runFx(["ask", "--yolo", `--${mode}`, "--", "Delegate two waited tasks."], {
+        cwd: root.workspace,
+        env: { ...fixtureEnv(root, gateway, tracePath), FX_TRACE_SCOPES: "worker" },
+        timeoutMs: 40_000,
+      });
+      await released;
+      expect(result.code).toBe(0);
+      expect(mainTurnsEnded(tracePath)).toBe(3);
+      if (mode === "json") {
+        expect(parseAskJson(result.stdout).final_output).toBe("MAIN_ANSWER\n\nLATE_ADDENDUM");
+      } else {
+        const events = result.stdout.trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
+        const terminal = events.at(-1);
+        expect(terminal?.type).toBe("result");
+        expect(terminal?.final_output).toBe("MAIN_ANSWER\n\nLATE_ADDENDUM");
+      }
+    } finally {
+      aborted = true;
+      releaseFirst();
+      releaseSecond();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }
+}, 90_000);
+
+test("fx ask --json joins a completed answer with a delivery=joined report and suppresses trailing synthetic empty stop", async () => {
+  for (const followUp of ["JOINED_ADDENDUM", ""] as const) {
+    const root = createFixtureRoot(`ask-join-same-turn-${followUp ? "text" : "empty"}`);
+    const tracePath = join(root.root, "trace.log");
+    let aborted = false;
+    let joined = false;
+    let releaseChild: () => void = () => {};
+    const childHeld = new Promise<void>((resolve) => { releaseChild = resolve; });
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (!body.includes('"name":"subagent"')) {
+        await childHeld;
+        return fakeGatewayFinalText("JOIN_CHILD_DONE");
+      }
+      if (allReports(body).length > 0) {
+        return followUp
+          ? fakeGatewayFinalText(followUp)
+          : fakeGatewaySse([{ type: "finish", finishReason: { unified: "stop", raw: "stop" } }]);
+      }
+      if (hasCurrentToolResult(body, "join_send")) {
+        releaseChild();
+        joined = await waitUntil(
+          () => aborted || (existsSync(tracePath) && /event=mail_posted .*mail=report delivery=joined/.test(readFileSync(tracePath, "utf8"))),
+          15_000,
+        );
+        return fakeGatewayFinalText("JOIN_MAIN_ANSWER");
+      }
+      return fakeGatewaySse([
+        { type: "tool-call", toolCallId: "join_send", toolName: "subagent", input: { request: { action: "message", agent: "worker", message: "JOIN_CHILD_TASK" } } },
+        finishWithUsage("tool-calls", 100, 10, 1),
+      ]);
+    }, {
+      classifierDecision: "clear",
+      models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+    });
+
+    try {
+      const result = await runFx(["ask", "--yolo", "--json", "--", "Delegate a joined task."], {
+        cwd: root.workspace,
+        env: { ...fixtureEnv(root, gateway, tracePath), FX_TRACE_SCOPES: "worker" },
+        timeoutMs: 40_000,
+      });
+      expect(result.code).toBe(0);
+      expect(joined).toBe(true);
+      expect(mainTurnsEnded(tracePath)).toBe(1);
+      expect(parseAskJson(result.stdout).final_output).toBe(
+        followUp ? "JOIN_MAIN_ANSWER\n\nJOINED_ADDENDUM" : "JOIN_MAIN_ANSWER",
+      );
+    } finally {
+      aborted = true;
+      releaseChild();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }
+}, 90_000);

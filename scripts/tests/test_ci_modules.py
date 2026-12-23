@@ -17,7 +17,7 @@ from scripts.tests.workflow_text import step_start, workflow_step
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 LIST = REPO_ROOT / "scripts" / "tests" / "ci_modules.txt"
-CI = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+CI = REPO_ROOT / ".github" / "workflows" / "pr.yml"
 MODULE = re.compile(r"scripts\.tests\.test_[a-z0-9_]+")
 
 # The modules the step ran, in this order, as one command line before the list.
@@ -38,14 +38,14 @@ OLD_LINE = (
 
 # The test modules another CI step runs by name, with the workflow it is in.
 RUN_ELSEWHERE = {
-    "scripts.tests.test_binary_size": "binary-size.yml",
-    "scripts.tests.test_check_libfx_boundary": "ci.yml",
-    "scripts.tests.test_check_public_surface": "ci.yml",
-    "scripts.tests.test_check_unused_imports": "ci.yml",
-    "scripts.tests.test_download_verified": "ci.yml",
-    "scripts.tests.test_merge_group": "ci.yml",
-    "scripts.tests.test_merge_group_base": "ci.yml",
-    "scripts.tests.test_pgso_size_estimate": "binary-size.yml",
+    "scripts.tests.test_binary_size": "pr.yml",
+    "scripts.tests.test_check_libfx_boundary": "pr.yml",
+    "scripts.tests.test_check_public_surface": "pr.yml",
+    "scripts.tests.test_check_unused_imports": "pr.yml",
+    "scripts.tests.test_download_verified": "pr.yml",
+    "scripts.tests.test_merge_group": "pr.yml",
+    "scripts.tests.test_merge_group_base": "pr.yml",
+    "scripts.tests.test_pgso_size_estimate": "pr.yml",
 }
 
 # The test modules no CI step runs, each with the reason. None today.
@@ -53,8 +53,10 @@ NOT_IN_CI: dict[str, str] = {}
 
 STEP_NAME = "      - name: Test CI and release scripts\n"
 STEP_BODY = (
+    "        env:\n"
+    "          PART: ${{ matrix.part }}\n"
     "        run: |\n"
-    "          mapfile -t modules < scripts/tests/ci_modules.txt\n"
+    "          mapfile -t modules < <(awk -v part=\"$PART\" 'NR % 4 == part % 4' scripts/tests/ci_modules.txt)\n"
     '          test "${#modules[@]}" -gt 0\n'
     '          python3 -m unittest "${modules[@]}"\n'
 )
@@ -73,7 +75,7 @@ def listed_modules(listed_text: str) -> list[str]:
 
 
 def ci_runs_the_list(ci: str) -> bool:
-    """Whether ci.yml's text has the step that runs the list, once, and names
+    """Whether pr.yml's text has the step that runs the list, once, and names
     the list nowhere else outside a comment."""
     named = sum("scripts/tests/ci_modules.txt" in code_of(line) for line in ci.splitlines())
     start = step_start(ci, STEP_NAME)
@@ -83,13 +85,13 @@ def ci_runs_the_list(ci: str) -> bool:
 
 
 def runs_module(ci: str, listed_text: str, module: str) -> bool:
-    """Whether ci.yml's text `ci` runs `module`, such as
+    """Whether pr.yml's text `ci` runs `module`, such as
     "scripts.tests.test_zig_cache", through the list in `listed_text`."""
     return ci_runs_the_list(ci) and module in listed_modules(listed_text)
 
 
 def ci_runs_module(module: str) -> bool:
-    """Whether the real ci.yml runs `module` through the real list."""
+    """Whether the real pr.yml runs `module` through the real list."""
     return runs_module(CI.read_text(encoding="utf-8"), LIST.read_text(encoding="utf-8"), module)
 
 
@@ -205,18 +207,18 @@ class CiModulesTests(unittest.TestCase):
 
     def test_a_module_another_step_stops_running_fails(self) -> None:
         listed, test_files, workflows = real_inputs()
-        changed = {**workflows, "ci.yml": workflows["ci.yml"].replace(" scripts.tests.test_download_verified", "")}
+        changed = {**workflows, "pr.yml": workflows["pr.yml"].replace(" scripts.tests.test_download_verified", "")}
         self.assertEqual(
-            ["scripts.tests.test_download_verified is not run by ci.yml"],
+            ["scripts.tests.test_download_verified is not run by pr.yml"],
             module_problems(listed, test_files, changed),
         )
         # A comment that names it does not run it.
-        changed = {**workflows, "ci.yml": workflows["ci.yml"].replace(
+        changed = {**workflows, "pr.yml": workflows["pr.yml"].replace(
             "        run: python3 -m unittest scripts.tests.test_download_verified\n",
             "        run: true  # python3 -m unittest scripts.tests.test_download_verified\n",
         )}
         self.assertEqual(
-            ["scripts.tests.test_download_verified is not run by ci.yml"],
+            ["scripts.tests.test_download_verified is not run by pr.yml"],
             module_problems(listed, test_files, changed),
         )
 

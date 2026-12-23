@@ -1882,6 +1882,9 @@ const OpenJob = struct {
         options: std.http.Client.RequestOptions,
         request_open_override: ?RequestOpenOverride,
     ) !*OpenJob {
+        // OpenJob clears headers before net_proxy.open and reattaches them on take,
+        // so validate here before allocating or spawning the connect thread.
+        if (!net_proxy.headersAreSendable(options)) return error.InvalidHttpHeader;
         const gpa = if (pool) |shared| shared.client.allocator else own_client_gpa;
         const job = try gpa.create(OpenJob);
         job.* = .{ .gpa = gpa, .arena = .init(gpa), .pool = pool, .operation = undefined };
@@ -3981,6 +3984,8 @@ const SilentBodyServer = struct {
     close: bool,
     thread: ?std.Thread = null,
     stopping: std.atomic.Value(bool) = .init(false),
+    accepting: std.Io.Event = .unset,
+    stop_event: std.Io.Event = .unset,
 
     fn start(self: *SilentBodyServer) !void {
         var address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
@@ -3990,6 +3995,7 @@ const SilentBodyServer = struct {
 
     fn stop(self: *SilentBodyServer) void {
         self.stopping.store(true, .seq_cst);
+        self.stop_event.set(io_mod.getIo());
         if (self.thread) |thread| thread.join();
         self.server.deinit(self.io_backend.io());
     }
@@ -4001,6 +4007,7 @@ const SilentBodyServer = struct {
 
     fn run(self: *SilentBodyServer) void {
         const zio = self.io_backend.io();
+        self.accepting.set(io_mod.getIo());
         var stream = (testing_listener.acceptUnlessStopping(&self.server, zio, &self.stopping) catch return) orelse return;
         defer stream.close(zio);
         var buffer: [64]u8 = undefined;
@@ -4012,7 +4019,7 @@ const SilentBodyServer = struct {
             writer.interface.flush() catch return;
         }
         if (self.close) return;
-        while (!self.stopping.load(.seq_cst)) sleepMs(5);
+        self.stop_event.waitUncancelable(io_mod.getIo());
     }
 };
 
@@ -4055,9 +4062,11 @@ fn readWatchedBody(server: *SilentBodyServer, cancel_after_ms: ?u64) !WatchedBod
 test "the silent body server stops when no client connects" {
     var server: SilentBodyServer = .{ .server = undefined, .events = 1, .gap_ms = 0, .close = false };
     try server.start();
-    // Stop it once its thread is waiting for the client that never comes.
-    SilentBodyServer.sleepMs(50);
-    server.stop();
+    defer server.stop();
+    // Stop it once its thread is waiting for the client that never comes; a
+    // plain test is never cancelled, and a timeout fails the `isSet` check.
+    server.accepting.waitTimeout(io_mod.getIo(), test_open_wait_limit) catch {};
+    try std.testing.expect(server.accepting.isSet());
 }
 
 test "connection watch closes a body that stops sending as stalled" {
@@ -11677,6 +11686,8 @@ const BoundedProbe = struct {
     active_tasks: usize = 0,
     network_opens: usize = 0,
     reached_stage: ?BoundedProbeStage = null,
+    entered: std.Io.Event = .unset,
+    never_set: std.Io.Event = .unset,
     /// The reply's finish confirmed a $0.012 debit.
     confirmed_price: bool = false,
 
@@ -11686,11 +11697,17 @@ const BoundedProbe = struct {
         defer self.active_tasks -= 1;
         self.network_opens += 1;
         self.reached_stage = self.stage;
+        const zio = io_mod.getIo();
+        self.entered.set(zio);
+        const hold_limit: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
 
         switch (self.mode) {
             .success => return self.successResult(),
             .wait => {
-                try io_mod.getIo().sleep(.fromSeconds(5), .awake);
+                self.never_set.waitTimeout(zio, hold_limit) catch |err| switch (err) {
+                    error.Timeout => return error.TestRequestDidNotBlock,
+                    error.Canceled => return error.Canceled,
+                };
                 return error.TestRequestDidNotBlock;
             },
             .success_and_cancel => {
@@ -11698,9 +11715,12 @@ const BoundedProbe = struct {
                 return self.successResult();
             },
             .wait_and_mark_cancel_when_task_is_cancelled => {
-                io_mod.getIo().sleep(.fromSeconds(5), .awake) catch |err| {
-                    if (err == error.Canceled) self.cancel_flag.store(true, .seq_cst);
-                    return err;
+                self.never_set.waitTimeout(zio, hold_limit) catch |err| switch (err) {
+                    error.Timeout => return error.TestRequestDidNotBlock,
+                    error.Canceled => {
+                        self.cancel_flag.store(true, .seq_cst);
+                        return error.Canceled;
+                    },
                 };
                 return error.TestRequestDidNotBlock;
             },
@@ -14694,20 +14714,18 @@ test "bounded stream deadline does not depend on async capacity" {
     defer std.testing.io_instance.setAsyncLimit(previous_async_limit);
 
     var cancel_flag = std.atomic.Value(bool).init(false);
-    var done = std.atomic.Value(bool).init(false);
+    var done: std.Io.Event = .unset;
     const Watchdog = struct {
-        fn run(flag: *std.atomic.Value(bool), operation_done: *std.atomic.Value(bool)) void {
-            var remaining_ms: u64 = 250;
-            while (remaining_ms > 0) : (remaining_ms -= 1) {
-                if (operation_done.load(.seq_cst)) return;
-                LoopbackGatewayFixture.sleepBlocking(1);
-            }
-            flag.store(true, .seq_cst);
+        fn run(flag: *std.atomic.Value(bool), operation_done: *std.Io.Event) void {
+            operation_done.waitTimeout(io_mod.getIo(), .{ .duration = .{ .raw = .fromMilliseconds(250), .clock = .awake } }) catch |err| switch (err) {
+                error.Timeout => flag.store(true, .seq_cst),
+                error.Canceled => {},
+            };
         }
     };
     const watchdog = try std.Thread.spawn(.{}, Watchdog.run, .{ &cancel_flag, &done });
     defer {
-        done.store(true, .seq_cst);
+        done.set(io_mod.getIo());
         watchdog.join();
     }
 
@@ -14720,7 +14738,7 @@ test "bounded stream deadline does not depend on async capacity" {
         error.Timeout,
         runBoundedStreamOperation(std.testing.allocator, &cancel_flag, testAwakeDeadlineAfter(1), null, &probe),
     );
-    done.store(true, .seq_cst);
+    done.set(io_mod.getIo());
     try std.testing.expectEqual(@as(usize, 0), probe.active_tasks);
 }
 
@@ -14756,8 +14774,10 @@ test "bounded stream traces deadline termination" {
 
 test "bounded stream cancellation cancels and joins every blocked request stage" {
     const Flip = struct {
-        fn run(flag: *std.atomic.Value(bool)) void {
-            io_mod.sleep(20 * std.time.ns_per_ms);
+        fn run(entered: *std.Io.Event, flag: *std.atomic.Value(bool)) void {
+            // A plain thread is never cancelled; a timeout still sets the flag
+            // so the `reached_stage` check fails instead of hanging.
+            entered.waitTimeout(io_mod.getIo(), test_open_wait_limit) catch {};
             flag.store(true, .seq_cst);
         }
     };
@@ -14765,15 +14785,15 @@ test "bounded stream cancellation cancels and joins every blocked request stage"
     inline for (std.meta.tags(BoundedProbeStage)) |stage| {
         errdefer std.debug.print("failed case: {t}\n", .{stage});
         var cancel_flag = std.atomic.Value(bool).init(false);
-        const thread = try std.Thread.spawn(.{}, Flip.run, .{&cancel_flag});
-
         var probe = BoundedProbe{
             .alloc = std.testing.allocator,
             .cancel_flag = &cancel_flag,
             .mode = .wait,
             .stage = stage,
         };
+        const thread = try std.Thread.spawn(.{}, Flip.run, .{ &probe.entered, &cancel_flag });
         const result = runBoundedStreamOperation(std.testing.allocator, &cancel_flag, testAwakeDeadlineAfter(1000), null, &probe);
+        probe.entered.set(io_mod.getIo());
         thread.join();
 
         try std.testing.expectError(error.Cancelled, result);
@@ -15630,9 +15650,9 @@ test "a connection that timed out before opening is offline" {
 /// getaddrinfo returns, unless `connect_after_cancel` is set.
 const StuckLookupOpen = struct {
     entered: std.atomic.Value(bool) = .init(false),
-    release: std.atomic.Value(bool) = .init(false),
+    release: std.Io.Event = .unset,
     /// Set once the open was cancelled during the lookup.
-    cancelled: std.atomic.Value(bool) = .init(false),
+    cancelled: std.Io.Event = .unset,
     connect_after_cancel: bool = false,
 
     fn override(self: *StuckLookupOpen) RequestOpenOverride {
@@ -15650,11 +15670,12 @@ const StuckLookupOpen = struct {
         const zio = io_mod.getIo();
         self.entered.store(true, .seq_cst);
         var cancel_pending = false;
-        while (!self.release.load(.seq_cst)) {
-            zio.sleep(.fromMilliseconds(1), .awake) catch |err| switch (err) {
+        if (!self.release.isSet()) {
+            self.release.wait(zio) catch |err| switch (err) {
                 error.Canceled => {
                     cancel_pending = true;
-                    self.cancelled.store(true, .seq_cst);
+                    self.cancelled.set(zio);
+                    self.release.waitUncancelable(zio);
                 },
             };
         }
@@ -15677,11 +15698,10 @@ const StuckLookupOpen = struct {
 
     /// Waits until the job that runs the open cancelled it.
     fn waitCancelled(self: *StuckLookupOpen) !void {
-        var waited_ms: usize = 0;
-        while (!self.cancelled.load(.seq_cst)) : (waited_ms += 1) {
-            if (waited_ms > 5_000) return error.TestOpenNeverCancelled;
-            io_mod.sleep(std.time.ns_per_ms);
-        }
+        self.cancelled.waitTimeout(io_mod.getIo(), .{ .duration = .{ .raw = .fromMilliseconds(5_000), .clock = .awake } }) catch |err| switch (err) {
+            error.Timeout => return error.TestOpenNeverCancelled,
+            error.Canceled => return err,
+        };
     }
 };
 
@@ -15754,12 +15774,12 @@ test "Esc walks away from a pooled open stuck in its lookup, and its job stops t
     var stuck: StuckLookupOpen = .{};
     // A failed check still ends the stuck lookup, so the pool's deinit does
     // not wait on its job forever.
-    errdefer stuck.release.store(true, .seq_cst);
+    errdefer stuck.release.set(io_mod.getIo());
     try escFromStuckPooledOpen(pool, fixture.url, &stuck);
     // The job cancels the open; the lookup sits that out, and the open ends
     // once it returns instead of connecting.
     try stuck.waitCancelled();
-    stuck.release.store(true, .seq_cst);
+    stuck.release.set(io_mod.getIo());
     try waitForOpenJobs(pool);
     try std.testing.expectEqual(@as(usize, 0), pool.freeConnectionCount());
 }
@@ -15773,10 +15793,10 @@ test "a pooled open that connects after the request walked away goes back to the
     var stuck: StuckLookupOpen = .{ .connect_after_cancel = true };
     // A failed check still ends the stuck lookup, so the pool's deinit does
     // not wait on its job forever.
-    errdefer stuck.release.store(true, .seq_cst);
+    errdefer stuck.release.set(io_mod.getIo());
     try escFromStuckPooledOpen(pool, fixture.url, &stuck);
     try stuck.waitCancelled();
-    stuck.release.store(true, .seq_cst);
+    stuck.release.set(io_mod.getIo());
     try waitForOpenJobs(pool);
     // Nothing was sent on the late connection, so the job released it to the
     // pool instead of leaking it; the testing allocator checks the job freed
@@ -15802,7 +15822,7 @@ test "the setup deadline walks away from a pooled open stuck in its lookup" {
 
     try std.testing.expectError(error.ConnectionSetupTimedOut, result);
     try std.testing.expect(elapsed_ms < 400);
-    stuck.release.store(true, .seq_cst);
+    stuck.release.set(io_mod.getIo());
     try waitForOpenJobs(pool);
 }
 
@@ -15832,7 +15852,7 @@ test "shutting the pool down waits for a connect job that finishes in time" {
     const Release = struct {
         fn run(lookup: *StuckLookupOpen) void {
             io_mod.sleep(100 * std.time.ns_per_ms);
-            lookup.release.store(true, .seq_cst);
+            lookup.release.set(io_mod.getIo());
         }
     };
     const release = try std.Thread.spawn(.{}, Release.run, .{&stuck});
@@ -15858,7 +15878,7 @@ test "shutting the pool down leaves a connect job that is still stuck rather tha
     // The job still uses the client, so the pool gives up on it instead of
     // freeing memory under it.
     try std.testing.expectEqual(http_pool.HttpPool.DestroyDisposition.abandoned_open_job, pool.deinit());
-    stuck.release.store(true, .seq_cst);
+    stuck.release.set(io_mod.getIo());
     try waitForOpenJobs(&pool);
     // Once the job is gone the test frees what the pool left behind.
     pool.client.deinit();
@@ -15878,7 +15898,7 @@ test "a pooled open hands over a request that carries the caller's URI and heade
         .extra_headers = &extra,
     };
     var stuck: StuckLookupOpen = .{};
-    stuck.release.store(true, .seq_cst);
+    stuck.release.set(io_mod.getIo());
     var cancel_flag = std.atomic.Value(bool).init(false);
     var epoch = ConnectionSetupEpoch.init(.{ .timeout_ms = 30_000 });
     var reused = true;
@@ -15922,7 +15942,7 @@ test "waitForOpen returns when the open finishes, not at the next poll" {
             // Holds the open 50 ms. A loop that sleeps the old fixed 2 ms wakes about
             // 25 times in it; a wait the finished open wakes begins once.
             io_mod.sleep(50 * std.time.ns_per_ms);
-            lookup.release.store(true, .seq_cst);
+            lookup.release.set(io_mod.getIo());
         }
     };
     const release = try std.Thread.spawn(.{}, Release.run, .{&stuck});
@@ -15949,7 +15969,7 @@ test "waitForOpen in a cancelled task walks away at once, and the job's thread f
             // cancelled, and a cancel that waits for the open times out here and
             // still releases it, so the elapsed check fails instead of hanging.
             cancel_returned.waitTimeout(io_mod.getIo(), test_open_wait_limit) catch {};
-            lookup.release.store(true, .seq_cst);
+            lookup.release.set(io_mod.getIo());
         }
     };
     const poll_ms = 500;
@@ -16016,7 +16036,7 @@ test "two hundred Esc presses during stuck lookups leave no job or connection be
             // test's entered check then fails.
             _ = lookup.waitEntered();
             flag.store(true, .seq_cst);
-            lookup.release.store(true, .seq_cst);
+            lookup.release.set(io_mod.getIo());
         }
     };
     for (0..200) |_| {
@@ -16053,7 +16073,7 @@ pub fn waitForOwnClientOpenJobs() !void {
 /// Lets a stuck lookup return and waits for its job, so a failed test
 /// leaves no job reading its stack.
 fn releaseOwnClientJob(stuck: *StuckLookupOpen) void {
-    stuck.release.store(true, .seq_cst);
+    stuck.release.set(io_mod.getIo());
     waitForOwnClientOpenJobs() catch {};
 }
 
@@ -16154,7 +16174,7 @@ test "Esc walks away from an unpooled open stuck in its lookup, and its job stop
 
     try escFromStuckUnpooledOpen(&fixture, &stuck);
     try stuck.waitCancelled();
-    stuck.release.store(true, .seq_cst);
+    stuck.release.set(io_mod.getIo());
     try waitForOwnClientOpenJobs();
     // The open ended once its lookup returned, with no connection left open;
     // the testing allocator checks the job freed its client and itself.
@@ -16169,7 +16189,7 @@ test "an unpooled open that connects after the request walked away is closed wit
 
     try escFromStuckUnpooledOpen(&fixture, &stuck);
     try stuck.waitCancelled();
-    stuck.release.store(true, .seq_cst);
+    stuck.release.set(io_mod.getIo());
     try waitForOwnClientOpenJobs();
     try std.testing.expectEqual(UnpooledOpenFixture.Late.closed, try fixture.lateConnection(2_000));
 }
@@ -16190,7 +16210,7 @@ test "the setup deadline walks away from an unpooled open stuck in its lookup" {
     try std.testing.expectError(error.ConnectionSetupTimedOut, result);
     try std.testing.expect(elapsed_ms < 400);
     try stuck.waitCancelled();
-    stuck.release.store(true, .seq_cst);
+    stuck.release.set(io_mod.getIo());
     try waitForOwnClientOpenJobs();
     try fixture.expectNoneLeftOpen();
 }
@@ -16208,7 +16228,7 @@ test "an unpooled open hands over a request on its job's own client with the cal
     };
     var stuck: StuckLookupOpen = .{};
     defer releaseOwnClientJob(&stuck);
-    stuck.release.store(true, .seq_cst);
+    stuck.release.set(io_mod.getIo());
     var cancel_flag = std.atomic.Value(bool).init(false);
     var epoch = ConnectionSetupEpoch.init(.{ .timeout_ms = 30_000 });
     var reused = true;
@@ -16262,7 +16282,7 @@ test "Esc during a stuck lookup ends an unpooled gateway request at once" {
     try std.testing.expectError(error.Cancelled, result);
     try std.testing.expect(elapsed_ms < 500);
     try stuck.waitCancelled();
-    stuck.release.store(true, .seq_cst);
+    stuck.release.set(io_mod.getIo());
     try waitForOwnClientOpenJobs();
     try fixture.expectNoneLeftOpen();
 }
@@ -16304,7 +16324,7 @@ test "a bounded request's deadline walks away from an unpooled open stuck in its
     try std.testing.expectError(error.Timeout, result);
     try std.testing.expect(elapsed_ms < 600);
     try stuck.waitCancelled();
-    stuck.release.store(true, .seq_cst);
+    stuck.release.set(io_mod.getIo());
     try waitForOwnClientOpenJobs();
     try fixture.expectNoneLeftOpen();
 }
@@ -16330,7 +16350,7 @@ test "Esc walks away from a provider POST stuck in its lookup" {
     try std.testing.expect(elapsed_ms < 500);
     try std.testing.expectEqual(@as(u32, 1), own_client_open_jobs.load(.acquire));
     try stuck.waitCancelled();
-    stuck.release.store(true, .seq_cst);
+    stuck.release.set(io_mod.getIo());
     try waitForOwnClientOpenJobs();
     try fixture.expectNoneLeftOpen();
 }
@@ -16352,7 +16372,7 @@ test "the connect deadline walks away from a provider POST stuck in its lookup a
     try std.testing.expectError(error.Timeout, result);
     try std.testing.expect(elapsed_ms < 400);
     try stuck.waitCancelled();
-    stuck.release.store(true, .seq_cst);
+    stuck.release.set(io_mod.getIo());
     try waitForOwnClientOpenJobs();
     try fixture.expectNoneLeftOpen();
 }
@@ -16364,7 +16384,7 @@ test "a provider POST hands over its request with the provider's headers on its 
     const extra = [_]std.http.Header{.{ .name = "accept", .value = "text/event-stream" }};
     var stuck: StuckLookupOpen = .{};
     defer releaseOwnClientJob(&stuck);
-    stuck.release.store(true, .seq_cst);
+    stuck.release.set(io_mod.getIo());
     var cancel_flag = std.atomic.Value(bool).init(false);
     var opened = try openBoundedPostWith(&cancel_flag, testAwakeDeadlineAfter(30_000), .{
         .uri = try std.Uri.parse(fixture.url),
@@ -16456,7 +16476,7 @@ test "two hundred Esc presses during stuck unpooled lookups leave no job, client
             // test's entered check then fails.
             _ = lookup.waitEntered();
             flag.store(true, .seq_cst);
-            lookup.release.store(true, .seq_cst);
+            lookup.release.set(io_mod.getIo());
         }
     };
     for (0..200) |_| {
@@ -16753,4 +16773,14 @@ test "consumeSseStreamTraced releases every owned resource cleanly on OOM and er
             null,
         ),
     );
+}
+
+test "OpenJob.start rejects CRLF in authorization and extra headers before spawning" {
+    const uri = try std.Uri.parse("http://127.0.0.1:1/");
+    try std.testing.expectError(error.InvalidHttpHeader, OpenJob.start(null, .POST, uri, .{
+        .headers = .{ .authorization = .{ .override = "Bearer tok\r\nEvil: 1" } },
+    }, null));
+    try std.testing.expectError(error.InvalidHttpHeader, OpenJob.start(null, .POST, uri, .{
+        .extra_headers = &.{.{ .name = "x-goog-api-key", .value = "k\nEvil: 1" }},
+    }, null));
 }

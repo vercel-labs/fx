@@ -45,6 +45,7 @@ from scripts.pgso.qualify import (
 )
 from scripts.pgso.runner import (
     BUILD_WORKERS_ENV,
+    PipelineCancelled,
     build_workers,
     cancellation_guard,
     entry_text,
@@ -714,7 +715,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             manifest_path = run_command(arguments)
             show_result(f"{manifest_path}\n")
             return 0
-    except (PgsoError, OSError) as error:
+    except (PgsoError, PipelineCancelled, OSError) as error:
         # An OSError that no step turned into a PgsoError, such as a path a
         # caller gave in a folder fx cannot search, ends the run the same
         # way: one escaped entry, not a traceback.

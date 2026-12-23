@@ -725,7 +725,7 @@ test "an MCP server's menu line lists every tool name, also one with a period an
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    // A tool name may hold spaces and periods (`src/core/mcp/protocol/tools.zig`).
+    // A tool name may hold spaces and periods (`src/mcp/protocol/tools.zig`).
     const known = [_]ServerTools{.{ .server = "hostile", .tools = &.{ "v1. get", "create_frame", "delete_frame" } }};
     const short = try render(arena, &.{try mcpServerEntry(arena, "hostile", &known)}, .{});
     try std.testing.expectEqualStrings(

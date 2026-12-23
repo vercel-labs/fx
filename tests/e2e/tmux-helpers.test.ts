@@ -106,12 +106,7 @@ const UNIT_ONLY_TEST_ENV_KEYS = new Set<string>([
   "FX_TEST_AI_GATEWAY_API_KEY",
   "FX_TEST_DECISION_RUNS",
   "FX_TEST_DECISION_SEED",
-  "FX_TEST_DOCTOR_BEARER_UNSET",
-  "FX_TEST_HDR_MOD_UNSET",
-  "FX_TEST_HDR_SETTINGS_UNSET",
   "FX_TEST_MCP_OAUTH_CREDENTIALS_V1",
-  "FX_TEST_MOD_HEADER_UNSET",
-  "FX_TEST_MOD_VAULT_UNSET",
   // The Keychain service prefix of the login store's items in unit tests
   // (`native_keychain.zig` `test_login_entry_service_prefix`), not a switch.
   "FX_TEST_OAUTH_LOGIN_V2",
@@ -2353,6 +2348,11 @@ test("fxChildEnv drops every name on the unset list and keeps the caller's own",
   expect(fxChildEnv({ FX_TEST_RECOVERY_RETRY_BUDGET_MS: "1500" }, { inherited }).FX_TEST_RECOVERY_RETRY_BUDGET_MS).toBe("1500");
   // A developer's routing and reviewer model stay out of a test's fx.
   expect(DEFAULT_UNSET_ENV_KEYS).toEqual(expect.arrayContaining(["FX_PROVIDER_ORDER", "FX_PROVIDER_STRICT", "FX_REVIEW_MODEL"]));
+  // SSH session variables stay out unless a test sets them on purpose.
+  expect(DEFAULT_UNSET_ENV_KEYS).toEqual(expect.arrayContaining(["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]));
+  expect(
+    fxChildEnv({ SSH_CONNECTION: "203.0.113.7 52144 198.51.100.9 22" }, { inherited }).SSH_CONNECTION,
+  ).toBe("203.0.113.7 52144 198.51.100.9 22");
   expect(inherited.FX_TEST_SHELL_YIELD_HELD).toBe("stale-fx_test_shell_yield_held");
 });
 

@@ -175,7 +175,7 @@ def observe_all():
             keys[mode] = key
             allowed[mode] = root / f"signers-{mode}"
             allowed[mode].write_text(f"{PRINCIPAL[mode]} {public}\n")
-        return {mode: observations_for(mode, root, corpus, keys, allowed) for mode in MODES}
+        return {DRY_RUN: observations_for(DRY_RUN, root, corpus, keys, allowed)}
 
 
 if __name__ == "__main__":

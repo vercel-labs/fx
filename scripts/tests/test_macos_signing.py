@@ -42,7 +42,7 @@ PGSO_LINUX_WORKFLOW_PATH = (
 PGSO_LINUX_X86_64_WORKFLOW_PATH = (
     REPO_ROOT / ".github" / "workflows" / "pgso-linux-x86_64.yml"
 )
-DEV_RELEASE_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "dev-release.yml"
+DEV_RELEASE_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "dev.yml"
 PGSO_SETUP_ACTION_PATH = REPO_ROOT / ".github" / "actions" / "setup-pgso" / "action.yml"
 SIGNING_IDENTITY = "Developer ID Application: Vercel, Inc (JW6Y669B67)"
 TEST_CDHASH = "0123456789abcdef0123456789abcdef01234567"
@@ -1022,7 +1022,7 @@ class MacosSigningWorkflowTests(unittest.TestCase):
             '"$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"',
             release,
         )
-        arm64_caller = workflow_job(release, "hosted-macos-arm64")
+        arm64_caller = workflow_job(release, "build-macos-arm64")
         assert_pgso_caller_passes_only_google_client_secret(self, arm64_caller)
         self.assertNotIn("package_release", arm64_caller)
         sign_release = workflow_job(release, "sign-macos")
@@ -1033,7 +1033,7 @@ class MacosSigningWorkflowTests(unittest.TestCase):
             sign_release,
         )
         self.assertIn(
-            "needs: [check-version, package-linux, build-macos-arm64, sign-macos, verify-macos-x86_64]",
+            "needs: [check-version, build-linux-aarch64, build-linux-x86_64, build-macos-arm64, build-macos-x86_64, package-linux, sign-macos, verify-macos-x86_64, verify-release]",
             release,
         )
         workflow_call = trigger_blocks(pgso)["workflow_call"]
@@ -1118,7 +1118,7 @@ class LinuxReleaseWorkflowTests(unittest.TestCase):
 
         for job, workflow_path in (
             ("build-linux-aarch64", PGSO_LINUX_WORKFLOW_PATH),
-            ("hosted-linux-x86_64", PGSO_LINUX_X86_64_WORKFLOW_PATH),
+            ("build-linux-x86_64", PGSO_LINUX_X86_64_WORKFLOW_PATH),
         ):
             with self.subTest(job=job):
                 caller = self.release_job(job)
@@ -1288,7 +1288,7 @@ class IntelReleaseWorkflowTests(unittest.TestCase):
         self.assertTrue(has_line(verify, f"{binary} help"))
         download = workflow_step(self.verify, "      - name: Download the Intel release artifact\n")
         self.assertTrue(has_line(download, "name: fx-macos-x86_64"))
-        self.assertIn("    needs: [check-version, package-linux, build-macos-arm64, sign-macos, verify-macos-x86_64]\n", self.release)
+        self.assertIn("    needs: [check-version, build-linux-aarch64, build-linux-x86_64, build-macos-arm64, build-macos-x86_64, package-linux, sign-macos, verify-macos-x86_64, verify-release]\n", self.release)
 
     def test_the_unpack_step_refuses_an_archive_that_is_not_the_one_named(self) -> None:
         unpack = workflow_step(self.verify, "      - name: Unpack the archive it names\n")
@@ -1348,9 +1348,7 @@ class IntelReleaseWorkflowTests(unittest.TestCase):
         self.assertTrue(has_line(
             self.sign,
             "if: ${{ !cancelled() && needs.check-version.outputs.needed == 'true' && "
-            "needs.build-macos-x86_64.result == 'success' && (needs.check-version.outputs.external == 'false' || "
-            "(needs.check-version.outputs.external == 'true' && github.run_attempt == '1' && "
-            "needs.build-macos-arm64.result == 'success' && needs.package-linux.result == 'success')) }}",
+            "needs.build-macos-x86_64.result == 'success' }}",
             "    ",
         ))
         order = [
@@ -1560,7 +1558,17 @@ class ReleaseWorkflowStructureTests(unittest.TestCase):
         "needs.check-version.outputs.publish == 'true'"
         " && !(github.event_name == 'workflow_dispatch' && inputs.validate_only)"
     )
-    RELEASE_NEEDS = ["check-version", "package-linux", "build-macos-arm64", "sign-macos", "verify-macos-x86_64"]
+    RELEASE_NEEDS = [
+        "check-version",
+        "build-linux-aarch64",
+        "build-linux-x86_64",
+        "build-macos-arm64",
+        "build-macos-x86_64",
+        "package-linux",
+        "sign-macos",
+        "verify-macos-x86_64",
+        "verify-release",
+    ]
 
     def setUp(self) -> None:
         self.workflow = read_workflow(RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8"))

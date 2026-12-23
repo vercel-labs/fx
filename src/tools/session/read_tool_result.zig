@@ -702,6 +702,26 @@ test "read_tool_result admission restores only omitted stored-result suffixes" {
             .expected_handle = "fx-command-replay-canonical.bin",
         },
         .{
+            .arguments_json = "{\"handle\":\"fx-command-replay-canonical\"}",
+            .expected_handle = "fx-command-replay-canonical.bin",
+        },
+        .{
+            .arguments_json = "{\"handle\":\" fx-command-replay-canonical \"}",
+            .expected_handle = "fx-command-replay-canonical.bin",
+        },
+        .{
+            .arguments_json = "{\"handle\":\"fx-command-replay-canonical.txt\"}",
+            .expected_handle = "fx-command-replay-canonical.txt",
+        },
+        .{
+            .arguments_json = "{\"handle\":\"fx-command-replay-../escape\"}",
+            .expected_handle = "fx-command-replay-../escape",
+        },
+        .{
+            .arguments_json = "{\"handle\":\"artifact-0123\"}",
+            .expected_handle = "artifact-0123",
+        },
+        .{
             .arguments_json = "{\"handle\":\"unknown-dogfood-handle\"}",
             .expected_handle = "unknown-dogfood-handle",
         },
@@ -871,6 +891,59 @@ test "read_tool_result pages and searches saved command replay handles" {
     }, &query_input);
     defer alloc.free(query);
     try std.testing.expect(std.mem.find(u8, query, "needle tail") != null);
+}
+
+test "read_tool_result reads v2 blob and ephemeral command replays without .bin suffix" {
+    const alloc = std.testing.allocator;
+    var capture_arena = std.heap.ArenaAllocator.init(alloc);
+    defer capture_arena.deinit();
+    const capture_alloc = capture_arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const blob_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(blob_dir);
+
+    var memory = session_child_store.MemoryBlobsForTesting.initWithFiles(alloc, blob_dir);
+    defer memory.deinit();
+    var capability = try session_child_store.SessionChildCapability.initBlobs(alloc, memory.blobs(), "", .writable);
+    defer capability.deinit();
+    const capture = try command_replay_store.Capture.create(capture_alloc, 64 * 1024, &capability);
+    try capture.appendAcceptedRequired(capture_alloc, .stdout, "needle without suffix\n");
+    const descriptor = (try capture.retainRequired(capture_alloc)) orelse return error.TestExpectedReplay;
+    defer capture.releaseRetained(capture_alloc);
+    const stem = descriptor.handle[0 .. descriptor.handle.len - ".bin".len];
+    const args_json = try alloc.print("{{\"handle\":\"{s}\",\"query\":\"needle\"}}", .{stem});
+    defer alloc.free(args_json);
+    const ctx: tool_dispatch.DispatchContext = .{ .allocator = alloc, .session_child_capability = &capability };
+    const opened = try runForTest(ctx, args_json);
+    defer alloc.free(opened.text);
+    try std.testing.expect(std.mem.find(u8, opened.text, descriptor.handle) != null);
+    try std.testing.expect(std.mem.find(u8, opened.text, "needle without suffix") != null);
+
+    var ephemeral = command_replay_store.EphemeralStore.initForTesting(alloc, blob_dir);
+    defer ephemeral.deinit();
+    const eph_capture = try command_replay_store.Capture.createEphemeral(capture_alloc, 64 * 1024, &ephemeral);
+    try eph_capture.appendAcceptedRequired(capture_alloc, .stdout, "ephemeral needle\n");
+    const eph_desc = (try eph_capture.retainRequired(capture_alloc)) orelse return error.TestExpectedReplay;
+    defer eph_capture.releaseRetained(capture_alloc);
+    const eph_args = try alloc.print("{{\"handle\":\"{s}\",\"query\":\"ephemeral\"}}", .{eph_desc.handle[0 .. eph_desc.handle.len - ".bin".len]});
+    defer alloc.free(eph_args);
+    const eph_opened = try runForTest(.{ .allocator = alloc, .ephemeral_command_replay = &ephemeral }, eph_args);
+    defer alloc.free(eph_opened.text);
+    try std.testing.expect(std.mem.find(u8, eph_opened.text, "ephemeral needle") != null);
+
+    for ([_]struct { args: []const u8, expected: []const u8 }{
+        .{ .args = "{\"handle\":\"fx-command-replay-/etc/passwd\"}", .expected = "InvalidHandle" },
+        .{ .args = "{\"handle\":\"fx-command-replay-../etc/passwd\"}", .expected = "InvalidHandle" },
+        .{ .args = "{\"handle\":\"fx-command-replay-" ++ text_utils.repeat("0", 64) ++ "\"}", .expected = "ResultHandleNotFound" },
+    }) |bad| {
+        const input = (try decode(ctx, bad.args)).input;
+        defer input.deinit(alloc);
+        try std.testing.expect((try validate(ctx, input)) == null);
+        const res = try call(ctx, input);
+        defer res.deinit(alloc);
+        try std.testing.expect(std.mem.find(u8, res.failure, bad.expected) != null);
+    }
 }
 
 test "large web_search result is previewed and available through read_tool_result" {
