@@ -342,6 +342,7 @@ function startAuthFixtureOnce(
   const codeExchanges: Array<{ clientId: string | null; clientSecret: string | null; authorization: string | null }> = [];
   const refreshClientIds: Array<string | null> = [];
   let protectedToolCalls = 0;
+  let firstRefreshStartedAt = 0;
   let expectedChallenge = "";
   let expectedScope = "tools.read offline_access";
   let requestedScope: string | null = null;
@@ -371,7 +372,10 @@ function startAuthFixtureOnce(
 
   const server = Bun.serve({
     port: 0,
-    idleTimeout: 30,
+    // Keep stalled responses (such as `stallRefresh`) open until fx's own 30 s
+    // renewal deadline cancels them; `idleTimeout: 30` sweeps in 4 s ticks and
+    // closes quiet streams around 28 s. `stop()` calls `server.stop(true)`.
+    idleTimeout: 0,
     async fetch(request) {
       const url = new URL(request.url);
       const body = request.method === "GET" ? "" : await request.text();
@@ -532,6 +536,7 @@ function startAuthFixtureOnce(
         expect(form.get("resource")).toBe(new URL(resource).href);
         if (form.get("grant_type") === "refresh_token") {
           refreshes += 1;
+          if (refreshes === 1) firstRefreshStartedAt = Date.now();
           refreshClientIds.push(form.get("client_id"));
           if (refreshHold) {
             const hold = refreshHold;
@@ -709,6 +714,9 @@ function startAuthFixtureOnce(
     },
     get refreshes() {
       return refreshes;
+    },
+    get firstRefreshStartedAt() {
+      return firstRefreshStartedAt;
     },
     /** Refreshes with a retired refresh token, past its grace. */
     get replays() {
@@ -1116,12 +1124,12 @@ describe("MCP login", () => {
 
   // Without a display (Linux with no DISPLAY, an SSH session, or
   // FX_NO_OPEN_BROWSER) fx offers paste-back instead of opening a browser.
-  // These tests drive the fake browser, so they declare one everywhere.
+  // `DEFAULT_UNSET_ENV_KEYS` clears ambient SSH variables; these tests drive
+  // the fake browser, so they also declare a display and clear FX_NO_OPEN_BROWSER.
   const v2Env = (root: ReturnType<typeof createRoot>) => ({
     ...baseEnv(root),
     FX_DISABLE_KEYCHAIN: "1",
     DISPLAY: ":0",
-    SSH_CONNECTION: undefined,
     FX_NO_OPEN_BROWSER: undefined,
   });
   /** The first server's `status` and `login` in `fx mcp list --json`: `["idle", "saved"]` for one that holds a saved login. */
@@ -2921,28 +2929,24 @@ describe("MCP login", () => {
         profile.mcp.other = { type: "http", url: upstream.url, startup_timeout_ms: 5_000 };
         writeFileSync(profilePath, JSON.stringify(profile));
       }
-      let hold: { arrived: Promise<void>; release: () => void } | null = null;
-      try {
-        const report = await traceOfSignIn(root, async (session) => {
-          await session.waitForText("fixture needs login · /mcp", 15_000);
-          await session.sendText("/mcp remove fixture");
-          await session.waitForText("Removed fixture from ~/.fx/mcp.json.", 10_000);
-          await session.waitForComposer(10_000);
-          // A remove ends the record of a drop, so another fx writes it after the remove.
-          writeDropRecord(root);
-          hold = auth!.holdNextServerRequest('"jsonrpc"');
-          await session.sendText(`/mcp add --no-login fixture ${auth!.url}`);
-          await session.waitForText("Added fixture to ~/.fx/mcp.json.", 10_000);
-          // The server got its first request, and hasn't answered it.
-          await hold.arrived;
-          await session.waitForComposer(10_000);
-        });
-        expect(signInEvents(report).filter((event) => event.server === "fixture")[0]?.reason).toBe("no_login");
-        expect(problemOf(report)?.reason).toBe("refresh_refused");
-        expect(refusedRefreshEvents(report)).toEqual([{ server: "fixture", kind: "needs_login", reason: "refresh_refused" }]);
-      } finally {
-        (hold as { release: () => void } | null)?.release();
-      }
+      const report = await traceOfSignIn(root, async (session) => {
+        await session.waitForText("fixture needs login · /mcp", 15_000);
+        await session.sendText("/mcp remove fixture");
+        await session.waitForText("Removed fixture from ~/.fx/mcp.json.", 10_000);
+        await session.waitForComposer(10_000);
+        // A remove ends the record of a drop, so another fx writes it after the remove.
+        writeDropRecord(root);
+        const before = auth!.requests.length;
+        await session.sendText(`/mcp add --no-login fixture ${auth!.url}`);
+        await session.waitForText("Added fixture to ~/.fx/mcp.json.", 10_000);
+        await session.waitForText("fixture needs login · renewal refused · /mcp", 15_000);
+        await session.waitForComposer(10_000);
+        // The drop record marks the server as needing login, so prefetch does not ask it.
+        expect(auth!.requests.length).toBe(before);
+      });
+      expect(signInEvents(report).filter((event) => event.server === "fixture")[0]?.reason).toBe("no_login");
+      expect(problemOf(report)?.reason).toBe("refresh_refused");
+      expect(refusedRefreshEvents(report)).toEqual([{ server: "fixture", kind: "needs_login", reason: "refresh_refused" }]);
     }, 90_000);
   }
 
@@ -4487,11 +4491,11 @@ describe("MCP login", () => {
     expect(auth.tokenExchanges).toBe(1);
     await tui.waitForComposer(5_000);
     await tui.sendText("/mcp list");
-    await tui.waitForText(/fixture +~\/\.fx\/mcp\.json +http +(connecting|ready)/, 15_000);
-    await tui.sendText("/mcp show fixture");
-    const pane = await tui.waitForText(/status +ready/, 15_000);
+    const listPane = await tui.waitForText(/fixture +~\/\.fx\/mcp\.json +http +(connecting|ready)/, 15_000);
     // The shell took that login and never signed in itself.
-    expect(pane).toContain("Signed in to fixture.");
+    expect(listPane).toContain("Signed in to fixture.");
+    await tui.sendText("/mcp show fixture");
+    await tui.waitForText(/status +ready/, 15_000);
     expect(auth.tokenExchanges).toBe(1);
   }, 60_000);
 
@@ -5650,7 +5654,7 @@ describe("MCP login", () => {
     symlinkSync(join(homedir(), "Library", "Keychains"), join(root.home, "Library", "Keychains"), "dir");
     const account = `${MCP_KEYCHAIN_ACCOUNT_PREFIX}${process.pid}-${randomUUID()}`;
     const env = {
-      ...baseEnv(root), USER: account, FX_DISABLE_KEYCHAIN: undefined, DISPLAY: ":0", SSH_CONNECTION: undefined,
+      ...baseEnv(root), USER: account, FX_DISABLE_KEYCHAIN: undefined, DISPLAY: ":0",
       FX_NO_OPEN_BROWSER: undefined, FX_TRACE_SCOPES: "mcp,keychain",
     };
     const call = (id: string, done: string) => [
@@ -5732,7 +5736,7 @@ describe("MCP login", () => {
     symlinkSync(join(homedir(), "Library", "Keychains"), join(root.home, "Library", "Keychains"), "dir");
     const account = `${MCP_KEYCHAIN_ACCOUNT_PREFIX}${process.pid}-${randomUUID()}`;
     const env = {
-      ...baseEnv(root), USER: account, FX_DISABLE_KEYCHAIN: undefined, DISPLAY: ":0", SSH_CONNECTION: undefined,
+      ...baseEnv(root), USER: account, FX_DISABLE_KEYCHAIN: undefined, DISPLAY: ":0",
       FX_NO_OPEN_BROWSER: undefined, FX_TRACE_SCOPES: "mcp,keychain",
     };
     let paused: number | null = null;
@@ -5774,7 +5778,7 @@ describe("MCP login", () => {
       symlinkSync(join(homedir(), "Library", "Keychains"), join(root.home, "Library", "Keychains"), "dir");
       const account = `${MCP_KEYCHAIN_ACCOUNT_PREFIX}${process.pid}-${randomUUID()}`;
       const env = {
-        ...baseEnv(root), USER: account, FX_DISABLE_KEYCHAIN: undefined, DISPLAY: ":0", SSH_CONNECTION: undefined,
+        ...baseEnv(root), USER: account, FX_DISABLE_KEYCHAIN: undefined, DISPLAY: ":0",
         FX_NO_OPEN_BROWSER: undefined, FX_TRACE_SCOPES: "mcp,keychain",
       };
       let paused: number | null = null;
@@ -6107,8 +6111,7 @@ describe("MCP login", () => {
     const refreshDeadline = Date.now() + 40_000;
     while (auth.refreshes === 0 && Date.now() < refreshDeadline) await Bun.sleep(25);
     expect(auth.refreshes).toBe(1);
-
-    const renewalStarted = Date.now();
+    expect(auth.firstRefreshStartedAt).toBeGreaterThan(0);
 
     await tui.sendInterruptEscapePair(10_000);
     await tui.waitForText(`Cancelled using ${TOOL_ROW}`, 10_000);
@@ -6123,8 +6126,8 @@ describe("MCP login", () => {
     // The retry waits for that renewal, which fx drops after its 30 s.
     await tui.sendText("Retry the protected MCP fixture.");
     await tui.waitForReplyAndTurnEnd("Retry ended.", 45_000);
-    const waited = Date.now() - renewalStarted;
-    expect(waited).toBeGreaterThan(28_000);
+    const waited = Date.now() - auth.firstRefreshStartedAt;
+    expect(waited).toBeGreaterThan(29_000);
     expect(waited).toBeLessThan(40_000);
     expect(auth.refreshes).toBe(1);
     expect(auth.refreshCancellations).toBe(1);

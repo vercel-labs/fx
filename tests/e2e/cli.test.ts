@@ -55,7 +55,7 @@ import {
   tokenPassServedRouting,
   tokenPassUsedUpRouting,
 } from "./tmux-helpers";
-import { onlySessionId, saveAsOlderFx, savedSession, savedText, sessionDir } from "./saved-sessions";
+import { onlySessionId, saveAsOlderFx, savedSession, savedText, sessionDir, withoutConversionNotice } from "./saved-sessions";
 import { PtySession } from "./pty-session";
 import { startFakeIssuer } from "./fx-login-fakes";
 import { anyFxLoginStored, fxLoginStoreSnapshot, lastFxLoginKey, oldFxRecord, signInKeyedFxLogin, storedFxLogin, storedKeyedFxLogin } from "./fx-login-store";
@@ -577,7 +577,7 @@ Options:
 
 The prompt may be passed as arguments or piped on stdin when no prompt args are given.
 TTY stdout uses the Minimal transcript presentation; redirected stdout emits raw assistant Markdown.
-Operational progress and diagnostics are written to stderr. JSON \`output\` keeps accumulated assistant Markdown; \`final_output\` contains only the completed final response, or an empty string when absent. When a failed run produced partial text with no completed final response, \`partial\` is \`true\`.
+Operational progress and diagnostics are written to stderr. JSON \`output\` keeps accumulated assistant Markdown; \`final_output\` joins completed final replies with a blank line, or is an empty string when absent. When a failed run produced partial text with no completed final response, \`partial\` is \`true\`.
 JSON usage sums reported main-agent input_tokens and output_tokens, including with --no-save; unreported counts are null. cache_read_tokens and cache_write_tokens appear only when the provider reports them. Subagent usage and dollar spend are excluded.
 JSON subagents appears only when a subagent did work in this request. It lists each one in the order it first ran, with its name, id, and usage in the same shape, counted for this request alone. fx session <session_id>/<name> reads one and prints the same id.
 Each JSON tool_calls entry has its call_id, its arguments with secret-named keys masked and each string cut after 4096 bytes, started_at and ended_at in UTC, and duration_ms. result holds the first 4096 bytes of what the model read, masked, with its full size in bytes and whether it was truncated. Free text, such as result.text, a string argument, command_result.command, and a tool_start target, stops before its first line that names a secret, such as a line with api_key or token, and ends with a cut marker. --stream-events tool_start lines add arguments and started_at, and tool_end lines add ended_at and duration_ms.
@@ -2245,7 +2245,10 @@ describe("cli: closed terminal", () => {
         });
         const first = await Promise.race([modelsAsked.promise.then(() => "provider check"), run.then(() => "exit")]);
         expect(first).toBe("provider check");
-        expect(await run).toEqual({ status: 129, stderr: "" });
+        const outcome = await run;
+        expect(outcome.status).toBe(129);
+        // Plain progress may be written before stdout closes; never an error or report after.
+        expect(["", "checking AI Gateway (up to 60 s)...\n"]).toContain(outcome.stderr);
         expect(paths).toEqual(["/models"]);
         const after = profileFilesWithoutLocks(home);
         expect(after).toEqual(before);
@@ -3916,13 +3919,14 @@ describe("cli: closed terminal", () => {
 
   for (const { verb, argv, env } of [
     { verb: "login", argv: (_base: string) => ["mcp", "login", "fixture"], env: {} },
-    // `add` signs in to the new server only when it can open a browser, which
-    // fx never does over SSH (`canOpenBrowser` in src/core/mcp_host/verbs.zig),
-    // so the run must not inherit the SSH_CONNECTION of a host reached by SSH.
+    // `add` signs in to the new server only when it can open a browser
+    // (`canOpenBrowser` in src/core/mcp_host/verbs.zig). `fxChildEnv` already
+    // unsets ambient SSH variables; declare a display and clear
+    // FX_NO_OPEN_BROWSER so the run always opens the fake browser.
     {
       verb: "add",
       argv: (base: string) => ["mcp", "add", "fresh", `${base}/fresh/mcp`],
-      env: { DISPLAY: ":0", FX_NO_OPEN_BROWSER: undefined, SSH_CONNECTION: undefined },
+      env: { DISPLAY: ":0", FX_NO_OPEN_BROWSER: undefined },
     },
   ]) {
     test.skipIf(!Bun.which("python3"))(
@@ -4341,7 +4345,10 @@ describe("cli: closed terminal", () => {
         });
         const first = await Promise.race([childStarted.then(() => "server"), run.then(() => "exit")]);
         expect(first).toBe("server");
-        expect(await run).toEqual({ status: 129, stderr: "" });
+        const outcome = await run;
+        expect(outcome.status).toBe(129);
+        // Plain progress may be written before stdout closes; never an error or report after.
+        expect(["", "checking 6 MCP servers (up to 60 s)...\n"]).toContain(outcome.stderr);
         const started = readdirSync(pids).filter((name) => name.endsWith(".pid"));
         expect(started.length).toBeGreaterThan(0);
         // Doctor stopped and reaped every server it started before it exited.
@@ -14990,7 +14997,7 @@ describe("cli: ask success", () => {
           { cwd: workspaceRoot, env, timeoutMs: 60_000 },
         );
         expect(first.code, first.stderr + first.stdout).toBe(0);
-        expect(first.stderr).toBe("");
+        expect(withoutConversionNotice(first.stderr)).toBe("");
         expect(JSON.parse(first.stdout)).toMatchObject({
           session_id: sessionId,
           final_output: "LEGACY_CONVERTED_OK",
@@ -16523,6 +16530,104 @@ describe("fx login team picker on a hung-up terminal", () => {
     } finally {
       issuer.stop();
       gateway.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("SIGTERM during fx login provider and team pickers restores bracketed paste and raw terminal mode", async () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-login-picker-sigterm-")));
+    const gateway = startLoginGateway();
+    const issuer = startTeamPickerIssuer(PICKER_TEAMS, () => {});
+    const env = loginEnv(home, issuer.issuerUrl, gateway.baseUrl);
+    const script =
+      'exec 3<&0; "$0" "$@" <&3 3<&- & pid=$!; printf "__FX_PID=%s__\\n" "$pid"; wait "$pid"; rc=$?; printf "\\n__STTY_BEGIN__\\n"; stty -a; printf "\\n__STTY_END__\\n__RC=%s__\\n" "$rc"';
+    const cases: Array<{ label: string; args: string[]; readyText: string }> = [
+      { label: "provider", args: ["login"], readyText: "Select a provider" },
+      { label: "team", args: ["login", "vercel"], readyText: "Select a Vercel team" },
+    ];
+    try {
+      for (const tc of cases) {
+        const dir = join(home, `pty-${tc.label}`);
+        mkdirSync(dir, { recursive: true });
+        let pty: PtySession | null = null;
+        try {
+          pty = await PtySession.launch({
+            bin: "/bin/sh",
+            args: ["-c", script, FX_BIN, ...tc.args],
+            env,
+            cwd: home,
+            dir,
+          });
+          expect(
+            await pty.waitForOutput(
+              (output) => output.includes("__FX_PID=") && output.includes(tc.readyText),
+              30_000,
+            ),
+          ).toBe(true);
+          const pidMatch = pty.output().match(/__FX_PID=(\d+)__/);
+          expect(pidMatch).not.toBeNull();
+          process.kill(Number(pidMatch![1]), "SIGTERM");
+          expect(await pty.waitForOutput((output) => output.includes("__RC="), 15_000)).toBe(true);
+          expect(await pty.waitForExit(15_000)).toEqual({ code: 0, signal: null });
+
+          const out = pty.output();
+          const rcMatch = out.match(/__RC=(\d+)__/);
+          expect(rcMatch?.[1]).toBe("143");
+          const onIdx = out.indexOf("\x1b[?2004h");
+          const offIdx = out.lastIndexOf("\x1b[?2004l");
+          expect(onIdx).toBeGreaterThanOrEqual(0);
+          expect(offIdx).toBeGreaterThan(onIdx);
+
+          const sttyMatch = out.match(/__STTY_BEGIN__\r?\n([\s\S]*?)\r?\n__STTY_END__/);
+          expect(sttyMatch).not.toBeNull();
+          const sttyTokens = new Set(sttyMatch![1].trim().split(/\s+/));
+          for (const disabled of ["-icanon", "-echo", "-isig", "-icrnl", "-ixon"]) {
+            expect(sttyTokens.has(disabled)).toBe(false);
+          }
+          for (const enabled of ["icanon", "echo", "isig", "icrnl", "ixon"]) {
+            expect(sttyTokens.has(enabled)).toBe(true);
+          }
+        } finally {
+          await pty?.dispose();
+        }
+      }
+    } finally {
+      issuer.stop();
+      gateway.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("fx login provider picker records auth trace drop logs for pasted bytes and discarded CSI", async () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-login-picker-trace-")));
+    const dir = join(home, "pty");
+    mkdirSync(dir, { recursive: true });
+    const tracePath = join(home, "auth-trace.log");
+    const env: Record<string, string> = {
+      HOME: home,
+      FX_HOME: join(home, ".fx"),
+      PATH: "/usr/bin:/bin",
+      TERM: "xterm-256color",
+      FX_SOUND: "0",
+      FX_AUTO_UPGRADE: "0",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_TRACE_LOG: tracePath,
+      FX_TRACE_SCOPES: "auth",
+    };
+    let pty: PtySession | null = null;
+    try {
+      pty = await PtySession.launch({ bin: FX_BIN, args: ["login"], env, cwd: home, dir });
+      expect(await pty.waitForOutput((output) => output.includes("Select a provider"), 30_000)).toBe(true);
+      pty.write("\x1b[200~1\r\x1b[201~");
+      pty.write("\x1b[");
+      pty.write("\x1b");
+      expect(await pty.waitForExit(15_000)).toEqual({ code: 1, signal: null });
+      expect(existsSync(tracePath)).toBe(true);
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace).toContain("login picker dropped pasted bytes=");
+      expect(trace).toContain("login picker discarded pending csi bytes=");
+    } finally {
+      await pty?.dispose();
       rmSync(home, { recursive: true, force: true });
     }
   }, 60_000);

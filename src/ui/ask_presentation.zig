@@ -40,7 +40,12 @@ const prepare_terminal_sequence = "\x1b[0m\x1b]8;;\x1b\\\x1b[?7l";
 const cancel_sequence: u8 = 0x18;
 /// The transient row under the answer: hidden, or the turn's word while its
 /// model works or thinks, as the TUI says it (R1.4).
-const ActivityRow = enum { hidden, working, thinking };
+const ActivityRow = union(enum) {
+    hidden,
+    working,
+    thinking,
+    held_block: types.HeldBlockProgress,
+};
 
 /// Where a resize finds the split relative to the hidden cursor (`Runtime.splitAtNewSize`).
 const CursorRest = enum {
@@ -732,6 +737,9 @@ pub const Runtime = struct {
                 .notebook = .{ .transcript_release = .{ .policy = .append_only } },
                 .tail_last_line = .open,
                 .keeps_held_screen = true,
+                // fx ask is append-only with no interactive composer or Ctrl+O
+                // during streaming; never paint the tail ahead of earlier rows.
+                .inline_burst_defer_bytes = std.math.maxInt(usize),
             },
             .no_color = no_color,
             .activity_row = .hidden,
@@ -803,6 +811,7 @@ pub const Runtime = struct {
             .code_block = pushCodeBlock,
             .thematic_rule = pushThematicRule,
             .assistant_tail = pushAssistantTail,
+            .text_and_tail = pushTextAndAssistantTail,
             .open_line_preview = .decided,
         };
     }
@@ -820,9 +829,27 @@ pub const Runtime = struct {
         const row: ActivityRow = switch (self.shown_phase) {
             .working => .working,
             .thinking => .thinking,
+            .generating => if (self.activity_row == .held_block) self.activity_row else .hidden,
+            .running, .waiting_for_subagent => .hidden,
+        };
+        if (std.meta.eql(self.activity_row, row)) return;
+        self.activity_row = row;
+        self.render() catch |err| return self.failWith(err);
+    }
+
+    pub fn showHeldBlock(self: *Runtime, held: ?types.HeldBlockProgress) !void {
+        self.lock();
+        defer self.unlock();
+        try self.checkPendingError();
+        if (self.finished) return;
+        const row: ActivityRow = if (held) |progress|
+            .{ .held_block = progress }
+        else switch (self.shown_phase) {
+            .working => .working,
+            .thinking => .thinking,
             .generating, .running, .waiting_for_subagent => .hidden,
         };
-        if (self.activity_row == row) return;
+        if (std.meta.eql(self.activity_row, row)) return;
         self.activity_row = row;
         self.render() catch |err| return self.failWith(err);
     }
@@ -839,12 +866,43 @@ pub const Runtime = struct {
         self.render() catch |err| self.rememberFailure(err);
     }
 
+    /// Applies committed text and its replacement open tail under one lock and
+    /// one render, so `fx ask` never paints a blanked-tail frame between them.
+    fn pushTextAndAssistantTail(
+        raw: *anyopaque,
+        alloc: std.mem.Allocator,
+        text: []const u8,
+        update: assistant_presentation.AssistantTailUpdate,
+    ) !void {
+        const self: *Runtime = @ptrCast(@alignCast(raw));
+        self.lock();
+        defer self.unlock();
+        // On an error `update` stays the caller's, as `SemanticPresentationSink.text_and_tail` says.
+        try self.checkPendingError();
+        if (text.len > 0) {
+            self.activity_row = .hidden;
+            _ = self.shell.streamAssistantChunk(self.alloc, &self.metrics, text) catch |err| return self.failWith(err);
+        }
+        const id = self.shell.stageAssistantTailUpdate(alloc, update.mode, update.prefix_delta, update.events);
+        self.shell.applyStagedAssistantTail(self.alloc, id);
+        self.render() catch |err| self.rememberFailure(err);
+    }
+
     pub fn pushText(self: *Runtime, text: []const u8) !void {
         self.lock();
         defer self.unlock();
         try self.checkPendingError();
         if (text.len > 0) self.activity_row = .hidden;
         _ = self.shell.streamAssistantChunk(self.alloc, &self.metrics, text) catch |err| return self.failWith(err);
+        self.render() catch |err| return self.failWith(err);
+    }
+
+    pub fn pushRestartNotice(self: *Runtime, text: []const u8) !void {
+        self.lock();
+        defer self.unlock();
+        try self.checkPendingError();
+        if (text.len > 0) self.activity_row = .hidden;
+        _ = self.shell.appendAssistantRestartNotice(self.alloc, text) catch |err| return self.failWith(err);
         self.render() catch |err| return self.failWith(err);
     }
 
@@ -1226,11 +1284,31 @@ pub const Runtime = struct {
     fn waitForTerminal(self: *Runtime) !void {
         try self.sendWhatWaited();
         var traced = false;
-        while (self.shell.owedOutputHandle()) |output| {
+        while (true) {
             if (giveback.stop_waiting.load(.acquire)) {
-                debug_trace.logf("ask", "wait for the terminal ended by a cancel owed={d}", .{self.shell.terminal_owed.totalOwed()});
+                if (self.shell.owedOutputHandle() != null) {
+                    debug_trace.logf("ask", "wait for the terminal ended by a cancel owed={d}", .{self.shell.terminal_owed.totalOwed()});
+                }
                 return;
             }
+            const output = self.shell.owedOutputHandle() orelse {
+                const catchup_pending = switch (self.shell.transcript_commit_state) {
+                    .stable => |anchor| anchor.history_catchup_pending,
+                    .recovering => |receipt| receipt.history_catchup_pending,
+                    .invalid => false,
+                };
+                if (catchup_pending and self.live_place == .known and self.shell.render_requests.hasPending()) {
+                    const before_history = self.shell.transcriptCommitDiagnostic().history_visual_offset;
+                    try self.render();
+                    if (self.shell.owedOutputHandle() == null and
+                        self.shell.transcriptCommitDiagnostic().history_visual_offset == before_history)
+                    {
+                        return;
+                    }
+                    continue;
+                }
+                return;
+            };
             if (!traced) {
                 debug_trace.logf("ask", "waiting for the terminal owed={d}", .{self.shell.terminal_owed.totalOwed()});
                 traced = true;
@@ -1902,13 +1980,15 @@ const PaintContext = struct {
     fn paintActivity(raw: *anyopaque, surface: *render_engine.frame_surface.FrameSurface) !void {
         const self: *PaintContext = @ptrCast(@alignCast(raw));
         if (surface.plan.activity_band.isEmpty()) return;
-        const phase: types.TurnPhase = switch (self.runtime.activity_row) {
+        var held_buf: [64]u8 = undefined;
+        const label = switch (self.runtime.activity_row) {
             .hidden => return,
-            .working => .working,
-            .thinking => .thinking,
+            .working => activity_status.markedTurnPhaseLabel(.working),
+            .thinking => activity_status.markedTurnPhaseLabel(.thinking),
+            .held_block => |held| activity_status.formatHeldBlockLabel(&held_buf, held),
         };
         _ = try shimmer_runtime.paintActivityIntoSurface(surface, .{
-            .label = activity_status.markedTurnPhaseLabel(phase),
+            .label = label,
             .shimmer_pos = 0,
             .style = .live,
             .thinking_blink = .lit,
@@ -3122,6 +3202,42 @@ test "fx ask under no_color appends a reply taller than the screen with no style
     try expectNoStyleOpens(bytes);
 }
 
+test "long reply burst: fx ask emits every row of a 10000-line one-chunk reply once and in order" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-10k-onechunk.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+    var runtime = try Runtime.initConfigured(alloc, .{ .model = "openai/gpt-5", .effort = "high" }, true, output, askTestLayout(24, 80), .{ .row = 1, .col = 1 }, true);
+    defer runtime.deinit();
+
+    const line_count: usize = 10_000;
+    var reply: std.ArrayList(u8) = .empty;
+    defer reply.deinit(alloc);
+    try reply.ensureTotalCapacity(alloc, line_count * 72);
+    for (1..line_count + 1) |i| {
+        try reply.print(alloc, "L{d:0>5} the quick brown fox jumps over the lazy dog for padding.\n", .{i});
+    }
+    try runtime.pushText(reply.items);
+    try runtime.finish();
+
+    try std.testing.expect(!runtime.shell.render_requests.hasPending());
+    const bytes = try io_mod.readFileToEnd(alloc, &output, 4 << 20);
+    defer alloc.free(bytes);
+
+    // Every marker L00001..L10000 must appear once and in strictly increasing order.
+    var pos: usize = 0;
+    for (1..line_count + 1) |i| {
+        var want_buf: [16]u8 = undefined;
+        const want = try std.mem.print(&want_buf, "L{d:0>5} ", .{i});
+        const found = std.mem.findPos(u8, bytes, pos, want) orelse {
+            std.debug.print("missing marker {s} after byte {d}\n", .{ want, pos });
+            return error.TestUnexpectedResult;
+        };
+        pos = found + want.len;
+    }
+}
+
 test "ask presentation neutralizes thinking row styling under no_color" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -3967,4 +4083,64 @@ test "a stop request wakes the wait for an open paste at exit at once" {
     const result = readOpenPasteToEnd(pipes[0][0], &marks, false, pipes[2][0], &stop, pipes[1][1]);
     try std.testing.expectEqual(.stopped, result.end);
     try std.testing.expect(marks.inside);
+}
+
+test "ask presentation semantic text_and_tail commits and replaces tail in one frame without blanking" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-text-and-tail.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+
+    var runtime = try Runtime.initConfigured(
+        alloc,
+        .{ .model = "openai/gpt-5" },
+        false,
+        output,
+        zeroFooterLayout(.{
+            .rows = 12,
+            .cols = 48,
+            .content_bottom = 12,
+            .divider_top_row = 12,
+            .input_row = 12,
+            .divider_bottom_row = 12,
+            .hint_row = 12,
+        }),
+        .{ .row = 1, .col = 1 },
+        true,
+    );
+    defer runtime.deinit();
+
+    const sink = runtime.semanticSink();
+    const initial_events = try alloc.alloc(assistant_presentation.Event, 1);
+    initial_events[0] = .{ .text = try alloc.dupe(u8, "Line one\nLine two partial") };
+    try sink.assistant_tail.?(sink.ctx, alloc, .{ .events = initial_events });
+
+    const before_len = try output.length(io_mod.getIo());
+    const next_events = try alloc.alloc(assistant_presentation.Event, 1);
+    next_events[0] = .{ .text = try alloc.dupe(u8, "Line two complete\nLine three with enough words") };
+    try sink.text_and_tail.?(sink.ctx, alloc, "Line one\n", .{ .events = next_events });
+
+    const after_len = try output.length(io_mod.getIo());
+    const delta_len: usize = @intCast(after_len - before_len);
+    const delta = try alloc.alloc(u8, delta_len);
+    defer alloc.free(delta);
+    const n = try output.readPositionalAll(io_mod.getIo(), delta, before_len);
+    // One atomic synchronized render (never an intermediate frame that erases Line two).
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, delta[0..n], "\x1b[?2026h"));
+
+    const shadow = runtime.shell.shadow_vt orelse return error.TestExpectedShadowVt;
+    var saw_one = false;
+    var saw_two = false;
+    var saw_three = false;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(alloc);
+    for (1..13) |row| {
+        buf.clearRetainingCapacity();
+        try shadow.rowTextTrimmed(@intCast(row), &buf);
+        if (std.mem.find(u8, buf.items, "Line one") != null) saw_one = true;
+        if (std.mem.find(u8, buf.items, "Line two complete") != null) saw_two = true;
+        if (std.mem.find(u8, buf.items, "Line three") != null) saw_three = true;
+    }
+    try std.testing.expect(saw_one and saw_two and saw_three);
 }

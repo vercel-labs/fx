@@ -5,14 +5,17 @@
 //! context, and exact pending action as the default reviewer; the typed answer
 //! is mapped into one `permission_decision` tool call so parsing and every
 //! downstream consumer behave unchanged. Jev probabilities and confidence are
-//! recorded in the rationale and trace, never gated on. Requires
-//! TYPESAFE_API_KEY; TYPESAFE_BASE_URL overrides the endpoint for tests.
+//! recorded in the rationale and trace, never gated on. Uses TypeSafe direct
+//! when TYPESAFE_API_KEY is set (TYPESAFE_BASE_URL overrides the endpoint for
+//! tests), and otherwise routes through the gateway evaluation-model endpoint
+//! with the gateway credential.
 
 const std = @import("std");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const permission_auto_classifier = @import("../../core/permissions/auto_classifier.zig");
 const types = @import("../../core/shared/types.zig");
 const io_mod = @import("../../core/shared/io.zig");
+const testing_event = @import("../../core/shared/testing_event.zig");
 const testing_listener = @import("../../core/shared/testing_listener.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const secret = @import("../../core/auth/secret.zig");
@@ -488,8 +491,12 @@ fn sendReview(
     const status_code: u16 = @backingInt(result.status);
     if (result.status != .ok) {
         var failure = permission_auto_classifier.TransportFailure.ofHttpStatus(status_code, null);
-        // Only AI Gateway's words are a gateway reason; TypeSafe's own server keeps the status alone.
-        if (config.via_gateway) failure.gateway_reason = try refusal_reason.of(alloc, result.status, out.buffered(), config.api_key);
+        // Only AI Gateway's words are a gateway reason; TypeSafe's own server keeps the status alone
+        // and authenticates with static TYPESAFE_API_KEY, never the session's refreshable login.
+        if (config.via_gateway)
+            failure.gateway_reason = try refusal_reason.of(alloc, result.status, out.buffered(), config.api_key)
+        else
+            failure.authentication_rejected = false;
         debug_trace.logf("permission", "event=auto_review_typesafe_transport result=failed kind={s} http_status={d}", .{ @tagName(failure.kind), status_code });
         return .{ .failed = failure };
     }
@@ -892,7 +899,16 @@ test "a review AI Gateway refuses keeps its reason, with the key masked" {
     const reason = refused.failed.gateway_reason.text();
     try std.testing.expect(std.mem.startsWith(u8, reason, "refused *********** x"));
     try std.testing.expect(std.mem.find(u8, reason, "SECRET_MARK") == null);
+    try std.testing.expect(refused.failed.authentication_rejected);
     try scan.expectWiped();
+
+    var direct = try FakeJevServer.init(.echoing_unauthorized);
+    defer direct.deinit();
+    try direct.start();
+    var direct_config = Config{ .api_key = "direct-typesafe-key", .endpoint = direct.url, .via_gateway = false };
+    const direct_refused = try sendReview(@ptrCast(&direct_config), std.testing.allocator, gateway_model_id, "{}", deadline, &cancel);
+    try std.testing.expectEqual(@as(u16, 401), direct_refused.failed.http_status);
+    try std.testing.expect(!direct_refused.failed.authentication_rejected);
 }
 
 test "a review that TypeSafe's own server refuses keeps no gateway reason" {
@@ -911,7 +927,7 @@ test "the fake jev server stops when no client connects" {
     defer server.deinit();
     try server.start();
     // Stop it once its thread is waiting for the client that never comes.
-    io_mod.sleep(50 * std.time.ns_per_ms);
+    try std.testing.expect(testing_event.setInTime(&server.accepting));
     try server.stop(5_000);
     try std.testing.expectEqual(@as(usize, 0), server.captured_len);
 }
@@ -954,6 +970,8 @@ const FakeJevServer = struct {
     failure: ?anyerror = null,
     captured_head: [4096]u8 = undefined,
     captured_len: usize = 0,
+    /// Set by the test thread once it enters `accept`.
+    accepting: std.Io.Event = .unset,
     /// Set by the test's end; a `stalled` server closes the connection then.
     release: std.Io.Event = .unset,
     /// Set when a `stalled` server held the request for `stalled_hold_ms`.
@@ -1029,6 +1047,7 @@ const FakeJevServer = struct {
 
     fn serveOneFallible(self: *FakeJevServer) !void {
         const zio = self.io_backend.io();
+        self.accepting.set(io_mod.getIo());
         var stream = (try self.serving.accept(&self.server, zio)) orelse return;
         defer self.serving.close(zio, stream);
         if (self.serving.stopping.load(.seq_cst)) return;

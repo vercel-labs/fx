@@ -147,8 +147,6 @@ pub const UserSettingsPatch = struct {
     experimental_intercom: ?bool = null,
     /// `experimental.respond_style_short`, the profile-only switch that asks for shorter replies.
     experimental_respond_style_short: ?bool = null,
-    /// `experimental.mods`, the secret switch in `experiments.zig`.
-    experimental_mods: ?bool = null,
     /// `experimental.inline_tool_images`, the secret switch in `experiments.zig`.
     experimental_inline_tool_images: ?bool = null,
     /// `experimental.child_cooperation`, the secret switch in `experiments.zig`.
@@ -210,7 +208,6 @@ pub const UserSettingsPatch = struct {
             self.experimental_monitor == null and
             self.experimental_intercom == null and
             self.experimental_respond_style_short == null and
-            self.experimental_mods == null and
             self.experimental_inline_tool_images == null and
             self.experimental_child_cooperation == null and
             self.experimental_remove_env_secrets == null and
@@ -881,7 +878,7 @@ pub const Store = struct {
         const zio = io_mod.getIo();
         const open_mode: std.Io.Dir.OpenFileOptions.Mode =
             if (self.mode == .writable) .read_write else .read_only;
-        var file = io_mod.openExistingRegularFile(
+        var opened = io_mod.openExistingRegularFileWithStat(
             self.durable_home.?.dir,
             "settings.json",
             open_mode,
@@ -890,32 +887,31 @@ pub const Store = struct {
             error.SymLinkLoop, error.IsDir, error.NotDir => return error.DurablePathUnsafe,
             else => return err,
         };
-        defer file.close(zio);
+        defer opened.file.close(zio);
 
-        const stat = try file.stat(zio);
-        try io_mod.verifyOpenedRegularFile(stat, open_mode);
+        const stat = opened.stat;
         if (self.mode == .writable) {
-            file.setPermissions(zio, std.Io.File.Permissions.fromMode(0o600)) catch {
+            opened.file.setPermissions(zio, std.Io.File.Permissions.fromMode(0o600)) catch {
                 return error.PrivateStatePermissionsUnsupported;
             };
         }
-        const verified_stat = if (self.mode == .writable) try file.stat(zio) else stat;
+        const verified_stat = if (self.mode == .writable) try opened.file.stat(zio) else stat;
         var primary_mode = verified_stat.permissions.toMode() & 0o777;
         if (self.mode == .writable and primary_mode != 0o600) {
             return error.PrivateStatePermissionsUnsupported;
         }
         if (self.mode == .read_only and self.tighten_loose_modes and io_mod.othersCanWrite(.fromMode(primary_mode))) {
-            file.setPermissions(zio, io_mod.withoutOthersWrite(.fromMode(primary_mode))) catch {
+            opened.file.setPermissions(zio, io_mod.withoutOthersWrite(.fromMode(primary_mode))) catch {
                 return error.PrivateStatePermissionsUnsupported;
             };
-            primary_mode = (try file.stat(zio)).permissions.toMode() & 0o777;
+            primary_mode = (try opened.file.stat(zio)).permissions.toMode() & 0o777;
             self.tightened.settings = true;
         }
         if (self.mode == .read_only and io_mod.othersCanWrite(.fromMode(primary_mode))) {
             return error.PrivateStatePermissionsUnsupported;
         }
         if (verified_stat.size > max_settings_bytes) return .oversized;
-        return .{ .bytes = try io_mod.readFileToEndPassingCancel(alloc, &file, max_settings_bytes + 1) };
+        return .{ .bytes = try io_mod.readOpenedRegularFileToEnd(alloc, &opened.file, verified_stat.size, max_settings_bytes + 1) };
     }
 
     fn createBackupBestEffort(self: *Store, alloc: Allocator, bytes: []const u8) void {
@@ -1084,7 +1080,6 @@ fn validateUserPatchFor(patch: UserSettingsPatch, comptime include_experiments: 
         patch.experimental_monitor != null or
         patch.experimental_intercom != null or
         patch.experimental_respond_style_short != null or
-        patch.experimental_mods != null or
         patch.experimental_inline_tool_images != null or
         patch.experimental_child_cooperation != null or
         patch.experimental_remove_env_secrets != null or
@@ -1545,7 +1540,6 @@ fn applyUserPatchToRootFor(
             .{ .name = "intercom", .enabled = patch.experimental_intercom },
             .{ .name = "sandbox_execution", .enabled = patch.experimental_sandbox_execution },
             .{ .name = "respond_style_short", .enabled = patch.experimental_respond_style_short },
-            .{ .name = "mods", .enabled = patch.experimental_mods },
             .{ .name = "inline_tool_images", .enabled = patch.experimental_inline_tool_images },
             .{ .name = "child_cooperation", .enabled = patch.experimental_child_cooperation },
             .{ .name = "remove_env_secrets", .enabled = patch.experimental_remove_env_secrets },
@@ -3327,7 +3321,7 @@ test "the secret experiment switches are written and unset in the experimental g
     var store = try Store.initFromHome(alloc, home, .writable);
     defer store.deinit(alloc);
 
-    var outcome = try store.applyUserPatch(alloc, .{ .experimental_mods = true });
+    var outcome = try store.applyUserPatch(alloc, .{ .experimental_inline_tool_images = true });
     defer outcome.deinit(alloc);
     try std.testing.expect(outcome == .committed);
 
@@ -3336,10 +3330,10 @@ test "the secret experiment switches are written and unset in the experimental g
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
     defer parsed.deinit();
     const experimental = parsed.value.object.get("experimental").?.object;
-    try std.testing.expectEqual(true, experimental.get("mods").?.bool);
+    try std.testing.expectEqual(true, experimental.get("inline_tool_images").?.bool);
     try std.testing.expectEqual(true, experimental.get("hooks").?.bool);
 
-    var removed = try store.applyUserPatch(alloc, .{ .remove = "experimental.mods" });
+    var removed = try store.applyUserPatch(alloc, .{ .remove = "experimental.inline_tool_images" });
     defer removed.deinit(alloc);
     try std.testing.expect(removed == .committed);
 
@@ -3348,7 +3342,7 @@ test "the secret experiment switches are written and unset in the experimental g
     const after_parsed = try std.json.parseFromSlice(std.json.Value, alloc, after, .{});
     defer after_parsed.deinit();
     const after_experimental = after_parsed.value.object.get("experimental").?.object;
-    try std.testing.expect(after_experimental.get("mods") == null);
+    try std.testing.expect(after_experimental.get("inline_tool_images") == null);
 }
 
 test "user patch snapshots and removes legacy workspace copies" {
@@ -5514,7 +5508,6 @@ test "stable patches refuse experimental writes and preserve existing dev profil
         .{ .experimental_hooks = true },
         .{ .experimental_sandbox_execution = true },
         .{ .experimental_monitor = true },
-        .{ .experimental_mods = true },
         .{ .experimental_inline_tool_images = true },
         .{ .experimental_child_cooperation = true },
         .{ .experimental_remove_env_secrets = true },
@@ -5536,14 +5529,14 @@ test "stable patches refuse experimental writes and preserve existing dev profil
     var root = try std.json.parseFromSliceLeaky(
         std.json.Value,
         arena.allocator(),
-        \\{"experimental":{"mods":true,"hooks":true,"sandbox_execution":true},"env_allow":["GH_TOKEN"],"sandbox_team":"acme","sandbox_project":"web","fast_mode":false}
+        \\{"experimental":{"inline_tool_images":true,"hooks":true,"sandbox_execution":true},"env_allow":["GH_TOKEN"],"sandbox_team":"acme","sandbox_project":"web","fast_mode":false}
     ,
         .{},
     );
     const application = try applyUserPatchToRootFor(arena.allocator(), &root, .{ .fast_mode = true }, false);
     try std.testing.expect(application.changed);
     try std.testing.expect(root.object.get("fast_mode").?.bool);
-    try std.testing.expect(root.object.get("experimental").?.object.get("mods").?.bool);
+    try std.testing.expect(root.object.get("experimental").?.object.get("inline_tool_images").?.bool);
     try std.testing.expect(root.object.get("experimental").?.object.get("hooks").?.bool);
     try std.testing.expect(root.object.get("experimental").?.object.get("sandbox_execution").?.bool);
     try std.testing.expectEqualStrings("GH_TOKEN", root.object.get("env_allow").?.array.items[0].string);

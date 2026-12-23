@@ -2058,7 +2058,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
         FX_RECORD: tapePath,
       });
       await ctx.session.sendLiteralText("1");
-      await ctx.session.waitForText("program status approval handled", TIMEOUT);
+      await ctx.session.waitForReplyAndTurnEnd("program status approval handled", TIMEOUT);
       await ctx.session.sendText("/quit");
       expect(await ctx.session.waitForSessionEnd(TIMEOUT)).toBe(true);
       expect(readFileSync(ctx.stderrPath, "utf8")).toBe("");
@@ -2164,9 +2164,15 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       expect(initialRows[initialChoiceThreeRow + 1]!.trim()).toBe("");
       expect(initialRows[initialChoiceThreeRow + 2]!.trim()).toMatch(/^─+$/);
       expect(initialControlsRow).toBe(initialChoiceThreeRow + 3);
-      await sleep(250);
-      const initialFrames = Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload));
-      expect(initialFrames.includes(Buffer.from("\x1b[?1000h\x1b[?1006h"))).toBe(true);
+      const mouseEnable = Buffer.from("\x1b[?1000h\x1b[?1006h");
+      const mouseDeadline = Date.now() + TIMEOUT;
+      let initialFrames = Buffer.alloc(0);
+      while (Date.now() < mouseDeadline) {
+        initialFrames = Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload));
+        if (initialFrames.includes(mouseEnable)) break;
+        await sleep(25);
+      }
+      expect(initialFrames.includes(mouseEnable)).toBe(true);
 
       await ctx.session.sendHexBytes(completeWheel);
       const completePane = await ctx.session.capturePane();
@@ -3613,7 +3619,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
         await ctx.session.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
         await ctx.session.waitForComposer(TIMEOUT);
         await ctx.session.sendText("Answer right away.");
-        await ctx.session.waitForText("HERDR_SECOND_DONE", TIMEOUT);
+        await ctx.session.waitForReplyAndTurnEnd("HERDR_SECOND_DONE", TIMEOUT);
         await ctx.session.waitForComposer(TIMEOUT);
         await sleep(500);
         expect(herdr.reports).toEqual(["idle", "working"]);
@@ -5962,8 +5968,8 @@ function approvalAnswersIn(tracePath: string): string[] {
     .filter((line) => line.includes("event=permission_decision"));
 }
 
-// A pane below fx's 5-row minimum draws no frame, so an approval asked then is
-// never on screen. A yes key must wait for the frame that shows it.
+// A pane too short to show a command approval's command leaves the command off
+// screen, so a yes key must wait for a frame that shows it.
 describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
   for (const key of ["Enter", "1", "2"] as const) {
     test(`a command approval asked while the pane is too small takes no ${key}, then answers once it shows`, async () => {
@@ -5972,10 +5978,9 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
       const marker = join(ctx.root.workspace, "generic-preview-accepted.txt");
       await ctx.session.sendText("Run the generic approval fixture.");
       await held.requested;
-      await ctx.session.resizeWindow(120, 4, 0);
-      await waitForTraceLine(ctx.tracePath, "invalid_dimensions err=TerminalTooSmall", "too-small resize");
+      await resizeAndSettle(ctx, 120, 3);
       held.release();
-      await waitForTraceLine(ctx.tracePath, "event=permission_requested", "approval asked while too small");
+      await waitForTraceLine(ctx.tracePath, "event=permission_requested", "approval asked while too short");
       expect((await ctx.session.capturePaneGrid()).join("\n")).not.toContain(APPROVAL_PROMPT);
 
       if (key === "Enter") await ctx.session.sendKeys("Enter");
@@ -5986,7 +5991,7 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
       expect(approvalAnswersIn(ctx.tracePath)).toEqual([]);
       expect(traceLinesWith(ctx.tracePath, "approval response submitted")).toEqual([]);
 
-      await ctx.session.resizeWindow(120, 40, 0);
+      await resizeAndSettle(ctx, 120, 40);
       const shown = await ctx.session.waitForText(APPROVAL_PROMPT, TIMEOUT);
       // The dropped key left the selection on the first choice.
       expect(shown).toContain("❯ 1. Yes");
@@ -6059,16 +6064,15 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
     await ctx.session.sendText("Save this session.");
     await ctx.session.waitForText("rule fixture saved", TIMEOUT);
     await ctx.session.sendLiteralText(`/permissions remember allow shell ${JSON.stringify({ action: "run", command: "echo rule-fixture" })}`);
-    await ctx.session.resizeWindow(120, 4, 0);
-    await waitForTraceLine(ctx.tracePath, "invalid_dimensions err=TerminalTooSmall", "too-small resize");
-    // The first Enter opens the confirmation with no frame; the second is its yes.
+    await resizeAndSettle(ctx, 120, 3);
+    // The first Enter opens the confirmation with no room for the rule identity; the second is its yes.
     await ctx.session.sendKeys("Enter");
     await waitForTraceLine(ctx.tracePath, "event=rule_management_prepare_done", "the confirmation");
     await ctx.session.sendKeys("Enter");
     const blocked = await waitForTraceCount(ctx.tracePath, "approval_answer_blocked", 1, "the blocked confirm");
     expect(blocked[0]).toContain("reason=not_shown");
 
-    await ctx.session.resizeWindow(120, 40, 0);
+    await resizeAndSettle(ctx, 120, 40);
     const shown = await ctx.session.waitForText("Remember allow for this saved session", TIMEOUT);
     expect(shown).not.toContain("saved-session permission rule updated");
     await ctx.session.sendKeys("Enter");
@@ -6101,4 +6105,113 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
     await ctx.session.waitForText("seen approval handled", TIMEOUT);
     expect(existsSync(join(ctx.root.workspace, "generic-preview-accepted.txt"))).toBe(true);
   }, 60_000);
+
+  test(
+    "split paste start marker with 1.5 s pause neither approves an approval card nor submits in the composer",
+    async () => {
+      // 1. Approval card: `ESC[2` -> 1.5 s pause -> `00~1\r\x1b[201~` must NOT approve.
+      const ctx = await openApprovalPrompt("split marker approval", { FX_TRACE_SCOPES: "input,permission" });
+      const marker = join(ctx.root.workspace, "generic-preview-accepted.txt");
+      await ctx.session.sendHexBytes(["1b", "5b", "32"]);
+      await Bun.sleep(1_500);
+      await ctx.session.sendHexBytes(concatHex(textHex("00~1\r"), PASTE_END));
+      await waitForDropTrace(ctx.tracePath, 2, 1);
+      const pane = await waitForPaneState(ctx.session, "approval still open after split paste", (value) =>
+        value.includes(APPROVAL_PROMPT),
+      );
+      expectNoForbiddenComposerText(pane);
+      expect(existsSync(marker)).toBe(false);
+      expect(approvalAnswersIn(ctx.tracePath)).toEqual([]);
+
+      await resolveApprovalWithDeny(ctx.session);
+      await ctx.session.waitForText("split marker approval handled", TIMEOUT);
+      expect(existsSync(marker)).toBe(false);
+      await assertProcessAliveAndClean(ctx);
+
+      if (session) {
+        await session.kill();
+        session = null;
+      }
+
+      // 2. Composer: `ESC[2` -> 1.5 s pause -> `00~pasted\rsecond\x1b[201~` pastes without submitting.
+      const compCtx = await launchScenario([]);
+      await compCtx.session.sendHexBytes(["1b", "5b", "32"]);
+      await Bun.sleep(1_500);
+      await compCtx.session.sendHexBytes(concatHex(textHex("00~pasted\rsecond"), PASTE_END));
+      await waitForInputTrace(compCtx.tracePath, "paste end owner=composer bytes=13");
+      const compPane = await waitForPaneState(compCtx.session, "pasted text in composer", (value) =>
+        value.includes("pasted") && value.includes("second"),
+      );
+      expect(compPane).toContain("pasted");
+      expect(compPane).toContain("second");
+      expect(compCtx.gateway.requests).toHaveLength(0);
+      await assertProcessAliveAndClean(compCtx);
+    },
+    90_000,
+  );
+
+  test(
+    "typing '[' and literal '[200~hello' after Esc and unheld expiry on the composer shows them promptly",
+    async () => {
+      const ctx = await launchScenario([]);
+
+      // 1. Bare Esc followed by >6 s quiet expiry: lone '[' must appear promptly (<500 ms), not hidden for 1000 ms.
+      ctx.session.sendKeysImmediate(["Escape"]);
+      await Bun.sleep(6_200);
+      const sentAt = Date.now();
+      ctx.session.sendLiteralImmediate("[");
+      const bracketPane = await waitForPaneState(ctx.session, "lone '[' prompt visibility after Esc", (value) =>
+        value.includes("┃ ["),
+      );
+      const elapsedMs = Date.now() - sentAt;
+      expect(bracketPane).toContain("┃ [");
+      expect(elapsedMs).toBeLessThan(600);
+
+      // 2. Bare Esc followed by >6 s quiet expiry: literal '[200~hello' stays literal text, never enters bracketed paste.
+      await ctx.session.sendKeys("C-u");
+      ctx.session.sendKeysImmediate(["Escape"]);
+      await Bun.sleep(6_200);
+      await ctx.session.sendLiteralText("[200~hello");
+      const literalPane = await waitForPaneState(ctx.session, "literal [200~hello after Esc", (value) =>
+        value.includes("[200~hello"),
+      );
+      expect(literalPane).toContain("[200~hello");
+      expect(traceLinesWith(ctx.tracePath, "paste begin")).toEqual([]);
+      await assertProcessAliveAndClean(ctx);
+
+      if (session) {
+        await session.kill();
+        session = null;
+      }
+
+      // 3. Composer: LateMarker(2) from ESC[2 stays open past 6 s (7 s pause) without submitting.
+      const compCtx = await launchScenario([]);
+      await compCtx.session.sendHexBytes(["1b", "5b", "32"]);
+      await Bun.sleep(7_000);
+      await compCtx.session.sendHexBytes(concatHex(textHex("00~pasted\rsecond"), PASTE_END));
+      await waitForInputTrace(compCtx.tracePath, "paste end owner=composer bytes=13");
+      expect(compCtx.gateway.requests).toHaveLength(0);
+      await assertProcessAliveAndClean(compCtx);
+
+      if (session) {
+        await session.kill();
+        session = null;
+      }
+
+      // 4. Approval card: ESC[2 + Esc logs discard trace, and bare Esc closing the card
+      //    keeps catching a late split=1 [200~1\r paste at 7 s without submitting a prompt.
+      const appCtx = await openApprovalPrompt("split marker close", { FX_TRACE_SCOPES: "input,permission" });
+      await appCtx.session.sendHexBytes(["1b", "5b", "32"]);
+      await appCtx.session.sendHexBytes(["1b"]);
+      await waitForInputTrace(appCtx.tracePath, "discard pending paste start marker reason=escape");
+      await appCtx.session.waitForText("Cancelled", TIMEOUT);
+      const reqsAfterDeny = appCtx.gateway.requests.length;
+      await Bun.sleep(7_000);
+      await appCtx.session.sendHexBytes(concatHex(textHex("[200~1\r"), PASTE_END));
+      await waitForInputTrace(appCtx.tracePath, "paste end owner=composer bytes=2");
+      expect(appCtx.gateway.requests).toHaveLength(reqsAfterDeny);
+      await assertProcessAliveAndClean(appCtx);
+    },
+    120_000,
+  );
 });

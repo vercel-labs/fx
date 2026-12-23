@@ -153,7 +153,6 @@ const app_skills_install_job_runtime = @import("core/app/app_skills_install_job_
 const status_note = @import("core/output/status_note.zig");
 const app_folder_trust_runtime = @import("core/app/app_folder_trust_runtime.zig");
 const app_hook_gate_runtime = @import("core/app/app_hook_gate_runtime.zig");
-const app_mods_runtime = if (build_options.libfx) struct {} else @import("core/app/app_mods_runtime.zig");
 const skill_commands = @import("core/skills/skill_commands.zig");
 const skill_runtime = @import("core/skills/skill_runtime.zig");
 const cli_surface = @import("core/cli/cli_surface.zig");
@@ -178,6 +177,7 @@ const permission_auto_classifier = @import("core/permissions/auto_classifier.zig
 const agent_runtime = @import("core/agent/agent_runtime.zig");
 const assistant_presentation = @import("core/agent/assistant_presentation.zig");
 const auto_upgrade = @import("core/upgrade/auto_upgrade.zig");
+const upgrade_helpers = @import("core/upgrade/upgrade_helpers.zig");
 const update_target = @import("core/upgrade/update_target.zig");
 
 const compiled_update_channel = update_target.Channel.parse(build_options.update_channel) orelse
@@ -271,7 +271,7 @@ const native_gateway_provider = builtin_gateway.provider;
 const max_history_turns = agents.max_history_turns;
 const max_list_entries: usize = 100;
 const max_read_file_bytes: usize = 50 * 1024;
-const max_read_file_lines: usize = 400;
+const max_read_file_lines: usize = tool_dispatch.default_max_read_file_lines;
 const max_read_file_line_len: usize = 2000;
 const max_command_output_bytes: usize = 64 * 1024;
 const input_escape_timeout_ms: i64 = 30;
@@ -539,7 +539,7 @@ const App = struct {
     }
 
     pub fn slashRegistry(self: *const Self) command_specs.SlashRegistry {
-        var registry = builtin_commands.slashRegistry();
+        var registry = builtin_commands.slash_registry;
         if (!self.monitor_enabled) registry = registry.withoutMonitorInMenu();
         registry.argument_groups = .{ self.mcp.host_completion, self.launch_completion.entries, self.theme_catalog.completions() };
         return registry;
@@ -911,10 +911,9 @@ const App = struct {
     status_note: status_note.Note = .{},
     /// A setting change waiting for its ConfigChange hooks (app_hook_gate_runtime.zig).
     hook_gate: app_hook_gate_runtime.State = .{},
-    mods: if (build_options.libfx) struct {} else app_mods_runtime.State = .{},
     theme_source: @import("core/themes/themes.zig").Source = .{},
     /// Every theme `/theme` and live mode flips applied, kept until exit
-    /// (app_render_runtime.zig `redrawInTheme`).
+    /// (app_render_runtime.zig `redrawInThemeFromWithOrigin`).
     applied_themes: @import("core/shared/theme.zig").AppliedThemes = .{},
     /// The profiles `/launch` completes.
     launch_completion: app_profile_runtime.LaunchCompletion = .{},
@@ -985,6 +984,9 @@ const App = struct {
             app_secret_store,
             auth_mode,
         );
+        // Wired here rather than only in `run` so a resume prewarm started
+        // during init also wakes the loop when it finishes.
+        app.auth.wakeLoopOnPromptRefresh(shell_runtime.wakeLoop);
         app.usage_dashboard = usage.Dashboard.init(
             std.heap.c_allocator,
             usage_host.host(io_mod.homeDir() orelse ""),
@@ -1550,6 +1552,15 @@ const App = struct {
         // The process ends here, so every session closed below reports exit, whatever brought it here. A hangup
         // closes without setting should_exit, and its SessionEnd hooks would otherwise run as a switch.
         self.should_exit = true;
+        // Before taking owed notices and handing the terminal back, write any
+        // transcript rows still owed to the primary screen/scrollback (for
+        // example Ctrl+D directly from Ctrl+O after text streamed while it was
+        // open, UI-7.1, R1.8). Running before `owed_notices.take()` lets any
+        // committed frame mark its notices painted so shutdown never prints
+        // them a second time.
+        if (self.holdsTerminal() and upgrade == null) {
+            RenderAppRuntime.flushOwedTranscriptForExit(self, flushRequestedFrame);
+        }
         // The notices the input pass that ended fx wrote, which no frame showed. Taken before the exit writes its
         // own, which its last words already say.
         const owed_notices = self.owed_notices.take();
@@ -1741,9 +1752,8 @@ const App = struct {
         shutdown_trace.begin("left_tasks_end");
         if (comptime mcp_call_bridge.supported) _ = mcp_call_bridge.leaveStopForExit(handover_ms);
         cache_warmer.finishLeftForExit(handover_ms);
-        // The `/mods` jobs' commands and every other child stop here by how
-        // each stops (`process_group.stopEvery`), and the tool images the
-        // terminal drew go (`closer.setRemoveFiles`).
+        // Every child stops here by how each stops (`process_group.stopEvery`),
+        // and the tool images the terminal drew go (`closer.setRemoveFiles`).
         shutdown_trace.begin("save_and_stop");
         _ = closer.finishExit();
         if (was_interactive) app_lifecycle.writeLastShutdownReport(self.alloc, &shutdown_trace);
@@ -1904,12 +1914,6 @@ const App = struct {
         if (comptime experiment_build.included) self.folder_trust.deinit();
         shutdown_trace.begin("mcp_children_terminate");
         self.mcp.deinit();
-        if (comptime host_profile.mods and !build_options.libfx) {
-            // It waits up to 2 s for the `/mods` jobs that run on their own threads, such as a git fetch, to
-            // stop. Mod MCP servers stop in the MCP step above.
-            shutdown_trace.begin("mods_stop");
-            self.mods.deinit();
-        }
         if (comptime !build_options.libfx) self.theme_source.deinit(self.alloc);
         RenderAppRuntime.releaseAppliedThemes(self);
         self.launch_completion.deinit();
@@ -2129,6 +2133,54 @@ const App = struct {
         return AuthAppRuntime.selectCredentialSource(self, source);
     }
 
+    pub fn loopCloseSignalPending() bool {
+        if (comptime host_target.is_wasm) return false;
+        return closer.closeSignalPending();
+    }
+
+    pub fn hasPendingCloseSignal(_: *const App) bool {
+        if (comptime host_target.is_wasm) return false;
+        return closer.closeSignalPending();
+    }
+
+    /// Runs the single normal exit presentation owner on the main thread when a
+    /// close signal (`SIGTERM`, `SIGHUP`, outside `SIGINT`) woke the interactive
+    /// event loop: leaves any alternate screen with Kitty keyboard stack popped,
+    /// erases only transient UI above the footer (preserving completed
+    /// conversation and shell lines above fx), restores terminal modes and
+    /// termios, prints the resume handoff once, and signals `closerMain` to
+    /// re-raise the winning signal (`RULES.md` R1.8, R3.3, R3.8, UI-7.1).
+    pub fn presentCloseSignalExit(self: *App) void {
+        if (comptime host_target.is_wasm) return;
+        defer closer.finishLoopSignalPresentation();
+        SessionAppRuntime.requestResumeHandoff(self.screenAgent());
+        AgentsAppRuntime.liftResumeIntent(self);
+        var resume_line_buffer: [512]u8 = undefined;
+        const resume_line = if (self.exitResumeId()) |id|
+            ui_render.formatOwnResumeHandoff(&resume_line_buffer, id) catch null
+        else
+            null;
+        var shutdown_trace = app_lifecycle.ShutdownStageTrace.init();
+        if (self.holdsTerminal()) {
+            if (self.terminal.tty_writer != null) {
+                if (self.terminal.queryLayout(4)) |live| {
+                    const committed = self.shell.committed_frame_layout;
+                    const ref_rows = if (committed.terminal_rows != 0) committed.terminal_rows else self.shell.layout.rows;
+                    const ref_cols = if (committed.terminal_cols != 0) committed.terminal_cols else self.shell.layout.cols;
+                    if (live.rows != ref_rows or live.cols != ref_cols) {
+                        self.shell.terminal_reset_pending = true;
+                    }
+                } else |_| {}
+            }
+            RenderAppRuntime.flushOwedTranscriptForExit(self, flushRequestedFrame);
+        }
+        self.releaseTerminalTraced(&shutdown_trace, .clear_all);
+        app_lifecycle.noteTerminalGivenBack();
+        app_lifecycle.emitCloseSignalResumeLine(resume_line);
+        closer.finishLoopSignalPresentation();
+        closer.holdForCloseSignal();
+    }
+
     pub fn run(self: *App) !void {
         const callbacks = RenderAppRuntime.eventLoopCallbacks(self);
         // A command's `fx mcp call` asks the loop to build its context, so it
@@ -2139,6 +2191,12 @@ const App = struct {
         // An event a worker queues wakes the loop while it sleeps armed
         // (`loopPollTimeoutMs`); none is armed once the loop is gone.
         defer loop_wake.disarm();
+        if (comptime !host_target.is_wasm) {
+            closer.armLoopSignalPresentation(shell_runtime.notifyResizeWakePipe);
+        }
+        defer if (comptime !host_target.is_wasm) {
+            if (!closer.closeSignalPending()) closer.disarmLoopSignalPresentation();
+        };
         while (true) {
             const exit_cause = try event_loop.run(
                 &self.terminal,
@@ -2147,7 +2205,7 @@ const App = struct {
                 callbacks,
             );
             switch (exit_cause) {
-                .requested_exit => return,
+                .requested_exit, .close_signal => return,
                 .input_closed => return error.TerminalInputClosed,
             }
         }
@@ -2179,15 +2237,40 @@ const App = struct {
         return !worker.hasPendingEvents() and worker.interactiveAdmissionSnapshot() == .open;
     }
 
+    fn historyCatchupReadyForPoll(self: *App) bool {
+        if (!self.shell.render_requests.hasPending()) return false;
+        if (self.shell.historyFillHoldActive()) return false;
+        if (self.shell.fullTranscriptActive() or self.shell.full_transcript_open_request != null) return false;
+        if (self.shell.render_requests.attempt_active or self.input_runtime.picker.draft.file_completion.active) return false;
+        if (self.terminal_input_runtime.native_clear_probe.active() or self.shell.sessionScrollbackHandoffPending()) return false;
+        if (self.shell.terminal_dimensions_invalid or self.shell.layout.rows == 0 or self.shell.layout.cols == 0) return false;
+        if (shell_runtime.resizeBlocksFrameCommit(&self.shell) or resize_interlock.resizePending()) return false;
+        if (self.shell.owedOutputHandle() != null or self.shell.hasOwedBytes()) return false;
+        return switch (self.shell.transcript_commit_state) {
+            .stable => |anchor| anchor.history_catchup_pending,
+            .recovering => |receipt| receipt.history_catchup_pending,
+            .invalid => false,
+        };
+    }
+
     fn loopTimeoutFacts(self: *App) loop_timeout.Facts {
         const render_pending = self.shell.render_requests.hasPending();
+        const first_frame_pending = self.shell.render_requests.hasReason(.first_frame);
+        const first_frame_ready = first_frame_pending and
+            !self.shell.has_committed_frame and
+            !self.shell.terminal_dimensions_invalid and
+            !shell_runtime.resizeBlocksFrameCommit(&self.shell);
         const listing_pending = InputAppRuntime.fileListingHoldPending(self, app_permission_runtime.monotonicMillis());
+        const quiet_input_frame_due = self.terminal_input_runtime.takeQuietInputFrameDue();
         return .{
             .next_iteration_due = self.takeDrainContinuationDue() or
+                first_frame_ready or
+                (render_pending and quiet_input_frame_due) or
                 self.screenAgent().session_persistence.session_picker_open.replayDue() or
                 self.screenAgent().session_persistence.session_picker_load.takePageFrameDue() or
-                (render_pending and !listing_pending and self.replyFrameReadyForPoll()),
-            .first_frame_pending = self.shell.render_requests.hasReason(.first_frame),
+                (render_pending and !listing_pending and self.replyFrameReadyForPoll()) or
+                (!listing_pending and self.historyCatchupReadyForPoll()),
+            .first_frame_pending = first_frame_pending,
             .auth_refresh_active = self.auth.sourceInventoryRefreshActive(),
             .skills_refresh_active = self.skills.refreshActive(),
             .transcript_page_work_active = self.fullTranscriptFocusedWorkActive(),
@@ -2203,10 +2286,18 @@ const App = struct {
                 InputAppRuntime.terminalPasteActive(self),
             .gesture_armed = self.anyInputGestureArmed(),
             .resize_pending = resize_interlock.resizePending() or !shell_runtime.resizeLifecycleIdle(&self.shell),
-            .open_ui_waiting = self.openUiWaitingForBackground(),
+            .open_ui_waiting = self.openUiWaitingForBackground() or self.shell.historyFillHoldActive(),
             .wait_row_wake_ms = self.shell.render_requests.waitRowWakeMs(io_mod.milliTimestamp()),
             .status_note_wake_ms = self.status_note.wakeMs(io_mod.milliTimestamp()),
-            .draft_wake_ms = self.main_agent.session_persistence.draft.wakeMs(io_mod.milliTimestamp()),
+            .draft_wake_ms = if (comptime host_profile.durable_sessions)
+                SessionAppRuntime.draftWakeMs(self, io_mod.milliTimestamp())
+            else
+                null,
+            .input_wake_ms = self.terminal_input_runtime.nextTerminalActionWakeMs(
+                io_mod.milliTimestamp(),
+                InputAppRuntime.terminalActionTimeoutMs(self, input_escape_timeout_ms),
+                InputAppRuntime.pasteMarkerNoIdleTimeoutActive(self, agents.screenAgentOf(self)),
+            ),
         };
     }
 
@@ -2740,6 +2831,8 @@ const App = struct {
     }
 
     pub fn commitStartupResumeReplayAnchor(self: *App) !void {
+        self.shell.suppress_input_pending_abort = true;
+        defer self.shell.suppress_input_pending_abort = false;
         try self.flushRequestedFrame();
     }
 
@@ -3043,30 +3136,6 @@ const App = struct {
 
     pub fn takeStartupTrustNotice(self: *App) Allocator.Error!?[]const u8 {
         return self.mcp.takeStartupTrustNotice(self.alloc, self.workspace_root);
-    }
-
-    pub fn runModVerbs(self: *App, rest: []const u8) !void {
-        if (comptime build_options.libfx or !host_profile.mods) return;
-        try self.mods.runVerbs(io_mod.homeDir() orelse "", rest);
-    }
-
-    pub fn takeModNotices(self: *App) if (build_options.libfx) []struct { text: []u8, warning: bool } else []app_mods_runtime.ModNotice {
-        if (comptime build_options.libfx or !host_profile.mods) return &.{};
-        return self.mods.takeNotices();
-    }
-
-    pub fn takeModSkillsRefresh(self: *App) bool {
-        if (comptime build_options.libfx or !host_profile.mods) return false;
-        return self.mods.takeSkillsRefresh();
-    }
-
-    pub fn takeModMcpReload(self: *App) bool {
-        if (comptime build_options.libfx or !host_profile.mods) return false;
-        return self.mods.takeMcpReload();
-    }
-
-    pub fn requestMcpHostReload(self: *App) void {
-        self.mcp.requestHostReload();
     }
 
     pub fn openMcpHostMenu(self: *App) void {
@@ -3482,6 +3551,11 @@ const App = struct {
                 self.skills.diagnostics,
             );
             InputAppRuntime.skillCatalogChanged(self);
+            if (!self.skills.hasPendingRefreshAction() and
+                skill_runtime.hasUnreadableDiagnostic(self.skills.diagnostics))
+            {
+                try app_bootstrap_runtime.Runtime(App).writeSkillDiagnosticsNotice(self, self.screenAgent());
+            }
         }
         return completion;
     }
@@ -3903,6 +3977,10 @@ const App = struct {
         try agent.worker.pushEvent(std.heap.c_allocator, .{ .assistant_presentation = .{
             .text = @constCast(text),
         } });
+        try self.pumpCooperativePresentation(agent);
+    }
+
+    pub fn pumpCooperativePresentation(self: *App, agent: *agents.Agent) !void {
         if (comptime host_profile.cooperative_agent) {
             try WorkerAppRuntime.tick(self, agent, app_callbacks.Bindings(App).workerEventHandlers(agent));
             try self.flushRequestedFrame();
@@ -4263,6 +4341,7 @@ const App = struct {
             .context = self,
             .full_for_marker = fullDiffForMarker,
             .has_full_for_lifecycle = hasFullDiffForLifecycle,
+            .lifecycle_for_marker = diffLifecycleForMarker,
         };
     }
 
@@ -4273,6 +4352,17 @@ const App = struct {
             SessionAppRuntime.materializeDeferredDiff(self, self.screenAgent(), entry, persistedDiffStyles());
             const full = entry.full orelse return null;
             return full.content;
+        }
+        return null;
+    }
+
+    fn diffLifecycleForMarker(ctx: *anyopaque, id: u32) ?types.ToolLifecycleId {
+        const self: *App = @ptrCast(@alignCast(ctx));
+        for (self.screenAgent().diff_entries.items) |*entry| {
+            if (entry.id != id) continue;
+            if (entry.full) |full| return full.lifecycle_id;
+            if (entry.deferred) |deferred| return deferred.lifecycle_id;
+            return null;
         }
         return null;
     }
@@ -4290,8 +4380,7 @@ const App = struct {
                 SessionAppRuntime.materializeDeferredDiff(self, self.screenAgent(), entry, persistedDiffStyles());
             }
             const full = entry.full orelse continue;
-            if (full.lifecycle_id.turn_id != lifecycle_id.turn_id) continue;
-            if (std.mem.eql(u8, full.lifecycle_id.call_id, lifecycle_id.call_id)) return true;
+            if (full.lifecycle_id.eql(lifecycle_id)) return true;
         }
         return false;
     }
@@ -4380,6 +4469,8 @@ const App = struct {
         // the main-grid footer row, so any response from the alternate screen
         // is a guaranteed false mismatch; never begin while one is active.
         if (self.terminal.alternate_screen_owner != .none) return false;
+        // Provisional relative frames use virtual row coordinates until CPR settles.
+        if (self.shell.provisional_launch != null) return false;
         if (self.terminal_input_runtime.native_clear_probe.disabled() or
             self.terminal_input_runtime.native_clear_probe.active() or
             self.input_runtime.paste.active() or
@@ -4615,6 +4706,7 @@ const App = struct {
             _ = self.terminal_input_runtime.terminal_theme_monitor.takeSettledUpdate();
             return;
         }
+        self.terminal_input_runtime.terminal_theme_monitor.pollSystemAppearance();
 
         if (self.sessionPickerOpenHoldsTheme()) {
             self.terminal_input_runtime.terminal_theme_monitor.holdSettledUpdate("session_picker_open");
@@ -4623,9 +4715,13 @@ const App = struct {
                 if (update.light) "true" else "false",
                 if (update.rgb == null) "fallback" else "terminal",
             });
-            try RenderAppRuntime.applyThemeUpdate(self, update.light, update.rgb);
+            try RenderAppRuntime.applyThemeUpdateWithOrigin(self, update.light, update.rgb, update.from_launch_probe);
         }
         if (RenderAppRuntime.themeWritesHeld(self)) return;
+        // Defer terminal queries that elicit control-string replies (OSC 11)
+        // while a decision or auth surface is visible; `theme_dirty` coalesces
+        // updates and sends once when the surface closes (R1.8, R4.1).
+        if (InputAppRuntime.decisionOrAuthSurfaceVisible(self)) return;
         if (self.terminal_input_runtime.terminal_theme_monitor.takeHeldSchemeRequest()) {
             // What a switch held during a paste or the probe, sent before the
             // read it left here, so the read's guess waits for the report.
@@ -4643,13 +4739,16 @@ const App = struct {
                 .response_fence => self.terminal.requestThemeResponseFence(),
                 .background => self.terminal.requestThemeBackground(),
             };
-            query_result catch |err| {
+            if (query_result) |_| {
+                self.terminal_input_runtime.terminal_theme_monitor.noteDa1Sent();
+            } else |err| {
+                self.terminal_input_runtime.terminal_theme_monitor.noteDa1WriteUncertain();
                 self.terminal_input_runtime.terminal_theme_monitor.failQuery(now_ms);
                 debug_trace.logf("theme", "theme_query_failed kind={s} err={s}", .{
                     @tagName(request),
                     @errorName(err),
                 });
-            };
+            }
         }
         if (self.terminal_input_runtime.terminal_theme_monitor.takeRearmRequest(now_ms)) {
             debug_trace.logf("theme", "theme_notifications_rearmed", .{});
@@ -4664,9 +4763,41 @@ const App = struct {
 
     fn collectBracketedPasteFacts(self: *App) void {
         if (!self.terminal_input_runtime.bracketed_paste_rearm.take(io_mod.milliTimestamp())) return;
-        self.terminal.enableBracketedPaste(self.terminal_input_runtime.paste_events_enabled) catch |err| {
+        self.terminal.enableBracketedPaste(self.terminal_input_runtime.pasteEventsActiveOnTerminal()) catch |err| {
             debug_trace.logf("input", "bracketed_paste_rearm_failed err={s}", .{@errorName(err)});
         };
+    }
+
+    fn collectLaunchCursorFacts(self: *App) void {
+        if (comptime host_target.is_wasm) return;
+        const launch = &self.terminal_input_runtime.terminal_launch_cursor;
+        if (launch.heldBytes().len > 0) return;
+        if (launch.pollEventLoop(io_mod.milliTimestamp()) != null) {
+            app_lifecycle.traceLaunchCursorUnknown(&self.shell, launch);
+        }
+    }
+
+    fn noteLaunchCursorFence(self: *App) !void {
+        if (comptime host_target.is_wasm) return;
+        const launch = &self.terminal_input_runtime.terminal_launch_cursor;
+        if (!launch.noteFenceInEventLoop()) return;
+        app_lifecycle.traceLaunchCursorUnknown(&self.shell, launch);
+        // Drain any bytes the launch probe held before the DA1 fence now so
+        // they stay in wire order ahead of bytes that follow the fence in the
+        // same terminal read (such as a bracketed paste).
+        while (launch.takeDeferredEventLoopByte()) |deferred| {
+            std.debug.assert(launch.consumeDeferredEventLoopDispatch());
+            try self.handleAfterLaunchCursorByte(deferred);
+            if (self.should_exit) {
+                var dropped: usize = 0;
+                while (launch.takeDeferredEventLoopByte()) |_| {
+                    std.debug.assert(launch.consumeDeferredEventLoopDispatch());
+                    dropped += 1;
+                }
+                traceForwardedDropAfterExit("launch cursor", dropped);
+                return;
+            }
+        }
     }
 
     fn collectHiddenPendingSubmissionInContext(_: void, self: *App, agent: *agents.Agent) anyerror!void {
@@ -4679,6 +4810,7 @@ const App = struct {
         if (!try WorkerAppRuntime.authorizeInteractiveAdmission(self, self.screenAgent())) return;
 
         if (comptime !host_target.is_wasm) {
+            self.shell.pollHistoryFillHoldRelease();
             if (self.file_index.joinThreadIfDone(std.heap.c_allocator)) {
                 self.shell.render_requests.request(.footer);
             }
@@ -4693,6 +4825,11 @@ const App = struct {
             // Settle a deferred launch credential before admitting prompts.
             try AuthAppRuntime.collectStartupCredentialFacts(self);
             AuthAppRuntime.collectDeferredStartupInventory(self);
+        }
+        if (comptime host_profile.durable_sessions or host_profile.js_host_sessions) {
+            if (self.shell.has_committed_frame and self.main_agent.session_persistence.pending_request_resume != null) {
+                self.startPendingResume(&self.main_agent);
+            }
         }
         if (comptime host_profile.durable_sessions) {
             SessionAppRuntime.collectInterruptedTurnHint(self);
@@ -4711,6 +4848,7 @@ const App = struct {
         try InputAppRuntime.collectComposerClipboardFacts(self);
 
         try self.collectThemeFacts();
+        self.collectLaunchCursorFacts();
         self.collectBracketedPasteFacts();
         if (self.status_note.expire(io_mod.milliTimestamp())) self.shell.render_requests.request(.footer);
         if (comptime !host_target.is_wasm) try TerminalClipboardAppRuntime.collectFacts(self);
@@ -4750,7 +4888,6 @@ const App = struct {
         if (try app_commands.Handlers(App).collectInfoPanelFacts(self)) {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }
-        if (comptime !build_options.libfx) try app_commands.Handlers(App).collectModFacts(self);
         try app_commands.Handlers(App).collectMcpHostFacts(self, self.screenAgent());
         try app_commands.Handlers(App).collectHookVerbFacts(self);
         try app_commands.Handlers(App).collectFolderTrustFacts(self);
@@ -4921,6 +5058,7 @@ const App = struct {
         // Last: a picker that ended with no key, such as one whose agent
         // closed (`settleModelChoiceTarget`), gave its draft back above.
         self.syncSkillListToGivenBackDraft();
+        InputAppRuntime.syncDecisionPasteEvents(self);
     }
 
     /// Gives a subagent's question lent to main's prompt back to it, before
@@ -5167,8 +5305,8 @@ const App = struct {
     /// The person answered a subagent's request on its own screen, so its
     /// registry binding goes with it and main's later answer reads that it no
     /// longer waits.
-    pub fn withdrawAnsweredApproval(self: *App, agent: *agents.Agent) void {
-        AgentsAppRuntime.withdrawAnsweredApproval(self, agent);
+    pub fn withdrawAnsweredApproval(self: *App, agent: *agents.Agent, request_id: u64) void {
+        AgentsAppRuntime.withdrawAnsweredApproval(self, agent, request_id);
     }
 
     /// Whether `agent` keeps its approval prompt this pass,
@@ -5299,6 +5437,7 @@ const App = struct {
         }
         _ = try InputAppRuntime.flushDeferredSessionInput(self, input_limits, max_prompt_history);
         if (self.should_exit) return;
+        InputAppRuntime.syncDecisionPasteEvents(self);
         if (!InputAppRuntime.holdFrameForFileListing(self, self.screenAgent(), app_permission_runtime.monotonicMillis())) try self.flushRequestedFrame();
         if (comptime !host_target.is_wasm) {
             try SessionAppRuntime.settlePendingLiveSessionTransition(self, self.screenAgent());
@@ -5353,6 +5492,35 @@ const App = struct {
     }
 
     fn handleAfterThemeMonitorByte(self: *App, byte: u8) !void {
+        if (try self.routeActivePasteTransportByte(byte)) return;
+        if (comptime !host_target.is_wasm) {
+            const launch = &self.terminal_input_runtime.terminal_launch_cursor;
+            if (launch.waiting()) {
+                switch (launch.feedEventLoop(byte, io_mod.milliTimestamp())) {
+                    .pending => return,
+                    .position => |position| {
+                        try app_lifecycle.applyLateLaunchCursorPosition(&self.shell, &self.metrics, position, false);
+                        return;
+                    },
+                    .forward => |forwarded| {
+                        const batch = forwarded.slice();
+                        for (batch, 0..) |forwarded_byte, index| {
+                            try self.handleAfterLaunchCursorByte(forwarded_byte);
+                            if (self.should_exit) {
+                                traceForwardedDropAfterExit("launch cursor", batch.len - index - 1);
+                                return;
+                            }
+                        }
+                        return;
+                    },
+                    .late_response => unreachable,
+                }
+            }
+        }
+        try self.handleAfterLaunchCursorByte(byte);
+    }
+
+    fn handleAfterLaunchCursorByte(self: *App, byte: u8) !void {
         if (try self.routeActivePasteTransportByte(byte)) return;
         if (!self.terminal_input_runtime.terminal_cursor_probe.interceptsInput()) {
             if (try self.beginNativeClearProbe(byte)) return;
@@ -5413,7 +5581,9 @@ const App = struct {
         }
         self.noteOwnBackground();
         switch (monitor.feed(byte, now_ms)) {
-            .pending, .consumed => {},
+            .pending, .consumed => {
+                if (monitor.takeResponseFence()) try self.noteLaunchCursorFence();
+            },
             // The WebAssembly hosts never ask for the clipboard.
             .clipboard_packet => if (comptime !host_target.is_wasm) {
                 self.terminal_input_runtime.terminal_clipboard_reader.beginPacket(self.alloc, now_ms);
@@ -5427,6 +5597,9 @@ const App = struct {
             },
             .forward => |forwarded| {
                 const batch = forwarded.slice();
+                if (batch.len > 0 and batch[0] != 0x1b) {
+                    InputAppRuntime.adoptAbandonedControlString(self, now_ms);
+                }
                 for (batch, 0..) |forwarded_byte, index| {
                     try self.handleAfterThemeMonitorByte(forwarded_byte);
                     if (self.should_exit) {
@@ -5436,6 +5609,7 @@ const App = struct {
                 }
             },
         }
+        InputAppRuntime.adoptAbandonedControlString(self, now_ms);
     }
 
     pub fn loopHandleByte(ctx: *anyopaque, byte: u8) !void {
@@ -5449,7 +5623,26 @@ const App = struct {
                     if (try self.routeActivePasteTransportByte(byte)) return;
                     try self.handleCursorDeferredInputByte(byte);
                 },
-                .theme_monitor => try self.handleAfterThemeMonitorByte(byte),
+                .launch_cursor => {
+                    try self.handleAfterLaunchCursorByte(byte);
+                    if (!self.terminal_input_runtime.terminal_launch_cursor.hasPendingCandidate()) {
+                        try InputAppRuntime.settlePendingControlStringAtDeliveryEnd(
+                            self,
+                            input_limits,
+                            max_prompt_history,
+                        );
+                    }
+                },
+                .theme_monitor => {
+                    try self.handleAfterThemeMonitorByte(byte);
+                    if (!self.terminal_input_runtime.terminal_theme_monitor.hasPendingInput()) {
+                        try InputAppRuntime.settlePendingControlStringAtDeliveryEnd(
+                            self,
+                            input_limits,
+                            max_prompt_history,
+                        );
+                    }
+                },
             }
             return;
         }
@@ -5462,7 +5655,10 @@ const App = struct {
                 self.alloc,
                 byte,
                 io_mod.milliTimestamp(),
-            )) return;
+            )) {
+                InputAppRuntime.adoptAbandonedControlString(self, io_mod.milliTimestamp());
+                return;
+            }
         }
 
         switch (ui_input.terminalInputOwner(
@@ -5493,6 +5689,11 @@ const App = struct {
         try self.terminal_input_runtime.markDeferredSessionDeliveryEpoch(self.alloc);
         defer self.terminal_input_runtime.noteDeliverySettled();
         try InputAppRuntime.settleLatePasteAtDeliveryEnd(self);
+        try InputAppRuntime.settlePendingControlStringAtDeliveryEnd(
+            self,
+            input_limits,
+            max_prompt_history,
+        );
         if (!InputAppRuntime.terminalPasteActive(self)) return;
         try InputAppRuntime.settleTerminalPasteDeliveryEpochWithLimits(
             self,
@@ -5581,6 +5782,17 @@ fn mainC(c_argc: c_int, c_argv: [*][*:0]c_char, c_envp: [*:null]?[*:0]c_char) !v
     if (experiment_build.included and isBuiltinRunnerInvocation(raw_args)) runBuiltinRunner(raw_args, raw_env);
     // Before any mode runs, since terminal helpers write under fx's folder too.
     try useFxHomeFromEnv(raw_env);
+
+    if (upgrade_helpers.isCheckModeRaw(raw_args)) {
+        io_mod.setRawEnviron(raw_env);
+        const process_args = argsFromRaw(raw_args);
+        var threaded = std.Io.Threaded.init(processAllocator(), processIoOptions(process_args, environBlockFromRaw(raw_env)));
+        io_mod.setIo(threaded.io());
+        debug_trace.configureFromEnv(processAllocator(), ".");
+        const code = upgrade_helpers.runCheckMode(raw_args);
+        threaded.deinit();
+        exitFast(code);
+    }
 
     if (mcp_owner.isModeRaw(raw_args)) {
         io_mod.setRawEnviron(raw_env);
@@ -5736,7 +5948,7 @@ fn writeTopLevelHelpFast(raw_env: RawEnviron) !void {
     const style = topLevelHelpStyle(raw_env);
     var buffer: [builtin_commands.top_level_help_fast_buffer_bytes]u8 = undefined;
     var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
-    // The registry reads the profile to know whether mods are on.
+    // The registry reads the profile to know whether `experimental.child_cooperation` is on.
     io_mod.setRawEnviron(raw_env);
     const text = try command_specs.renderTopLevelHelpWithStyle(
         fixed.allocator(),
@@ -6010,8 +6222,6 @@ fn needsEarlyThreadedIo(args: []const [:0]const u8) bool {
             // `fx hook test` starts the hook commands as child processes.
             return effective_args.len >= 2 and std.mem.eql(u8, effective_args[1], "test");
         }
-        // `add` and `update` run git, and starting a program allocates.
-        if (std.mem.eql(u8, command, "mod") or std.mem.eql(u8, command, "mods")) return true;
     }
     return std.mem.eql(u8, command, "slack") or
         std.mem.eql(u8, command, "login") or
@@ -6041,8 +6251,6 @@ test "auth and upgrade commands use early threaded io without full entry config"
     try std.testing.expect(needsEarlyThreadedIo(&.{@as([:0]const u8, "teams")}));
     try std.testing.expect(needsEarlyThreadedIo(&.{@as([:0]const u8, "provider")}));
     try std.testing.expect(needsEarlyThreadedIo(&.{@as([:0]const u8, "usage")}));
-    try std.testing.expect(needsEarlyThreadedIo(&.{ @as([:0]const u8, "mod"), "add", "https://example.com/glm.git" }));
-    try std.testing.expect(needsEarlyThreadedIo(&.{ @as([:0]const u8, "mods"), "update" }));
 }
 
 test "fx hook test uses early threaded io, and the other hook verbs do not" {
@@ -6421,6 +6629,49 @@ test "a ready frame checks input without waiting, but a blocked frame still slee
     try std.testing.expectEqual(@as(i32, 0), App.loopPollTimeoutMs(app, 8));
     requests.observeResizeSignal(1_000, 50);
     try std.testing.expectEqual(loop_timeout.active_ms, App.loopPollTimeoutMs(app, 8));
+}
+
+test "long reply burst: loopPollTimeoutMs does not sleep between pending history catch-up slices" {
+    var fixture: NullSinkApp = undefined;
+    try fixture.init(std.testing.allocator);
+    defer fixture.deinit();
+    defer fixture.app.lifecycle_runtime.deinit();
+    defer loop_wake.disarm();
+    const app = &fixture.app;
+    const requests = &app.shell.render_requests;
+
+    app.shell.transcript_commit_state = .{ .stable = .{
+        .selection = .{
+            .top_row = 1,
+            .bottom_row = 20,
+            .start_line = 20,
+            .partial_skip_rows = 0,
+            .line_count = 40,
+        },
+        .visual_offset = 20,
+        .history_visual_offset = 0,
+        .history_catchup_pending = true,
+        .total_visual_rows = 40,
+        .layout_id = 1,
+        .cursor_row = 20,
+        .cursor_col = 1,
+        .occupied_last_row = 20,
+        .occupied_last_row_blank = false,
+        .normal_buffer_recovery_pending = false,
+        .flow = &.{},
+    } };
+    // Without a pending render request, the loop must not spin.
+    try std.testing.expectEqual(loop_timeout.idle_ms, App.loopPollTimeoutMs(app, 8));
+
+    // With a pending catch-up frame, poll timeout must be 0 ms (check input without sleeping).
+    requests.request(.transcript);
+    try std.testing.expectEqual(@as(i32, 0), App.loopPollTimeoutMs(app, 8));
+
+    // If the terminal would block on owed bytes, fall back to active wait.
+    app.shell.terminal_owed.would_block = true;
+    try std.testing.expectEqual(loop_timeout.active_ms, App.loopPollTimeoutMs(app, 8));
+    app.shell.terminal_owed.would_block = false;
+    try std.testing.expectEqual(@as(i32, 0), App.loopPollTimeoutMs(app, 8));
 }
 
 test "a ready frame skips the wait for the first chunk but batches the rest of a live stream" {
@@ -7629,8 +7880,8 @@ test "app teardown names each step that can wait when it starts" {
         "cache_warmer_close",     "finished_prompts_settle", "background_runtimes_end", "children_close",
         "left_tasks_end",         "session_close",           "transcript_loads_stop",   "persistence_finalize",
         "hook_job_join",          "trace_job_join",          "skills_install_join",     "folder_trust_stop",
-        "mcp_children_terminate", "mods_stop",               "file_index_join",         "hook_runtimes_stop",
-        "credentials_save",       "workspace_stop",
+        "mcp_children_terminate", "file_index_join",         "hook_runtimes_stop",      "credentials_save",
+        "workspace_stop",
     });
 }
 
@@ -8155,6 +8406,62 @@ test "a resize cursor report for row 55 reaches the cursor probe and types nothi
     try probe.begin(.private, std.math.maxInt(i64));
     for ("\x1b[?55;1;1R\x1b[?55;2;1R") |byte| try app.handleThemeMonitorByte(byte);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+}
+
+test "launch cursor fence drains pending CPR before a bracketed paste in the same read" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = nativeClearProbeExitTestApp(alloc, sink);
+    defer app.deinit();
+    app.terminal_input_runtime.terminal_theme_monitor.start();
+    app.terminal_input_runtime.terminal_theme_monitor.noteDa1Sent();
+    app.terminal_input_runtime.terminal_launch_cursor.noteAsked(io_mod.milliTimestamp());
+
+    // First read: single CPR, DA1 fence, and the start of a bracketed paste in one chunk.
+    for ("\x1b[32;1R\x1b[?62;22;52c\x1b[200~userA") |byte| {
+        try App.loopHandleByte(&app, byte);
+    }
+    while (App.loopNextCollectedByte(&app)) |deferred| {
+        try App.loopHandleByte(&app, deferred);
+    }
+
+    // Second read: end of the bracketed paste.
+    for ("userB\x1b[201~") |byte| {
+        try App.loopHandleByte(&app, byte);
+    }
+    try App.loopSettleInputDeliveryEpoch(&app);
+
+    try std.testing.expect(!app.terminal_input_runtime.terminal_launch_cursor.hasPendingCandidate());
+    try std.testing.expectEqualStrings("userAuserB", app.input_runtime.edit_state.input.items);
+}
+
+test "launch cursor fence drains held candidate bytes in wire order before keys after the fence" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = nativeClearProbeExitTestApp(alloc, sink);
+    defer app.deinit();
+    app.terminal_input_runtime.terminal_theme_monitor.start();
+    app.terminal_input_runtime.terminal_theme_monitor.noteDa1Sent();
+    app.terminal_input_runtime.terminal_launch_cursor.noteAsked(io_mod.milliTimestamp());
+
+    // A bare Esc held by `launch_cursor` followed by DA1 fence and `b` (Alt+B word-left, not literal `b`).
+    try app.input_runtime.insertionState().insertSlice(alloc, "hello world");
+    for ("\x1b\x1b[?62;22;52cb") |byte| {
+        try App.loopHandleByte(&app, byte);
+    }
+    while (App.loopNextCollectedByte(&app)) |deferred| {
+        try App.loopHandleByte(&app, deferred);
+    }
+    try App.loopSettleInputDeliveryEpoch(&app);
+
+    try std.testing.expect(!app.terminal_input_runtime.terminal_launch_cursor.hasPendingCandidate());
+    // Esc arrived before `b`, so `Esc b` moved back one word instead of inserting `b` at the end.
+    try std.testing.expectEqualStrings("hello world", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, "hello ".len), app.input_runtime.edit_state.cursor);
 }
 
 test "active native turn cancels before resize-deferred session handoff" {
@@ -8893,13 +9200,6 @@ test {
     _ = @import("core/auth/command_token.zig");
     _ = @import("core/auth/command_helper.zig");
     _ = @import("core/auth/command_auth.zig");
-    _ = @import("core/mods/manifest.zig");
-    _ = @import("core/mods/mod_pins.zig");
-    _ = @import("core/mods/pins.zig");
-    _ = @import("core/mods/source.zig");
-    _ = @import("core/mods/mods.zig");
-    _ = @import("core/mods/verbs.zig");
-    _ = @import("core/app/app_mods_runtime.zig");
     _ = @import("core/app/provider_picker_runtime.zig");
     _ = @import("core/workspace/context_contract.zig");
     _ = @import("core/workspace/subagent_turn_metrics.zig");
@@ -12684,6 +12984,158 @@ test "the shown tail stays until the committed text replaces it in the same tick
     );
 }
 
+fn runStreamingProseFlashCheck(use_atomic_text_and_tail: bool) !void {
+    const alloc = std.testing.allocator;
+    const gpa = std.heap.c_allocator;
+    const io = std.testing.io;
+    const assistant_stream = @import("core/agent/runtime/assistant_stream.zig");
+    const vt_emulator = @import("core/terminal/engine.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var written_file = try tmp.dir.createFile(io, "stream-tail-flash.out", .{ .read = true });
+    defer written_file.close(io);
+
+    const cols: u16 = 48;
+    const rows: u16 = 16;
+    const content_bottom: u16 = 11;
+    var app = App{
+        .alloc = alloc,
+        .shell = .{
+            .stdout_file = written_file,
+            .layout = .{
+                .cols = cols,
+                .rows = rows,
+                .content_bottom = content_bottom,
+                .divider_top_row = 12,
+                .input_row = 13,
+                .divider_bottom_row = 14,
+                .hint_row = 15,
+            },
+        },
+    };
+    defer app.deinit();
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    try app.shell.initViewport(&app.metrics, 1);
+    app.shell.render_requests.request(.first_frame);
+    try app.flushRequestedFrame();
+
+    var vt = try vt_emulator.Grid.init(alloc, cols, rows);
+    defer vt.deinit();
+    var read_offset: u64 = 0;
+
+    const feedNewBytes = struct {
+        fn run(a: std.mem.Allocator, file: std.Io.File, offset: *u64, grid: *vt_emulator.Grid) !void {
+            const total = try file.length(io_mod.getIo());
+            if (total <= offset.*) return;
+            const want: usize = @intCast(total - offset.*);
+            const buf = try a.alloc(u8, want);
+            defer a.free(buf);
+            const n = try file.readPositionalAll(io_mod.getIo(), buf, offset.*);
+            try grid.feed(buf[0..n]);
+            offset.* += n;
+        }
+    }.run;
+    try feedNewBytes(alloc, written_file, &read_offset, &vt);
+
+    const deps = app_callbacks.Bindings(App).agentRuntimeDeps(&app, &app.main_agent);
+    var sink = app_callbacks.Bindings(App).semanticPresentationSink(&app.main_agent);
+    if (!use_atomic_text_and_tail) sink.text_and_tail = null;
+    var stream_ctx = assistant_stream.StreamChunkContext{
+        .hooks = &deps,
+        .semantic_presentation = sink,
+        .turn_id = 1,
+        .alloc = alloc,
+    };
+    defer stream_ctx.deinit();
+
+    var prose: std.ArrayList(u8) = .empty;
+    defer prose.deinit(alloc);
+    for (1..36) |i| {
+        const line = try alloc.print(
+            "[S{d:0>3}] Tall scrollback line number {d:0>3} with enough words to fill a typical line.\n",
+            .{ i, i },
+        );
+        defer alloc.free(line);
+        try prose.appendSlice(alloc, line);
+    }
+
+    var prev_transcript_non_blank: [content_bottom]bool = @splat(false);
+    var row_buf: std.ArrayList(u8) = .empty;
+    defer row_buf.deinit(alloc);
+
+    var pos: usize = 0;
+    const chunk_len: usize = 28;
+    while (pos < prose.items.len) {
+        const end = @min(pos + chunk_len, prose.items.len);
+        assistant_stream.onStreamContentChunk(&stream_ctx, prose.items[pos..end]);
+        pos = end;
+
+        // Drain ONE queued worker event per frame to simulate the cross-thread
+        // race or drain-budget split between committed text and its replacement tail.
+        var taken = app.main_agent.worker.takeEventBatch();
+        defer {
+            for (taken.events.items[taken.start..]) |event| worker_runtime.freeWorkerEvent(gpa, event);
+            taken.events.deinit(gpa);
+        }
+        while (taken.start < taken.events.items.len) {
+            const event = taken.events.items[taken.start];
+            taken.start += 1;
+            try app.main_agent.worker.pushOwnedEvent(gpa, event);
+            try App.tickAgentInContext({}, &app, &app.main_agent);
+            try app.flushRequestedFrame();
+            try feedNewBytes(alloc, written_file, &read_offset, &vt);
+
+            var composer_row: u16 = content_bottom + 1;
+            var cr: u16 = 1;
+            while (cr <= rows) : (cr += 1) {
+                row_buf.clearRetainingCapacity();
+                try vt.rowTextTrimmed(cr, &row_buf);
+                if (std.mem.startsWith(u8, row_buf.items, "┃")) {
+                    composer_row = cr;
+                    break;
+                }
+            }
+            const transcript_bottom: u16 = @min(content_bottom, composer_row -| 2);
+
+            var r: u16 = 1;
+            while (r <= content_bottom) : (r += 1) {
+                row_buf.clearRetainingCapacity();
+                try vt.rowTextTrimmed(r, &row_buf);
+                const non_blank = row_buf.items.len > 0;
+                // A previously drawn transcript row must never turn blank while prose streams.
+                if (prev_transcript_non_blank[r - 1] and !non_blank) {
+                    return error.TestStreamTailRowVanished;
+                }
+                prev_transcript_non_blank[r - 1] = r <= transcript_bottom and non_blank;
+            }
+        }
+    }
+
+    try assistant_stream.flushAssistantStream(&stream_ctx);
+    try assistant_stream.finishAssistantTail(&stream_ctx);
+    try App.tickAgentInContext({}, &app, &app.main_agent);
+    try app.flushRequestedFrame();
+    try feedNewBytes(alloc, written_file, &read_offset, &vt);
+
+    var saw_final = false;
+    var r: u16 = 1;
+    while (r <= content_bottom) : (r += 1) {
+        row_buf.clearRetainingCapacity();
+        try vt.rowTextTrimmed(r, &row_buf);
+        if (std.mem.find(u8, row_buf.items, "[S035]") != null) saw_final = true;
+    }
+    try std.testing.expect(saw_final);
+}
+
+test "streaming prose commit never blanks previously drawn tail rows between frames" {
+    try runStreamingProseFlashCheck(true);
+    // Negative control: splitting commit text and replacement tail into two
+    // events blanks previously drawn tail rows when a frame renders in between.
+    try std.testing.expectError(error.TestStreamTailRowVanished, runStreamingProseFlashCheck(false));
+}
+
 test "active approval prompt flushes pending reply text before draining queued tool_lifecycle in one tick" {
     const alloc = std.testing.allocator;
     const gpa = std.heap.c_allocator;
@@ -15700,6 +16152,243 @@ test "a secret key field over main's draft never reaches the draft file, at a ti
     try std.testing.expect(!app.auth.picker_active);
 }
 
+test "poll timeout stays idle while a secret entry holds the composer over an unsaved draft, and saves once it closes" {
+    const alloc = std.testing.allocator;
+    const draft_saver = @import("core/session/draft_saver.zig");
+    const login_flow = @import("core/auth/login_flow.zig");
+    const oauth = @import("core/auth/oauth.zig");
+    const DummySignIn = struct {
+        fn poll(
+            _: ?*anyopaque,
+            _: Allocator,
+            _: oauth_transport.Provider,
+            _: oauth.Metadata,
+            _: []const u8,
+            _: []const u8,
+            _: *std.atomic.Value(bool),
+            _: std.Io.Clock.Timestamp,
+        ) !oauth.PollResult {
+            return .pending;
+        }
+        fn submit(_: ?*anyopaque, _: Allocator, _: []const u8) !void {}
+        fn prepared(a: Allocator) !login_flow.PreparedLogin {
+            const issuer = try a.dupe(u8, "https://issuer.test");
+            errdefer a.free(issuer);
+            const auth_endpoint = try a.dupe(u8, "https://issuer.test/authorize");
+            errdefer a.free(auth_endpoint);
+            const token_endpoint = try a.dupe(u8, "https://issuer.test/token");
+            errdefer a.free(token_endpoint);
+            const device_code = try a.dupe(u8, "device-code");
+            errdefer a.free(device_code);
+            const user_code = try a.dupe(u8, "");
+            errdefer a.free(user_code);
+            const verification_uri = try a.dupe(u8, "https://issuer.test/authorize");
+            errdefer a.free(verification_uri);
+            const client_id = try a.dupe(u8, "client-id");
+            errdefer a.free(client_id);
+            return .{
+                .metadata = .{
+                    .issuer = issuer,
+                    .device_authorization_endpoint = auth_endpoint,
+                    .token_endpoint = token_endpoint,
+                },
+                .device = .{
+                    .device_code = device_code,
+                    .user_code = user_code,
+                    .verification_uri = verification_uri,
+                    .expires_in = 300,
+                    .interval = 1,
+                },
+                .client_id = client_id,
+            };
+        }
+    };
+    var lab: DraftTestLab = undefined;
+    try lab.init(alloc);
+    defer lab.deinit(alloc);
+    var app = closingAppForTest(alloc, lab.sink);
+    defer deinitClosingApp(&app);
+    defer app.main_agent.pending_images.deinit(alloc);
+    defer app.clearPendingImages(&app.main_agent);
+    defer app.auth.deinit(alloc);
+    defer app.auth.closePicker(alloc);
+    defer loop_wake.disarm();
+    try lab.start(&app, "main draft");
+    defer lab.stop(&app);
+    draftTicksUntilIdle(&app);
+    const saver = &app.main_agent.session_persistence.draft;
+
+    // 1. Inline Google API key prompt (key_field_open = true) opened within
+    // quiet_ms of typing: loop must sleep at idle_ms instead of polling 0 ms.
+    try app.input_runtime.edit_state.setText(alloc, "main draft v2");
+    draftTick(&app);
+    const payer = try addTestChildAgent(&app, "payer-id");
+    const handlers = app_callbacks.Bindings(App).workerEventHandlers(&payer.agent);
+    try handlers.open_google_api_key_picker(handlers.ctx);
+    app.shell.render_requests.clearReason(.footer);
+    saver.changed_ms -= draft_saver.quiet_ms;
+    draftTick(&app);
+    try std.testing.expectEqual(loop_timeout.idle_ms, App.loopPollTimeoutMs(&app, loop_timeout.active_ms));
+
+    // Closing the key field restores the draft and lets the overdue save land.
+    try sendTerminalBytes(&app, "\x1b[27u");
+    try App.AuthAppRuntime.collectApiKeySaveFacts(&app, &app.main_agent);
+    try std.testing.expect(!app.auth.picker_active);
+    draftTicksUntilIdle(&app);
+    app.shell.render_requests.clearReason(.footer);
+    try lab.expectDraft(&app, "main draft v2");
+    try std.testing.expectEqual(loop_timeout.idle_ms, App.loopPollTimeoutMs(&app, loop_timeout.active_ms));
+
+    // 2. Direct inline key field (as from `/provider vercel api-key`),
+    // staged `/login` API key entry, and sign-in code entry must all sleep.
+    try app.input_runtime.edit_state.setText(alloc, "/provider vercel api-key ");
+    draftTick(&app);
+    saver.changed_ms -= draft_saver.quiet_ms;
+
+    app.input_runtime.picker.key_field_open = true;
+    draftTick(&app);
+    app.shell.render_requests.clearReason(.footer);
+    try std.testing.expectEqual(loop_timeout.idle_ms, App.loopPollTimeoutMs(&app, loop_timeout.active_ms));
+    app.input_runtime.picker.key_field_open = false;
+
+    app.auth.picker_active = true;
+    app.auth.picker_stage = .api_key;
+    draftTick(&app);
+    app.shell.render_requests.clearReason(.footer);
+    try std.testing.expectEqual(loop_timeout.idle_ms, App.loopPollTimeoutMs(&app, loop_timeout.active_ms));
+    app.auth.picker_active = false;
+    app.auth.picker_stage = .provider;
+
+    try std.testing.expect(try app.auth.sign_in_flow.startPrepared(alloc, try DummySignIn.prepared(alloc), .{
+        .poll = .{ .poll_device_token = DummySignIn.poll },
+        .submit_manual_code = DummySignIn.submit,
+    }));
+    app.auth.picker_active = true;
+    app.auth.picker_stage = .sign_in;
+    try std.testing.expect(app.auth.toggleSignInCodeEntry());
+    try std.testing.expect(app.auth.signInCodeEntryActive());
+    draftTick(&app);
+    app.shell.render_requests.clearReason(.footer);
+    try std.testing.expectEqual(loop_timeout.idle_ms, App.loopPollTimeoutMs(&app, loop_timeout.active_ms));
+    app.auth.closePicker(alloc);
+}
+
+test "poll timeout stays active while a draft task finishes under a secret entry, then sleeps" {
+    const alloc = std.testing.allocator;
+    const draft_saver = @import("core/session/draft_saver.zig");
+    var lab: DraftTestLab = undefined;
+    try lab.init(alloc);
+    defer lab.deinit(alloc);
+    var app = closingAppForTest(alloc, lab.sink);
+    defer deinitClosingApp(&app);
+    defer loop_wake.disarm();
+    try lab.start(&app, "main draft");
+    defer lab.stop(&app);
+    draftTicksUntilIdle(&app);
+    const saver = &app.main_agent.session_persistence.draft;
+
+    try app.input_runtime.edit_state.setText(alloc, "main draft v2");
+    draftTick(&app);
+    saver.changed_ms -= draft_saver.quiet_ms;
+    draftTick(&app);
+    try std.testing.expect(saver.busy());
+
+    app.input_runtime.picker.key_field_open = true;
+    app.shell.render_requests.clearReason(.footer);
+    try std.testing.expectEqual(loop_timeout.active_ms, App.loopPollTimeoutMs(&app, loop_timeout.active_ms));
+
+    draftTicksUntilIdle(&app);
+    app.shell.render_requests.clearReason(.footer);
+    try std.testing.expect(!saver.busy());
+    try std.testing.expectEqual(loop_timeout.idle_ms, App.loopPollTimeoutMs(&app, loop_timeout.active_ms));
+    app.input_runtime.picker.key_field_open = false;
+}
+
+test "poll timeout stays idle when no writable session or draft move can save an overdue draft" {
+    const alloc = std.testing.allocator;
+    const draft_saver = @import("core/session/draft_saver.zig");
+    const testing_allocator = @import("core/shared/testing_allocator.zig");
+    var once: testing_allocator.OneShotFailure = .{ .child = alloc, .fail_index = std.math.maxInt(usize) };
+    var lab: DraftTestLab = undefined;
+    try lab.init(alloc);
+    defer lab.deinit(alloc);
+    var app = closingAppForTest(once.allocator(), lab.sink);
+    defer deinitClosingApp(&app);
+    defer loop_wake.disarm();
+    try lab.start(&app, "main draft");
+    defer lab.stop(&app);
+    draftTicksUntilIdle(&app);
+    const saver = &app.main_agent.session_persistence.draft;
+
+    try app.input_runtime.edit_state.setText(app.alloc, "overdue draft");
+    draftTick(&app);
+    saver.changed_ms -= draft_saver.quiet_ms;
+
+    // Without a writable v2 session (such as a read-only resume), collectDraft
+    // cannot save, so the loop must sleep.
+    const saved_v2 = app.main_agent.session_persistence.v2;
+    {
+        app.main_agent.session_persistence.v2 = null;
+        defer app.main_agent.session_persistence.v2 = saved_v2;
+        draftTick(&app);
+        app.shell.render_requests.clearReason(.footer);
+        try std.testing.expectEqual(loop_timeout.idle_ms, App.loopPollTimeoutMs(&app, loop_timeout.active_ms));
+    }
+
+    // When moving to a new session fails, bindsAnother stays true for the new
+    // key and the old binding's overdue write must not spin the loop.
+    const next_v2 = try testExitSession(alloc, &lab.store, lab.home, true);
+    app.main_agent.session_persistence.v2 = next_v2;
+    defer {
+        app.main_agent.session_persistence.v2 = saved_v2;
+        next_v2.close();
+    }
+    once.fail_index = once.index;
+    draftTick(&app);
+    try std.testing.expect(once.induced);
+    try std.testing.expect(saver.bindsAnother(next_v2.draftKey()));
+    app.shell.render_requests.clearReason(.footer);
+    try std.testing.expectEqual(loop_timeout.idle_ms, App.loopPollTimeoutMs(&app, loop_timeout.active_ms));
+}
+
+test "poll timeout stays idle when reading an overdue draft fails, and saves after the next edit" {
+    const testing_allocator = @import("core/shared/testing_allocator.zig");
+    const draft_saver = @import("core/session/draft_saver.zig");
+    var once: testing_allocator.OneShotFailure = .{ .child = std.testing.allocator, .fail_index = std.math.maxInt(usize) };
+    const alloc = once.allocator();
+    var lab: DraftTestLab = undefined;
+    try lab.init(std.testing.allocator);
+    defer lab.deinit(std.testing.allocator);
+    var app = closingAppForTest(alloc, lab.sink);
+    defer deinitClosingApp(&app);
+    defer loop_wake.disarm();
+    try lab.start(&app, "main draft");
+    defer lab.stop(&app);
+    draftTicksUntilIdle(&app);
+    const saver = &app.main_agent.session_persistence.draft;
+
+    try app.input_runtime.edit_state.setText(alloc, "draft that fails read");
+    draftTick(&app);
+    saver.changed_ms -= draft_saver.quiet_ms;
+
+    // Fail `own_draft.read` when saveDue is true.
+    once.fail_index = once.index;
+    draftTick(&app);
+    try std.testing.expect(once.induced);
+    try std.testing.expect(!saver.busy());
+    app.shell.render_requests.clearReason(.footer);
+    try std.testing.expectEqual(loop_timeout.idle_ms, App.loopPollTimeoutMs(&app, loop_timeout.active_ms));
+
+    // A later edit notes the new text and saves normally.
+    try app.input_runtime.edit_state.setText(alloc, "draft after retry");
+    draftTick(&app);
+    saver.changed_ms -= draft_saver.quiet_ms;
+    draftTicksUntilIdle(&app);
+    try lab.expectDraft(&app, "draft after retry");
+    app.shell.render_requests.clearReason(.footer);
+    try std.testing.expectEqual(loop_timeout.idle_ms, App.loopPollTimeoutMs(&app, loop_timeout.active_ms));
+}
+
 test "a menu that sets main's draft aside in the input runtime leaves the saved draft on disk" {
     const alloc = std.testing.allocator;
     var lab: DraftTestLab = undefined;
@@ -17830,6 +18519,89 @@ test "a saved-session rule prompt forgets what the screen showed and waits for i
         try std.testing.expectEqual(ApprovalScreenState{}, app.approval_screen);
         try std.testing.expect(app.shell.render_requests.hasReason(.modal));
         try std.testing.expect(!app.shell.render_requests.settledForApproval());
+    }
+}
+
+test "remembering an allow that a saved deny overrides refuses and names the deny to revoke" {
+    const alloc = std.testing.allocator;
+    const session_permission_state = @import("core/permissions/session_permission_state.zig");
+    const child_state = @import("core/subagent/child_state.zig");
+    var tp: child_state.TestParent = undefined;
+    try tp.init(alloc);
+    defer tp.deinit();
+    const arguments = "{\"action\":\"run\",\"command\":\"echo rule-fixture\",\"profile\":\"user\"}";
+    // The same command in a terminal: a deny remembered for the normal run refuses it too.
+    const terminal_arguments = "{\"action\":\"run\",\"command\":\"echo rule-fixture\",\"profile\":\"user\",\"tty\":true}";
+    const Case = enum { deny_in_every_shell, terminal_allow_under_deny, deny_under_the_same_key, deny_over_an_allow };
+    for ([_]Case{ .deny_in_every_shell, .terminal_allow_under_deny, .deny_under_the_same_key, .deny_over_an_allow }) |case| {
+        var fixture: EndsFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const app = &fixture.app;
+        const agent = agents.screenAgentOf(app);
+        agent.session_persistence.v2 = tp.parent;
+        defer agent.session_persistence.v2 = null;
+        defer agent.session.deinit(alloc);
+        defer agent.approval_prompt.deinit(alloc);
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const prepared = app.preparePermissionStateAction(agent, arena_state.allocator(), .{
+            .id = "remember-fixture",
+            .name = "shell",
+            .arguments_json = arguments,
+        }) catch |err| switch (err) {
+            error.MissingLoginShell, error.UnsupportedShell => return error.SkipZigTest,
+            else => return err,
+        };
+        try std.testing.expect(!prepared.keyFor(.deny).eql(prepared.keyFor(.allow)));
+        _ = try agent.session.applyPermissionEvent(alloc, .{ .set = .{
+            .key = switch (case) {
+                .deny_in_every_shell, .terminal_allow_under_deny => prepared.keyFor(.deny),
+                .deny_under_the_same_key, .deny_over_an_allow => prepared.keyFor(.allow),
+            },
+            .display_identity = "echo rule-fixture",
+            .decision = if (case == .deny_over_an_allow) .allow else .deny,
+            .expected_generation = null,
+        } });
+        var before = try agent.session.snapshotPermissionState(alloc);
+        defer before.deinit(alloc);
+        const saved_id = before.rules.items[0].id.value;
+        const notices_before = app.shell.notebook.entries.items.len;
+
+        try app.handleCommand(switch (case) {
+            .deny_over_an_allow => "/permissions remember deny shell " ++ arguments,
+            .terminal_allow_under_deny => "/permissions remember allow shell " ++ terminal_arguments,
+            .deny_in_every_shell, .deny_under_the_same_key => "/permissions remember allow shell " ++ arguments,
+        });
+
+        switch (case) {
+            // The deny refuses the command in every shell, so an allow for one shell would never apply, and
+            // would apply with no new question once the deny is revoked: fx saves nothing and says which rule to revoke.
+            .deny_in_every_shell, .terminal_allow_under_deny => {
+                try std.testing.expect(!agent.approval_prompt.isActive());
+                var after = try agent.session.snapshotPermissionState(alloc);
+                defer after.deinit(alloc);
+                try std.testing.expectEqual(@as(usize, 1), after.rules.items.len);
+                try std.testing.expectEqual(session_permission_state.Decision.deny, after.rules.items[0].decision);
+                try std.testing.expect(app.shell.notebook.entries.items.len > notices_before);
+                const entry = app.shell.notebook.entries.items[app.shell.notebook.entries.items.len - 1];
+                try std.testing.expect(entry == .semantic_notice);
+                const notice = entry.semantic_notice;
+                try std.testing.expectEqualStrings("permissions", notice.topic);
+                try std.testing.expectEqual(types.NoticeTone.warning, notice.tone);
+                var rule_buf: [64]u8 = undefined;
+                const rule_text = try std.mem.print(&rule_buf, "rule {d} ", .{saved_id});
+                try std.testing.expect(std.mem.find(u8, notice.body, rule_text) != null);
+                var revoke_buf: [64]u8 = undefined;
+                const revoke_text = try std.mem.print(&revoke_buf, "/permissions revoke {d}", .{saved_id});
+                try std.testing.expect(std.mem.find(u8, notice.body, revoke_text) != null);
+            },
+            // A rule under the same key is replaced, and a deny wins over an allow, so each still asks to confirm.
+            .deny_under_the_same_key, .deny_over_an_allow => {
+                try std.testing.expect(agent.approval_prompt.isActive());
+                try std.testing.expect(agent.approval_prompt.request.?.confirmation_only);
+            },
+        }
     }
 }
 
@@ -25674,6 +26446,11 @@ fn expectGiveBackKeepsSkillHighlight(menu: DraftAsideMenu, exit: DraftAsideExit)
     defer sink.close(io_mod.getIo());
     var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.deinit();
+    // A catalog fetched just now for this access, so opening a model picker
+    // starts no live fetch: a unit test has no network (R7.3).
+    app.model_cache.state = .ready;
+    app.model_cache.requested_access = model_catalog.AccessMetadata.init(app.auth.modelCatalogAccess());
+    app.model_cache.last_attempt_ms = model_catalog.clockMs();
     const child = try addTestChildAgent(&app, "child-id");
     child.name = try alloc.dupe(u8, "child");
     app.skills.items = @constCast(&sk_skills);
@@ -25684,6 +26461,8 @@ fn expectGiveBackKeepsSkillHighlight(menu: DraftAsideMenu, exit: DraftAsideExit)
     try sendTerminalBytes(&app, "use $sk\x1b[B\x1b[B");
     try expectTextNamed(label, "moved to", "sk-gamma", shownSkillHighlight(&app));
     try openDraftAsideMenu(&app, child, menu, label);
+    try std.testing.expect(!app.model_cache.fetch_in_flight);
+    try std.testing.expect(app.model_cache.fetch == null);
     try closeDraftAsideMenu(&app, exit);
     try expectTextNamed(label, "composer", "use $sk", app.input_runtime.edit_state.input.items);
     try expectTextNamed(label, "given back", "sk-gamma", shownSkillHighlight(&app));
@@ -25700,6 +26479,11 @@ test "every menu that sets a $ draft aside gives it back with the $ list the typ
             defer sink.close(io_mod.getIo());
             var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
             defer app.deinit();
+            // A catalog fetched just now for this access, so Ctrl+P and model
+            // pickers start no live fetch whose open job outlives `App` (R7.3).
+            app.model_cache.state = .ready;
+            app.model_cache.requested_access = model_catalog.AccessMetadata.init(app.auth.modelCatalogAccess());
+            app.model_cache.last_attempt_ms = model_catalog.clockMs();
             const child = try addTestChildAgent(&app, "child-id");
             child.name = try alloc.dupe(u8, "child");
             app.skills.items = @constCast(&demo_skills);
@@ -25715,6 +26499,8 @@ test "every menu that sets a $ draft aside gives it back with the $ list the typ
             }
 
             try openDraftAsideMenu(&app, child, case.menu, label);
+            try std.testing.expect(!app.model_cache.fetch_in_flight);
+            try std.testing.expect(app.model_cache.fetch == null);
             try closeDraftAsideMenu(&app, case.exit);
 
             const want_composer = try alloc.print("{s}: composer \"use $de\", draft set aside false", .{label});
