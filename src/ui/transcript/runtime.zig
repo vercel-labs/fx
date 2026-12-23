@@ -6713,6 +6713,86 @@ const proof_feed_bytes_with_input: usize = 16 * 1024;
 /// The smallest per-frame history budget `FX_TEST_HISTORY_SLICE_BYTES` may set.
 const min_test_history_bytes_per_frame: usize = 256;
 const history_slice_bytes_env = "FX_TEST_HISTORY_SLICE_BYTES";
+const history_fill_release_env = "FX_TEST_HISTORY_FILL_RELEASE";
+const history_fill_isolated_gateway_env = "FX_TEST_GATEWAY_CHAT_URL";
+const history_fill_max_hold_ms: i64 = 60_000;
+
+/// Non-blocking test-only gate for history catch-up slices
+/// (`FX_TEST_HISTORY_FILL_RELEASE`). When both `FX_TEST_GATEWAY_CHAT_URL` and
+/// an absolute release path are set, history catch-up pauses cleanly after the
+/// resumed view paints without blocking input, turns, or renders until the
+/// release file appears (or `history_fill_max_hold_ms` elapses), then
+/// permanently disables itself. Normal runs perform zero filesystem I/O.
+const HistoryFillHold = struct {
+    state: State = .uninitialized,
+    deadline_ms: i64 = 0,
+
+    const State = enum { uninitialized, disabled, active };
+
+    fn init(self: *HistoryFillHold) void {
+        if (comptime @import("builtin").target.os.tag == .wasi or @import("builtin").is_test) {
+            self.state = .disabled;
+            return;
+        }
+        if (self.state != .uninitialized) return;
+        _ = self.isHeldWith(
+            io_mod.getenvAbsolutePath(history_fill_release_env),
+            hasIsolatedTestGateway(),
+            io_mod.milliTimestamp(),
+            releasePathExists,
+        );
+    }
+
+    fn isActive(self: *const HistoryFillHold) bool {
+        return self.state == .active;
+    }
+
+    fn pollReleased(self: *HistoryFillHold) bool {
+        if (self.state != .active) return false;
+        return !self.isHeldWith(
+            io_mod.getenvAbsolutePath(history_fill_release_env),
+            hasIsolatedTestGateway(),
+            io_mod.milliTimestamp(),
+            releasePathExists,
+        );
+    }
+
+    fn isHeldWith(
+        self: *HistoryFillHold,
+        release_path: ?[]const u8,
+        has_test_gateway: bool,
+        now_ms: i64,
+        existsFn: *const fn ([]const u8) bool,
+    ) bool {
+        if (self.state == .disabled) return false;
+        const path = if (has_test_gateway) release_path orelse {
+            self.state = .disabled;
+            return false;
+        } else {
+            self.state = .disabled;
+            return false;
+        };
+        if (self.state == .uninitialized) {
+            self.state = .active;
+            self.deadline_ms = now_ms + history_fill_max_hold_ms;
+        }
+        if (now_ms >= self.deadline_ms or existsFn(path)) {
+            self.state = .disabled;
+            return false;
+        }
+        return true;
+    }
+
+    fn hasIsolatedTestGateway() bool {
+        const url = io_mod.getenv(history_fill_isolated_gateway_env) orelse return false;
+        return url.len > 0;
+    }
+
+    fn releasePathExists(path: []const u8) bool {
+        std.Io.Dir.accessAbsolute(io_mod.getIo(), path, .{}) catch return false;
+        return true;
+    }
+};
 
 /// Returns `history_bytes_per_frame`, or `value` parsed as base-10 bytes
 /// and clamped to `[min_test_history_bytes_per_frame, history_bytes_per_frame]`.
@@ -7086,6 +7166,7 @@ const transcript_slot_fields = [_][:0]const u8{
     "transcript_band_dirty",
     "has_painted_transcript",
     "flow_unwritten",
+    "resume_committed_history",
     "last_visible_transcript_top_row",
     "last_visible_transcript_start_line",
     "last_visible_transcript_partial_skip_rows",
@@ -7175,6 +7256,7 @@ const transcript_screen_fields = [_][:0]const u8{
     "saved_calls_root",
     "painting",
     "history_slice_bytes",
+    "history_fill_hold",
     "inline_burst_defer_bytes",
     "footer_viewport",
     "extra_input_rows",
@@ -7263,6 +7345,17 @@ pub const StagedAssistantTail = struct {
         if (self.prefix_delta.len > 0) self.alloc.free(self.prefix_delta);
         assistant_presentation.freeEventSlice(self.alloc, self.events);
     }
+};
+
+pub const SuspendPrimaryCleanup = union(enum) {
+    keep_committed,
+    erase_from_row: u16,
+};
+
+const ResumeCommittedHistory = struct {
+    visual_offset: u32,
+    source_cols: u16,
+    visible_non_space_bytes: usize,
 };
 
 pub const TranscriptRuntime = struct {
@@ -7517,11 +7610,16 @@ pub const TranscriptRuntime = struct {
     /// (`tests/tla/flow_ledger/FlowLedger.tla` Init: `ledger = 0`;
     /// SessionSwitch).
     flow_unwritten: bool = false,
+    /// Scrollback prefix already written to the terminal before a job-control
+    /// suspend (`Ctrl+Z`), so `fg` does not re-write those rows when reanchoring
+    /// without `ESC[3J]` (`RULES.md` R1.8).
+    resume_committed_history: ?ResumeCommittedHistory = null,
     /// The most history bytes one frame writes while rows are owed. Null uses
     /// `FX_TEST_HISTORY_SLICE_BYTES` (resolved once on viewport init) or
     /// `history_bytes_per_frame`. Tests may assign it directly so a short
     /// history takes many slices.
     history_slice_bytes: ?usize = null,
+    history_fill_hold: HistoryFillHold = .{},
     inline_burst_defer_bytes: usize = default_inline_burst_defer_bytes,
     footer_viewport: footer_viewport_runtime.FooterViewport = .{},
     extra_input_rows: u16 = 0,
@@ -8643,6 +8741,7 @@ pub const TranscriptRuntime = struct {
     }
 
     pub fn clearTranscript(self: *TranscriptRuntime, alloc: Allocator) void {
+        self.resume_committed_history = null;
         if (self.pending_session_scrollback_handoff) |pending| {
             debug_trace.logf("scroll", "session_scrollback_handoff_discard remaining_rows={d} reason=transcript_clear", .{pending.remaining_rows});
             self.pending_session_scrollback_handoff = null;
@@ -11008,7 +11107,16 @@ pub const TranscriptRuntime = struct {
     /// An answer attempt starts. Earlier text has shown, so entries from
     /// `next_entry_id` on belong to this attempt.
     pub fn markAssistantAttemptStart(self: *TranscriptRuntime) void {
+        transcript_store.sealTrailingAssistantTurn(self);
         self.notebook.assistant_attempt_first_entry_id = self.notebook.next_entry_id;
+    }
+
+    pub fn appendAssistantRestartNotice(
+        self: *TranscriptRuntime,
+        alloc: Allocator,
+        text: []const u8,
+    ) !u32 {
+        return transcript_store.appendAssistantRestartNotice(self, alloc, text);
     }
 
     /// The text just shown is a line fx wrote between steps. Marks the text
@@ -11842,6 +11950,7 @@ pub const TranscriptRuntime = struct {
         if (self.history_slice_bytes == null) {
             self.history_slice_bytes = historySliceBytesFromValue(io_mod.getenv(history_slice_bytes_env));
         }
+        self.history_fill_hold.init();
         // A viewport that starts on this terminal has written none of the flow.
         self.flow_unwritten = true;
         return transcript_viewport_runtime.initViewportWithReservedRows(self, metrics, requested_start_row, min_body_rows);
@@ -12052,6 +12161,88 @@ pub const TranscriptRuntime = struct {
         self.has_committed_frame = true;
     }
 
+    /// Records the scrollback and committed on-screen prefix already written to
+    /// the terminal before a job-control suspend (`Ctrl+Z`) so `fg` resumes from
+    /// that point without duplicating rows already on the terminal (`RULES.md` R1.8).
+    /// Returns which primary-screen rows are uncommitted (provisional tail or
+    /// out-of-order mid-drain preview) and should be erased before `SIGTSTP`,
+    /// leaving every final committed row readable while suspended.
+    pub fn captureResumeCommittedHistory(self: *TranscriptRuntime) SuspendPrimaryCleanup {
+        if (self.owedOutputHandle() != null) return .keep_committed;
+        if (self.resume_committed_history != null) return .keep_committed;
+        switch (self.transcript_commit_state) {
+            .stable => |anchor| {
+                const cols = self.committed_frame_layout.terminal_cols;
+                if (anchor.history_visual_offset == 0 or cols == 0) return .keep_committed;
+                // Mid-paced-drain with an un-drained gap behind the live tail:
+                // the visible screen holds an out-of-order tail preview ahead of
+                // `history_visual_offset`. Erase that preview so the shell does
+                // not push it into scrollback out of order.
+                if (anchor.history_catchup_pending and anchor.history_visual_offset < anchor.visual_offset) {
+                    const h = anchor.history_visual_offset;
+                    const prefix_end = transcript_painter.flowOffsetForVisualOffsetInBytes(anchor.flow, cols, h);
+                    self.resume_committed_history = .{
+                        .visual_offset = h,
+                        .source_cols = cols,
+                        .visible_non_space_bytes = transcript_painter.countVisibleNonSpaceBytes(anchor.flow[0..prefix_end]),
+                    };
+                    return .{ .erase_from_row = @max(self.owned_top_row, 1) };
+                }
+                // Contiguous committed rows on screen (`H == V`): keep every
+                // committed/final row readable on screen during suspend and
+                // include them in the resume floor; erase only provisional live
+                // tail rows (if any) plus the footer/composer.
+                var prefix = flowPrefixBeforeTail(anchor.flow, anchor.retention_identity.lines);
+                if (self.notebook.replaceable_last_line and self.notebook.replaceable_start < prefix.len) {
+                    prefix = prefix[0..self.notebook.replaceable_start];
+                }
+                const committed_rows = @min(
+                    anchor.total_visual_rows,
+                    @max(anchor.history_visual_offset, transcript_painter.visualRowsInBytes(prefix, cols)),
+                );
+                self.resume_committed_history = .{
+                    .visual_offset = committed_rows,
+                    .source_cols = cols,
+                    .visible_non_space_bytes = transcript_painter.countVisibleNonSpaceBytes(prefix),
+                };
+                if (committed_rows >= anchor.total_visual_rows) return .keep_committed;
+                const kept_screen_rows: u16 = @intCast(@min(committed_rows -| anchor.visual_offset, self.layout.rows));
+                const top = @max(self.owned_top_row, 1);
+                return .{ .erase_from_row = @min(self.layout.rows, top +| kept_screen_rows) };
+            },
+            .recovering => |receipt| {
+                if (receipt.accepted_history_visual_offset == 0 or receipt.attempt_cols == 0) return .keep_committed;
+                const h = receipt.accepted_history_visual_offset;
+                const prefix_end = transcript_painter.flowOffsetForVisualOffsetInBytes(receipt.flow, receipt.attempt_cols, h);
+                self.resume_committed_history = .{
+                    .visual_offset = h,
+                    .source_cols = receipt.attempt_cols,
+                    .visible_non_space_bytes = transcript_painter.countVisibleNonSpaceBytes(receipt.flow[0..prefix_end]),
+                };
+                return .{ .erase_from_row = @max(self.owned_top_row, 1) };
+            },
+            .invalid => return .keep_committed,
+        }
+    }
+
+    fn resumeCommittedFloor(
+        self: *const TranscriptRuntime,
+        flow_bytes: []const u8,
+        total_visual_rows: u32,
+    ) u32 {
+        if (self.terminal_reset_pending) return 0;
+        const saved = self.resume_committed_history orelse return 0;
+        if (self.layout.cols == saved.source_cols) {
+            return @min(saved.visual_offset, total_visual_rows);
+        }
+        const mapped = transcript_painter.visualOffsetAfterVisibleNonSpaceBytesInFlow(
+            flow_bytes,
+            self.layout.cols,
+            saved.visible_non_space_bytes,
+        );
+        return @min(mapped, total_visual_rows);
+    }
+
     /// Reanchors the inline primary viewport below the shell cursor after a
     /// job-control continue (`fg`), without clearing row 1 or scrollback.
     pub fn reanchorAfterJobControlResume(
@@ -12065,6 +12256,7 @@ pub const TranscriptRuntime = struct {
             "resume state={s} view={d} history={d} terminal={d}x{d} owned_top={d} start_row={d}",
             .{ @tagName(before.state), before.visual_offset, before.history_visual_offset, self.layout.cols, self.layout.rows, self.owned_top_row, requested_start_row },
         );
+        _ = self.captureResumeCommittedHistory();
         self.forgetScreenPaintCut(.terminal_reset);
         self.provisional_launch = null;
         self.terminal_reset_pending = false;
@@ -12116,6 +12308,7 @@ pub const TranscriptRuntime = struct {
             .{ @tagName(before.state), before.visual_offset, before.history_visual_offset, self.layout.cols, self.layout.rows, self.owned_top_row, self.cursor_row, self.cursor_col },
         );
         self.forgetScreenPaintCut(.terminal_reset);
+        self.resume_committed_history = null;
         self.terminal_reset_pending = true;
         try self.anchorViewportForReset(metrics);
     }
@@ -12205,7 +12398,27 @@ pub const TranscriptRuntime = struct {
         footer_surface_opening: bool,
         prepared: *const ?transcript_painter.PreparedTranscriptSurfacePaint,
     ) !render_engine.frame_fixed_point.FramePlan {
-        const plan = try render_engine.frame_fixed_point.solve(Context, ctx, input, prepare_candidate, resolve_candidate);
+        var solve_input = input;
+        if (self.flowStartsUnwritten() and !self.terminal_reset_pending and self.resume_committed_history != null) {
+            const source_bytes: ?[]const u8 = if (comptime @hasField(Context, "source")) blk: {
+                const src = ctx.source;
+                if (comptime @typeInfo(@TypeOf(src)) == .optional) {
+                    break :blk if (src) |s| s.bytes else null;
+                } else {
+                    break :blk src.bytes;
+                }
+            } else null;
+            if (source_bytes) |bytes| {
+                const total_rows: u32 = solve_input.transcript.natural_visual_rows;
+                const floor = self.resumeCommittedFloor(bytes, total_rows);
+                if (floor > 0) {
+                    const unwritten = total_rows -| floor;
+                    solve_input.transcript.natural_visual_rows = @intCast(@min(@max(unwritten, 1), std.math.maxInt(u16)));
+                    solve_input.transcript.rows_above_projection = true;
+                }
+            }
+        }
+        const plan = try render_engine.frame_fixed_point.solve(Context, ctx, solve_input, prepare_candidate, resolve_candidate);
         const selection = if (prepared.*) |*paint| paint.selection else null;
         const source_rows = if (prepared.*) |*paint| paint.sourceTotalVisualRows() else 0;
         if (!self.footerCloseResetDecision(input.footer, plan.layout.footer_area, footer_surface_opening, selection, source_rows)) return plan;
@@ -12392,6 +12605,16 @@ pub const TranscriptRuntime = struct {
             .stable => |anchor| anchor.normal_buffer_recovery_pending,
             .recovering => |receipt| receipt.normal_buffer_recovery_pending,
         };
+    }
+
+    pub fn historyFillHoldActive(self: *const TranscriptRuntime) bool {
+        return self.history_fill_hold.isActive();
+    }
+
+    pub fn pollHistoryFillHoldRelease(self: *TranscriptRuntime) void {
+        if (self.history_fill_hold.pollReleased() and self.historyCatchupPending()) {
+            self.render_requests.request(.transcript);
+        }
     }
 
     pub fn historyCatchupPending(self: *const TranscriptRuntime) bool {
@@ -13478,6 +13701,9 @@ pub const TranscriptRuntime = struct {
             !anchor.normal_buffer_recovery_pending and
             self.full_transcript_open_request != null and
             !self.fullTranscriptActive();
+        const fill_paused_for_test = history_behind_viewport and
+            !anchor.normal_buffer_recovery_pending and
+            self.history_fill_hold.isActive();
         // A frame that shows input fx just read writes none of them either,
         // so a key never waits behind a slice; the next frame goes on with
         // the fill (`tests/tla/flow_ledger/FlowLedger.tla` KeyBeforeSlices).
@@ -13496,7 +13722,7 @@ pub const TranscriptRuntime = struct {
             self.inlineAppendExceedsBurstBudget(prepared, anchor.history_visual_offset, target_offset);
         const tail_commit_replay = anchor.sealed_header_id != null or anchorHasProvisionalBlockTail(anchor);
         const empty_view_replay = self.anchorHasEmptyView(anchor);
-        const owed_slice_end: u32 = if (fill_paused_for_open or fill_yields_to_input or fill_yields_to_live_update)
+        const owed_slice_end: u32 = if (fill_paused_for_open or fill_paused_for_test or fill_yields_to_input or fill_yields_to_live_update)
             anchor.history_visual_offset
         else if (history_behind_viewport or anchor.normal_buffer_recovery_pending or tail_commit_replay or empty_view_replay)
             anchor.history_visual_offset +| historySliceRows(prepared, self.layout.cols, anchor.history_visual_offset, self.history_slice_bytes orelse history_bytes_per_frame)
@@ -14471,9 +14697,25 @@ pub const TranscriptRuntime = struct {
             },
         };
         if (self.flowStartsUnwritten()) {
-            target.history_visual_offset = 0;
-            target.history_catchup_pending = target.visual_offset > 0;
-            target.normal_buffer_recovery_pending = false;
+            const resume_floor = self.resumeCommittedFloor(prepared.bytes, target.total_visual_rows);
+            if (resume_floor > 0) {
+                if (target.visual_offset < resume_floor and !projection_area.isEmpty()) {
+                    try target.stagePreparedProjection(
+                        alloc,
+                        self.layout,
+                        prepared,
+                        projection_area,
+                        resume_floor,
+                    );
+                }
+                target.history_visual_offset = @min(resume_floor, target.visual_offset);
+                target.history_catchup_pending = target.visual_offset > target.history_visual_offset;
+                target.normal_buffer_recovery_pending = false;
+            } else {
+                target.history_visual_offset = 0;
+                target.history_catchup_pending = target.visual_offset > 0;
+                target.normal_buffer_recovery_pending = false;
+            }
         }
         if (scroll_facts.publication_hold != .none) {
             if (target.history_catchup_pending) {
@@ -16334,7 +16576,8 @@ pub const TranscriptRuntime = struct {
         const history_settle_reason: ?[]const u8 = settle: {
             if (self.fullTranscriptActive()) break :settle null;
             const catchup_unpaused = target.history_catchup_pending and
-                self.full_transcript_open_request == null;
+                self.full_transcript_open_request == null and
+                !self.history_fill_hold.isActive();
             if (catchup_unpaused) {
                 // Rows are still owed above the live view: the next frame
                 // writes the next slice. Only a frame that moved history,
@@ -16637,6 +16880,7 @@ pub const TranscriptRuntime = struct {
                 self.flow_unwritten = true;
             } else if (self.flow_unwritten) {
                 self.flow_unwritten = false;
+                self.resume_committed_history = null;
                 if (comptime @import("builtin").is_test) {
                     if (transition.visual_offset > transition.history_visual_offset) self.test_first_commits_owing_rows += 1;
                 }
@@ -17350,6 +17594,25 @@ pub const TranscriptRuntime = struct {
     /// without a frame (`transcript_io.drainOwedBytes`).
     pub fn drainOwedBytes(self: *TranscriptRuntime, metrics: *Metrics) !void {
         try transcript_io.drainOwedBytes(self, metrics);
+    }
+
+    /// Waits for `POLLOUT` and drains owed bytes until `deadline_ms`
+    /// (`transcript_io.drainOwedBytesUntil`).
+    pub fn drainOwedBytesUntil(self: *TranscriptRuntime, metrics: *Metrics, deadline_ms: i64) bool {
+        return transcript_io.drainOwedBytesUntil(self, metrics, deadline_ms);
+    }
+
+    pub fn drainOwedBytesUntilWithClock(
+        self: *TranscriptRuntime,
+        metrics: *Metrics,
+        deadline_ms: i64,
+        now_ms_fn: *const fn () i64,
+    ) bool {
+        return transcript_io.drainOwedBytesUntilWithClock(self, metrics, deadline_ms, now_ms_fn);
+    }
+
+    pub fn totalOwedBytes(self: *const TranscriptRuntime) usize {
+        return transcript_io.totalOwedBytes(self);
     }
 
     pub fn recordCommittedPrimaryCleanupOffset(self: *TranscriptRuntime) void {
@@ -22853,6 +23116,44 @@ test "initViewport resolves FX_TEST_HISTORY_SLICE_BYTES once and preserves expli
     explicit.history_slice_bytes = 1024;
     try explicit.initViewport(&metrics, 1);
     try std.testing.expectEqual(@as(?usize, 1024), explicit.history_slice_bytes);
+}
+
+test "HistoryFillHold requires isolated test gateway, holds until release or deadline, and disables permanently" {
+    const State = struct {
+        var present: bool = false;
+        fn exists(_: []const u8) bool {
+            return present;
+        }
+    };
+    State.present = false;
+
+    // Disabled without isolated test gateway or without release path.
+    var no_gw = HistoryFillHold{};
+    try std.testing.expect(!no_gw.isHeldWith("/tmp/release", false, 1000, State.exists));
+    try std.testing.expect(!no_gw.isActive());
+
+    var no_path = HistoryFillHold{};
+    try std.testing.expect(!no_path.isHeldWith(null, true, 1000, State.exists));
+    try std.testing.expect(!no_path.isActive());
+
+    // Holds while release file is absent, then disables permanently once present.
+    var hold = HistoryFillHold{};
+    try std.testing.expect(hold.isHeldWith("/tmp/release", true, 1000, State.exists));
+    try std.testing.expect(hold.isActive());
+    try std.testing.expect(hold.isHeldWith("/tmp/release", true, 2000, State.exists));
+    State.present = true;
+    try std.testing.expect(!hold.isHeldWith("/tmp/release", true, 2500, State.exists));
+    try std.testing.expect(!hold.isActive());
+    State.present = false;
+    // Once disabled, never re-arms even if the release file disappears.
+    try std.testing.expect(!hold.isHeldWith("/tmp/release", true, 3000, State.exists));
+
+    // Expires at max_hold_ms if release file never arrives.
+    var timed = HistoryFillHold{};
+    try std.testing.expect(timed.isHeldWith("/tmp/release", true, 1000, State.exists));
+    try std.testing.expect(timed.isHeldWith("/tmp/release", true, 1000 + history_fill_max_hold_ms - 1, State.exists));
+    try std.testing.expect(!timed.isHeldWith("/tmp/release", true, 1000 + history_fill_max_hold_ms, State.exists));
+    try std.testing.expect(!timed.isActive());
 }
 
 fn testScreenPaint(alloc: Allocator, first_row: []const u8) ![]u8 {

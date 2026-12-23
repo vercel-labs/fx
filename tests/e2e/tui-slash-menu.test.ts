@@ -9190,7 +9190,8 @@ describe.skipIf(SKIP)("tui: every menu search is the composer text", () => {
     async () => {
       const { fixture, open } = await start();
       await open.sendText("/skills");
-      await open.waitForPane((pane) => pane.includes("long-notes"), 5_000);
+      const opened = await waitForSkillsMenu(open, 3);
+      expect(opened.join("\n")).toContain("long-notes");
       await open.pasteText(longSearch.slice(0, 256));
       await waitForSkillsMenu(open, 1);
       await open.sendLiteralText("zz");
