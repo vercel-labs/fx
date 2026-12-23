@@ -6624,6 +6624,79 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
   );
 
   test(
+    "decision fence clearing mid-CSI before CPR fence clears latches sticky guard so following n and Enter never approve",
+    async () => {
+      for (const prefix of ["\x1b[?", "\x1b[?1;2"]) {
+        const root = createIsolatedRoot("ask");
+        const tracePath = join(root.root, "fence-overlap-csi-trace.log");
+        const gateway = startFakeGateway([
+          outerCommandCall(),
+          outerText("fence overlap csi deny handled"),
+        ]);
+        gateways.push(gateway);
+        const ptyDir = join(root.root, "pty");
+        mkdirSync(ptyDir, { recursive: true });
+        const pty = await PtySession.launch({
+          bin: FX_BIN,
+          cwd: root.workspace,
+          dir: ptyDir,
+          cols: 120,
+          rows: 36,
+          env: definedStringEnv({
+            PATH: process.env.PATH ?? "/usr/bin:/bin",
+            TERM: "xterm-ghostty",
+            TERM_PROGRAM: "ghostty",
+            TERM_PROGRAM_VERSION: "1.3.1",
+            FX_SOUND: "0",
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "input,permission,theme",
+            ...fakeGatewayEnv(root, gateway),
+          }),
+        });
+        try {
+          // 1. Settle launch probes cleanly.
+          expect(await pty.waitForOutput((out) => out.includes("\x1b[6n"), TIMEOUT)).toBe(true);
+          pty.write("\x1b[1;1R\x1b[1;2R\x1b[?62;22c");
+          expect(await pty.waitForOutput((out) => out.includes("\x1b]7501;state=idle:app=fx\x1b\\"), TIMEOUT)).toBe(true);
+
+          // 2. Submit a prompt so the approval opens with both decision fence and CPR fence pending.
+          pty.write("Run the generic approval fixture.\r");
+          expect(await pty.waitForOutput((out) => out.includes(APPROVAL_PROMPT), TIMEOUT)).toBe(true);
+          await waitForInputTrace(tracePath, "decision_fence_started");
+          await waitForInputTrace(tracePath, "cpr_fence_started");
+
+          // 3. Send incomplete private CSI while the decision fence is pending, then
+          //    DECRPM 5522 + DA1 clearing the decision fence, then 'n', then Enter:
+          //    the dropped held CSI must latch the sticky guard so Enter never approves.
+          pty.write(prefix);
+          pty.write("\x1b[?5522;2$y\x1b[?62;22c");
+          await waitForInputTrace(tracePath, "decision_fence_csi_candidate_dropped");
+          await waitForInputTrace(tracePath, "decision_fence_cleared");
+          pty.write("n\r");
+          await waitForInputTrace(tracePath, "reason=dropped_input_before_enter");
+
+          expect(existsSync(join(root.workspace, "generic-preview-accepted.txt"))).toBe(false);
+          expect(pty.output()).toContain("Ignoring terminal data. Press an arrow key to continue.");
+
+          // 4. Trusted arrow navigation clears the guard and denies cleanly.
+          pty.write("\x1b[B\x1b[B\r");
+          expect(
+            await pty.waitForOutput((out) => out.includes("fence overlap csi deny handled"), TIMEOUT),
+          ).toBe(true);
+          expect(existsSync(join(root.workspace, "generic-preview-accepted.txt"))).toBe(false);
+
+          pty.write("/quit\r");
+          expect(await pty.waitForExit(TIMEOUT)).toEqual({ code: 0, signal: null });
+          expect(pty.stderr()).toBe("");
+        } finally {
+          await pty.dispose();
+        }
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "closing auth picker asynchronously mid-split-paste preserves bare CSI introducer and submits no prompt",
     async () => {
       const FENCE_QUERY = "\x1b[?5522l\x1b[?5522$p\x1b[c";
