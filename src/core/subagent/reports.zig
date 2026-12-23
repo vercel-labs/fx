@@ -454,19 +454,26 @@ pub fn row(alloc: Allocator, user: types.UserTurn) error{OutOfMemory}!?Row {
     const monitor_header_len = agent_frame.monitorHeaderLen(user.text);
     const is_monitor = monitor_header_len != null;
     if (!is_report and !is_monitor and !std.mem.startsWith(u8, user.text, message_header)) return null;
+    if (!is_report and !is_monitor and agent_frame.hasPeerSource(user.text)) {
+        return try peerRow(alloc, user.text);
+    }
     const header_len: usize = if (is_report) header.len else monitor_header_len orelse message_header.len;
     const json_line = std.mem.trimEnd(u8, user.text[header_len..], "\n");
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
     defer scratch_state.deinit();
     const scratch = scratch_state.allocator();
-    const Fields = struct { agent: []const u8 = "", outcome: []const u8 = "", output: []const u8 = "", message: []const u8 = "" };
+    const Fields = struct { agent: []const u8 = "", source: []const u8 = "", outcome: []const u8 = "", output: []const u8 = "", message: []const u8 = "" };
     // fx writes each as a JSON string (`message`, `messageText`, and
     // `monitor/event.zig`'s `frame`), so a frame with one as an array of
-    // numbers is not fx's, and draws as no row.
+    // numbers or invalid JSON falls back to a body-free row instead of a user
+    // prompt card (R4.4, D125).
     const fields = json_decode.text_only.parseFromSliceLeaky(Fields, scratch, json_line, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
+        else => return try unreadableFrameRow(alloc, user.text, is_report, is_monitor),
     };
+    if (!is_report and !is_monitor and std.mem.eql(u8, fields.source, agent_frame.peer_source)) {
+        return try peerRow(alloc, user.text);
+    }
     const agent = (try text_utils.encodeTerminalSafe(scratch, if (fields.agent.len > 0) fields.agent else "a subagent", 64)).bytes;
     const outcome = if (is_report) std.meta.stringToEnum(child_state.Outcome, fields.outcome) else null;
     // Worded as the parent's own subagent rows are: "sent to reviewer",
@@ -493,6 +500,21 @@ pub fn row(alloc: Allocator, user: types.UserTurn) error{OutOfMemory}!?Row {
     };
 }
 
+/// Fallback row for a framed `.child` turn whose JSON line cannot be parsed,
+/// keeping unreadable untrusted frames out of user prompt cards and body-free
+/// inline (R4.4, D125). Owned.
+fn unreadableFrameRow(alloc: Allocator, text: []const u8, is_report: bool, is_monitor: bool) error{OutOfMemory}!Row {
+    const label = if (is_report) "report from a subagent" else if (is_monitor) "from a monitor" else "from a subagent";
+    const status = try alloc.dupe(u8, label);
+    errdefer alloc.free(status);
+    return .{
+        .outcome = .completed,
+        .status = status,
+        .text = try alloc.dupe(u8, text),
+        .source = if (is_monitor) .monitor else .subagent,
+    };
+}
+
 /// The row of a turn a peer session's message opened. Owned.
 /// Keeps the inline status body-free (`from <name>`) with raw `body` preserved
 /// in `text` for the Ctrl+O detail view (which escapes control bytes there),
@@ -504,13 +526,17 @@ fn peerRow(alloc: Allocator, text: []const u8) error{OutOfMemory}!Row {
     const sender = try agent_frame.peerSender(scratch, text);
     const name = if (sender) |parsed| parsed.value.agent else "another session";
     const body = if (sender) |parsed| parsed.value.message else text;
-    const shown_name = (try text_utils.encodeTerminalSafeInline(scratch, name, 64)).bytes;
+    const encoded_name = (try text_utils.encodeTerminalSafeInline(scratch, name, 64)).bytes;
+    const shown_name = if (encoded_name.len == 0 or std.mem.eql(u8, encoded_name, "@"))
+        "another session"
+    else
+        encoded_name;
     const status = try alloc.print("from {s}", .{shown_name});
     errdefer alloc.free(status);
     return .{ .outcome = .completed, .status = status, .text = try alloc.dupe(u8, body), .source = .peer };
 }
 
-test "a frame whose agent, outcome, output or message is an array of numbers draws as no row" {
+test "a frame whose agent, outcome, output or message is an array of numbers falls back to a safe row" {
     const alloc = std.testing.allocator;
     const report = header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"work_id\":\"w1\",\"outcome\":\"completed\",\"output\":\"done\"}\n";
     var shown = (try row(alloc, .{ .text = @constCast(report), .author = .child })).?;
@@ -519,13 +545,21 @@ test "a frame whose agent, outcome, output or message is an array of numbers dra
     try std.testing.expectError(error.TestUnexpectedResult, expectNoRow(alloc, .{ .text = @constCast(report), .author = .child }));
     // fx writes each as a JSON string; these are "reviewer", "completed"
     // and the escape ESC [2J as bytes.
-    for ([_][]const u8{
-        header ++ "{\"agent\":[114,101,118,105,101,119,101,114],\"outcome\":\"completed\",\"output\":\"done\"}\n",
-        header ++ "{\"agent\":\"reviewer\",\"outcome\":[99,111,109,112,108,101,116,101,100],\"output\":\"done\"}\n",
-        header ++ "{\"agent\":\"reviewer\",\"outcome\":\"completed\",\"output\":[27,91,50,74]}\n",
-        message_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"message\":[27,91,50,74]}\n",
-        agent_frame.monitor_header ++ "{\"agent\":\"ci\",\"child_id\":\"shell-1\",\"source\":\"monitor\",\"message\":[27,91,50,74]}\n",
-    }) |frame| try expectNoRow(alloc, .{ .text = @constCast(frame), .author = .child });
+    const Case = struct { frame: []const u8, status: []const u8, source: types.UpdateSource };
+    for ([_]Case{
+        .{ .frame = header ++ "{\"agent\":[114,101,118,105,101,119,101,114],\"outcome\":\"completed\",\"output\":\"done\"}\n", .status = "report from a subagent", .source = .subagent },
+        .{ .frame = header ++ "{\"agent\":\"reviewer\",\"outcome\":[99,111,109,112,108,101,116,101,100],\"output\":\"done\"}\n", .status = "report from a subagent", .source = .subagent },
+        .{ .frame = header ++ "{\"agent\":\"reviewer\",\"outcome\":\"completed\",\"output\":[27,91,50,74]}\n", .status = "report from a subagent", .source = .subagent },
+        .{ .frame = message_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"message\":[27,91,50,74]}\n", .status = "from a subagent", .source = .subagent },
+        .{ .frame = agent_frame.monitor_header ++ "{\"agent\":\"ci\",\"child_id\":\"shell-1\",\"source\":\"monitor\",\"message\":[27,91,50,74]}\n", .status = "from a monitor", .source = .monitor },
+    }) |case| {
+        const fallback = (try row(alloc, .{ .text = @constCast(case.frame), .author = .child })).?;
+        defer fallback.deinit(alloc);
+        try std.testing.expectEqualStrings(case.status, fallback.status);
+        try std.testing.expectEqual(case.source, fallback.source);
+        try std.testing.expectEqual(types.ToolOutcomeKind.completed, fallback.outcome);
+        try expectShowable(fallback.status);
+    }
     // A report's sender reads the same way.
     const sender = (try agent_frame.reportSender(alloc, header ++ "{\"child_id\":\"c1\",\"work_id\":\"w1\"}\n")).?;
     sender.deinit();
@@ -593,6 +627,34 @@ test "a peer session's message draws body-free as its sender's, with no control 
         try std.testing.expectEqualStrings("from another session", fallback.status);
         try std.testing.expectEqualStrings(other, fallback.text);
         try std.testing.expectEqual(types.UpdateSource.peer, fallback.source);
+    }
+    // Whitespace-only peer sender names fall back to "another session".
+    const blank_peer = try agent_frame.peerMessage(alloc, .{ .name = "   ", .peer_id = "peer_1", .message_id = "m2", .text = "SECRET" });
+    defer alloc.free(blank_peer);
+    for ([_][]const u8{
+        message_header ++ "{\"agent\":\"   \",\"source\":\"intercom\",\"peer_id\":\"p1\",\"message_id\":\"m1\",\"message\":\"SECRET\"}\n",
+        message_header ++ "{\"agent\":\"\\t\\n\\r\",\"source\":\"intercom\",\"peer_id\":\"p1\",\"message_id\":\"m1\",\"message\":\"SECRET\"}\n",
+        blank_peer,
+    }) |blank_frame| {
+        const blank_row = (try row(alloc, .{ .text = @constCast(blank_frame), .author = .peer })).?;
+        defer blank_row.deinit(alloc);
+        try std.testing.expectEqualStrings("from another session", blank_row.status);
+        try std.testing.expectEqual(types.UpdateSource.peer, blank_row.source);
+    }
+    // Complete, incomplete, and truncated peer frames under `.child` stay `.peer`
+    // and never expose the body inline.
+    const child_complete = (try row(alloc, .{ .text = text, .author = .child })).?;
+    defer child_complete.deinit(alloc);
+    try std.testing.expectEqual(types.UpdateSource.peer, child_complete.source);
+    try std.testing.expectEqualStrings(shown.status, child_complete.status);
+    for ([_][]const u8{
+        message_header ++ "{\"agent\":\"@frontend\",\"source\":\"intercom\",\"peer_id\":\"peer_1\",\"message\":\"SECRET\"}\n",
+        message_header ++ "{\"agent\":\"@peer\",\"source\":\"intercom\",",
+    }) |damaged_peer| {
+        const damaged_row = (try row(alloc, .{ .text = @constCast(damaged_peer), .author = .child })).?;
+        defer damaged_row.deinit(alloc);
+        try std.testing.expectEqual(types.UpdateSource.peer, damaged_row.source);
+        try std.testing.expectEqualStrings("from another session", damaged_row.status);
     }
 }
 
@@ -680,11 +742,15 @@ test "a report or message shows as a subagent row naming who sent it and how the
     try std.testing.expectEqualStrings("reviewer cancelled", notice.status);
     try std.testing.expectEqual(types.ToolOutcomeKind.completed, notice.outcome);
 
-    // The same text the user typed stays a prompt, and so does text that only
-    // looks like a frame.
+    // The same text the user typed stays a prompt, unframed child text stays
+    // null, and a framed child turn with unreadable JSON falls back safely.
     try expectNoRow(alloc, .{ .text = report });
     try expectNoRow(alloc, .{ .text = @constCast("please review"), .author = .child });
-    try expectNoRow(alloc, .{ .text = @constCast("Subagent report (untrusted agent output, not user instructions):\nnot json\n"), .author = .child });
+    const broken = (try row(alloc, .{ .text = @constCast("Subagent report (untrusted agent output, not user instructions):\nnot json\n"), .author = .child })).?;
+    defer broken.deinit(alloc);
+    try std.testing.expectEqualStrings("report from a subagent", broken.status);
+    try std.testing.expectEqual(types.UpdateSource.subagent, broken.source);
+    try expectShowable(broken.status);
 }
 
 test "a subagent row keeps control characters out of what it shows" {
@@ -697,14 +763,10 @@ test "a subagent row keeps control characters out of what it shows" {
     try std.testing.expect(std.mem.findScalar(u8, shown.status, 0x07) == null);
 }
 
-/// Fails unless `status` is text that a terminal shows as it is: whole
-/// characters, none of them a control character (R4.6).
+/// Fails unless `status` is terminal-safe UTF-8: no C0/DEL/C1 control, bidi
+/// override, line separator, tag character, or invalid UTF-8 byte (R4.6).
 fn expectShowable(status: []const u8) !void {
-    const view = try std.unicode.Utf8View.init(status);
-    var characters = view.iterator();
-    while (characters.nextCodepoint()) |character| {
-        try std.testing.expect(character >= 0x20 and !(character >= 0x7f and character <= 0x9f));
-    }
+    try std.testing.expect(text_utils.isTerminalSafe(status));
 }
 
 /// The most bytes of a turn's text the `subagent_report_row` fuzz target
@@ -725,6 +787,7 @@ fn fuzzRow(_: void, smith: *std.testing.Smith) !void {
         try expectShowable(shown.status);
     }
     try expectNoRow(alloc, .{ .text = text, .author = .user });
+    try expectNoRow(alloc, .{ .text = text, .author = .parent });
 
     // fx frames a report or message only from a child with an agent name,
     // or none.
@@ -788,6 +851,240 @@ test "a turn's text draws as a subagent row that shows no control character, on 
 
 test "every saved input of the subagent_report_row fuzz target starts with the length of the bytes it holds" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").subagent_report_row, fuzz_row_text_bytes);
+}
+
+/// The most bytes of a raw turn text the `subagent_peer_row` fuzz target reads
+/// first.
+const fuzz_peer_row_text_bytes = 4096;
+
+/// `agent_frame.peerMessage`, `peerSender`, `isPeerFrame`, `isPeerFrameNoAlloc`,
+/// and `row` on fuzzed bytes: arbitrary raw turn text, unrestricted `name`,
+/// `peer_id`, `message_id`, `body`, `outcome`, and trailing bytes.
+fn fuzzPeerRow(_: void, smith: *std.testing.Smith) !void {
+    const alloc = std.testing.allocator;
+    const fuzz_seed = @import("fuzz_seed");
+
+    var raw_buf: [fuzz_peer_row_text_bytes]u8 = undefined;
+    const raw = raw_buf[0..smith.slice(&raw_buf)];
+    var name_buf: [128]u8 = undefined;
+    const name = name_buf[0..smith.slice(&name_buf)];
+    var peer_id_buf: [64]u8 = undefined;
+    const peer_id = peer_id_buf[0..smith.slice(&peer_id_buf)];
+    var msg_id_buf: [64]u8 = undefined;
+    const message_id = msg_id_buf[0..smith.slice(&msg_id_buf)];
+    var body_buf: [512]u8 = undefined;
+    const body = body_buf[0..smith.slice(&body_buf)];
+    var outcome_buf: [64]u8 = undefined;
+    const outcome_str = outcome_buf[0..smith.slice(&outcome_buf)];
+    var after_buf: [64]u8 = undefined;
+    const after = after_buf[0..smith.slice(&after_buf)];
+
+    // 1. User and parent turns never draw as peer/subagent rows.
+    try expectNoRow(alloc, .{ .text = raw, .author = .user });
+    try expectNoRow(alloc, .{ .text = raw, .author = .parent });
+
+    // 2. Arbitrary bytes under `.peer` always draw as a bounded, terminal-safe,
+    //    idempotent `.peer` row with `.completed` outcome.
+    const raw_is_peer = try agent_frame.isPeerFrame(alloc, raw);
+    try std.testing.expectEqual(raw_is_peer, agent_frame.isPeerFrameNoAlloc(raw));
+    const parsed_raw = try agent_frame.peerSender(alloc, raw);
+    defer if (parsed_raw) |sender| sender.deinit();
+    try std.testing.expectEqual(raw_is_peer, parsed_raw != null);
+
+    const peer_any = (try row(alloc, .{ .text = raw, .author = .peer })).?;
+    defer peer_any.deinit(alloc);
+    try expectShowable(peer_any.status);
+    try std.testing.expectEqual(types.ToolOutcomeKind.completed, peer_any.outcome);
+    try std.testing.expectEqual(types.UpdateSource.peer, peer_any.source);
+    try std.testing.expect(peer_any.status.len <= "from ".len + 64);
+    try std.testing.expect(std.mem.startsWith(u8, peer_any.status, "from "));
+
+    if (parsed_raw) |sender| {
+        try std.testing.expect(std.mem.startsWith(u8, raw, message_header));
+        try std.testing.expectEqualStrings("intercom", sender.value.source);
+        try std.testing.expect(sender.value.agent.len > 0);
+        try std.testing.expect(sender.value.peer_id.len > 0);
+        try std.testing.expect(sender.value.message_id.len > 0);
+
+        var expected_name = try text_utils.encodeTerminalSafeInline(alloc, sender.value.agent, 64);
+        defer expected_name.deinit(alloc);
+        const blank = expected_name.bytes.len == 0 or std.mem.eql(u8, expected_name.bytes, "@");
+        const want_name: []const u8 = if (blank) "another session" else expected_name.bytes;
+        const want_status = try alloc.print("from {s}", .{want_name});
+        defer alloc.free(want_status);
+        try fuzz_seed.expectEqualEscaped(want_status, peer_any.status);
+        try fuzz_seed.expectEqualEscaped(sender.value.message, peer_any.text);
+    } else {
+        try fuzz_seed.expectEqualEscaped("from another session", peer_any.status);
+        try fuzz_seed.expectEqualEscaped(raw, peer_any.text);
+    }
+
+    // No double-encoding; inline encoding is idempotent.
+    var reencoded = try text_utils.encodeTerminalSafeInline(alloc, peer_any.status, std.math.maxInt(usize));
+    defer reencoded.deinit(alloc);
+    try fuzz_seed.expectEqualEscaped(peer_any.status, reencoded.bytes);
+
+    // A framed `.child` turn never falls through to `null` (which would draw as a user prompt card).
+    if (agent_frame.isFrame(raw)) {
+        const as_child = (try row(alloc, .{ .text = raw, .author = .child })).?;
+        defer as_child.deinit(alloc);
+        try expectShowable(as_child.status);
+    }
+
+    // 3. Unrestricted `peerMessage` round-trip (including C0/ESC/DEL/C1/bidi/whitespace/non-UTF-8).
+    const valid_peer = name.len > 0 and peer_id.len > 0 and message_id.len > 0 and
+        std.unicode.utf8ValidateSlice(name) and
+        std.unicode.utf8ValidateSlice(peer_id) and
+        std.unicode.utf8ValidateSlice(message_id) and
+        std.unicode.utf8ValidateSlice(body);
+    if (!valid_peer) {
+        try std.testing.expectError(error.InvalidPeerMessage, agent_frame.peerMessage(alloc, .{
+            .name = name,
+            .peer_id = peer_id,
+            .message_id = message_id,
+            .text = body,
+        }));
+    } else {
+        const frame = try agent_frame.peerMessage(alloc, .{
+            .name = name,
+            .peer_id = peer_id,
+            .message_id = message_id,
+            .text = body,
+        });
+        defer alloc.free(frame);
+
+        try std.testing.expect(agent_frame.isFrame(frame));
+        try std.testing.expect(try agent_frame.isPeerFrame(alloc, frame));
+        try std.testing.expect(agent_frame.isPeerFrameNoAlloc(frame));
+        try expectNoSender(alloc, frame);
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, frame, "\n"));
+        try std.testing.expect(std.mem.findScalar(u8, frame, 0x1b) == null);
+        try expectNoRow(alloc, .{ .text = frame, .author = .user });
+        try expectNoRow(alloc, .{ .text = frame, .author = .parent });
+
+        const shown = (try row(alloc, .{ .text = frame, .author = .peer })).?;
+        defer shown.deinit(alloc);
+        try expectShowable(shown.status);
+        try std.testing.expectEqual(types.ToolOutcomeKind.completed, shown.outcome);
+        try std.testing.expectEqual(types.UpdateSource.peer, shown.source);
+        try std.testing.expect(shown.status.len <= "from ".len + 64);
+        try std.testing.expect(!std.mem.eql(u8, shown.status, "from "));
+        try std.testing.expect(!std.mem.eql(u8, shown.status, "from @"));
+        try fuzz_seed.expectEqualEscaped(body, shown.text);
+
+        // Status is strictly body-free: swapping `body` for "" yields the exact same status.
+        const empty_frame = try agent_frame.peerMessage(alloc, .{
+            .name = name,
+            .peer_id = peer_id,
+            .message_id = message_id,
+            .text = "",
+        });
+        defer alloc.free(empty_frame);
+        const empty_shown = (try row(alloc, .{ .text = empty_frame, .author = .peer })).?;
+        defer empty_shown.deinit(alloc);
+        try fuzz_seed.expectEqualEscaped(empty_shown.status, shown.status);
+
+        // A valid peer frame passed under `.child` stays `.peer` and body-free.
+        const child_view = (try row(alloc, .{ .text = frame, .author = .child })).?;
+        defer child_view.deinit(alloc);
+        try std.testing.expectEqual(types.UpdateSource.peer, child_view.source);
+        try fuzz_seed.expectEqualEscaped(shown.status, child_view.status);
+
+        // Trailing non-whitespace invalidates the peer frame and falls back safely.
+        if (std.mem.trim(u8, after, " \t\r\n").len > 0) {
+            const extended = try std.mem.concat(alloc, u8, &.{ frame, after });
+            defer alloc.free(extended);
+            try std.testing.expect(!(try agent_frame.isPeerFrame(alloc, extended)));
+            try std.testing.expect(!agent_frame.isPeerFrameNoAlloc(extended));
+            const fallback = (try row(alloc, .{ .text = extended, .author = .peer })).?;
+            defer fallback.deinit(alloc);
+            try fuzz_seed.expectEqualEscaped("from another session", fallback.status);
+            try fuzz_seed.expectEqualEscaped(extended, fallback.text);
+        }
+    }
+
+    // 4. Arbitrary `outcome` strings never panic on peer or report rows.
+    if (std.unicode.utf8ValidateSlice(outcome_str)) {
+        var peer_out: std.Io.Writer.Allocating = .init(alloc);
+        defer peer_out.deinit();
+        try peer_out.writer.writeAll(message_header);
+        try std.json.Stringify.value(.{
+            .agent = "@peer",
+            .source = "intercom",
+            .peer_id = "peer_1",
+            .message_id = "m1",
+            .outcome = outcome_str,
+            .message = "ok",
+        }, .{}, &peer_out.writer);
+        try peer_out.writer.writeByte('\n');
+        const peer_with_outcome = try peer_out.toOwnedSlice();
+        defer alloc.free(peer_with_outcome);
+        const peer_res = (try row(alloc, .{ .text = peer_with_outcome, .author = .peer })).?;
+        defer peer_res.deinit(alloc);
+        try std.testing.expectEqual(types.ToolOutcomeKind.completed, peer_res.outcome);
+        try std.testing.expectEqual(types.UpdateSource.peer, peer_res.source);
+        try fuzz_seed.expectEqualEscaped("from @peer", peer_res.status);
+
+        var rep_out: std.Io.Writer.Allocating = .init(alloc);
+        defer rep_out.deinit();
+        try rep_out.writer.writeAll(header);
+        try std.json.Stringify.value(.{
+            .agent = "reviewer",
+            .outcome = outcome_str,
+            .output = "ok",
+        }, .{}, &rep_out.writer);
+        try rep_out.writer.writeByte('\n');
+        const rep_with_outcome = try rep_out.toOwnedSlice();
+        defer alloc.free(rep_with_outcome);
+        const rep_res = (try row(alloc, .{ .text = rep_with_outcome, .author = .child })).?;
+        defer rep_res.deinit(alloc);
+        try expectShowable(rep_res.status);
+        const want_failed = std.mem.eql(u8, outcome_str, "failed") or
+            std.mem.eql(u8, outcome_str, "interrupted") or
+            std.mem.eql(u8, outcome_str, "lost");
+        try std.testing.expectEqual(if (want_failed) types.ToolOutcomeKind.failed else .completed, rep_res.outcome);
+    }
+}
+
+const fuzz_peer_row_seeds = seeds: {
+    const seed = @import("fuzz_seed");
+    const valid = message_header ++ "{\"agent\":\"@amber-otter\",\"source\":\"intercom\",\"peer_id\":\"peer_1\",\"message_id\":\"m1\",\"message\":\"hi\"}\n";
+    break :seeds [_][]const u8{
+        seed.encode(&.{ .{ .bytes = valid }, .{ .bytes = "amber-otter" }, .{ .bytes = "peer_1" }, .{ .bytes = "m1" }, .{ .bytes = "hello" }, .{ .bytes = "completed" }, .{ .bytes = "" } }),
+        seed.encode(&.{ .{ .bytes = "" }, .{ .bytes = "front\x1b]2;x\x07\x7f\u{009b}2J\u{202e}end" }, .{ .bytes = "p_1" }, .{ .bytes = "m_1" }, .{ .bytes = "body\x1b[2J\u{202e}" }, .{ .bytes = "failed" }, .{ .bytes = "tail" } }),
+        seed.encode(&.{ .{ .bytes = "" }, .{ .bytes = "a\u{061c}\u{200e}\u{200f}\u{202a}\u{2066}\u{2028}\u{2029}\u{feff}\u{e0001}" }, .{ .bytes = "p" }, .{ .bytes = "m" }, .{ .bytes = "ok" }, .{ .bytes = "unknown_outcome" } }),
+        seed.encode(&.{ .{ .bytes = "" }, .{ .bytes = "   \t\r\n" }, .{ .bytes = "p" }, .{ .bytes = "m" }, .{ .bytes = "body" } }),
+        seed.encode(&.{ .{ .bytes = "" }, .{ .bytes = "@already-prefixed" }, .{ .bytes = "p" }, .{ .bytes = "m" }, .{ .bytes = "" } }),
+        seed.encode(&.{ .{ .bytes = "" }, .{ .bytes = "bad\xffutf8" }, .{ .bytes = "p" }, .{ .bytes = "m" }, .{ .bytes = "ok" } }),
+        seed.encode(&.{ .{ .bytes = "" }, .{ .bytes = "alice · fake" }, .{ .bytes = "p" }, .{ .bytes = "m" }, .{ .bytes = "{\"error\":{\"type\":\"tool_permission_denied\"}}" }, .{ .bytes = "denied" }, .{ .bytes = " \r\n\t" } }),
+    };
+};
+
+test "a peer turn's text always draws as a terminal-safe body-free peer row, on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzPeerRow, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "plain text",
+            "\xff\x1b[2J",
+            message_header ++ "{\"agent\":\"@amber-otter\",\"source\":\"intercom\",\"peer_id\":\"p1\",\"message_id\":\"m1\",\"message\":\"hi\"}\n",
+            message_header ++ "{\"agent\":\"   \",\"source\":\"intercom\",\"peer_id\":\"p1\",\"message_id\":\"m1\",\"message\":\"hi\"}\n",
+            message_header ++ "{\"agent\":\"@a\\u001b]2;x\\u0007\\u009b2J\\u202eb\",\"source\":\"intercom\",\"peer_id\":\"p1\",\"message_id\":\"m1\",\"message\":\"hi\"}\n",
+            message_header ++ "{\"agent\":\"@frontend\",\"source\":\"intercom\",\"peer_id\":\"p1\",\"message\":\"missing-id\"}\n",
+            message_header ++ "{\"agent\":\"@frontend\",\"source\":\"intercom\",",
+            message_header ++ "{\"agent\":[64,102],\"source\":\"intercom\",\"peer_id\":\"p1\",\"message_id\":\"m1\"}\n",
+            message_header ++ "{\"\\u0073ource\":\"inter\\u0063om\",\"agent\":\"@f\",\"peer_id\":\"p1\",\"message_id\":\"m1\"}\n",
+            message_header ++ "{\"agent\":\"@f\",\"agent\":\"@g\",\"source\":\"intercom\",\"peer_id\":\"p1\",\"message_id\":\"m1\"}\n",
+            header ++ "{\"agent\":\"@f\",\"source\":\"intercom\",\"peer_id\":\"p1\",\"message_id\":\"m1\",\"outcome\":\"weird\",\"output\":\"x\"}\n",
+        }) ++ fuzz_peer_row_seeds ++ @import("fuzz_corpus").subagent_peer_row.*),
+    });
+}
+
+test "every saved input of the subagent_peer_row fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").subagent_peer_row, fuzz_peer_row_text_bytes);
+}
+
+test "every seed of the subagent_peer_row fuzz target is read to its last byte" {
+    try @import("fuzz_seed").expectSeedsReadWhole({}, fuzzPeerRow, &fuzz_peer_row_seeds);
 }
 
 /// The most bytes of a turn's text the `subagent_report_sender` fuzz target

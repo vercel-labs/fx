@@ -381,6 +381,7 @@
         "src/core/session_manager/session.zig",
         "src/core/session_manager/storage.zig",
         "src/core/session_usage/session_usage.zig",
+        "src/core/shared/agent_frame.zig",
         "src/core/shared/base64_decode.zig",
         "src/core/shared/cert_der_check.zig",
         "src/core/shared/debug_trace.zig",
@@ -594,6 +595,19 @@
         "zig-test": "acp_strip_ansi"
       },
       "why": "Fuzz target acp_strip_ansi covering src/acp/prompt.zig."
+    },
+    "fuzz:agent_frame_peer": {
+      "covers": [
+        "src/core/shared/agent_frame.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/agent_frame_peer/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "agent_frame_peer"
+      },
+      "why": "Fuzz target agent_frame_peer covering src/core/shared/agent_frame.zig."
     },
     "fuzz:agents_menu_selection": {
       "covers": [
@@ -2350,6 +2364,19 @@
       },
       "why": "Fuzz target paste_marks covering src/ui/terminal/paste_marks.zig."
     },
+    "fuzz:peer_tool_group_projection": {
+      "covers": [
+        "src/ui/transcript/tool_group_projection.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/peer_tool_group_projection/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "peer_tool_group_projection"
+      },
+      "why": "Fuzz target peer_tool_group_projection covering src/ui/transcript/tool_group_projection.zig."
+    },
     "fuzz:pending_reports": {
       "covers": [
         "src/core/subagent/reports.zig"
@@ -3207,6 +3234,19 @@
         "zig-test": "subagent_parallel_groups"
       },
       "why": "Fuzz target subagent_parallel_groups covering src/core/agent/runtime/parallel_execution.zig."
+    },
+    "fuzz:subagent_peer_row": {
+      "covers": [
+        "src/core/subagent/reports.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/subagent_peer_row/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "subagent_peer_row"
+      },
+      "why": "Fuzz target subagent_peer_row covering src/core/subagent/reports.zig."
     },
     "fuzz:subagent_purpose": {
       "covers": [
