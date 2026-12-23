@@ -121,8 +121,6 @@ const ImageRange = struct {
     extent: usize,
 };
 
-extern const __ehdr_start: u8;
-
 var cached_image_base: std.atomic.Value(usize) = .init(0);
 var cached_image_extent: std.atomic.Value(usize) = .init(0);
 
@@ -173,30 +171,78 @@ fn computeMachoImageRange() ?ImageRange {
 }
 
 fn computeElfImageRange() ?ImageRange {
-    const base = @intFromPtr(&__ehdr_start);
-    const base_bytes: [*]const u8 = @ptrFromInt(base);
-    const ehdr = std.mem.bytesToValue(std.elf.ElfN.Ehdr, base_bytes[0..@sizeOf(std.elf.ElfN.Ehdr)]);
-    if (!std.mem.eql(u8, &ehdr.ident.magic, std.elf.MAGIC)) return null;
-    if (ehdr.phentsize < @sizeOf(std.elf.ElfN.Phdr) or ehdr.phnum == 0 or ehdr.phoff == 0) return null;
-    const phoff = std.math.cast(usize, ehdr.phoff) orelse return null;
-    const phentsize: usize = ehdr.phentsize;
-    const phnum: usize = ehdr.phnum;
+    if (comptime builtin.target.os.tag == .linux) {
+        const getauxval = if (builtin.link_libc) std.c.getauxval else std.os.linux.getauxval;
+        const phdr_addr = getauxval(std.elf.AT.PHDR);
+        const phentsize = getauxval(std.elf.AT.PHENT);
+        const phnum = getauxval(std.elf.AT.PHNUM);
+        if (phdr_addr == 0 or phentsize < @sizeOf(std.elf.ElfN.Phdr) or phnum == 0) return null;
+        return computeElfImageRangeFromPhdrs(@ptrFromInt(phdr_addr), phdr_addr, phentsize, phnum, null);
+    } else {
+        const Ehdr = struct {
+            extern const __ehdr_start: u8;
+        };
+        const base = @intFromPtr(&Ehdr.__ehdr_start);
+        const base_bytes: [*]const u8 = @ptrFromInt(base);
+        const ehdr = std.mem.bytesToValue(std.elf.ElfN.Ehdr, base_bytes[0..@sizeOf(std.elf.ElfN.Ehdr)]);
+        if (!std.mem.eql(u8, &ehdr.ident.magic, std.elf.MAGIC)) return null;
+        if (ehdr.phentsize < @sizeOf(std.elf.ElfN.Phdr) or ehdr.phnum == 0 or ehdr.phoff == 0) return null;
+        const phoff = std.math.cast(usize, ehdr.phoff) orelse return null;
+        const phdr_addr = std.math.add(usize, base, phoff) catch return null;
+        return computeElfImageRangeFromPhdrs(base_bytes + phoff, phdr_addr, ehdr.phentsize, ehdr.phnum, base);
+    }
+}
 
+fn computeElfImageRangeFromPhdrs(
+    phdr_bytes: [*]const u8,
+    phdr_addr: usize,
+    phentsize: usize,
+    phnum: usize,
+    known_base: ?usize,
+) ?ImageRange {
+    if (phentsize < @sizeOf(std.elf.ElfN.Phdr) or phnum == 0) return null;
+    const table_bytes = std.math.mul(usize, phnum, phentsize) catch return null;
+    const phdr_end = std.math.add(usize, phdr_addr, table_bytes) catch return null;
+
+    var pt_phdr_vaddr: ?std.elf.ElfN.Addr = null;
     var base_vaddr: ?std.elf.ElfN.Addr = null;
+    var phdr_in_unrelocated_load = false;
     for (0..phnum) |i| {
-        const entry_off = std.math.add(usize, phoff, std.math.mul(usize, i, phentsize) catch return null) catch return null;
-        const phdr = std.mem.bytesToValue(std.elf.ElfN.Phdr, base_bytes[entry_off..][0..@sizeOf(std.elf.ElfN.Phdr)]);
-        if (phdr.type == .LOAD and phdr.offset == 0) {
-            base_vaddr = phdr.vaddr;
-            break;
+        const entry_off = i * phentsize;
+        const phdr = std.mem.bytesToValue(std.elf.ElfN.Phdr, phdr_bytes[entry_off..][0..@sizeOf(std.elf.ElfN.Phdr)]);
+        if (phdr.type == .PHDR and pt_phdr_vaddr == null) {
+            pt_phdr_vaddr = phdr.vaddr;
+        } else if (phdr.type == .LOAD) {
+            if (phdr.offset == 0 and base_vaddr == null) {
+                base_vaddr = phdr.vaddr;
+            }
+            if (!phdr_in_unrelocated_load) {
+                if (std.math.cast(usize, phdr.vaddr)) |seg_start| {
+                    if (std.math.cast(usize, phdr.memsz)) |seg_memsz| {
+                        if (phdr_addr >= seg_start and phdr_end - seg_start <= seg_memsz) {
+                            phdr_in_unrelocated_load = true;
+                        }
+                    }
+                }
+            }
         }
     }
     const load_vaddr = base_vaddr orelse return null;
+    const base = known_base orelse blk: {
+        const load_bias: usize = if (pt_phdr_vaddr) |vaddr| bias: {
+            const pt_vaddr = std.math.cast(usize, vaddr) orelse return null;
+            if (phdr_addr < pt_vaddr) return null;
+            break :bias phdr_addr - pt_vaddr;
+        } else if (phdr_in_unrelocated_load) 0 else return null;
+        const load_vaddr_usize = std.math.cast(usize, load_vaddr) orelse return null;
+        break :blk std.math.add(usize, load_bias, load_vaddr_usize) catch return null;
+    };
+    if (base == 0) return null;
 
     var max_exec_end: usize = 0;
     for (0..phnum) |i| {
-        const entry_off = std.math.add(usize, phoff, std.math.mul(usize, i, phentsize) catch return null) catch return null;
-        const phdr = std.mem.bytesToValue(std.elf.ElfN.Phdr, base_bytes[entry_off..][0..@sizeOf(std.elf.ElfN.Phdr)]);
+        const entry_off = i * phentsize;
+        const phdr = std.mem.bytesToValue(std.elf.ElfN.Phdr, phdr_bytes[entry_off..][0..@sizeOf(std.elf.ElfN.Phdr)]);
         if (phdr.type != .LOAD or !phdr.flags.X) continue;
         if (phdr.vaddr < load_vaddr) continue;
         const rel_start = std.math.cast(usize, phdr.vaddr - load_vaddr) orelse return null;
@@ -1216,4 +1262,128 @@ test "crash panic pcOffsetFromBase subtracts image base and rejects out-of-range
         try std.testing.expectEqual(@as(?usize, null), pcOffsetFromBase(range.base + range.extent, imageRange()));
         try std.testing.expectEqual(@as(?usize, null), pcOffsetFromBase(range.base + 0x4000_0000, imageRange()));
     }
+}
+
+fn testPhdr(
+    phdr_type: std.elf.PT,
+    flags: std.elf.PF,
+    offset: std.elf.ElfN.Off,
+    vaddr: std.elf.ElfN.Addr,
+    memsz: usize,
+) std.elf.ElfN.Phdr {
+    return .{
+        .type = phdr_type,
+        .flags = flags,
+        .offset = offset,
+        .vaddr = vaddr,
+        .paddr = vaddr,
+        .filesz = memsz,
+        .memsz = memsz,
+        .@"align" = 0x1000,
+    };
+}
+
+test "crash panic computeElfImageRangeFromPhdrs computes base and extent for relocated and fixed images" {
+    const Phdr = std.elf.ElfN.Phdr;
+    const stride = @sizeOf(Phdr);
+    const rx_flags: std.elf.PF = .{ .R = true, .X = true };
+    const r_flags: std.elf.PF = .{ .R = true };
+    const rw_flags: std.elf.PF = .{ .R = true, .W = true };
+
+    // 1. Relocated PIE with PT_PHDR and multiple LOAD segments.
+    const pie_phdrs = [_]Phdr{
+        testPhdr(.PHDR, r_flags, 0x40, 0x40, 4 * stride),
+        testPhdr(.LOAD, r_flags, 0, 0, 0x2000),
+        testPhdr(.LOAD, rx_flags, 0x2000, 0x2000, 0x15000),
+        testPhdr(.LOAD, rw_flags, 0x17000, 0x18000, 0x3000),
+    };
+    const pie_bias: usize = 0x5555_5555_0000;
+    try std.testing.expectEqual(
+        @as(?ImageRange, .{ .base = pie_bias, .extent = 0x17000 }),
+        computeElfImageRangeFromPhdrs(@ptrCast(&pie_phdrs), pie_bias + 0x40, stride, pie_phdrs.len, null),
+    );
+
+    // 2. Relocated image where PT_LOAD precedes PT_PHDR and base vaddr is non-zero.
+    const reordered_phdrs = [_]Phdr{
+        testPhdr(.LOAD, r_flags, 0, 0x10000, 0x1000),
+        testPhdr(.PHDR, r_flags, 0x40, 0x10040, 3 * stride),
+        testPhdr(.LOAD, rx_flags, 0x1000, 0x11000, 0x4000),
+    };
+    const reordered_bias: usize = 0x7f00_0000_0000;
+    try std.testing.expectEqual(
+        @as(?ImageRange, .{ .base = reordered_bias + 0x10000, .extent = 0x5000 }),
+        computeElfImageRangeFromPhdrs(@ptrCast(&reordered_phdrs), reordered_bias + 0x10040, stride, reordered_phdrs.len, null),
+    );
+
+    // 3. Fixed non-PIE image with PT_PHDR (load bias == 0).
+    const fixed_with_phdr = [_]Phdr{
+        testPhdr(.PHDR, r_flags, 0x40, 0x100_0040, 2 * stride),
+        testPhdr(.LOAD, rx_flags, 0, 0x100_0000, 0x8000),
+    };
+    try std.testing.expectEqual(
+        @as(?ImageRange, .{ .base = 0x100_0000, .extent = 0x8000 }),
+        computeElfImageRangeFromPhdrs(@ptrCast(&fixed_with_phdr), 0x100_0040, stride, fixed_with_phdr.len, null),
+    );
+
+    // 4. Fixed non-PIE image without PT_PHDR, where AT_PHDR sits inside an un-relocated LOAD.
+    const fixed_no_phdr = [_]Phdr{
+        testPhdr(.LOAD, r_flags, 0, 0x40_0000, 0x1000),
+        testPhdr(.LOAD, rx_flags, 0x1000, 0x40_1000, 0x6000),
+    };
+    try std.testing.expectEqual(
+        @as(?ImageRange, .{ .base = 0x40_0000, .extent = 0x7000 }),
+        computeElfImageRangeFromPhdrs(@ptrCast(&fixed_no_phdr), 0x40_0040, stride, fixed_no_phdr.len, null),
+    );
+
+    // 5. Relocated image without PT_PHDR: AT_PHDR falls outside un-relocated LOADs, so reject instead of miscomputing base.
+    try std.testing.expectEqual(
+        @as(?ImageRange, null),
+        computeElfImageRangeFromPhdrs(@ptrCast(&fixed_no_phdr), 0x5555_5555_0040, stride, fixed_no_phdr.len, null),
+    );
+    const pie_no_phdr = [_]Phdr{
+        testPhdr(.LOAD, rx_flags, 0, 0, 0x5000),
+    };
+    try std.testing.expectEqual(
+        @as(?ImageRange, null),
+        computeElfImageRangeFromPhdrs(@ptrCast(&pie_no_phdr), 0x5555_5555_0040, stride, pie_no_phdr.len, null),
+    );
+
+    // 6. Larger entry stride (phentsize > @sizeOf(Phdr)) and multiple executable LOAD segments.
+    const padded_stride = stride + 8;
+    var padded_buf: [3 * padded_stride]u8 = @splat(0);
+    const padded_entries = [_]Phdr{
+        testPhdr(.PHDR, r_flags, 0x40, 0x40, 3 * padded_stride),
+        testPhdr(.LOAD, rx_flags, 0, 0, 0x4000),
+        testPhdr(.LOAD, rx_flags, 0x5000, 0x5000, 0x2000),
+    };
+    for (padded_entries, 0..) |entry, i| {
+        @memcpy(padded_buf[i * padded_stride ..][0..stride], std.mem.asBytes(&entry));
+    }
+    try std.testing.expectEqual(
+        @as(?ImageRange, .{ .base = 0x2000_0000, .extent = 0x7000 }),
+        computeElfImageRangeFromPhdrs(&padded_buf, 0x2000_0040, padded_stride, padded_entries.len, null),
+    );
+
+    // 7. Invalid or incomplete headers return null safely.
+    try std.testing.expectEqual(@as(?ImageRange, null), computeElfImageRangeFromPhdrs(@ptrCast(&pie_phdrs), pie_bias + 0x40, stride - 1, pie_phdrs.len, null));
+    try std.testing.expectEqual(@as(?ImageRange, null), computeElfImageRangeFromPhdrs(@ptrCast(&pie_phdrs), pie_bias + 0x40, stride, 0, null));
+    try std.testing.expectEqual(@as(?ImageRange, null), computeElfImageRangeFromPhdrs(@ptrCast(&pie_phdrs), 0x10, stride, pie_phdrs.len, null));
+
+    const no_offset_zero = [_]Phdr{
+        testPhdr(.PHDR, r_flags, 0x40, 0x40, 2 * stride),
+        testPhdr(.LOAD, rx_flags, 0x1000, 0x1000, 0x2000),
+    };
+    try std.testing.expectEqual(
+        @as(?ImageRange, null),
+        computeElfImageRangeFromPhdrs(@ptrCast(&no_offset_zero), pie_bias + 0x40, stride, no_offset_zero.len, null),
+    );
+
+    const no_exec_load = [_]Phdr{
+        testPhdr(.PHDR, r_flags, 0x40, 0x40, 2 * stride),
+        testPhdr(.LOAD, r_flags, 0, 0, 0x2000),
+    };
+    try std.testing.expectEqual(
+        @as(?ImageRange, null),
+        computeElfImageRangeFromPhdrs(@ptrCast(&no_exec_load), pie_bias + 0x40, stride, no_exec_load.len, null),
+    );
 }
