@@ -1491,7 +1491,11 @@ pub fn Runtime(comptime App: type) type {
             if (app.shell.sessionScrollbackHandoffPending()) return;
 
             if (app.terminal.fullTranscriptScreenActive() or app.shell.fullTranscriptActive()) {
-                if (!app.shell.fullTranscriptOwesPrimaryRows()) return;
+                // Composable exit release for response-language-held assistant text:
+                // run before the owed-rows guard so Ctrl+O closes and replays if
+                // held prose is the only owed primary work.
+                const released_held_language = releaseHeldLanguageTextForExit(app);
+                if (!released_held_language and !app.shell.fullTranscriptOwesPrimaryRows()) return;
                 // Best effort: if closing the alternate screen fails on exit,
                 // `shutdownInteractiveShellForProcessExit` still restores modes.
                 app_lifecycle.closeFullTranscript(
@@ -1502,18 +1506,17 @@ pub fn Runtime(comptime App: type) type {
                 ) catch return;
             } else if (app.terminal.alternate_screen_owner != .none) {
                 return;
-            }
-
-            // Composable exit release for response-language-held assistant text:
-            // decides held text using the same rule as cancel (accepted/undecidable
-            // renders and commits once, escaped, before the exit frame replay;
-            // rejected wrong-language text is dropped).
-            const released_held_language = releaseHeldLanguageTextForExit(app);
-
-            if (app.shell.terminal_reset_pending or
-                (!released_held_language and !app.shell.flow_unwritten and !app.shell.historyCatchupPending()))
-            {
-                return;
+            } else {
+                // Composable exit release for response-language-held assistant text:
+                // decides held text using the same rule as cancel (accepted/undecidable
+                // renders and commits once, escaped, before the exit frame replay;
+                // rejected wrong-language text is dropped).
+                const released_held_language = releaseHeldLanguageTextForExit(app);
+                if (app.shell.terminal_reset_pending or
+                    (!released_held_language and !app.shell.flow_unwritten and !app.shell.historyCatchupPending()))
+                {
+                    return;
+                }
             }
 
             app.shell.render_requests.input_awaits_frame = false;
@@ -11434,4 +11437,59 @@ test "the waiting row runs on a switch's clock only while no prompt waits, so th
     app.main_agent.stream.active = false;
     app.auth.started_ms = null;
     try std.testing.expectEqual(@as(?turn_clock.Marks, null), R.waitingRowClock(&app, &app.main_agent));
+}
+
+test "flushOwedTranscriptForExit still replays primary rows after closing Ctrl+O sets terminal_reset_pending" {
+    const FakeExitApp = struct {
+        alloc: std.mem.Allocator,
+        metrics: types.Metrics = .{},
+        flush_calls: usize = 0,
+        terminal: shell_runtime.TerminalState = .{},
+        shell: transcript_runtime.TranscriptRuntime = .{},
+
+        fn flushFrame(self: *@This()) !void {
+            self.flush_calls += 1;
+            self.shell.terminal_reset_pending = false;
+            self.shell.flow_unwritten = false;
+            self.shell.transcript_band_dirty = false;
+            self.shell.render_requests = .{};
+        }
+    };
+
+    const layout: types.Layout = .{
+        .rows = 24,
+        .cols = 80,
+        .content_bottom = 20,
+        .divider_top_row = 21,
+        .input_row = 22,
+        .divider_bottom_row = 23,
+        .hint_row = 24,
+    };
+    const R = Runtime(FakeExitApp);
+    // 1. Exiting from Ctrl+O when primary rows are owed must close Ctrl+O and still flush primary rows
+    // even though closeFullTranscript sets terminal_reset_pending = true.
+    {
+        var app: FakeExitApp = .{ .alloc = std.testing.allocator };
+        defer app.shell.deinit(std.testing.allocator);
+        app.shell.has_committed_frame = true;
+        app.shell.layout = layout;
+        app.shell.full_transcript.depth = .full;
+        app.shell.flow_unwritten = true;
+        app.shell.transcript_band_dirty = true;
+        R.flushOwedTranscriptForExit(&app, FakeExitApp.flushFrame);
+        try std.testing.expectEqual(@as(usize, 1), app.flush_calls);
+        try std.testing.expect(!app.shell.fullTranscriptActive());
+        try std.testing.expect(!app.shell.flow_unwritten);
+    }
+    // 2. On primary screen (not closing Ctrl+O), terminal_reset_pending still skips the exit replay.
+    {
+        var app: FakeExitApp = .{ .alloc = std.testing.allocator };
+        defer app.shell.deinit(std.testing.allocator);
+        app.shell.has_committed_frame = true;
+        app.shell.layout = layout;
+        app.shell.flow_unwritten = true;
+        app.shell.terminal_reset_pending = true;
+        R.flushOwedTranscriptForExit(&app, FakeExitApp.flushFrame);
+        try std.testing.expectEqual(@as(usize, 0), app.flush_calls);
+    }
 }
