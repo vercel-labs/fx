@@ -142,6 +142,10 @@ pub const TerminalInputEvent = union(enum) {
     action: DecodedTerminalAction,
 };
 
+/// Quiet wait before a standalone bare Escape (`0x1b`) flushes as `.escape`
+/// instead of pairing with a following byte as a legacy Alt/Meta key (R1.8).
+pub const escape_timeout_ms: i64 = 30;
+
 /// Core-owned facts sampled before UI advances its terminal decoder.
 pub const TerminalDecodeContext = struct {
     now_ms: i64,
@@ -175,6 +179,15 @@ pub const TerminalDecodeContext = struct {
     /// after `ESC`) never quiet-expires into raw typing; it ends only on a
     /// non-matching byte, Esc, or Ctrl+C (R4.1).
     paste_marker_no_idle_timeout: bool = false,
+    /// Bare-Escape expiry timeout in ms when evaluating an incoming byte against
+    /// a held lone `0x1b` (`stage == 1`). When null, incoming bytes do not expire
+    /// `stage == 1` by timestamp.
+    escape_timeout_ms: ?i64 = null,
+    /// Original wire arrival timestamp (ms) for a buffered Escape handed off
+    /// from an upstream terminal reader (`theme_monitor`). When set, the
+    /// arrival-triggered non-introducer cutoff measures age from this timestamp
+    /// while `now_ms` stays the current clock for quiet-flush deadlines.
+    escape_arrival_ms: ?i64 = null,
 };
 
 /// One terminal byte produces at most one event. When a decoded action must be
@@ -191,6 +204,9 @@ pub const TerminalInputIngress = struct {
     /// byte carried untrusted replay provenance and must keep it on recursive
     /// decode (`RULES.md` R4.1).
     replay_byte_untrusted: bool = false,
+    /// Original wire arrival timestamp (ms) for `replay_byte_after_routing`,
+    /// preserved when a buffered second Escape is replayed after the first expires.
+    replay_byte_arrival_ms: ?i64 = null,
     /// Bytes the decoder dropped with no event, such as an escape sequence
     /// that its timeout cut short. A caller that counts dropped input counts
     /// them too (R3.8).

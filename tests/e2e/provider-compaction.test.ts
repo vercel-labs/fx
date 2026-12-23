@@ -466,6 +466,37 @@ describe("provider compaction", () => {
     }, (turn) => ["--effort", turn === 1 ? "high" : "low"]);
   }, 240_000);
 
+  // A fallback can also remove the block and answer anyway: AI Gateway's
+  // Bedrock fallback drops an `openai.compaction` part, and once the AI SDK
+  // says so (vercel/ai#26605) the stream starts with an `unsupported`
+  // warning naming it. That reply was written without everything the block
+  // stood for, so fx treats it as the refusal above.
+  test("a GPT-6 block that the Gateway's fallback removes with a warning is dropped for fx's text before any of that reply shows", async () => {
+    let removed = false;
+    await withSession(FAMILIES.openai.model, { dropsBlock: () => removed }, async (session, { observed, counts }) => {
+      const { root, cwd, env, sessionId } = session;
+      const seventh = await ask({ ...env, FX_AUTO_COMPACT_PERCENT: "10" }, cwd, root, "t7", ["--resume", sessionId], "TURN 7 What did the first turns cover?");
+      expect(seventh.code).toBe(0);
+      expect(counts.provider).toBe(1);
+      removed = true;
+      const afterBlock = observed.length;
+      const eighth = await ask(env, cwd, root, "t8", ["--resume", sessionId], "TURN 8 Continue.");
+      expect(eighth.code, eighth.stderr).toBe(0);
+      const eighthRequests = observed.slice(afterBlock);
+      expect(eighthRequests.map((request) => `${request.kind}${request.dropped ? ":dropped" : ""}`).join(",")).toBe("agent:dropped,agent");
+      // Nothing of the reply written without the block reaches the person.
+      expect(eighth.json).not.toBeNull();
+      expect(JSON.stringify(eighth.json)).not.toContain("REPLY WITHOUT ITS BLOCK");
+      expect(counts.fx).toBe(0);
+      expect(trace(root)).toContain("provider block dropped");
+      const healed = conversationOf(eighthRequests[1]!.body);
+      expect(healed.map(blockKeyOf).filter((key) => key !== null)).toEqual([]);
+      expect(isFxSummary(healed[0]!)).toBe(true);
+      expect(JSON.stringify(healed.slice(1))).toContain("TURN 7 What did the first turns cover?");
+      expect(JSON.stringify(healed.slice(1))).not.toMatch(/SIG_/);
+    });
+  }, 240_000);
+
   test("a request still refused after fx dropped its block ends the turn once, and the next turn sends no block", async () => {
     let unreadable = false;
     const refusingEighth = (request: { body: Body }) => (lastUserText(request.body).includes("TURN 8") ? { kind: "refused" as const } : step(request));

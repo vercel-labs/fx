@@ -1078,11 +1078,22 @@ pub const Runtime = struct {
         timeout_ms: i64,
         paste_marker_no_idle_timeout: bool,
     ) ?i32 {
-        const decoder_wake = self.terminal_action_decoder.nextFlushWakeMsWithPolicy(now_ms, timeout_ms, paste_marker_no_idle_timeout);
-        if (!self.composer_cpr_drain.hasBufferedBytes()) return decoder_wake;
-        const drain_remaining = @max(@as(i64, 0), self.composer_cpr_drain.deadline_ms - now_ms);
-        const drain_wake: i32 = @intCast(@min(drain_remaining, std.math.maxInt(i32)));
-        return if (decoder_wake) |w| @min(w, drain_wake) else drain_wake;
+        const decoder_wake = self.terminal_action_decoder.nextFlushWakeMsWithPolicy(
+            now_ms,
+            timeout_ms,
+            paste_marker_no_idle_timeout,
+        );
+        const theme_wake = self.terminal_theme_monitor.nextInputWakeMs(now_ms);
+        var wake: ?i32 = if (decoder_wake) |dw|
+            if (theme_wake) |tw| @min(dw, tw) else dw
+        else
+            theme_wake;
+        if (self.composer_cpr_drain.hasBufferedBytes()) {
+            const drain_remaining = @max(@as(i64, 0), self.composer_cpr_drain.deadline_ms - now_ms);
+            const drain_wake: i32 = @intCast(@min(drain_remaining, std.math.maxInt(i32)));
+            wake = if (wake) |w| @min(w, drain_wake) else drain_wake;
+        }
+        return wake;
     }
 
     pub fn terminalActionFlushDue(
