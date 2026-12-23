@@ -2676,18 +2676,28 @@ describe.skipIf(SKIP)("tui: resize", () => {
           await Bun.sleep(20);
         }
       };
-      const assertRows = async (tailCount: number) => {
-        const full = await session!.captureFullScrollback();
+      const expectedRows = (tailCount: number) => [
+        ...Array.from({ length: 120 }, (_, id) => `RETAIN_OLD_${String(id).padStart(4, "0")}`),
+        ...Array.from({ length: tailCount }, (_, id) => `RETAIN_TAIL_${String(id).padStart(4, "0")}`),
+      ];
+      const assertRowsFrom = (full: string, tailCount: number) => {
         const ids = [...full.matchAll(/RETAIN_(?:OLD|TAIL)_\d{4}/g)].map(match => match[0]);
-        const expected = [
-          ...Array.from({ length: 120 }, (_, id) => `RETAIN_OLD_${String(id).padStart(4, "0")}`),
-          ...Array.from({ length: tailCount }, (_, id) => `RETAIN_TAIL_${String(id).padStart(4, "0")}`),
-        ];
-        expect(ids).toEqual(expected);
+        expect(ids).toEqual(expectedRows(tailCount));
         if (tailCount > 0) {
           expect(full.match(/● Read files/g)).toHaveLength(1);
           for (const path of children) expect(full).not.toContain(path);
         }
+      };
+      const assertRows = async (tailCount: number) => {
+        assertRowsFrom(await session!.captureFullScrollback(), tailCount);
+      };
+      const waitForRows = async (tailCount: number, timeoutMs = 15_000) => {
+        const expected = expectedRows(tailCount);
+        const full = await session!.waitForStableScrollback((scrollback) => {
+          const ids = [...scrollback.matchAll(/RETAIN_(?:OLD|TAIL)_\d{4}/g)].map(match => match[0]);
+          return ids.length === expected.length && ids.every((id, index) => id === expected[index]);
+        }, timeoutMs, 100);
+        assertRowsFrom(full, tailCount);
       };
       await session.waitForStableComposer(15_000);
       await session.sendText("First deterministic response.");
@@ -2713,15 +2723,15 @@ describe.skipIf(SKIP)("tui: resize", () => {
         await Bun.sleep(100);
       }
       await session.waitForText("RETAIN_TAIL_0064", 15_000);
-      await Bun.sleep(300);
-      await assertRows(65);
+      // Long reply scrollback writes spread across frames; wait for all 65 tail
+      // rows to land in order instead of guessing with a fixed sleep.
+      await waitForRows(65, 15_000);
       let tailCount = 65;
       for (let id = 65; id < 81; id++) {
         send(1, tail(id));
         await session.waitForText(`RETAIN_TAIL_${String(id).padStart(4, "0")}`, 10_000);
-        await Bun.sleep(150);
         tailCount = id + 1;
-        await assertRows(tailCount);
+        await waitForRows(tailCount, 10_000);
       }
       finish(1);
       await session.waitForStableComposer(15_000);

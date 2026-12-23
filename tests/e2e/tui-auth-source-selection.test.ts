@@ -5654,15 +5654,12 @@ tmuxTest(
     );
     const cancelStarted = Date.now();
     await session.sendKeys("C-c");
-    await session.waitForText("What can fx do differently?", TIMEOUT);
-    await session.waitForComposer(TIMEOUT);
-    expect(Date.now() - cancelStarted).toBeLessThan(500);
-    // Saved sessions render `▪ Cancelling… · What can fx do differently?` until
-    // the `turn_cancelling` mark syncs to disk, then rewrite it to `▪ Cancelled`.
     const cancelledPane = await session.waitForAllText(
       ["What can fx do differently?", "▪ Cancelled"],
       TIMEOUT,
     );
+    await session.waitForComposer(TIMEOUT);
+    expect(Date.now() - cancelStarted).toBeLessThan(500);
     expect(cancelledPane).toContain("▪ Cancelled");
     expect(cancelledPane).not.toContain("⊘ Cancelled");
     expect(cancelledPane).not.toContain("Cancelling");
