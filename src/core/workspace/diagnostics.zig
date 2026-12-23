@@ -20,6 +20,12 @@ const sign_in_trace = @import("../auth/sign_in_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const os_errors = @import("../shared/os_errors.zig");
 
+/// `/trace` in-memory summary rings. libfx core artifacts (`fx-core.wasm` and
+/// `libfx.node`, where `build_options.libfx_kernel` is true) never expose
+/// `/trace`, so compiling the rings out avoids write-only `.bss` growth in
+/// initial linear memory.
+const diagnostics_compiled_in = !build_options.libfx_kernel;
+
 pub const NetworkCall = network_metrics.NetworkCall;
 pub const NetworkCallKind = network_metrics.NetworkCallKind;
 pub const NetworkLifetimeStats = network_metrics.LifetimeStats;
@@ -71,65 +77,65 @@ pub const InFlightCall = inflight_metrics.Call;
 pub const InFlightTicket = inflight_metrics.Ticket;
 pub const in_flight_capacity = inflight_metrics.capacity;
 
-/// Whether `/trace` diagnostic rings are compiled in. The headless libfx kernel
-/// (`fx-core.wasm` and `libfx.node`) never builds `/trace`, so recording there
-/// only writes to static ring buffers nothing reads (RULES.md R6.2).
-const enabled = builtin.is_test or !build_options.libfx_kernel;
-
 /// Starts listing a model request or tool call in `/trace` while it runs.
 /// Null when the table is full; end it with `endInFlight` either way.
 pub fn beginInFlight(call: inflight_metrics.Begin) ?InFlightTicket {
-    if (comptime !enabled) return null;
+    if (!diagnostics_compiled_in) return null;
     return inflight_metrics.begin(call);
 }
 
 /// Notes that a request in flight streamed something; `output` says it was
 /// the reply's own output.
 pub fn inFlightProgress(ticket: ?InFlightTicket, at_ms: i64, output: bool) void {
-    if (comptime !enabled) return;
+    if (!diagnostics_compiled_in) return;
     inflight_metrics.progress(ticket, at_ms, output);
 }
 
 pub fn endInFlight(ticket: ?InFlightTicket) void {
-    if (comptime !enabled) return;
+    if (!diagnostics_compiled_in) return;
     inflight_metrics.end(ticket);
 }
 
 /// Copies the calls in flight, oldest first.
 pub fn snapshotInFlight(out: []InFlightCall) usize {
+    if (!diagnostics_compiled_in) return 0;
     return inflight_metrics.snapshot(out);
 }
 
 /// Calls that ran while the in-flight table was full, since fx started.
 pub fn inFlightUntrackedCount() u64 {
+    if (!diagnostics_compiled_in) return 0;
     return inflight_metrics.untrackedCount();
 }
 
 /// Records a reply cut off at its output limit, and what fx did next, so
 /// `/trace` lists it as a problem without FX_TRACE.
 pub fn recordOutputLimitStop(stop: OutputLimitRecord) void {
-    if (comptime !enabled) return;
+    if (!diagnostics_compiled_in) return;
     output_limit_metrics.record(stop);
 }
 
 /// Copies the newest kept output-limit stops, oldest first.
 pub fn snapshotOutputLimitStops(out: []OutputLimitStop) usize {
+    if (!diagnostics_compiled_in) return 0;
     return output_limit_metrics.snapshot(out);
 }
 
 /// Records a stop key the person pressed in the composer and what it
 /// stopped, so `/trace` can name the key that stopped a turn.
 pub fn recordKeyStop(stop: KeyStop) void {
-    if (comptime !enabled) return;
+    if (!diagnostics_compiled_in) return;
     stop_key_metrics.record(stop);
 }
 
 /// Copies the newest kept stop keys, oldest first.
 pub fn snapshotKeyStops(out: []KeyStop) usize {
+    if (!diagnostics_compiled_in) return 0;
     return stop_key_metrics.snapshot(out);
 }
 
 pub fn snapshotCompactionEvents(out: []CompactionEvent) usize {
+    if (!diagnostics_compiled_in) return 0;
     return compactor.snapshotTrace(out);
 }
 
@@ -138,35 +144,39 @@ pub const failed_compaction_event_capacity = compactor.trace_failure_capacity;
 /// Copies the kept failed compaction events, oldest first. Later events never
 /// remove them; only newer failures and a session reset do.
 pub fn snapshotFailedCompactionEvents(out: []CompactionEvent) usize {
+    if (!diagnostics_compiled_in) return 0;
     return compactor.snapshotTraceFailures(out);
 }
 
 /// Failed compaction events this session, including any no longer kept.
 pub fn compactionFailureCount() u64 {
+    if (!diagnostics_compiled_in) return 0;
     return compactor.traceFailureCount();
 }
 
 pub fn recordRenderEvent(kind: render_metrics.Kind, comptime fmt: []const u8, args: anytype) void {
-    if (comptime !enabled) return;
+    if (!diagnostics_compiled_in) return;
     render_metrics.record(kind, fmt, args);
 }
 
 pub fn snapshotRenderEvents(out: []RenderEvent) usize {
+    if (!diagnostics_compiled_in) return 0;
     return render_metrics.snapshot(out);
 }
 
 pub fn recordNetworkCall(call: NetworkCall) void {
-    if (comptime !enabled) return;
+    if (!diagnostics_compiled_in) return;
     network_metrics.record(call);
 }
 
 /// See `network_metrics.markReplacedBySteering`.
 pub fn markNetworkCallReplacedBySteering(turn_id: u64, step_id: u64, subagent_id: u64) void {
-    if (comptime !enabled) return;
+    if (!diagnostics_compiled_in) return;
     network_metrics.markReplacedBySteering(turn_id, step_id, subagent_id);
 }
 
 pub fn snapshotNetworkCalls(out: []NetworkCall) usize {
+    if (!diagnostics_compiled_in) return 0;
     return network_metrics.snapshot(out);
 }
 
@@ -175,10 +185,12 @@ pub const failed_network_call_capacity = network_metrics.failure_ring_capacity;
 /// Copies the kept failed network calls, oldest first. Later successful calls
 /// never remove them; only newer failures and a session reset do.
 pub fn snapshotFailedNetworkCalls(out: []NetworkCall) usize {
+    if (!diagnostics_compiled_in) return 0;
     return network_metrics.snapshotFailures(out);
 }
 
 pub fn networkLifetimeStats() NetworkLifetimeStats {
+    if (!diagnostics_compiled_in) return .{};
     return network_metrics.lifetimeStats();
 }
 
@@ -190,53 +202,60 @@ pub const os_errors_kept = os_errors.supported;
 /// Copies the kept OS errors behind network `error.Unexpected` results,
 /// oldest first.
 pub fn snapshotOsErrors(out: []OsError) usize {
+    if (!diagnostics_compiled_in) return 0;
     return os_errors.snapshot(io_mod.getIo(), out);
 }
 
 /// OS errors noted this session, including any no longer kept.
 pub fn osErrorCount() u64 {
+    if (!diagnostics_compiled_in) return 0;
     return os_errors.count(io_mod.getIo());
 }
 
 pub fn snapshotNetworkTurnRollups(out: []NetworkTurnRollup) usize {
+    if (!diagnostics_compiled_in) return 0;
     return network_metrics.snapshotTurnRollups(out);
 }
 
 /// Records an auto-mode safety review, or a hold reused from one, so
 /// `/trace` can say what the reviewer decided without FX_TRACE.
 pub fn recordAutoReview(review: AutoReviewRecord) void {
-    if (comptime !enabled) return;
+    if (!diagnostics_compiled_in) return;
     auto_review_metrics.record(review);
 }
 
 /// Copies the newest reviews, oldest first.
 pub fn snapshotAutoReviews(out: []AutoReview) usize {
+    if (!diagnostics_compiled_in) return 0;
     return auto_review_metrics.snapshotRecent(out);
 }
 
 /// Copies the newest reviews that did not clear, oldest first. Cleared
 /// reviews never push them out.
 pub fn snapshotHeldAutoReviews(out: []AutoReview) usize {
+    if (!diagnostics_compiled_in) return 0;
     return auto_review_metrics.snapshotHeld(out);
 }
 
 pub fn autoReviewCounts() AutoReviewCounts {
+    if (!diagnostics_compiled_in) return .{};
     return auto_review_metrics.totals();
 }
 
 pub fn recordToolCall(call: ToolCallMetric) void {
-    if (comptime !enabled) return;
+    if (!diagnostics_compiled_in) return;
     tool_call_metrics.record(call);
 }
 
 /// Records a model-catalog load, capability lookup, or image gate outcome so
 /// the /trace report can explain capability rejections without FX_TRACE.
 pub fn recordModelCatalogEvent(failed: bool, kind: model_catalog_metrics.Kind, comptime fmt: []const u8, args: anytype) void {
-    if (comptime !enabled) return;
+    if (!diagnostics_compiled_in) return;
     model_catalog_metrics.record(kind, failed, fmt, args);
 }
 
 pub fn snapshotModelCatalogEvents(out: []ModelCatalogEvent) usize {
+    if (!diagnostics_compiled_in) return 0;
     return model_catalog_metrics.snapshot(out);
 }
 
@@ -245,75 +264,86 @@ pub const failed_model_catalog_event_capacity = model_catalog_metrics.failure_ri
 /// Copies the kept failed model catalog events, oldest first. Later events
 /// never remove them; only newer failures and a session reset do.
 pub fn snapshotFailedModelCatalogEvents(out: []ModelCatalogEvent) usize {
+    if (!diagnostics_compiled_in) return 0;
     return model_catalog_metrics.snapshotFailures(out);
 }
 
 /// Failed model catalog events this session, including any no longer kept.
 pub fn modelCatalogFailureCount() u64 {
+    if (!diagnostics_compiled_in) return 0;
     return model_catalog_metrics.failureCount();
 }
 
 /// Copies the newest sign-in events, oldest first: `auth.lock` waits, login
 /// refreshes, issuer requests, and prompts that stopped for a credential.
 pub fn snapshotSignInEvents(out: []SignInEvent) usize {
+    if (!diagnostics_compiled_in) return 0;
     return sign_in_trace.snapshot(out);
 }
 
 /// Copies the kept failed sign-in events, oldest first. Later events never
 /// remove them; only newer failures and a session reset do.
 pub fn snapshotFailedSignInEvents(out: []SignInEvent) usize {
+    if (!diagnostics_compiled_in) return 0;
     return sign_in_trace.snapshotFailures(out);
 }
 
 /// Sign-in events this session, including any no longer kept.
 pub fn signInEventCount() u64 {
+    if (!diagnostics_compiled_in) return 0;
     return sign_in_trace.total();
 }
 
 /// Failed sign-in events this session, including any no longer kept.
 pub fn signInFailureCount() u64 {
+    if (!diagnostics_compiled_in) return 0;
     return sign_in_trace.failureCount();
 }
 
 pub fn recordToolCallResult(input: ToolCallRecord) void {
-    if (comptime !enabled) return;
+    if (!diagnostics_compiled_in) return;
     tool_call_metrics.recordResult(input);
 }
 
 pub fn snapshotToolCalls(out: []ToolCallMetric) usize {
+    if (!diagnostics_compiled_in) return 0;
     return tool_call_metrics.snapshot(out);
 }
 
 /// Copies the kept failed tool calls, oldest first. Later successful calls
 /// never remove them; only newer failures and a session reset do.
 pub fn snapshotFailedToolCalls(out: []FailedToolCall) usize {
+    if (!diagnostics_compiled_in) return 0;
     return tool_call_metrics.snapshotFailures(out);
 }
 
 pub fn toolCallLifetimeStats() ToolCallLifetimeStats {
+    if (!diagnostics_compiled_in) return .{};
     return tool_call_metrics.lifetimeStats();
 }
 
 /// Records a subagent turn as it starts, so `/trace` can say which subagent
 /// a `subagent_id` belongs to.
 pub fn recordSubagentTurnStart(start: SubagentTurnStart) void {
-    if (comptime !enabled) return;
+    if (!diagnostics_compiled_in) return;
     subagent_turn_metrics.recordStart(start);
 }
 
 /// Records how subagent turn `subagent_id` ended.
 pub fn recordSubagentTurnEnd(subagent_id: u64, outcome: []const u8) void {
-    if (comptime !enabled) return;
+    if (!diagnostics_compiled_in) return;
     subagent_turn_metrics.recordEnd(subagent_id, outcome, io_mod.milliTimestamp());
 }
 
 /// Copies the kept subagent turns, oldest first.
 pub fn snapshotSubagentTurns(out: []SubagentTurn) usize {
+    if (!diagnostics_compiled_in) return 0;
     return subagent_turn_metrics.snapshot(out);
 }
 
 /// Subagent turns started this session, including ones no longer kept.
 pub fn subagentTurnTotal() u64 {
+    if (!diagnostics_compiled_in) return 0;
     return subagent_turn_metrics.totalTurns();
 }
 
@@ -336,7 +366,7 @@ fn takeChatNumber() u64 {
 /// own work. Process-wide records, such as sign-ins and the model catalog,
 /// belong to no chat.
 pub fn openChat() u64 {
-    if (comptime !enabled) return 0;
+    if (!diagnostics_compiled_in) return 0;
     const chat = takeChatNumber();
     network_metrics.openChat(chat);
     tool_call_metrics.openChat(chat);
@@ -349,7 +379,7 @@ pub fn openChat() u64 {
 /// Closes `chat`: its totals go, and its records stay until newer ones
 /// replace them. Another chat's records and totals are left as they are.
 pub fn closeChat(chat: u64) void {
-    if (comptime !enabled) return;
+    if (!diagnostics_compiled_in) return;
     network_metrics.closeChat(chat);
     tool_call_metrics.closeChat(chat);
     subagent_turn_metrics.closeChat(chat);
@@ -359,31 +389,36 @@ pub fn closeChat(chat: u64) void {
 
 /// `chat`'s network totals since it opened, or null when it keeps none.
 pub fn chatNetworkLifetimeStats(chat: u64) ?NetworkLifetimeStats {
+    if (!diagnostics_compiled_in) return null;
     return network_metrics.chatLifetimeStats(chat);
 }
 
 /// `chat`'s tool call totals since it opened, or null when it keeps none.
 pub fn chatToolCallLifetimeStats(chat: u64) ?ToolCallLifetimeStats {
+    if (!diagnostics_compiled_in) return null;
     return tool_call_metrics.chatLifetimeStats(chat);
 }
 
 /// Subagent turns `chat` started since it opened, or null when it keeps none.
 pub fn chatSubagentTurnTotal(chat: u64) ?u64 {
+    if (!diagnostics_compiled_in) return null;
     return subagent_turn_metrics.chatTotalTurns(chat);
 }
 
 /// `chat`'s review counts since it opened, or null when it keeps none.
 pub fn chatAutoReviewCounts(chat: u64) ?AutoReviewCounts {
+    if (!diagnostics_compiled_in) return null;
     return auto_review_metrics.chatTotals(chat);
 }
 
 /// `chat`'s failed compaction events since it opened, or null when it keeps none.
 pub fn chatCompactionFailureCount(chat: u64) ?u64 {
+    if (!diagnostics_compiled_in) return null;
     return compactor.traceChatFailureCount(chat);
 }
 
 pub fn resetSession() void {
-    if (comptime !enabled) return;
+    if (!diagnostics_compiled_in) return;
     network_metrics.reset();
     tool_call_metrics.reset();
     subagent_turn_metrics.reset();

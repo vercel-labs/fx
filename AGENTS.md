@@ -227,7 +227,7 @@ Before requesting review or marking ready, verify the [required `CI` check](CONT
 | Question | Source of truth |
 | --- | --- |
 | Which checks run? | `.github/workflows/pr.yml` and `scripts/ci_check_inventory.json`. For intentional changes, run `python3 -m scripts.ci_check_inventory write` and review the diff. Keep the required `CI` check on `merge_group` and use `scripts/ci-diff-base.sh` for the queue base. |
-| Why was a job skipped? | `scripts/select_checks.py`, `scripts/ci_checks/`, and the `Plan` job summary in `.github/workflows/pr.yml`. The `macos` group skips when the change does not touch macOS code or measured macOS files. Request `ci:macos` (or `macos`) when needed. Cross-compilation alone doesn't exercise platform behavior. |
+| Why was a job skipped? | `scripts/select_checks.py`, `scripts/ci_checks/`, and the `Plan` job summary in `.github/workflows/pr.yml`. The `macos` group skips when the change does not touch macOS code or measured macOS files. Add `ci:macos` (or `macos`) and re-run `PR` (`gh run rerun <run-id>`) when needed. Cross-compilation alone doesn't exercise platform behavior. |
 | Which performance test applies? | `.github/workflows/pr.yml` (`bench-*` jobs), `.github/workflows/nightly.yml`, `benchmarks/check_budgets.py`, and `tests/e2e/tui-performance.test.ts`. For startup, use `./benchmarks/startup.sh --quick` with hyperfine. Report raw timings without subtracting a baseline. Use `benchmarks/first_frame.py` for interleaved terminal comparisons. |
 
 ### Binary size and release checks

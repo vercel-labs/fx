@@ -2946,11 +2946,24 @@ test.skipIf(!tmuxAvailable())("opening a session from the picker and quitting wi
     };
     const before = await listed();
     expect(before.map((entry: any) => entry.title)).toEqual(titles);
-    const ages = before.map((entry: any) => ({ title: entry.title, age: `${Math.floor((Date.now() - entry.updated) / DAY_MS)}d` }));
-    const showsTheList = (pane: string) => JSON.stringify(pickerRows(pane, titles)) === JSON.stringify(ages);
+    const startedAt = Date.now();
+    const ageDaysAt = (updated: number, now: number) => `${Math.floor((now - updated) / DAY_MS)}d`;
+    const showsTheList = (openedAt: number) => (pane: string) => {
+      const rows = pickerRows(pane, titles);
+      if (rows.length !== before.length) return false;
+      const now = Date.now();
+      return before.every((entry: any, index: number) => {
+        const row = rows[index]!;
+        return (
+          row.title === entry.title &&
+          (row.age === ageDaysAt(entry.updated, openedAt) || row.age === ageDaysAt(entry.updated, now))
+        );
+      });
+    };
 
     const stderrPath = join(fixture.root, "picker-stderr.log");
     const openPicker = async () => {
+      const openedAt = Date.now();
       writeFileSync(stderrPath, "");
       picker = await TmuxSession.create({
         cmd: `${shellQuote(FX_BIN)} -r`,
@@ -2960,13 +2973,13 @@ test.skipIf(!tmuxAvailable())("opening a session from the picker and quitting wi
         width: 120,
         height: 30,
       });
-      return picker;
+      return { session: picker, openedAt };
     };
 
     // The oldest, converted one, then the one still in the old format.
     for (const title of ["CONV_FIRST 1", "CONV_FIRST remembered"]) {
-      const session = await openPicker();
-      await session.waitForPane(showsTheList, TIMEOUT);
+      const { session, openedAt } = await openPicker();
+      await session.waitForPane(showsTheList(openedAt), TIMEOUT);
       await session.sendLiteralText(title);
       await session.waitForPane((pane) => pickerRows(pane, titles).map((row) => row.title).join() === title, TIMEOUT);
       await session.sendKeys("Enter");
@@ -2981,11 +2994,13 @@ test.skipIf(!tmuxAvailable())("opening a session from the picker and quitting wi
     }
 
     // Each keeps the age of its last turn and its place below newer ones.
-    const again = await openPicker();
-    await again.waitForPane(showsTheList, TIMEOUT);
+    const { session: again, openedAt: reopenedAt } = await openPicker();
+    await again.waitForPane(showsTheList(reopenedAt), TIMEOUT);
     const after = await listed();
     expect(after.map((entry: any) => entry.title)).toEqual(titles);
-    for (const [index, entry] of after.entries()) expect(Date.now() - entry.updated).toBeGreaterThan(DAY_MS * Number.parseInt(ages[index]!.age));
+    for (const [index, entry] of after.entries()) {
+      expect(Date.now() - entry.updated).toBeGreaterThan(DAY_MS * Math.floor((startedAt - before[index]!.updated) / DAY_MS));
+    }
     expect(after.find((entry: any) => entry.title === "CONV_FIRST 1").updated).toBe(before.find((entry: any) => entry.title === "CONV_FIRST 1").updated);
     expect(gateway.requests).toHaveLength(0);
   } finally {

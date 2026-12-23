@@ -469,7 +469,7 @@ async function runActiveToolPlacement(
       context,
       session,
       "/permissions auto",
-      "auto",
+      "mode set to auto",
       "active-tool-permissions-auto",
     );
 
@@ -2049,6 +2049,10 @@ async function waitForLocalGatewayRequestCount(
   );
 }
 
+function composerHoldsCommand(pane: string, command: string): boolean {
+  return pane.split("\n").some((line) => line.trimStart().startsWith("┃") && line.includes(command));
+}
+
 async function submitSlashCommand(
   context: ScenarioContext,
   session: RenderLabTmux,
@@ -2057,8 +2061,13 @@ async function submitSlashCommand(
   event: string,
 ): Promise<void> {
   await session.sendText(command);
-  await session.waitForPane((pane) => pane.includes(expected), 10_000);
-  await capture(context, session, event);
+  await captureMatching(
+    context,
+    session,
+    event,
+    (pane) => pane.includes(expected) && !composerHoldsCommand(pane, command),
+    10_000,
+  );
 }
 
 async function quitFx(context: ScenarioContext, session: RenderLabTmux, label: string): Promise<void> {
