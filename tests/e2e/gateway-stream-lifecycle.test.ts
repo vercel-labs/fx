@@ -10316,7 +10316,12 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       if (ordinary === 6) {
         expect(body).toContain("compacted_conversation");
         expect(body).toContain("REPLAY_RESULT_SENTINEL");
-        expect(body).not.toContain("LARGE_REASONING_");
+        // The compacted steps' reasoning is never sent again. The newest
+        // step, whose result the model has not answered, stays word for word
+        // with its own reasoning: it fits the room the kept turns get, and
+        // GPT-5.5 binds no reasoning to what came before it.
+        for (const step of [1, 2, 3, 4]) expect(body).not.toContain(`LARGE_REASONING_${step}`);
+        expect(body).toContain("LARGE_REASONING_5");
       }
       if (ordinary <= 6) return fakeGatewaySse([
         { type: "reasoning-start", id: `reasoning-${ordinary}` },

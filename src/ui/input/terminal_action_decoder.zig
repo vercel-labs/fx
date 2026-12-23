@@ -100,6 +100,11 @@ pub const Decoder = struct {
         /// entered after parameters already arrived.
         paste_next: ?u8 = null,
         dropped_bytes: u32 = 0,
+        /// Set when `consumeOrphanCsiByte` exited on a non-CSI byte (`\r`, Ctrl+C)
+        /// without observing a CSI final byte (`0x40..0x7E`), so closing the
+        /// decision surface preserves unterminated private-CSI provenance for any
+        /// later decision surface (`RULES.md` R4.1).
+        ended_without_final: bool = false,
     };
 
     const OrphanControlString = struct {
@@ -882,9 +887,10 @@ pub const Decoder = struct {
             return true;
         }
         // Any byte outside CSI grammar (such as Enter or Ctrl-C) ends orphan
-        // CSI immediately and decodes normally.
+        // CSI immediately and decodes normally, while preserving that no CSI
+        // final byte was seen yet.
         debug_trace.logf("input", "orphan csi ended bytes={d} reason=non_csi_byte", .{self.orphan_csi.dropped_bytes});
-        self.orphan_csi = .{};
+        self.orphan_csi = .{ .ended_without_final = true };
         return false;
     }
 

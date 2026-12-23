@@ -187,10 +187,6 @@ pub const Monitor = struct {
     /// composer-to-decision transitions so a late `";22c"` tail enters
     /// fail-closed `orphan_csi` instead of approving a later prompt (`RULES.md` R4.1).
     abandoned_private_csi: bool = false,
-    /// True if a private CSI (`\x1b[?...`) was interrupted while a CPR/decision
-    /// DA1 fence was armed (so `da1_received` can never reach `cpr_fence_target`),
-    /// allowing explicit trusted arrow recovery to release the wedged fence.
-    da1_interrupted_during_fence: bool = false,
     /// Latched while an expected OSC 11 reply (`\x1b]1...`) or post-cap tail is
     /// actively holding bytes so a focused decision/auth surface blocks
     /// affirmative submits until the reply completes cleanly (uncorrupted
@@ -233,6 +229,12 @@ pub const Monitor = struct {
     /// A clipboard request is open, so more reply starts are held
     /// (`clipboard_protocol.holdsReplyStart`). The input loop sets it before
     /// each byte (`expectClipboardReply`).
+    /// Set whenever `holdsDecisionFenceCsiCandidate()` drops an incomplete CSI
+    /// prefix because a fresh `0x1b` arrived (such as DECRPM/DA1 interrupting
+    /// a held `ESC [ ?...` while a decision fence is pending, `RULES.md` R3.8,
+    /// R4.1). Consumed by `adoptAbandonedControlString` to latch the sticky
+    /// `decision_dropped_input_guard`.
+    dropped_decision_fence_csi: bool = false,
     /// Monotonic process-wide DA1 (`CSI c`) ledger (single owner, R1.8, R4.1).
     /// `da1_sent` increments only after a write containing a DA1 query succeeds
     /// and is NEVER decremented on query timeouts. `da1_received` increments on
@@ -240,6 +242,11 @@ pub const Monitor = struct {
     /// arriving at ledger 0 never underflow).
     da1_sent: u64 = 0,
     da1_received: u64 = 0,
+    /// Wall-clock expiry timestamp recorded by `recordDa1SentWithProbeSnapshot`
+    /// (for callers like `beginDecisionFence()` that do not take an injected
+    /// `now_ms`) so `hasOutstandingDa1` stays accurate without polluting
+    /// injected-clock `expected_da1_deadline_ms` (`RULES.md` R1.8, R3.8).
+    da1_wall_deadline_ms: i64 = 0,
     /// Set if any write containing a DA1 query failed or was partial/cut so the
     /// exact number of terminal-received DA1 queries is unknown (fail closed).
     da1_ledger_unknown: bool = false,
@@ -444,9 +451,10 @@ pub const Monitor = struct {
         if (!self.enabled) return;
         self.armExpectedOsc11AndDa1(now_ms);
         self.unanswered_light = unanswered;
+        const deadline_ms = io_mod.addMillis(now_ms, background_response_timeout_ms);
         self.query_state = .{ .awaiting_background = .{
             .started_ms = now_ms,
-            .deadline_ms = io_mod.addMillis(now_ms, background_response_timeout_ms),
+            .deadline_ms = deadline_ms,
             .from_launch_probe = true,
         } };
     }
@@ -577,6 +585,79 @@ pub const Monitor = struct {
         };
     }
 
+    /// Whether an unanswered OSC 11 background query is still within its
+    /// response window (`RULES.md` R1.8, R3.8). Shares one source of truth
+    /// (`osc11_unanswered` + `expected_osc11_deadline_ms`) with split-reply holding.
+    pub fn hasOutstandingOsc11(self: *const Monitor, now_ms: i64) bool {
+        return self.enabled and
+            self.osc11_unanswered and
+            self.expected_osc11_deadline_ms != 0 and
+            now_ms < self.expected_osc11_deadline_ms;
+    }
+
+    /// Whether at least one unanswered DA1 query is still within its response
+    /// window (`RULES.md` R1.8, R3.8). Shares one source of truth
+    /// (`da1_received < da1_sent` + `expected_da1_deadline_ms`) with split-reply holding.
+    pub fn hasOutstandingDa1(self: *const Monitor, now_ms: i64) bool {
+        const deadline = @max(self.expected_da1_deadline_ms, self.da1_wall_deadline_ms);
+        return self.enabled and
+            self.da1_received < self.da1_sent and
+            deadline != 0 and
+            now_ms < deadline;
+    }
+
+    /// Whether a DEC-2031 color-scheme report is currently awaited and within
+    /// its deadline (`RULES.md` R1.8, R3.8).
+    pub fn hasOutstandingColorSchemeReport(self: *const Monitor, now_ms: i64) bool {
+        if (!self.enabled) return false;
+        return switch (self.query_state) {
+            .awaiting_report => |deadline_ms| now_ms < deadline_ms,
+            else => false,
+        };
+    }
+
+    /// Records that a late OSC 11 reply arriving mid-paste satisfied the
+    /// outstanding OSC 11 query so subsequent pasted bytes stay untouched.
+    pub fn noteLateOsc11Consumed(self: *Monitor) void {
+        self.expected_osc11_deadline_ms = 0;
+        self.expected_osc11_cap_ms = 0;
+        self.osc11_unanswered = false;
+        self.osc11_lone_esc_at_ms = null;
+        self.osc11_introducer_seen = false;
+        self.abandoned_control_string = null;
+        self.abandoned_saw_esc = false;
+        self.clearOsc11TailState();
+    }
+
+    /// Records that a late DA1 reply arriving mid-paste satisfied one
+    /// outstanding DA1 query in the monotonic ledger.
+    pub fn noteLateDa1Consumed(self: *Monitor) void {
+        if (self.da1_received < self.da1_sent) {
+            self.da1_received += 1;
+            if (self.da1_probe_snapshot_len > 0) {
+                const snapshot = self.da1_probe_snapshots[self.da1_probe_snapshot_head];
+                self.da1_probe_snapshot_head = @intCast((@as(usize, self.da1_probe_snapshot_head) + 1) % da1_probe_snapshot_capacity);
+                self.da1_probe_snapshot_len -= 1;
+                if (!self.da1_ledger_unknown) {
+                    self.fenced_cursor_probes = @max(self.fenced_cursor_probes, snapshot);
+                }
+            }
+        }
+        if (self.da1_received >= self.da1_sent) {
+            self.expected_da1_deadline_ms = 0;
+            self.expected_da1_cap_ms = 0;
+            self.da1_wall_deadline_ms = 0;
+        }
+    }
+
+    /// Records that a late DEC-2031 color-scheme report arriving mid-paste
+    /// satisfied `.awaiting_report`.
+    pub fn noteLateColorSchemeReportConsumed(self: *Monitor) void {
+        if (self.query_state == .awaiting_report) {
+            self.settleNotificationFallback();
+        }
+    }
+
     /// Whether an OSC 11 background query is currently in flight whose reply
     /// arrives as a control string (`ESC ] 11 ; ...`). Stays true for a
     /// non-blocking launch OSC 11 query until its reply, DA1 fence, or deadline
@@ -629,6 +710,7 @@ pub const Monitor = struct {
 
     fn recordDa1SentWithProbeSnapshot(self: *Monitor, probes_started: u64) void {
         self.da1_sent += 1;
+        self.da1_wall_deadline_ms = io_mod.addMillis(io_mod.milliTimestamp(), background_response_timeout_ms);
         if (self.da1_ledger_unknown) return;
         if (self.da1_probe_snapshot_len < da1_probe_snapshot_capacity) {
             const slot: usize = (@as(usize, self.da1_probe_snapshot_head) + @as(usize, self.da1_probe_snapshot_len)) % da1_probe_snapshot_capacity;
@@ -736,15 +818,16 @@ pub const Monitor = struct {
                 "decision_fence_csi_candidate_dropped bytes={d} reason=surface_closed",
                 .{self.candidate_len},
             );
-            self.candidate_len = 0;
-            self.candidate_deadline_ms = 0;
-            self.candidate_holds_clipboard = false;
+            if (std.mem.startsWith(u8, self.candidate[0..self.candidate_len], "\x1b[?")) {
+                self.abandoned_private_csi = true;
+            }
+            self.clearCandidate();
         }
         self.decision_fence_target = null;
         self.cpr_fence_target = null;
         self.cpr_fence_armed = false;
-        self.da1_interrupted_during_fence = false;
         self.decision_fence_decrpm_confirmed = false;
+        self.dropped_decision_fence_csi = false;
     }
 
     pub fn decisionFencePending(self: *const Monitor) bool {
@@ -756,6 +839,12 @@ pub const Monitor = struct {
     /// ledger became unknown after a cut/failed write, failing closed per R4.1).
     pub fn cprFencePending(self: *const Monitor) bool {
         return self.cpr_fence_target != null or (self.cpr_fence_armed and self.da1_ledger_unknown);
+    }
+
+    pub fn takeDroppedDecisionFenceCsi(self: *Monitor) bool {
+        const dropped = self.dropped_decision_fence_csi;
+        self.dropped_decision_fence_csi = false;
+        return dropped;
     }
 
     /// Whether `candidate` holds an incomplete CSI reply prefix (`ESC [`,
@@ -988,13 +1077,13 @@ pub const Monitor = struct {
                 "decision_fence_csi_candidate_dropped bytes={d} reason={s}",
                 .{ self.candidate_len, if (byte == 0x1b) "escape" else "ctrl_c" },
             );
+            if (byte == 0x1b) self.dropped_decision_fence_csi = true;
+            if (self.candidate_len >= 3 and std.mem.startsWith(u8, self.candidate[0..self.candidate_len], "\x1b[?")) {
+                self.abandoned_private_csi = true;
+            }
             self.decision_fence_decrpm_confirmed = false;
-            self.candidate_len = 0;
-            self.candidate_deadline_ms = 0;
-            self.candidate_holds_clipboard = false;
-            self.candidate_synthetic_prefix_len = 0;
-            self.candidate_held_for_expected_reply = false;
-            return self.feed(byte, now_ms);
+            self.clearCandidate();
+            return self.feedWithSurface(byte, now_ms, decision_surface_focused);
         }
         if (self.candidate_len == self.candidate.len) {
             self.decision_fence_decrpm_confirmed = false;
@@ -1045,6 +1134,9 @@ pub const Monitor = struct {
             self.candidate_deadline_ms = io_mod.addMillis(now_ms, response_idle_timeout_ms);
         }
         if (std.mem.eql(u8, candidate, dark_response)) {
+            if (decision_surface_focused and self.candidate_held_across_gap) {
+                self.osc11_filter_sticky_drop = true;
+            }
             self.clearCandidate();
             self.decision_fence_decrpm_confirmed = false;
             self.noteReplyStreamProgress(now_ms);
@@ -1052,6 +1144,9 @@ pub const Monitor = struct {
             return .consumed;
         }
         if (std.mem.eql(u8, candidate, light_response)) {
+            if (decision_surface_focused and self.candidate_held_across_gap) {
+                self.osc11_filter_sticky_drop = true;
+            }
             self.clearCandidate();
             self.decision_fence_decrpm_confirmed = false;
             self.noteReplyStreamProgress(now_ms);
@@ -1078,8 +1173,10 @@ pub const Monitor = struct {
                 },
                 .mode => |support| {
                     const report = clipboard_protocol.classifyModeReport(candidate);
-                    self.candidate_len = 0;
-                    self.candidate_deadline_ms = 0;
+                    if (decision_surface_focused and self.candidate_held_across_gap) {
+                        self.osc11_filter_sticky_drop = true;
+                    }
+                    self.clearCandidate();
                     if (self.decision_fence_target != null) {
                         self.decision_fence_decrpm_confirmed = if (report) |r| r.confirmsDisabled() else false;
                     }
@@ -1111,6 +1208,14 @@ pub const Monitor = struct {
         switch (theme_protocol.classifyPrimaryDeviceAttributes(candidate)) {
             .pending => return .pending,
             .complete => {
+                // On a focused decision/auth surface, a DA1 reply held across a
+                // read boundary or >= 30 ms gap could have absorbed a user Deny
+                // digit ('3') as a valid parameter before completing with 'c':
+                // latch the sticky guard so a following Enter cannot approve
+                // default Once (`RULES.md` R3.8, R4.1).
+                if (decision_surface_focused and self.candidate_held_across_gap) {
+                    self.osc11_filter_sticky_drop = true;
+                }
                 self.clearCandidate();
                 self.noteReplyStreamProgress(now_ms);
                 const decrpm_ok = self.decision_fence_decrpm_confirmed;
@@ -1127,6 +1232,11 @@ pub const Monitor = struct {
                             self.fenced_cursor_probes = @max(self.fenced_cursor_probes, snapshot);
                         }
                     }
+                }
+                if (self.da1_received >= self.da1_sent) {
+                    self.expected_da1_deadline_ms = 0;
+                    self.expected_da1_cap_ms = 0;
+                    self.da1_wall_deadline_ms = 0;
                 }
                 if (self.decision_fence_target) |target| {
                     if (!self.da1_ledger_unknown and self.da1_received >= target and decrpm_ok) {
@@ -1181,6 +1291,8 @@ pub const Monitor = struct {
             if (theme_protocol.parseOsc11Response(candidate)) |background| {
                 const clean_channels = osc11ReplyHasCleanEqualChannels(candidate);
                 self.clearCandidate();
+                self.expected_osc11_deadline_ms = 0;
+                self.expected_osc11_cap_ms = 0;
                 self.osc11_unanswered = false;
                 self.osc11_lone_esc_at_ms = null;
                 self.osc11_introducer_seen = false;
@@ -1252,14 +1364,6 @@ pub const Monitor = struct {
             .awaiting_background => |query| now_ms >= query.deadline_ms,
             .idle, .background_ready => false,
         };
-    }
-
-    pub fn releaseWedgedFenceOnTrustedArrow(self: *Monitor) void {
-        if (!self.da1_interrupted_during_fence) return;
-        self.da1_interrupted_during_fence = false;
-        self.cpr_fence_target = null;
-        self.cpr_fence_armed = false;
-        self.decision_fence_target = null;
     }
 
     pub fn takeAbandonedPrivateCsi(self: *Monitor) bool {
@@ -1412,10 +1516,11 @@ pub const Monitor = struct {
                 // left to the loop since the fence went out.
                 self.theme_dirty = false;
                 self.read_held = false;
+                const deadline_ms = io_mod.addMillis(now_ms, background_response_timeout_ms);
                 self.armExpectedOsc11AndDa1(now_ms);
                 self.query_state = .{ .awaiting_background = .{
                     .started_ms = now_ms,
-                    .deadline_ms = io_mod.addMillis(now_ms, background_response_timeout_ms),
+                    .deadline_ms = deadline_ms,
                 } };
                 return .background;
             },
@@ -1425,6 +1530,11 @@ pub const Monitor = struct {
 
     pub fn failQuery(self: *Monitor, now_ms: i64) void {
         _ = now_ms;
+        self.expected_osc11_deadline_ms = 0;
+        self.expected_osc11_cap_ms = 0;
+        self.osc11_unanswered = false;
+        self.osc11_lone_esc_at_ms = null;
+        self.osc11_introducer_seen = false;
         if (self.query_state == .idle) return;
         self.settleNotificationFallback();
     }
@@ -1746,9 +1856,6 @@ pub const Monitor = struct {
             const prefix = self.candidate[0 .. self.candidate_len - 1];
             if (std.mem.startsWith(u8, prefix, "\x1b[?")) {
                 self.abandoned_private_csi = true;
-                if (self.cpr_fence_target != null or self.decision_fence_target != null) {
-                    self.da1_interrupted_during_fence = true;
-                }
             } else if (std.mem.startsWith(u8, prefix, "\x1b]")) {
                 self.abandoned_saw_esc = false;
                 self.noteAbandonedControlString(prefix);
@@ -1769,7 +1876,7 @@ pub const Monitor = struct {
         @memcpy(forwarded.storage[0..prefix_len], self.candidate[begin .. self.candidate_len - 1]);
         forwarded.len = prefix_len;
         forwarded.held_prefix_len = prefix_len;
-        forwarded.held_across_gap = self.candidate_held_across_gap;
+        forwarded.held_across_gap = true;
         const was_reply_prefix = self.candidate_held_for_expected_reply or
             (self.candidate_len >= 4 and self.candidate[0] == 0x1b);
         forwarded.replay_prefix_len = if (was_reply_prefix and self.candidate_synthetic_prefix_len == 0)
