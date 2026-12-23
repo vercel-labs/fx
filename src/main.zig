@@ -6618,7 +6618,7 @@ test "poll timeout stays active 8 ms while theme monitor buffers an escape byte"
     try std.testing.expectEqual(.pending, app.terminal_input_runtime.terminal_theme_monitor.feed(0x1b, now_ms));
     try std.testing.expectEqual(@as(i32, 8), App.loopPollTimeoutMs(&app, 8));
 
-    // Once the buffered Escape is past its 30 ms hold, poll wakes immediately
+    // Once the buffered Escape is past its 75 ms hold, poll wakes immediately
     // instead of overshooting by an 8 ms active tick.
     app.terminal_input_runtime.terminal_theme_monitor.candidate_deadline_ms = now_ms - 1;
     try std.testing.expectEqual(@as(i32, 0), App.loopPollTimeoutMs(&app, 8));
@@ -6637,20 +6637,112 @@ test "bare Escape held in theme monitor for 35ms executes /quit instead of Meta-
         try std.testing.expect(app.should_exit);
     }
 
-    // 2. Deferred handoff path: theme_monitor.poll hands off 0x1b at 30 ms, then "/quit\r" arrives at 35 ms.
+    // 2. Deferred handoff path: theme_monitor.poll hands off 0x1b at 75 ms, then "/quit\r" arrives at 80 ms.
     {
         var app = App{ .alloc = std.testing.allocator };
         defer app.deinit();
         app.terminal_input_runtime.terminal_theme_monitor.start();
 
         const now_ms = io_mod.milliTimestamp();
-        try std.testing.expectEqual(.pending, app.terminal_input_runtime.terminal_theme_monitor.feed(0x1b, now_ms - 35));
+        try std.testing.expectEqual(.pending, app.terminal_input_runtime.terminal_theme_monitor.feed(0x1b, now_ms - 80));
         app.terminal_input_runtime.terminal_theme_monitor.poll(now_ms - 5);
         while (App.loopNextCollectedByte(&app)) |deferred| {
             try App.loopHandleByte(&app, deferred);
         }
         for ("/quit\r") |byte| try app.handleThemeMonitorByte(byte);
         try std.testing.expect(app.should_exit);
+    }
+}
+
+test "split arrow, SS3, mouse, and DA1 after lone Escape stay intact at 40ms, 60ms, and 100ms" {
+    const InputAppRuntime = App.InputAppRuntime;
+    const input_limits = App.input_limits;
+    // 1. Composer split Left arrow (`\x1b` | `[D`) at 40 ms, 60 ms, and 100 ms:
+    //    never emits spurious .escape or leaks `[D`.
+    for ([_]i64{ 40, 60, 100 }) |gap_ms| {
+        var app = App{ .alloc = std.testing.allocator };
+        defer app.deinit();
+        app.terminal_input_runtime.terminal_theme_monitor.start();
+
+        for ("hello") |byte| try app.handleThemeMonitorByte(byte);
+        const now_ms = io_mod.milliTimestamp();
+        const t0 = now_ms - gap_ms;
+        try std.testing.expectEqual(.pending, app.terminal_input_runtime.terminal_theme_monitor.feed(0x1b, t0));
+
+        // Advance through the gap via theme_monitor.poll, deferred drain, and
+        // routeQuietTerminalAction just as the real event loop does.
+        var tick = t0 + 10;
+        while (tick <= now_ms) : (tick += 10) {
+            app.terminal_input_runtime.terminal_theme_monitor.poll(tick);
+            while (App.loopNextCollectedByte(&app)) |deferred| {
+                try App.loopHandleByte(&app, deferred);
+            }
+            try InputAppRuntime.routeQuietTerminalAction(
+                &app,
+                tick,
+                input_escape_timeout_ms,
+                input_limits,
+                max_prompt_history,
+            );
+        }
+
+        for ("[DX") |byte| try app.handleThemeMonitorByte(byte);
+        try std.testing.expectEqualStrings("hellXo", app.input_runtime.edit_state.input.items);
+    }
+
+    // 2. Composer split SS3 F1 (`\x1b` | `OP`) and split DA1 (`\x1b` | `[?62;22c`) at 40 ms:
+    //    neither leaks its tail into the composer.
+    for ([_][]const u8{ "OP", "[?62;22c" }) |tail| {
+        var app = App{ .alloc = std.testing.allocator };
+        defer app.deinit();
+        app.terminal_input_runtime.terminal_theme_monitor.start();
+
+        const now_ms = io_mod.milliTimestamp();
+        const t0 = now_ms - 40;
+        try std.testing.expectEqual(.pending, app.terminal_input_runtime.terminal_theme_monitor.feed(0x1b, t0));
+        app.terminal_input_runtime.terminal_theme_monitor.poll(now_ms);
+        while (App.loopNextCollectedByte(&app)) |deferred| {
+            try App.loopHandleByte(&app, deferred);
+        }
+        try InputAppRuntime.routeQuietTerminalAction(
+            &app,
+            now_ms,
+            input_escape_timeout_ms,
+            input_limits,
+            max_prompt_history,
+        );
+        for (tail) |byte| try app.handleThemeMonitorByte(byte);
+        try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    }
+
+    // 3. Active approval card: split SGR mouse wheel (`\x1b` | `[<65;79;12M`),
+    //    split Down arrow (`\x1b` | `[B`), and split DA1 (`\x1b` | `[?62;1;2c`)
+    //    at 40 ms keep the approval card open and leak nothing.
+    for ([_][]const u8{ "[<65;79;12M", "[B", "[?62;1;2c" }) |tail| {
+        var app = App{ .alloc = std.testing.allocator };
+        defer app.deinit();
+        app.terminal_input_runtime.terminal_theme_monitor.start();
+        try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(std.testing.allocator, .{
+            .label = "shell.run echo hi",
+        }));
+
+        const now_ms = io_mod.milliTimestamp();
+        const t0 = now_ms - 40;
+        try std.testing.expectEqual(.pending, app.terminal_input_runtime.terminal_theme_monitor.feed(0x1b, t0));
+        app.terminal_input_runtime.terminal_theme_monitor.poll(now_ms);
+        while (App.loopNextCollectedByte(&app)) |deferred| {
+            try App.loopHandleByte(&app, deferred);
+        }
+        try InputAppRuntime.routeQuietTerminalAction(
+            &app,
+            now_ms,
+            input_escape_timeout_ms,
+            input_limits,
+            max_prompt_history,
+        );
+        for (tail) |byte| try app.handleThemeMonitorByte(byte);
+        try std.testing.expect(app.main_agent.approval_prompt.isActive());
+        try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     }
 }
 

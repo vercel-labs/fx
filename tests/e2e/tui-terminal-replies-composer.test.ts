@@ -531,3 +531,30 @@ test(
   },
   TIMEOUT,
 );
+
+for (const gapMs of [40, 60, 100]) {
+  test(
+    `split arrow key after ${gapMs}ms moves cursor instead of leaking [D`,
+    async () => {
+      await startFx(40, ["ok"]);
+      write("hello\x1b");
+      await Bun.sleep(gapMs);
+      write("[DX\r");
+      await waitForRequests(1);
+      expect(userText(0)).toBe("hellXo");
+    },
+    TIMEOUT,
+  );
+}
+
+test(
+  "split DA1 reply after 40ms is consumed instead of leaking into the composer",
+  async () => {
+    await startFx(40, ["ok"]);
+    write("\x1b");
+    await Bun.sleep(40);
+    write("[?62;22c\r");
+    expect(await submitMarker(1)).toBe(MARKER);
+  },
+  TIMEOUT,
+);

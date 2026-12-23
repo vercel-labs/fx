@@ -183,6 +183,11 @@ pub const TerminalDecodeContext = struct {
     /// a held lone `0x1b` (`stage == 1`). When null, incoming bytes do not expire
     /// `stage == 1` by timestamp.
     escape_timeout_ms: ?i64 = null,
+    /// Original wire arrival timestamp (ms) for a buffered Escape handed off
+    /// from an upstream terminal reader (`theme_monitor`). When set, the
+    /// arrival-triggered non-introducer cutoff measures age from this timestamp
+    /// while `now_ms` stays the current clock for quiet-flush deadlines.
+    escape_arrival_ms: ?i64 = null,
 };
 
 /// One terminal byte produces at most one event. When a decoded action must be
@@ -199,6 +204,9 @@ pub const TerminalInputIngress = struct {
     /// byte carried untrusted replay provenance and must keep it on recursive
     /// decode (`RULES.md` R4.1).
     replay_byte_untrusted: bool = false,
+    /// Original wire arrival timestamp (ms) for `replay_byte_after_routing`,
+    /// preserved when a buffered second Escape is replayed after the first expires.
+    replay_byte_arrival_ms: ?i64 = null,
     /// Bytes the decoder dropped with no event, such as an escape sequence
     /// that its timeout cut short. A caller that counts dropped input counts
     /// them too (R3.8).

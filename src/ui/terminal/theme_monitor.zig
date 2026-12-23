@@ -3,18 +3,13 @@ const builtin = @import("builtin");
 const clipboard_protocol = @import("clipboard_protocol.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const image_protocol = @import("image_protocol.zig");
-const input_action = @import("../../core/input/input_action.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const mode_rearm = @import("mode_rearm.zig");
 const theme_protocol = @import("theme_protocol.zig");
 
-// OSC 11 shares Escape's prefix: allow fragmented multi-byte replies without
-// imposing the cursor probe's full 100 ms delay.
+// OSC 11 shares Escape's prefix: allow fragmented replies without imposing
+// the cursor probe's full 100 ms delay on a standalone Escape key.
 pub const response_idle_timeout_ms: i64 = 75;
-/// Maximum hold for a lone `0x1b` candidate before handing it off to
-/// `terminal_action_decoder`, matching `input_action.escape_timeout_ms` so a
-/// standalone Escape key never waits longer than its 30 ms timeout (R1.8).
-const lone_escape_idle_timeout_ms: i64 = input_action.escape_timeout_ms;
 /// How long a read waits for the terminal's answers to its fence and to its
 /// background query. Every terminal answers the fence (DA1), and a read
 /// ends at its answers, so this bounds a terminal that answers nothing, or
@@ -532,12 +527,15 @@ pub const Monitor = struct {
         };
     }
 
-    /// Deadline for holding a lone `0x1b` candidate: bounded by
-    /// `lone_escape_idle_timeout_ms` (30 ms), and while an OSC 11 background
-    /// query is outstanding, also anchored from when the query was sent so
-    /// stale queries cannot extend a user Esc press.
+    /// Deadline for holding a lone `0x1b` candidate: keeps `response_idle_timeout_ms`
+    /// (75 ms) so fragmented mouse, arrow, function, DA1/DECRPM/CPR, and OSC 11
+    /// introducers pair cleanly, while an active OSC 11 background query still
+    /// anchors the hold absolutely from when the query was sent so stale queries
+    /// cannot extend a user Esc press. Original arrival timestamps are preserved
+    /// across handoffs so `terminal_action_decoder` enforces the 30 ms
+    /// non-introducer pairing cutoff independently of this quiet hold (R1.8).
     fn loneEscapeCandidateDeadlineMs(self: *const Monitor, now_ms: i64) i64 {
-        const relative = io_mod.addMillis(now_ms, lone_escape_idle_timeout_ms);
+        const relative = io_mod.addMillis(now_ms, response_idle_timeout_ms);
         return switch (self.query_state) {
             .awaiting_background => |query| @min(
                 relative,
@@ -1532,23 +1530,24 @@ test "theme monitor is due when a held reply start reaches its deadline" {
     try std.testing.expect(!monitor.due(std.math.maxInt(i64)));
     try std.testing.expectEqual(@as(?i32, null), monitor.nextInputWakeMs(0));
 
-    // A lone `0x1b` expires at `lone_escape_idle_timeout_ms` (30 ms) and wakes on time.
+    // A lone `0x1b` keeps `response_idle_timeout_ms` (75 ms) so split CSI/SS3/mouse/reply
+    // introducers still pair, while preserving its original arrival timestamp for handoff.
     _ = monitor.feed(0x1b, 0);
-    try std.testing.expectEqual(@as(?i32, @intCast(lone_escape_idle_timeout_ms)), monitor.nextInputWakeMs(0));
-    try std.testing.expectEqual(@as(?i32, 1), monitor.nextInputWakeMs(lone_escape_idle_timeout_ms - 1));
-    try std.testing.expect(!monitor.due(lone_escape_idle_timeout_ms - 1));
-    monitor.poll(lone_escape_idle_timeout_ms - 1);
+    try std.testing.expectEqual(@as(?i32, @intCast(response_idle_timeout_ms)), monitor.nextInputWakeMs(0));
+    try std.testing.expectEqual(@as(?i32, 1), monitor.nextInputWakeMs(response_idle_timeout_ms - 1));
+    try std.testing.expect(!monitor.due(response_idle_timeout_ms - 1));
+    monitor.poll(response_idle_timeout_ms - 1);
     try std.testing.expectEqual(@as(usize, 1), monitor.candidate_len);
-    try std.testing.expectEqual(@as(?i32, 0), monitor.nextInputWakeMs(lone_escape_idle_timeout_ms));
-    try std.testing.expect(monitor.due(lone_escape_idle_timeout_ms));
-    monitor.poll(lone_escape_idle_timeout_ms);
+    try std.testing.expectEqual(@as(?i32, 0), monitor.nextInputWakeMs(response_idle_timeout_ms));
+    try std.testing.expect(monitor.due(response_idle_timeout_ms));
+    monitor.poll(response_idle_timeout_ms);
     try std.testing.expectEqual(@as(usize, 0), monitor.candidate_len);
     try std.testing.expectEqual(@as(i64, 0), monitor.deferredArrivalMs());
-    try std.testing.expectEqual(@as(?i32, 0), monitor.nextInputWakeMs(lone_escape_idle_timeout_ms));
+    try std.testing.expectEqual(@as(?i32, 0), monitor.nextInputWakeMs(response_idle_timeout_ms));
     try std.testing.expectEqual(@as(?u8, 0x1b), monitor.takeDeferredByte());
     try std.testing.expect(monitor.consumeDeferredInputDispatch());
 
-    // A multi-byte reply prefix (`ESC [`) keeps `response_idle_timeout_ms` (75 ms).
+    // A multi-byte reply prefix (`ESC [`) also keeps `response_idle_timeout_ms` (75 ms).
     try std.testing.expectEqual(FeedResult.pending, monitor.feed(0x1b, 100));
     try std.testing.expectEqual(FeedResult.pending, monitor.feed('[', 100));
     try std.testing.expect(!monitor.due(100 + response_idle_timeout_ms - 1));

@@ -36,6 +36,11 @@ pub const Decoder = struct {
     param: u16 = 0,
     param2: u16 = 0,
     started_ms: i64 = 0,
+    /// Original wire arrival timestamp (ms) of the currently held bare Escape
+    /// (`stage == 1`). Used for the 30 ms arrival-triggered non-introducer
+    /// pairing cutoff independently of `started_ms` (which governs quiet-flush
+    /// deadlines after an upstream reader handoff).
+    escape_arrival_ms: i64 = 0,
     /// Absolute timestamp when the current control-string introducer arrived;
     /// never refreshed by payload bytes so continuous typing cannot extend a
     /// hold past `timeout_ms`.
@@ -362,6 +367,7 @@ pub const Decoder = struct {
         if (byte == 0x1b and self.stage == 0) {
             self.utf8_continuations_remaining = 0;
             self.beginEscape(context.now_ms, context.cancel_pending, untrusted);
+            if (context.escape_arrival_ms) |arrived_ms| self.escape_arrival_ms = arrived_ms;
             self.paste_marker_no_idle_timeout = context.paste_marker_no_idle_timeout;
             return ingress;
         }
@@ -466,7 +472,7 @@ pub const Decoder = struct {
         if (self.stage != 0) {
             if (escape_parser.isBareEscapeStage(self.stage)) {
                 if (context.escape_timeout_ms) |timeout_ms| {
-                    if (context.now_ms - self.started_ms >= timeout_ms and
+                    if (context.now_ms - self.escape_arrival_ms >= timeout_ms and
                         !escape_parser.isEscapeSequenceIntroducerByte(byte))
                     {
                         self.expireBareEscape(
@@ -476,6 +482,7 @@ pub const Decoder = struct {
                             context.paste_marker_no_idle_timeout,
                             byte,
                             untrusted,
+                            context.escape_arrival_ms,
                             &ingress,
                         );
                         return ingress;
@@ -600,6 +607,7 @@ pub const Decoder = struct {
                     debug_trace.logf("input", "discard pending control sequence reason=escape", .{});
                 }
                 self.started_ms = context.now_ms;
+                self.escape_arrival_ms = context.escape_arrival_ms orelse context.now_ms;
                 if (escape_parser.isDoubleBareEscapeStage(prior_stage)) {
                     // Third (or later) consecutive raw ESC: emit the oldest ESC
                     // immediately while keeping `\x1b\x1b` pending for Option+arrow
@@ -1175,6 +1183,7 @@ pub const Decoder = struct {
             paste_marker_no_idle_timeout,
             null,
             false,
+            null,
             &ingress,
         );
         return ingress;
@@ -1188,6 +1197,7 @@ pub const Decoder = struct {
         paste_marker_no_idle_timeout: bool,
         replay_after: ?u8,
         replay_after_untrusted: bool,
+        replay_after_arrival_ms: ?i64,
         ingress: *input_action.TerminalInputIngress,
     ) void {
         const was_cancel_pending = self.cancel_pending;
@@ -1225,6 +1235,7 @@ pub const Decoder = struct {
         } else if (replay_after) |next_byte| {
             ingress.replay_byte_after_routing = next_byte;
             ingress.replay_byte_untrusted = replay_after_untrusted;
+            ingress.replay_byte_arrival_ms = replay_after_arrival_ms;
         }
     }
 
@@ -1430,6 +1441,7 @@ pub const Decoder = struct {
         self.param2 = 0;
         self.mouse.reset();
         self.started_ms = now_ms;
+        self.escape_arrival_ms = now_ms;
         self.cancel_pending = cancel_pending;
         self.pending_untrusted = untrusted;
         self.second_escape_untrusted = false;
@@ -1438,6 +1450,7 @@ pub const Decoder = struct {
 
     fn finishEscape(self: *Decoder) void {
         self.started_ms = 0;
+        self.escape_arrival_ms = 0;
         self.cancel_pending = false;
         self.pending_untrusted = false;
         self.second_escape_untrusted = false;
@@ -3386,5 +3399,54 @@ test "bare Escape expires by timestamp on non-introducer bytes while keeping spl
             const ing = decoder.feed(byte, decision_ctx);
             try std.testing.expect(ing.event == null);
         }
+    }
+
+    // 7. Deferred handoff from theme_monitor after 75 ms (`now_ms = 7_075`,
+    //    `escape_arrival_ms = 7_000`): quiet flush keeps the full 30 ms decoder
+    //    window (until 7_105) so a 100 ms split arrow still pairs, while a
+    //    non-introducer `/` at 7_080 expires immediately by `escape_arrival_ms`.
+    {
+        var decoder = Decoder{};
+        _ = decoder.feed(0x1b, .{
+            .now_ms = 7_075,
+            .escape_arrival_ms = 7_000,
+            .paste_active = false,
+            .cancel_pending = false,
+            .escape_timeout_ms = 30,
+        });
+        try std.testing.expect(!decoder.flushDue(7_075, 30));
+        try std.testing.expect(!decoder.flushDue(7_100, 30));
+        try std.testing.expect(decoder.flushDue(7_105, 30));
+        try std.testing.expect(decoder.feed('[', .{
+            .now_ms = 7_100,
+            .paste_active = false,
+            .cancel_pending = false,
+            .escape_timeout_ms = 30,
+        }).event == null);
+        const left = decoder.feed('D', .{
+            .now_ms = 7_100,
+            .paste_active = false,
+            .cancel_pending = false,
+            .escape_timeout_ms = 30,
+        });
+        try std.testing.expectEqual(input_action.Action.cursor_left, left.event.?.action.action);
+    }
+    {
+        var decoder = Decoder{};
+        _ = decoder.feed(0x1b, .{
+            .now_ms = 7_075,
+            .escape_arrival_ms = 7_000,
+            .paste_active = false,
+            .cancel_pending = false,
+            .escape_timeout_ms = 30,
+        });
+        const expired = decoder.feed('/', .{
+            .now_ms = 7_080,
+            .paste_active = false,
+            .cancel_pending = false,
+            .escape_timeout_ms = 30,
+        });
+        try std.testing.expectEqual(input_action.Action.escape, expired.event.?.action.action);
+        try std.testing.expectEqual(@as(?u8, '/'), expired.replay_byte_after_routing);
     }
 }

@@ -1134,7 +1134,7 @@ pub fn Runtime(comptime App: type) type {
                 };
             }
             return .{
-                .now_ms = arrival_ms orelse io_mod.milliTimestamp(),
+                .now_ms = io_mod.milliTimestamp(),
                 .paste_active = false,
                 .cancel_pending = interrupt_rt.hasActiveOperation(app, agent),
                 .question_freeform_selected = agent.question_prompt.isFreeformSelected(),
@@ -1143,6 +1143,7 @@ pub fn Runtime(comptime App: type) type {
                 .cpr_fence_active = cprFenceActive(app, agent),
                 .paste_marker_no_idle_timeout = pasteMarkerNoIdleTimeoutActive(app, agent),
                 .escape_timeout_ms = terminalActionTimeoutMs(app, input_action.escape_timeout_ms),
+                .escape_arrival_ms = arrival_ms,
             };
         }
 
@@ -1194,6 +1195,7 @@ pub fn Runtime(comptime App: type) type {
         pub const ReplayByte = struct {
             byte: u8,
             untrusted: bool = false,
+            arrival_ms: ?i64 = null,
         };
 
         fn replayByteFromIngress(ingress: input_action.TerminalInputIngress) ?ReplayByte {
@@ -1201,6 +1203,7 @@ pub fn Runtime(comptime App: type) type {
             return .{
                 .byte = byte,
                 .untrusted = ingress.replay_byte_untrusted,
+                .arrival_ms = ingress.replay_byte_arrival_ms,
             };
         }
 
@@ -1628,7 +1631,7 @@ pub fn Runtime(comptime App: type) type {
                     input_limits,
                     max_prompt_history,
                 ) orelse return;
-                var context = try prepareTerminalDecode(app, agents.screenAgentOf(app)) orelse return;
+                var context = try prepareTerminalDecodeAt(app, agents.screenAgentOf(app), replay.arrival_ms) orelse return;
                 context.from_reply_hold = replay.untrusted;
                 ingress = app.terminal_input_runtime.decodeReplayedTerminalByte(replay.byte, context);
             }
