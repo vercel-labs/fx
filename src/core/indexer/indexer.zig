@@ -118,7 +118,7 @@ pub fn ignoreFiles(arena: Allocator, workspace_root: []const u8) Allocator.Error
     return result;
 }
 
-const RepoFiltersError = error{ OutOfMemory, RepoConfigUnavailable };
+const RepoFiltersError = error{ OutOfMemory, RepoConfigUnavailable, RepoConfigNullByte };
 
 /// Finds the repository containing the absolute `workspace_root` and every
 /// filter driver its own config defines: `config`, `config.worktree` and the
@@ -142,12 +142,14 @@ pub fn repoFilters(alloc: Allocator, workspace_root: []const u8) RepoFiltersErro
     const context = try git_config.Context.fromEnvironment(arena, found);
     const loaded = try git_config.loadRepositoryEveryInclude(arena, &context);
     if (loaded.unavailable.len > 0) {
-        if (debug_trace.isScopeEnabled("indexer")) {
-            for (loaded.unavailable) |source| {
+        var all_null_byte = true;
+        for (loaded.unavailable) |source| {
+            if (!std.mem.eql(u8, source.reason, git_config.null_byte_reason)) all_null_byte = false;
+            if (debug_trace.isScopeEnabled("indexer")) {
                 debug_trace.logf("indexer", "filter names unavailable reason={s} path={s}", .{ source.reason, source.path });
             }
         }
-        return error.RepoConfigUnavailable;
+        return if (all_null_byte) error.RepoConfigNullByte else error.RepoConfigUnavailable;
     }
 
     const names = try git_config.filterDriverNames(arena, loaded);
@@ -218,4 +220,35 @@ test "repoFilters returns the repository and its drivers and fails closed on unr
     defer alloc.free(bad);
     try std.testing.expectError(error.RepoConfigUnavailable, repoFilters(alloc, bad));
     try std.testing.expectError(error.RepoConfigUnavailable, repoFilters(alloc, "relative"));
+}
+
+test "git config null byte returns RepoConfigNullByte unless mixed with other failure" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+
+    try makeTestRepo(tmp.dir, "only-nul");
+    try writeTestFile(tmp.dir, "only-nul/.git/config", "[filter \"z\x00\"]\n\tclean = /bin/true\n");
+    try writeTestFile(tmp.dir, "only-nul/.git/config.worktree", "# comment\x00\n");
+    const only_nul = try std.Io.Dir.path.join(alloc, &.{ root, "only-nul" });
+    defer alloc.free(only_nul);
+    try std.testing.expectError(error.RepoConfigNullByte, repoFilters(alloc, only_nul));
+
+    try makeTestRepo(tmp.dir, "mixed-inc");
+    try writeTestFile(tmp.dir, "mixed-inc/.git/config", "[include]\n\tpath = a\n[include]\n\tpath = b\n");
+    try writeTestFile(tmp.dir, "mixed-inc/.git/a", "[core]\n\tx = y\x00\n");
+    try writeTestFile(tmp.dir, "target.inc", "[core]\n\tbare = false\n");
+    try tmp.dir.symLink(std.testing.io, "../../target.inc", "mixed-inc/.git/b", .{});
+    const mixed_inc = try std.Io.Dir.path.join(alloc, &.{ root, "mixed-inc" });
+    defer alloc.free(mixed_inc);
+    try std.testing.expectError(error.RepoConfigUnavailable, repoFilters(alloc, mixed_inc));
+
+    try makeTestRepo(tmp.dir, "mixed-wt");
+    try writeTestFile(tmp.dir, "mixed-wt/.git/config", "[filter \"z\x00\"]\n\tclean = /bin/true\n");
+    try tmp.dir.symLink(std.testing.io, "../../target.inc", "mixed-wt/.git/config.worktree", .{});
+    const mixed_wt = try std.Io.Dir.path.join(alloc, &.{ root, "mixed-wt" });
+    defer alloc.free(mixed_wt);
+    try std.testing.expectError(error.RepoConfigUnavailable, repoFilters(alloc, mixed_wt));
 }

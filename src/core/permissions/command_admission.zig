@@ -192,6 +192,8 @@ pub const PermissionOutcome = struct {
     /// (`tool_admission.withMcpPermission`), so a grant the answer keeps
     /// names the same tool. Borrowed from the permission request's allocator.
     mcp_permission: ?types.McpPermission = null,
+    /// Static user-visible warning emitted once when this outcome resolves.
+    warning: ?[]const u8 = null,
 };
 
 pub const PermissionRequirement = enum {

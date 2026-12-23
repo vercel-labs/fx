@@ -1023,3 +1023,279 @@ describe("git config null byte", () => {
     TIMEOUT,
   );
 });
+
+describe("null byte git config surfaces", () => {
+  test(
+    "value, comment, and main-worktree config.worktree null bytes trigger warning, review, and reviewer evidence",
+    async () => {
+      const variants: Array<{
+        label: string;
+        setup: Parameters<typeof createNullByteRepo>[0];
+        mainWorktreeConfig?: Buffer;
+      }> = [
+        {
+          label: "value-nul",
+          setup: {
+            attributes: "f.txt filter=x\n",
+            configSuffix: () => headerWithZero("\n[core]\n\tx = before", "after\n"),
+          },
+        },
+        {
+          label: "comment-nul",
+          setup: {
+            attributes: "f.txt filter=x\n",
+            configSuffix: () => headerWithZero("\n[core]\n\t# comment ", "tail\n"),
+          },
+        },
+        {
+          label: "main-worktree-config-nul",
+          setup: { attributes: "f.txt filter=x\n" },
+          mainWorktreeConfig: headerWithZero('\n[filter "x.clean', '"]\n\ta = /bin/true\n'),
+        },
+      ];
+
+      const runs: NullByteRunSummary[] = [];
+      for (const variant of variants) {
+        const created = createNullByteRepo(variant.setup);
+        if (variant.mainWorktreeConfig) {
+          git(created.repo, ["config", "extensions.worktreeConfig", "true"]);
+          writeFileSync(join(created.repo.workspace, ".git", "config.worktree"), variant.mainWorktreeConfig);
+        }
+        runs.push(await runCleanGitAsk(variant.label, created.repo, created.cwd, ["git diff", "git status"]));
+      }
+      expectReviewedCaution(runs, 2, { expectWarning: true });
+
+      // Confirm the reviewer request carries the git_config_warning field.
+      const created = createNullByteRepo({
+        attributes: "f.txt filter=x\n",
+        configSuffix: () => headerWithZero("\n[core]\n\t# comment ", "tail\n"),
+      });
+      const gateway = startCautionGateway([
+        fakeGatewayToolCall("g0", "shell", {
+          request: { action: "run", command: "git status", profile: "clean", yield_time_ms: 15_000 },
+        }),
+        fakeGatewayFinalText("done"),
+      ]);
+      const res = await runFx(
+        ["ask", "--permission-mode", "auto", "--quiet", "--json", "--no-save", "Check status."],
+        {
+          cwd: created.cwd,
+          env: nullByteFxEnv(created.repo, gateway, join(created.repo.base, "trace-ev.log"), "auto"),
+          timeoutMs: TIMEOUT,
+        },
+      );
+      expect(res.code, res.stderr).toBe(0);
+      const reviewBodies = [
+        ...gateway.classifierRequests.map((r) => r.body),
+        ...gateway.evaluationRequests.map((r) => r.body),
+      ].join("\n");
+      expect(reviewBodies).toContain("git_config_warning");
+      expect(sentinelRuns(created.repo)).toEqual([]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "--ask warns before exiting 1, and fx doctor git and fx pr warn while staying operational",
+    async () => {
+      const { repo, cwd } = createNullByteRepo({
+        attributes: "f.txt filter=x\n",
+        configSuffix: (canary) => headerWithZero('\n[filter "x.clean', `"]\n\ta = ${canary}\n`),
+      });
+
+      const askGateway = startCautionGateway([
+        fakeGatewayToolCall("g0", "shell", {
+          request: { action: "run", command: "git diff", profile: "clean", yield_time_ms: 15_000 },
+        }),
+        fakeGatewayFinalText("done"),
+      ]);
+      const askRes = await runFx(
+        ["ask", "--permission-mode", "ask", "--quiet", "--json", "--no-save", "Inspect diff."],
+        {
+          cwd,
+          env: nullByteFxEnv(repo, askGateway, join(repo.base, "trace-ask.log"), "ask"),
+          timeoutMs: TIMEOUT,
+        },
+      );
+      expect(askRes.code, askRes.stderr).toBe(1);
+      expect(askRes.stderr).toMatch(NULL_BYTE_WARNING_RE);
+      expect(askRes.stderr).toMatch(/needs your approval/i);
+      const parsedAsk = JSON.parse(askRes.stdout) as { notices?: Array<{ text?: string }> };
+      expect((parsedAsk.notices ?? []).some((n) => NULL_BYTE_WARNING_RE.test(n.text ?? ""))).toBe(true);
+      expect(sentinelRuns(repo)).toEqual([]);
+
+      const diagGateway = startCautionGateway([fakeGatewayFinalText("Draft title\n\n## Summary\n\n- Draft")]);
+      const doctorRes = await runFx(["doctor", "git"], {
+        cwd,
+        env: nullByteFxEnv(repo, diagGateway, join(repo.base, "trace-doctor.log"), "auto"),
+        timeoutMs: TIMEOUT,
+      });
+      expect(doctorRes.code, doctorRes.stderr).toBe(0);
+      expect(`${doctorRes.stdout}\n${doctorRes.stderr}`).toMatch(NULL_BYTE_WARNING_RE);
+      expect(sentinelRuns(repo)).toEqual([]);
+
+      const prRes = await runFx(["pr"], {
+        cwd,
+        env: nullByteFxEnv(repo, diagGateway, join(repo.base, "trace-pr.log"), "auto"),
+        timeoutMs: TIMEOUT,
+      });
+      expect(prRes.code, prRes.stderr).toBe(0);
+      expect(prRes.stderr).toMatch(NULL_BYTE_WARNING_RE);
+      expect(prRes.stdout).toContain("Draft title");
+      expect(sentinelRuns(repo)).toEqual([]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "mixed symlink and null byte stays a hard unsafe_git hold in auto mode",
+    async () => {
+      const { repo, cwd } = createNullByteRepo({
+        attributes: "f.txt filter=x\n",
+        configSuffix: (canary) => headerWithZero('\n[filter "x.clean', `"]\n\ta = ${canary}\n`),
+      });
+      writeFileSync(join(repo.base, "real.inc"), "[core]\n\tbare = false\n");
+      symlinkSync(join(repo.base, "real.inc"), join(repo.workspace, ".git", "config.worktree"));
+
+      const gateway = startCautionGateway([
+        fakeGatewayToolCall("status", "shell", {
+          request: { action: "run", command: "git status --short", profile: "clean", yield_time_ms: 15_000 },
+        }),
+        fakeGatewayFinalText("inspection complete"),
+      ]);
+      const result = await runFx(
+        ["ask", "--permission-mode", "auto", "--quiet", "--json", "--no-save", "Check status."],
+        {
+          cwd,
+          env: nullByteFxEnv(repo, gateway, join(repo.base, "trace-mixed.log"), "auto"),
+          timeoutMs: TIMEOUT,
+        },
+      );
+      expect(result.code, result.stderr).toBe(0);
+      expect(gateway.classifierRequests.length + gateway.evaluationRequests.length).toBe(0);
+      expect(sentinelRuns(repo)).toEqual([]);
+      expect(toolResult(gateway.requests[1]!.body, "status")).toContain("fx did not run this git command");
+    },
+    TIMEOUT,
+  );
+
+  tmuxTest(
+    "TUI auto mode caution shows null-byte warning notice and denies git status",
+    async () => {
+      const { repo, cwd } = createNullByteRepo({
+        attributes: "f.txt filter=x\n",
+        configSuffix: (canary) => headerWithZero('\n[filter "x.clean', `"]\n\ta = ${canary}\n`),
+      });
+      const gateway = startCautionGateway([
+        fakeGatewayToolCall("status", "shell", {
+          request: { action: "run", command: "git status --short", profile: "clean", yield_time_ms: 15_000 },
+        }),
+        fakeGatewayFinalText("tui caution finished"),
+      ]);
+      const stderrPath = join(repo.base, "tui-caution-stderr.log");
+      session = await TmuxSession.create({
+        cwd,
+        cols: 120,
+        rows: 40,
+        env: nullByteFxEnv(repo, gateway, join(repo.base, "trace-tui-caution.log"), "auto"),
+        stderrPath,
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Check repository status.");
+      const pane = await session.waitForReplyAndTurnEnd("tui caution finished", TIMEOUT);
+      expect(pane).toMatch(NULL_BYTE_WARNING_RE);
+      expect(gateway.classifierRequests.length + gateway.evaluationRequests.length).toBe(1);
+      const output = toolOutputEntry(gateway.requests[1]!.body, "status");
+      expect(output.kind).toBe("execution-denied");
+      expect(output.text).toMatch(CAUTION_DENIAL_RE);
+      expect(sentinelRuns(repo)).toEqual([]);
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TIMEOUT,
+  );
+
+  tmuxTest(
+    "TUI auto mode clear shows null-byte warning notice and runs git status",
+    async () => {
+      const { repo, cwd } = createNullByteRepo({
+        attributes: "f.txt filter=x\n",
+        configSuffix: (canary) => headerWithZero('\n[filter "x.clean', `"]\n\ta = ${canary}\n`),
+      });
+      writeFileSync(join(cwd, "visible-tui-clear.txt"), "ok\n");
+      const gateway = startReviewGateway(
+        [
+          fakeGatewayToolCall("status", "shell", {
+            request: { action: "run", command: "git status --short", profile: "clean", yield_time_ms: 15_000 },
+          }),
+          fakeGatewayFinalText("tui clear finished"),
+        ],
+        "clear",
+      );
+      const stderrPath = join(repo.base, "tui-clear-stderr.log");
+      session = await TmuxSession.create({
+        cwd,
+        cols: 120,
+        rows: 40,
+        env: nullByteFxEnv(repo, gateway, join(repo.base, "trace-tui-clear.log"), "auto"),
+        stderrPath,
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Check repository status.");
+      const pane = await session.waitForReplyAndTurnEnd("tui clear finished", TIMEOUT);
+      expect(pane).toMatch(NULL_BYTE_WARNING_RE);
+      expect(gateway.classifierRequests.length + gateway.evaluationRequests.length).toBe(1);
+      const output = toolOutputEntry(gateway.requests[1]!.body, "status");
+      const parsed = JSON.parse(output.text) as { state?: unknown; exit_code?: unknown };
+      expect(parsed.state).toBe("completed");
+      expect(parsed.exit_code).toBe(0);
+      expect(output.text).toContain("visible-tui-clear.txt");
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TIMEOUT,
+  );
+
+  tmuxTest(
+    "TUI ask mode shows null-byte warning in approval prompt and runs after approval",
+    async () => {
+      const { repo, cwd } = createNullByteRepo({
+        attributes: "f.txt filter=x\n",
+        configSuffix: () => headerWithZero("\n[core]\n\t# comment ", "tail\n"),
+      });
+      writeFileSync(join(cwd, "visible-tui-ask.txt"), "ok\n");
+      const gateway = startCautionGateway([
+        fakeGatewayToolCall("status", "shell", {
+          request: { action: "run", command: "git status --short", profile: "clean", yield_time_ms: 15_000 },
+        }),
+        fakeGatewayFinalText("tui ask finished"),
+      ]);
+      const stderrPath = join(repo.base, "tui-ask-stderr.log");
+      session = await TmuxSession.create({
+        cwd,
+        cols: 120,
+        rows: 40,
+        env: nullByteFxEnv(repo, gateway, join(repo.base, "trace-tui-ask.log"), "ask"),
+        stderrPath,
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Check repository status.");
+      const promptPane = await session.waitForText("Permission needed", TIMEOUT);
+      expect(promptPane).toContain("Permission needed");
+      expect(promptPane).toMatch(NULL_BYTE_WARNING_RE);
+      await session.sendKeys("Enter");
+      await session.waitForReplyAndTurnEnd("tui ask finished", TIMEOUT);
+      const output = toolOutputEntry(gateway.requests[1]!.body, "status");
+      const parsed = JSON.parse(output.text) as { state?: unknown; exit_code?: unknown };
+      expect(parsed.state).toBe("completed");
+      expect(parsed.exit_code).toBe(0);
+      expect(output.text).toContain("visible-tui-ask.txt");
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TIMEOUT,
+  );
+});

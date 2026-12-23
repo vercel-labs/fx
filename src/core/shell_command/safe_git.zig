@@ -38,6 +38,8 @@ pub const Refusal = enum {
     git_version_unknown,
     git_too_old,
     repo_config_unavailable,
+    /// A repository config file holds a null byte.
+    repo_config_null_byte,
     /// `-c` splits at the first `=`, so such a driver cannot be blanked.
     unsupported_filter_name,
     /// git would use a different repository than the one whose config fx read.
@@ -52,6 +54,26 @@ pub const Refusal = enum {
     /// The caller's cancel flag ended git's own checks (`prepareWithin`, `prepareStore`).
     cancelled,
 };
+
+pub const repo_config_null_byte_warning = "Git config contains a null byte and cannot be verified automatically.";
+
+/// Whether a filter or hook name holds `=` or a null byte, either of which
+/// cannot be passed safely in a `-c key=value` argument.
+fn hasUnsafeOverrideByte(name: []const u8) bool {
+    return std.mem.findScalar(u8, name, '=') != null or std.mem.findScalar(u8, name, 0) != null;
+}
+
+/// Whether the repository config covering `cwd` fails to load solely because it
+/// holds a null byte. Reads config as data only and starts no process.
+pub fn repoConfigHasNullByte(alloc: Allocator, cwd: []const u8) Allocator.Error!bool {
+    const filters = indexer.repoFilters(alloc, cwd) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.RepoConfigNullByte => return true,
+        error.RepoConfigUnavailable => return false,
+    };
+    filters.deinit(alloc);
+    return false;
+}
 
 pub const Ready = struct {
     /// Static path from `trustedExecutable`.
@@ -143,10 +165,11 @@ fn runCheckBounded(context: ?*const anyopaque, arena: Allocator, argv: []const [
 pub fn prepareWith(arena: Allocator, cwd: []const u8, checks: CheckRunner) CheckError!Prepared {
     const filters = indexer.repoFilters(arena, cwd) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.RepoConfigNullByte => return refuse(.repo_config_null_byte, cwd),
         error.RepoConfigUnavailable => return refuse(.repo_config_unavailable, cwd),
     };
     for (filters.names) |name| {
-        if (name.len == 0 or std.mem.findScalar(u8, name, '=') != null) return refuse(.unsupported_filter_name, cwd);
+        if (name.len == 0 or hasUnsafeOverrideByte(name)) return refuse(.unsupported_filter_name, cwd);
     }
     const executable = trustedExecutable() orelse return refuse(.git_missing, cwd);
     switch (try versionCheck(arena, executable, checks)) {
@@ -517,7 +540,7 @@ fn parseHookNames(arena: Allocator, listing: []const u8) Allocator.Error!HookNam
         // `hook.command` (a `[hook]` section) and `hook..command` (`[hook ""]`)
         // both define a hook whose name is empty, which git still runs.
         const name = if (key.len < "hook.".len + ".command".len) "" else key["hook.".len .. key.len - ".command".len];
-        if (std.mem.findScalar(u8, name, '=') != null) return .unsupported;
+        if (hasUnsafeOverrideByte(name)) return .unsupported;
         for (names.items) |seen| {
             if (std.mem.eql(u8, seen, name)) break;
         } else try names.append(arena, name);
@@ -3383,6 +3406,37 @@ test "safe git index listings refuse records that are not git's" {
     try std.testing.expectEqual(@as(usize, 2), entries.len);
     try std.testing.expect(entries[0].mode == .executable and entries[0].skip_worktree and entries[0].assume_unchanged);
     try std.testing.expect(entries[1].mode == .gitlink and !entries[1].skip_worktree);
+}
+
+test "git config null byte refused by safe git" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = try SentinelRepo.init(arena, tmp.dir);
+    try std.testing.expect(!try repoConfigHasNullByte(arena, repo.repo));
+
+    const never_run: CheckRunner = .{ .run = struct {
+        fn run(_: ?*const anyopaque, _: Allocator, _: []const []const u8, _: []const u8, _: usize) CheckError!?[]const u8 {
+            return error.TimeoutExpired;
+        }
+    }.run };
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "repo/.git/config", .data = "[filter \"z\x00\"]\n\tclean = /bin/true\n" });
+    try std.testing.expectEqual(Refusal.repo_config_null_byte, (try prepareWith(arena, repo.repo, never_run)).refused);
+    try std.testing.expect(try repoConfigHasNullByte(arena, repo.repo));
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "target.inc", .data = "" });
+    try tmp.dir.symLink(std.testing.io, "../../target.inc", "repo/.git/config.worktree", .{});
+    try std.testing.expectEqual(Refusal.repo_config_unavailable, (try prepareWith(arena, repo.repo, never_run)).refused);
+    try std.testing.expect(!try repoConfigHasNullByte(arena, repo.repo));
+
+    try std.testing.expect(hasUnsafeOverrideByte("a=b"));
+    try std.testing.expect(hasUnsafeOverrideByte("z\x00"));
+    try std.testing.expect(!hasUnsafeOverrideByte(""));
+    try std.testing.expect(!hasUnsafeOverrideByte("clean"));
+    try std.testing.expectEqual(@as(usize, 1), (try parseHookNames(arena, "hook..command\x00")).names.len);
+    try std.testing.expectEqual(HookNames.unsupported, try parseHookNames(arena, "hook.a=b.command\x00"));
 }
 
 test "safe git parses fuzzed index listings and version lines without inventing entries" {
