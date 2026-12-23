@@ -220,6 +220,9 @@ pub const WorkEnd = struct {
     /// child when the work could not begin, so another message to it may be
     /// refused. The report then points the owner to `status`.
     start_held: bool = false,
+    /// True when the finished work was peer-tainted, so its report does not
+    /// launder peer influence back into the parent turn.
+    peer_tainted: bool = false,
 
     /// The name of the error that kept the work from beginning, for one whose
     /// turn never began: its slot could not start, or the child's worker
@@ -769,7 +772,7 @@ pub const Owner = struct {
 
     /// How a turn its parent didn't start ended: whether it owes the parent
     /// a report, and what that report says of it.
-    pub const TurnWorkEnd = struct { report_owed: bool, end: child_state.EndFacts };
+    pub const TurnWorkEnd = struct { report_owed: bool, end: child_state.EndFacts, peer_tainted: bool = false };
 
     /// Who stopped a turn its parent didn't start.
     pub const StoppedBy = enum { none, parent, user };
@@ -791,7 +794,8 @@ pub const Owner = struct {
         const cause: ?child_state.Cause = if (stopped_by == .parent) null else self.cancelCause(outcome, stopped_by == .user) orelse
             if (outcome == .cancelled and started_by == .user) .user_stop else null;
         const end: child_state.EndFacts = .{ .started_by = started_by, .cause = cause };
-        return .{ .report_owed = self.finish(child_id, work_id, outcome, null, stopped_by == .parent, end).report_owed, .end = end };
+        const finished = self.finish(child_id, work_id, outcome, null, stopped_by == .parent, end);
+        return .{ .report_owed = finished.report_owed, .end = end, .peer_tainted = finished.peer_tainted };
     }
 
     /// A work no slot began, ended. `work_id` is owned by the caller, who
@@ -1184,7 +1188,7 @@ pub const Owner = struct {
         try self.state_store.save(self.alloc, registry);
     }
 
-    const Finished = struct { observation: ?Observation, report_owed: bool };
+    const Finished = struct { observation: ?Observation, report_owed: bool, peer_tainted: bool = false };
 
     /// Finishes the work in the registry, recording whether its end owes
     /// the parent a report under the child's report rule and who started
@@ -1206,7 +1210,9 @@ pub const Owner = struct {
             return .{ .observation = null, .report_owed = false };
         };
         defer registry.deinit(self.alloc);
-        const rule = if (registry.findById(child_id)) |child| child.report_rule else .final;
+        const existing = registry.findById(child_id);
+        const rule = if (existing) |child| child.report_rule else .final;
+        const peer_tainted = if (existing) |child| child.isPeerTainted() else false;
         const owed = !self.tree_closed and reports.reportable(rule, end.started_by, outcome, stopped_by_parent);
         registry.finishWithReport(self.alloc, child_id, work_id, outcome, failure, owed, end) catch |err| {
             debugFailure(child_id, "state_finish", err);
@@ -1216,8 +1222,8 @@ pub const Owner = struct {
             debugFailure(child_id, "state_save", err);
             return .{ .observation = null, .report_owed = false };
         };
-        const child = registry.findById(child_id) orelse return .{ .observation = null, .report_owed = owed };
-        return .{ .observation = .{ .phase = child.phase, .outcome = child.last_outcome, .failure = child.last_failure }, .report_owed = owed };
+        const child = registry.findById(child_id) orelse return .{ .observation = null, .report_owed = owed, .peer_tainted = peer_tainted };
+        return .{ .observation = .{ .phase = child.phase, .outcome = child.last_outcome, .failure = child.last_failure }, .report_owed = owed, .peer_tainted = peer_tainted };
     }
 };
 
@@ -1996,6 +2002,7 @@ fn slotMain(slot: *Slot) void {
             .leftovers = slot.leftovers.items,
             .dropped_by_user = dropped_by_user,
             .closed_by_user = closed_by_user,
+            .peer_tainted = finished.peer_tainted,
         }) else false;
         publish_test_controls.holdPublish(slot.child_id);
         owner.mutex.lockUncancelable(io_mod.getIo());

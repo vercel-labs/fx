@@ -132,7 +132,8 @@
         "src/ui/terminal/late_answers.zig",
         "src/ui/terminal/terminal.zig",
         "src/ui/terminal/theme_monitor.zig",
-        "src/ui/transcript/io.zig"
+        "src/ui/transcript/io.zig",
+        "src/core/intercom/sys.zig"
       ],
       "own": [
         "scripts/binary_size.py",
@@ -289,6 +290,7 @@
         "src/core/agent/runtime/parallel_execution.zig",
         "src/core/agent/runtime/response_language.zig",
         "src/core/agent/runtime/vision_contracts.zig",
+        "src/core/agent/stream_provider.zig",
         "src/core/agent/worker_runtime.zig",
         "src/core/app/app_agents_runtime.zig",
         "src/core/app/app_control_runtime.zig",
@@ -332,6 +334,7 @@
         "src/core/images/tool_image_display.zig",
         "src/core/input/paste_framing.zig",
         "src/core/intercom/contact.zig",
+        "src/core/intercom/contacts.zig",
         "src/core/mcp/elicitation.zig",
         "src/core/mcp/features/tools.zig",
         "src/core/mcp/tool_names.zig",
@@ -381,6 +384,7 @@
         "src/core/session_manager/session.zig",
         "src/core/session_manager/storage.zig",
         "src/core/session_usage/session_usage.zig",
+        "src/core/shared/agent_frame.zig",
         "src/core/shared/base64_decode.zig",
         "src/core/shared/cert_der_check.zig",
         "src/core/shared/debug_trace.zig",
@@ -389,6 +393,7 @@
         "src/core/shared/gateway_base_url.zig",
         "src/core/shared/gateway_error_format.zig",
         "src/core/shared/lexical_relevance.zig",
+        "src/core/shared/model_context_encoding.zig",
         "src/core/shared/net_proxy.zig",
         "src/core/shared/provider_order.zig",
         "src/core/shared/termux.zig",
@@ -594,6 +599,19 @@
         "zig-test": "acp_strip_ansi"
       },
       "why": "Fuzz target acp_strip_ansi covering src/acp/prompt.zig."
+    },
+    "fuzz:agent_frame_peer": {
+      "covers": [
+        "src/core/shared/agent_frame.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/agent_frame_peer/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "agent_frame_peer"
+      },
+      "why": "Fuzz target agent_frame_peer covering src/core/shared/agent_frame.zig."
     },
     "fuzz:agents_menu_selection": {
       "covers": [
@@ -1661,6 +1679,19 @@
       },
       "why": "Fuzz target intercom_contact covering src/core/intercom/contact.zig."
     },
+    "fuzz:intercom_contact_name": {
+      "covers": [
+        "src/core/intercom/contacts.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/intercom_contact_name/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "intercom_contact_name"
+      },
+      "why": "Fuzz target intercom_contact_name covering src/core/intercom/contacts.zig."
+    },
     "fuzz:jev_decision": {
       "covers": [
         "src/builtins/gateway/typesafe_permission_reviewer.zig"
@@ -2194,6 +2225,19 @@
       },
       "why": "Fuzz target model_catalog_copy covering src/core/model_catalog_cache/model_catalog_cache.zig."
     },
+    "fuzz:model_context_carried": {
+      "covers": [
+        "src/core/shared/model_context_encoding.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/model_context_carried/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "model_context_carried"
+      },
+      "why": "Fuzz target model_context_carried covering src/core/shared/model_context_encoding.zig."
+    },
     "fuzz:model_reasoning_binding": {
       "covers": [
         "src/gateway/vercel_model_policy.zig"
@@ -2349,6 +2393,19 @@
         "zig-test": "paste_marks"
       },
       "why": "Fuzz target paste_marks covering src/ui/terminal/paste_marks.zig."
+    },
+    "fuzz:peer_tool_group_projection": {
+      "covers": [
+        "src/ui/transcript/tool_group_projection.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/peer_tool_group_projection/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "peer_tool_group_projection"
+      },
+      "why": "Fuzz target peer_tool_group_projection covering src/ui/transcript/tool_group_projection.zig."
     },
     "fuzz:pending_reports": {
       "covers": [
@@ -3143,6 +3200,19 @@
       },
       "why": "Fuzz target stored_answer_reads covering src/core/permissions/auto_classifier.zig."
     },
+    "fuzz:stream_provider_handoff": {
+      "covers": [
+        "src/core/agent/stream_provider.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/stream_provider_handoff/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "stream_provider_handoff"
+      },
+      "why": "Fuzz target stream_provider_handoff covering src/core/agent/stream_provider.zig."
+    },
     "fuzz:subagent_call_label": {
       "covers": [
         "src/core/subagent/live_metrics.zig"
@@ -3207,6 +3277,19 @@
         "zig-test": "subagent_parallel_groups"
       },
       "why": "Fuzz target subagent_parallel_groups covering src/core/agent/runtime/parallel_execution.zig."
+    },
+    "fuzz:subagent_peer_row": {
+      "covers": [
+        "src/core/subagent/reports.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/subagent_peer_row/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "subagent_peer_row"
+      },
+      "why": "Fuzz target subagent_peer_row covering src/core/subagent/reports.zig."
     },
     "fuzz:subagent_purpose": {
       "covers": [
@@ -3571,6 +3654,19 @@
         "zig-test": "toolbox_menu"
       },
       "why": "Fuzz target toolbox_menu covering src/core/tooling/toolbox.zig."
+    },
+    "fuzz:toolbox_peer_payload": {
+      "covers": [
+        "src/core/tooling/toolbox.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/toolbox_peer_payload/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "toolbox_peer_payload"
+      },
+      "why": "Fuzz target toolbox_peer_payload covering src/core/tooling/toolbox.zig."
     },
     "fuzz:toolbox_run_shape": {
       "covers": [

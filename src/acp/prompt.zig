@@ -5990,6 +5990,7 @@ fn runReportTurns(
         job.turn_id = 0;
         job.prompt = next.prompt;
         job.author = next.author;
+        job.peer_tainted = next.peer_tainted;
         job.delivery = .continuation;
         job.images = &.{};
         job.authorized_image_catalog = image_catalog;

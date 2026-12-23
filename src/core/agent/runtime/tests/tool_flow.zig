@@ -2918,10 +2918,11 @@ test "a linked session's messages reach the model and the review as the peer's, 
     try std.testing.expect(std.mem.find(u8, later, "PEER-BUSY") != null);
     try std.testing.expect(std.mem.find(u8, later, "\\\"source\\\":\\\"intercom\\\"") != null);
     try std.testing.expect(std.mem.find(u8, later, "user_steering") == null);
-    // The review trusts only the user's own request.
+    // A peer-opened turn clears trusted root context (`turnRootUserContext`) so
+    // neither prior user history nor peer messages stand as user authorization.
     try std.testing.expect(hooks.permission_user_intent_contexts.items.len >= 2);
     for (hooks.permission_user_intent_contexts.items) |context| {
-        try std.testing.expect(std.mem.find(u8, context, "Inspect the repository only.") != null);
+        try std.testing.expectEqualStrings("", context);
         try std.testing.expect(std.mem.find(u8, context, "PEER-") == null);
     }
 }

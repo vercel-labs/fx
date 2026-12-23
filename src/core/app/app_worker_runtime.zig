@@ -1533,6 +1533,15 @@ pub fn Runtime(comptime App: type) type {
             return agent != on_screen;
         }
 
+        /// True when a picker requested by a peer-initiated turn belongs to an
+        /// off-screen sibling instance and must not steal the active composer;
+        /// user-initiated hidden instances and subagents keep existing routing.
+        fn suppressOffscreenPeerPicker(app: *const App, agent: *const AppAgent, from_peer: bool) bool {
+            if (!from_peer) return false;
+            if (comptime !agents.hasAgentField(App, "role")) return false;
+            return agent.role == .instance and offScreen(app, agent);
+        }
+
         /// Once fx exits, or its restart let the held turns go so it can exit,
         /// only a turn's new result changes the terminal's record: a turn
         /// that returns for the relaunch goes on after it, so its return is
@@ -2329,32 +2338,38 @@ pub fn Runtime(comptime App: type) type {
                         }
                         traceMainEvent(app, "agent_event_applied", event, null);
                     },
-                    .open_model_picker => {
+                    .open_model_picker => |picker| {
                         if (!try requireAssistantTextDrain(handlers)) {
                             try retainClaimedEventAndSuffix(agent, &batch, "assistant_text_drain_blocked");
                             drain_owns_current = false;
                             break :events;
                         }
-                        try handlers.open_model_picker(handlers.ctx);
-                        app.shell.render_requests.request(.modal);
+                        if (!suppressOffscreenPeerPicker(app, agent, picker.from_peer)) {
+                            try handlers.open_model_picker(handlers.ctx);
+                            app.shell.render_requests.request(.modal);
+                        }
                     },
-                    .open_google_api_key_picker => {
+                    .open_google_api_key_picker => |picker| {
                         if (!try requireAssistantTextDrain(handlers)) {
                             try retainClaimedEventAndSuffix(agent, &batch, "assistant_text_drain_blocked");
                             drain_owns_current = false;
                             break :events;
                         }
-                        try handlers.open_google_api_key_picker(handlers.ctx);
-                        app.shell.render_requests.request(.modal);
+                        if (!suppressOffscreenPeerPicker(app, agent, picker.from_peer)) {
+                            try handlers.open_google_api_key_picker(handlers.ctx);
+                            app.shell.render_requests.request(.modal);
+                        }
                     },
-                    .open_provider_picker => {
+                    .open_provider_picker => |picker| {
                         if (!try requireAssistantTextDrain(handlers)) {
                             try retainClaimedEventAndSuffix(agent, &batch, "assistant_text_drain_blocked");
                             drain_owns_current = false;
                             break :events;
                         }
-                        try handlers.open_provider_picker(handlers.ctx);
-                        app.shell.render_requests.request(.modal);
+                        if (!suppressOffscreenPeerPicker(app, agent, picker.from_peer)) {
+                            try handlers.open_provider_picker(handlers.ctx);
+                            app.shell.render_requests.request(.modal);
+                        }
                     },
                     .semantic_notice => |notice| {
                         if (!try requireAssistantTextDrain(handlers)) {
@@ -6485,7 +6500,7 @@ test "core.app_worker_runtime model picker event drains before one callback and 
     handlers.ctx = @ptrCast(&capture);
     handlers.drain_assistant_text = Capture.drain;
     handlers.open_model_picker = Capture.open;
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .open_model_picker);
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .open_model_picker = .{} });
 
     try Runtime(FakeApp).tick(&app, (&app).agent(), handlers);
 

@@ -815,6 +815,8 @@ const ReportPost = struct {
     end: subagent_child_state.EndFacts = .{},
     /// Whether a report's child is idle once it goes.
     idle: bool = false,
+    /// True when the delivery originated from a peer-tainted subagent turn.
+    peer_tainted: bool = false,
     /// A message's lines the user typed in the turn that sent it.
     typed_lines: [][]u8 = &.{},
     /// Who started the turn that sent a message, read while that turn ran
@@ -846,6 +848,7 @@ const ReportPost = struct {
             .dropped = if (delivery == .report) delivery.report.dropped else 0,
             .end = if (delivery == .report) delivery.report.end else .{},
             .idle = delivery == .report and delivery.report.idle,
+            .peer_tainted = delivery.isPeerTainted(),
             .started_by = if (delivery == .message) started_by else null,
         };
         if (delivery == .message) {
@@ -5027,7 +5030,7 @@ pub fn Runtime(comptime App: type) type {
                 },
             };
             defer app.alloc.free(text);
-            app.postAgentMessage(target, text, .child, if (message) .message else .report) catch |err| {
+            app.postAgentMessageWithTaint(target, text, .child, if (message) .message else .report, post.peer_tainted) catch |err| {
                 // A message that came after its receiver began to stop for
                 // fx's restart is not kept across it.
                 if (err == error.ReceiverRestarting) try noteMessageDroppedForRestart(app, target, sender, text.len);
@@ -5784,7 +5787,9 @@ pub fn Runtime(comptime App: type) type {
             // begins no next turn before the loop saves this one's end, so the
             // turn that runs now is this one, or none once it ended.
             const turn_id = child.agent.worker.activeTurnId();
-            if (host.beginTurnWork(app.alloc, child.id, started_by, &child.agent.worker, if (turn_id != 0) turn_id else null)) |work_id| run.turn_work_id = work_id;
+            const peer_tainted = started_by != .user and (run.peer_tainted or child.agent.worker.lastTurnIsPeerTainted());
+            const permission_mode: types.PermissionMode = if (peer_tainted) run.admission.permission_mode else .ask;
+            if (host.beginTurnWork(app.alloc, child.id, started_by, &child.agent.worker, if (turn_id != 0) turn_id else null, peer_tainted, permission_mode)) |work_id| run.turn_work_id = work_id;
         }
 
         /// Records how a child's turn ended. The finished turn can still be

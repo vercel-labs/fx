@@ -265,6 +265,13 @@
     {"name": "edit_range", "module": "fx", "test": "an edit_range token decodes or is refused on fuzzed bytes, and what decodes writes back the same", "iterations": 400000},
     {"name": "input_escape_parser", "module": "fx", "test": "the input escape parser never leaks control strings or long CSI and settles on fuzzed bytes", "iterations": 300000},
     {"name": "glob_pattern_compile", "module": "fx", "test": "a glob pattern compiles or is refused, and a compiled pattern stays bounded and matches short paths for fuzzed bytes", "iterations": 200000},
-    {"name": "grep_context_stream", "module": "fx", "test": "grep context streaming matches whole-buffer output and stays bounded and terminal-safe across chunk sizes for fuzzed bytes", "iterations": 200000}
+    {"name": "grep_context_stream", "module": "fx", "test": "grep context streaming matches whole-buffer output and stays bounded and terminal-safe across chunk sizes for fuzzed bytes", "iterations": 200000},
+    {"name": "agent_frame_peer", "module": "fx", "test": "peer frames agree between isPeerFrame and isPeerFrameNoAlloc, round-trip through peerMessage, and stay framed on fuzzed bytes", "iterations": 400000},
+    {"name": "subagent_peer_row", "module": "fx", "test": "a peer turn's text always draws as a terminal-safe body-free peer row, on fuzzed bytes", "iterations": 500000},
+    {"name": "peer_tool_group_projection", "module": "fx", "test": "peer session rows stay terminal-safe, bounded, and attributed on fuzzed inputs", "iterations": 20000},
+    {"name": "model_context_carried", "module": "fx", "test": "carried context escaping removes carried tags, preserves UTF-8, and scalar encoding round-trips on fuzzed bytes", "iterations": 400000},
+    {"name": "stream_provider_handoff", "module": "fx", "test": "carryContextNotes preserves signed replay and escapes handoffs on fuzzed messages", "iterations": 200000},
+    {"name": "toolbox_peer_payload", "module": "fx", "test": "omitsPeerPayload and mayHoldFetchUrl stay consistent and fail closed on fuzzed calls", "iterations": 30000},
+    {"name": "intercom_contact_name", "module": "fx", "test": "an Intercom contact name, scope, and freshness order keep their laws on fuzzed bytes", "iterations": 400000}
   ]
 }
