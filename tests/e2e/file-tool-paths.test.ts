@@ -888,10 +888,10 @@ describe("filesystem path handling", () => {
           : [];
         const matched = lines.some((line) => {
           const tail = line.slice(line.indexOf("[images]") + "[images]".length);
-          const hasReason = [...tail.matchAll(/\b(?:reason|event)=([^\s,;]+)/g)].some((m) => withholdToken.test(m[1]!));
-          return hasReason && /\b(?:[a-z_]*count|withheld|images|cut|block_cut|rejected|dropped|removed|evicted)=1\b/.test(tail);
+          const hasReason = [...tail.matchAll(/\breason=([^\s,;]+)/g)].some((m) => withholdToken.test(m[1]!));
+          return hasReason && /\bcount=1\b/.test(tail);
         });
-        expect(matched, `expected [images] trace line with withhold reason= and count 1, got:\n${lines.join("\n")}`).toBe(true);
+        expect(matched, `expected [images] trace line with explicit reason= and count=1, got:\n${lines.join("\n")}`).toBe(true);
       } finally {
         gateway.stop();
         rmSync(root.root, { recursive: true, force: true });
@@ -1143,7 +1143,10 @@ describe("filesystem path handling", () => {
         const artifactHash = artifactRef.slice("result-".length, -".txt".length);
         const artifactBytes = readFileSync(join(sessionDir(root.home, sessionId), "blobs", artifactHash), "utf8");
         expect(artifactBytes).not.toContain("Saved images:");
-        expect(String(savedResult!.data?.preview ?? "")).toContain("Saved images: image-result-");
+        const preview = String(savedResult!.data?.preview ?? "");
+        expect(preview).not.toContain("Saved images:");
+        expect(preview.length).toBeLessThanOrEqual(4096);
+        expect(String(savedResult!.data?.tool_image_handle ?? "")).toMatch(/^image-result-[0-9a-f]+\.txt$/);
 
         const secondGateway = startFakeGateway(
           [finalText("image parity follow-up done")],

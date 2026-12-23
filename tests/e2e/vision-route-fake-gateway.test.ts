@@ -4591,6 +4591,7 @@ describe("request size budget", () => {
 
 describe("provider-scoped image limits", () => {
   const OPENAI_MODEL = "openai/gpt-5";
+  const DEEPSEEK_FLASH_MODEL = "deepseek/deepseek-v4.1-flash";
   const ANTHROPIC_200K_MODEL = "anthropic/claude-haiku-4.5";
   const ANTHROPIC_1M_MODEL = "anthropic/claude-sonnet-4.6";
   const UNKNOWN_MODEL = "acme/unknown-vision-model";
@@ -4696,24 +4697,15 @@ describe("provider-scoped image limits", () => {
       .filter((tail) => {
         const event = /\bevent=([^\s,;]+)/.exec(tail)?.[1];
         if (event === "vision_policy" || event === "image_fitted") return false;
-        return [...tail.matchAll(/\b(?:reason|event)=([^\s,;]+)/g)].some((m) => WITHHOLD_REASON_RE.test(m[1]!));
+        return [...tail.matchAll(/\breason=([^\s,;]+)/g)].some((m) => WITHHOLD_REASON_RE.test(m[1]!));
       });
-    const countKeyRe = /\b(?:[a-z_]*count|withheld|images|cut|block_cut|rejected|dropped|removed|evicted)=(\d+)\b/g;
-    const allCounts: number[] = [];
-    const primaryPerLine: number[] = [];
-    let cutPlusWithheld = 0;
-    for (const tail of matchingTails) {
-      const lineValues = [...tail.matchAll(countKeyRe)].map((m) => Number(m[1]));
-      allCounts.push(...lineValues);
-      if (lineValues.length > 0) primaryPerLine.push(lineValues[0]!);
-      for (const m of tail.matchAll(/\b(?:cut|block_cut|withheld)=(\d+)\b/g)) {
-        cutPlusWithheld += Number(m[1]);
-      }
-    }
-    const perLineSum = primaryPerLine.reduce((sum, value) => sum + value, 0);
+    const counts = matchingTails.flatMap((tail) =>
+      [...tail.matchAll(/\bcount=(\d+)\b/g)].map((m) => Number(m[1])),
+    );
+    const total = counts.reduce((sum, value) => sum + value, 0);
     expect(
-      allCounts.includes(expectedCount) || perLineSum === expectedCount || cutPlusWithheld === expectedCount,
-      `expected [images] trace line with withhold reason/event and count ${expectedCount}, got:\n${lines.join("\n")}`,
+      counts.includes(expectedCount) || total === expectedCount,
+      `expected [images] trace line with explicit reason= and count=${expectedCount}, got:\n${lines.join("\n")}`,
     ).toBe(true);
   }
 
@@ -5091,9 +5083,9 @@ describe("provider-scoped image limits", () => {
       }),
     );
     const cases = [
-      { label: "truncated_1k", repeat: 160, cap: 1024, expectTruncated: true, checkPreviewSaved: true },
-      { label: "inline_6k", repeat: 280, cap: 16384, expectTruncated: false, checkPreviewSaved: false },
-      { label: "truncated_6k", repeat: 560, cap: 6144, expectTruncated: true, checkPreviewSaved: false },
+      { label: "truncated_1k", repeat: 160, cap: 1024, expectTruncated: true },
+      { label: "inline_6k", repeat: 280, cap: 16384, expectTruncated: false },
+      { label: "truncated_6k", repeat: 560, cap: 6144, expectTruncated: true },
     ] as const;
     try {
       const actual: Record<string, Record<string, boolean>> = {};
@@ -5138,6 +5130,7 @@ describe("provider-scoped image limits", () => {
         const artifactHash = artifactRef.slice("result-".length, -".txt".length);
         const artifactBytes = readFileSync(join(sessionDir(home, sessionId), "blobs", artifactHash), "utf8");
         const preview = String(savedResult!.data?.preview ?? "");
+        const toolImageHandle = String(savedResult!.data?.tool_image_handle ?? "");
 
         const secondGateway = startLimitGateway({
           model: OPENAI_MODEL,
@@ -5157,13 +5150,16 @@ describe("provider-scoped image limits", () => {
           secondGateway.stop();
         }
 
-        // Compare live vs resumed byte-for-byte without requiring preview > 4096 B.
+        // Saved images: is synthesized from tool_image_handle at request build time,
+        // keeping both preview (<= 4096 B) and artifact blob clean while matching live on resume.
         actual[spec.label] = {
           liveHasSaved: liveToolText.includes("Saved images: image-result-"),
           liveTruncated: liveToolText.length < payload.length,
           artifactHasPayload: artifactBytes.includes(JSON.stringify(payload)),
           artifactClean: !artifactBytes.includes("Saved images:"),
-          ...(spec.checkPreviewSaved ? { previewHasSaved: preview.includes("Saved images: image-result-") } : {}),
+          previewClean: !preview.includes("Saved images:"),
+          previewBounded: preview.length <= 4096,
+          hasToolImageHandle: /^image-result-[0-9a-f]+\.txt$/.test(toolImageHandle),
           resumedHasSaved: resumedToolText.includes("Saved images: image-result-"),
           resumedMatchesLive: resumedToolText === liveToolText,
         };
@@ -5172,7 +5168,9 @@ describe("provider-scoped image limits", () => {
           liveTruncated: spec.expectTruncated,
           artifactHasPayload: true,
           artifactClean: true,
-          ...(spec.checkPreviewSaved ? { previewHasSaved: true } : {}),
+          previewClean: true,
+          previewBounded: true,
+          hasToolImageHandle: true,
           resumedHasSaved: true,
           resumedMatchesLive: true,
         };
@@ -5186,6 +5184,155 @@ describe("provider-scoped image limits", () => {
         }
       }
       rmSync(root, { recursive: true, force: true });
+    }
+  }, TIMEOUT * 4);
+
+  test("DeepSeek sends 21 images at 2500x2500 without hitting the 20-image cliff", async () => {
+    const root = createIsolatedRoot();
+    try {
+      const { names, data } = writeDistinctPngs(root.workspace, "ds_", 21, solidPng(2500, 2500));
+      const gateway = startLimitGateway({
+        model: DEEPSEEK_FLASH_MODEL,
+        contextWindow: 200_000,
+        respond: (index) => (index === 0 ? readCalls(names, "ds") : sseText("DONE")),
+      });
+      try {
+        const result = await runFx(["ask", "--auto", "--json", "--no-save", "Read all 21 frames."], {
+          cwd: root.workspace,
+          env: gateway.env(root.home),
+          timeoutMs: TIMEOUT * 2,
+        });
+        expect(parseFxJson(result).output).toContain("DONE");
+        expect(gateway.requests).toHaveLength(2);
+        const body = gateway.requests[1]!;
+        const sent = nativeFileParts(body).map((part) => part.data.data);
+        expect(sent, "DeepSeek 2500x2500 kept image count").toHaveLength(21);
+        expect(sent, "DeepSeek 2500x2500 kept images").toEqual(data);
+        expect(body).not.toMatch(/this request permits at most \d+ per side/);
+        expect(body).not.toContain("not sent");
+      } finally {
+        gateway.stop();
+      }
+    } finally {
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT * 3);
+
+  test("OpenAI and Gemini send 200 small images and OpenAI retains all 200 after a 201st refusal", async () => {
+    const root = createIsolatedRoot();
+    const arraysEqual = (left: string[], right: string[]) =>
+      left.length === right.length && left.every((value, index) => value === right[index]);
+    const batchSize = 50;
+    const batches = 4;
+    try {
+      const { names, data } = writeDistinctPngs(root.workspace, "many_", batchSize * batches, solidPng(64, 64));
+      writeFileSync(join(root.workspace, "bad.gif"), solidGif(16, 16, [1]));
+
+      let gifRefused = false;
+      const openaiGateway = startLimitGateway({
+        model: OPENAI_MODEL,
+        contextWindow: 400_000,
+        respond: (index, body) => {
+          if (index < batches) {
+            return readCalls(names.slice(index * batchSize, (index + 1) * batchSize), `oa${index + 1}`);
+          }
+          if (index === batches) return sseToolCall("read_file", { path: "bad.gif" }, "oa_bad_gif");
+          if (nativeFileParts(body).some((part) => part.mediaType === "image/gif")) {
+            gifRefused = true;
+            return providerImageRefusal();
+          }
+          return sseText("DONE");
+        },
+      });
+      let openaiSummary: {
+        requests: number;
+        beforeGifCount: number;
+        beforeGifExact: boolean;
+        beforeGifHasNotSent: boolean;
+        gifRefused: boolean;
+        retryGifCount: number;
+        retryCount: number;
+        retryExact: boolean;
+        badGifRefusedNotice: boolean;
+      };
+      try {
+        const result = await runFx(["ask", "--auto", "--json", "--no-save", "Read all 200 images then bad.gif."], {
+          cwd: root.workspace,
+          env: openaiGateway.env(root.home),
+          timeoutMs: TIMEOUT * 2,
+        });
+        expect(parseFxJson(result).output).toContain("DONE");
+        const beforeBody = openaiGateway.requests[batches] ?? "";
+        const beforeSent = beforeBody ? nativeFileParts(beforeBody).map((part) => part.data.data) : [];
+        const retryBody = openaiGateway.requests.at(-1) ?? "";
+        const retryFiles = retryBody ? nativeFileParts(retryBody) : [];
+        const retrySent = retryFiles.map((part) => part.data.data);
+        openaiSummary = {
+          requests: openaiGateway.requests.length,
+          beforeGifCount: beforeSent.length,
+          beforeGifExact: arraysEqual(beforeSent, data),
+          beforeGifHasNotSent: beforeBody.includes("not sent"),
+          gifRefused,
+          retryGifCount: retryFiles.filter((part) => part.mediaType === "image/gif").length,
+          retryCount: retrySent.length,
+          retryExact: arraysEqual(retrySent, data),
+          badGifRefusedNotice: retryBody.includes('"oa_bad_gif"') && toolResultTextOf(retryBody, "oa_bad_gif").includes(
+            "not sent: the provider refused a request that carried it.",
+          ),
+        };
+      } finally {
+        openaiGateway.stop();
+      }
+
+      const geminiGateway = startLimitGateway({
+        model: GEMINI_MODEL,
+        contextWindow: 1_000_000,
+        respond: (index) =>
+          index < batches
+            ? readCalls(names.slice(index * batchSize, (index + 1) * batchSize), `gm${index + 1}`)
+            : sseText("DONE"),
+      });
+      let geminiSummary: { requests: number; count: number; exact: boolean; hasNotSent: boolean };
+      try {
+        const result = await runFx(["ask", "--auto", "--json", "--no-save", "Read all 200 images."], {
+          cwd: root.workspace,
+          env: geminiGateway.env(root.home),
+          timeoutMs: TIMEOUT * 2,
+        });
+        expect(parseFxJson(result).output).toContain("DONE");
+        const finalBody = geminiGateway.requests[batches] ?? "";
+        const finalSent = finalBody ? nativeFileParts(finalBody).map((part) => part.data.data) : [];
+        geminiSummary = {
+          requests: geminiGateway.requests.length,
+          count: finalSent.length,
+          exact: arraysEqual(finalSent, data),
+          hasNotSent: finalBody.includes("not sent"),
+        };
+      } finally {
+        geminiGateway.stop();
+      }
+
+      expect({ openai: openaiSummary, gemini: geminiSummary }).toEqual({
+        openai: {
+          requests: batches + 3,
+          beforeGifCount: 200,
+          beforeGifExact: true,
+          beforeGifHasNotSent: false,
+          gifRefused: true,
+          retryGifCount: 0,
+          retryCount: 200,
+          retryExact: true,
+          badGifRefusedNotice: true,
+        },
+        gemini: {
+          requests: batches + 1,
+          count: 200,
+          exact: true,
+          hasNotSent: false,
+        },
+      });
+    } finally {
+      rmSync(root.root, { recursive: true, force: true });
     }
   }, TIMEOUT * 4);
 
