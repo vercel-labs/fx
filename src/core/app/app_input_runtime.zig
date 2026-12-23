@@ -1349,6 +1349,16 @@ pub fn Runtime(comptime App: type) type {
                                 return replay_byte;
                             }
                         }
+                        if (decoded.from_control_string_replay and
+                            decoded.action == .escape and
+                            decisionSurfaceActiveForReplayGuard(app, screen_agent))
+                        {
+                            // Preserve any still-pending CPR fence as a composer
+                            // drain fence before `.escape` closes the surface so
+                            // late orphaned CPR tails (`21;1R`, `[21;1R`) never
+                            // leak into the composer (`RULES.md` R4.1, R3.8).
+                            app.terminal_input_runtime.terminal_theme_monitor.armComposerCprDrainFromPendingFence();
+                        }
                         if (!decoded.from_control_string_replay) {
                             switch (decoded.action) {
                                 .cursor_up, .cursor_down, .cursor_left, .cursor_right => {
@@ -2265,6 +2275,23 @@ pub fn Runtime(comptime App: type) type {
                     app.terminal_input_runtime.decision_dropped_input_guard = true;
                     debug_trace.logf("input", "dropped replayed control-string byte surface=decision_prompt", .{});
                     return;
+                }
+            }
+
+            if (!decisionOrAuthSurfaceVisible(app)) {
+                if (raw.from_control_string_replay and
+                    app.terminal_input_runtime.terminal_cursor_probe.interceptsInput() and
+                    @TypeOf(app.terminal_input_runtime).isCprPlainByte(byte))
+                {
+                    debug_trace.logf("input", "dropped late cpr tail byte surface=composer", .{});
+                    return;
+                }
+                if (app.terminal_input_runtime.terminal_theme_monitor.composerCprDrainPending()) {
+                    if (@TypeOf(app.terminal_input_runtime).isCprPlainByte(byte) or byte == '\r' or byte == '\n') {
+                        debug_trace.logf("input", "dropped post-cancel cpr tail byte surface=composer", .{});
+                        return;
+                    }
+                    app.terminal_input_runtime.terminal_theme_monitor.clearComposerCprDrain();
                 }
             }
 

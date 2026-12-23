@@ -165,6 +165,11 @@ pub const Monitor = struct {
     /// drain fence (armed only when a cursor probe ran since the last cleared
     /// fence, and cleared by the DA1 ledger alone, `RULES.md` R4.1).
     cpr_fence_target: ?u64 = null,
+    /// Target `da1_sent` position carried over to the composer when an untrusted
+    /// `Esc` cancels a decision surface while `cpr_fence_target` is still
+    /// unanswered, so late CPR tail fragments (`21;1R`, `[21;1R`) are absorbed
+    /// instead of leaking into the composer draft (`RULES.md` R4.1, R3.8).
+    composer_cpr_drain_target: ?u64 = null,
     /// True once a CPR drain fence was armed for the active decision surface
     /// (so an uncertain DA1 write fails closed only when a probe actually ran).
     cpr_fence_armed: bool = false,
@@ -586,6 +591,7 @@ pub const Monitor = struct {
     }
 
     pub fn beginDecisionFenceWithProbes(self: *Monitor, probes_started: u64) void {
+        self.composer_cpr_drain_target = null;
         self.recordDa1SentWithProbeSnapshot(probes_started);
         self.decision_fence_target = self.da1_sent;
         self.decision_fence_decrpm_confirmed = false;
@@ -600,6 +606,7 @@ pub const Monitor = struct {
     /// `beginDecisionFenceWithProbes`. Callers invoke this only when at least
     /// one cursor probe remains unfenced (`RULES.md` R4.1).
     pub fn armCprFenceAtCurrentDa1(self: *Monitor) void {
+        self.composer_cpr_drain_target = null;
         self.cpr_fence_target = self.da1_sent;
         self.cpr_fence_armed = true;
         debug_trace.logf(
@@ -630,6 +637,7 @@ pub const Monitor = struct {
     /// CPR drain fence (used under tmux or when DEC mode 5522 is not enabled
     /// and a cursor probe was issued prior to the decision surface, R4.1).
     pub fn beginCprOnlyDecisionFenceWithProbes(self: *Monitor, probes_started: u64) void {
+        self.composer_cpr_drain_target = null;
         self.recordDa1SentWithProbeSnapshot(probes_started);
         self.cpr_fence_target = self.da1_sent;
         self.cpr_fence_armed = true;
@@ -686,6 +694,30 @@ pub const Monitor = struct {
     /// True while a decision/auth surface's CPR drain fence was armed and has
     /// not yet been satisfied by its matching DA1 reply (or the process DA1
     /// ledger became unknown after a cut/failed write, failing closed per R4.1).
+    /// Transfers a still-pending decision CPR fence to a composer-side drain
+    /// fence when an untrusted `Esc` cancels and closes a decision surface
+    /// before DA1 proves earlier CPR bytes have drained (`RULES.md` R4.1, R3.8).
+    pub fn armComposerCprDrainFromPendingFence(self: *Monitor) void {
+        if (self.cpr_fence_target) |target| {
+            if (!self.da1_ledger_unknown and self.da1_received < target) {
+                self.composer_cpr_drain_target = target;
+                debug_trace.logf(
+                    "theme",
+                    "composer_cpr_drain_started target={d} received={d}",
+                    .{ target, self.da1_received },
+                );
+            }
+        }
+    }
+
+    pub fn composerCprDrainPending(self: *const Monitor) bool {
+        return self.composer_cpr_drain_target != null;
+    }
+
+    pub fn clearComposerCprDrain(self: *Monitor) void {
+        self.composer_cpr_drain_target = null;
+    }
+
     pub fn cprFencePending(self: *const Monitor) bool {
         return self.cpr_fence_target != null or (self.cpr_fence_armed and self.da1_ledger_unknown);
     }
@@ -873,6 +905,16 @@ pub const Monitor = struct {
                         debug_trace.logf(
                             "theme",
                             "cpr_fence_cleared received={d} target={d}",
+                            .{ self.da1_received, target },
+                        );
+                    }
+                }
+                if (self.composer_cpr_drain_target) |target| {
+                    if (!self.da1_ledger_unknown and self.da1_received >= target) {
+                        self.composer_cpr_drain_target = null;
+                        debug_trace.logf(
+                            "theme",
+                            "composer_cpr_drain_cleared received={d} target={d}",
                             .{ self.da1_received, target },
                         );
                     }

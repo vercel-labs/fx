@@ -621,6 +621,9 @@ pub const PendingClipboardRead = union(enum) {
 };
 
 pub const Runtime = struct {
+    pub fn isCprPlainByte(byte: u8) bool {
+        return terminal_action_decoder.Decoder.isCprPlainByte(byte);
+    }
     terminal_cursor_probe: cursor_probe.Parser = .{},
     /// The launch cursor answer, and the bytes read at launch that were not
     /// part of it (`launch_cursor.zig`).
@@ -707,6 +710,9 @@ pub const Runtime = struct {
     pub fn syncAfterResponseFence(self: *Runtime) void {
         if (!self.terminal_theme_monitor.cprFencePending()) {
             self.cpr_fence_hint_active = false;
+            if (!self.terminal_theme_monitor.composerCprDrainPending()) {
+                self.terminal_action_decoder.late_marker.origin_untrusted = false;
+            }
         }
     }
 

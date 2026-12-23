@@ -11973,6 +11973,187 @@ test "late CPR probe timeout releases lone Esc to cancel approval or question wh
     try std.testing.expect(std.mem.find(u8, hint, "terminal data") == null);
 }
 
+test "untrusted Esc followed by digits Enter or held CPR tail never approves and post-cancel CPR tail never leaks to composer" {
+    const InputAppRuntime = App.InputAppRuntime;
+    const input_limits = App.input_limits;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var written_file = try tmp.dir.createFile(io, "written", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    const idle_stdin = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (idle_stdin) |fd| {
+        _ = std.c.close(fd);
+    };
+
+    const Surface = enum { command_approval, file_approval, question };
+    const Shape = enum { esc_1_enter, esc_3_enter, esc_enter, esc_cpr_enter, post_cancel_tail_21, post_cancel_tail_bracket_21 };
+
+    for ([_]Surface{ .command_approval, .file_approval, .question }) |surface| {
+        for ([_]Shape{
+            .esc_1_enter,
+            .esc_3_enter,
+            .esc_enter,
+            .esc_cpr_enter,
+            .post_cancel_tail_21,
+            .post_cancel_tail_bracket_21,
+        }) |shape| {
+            errdefer std.debug.print("untrusted esc attack fail surface={} shape={}\n", .{ surface, shape });
+            var trace_log = try ExitDropTrace.start(alloc, "input,permission,theme");
+            defer trace_log.deinit(alloc);
+
+            var app = nativeClearProbeExitTestApp(alloc, written_file);
+            defer app.deinit();
+            app.terminal.stdin_fd = idle_stdin[0];
+            app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+            try app.shell.initBacking(alloc);
+            try app.shell.enableShadowVt(alloc);
+            app.shell.has_committed_frame = true;
+            app.shell.footer_viewport.has_frame = true;
+            app.shell.footer_viewport.cursor = .{ .row = 14, .col = 3 };
+            app.main_agent.stream.active = true;
+            app.terminal_input_runtime.terminal_theme_monitor.start();
+            app.terminal_input_runtime.terminal_theme_monitor.noteDa1Sent();
+            // Answer launch DA1 #1 so terminal is proven DA1-capable.
+            for ("\x1b[?62;22c") |byte| try app.handleThemeMonitorByte(byte);
+
+            // Start an in-flight native-clear cursor probe.
+            try app.handleAfterLaunchCursorByte('a');
+            try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
+
+            switch (surface) {
+                .command_approval => try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{
+                    .label = "shell.run echo hi",
+                })),
+                .file_approval => try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{
+                    .label = "edit note.txt",
+                    .file = .{
+                        .kind = .edit,
+                        .intent = .mutation,
+                        .preview = .{
+                            .path = "note.txt",
+                            .lines = &.{.{ .op = .addition, .new_line = 1, .text = "after" }},
+                            .additions = 1,
+                            .deletions = 0,
+                            .truncated = false,
+                        },
+                        .scope = .workspace_files,
+                    },
+                })),
+                .question => {
+                    const options = [_]types.QuestionOption{
+                        .{ .label = "Yes", .description = "" },
+                        .{ .label = "No", .description = "" },
+                    };
+                    const entries = [_]types.QuestionBatchEntry{
+                        .{ .question = "Proceed?", .options = &options },
+                    };
+                    try app.main_agent.question_prompt.syncFrom(alloc, &entries);
+                },
+            }
+            app.shell.render_requests.request(.modal);
+            try flushFrameForTest(&app);
+            // Arm the decision CPR fence (DA1 #2 pending).
+            app.terminal_input_runtime.terminal_theme_monitor.beginCprOnlyDecisionFenceWithProbes(1);
+
+            switch (shape) {
+                .esc_1_enter => {
+                    for ("\x1b1\r") |byte| try app.handleAfterLaunchCursorByte(byte);
+                    switch (surface) {
+                        .command_approval, .file_approval => try std.testing.expect(!app.main_agent.approval_prompt.isActive()),
+                        .question => try std.testing.expect(!app.main_agent.question_prompt.isActive()),
+                    }
+                    try std.testing.expectEqualStrings("a", app.input_runtime.edit_state.input.items);
+                },
+                .esc_3_enter => {
+                    for ("\x1b3\r") |byte| try app.handleAfterLaunchCursorByte(byte);
+                    switch (surface) {
+                        .command_approval, .file_approval => try std.testing.expect(!app.main_agent.approval_prompt.isActive()),
+                        .question => try std.testing.expect(!app.main_agent.question_prompt.isActive()),
+                    }
+                    try std.testing.expectEqualStrings("a", app.input_runtime.edit_state.input.items);
+                },
+                .esc_enter => {
+                    for ("\x1b\r") |byte| try app.handleAfterLaunchCursorByte(byte);
+                    switch (surface) {
+                        .command_approval, .file_approval => try std.testing.expect(!app.main_agent.approval_prompt.isActive()),
+                        .question => try std.testing.expect(!app.main_agent.question_prompt.isActive()),
+                    }
+                    try std.testing.expectEqualStrings("a", app.input_runtime.edit_state.input.items);
+                },
+                .esc_cpr_enter => {
+                    for ("\x1b[6;1R\r") |byte| try app.handleAfterLaunchCursorByte(byte);
+                    switch (surface) {
+                        .command_approval, .file_approval => try std.testing.expect(app.main_agent.approval_prompt.isActive()),
+                        .question => try std.testing.expect(app.main_agent.question_prompt.isActive()),
+                    }
+                    try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+                },
+                .post_cancel_tail_21, .post_cancel_tail_bracket_21 => {
+                    // Probe holds lone ESC, times out, cancels prompt while DA1 #2 is
+                    // still pending, then orphaned tail arrives after late window.
+                    try app.handleAfterLaunchCursorByte(0x1b);
+                    const probe = &app.terminal_input_runtime.terminal_cursor_probe;
+                    try std.testing.expectEqual(cursor_probe.PollResult.probe_timed_out, probe.poll(probe.deadline_ms));
+                    while (probe.takeDeferredByte()) |deferred| {
+                        std.debug.assert(probe.consumeDeferredInputDispatch());
+                        try app.handleCursorDeferredInputByte(deferred);
+                    }
+                    try InputAppRuntime.routeQuietTerminalAction(
+                        &app,
+                        io_mod.milliTimestamp() + input_escape_timeout_ms + 5,
+                        input_escape_timeout_ms,
+                        input_limits,
+                        max_prompt_history,
+                    );
+                    switch (surface) {
+                        .command_approval, .file_approval => try std.testing.expect(!app.main_agent.approval_prompt.isActive()),
+                        .question => try std.testing.expect(!app.main_agent.question_prompt.isActive()),
+                    }
+                    // Expire probe late window (simulating 1000 ms stall).
+                    _ = probe.poll(probe.deadline_ms);
+                    app.terminal_input_runtime.native_clear_probe.finishLateResponse();
+                    // Sync closing decision surface (just like the next frame does).
+                    InputAppRuntime.syncDecisionPasteEvents(&app);
+
+                    const tail = if (shape == .post_cancel_tail_21) "21;1R" else "[21;1R";
+                    for (tail) |byte| {
+                        try app.handleThemeMonitorByte(byte);
+                        // Also flush any 15 ms LateMarker hold between slow bytes (like bytes@500).
+                        try InputAppRuntime.routeQuietTerminalAction(
+                            &app,
+                            io_mod.milliTimestamp() + 50,
+                            input_escape_timeout_ms,
+                            input_limits,
+                            max_prompt_history,
+                        );
+                    }
+                    try std.testing.expectEqualStrings("a", app.input_runtime.edit_state.input.items);
+
+                    // Once DA1 #2 completes, composer accepts literal `[` and digits normally.
+                    for ("\x1b[?62;22c") |byte| try app.handleThemeMonitorByte(byte);
+                    try app.handleThemeMonitorByte('1');
+                    try std.testing.expectEqualStrings("a1", app.input_runtime.edit_state.input.items);
+                },
+            }
+
+            const trace = try trace_log.read(alloc);
+            defer alloc.free(trace);
+            try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "approval response submitted"));
+            if (shape == .esc_cpr_enter) {
+                try std.testing.expect(std.mem.find(u8, trace, "reason=dropped_input_before_enter") != null);
+            }
+        }
+    }
+}
+
 test "aborted paste marker ESC[2 followed by trusted bare Esc cancels open approval and keeps later split paste in composer" {
     const InputAppRuntime = App.InputAppRuntime;
     const input_limits = App.input_limits;
