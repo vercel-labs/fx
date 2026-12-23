@@ -866,6 +866,7 @@ fn parseLaunchFlags(alloc: Allocator, args: []const [:0]const u8, mode: LaunchFl
                 modifiers.profile_name = owned;
             },
             .instances => {
+                if (std.mem.findScalar(u8, value, '_') != null) return error.InvalidInstancesValue;
                 const count = std.fmt.parseUnsigned(usize, value, 10) catch return error.InvalidInstancesValue;
                 if (count == 0 or count > max_instances) return error.InvalidInstancesValue;
                 modifiers.instances = count;
@@ -8384,6 +8385,7 @@ test "--instances takes a whole number of at least 1" {
         &.{ @constCast("--instances"), @constCast("0") },
         &.{@constCast("--instances=0")},
         &.{@constCast("--instances=65")},
+        &.{@constCast("--instances=1_0")},
         &.{ @constCast("--instances"), @constCast("two") },
         &.{@constCast("--instances=-1")},
         &.{@constCast("--instances=")},

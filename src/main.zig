@@ -29958,7 +29958,7 @@ test "wait card: the picker the subagent's own answer opened keeps the card back
     // "Switch to another model" queued the picker, and its event waits for
     // the main loop: the card is not lent in the pass before it opens, so it
     // never flashes under the picker.
-    try payer.agent.worker.pushEvent(alloc, .open_model_picker);
+    try payer.agent.worker.pushEvent(alloc, .{ .open_model_picker = .{} });
     defer freeTestQueuedEventsWith(alloc, &payer.agent);
     App.AgentsAppRuntime.lendPrompt(&app);
     try std.testing.expect(app.wait_card_lender == null);
@@ -30495,7 +30495,7 @@ test "a hidden agent's worker model picker, opened as its events run in its visi
 
         // The hidden agent's worker asks for the picker, and the tick runs its
         // events in its visit, which puts it in `screen_owner`.
-        try hidden.agent.worker.pushEvent(std.heap.c_allocator, .open_model_picker);
+        try hidden.agent.worker.pushEvent(std.heap.c_allocator, .{ .open_model_picker = .{} });
         try App.AgentsAppRuntime.tickChildren(&app, {}, App.tickAgentInContext);
 
         try std.testing.expect(app.screen_owner == null);

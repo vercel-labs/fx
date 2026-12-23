@@ -8770,7 +8770,7 @@ fn waitForUser(
             // The request keeps waiting while the provider picker is open:
             // a switch ends it, and closing the picker leaves Enter and Esc.
             .switch_provider => {
-                try deps.push_event(deps.ctx, .open_provider_picker);
+                try deps.push_event(deps.ctx, .{ .open_provider_picker = .{} });
                 return waitForAnswer(request_recovery);
             },
             .cancel => .cancelled,
@@ -8785,7 +8785,7 @@ fn waitForUser(
             // As for credits: the request waits while the provider picker is
             // open, and a switch ends it with the prompt back.
             .switch_provider => {
-                try deps.push_event(deps.ctx, .open_provider_picker);
+                try deps.push_event(deps.ctx, .{ .open_provider_picker = .{} });
                 return waitForAnswer(request_recovery);
             },
             .cancel => .cancelled,
@@ -16007,7 +16007,7 @@ fn processQueuedPromptLoop(
                             // as the draft and the user can send it again on
                             // the new model.
                             _ = prompt_return.giveBack(job, step_cancel.answeredNothing(&stream_ctx), .failure);
-                            try deps.push_event(deps.ctx, .open_model_picker);
+                            try deps.push_event(deps.ctx, .{ .open_model_picker = .{} });
                             // A subagent has no composer to send from again:
                             // its wait stays open across the picker, and the
                             // person's choice continues this request with the
@@ -16027,7 +16027,7 @@ fn processQueuedPromptLoop(
                         },
                         .use_gemini_api_key => {
                             _ = prompt_return.giveBack(job, step_cancel.answeredNothing(&stream_ctx), .failure);
-                            try deps.push_event(deps.ctx, .open_google_api_key_picker);
+                            try deps.push_event(deps.ctx, .{ .open_google_api_key_picker = .{} });
                         },
                         // The request was built for the provider the person
                         // left, so it ends on its failure and an unanswered
