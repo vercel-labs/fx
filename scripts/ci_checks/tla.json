@@ -480,6 +480,23 @@
       ],
       "why": "Session usage attribution model and Zig lab driver."
     },
+    "tla-shell-command": {
+      "covers": [
+        "src/core/shell_command/",
+        "src/core/permissions/command_admission.zig",
+        "src/core/tooling/tool_admission.zig"
+      ],
+      "own": [
+        "tests/tla/shell_command/",
+        "tests/tla/lib/",
+        "scripts/download-tla2tools.sh",
+        "scripts/download-verified.sh"
+      ],
+      "jobs": [
+        "tla-shell-command"
+      ],
+      "why": "Shell command, git admission, and failure streak TLA+ models."
+    },
     "tla-subagent": {
       "covers": [
         "src/core/subagent/",

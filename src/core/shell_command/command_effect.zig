@@ -10,17 +10,340 @@ const safe_git = @import("safe_git.zig");
 const max_command_bytes = 8 * 1024;
 const max_ls_operands = 64;
 const max_git_pathspecs = 64;
+const max_git_target_dirs = 16;
+const max_git_scan_depth = 4;
 const max_line_count = 10_000;
 const max_git_log_count = 1_000;
 pub const max_direct_pipeline_stages = 8;
 pub const git_config_null_byte_warning = safe_git.repo_config_null_byte_warning;
 pub const repoConfigHasNullByte = safe_git.repoConfigHasNullByte;
 
-/// Whether `command` begins with the bare word `git`.
-pub fn startsWithGit(command: []const u8) bool {
-    const trimmed = std.mem.trimStart(u8, command, " \t");
-    if (!std.mem.startsWith(u8, trimmed, "git")) return false;
-    return trimmed.len == 3 or std.mem.findScalar(u8, " \t\r\n;|&", trimmed[3]) != null;
+/// Whether `safe_git.prepare` accepts `cwd` (true outside macOS and Linux).
+pub fn isGitRepoSafe(arena: std.mem.Allocator, cwd: []const u8) std.mem.Allocator.Error!bool {
+    const os = @import("builtin").target.os.tag;
+    return (os != .macos and os != .linux) or (try safe_git.prepare(arena, cwd)) == .ready;
+}
+
+const shell_prefixes = packed_words.pack(.{ "!", "if", "then", "else", "elif", "while", "until", "do", "nohup", "noglob", "nocorrect", "coproc" });
+const shell_bins = packed_words.pack(.{ "sh", "bash", "zsh", "dash" });
+const git_val_opts = packed_words.pack(.{ "-c", "--config-env", "--work-tree", "--namespace", "--super-prefix" });
+const sudo_val_opts = packed_words.pack(.{ "-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "-T" });
+const xargs_val_opts = packed_words.pack(.{ "-I", "-L", "-l", "-n", "-P", "-R", "-S", "-s", "-E", "-e", "-d", "-a", "-J" });
+const wrappers = packed_words.pack(.{ "env", "command", "exec", "time", "nice", "stdbuf", "timeout", "sudo", "doas", "xargs" });
+const SubSpan = struct { start: usize, body: []const u8, bt: bool = false, dq: bool = false };
+const CwdMark = struct { off: usize, cwd: []const u8, unc: bool };
+
+/// Deduplicated directories targeted by `git` in command position (cap 16, depth 4).
+/// Fails closed with `resolved_cwd` on lex errors, malformed syntax, or overflow.
+/// Plain arguments mentioning `git` (such as `echo git`) return empty.
+pub fn collectGitTargetDirs(arena: std.mem.Allocator, command: []const u8, resolved_cwd: []const u8) std.mem.Allocator.Error![]const []const u8 {
+    if (std.mem.trim(u8, command, command_lex.whitespace).len == 0) return &.{};
+    var col: GitTargetCollector = .{ .arena = arena, .resolved_cwd = try arena.dupe(u8, resolved_cwd) };
+    try col.scan(command, col.resolved_cwd, false, 0);
+    return if (col.len == 0) &.{} else arena.dupe([]const u8, col.targets[0..col.len]);
+}
+
+const GitTargetCollector = struct {
+    arena: std.mem.Allocator,
+    resolved_cwd: []const u8,
+    targets: [max_git_target_dirs][]const u8 = undefined,
+    len: usize = 0,
+
+    fn add(self: *GitTargetCollector, dir: []const u8) void {
+        for (self.targets[0..self.len]) |seen| if (std.mem.eql(u8, seen, dir)) return;
+        if (self.len < max_git_target_dirs) {
+            self.targets[self.len] = dir;
+            self.len += 1;
+        } else self.failClosed();
+    }
+
+    fn failClosed(self: *GitTargetCollector) void {
+        for (self.targets[0..self.len]) |seen| if (std.mem.eql(u8, seen, self.resolved_cwd)) return;
+        self.len = @min(self.len + 1, max_git_target_dirs);
+        self.targets[self.len - 1] = self.resolved_cwd;
+    }
+
+    fn scan(self: *GitTargetCollector, command: []const u8, init_cwd: []const u8, init_unc: bool, depth: usize) std.mem.Allocator.Error!void {
+        if (depth > max_git_scan_depth or command.len > max_command_bytes) return self.failClosed();
+        var spans: [32]SubSpan = undefined;
+        var sl: usize = 0;
+        const masked = try maskSubSpans(self.arena, command, &spans, &sl) orelse return self.failClosed();
+        const argv = command_lex.tokenize_argv(self.arena, masked) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else self.failClosed();
+        const toks = argv.tokens;
+        var cwd = init_cwd;
+        var unc = init_unc;
+        var stack: [8]CwdMark = undefined;
+        var sp: usize = 0;
+        var marks: [16]CwdMark = undefined;
+        var ml: usize = 0;
+        var i: usize = 0;
+        while (i < toks.len) {
+            const t = toks[i];
+            if (!t.quoted and t.value.len > 0 and t.value[0] == '#') {
+                while (i + 1 < toks.len and !hasNewlineBetween(masked, toks[i].end, toks[i + 1].start)) i += 1;
+                i += 1;
+                continue;
+            }
+            if (!t.quoted and command_lex.isControlOperator(t.value)) {
+                if (std.mem.eql(u8, t.value, "(") and sp < stack.len) {
+                    stack[sp] = .{ .off = t.end, .cwd = cwd, .unc = unc };
+                    sp += 1;
+                } else if (std.mem.eql(u8, t.value, "(")) self.failClosed() else if (std.mem.eql(u8, t.value, ")") and sp > 0) {
+                    sp -= 1;
+                    cwd = stack[sp].cwd;
+                    unc = stack[sp].unc;
+                    if (ml < marks.len) {
+                        marks[ml] = .{ .off = t.end, .cwd = cwd, .unc = unc };
+                        ml += 1;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            var end = i + 1;
+            while (end < toks.len and !hasNewlineBetween(masked, toks[end - 1].end, toks[end].start) and (toks[end].quoted or !command_lex.isControlOperator(toks[end].value))) end += 1;
+            const sep_nl = end < toks.len and hasNewlineBetween(masked, toks[end - 1].end, toks[end].start);
+            const sep = if (end < toks.len and !sep_nl and !toks[end].quoted) toks[end].value else "";
+            var cd_dir: ?[]const u8 = null;
+            var cd_dyn = false;
+            try self.scanSimple(toks[i..end], cwd, unc, depth, &cd_dir, &cd_dyn);
+            if (cd_dyn) unc = true else if (cd_dir) |d| if (!std.mem.eql(u8, sep, "|") and (sep.len > 0 or sep_nl)) {
+                unc = unc or !std.mem.eql(u8, sep, "&&");
+                cwd = d;
+            };
+            if ((cd_dyn or cd_dir != null) and ml < marks.len) {
+                marks[ml] = .{ .off = toks[end - 1].end, .cwd = cwd, .unc = unc };
+                ml += 1;
+            }
+            i = end;
+        }
+        for (spans[0..sl]) |s| {
+            var m: CwdMark = .{ .off = 0, .cwd = init_cwd, .unc = init_unc };
+            for (marks[0..ml]) |x| m = if (x.off <= s.start) x else m;
+            try self.scan(if (s.bt) try unescapeBacktick(self.arena, s.body, s.dq) else s.body, m.cwd, m.unc, depth + 1);
+        }
+    }
+
+    fn scanSimple(self: *GitTargetCollector, toks: []const command_lex.ArgvToken, cwd: []const u8, unc: bool, depth: usize, cd_dir: *?[]const u8, cd_dyn: *bool) std.mem.Allocator.Error!void {
+        var cmd_cwd = cwd;
+        var cmd_unc = unc;
+        var gd: ?[]const u8 = null;
+        var gd_dyn = false;
+        var in_env = false;
+        var i: usize = 0;
+        var base: []const u8 = "";
+        while (nextWord(toks, &i)) |tok| {
+            if (!tok.quoted and packed_words.contains(&shell_prefixes, tok.value)) continue;
+            if (isEnvAssign(if (in_env) tok.value else tok.raw)) {
+                if (std.mem.startsWith(u8, tok.value, "GIT_DIR=")) {
+                    gd_dyn = hasDyn(tok.raw) or tok.value.len == 8;
+                    if (!gd_dyn) gd = tok.value[8..];
+                }
+                continue;
+            }
+            if (hasDyn(tok.raw)) {
+                self.add(cmd_cwd);
+                return self.failClosed();
+            }
+            base = std.Io.Dir.path.basename(tok.value);
+            if (!packed_words.contains(&wrappers, base)) break;
+            const is_env = std.mem.eql(u8, base, "env");
+            while (nextWord(toks, &i)) |a| {
+                const v = a.value;
+                if (std.mem.eql(u8, v, "--")) break;
+                if (std.mem.eql(u8, base, "command") and (std.mem.eql(u8, v, "-v") or std.mem.eql(u8, v, "-V"))) return;
+                if (is_env and v.len >= 2 and v[0] == '-' and v[1] != '-') {
+                    for (v[1..], 1..) |ch, k| if (ch == 'S' or ch == 'C' or ch == 'u') {
+                        const val = if (k + 1 < v.len) a else nextWord(toks, &i) orelse break;
+                        const s = if (k + 1 < v.len) v[k + 1 ..] else val.value;
+                        if (ch == 'S') return self.scanEnvSplit(s, toks[i..], cmd_cwd, cmd_unc, gd, gd_dyn, depth + 1);
+                        if (ch == 'C') {
+                            if (hasDyn(val.raw)) cmd_unc = true else cmd_cwd = try std.Io.Dir.path.resolveAlloc(self.arena, &.{ cmd_cwd, s });
+                        }
+                        break;
+                    };
+                } else if (is_env and (std.mem.eql(u8, v, "--split-string") or std.mem.startsWith(u8, v, "--split-string="))) {
+                    const s = if (v.len > 14) v[15..] else (nextWord(toks, &i) orelse break).value;
+                    return self.scanEnvSplit(s, toks[i..], cmd_cwd, cmd_unc, gd, gd_dyn, depth + 1);
+                } else if (is_env and (std.mem.eql(u8, v, "--chdir") or std.mem.startsWith(u8, v, "--chdir="))) {
+                    const val = if (v.len > 7) a else nextWord(toks, &i) orelse break;
+                    if (hasDyn(val.raw)) cmd_unc = true else cmd_cwd = try std.Io.Dir.path.resolveAlloc(self.arena, &.{ cmd_cwd, if (v.len > 7) v[8..] else val.value });
+                } else if (wrapperTakesVal(base, v)) {
+                    const val = nextWord(toks, &i) orelse break;
+                    if (std.mem.eql(u8, base, "sudo") and std.mem.eql(u8, v, "-D")) {
+                        if (hasDyn(val.raw)) cmd_unc = true else cmd_cwd = try std.Io.Dir.path.resolveAlloc(self.arena, &.{ cmd_cwd, val.value });
+                    }
+                } else if (v.len == 0 or v[0] != '-') {
+                    i -= 1;
+                    break;
+                }
+            }
+            if (std.mem.eql(u8, base, "timeout")) _ = nextWord(toks, &i);
+            in_env = is_env;
+            base = "";
+        }
+        if (std.mem.eql(u8, base, "cd") or std.mem.eql(u8, base, "pushd")) {
+            var target: ?command_lex.ArgvToken = null;
+            while (nextWord(toks, &i)) |a| if (std.mem.eql(u8, a.value, "--") or (!std.mem.eql(u8, a.value, "-L") and !std.mem.eql(u8, a.value, "-P") and !std.mem.eql(u8, a.value, "-n"))) {
+                target = if (std.mem.eql(u8, a.value, "--")) nextWord(toks, &i) else a;
+                break;
+            };
+            if (target == null or hasDyn(target.?.raw) or target.?.value.len == 0 or std.mem.eql(u8, target.?.value, "-") or target.?.value[0] == '~') cd_dyn.* = true else cd_dir.* = try std.Io.Dir.path.resolveAlloc(self.arena, &.{ cmd_cwd, target.?.value });
+        } else if (packed_words.contains(&shell_bins, base)) {
+            var saw_c = false;
+            var script: ?[]const u8 = null;
+            while (nextWord(toks, &i)) |a| {
+                if (std.mem.eql(u8, a.value, "--") or a.value.len < 2 or (a.value[0] != '-' and a.value[0] != '+')) {
+                    script = if (!std.mem.eql(u8, a.value, "--")) a.value else if (nextWord(toks, &i)) |sc| sc.value else null;
+                    break;
+                }
+                const is_short = a.value[1] != '-' and a.value[1] != '+';
+                if (is_short and a.value[0] == '-' and std.mem.findScalar(u8, a.value[1..], 'c') != null) saw_c = true;
+                if (is_short and std.mem.findAny(u8, a.value[1..], "oO") != null) _ = nextWord(toks, &i);
+            }
+            if (saw_c and script != null) try self.scan(script.?, cmd_cwd, cmd_unc, depth + 1);
+        } else if (std.mem.eql(u8, base, "eval")) {
+            var buf: std.ArrayList(u8) = .empty;
+            while (nextWord(toks, &i)) |a| {
+                if (buf.items.len == 0 and std.mem.eql(u8, a.value, "--")) continue;
+                if (buf.items.len > 0) try buf.append(self.arena, ' ');
+                try buf.appendSlice(self.arena, a.value);
+            }
+            if (buf.items.len > 0) try self.scan(buf.items, cmd_cwd, cmd_unc, depth + 1);
+        } else if (std.mem.eql(u8, base, "git")) {
+            while (nextWord(toks, &i)) |a| {
+                const v = a.value;
+                if (std.mem.eql(u8, v, "--") or v.len == 0 or v[0] != '-') break;
+                if (std.mem.startsWith(u8, v, "-C")) {
+                    const val = if (v.len > 2) a else nextWord(toks, &i) orelse break;
+                    const p = if (v.len > 2) v[2..] else val.value;
+                    if (hasDyn(val.raw) or p.len == 0) cmd_unc = true else cmd_cwd = try std.Io.Dir.path.resolveAlloc(self.arena, &.{ cmd_cwd, p });
+                } else if (std.mem.eql(u8, v, "--git-dir") or std.mem.startsWith(u8, v, "--git-dir=")) {
+                    const val = if (v.len > 9) a else nextWord(toks, &i) orelse break;
+                    const p = if (v.len > 9) v[10..] else val.value;
+                    gd_dyn = hasDyn(val.raw) or p.len == 0;
+                    if (!gd_dyn) gd = p;
+                } else if (packed_words.contains(&git_val_opts, v)) _ = nextWord(toks, &i);
+            }
+            if (cmd_unc or gd_dyn) self.failClosed();
+            if (gd_dyn or gd == null) return self.add(cmd_cwd);
+            const res = try std.Io.Dir.path.resolveAlloc(self.arena, &.{ cmd_cwd, gd.? });
+            self.add(if (std.mem.eql(u8, std.Io.Dir.path.basename(res), ".git")) std.Io.Dir.path.dirname(res) orelse "/" else res);
+        }
+    }
+
+    fn scanEnvSplit(self: *GitTargetCollector, s: []const u8, rest: []const command_lex.ArgvToken, cwd: []const u8, unc: bool, gd: ?[]const u8, gd_dyn: bool, depth: usize) std.mem.Allocator.Error!void {
+        if (gd_dyn) self.failClosed();
+        var parts: std.ArrayList([]const u8) = .empty;
+        if (gd) |g| try parts.appendSlice(self.arena, &.{ "GIT_DIR=", try command_lex.quoteWord(self.arena, g), " " });
+        try parts.appendSlice(self.arena, &.{ "env ", s });
+        for (rest) |t| try parts.appendSlice(self.arena, &.{ " ", t.raw });
+        try self.scan(try std.mem.concat(self.arena, u8, parts.items), cwd, unc, depth);
+    }
+};
+
+fn wrapperTakesVal(base: []const u8, v: []const u8) bool {
+    return if (std.mem.eql(u8, base, "env")) std.mem.eql(u8, v, "--unset") else if (std.mem.eql(u8, base, "sudo")) packed_words.contains(&sudo_val_opts, v) else if (std.mem.eql(u8, base, "xargs")) packed_words.contains(&xargs_val_opts, v) else if (std.mem.eql(u8, base, "exec")) std.mem.eql(u8, v, "-a") else if (std.mem.eql(u8, base, "nice")) std.mem.eql(u8, v, "-n") else if (std.mem.eql(u8, base, "time")) std.mem.eql(u8, v, "-o") or std.mem.eql(u8, v, "-f") else if (std.mem.eql(u8, base, "doas")) std.mem.eql(u8, v, "-u") or std.mem.eql(u8, v, "-C") else if (std.mem.eql(u8, base, "stdbuf")) std.mem.eql(u8, v, "-i") or std.mem.eql(u8, v, "-o") or std.mem.eql(u8, v, "-e") else std.mem.eql(u8, base, "timeout") and (std.mem.eql(u8, v, "-k") or std.mem.eql(u8, v, "--kill-after") or std.mem.eql(u8, v, "-s") or std.mem.eql(u8, v, "--signal"));
+}
+
+fn nextWord(toks: []const command_lex.ArgvToken, i: *usize) ?command_lex.ArgvToken {
+    while (i.* < toks.len) {
+        const t = toks[i.*];
+        i.* += 1;
+        if (!t.quoted and command_lex.redirection_kind(t.value) != null) i.* = @min(i.* + 1, toks.len) else if (!(!t.quoted and boundedDecimal(t.raw, 99) and i.* < toks.len and t.end == toks[i.*].start and !toks[i.*].quoted and command_lex.redirection_kind(toks[i.*].value) != null)) return t;
+    }
+    return null;
+}
+
+fn isEnvAssign(raw: []const u8) bool {
+    const eq = std.mem.findScalar(u8, raw, '=') orelse return false;
+    if (eq == 0 or (!std.ascii.isAlphabetic(raw[0]) and raw[0] != '_')) return false;
+    if (command_lex.is_safe_env_assignment(raw[0 .. eq + 1])) return true;
+    for (raw[1..eq]) |b| if (!std.ascii.isAlphanumeric(b) and b != '_') return false;
+    return true;
+}
+
+fn hasNewlineBetween(s: []const u8, start: usize, end: usize) bool {
+    var i = start;
+    while (i < end) : (i += 1) {
+        i = command_lex.skipLineContinuations(s[0..end], i);
+        if (i < end and s[i] == '\n') return true;
+    }
+    return false;
+}
+
+fn hasDyn(raw: []const u8) bool {
+    var sq = false;
+    var dq = false;
+    var i: usize = 0;
+    while (i < raw.len) : (i += 1) {
+        if (raw[i] == '\\' and !sq) i += 1 else if (raw[i] == '\'' and !dq) sq = !sq else if (raw[i] == '"' and !sq) dq = !dq else if (!sq and (raw[i] == '$' or raw[i] == '`')) return true;
+    }
+    return false;
+}
+
+fn isCommentStart(s: []const u8, i: usize) bool {
+    const b = command_lex.endBeforeContinuations(s, i);
+    return b == 0 or command_lex.delimitsWordAt(s, b - 1);
+}
+
+fn maskSubSpans(arena: std.mem.Allocator, s: []const u8, buf: *[32]SubSpan, len: *usize) std.mem.Allocator.Error!?[]const u8 {
+    var masked: ?[]u8 = null;
+    var sq = false;
+    var dq = false;
+    var i: usize = 0;
+    while (i < s.len) : (i += 1) {
+        const c = s[i];
+        if (sq) sq = c != '\'' else if (c == '\\') i += 1 else if (c == '\'' and !dq) sq = true else if (c == '"') dq = !dq else if (!dq and c == '#' and isCommentStart(s, i)) {
+            while (i + 1 < s.len and s[i + 1] != '\n') i += 1;
+        } else if (c == '`' or ((c == '$' or (!dq and (c == '<' or c == '>'))) and command_lex.byteAfterContinuations(s, i + 1) == '(')) {
+            const bt = c == '`';
+            const open = if (bt) i + 1 else command_lex.skipLineContinuations(s, i + 1) + 1;
+            const close = findSubEnd(s, open, bt, 0) orelse return null;
+            if (len.* >= buf.len) return null;
+            buf[len.*] = .{ .start = i, .body = s[open..close], .bt = bt, .dq = dq };
+            len.* += 1;
+            if (masked == null) masked = try arena.dupe(u8, s);
+            @memset(masked.?[i .. close + 1], ' ');
+            masked.?[i] = '$';
+            i = close;
+        }
+        if (i >= s.len) return null;
+    }
+    return if (sq or dq) null else masked orelse s;
+}
+
+fn findSubEnd(s: []const u8, start: usize, bt: bool, nest: usize) ?usize {
+    if (nest > max_git_scan_depth * 2) return null;
+    var depth: usize = 1;
+    var sq = false;
+    var dq = false;
+    var i = start;
+    while (i < s.len) : (i += 1) {
+        const c = s[i];
+        if (bt) {
+            if (c == '\\') i += 1 else if (c == '`') return i;
+        } else if (sq) sq = c != '\'' else if (c == '\\') i += 1 else if (c == '\'' and !dq) sq = true else if (c == '"') dq = !dq else if (!dq and c == '#' and isCommentStart(s, i)) {
+            while (i + 1 < s.len and s[i + 1] != '\n') i += 1;
+        } else if (!dq and c == '(') depth += 1 else if (!dq and c == ')') {
+            depth -= 1;
+            if (depth == 0) return i;
+        } else if (c == '`') i = findSubEnd(s, i + 1, true, nest + 1) orelse return null else if (dq and c == '$' and command_lex.byteAfterContinuations(s, i + 1) == '(') i = findSubEnd(s, command_lex.skipLineContinuations(s, i + 1) + 1, false, nest + 1) orelse return null;
+        if (i >= s.len) return null;
+    }
+    return null;
+}
+
+fn unescapeBacktick(arena: std.mem.Allocator, body: []const u8, dq: bool) std.mem.Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < body.len) : (i += 1) {
+        if (body[i] == '\\' and i + 1 < body.len and (body[i + 1] == '\n' or body[i + 1] == '$' or body[i + 1] == '`' or body[i + 1] == '\\' or (dq and body[i + 1] == '"'))) {
+            if (body[i + 1] != '\n') try out.append(arena, body[i + 1]);
+            i += 1;
+        } else try out.append(arena, body[i]);
+    }
+    return out.items;
 }
 
 /// Returns true only for a small parsed set of ordinary development commands
@@ -122,7 +445,6 @@ fn reversibleAutoStage(raw_tokens: []const command_lex.ArgvToken) bool {
     if (std.mem.eql(u8, executable, "which")) {
         return words.len > 0 and allOperands(words);
     }
-    if (std.mem.eql(u8, executable, "git")) return reversibleGit(words);
     if (std.mem.eql(u8, executable, "npm")) return reversibleNpm(words);
     if (std.mem.eql(u8, executable, "bun")) return reversiblePackageRunner(words);
     if (std.mem.eql(u8, executable, "pnpm")) return reversiblePackageRunner(words);
@@ -231,90 +553,6 @@ fn allOperands(tokens: []const command_lex.ArgvToken) bool {
     return true;
 }
 
-fn reversibleGit(words: []const command_lex.ArgvToken) bool {
-    if (words.len == 0) return false;
-    const subcommand = words[0].value;
-    if (std.mem.eql(u8, subcommand, "status")) return true;
-    if (std.mem.eql(u8, subcommand, "remote")) {
-        return words.len == 2 and std.mem.eql(u8, words[1].value, "-v");
-    }
-    if (std.mem.eql(u8, subcommand, "worktree")) {
-        return words.len >= 2 and std.mem.eql(u8, words[1].value, "list");
-    }
-    if (std.mem.eql(u8, subcommand, "fetch")) return reversibleGitFetch(words[1..]);
-    return false;
-}
-
-/// Options `git fetch` may use without review. git accepts any unambiguous
-/// prefix of a long option, so an option spelled any other way goes to
-/// review. That keeps out `--upload-pack`, which names a command for git to
-/// run, and the prune options, which delete remote-tracking branches.
-const reversible_git_fetch_flags = packed_words.pack(.{
-    "--all",                    "--tags",               "-t",
-    "--no-tags",                "-n",                   "--quiet",
-    "-q",                       "--verbose",            "-v",
-    "--dry-run",                "--force",              "-f",
-    "--unshallow",              "--update-shallow",     "--progress",
-    "--multiple",               "--atomic",             "--append",
-    "-a",                       "--porcelain",          "--show-forced-updates",
-    "--no-show-forced-updates", "--write-fetch-head",   "--no-write-fetch-head",
-    "--set-upstream",           "--refetch",            "--prefetch",
-    "--ipv4",                   "-4",                   "--ipv6",
-    "-6",                       "--recurse-submodules", "--no-recurse-submodules",
-});
-
-/// Options that take a value, accepted only as `--name=value`. `--filter`
-/// is left out: it turns a full clone into a partial clone for good.
-const reversible_git_fetch_value_options = packed_words.pack(.{
-    "--depth=", "--deepen=",             "--shallow-since=", "--shallow-exclude=",
-    "--jobs=",  "--recurse-submodules=",
-});
-
-fn reversibleGitFetch(words: []const command_lex.ArgvToken) bool {
-    var options_ended = false;
-    for (words) |word| {
-        const value = word.value;
-        if (!options_ended and std.mem.eql(u8, value, "--")) {
-            // Everything after `--` names a repository or a refspec.
-            options_ended = true;
-            continue;
-        }
-        if (!options_ended and value.len > 0 and value[0] == '-') {
-            if (!isReversibleGitFetchOption(value)) return false;
-            continue;
-        }
-        if (namesGitRemoteHelper(value)) return false;
-    }
-    return true;
-}
-
-/// Transports git runs itself, case-insensitively. git sends any other
-/// `<scheme>://` URL to a `git-remote-<scheme>` program, and `http` and
-/// `https` to the ones in its own exec path, which it searches before `PATH`.
-const builtin_git_url_schemes = packed_words.pack(.{ "file", "git", "ssh", "git+ssh", "ssh+git", "http", "https" });
-
-/// Whether git hands this repository to a remote helper it may find on
-/// `PATH`: `<helper>::<address>`, or a URL whose scheme is not a built-in
-/// transport. git reads the helper's name the way `transport_get` does.
-fn namesGitRemoteHelper(value: []const u8) bool {
-    var end: usize = 0;
-    while (end < value.len) : (end += 1) {
-        const byte = value[end];
-        const special = byte == '+' or byte == '-' or byte == '.';
-        if (!std.ascii.isAlphanumeric(byte) and (end == 0 or !special)) break;
-    }
-    if (end == 0) return false;
-    const rest = value[end..];
-    if (std.mem.startsWith(u8, rest, "::")) return true;
-    if (!std.mem.startsWith(u8, rest, "://")) return false;
-    return !packed_words.containsIgnoreCase(&builtin_git_url_schemes, value[0..end]);
-}
-
-fn isReversibleGitFetchOption(value: []const u8) bool {
-    return packed_words.contains(&reversible_git_fetch_flags, value) or
-        packed_words.startsWithAny(&reversible_git_fetch_value_options, value);
-}
-
 fn reversibleNpm(words: []const command_lex.ArgvToken) bool {
     if (words.len == 1 and isVersionFlag(words[0].value)) return true;
     if (words.len == 0) return false;
@@ -377,20 +615,6 @@ test "known reversible auto commands exclude destructive and hidden effects" {
         "node -v",
         "node -v && npm -v",
         "which node npm && node -v",
-        "git status --short --branch",
-        "git remote -v",
-        "git worktree list --porcelain",
-        "git fetch origin main",
-        "git fetch --all --tags",
-        "git fetch --depth=1 origin main",
-        "git fetch --no-tags origin +main:main",
-        "git fetch origin -- --not-an-option",
-        "git fetch https://github.com/vercel-labs/fx main",
-        "git fetch HTTPS://github.com/vercel-labs/fx",
-        "git fetch ssh://git@github.com/vercel-labs/fx.git",
-        "git fetch git@github.com:vercel-labs/fx.git",
-        "git fetch file:///tmp/repository",
-        "git fetch ../other main",
         "npm install 2>&1",
         "npm run dev",
         "zig build test",
@@ -479,7 +703,7 @@ test "fx session current runs in auto mode without review, and no other fx comma
         "fx session current --tail 01",
         "fx session current --tail 3 --tail 5",
         "fx session current 2>&1",
-        "git status && fx session current",
+        "which sh && fx session current",
     }) |command| {
         try std.testing.expect(try knownReversibleAutoCommand(std.testing.allocator, command, false));
     }
@@ -522,7 +746,7 @@ test "fx session current runs in auto mode without review, and no other fx comma
 }
 
 test "fx session info runs in auto mode without review only in its two forms, and gets a review while the child_cooperation experiment is off" {
-    for ([_][]const u8{ "fx session info", "fx session info --json", "git status && fx session info --json" }) |command| {
+    for ([_][]const u8{ "fx session info", "fx session info --json", "which sh && fx session info --json" }) |command| {
         try std.testing.expect(try knownReversibleAutoCommand(std.testing.allocator, command, false));
     }
     for ([_][]const u8{
@@ -551,7 +775,7 @@ test "fx session status runs in auto mode without review only with one literal T
         "fx session status 'linking 3/7'",
         "fx session status \"112 passed, 3 failed\"",
         "fx session status ''",
-        "git status && fx session status built",
+        "which sh && fx session status built",
     }) |command| {
         try std.testing.expect(try knownReversibleAutoCommand(std.testing.allocator, command, false));
     }
@@ -663,7 +887,11 @@ pub fn plan(
     background: bool,
     target_os: std.Target.Os.Tag,
 ) std.mem.Allocator.Error!Admission {
-    return planWithGit(alloc, command, resolved_cwd, background, target_os, .prepare);
+    return planWithGit(alloc, command, resolved_cwd, background, target_os, .prepare, null);
+}
+
+pub fn planWithCheckedGit(alloc: std.mem.Allocator, command: []const u8, resolved_cwd: []const u8, checked_git_cwd: ?*bool, target_os: std.Target.Os.Tag) std.mem.Allocator.Error!Admission {
+    return planWithGit(alloc, command, resolved_cwd, false, target_os, .prepare, checked_git_cwd);
 }
 
 /// How git stages learn whether safe git can run: prepared in the command's
@@ -697,7 +925,9 @@ fn planWithGit(
     background: bool,
     target_os: std.Target.Os.Tag,
     git_source: GitSource,
+    checked_git_cwd: ?*bool,
 ) std.mem.Allocator.Error!Admission {
+    if (checked_git_cwd) |flag| flag.* = false;
     if (background) return .{ .approval_required = .background_process };
     if (target_os != .macos and target_os != .linux) {
         return .{ .approval_required = .unsupported_platform };
@@ -724,6 +954,9 @@ fn planWithGit(
     }
 
     var git: GitResolver = .{ .source = git_source, .cwd = resolved_cwd };
+    defer {
+        if (checked_git_cwd) |flag| flag.* = git.prepared != null and git.prepared.? == .ready;
+    }
     var planned: std.ArrayList(TemporaryStage) = .empty;
     for (segments) |segment| {
         if (segment.text.len == 0) return .{ .approval_required = .unsupported_shell };
@@ -1164,23 +1397,46 @@ fn planGitStatus(
 ) std.mem.Allocator.Error!StageAdmission {
     var argv: std.ArrayList([]const u8) = .empty;
     try safe_git.appendCommand(alloc, &argv, ready, .status);
+    var operands: std.ArrayList([]const u8) = .empty;
+    var parsing_options = true;
+    var explicit_separator = false;
     for (arguments) |argument| {
-        const canonical = if (std.mem.eql(u8, argument, "-s"))
-            "--short"
-        else if (std.mem.eql(u8, argument, "-b"))
-            "--branch"
-        else if (std.mem.eql(u8, argument, "--short") or
-            std.mem.eql(u8, argument, "--branch") or
-            std.mem.eql(u8, argument, "--porcelain") or
-            std.mem.eql(u8, argument, "--porcelain=v1") or
-            std.mem.eql(u8, argument, "--untracked-files=no") or
-            std.mem.eql(u8, argument, "--untracked-files=normal") or
-            std.mem.eql(u8, argument, "--untracked-files=all"))
-            argument
-        else
+        if (parsing_options and std.mem.eql(u8, argument, "--")) {
+            parsing_options = false;
+            explicit_separator = true;
+            continue;
+        }
+        if (parsing_options and argument.len > 0 and argument[0] == '-') {
+            if (std.mem.eql(u8, argument, "-sb")) {
+                try argv.appendSlice(alloc, &.{ "--short", "--branch" });
+                continue;
+            }
+            const canonical = if (std.mem.eql(u8, argument, "-s"))
+                "--short"
+            else if (std.mem.eql(u8, argument, "-b"))
+                "--branch"
+            else if (std.mem.eql(u8, argument, "--short") or
+                std.mem.eql(u8, argument, "--branch") or
+                std.mem.eql(u8, argument, "--porcelain") or
+                std.mem.eql(u8, argument, "--porcelain=v1") or
+                std.mem.eql(u8, argument, "--untracked-files=no") or
+                std.mem.eql(u8, argument, "--untracked-files=normal") or
+                std.mem.eql(u8, argument, "--untracked-files=all"))
+                argument
+            else
+                return .{ .approval_required = .unsupported_argument };
+            try argv.append(alloc, canonical);
+            continue;
+        }
+        parsing_options = false;
+        if (argument.len == 0 or argument[0] == ':' or (!explicit_separator and argument[0] == '-') or operands.items.len >= max_git_pathspecs) {
             return .{ .approval_required = .unsupported_argument };
-        try argv.append(alloc, canonical);
+        }
+        try operands.append(alloc, argument);
     }
+    if (explicit_separator and operands.items.len == 0) return .{ .approval_required = .unsupported_argument };
+    try argv.append(alloc, "--");
+    try argv.appendSlice(alloc, operands.items);
     return directGit(ready, try argv.toOwnedSlice(alloc));
 }
 
@@ -1396,6 +1652,7 @@ fn expectDirect(command: []const u8, target_os: std.Target.Os.Tag) !Admission {
         false,
         target_os,
         test_git,
+        null,
     );
     if (admission == .approval_required) {
         std.debug.print(
@@ -1432,6 +1689,7 @@ fn expectApprovalWithGit(
         background,
         target_os,
         git_source,
+        null,
     );
     defer admission.deinit(std.testing.allocator);
 
@@ -1618,7 +1876,7 @@ test "planner returns stable reasons for approval-bearing forms" {
         .{ .command = "git -C other status", .reason = .command_owned_input },
         .{ .command = "git push origin HEAD", .reason = .command_owned_input },
         .{ .command = "git status --ignored", .reason = .unsupported_argument },
-        .{ .command = "git status --short -- src", .reason = .unsupported_argument },
+        .{ .command = "git status --", .reason = .unsupported_argument },
         .{ .command = "git diff --ext-diff", .reason = .unsupported_argument },
         .{ .command = "git diff HEAD", .reason = .unsupported_argument },
         .{ .command = "git log -p", .reason = .unsupported_argument },
@@ -1785,7 +2043,7 @@ test "planner pins read-only git inspection to hardened argv and environment" {
 
 test "planner blanks repository filters and falls back to review when safe git refuses" {
     const with_filter: GitSource = .{ .fixed = .{ .ready = .{ .executable = "/usr/bin/git", .filter_names = &.{"evil"} } } };
-    var admission = try planWithGit(std.testing.allocator, "git status --short", "/workspace", false, .linux, with_filter);
+    var admission = try planWithGit(std.testing.allocator, "git status --short", "/workspace", false, .linux, with_filter, null);
     defer admission.deinit(std.testing.allocator);
     const argv = admission.direct_read_only.stages[0].argv;
     for ([_][]const u8{ "filter.evil.clean=", "filter.evil.smudge=", "filter.evil.process=", "filter.evil.required=false" }) |override| {
@@ -1806,22 +2064,23 @@ test "planner blanks repository filters and falls back to review when safe git r
     try expectApprovalWithGit("git status --ignored", false, .linux, .unsupported_argument, test_git);
 }
 
-test "git config null byte helper detects startsWithGit and keeps unavailable refusal unsafe_git" {
+test "git config null byte helper keeps unavailable refusal unsafe_git and detects git targets" {
     const unavail: GitSource = .{ .fixed = .{ .refused = .repo_config_unavailable } };
     for ([_][]const u8{ "git status", "git diff --stat", "git log --oneline -n 5", "git status --short | wc -l" }) |command| {
         try expectApprovalWithGit(command, false, .linux, .unsafe_git, unavail);
     }
 
-    try std.testing.expect(startsWithGit("git"));
-    try std.testing.expect(startsWithGit("git status"));
-    try std.testing.expect(startsWithGit("  \tgit\tdiff"));
-    try std.testing.expect(startsWithGit("git|cat"));
-    try std.testing.expect(startsWithGit("git;echo"));
-    try std.testing.expect(!startsWithGit(""));
-    try std.testing.expect(!startsWithGit("git-lfs"));
-    try std.testing.expect(!startsWithGit("github"));
-    try std.testing.expect(!startsWithGit("echo git"));
-    try std.testing.expect(!startsWithGit("git/foo"));
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{ "git", "git status", "  \tgit\tdiff", "git|cat", "git;echo" }) |command| {
+        const targets = try collectGitTargetDirs(arena, command, "/workspace");
+        try std.testing.expectEqual(@as(usize, 1), targets.len);
+        try std.testing.expectEqualStrings("/workspace", targets[0]);
+    }
+    for ([_][]const u8{ "", "git-lfs", "github", "echo git", "git/foo" }) |command| {
+        try std.testing.expectEqual(@as(usize, 0), (try collectGitTargetDirs(arena, command, "/workspace")).len);
+    }
 }
 
 test "planner limits bounded readers to pipeline input" {
@@ -2402,7 +2661,7 @@ fn parityExpectations(arena: std.mem.Allocator, command: []const u8) ![]const Pa
         }
         try expectations.append(arena, .{ .stages = stages.items, .order = .sequence, .runs_in_shell = true });
     }
-    const admission = try planWithGit(arena, command, "/workspace", false, @import("builtin").target.os.tag, test_git);
+    const admission = try planWithGit(arena, command, "/workspace", false, @import("builtin").target.os.tag, test_git, null);
     if (admission == .direct_read_only) {
         // Splits the way `planWithGit` does: one stage per pipeline segment.
         const segments = try command_lex.pipe_segments(arena, std.mem.trim(u8, command, command_lex.whitespace));
@@ -2677,16 +2936,13 @@ const parity_review_free_commands = [_][]const u8{
     "which node\\ ",
     "which node\\\t",
     "git status",
+    "git status -s",
+    "git status -sb",
+    "git status --short",
     "git status --short --branch",
-    "git remote -v",
-    "git worktree list",
-    "git worktree list --porcelain",
-    "git fetch",
-    "git fetch origin main",
-    "git fetch --all --tags",
-    "git fetch --depth=1 origin main",
-    "git fetch -q origin -- main",
-    "git fetch https://example.com/repository main",
+    "git status --porcelain",
+    "git status --short src",
+    "git status --short -- src",
     "npm install",
     "npm i",
     "npm ci",
@@ -2708,9 +2964,7 @@ const parity_review_free_commands = [_][]const u8{
     "zig build test",
     "zig build -Doptimize=ReleaseSafe",
     "node -v && npm -v",
-    "git status && npm test",
     "npm test 2>&1",
-    "git fetch 2>&1 && git status",
     "npm run 'build:prod'",
     "npm run \"build:prod\"",
     "npm run 'with space'",
@@ -2749,6 +3003,17 @@ const parity_review_free_commands = [_][]const u8{
 /// Near misses that fx may or may not run without review. When it does,
 /// they must still run as fx parsed them.
 const parity_probe_commands = [_][]const u8{
+    "git remote -v",
+    "git worktree list",
+    "git worktree list --porcelain",
+    "git fetch",
+    "git fetch origin main",
+    "git fetch --all --tags",
+    "git fetch --depth=1 origin main",
+    "git fetch -q origin -- main",
+    "git fetch https://example.com/repository main",
+    "git status && npm test",
+    "git fetch 2>&1 && git status",
     "git fetch '&&' git status",
     "git fetch \\&\\& git status --prune",
     "npm test \\&\\& npm run build",
@@ -2871,4 +3136,266 @@ test "shell parity holds for generated commands" {
     try std.testing.fuzz({}, fuzzShellParity, .{
         .corpus = &(.{""} ++ @import("fuzz_corpus").shell_parity.*),
     });
+}
+
+test "harden auto git routing: planGitStatus admits -sb and pathspecs and rejects unsafe forms" {
+    for ([_][]const u8{
+        "git status",
+        "git status --short",
+        "git status -s",
+        "git status -sb",
+        "git status --porcelain",
+        "git status --short f.txt",
+        "git status --short -- f.txt",
+    }) |command| {
+        var admission = try expectDirect(command, .linux);
+        defer admission.deinit(std.testing.allocator);
+    }
+    var sb = try expectDirect("git status -sb f.txt", .linux);
+    defer sb.deinit(std.testing.allocator);
+    const argv = sb.direct_read_only.stages[0].argv;
+    try std.testing.expectEqualStrings("--short", argv[argv.len - 4]);
+    try std.testing.expectEqualStrings("--branch", argv[argv.len - 3]);
+    try std.testing.expectEqualStrings("--", argv[argv.len - 2]);
+    try std.testing.expectEqualStrings("f.txt", argv[argv.len - 1]);
+
+    for ([_][]const u8{
+        "git status -bs",
+        "git status -u",
+        "git status --porcelain=v2",
+        "git status --ignored",
+        "git status --",
+        "git status -v",
+        "git status -vv",
+        "git status --verbose",
+        "git status --short f.txt -v",
+        "git status -",
+        "git status f.txt -",
+        "git status ''",
+        "git status -- ''",
+        "git status ':(glob)*.txt'",
+        "git status -- ':(top)f.txt'",
+        "git status :!f.txt",
+    }) |command| {
+        try expectApproval(command, false, .linux, .unsupported_argument);
+    }
+}
+
+test "harden auto git routing: knownReversibleAutoCommand excludes all git forms" {
+    for ([_][]const u8{
+        "git status",
+        "git status -sb",
+        "git status -v",
+        "git remote -v",
+        "git worktree list",
+        "git worktree list --porcelain",
+        "git fetch",
+        "git fetch origin main",
+        "git status 2>&1",
+        "git status && npm test",
+    }) |command| {
+        try std.testing.expect(!try knownReversibleAutoCommand(std.testing.allocator, command, false));
+    }
+}
+
+test "harden auto git routing: planGitStatus enforces 64-path cap and checked_git_cwd" {
+    const alloc = std.testing.allocator;
+    var ok_cmd: std.Io.Writer.Allocating = .init(alloc);
+    defer ok_cmd.deinit();
+    try ok_cmd.writer.writeAll("git status --short");
+    for (0..max_git_pathspecs) |idx| try ok_cmd.writer.print(" f{d}.txt", .{idx});
+    var ok_adm = try expectDirect(ok_cmd.written(), .linux);
+    defer ok_adm.deinit(alloc);
+    try std.testing.expectEqualStrings("f63.txt", ok_adm.direct_read_only.stages[0].argv[ok_adm.direct_read_only.stages[0].argv.len - 1]);
+
+    try ok_cmd.writer.writeAll(" f64.txt");
+    try expectApproval(ok_cmd.written(), false, .linux, .unsupported_argument);
+
+    // checked_git_cwd is true only when safe_git actually returned ready.
+    var checked = false;
+    var v_adm = try planWithGit(alloc, "git status -v", "/workspace", false, .linux, test_git, &checked);
+    v_adm.deinit(alloc);
+    try std.testing.expect(checked);
+
+    var pipe_adm = try planWithGit(alloc, "wc file | git status", "/workspace", false, .linux, test_git, &checked);
+    pipe_adm.deinit(alloc);
+    try std.testing.expect(!checked);
+
+    const refused: GitSource = .{ .fixed = .{ .refused = .repo_config_unavailable } };
+    var ref_adm = try planWithGit(alloc, "git status", "/workspace", false, .linux, refused, &checked);
+    ref_adm.deinit(alloc);
+    try std.testing.expect(!checked);
+}
+
+fn expectTargets(command: []const u8, expected: []const []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const got = try collectGitTargetDirs(arena_state.allocator(), command, "/ws");
+    try std.testing.expectEqual(expected.len, got.len);
+    for (expected, got) |exp, act| try std.testing.expectEqualStrings(exp, act);
+}
+
+fn checkCollectGitTargetDirsOom(alloc: std.mem.Allocator) !void {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const got = try collectGitTargetDirs(
+        arena_state.allocator(),
+        "cd /a && env -C /b GIT_DIR=/c/.git git status; echo \"$(git -C /d log)\" && `git status` && cat <(git -C /e diff)",
+        "/ws",
+    );
+    try std.testing.expect(got.len >= 3);
+}
+
+test "harden auto git routing: collectGitTargetDirs covers wrappers, dirs, substitutions, newlines, bounds, and ignores plain text" {
+    // Plain text arguments mentioning git must return empty.
+    for ([_][]const u8{
+        "",
+        "   \t\n  ",
+        "echo git",
+        "echo \"git status\"",
+        "printf 'fix: mention git\\n'",
+        "printf 'git commit -m \"git\"\\n'",
+        "gh pr create --title \"git\"",
+        "echo \"commit: update git config\"",
+        "echo '$(git status)'",
+        "echo '\\$(git status)'",
+        "echo hi \\\ngit status",
+        "# git status\necho ok",
+        "command -v git",
+        "which git",
+        "eval 'echo git'",
+        "env -S 'echo git'",
+        "'FOO=1' git status",
+    }) |command| {
+        try expectTargets(command, &.{});
+    }
+
+    // Direct, quoted, path-qualified, newlines, and wrappers.
+    for ([_][]const u8{
+        "git status",
+        "\"/usr/bin/git\" status",
+        "/usr/bin/git status",
+        "'git' status",
+        "\\git status",
+        "echo hi\ngit status",
+        "env -i git status",
+        "command -p git status",
+        "exec -a g git status",
+        "nohup git status &",
+        "time -p git status",
+        "nice -n 5 git status",
+        "stdbuf -oL git status",
+        "timeout 5 git status",
+        "timeout -k 1 -s TERM 5 git status",
+        "sudo -n -u root git status",
+        "doas -u root git status",
+        "xargs -I{} git status",
+        "! git status",
+        "echo \"$(git status)\"",
+        "echo `git status`",
+        "cat <(git status)",
+        "tee >(git status)",
+        "sh -c 'git status'",
+        "bash -lc 'git status'",
+        "bash --norc -c 'git status'",
+        "bash --noprofile -c 'git status'",
+        "bash --login -c 'git status'",
+        "bash --posix -c 'git status'",
+        "zsh --no-rcs -c 'git status'",
+        "bash -o pipefail -c 'git status'",
+        "bash -O extglob -c 'git status'",
+        "bash +O extglob -c 'git status'",
+        "zsh -euo pipefail -c 'git status'",
+        "dash -c 'git status'",
+        "env 'FOO=1' git status",
+        "env -S 'FOO=1' git status",
+        "env --split-string='FOO=1' git status",
+        "env -S'git status'",
+        "env -iS 'git status'",
+        "timeout -- 5 git status",
+        "eval 'git status'",
+        "eval git status",
+        "noglob git status",
+        "nocorrect git status",
+        "coproc git status",
+        "2>/dev/null git status",
+        "git commit -m \"git\"",
+    }) |command| {
+        try expectTargets(command, &.{"/ws"});
+    }
+
+    // Directory tracking: -C, cd, pushd, GIT_DIR=, --git-dir, env -C, subshell.
+    try expectTargets("git -C /p status", &.{"/p"});
+    try expectTargets("git -C sub status", &.{"/ws/sub"});
+    try expectTargets("git -C /a -C b status", &.{"/a/b"});
+    try expectTargets("git -c core.pager=cat -C /p status", &.{"/p"});
+    try expectTargets("cd /p && git status", &.{"/p"});
+    try expectTargets("pushd /p && git status", &.{"/p"});
+    try expectTargets("cd /p; git status", &.{ "/ws", "/p" });
+    try expectTargets("(cd /p) && git status", &.{"/ws"});
+    try expectTargets("(cd /p && git status)", &.{"/p"});
+    try expectTargets("cd /p && echo \"$(git status)\"", &.{"/p"});
+    try expectTargets("GIT_DIR=/p/.git git status", &.{"/p"});
+    try expectTargets("git --git-dir=/p/.git status", &.{"/p"});
+    try expectTargets("git --git-dir /p/.git status", &.{"/p"});
+    try expectTargets("env -C /p git status", &.{"/p"});
+    try expectTargets("env -iC /p git status", &.{"/p"});
+    try expectTargets("env -iC/p git status", &.{"/p"});
+    try expectTargets("env 'GIT_DIR=/p/.git' git status", &.{"/p"});
+    try expectTargets("env -- 'GIT_DIR=/p/.git' git status", &.{"/p"});
+    try expectTargets("env -S 'GIT_DIR=/p/.git' git status", &.{"/p"});
+    try expectTargets("env -S '-C /p' git status", &.{"/p"});
+    try expectTargets("GIT_DIR=/p/.git env -S 'FOO=1' git status", &.{"/p"});
+    try expectTargets("env --chdir=/p git status", &.{"/p"});
+    try expectTargets("env -S 'git -C /p status'", &.{"/p"});
+    try expectTargets("eval -- 'git -C /p status'", &.{"/p"});
+    try expectTargets("eval git -C /p status", &.{"/p"});
+    try expectTargets("sh -c 'cd /p && git status'", &.{"/p"});
+
+    // Fail-closed on malformed syntax, dynamic command/dir, depth overflow, cap overflow.
+    try expectTargets("echo 'unterminated", &.{"/ws"});
+    try expectTargets("echo $(git status", &.{"/ws"});
+    try expectTargets("$(echo git) status", &.{"/ws"});
+    try expectTargets("git -C \"$D\" status", &.{"/ws"});
+    try expectTargets("$(echo $(echo $(echo $(echo $(echo hi)))))", &.{"/ws"});
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var many: std.Io.Writer.Allocating = .init(arena_state.allocator());
+    for (0..20) |idx| try many.writer.print("git -C /r{d} status; ", .{idx});
+    const capped = try collectGitTargetDirs(arena_state.allocator(), many.written(), "/ws");
+    try std.testing.expectEqual(@as(usize, max_git_target_dirs), capped.len);
+    try std.testing.expectEqualStrings("/ws", capped[capped.len - 1]);
+
+    try std.testing.checkAllAllocationFailures(@import("../shared/testing_allocator.zig").no_resize, checkCollectGitTargetDirsOom, .{});
+}
+
+const collect_git_target_dirs_buffer_bytes: usize = 1024;
+
+fn fuzzCollectGitTargetDirs(_: void, smith: *std.testing.Smith) anyerror!void {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var buffer: [collect_git_target_dirs_buffer_bytes]u8 = undefined;
+    const bytes = buffer[0..smith.slice(&buffer)];
+    const targets = try collectGitTargetDirs(arena_state.allocator(), bytes, "/workspace");
+    try std.testing.expect(targets.len <= max_git_target_dirs);
+}
+
+test "collectGitTargetDirs stays bounded and fails closed on fuzzed commands" {
+    try std.testing.fuzz({}, fuzzCollectGitTargetDirs, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "echo git",
+            "git status -sb",
+            "cd /p && git -C sub status",
+            "env -C /p GIT_DIR=.git /usr/bin/git status",
+            "echo \"$(git status)\" `git log` <(git diff)",
+            "sh -c 'git status'",
+            "echo 'unterminated",
+        }) ++ @import("fuzz_corpus").collect_git_target_dirs.*),
+    });
+}
+
+test "every saved input of the collect_git_target_dirs fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").collect_git_target_dirs, collect_git_target_dirs_buffer_bytes);
 }

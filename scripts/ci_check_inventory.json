@@ -1420,6 +1420,20 @@
       "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\nscripts/download-tla2tools.sh \"$jar\"\nTLA2TOOLS_JAR=\"$jar\" tests/tla/hooks/check.sh"
     },
     {
+      "job": "tla-shell-command",
+      "step": "Model-check shell command, git admission, and failure streak specs",
+      "job_if": "contains(fromJSON(needs.plan.outputs.groups), 'tla-shell-command')",
+      "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
+      "required_by": [
+        "CI"
+      ],
+      "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\nscripts/download-tla2tools.sh \"$jar\"\nTLA2TOOLS_JAR=\"$jar\" tests/tla/shell_command/check.sh"
+    },
+    {
       "job": "tla-acp-eof",
       "step": "Restore executable mode",
       "job_if": "contains(fromJSON(needs.plan.outputs.groups), 'tla-acp-eof')",

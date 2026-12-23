@@ -1629,15 +1629,15 @@ describe("lean auto mode reliability", () => {
       runGit(root.workspace, ["init", "-q"]);
       const gateway = startGateway(
         [
-          cleanCommandCall("git status 2>&1", "bare_descriptor"),
+          cleanCommandCall("which sh 2>&1", "bare_descriptor"),
           (body) => {
             expect(toolResultText(body, "bare_descriptor")).toContain("\"exit_code\":0");
-            // The shell passes `2` to git as an argument for both of these.
-            return cleanCommandCall("git status \\2>&1", "escaped_descriptor");
+            // The shell passes `2` to which as an argument for both of these.
+            return cleanCommandCall("which sh \\2>&1", "escaped_descriptor");
           },
           (body) => {
             expect(toolResultText(body, "escaped_descriptor", "execution-denied")).toContain("review_caution");
-            return cleanCommandCall("git status 2 >&1", "spaced_descriptor");
+            return cleanCommandCall("which sh 2 >&1", "spaced_descriptor");
           },
           (body) => {
             expect(toolResultText(body, "spaced_descriptor", "execution-denied")).toContain("review_caution");

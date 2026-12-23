@@ -1350,6 +1350,22 @@ jobs:
           scripts/download-tla2tools.sh "$jar"
           TLA2TOOLS_JAR="$jar" tests/tla/hooks/check.sh
 
+  tla-shell-command:
+    name: TLA+ shell command models
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-shell-command')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Model-check shell command, git admission, and failure streak specs
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          TLA2TOOLS_JAR="$jar" tests/tla/shell_command/check.sh
+
   tla-acp-eof:
     name: TLA+ ACP EOF model and drivers
     needs: [plan, build]
@@ -4798,6 +4814,7 @@ jobs:
       - tla-task-snapshot-driver
       - tla-agents
       - tla-hooks
+      - tla-shell-command
       - tla-acp-eof
       - tla-web-fetch-dns
       - tla-terminal-hangup
