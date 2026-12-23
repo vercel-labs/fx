@@ -4657,7 +4657,7 @@ fn buildProjectionWithResolver(
 
 const LiveTail = struct {
     entries: []const transcript_blocks.TranscriptEntry = &.{},
-    last_line: transcript_blocks.LastLine = .closed,
+    last_line: transcript_blocks.LastLine = .live,
 };
 
 /// Builds the projection and polls `checkpoint` as it goes, so the page

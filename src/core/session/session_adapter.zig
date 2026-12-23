@@ -38,6 +38,7 @@ const std = @import("std");
 const collections = @import("../shared/collections.zig");
 const atomic_value = @import("../mcp/atomic_value.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
+const testing_event = @import("../shared/testing_event.zig");
 const builtin = @import("builtin");
 const sm = @import("session_manager");
 /// A line boundary in a session log, for hosts that walk it.
@@ -55,6 +56,7 @@ const io_mod = @import("../shared/io.zig");
 const testing_tmpfs = @import("../shared/testing_tmpfs.zig");
 const close_latch = @import("../shared/close_latch.zig");
 const types = @import("../shared/types.zig");
+const compactor = @import("../compactor/compactor.zig");
 const tool_result_errors = @import("../tooling/tool_result_errors.zig");
 const tool_presentation = @import("../tooling/tool_presentation.zig");
 const session_usage = @import("../session_usage/session_usage.zig");
@@ -7310,6 +7312,7 @@ const Conversion = struct {
         const kind = v1_conversion.kindOf(&v1, c.alloc, root_id) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => {
+                // `kindProblem` always returns `InvalidSessionFormat` after populating `store.problem`.
                 v1_conversion.kindProblem(&v1, c.alloc, root_id, err, &store.problem) catch {};
                 c.traceUnreadable(root_id, root_id);
                 return error.InvalidSessionFormat;
@@ -8401,6 +8404,9 @@ fn restoreFrom(src: Source, alloc: Allocator, sa: Allocator, state: sm.State, nu
     replay_sink.kept = &kept;
     try replay(src, alloc, from, skip_offset, replay_sink);
     if (skip_offset != null) history.items[0].compacted_summary.kept_turns = kept.count;
+    // The log holds the kept turns with their reasoning; a checkpoint that
+    // kept them without it says so (D125).
+    try compactor.dropKeptReasoning(alloc, history.items);
     if (numbers) |n| n.trim.* = .{};
     // The cut covers steps of the turn the compaction names. A turn
     // superseded after the cut and written again afresh, as fx wrote one
@@ -11727,14 +11733,14 @@ const WireUser = struct {
         return .{ .text = user.text, .images = images, .work_id = user.work_id };
     }
 
-    fn toUser(wire: WireUser, a: Allocator) !session_event.ConversationUser {
-        return .{ .text = wire.text, .images = try wire.toImages(a), .work_id = wire.work_id };
+    fn toUser(wire: WireUser, arena: Allocator) !session_event.ConversationUser {
+        return .{ .text = wire.text, .images = try wire.toImages(arena), .work_id = wire.work_id };
     }
 
     /// The images, without the bytes of those in blobs: `Source.decodeUser`
-    /// reads those.
-    fn toImages(wire: WireUser, a: Allocator) ![]types.ImageAttachment {
-        const images = try a.alloc(types.ImageAttachment, wire.images.len);
+    /// reads those. `arena` owns all allocations and frees them on error.
+    fn toImages(wire: WireUser, arena: Allocator) ![]types.ImageAttachment {
+        const images = try arena.alloc(types.ImageAttachment, wire.images.len);
         for (wire.images, images) |image, *out| {
             if (image.source_ref) |value| {
                 if (!image_data.validSourceRef(value)) return error.InvalidSessionFormat;
@@ -11743,26 +11749,26 @@ const WireUser = struct {
                 if (image.inline_data != null or image.snapshot_path != null or image.snapshot_sha256 != null) return error.InvalidSessionFormat;
                 out.* = .{
                     .id = image.id,
-                    .path = try a.dupe(u8, image.path),
-                    .media_type = try a.dupe(u8, image.media_type),
-                    .snapshot_sha256 = try a.dupe(u8, hash),
-                    .source_ref = if (image.source_ref) |value| try a.dupe(u8, value) else null,
+                    .path = try arena.dupe(u8, image.path),
+                    .media_type = try arena.dupe(u8, image.media_type),
+                    .snapshot_sha256 = try arena.dupe(u8, hash),
+                    .source_ref = if (image.source_ref) |value| try arena.dupe(u8, value) else null,
                 };
                 continue;
             }
             out.* = .{
                 .id = image.id,
-                .path = try a.dupe(u8, image.path),
-                .media_type = try a.dupe(u8, image.media_type),
-                .snapshot_path = if (image.snapshot_path) |value| try a.dupe(u8, value) else null,
-                .snapshot_sha256 = if (image.snapshot_sha256) |value| try a.dupe(u8, value) else null,
+                .path = try arena.dupe(u8, image.path),
+                .media_type = try arena.dupe(u8, image.media_type),
+                .snapshot_path = if (image.snapshot_path) |value| try arena.dupe(u8, value) else null,
+                .snapshot_sha256 = if (image.snapshot_sha256) |value| try arena.dupe(u8, value) else null,
                 .inline_data = if (image.inline_data) |encoded| blk: {
                     const size = codec.Decoder.calcSizeForSlice(encoded) catch return error.InvalidSessionFormat;
-                    const bytes = try a.alloc(u8, size);
+                    const bytes = try arena.alloc(u8, size);
                     codec.Decoder.decode(bytes, encoded) catch return error.InvalidSessionFormat;
                     break :blk bytes;
                 } else null,
-                .source_ref = if (image.source_ref) |value| try a.dupe(u8, value) else null,
+                .source_ref = if (image.source_ref) |value| try arena.dupe(u8, value) else null,
             };
         }
         return images;
@@ -23100,7 +23106,14 @@ test "a model call record keeps its request estimate through the session log" {
         .provider = "gateway",
         .model = "m",
         .input_tokens = 12,
-        .request_estimate = .{ .serialized_bytes = 4000, .text_tokens = 900, .estimated_input_tokens = 950, .image_identity = identity },
+        .request_estimate = .{
+            .serialized_bytes = 4000,
+            .text_tokens = 900,
+            .estimated_input_tokens = 950,
+            .image_identity = identity,
+            .compaction_count = 2,
+            .image_order = .{ .count = 3, .digest = std.math.maxInt(u64) },
+        },
     };
     var out: std.Io.Writer.Allocating = .init(a);
     try std.json.Stringify.value(record, .{}, &out.writer);
@@ -23111,12 +23124,24 @@ test "a model call record keeps its request estimate through the session log" {
     try testing.expectEqual(@as(u64, 900), estimate.text_tokens);
     try testing.expectEqual(@as(u64, 950), estimate.estimated_input_tokens);
     try testing.expectEqual(@as(?[32]u8, identity), estimate.image_identity);
+    try testing.expectEqual(@as(?u64, 2), estimate.compaction_count);
+    try testing.expectEqual(@as(?types.ImageOrderDigest, .{ .count = 3, .digest = std.math.maxInt(u64) }), estimate.image_order);
+
+    // An estimate an older fx wrote has no image order, and still reads.
+    const unordered = (try decodeModelCall(a, "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\",\"input_tokens\":12,\"request_estimate\":{\"serialized_bytes\":4000,\"text_tokens\":900,\"estimated_input_tokens\":950,\"image_identity\":null,\"compaction_count\":2}}")) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(?types.ImageOrderDigest, null), unordered.request_estimate.?.image_order);
+    try testing.expectEqual(@as(?u64, 2), unordered.request_estimate.?.compaction_count);
+    // A newer fx's fields inside the estimate are passed over, as an older
+    // fx passes over `image_order`.
+    const newer = (try decodeModelCall(a, "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\",\"request_estimate\":{\"serialized_bytes\":4000,\"text_tokens\":900,\"estimated_input_tokens\":950,\"image_order\":{\"count\":1,\"digest\":7,\"later\":[1,2]},\"later\":{\"a\":[1]}}}")) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(?types.ImageOrderDigest, .{ .count = 1, .digest = 7 }), newer.request_estimate.?.image_order);
 
     // A record an older fx wrote has no estimate, and still reads.
     const older = (try decodeModelCall(a, "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\",\"input_tokens\":12}")) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(?types.RequestEstimate, null), older.request_estimate);
     try testing.expectEqual(@as(?u64, 12), older.input_tokens);
     try testing.expectEqual(@as(?bool, null), older.provider_executed_tools);
+    try testing.expectEqual(@as(?u64, null), older.initial_input_tokens);
 
     for ([_]?bool{ true, false, null }) |ran_provider| {
         var flagged = record;
@@ -23126,6 +23151,18 @@ test "a model call record keeps its request estimate through the session log" {
         const round_tripped = (try decodeModelCall(a, encoded.written())) orelse return error.TestUnexpectedResult;
         try testing.expectEqual(ran_provider, round_tripped.provider_executed_tools);
     }
+
+    for ([_]?u64{ 13_600, 0, 200_000, null }) |initial_tokens| {
+        var continued = record;
+        continued.initial_input_tokens = initial_tokens;
+        continued.input_tokens = 91_394;
+        var encoded: std.Io.Writer.Allocating = .init(a);
+        try std.json.Stringify.value(continued, .{}, &encoded.writer);
+        const round_tripped = (try decodeModelCall(a, encoded.written())) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(initial_tokens, round_tripped.initial_input_tokens);
+        try testing.expectEqual(@as(?u64, 91_394), round_tripped.input_tokens);
+    }
+    try testing.expect((try decodeModelCall(a, "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\",\"initial_input_tokens\":-1}")) == null);
 }
 
 test "replay keeps a model call record a newer fx wrote and leaves out one it can't show" {
@@ -24721,17 +24758,17 @@ const HeldWrite = struct {
         go.waitUncancelable(io_mod.getIo());
     }
 
-    fn write(session: *Session, text: []const u8, done: *std.atomic.Value(bool), failed: *std.atomic.Value(bool)) void {
+    fn write(session: *Session, text: []const u8, done: *std.Io.Event, failed: *std.atomic.Value(bool)) void {
         session.setClientPrompt(text) catch failed.store(true, .seq_cst);
-        done.store(true, .seq_cst);
+        done.set(io_mod.getIo());
     }
 
     /// A subagent's line, as when one is spawned or finishes: unlike
     /// `setClientPrompt`, it doesn't take `Session.mutex`, so only the write
     /// lock makes it wait.
-    fn childLine(session: *Session, child: []const u8, done: *std.atomic.Value(bool), failed: *std.atomic.Value(bool)) void {
+    fn childLine(session: *Session, child: []const u8, done: *std.Io.Event, failed: *std.atomic.Value(bool)) void {
         session.appendChildLines(&.{.{ .spawned = .{ .child = child, .work_id = "w1", .data = "{\"kind\":\"persistent\"}" } }}) catch failed.store(true, .seq_cst);
-        done.store(true, .seq_cst);
+        done.set(io_mod.getIo());
     }
 };
 
@@ -24750,8 +24787,8 @@ test "a write that took due records makes the session's other writes wait, and a
     try records.write(testing.allocator, "compacted-T2.txt", "T2 second\n");
     HeldWrite.arm();
     defer HeldWrite.disarm();
-    var first_done = std.atomic.Value(bool).init(false);
-    var second_done = std.atomic.Value(bool).init(false);
+    var first_done: std.Io.Event = .unset;
+    var second_done: std.Io.Event = .unset;
     var failed = std.atomic.Value(bool).init(false);
     const first = try std.Thread.spawn(.{}, HeldWrite.write, .{ s, "first", &first_done, &failed });
     HeldWrite.held.waitUncancelable(io_mod.getIo());
@@ -24761,9 +24798,10 @@ test "a write that took due records makes the session's other writes wait, and a
     // The compactor keeps a record meanwhile, after the first write took
     // its records.
     try records.write(testing.allocator, "compacted-T3.txt", "T3 third\n");
-    io_mod.sleep(50 * std.time.ns_per_ms);
-    try testing.expect(!first_done.load(.seq_cst));
-    try testing.expect(!second_done.load(.seq_cst));
+    const blocked_check_ms: u32 = 50;
+    try testing.expect(!testing_event.setWithin(&second_done, blocked_check_ms));
+    try testing.expect(!first_done.isSet());
+    try testing.expect(!second_done.isSet());
     HeldWrite.go.set(io_mod.getIo());
     first.join();
     second.join();
@@ -25260,17 +25298,9 @@ test "a prompt image the store does not save keeps its bytes inline and gets no 
     try testing.expectEqualStrings(images[1].snapshot_path.?, kept[1].snapshot_path.?);
 }
 
-/// Whether this process writes into `dir` whatever its mode, as root or a
-/// process with `CAP_DAC_OVERRIDE` does. A test of a refused write can't
-/// run then, so it skips.
-fn writesWhateverTheMode(dir: std.Io.Dir) bool {
-    const io = io_mod.getIo();
-    dir.writeFile(io, .{ .sub_path = ".mode-probe", .data = "" }) catch return false;
-    dir.deleteFile(io, ".mode-probe") catch {};
-    return true;
-}
-
 test "a turn the store cannot start keeps its prompt images inline and does not fail the prompt (D89)" {
+    const testing_permissions = @import("testing_permissions");
+    try testing_permissions.skipIfWritePermissionsBypassed();
     var t: TestHome = undefined;
     try t.init();
     defer t.deinit();
@@ -25292,7 +25322,6 @@ test "a turn the store cannot start keeps its prompt images inline and does not 
     defer root.close(io);
     try root.setPermissions(io, .fromMode(0o500));
     defer root.setPermissions(io, .fromMode(0o700)) catch {};
-    if (writesWhateverTheMode(root)) return error.SkipZigTest;
     try s.savePromptImages(arena.allocator(), &images);
     try testing.expectEqual(@as(?[]u8, null), images[0].blob_path);
     try testing.expectEqualSlices(u8, &bytes, images[0].inline_data.?);
@@ -26985,13 +27014,10 @@ test "fx sessions convert says a v1 subagent's own subagent stays with a parent 
     try nestThirdChild(&v1, family);
     var parent = try t.tmp.dir.openDir(io, try v1.sessionPath(family[1], "."), .{});
     defer parent.close(io);
+    const testing_permissions = @import("testing_permissions");
+    try testing_permissions.skipIfReadPermissionsBypassed();
     parent.setFilePermissions(io, "session.json", .fromMode(0o000), .{}) catch return error.SkipZigTest;
     defer parent.setFilePermissions(io, "session.json", .fromMode(0o600), .{}) catch {};
-    // Not when the file still opens, as it does for root.
-    if (parent.readFileAlloc(io, "session.json", alloc, .limited(1 << 20))) |bytes| {
-        alloc.free(bytes);
-        return error.SkipZigTest;
-    } else |_| {}
 
     var report = try convertAll(&t.store, alloc);
     defer report.deinit(alloc);
@@ -28062,9 +28088,10 @@ test "a new session never takes an id v1's folder could not be checked for (D61)
     try t.tmp.dir.createDirPath(io, ".fx/sessions");
     var sessions = try t.tmp.dir.openDir(io, ".fx/sessions", .{ .iterate = true });
     defer sessions.close(io);
+    const testing_permissions = @import("testing_permissions");
+    try testing_permissions.skipIfWritePermissionsBypassed();
     try sessions.setPermissions(io, .fromMode(0o000));
     defer sessions.setPermissions(io, .fromMode(0o700)) catch {};
-    if (writesWhateverTheMode(sessions)) return error.SkipZigTest;
     var model = "m".*;
     try testing.expectError(error.SessionStoreUnavailable, Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model)));
 }

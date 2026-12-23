@@ -739,6 +739,7 @@ test "wait card: the note reason names the kind and never the item" {
     // request's picker is noted once, by its wait, with the wait's reason.
     try std.testing.expect(questionNoteReason(.agent_question, false) == null);
     try std.testing.expect(questionNoteReason(.route_recovery, false) == null);
+    try std.testing.expect(questionNoteReason(.compaction, false) == null);
     try std.testing.expectEqualStrings("an MCP server asks for input", questionNoteReason(.mcp_elicitation, false).?);
     try std.testing.expectEqualStrings("an MCP server asks to sign in", questionNoteReason(.mcp_elicitation, true).?);
     // Each reason is a fixed sentence: no URL, field name or value can ride it.
@@ -1239,7 +1240,7 @@ fn matchesSearchText(name: []const u8, title: []const u8, purpose: []const u8, s
 /// field value or a URL (`R4.8`).
 fn questionNoteReason(source: worker_runtime.QuestionPromptSource, sign_in: bool) ?[]const u8 {
     return switch (source) {
-        .agent_question, .route_recovery => null,
+        .agent_question, .route_recovery, .compaction => null,
         .mcp_elicitation => if (sign_in) "an MCP server asks to sign in" else "an MCP server asks for input",
     };
 }
@@ -4163,10 +4164,10 @@ pub fn Runtime(comptime App: type) type {
         /// The person answered a subagent's request on its own screen, so the
         /// registry binding goes with it. An agent that is not a hosted child
         /// does nothing.
-        pub fn withdrawAnsweredApproval(app: *App, agent: *AppAgent) void {
+        pub fn withdrawAnsweredApproval(app: *App, agent: *AppAgent, request_id: u64) void {
             const child = hostedOf(app, agent) orelse return;
             const host = hostOf(app, child) orelse return;
-            _ = host.withdrawAnsweredApproval(child.id);
+            _ = host.withdrawAnsweredApproval(child.id, request_id);
         }
 
         fn hostedOf(app: *App, agent: *const AppAgent) ?*ChildAgent {
