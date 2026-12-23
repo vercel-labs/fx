@@ -6707,6 +6707,124 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
   );
 
   test(
+    "timed-out native-clear CSI prefix invalidated by Ctrl+C or non-reply byte on file and shell approvals never approves on Enter",
+    async () => {
+      const surfaces = [
+        {
+          kind: "shell",
+          promptText: APPROVAL_PROMPT,
+          call: () => outerCommandCall(),
+          marker: "generic-preview-accepted.txt",
+        },
+        {
+          kind: "file",
+          promptText: "timed-out-cpr-file-denied.txt",
+          call: () =>
+            outerToolCalls([
+              {
+                id: "file_outer_1",
+                name: "write_file",
+                input: {
+                  path: "timed-out-cpr-file-denied.txt",
+                  content: "must not write\n",
+                },
+              },
+            ]),
+          marker: "timed-out-cpr-file-denied.txt",
+        },
+      ] as const;
+
+      for (const surface of surfaces) {
+        for (const mode of ["ctrl_c", "non_reply_c"] as const) {
+          const root = createIsolatedRoot("ask");
+          const tracePath = join(root.root, `timed-out-cpr-${surface.kind}-${mode}.log`);
+          const gateway = startFakeGateway([
+            surface.call(),
+            outerText(`timed-out cpr ${surface.kind} ${mode} denied`),
+          ]);
+          gateways.push(gateway);
+          const ptyDir = join(root.root, `pty-${surface.kind}-${mode}`);
+          mkdirSync(ptyDir, { recursive: true });
+          const pty = await PtySession.launch({
+            bin: FX_BIN,
+            cwd: root.workspace,
+            dir: ptyDir,
+            cols: 120,
+            rows: 36,
+            env: definedStringEnv({
+              PATH: process.env.PATH ?? "/usr/bin:/bin",
+              TERM: "xterm-ghostty",
+              TERM_PROGRAM: "ghostty",
+              TERM_PROGRAM_VERSION: "1.3.1",
+              FX_SOUND: "0",
+              FX_TRACE_LOG: tracePath,
+              FX_TRACE_SCOPES: "input,permission,theme,native_clear",
+              ...fakeGatewayEnv(root, gateway),
+            }),
+          });
+          try {
+            await settleDirectPtyLaunchForCprFence(pty, tracePath);
+
+            // Open approval with an active native-clear cursor probe.
+            pty.write("Run the approval fixture.\r");
+            expect(
+              await pty.waitForOutput((out) => stripAnsi(out).includes(surface.promptText), TIMEOUT),
+            ).toBe(true);
+            await waitForInputTrace(tracePath, "decision_fence_started");
+            await waitForInputTrace(tracePath, "cpr_fence_started");
+
+            // Clear the decision fence while the native-clear CPR probe is still waiting,
+            // then stall a non-paste CSI prefix (`ESC[3`) across the 400 ms probe timeout.
+            pty.write("\x1b[?5522;2$y\x1b[?62;22c");
+            await waitForInputTrace(tracePath, "decision_fence_cleared");
+            pty.write("\x1b[3");
+            await waitForInputTrace(tracePath, "native_clear_probe_timeout");
+
+            if (mode === "ctrl_c") {
+              // Fresh Ctrl+C must deny immediately (matching main) rather than being
+              // swallowed before a following Enter.
+              pty.write("\x03");
+              await waitForInputTrace(tracePath, "decision=deny");
+              expect(
+                await pty.waitForOutput(
+                  (out) => out.includes(`timed-out cpr ${surface.kind} ${mode} denied`),
+                  TIMEOUT,
+                ),
+              ).toBe(true);
+              expect(existsSync(join(root.workspace, surface.marker))).toBe(false);
+            } else {
+              // Non-reply invalidation (`c`, decoding `\x1b[3c` to `.ignore` without
+              // `discarded.all`) must latch the sticky guard so Enter never approves.
+              pty.write("c");
+              await waitForInputTrace(tracePath, "held cpr completed across gap on decision surface");
+              pty.write("\r");
+              await waitForInputTrace(tracePath, "reason=dropped_input_before_enter");
+              expect(existsSync(join(root.workspace, surface.marker))).toBe(false);
+
+              // Trusted arrow navigation clears the guard and denies cleanly.
+              pty.write("\x1b[B\x1b[B\r");
+              expect(
+                await pty.waitForOutput(
+                  (out) => out.includes(`timed-out cpr ${surface.kind} ${mode} denied`),
+                  TIMEOUT,
+                ),
+              ).toBe(true);
+              expect(existsSync(join(root.workspace, surface.marker))).toBe(false);
+            }
+
+            pty.write("/quit\r");
+            expect(await pty.waitForExit(TIMEOUT)).toEqual({ code: 0, signal: null });
+            expect(pty.stderr()).toBe("");
+          } finally {
+            await pty.dispose();
+          }
+        }
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "single Esc cancels an approval while a native-clear CPR reply is 600 ms late without showing a dropped-input hint",
     async () => {
       const root = createIsolatedRoot("ask");
