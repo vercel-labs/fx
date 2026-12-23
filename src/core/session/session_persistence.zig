@@ -4970,23 +4970,17 @@ test "a handed-off draft save task keeps draft.lock until it ends so another win
     const alloc = std.testing.allocator;
     const io = io_mod.getIo();
 
-    for ([_]draft_saver.Place.Kind{ .new_session, .saved_session }) |kind| {
+    // 1. .new_session: self.lock transfers to task.lock so another window gets LockBusy while the
+    //    handed-off save runs, and sees the finished draft once reaped.
+    {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
+        try tmp.dir.createDir(std.testing.io, "home", .default_dir);
         const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
         defer alloc.free(root);
-        const folder = switch (kind) {
-            .new_session => blk: {
-                try tmp.dir.createDir(std.testing.io, "home", .default_dir);
-                break :blk try std.Io.Dir.path.join(alloc, &.{ root, "home", ".fx", "drafts", "workspace" });
-            },
-            .saved_session => blk: {
-                try tmp.dir.createDir(std.testing.io, "session", std.Io.File.Permissions.fromMode(0o700));
-                break :blk try std.Io.Dir.path.join(alloc, &.{ root, "session" });
-            },
-        };
+        const folder = try std.Io.Dir.path.join(alloc, &.{ root, "home", ".fx", "drafts", "workspace" });
         defer alloc.free(folder);
-        const place: draft_saver.Place = .{ .folder = folder, .kind = kind };
+        const place: draft_saver.Place = .{ .folder = folder, .kind = .new_session };
 
         var persistence: Persistence = undefined;
         persistence.initInto();
@@ -4995,12 +4989,11 @@ test "a handed-off draft save task keeps draft.lock until it ends so another win
         _ = persistence.draft.settleForExit();
         try std.testing.expect(persistence.draft.ready);
 
-        // First save creates the folder (for .new_session) and acquires draft.lock.
+        // First save creates the folder and acquires draft.lock.
         persistence.draft.note(1, "v1", &.{}, &.{}, 1_100);
         persistence.draft.startSave("v1", &.{}, &.{}, 64 * 1024, 1_100 + draft_saver.quiet_ms);
         _ = persistence.draft.settleForExit();
 
-        // Start a second save held inside Task.run, then close Persistence on the input loop.
         CloseTestHold.arm();
         draft_saver.test_before_run = CloseTestHold.pause;
         defer {
@@ -5023,8 +5016,6 @@ test "a handed-off draft save task keeps draft.lock until it ends so another win
         try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
         try std.testing.expectEqual(@as(usize, 1), handedOffTasksForTest());
 
-        // While the handed-off .save still runs, another window must NOT acquire draft.lock
-        // or write a draft that the stale task would then overwrite.
         draft_saver.test_before_run = null;
         var other: draft_saver.DraftSaver = .{ .alloc = alloc };
         defer other.deinit();
@@ -5032,8 +5023,6 @@ test "a handed-off draft save task keeps draft.lock until it ends so another win
         _ = other.settleForExit();
         try std.testing.expect(!other.ready);
 
-        // Once the handed-off .save finishes and is reaped, draft.lock is free again and
-        // the next window sees the completed draft cleanly.
         CloseTestHold.letGo();
         awaitHandedOffTasks(null);
         try std.testing.expectEqual(@as(usize, 0), handedOffTasksForTest());
@@ -5045,6 +5034,144 @@ test "a handed-off draft save task keeps draft.lock until it ends so another win
         try std.testing.expect(after.ready);
         try std.testing.expectEqualStrings("stale from closed", settled.text);
     }
+
+    // 2. .saved_session: draft.lock is scoped to active disk I/O with a bounded worker wait, so a
+    //    resuming window waits for an in-flight handed-off .save instead of colliding or giving up.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDir(std.testing.io, "session", std.Io.File.Permissions.fromMode(0o700));
+        const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(root);
+        const folder = try std.Io.Dir.path.join(alloc, &.{ root, "session" });
+        defer alloc.free(folder);
+        const place: draft_saver.Place = .{ .folder = folder, .kind = .saved_session };
+
+        var persistence: Persistence = undefined;
+        persistence.initInto();
+        persistence.draft = .{ .alloc = alloc };
+        try persistence.draft.rebind(1, place, 64 * 1024, 1_000);
+        _ = persistence.draft.settleForExit();
+        try std.testing.expect(persistence.draft.ready);
+        try std.testing.expect(persistence.draft.lock == null);
+
+        CloseTestHold.arm();
+        draft_saver.test_before_store = CloseTestHold.pause;
+        defer {
+            draft_saver.test_before_store = null;
+            CloseTestHold.letGo();
+            awaitHandedOffTasks(null);
+        }
+
+        persistence.draft.note(1, "stale from closed", &.{}, &.{}, 2_000);
+        persistence.draft.startSave("stale from closed", &.{}, &.{}, 64 * 1024, 2_000 + draft_saver.quiet_ms);
+        CloseTestHold.waitInside();
+
+        const reports = input_loop_guard.reportCountForTest();
+        var release_if_reported = try io.concurrent(CloseTestHold.letGoOnceReported, .{reports});
+        defer release_if_reported.cancel(io);
+        input_loop_guard.enter();
+        persistence.deinit(alloc);
+        input_loop_guard.leave();
+        try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+        try std.testing.expectEqual(@as(usize, 1), handedOffTasksForTest());
+
+        // Start a resuming window while the handed-off .save still holds draft.lock: its open task
+        // waits on its worker thread (never fails with LockBusy) until the write completes.
+        draft_saver.test_before_store = null;
+        var resumed: draft_saver.DraftSaver = .{ .alloc = alloc };
+        defer resumed.deinit();
+        try resumed.rebind(1, place, 64 * 1024, 3_000);
+
+        CloseTestHold.letGo();
+        const settled = resumed.settleForExit() orelse return error.TestUnexpectedResult;
+        try std.testing.expect(resumed.ready);
+        try std.testing.expectEqualStrings("stale from closed", settled.text);
+        if (resumed.takeOffered()) |kept| kept.deinit(alloc);
+
+        // Even before reapHandedOffTasks, the resumed window saves new work without overwrite.
+        resumed.flushForExit("new window draft", &.{}, &.{}, 64 * 1024, 4_000);
+        awaitHandedOffTasks(null);
+        try std.testing.expectEqual(@as(usize, 0), handedOffTasksForTest());
+
+        var verify: draft_saver.DraftSaver = .{ .alloc = alloc };
+        defer verify.deinit();
+        try verify.rebind(1, place, 64 * 1024, 5_000);
+        const after = verify.settleForExit() orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings("new window draft", after.text);
+    }
+}
+
+test "resuming a saved session right after /close before reap restores the draft and saves later drafts (R3.4, R3.8)" {
+    if (comptime builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(std.testing.io, "session", std.Io.File.Permissions.fromMode(0o700));
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const folder = try std.Io.Dir.path.join(alloc, &.{ root, "session" });
+    defer alloc.free(folder);
+    const place: draft_saver.Place = .{ .folder = folder, .kind = .saved_session };
+
+    var persistence: Persistence = undefined;
+    persistence.initInto();
+    persistence.draft = .{ .alloc = alloc };
+    try persistence.draft.rebind(1, place, 64 * 1024, 1_000);
+    _ = persistence.draft.settleForExit();
+    try std.testing.expect(persistence.draft.ready);
+
+    CloseTestHold.arm();
+    draft_saver.test_before_run = CloseTestHold.pause;
+    defer {
+        draft_saver.test_before_run = null;
+        CloseTestHold.letGo();
+        awaitHandedOffTasks(null);
+    }
+
+    const ended_before = hand_off.tasksEnded();
+    persistence.draft.note(1, "saved before close", &.{}, &.{}, 2_000);
+    persistence.draft.startSave("saved before close", &.{}, &.{}, 64 * 1024, 2_000 + draft_saver.quiet_ms);
+    CloseTestHold.waitInside();
+
+    const reports = input_loop_guard.reportCountForTest();
+    var release_if_reported = try io.concurrent(CloseTestHold.letGoOnceReported, .{reports});
+    defer release_if_reported.cancel(io);
+    input_loop_guard.enter();
+    persistence.deinit(alloc);
+    input_loop_guard.leave();
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expectEqual(@as(usize, 1), handedOffTasksForTest());
+
+    // Let the handed-off .save finish writing to disk, WITHOUT calling reapHandedOffTasks() yet
+    // (the up-to-250 ms idle pre-reap window after /close).
+    draft_saver.test_before_run = null;
+    CloseTestHold.letGo();
+    while (hand_off.tasksEnded() == ended_before) std.atomic.spinLoopHint();
+    try std.testing.expectEqual(@as(usize, 1), handedOffTasksForTest());
+
+    // A second window resumes the saved session right away: it must restore
+    // "saved before close" and persist later drafts on exit.
+    var resumed: draft_saver.DraftSaver = .{ .alloc = alloc };
+    defer resumed.deinit();
+    try resumed.rebind(1, place, 64 * 1024, 3_000);
+    const offered = resumed.settleForExit() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(resumed.ready);
+    try std.testing.expectEqualStrings("saved before close", offered.text);
+    if (resumed.takeOffered()) |kept| kept.deinit(alloc);
+
+    reapHandedOffTasks();
+    try std.testing.expectEqual(@as(usize, 0), handedOffTasksForTest());
+
+    resumed.flushForExit("new work in window 2", &.{}, &.{}, 64 * 1024, 4_000);
+    resumed.deinit();
+
+    var verify: draft_saver.DraftSaver = .{ .alloc = alloc };
+    defer verify.deinit();
+    try verify.rebind(1, place, 64 * 1024, 5_000);
+    const after = verify.settleForExit() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("new work in window 2", after.text);
 }
 
 fn startHeldTitleRequest() !*session_title_generation.Task {

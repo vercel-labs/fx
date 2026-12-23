@@ -64,9 +64,15 @@ pub const Place = struct {
     };
 };
 
-/// The lock that serializes draft reads and writes in a draft folder, including
-/// across handed-off close tasks after a saved session closes (R3.6).
+/// The lock that serializes draft reads and writes in a draft folder: kept for
+/// the lifetime of `.new_session` (shared across windows) and scoped to active
+/// disk I/O with a bounded worker-thread wait for `.saved_session` (R3.6, R2.1).
 const lock_name = "draft.lock";
+const saved_session_lock_wait_ms: u64 = 5_000;
+
+/// Tests only: runs right after `save` acquires `draft.lock` and before
+/// `draft_file.store`, so tests can hold an active `.saved_session` write.
+pub var test_before_store: ?*const fn () void = null;
 
 pub const Task = struct {
     alloc: Allocator,
@@ -194,8 +200,15 @@ pub const Task = struct {
         }
         var dir = (try openPlace(job.place, .existing)) orelse return;
         defer dir.close();
-        if (self.lock == null) {
-            self.lock = try io_mod.acquireTimedAdvisoryLock(&dir, lock_name, 0);
+        var io_lock: ?io_mod.TimedAdvisoryLock = null;
+        defer if (io_lock) |*lock| lock.release();
+        switch (job.place.kind) {
+            .new_session => if (self.lock == null) {
+                self.lock = try io_mod.acquireTimedAdvisoryLock(&dir, lock_name, 0);
+            },
+            .saved_session => {
+                io_lock = try io_mod.acquireTimedAdvisoryLock(&dir, lock_name, saved_session_lock_wait_ms);
+            },
         }
         self.loaded = try load(self.alloc, &dir, self.max_bytes, self.now_ms);
     }
@@ -239,7 +252,17 @@ fn save(alloc: Allocator, place: Place, locked: bool, taken: *?io_mod.TimedAdvis
     // A folder that does not exist holds no draft to remove.
     var dir = (try openPlace(place, mode)) orelse return;
     defer dir.close();
-    if (!locked) taken.* = try io_mod.acquireTimedAdvisoryLock(&dir, lock_name, 0);
+    var io_lock: ?io_mod.TimedAdvisoryLock = null;
+    defer if (io_lock) |*lock| lock.release();
+    switch (place.kind) {
+        .new_session => if (!locked) {
+            taken.* = try io_mod.acquireTimedAdvisoryLock(&dir, lock_name, 0);
+        },
+        .saved_session => if (!locked) {
+            io_lock = try io_mod.acquireTimedAdvisoryLock(&dir, lock_name, saved_session_lock_wait_ms);
+        },
+    }
+    if (comptime builtin.is_test) if (test_before_store) |hook| hook();
     try draft_file.store(alloc, io_mod.getIo(), &dir, draft, max_bytes, now_ms);
 }
 
@@ -1221,7 +1244,6 @@ test "a write that names given-back inputs reports them only once it lands, and 
     try testing.expectEqual(@as(usize, 0), saver.keptInputs().len);
     settle(&saver);
     try testing.expectEqualSlices(u64, &.{7}, saver.keptInputs());
-    saver.deinit();
 
     var reopened: DraftSaver = .{ .alloc = testing.allocator };
     defer reopened.deinit();
@@ -1259,7 +1281,6 @@ test "a given-back prompt the person cleared is kept as a draft with no text unt
     defer kept.deinit(testing.allocator);
     try testing.expectEqualStrings("", kept.text);
     try testing.expectEqualSlices(u64, &.{9}, kept.inputs);
-    saver.deinit();
 
     // A reopen now offers no text, and names the input.
     var reopened: DraftSaver = .{ .alloc = testing.allocator };
@@ -1272,11 +1293,11 @@ test "a given-back prompt the person cleared is kept as a draft with no text unt
     try testing.expectEqualSlices(u64, &.{9}, inputs);
 
     // The log withdrew it: the next write removes the draft.
-    reopened.forgetNote();
-    reopened.note(1, "", &.{}, &.{}, 2_000);
-    try testing.expect(reopened.saveDue(2_000));
-    reopened.startSave("", &.{}, &.{}, test_max_bytes, 2_000);
-    settle(&reopened);
+    saver.forgetNote();
+    saver.note(1, "", &.{}, &.{}, 2_000);
+    try testing.expect(saver.saveDue(2_000));
+    saver.startSave("", &.{}, &.{}, test_max_bytes, 2_000);
+    settle(&saver);
     try testing.expectEqual(@as(usize, 0), saver.keptInputs().len);
     try expectDraft(null, place);
 }
@@ -1321,7 +1342,6 @@ test "paste ranges are hashed, saved, and restored through reopen and exit" {
     try testing.expect(saver.saveDue(2_000 + quiet_ms));
     saver.startSave("see pasted text", &ranges, &.{}, test_max_bytes, 2_000 + quiet_ms);
     settle(&saver);
-    saver.deinit();
 
     var reopened: DraftSaver = .{ .alloc = testing.allocator };
     defer reopened.deinit();
@@ -1365,9 +1385,10 @@ test "held inputs belong to one session's log, and only those a draft names leav
 test "takeRunningTaskForHandOff finishes an already-ended task without waiting and returns null when idle" {
     var root = try TestRoot.init();
     defer root.deinit();
-    const folder = try root.sessionFolder("session");
+    try root.tmp.dir.createDir(testing.io, "home", .default_dir);
+    const folder = try root.join(&.{ "home", ".fx", "drafts", "workspace" });
     defer testing.allocator.free(folder);
-    const place: Place = .{ .folder = folder, .kind = .saved_session };
+    const place: Place = .{ .folder = folder, .kind = .new_session };
     try saveForTest(place, .{ .text = "already written" });
 
     var saver: DraftSaver = .{ .alloc = testing.allocator };
