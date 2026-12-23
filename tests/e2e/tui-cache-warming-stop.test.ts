@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, runTeardownSync } from "../evals/eval-helpers";
 import { completion as configuredCompletion, createConfiguredProviderFixture } from "./fixtures/chat-completions";
@@ -904,6 +904,160 @@ tmuxTest("logout cancels an in-flight cache-warming ping", async () => {
     expect({ abortedAfterLogout, extraPings }).toEqual({ abortedAfterLogout: true, extraPings: [] });
   } finally {
     gw.releaseHeldPing();
+    await session?.kill();
+    await control?.close();
+    runTeardownSync([
+      ["gateway.stop", () => gw.host.stop()],
+      ["issuer.stop", () => issuer.stop()],
+      ["cleanup subject", () => cleanupIsolatedTestHome(subj.home)],
+    ]);
+  }
+}, 60_000);
+
+function anySessionLogContains(home: string, needle: string): boolean {
+  const dir = join(home, ".fx", "sessions", "v2");
+  if (!existsSync(dir)) return false;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const logPath = join(dir, entry.name, "log.jsonl");
+    if (existsSync(logPath) && readFileSync(logPath, "utf8").includes(needle)) return true;
+  }
+  return false;
+}
+
+tmuxTest("logout during a running subagent turn does not re-arm stale warming or crash", async () => {
+  const issuer = startTeamIssuer();
+  const encoder = new TextEncoder();
+  let childController: ReadableStreamDefaultController<Uint8Array> | null = null;
+  let childClosed = false;
+  let childCancelled = false;
+  const queuedChildChunks: string[] = [];
+  const childResponse = new Response(
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        childController = controller;
+        for (const chunk of queuedChildChunks.splice(0)) controller.enqueue(encoder.encode(chunk));
+        if (childClosed) controller.close();
+      },
+      cancel() {
+        childCancelled = true;
+        childClosed = true;
+      },
+    }),
+    { headers: { "content-type": "text/event-stream" } },
+  );
+  const closeChildStream = () => {
+    if (childClosed) return;
+    childClosed = true;
+    try {
+      childController?.close();
+    } catch {
+      // Stream already cancelled or closed.
+    }
+  };
+  const sendChildChunk = (chunk: string) => {
+    if (childClosed) return;
+    if (childController) childController.enqueue(encoder.encode(chunk));
+    else queuedChildChunks.push(chunk);
+  };
+
+  let childTurnArrived = false;
+  const gw = startWarmingGateway({
+    revokedTokens: issuer.revoked,
+    onSubjectTurn: (rec) => {
+      if (rec.traceKind === "subagent" || rec.body.includes("You are the subagent")) {
+        if (!childTurnArrived) {
+          childTurnArrived = true;
+          return childResponse;
+        }
+        return warmingReply(false, "CHILD_EXTRA_DONE");
+      }
+      if (rec.body.includes('"warm_held_child_call"')) {
+        return warmingReply(false, "MAIN_DELEGATED_DONE");
+      }
+      return fakeGatewayToolCall("warm_held_child_call", "subagent", {
+        request: { action: "message", agent: "worker", message: "Finish your turn." },
+      });
+    },
+  });
+  const subj = makeWorkspaceHome({
+    provider: "gateway",
+    credential_source: "fx_login",
+    models: { gateway: WARM_MODEL },
+  });
+  const authPath = seedFxLogin(subj.home, issuer.url, "tok-sub-midturn-access", "tok-sub-midturn-refresh");
+  let session: TmuxSession | null = null;
+  let control: Awaited<ReturnType<typeof startControlClock>> | null = null;
+  try {
+    session = await launchTui(subj.home, subj.workspace, gw, {
+      FX_TEST_CACHE_WARMING_TTL_MS: String(MID_TURN_TTL_MS),
+      FX_TEST_OAUTH_ISSUER_URL: issuer.url,
+      FX_OAUTH_CLIENT_ID: CLIENT_ID,
+    });
+    control = await startControlClock(gw, MID_TURN_TTL_MS);
+
+    const sentAt = Date.now();
+    await session.sendText("delegate held warm");
+    await session.waitForReplyAndTurnEnd("MAIN_DELEGATED_DONE", TIMEOUT);
+    await waitUntil(() => childTurnArrived, "subagent held turn request", TIMEOUT);
+    expect(childCancelled).toBe(false);
+
+    await session.sendText("/logout");
+    await session.waitForText("Signed out of fx.", TIMEOUT);
+    await waitUntil(
+      () => !existsSync(authPath) && !anyFxLoginStored(subj.home),
+      "logout to remove saved login",
+      TIMEOUT,
+    );
+    const pingsAtLogoutDone = gw.subjectPings().length;
+    expect(pingsAtLogoutDone).toBe(0);
+    expect(childCancelled, "subagent turn still running after /logout").toBe(false);
+    expect(session.paneStatus(), "fx alive after /logout").toEqual({ dead: false, status: null });
+    await waitUntil(() => issuer.revocations.length >= 2, "logout to revoke tokens", TIMEOUT);
+
+    // Guard against hitting the 0.9 * TTL late cutoff before releasing the
+    // held subagent turn, which would suppress arming even on an unfixed binary.
+    expect(Date.now() - sentAt, "elapsed ms before held subagent release").toBeLessThan(MID_TURN_TTL_MS * 0.9);
+    expect(anySessionLogContains(subj.home, "HELD_CHILD_DONE"), "marker absent before releasing child stream").toBe(false);
+    sendChildChunk(sseData({ type: "text-delta", id: "answer_1", delta: "HELD_CHILD_DONE" }));
+    sendChildChunk(sseData({
+      type: "finish",
+      finishReason: { unified: "stop", raw: "stop" },
+      usage: {
+        inputTokens: { total: 9_000, noCache: 0, cacheRead: 1_000, cacheWrite: 8_000 },
+        outputTokens: { total: 1 },
+      },
+    }));
+    sendChildChunk("data: [DONE]\n\n");
+    closeChildStream();
+
+    await waitUntil(
+      () => anySessionLogContains(subj.home, "HELD_CHILD_DONE"),
+      "subagent reply persisted after logout",
+      TIMEOUT,
+    );
+    await control.waitForPings(2);
+    expect(session.paneStatus(), "fx alive after subagent finished and two control pings").toEqual({ dead: false, status: null });
+
+    const revokedProbes = gw.subjectPings()
+      .filter((r) => r.status === 401)
+      .map((r) => ({ traceKind: r.traceKind, status: r.status, token: r.token, team: r.team }));
+    const postLogout = gw.subjectPingsAfter(pingsAtLogoutDone)
+      .map((r) => ({ traceKind: r.traceKind, status: r.status, token: r.token, team: r.team }));
+
+    await session.sendText("/quit");
+    await waitUntil(() => session!.paneStatus().dead, "fx exit after /quit", TIMEOUT);
+    expect(session.paneStatus()).toEqual({ dead: true, status: 0 });
+
+    expect({
+      revokedProbes,
+      postLogout,
+    }).toEqual({
+      revokedProbes: [],
+      postLogout: [],
+    });
+  } finally {
+    closeChildStream();
     await session?.kill();
     await control?.close();
     runTeardownSync([
