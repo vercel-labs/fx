@@ -2216,8 +2216,11 @@ pub fn Runtime(comptime App: type) type {
             const byte = raw.byte;
             const max_input_len = input_limits.composer_bytes;
             // Fire the max-level cue only when the slash menu becomes visible.
+            const origin = agents.screenTokenOf(app);
             const slash_menu_was_visible = slashMenuVisibleForCue(app, agent);
-            defer announceSlashMenuOpened(app, agent, slash_menu_was_visible);
+            defer if (agents.screenAgentIfSame(app, origin)) |current| {
+                announceSlashMenuOpened(app, current, slash_menu_was_visible);
+            };
             if (try routeActivePasteByte(app, byte)) return;
 
             // The Enter beside the keystroke that answered a card must not
@@ -31258,5 +31261,396 @@ test "DEC mode 5522 paste events disable on decision and auth surfaces, nest wit
         monitor.clearDecisionFence();
         monitor.query_state = .idle;
         try std.testing.expect(!Runtime(RoutingFakeApp).strictControlStringWindowActiveWithTmux(&app, app.agent(), "/tmp/tmux,1,0"));
+    }
+}
+
+test "stale screen agent slash menu cue skips freed read and sound after child close" {
+    const alloc = std.testing.allocator;
+
+    const FakeAgent = struct {
+        screen_id: u64 = 0,
+        wait_card_prompt: wait_card.WaitCardPrompt = .{},
+        question_prompt: question_prompt.QuestionPrompt = .{},
+        approval_prompt: approval_prompt.ApprovalPrompt = .{},
+        session_persistence: app_session_runtime.Persistence = .{},
+        effort: types.ReasoningEffort = .auto,
+        pending_images: std.ArrayList(types.ImageAttachment) = .empty,
+        stream: types.StreamState = .{},
+        worker: RoutingWorker = .{},
+
+        fn deinit(self: *@This(), a: std.mem.Allocator) void {
+            self.approval_prompt.deinit(a);
+            self.question_prompt.deinit(a);
+            self.session_persistence.deinit(a);
+            for (self.pending_images.items) |image| types.freeImageAttachment(a, image);
+            self.pending_images.deinit(a);
+            self.* = .{};
+        }
+    };
+
+    const Slot = struct {
+        const Self = @This();
+        backing: std.mem.Allocator,
+        storage: *FakeAgent,
+        in_use: bool = false,
+
+        fn init(backing: std.mem.Allocator) !Self {
+            return .{ .backing = backing, .storage = try backing.create(FakeAgent) };
+        }
+
+        fn deinit(self: *Self) void {
+            std.debug.assert(!self.in_use);
+            self.backing.destroy(self.storage);
+        }
+
+        fn allocator(self: *Self) std.mem.Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = allocFn,
+                    .resize = std.mem.Allocator.noResize,
+                    .remap = std.mem.Allocator.noRemap,
+                    .free = freeFn,
+                },
+            };
+        }
+
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, _: usize) ?[*]u8 {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            std.debug.assert(!self.in_use and len == @sizeOf(FakeAgent) and alignment.toByteUnits() <= @alignOf(FakeAgent));
+            self.in_use = true;
+            return @ptrCast(self.storage);
+        }
+
+        fn freeFn(ctx: *anyopaque, memory: []u8, _: std.mem.Alignment, _: usize) void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            std.debug.assert(self.in_use);
+            @memset(memory, 0);
+            self.in_use = false;
+        }
+    };
+
+    const CueFakeApp = struct {
+        const specs = [_]command_specs.SlashSpec{
+            .{ .kind = .close_instance, .command = "/close", .help_entry = "/close", .completion_description = "close instance", .presentation_category = .general },
+            .{ .kind = .model, .command = "/model", .help_entry = "/model", .completion_description = "choose a model", .presentation_category = .model },
+        };
+        const registry = command_specs.SlashRegistry.fromSpecs(specs[0..]);
+
+        alloc: std.mem.Allocator,
+        child_alloc: std.mem.Allocator,
+        workspace_root: []const u8 = "",
+        selected_model: std.ArrayList(u8) = .empty,
+        fast_mode: bool = false,
+        should_exit: bool = false,
+        model_cache: model_cache_runtime.Runtime,
+        skills: skill_runtime.Runtime = .{},
+        approval_screen: interaction_state.ApprovalScreenState = .{},
+        auth: auth_runtime.Runtime = .{},
+        input_runtime: core_input_runtime.Runtime = .{},
+        terminal_input_runtime: test_ui_input.Runtime = .{},
+        shell: transcript_runtime.TranscriptRuntime = .{},
+        pacer: RoutingPacer = .{},
+        main_agent: FakeAgent = .{},
+        screen_owner: ?*FakeAgent = null,
+        next_screen_id: u64 = 1,
+        next_image_id_counter: usize = 1,
+        reuse_aba: bool = false,
+        replacement: ?*FakeAgent = null,
+        sound_count: usize = 0,
+        command_count: usize = 0,
+
+        fn deinit(self: *@This()) void {
+            if (self.replacement) |rep| {
+                if (self.screen_owner == rep) self.screen_owner = null;
+                rep.deinit(self.alloc);
+                self.child_alloc.destroy(rep);
+                self.replacement = null;
+            }
+            if (self.screen_owner) |owner| {
+                if (owner != &self.main_agent) {
+                    owner.deinit(self.alloc);
+                    self.child_alloc.destroy(owner);
+                }
+                self.screen_owner = null;
+            }
+            self.main_agent.deinit(self.alloc);
+            self.input_runtime.deinit(self.alloc);
+            self.terminal_input_runtime.deinit(self.alloc);
+            self.shell.deinit(self.alloc);
+            self.skills.deinit(self.alloc);
+            self.model_cache.deinit();
+            self.auth.deinit(self.alloc);
+            self.selected_model.deinit(self.alloc);
+        }
+
+        pub fn soundMaxEnabled(_: *const @This()) bool {
+            return true;
+        }
+
+        pub fn playSlashMenuSound(self: *@This()) void {
+            self.sound_count += 1;
+        }
+
+        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+            return self.screen_owner orelse &self.main_agent;
+        }
+
+        pub fn handleCommand(self: *@This(), _: []const u8) !void {
+            self.command_count += 1;
+            const child = self.screen_owner.?;
+            child.deinit(self.alloc);
+            self.child_alloc.destroy(child);
+            if (self.reuse_aba) {
+                const rep = try self.child_alloc.create(FakeAgent);
+                rep.* = .{ .screen_id = self.next_screen_id };
+                self.next_screen_id += 1;
+                self.replacement = rep;
+                self.screen_owner = rep;
+            } else {
+                self.screen_owner = null;
+            }
+            self.input_runtime.inputResetState().clearCurrent(self.alloc);
+            try self.input_runtime.edit_state.input.appendSlice(self.alloc, "/model");
+            self.input_runtime.edit_state.cursor = self.input_runtime.edit_state.input.items.len;
+        }
+
+        pub fn transitionFullTranscriptProjection(_: *@This(), _: anytype) !bool {
+            return false;
+        }
+
+        pub fn appendReplaceableTranscriptLineClassified(_: *@This(), _: []const u8, _: anytype) !u32 {
+            return 1;
+        }
+
+        pub fn appendQuestionAnswers(_: *@This(), _: anytype) !u32 {
+            return 1;
+        }
+
+        pub fn stopStream(_: *@This(), _: anytype) void {}
+
+        pub fn clearPendingImages(self: *@This(), target: *FakeAgent) void {
+            self.input_runtime.entities.image_tokens.clearRetainingCapacity();
+            for (target.pending_images.items) |image| types.freeImageAttachment(self.alloc, image);
+            target.pending_images.clearRetainingCapacity();
+        }
+
+        pub fn writeDomainNotice(_: *@This(), _: types.SemanticNotice, _: bool) !void {}
+
+        pub fn enqueuePrompt(_: *@This(), _: []const u8) !bool {
+            return true;
+        }
+
+        pub fn captureImageAttachment(_: *@This(), _: anytype, _: *types.ImageAttachment) !void {
+            return error.MissingImageSnapshot;
+        }
+
+        pub fn slashRegistry(_: *const @This()) command_specs.SlashRegistry {
+            return registry;
+        }
+
+        pub fn isModelCacheLoading(_: *const @This()) bool {
+            return false;
+        }
+
+        pub fn isModelCacheFailed(_: *const @This()) bool {
+            return false;
+        }
+
+        pub fn isFileIndexLoading(_: *const @This()) bool {
+            return false;
+        }
+
+        pub fn isFileIndexFailed(_: *const @This()) bool {
+            return false;
+        }
+
+        pub fn catalogModelCompletion(_: *const @This(), _: []const u8) ?[]const u8 {
+            return null;
+        }
+
+        pub fn requestResumeHandoffForUpgrade(_: *@This(), _: anytype) void {}
+
+        fn loadMoreSessionPicker(_: *@This(), _: anytype) !bool {
+            return false;
+        }
+
+        fn resumeSelectedSession(_: *@This(), _: anytype) !bool {
+            return false;
+        }
+
+        fn prepareLiveSessionResume(_: *@This()) !void {}
+
+        fn finishLiveSessionResume(_: *@This()) !void {}
+
+        pub fn prepareResumeHandoffForUpgrade(_: *@This(), _: anytype) !void {}
+
+        pub fn requestUpgradeRelaunch(_: *@This(), _: []const u8) !void {}
+
+        pub fn applyReadyUpgradeShortcut(_: *@This(), _: anytype) !void {}
+
+        pub fn fileCompletions(_: *@This(), _: []const u8, _: []file_index.SearchResult, _: []file_index.MatchSpan, _: []u8) file_index.SearchError!usize {
+            return 0;
+        }
+
+        pub fn prepareDirectoryCompletion(_: *@This()) void {}
+
+        pub fn refreshFileIndex(_: *@This()) void {}
+
+        pub fn reconcileDirectoryCompletion(_: *@This(), _: bool) void {}
+
+        pub fn fileCompletionsDependOnIndex(_: *const @This(), _: []const u8) bool {
+            return false;
+        }
+
+        pub fn isCurrentFileCompletion(_: *@This(), _: bool, _: []const u8, _: file_index.CandidateKind) bool {
+            return true;
+        }
+
+        pub fn refreshUsageMenu(_: *@This(), _: usage.Period) !void {}
+
+        pub fn reloadUsageMenu(_: *@This(), _: usage.Period) !void {}
+
+        fn writeTranscriptClassified(_: *@This(), _: []const u8, _: bool, _: transcript_runtime.RawEntryClass) !void {}
+
+        pub fn answerWaitCard(_: *@This(), _: wait_card.Choice) !bool {
+            return false;
+        }
+
+        pub fn terminalInputWaiting(_: *@This()) bool {
+            return false;
+        }
+
+        pub fn admitPendingApprovalResize(_: *@This()) bool {
+            return false;
+        }
+
+        pub fn claimApprovalAffirmative(_: *@This()) bool {
+            return true;
+        }
+
+        pub fn releaseApprovalAffirmative(_: *@This()) void {}
+
+        pub fn modelCompletions(_: *@This(), _: []const u8, _: *[32][]const u8) usize {
+            return 0;
+        }
+
+        pub fn peekNextImageId(self: *const @This(), _: anytype) usize {
+            return self.next_image_id_counter;
+        }
+
+        pub fn nextImageId(self: *@This(), _: anytype) usize {
+            return image_attachments.allocateImageId(&self.next_image_id_counter);
+        }
+
+        pub fn flushBeforeBlockingExternalWork(_: *@This()) !void {}
+
+        pub fn urlOpener(_: *const @This()) host.UrlOpener {
+            return .{ .open_fn = routingOpenUrl };
+        }
+
+        pub fn cancelPromptRetryAfterAuth(_: *@This(), _: anytype) void {}
+
+        fn selectCredentialSource(_: *@This(), _: types.CredentialSource) !bool {
+            return true;
+        }
+
+        fn applyAuthPickerChoice(_: *@This(), _: anytype, _: auth_runtime.Choice) !void {}
+
+        fn suspendToJobControl(_: *@This()) !void {}
+
+        pub fn resolvedModelCapabilities(_: *const @This(), _: []const u8) model_capabilities.Capabilities {
+            return .{};
+        }
+
+        pub fn persistRuntimePreferences(_: *@This(), _: anytype, _: app_session_runtime.SessionPreferencePatch) app_session_runtime.PreferenceCommitResult {
+            return .{};
+        }
+
+        pub fn persistPermissionModePreference(_: *@This(), _: types.PermissionMode) !void {}
+
+        pub fn workspaceAccess(_: *@This()) *app_workspace_runtime.Access {
+            unreachable;
+        }
+    };
+
+    // Closing a streaming child onto a `/model` survivor (streaming or idle, or ABA-reused)
+    // must not inspect the freed child or play the slash-menu cue. Run plain `/close` with
+    // the inline picker dismissed first so `submitSlashCommand`'s defer does not mask this
+    // sibling defer, then image-prefixed `[Image #1] /close`.
+    const Case = struct { with_image: bool, survivor_streaming: bool, reuse_aba: bool };
+    for ([_]Case{
+        .{ .with_image = false, .survivor_streaming = true, .reuse_aba = false },
+        .{ .with_image = false, .survivor_streaming = false, .reuse_aba = false },
+        .{ .with_image = false, .survivor_streaming = false, .reuse_aba = true },
+        .{ .with_image = true, .survivor_streaming = true, .reuse_aba = false },
+        .{ .with_image = true, .survivor_streaming = false, .reuse_aba = true },
+    }) |case| {
+        var slot = try Slot.init(alloc);
+        defer slot.deinit();
+        var app: CueFakeApp = .{
+            .alloc = alloc,
+            .child_alloc = slot.allocator(),
+            .model_cache = model_cache_runtime.Runtime.init(alloc, "/v1/models"),
+            .reuse_aba = case.reuse_aba,
+        };
+        defer app.deinit();
+        app.main_agent.stream.active = case.survivor_streaming;
+
+        const child = try slot.allocator().create(FakeAgent);
+        child.* = .{ .screen_id = app.next_screen_id };
+        app.next_screen_id += 1;
+        child.stream.active = true;
+        const old_addr = @intFromPtr(child);
+        app.screen_owner = child;
+        if (case.with_image) {
+            const path = try alloc.dupe(u8, "/tmp/c.png");
+            errdefer alloc.free(path);
+            const media_type = try alloc.dupe(u8, "image/png");
+            errdefer alloc.free(media_type);
+            try child.pending_images.append(alloc, .{ .id = 1, .path = path, .media_type = media_type });
+            try app.input_runtime.edit_state.input.appendSlice(alloc, "[Image #1] /close");
+            try app.input_runtime.entities.image_tokens.append(alloc, .{
+                .id = 1,
+                .span = .{ .raw_start = 0, .raw_end = "[Image #1]".len },
+            });
+            app.input_runtime.edit_state.cursor = app.input_runtime.edit_state.input.items.len;
+        } else {
+            try app.input_runtime.edit_state.input.appendSlice(alloc, "/close");
+            app.input_runtime.edit_state.cursor = app.input_runtime.edit_state.input.items.len;
+            app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .slash);
+        }
+
+        _ = try Runtime(CueFakeApp).handleTerminalInputIngressWithLimits(
+            &app,
+            .{ .event = .{ .raw = .{ .byte = '\r' } } },
+            .{},
+            100,
+        );
+        try std.testing.expectEqual(@as(usize, 1), app.command_count);
+        if (case.reuse_aba) {
+            try std.testing.expectEqual(old_addr, @intFromPtr(app.replacement.?));
+            try std.testing.expectEqual(@as(u64, 2), app.replacement.?.screen_id);
+        }
+        try std.testing.expectEqual(@as(usize, 0), app.sound_count);
+    }
+
+    // Control: typing '/' on the same active screen opens the slash menu and fires the cue.
+    {
+        var slot = try Slot.init(alloc);
+        defer slot.deinit();
+        var app: CueFakeApp = .{
+            .alloc = alloc,
+            .child_alloc = slot.allocator(),
+            .model_cache = model_cache_runtime.Runtime.init(alloc, "/v1/models"),
+        };
+        defer app.deinit();
+        _ = try Runtime(CueFakeApp).handleTerminalInputIngressWithLimits(
+            &app,
+            .{ .event = .{ .raw = .{ .byte = '/' } } },
+            .{},
+            100,
+        );
+        try std.testing.expectEqual(@as(usize, 1), app.sound_count);
     }
 }

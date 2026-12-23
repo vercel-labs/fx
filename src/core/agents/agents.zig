@@ -114,6 +114,25 @@ pub fn screenAgentOf(app: anytype) @TypeOf(&app.main_agent) {
     return app.screen_owner orelse &app.main_agent;
 }
 
+/// Identifies the agent shown on screen without holding a pointer across a switch or close.
+pub const ScreenToken = enum(u64) { _ };
+
+fn screenTokenFor(comptime App: type, agent: anytype) ScreenToken {
+    if (comptime hasAgentField(App, "screen_id") and @hasField(App, "next_screen_id")) {
+        return @fromBackingInt(agent.screen_id);
+    }
+    return @fromBackingInt(@as(u64, @intFromPtr(agent)));
+}
+
+pub fn screenTokenOf(app: anytype) ScreenToken {
+    return screenTokenFor(@TypeOf(app.*), screenAgentOf(app));
+}
+
+pub fn screenAgentIfSame(app: anytype, token: ScreenToken) ?@TypeOf(&app.main_agent) {
+    const current = screenAgentOf(app);
+    return if (screenTokenFor(@TypeOf(app.*), current) == token) current else null;
+}
+
 test {
     _ = @import("agent.zig");
     _ = @import("child_run.zig");
@@ -154,4 +173,74 @@ test "an agent's totals are stored, loaded, and added to saturating" {
     storeTotal(&total, std.math.maxInt(u64) - 1);
     addTotal(&total, 5);
     try std.testing.expectEqual(std.math.maxInt(u64), loadTotal(&total));
+}
+
+test "ScreenToken matches same screen, rejects ABA reuse, and falls back without next_screen_id" {
+    const alloc = std.testing.allocator;
+
+    // 1. Host with screen_id and next_screen_id: match, switch, and same-address ABA 1 -> 2.
+    {
+        const FakeAgent = struct { screen_id: u64 = 0 };
+        const FakeApp = struct {
+            main_agent: FakeAgent = .{},
+            screen_owner: ?*FakeAgent = null,
+            next_screen_id: u64 = 1,
+        };
+        var app: FakeApp = .{};
+        const main_token = screenTokenOf(&app);
+        try std.testing.expectEqual(@as(?*FakeAgent, &app.main_agent), screenAgentIfSame(&app, main_token));
+
+        const slot = try alloc.create(FakeAgent);
+        defer alloc.destroy(slot);
+        slot.* = .{ .screen_id = app.next_screen_id };
+        app.next_screen_id += 1;
+        app.screen_owner = slot;
+        try std.testing.expectEqual(@as(?*FakeAgent, null), screenAgentIfSame(&app, main_token));
+
+        const first_child_token = screenTokenOf(&app);
+        try std.testing.expectEqual(@as(?*FakeAgent, slot), screenAgentIfSame(&app, first_child_token));
+
+        // Simulate same-address ABA reuse: new agent occupies the same slot with screen_id 2.
+        slot.* = .{ .screen_id = app.next_screen_id };
+        app.next_screen_id += 1;
+        try std.testing.expectEqual(@as(?*FakeAgent, null), screenAgentIfSame(&app, first_child_token));
+        try std.testing.expectEqual(@as(?*FakeAgent, slot), screenAgentIfSame(&app, screenTokenOf(&app)));
+    }
+
+    // 2. Host with screen_id = 0 on both agents but no next_screen_id falls back to address (no 0 == 0 collision).
+    {
+        const FakeAgent = struct { screen_id: u64 = 0 };
+        const FakeApp = struct {
+            main_agent: FakeAgent = .{},
+            screen_owner: ?*FakeAgent = null,
+        };
+        var app: FakeApp = .{};
+        var other: FakeAgent = .{ .screen_id = 0 };
+        const main_token = screenTokenOf(&app);
+        try std.testing.expectEqual(@as(u64, @intFromPtr(&app.main_agent)), @backingInt(main_token));
+        try std.testing.expectEqual(@as(?*FakeAgent, &app.main_agent), screenAgentIfSame(&app, main_token));
+
+        app.screen_owner = &other;
+        try std.testing.expectEqual(@as(?*FakeAgent, null), screenAgentIfSame(&app, main_token));
+        try std.testing.expectEqual(@as(?*FakeAgent, &other), screenAgentIfSame(&app, screenTokenOf(&app)));
+    }
+
+    // 3. Minimal fake without screen_id or screen_owner falls back to agent() address.
+    {
+        const FakeAgent = struct { id: u8 = 1 };
+        const FakeApp = struct {
+            main_agent: FakeAgent = .{},
+            other: FakeAgent = .{ .id = 2 },
+            use_other: bool = false,
+
+            fn agent(self: *@This()) *FakeAgent {
+                return if (self.use_other) &self.other else &self.main_agent;
+            }
+        };
+        var app: FakeApp = .{};
+        const token = screenTokenOf(&app);
+        try std.testing.expectEqual(@as(?*FakeAgent, &app.main_agent), screenAgentIfSame(&app, token));
+        app.use_other = true;
+        try std.testing.expectEqual(@as(?*FakeAgent, null), screenAgentIfSame(&app, token));
+    }
 }
