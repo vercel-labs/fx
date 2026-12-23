@@ -10446,6 +10446,7 @@ test "orphan CSI and orphan control string discards latch dropped-input guard so
     const DiscardCase = enum {
         orphan_csi_digit_then_enter,
         orphan_csi_digit_then_da1_then_enter,
+        cpr_fence_digit_then_da1_then_enter,
         orphan_csi_final_n_then_enter,
         orphan_osc_digit_bel_then_enter,
     };
@@ -10454,6 +10455,7 @@ test "orphan CSI and orphan control string discards latch dropped-input guard so
         for ([_]DiscardCase{
             .orphan_csi_digit_then_enter,
             .orphan_csi_digit_then_da1_then_enter,
+            .cpr_fence_digit_then_da1_then_enter,
             .orphan_csi_final_n_then_enter,
             .orphan_osc_digit_bel_then_enter,
         }) |case| {
@@ -10540,6 +10542,26 @@ test "orphan CSI and orphan control string discards latch dropped-input guard so
                     try std.testing.expect(!app.terminal_input_runtime.terminal_action_decoder.orphan_csi.active);
                     try std.testing.expect(app.terminal_input_runtime.orphanDiscardHintActive());
                 },
+                .cpr_fence_digit_then_da1_then_enter => {
+                    // Decision surface opens with CPR fence pending -> user types
+                    // Deny digit '3' (dropped by CPR fence) -> DA1 reply completes
+                    // and clears the CPR fence -> user presses Enter: the sticky
+                    // dropped-input guard MUST survive DA1 completion so Enter
+                    // cannot submit the unchanged default Allow Once selection.
+                    app.terminal_input_runtime.terminal_theme_monitor.beginCprOnlyDecisionFenceWithProbes(1);
+                    try std.testing.expect(app.terminal_input_runtime.terminal_theme_monitor.cprFencePending());
+                    try app.handleThemeMonitorByte('3');
+                    try std.testing.expect(app.terminal_input_runtime.orphanDiscardHintActive());
+                    // Both launch DA1 (#1) and decision CPR fence DA1 (#2) complete.
+                    for ("\x1b[?62;22c\x1b[?62;22c") |byte| try app.handleThemeMonitorByte(byte);
+                    try std.testing.expect(!app.terminal_input_runtime.terminal_theme_monitor.cprFencePending());
+                    try std.testing.expect(!app.terminal_input_runtime.cpr_fence_hint_active);
+                    try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+                    try std.testing.expect(app.terminal_input_runtime.orphanDiscardHintActive());
+                    // Following Enter MUST be blocked until trusted arrow navigation.
+                    try app.handleThemeMonitorByte('\r');
+                    try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+                },
                 .orphan_csi_final_n_then_enter => {
                     // Aborted CSI -> orphan_csi -> user types 'n' (CSI final
                     // byte, which also exits orphan_csi) -> then presses Enter.
@@ -10581,6 +10603,199 @@ test "orphan CSI and orphan control string discards latch dropped-input guard so
                 },
             }
         }
+    }
+}
+
+test "held incomplete CSI completed by non-reply letter latches sticky guard while whole unknown replies never latch" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var written_file = try tmp.dir.createFile(io, "written", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    const idle_stdin = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (idle_stdin) |fd| {
+        _ = std.c.close(fd);
+    };
+
+    const Surface = enum { command_approval, file_approval, question };
+    const held_prefixes = [_][]const u8{ "\x1b[?", "\x1b[?1;2", "\x1b[1", "\x1b[21" };
+
+    // 1. Held incomplete CSI across a read boundary completed by user 'n' + Enter
+    //    (with and without DA1 in between) must latch sticky `decision_dropped_input_guard`
+    //    and never approve default Allow Once or submit a question answer.
+    for ([_]Surface{ .command_approval, .file_approval, .question }) |surface| {
+        for (held_prefixes) |prefix| {
+            for ([_]bool{ false, true }) |with_da1| {
+                errdefer std.debug.print(
+                    "held csi fail surface={} prefix={s} with_da1={}\n",
+                    .{ surface, prefix, with_da1 },
+                );
+                var trace_log = try ExitDropTrace.start(alloc, "input,permission,theme");
+                defer trace_log.deinit(alloc);
+
+                var app = nativeClearProbeExitTestApp(alloc, written_file);
+                defer app.deinit();
+                app.terminal.stdin_fd = idle_stdin[0];
+                app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+                try app.shell.initBacking(alloc);
+                try app.shell.enableShadowVt(alloc);
+                app.shell.has_committed_frame = true;
+                app.shell.footer_viewport.has_frame = true;
+                app.shell.footer_viewport.cursor = .{ .row = 12, .col = 3 };
+                app.terminal_input_runtime.terminal_theme_monitor.start();
+                app.terminal_input_runtime.terminal_theme_monitor.noteDa1Sent();
+
+                switch (surface) {
+                    .command_approval => {
+                        try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{
+                            .label = "shell.run echo hi",
+                        }));
+                    },
+                    .file_approval => {
+                        try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{
+                            .label = "edit src/main.zig",
+                            .file = .{
+                                .kind = .edit,
+                                .intent = .mutation,
+                                .preview = .{
+                                    .path = "note.txt",
+                                    .lines = &.{.{ .op = .addition, .new_line = 1, .text = "after" }},
+                                    .additions = 1,
+                                    .deletions = 0,
+                                    .truncated = false,
+                                },
+                                .scope = .workspace_files,
+                            },
+                        }));
+                    },
+                    .question => {
+                        const options = [_]types.QuestionOption{
+                            .{ .label = "Yes", .description = "" },
+                            .{ .label = "No", .description = "" },
+                        };
+                        const entries = [_]types.QuestionBatchEntry{
+                            .{ .question = "Proceed?", .options = &options },
+                        };
+                        try app.main_agent.question_prompt.syncFrom(alloc, &entries);
+                    },
+                }
+                app.shell.render_requests.request(.modal);
+                try flushFrameForTest(&app);
+
+                // Read 1: incomplete CSI prefix held across delivery end.
+                for (prefix) |byte| try app.handleTerminalInputByte(byte);
+                try App.loopSettleInputDeliveryEpoch(&app);
+
+                // Read 2: user types 'n' (completing CSI into unrecognized .ignore).
+                try app.handleTerminalInputByte('n');
+                try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+                try std.testing.expect(app.terminal_input_runtime.orphanDiscardHintActive());
+
+                if (with_da1) {
+                    for ("\x1b[?62;22c") |byte| try app.handleThemeMonitorByte(byte);
+                    try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+                }
+
+                // Enter must be blocked by the sticky guard.
+                try app.handleTerminalInputByte('\r');
+                const trace = try trace_log.read(alloc);
+                defer alloc.free(trace);
+                try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "approval response submitted"));
+                try std.testing.expect(std.mem.find(u8, trace, "reason=dropped_input_before_enter") != null);
+                switch (surface) {
+                    .command_approval, .file_approval => try std.testing.expect(app.main_agent.approval_prompt.isActive()),
+                    .question => try std.testing.expect(app.main_agent.question_prompt.isActive()),
+                }
+
+                // Trusted arrow clears the sticky guard cleanly.
+                for ("\x1b[B") |byte| try app.handleTerminalInputByte(byte);
+                try std.testing.expect(!app.terminal_input_runtime.decision_dropped_input_guard);
+                try std.testing.expect(!app.terminal_input_runtime.orphanDiscardHintActive());
+            }
+        }
+    }
+
+    // 2. No false positives: complete unknown replies arriving whole in one read
+    //    (DECRPM, DA2, kitty query, focus, DSR, CPR) and split recognized replies
+    //    (DECRPM `$y`, DA2 `c`) must NEVER latch the guard or hint.
+    for ([_]Surface{ .command_approval, .file_approval, .question }) |surface| {
+        var app = nativeClearProbeExitTestApp(alloc, written_file);
+        defer app.deinit();
+        app.terminal.stdin_fd = idle_stdin[0];
+        app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+        try app.shell.initBacking(alloc);
+        try app.shell.enableShadowVt(alloc);
+        app.shell.has_committed_frame = true;
+        app.shell.footer_viewport.has_frame = true;
+        app.shell.footer_viewport.cursor = .{ .row = 12, .col = 3 };
+
+        switch (surface) {
+            .command_approval => try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{ .label = "shell.run echo hi" })),
+            .file_approval => try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{
+                .label = "edit src/main.zig",
+                .file = .{
+                    .kind = .edit,
+                    .intent = .mutation,
+                    .preview = .{
+                        .path = "note.txt",
+                        .lines = &.{.{ .op = .addition, .new_line = 1, .text = "after" }},
+                        .additions = 1,
+                        .deletions = 0,
+                        .truncated = false,
+                    },
+                    .scope = .workspace_files,
+                },
+            })),
+            .question => {
+                const options = [_]types.QuestionOption{
+                    .{ .label = "Yes", .description = "" },
+                    .{ .label = "No", .description = "" },
+                };
+                const entries = [_]types.QuestionBatchEntry{
+                    .{ .question = "Proceed?", .options = &options },
+                };
+                try app.main_agent.question_prompt.syncFrom(alloc, &entries);
+            },
+        }
+        app.shell.render_requests.request(.modal);
+        try flushFrameForTest(&app);
+
+        const whole_replies = [_][]const u8{
+            "\x1b[?2026;2$y",
+            "\x1b[>0;10;1c",
+            "\x1b[?1u",
+            "\x1b[I",
+            "\x1b[O",
+            "\x1b[?99n",
+            "\x1b[12;1R",
+        };
+        for (whole_replies) |seq| {
+            for (seq) |byte| try app.handleTerminalInputByte(byte);
+            try App.loopSettleInputDeliveryEpoch(&app);
+            try std.testing.expect(!app.terminal_input_runtime.decision_dropped_input_guard);
+            try std.testing.expect(!app.terminal_input_runtime.orphanDiscardHintActive());
+        }
+
+        // Split recognized replies (`$y` DECRPM, `c` DA2) across read boundaries also never latch.
+        for ("\x1b[?5522;") |byte| try app.handleTerminalInputByte(byte);
+        try App.loopSettleInputDeliveryEpoch(&app);
+        for ("2$y") |byte| try app.handleTerminalInputByte(byte);
+        try App.loopSettleInputDeliveryEpoch(&app);
+        try std.testing.expect(!app.terminal_input_runtime.decision_dropped_input_guard);
+
+        for ("\x1b[>0;10;") |byte| try app.handleTerminalInputByte(byte);
+        try App.loopSettleInputDeliveryEpoch(&app);
+        for ("1c") |byte| try app.handleTerminalInputByte(byte);
+        try App.loopSettleInputDeliveryEpoch(&app);
+        try std.testing.expect(!app.terminal_input_runtime.decision_dropped_input_guard);
+        try std.testing.expect(!app.terminal_input_runtime.orphanDiscardHintActive());
     }
 }
 

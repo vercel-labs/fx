@@ -48,7 +48,7 @@ pub fn QuestionRuntime(comptime App: type) type {
                     .submit, .select_ordinal => true,
                     else => false,
                 };
-                if (blocks_answer and app.terminal_input_runtime.orphanDiscardHintActive()) {
+                if (blocks_answer and app.terminal_input_runtime.decisionAffirmativeInputBlocked()) {
                     debug_trace.logf("input", "question_answer_blocked reason=dropped_input_before_enter", .{});
                     try rerenderQuestionBlock(app);
                     return .consumed;

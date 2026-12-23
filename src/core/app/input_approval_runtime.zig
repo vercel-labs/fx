@@ -75,7 +75,7 @@ pub fn ApprovalRuntime(comptime App: type) type {
                     // DA1 fence clear resets the hint.
                     if (comptime @hasField(App, "terminal_input_runtime")) {
                         if (decision != .deny and
-                            app.terminal_input_runtime.orphanDiscardHintActive())
+                            app.terminal_input_runtime.decisionAffirmativeInputBlocked())
                         {
                             agent.approval_prompt.decision.choice_index = shown_choice;
                             const request_id = if (agent.approval_prompt.request) |request| request.id else 0;

@@ -57,6 +57,15 @@ pub const Decoder = struct {
     /// transitions into timing-independent `orphan_csi` so following CPR tail
     /// bytes (`21;1R`) cannot act as trusted keys.
     aborted_csi_pending: bool = false,
+    /// True once an incomplete CSI sequence has remained pending across a read
+    /// delivery boundary or >= 30 ms quiet gap (`RULES.md` R3.8, R4.1). If it
+    /// later completes on a decision/auth surface into an unrecognized `.ignore`
+    /// sequence (such as user `'n'` completing a stalled `ESC[?`), the decoder
+    /// marks the discard so the sticky `decision_dropped_input_guard` latches.
+    csi_held_across_gap: bool = false,
+    /// Previous byte fed into the currently pending CSI sequence, used to
+    /// distinguish DECRPM (`$y`) from a non-reply `'y'` completing a held CSI.
+    csi_prev_byte: u8 = 0,
     late_marker: LateMarker = .{},
     alt_string_replay: AltStringReplay = .{},
     /// A legacy mouse report whose column or row byte was an Esc, which the
@@ -192,6 +201,14 @@ pub const Decoder = struct {
 
     pub fn reset(self: *Decoder) void {
         self.* = .{};
+    }
+
+    /// Marks any incomplete CSI still open at the end of a terminal read
+    /// delivery as held across a read boundary (`RULES.md` R3.8, R4.1).
+    pub fn noteDeliveryEnd(self: *Decoder) void {
+        if (escape_parser.isCsiStage(self.stage)) {
+            self.csi_held_across_gap = true;
+        }
     }
 
     /// Clears decision/auth no-idle-timeout protection once the surface closes,
@@ -523,6 +540,10 @@ pub const Decoder = struct {
                     self.alt_string_replay.len += 1;
                 }
             }
+            const prev_csi_byte = self.csi_prev_byte;
+            if (escape_parser.isCsiStage(self.stage) and context.now_ms - self.started_ms >= 30) {
+                self.csi_held_across_gap = true;
+            }
             var report_chord: ?shortcut_rules.Chord = null;
             const action = escape_parser.consumeKeyReport(
                 &self.stage,
@@ -574,6 +595,8 @@ pub const Decoder = struct {
                 self.cancel_pending = context.cancel_pending;
                 self.pending_untrusted = untrusted;
                 self.second_escape_untrusted = false;
+                self.csi_held_across_gap = false;
+                self.csi_prev_byte = 0;
                 if (context.decision_surface_focused and escape_parser.isIncompleteCsiStage(prior_stage)) {
                     self.aborted_csi_pending = true;
                 }
@@ -586,6 +609,7 @@ pub const Decoder = struct {
                 self.started_ms = context.now_ms;
                 self.pending_untrusted = seq_untrusted;
                 self.second_escape_untrusted = false;
+                self.csi_prev_byte = byte;
             }
 
             if (prior_stage == 1 and
@@ -605,12 +629,29 @@ pub const Decoder = struct {
             if (action) |resolved| {
                 const was_cancel_pending = self.takeCancelPending();
                 const was_aborted_csi = self.aborted_csi_pending;
+                const was_held_csi_gap = self.csi_held_across_gap;
                 if (self.stage == 0) self.finishEscape();
                 if (was_aborted_csi and self.stage == 0 and context.decision_surface_focused and resolved == .ignore) {
                     self.orphan_csi = .{ .active = true, .paste_next = null };
                     debug_trace.logf("input", "orphan csi entered aborted_csi=true", .{});
                 }
-                appendAction(&ingress, resolved, was_cancel_pending, if (seq_untrusted) null else chord, seq_untrusted);
+                const held_csi_non_reply = was_held_csi_gap and
+                    self.stage == 0 and
+                    context.decision_surface_focused and
+                    resolved == .ignore and
+                    escape_parser.isCsiStage(prior_stage) and
+                    !isRecognizedTerminalCsiReplyFinal(byte, prev_csi_byte);
+                if (held_csi_non_reply) {
+                    debug_trace.logf("input", "held csi completed by non-reply byte", .{});
+                    ingress.discarded = .all;
+                }
+                appendAction(
+                    &ingress,
+                    resolved,
+                    was_cancel_pending,
+                    if (seq_untrusted) null else chord,
+                    seq_untrusted or held_csi_non_reply,
+                );
                 return ingress;
             }
 
@@ -618,12 +659,21 @@ pub const Decoder = struct {
                 if (self.stage == 0) {
                     _ = self.takeCancelPending();
                     const was_aborted_csi = self.aborted_csi_pending;
+                    const was_held_csi_gap = self.csi_held_across_gap;
                     self.finishEscape();
                     if (was_aborted_csi and context.decision_surface_focused) {
                         self.orphan_csi = .{ .active = true, .paste_next = null };
                         debug_trace.logf("input", "orphan csi entered aborted_csi=true", .{});
                     }
-                    appendAction(&ingress, .ignore, false, null, seq_untrusted);
+                    const held_csi_non_reply = was_held_csi_gap and
+                        context.decision_surface_focused and
+                        escape_parser.isCsiStage(prior_stage) and
+                        !isRecognizedTerminalCsiReplyFinal(byte, prev_csi_byte);
+                    if (held_csi_non_reply) {
+                        debug_trace.logf("input", "held csi completed by non-reply byte", .{});
+                        ingress.discarded = .all;
+                    }
+                    appendAction(&ingress, .ignore, false, null, seq_untrusted or held_csi_non_reply);
                 }
                 return ingress;
             }
@@ -1340,6 +1390,8 @@ pub const Decoder = struct {
         self.control_string_escape_untrusted = false;
         self.paste_marker_no_idle_timeout = false;
         self.aborted_csi_pending = false;
+        self.csi_held_across_gap = false;
+        self.csi_prev_byte = 0;
     }
 
     fn takeCancelPending(self: *Decoder) bool {
@@ -1349,6 +1401,14 @@ pub const Decoder = struct {
         return pending;
     }
 };
+
+fn isRecognizedTerminalCsiReplyFinal(byte: u8, prev_byte: u8) bool {
+    return switch (byte) {
+        'R', 'c', 'u', 't', 'm', 'M', 'I', 'O' => true,
+        'y' => prev_byte == '$',
+        else => false,
+    };
+}
 
 fn appendRaw(
     ingress: *input_action.TerminalInputIngress,

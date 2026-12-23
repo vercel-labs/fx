@@ -991,6 +991,17 @@ pub const Runtime = struct {
             self.decision_dropped_input_guard;
     }
 
+    /// Sticky affirmative-submission gate for decision surfaces (`RULES.md`
+    /// R4.1). Intentionally excludes the DA1-clearable `cpr_fence_hint_active`:
+    /// any dropped byte on a decision surface (CPR fence, orphan CSI, abrupt
+    /// orphan control string, bare C1, or replay give-back) latches
+    /// `decision_dropped_input_guard`, which clears ONLY on explicit trusted
+    /// arrow navigation or decision-surface closure.
+    pub fn decisionAffirmativeInputBlocked(self: *const Runtime) bool {
+        return self.terminal_action_decoder.orphanDiscardHintActive() or
+            self.decision_dropped_input_guard;
+    }
+
     pub fn flushPendingControlString(
         self: *Runtime,
         now_ms: i64,
@@ -1039,6 +1050,7 @@ pub const Runtime = struct {
     /// end in it any more (`owed_replies.zig`).
     pub fn noteDeliverySettled(self: *Runtime) void {
         if (self.terminal_launch_cursor.heldBytes().len == 0) self.terminal_launch_cursor.owed.end();
+        self.terminal_action_decoder.noteDeliveryEnd();
     }
 
     pub fn takeDeferredThemeMonitorByte(self: *Runtime) ?u8 {
