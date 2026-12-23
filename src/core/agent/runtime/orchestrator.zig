@@ -14726,7 +14726,7 @@ fn processQueuedPromptLoop(
                         .gateway_team = job.gateway_team,
                         .session_id = lifecycle.scope.session_id,
                         .agent_trace = lifecycle.agentTrace(),
-                        .starts_user_turn = step == 0 and config.origin == .root and job.author == .user,
+                        .starts_user_turn = step == 0 and config.origin == .root and job.author != .peer,
                         .retry_count = config.gateway_retry_count,
                         .provider_options = request_data.provider_options,
                         .max_output_tokens = request_data.max_output_tokens,
@@ -15112,7 +15112,7 @@ fn processQueuedPromptLoop(
             gateway_delivery.gate = .{ .context = &provider_admission, .may_send_fn = ProviderAdmission.mayDeliver, .withdraw_fn = ProviderAdmission.withdraw, .confirm_fn = ProviderAdmission.confirm };
             var model_request = agent_stream_provider.ModelRequest{
                 .observer = deps.observer,
-                .starts_user_turn = step == 0 and config.origin == .root and job.author == .user,
+                .starts_user_turn = step == 0 and config.origin == .root and job.author != .peer,
                 .credential = if (job.credential_source == .host_managed)
                     .host_managed
                 else
