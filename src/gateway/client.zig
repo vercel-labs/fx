@@ -10,6 +10,8 @@ const oauth_transport = @import("../core/auth/oauth_transport.zig");
 const agent_stream_provider = @import("../core/agent/stream_provider.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const local_address = @import("../core/shared/local_address.zig");
+const network_watch = @import("../core/network_watch/network_watch.zig");
+const os_errors = @import("../core/shared/os_errors.zig");
 const http_pool = @import("../core/shared/http_pool.zig");
 const http_response = @import("../core/shared/http_response.zig");
 const http_decompress = @import("../core/shared/http_decompress.zig");
@@ -32,6 +34,7 @@ const json_depth = @import("../core/shared/json_depth.zig");
 const host_stream_provider = @import("host_stream_provider.zig");
 const chat_completions_protocol = @import("chat_completions_protocol.zig");
 const open_job = @import("../core/shared/open_job.zig");
+const net_steps = @import("../core/net_steps/net_steps.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
 const durable_model = @import("../core/shared/durable_model.zig");
 const served_model = @import("../core/config/served_model.zig");
@@ -102,7 +105,20 @@ fn isConnectivityFailure(err: anyerror) bool {
         err == error.ConnectionSetupTimedOut or
         err == error.HostUnreachable or
         err == error.NetworkUnreachable or
-        err == error.NetworkDown;
+        err == error.NetworkDown or
+        err == error.Timeout or
+        err == error.OpenJobLimitReached;
+}
+
+pub fn isDnsLookupError(err: anyerror) bool {
+    return err == error.UnknownHostName or
+        err == error.NameServerFailure or
+        err == error.NoAddressReturned or
+        err == error.DetectingNetworkConfigurationFailed;
+}
+
+fn bootMilliTimestamp(zio: std.Io) i64 {
+    return @intCast(@divFloor(std.Io.Clock.Timestamp.now(zio, .boot).raw.nanoseconds, std.time.ns_per_ms));
 }
 
 fn isRetryableAgentNetworkError(err: anyerror) bool {
@@ -122,6 +138,7 @@ fn isRetryableAgentNetworkError(err: anyerror) bool {
         err == error.NetworkUnreachable or
         err == error.NetworkDown or
         err == error.Timeout or
+        err == error.OpenJobLimitReached or
         err == error.WouldBlock or
         err == error.WriteFailed or
         err == error.ReadFailed or
@@ -176,12 +193,8 @@ fn connectionReadError(conn: *const std.http.Client.Connection) ?anyerror {
     return conn.stream_reader.err;
 }
 
-/// Checks `SO_ERROR` for `ECONNRESET` after a write returned `EPIPE`
-/// (`error.SocketUnconnected`). On BSD/macOS, `send()` checks `SS_CANTSENDMORE`
-/// before consuming `so_error`, so a peer TCP RST that arrived before `send()`
-/// returns `EPIPE` while leaving `ECONNRESET` pending on the socket.
-fn pendingSocketResetError(fd: std.Io.net.Socket.Handle) ?anyerror {
-    if (builtin.target.os.tag == .windows) return null;
+fn readPendingSocketErrno(fd: std.Io.net.Socket.Handle) ?std.posix.E {
+    if (comptime builtin.target.os.tag != .macos and builtin.target.os.tag != .linux) return null;
     var value: c_int = 0;
     var length: std.posix.socklen_t = @sizeOf(c_int);
     if (std.posix.errno(std.posix.system.getsockopt(
@@ -193,7 +206,63 @@ fn pendingSocketResetError(fd: std.Io.net.Socket.Handle) ?anyerror {
     )) != .SUCCESS or value == 0) return null;
     const Backing = @typeInfo(std.posix.E).@"enum".tag_type;
     const backing = std.math.cast(Backing, value) orelse return null;
-    const sock_err: std.posix.E = @fromBackingInt(backing);
+    return std.enums.fromInt(std.posix.E, backing);
+}
+
+fn formatErrnoName(sock_err: std.posix.E, buf: *[24]u8) ?[]const u8 {
+    if (comptime builtin.target.os.tag != .macos and builtin.target.os.tag != .linux) return null;
+    const tag = std.enums.tagName(std.posix.E, sock_err) orelse return null;
+    if (1 + tag.len > buf.len) return null;
+    buf[0] = 'E';
+    @memcpy(buf[1..][0..tag.len], tag);
+    return buf[0 .. 1 + tag.len];
+}
+
+fn knownSocketErrnoName(err: anyerror) ?[]const u8 {
+    if (err == error.ConnectionResetByPeer) return "ECONNRESET";
+    if (err == error.ConnectionTimedOut) return "ETIMEDOUT";
+    if (err == error.AddressUnavailable or err == error.LocalAddressGone) return "EADDRNOTAVAIL";
+    if (err == error.ConnectionRefused) return "ECONNREFUSED";
+    if (err == error.HostUnreachable) return "EHOSTUNREACH";
+    if (err == error.NetworkUnreachable) return "ENETUNREACH";
+    if (err == error.NetworkDown) return "ENETDOWN";
+    return null;
+}
+
+fn recordSocketErrorEvidence(
+    evidence: ?*agent_stream_provider.AttemptEvidence,
+    req: *const std.http.Client.Request,
+    socket_error: ?anyerror,
+    reported: anyerror,
+) void {
+    const ev = evidence orelse return;
+    if (comptime builtin.target.os.tag == .macos or builtin.target.os.tag == .linux) {
+        if (req.connection) |conn| {
+            if (readPendingSocketErrno(conn.stream_writer.stream.socket.handle)) |sock_err| {
+                var buf: [24]u8 = undefined;
+                if (formatErrnoName(sock_err, &buf)) |name| {
+                    ev.setSoError(name);
+                    return;
+                }
+            }
+        }
+    }
+    if (socket_error) |detail| {
+        if (knownSocketErrnoName(detail)) |name| {
+            ev.setSoError(name);
+            return;
+        }
+    }
+    if (knownSocketErrnoName(reported)) |name| ev.setSoError(name);
+}
+
+/// Checks `SO_ERROR` for `ECONNRESET` after a write returned `EPIPE`
+/// (`error.SocketUnconnected`). On BSD/macOS, `send()` checks `SS_CANTSENDMORE`
+/// before consuming `so_error`, so a peer TCP RST that arrived before `send()`
+/// returns `EPIPE` while leaving `ECONNRESET` pending on the socket.
+fn pendingSocketResetError(fd: std.Io.net.Socket.Handle) ?anyerror {
+    if (comptime builtin.target.os.tag != .macos and builtin.target.os.tag != .linux) return null;
+    const sock_err = readPendingSocketErrno(fd) orelse return null;
     return switch (sock_err) {
         .CONNRESET => error.ConnectionResetByPeer,
         else => null,
@@ -491,7 +560,8 @@ test "native network failure evidence covers setup send read and resume failures
         .{ .err = error.HostUnreachable, .cause = .connectivity_lost },
         .{ .err = error.NetworkUnreachable, .cause = .connectivity_lost },
         .{ .err = error.NetworkDown, .cause = .connectivity_lost },
-        .{ .err = error.Timeout },
+        .{ .err = error.Timeout, .cause = .connectivity_lost },
+        .{ .err = error.OpenJobLimitReached, .cause = .connectivity_lost },
         .{ .err = error.WouldBlock },
         .{ .err = error.HttpConnectionClosing },
         .{ .err = error.WriteFailed },
@@ -599,7 +669,10 @@ const gateway_retry_base_delay_ns: u64 = 150 * std.time.ns_per_ms;
 /// Max time the post-stream body drain may take before the pooled connection
 /// is abandoned instead of reused. The response is already complete at this
 /// point; only connection reuse is at stake.
-const pool_drain_budget_ms: i64 = 2_000;
+pub const default_pool_drain_budget_ms: i64 = 2_000;
+/// Shorter post-stream drain budget for side calls (safety reviews, session
+/// titles) so a slow-closing response does not stall them.
+pub const side_call_pool_drain_budget_ms: i64 = 200;
 const gateway_connection_setup_timeout_ms: i64 = 30_000;
 const gateway_retry_after_max_ns: u64 = 5 * std.time.ns_per_s;
 const gateway_transfer_buffer_bytes: usize = 256 * 1024;
@@ -1058,7 +1131,11 @@ fn fetchGatewayJsonAtUrlCore(
         null;
     defer {
         cancel_watch_done.set(io_mod.getIo());
-        if (cancel_watcher) |*watcher| watcher.await(io_mod.getIo());
+        if (cancel_watcher) |*watcher| {
+            if (watcher.await(io_mod.getIo())) {
+                if (req.connection) |conn| conn.closing = true;
+            }
+        }
     }
     if (cancel_flag.load(.seq_cst)) return error.Cancelled;
 
@@ -1444,17 +1521,15 @@ pub fn sendRequestBody(req: *std.http.Client.Request, payload: []const u8, send_
     if (req.connection) |conn| try conn.flush();
 }
 
-/// Closes the origin's other idle connections, which the server may have
-/// closed the same way, so the next attempt dials a fresh one.
+/// Traces a stale-connection retry. Only the failed socket is marked closing
+/// (`markPooledConnectionClosing`); healthy sibling idle sockets remain pooled,
+/// and the retry opens fresh (`force_fresh`).
 fn prepareFreshConnectionRetry(
-    request: StreamRequest,
-    request_url: []const u8,
     trace_ctx: debug_trace.TraceContext,
     attempt: usize,
     evidence: StaleConnectionEvidence,
 ) void {
-    const closed = if (request.shared_pool) |pool| pool.closeIdleConnections(request_url) else 0;
-    traceReusedConnectionFailure("stale_connection_retry", trace_ctx, attempt, evidence, closed);
+    traceReusedConnectionFailure("stale_connection_retry", trace_ctx, attempt, evidence, 0);
 }
 
 fn errorNameOrNone(err: ?anyerror) []const u8 {
@@ -1603,6 +1678,8 @@ test "response head wait keeps the production timeout" {
 
 const ConnectionSetupEpoch = struct {
     deadline: std.Io.Clock.Timestamp,
+    /// Static `EAI_*` name captured on the open job thread when DNS fails.
+    last_dns_error: ?[]const u8 = null,
 
     fn init(timing: ConnectionSetupTiming) ConnectionSetupEpoch {
         const started = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
@@ -1652,13 +1729,39 @@ const ConnectedRequestWatch = struct {
     /// project's portable atomic wrapper (wide atomics do not exist there);
     /// millisecond precision is ample for second-scale stall thresholds.
     last_progress_ms: atomic_value.Value(i64) = .init(0),
+    /// Boot-clock timestamp (ms) of the latest request send or received bytes,
+    /// used to size macOS keepalive probes after a route or wake event.
+    last_activity_boot_ms: atomic_value.Value(i64) = .init(0),
+    stage_sink: ?agent_stream_provider.StageSink = null,
+    stage: std.atomic.Value(agent_stream_provider.TransportStage) = .init(.sending),
     timing: ResponseHeadTiming,
 
     fn init(timing: ResponseHeadTiming) ConnectedRequestWatch {
-        return .{ .timing = timing };
+        return .{
+            .timing = timing,
+            .last_activity_boot_ms = .init(bootMilliTimestamp(io_mod.getIo())),
+        };
+    }
+
+    pub fn activityBootMs(self: *const ConnectedRequestWatch) i64 {
+        return self.last_activity_boot_ms.load(.acquire);
+    }
+
+    fn noteActivityBoot(self: *ConnectedRequestWatch) void {
+        self.last_activity_boot_ms.store(bootMilliTimestamp(io_mod.getIo()), .release);
+    }
+
+    fn setStage(self: *ConnectedRequestWatch, next: agent_stream_provider.TransportStage) void {
+        self.stage.store(next, .release);
+        if (self.stage_sink) |sink| sink.emit(next);
+    }
+
+    fn emitStage(self: *const ConnectedRequestWatch) void {
+        if (self.stage_sink) |sink| sink.emit(self.stage.load(.acquire));
     }
 
     fn arm_response_head(self: *ConnectedRequestWatch) ?anyerror {
+        self.noteActivityBoot();
         self.response_head_deadline = std.Io.Clock.Timestamp.fromNow(
             io_mod.getIo(),
             .{
@@ -1741,8 +1844,10 @@ const ConnectedRequestWatch = struct {
     fn markStreamProgress(self: *ConnectedRequestWatch) void {
         // Both writer and reader use the monotonic awake clock; mixing in the
         // wall clock would make the elapsed subtraction permanently negative.
-        const now_ns = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake).raw.toNanoseconds();
+        const zio = io_mod.getIo();
+        const now_ns = std.Io.Clock.Timestamp.now(zio, .awake).raw.toNanoseconds();
         self.last_progress_ms.store(@intCast(@divFloor(now_ns, std.time.ns_per_ms)), .seq_cst);
+        self.last_activity_boot_ms.store(bootMilliTimestamp(zio), .release);
     }
 
     /// Positive-evidence stall: the head arrived, then the stream went silent
@@ -1834,10 +1939,32 @@ const RequestOpenOperation = struct {
     uri: std.Uri,
     options: std.http.Client.RequestOptions,
     request_open_override: ?RequestOpenOverride,
+    force_fresh: bool = false,
     /// Set by `run` when the request reuses an idle pooled connection.
     reused: bool = false,
+    /// Static `EAI_*` name captured on the lookup thread when `open` fails with DNS error.
+    dns_error: ?[]const u8 = null,
 
+    /// Opens the request, timed as an `open` step for `/trace`.
     fn run(self: *@This()) anyerror!std.http.Client.Request {
+        const zio = io_mod.getIo();
+        var host_buffer: [std.Io.net.HostName.max_len]u8 = undefined;
+        const host = if (std.Io.net.HostName.fromUri(self.uri, &host_buffer)) |name| name.bytes else |_| "";
+        const open_started_boot_ms = bootMilliTimestamp(zio);
+        const step = net_steps.begin(zio, .open, host);
+        const result = self.open();
+        if (result) |_| {
+            net_steps.finish(zio, step, null);
+        } else |err| {
+            if (isDnsLookupError(err) and host.len > 0) {
+                self.dns_error = os_errors.lastDnsErrorNameForHost(zio, host, open_started_boot_ms);
+            }
+            net_steps.finish(zio, step, err);
+        }
+        return result;
+    }
+
+    fn open(self: *@This()) anyerror!std.http.Client.Request {
         if (self.request_open_override) |request_open| {
             return request_open.run(
                 request_open.ctx,
@@ -1848,7 +1975,10 @@ const RequestOpenOperation = struct {
             );
         }
         if (self.pool) |pool| {
-            const opened = try pool.openRequest(self.method, self.uri, self.options);
+            const opened = if (self.force_fresh)
+                try pool.openRequestFresh(self.method, self.uri, self.options)
+            else
+                try pool.openRequest(self.method, self.uri, self.options);
             self.reused = opened.reused;
             return opened.request;
         }
@@ -1888,30 +2018,42 @@ const OpenJob = struct {
         uri: std.Uri,
         options: std.http.Client.RequestOptions,
         request_open_override: ?RequestOpenOverride,
+        force_fresh: bool,
     ) !*OpenJob {
         // OpenJob clears headers before net_proxy.open and reattaches them on take,
         // so validate here before allocating or spawning the connect thread.
         if (!net_proxy.headersAreSendable(options)) return error.InvalidHttpHeader;
-        const gpa = if (pool) |shared| shared.client.allocator else own_client_gpa;
+        try reserveOpenJobSlot();
+        errdefer releaseOpenJobSlot();
+        const bypass_pool = request_open_override == null and
+            std.ascii.eqlIgnoreCase(uri.scheme, "https") and
+            if (pool) |shared| shared.tlsClockStale(io_mod.milliTimestamp()) else false;
+        const effective_pool = if (bypass_pool) null else pool;
+        if (bypass_pool) {
+            debug_trace.logf("gateway", "event=pool_bypass_stale_tls_clock", .{});
+        }
+        const gpa = if (effective_pool) |shared| shared.client.allocator else own_client_gpa;
         const job = try gpa.create(OpenJob);
-        job.* = .{ .gpa = gpa, .arena = .init(gpa), .pool = pool, .operation = undefined };
+        job.* = .{ .gpa = gpa, .arena = .init(gpa), .pool = effective_pool, .operation = undefined };
         errdefer job.destroy();
-        const client = if (pool) |shared| &shared.client else try createOwnClient();
-        errdefer if (pool == null) destroyOwnClient(client);
+        const client = if (effective_pool) |shared| &shared.client else try createOwnClient();
+        errdefer if (effective_pool == null) destroyOwnClient(client);
         var job_options = options;
+        if (bypass_pool) job_options.keep_alive = false;
         job_options.headers = .{};
         job_options.extra_headers = &.{};
         job_options.privileged_headers = &.{};
         job.operation = .{
             .client = client,
-            .pool = pool,
+            .pool = effective_pool,
             .method = method,
             .uri = try dupeUri(job.arena.allocator(), uri),
             .options = job_options,
             .request_open_override = request_open_override,
+            .force_fresh = force_fresh,
         };
-        beginOpenJob(pool);
-        errdefer endOpenJob(pool);
+        beginOpenJob(effective_pool);
+        errdefer endOpenJob(effective_pool);
         // A detached thread, not an Io task: std.Io cannot cancel a lookup
         // stuck in getaddrinfo, so the job has to be able to outlive the
         // request that started it. It is not unowned: a counter tracks it
@@ -1933,10 +2075,10 @@ const OpenJob = struct {
             .hand_over => {},
             .close_late => {
                 if (self.result) |request| {
-                    // Nothing was sent on it, so std returns it to the pool
-                    // it came from; an own client closes it below.
+                    // Nothing was sent on it; stamp idle time when returning to
+                    // the pool, or wipe and close on an own client below.
                     var late = request;
-                    late.deinit();
+                    http_pool.endPooledRequest(pool, &late);
                     debug_trace.logf("gateway", "open_job late connection {s}", .{if (pool == null) "closed" else "released"});
                 } else |err| {
                     debug_trace.logf("gateway", "open_job late open failed err={s}", .{@errorName(err)});
@@ -1945,6 +2087,7 @@ const OpenJob = struct {
                 self.destroy();
             },
         }
+        releaseOpenJobSlot();
         endOpenJob(pool);
     }
 
@@ -2007,7 +2150,7 @@ const OpenJob = struct {
         const zio = io_mod.getIo();
         var task_cancelled = false;
         while (true) {
-            const now = std.Io.Clock.Timestamp.now(zio, .awake);
+            const now = std.Io.Clock.Timestamp.now(zio, deadline.clock);
             const stop_reason: ?anyerror = if (task_cancelled)
                 error.Canceled
             else if (cancel_flag.load(.seq_cst))
@@ -2056,6 +2199,7 @@ const OpenJob = struct {
         reused: *bool,
     ) anyerror!OpenedRequest {
         const own_client: ?*std.http.Client = if (self.pool == null) self.operation.client else null;
+        const shared_pool = self.pool;
         defer self.destroy();
         var request = self.result catch |err| {
             if (own_client) |client| destroyOwnClient(client);
@@ -2066,7 +2210,7 @@ const OpenJob = struct {
         request.extra_headers = options.extra_headers;
         request.privileged_headers = options.privileged_headers;
         reused.* = self.operation.reused;
-        return .{ .request = request, .own_client = own_client };
+        return .{ .request = request, .own_client = own_client, .shared_pool = shared_pool };
     }
 
     fn destroy(self: *OpenJob) void {
@@ -2138,6 +2282,38 @@ pub fn swapOwnClientChildForTest(child: std.mem.Allocator) std.mem.Allocator {
 /// have walked away from one that waits for a lookup.
 var own_client_open_jobs: std.atomic.Value(u32) = .init(0);
 
+const max_concurrent_open_jobs: u32 = 32;
+var test_max_concurrent_open_jobs: ?u32 = null;
+var active_open_jobs: std.atomic.Value(u32) = .init(0);
+
+fn maxConcurrentOpenJobs() u32 {
+    if (builtin.is_test) {
+        if (test_max_concurrent_open_jobs) |limit| return limit;
+    }
+    return max_concurrent_open_jobs;
+}
+
+fn reserveOpenJobSlot() error{OpenJobLimitReached}!void {
+    const limit = maxConcurrentOpenJobs();
+    var current = active_open_jobs.load(.acquire);
+    while (true) {
+        if (current >= limit) {
+            debug_trace.logf("gateway", "open_job rejected reason=cap_reached active={d} limit={d}", .{ current, limit });
+            return error.OpenJobLimitReached;
+        }
+        if (active_open_jobs.cmpxchgWeak(current, current + 1, .acq_rel, .acquire)) |observed| {
+            current = observed;
+            continue;
+        }
+        return;
+    }
+}
+
+fn releaseOpenJobSlot() void {
+    const previous = active_open_jobs.fetchSub(1, .acq_rel);
+    std.debug.assert(previous > 0);
+}
+
 fn createOwnClient() !*std.http.Client {
     const client = try own_client_gpa.create(std.http.Client);
     client.* = net_proxy.newClient(own_client_gpa);
@@ -2150,15 +2326,16 @@ fn destroyOwnClient(client: *std.http.Client) void {
 }
 
 /// A request an open job handed over, with the client it runs on when that
-/// client is the job's own. `deinit` ends the request, and wipes what its
-/// connection holds of it when the pool keeps that connection
-/// (`http_pool.endRequest`), then frees the client.
+/// client is the job's own. `deinit` ends the request, wiping spent buffers and
+/// stamping monotonic idle time before release (`http_pool.endPooledRequest`),
+/// then frees the client.
 pub const OpenedRequest = struct {
     request: std.http.Client.Request,
     own_client: ?*std.http.Client = null,
+    shared_pool: ?*http_pool.HttpPool = null,
 
     pub fn deinit(self: *OpenedRequest) void {
-        http_pool.endRequest(&self.request);
+        http_pool.endPooledRequest(self.shared_pool, &self.request);
         if (self.own_client) |client| destroyOwnClient(client);
         self.* = undefined;
     }
@@ -2182,9 +2359,205 @@ fn dupeUri(arena: std.mem.Allocator, uri: std.Uri) !std.Uri {
     return copy;
 }
 
-/// Opens a request's connection on a job (`OpenJob`): on the pool's client
-/// when `pool` is set, and otherwise on a client of the job's own. Esc and
-/// the setup deadline return at once, however long the lookup takes.
+/// When each open of a race starts, in milliseconds from the start of the
+/// first. A healthy open takes well under a second, so one still running
+/// after these waits has most likely lost a packet or sits in a stalled
+/// handshake, and a fresh open often connects at once. Only the setup
+/// races: nothing is sent until one open wins, so no request goes out twice.
+/// The setup deadline still bounds the whole race.
+const open_race_start_ms = [_]i64{ 0, 2_000, 6_000 };
+
+/// When the open after `launched` opens starts, in milliseconds from the
+/// first open's start, or null when the race has all its opens.
+fn openRaceNextStartMs(launched: usize) ?i64 {
+    const starts: []const i64 = if (builtin.is_test) test_open_race_start_ms orelse &open_race_start_ms else &open_race_start_ms;
+    return if (launched < starts.len) starts[launched] else null;
+}
+
+/// Tests only: replaces `open_race_start_ms`, so a race test need not wait
+/// seconds for its next open. At most `open_race_start_ms.len` entries.
+var test_open_race_start_ms: ?[]const i64 = null;
+
+test "an open race starts each later open after a longer wait, and stops at its limit" {
+    try std.testing.expectEqual(@as(?i64, 0), openRaceNextStartMs(0));
+    var previous: i64 = 0;
+    for (1..open_race_start_ms.len) |launched| {
+        const start_ms = openRaceNextStartMs(launched).?;
+        try std.testing.expect(start_ms > previous);
+        previous = start_ms;
+    }
+    try std.testing.expectEqual(@as(?i64, null), openRaceNextStartMs(open_race_start_ms.len));
+}
+
+/// The opens one request races (`open_race_start_ms`). The first that opens
+/// wins. The race stops the others, and each one closes, or gives back to
+/// the pool, what it opened when it finishes (`OpenJob.run`).
+const OpenRace = struct {
+    jobs: [open_race_start_ms.len]?*OpenJob = @splat(null),
+    launched: usize = 0,
+    /// The error of the newest open that failed.
+    last_error: ?anyerror = null,
+    /// Static `EAI_*` name captured on the thread of `last_error`, if any.
+    last_dns_error: ?[]const u8 = null,
+
+    fn launch(
+        self: *OpenRace,
+        pool: ?*http_pool.HttpPool,
+        uri: std.Uri,
+        options: std.http.Client.RequestOptions,
+        request_open_override: ?RequestOpenOverride,
+        force_fresh: bool,
+    ) !void {
+        const attempt = self.launched;
+        // Counted before the start, so a start that fails is not tried again
+        // in every poll.
+        self.launched += 1;
+        self.jobs[attempt] = try OpenJob.start(pool, .POST, uri, options, request_open_override, force_fresh);
+        if (attempt > 0) debug_trace.logf("gateway", "open_race attempt={d} started", .{attempt + 1});
+    }
+
+    fn liveCount(self: *const OpenRace) usize {
+        var count: usize = 0;
+        for (self.jobs) |slot| {
+            if (slot != null) count += 1;
+        }
+        return count;
+    }
+
+    /// The first open that finished with a connection, or null while every
+    /// open still runs. An open that failed leaves the race, and its error
+    /// becomes `last_error`.
+    fn takeOpened(self: *OpenRace, uri: std.Uri, options: std.http.Client.RequestOptions, reused: *bool) ?OpenedRequest {
+        for (&self.jobs, 0..) |*slot, index| {
+            const job = slot.* orelse continue;
+            switch (job.handoff.poll()) {
+                .wait => {},
+                .take => {
+                    slot.* = null;
+                    const job_dns_error = job.operation.dns_error;
+                    if (job.take(uri, options, reused)) |opened| {
+                        if (self.launched > 1) debug_trace.logf("gateway", "open_race attempt={d} won of {d}", .{ index + 1, self.launched });
+                        return opened;
+                    } else |err| {
+                        if (self.launched > 1) debug_trace.logf("gateway", "open_race attempt={d} failed err={s}", .{ index + 1, @errorName(err) });
+                        self.last_error = err;
+                        self.last_dns_error = job_dns_error;
+                    }
+                },
+            }
+        }
+        return null;
+    }
+
+    /// Stops every open still in the race. An open that finished as it was
+    /// stopped hands its connection over, and the race closes it here.
+    fn stopAll(self: *OpenRace, uri: std.Uri, options: std.http.Client.RequestOptions, reason: []const u8) void {
+        for (&self.jobs, 0..) |*slot, index| {
+            const job = slot.* orelse continue;
+            slot.* = null;
+            switch (job.handoff.stop()) {
+                .walk_away => debug_trace.logf("gateway", "open_job walked away attempt={d} reason={s}", .{ index + 1, reason }),
+                .close_handed => {
+                    var unused_reused = false;
+                    if (job.take(uri, options, &unused_reused)) |handed| {
+                        var closing = handed;
+                        closing.deinit();
+                        debug_trace.logf("gateway", "open_job closed a handed connection attempt={d} reason={s}", .{ index + 1, reason });
+                    } else |err| {
+                        debug_trace.logf("gateway", "open_job handed open failed attempt={d} err={s} reason={s}", .{ index + 1, @errorName(err), reason });
+                    }
+                },
+            }
+        }
+    }
+
+    /// Waits one poll slice for an open to finish, on the newest open's
+    /// event; an older open that finishes is seen at the next poll. Returns
+    /// true when the task the request runs in was cancelled.
+    fn waitSlice(self: *OpenRace) bool {
+        var newest: ?*OpenJob = null;
+        for (self.jobs) |slot| {
+            if (slot) |job| newest = job;
+        }
+        const job = newest orelse return false;
+        if (builtin.is_test and !job.finished.isSet()) _ = test_open_waits_while_running.fetchAdd(1, .monotonic);
+        // Once `run` set the event, this wait returns at once until publish
+        // lands: a short spin.
+        job.finished.waitTimeout(io_mod.getIo(), .{ .duration = .{ .raw = .fromMilliseconds(openPollMs()), .clock = .awake } }) catch |err| switch (err) {
+            error.Timeout => {},
+            error.Canceled => return true,
+        };
+        return false;
+    }
+};
+
+/// Races opens of one request's connection (`OpenRace`) and returns the
+/// first that opens, with the caller's URI and headers. Esc, a cancelled
+/// task, and `deadline` stop every open at once. When every open fails, the
+/// newest open's error is returned, as a single open would.
+fn raceOpens(
+    pool: ?*http_pool.HttpPool,
+    uri: std.Uri,
+    options: std.http.Client.RequestOptions,
+    request_open_override: ?RequestOpenOverride,
+    force_fresh: bool,
+    started: std.Io.Clock.Timestamp,
+    deadline: std.Io.Clock.Timestamp,
+    cancel_flag: *std.atomic.Value(bool),
+    reused: *bool,
+    dns_error: *?[]const u8,
+) anyerror!OpenedRequest {
+    const zio = io_mod.getIo();
+    var race: OpenRace = .{};
+    try race.launch(pool, uri, options, request_open_override, force_fresh);
+    var task_cancelled = false;
+    while (true) {
+        const now = std.Io.Clock.Timestamp.now(zio, deadline.clock);
+        const stop_reason: ?anyerror = if (task_cancelled)
+            error.Canceled
+        else if (cancel_flag.load(.seq_cst))
+            error.Cancelled
+        else if (!std.Io.Clock.Timestamp.compare(now, .lt, deadline))
+            error.ConnectionSetupTimedOut
+        else
+            null;
+        if (stop_reason) |err| {
+            race.stopAll(uri, options, @errorName(err));
+            return err;
+        }
+        if (race.takeOpened(uri, options, reused)) |opened| {
+            race.stopAll(uri, options, "lost the race");
+            return opened;
+        }
+        if (race.liveCount() == 0) {
+            dns_error.* = race.last_dns_error;
+            return race.last_error orelse error.ConnectionSetupTimedOut;
+        }
+        // Proxy 407 requires different credentials; do not keep launching later
+        // race attempts while an earlier attempt is still stalled.
+        if (race.last_error) |err| if (err == error.ProxyAuthenticationRequired) {
+            race.stopAll(uri, options, @errorName(err));
+            return err;
+        };
+        if (openRaceNextStartMs(race.launched)) |start_ms| {
+            const elapsed_now = if (started.clock == deadline.clock)
+                now
+            else
+                std.Io.Clock.Timestamp.now(zio, started.clock);
+            if (started.raw.durationTo(elapsed_now.raw).toMilliseconds() >= start_ms) {
+                race.launch(pool, uri, options, request_open_override, force_fresh) catch |err| {
+                    debug_trace.logf("gateway", "open_race attempt={d} not started err={s}", .{ race.launched, @errorName(err) });
+                };
+                continue;
+            }
+        }
+        task_cancelled = race.waitSlice();
+    }
+}
+
+/// Opens a request's connection on racing jobs (`raceOpens`): on the pool's
+/// client when `pool` is set, and otherwise on clients of the jobs' own.
+/// Esc and the setup deadline return at once, however long a lookup takes.
 fn openGatewayRequestBounded(
     pool: ?*http_pool.HttpPool,
     uri: std.Uri,
@@ -2195,22 +2568,36 @@ fn openGatewayRequestBounded(
     /// Set when the returned request reuses an idle pooled connection.
     reused: *bool,
 ) anyerror!OpenedRequest {
+    return openGatewayRequestBoundedWithFresh(pool, uri, options, request_open_override, epoch, cancel_flag, reused, false);
+}
+
+fn openGatewayRequestBoundedWithFresh(
+    pool: ?*http_pool.HttpPool,
+    uri: std.Uri,
+    options: std.http.Client.RequestOptions,
+    request_open_override: ?RequestOpenOverride,
+    epoch: *ConnectionSetupEpoch,
+    cancel_flag: *std.atomic.Value(bool),
+    /// Set when the returned request reuses an idle pooled connection.
+    reused: *bool,
+    force_fresh: bool,
+) anyerror!OpenedRequest {
     reused.* = false;
+    epoch.last_dns_error = null;
     if (cancel_flag.load(.seq_cst)) return error.Cancelled;
 
-    const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
+    const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), epoch.deadline.clock);
     if (!std.Io.Clock.Timestamp.compare(now, .lt, epoch.deadline)) {
         return error.ConnectionSetupTimedOut;
     }
 
     if (comptime !builtin.single_threaded) {
-        const job = try OpenJob.start(pool, .POST, uri, options, request_open_override);
-        var opened = try job.waitForOpen(uri, options, epoch.deadline, cancel_flag, reused);
+        var opened = try raceOpens(pool, uri, options, request_open_override, force_fresh, now, epoch.deadline, cancel_flag, reused, &epoch.last_dns_error);
         if (cancel_flag.load(.seq_cst)) {
             opened.deinit();
             return error.Cancelled;
         }
-        const result_now = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
+        const result_now = std.Io.Clock.Timestamp.now(io_mod.getIo(), epoch.deadline.clock);
         if (!std.Io.Clock.Timestamp.compare(result_now, .lt, epoch.deadline)) {
             opened.deinit();
             return error.ConnectionSetupTimedOut;
@@ -2228,14 +2615,14 @@ fn sleepGatewaySetupRetry(
     cancel_flag: *std.atomic.Value(bool),
 ) anyerror!void {
     const retry_deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
-        .clock = .awake,
+        .clock = epoch.deadline.clock,
         .raw = .fromNanoseconds(@intCast(delay_ns)),
     });
 
     while (true) {
         if (cancel_flag.load(.seq_cst)) return error.Cancelled;
 
-        const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
+        const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), epoch.deadline.clock);
         if (!std.Io.Clock.Timestamp.compare(now, .lt, epoch.deadline)) {
             return error.ConnectionSetupTimedOut;
         }
@@ -2363,11 +2750,16 @@ pub const StreamRequest = struct {
     /// requests reuse pooled keep-alive connections instead of dialing per
     /// attempt. Borrowed; must outlive every in-flight stream.
     shared_pool: ?*http_pool.HttpPool = null,
+    /// Max time to drain an already-finished pooled SSE body before closing the
+    /// socket instead of returning it to the pool.
+    pool_drain_budget_ms: i64 = default_pool_drain_budget_ms,
     /// Where a stop that comes after the reply's finish leaves the request's
     /// confirmed price, which the stop's `error.Cancelled` would otherwise
     /// drop with the reply (`tests/tla/gateway_charge/GatewayCharge.tla`
     /// StopKeepsConfirmed).
     stopped_receipt: ?*?session_usage.Receipt = null,
+    stage: ?agent_stream_provider.StageSink = null,
+    attempt_evidence: ?*agent_stream_provider.AttemptEvidence = null,
 };
 
 /// A stop that comes after the reply's finish drops the reply, but a price
@@ -2426,38 +2818,118 @@ pub fn streamGatewayCompletionBounded(
     return runBoundedStreamOperation(alloc, cancel_flag, deadline, request.stopped_receipt, &operation);
 }
 
-fn expectedProviderToolName(alloc: std.mem.Allocator, payload: []const u8) !?[]const u8 {
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, payload, .{});
-    defer parsed.deinit();
-    if (parsed.value != .object) return null;
-    const tools = parsed.value.object.get("tools") orelse return null;
-    if (tools != .array) return null;
+const ScannedString = struct {
+    slice: []const u8,
+    owned: bool,
 
-    for (tools.array.items) |tool| {
-        if (tool != .object) continue;
-        const tool_type = tool.object.get("type") orelse continue;
-        const id = tool.object.get("id") orelse continue;
-        const name = tool.object.get("name") orelse continue;
-        if (tool_type != .string or id != .string or name != .string) continue;
-        if (std.mem.eql(u8, tool_type.string, "provider") and
-            std.mem.eql(u8, id.string, "gateway.exa_search") and
-            std.mem.eql(u8, name.string, "exa_search"))
-        {
-            return "exa_search";
+    fn deinit(self: ScannedString, alloc: std.mem.Allocator) void {
+        if (self.owned) alloc.free(self.slice);
+    }
+};
+
+fn expectedProviderToolName(alloc: std.mem.Allocator, payload: []const u8) !?[]const u8 {
+    var scanner = std.json.Scanner.initCompleteInput(alloc, payload);
+    defer scanner.deinit();
+    switch (try scanner.peekNextTokenType()) {
+        .object_begin => _ = try scanner.next(),
+        .end_of_document, .object_end, .array_end => return error.UnexpectedEndOfInput,
+        else => {
+            try scanner.skipValue();
+            if (try scanner.next() != .end_of_document) return error.SyntaxError;
+            return null;
+        },
+    }
+
+    while (true) {
+        const key_token = try scanner.nextAlloc(alloc, .alloc_if_needed);
+        const key: ScannedString = switch (key_token) {
+            .object_end => break,
+            .string => |s| .{ .slice = s, .owned = false },
+            .allocated_string => |s| .{ .slice = s, .owned = true },
+            else => return error.UnexpectedToken,
+        };
+        defer key.deinit(alloc);
+
+        if (!std.mem.eql(u8, key.slice, "tools")) {
+            try scanner.skipValue();
+            continue;
         }
-        if (std.mem.eql(u8, tool_type.string, "provider") and
-            std.mem.eql(u8, id.string, "gateway.perplexity_search") and
-            std.mem.eql(u8, name.string, "perplexity_search"))
-        {
-            return "perplexity_search";
+        if (try scanner.peekNextTokenType() != .array_begin) {
+            try scanner.skipValue();
+            continue;
         }
-        if (std.mem.eql(u8, tool_type.string, "provider") and
-            std.mem.eql(u8, id.string, "gateway.parallel_search") and
-            std.mem.eql(u8, name.string, "parallel_search"))
-        {
-            return "parallel_search";
+        _ = try scanner.next();
+        while (true) {
+            const elem_type = try scanner.peekNextTokenType();
+            if (elem_type == .array_end) {
+                _ = try scanner.next();
+                break;
+            }
+            if (elem_type != .object_begin) {
+                try scanner.skipValue();
+                continue;
+            }
+            _ = try scanner.next();
+            if (try matchProviderToolObject(alloc, &scanner)) |matched| return matched;
         }
     }
+    if (try scanner.next() != .end_of_document) return error.SyntaxError;
+    return null;
+}
+
+fn matchProviderToolObject(alloc: std.mem.Allocator, scanner: *std.json.Scanner) !?[]const u8 {
+    var tool_type: ?ScannedString = null;
+    defer if (tool_type) |v| v.deinit(alloc);
+    var id: ?ScannedString = null;
+    defer if (id) |v| v.deinit(alloc);
+    var name: ?ScannedString = null;
+    defer if (name) |v| v.deinit(alloc);
+
+    while (true) {
+        const key_token = try scanner.nextAlloc(alloc, .alloc_if_needed);
+        const key: ScannedString = switch (key_token) {
+            .object_end => break,
+            .string => |s| .{ .slice = s, .owned = false },
+            .allocated_string => |s| .{ .slice = s, .owned = true },
+            else => return error.UnexpectedToken,
+        };
+        defer key.deinit(alloc);
+
+        const target: ?*?ScannedString = if (std.mem.eql(u8, key.slice, "type"))
+            &tool_type
+        else if (std.mem.eql(u8, key.slice, "id"))
+            &id
+        else if (std.mem.eql(u8, key.slice, "name"))
+            &name
+        else
+            null;
+
+        const slot = target orelse {
+            try scanner.skipValue();
+            continue;
+        };
+        if (slot.*) |prev| {
+            prev.deinit(alloc);
+            slot.* = null;
+        }
+        if (try scanner.peekNextTokenType() != .string) {
+            try scanner.skipValue();
+            continue;
+        }
+        slot.* = switch (try scanner.nextAlloc(alloc, .alloc_if_needed)) {
+            .string => |s| .{ .slice = s, .owned = false },
+            .allocated_string => |s| .{ .slice = s, .owned = true },
+            else => unreachable,
+        };
+    }
+
+    const t = (tool_type orelse return null).slice;
+    const i = (id orelse return null).slice;
+    const n = (name orelse return null).slice;
+    if (!std.mem.eql(u8, t, "provider")) return null;
+    if (std.mem.eql(u8, i, "gateway.exa_search") and std.mem.eql(u8, n, "exa_search")) return "exa_search";
+    if (std.mem.eql(u8, i, "gateway.perplexity_search") and std.mem.eql(u8, n, "perplexity_search")) return "perplexity_search";
+    if (std.mem.eql(u8, i, "gateway.parallel_search") and std.mem.eql(u8, n, "parallel_search")) return "parallel_search";
     return null;
 }
 
@@ -2490,6 +2962,19 @@ test "expected provider tool name only trusts advertised provider schemas" {
         \\{"prompt":"call gateway.exa_search with name exa_search","tools":[]}
     ;
     try std.testing.expect((try expectedProviderToolName(std.testing.allocator, prompt_only_payload)) == null);
+
+    // Huge unrelated key before `tools` is skipped without allocating a DOM,
+    // and escaped strings still match.
+    const alloc = std.testing.allocator;
+    const prefix = "{\"messages\":\"";
+    const suffix = "\",\"tools\":[{\"type\":\"pro\\u0076ider\",\"id\":\"gateway.exa_search\",\"name\":\"exa_search\"}]}";
+    const padding_len = 256 * 1024;
+    const huge = try alloc.alloc(u8, prefix.len + padding_len + suffix.len);
+    defer alloc.free(huge);
+    @memcpy(huge[0..prefix.len], prefix);
+    @memset(huge[prefix.len..][0..padding_len], 'a');
+    @memcpy(huge[prefix.len + padding_len ..], suffix);
+    try std.testing.expectEqualStrings("exa_search", (try expectedProviderToolName(alloc, huge)).?);
 }
 
 pub fn streamGatewayRequiredToolCompletionBounded(
@@ -2543,7 +3028,7 @@ const BoundedGatewayOperation = struct {
             null,
             self.cancel_flag,
             self.expected_provider_tool_name,
-            false,
+            true,
         );
     }
 };
@@ -2637,6 +3122,15 @@ fn streamGatewayCompletionCoreWithOptions(
     const trace_ctx = request.trace_ctx;
     const request_url = try resolveE2eGatewayUrl(e2e_gateway_chat_url_env, request.chat_url);
     const uri = try std.Uri.parse(request_url);
+    if (request.attempt_evidence) |ev| {
+        ev.request_bytes = @intCast(@min(payload.len, std.math.maxInt(u32)));
+        if (uri.host) |host_component| {
+            ev.setHost(switch (host_component) {
+                .raw => |raw| raw,
+                .percent_encoded => |enc| enc,
+            });
+        }
+    }
 
     var auth_header: ?[]u8 = null;
     defer if (auth_header) |value| secret.zeroAndFree(alloc, value);
@@ -2688,18 +3182,30 @@ fn streamGatewayCompletionCoreWithOptions(
 
         debug_trace.eventf("gateway", "before_http_open_connect", trace_ctx, "attempt={d} attempt_limit={d} retries_used={d}", .{ attempt + 1, attempt_limit, attempt });
         debug_trace.eventf("gateway", "before_request_open", trace_ctx, "attempt={d} attempt_limit={d} retries_used={d} payload_bytes={d}", .{ attempt + 1, attempt_limit, attempt, payload.len });
+        if (request.attempt_evidence) |ev| {
+            ev.setSoError("");
+            ev.setDnsError("");
+            ev.setXVercelId("");
+        }
+        if (request.stage) |sink| sink.emit(.connecting);
         var reused_connection = false;
-        var opened = openGatewayRequestBounded(request.shared_pool, uri, .{
+        var opened = openGatewayRequestBoundedWithFresh(request.shared_pool, uri, .{
             .headers = request_headers,
             .extra_headers = extra_headers,
             .keep_alive = request.shared_pool != null,
             .redirect_behavior = .unhandled,
-        }, core_options.request_open_override, epoch, cancel_flag, &reused_connection) catch |err| {
+        }, core_options.request_open_override, epoch, cancel_flag, &reused_connection, stale_retry_used) catch |err| {
             debug_trace.eventf("gateway", "http_open_connect_error", trace_ctx, "attempt={d} err={s}", .{ attempt + 1, @errorName(err) });
+            if (request.attempt_evidence) |ev| {
+                if (epoch.last_dns_error) |dns_name| ev.setDnsError(dns_name);
+            }
+            if (isConnectivityFailure(err) or err == error.LocalAddressGone) {
+                if (request.shared_pool) |pool| _ = pool.closeIdleConnections(request_url);
+            }
             const decision = decideConnectionSetup(.{
                 .attempt = attempt + 1,
                 .attempt_limit = attempt_limit,
-                .now = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake),
+                .now = std.Io.Clock.Timestamp.now(io_mod.getIo(), epoch.deadline.clock),
                 .deadline = epoch.deadline,
                 .cancelled = cancel_flag.load(.seq_cst),
                 .delivery = setup_delivery,
@@ -2722,7 +3228,7 @@ fn streamGatewayCompletionCoreWithOptions(
         const setup_success = decideConnectionSetup(.{
             .attempt = attempt + 1,
             .attempt_limit = attempt_limit,
-            .now = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake),
+            .now = std.Io.Clock.Timestamp.now(io_mod.getIo(), epoch.deadline.clock),
             .deadline = epoch.deadline,
             .cancelled = cancel_flag.load(.seq_cst),
             .delivery = setup_delivery,
@@ -2748,6 +3254,7 @@ fn streamGatewayCompletionCoreWithOptions(
 
         var cancel_watch_done: std.Io.Event = .unset;
         var connected_watch = ConnectedRequestWatch.init(core_options.response_head_timing);
+        connected_watch.stage_sink = request.stage;
         var cancel_watcher = if (watch_connected_socket)
             if (req.connection) |conn|
                 spawn_gateway_cancel_watcher(&cancel_watch_done, cancel_flag, null, &connected_watch, conn.stream_writer.stream) catch |err| {
@@ -2764,7 +3271,11 @@ fn streamGatewayCompletionCoreWithOptions(
             null;
         defer {
             cancel_watch_done.set(io_mod.getIo());
-            if (cancel_watcher) |*watcher| watcher.await(io_mod.getIo());
+            if (cancel_watcher) |*watcher| {
+                if (watcher.await(io_mod.getIo())) {
+                    if (req.connection) |conn| conn.closing = true;
+                }
+            }
         }
         if (cancel_flag.load(.seq_cst)) return error.Cancelled;
 
@@ -2775,6 +3286,11 @@ fn streamGatewayCompletionCoreWithOptions(
             if (!delivery.beginDelivery()) return error.Cancelled;
         }
         request_body_possibly_sent = true;
+        if (active_connected_watch) |watch| {
+            watch.setStage(.sending);
+        } else if (request.stage) |sink| {
+            sink.emit(.sending);
+        }
         sendRequestBody(req, payload, &send_buf) catch |err| {
             const socket_error = transportErrorDetail(req, null, err);
             debug_trace.eventf("gateway", "request_send_error", trace_ctx, "attempt={d} err={s} socket_err={s}", .{
@@ -2788,6 +3304,8 @@ fn streamGatewayCompletionCoreWithOptions(
                 cancel_flag.load(.seq_cst),
                 err,
             );
+            const unwrapped = unwrapTransportError(reported, socket_error);
+            recordSocketErrorEvidence(request.attempt_evidence, req, socket_error, unwrapped);
             const evidence: StaleConnectionEvidence = .{
                 .stage = .send,
                 .reused = reused_connection,
@@ -2800,11 +3318,14 @@ fn streamGatewayCompletionCoreWithOptions(
                 attempt_limit += 1;
                 delivery_ambiguous = true;
                 if (request.delivery) |delivery| delivery.withdrawDelivery();
-                prepareFreshConnectionRetry(request, request_url, trace_ctx, attempt, evidence);
+                prepareFreshConnectionRetry(trace_ctx, attempt, evidence);
                 continue;
             }
+            if (isConnectivityFailure(unwrapped) or unwrapped == error.LocalAddressGone) {
+                if (request.shared_pool) |pool| _ = pool.closeIdleConnections(request_url);
+            }
             if (reused_connection) traceReusedConnectionFailure("reused_connection_failure", trace_ctx, attempt, evidence, 0);
-            return @as(anyerror!StreamResult, unwrapTransportError(reported, socket_error));
+            return @as(anyerror!StreamResult, unwrapped);
         };
         debug_trace.eventf("gateway", "after_request_send", trace_ctx, "attempt={d} payload_bytes={d}", .{ attempt + 1, payload.len });
         debug_trace.eventf("gateway", "after_send", trace_ctx, "attempt={d} payload_bytes={d}", .{ attempt + 1, payload.len });
@@ -2815,11 +3336,22 @@ fn streamGatewayCompletionCoreWithOptions(
         if (active_connected_watch) |watch| {
             if (watch.arm_response_head()) |err| {
                 markPooledConnectionClosing(req, request);
+                if (err == error.LocalAddressGone) {
+                    if (request.shared_pool) |pool| _ = pool.closeIdleConnections(request_url);
+                }
                 return @as(anyerror!StreamResult, err);
             }
+            watch.setStage(.waiting_for_reply);
+        } else if (request.stage) |sink| {
+            sink.emit(.waiting_for_reply);
         }
         debug_trace.eventf("gateway", "before_receive_head", trace_ctx, "attempt={d}", .{attempt + 1});
         var response = req.receiveHead(&.{}) catch |err| {
+            // Zig's `receiveHead` leaves `reader.state == .received_head` with
+            // `closing == false` and unset framing on post-head errors (such as
+            // `HttpHeadersInvalid` or `HttpContentEncodingUnsupported`), which
+            // would otherwise make `endPooledRequest` discard an unbounded stream.
+            if (req.connection) |conn| conn.closing = true;
             const socket_error = transportErrorDetail(req, null, err);
             debug_trace.eventf("gateway", "receive_head_error", trace_ctx, "attempt={d} err={s} socket_err={s}", .{
                 attempt + 1,
@@ -2834,6 +3366,8 @@ fn streamGatewayCompletionCoreWithOptions(
             if (mapped == error.Cancelled) {
                 return @as(anyerror!StreamResult, mapped);
             }
+            const unwrapped = unwrapTransportError(mapped, socket_error);
+            recordSocketErrorEvidence(request.attempt_evidence, req, socket_error, unwrapped);
             const conn = req.connection.?;
             const evidence: StaleConnectionEvidence = .{
                 .stage = .head,
@@ -2856,8 +3390,11 @@ fn streamGatewayCompletionCoreWithOptions(
                 attempt_limit += 1;
                 delivery_ambiguous = true;
                 if (request.delivery) |delivery| delivery.withdrawDelivery();
-                prepareFreshConnectionRetry(request, request_url, trace_ctx, attempt, evidence);
+                prepareFreshConnectionRetry(trace_ctx, attempt, evidence);
                 continue;
+            }
+            if (isConnectivityFailure(unwrapped) or unwrapped == error.LocalAddressGone) {
+                if (request.shared_pool) |pool| _ = pool.closeIdleConnections(request_url);
             }
             if (reused_connection) traceReusedConnectionFailure("reused_connection_failure", trace_ctx, attempt, evidence, 0);
             if (request.provider_attempt_owner == .transport and
@@ -2867,11 +3404,21 @@ fn streamGatewayCompletionCoreWithOptions(
                 try sleepGatewayRetry((attempt + 1) * 150 * std.time.ns_per_ms, cancel_flag);
                 continue;
             }
-            return @as(anyerror!StreamResult, unwrapTransportError(mapped, socket_error));
+            return @as(anyerror!StreamResult, unwrapped);
         };
         if (request.delivery) |delivery| delivery.confirmDelivery();
+        if (request.attempt_evidence) |ev| {
+            if (findHeaderValue(response.head, "x-vercel-id")) |vercel_id| {
+                ev.setXVercelId(std.mem.trim(u8, vercel_id, " \t\r\n"));
+            }
+        }
         if (active_connected_watch) |watch| {
-            if (watch.commit_response_head()) |err| return @as(anyerror!StreamResult, err);
+            if (watch.commit_response_head()) |err| {
+                if (err == error.LocalAddressGone) {
+                    if (request.shared_pool) |pool| _ = pool.closeIdleConnections(request_url);
+                }
+                return @as(anyerror!StreamResult, err);
+            }
         }
         debug_trace.eventf("gateway", "after_receive_head", trace_ctx, "attempt={d} status={d}", .{ attempt + 1, @backingInt(response.head.status) });
         const resolved_model_seen_in_head = traceResolvedModelHeader(response.head, model, trace_ctx);
@@ -2896,12 +3443,15 @@ fn streamGatewayCompletionCoreWithOptions(
             const err_reader = http_response.bodyReader(&response, &err_buf);
             // The status alone reports the failure, so a read that fails keeps
             // what came before it, and a notice out of memory leaves no body.
-            err_reader.appendRemaining(err_alloc, &err_body, .limited(max_gateway_error_body_bytes + 1)) catch |err| switch (err) {
-                error.StreamTooLong => {
-                    err_body.clearAndFree(err_alloc);
-                    err_body.appendSlice(err_alloc, oversized_gateway_error_body) catch {};
-                },
-                error.ReadFailed, error.OutOfMemory => {},
+            err_reader.appendRemaining(err_alloc, &err_body, .limited(max_gateway_error_body_bytes + 1)) catch |err| {
+                if (req.reader.state == .received_head) markPooledConnectionClosing(req, request);
+                switch (err) {
+                    error.StreamTooLong => {
+                        err_body.clearAndFree(err_alloc);
+                        err_body.appendSlice(err_alloc, oversized_gateway_error_body) catch {};
+                    },
+                    error.ReadFailed, error.OutOfMemory => {},
+                }
             };
             if (cancel_flag.load(.seq_cst)) return error.Cancelled;
             if (retry_delay_ns) |delay_ns| {
@@ -2950,6 +3500,7 @@ fn streamGatewayCompletionCoreWithOptions(
             model,
         ) catch |err| {
             const body_error = transportErrorDetail(req, &response, err);
+            if (req.reader.state == .received_head) markPooledConnectionClosing(req, request);
             debug_trace.eventf("gateway", "sse_consume_error", trace_ctx, "attempt={d} err={s} socket_err={s}", .{
                 attempt + 1,
                 @errorName(err),
@@ -2960,43 +3511,15 @@ fn streamGatewayCompletionCoreWithOptions(
                 cancel_flag.load(.seq_cst),
                 err,
             );
-            return @as(anyerror!StreamResult, unwrapTransportError(reported, body_error));
-        };
-        if (request.shared_pool != null) {
-            // SSE consumption stops at the terminal event, which can leave
-            // the HTTP body unread; std's Request.deinit marks body-ful
-            // requests closing unless the body drains to the end. Drain so a
-            // cleanly finished stream returns its connection to the pool.
-            // The drain is bounded: a server that never terminates the body
-            // must not hang an already-completed request. The watcher's
-            // deadline shuts the socket, turning the hang into a drain error;
-            // only reuse is lost, never the response.
-            if (builtin.is_test) {
-                if (test_before_pool_drain) |hook| hook();
+            const unwrapped = unwrapTransportError(reported, body_error);
+            recordSocketErrorEvidence(request.attempt_evidence, req, body_error, unwrapped);
+            if (isConnectivityFailure(unwrapped) or unwrapped == error.LocalAddressGone) {
+                if (request.shared_pool) |pool| _ = pool.closeIdleConnections(request_url);
             }
-            const drain_started = io_mod.milliTimestamp();
-            var drain_watch_done: std.Io.Event = .unset;
-            const drain_deadline = std.Io.Clock.Timestamp{
-                .clock = .awake,
-                .raw = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake).raw.addDuration(.fromMilliseconds(pool_drain_budget_ms)),
-            };
-            var drain_watcher = if (req.connection) |conn|
-                spawn_gateway_cancel_watcher(&drain_watch_done, cancel_flag, drain_deadline, null, conn.stream_writer.stream) catch null
-            else
-                null;
-            const drain_ok = if (body_reader.discardRemaining()) |drained_bytes| blk: {
-                debug_trace.eventf("gateway", "pool_body_drain", trace_ctx, "attempt={d} result=ok bytes={d} elapsed_ms={d}", .{ attempt + 1, drained_bytes, io_mod.milliTimestamp() - drain_started });
-                break :blk true;
-            } else |err| blk: {
-                debug_trace.eventf("gateway", "pool_body_drain", trace_ctx, "attempt={d} result=error err={s}", .{ attempt + 1, @errorName(err) });
-                break :blk false;
-            };
-            drain_watch_done.set(io_mod.getIo());
-            if (drain_watcher) |*watcher| watcher.await(io_mod.getIo());
-            // The connection returns to the pool NOW, at stream end — the
-            // TTL invariant requires last_activity to track the freshest
-            // return, so stamp only on a clean return.
-            if (drain_ok) request.shared_pool.?.noteActivity();
+            return @as(anyerror!StreamResult, unwrapped);
+        };
+        if (builtin.is_test and opened.shared_pool != null) {
+            if (test_before_pool_drain) |hook| hook();
         }
         if (active_connected_watch) |watch| {
             if (watch.finish()) |err| {
@@ -3004,6 +3527,56 @@ fn streamGatewayCompletionCoreWithOptions(
                 if (err == error.Cancelled) keepStoppedReceipt(request.stopped_receipt, &completion);
                 deinitGatewayCompletion(alloc, &completion);
                 return @as(anyerror!StreamResult, err);
+            }
+        }
+        cancel_watch_done.set(io_mod.getIo());
+        if (cancel_watcher) |*watcher| {
+            if (watcher.await(io_mod.getIo())) {
+                if (req.connection) |conn| conn.closing = true;
+            }
+            cancel_watcher = null;
+        }
+        if (opened.shared_pool != null) {
+            // SSE consumption stops at the terminal event, which can leave
+            // the HTTP body unread; std's Request.deinit marks body-ful
+            // requests closing unless the body drains to the end. Drain so a
+            // cleanly finished stream returns its connection to the pool.
+            // A network error or timeout during the bounded drain forfeits only
+            // reuse and still returns `completion`; an explicit cancel returns
+            // `error.Cancelled` while keeping the confirmed receipt below.
+            var drain_ok = false;
+            var drain_shut_down = false;
+            if (!cancel_flag.load(.seq_cst)) {
+                const drain_started = io_mod.milliTimestamp();
+                var drain_watch_done: std.Io.Event = .unset;
+                var drain_watch = ConnectedRequestWatch.init(.{});
+                const drain_deadline = std.Io.Clock.Timestamp{
+                    .clock = .awake,
+                    .raw = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake).raw.addDuration(.fromMilliseconds(request.pool_drain_budget_ms)),
+                };
+                var drain_watcher = if (req.connection) |conn|
+                    spawn_gateway_cancel_watcher(&drain_watch_done, cancel_flag, drain_deadline, &drain_watch, conn.stream_writer.stream) catch null
+                else
+                    null;
+                if (drain_watcher != null) {
+                    drain_ok = if (body_reader.discardRemaining()) |drained_bytes| blk: {
+                        debug_trace.eventf("gateway", "pool_body_drain", trace_ctx, "attempt={d} result=ok bytes={d} elapsed_ms={d}", .{ attempt + 1, drained_bytes, io_mod.milliTimestamp() - drain_started });
+                        break :blk true;
+                    } else |err| blk: {
+                        debug_trace.eventf("gateway", "pool_body_drain", trace_ctx, "attempt={d} result=error err={s}", .{ attempt + 1, @errorName(err) });
+                        break :blk false;
+                    };
+                    drain_watch_done.set(io_mod.getIo());
+                    drain_shut_down = drain_watcher.?.await(io_mod.getIo());
+                    if (drain_watch.finish() != null or cancel_flag.load(.seq_cst)) drain_ok = false;
+                }
+            }
+            // `endPooledRequest` stamps the monotonic idle time right before
+            // releasing a clean connection. Mark an incomplete drain or any
+            // socket the watcher shut down closing so `endPooledRequest`
+            // destroys the socket instead of reusing a `SHUT_RDWR` one.
+            if (!drain_ok or drain_shut_down) {
+                if (req.connection) |conn| conn.closing = true;
             }
         }
         if (cancel_flag.load(.seq_cst)) {
@@ -3396,10 +3969,10 @@ noinline fn runBoundedCancelableErased(
         debug_trace.logf("stream", "bounded termination cause=cancellation phase=admission", .{});
         return error.Cancelled;
     }
-    std.debug.assert(deadline.clock == .awake);
+    std.debug.assert(deadline.clock == .awake or deadline.clock == .boot);
 
     const zio = io_mod.getIo();
-    const now = std.Io.Clock.Timestamp.now(zio, .awake);
+    const now = std.Io.Clock.Timestamp.now(zio, deadline.clock);
     if (!std.Io.Clock.Timestamp.compare(now, .lt, deadline)) {
         debug_trace.logf("stream", "bounded termination cause=deadline phase=admission", .{});
         return error.Timeout;
@@ -3506,7 +4079,7 @@ const RequestCondition = struct {
     }
 
     pub fn expired(condition: RequestCondition, io: std.Io) bool {
-        const now = std.Io.Clock.Timestamp.now(io, .awake);
+        const now = std.Io.Clock.Timestamp.now(io, condition.deadline.clock);
         return !std.Io.Clock.Timestamp.compare(now, .lt, condition.deadline);
     }
 };
@@ -3515,9 +4088,10 @@ const BoundedRequestWatch = select_watch.Watch(RequestCondition);
 
 /// Finds a connection whose local address has left the machine. When the
 /// network changes under a request, the old connection can never answer
-/// again, yet its dead-peer probes go nowhere and take their full 45 seconds
-/// to fail it. The watch checks the address once a second instead
-/// (`local_address.missing`). Owned by the watcher thread.
+/// again, yet its dead-peer probes go nowhere and take their full 19 seconds
+/// (or a tightened probe schedule after a route or wake event) to fail it. The
+/// watch checks the address once a second and immediately on route/wake
+/// notifications (`local_address.missing`). Owned by the watcher task.
 const LocalAddressWatch = struct {
     /// Null for a socket without an IP address, one `getsockname` refused,
     /// or a target without the check; such a connection is never reported
@@ -3539,6 +4113,14 @@ const LocalAddressWatch = struct {
         return local_address.missing(address);
     }
 
+    /// Whether the address is gone, checked immediately without waiting for
+    /// `next_check`, resetting `next_check` to `later(now)`.
+    fn checkNow(self: *LocalAddressWatch, now: std.Io.Clock.Timestamp) bool {
+        const address = self.address orelse return false;
+        self.next_check = later(now);
+        return local_address.missing(address);
+    }
+
     fn later(now: std.Io.Clock.Timestamp) std.Io.Clock.Timestamp {
         return .{ .clock = now.clock, .raw = now.raw.addDuration(.fromMilliseconds(interval_ms)) };
     }
@@ -3547,57 +4129,100 @@ const LocalAddressWatch = struct {
 const cancel_watcher_poll_ms: i64 = 10;
 
 const GatewayCancelWatcher = struct {
+    /// Returns true when the watcher shut down `stream` so its owner can mark
+    /// `conn.closing = true` after `await` without racing on the non-atomic bool.
     fn run(
         done: *std.Io.Event,
         cancel_flag: *std.atomic.Value(bool),
         deadline: ?std.Io.Clock.Timestamp,
         connected_watch: ?*ConnectedRequestWatch,
         stream: std.Io.net.Stream,
-    ) void {
+    ) bool {
         var poll_ms: i64 = cancel_watcher_poll_ms;
         if (builtin.is_test) {
             if (test_cancel_watcher_poll_ms) |ms| poll_ms = ms;
         }
-        var address_watch = LocalAddressWatch.init(stream.socket.handle, std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake));
+        const zio = io_mod.getIo();
+        const start_awake = std.Io.Clock.Timestamp.now(zio, .awake);
+        var address_watch = LocalAddressWatch.init(stream.socket.handle, start_awake);
+        var seen_net = network_watch.poll();
+        var probes_tightened = false;
+        var tightened_at_activity_ms: i64 = 0;
+        var next_stage_tick = LocalAddressWatch.later(start_awake);
         while (!done.isSet()) {
             if (cancel_flag.load(.seq_cst)) {
                 if (connected_watch == null or connected_watch.?.win(.cancelled)) {
-                    stream.shutdown(io_mod.getIo(), .both) catch {};
+                    stream.shutdown(zio, .both) catch {};
+                    return true;
                 }
-                return;
+                return false;
             }
-            if (address_watch.gone(std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake))) {
+            const now_awake = std.Io.Clock.Timestamp.now(zio, .awake);
+            if (network_watch.changed(seen_net)) |next_net| {
+                seen_net = next_net;
+                if (address_watch.checkNow(now_awake)) {
+                    if (connected_watch == null or connected_watch.?.win(.address_gone)) {
+                        debug_trace.logf("gateway", "event=local_address_gone reason=route_or_wake_change", .{});
+                        stream.shutdown(zio, .both) catch {};
+                        return true;
+                    }
+                    return false;
+                }
+                if (!probes_tightened) {
+                    const now_boot_ms = bootMilliTimestamp(zio);
+                    const activity_ms: i64 = if (connected_watch) |watch| watch.activityBootMs() else now_boot_ms;
+                    const idle_ms: i64 = @max(now_boot_ms -| activity_ms, 0);
+                    const elapsed_idle_s: u32 = @intCast(@min(@divFloor(idle_ms, std.time.ms_per_s), std.math.maxInt(u32)));
+                    tightened_at_activity_ms = activity_ms;
+                    probes_tightened = true;
+                    if (tightenDeadPeerProbes(stream.socket.handle, elapsed_idle_s)) |refusal| {
+                        debug_trace.logf("gateway", "event=dead_peer_probe_unavailable option={d} errno={d}", .{ refusal.name, @backingInt(refusal.errno) });
+                    } else {
+                        debug_trace.logf("gateway", "event=dead_peer_probe_tightened elapsed_idle_s={d}", .{elapsed_idle_s});
+                    }
+                }
+            } else if (address_watch.gone(now_awake)) {
                 if (connected_watch == null or connected_watch.?.win(.address_gone)) {
                     debug_trace.logf("gateway", "event=local_address_gone dropped=connection reason=the network changed under it", .{});
-                    stream.shutdown(io_mod.getIo(), .both) catch {};
+                    stream.shutdown(zio, .both) catch {};
+                    return true;
                 }
-                return;
+                return false;
             }
             if (deadline) |limit| {
-                const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
+                const now = if (limit.clock == .awake) now_awake else std.Io.Clock.Timestamp.now(zio, limit.clock);
                 if (!std.Io.Clock.Timestamp.compare(now, .lt, limit)) {
                     if (connected_watch == null or connected_watch.?.win(.timed_out)) {
-                        stream.shutdown(io_mod.getIo(), .both) catch {};
+                        stream.shutdown(zio, .both) catch {};
+                        return true;
                     }
-                    return;
+                    return false;
                 }
             }
             if (connected_watch) |watch| {
-                const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
-                if (watch.response_head_expired(now) and watch.win_response_head_timeout()) {
-                    stream.shutdown(io_mod.getIo(), .both) catch {};
-                    return;
+                if (watch.response_head_expired(now_awake) and watch.win_response_head_timeout()) {
+                    stream.shutdown(zio, .both) catch {};
+                    return true;
                 }
-                if (watch.stream_stall_expired(now) and watch.win_stall_timeout()) {
-                    stream.shutdown(io_mod.getIo(), .both) catch {};
-                    return;
+                if (watch.stream_stall_expired(now_awake) and watch.win_stall_timeout()) {
+                    stream.shutdown(zio, .both) catch {};
+                    return true;
                 }
-                if (watch.phase.load(.seq_cst) == .completed) return;
+                const phase = watch.phase.load(.seq_cst);
+                if (phase == .completed) return false;
+                if (probes_tightened and watch.activityBootMs() != tightened_at_activity_ms) {
+                    _ = enableDeadPeerProbes(stream.socket.handle);
+                    probes_tightened = false;
+                }
+                if (!std.Io.Clock.Timestamp.compare(now_awake, .lt, next_stage_tick)) {
+                    next_stage_tick = LocalAddressWatch.later(now_awake);
+                    if (phase == .sending or phase == .awaiting_head) watch.emitStage();
+                }
             }
             if (builtin.is_test) {
-                if (test_cancel_watcher_waiting) |waiting| waiting.set(io_mod.getIo());
+                if (test_cancel_watcher_waiting) |waiting| waiting.set(zio);
             }
-            done.waitTimeout(io_mod.getIo(), .{ .duration = .{
+            done.waitTimeout(zio, .{ .duration = .{
                 .raw = .fromMilliseconds(poll_ms),
                 .clock = .awake,
             } }) catch |err| switch (err) {
@@ -3606,6 +4231,7 @@ const GatewayCancelWatcher = struct {
                 error.Canceled => {},
             };
         }
+        return false;
     }
 };
 
@@ -3636,8 +4262,8 @@ fn openBoundedPostWith(
 ) !OpenedRequest {
     input_loop_guard.noteBlockingWork(.bounded_http);
     if (cancel_flag.load(.seq_cst)) return error.Cancelled;
-    std.debug.assert(deadline.clock == .awake);
-    const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
+    std.debug.assert(deadline.clock == .awake or deadline.clock == .boot);
+    const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), deadline.clock);
     if (!std.Io.Clock.Timestamp.compare(now, .lt, deadline)) return error.Timeout;
 
     var headers: std.http.Client.Request.Headers = .{
@@ -3653,7 +4279,7 @@ fn openBoundedPostWith(
         .redirect_behavior = .unhandled,
     };
     if (comptime builtin.single_threaded) return error.ConcurrencyUnavailable;
-    const job = try OpenJob.start(null, .POST, target.uri, options, request_open_override);
+    const job = try OpenJob.start(null, .POST, target.uri, options, request_open_override, false);
     var reused = false;
     var opened = job.waitForOpen(target.uri, options, deadline, cancel_flag, &reused) catch |err| return switch (err) {
         // The bound error callers of a bounded operation already handle.
@@ -3680,7 +4306,7 @@ pub fn openRequestOnJob(
     options: std.http.Client.RequestOptions,
 ) !OpenedRequest {
     if (comptime builtin.single_threaded) return error.ConcurrencyUnavailable;
-    const job = try OpenJob.start(null, method, uri, options, null);
+    const job = try OpenJob.start(null, method, uri, options, null, false);
     // The bounded operation's watch owns the cancel flag and deadline; it
     // ends this wait by cancelling the task.
     var never_cancelled = std.atomic.Value(bool).init(false);
@@ -3920,7 +4546,10 @@ fn decompressError(content_encoding: std.http.ContentEncoding, decompress: *cons
 /// to `failure`, and call `finish` after a complete response.
 pub const ConnectionWatch = struct {
     done: std.Io.Event = .unset,
-    watcher: ?std.Io.Future(void) = null,
+    watcher: ?std.Io.Future(bool) = null,
+    /// Borrowed on the owning thread only (never touched by the watcher task);
+    /// marked closing in `stop()` when the watcher shut down its socket.
+    http_connection: ?*std.http.Client.Connection = null,
     state: ConnectedRequestWatch,
 
     pub fn init(timing: ResponseHeadTiming) ConnectionWatch {
@@ -3941,6 +4570,14 @@ pub const ConnectionWatch = struct {
     pub fn start(self: *ConnectionWatch, cancel: *std.atomic.Value(bool), deadline: ?std.Io.Clock.Timestamp, connection: std.Io.net.Stream) !void {
         self.done.reset();
         self.watcher = try spawn_gateway_cancel_watcher(&self.done, cancel, deadline, &self.state, connection);
+    }
+
+    /// Watches `connection`'s socket and marks `connection.closing = true` in
+    /// `stop()` if the watcher shut it down.
+    pub fn startConnection(self: *ConnectionWatch, cancel: *std.atomic.Value(bool), deadline: ?std.Io.Clock.Timestamp, connection: *std.http.Client.Connection) !void {
+        self.http_connection = connection;
+        errdefer self.http_connection = null;
+        try self.start(cancel, deadline, connection.stream_writer.stream);
     }
 
     /// Starts the response-head wait. An error names the cause that already
@@ -3979,8 +4616,12 @@ pub const ConnectionWatch = struct {
 
     pub fn stop(self: *ConnectionWatch) void {
         self.done.set(io_mod.getIo());
-        if (self.watcher) |*watcher| watcher.await(io_mod.getIo());
+        const shut_down = if (self.watcher) |*watcher| watcher.await(io_mod.getIo()) else false;
         self.watcher = null;
+        if (shut_down) {
+            if (self.http_connection) |conn| conn.closing = true;
+        }
+        self.http_connection = null;
     }
 };
 
@@ -4118,7 +4759,7 @@ test "gateway cancel watcher wakes when done is set without finishing its poll" 
     watcher_waiting.waitTimeout(zio, test_open_wait_limit) catch {};
     const started_ms = io_mod.milliTimestamp();
     done.set(zio);
-    watcher.await(zio);
+    try std.testing.expect(!watcher.await(zio));
     try std.testing.expect(watcher_waiting.isSet());
     try std.testing.expect(io_mod.milliTimestamp() - started_ms < 1000);
 }
@@ -4233,12 +4874,12 @@ test "a request whose local address leaves the machine fails at once as a lost c
 /// same budget also caps how long sent data may go unacknowledged.
 const dead_peer_probe = struct {
     /// Silence before the first probe.
-    const idle_s: c_int = 15;
+    const idle_s: c_int = 10;
     /// Time between probes, and the longest a reset waits after the network
     /// returns.
-    const interval_s: c_int = 5;
-    /// Unanswered probes before the read fails: 15 s + 6 x 5 s = 45 s.
-    const count: c_int = 6;
+    const interval_s: c_int = 3;
+    /// Unanswered probes before the read fails: 10 s + 3 x 3 s = 19 s.
+    const count: c_int = 3;
     /// Sent data unacknowledged this long drops the connection. Linux also
     /// counts data that a peer's full receive window holds back.
     const unacked_s: c_int = idle_s + interval_s * count;
@@ -4268,13 +4909,8 @@ const dead_peer_probe_options: []const SocketOption = switch (builtin.target.os.
 
 const DeadPeerProbeRefusal = struct { name: u32, errno: std.posix.E };
 
-/// Applies `dead_peer_probe_options` to a socket. Returns the first option the
-/// kernel refused, or null; after a refusal the connection keeps only the
-/// stall window, as before. Calls the system directly because
-/// `std.posix.setsockopt` treats `EINVAL` as unreachable, and macOS returns
-/// `EINVAL` for a socket whose peer already reset it.
-fn enableDeadPeerProbes(handle: std.posix.socket_t) ?DeadPeerProbeRefusal {
-    inline for (dead_peer_probe_options) |option| {
+fn applySocketOptions(options: []const SocketOption, handle: std.posix.socket_t) ?DeadPeerProbeRefusal {
+    for (options) |option| {
         const value: c_int = option.value;
         const bytes = std.mem.asBytes(&value);
         while (true) switch (std.posix.errno(std.posix.system.setsockopt(
@@ -4290,6 +4926,53 @@ fn enableDeadPeerProbes(handle: std.posix.socket_t) ?DeadPeerProbeRefusal {
         };
     }
     return null;
+}
+
+/// Applies `dead_peer_probe_options` to a socket. Returns the first option the
+/// kernel refused, or null; after a refusal the connection keeps only the
+/// stall window, as before. Calls the system directly because
+/// `std.posix.setsockopt` treats `EINVAL` as unreachable, and macOS returns
+/// `EINVAL` for a socket whose peer already reset it.
+fn enableDeadPeerProbes(handle: std.posix.socket_t) ?DeadPeerProbeRefusal {
+    return applySocketOptions(dead_peer_probe_options, handle);
+}
+
+/// On macOS XNU, `tcp_timer.c` checks `idle_time >= TCP_CONN_KEEPIDLE +
+/// TCP_CONN_MAXIDLE` before sending a probe, so `TCP_KEEPCNT` must cover the
+/// socket's already-elapsed idle time plus at least 3 new probes.
+fn macosTightenedKeepCnt(elapsed_idle_s: u32) c_int {
+    return @intCast(@min(@divCeil(elapsed_idle_s, 2) + 3, 127));
+}
+
+/// Applies tightened keepalive probes to an already-open socket after a route
+/// or wake change when the local address remained valid. On macOS, skips
+/// tightening once `elapsed_idle_s > 240` so XNU cannot drop a live quiet
+/// connection without probing.
+fn tightenDeadPeerProbes(handle: std.posix.socket_t, elapsed_idle_s: u32) ?DeadPeerProbeRefusal {
+    return switch (comptime builtin.target.os.tag) {
+        .macos => blk: {
+            if (elapsed_idle_s > 240) break :blk null;
+            const options = [_]SocketOption{
+                .{ .level = std.posix.SOL.SOCKET, .name = std.posix.SO.KEEPALIVE, .value = 1 },
+                .{ .level = std.posix.IPPROTO.TCP, .name = std.posix.TCP.KEEPALIVE, .value = 1 },
+                .{ .level = std.posix.IPPROTO.TCP, .name = std.posix.TCP.KEEPINTVL, .value = 2 },
+                .{ .level = std.posix.IPPROTO.TCP, .name = std.posix.TCP.KEEPCNT, .value = macosTightenedKeepCnt(elapsed_idle_s) },
+                .{ .level = std.posix.IPPROTO.TCP, .name = std.posix.TCP.RXT_CONNDROPTIME, .value = 10 },
+            };
+            break :blk applySocketOptions(&options, handle);
+        },
+        .linux => blk: {
+            const options = [_]SocketOption{
+                .{ .level = std.posix.SOL.SOCKET, .name = std.posix.SO.KEEPALIVE, .value = 1 },
+                .{ .level = std.posix.IPPROTO.TCP, .name = std.posix.TCP.KEEPIDLE, .value = 1 },
+                .{ .level = std.posix.IPPROTO.TCP, .name = std.posix.TCP.KEEPINTVL, .value = 2 },
+                .{ .level = std.posix.IPPROTO.TCP, .name = std.posix.TCP.KEEPCNT, .value = 3 },
+                .{ .level = std.posix.IPPROTO.TCP, .name = std.posix.TCP.USER_TIMEOUT, .value = 10_000 },
+            };
+            break :blk applySocketOptions(&options, handle);
+        },
+        else => null,
+    };
 }
 
 test "dead-peer probes report a dead connection long before the stall window" {
@@ -4361,7 +5044,7 @@ fn spawn_gateway_cancel_watcher(
     deadline: ?std.Io.Clock.Timestamp,
     connected_watch: ?*ConnectedRequestWatch,
     stream: std.Io.net.Stream,
-) !std.Io.Future(void) {
+) !std.Io.Future(bool) {
     // `zig build check-single-threaded-watcher` checks this refusal.
     if (comptime builtin.single_threaded) {
         @compileError("a gateway request's watcher runs beside the request, so a single-threaded build cannot send one");
@@ -13026,6 +13709,9 @@ test "a pooled connection the server closed while idle is resent once on a fresh
     var pool: http_pool.HttpPool = undefined;
     pool.init(std.testing.allocator);
     defer _ = pool.deinit();
+    // Skip proactive poll eviction so this test deterministically covers the
+    // in-flight FIN resend path; proactive eviction is tested in http_pool.zig.
+    pool.skip_idle_probe_for_test = true;
 
     var first = try pooledLoopbackCall(&pool, harness.url);
     defer first.deinit(std.testing.allocator);
@@ -13056,6 +13742,9 @@ test "an attempt on a pooled connection the server closed while idle is withdraw
     var pool: http_pool.HttpPool = undefined;
     pool.init(std.testing.allocator);
     defer _ = pool.deinit();
+    // Skip proactive poll eviction so this test deterministically exercises
+    // delivery withdrawal when the FIN lands after the idle connection is taken.
+    pool.skip_idle_probe_for_test = true;
 
     var first = try pooledLoopbackCall(&pool, harness.url);
     defer first.deinit(std.testing.allocator);
@@ -13393,10 +14082,154 @@ test "never-terminating body completes within the drain budget instead of hangin
     const elapsed = io_mod.milliTimestamp() - started;
     try std.testing.expectEqualStrings("ok", result.completion.content.?);
     // The drain budget rescues the completed request; it must not hang.
-    try std.testing.expect(elapsed >= pool_drain_budget_ms - 500);
+    try std.testing.expect(elapsed >= default_pool_drain_budget_ms - 500);
     try std.testing.expect(elapsed < 15_000);
     // The connection that never finished its body is destroyed, not pooled.
     try std.testing.expectEqual(@as(usize, 0), pool.freeConnectionCount());
+}
+
+test "side-call drain budget completes a never-terminating body and destroys the socket" {
+    try std.testing.expectEqual(@as(i64, 200), side_call_pool_drain_budget_ms);
+    try std.testing.expectEqual(@as(i64, 2_000), default_pool_drain_budget_ms);
+
+    var harness = try ConnectionSetupHarness.init(.never_terminating_body, false);
+    defer harness.deinit();
+    try harness.start();
+
+    var pool: http_pool.HttpPool = undefined;
+    pool.init(std.testing.allocator);
+    defer _ = pool.deinit();
+
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var callback_ctx: u8 = 0;
+    const started = io_mod.awakeMilliTimestamp();
+    var result = try streamGatewayCompletionCoreWithOptions(
+        std.testing.allocator,
+        .{
+            .api_key = "test-key",
+            .model = "test/model",
+            .retry_count = 1,
+            .chat_url = harness.url,
+            .payload = "{}",
+            .shared_pool = &pool,
+            .pool_drain_budget_ms = side_call_pool_drain_budget_ms,
+        },
+        @ptrCast(&callback_ctx),
+        discardConnectionSetupTestChunk,
+        null,
+        &cancel_flag,
+        null,
+        false,
+        .{},
+    );
+    defer result.deinit(std.testing.allocator);
+    const elapsed = io_mod.awakeMilliTimestamp() - started;
+    try std.testing.expectEqualStrings("ok", result.completion.content.?);
+    try std.testing.expect(elapsed >= side_call_pool_drain_budget_ms - 50);
+    try std.testing.expect(elapsed < 15_000);
+    try std.testing.expectEqual(@as(usize, 0), pool.freeConnectionCount());
+}
+
+test "stale retry dials fresh without closing a healthy sibling idle socket" {
+    const listener_helper = @import("../core/shared/testing_listener.zig");
+    const response_bytes = std.fmt.comptimePrint(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\n\r\n",
+        .{keep_alive_sse_payload.len},
+    ) ++ keep_alive_sse_payload;
+    const Server = struct {
+        io_backend: std.Io.Threaded = .init_single_threaded,
+        server: std.Io.net.Server,
+        stopping: std.atomic.Value(bool) = .init(false),
+        accepted: std.atomic.Value(usize) = .init(0),
+        stale_closed: std.atomic.Value(bool) = .init(false),
+        failure: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            self.serve() catch |err| {
+                self.failure = err;
+            };
+        }
+
+        fn serve(self: *@This()) !void {
+            const zio = self.io_backend.io();
+            // 1. Healthy sibling socket: stays open until the test closes the pool.
+            var sibling = (try listener_helper.acceptUnlessStopping(&self.server, zio, &self.stopping)) orelse return;
+            defer sibling.close(zio);
+            _ = self.accepted.fetchAdd(1, .seq_cst);
+
+            // 2. Socket the server drops while idle so the first attempt fails.
+            var stale = (try listener_helper.acceptUnlessStopping(&self.server, zio, &self.stopping)) orelse return;
+            _ = self.accepted.fetchAdd(1, .seq_cst);
+            stale.shutdown(zio, .both) catch {}; // Peer socket is about to be closed to simulate an idle drop.
+            stale.close(zio);
+            self.stale_closed.store(true, .seq_cst);
+
+            // 3. Fresh socket opened by the stale-connection retry.
+            var fresh = (try listener_helper.acceptUnlessStopping(&self.server, zio, &self.stopping)) orelse return;
+            defer fresh.close(zio);
+            _ = self.accepted.fetchAdd(1, .seq_cst);
+            var read_buf: [4096]u8 = undefined;
+            var reader = fresh.reader(zio, &read_buf);
+            try readKeepAliveRequest(&reader.interface);
+            try writeLoopbackGatewayBytes(zio, fresh, response_bytes);
+            // Hold both `fresh` and `sibling` open until `pool.deinit()` closes them.
+            _ = reader.interface.discardRemaining() catch {}; // Ends when the pool closes `fresh`.
+            var sibling_buf: [64]u8 = undefined;
+            var sibling_reader = sibling.reader(zio, &sibling_buf);
+            _ = sibling_reader.interface.discardRemaining() catch {}; // Ends when the pool closes `sibling`.
+        }
+    };
+
+    var server: Server = .{ .server = undefined };
+    var address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    server.server = try address.listen(server.io_backend.io(), .{ .reuse_address = true });
+    defer server.server.deinit(server.io_backend.io());
+    const thread = try std.Thread.spawn(.{}, Server.run, .{&server});
+    var thread_joined = false;
+    defer if (!thread_joined) {
+        server.stopping.store(true, .seq_cst);
+        thread.join();
+    };
+    const url = try std.testing.allocator.print("http://127.0.0.1:{d}/chat", .{server.server.socket.address.getPort()});
+    defer std.testing.allocator.free(url);
+    const uri = try std.Uri.parse(url);
+
+    var pool: http_pool.HttpPool = undefined;
+    pool.init(std.testing.allocator);
+    defer _ = pool.deinit();
+    // Skip proactive poll eviction so this test deterministically exercises the
+    // in-flight FIN stale-retry path instead of discarding `stale` before take.
+    pool.skip_idle_probe_for_test = true;
+
+    var sibling_req = try pool.openRequest(.POST, uri, .{});
+    const wait_sibling = io_mod.awakeMilliTimestamp() + 3_000;
+    while (server.accepted.load(.seq_cst) < 1 and io_mod.awakeMilliTimestamp() < wait_sibling) {
+        std.Thread.yield() catch {}; // A failed yield only rechecks `accepted`.
+    }
+    var stale_req = try pool.openRequest(.POST, uri, .{});
+    const wait_stale = io_mod.awakeMilliTimestamp() + 3_000;
+    while (!server.stale_closed.load(.seq_cst) and io_mod.awakeMilliTimestamp() < wait_stale) {
+        std.Thread.yield() catch {}; // A failed yield only rechecks `stale_closed`.
+    }
+    try std.testing.expect(server.stale_closed.load(.seq_cst));
+
+    // Release sibling first and stale second so LIFO `findConnection` hands out stale first.
+    http_pool.endPooledRequest(&pool, &sibling_req.request);
+    http_pool.endPooledRequest(&pool, &stale_req.request);
+    try std.testing.expectEqual(@as(usize, 2), pool.freeConnectionCount());
+
+    var result = try pooledLoopbackCall(&pool, url);
+    defer result.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("ok", result.completion.content.?);
+    try std.testing.expect(result.completion.delivery_ambiguous);
+    try std.testing.expectEqual(@as(usize, 3), server.accepted.load(.seq_cst));
+    // Both the untouched healthy sibling and the fresh retry socket stay pooled.
+    try std.testing.expectEqual(@as(usize, 2), pool.freeConnectionCount());
+    _ = pool.deinit();
+    server.stopping.store(true, .seq_cst);
+    thread.join();
+    thread_joined = true;
+    if (server.failure) |err| return err;
 }
 
 test "transport-owned retry does not resend a receiveHead reset unwrapped from ReadFailed" {
@@ -15933,6 +16766,9 @@ test "a connection that timed out before opening is offline" {
 /// getaddrinfo returns, unless `connect_after_cancel` is set.
 const StuckLookupOpen = struct {
     entered: std.atomic.Value(bool) = .init(false),
+    entered_count: std.atomic.Value(u32) = .init(0),
+    target_entered: u32 = 0,
+    all_entered: std.Io.Event = .unset,
     release: std.Io.Event = .unset,
     /// Set once the open was cancelled during the lookup.
     cancelled: std.Io.Event = .unset,
@@ -15952,6 +16788,9 @@ const StuckLookupOpen = struct {
         const self: *StuckLookupOpen = @ptrCast(@alignCast(raw));
         const zio = io_mod.getIo();
         self.entered.store(true, .seq_cst);
+        if (self.target_entered > 0 and self.entered_count.fetchAdd(1, .seq_cst) + 1 >= self.target_entered) {
+            self.all_entered.set(zio);
+        }
         var cancel_pending = false;
         if (!self.release.isSet()) {
             self.release.wait(zio) catch |err| switch (err) {
@@ -15987,6 +16826,128 @@ const StuckLookupOpen = struct {
         };
     }
 };
+
+/// A connection open whose first try stalls, as a TLS handshake does when
+/// the network loses its packets, until the job that runs it cancels it;
+/// every later try connects for real.
+const FirstOpenStalls = struct {
+    tries: std.atomic.Value(u32) = .init(0),
+    /// Set once the stalled try was cancelled.
+    stalled_cancelled: std.atomic.Value(bool) = .init(false),
+
+    fn override(self: *FirstOpenStalls) RequestOpenOverride {
+        return .{ .ctx = self, .run = run };
+    }
+
+    fn run(
+        raw: *anyopaque,
+        client: *std.http.Client,
+        method: std.http.Method,
+        uri: std.Uri,
+        options: std.http.Client.RequestOptions,
+    ) anyerror!std.http.Client.Request {
+        const self: *FirstOpenStalls = @ptrCast(@alignCast(raw));
+        if (self.tries.fetchAdd(1, .seq_cst) > 0) return client.request(method, uri, options);
+        const zio = io_mod.getIo();
+        var never: std.Io.Event = .unset;
+        never.waitTimeout(zio, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch |err| switch (err) {
+            error.Canceled => {
+                self.stalled_cancelled.store(true, .seq_cst);
+                return error.Canceled;
+            },
+            error.Timeout => return error.TestStalledOpenNeverCancelled,
+        };
+        return error.TestStalledOpenNeverCancelled;
+    }
+};
+
+test "a stalled open loses the race to a later open, which connects, and the stalled one is stopped" {
+    const zio = io_mod.getIo();
+    var fixture: PooledOpenFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const pool = &fixture.pool;
+    const starts = [_]i64{ 0, 50, 400 };
+    test_open_race_start_ms = &starts;
+    defer test_open_race_start_ms = null;
+
+    var stalls: FirstOpenStalls = .{};
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var epoch = ConnectionSetupEpoch.init(.{ .timeout_ms = 2_000 });
+    var reused = false;
+    const started = std.Io.Clock.Timestamp.now(zio, .awake);
+    var opened = try openGatewayRequestBounded(pool, try std.Uri.parse(fixture.url), .{}, stalls.override(), &epoch, &cancel_flag, &reused);
+    const elapsed_ms = started.durationTo(std.Io.Clock.Timestamp.now(zio, .awake)).raw.toMilliseconds();
+    opened.deinit();
+
+    // The second open won long before the setup deadline, and no third open
+    // was needed.
+    try std.testing.expect(elapsed_ms < 400);
+    try std.testing.expectEqual(@as(u32, 2), stalls.tries.load(.seq_cst));
+    try waitForOpenJobs(pool);
+    try std.testing.expect(stalls.stalled_cancelled.load(.seq_cst));
+}
+
+test "an open race that never connects ends at the setup deadline with every open stopped" {
+    var fixture: PooledOpenFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const pool = &fixture.pool;
+    const starts = [_]i64{ 0, 10, 20 };
+    test_open_race_start_ms = &starts;
+    defer test_open_race_start_ms = null;
+
+    var stuck: StuckLookupOpen = .{};
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var epoch = ConnectionSetupEpoch.init(.{ .timeout_ms = 150 });
+    var reused = false;
+    const result = openGatewayRequestBounded(pool, try std.Uri.parse(fixture.url), .{}, stuck.override(), &epoch, &cancel_flag, &reused);
+
+    try std.testing.expectError(error.ConnectionSetupTimedOut, result);
+    // Every open of the race was started and then left to its job.
+    try std.testing.expectEqual(@as(u32, @intCast(starts.len)), pool.open_jobs.load(.acquire));
+    stuck.release.set(io_mod.getIo());
+    try waitForOpenJobs(pool);
+    // An open that connected before its job saw the race end gives its
+    // unused connection to the pool; none is lost or kept twice.
+    try std.testing.expect(pool.freeConnectionCount() <= starts.len);
+}
+
+test "Esc during an open race returns at once and stops every open" {
+    var fixture: PooledOpenFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const pool = &fixture.pool;
+    const starts = [_]i64{ 0, 10, 20 };
+    test_open_race_start_ms = &starts;
+    defer test_open_race_start_ms = null;
+
+    var stuck: StuckLookupOpen = .{ .target_entered = @intCast(starts.len) };
+    errdefer stuck.release.set(io_mod.getIo());
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    const Esc = struct {
+        fn run(lookup: *StuckLookupOpen, flag: *std.atomic.Value(bool)) void {
+            // Presses Esc once every open of the race has entered its lookup.
+            lookup.all_entered.waitTimeout(io_mod.getIo(), .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }) catch {};
+            flag.store(true, .seq_cst);
+        }
+    };
+    const esc = try std.Thread.spawn(.{}, Esc.run, .{ &stuck, &cancel_flag });
+    var epoch = ConnectionSetupEpoch.init(.{ .timeout_ms = 30_000 });
+    var reused = false;
+    const result = openGatewayRequestBounded(pool, try std.Uri.parse(fixture.url), .{}, stuck.override(), &epoch, &cancel_flag, &reused);
+    esc.join();
+
+    try std.testing.expectError(error.Cancelled, result);
+    // The request came back while every open still sat in its lookup.
+    try std.testing.expectEqual(@as(u32, @intCast(starts.len)), pool.open_jobs.load(.acquire));
+    try stuck.waitCancelled();
+    stuck.release.set(io_mod.getIo());
+    try waitForOpenJobs(pool);
+    // An open that connected before its job saw the Esc gives its unused
+    // connection to the pool; none is lost or kept twice.
+    try std.testing.expect(pool.freeConnectionCount() <= starts.len);
+}
 
 /// A loopback listener and the pool a pooled-open test opens through. Set up
 /// in place, since the pool's client must not move.
@@ -17062,8 +18023,332 @@ test "OpenJob.start rejects CRLF in authorization and extra headers before spawn
     const uri = try std.Uri.parse("http://127.0.0.1:1/");
     try std.testing.expectError(error.InvalidHttpHeader, OpenJob.start(null, .POST, uri, .{
         .headers = .{ .authorization = .{ .override = "Bearer tok\r\nEvil: 1" } },
-    }, null));
+    }, null, false));
     try std.testing.expectError(error.InvalidHttpHeader, OpenJob.start(null, .POST, uri, .{
         .extra_headers = &.{.{ .name = "x-goog-api-key", .value = "k\nEvil: 1" }},
-    }, null));
+    }, null, false));
+}
+
+test "receiveHead error marks pooled connection closing without blocking in endPooledRequest" {
+    const listener_helper = @import("../core/shared/testing_listener.zig");
+    const Server = struct {
+        io_backend: std.Io.Threaded = .init_single_threaded,
+        server: std.Io.net.Server,
+        stopping: std.atomic.Value(bool) = .init(false),
+        failure: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            self.serve() catch |err| {
+                self.failure = err;
+            };
+        }
+
+        fn serve(self: *@This()) !void {
+            const zio = self.io_backend.io();
+            var stream = (try listener_helper.acceptUnlessStopping(&self.server, zio, &self.stopping)) orelse return;
+            defer stream.close(zio);
+            var read_buf: [4096]u8 = undefined;
+            var reader = stream.reader(zio, &read_buf);
+            try readKeepAliveRequest(&reader.interface);
+            try writeLoopbackGatewayBytes(zio, stream, "NOT-HTTP\r\n\r\n");
+            // Keep the socket open until `endPooledRequest` closes it.
+            _ = reader.interface.discardRemaining() catch {};
+        }
+    };
+
+    var server: Server = .{ .server = undefined };
+    var address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    server.server = try address.listen(server.io_backend.io(), .{ .reuse_address = true });
+    defer server.server.deinit(server.io_backend.io());
+    const thread = try std.Thread.spawn(.{}, Server.run, .{&server});
+    var joined = false;
+    defer if (!joined) {
+        server.stopping.store(true, .seq_cst);
+        thread.join();
+    };
+    const url = try std.testing.allocator.print("http://127.0.0.1:{d}/chat", .{server.server.socket.address.getPort()});
+    defer std.testing.allocator.free(url);
+
+    var pool: http_pool.HttpPool = undefined;
+    pool.init(std.testing.allocator);
+    defer _ = pool.deinit();
+
+    try std.testing.expectError(error.HttpHeadersInvalid, pooledLoopbackCall(&pool, url));
+    try std.testing.expectEqual(@as(usize, 0), pool.freeConnectionCount());
+    thread.join();
+    joined = true;
+    if (server.failure) |err| return err;
+}
+
+test "gateway cancel watcher shutdown marks pooled connection closing instead of returning it to pool.free" {
+    const zio = io_mod.getIo();
+    {
+        var listen_address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        var listener = try listen_address.listen(zio, .{ .reuse_address = true });
+        defer listener.deinit(zio);
+        const connect_address = std.Io.net.IpAddress{ .ip4 = .loopback(listener.socket.address.getPort()) };
+        const stream = try connect_address.connect(zio, .{ .mode = .stream });
+        defer stream.close(zio);
+        var done: std.Io.Event = .unset;
+        var cancel = std.atomic.Value(bool).init(true);
+        var watcher = try spawn_gateway_cancel_watcher(&done, &cancel, null, null, stream);
+        try std.testing.expect(watcher.await(zio));
+
+        const stream2 = try connect_address.connect(zio, .{ .mode = .stream });
+        defer stream2.close(zio);
+        var done2: std.Io.Event = .unset;
+        var cancel2 = std.atomic.Value(bool).init(false);
+        const expired = std.Io.Clock.Timestamp.fromNow(zio, .{ .clock = .awake, .raw = .fromMilliseconds(0) });
+        var watcher2 = try spawn_gateway_cancel_watcher(&done2, &cancel2, expired, null, stream2);
+        try std.testing.expect(watcher2.await(zio));
+
+        var listen_address3 = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        var listener3 = try listen_address3.listen(zio, .{ .reuse_address = true });
+        defer listener3.deinit(zio);
+        const connect_address3 = std.Io.net.IpAddress{ .ip4 = .loopback(listener3.socket.address.getPort()) };
+        const stream3 = try connect_address3.connect(zio, .{ .mode = .stream });
+        defer stream3.close(zio);
+        var peer3 = try listener3.accept(zio);
+        defer peer3.close(zio);
+        var conn3: std.http.Client.Connection = undefined;
+        conn3.stream_writer = stream3.writer(zio, &.{});
+        conn3.closing = false;
+        var watch3: ConnectionWatch = .init(.{});
+        try watch3.startConnection(&cancel, null, &conn3);
+        var peer3_buf: [16]u8 = undefined;
+        var peer3_reader = peer3.reader(zio, &peer3_buf);
+        _ = peer3_reader.interface.discardRemaining() catch {};
+        watch3.stop();
+        try std.testing.expect(conn3.closing);
+    }
+
+    const listener_helper = @import("../core/shared/testing_listener.zig");
+    const response_bytes = std.fmt.comptimePrint(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\n\r\n",
+        .{keep_alive_sse_payload.len},
+    ) ++ keep_alive_sse_payload;
+    const ShutdownHook = struct {
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        var server_saw_shutdown: std.Io.Event = .unset;
+
+        fn onBeforeDrain() void {
+            test_cancel_watcher_spawn_error = error.TestDrainWatcherNotStarted;
+            cancel_flag.store(true, .seq_cst);
+            server_saw_shutdown.waitTimeout(io_mod.getIo(), .{ .duration = .{ .raw = .fromMilliseconds(5_000), .clock = .awake } }) catch {};
+        }
+    };
+    const Server = struct {
+        io_backend: std.Io.Threaded = .init_single_threaded,
+        server: std.Io.net.Server,
+        stopping: std.atomic.Value(bool) = .init(false),
+        failure: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            self.serve() catch |err| {
+                self.failure = err;
+            };
+        }
+
+        fn serve(self: *@This()) !void {
+            const server_io = self.io_backend.io();
+            var stream = (try listener_helper.acceptUnlessStopping(&self.server, server_io, &self.stopping)) orelse return;
+            defer stream.close(server_io);
+            var read_buf: [4096]u8 = undefined;
+            var reader = stream.reader(server_io, &read_buf);
+            try readKeepAliveRequest(&reader.interface);
+            try writeLoopbackGatewayBytes(server_io, stream, response_bytes);
+            // `GatewayCancelWatcher` calls `stream.shutdown(.both)` once `cancel_flag` flips.
+            _ = reader.interface.discardRemaining() catch {};
+            ShutdownHook.server_saw_shutdown.set(io_mod.getIo());
+        }
+    };
+
+    var server: Server = .{ .server = undefined };
+    var address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    server.server = try address.listen(server.io_backend.io(), .{ .reuse_address = true });
+    defer server.server.deinit(server.io_backend.io());
+    ShutdownHook.cancel_flag.store(false, .seq_cst);
+    ShutdownHook.server_saw_shutdown = .unset;
+    const thread = try std.Thread.spawn(.{}, Server.run, .{&server});
+    defer {
+        server.stopping.store(true, .seq_cst);
+        thread.join();
+    }
+    const url = try std.testing.allocator.print("http://127.0.0.1:{d}/chat", .{server.server.socket.address.getPort()});
+    defer std.testing.allocator.free(url);
+
+    var pool: http_pool.HttpPool = undefined;
+    pool.init(std.testing.allocator);
+    defer _ = pool.deinit();
+
+    test_cancel_watcher_poll_ms = 5;
+    test_before_pool_drain = ShutdownHook.onBeforeDrain;
+    defer test_cancel_watcher_poll_ms = null;
+    defer test_before_pool_drain = null;
+    defer test_cancel_watcher_spawn_error = null;
+
+    var callback_ctx: u8 = 0;
+    const result = streamGatewayCompletionCore(
+        std.testing.allocator,
+        .{
+            .api_key = "test-key",
+            .model = "test/model",
+            .retry_count = 1,
+            .chat_url = url,
+            .payload = "{}",
+            .shared_pool = &pool,
+        },
+        @ptrCast(&callback_ctx),
+        discardConnectionSetupTestChunk,
+        null,
+        &ShutdownHook.cancel_flag,
+        null,
+        true,
+    );
+    try std.testing.expectError(error.Cancelled, result);
+    try std.testing.expect(ShutdownHook.server_saw_shutdown.isSet());
+    try std.testing.expectEqual(@as(usize, 0), pool.freeConnectionCount());
+    if (server.failure) |err| return err;
+}
+
+test "OpenJob.start enforces the concurrent job cap and releases the slot on completion" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    const Gate = struct {
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+
+        fn run(
+            raw: *anyopaque,
+            _: *std.http.Client,
+            _: std.http.Method,
+            _: std.Uri,
+            _: std.http.Client.RequestOptions,
+        ) anyerror!std.http.Client.Request {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const zio = io_mod.getIo();
+            self.entered.set(zio);
+            self.release.waitUncancelable(zio);
+            return error.ConnectionRefused;
+        }
+    };
+
+    const previous_limit = test_max_concurrent_open_jobs;
+    test_max_concurrent_open_jobs = 1;
+    defer test_max_concurrent_open_jobs = previous_limit;
+
+    const uri = try std.Uri.parse("http://127.0.0.1:1/");
+    var gate: Gate = .{};
+    const override: RequestOpenOverride = .{ .ctx = &gate, .run = Gate.run };
+    const first = try OpenJob.start(null, .POST, uri, .{}, override, false);
+    var first_waited = false;
+    defer {
+        gate.release.set(io_mod.getIo());
+        if (!first_waited) {
+            if (first.handoff.stop() == .close_handed) {
+                var unused_reused = false;
+                if (first.take(uri, .{}, &unused_reused)) |handed| {
+                    var closing = handed;
+                    closing.deinit();
+                } else |_| {}
+            }
+        }
+        const wait_start = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
+        while (active_open_jobs.load(.acquire) != 0) {
+            if (wait_start.durationTo(std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake)).raw.toMilliseconds() >= test_open_wait_limit_ms) break;
+            std.Thread.yield() catch {};
+        }
+    }
+
+    try gate.entered.waitTimeout(io_mod.getIo(), test_open_wait_limit);
+    try std.testing.expectError(error.OpenJobLimitReached, OpenJob.start(null, .POST, uri, .{}, override, false));
+
+    gate.release.set(io_mod.getIo());
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var reused = false;
+    const deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{ .clock = .boot, .raw = .fromMilliseconds(test_open_wait_limit_ms) });
+    first_waited = true;
+    try std.testing.expectError(error.ConnectionRefused, first.waitForOpen(uri, .{}, deadline, &cancel_flag, &reused));
+
+    // Wait for OpenJob.run to execute releaseOpenJobSlot after handoff.
+    const started = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
+    while (active_open_jobs.load(.acquire) != 0) {
+        if (started.durationTo(std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake)).raw.toMilliseconds() >= test_open_wait_limit_ms) {
+            return error.TestExpectedSlotReleased;
+        }
+        std.Thread.yield() catch {};
+    }
+    try std.testing.expectEqual(@as(u32, 0), active_open_jobs.load(.acquire));
+
+    const second = try OpenJob.start(null, .POST, uri, .{}, override, false);
+    try std.testing.expectError(error.ConnectionRefused, second.waitForOpen(uri, .{}, deadline, &cancel_flag, &reused));
+    const started_second = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
+    while (active_open_jobs.load(.acquire) != 0) {
+        if (started_second.durationTo(std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake)).raw.toMilliseconds() >= test_open_wait_limit_ms) {
+            return error.TestExpectedSlotReleased;
+        }
+        std.Thread.yield() catch {};
+    }
+}
+
+test "tightenDeadPeerProbes scales macOS keepcnt with idle time and skips past 240s" {
+    for ([_]u32{ 0, 1, 3, 10, 60, 240 }) |elapsed_s| {
+        const count = macosTightenedKeepCnt(elapsed_s);
+        try std.testing.expect(count <= 127);
+        try std.testing.expect(1 + 2 * count > @as(c_int, @intCast(elapsed_s)) + 2);
+    }
+    if (comptime builtin.target.os.tag != .macos and builtin.target.os.tag != .linux) return error.SkipZigTest;
+    var server: SilentBodyServer = .{ .server = undefined, .events = 0, .gap_ms = 0, .close = false };
+    try server.start();
+    defer server.stop();
+    const zio = io_mod.getIo();
+    const address = std.Io.net.IpAddress{ .ip4 = .loopback(server.server.socket.address.getPort()) };
+    var stream = try address.connect(zio, .{ .mode = .stream });
+    defer stream.close(zio);
+
+    const elapsed_idle_s: u32 = 12;
+    try std.testing.expectEqual(@as(?DeadPeerProbeRefusal, null), tightenDeadPeerProbes(stream.socket.handle, elapsed_idle_s));
+    const expected: []const SocketOption = switch (comptime builtin.target.os.tag) {
+        .macos => &.{
+            .{ .level = std.posix.SOL.SOCKET, .name = std.posix.SO.KEEPALIVE, .value = 1 },
+            .{ .level = std.posix.IPPROTO.TCP, .name = std.posix.TCP.KEEPALIVE, .value = 1 },
+            .{ .level = std.posix.IPPROTO.TCP, .name = std.posix.TCP.KEEPINTVL, .value = 2 },
+            .{ .level = std.posix.IPPROTO.TCP, .name = std.posix.TCP.KEEPCNT, .value = macosTightenedKeepCnt(elapsed_idle_s) },
+            .{ .level = std.posix.IPPROTO.TCP, .name = std.posix.TCP.RXT_CONNDROPTIME, .value = 10 },
+        },
+        .linux => &.{
+            .{ .level = std.posix.SOL.SOCKET, .name = std.posix.SO.KEEPALIVE, .value = 1 },
+            .{ .level = std.posix.IPPROTO.TCP, .name = std.posix.TCP.KEEPIDLE, .value = 1 },
+            .{ .level = std.posix.IPPROTO.TCP, .name = std.posix.TCP.KEEPINTVL, .value = 2 },
+            .{ .level = std.posix.IPPROTO.TCP, .name = std.posix.TCP.KEEPCNT, .value = 3 },
+            .{ .level = std.posix.IPPROTO.TCP, .name = std.posix.TCP.USER_TIMEOUT, .value = 10_000 },
+        },
+        else => unreachable,
+    };
+    for (expected) |option| {
+        var value: c_int = 0;
+        var len: std.posix.socklen_t = @sizeOf(c_int);
+        try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(std.posix.system.getsockopt(
+            stream.socket.handle,
+            option.level,
+            option.name,
+            std.mem.asBytes(&value).ptr,
+            &len,
+        )));
+        if (option.value == 1) try std.testing.expect(value != 0) else try std.testing.expectEqual(option.value, value);
+    }
+
+    if (comptime builtin.target.os.tag == .macos) {
+        try std.testing.expectEqual(@as(?DeadPeerProbeRefusal, null), enableDeadPeerProbes(stream.socket.handle));
+        try std.testing.expectEqual(@as(?DeadPeerProbeRefusal, null), tightenDeadPeerProbes(stream.socket.handle, 241));
+        var idle_val: c_int = 0;
+        var len: std.posix.socklen_t = @sizeOf(c_int);
+        try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(std.posix.system.getsockopt(
+            stream.socket.handle,
+            std.posix.IPPROTO.TCP,
+            std.posix.TCP.KEEPALIVE,
+            std.mem.asBytes(&idle_val).ptr,
+            &len,
+        )));
+        try std.testing.expectEqual(dead_peer_probe.idle_s, idle_val);
+    }
 }

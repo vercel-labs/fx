@@ -678,7 +678,7 @@ fn streamCompletion(
 
 fn requestDeadlineExpired(request: stream_provider.ModelRequest) bool {
     const deadline = request.deadline orelse return false;
-    const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
+    const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), deadline.clock);
     return !std.Io.Clock.Timestamp.compare(now, .lt, deadline);
 }
 
@@ -727,8 +727,9 @@ pub fn streamPrepared(
         }
     }
 
+    const connect_clock: std.Io.Clock = if (request.deadline) |deadline| deadline.clock else .awake;
     var connect_deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
-        .clock = .awake,
+        .clock = connect_clock,
         .raw = .fromMilliseconds(connect_timeout_ms),
     });
     if (request.deadline) |deadline| {

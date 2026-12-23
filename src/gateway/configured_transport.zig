@@ -178,11 +178,12 @@ test "a custom connection's error masks a secret whole when another sits inside 
 }
 
 fn expired(deadline: std.Io.Clock.Timestamp) bool {
-    return !std.Io.Clock.Timestamp.compare(std.Io.Clock.Timestamp.now(io.getIo(), .awake), .lt, deadline);
+    return !std.Io.Clock.Timestamp.compare(std.Io.Clock.Timestamp.now(io.getIo(), deadline.clock), .lt, deadline);
 }
 
 fn phaseDeadline(milliseconds: i64, caller: ?std.Io.Clock.Timestamp) std.Io.Clock.Timestamp {
-    const phase = std.Io.Clock.Timestamp.fromNow(io.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(milliseconds) });
+    const clock: std.Io.Clock = if (caller) |deadline| deadline.clock else .awake;
+    const phase = std.Io.Clock.Timestamp.fromNow(io.getIo(), .{ .clock = clock, .raw = .fromMilliseconds(milliseconds) });
     if (caller) |deadline| if (std.Io.Clock.Timestamp.compare(deadline, .lt, phase)) return deadline;
     return phase;
 }
