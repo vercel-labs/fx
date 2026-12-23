@@ -282,9 +282,28 @@ def write_shard_filter_files(
 
 
 def _run_binary(argv: list[str], *, env: dict[str, str], cwd: pathlib.Path | None) -> RunnerSummary:
-    proc = child_process.run(argv, timeout_s=2400.0, env=env, cwd=cwd, stdout=None, text=True, check=False)
+    # Keep stdin as an open idle pipe (matching `zig build --listen=-`), because
+    # `/dev/null` or an EOF pipe makes `poll(0)` return immediately and causes
+    # TUI render tests that check for pending stdin input to abort frames.
+    r_fd, w_fd = os.pipe()
+    try:
+        proc = child_process.run(
+            argv,
+            timeout_s=2400.0,
+            env=env,
+            cwd=cwd,
+            stdin=r_fd,
+            stdout=None,
+            text=True,
+            check=False,
+        )
+    finally:
+        os.close(r_fd)
+        os.close(w_fd)
     if proc.stderr:
-        print(zig_imports.display(proc.stderr), file=sys.stderr, end="", flush=True)
+        for line in proc.stderr.splitlines():
+            print(zig_imports.display(line), file=sys.stderr)
+        sys.stderr.flush()
     if proc.returncode != 0:
         raise BundleError(f"{argv[0]} exited with status {proc.returncode}")
     summary = parse_summary(proc.stderr or "")

@@ -291,6 +291,24 @@ class ShardedBinaryProofTests(unittest.TestCase):
             with self.assertRaisesRegex(ci_unit_bundle.BundleError, "unexpected"):
                 ci_unit_bundle.verify_shard_binaries([b0, b_extra], expected_named=expected)
 
+    def test_run_binary_provides_open_idle_stdin_pipe(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            probe = root / "probe"
+            probe.write_text(
+                "#!/usr/bin/env python3\n"
+                "import select, sys\n"
+                "ready, _, _ = select.select([0], [], [], 0.0)\n"
+                "if ready:\n"
+                "    sys.stderr.write('stdin was immediately readable/EOF\\n')\n"
+                "    sys.exit(1)\n"
+                "sys.stderr.write('ci_test_runner: matched=1 passed=1 skipped=0 failed=0 leaks=0 log_errors=0\\n')\n",
+                encoding="utf-8",
+            )
+            probe.chmod(0o755)
+            summary = ci_unit_bundle._run_binary([str(probe)], env=ci_unit_bundle.clean_tmux_env(), cwd=root)
+            self.assertEqual(summary.passed, 1)
+
     def test_build_filters_and_pack_run_shards_cover_every_build_shard(self) -> None:
         all_flags: list[str] = []
         for idx in range(8):
