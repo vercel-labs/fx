@@ -22,6 +22,7 @@ const google_gemini = @import("google_gemini.zig");
 const Allocator = std.mem.Allocator;
 const ThinkingLevel = gemini_interactions_protocol.ThinkingLevel;
 
+const helium_id = "gemini-helium";
 const hydrogen_id = "gemini-4-hydrogen";
 const neon_id = "gemini-4-neon";
 const carbon_id = "gemini-4-carbon";
@@ -110,6 +111,11 @@ const models = [_]Model{
         .id = carbon_id,
         .name = "Gemini 4 Carbon",
         .levels = &.{ .low, .medium, .high },
+    },
+    .{
+        .id = helium_id,
+        .name = "Gemini Helium",
+        .levels = &.{ .minimal, .low, .medium, .high, .xhigh },
     },
     .{
         .id = hydrogen_id,
@@ -629,7 +635,7 @@ fn fetchPage(
 
 // Tests.
 
-test "cli catalog lists Hydrogen, Neon, Carbon, then Flash-Lite" {
+test "cli catalog lists Hydrogen, Neon, Carbon, Helium, then Flash-Lite" {
     const alloc = std.testing.allocator;
     const result = cli_model_catalog_provider.fetch(alloc, .{ .endpoint = "" });
     var loaded = switch (result) {
@@ -658,6 +664,7 @@ test "each catalog model lists its thinking levels" {
         &.{ "low", "medium", "high", "xhigh" },
         &.{ "low", "medium", "high", "xhigh" },
         &.{ "low", "medium", "high" },
+        &.{ "minimal", "low", "medium", "high", "xhigh" },
         &.{ "minimal", "low", "medium", "high" },
     };
     try std.testing.expectEqual(expected_levels.len, loaded.entries.items.len);
@@ -671,7 +678,7 @@ test "each catalog model lists its thinking levels" {
 
 test "auto names no thinking level on any model, so Google uses the model's own default" {
     const auto: types.ReasoningEffort = .auto;
-    for ([_][]const u8{ neon_id, carbon_id, hydrogen_id, flash_lite_id, flash_lite_alias }) |id| {
+    for ([_][]const u8{ neon_id, carbon_id, helium_id, hydrogen_id, flash_lite_id, flash_lite_alias }) |id| {
         try std.testing.expectEqual(@as(?ThinkingLevel, null), thinkingLevel(id, auto));
     }
 }
@@ -679,7 +686,7 @@ test "auto names no thinking level on any model, so Google uses the model's own 
 test "fixedEfforts names exactly the levels thinkingLevel sends, and the catalog lists the same" {
     var catalog = try catalogEntries(std.testing.allocator);
     defer model_catalog.freeModelCatalog(std.testing.allocator, &catalog);
-    for ([_][]const u8{ neon_id, carbon_id, hydrogen_id, flash_lite_id, flash_lite_alias, "gemini-3.8-flash", "gemini-unknown" }) |id| {
+    for ([_][]const u8{ neon_id, carbon_id, helium_id, hydrogen_id, flash_lite_id, flash_lite_alias, "gemini-3.8-flash", "gemini-unknown" }) |id| {
         errdefer std.debug.print("failed case: {s}\n", .{id});
         const fixed = fixedEfforts(id);
         for (std.meta.tags(ThinkingLevel)) |level| {
@@ -760,7 +767,8 @@ test "the Google route's default model is Hydrogen, and AI Gateway's lineup stil
     try std.testing.expectEqualStrings("gemini-4-hydrogen", default_model);
     try std.testing.expectEqualStrings(neon_id, model_catalog.gemini_lineup[0]);
     try std.testing.expectEqualStrings(carbon_id, model_catalog.gemini_lineup[1]);
-    try std.testing.expectEqualStrings(hydrogen_id, model_catalog.gemini_lineup[2]);
+    try std.testing.expectEqualStrings(helium_id, model_catalog.gemini_lineup[2]);
+    try std.testing.expectEqualStrings(hydrogen_id, model_catalog.gemini_lineup[3]);
 }
 
 const testing_listener = @import("../core/shared/testing_listener.zig");
@@ -786,7 +794,7 @@ const live_list_fixture =
 ;
 
 /// The fixed table as every list shows it.
-const fixed_table_ids = [_][]const u8{ hydrogen_id, neon_id, carbon_id, flash_lite_id };
+const fixed_table_ids = [_][]const u8{ hydrogen_id, neon_id, carbon_id, helium_id, flash_lite_id };
 
 fn expectIds(entries: []const model_catalog.ModelCatalogEntry, want: []const []const u8) !void {
     try std.testing.expectEqual(want.len, entries.len);
@@ -814,7 +822,7 @@ test "the live list keeps text chat models and leaves out the rest" {
     try expectIds(catalog.items, &.{ hydrogen_id, "gemini-3.8-flash", flash_lite_alias, "gemma-4-31b-it" });
 }
 
-test "the live list leads with Hydrogen, Neon, Carbon and keeps the rest in Google's order" {
+test "the live list leads with Hydrogen, Neon, Carbon, Helium and keeps the rest in Google's order" {
     const alloc = std.testing.allocator;
     var catalog = try catalogFromBody(alloc,
         \\{"models":[
@@ -822,11 +830,12 @@ test "the live list leads with Hydrogen, Neon, Carbon and keeps the rest in Goog
         \\{"name":"models/gemini-3.8-flash","supportedGenerationMethods":["generateContent"]},
         \\{"name":"models/gemini-4-carbon","supportedGenerationMethods":["generateContent"]},
         \\{"name":"models/gemma-4-31b-it","supportedGenerationMethods":["generateContent"]},
+        \\{"name":"models/gemini-helium","supportedGenerationMethods":["generateContent"]},
         \\{"name":"models/gemini-4-neon","supportedGenerationMethods":["generateContent"]}
         \\]}
     );
     defer model_catalog.freeModelCatalog(alloc, &catalog);
-    try expectIds(catalog.items, &.{ hydrogen_id, neon_id, carbon_id, "gemini-3.8-flash", "gemma-4-31b-it" });
+    try expectIds(catalog.items, &.{ hydrogen_id, neon_id, carbon_id, helium_id, "gemini-3.8-flash", "gemma-4-31b-it" });
 }
 
 test "a refused list traces only Google's upper-case error status" {
