@@ -1517,7 +1517,7 @@ describe("custom connection options", () => {
       expect(JSON.parse(result.stdout).final_output).toBe("answered the second attempt");
       expect(f.requests).toHaveLength(2);
       // The bound, then request recovery's first wait of about a second. The
-      // built-in bounds are 120 s and 600 s.
+      // built-in bounds are 120 s and 3600 s.
       const gap = f.requests[1].at - f.requests[0].at;
       expect(gap).toBeGreaterThanOrEqual(300);
       expect(gap).toBeLessThan(6000);

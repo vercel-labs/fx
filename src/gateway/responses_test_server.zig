@@ -15,6 +15,8 @@ pub const Reply = union(enum) {
     events: []const u8,
     /// The same, sent once the test calls `release` with its index.
     held: []const u8,
+    /// A 200 event stream whose headers are sent at once, then held open until `stop`.
+    stalled_sse,
     /// An HTTP error with this status and JSON body, sent at once.
     refused: Refusal,
     /// No answer: the connection stays open until `stop`.
@@ -136,6 +138,13 @@ pub const Server = struct {
             .held => |events| held: {
                 try self.waitReleased(index);
                 break :held .{ "200 OK", "text/event-stream", events };
+            },
+            .stalled_sse => {
+                var write_buffer: [256]u8 = undefined;
+                var writer = stream.writer(io, &write_buffer);
+                try writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
+                try writer.interface.flush();
+                return self.waitReleased(max_requests);
             },
             .refused => |refusal| .{ refusal.status, "application/json", refusal.body },
             .silent => return self.waitReleased(max_requests),

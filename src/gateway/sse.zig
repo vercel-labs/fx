@@ -6,10 +6,11 @@ const text_utils = @import("../core/shared/text_utils.zig");
 
 const Error = error{ OutOfMemory, ReadFailed, Cancelled, EventTooLarge, StreamTooLarge };
 
-const Line = union(enum) { boundary, data: []const u8, ignored };
+const Line = union(enum) { boundary, data: []const u8, comment, ignored };
 
 fn classify(line: []const u8) Line {
     if (line.len == 0) return .boundary;
+    if (line[0] == ':') return .comment;
     const colon = std.mem.findScalar(u8, line, ':') orelse line.len;
     if (!std.mem.eql(u8, line[0..colon], "data")) return .ignored;
     var value = if (colon < line.len) line[colon + 1 ..] else "";
@@ -33,8 +34,8 @@ fn line_end(bytes: []const u8) usize {
     return bytes.len;
 }
 
-/// Told about each delivered data event, so a connection watch can measure
-/// how long a response body has been silent.
+/// Told about each delivered data event and each complete comment line, so a
+/// connection watch can measure how long a response body has been silent.
 pub const Progress = struct {
     context: *anyopaque,
     mark_fn: *const fn (*anyopaque) void,
@@ -48,7 +49,7 @@ pub const Progress = struct {
 pub const Reader = struct {
     max_event_bytes: usize,
     max_total_bytes: ?usize = null,
-    progress: ?Progress = null,
+    progress: ?Progress,
     line: std.ArrayList(u8) = .empty,
     data: std.ArrayList(u8) = .empty,
     total_bytes: usize = 0,
@@ -78,6 +79,7 @@ pub const Reader = struct {
             const line = if (self.first_line and std.mem.startsWith(u8, raw, "\xef\xbb\xbf")) raw[3..] else raw;
             self.first_line = false;
             switch (classify(line)) {
+                .comment => if (self.progress) |progress| progress.mark_fn(progress.context),
                 .ignored => {},
                 .boundary => if (saw_data) {
                     if (self.progress) |progress| progress.mark_fn(progress.context);
@@ -328,7 +330,7 @@ test "provider framing preserves data across encoding and chunk boundaries" {
         defer std.testing.allocator.free(buffer);
         var fixed = std.Io.Reader.fixed(payload);
         var source = fixed.limited(.unlimited, buffer);
-        var reader = Reader{ .max_event_bytes = 128 };
+        var reader = Reader{ .max_event_bytes = 128, .progress = null };
         defer reader.deinit(std.testing.allocator);
         const cancelled = std.atomic.Value(bool).init(false);
         try std.testing.expectEqualStrings("one\n two ", (try reader.next(std.testing.allocator, &source.interface, &cancelled)).?);
@@ -340,7 +342,7 @@ test "provider framing preserves data across encoding and chunk boundaries" {
 test "provider framing never dispatches an unfinished event" {
     for ([_][]const u8{ "", ": comment\n\n", "data: partial", "data: partial\n", "data: one\ndata: two\n" }) |payload| {
         var source = std.Io.Reader.fixed(payload);
-        var reader = Reader{ .max_event_bytes = 128 };
+        var reader = Reader{ .max_event_bytes = 128, .progress = null };
         defer reader.deinit(std.testing.allocator);
         const cancelled = std.atomic.Value(bool).init(false);
         try std.testing.expectEqual(null, try reader.next(std.testing.allocator, &source, &cancelled));
@@ -355,7 +357,7 @@ test "provider framing preserves long fields with mixed delimiters" {
         const wire = try std.mem.concat(alloc, u8, &.{ "data:", text[0..size], "\r\rdata:tail\n\n" });
         defer alloc.free(wire);
         var source = std.Io.Reader.fixed(wire);
-        var reader = Reader{ .max_event_bytes = 256 };
+        var reader = Reader{ .max_event_bytes = 256, .progress = null };
         defer reader.deinit(alloc);
         const cancelled = std.atomic.Value(bool).init(false);
         try std.testing.expectEqualStrings(text[0..size], (try reader.next(alloc, &source, &cancelled)).?);
@@ -368,7 +370,7 @@ test "provider framing stops at the delimiter and observes cancellation" {
     var source = std.Io.Reader.failing;
     source.buffer = @constCast(payload);
     source.end = payload.len;
-    var reader = Reader{ .max_event_bytes = 128 };
+    var reader = Reader{ .max_event_bytes = 128, .progress = null };
     defer reader.deinit(std.testing.allocator);
     var cancelled = std.atomic.Value(bool).init(false);
     try std.testing.expectEqualStrings("first", (try reader.next(std.testing.allocator, &source, &cancelled)).?);
@@ -388,7 +390,7 @@ test "provider framing bounds lines assembled events and ignored wire" {
     for (cases) |case| {
         errdefer std.debug.print("failed case: {s}\n", .{case.name});
         var source = std.Io.Reader.fixed(case.wire);
-        var reader = Reader{ .max_event_bytes = case.max };
+        var reader = Reader{ .max_event_bytes = case.max, .progress = null };
         defer reader.deinit(std.testing.allocator);
         const cancelled = std.atomic.Value(bool).init(false);
         if (case.expected) |expected| {
@@ -398,7 +400,7 @@ test "provider framing bounds lines assembled events and ignored wire" {
     const wire = ": ignored\r\nevent: message\r\ndata:x\r\n\r\n";
     for ([_]usize{ wire.len, wire.len - 2 }) |limit| {
         var source = std.Io.Reader.fixed(wire);
-        var reader = Reader{ .max_event_bytes = 64, .max_total_bytes = limit };
+        var reader = Reader{ .max_event_bytes = 64, .max_total_bytes = limit, .progress = null };
         defer reader.deinit(std.testing.allocator);
         const cancelled = std.atomic.Value(bool).init(false);
         if (limit == wire.len) {
@@ -424,9 +426,103 @@ test "provider framing cancellation during a read prevents publication" {
     var buffer: [12]u8 = undefined;
     @memcpy(buffer[0..8], "data: x\n");
     var source = Source{ .reader = .{ .buffer = &buffer, .seek = 0, .end = 8, .vtable = &.{ .stream = std.Io.Reader.failing.vtable.stream, .readVec = Source.read_vec } } };
-    var reader = Reader{ .max_event_bytes = 64 };
+    var reader = Reader{ .max_event_bytes = 64, .progress = null };
     defer reader.deinit(std.testing.allocator);
     try std.testing.expectError(error.Cancelled, reader.next(std.testing.allocator, &source.reader, &source.cancelled));
+}
+
+test "provider framing marks progress on comments and delivered data events" {
+    const Counter = struct {
+        count: usize = 0,
+        fn mark(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.count += 1;
+        }
+        fn progress(self: *@This()) Progress {
+            return .{ .context = self, .mark_fn = mark };
+        }
+    };
+    const alloc = std.testing.allocator;
+    const positive = [_]struct { wire: []const u8, marks: usize, events: []const []const u8 }{
+        .{ .wire = ":\n", .marks = 1, .events = &.{} },
+        .{ .wire = ": ping\n", .marks = 1, .events = &.{} },
+        .{ .wire = ": keep-alive\n\n", .marks = 1, .events = &.{} },
+        .{ .wire = ": ping\r\n", .marks = 1, .events = &.{} },
+        .{ .wire = ": ping\r\n\n", .marks = 1, .events = &.{} },
+        .{ .wire = ": ping\rdata: a\r\r", .marks = 2, .events = &.{"a"} },
+        .{ .wire = "\xef\xbb\xbf: ping\n", .marks = 1, .events = &.{} },
+        .{ .wire = "\xef\xbb\xbfdata: ok\n\n", .marks = 1, .events = &.{"ok"} },
+        .{ .wire = ": data: fake\ndata: {\"k\":1}\n\n", .marks = 2, .events = &.{"{\"k\":1}"} },
+        .{ .wire = "data: one\n: mid\ndata: two\n\ndata: [DONE]\n\n", .marks = 3, .events = &.{ "one\ntwo", "[DONE]" } },
+        .{ .wire = ": before done\ndata: [DONE]\n\n", .marks = 2, .events = &.{"[DONE]"} },
+    };
+    for (positive) |case| for (1..case.wire.len + 1) |size| {
+        const buffer = try alloc.alloc(u8, size);
+        defer alloc.free(buffer);
+        var fixed = std.Io.Reader.fixed(case.wire);
+        var source = fixed.limited(.unlimited, buffer);
+        var counter = Counter{};
+        var reader = Reader{ .max_event_bytes = 128, .progress = counter.progress() };
+        defer reader.deinit(alloc);
+        const cancelled = std.atomic.Value(bool).init(false);
+        for (case.events) |expected| {
+            try std.testing.expectEqualStrings(expected, (try reader.next(alloc, &source.interface, &cancelled)).?);
+        }
+        try std.testing.expectEqual(null, try reader.next(alloc, &source.interface, &cancelled));
+        try std.testing.expectEqual(case.marks, counter.count);
+    };
+
+    const negative = [_][]const u8{
+        "",
+        "\n",
+        "\r",
+        "\r\n",
+        "\xef\xbb\xbf\n",
+        "\n\xef\xbb\xbf: ping\n",
+        "event: ping\n\n",
+        "id: 1\n\n",
+        "retry: 1000\n\n",
+        "foo: bar\n\n",
+        ": partial",
+        "data: partial",
+        "data: one\n",
+    };
+    for (negative) |wire| {
+        const max_size = @max(wire.len, 1);
+        for (1..max_size + 1) |size| {
+            const buffer = try alloc.alloc(u8, size);
+            defer alloc.free(buffer);
+            var fixed = std.Io.Reader.fixed(wire);
+            var source = fixed.limited(.unlimited, buffer);
+            var counter = Counter{};
+            var reader = Reader{ .max_event_bytes = 128, .progress = counter.progress() };
+            defer reader.deinit(alloc);
+            const cancelled = std.atomic.Value(bool).init(false);
+            try std.testing.expectEqual(null, try reader.next(alloc, &source.interface, &cancelled));
+            try std.testing.expectEqual(@as(usize, 0), counter.count);
+        }
+    }
+
+    const Source = struct {
+        reader: std.Io.Reader,
+        cancelled: std.atomic.Value(bool) = .init(false),
+
+        fn read_vec(raw: *std.Io.Reader, _: [][]u8) std.Io.Reader.Error!usize {
+            const self: *@This() = @fieldParentPtr("reader", raw);
+            const comment = ": ping\n";
+            self.cancelled.store(true, .seq_cst);
+            @memcpy(raw.buffer[raw.end..][0..comment.len], comment);
+            raw.end += comment.len;
+            return 0;
+        }
+    };
+    var buffer: [16]u8 = undefined;
+    var source = Source{ .reader = .{ .buffer = &buffer, .seek = 0, .end = 0, .vtable = &.{ .stream = std.Io.Reader.failing.vtable.stream, .readVec = Source.read_vec } } };
+    var counter = Counter{};
+    var reader = Reader{ .max_event_bytes = 64, .progress = counter.progress() };
+    defer reader.deinit(alloc);
+    try std.testing.expectError(error.Cancelled, reader.next(alloc, &source.reader, &source.cancelled));
+    try std.testing.expectEqual(@as(usize, 0), counter.count);
 }
 
 /// The most bytes of an input that the `sse_framing` fuzz function reads. A
@@ -435,24 +531,72 @@ const sse_framing_buffer_bytes = 128;
 
 test "provider framing fuzzes chunk-invariant event data" {
     const Probe = struct {
+        const Counter = struct {
+            count: usize = 0,
+            fn mark(ctx: *anyopaque) void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                self.count += 1;
+            }
+            fn progress(self: *@This()) Progress {
+                return .{ .context = self, .mark_fn = mark };
+            }
+        };
+
         fn run(_: void, smith: *std.testing.Smith) !void {
+            var raw: [sse_framing_buffer_bytes]u8 = undefined;
+            const len = smith.slice(&raw);
             var text: [sse_framing_buffer_bytes]u8 = undefined;
-            const len = smith.slice(&text);
+            for (raw[0..len], 0..) |byte, i| text[i] = 'a' + byte % 26;
             const bytes = text[0..len];
-            for (bytes) |*byte| byte.* = 'a' + byte.* % 26;
             const alloc = std.testing.allocator;
-            const wire = try std.mem.concat(alloc, u8, &.{ "\xef\xbb\xbfdata:", bytes, "\r\ndata: tail\r\n\r\n" });
+            const eols = [_][]const u8{ "\n", "\r\n", "\r" };
+            const first_eol = eols[len % eols.len];
+            const bom = if (len > 0 and (raw[0] & 1) == 0) "\xef\xbb\xbf" else "";
+            const wire = try std.mem.concat(alloc, u8, &.{
+                bom,
+                ": ",
+                bytes,
+                first_eol,
+                "\nevent: ping\r\nid: 1\rretry: 5\n: data: fake\r\ndata:",
+                bytes,
+                "\r\n: mid\rdata: tail\r\n\r\n\r\n",
+            });
             defer alloc.free(wire);
             const expected = try std.mem.concat(alloc, u8, &.{ bytes, "\ntail" });
             defer alloc.free(expected);
+            const cancelled = std.atomic.Value(bool).init(false);
+
             var fixed = std.Io.Reader.fixed(wire);
             var buffer: [32]u8 = undefined;
-            var source = fixed.limited(.unlimited, buffer[0 .. 1 + bytes.len % buffer.len]);
-            var reader = Reader{ .max_event_bytes = 256 };
+            var source = fixed.limited(.unlimited, buffer[0 .. 1 + (if (len > 1) @as(usize, raw[1]) else len) % buffer.len]);
+            var counter = Counter{};
+            var reader = Reader{ .max_event_bytes = 512, .progress = counter.progress() };
             defer reader.deinit(alloc);
-            const cancelled = std.atomic.Value(bool).init(false);
             try std.testing.expectEqualStrings(expected, (try reader.next(alloc, &source.interface, &cancelled)).?);
             try std.testing.expectEqual(null, try reader.next(alloc, &source.interface, &cancelled));
+            try std.testing.expectEqual(@as(usize, 4), counter.count);
+
+            // Arbitrary delimiter-rich stream: whole and chunked reads agree on
+            // every delivered event and on the total progress mark count.
+            const alphabet = [_]u8{ '\r', '\n', ':', ' ', 'd', 'a', 't', 'e', 0xef, 0xbb, 0xbf, 'x' };
+            var arb: [sse_framing_buffer_bytes]u8 = undefined;
+            for (raw[0..len], 0..) |byte, i| arb[i] = alphabet[byte % alphabet.len];
+            var whole_src = std.Io.Reader.fixed(arb[0..len]);
+            var whole_cnt = Counter{};
+            var whole_reader = Reader{ .max_event_bytes = 256, .progress = whole_cnt.progress() };
+            defer whole_reader.deinit(alloc);
+            var chunk_fixed = std.Io.Reader.fixed(arb[0..len]);
+            var chunk_buf: [16]u8 = undefined;
+            var chunk_src = chunk_fixed.limited(.unlimited, chunk_buf[0 .. 1 + (if (len > 0) @as(usize, raw[0]) else 0) % chunk_buf.len]);
+            var chunk_cnt = Counter{};
+            var chunk_reader = Reader{ .max_event_bytes = 256, .progress = chunk_cnt.progress() };
+            defer chunk_reader.deinit(alloc);
+            while (try whole_reader.next(alloc, &whole_src, &cancelled)) |whole_ev| {
+                const chunk_ev = (try chunk_reader.next(alloc, &chunk_src.interface, &cancelled)).?;
+                try std.testing.expectEqualStrings(whole_ev, chunk_ev);
+            }
+            try std.testing.expectEqual(null, try chunk_reader.next(alloc, &chunk_src.interface, &cancelled));
+            try std.testing.expectEqual(whole_cnt.count, chunk_cnt.count);
         }
     };
     try std.testing.fuzz({}, Probe.run, .{ .corpus = &(@import("fuzz_seed").slices(.{ "", "one", "split every field" }) ++ @import("fuzz_corpus").sse_framing.*) });
@@ -473,7 +617,7 @@ test "provider framing wipes each block a growing event that quotes the key give
         var buffer: [64]u8 = undefined;
         var fixed = std.Io.Reader.fixed(quoting_error_event);
         var source = fixed.limited(.unlimited, buffer[0..size]);
-        var reader = Reader{ .max_event_bytes = 1024 };
+        var reader = Reader{ .max_event_bytes = 1024, .progress = null };
         // The blocks come from `std.testing.allocator`, under the scan.
         defer reader.deinit(std.testing.allocator);
         const cancelled = std.atomic.Value(bool).init(false);
@@ -490,7 +634,7 @@ test "provider framing wipes the blocks that hold an event quoting the key at de
         var buffer: [64]u8 = undefined;
         var fixed = std.Io.Reader.fixed(quoting_error_event);
         var source = fixed.limited(.unlimited, buffer[0..size]);
-        var reader = Reader{ .max_event_bytes = 1024 };
+        var reader = Reader{ .max_event_bytes = 1024, .progress = null };
         const cancelled = std.atomic.Value(bool).init(false);
         _ = (try reader.next(scan.allocator(), &source.interface, &cancelled)).?;
         const released_before_deinit = scan.released;
@@ -504,7 +648,7 @@ fn check_allocations(alloc: std.mem.Allocator) !void {
     var fixed = std.Io.Reader.fixed("data: first\ndata: second\n\n");
     var buffer: [3]u8 = undefined;
     var source = fixed.limited(.unlimited, &buffer);
-    var reader = Reader{ .max_event_bytes = 128 };
+    var reader = Reader{ .max_event_bytes = 128, .progress = null };
     defer reader.deinit(alloc);
     const cancelled = std.atomic.Value(bool).init(false);
     try std.testing.expectEqualStrings("first\nsecond", (try reader.next(alloc, &source.interface, &cancelled)).?);
@@ -521,7 +665,7 @@ test "provider framing reuses split-line storage for large events" {
     var buffer: [128]u8 = undefined;
     var source = fixed.limited(.unlimited, &buffer);
     var tracked = std.testing.FailingAllocator.init(alloc, .{});
-    var reader = Reader{ .max_event_bytes = 128 * 1024 };
+    var reader = Reader{ .max_event_bytes = 128 * 1024, .progress = null };
     defer reader.deinit(tracked.allocator());
     const cancelled = std.atomic.Value(bool).init(false);
     try std.testing.expectEqualStrings(text, (try reader.next(tracked.allocator(), &source.interface, &cancelled)).?);

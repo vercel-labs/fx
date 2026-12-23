@@ -1614,7 +1614,7 @@ fn append_bounded(alloc: Allocator, destination: *std.ArrayList(u8), text: []con
 /// one that ends before any finish_reason is IncompleteStream.
 /// event_bytes also bounds all wire between dispatched data events (including
 /// ignored fields/comments); total_wire_bytes bounds the entire consumed stream.
-/// `progress`, when set, is told about each data event.
+/// `progress`, when set, is told about each data event or comment line.
 pub fn consume_stream(alloc: Allocator, source: *std.Io.Reader, request: stream_provider.RequestData, limits: Limits, events: ?stream_provider.EventSink, cancel_flag: *const std.atomic.Value(bool), progress: ?sse.Progress) Error!stream_provider.Result {
     if (cancel_flag.load(.seq_cst)) return error.Cancelled;
     var reducer = try Reducer.init(alloc, request, limits);

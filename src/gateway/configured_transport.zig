@@ -217,6 +217,10 @@ fn firstResponseMs(definition: *const definitions.Definition) u32 {
     return definition.timeouts.first_response_ms orelse default_first_response_ms;
 }
 
+fn stallTimeoutMs(timeouts: definitions.Timeouts, deadline: ?std.Io.Clock.Timestamp) i64 {
+    return if (timeouts.stall_ms) |stall_ms| stall_ms else client_mod.ConnectionWatch.bodyStallTimeoutMs(deadline);
+}
+
 /// Sends `payload` to the connection's request URL and reads the reply with
 /// `consume`. A wait that runs out ends this attempt
 /// (`tests/tla/configured_provider/ConfiguredDeadlines.tla`); request recovery
@@ -318,7 +322,7 @@ fn post(
         .timeout_ms = firstResponseMs(definition),
         // The connection's own bound holds for every request on it. Without
         // one, a request with a deadline of its own needs no stall window.
-        .stall_timeout_ms = if (timeouts.stall_ms) |stall_ms| stall_ms else client_mod.ConnectionWatch.bodyStallTimeoutMs(request.deadline),
+        .stall_timeout_ms = stallTimeoutMs(timeouts, request.deadline),
     });
     defer watch.stop();
     if (http.connection) |connection| try watch.start(request.cancel_flag, request.deadline, connection.stream_writer.stream);
@@ -1505,4 +1509,15 @@ test "commandConnection uses homeDir as its working directory" {
     defer reg.deinit(alloc);
     const s = reg.get("s").?;
     try std.testing.expectEqualStrings(home, commandConnection(s).cwd.?);
+}
+
+test "configured provider default stall window allows one hour of silence" {
+    const deadline = std.Io.Clock.Timestamp.fromNow(io.getIo(), .{
+        .clock = .awake,
+        .raw = .fromMilliseconds(1_000),
+    });
+    try std.testing.expectEqual(@as(i64, 3_600_000), stallTimeoutMs(.{}, null));
+    try std.testing.expectEqual(std.math.maxInt(i64), stallTimeoutMs(.{}, deadline));
+    try std.testing.expectEqual(@as(i64, 500), stallTimeoutMs(.{ .stall_ms = 500 }, null));
+    try std.testing.expectEqual(@as(i64, 500), stallTimeoutMs(.{ .stall_ms = 500 }, deadline));
 }

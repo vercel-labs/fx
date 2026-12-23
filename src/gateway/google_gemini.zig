@@ -1,5 +1,4 @@
 const std = @import("std");
-const builtin = @import("builtin");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const secret = @import("../core/auth/secret.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
@@ -32,8 +31,6 @@ pub const base_url_env = "FX_TEST_GEMINI_BASE_URL";
 
 pub const max_error_body_bytes: usize = 256 * 1024;
 const connect_timeout_ms: i64 = 30_000;
-const stream_stall_timeout_seconds: i64 = 3_600;
-const stream_stall_timeout_ms: i64 = stream_stall_timeout_seconds * std.time.ms_per_s;
 
 const send_buffer_bytes: usize = 8 * 1024;
 const error_transfer_buffer_bytes: usize = 16 * 1024;
@@ -250,14 +247,6 @@ pub fn extraHeaders(buf: *[max_extra_headers]std.http.Header, api_key: ?[]const 
         count += 1;
     }
     return buf[0..count];
-}
-
-fn bodyStallTimeoutMs(deadline: ?std.Io.Clock.Timestamp) i64 {
-    if (deadline != null) return std.math.maxInt(i64);
-    if (comptime builtin.is_test) {
-        if (gateway_client.test_body_stall_timeout_ms) |ms| return ms;
-    }
-    return stream_stall_timeout_ms;
 }
 
 pub const Route = enum {
@@ -746,7 +735,7 @@ pub fn streamPrepared(
     const http_request = &opened.request;
     var watch: gateway_client.ConnectionWatch = .init(.{
         .patient = true,
-        .stall_timeout_ms = bodyStallTimeoutMs(request.deadline),
+        .stall_timeout_ms = gateway_client.ConnectionWatch.bodyStallTimeoutMs(request.deadline),
     });
     defer watch.stop();
     if (http_request.connection) |connection| {
@@ -1201,8 +1190,12 @@ test "Google Gemini constants match Google docs and 3600s stall budget" {
     try std.testing.expectEqualStrings("https://generativelanguage.googleapis.com", default_base_url);
     try std.testing.expectEqualStrings("/v1beta/interactions", api_key_path);
     try std.testing.expectEqualStrings("/v1beta/interactions:createPerUserQuota", plan_path);
-    try std.testing.expectEqual(@as(i64, 3_600), stream_stall_timeout_seconds);
-    try std.testing.expectEqual(@as(i64, 3_600_000), bodyStallTimeoutMs(null));
+    try std.testing.expectEqual(@as(i64, 3_600_000), gateway_client.ConnectionWatch.bodyStallTimeoutMs(null));
+    const deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
+        .clock = .awake,
+        .raw = .fromMilliseconds(1_000),
+    });
+    try std.testing.expectEqual(std.math.maxInt(i64), gateway_client.ConnectionWatch.bodyStallTimeoutMs(deadline));
     try std.testing.expect(!bundle_capabilities.sends_output_limit);
     try std.testing.expect(!bundle_capabilities.fx_search);
     try std.testing.expect(!bundle_capabilities.gateway_prompt_caching);

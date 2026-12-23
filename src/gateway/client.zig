@@ -1845,6 +1845,15 @@ const ConnectedRequestWatch = struct {
         self.last_activity_boot_ms.store(bootMilliTimestamp(zio), .release);
     }
 
+    fn progress(self: *ConnectedRequestWatch) sse.Progress {
+        return .{ .context = self, .mark_fn = markProgress };
+    }
+
+    fn markProgress(context: *anyopaque) void {
+        const state: *ConnectedRequestWatch = @ptrCast(@alignCast(context));
+        state.markStreamProgress();
+    }
+
     /// Positive-evidence stall: the head arrived, then the stream went silent
     /// past the stall threshold. Wins `.stalled` so the caller can distinguish
     /// it from a pre-head timeout (which stays patient).
@@ -3075,27 +3084,54 @@ fn streamGatewayCompletionCore(
         cancel_flag,
         expected_provider_tool_name,
         watch_connected_socket,
-        .{
-            .response_head_timing = .{
-                // The agent path waits patiently for long-thinking models: head
-                // silence alone never aborts a sent request. Mid-stream stalls
-                // still get positive-evidence detection via the stall watchdog.
-                .patient = true,
-                .stall_timeout_ms = agent_stream_stall_timeout_ms,
-            },
-        },
+        .{ .response_head_timing = agentResponseHeadTiming() },
     );
 }
 
-/// Mid-stream stall patience on the agent streaming path. The gateway sends no
-/// heartbeat while a model thinks, so silence is ambiguous for every model,
-/// not just known long-thinking classes: any model can go quiet for minutes on
-/// a hard prompt. Treat all models with the same ten-minute window instead of
-/// classifying by name.
-const agent_stream_stall_timeout_ms: i64 = 600_000;
+/// The agent path waits patiently for long-thinking models: head silence
+/// alone never aborts a sent request. Mid-stream stalls still get
+/// positive-evidence detection via the stall watchdog.
+fn agentResponseHeadTiming() ResponseHeadTiming {
+    return .{ .patient = true, .stall_timeout_ms = ConnectionWatch.bodyStallTimeoutMs(null) };
+}
 
-test "agent stream stall window gives every model ten minutes of silence" {
-    try std.testing.expectEqual(@as(i64, 600_000), agent_stream_stall_timeout_ms);
+/// Mid-stream stall patience on the agent streaming path. Silence is
+/// ambiguous for every model, not just known long-thinking classes: any
+/// model can go quiet while thinking on a hard prompt. Treat all models
+/// with the same one-hour window instead of classifying by name.
+const agent_stream_stall_timeout_ms: i64 = 3_600_000;
+
+test "agent stream stall window gives every model one hour of silence" {
+    try std.testing.expectEqual(@as(i64, 3_600_000), agent_stream_stall_timeout_ms);
+    try std.testing.expectEqual(@as(i64, 3_600_000), ConnectionWatch.bodyStallTimeoutMs(null));
+    try std.testing.expectEqual(@as(i64, 3_600_000), agentResponseHeadTiming().stall_timeout_ms);
+    {
+        test_body_stall_timeout_ms = 120;
+        defer test_body_stall_timeout_ms = null;
+        try std.testing.expectEqual(@as(i64, 120), agentResponseHeadTiming().stall_timeout_ms);
+    }
+    const zio = io_mod.getIo();
+    const deadline = std.Io.Clock.Timestamp.fromNow(zio, .{
+        .clock = .awake,
+        .raw = .fromMilliseconds(1_000),
+    });
+    try std.testing.expectEqual(std.math.maxInt(i64), ConnectionWatch.bodyStallTimeoutMs(deadline));
+    var watch = ConnectedRequestWatch.init(.{ .patient = true, .stall_timeout_ms = agent_stream_stall_timeout_ms });
+    const now = std.Io.Clock.Timestamp.now(zio, .awake);
+    const start: std.Io.Clock.Timestamp = .{
+        .clock = .awake,
+        .raw = now.raw.addDuration(.fromMilliseconds(10_000)),
+    };
+    watch.phase.store(.streaming, .seq_cst);
+    watch.last_progress_ms.store(@intCast(ConnectedRequestWatch.awakeMs(start)), .seq_cst);
+    const at = struct {
+        fn ts(base: std.Io.Clock.Timestamp, offset_ms: i64) std.Io.Clock.Timestamp {
+            return .{ .clock = .awake, .raw = base.raw.addDuration(.fromMilliseconds(offset_ms)) };
+        }
+    }.ts;
+    try std.testing.expect(!watch.stream_stall_expired(at(start, 600_000)));
+    try std.testing.expect(!watch.stream_stall_expired(at(start, 3_599_999)));
+    try std.testing.expect(watch.stream_stall_expired(at(start, 3_600_000)));
 }
 
 fn streamGatewayCompletionCoreWithOptions(
@@ -4600,12 +4636,7 @@ pub const ConnectionWatch = struct {
 
     /// Progress hook for the body's `sse.Reader`. Borrows `self`.
     pub fn progress(self: *ConnectionWatch) sse.Progress {
-        return .{ .context = &self.state, .mark_fn = markProgress };
-    }
-
-    fn markProgress(context: *anyopaque) void {
-        const state: *ConnectedRequestWatch = @ptrCast(@alignCast(context));
-        state.markStreamProgress();
+        return self.state.progress();
     }
 
     /// The error to report for a failed read: the watch's own cause, such as
@@ -4644,6 +4675,13 @@ const SilentBodyServer = struct {
     events: usize,
     gap_ms: u64,
     close: bool,
+    preamble: []const u8 = "",
+    frame: []const u8 = "data: x\n\n",
+    trailer: []const u8 = "",
+    drain_request: bool = false,
+    max_hold_ms: ?u64 = null,
+    frames_sent: atomic_value.Value(usize) = .init(0),
+    last_frame_awake_ms: atomic_value.Value(i64) = .init(0),
     thread: ?std.Thread = null,
     stopping: std.atomic.Value(bool) = .init(false),
     accepting: std.Io.Event = .unset,
@@ -4667,21 +4705,65 @@ const SilentBodyServer = struct {
         sleep_io.io().sleep(.fromMilliseconds(@intCast(ms)), .real) catch {};
     }
 
+    // Callers close the client socket before calling server.stop() so reads cannot block.
+    fn drainRequest(zio: std.Io, stream: std.Io.net.Stream) !void {
+        var read_buf: [1024]u8 = undefined;
+        var reader = stream.reader(zio, &read_buf);
+        var head: [4096]u8 = undefined;
+        var len: usize = 0;
+        while (len < 4 or !std.mem.eql(u8, head[len - 4 .. len], "\r\n\r\n")) {
+            if (len == head.len) return error.TestRequestHeadTooLarge;
+            head[len] = try reader.interface.takeByte();
+            len += 1;
+        }
+        var content_len: usize = 0;
+        var lines = std.mem.splitSequence(u8, head[0..len], "\r\n");
+        while (lines.next()) |line| {
+            const colon = std.mem.findScalar(u8, line, ':') orelse continue;
+            if (std.ascii.eqlIgnoreCase(line[0..colon], "content-length")) {
+                content_len = std.fmt.parseUnsigned(usize, std.mem.trim(u8, line[colon + 1 ..], " \t"), 10) catch 0;
+                break;
+            }
+        }
+        var remaining = content_len;
+        while (remaining > 0) : (remaining -= 1) _ = try reader.interface.takeByte();
+    }
+
     fn run(self: *SilentBodyServer) void {
         const zio = self.io_backend.io();
         self.accepting.set(io_mod.getIo());
         var stream = (testing_listener.acceptUnlessStopping(&self.server, zio, &self.stopping) catch return) orelse return;
         defer stream.close(zio);
-        var buffer: [64]u8 = undefined;
+        if (self.drain_request) drainRequest(zio, stream) catch return;
+        var buffer: [512]u8 = undefined;
         var writer = stream.writer(zio, &buffer);
+        if (self.preamble.len > 0) {
+            writer.interface.writeAll(self.preamble) catch return;
+            writer.interface.flush() catch return;
+        }
         for (0..self.events) |index| {
             if (index > 0) sleepMs(self.gap_ms);
             if (self.stopping.load(.seq_cst)) return;
-            writer.interface.writeAll("data: x\n\n") catch return;
+            writer.interface.writeAll(self.frame) catch return;
+            writer.interface.flush() catch return;
+            self.frames_sent.store(index + 1, .seq_cst);
+            const now_ns = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake).raw.toNanoseconds();
+            self.last_frame_awake_ms.store(@intCast(@divFloor(now_ns, std.time.ns_per_ms)), .seq_cst);
+        }
+        if (self.trailer.len > 0 and !self.stopping.load(.seq_cst)) {
+            writer.interface.writeAll(self.trailer) catch return;
             writer.interface.flush() catch return;
         }
         if (self.close) return;
-        self.stop_event.waitUncancelable(io_mod.getIo());
+        if (self.max_hold_ms) |ms| {
+            // Bound the hold so a broken stall timeout closes cleanly instead of hanging the test.
+            self.stop_event.waitTimeout(io_mod.getIo(), .{ .duration = .{
+                .raw = .fromMilliseconds(@intCast(ms)),
+                .clock = .awake,
+            } }) catch {};
+        } else {
+            self.stop_event.waitUncancelable(io_mod.getIo());
+        }
     }
 };
 
@@ -4796,6 +4878,107 @@ test "cancelling a request wins over its body stall window" {
     try std.testing.expect(body.elapsed_ms < 2_000);
 }
 
+test "AI Gateway comment keepalives keep a stream alive past its stall window" {
+    test_body_stall_timeout_ms = 400;
+    defer test_body_stall_timeout_ms = null;
+    const alloc = std.testing.allocator;
+    var server: SilentBodyServer = .{
+        .server = undefined,
+        .drain_request = true,
+        .preamble = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        .frame = ": keep-alive\n\n",
+        .events = 22,
+        .gap_ms = 30,
+        .trailer = "data: {\"type\":\"text-delta\",\"id\":\"t1\",\"delta\":\"ok\"}\n\ndata: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"stop\"}}\n\n",
+        .close = true,
+    };
+    try server.start();
+    defer server.stop();
+    const url = try alloc.print("http://127.0.0.1:{d}/v4/ai/language-model", .{server.server.socket.address.getPort()});
+    defer alloc.free(url);
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var callback_ctx: u8 = 0;
+    const started = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
+    var result = try streamGatewayCompletionCore(
+        alloc,
+        .{
+            .api_key = "test-key",
+            .model = "test/model",
+            .retry_count = 1,
+            .chat_url = url,
+            .payload = "{}",
+            .shared_pool = null,
+        },
+        @ptrCast(&callback_ctx),
+        discardConnectionSetupTestChunk,
+        null,
+        &cancel_flag,
+        null,
+        true,
+    );
+    defer result.deinit(alloc);
+    const elapsed_ms = started.durationTo(std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake)).raw.toMilliseconds();
+    try std.testing.expectEqual(std.http.Status.ok, result.status);
+    try std.testing.expectEqualStrings("ok", result.completion.content.?);
+    try std.testing.expect(elapsed_ms >= 500);
+    try std.testing.expectEqual(@as(usize, 22), server.frames_sent.load(.seq_cst));
+}
+
+test "AI Gateway stream stalls after comment keepalives stop" {
+    test_body_stall_timeout_ms = 400;
+    defer test_body_stall_timeout_ms = null;
+    const alloc = std.testing.allocator;
+    var server: SilentBodyServer = .{
+        .server = undefined,
+        .drain_request = true,
+        .preamble = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        .frame = ": keep-alive\n\n",
+        .events = 8,
+        .gap_ms = 35,
+        .trailer = "",
+        .close = false,
+        .max_hold_ms = 3_000,
+    };
+    try server.start();
+    defer server.stop();
+    const url = try alloc.print("http://127.0.0.1:{d}/v4/ai/language-model", .{server.server.socket.address.getPort()});
+    defer alloc.free(url);
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var callback_ctx: u8 = 0;
+    const zio = io_mod.getIo();
+    const started_ms: i64 = @intCast(@divFloor(std.Io.Clock.Timestamp.now(zio, .awake).raw.toNanoseconds(), std.time.ns_per_ms));
+    const result = streamGatewayCompletionCore(
+        alloc,
+        .{
+            .api_key = "test-key",
+            .model = "test/model",
+            .retry_count = 1,
+            .chat_url = url,
+            .payload = "{}",
+            .shared_pool = null,
+        },
+        @ptrCast(&callback_ctx),
+        discardConnectionSetupTestChunk,
+        null,
+        &cancel_flag,
+        null,
+        true,
+    );
+    const ended_ms: i64 = @intCast(@divFloor(std.Io.Clock.Timestamp.now(zio, .awake).raw.toNanoseconds(), std.time.ns_per_ms));
+    const frames_sent = server.frames_sent.load(.seq_cst);
+    const last_frame_ms = server.last_frame_awake_ms.load(.seq_cst);
+    if (result) |ok| {
+        var owned = ok;
+        owned.deinit(alloc);
+        return error.TestUnexpectedResult;
+    } else |err| try std.testing.expectEqual(error.StreamStalled, err);
+    try std.testing.expectEqual(@as(usize, 8), frames_sent);
+    try std.testing.expect(last_frame_ms > 0);
+    try std.testing.expect(ended_ms - last_frame_ms >= 390);
+    try std.testing.expect(ended_ms - last_frame_ms < 2_500);
+    try std.testing.expect(ended_ms - started_ms >= 600);
+}
+
 test "connection watch deadline wins Timeout over a failed read" {
     var server: SilentBodyServer = .{ .server = undefined, .events = 0, .gap_ms = 0, .close = false };
     try server.start();
@@ -4872,8 +5055,8 @@ test "a request whose local address leaves the machine fails at once as a lost c
 
 /// TCP keepalive for every watched connection. The gateway sends nothing while
 /// a model thinks, so silence alone cannot tell a thinking model from a
-/// connection whose server end is gone, and the stall window waits ten
-/// minutes. A live peer's kernel answers keepalive probes, so they leave a
+/// connection whose server end is gone, and the stall window waits one
+/// hour. A live peer's kernel answers keepalive probes, so they leave a
 /// thinking model alone and turn a dead connection into a failed read: a reset
 /// at the first probe after the network returns, or `ConnectionTimedOut` once
 /// every probe goes unanswered. Both are retried like any dropped stream.
@@ -7185,7 +7368,11 @@ fn consumeSseStreamBounded(
     var removed_compaction_block = false;
     var data_event_count: usize = 0;
 
-    scope.event_reader = .{ .max_event_bytes = max_sse_event_line_bytes, .max_total_bytes = max_total_bytes };
+    scope.event_reader = .{
+        .max_event_bytes = max_sse_event_line_bytes,
+        .max_total_bytes = max_total_bytes,
+        .progress = if (progress_watch) |watch| watch.progress() else null,
+    };
     scope.event_reader_live = true;
 
     while (true) {
@@ -7215,7 +7402,6 @@ fn consumeSseStreamBounded(
             traceSseTermination(resolved_model_trace, "eof_without_finish", finish_reason_holder);
             break;
         };
-        if (progress_watch) |watch| watch.markStreamProgress();
         if (std.mem.eql(u8, json_text, "[DONE]")) {
             traceSseTermination(resolved_model_trace, "done_without_finish", finish_reason_holder);
             break;
@@ -12270,7 +12456,7 @@ test "provider framing rejects an over-limit event explicitly" {
     var source = std.Io.Reader.fixed(payload);
     var transfer_buffer: [64]u8 = undefined;
     var buffered = source.limited(.unlimited, &transfer_buffer);
-    var event_reader = sse.Reader{ .max_event_bytes = 512 };
+    var event_reader = sse.Reader{ .max_event_bytes = 512, .progress = null };
     defer event_reader.deinit(alloc);
     const cancelled = std.atomic.Value(bool).init(false);
 

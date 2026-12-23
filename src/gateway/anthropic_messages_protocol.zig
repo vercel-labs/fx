@@ -1100,7 +1100,7 @@ fn emit(sink: stream_provider.EventSink, deltas: Deltas, cancel_flag: *const std
 /// consuming another event. event_bytes also bounds all wire between
 /// dispatched data events (including `event:` lines and comments);
 /// total_wire_bytes bounds the entire consumed stream. `progress`, when set,
-/// is told about each data event. An `error` event returns a failed result
+/// is told about each data event or comment line. An `error` event returns a failed result
 /// whose detail is the event as sent; the caller masks credentials in it.
 pub fn consume_stream(alloc: Allocator, source: *std.Io.Reader, request: stream_provider.RequestData, limits: Limits, events: ?stream_provider.EventSink, cancel_flag: *const std.atomic.Value(bool), progress: ?sse.Progress) Error!stream_provider.Result {
     if (cancel_flag.load(.seq_cst)) return error.Cancelled;

@@ -1331,7 +1331,7 @@ test "xAI Grok SSE reader accepts the exact line bound and rejects one beyond" {
         bytes[line_bytes] = '\n';
         bytes[line_bytes + 1] = '\n';
         var reader: std.Io.Reader = .fixed(bytes);
-        var sse: sse_stream.Reader = .{ .max_event_bytes = max_sse_line_bytes };
+        var sse: sse_stream.Reader = .{ .max_event_bytes = max_sse_line_bytes, .progress = null };
         defer sse.deinit(std.testing.allocator);
         const cancelled = std.atomic.Value(bool).init(false);
         if (line_bytes == max_sse_line_bytes) {
@@ -1596,4 +1596,13 @@ test "a Grok Fast Talker timeout and cancel leave the main stream running" {
     try std.testing.expectEqualStrings("The database tests passed.", text);
     try std.testing.expect(std.mem.find(u8, harness.server.waitFor(3)[0].body, "\"reasoning\":{\"effort\":\"high\"") != null);
     try harness.expectNoGatewayRequest();
+}
+
+test "xAI Grok default stall window allows one hour of silence and resets on deadline" {
+    try std.testing.expectEqual(@as(i64, 3_600_000), gateway_client.ConnectionWatch.bodyStallTimeoutMs(null));
+    const deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
+        .clock = .awake,
+        .raw = .fromMilliseconds(1_000),
+    });
+    try std.testing.expectEqual(std.math.maxInt(i64), gateway_client.ConnectionWatch.bodyStallTimeoutMs(deadline));
 }

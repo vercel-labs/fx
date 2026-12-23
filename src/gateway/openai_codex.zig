@@ -1810,3 +1810,62 @@ test "OpenAI Codex streamPrepared honors request deadline on connect and silent 
         try std.testing.expectEqual(@as(usize, 1), server.received().len);
     }
 }
+
+test "OpenAI Codex default stall window allows one hour of silence and resets on deadline" {
+    try std.testing.expectEqual(@as(i64, 3_600_000), gateway_client.ConnectionWatch.bodyStallTimeoutMs(null));
+    const deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
+        .clock = .awake,
+        .raw = .fromMilliseconds(1_000),
+    });
+    try std.testing.expectEqual(std.math.maxInt(i64), gateway_client.ConnectionWatch.bodyStallTimeoutMs(deadline));
+}
+
+test "OpenAI Codex stalled SSE triggers StreamStalled when test stall timeout expires" {
+    gateway_client.test_body_stall_timeout_ms = 80;
+    defer gateway_client.test_body_stall_timeout_ms = null;
+    const raw_answer_testing = @import("raw_answer_testing.zig");
+    const test_server = @import("responses_test_server.zig");
+    const alloc = std.testing.allocator;
+    const Callbacks = struct {
+        fn ignore(_: *anyopaque, _: stream_provider.Event) void {}
+        fn admit(_: *anyopaque) anyerror!void {}
+    };
+    const server = try test_server.Server.start(alloc, std.testing.io, &.{.stalled_sse});
+    defer server.stop();
+    const url = try server.url(alloc, "/responses");
+    defer alloc.free(url);
+    const environment = try raw_answer_testing.Env.install(alloc, &.{.{ e2e_endpoint_env, url }});
+    defer environment.deinit();
+
+    var cancelled = std.atomic.Value(bool).init(false);
+    var delivery = stream_provider.DeliveryCertainty.init();
+    var evidence: stream_provider.AttemptEvidence = .{};
+    var callback_context: u8 = 0;
+    const started = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
+    const streamed = agent_stream_provider.stream(alloc, .{
+        .credential = .{ .direct = .{ .secret_bytes = "codex-test-token", .source = .chatgpt_subscription, .account_id = "acct_codex_test" } },
+        .model = "gpt-5.6-luna",
+        .retry_count = 1,
+        .messages = &.{},
+        .tool_choice = .required,
+        .provider_options = .{},
+        .trace_ctx = .{},
+        .content_capture_limit = 16 * 1024,
+        .prepared_request_body = "{\"model\":\"gpt-5.6-luna\",\"input\":[]}",
+        .deadline = null,
+        .delivery = &delivery,
+        .attempt_evidence = &evidence,
+        .events = .{ .context = &callback_context, .emit_fn = Callbacks.ignore },
+        .admission = .{ .context = &callback_context, .admit_fn = Callbacks.admit },
+        .cancel_flag = &cancelled,
+    });
+    const elapsed_ms = started.durationTo(std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake)).raw.toMilliseconds();
+    if (streamed) |ok| {
+        var owned = ok;
+        owned.deinit(alloc);
+        return error.TestExpectedError;
+    } else |err| try std.testing.expectEqual(error.StreamStalled, err);
+    try std.testing.expect(elapsed_ms >= 70 and elapsed_ms < 2_000);
+    try std.testing.expectEqual(stream_provider.NetworkFailureCause.stream_stalled, evidence.network_failure.?.cause);
+    try std.testing.expectEqual(@as(usize, 1), server.received().len);
+}
