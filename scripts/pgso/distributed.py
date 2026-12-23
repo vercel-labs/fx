@@ -330,7 +330,7 @@ def select_corpus(
     if phase == "training":
         available = corpus.scenarios
     elif phase == "behavior":
-        available = corpus.candidate_scenarios
+        available = (*corpus.candidate_scenarios, *corpus.pr_ci_only_scenarios)
     else:
         raise PgsoError(f"unsupported corpus phase: {phase}")
     if not scenario_names:
@@ -1559,7 +1559,7 @@ def run_plan(
     corpus = load_corpus(corpus_path, repo_root=REPO_ROOT)
     require_exact_weights(
         weights.scenarios,
-        [scenario.name for scenario in corpus.candidate_scenarios],
+        [scenario.name for scenario in (*corpus.candidate_scenarios, *corpus.pr_ci_only_scenarios)],
         "scenario",
         weights_path,
     )
@@ -2483,13 +2483,52 @@ def run_aggregate(arguments: argparse.Namespace) -> pathlib.Path:
         output / "logs",
         require_relinked_benchmarks=(benchmarks_dir is None),
     )
-    behavior = aggregate_scenario_shards(
-        _load_documents(arguments.behavior_dir),
-        phase="behavior",
-        expected_names=tuple(item.name for item in corpus.candidate_scenarios),
-        expected_identity=identity,
-        expected_artifact_sha256=candidate_hash,
-    )
+    differential_evidence = None
+    diff_dir = getattr(arguments, "differential_dir", None)
+    behavior_dir = getattr(arguments, "behavior_dir", None)
+    if behavior_dir is None and diff_dir is None:
+        raise PgsoError("aggregate requires --differential-dir or --behavior-dir")
+    if diff_dir is not None:
+        control_hash = read_sha256(candidate_paths.control_binary, "control binary")
+        expected_diff_names = tuple(
+            item.name
+            for item in (corpus.candidate_scenarios if behavior_dir is None else corpus.scenarios)
+        )
+        differential_evidence = aggregate_differential_manifest(
+            _load_documents(diff_dir),
+            expected_names=expected_diff_names,
+            expected_identity=identity,
+            expected_control_sha256=control_hash,
+            expected_artifact_sha256=candidate_hash,
+        )
+    if behavior_dir is not None:
+        behavior = aggregate_scenario_shards(
+            _load_documents(behavior_dir),
+            phase="behavior",
+            expected_names=tuple(item.name for item in corpus.candidate_scenarios),
+            expected_identity=identity,
+            expected_artifact_sha256=candidate_hash,
+        )
+    else:
+        assert differential_evidence is not None
+        diff_results = differential_evidence["results"]
+        assert isinstance(diff_results, list)
+        behavior = {
+            "passed": len(diff_results),
+            "skipped": 0,
+            "failed": 0,
+            "merged_raw_profiles": 0,
+            "results": [
+                {
+                    "name": item["name"],
+                    "status": "passed",
+                    "elapsed_seconds": item.get("candidate_elapsed_seconds", 0.0),
+                    "raw_profiles": 0,
+                    "error": None,
+                }
+                for item in diff_results
+            ],
+        }
     startup_names = tuple(f"startup-{name}" for name, _argv in STARTUP_COMMANDS)
     startup_documents = _load_documents(arguments.startup_dir)
     startup = aggregate_measurement_shards(
@@ -2575,17 +2614,6 @@ def run_aggregate(arguments: argparse.Namespace) -> pathlib.Path:
         expected_artifact_sha256=candidate_hash,
         expected_profile_linkage=heavy_profile_linkage,
     )
-    differential_evidence = None
-    diff_dir = getattr(arguments, "differential_dir", None)
-    if diff_dir is not None:
-        control_hash = read_sha256(candidate_paths.control_binary, "control binary")
-        differential_evidence = aggregate_differential_manifest(
-            _load_documents(diff_dir),
-            expected_names=tuple(item.name for item in corpus.scenarios),
-            expected_identity=identity,
-            expected_control_sha256=control_hash,
-            expected_artifact_sha256=candidate_hash,
-        )
     unit_tests_evidence = None
     unit_dir = getattr(arguments, "unit_tests_dir", None)
     if unit_dir is not None:
@@ -2738,7 +2766,7 @@ def _parser() -> argparse.ArgumentParser:
     _add_common(aggregate)
     aggregate.add_argument("--candidate-dir", required=True, type=pathlib.Path)
     aggregate.add_argument("--benchmarks-dir", default=None, type=pathlib.Path)
-    aggregate.add_argument("--behavior-dir", required=True, type=pathlib.Path)
+    aggregate.add_argument("--behavior-dir", type=pathlib.Path, default=None)
     aggregate.add_argument("--startup-dir", required=True, type=pathlib.Path)
     aggregate.add_argument("--heavy-dir", required=True, type=pathlib.Path)
     aggregate.add_argument("--differential-dir", type=pathlib.Path, default=None)
