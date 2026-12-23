@@ -713,6 +713,7 @@ pub const Runtime = struct {
         self.deferred_session_input.deinit(alloc);
         self.native_clear_probe.deinit(alloc);
         self.terminal_clipboard_reader.deinit(alloc);
+        self.terminal_theme_monitor.deinit();
     }
 
     pub fn hasDeferredSessionInput(self: *const Runtime) bool {
