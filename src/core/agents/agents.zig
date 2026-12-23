@@ -16,6 +16,8 @@ pub const CancelNotice = @import("agent.zig").CancelNotice;
 pub const NoticeTurn = @import("agent.zig").NoticeTurn;
 pub const ClosingCancelNotices = @import("agent.zig").ClosingCancelNotices;
 pub const max_history_turns = @import("agent.zig").max_history_turns;
+/// Maximum interactive instances one fx process may host simultaneously.
+pub const max_instances: usize = 64;
 pub const ChildRun = @import("child_run.zig").ChildRun;
 pub const ChildRunCompletion = @import("child_run.zig").Completion;
 pub const RoutedModel = @import("routed_model.zig").RoutedModel;

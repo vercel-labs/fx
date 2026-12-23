@@ -626,8 +626,10 @@ fn freeContextNotices(alloc: Allocator, notices: []const []const u8) void {
 const ParallelTestPlan = struct {
     output: []const u8 = "",
     err: ?anyerror = null,
-    delay_ms: u64 = 0,
+    entered: ?*std.Io.Event = null,
     gate: ?*std.Io.Event = null,
+    second_gate: ?*std.Io.Event = null,
+    signal_on_exit: ?*std.Io.Event = null,
     cancel: bool = false,
 };
 
@@ -655,17 +657,20 @@ fn runParallelCallsForTest(
 fn parallelTestExecute(ctx: *anyopaque, alloc: Allocator, call: ToolCall, index: usize) !ToolExecutionResult {
     _ = call;
     const fixture: *ParallelTestFixture = @ptrCast(@alignCast(ctx));
+    const plan = fixture.plans[index];
+    defer if (plan.signal_on_exit) |event| event.set(io_mod.getIo());
     const in_flight = fixture.in_flight.fetchAdd(1, .seq_cst) + 1;
     updateMaxInFlight(&fixture.max_in_flight, in_flight);
     defer _ = fixture.in_flight.fetchSub(1, .seq_cst);
 
-    const plan = fixture.plans[index];
-    if (plan.delay_ms > 0) io_mod.sleep(plan.delay_ms * std.time.ns_per_ms);
-    if (plan.gate) |gate| {
-        try gate.waitTimeout(io_mod.getIo(), .{ .duration = .{
-            .clock = .awake,
-            .raw = .fromSeconds(5),
-        } });
+    if (plan.entered) |entered| entered.set(io_mod.getIo());
+    for ([_]?*std.Io.Event{ plan.gate, plan.second_gate }) |maybe_gate| {
+        if (maybe_gate) |gate| {
+            try gate.waitTimeout(io_mod.getIo(), .{ .duration = .{
+                .clock = .awake,
+                .raw = .fromSeconds(5),
+            } });
+        }
     }
     if (plan.cancel) fixture.cancel_flag.store(true, .seq_cst);
     if (plan.err) |err| return err;
@@ -903,10 +908,13 @@ test "parallel read-only execution preserves order and failure fan-in" {
         toolCall("second", "grep_files", "{\"pattern\":\"b\"}"),
         toolCall("third", "glob_files", "{\"pattern\":\"c\"}"),
     };
+    var first_entered: std.Io.Event = .unset;
+    var release_second: std.Io.Event = .unset;
+    var release_first: std.Io.Event = .unset;
     const plans = [_]ParallelTestPlan{
-        .{ .output = "first output", .delay_ms = 20 },
-        .{ .err = error.TestExpectedEqual, .delay_ms = 5 },
-        .{ .output = "third output", .delay_ms = 1 },
+        .{ .output = "first output", .entered = &first_entered, .gate = &release_first },
+        .{ .err = error.TestExpectedEqual, .gate = &release_second, .signal_on_exit = &release_first },
+        .{ .output = "third output", .gate = &first_entered, .signal_on_exit = &release_second },
     };
     var fixture = ParallelTestFixture{ .plans = &plans };
 
@@ -976,10 +984,14 @@ test "parallel read-only execution preserves exact cancelled identity and comple
         toolCall("second", "grep_files", "{\"pattern\":\"b\"}"),
         toolCall("third", "glob_files", "{\"pattern\":\"c\"}"),
     };
+    var first_entered: std.Io.Event = .unset;
+    var third_entered: std.Io.Event = .unset;
+    var second_done: std.Io.Event = .unset;
+    var first_done: std.Io.Event = .unset;
     const plans = [_]ParallelTestPlan{
-        .{ .output = "first output", .delay_ms = 10 },
-        .{ .err = error.Cancelled, .delay_ms = 5, .cancel = true },
-        .{ .output = "third output", .delay_ms = 20 },
+        .{ .output = "first output", .entered = &first_entered, .gate = &second_done, .signal_on_exit = &first_done },
+        .{ .err = error.Cancelled, .gate = &first_entered, .second_gate = &third_entered, .signal_on_exit = &second_done, .cancel = true },
+        .{ .output = "third output", .entered = &third_entered, .gate = &first_done },
     };
     var fixture = ParallelTestFixture{ .plans = &plans };
 
@@ -1023,14 +1035,31 @@ test "parallel read-only execution does not relabel earlier ordinary cancellatio
         toolCall("second", "grep_files", "{\"pattern\":\"b\"}"),
         toolCall("third", "glob_files", "{\"pattern\":\"c\"}"),
     };
+    var first_observed: std.Io.Event = .unset;
+    var third_entered: std.Io.Event = .unset;
     const plans = [_]ParallelTestPlan{
-        .{ .err = error.Cancelled, .delay_ms = 1 },
-        .{ .output = "second output", .delay_ms = 50, .cancel = true },
-        .{ .output = "third output", .delay_ms = 10 },
+        .{ .err = error.Cancelled },
+        .{ .output = "second output", .gate = &first_observed, .second_gate = &third_entered, .cancel = true },
+        .{ .output = "third output", .entered = &third_entered, .gate = &first_observed },
     };
     var fixture = ParallelTestFixture{ .plans = &plans };
+    const Observer = struct {
+        fn notify(raw: *anyopaque, _: Allocator, _: ToolCall, _: ParallelToolAttempt, index: usize) void {
+            if (index == 0) {
+                const event: *std.Io.Event = @ptrCast(@alignCast(raw));
+                event.set(io_mod.getIo());
+            }
+        }
+    };
 
-    var run = try runParallelCallsForTest(alloc, &calls, &fixture);
+    var run = try runParallelCalls(alloc, &calls, .{
+        .exec_ctx = &fixture,
+        .execute = parallelTestExecute,
+        .format_ctx = &fixture,
+        .format_error = parallelTestFormatError,
+        .cancel_flag = &fixture.cancel_flag,
+        .attempt_observer = .{ .ctx = &first_observed, .notify = Observer.notify },
+    });
     defer run.deinit(alloc);
 
     try std.testing.expect(fixture.cancel_flag.load(.seq_cst));
@@ -1057,9 +1086,11 @@ test "parallel read-only execution reports no active call when cancellation foll
         toolCall("first", "read_file", "{\"path\":\"a\"}"),
         toolCall("second", "grep_files", "{\"pattern\":\"b\"}"),
     };
+    var second_entered: std.Io.Event = .unset;
+    var first_done: std.Io.Event = .unset;
     const plans = [_]ParallelTestPlan{
-        .{ .output = "first output", .delay_ms = 5, .cancel = true },
-        .{ .output = "second output", .delay_ms = 10 },
+        .{ .output = "first output", .gate = &second_entered, .signal_on_exit = &first_done, .cancel = true },
+        .{ .output = "second output", .entered = &second_entered, .gate = &first_done },
     };
     var fixture = ParallelTestFixture{ .plans = &plans };
 

@@ -16,8 +16,10 @@
 (* included, after the block (KeepCompaction). When the running turn alone *)
 (* does not fit, the block takes everything fx was about to send, and the  *)
 (* running turn's first message follows it again (WholeCompaction). When   *)
-(* the provider fails, fx writes its own summary and keeps no turn or step *)
-(* after it, only the running turn's first message. A block one model      *)
+(* the provider fails, fx writes its own summary and keeps the same turns, *)
+(* each step whose reasoning a provider binds as text, or, when the running *)
+(* turn alone did not fit, its first message and newest step as text. A    *)
+(* block one model                                                         *)
 (* writes keeps another model's steps after it only as text: that model    *)
 (* reads fx's summary in place of the block, so the steps' reasoning would *)
 (* follow a prefix it was never written after. A crash before the commit   *)
@@ -316,12 +318,19 @@ KeptRedecided(kept, anchor) ==
      ELSE updateOf[u]]
 
 \* One commit replaces the older items: with the provider's block and the kept
-\* items unchanged, or with fx's summary and only the running turn's message.
-\* fx's summary written by a model in Unbound keeps the kept items when none
-\* of them is bound.
-FxKeeps ==
-  /\ pending.mode = "keep" /\ model \in Unbound
-  /\ (Bug = "summary_keeps_bound" \/ ~HoldsBound(pending.kept))
+\* items unchanged, or with fx's summary and the kept items, each step whose
+\* reasoning a provider binds sent as text, as another model's step is: its
+\* reasoning would follow a summary its model never read. When the running
+\* turn alone did not fit (whole), fx keeps its message and newest step.
+AsText(s) ==
+  [i \in 1..Len(s) |->
+     IF s[i].k = "step" /\ s[i].m \notin Unbound /\ Bug # "summary_keeps_bound"
+     THEN Item("text", s[i].n, s[i].m, <<>>) ELSE s[i]]
+
+FxKept ==
+  IF pending.mode = "whole"
+  THEN OpenMessage \o (IF open # 0 /\ OpenFrom < Len(ctx) THEN << ctx[Len(ctx)] >> ELSE <<>>)
+  ELSE pending.kept
 
 \* What the provider read for the block: the older items, without the
 \* updates when it was sent again. Planted defect resend_drops_more: the
@@ -340,8 +349,7 @@ Committed ==
     << FxSummary(compactions + 1) >> \o
     (IF Bug = "fallback_keeps" THEN
        (IF pending.mode = "whole" THEN SubSeq(ctx, OpenFrom, Len(ctx)) ELSE pending.kept)
-     ELSE IF FxKeeps THEN pending.kept
-     ELSE OpenMessage)
+     ELSE AsText(FxKept))
 
 \* Where the running turn's message sits in s, 0 when it is not there.
 OpenAt(s) ==
@@ -350,7 +358,7 @@ OpenAt(s) ==
   ELSE 0
 
 \* Whether s holds a step of the running turn after its message.
-KeepsOwnSteps(s) == OpenAt(s) # 0 /\ \E i \in (OpenAt(s) + 1)..Len(s) : s[i].k = "step"
+KeepsOwnSteps(s) == OpenAt(s) # 0 /\ \E i \in (OpenAt(s) + 1)..Len(s) : s[i].k \in {"step", "text"}
 
 \* After a checkpoint that leaves s, a running turn with none of its own
 \* steps after it decides again against what comes before its message; one
@@ -459,8 +467,8 @@ Refold ==
 
 \* No other compaction starts on such a session before the refold: a model
 \* that binds compacts only at a turn's first request, where the refold
-\* comes first, and a summary between turns on a model in Unbound keeps no
-\* bound turn (FxKeeps), as the refold does. A PreCompact hook can block the
+\* comes first, and fx's summary keeps no bound step raw (AsText), as the
+\* refold does not either. A PreCompact hook can block the
 \* refold: the turn then ends before its first request (Abort) and sends
 \* nothing (`src/core/agent/runtime/orchestrator.zig`,
 \* CompactionBlockedByHook). Planted defect blocked_refold_sends sends the

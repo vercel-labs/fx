@@ -1,7 +1,7 @@
 """Checks the job rules of the workflows in .github/workflows.
 
 Every job that runs steps, in every workflow, sets `timeout-minutes`, so a
-hung step stops long before GitHub's 6-hour default. In ci.yml, each job that
+hung step stops long before GitHub's 6-hour default. In pr.yml, each job that
 downloads the `fx-linux-x86_64` build runs on the same runner image as the
 `build` job that makes it, because that fx links the image's glibc.
 """
