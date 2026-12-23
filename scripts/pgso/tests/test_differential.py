@@ -472,12 +472,10 @@ class DifferentialTests(unittest.TestCase):
                 seed_job = workflow_job(text, "seed")
                 self.assertNotIn("plan --phase behavior", seed_job)
                 agg_job = workflow_job(text, "aggregate")
-                expected_needs = (
-                    "needs: [driver-tests, unit-tests, candidate, differential, measure]"
-                    if has_driver_tests
-                    else "needs: [unit-tests, candidate, differential, measure]"
+                self.assertIn(
+                    "needs: [driver-tests, unit-tests, candidate, benchmark-relink, differential, measure]",
+                    agg_job,
                 )
-                self.assertIn(expected_needs, agg_job)
                 self.assertIn("--differential-dir", agg_job)
                 self.assertIn("--unit-tests-dir", agg_job)
                 self.assertIn("--unit-test-shards 7", agg_job)
@@ -509,12 +507,10 @@ class DifferentialTests(unittest.TestCase):
                 seed_job = workflow_job(draft, f"{prefix}-seed")
                 self.assertNotIn("plan --phase behavior", seed_job)
                 agg_job = workflow_job(draft, f"{prefix}-aggregate")
-                expected_needs = (
-                    f"needs: [{prefix}-driver-tests, {prefix}-unit-tests, {prefix}-candidate, {prefix}-differential, {prefix}-measure]"
-                    if has_driver_tests
-                    else f"needs: [{prefix}-unit-tests, {prefix}-candidate, {prefix}-differential, {prefix}-measure]"
+                self.assertIn(
+                    f"needs: [{prefix}-driver-tests, {prefix}-unit-tests, {prefix}-candidate, {prefix}-benchmark-relink, {prefix}-differential, {prefix}-measure]",
+                    agg_job,
                 )
-                self.assertIn(expected_needs, agg_job)
                 self.assertIn("--differential-dir", agg_job)
                 self.assertIn("--unit-tests-dir", agg_job)
                 self.assertIn("--unit-test-shards 7", agg_job)

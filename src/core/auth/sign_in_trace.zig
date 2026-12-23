@@ -8,8 +8,11 @@
 //! second ring keeps only the newest failed events, so a failure stays in the
 //! report however many successful events come after it.
 const std = @import("std");
+const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
+
+const enabled = debug_trace.local_diagnostics_enabled;
 
 pub const ring_capacity = 32;
 /// Failed events kept apart from the window, so later events never push them
@@ -126,6 +129,7 @@ var failures: Ring(failure_ring_capacity) = std.mem.zeroes(Ring(failure_ring_cap
 /// Records one sign-in event. Any thread may call it: a prompt's refresh runs
 /// on its own thread and a request's on the worker's.
 pub fn record(kind: Kind, failed: bool, comptime fmt: []const u8, args: anytype) void {
+    if (comptime !enabled) return;
     var event: Event = .{
         .timestamp_ms = io_mod.milliTimestamp(),
         .failed = failed,
@@ -154,6 +158,7 @@ fn keepDetail(event: *Event, written: usize) void {
 
 /// Copies the newest events into `out`, oldest first.
 pub fn snapshot(out: []Event) usize {
+    if (comptime !enabled) return 0;
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
@@ -163,6 +168,7 @@ pub fn snapshot(out: []Event) usize {
 /// Copies the newest kept failed events into `out`, oldest first. Later
 /// events never remove them; only newer failures and `reset` do.
 pub fn snapshotFailures(out: []Event) usize {
+    if (comptime !enabled) return 0;
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
@@ -171,6 +177,7 @@ pub fn snapshotFailures(out: []Event) usize {
 
 /// Events recorded this session, including any the window no longer holds.
 pub fn total() u64 {
+    if (comptime !enabled) return 0;
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
@@ -180,6 +187,7 @@ pub fn total() u64 {
 /// Failed events recorded this session, including any the failure ring no
 /// longer holds.
 pub fn failureCount() u64 {
+    if (comptime !enabled) return 0;
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
@@ -187,6 +195,7 @@ pub fn failureCount() u64 {
 }
 
 pub fn reset() void {
+    if (comptime !enabled) return;
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);

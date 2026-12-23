@@ -334,10 +334,12 @@ pub const Decoder = struct {
         }
 
         if (self.stage != 0) {
-            if (byte == 0x03 and !escape_parser.isBareEscapeStage(self.stage) and
-                escape_parser.startsPasteStartMarker(self.stage, self.param, self.param2))
-            {
-                debug_trace.logf("input", "discard pending paste start marker reason=ctrl_c", .{});
+            if (byte == 0x03 and escape_parser.isCsiStage(self.stage)) {
+                if (escape_parser.startsPasteStartMarker(self.stage, self.param, self.param2)) {
+                    debug_trace.logf("input", "discard pending paste start marker reason=ctrl_c", .{});
+                } else {
+                    debug_trace.logf("input", "discard pending control sequence reason=ctrl_c", .{});
+                }
                 self.reset();
                 ingress.discarded = .before_byte;
                 const control_chord = if (names_chord) shortcut_rules.fromControlByte(byte) else null;
@@ -435,6 +437,8 @@ pub const Decoder = struct {
             if (byte == 0x1b and escape_parser.isBareEscapeStage(self.stage)) {
                 if (prior_paste_marker) {
                     debug_trace.logf("input", "discard pending paste start marker reason=escape", .{});
+                } else if (escape_parser.isCsiStage(prior_stage)) {
+                    debug_trace.logf("input", "discard pending control sequence reason=escape", .{});
                 }
                 self.started_ms = context.now_ms;
                 if (escape_parser.isDoubleBareEscapeStage(prior_stage)) {
@@ -493,13 +497,14 @@ pub const Decoder = struct {
         return escape_parser.isBareEscapeStage(self.stage);
     }
 
-    /// Whether the pending sequence is a partial bracketed-paste start marker
-    /// past bare Esc (`ESC [`, `ESC [ 2`, `ESC [ 20`, `ESC [ 200`) whose idle
-    /// timeout is disabled on a decision or auth surface (R4.1).
-    fn holdsNoIdlePasteMarker(self: *const Decoder, surface_no_idle_timeout: bool) bool {
+    /// Whether the pending sequence is an incomplete CSI sequence (`ESC [`,
+    /// `ESC [ 2...`, `ESC [ ?...`, `ESC [ >...`, etc.) whose quiet timeout is
+    /// disabled on an active decision or auth surface so neither split
+    /// bracketed-paste start markers nor fragmented terminal CSI replies
+    /// (DECRPM, DA1, DA2, CPR) can expire into raw input (R4.1).
+    fn holdsNoIdleDecisionCsi(self: *const Decoder, surface_no_idle_timeout: bool) bool {
         if (!(self.paste_marker_no_idle_timeout or surface_no_idle_timeout)) return false;
-        return !escape_parser.isBareEscapeStage(self.stage) and
-            escape_parser.startsPasteStartMarker(self.stage, self.param, self.param2);
+        return escape_parser.isCsiStage(self.stage);
     }
 
     /// Milliseconds until `flushDue` becomes true for the currently pending
@@ -518,7 +523,7 @@ pub const Decoder = struct {
             if (!self.late_marker.holds() or self.late_marker.no_idle_timeout or paste_marker_no_idle_timeout) return null;
             return clampWakeMs(self.late_marker.until_ms - now_ms);
         }
-        if (self.holdsNoIdlePasteMarker(paste_marker_no_idle_timeout)) return null;
+        if (self.holdsNoIdleDecisionCsi(paste_marker_no_idle_timeout)) return null;
         if (escape_parser.isControlStringStage(self.stage)) {
             return clampWakeMs(self.control_string_started_ms + timeout_ms - now_ms);
         }
@@ -551,7 +556,7 @@ pub const Decoder = struct {
             if (!self.late_marker.holds() or self.late_marker.no_idle_timeout or paste_marker_no_idle_timeout) return false;
             return now_ms >= self.late_marker.until_ms;
         }
-        if (self.holdsNoIdlePasteMarker(paste_marker_no_idle_timeout)) return false;
+        if (self.holdsNoIdleDecisionCsi(paste_marker_no_idle_timeout)) return false;
         if (escape_parser.isControlStringStage(self.stage)) {
             return now_ms - self.control_string_started_ms >= timeout_ms;
         }
@@ -1781,6 +1786,47 @@ fn fuzzInputEscapeParser(_: void, smith: *std.testing.Smith) !void {
             try std.testing.expectEqualStrings("END", raw);
             try std.testing.expect(!action_fired);
         }
+
+        // On decision/auth surfaces, private CSI replies split at any byte across a
+        // 500 ms stall (> 30 ms escape timeout) never leak reply digits or fire actions.
+        {
+            var decoder = Decoder{};
+            var raw_out: [32]u8 = undefined;
+            var raw_len: usize = 0;
+            var action_fired = false;
+            var now_ms: i64 = 100;
+            const dec_ctx = struct {
+                fn at(ts: i64) input_action.TerminalDecodeContext {
+                    return .{
+                        .now_ms = ts,
+                        .paste_active = false,
+                        .cancel_pending = false,
+                        .paste_marker_no_idle_timeout = true,
+                    };
+                }
+            }.at;
+            for ("\x1b[?") |byte| {
+                const ing = decoder.feed(byte, dec_ctx(now_ms));
+                try drainDecoderIngress(&decoder, ing, now_ms, &raw_out, &raw_len, &action_fired);
+            }
+            for (csi_params[0..csi_split]) |byte| {
+                const ing = decoder.feed(byte, dec_ctx(now_ms));
+                try drainDecoderIngress(&decoder, ing, now_ms, &raw_out, &raw_len, &action_fired);
+            }
+            now_ms += 500;
+            try std.testing.expect(!decoder.flushDueWithPolicy(now_ms, 30, true));
+            for (csi_params[csi_split..csi_len]) |byte| {
+                const ing = decoder.feed(byte, dec_ctx(now_ms));
+                try drainDecoderIngress(&decoder, ing, now_ms, &raw_out, &raw_len, &action_fired);
+            }
+            for ("cEND") |byte| {
+                const ing = decoder.feed(byte, dec_ctx(now_ms));
+                try drainDecoderIngress(&decoder, ing, now_ms, &raw_out, &raw_len, &action_fired);
+            }
+            try std.testing.expectEqualStrings("END", raw_out[0..raw_len]);
+            try std.testing.expect(!action_fired);
+            try std.testing.expect(!decoder.hasPending());
+        }
     }
 }
 
@@ -2463,8 +2509,136 @@ test "split paste start marker matrix across all split points, surfaces, pause l
             .paste_marker_no_idle_timeout = decision_surface,
         });
         try std.testing.expect(!decoder.flushDue(229, timeout_ms));
-        try std.testing.expect(decoder.flushDue(230, timeout_ms));
+        try std.testing.expectEqual(!decision_surface, decoder.flushDue(230, timeout_ms));
+        if (decision_surface) {
+            decoder.clearPasteMarkerNoIdleTimeout();
+            try std.testing.expect(decoder.flushDue(230, timeout_ms));
+        }
     }
+}
+
+test "decision surface retains ownership of incomplete CSI sequences across stalls without leaking reply digits" {
+    const timeout_ms: i64 = 30;
+    const replies = [_][]const u8{
+        "\x1b[?5522;2$y",
+        "\x1b[?62;22c",
+        "\x1b[?2026;2$y",
+        "\x1b[>0;276;0c",
+        "\x1b[?55;1R",
+        "\x1b[62;22c",
+        "\x1b[2$y",
+        "\x1b[27;5;49~",
+    };
+
+    for (replies) |reply| {
+        for (2..reply.len) |split| {
+            var decoder = Decoder{};
+            var raw_out: [32]u8 = undefined;
+            var raw_len: usize = 0;
+            var action_fired = false;
+            var now_ms: i64 = 100;
+
+            for (reply[0..split]) |byte| {
+                const ing = decoder.feed(byte, .{
+                    .now_ms = now_ms,
+                    .paste_active = false,
+                    .cancel_pending = false,
+                    .paste_marker_no_idle_timeout = true,
+                });
+                try drainDecoderIngress(&decoder, ing, now_ms, &raw_out, &raw_len, &action_fired);
+            }
+
+            // Pause 7 seconds (> 30 ms escape timeout and > 1 s stall timeout): must stay held.
+            now_ms += 7_000;
+            try std.testing.expect(!decoder.flushDueWithPolicy(now_ms, timeout_ms, true));
+            try std.testing.expectEqual(@as(?i32, null), decoder.nextFlushWakeMsWithPolicy(now_ms, timeout_ms, true));
+            const flushed = decoder.flushWithPolicy(now_ms, timeout_ms, false, true, true);
+            try drainDecoderIngress(&decoder, flushed, now_ms, &raw_out, &raw_len, &action_fired);
+
+            for (reply[split..]) |byte| {
+                const ing = decoder.feed(byte, .{
+                    .now_ms = now_ms,
+                    .paste_active = false,
+                    .cancel_pending = false,
+                    .paste_marker_no_idle_timeout = true,
+                });
+                try drainDecoderIngress(&decoder, ing, now_ms, &raw_out, &raw_len, &action_fired);
+            }
+
+            try std.testing.expectEqual(@as(usize, 0), raw_len);
+            try std.testing.expect(!decoder.hasPending());
+
+            // Normal arrow key still decodes immediately afterwards.
+            const down = feedSequence(&decoder, "\x1b[B", .{
+                .now_ms = now_ms + 1,
+                .paste_active = false,
+                .cancel_pending = false,
+                .paste_marker_no_idle_timeout = true,
+            });
+            try std.testing.expectEqual(input_action.Action.cursor_down, down.event.?.action.action);
+        }
+    }
+
+    // Esc and Ctrl+C interrupt a stalled non-paste CSI sequence with debug_trace,
+    // and closing the decision surface lets it quiet-expire cleanly.
+    const alloc = std.testing.allocator;
+    const io_mod = @import("../../core/shared/io.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "csi-drop.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "input");
+
+    const decision_ctx: input_action.TerminalDecodeContext = .{
+        .now_ms = 100,
+        .paste_active = false,
+        .cancel_pending = false,
+        .paste_marker_no_idle_timeout = true,
+    };
+
+    // 1. Esc interrupts stalled ESC[?62; and decodes fresh Esc.
+    {
+        var decoder = Decoder{};
+        _ = feedSequence(&decoder, "\x1b[?62;", decision_ctx);
+        _ = decoder.feed(0x1b, .{ .now_ms = 500, .paste_active = false, .cancel_pending = false, .paste_marker_no_idle_timeout = true });
+        try std.testing.expect(decoder.flushDueWithPolicy(530, timeout_ms, true));
+        const esc = decoder.flushWithPolicy(530, timeout_ms, false, false, true);
+        try std.testing.expectEqual(input_action.Action.escape, esc.event.?.action.action);
+    }
+
+    // 2. Ctrl+C interrupts stalled ESC[?5522; and delivers 0x03 immediately.
+    {
+        var decoder = Decoder{};
+        _ = feedSequence(&decoder, "\x1b[?5522;", decision_ctx);
+        const cc = decoder.feed(0x03, .{ .now_ms = 500, .paste_active = false, .cancel_pending = false, .paste_marker_no_idle_timeout = true });
+        try std.testing.expectEqual(@as(u8, 0x03), cc.event.?.raw.byte);
+        try std.testing.expect(!decoder.hasPending());
+    }
+
+    // 3. Closing decision surface releases stalled ESC[? so normal quiet expiry clears it.
+    {
+        var decoder = Decoder{};
+        _ = feedSequence(&decoder, "\x1b[?", decision_ctx);
+        try std.testing.expect(!decoder.flushDueWithPolicy(500, timeout_ms, true));
+        decoder.clearPasteMarkerNoIdleTimeout();
+        try std.testing.expect(decoder.flushDueWithPolicy(500, timeout_ms, false));
+        _ = decoder.flushWithPolicy(500, timeout_ms, false, false, false);
+        try std.testing.expect(!decoder.hasPending());
+    }
+
+    debug_trace.shutdown();
+    var file = try std.Io.Dir.openFileAbsolute(std.testing.io, trace_path, .{});
+    defer file.close(std.testing.io);
+    const trace = try io_mod.readFileToEnd(alloc, &file, 64 * 1024);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "discard pending control sequence reason=escape") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "discard pending control sequence reason=ctrl_c") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "discard pending control sequence reason=quiet_expiry") != null);
 }
 
 test "unheld LateMarker expires after 6 s on non-decision surfaces so bare Esc does not hide '[' or hijack '[200~hello'" {
