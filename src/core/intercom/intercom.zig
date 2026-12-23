@@ -15,12 +15,14 @@ pub const supported = sys.supported;
 pub const max_scope_bytes = sys.max_scope_bytes;
 pub const scopeId = sys.scopeId;
 pub const processId = sys.processId;
+pub const openOrCreatePrivateDirAt = sys.openOrCreatePrivateDirAt;
 
 pub const RecordState = core.RecordState;
 
 pub const Contact = contact.Contact;
 pub const State = contact.State;
 pub const validId = contact.validId;
+pub const validFolder = contact.validFolder;
 pub const recordTitle = contact.recordTitle;
 pub const max_id_bytes = contact.max_id_bytes;
 pub const max_title_bytes = contact.max_title_bytes;

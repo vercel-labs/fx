@@ -148,7 +148,7 @@ pub fn openOrCreatePrivateDirAt(parent: Io.Dir, name: []const u8) PrivateDirErro
 }
 
 /// Stats an open file descriptor without referencing its path.
-fn statFd(fd: posix.fd_t) StatError!FileInfo {
+pub fn statFd(fd: posix.fd_t) StatError!FileInfo {
     if (comptime builtin.target.os.tag == .linux) {
         var stx: linux.Statx = std.mem.zeroes(linux.Statx);
         const mask = requiredLinuxStatxMask();
@@ -218,6 +218,7 @@ pub fn statAtNoFollow(dir_fd: posix.fd_t, name: []const u8) StatError!FileInfo {
 
 /// Whether `name` in `dir` still refers to the same `(dev, ino)` as `file`.
 pub fn stillAt(dir: Io.Dir, file: Io.File, name: []const u8) bool {
+    if (comptime !supported) return false;
     const held = statFd(file.handle) catch return false;
     const at_path = statAtNoFollow(dir.handle, name) catch return false;
     return held.dev == at_path.dev and held.ino == at_path.ino;
@@ -250,25 +251,53 @@ pub fn openRegularAt(dir: Io.Dir, name: []const u8, read_write: bool) OpenError!
 
 /// Opens or creates a regular read-write file at `name` in `dir` (for
 /// non-unlinked coordination locks such as `.take.lock` and `drain.lock`),
-/// verifying it is regular, owned by the effective UID, and single-linked.
+/// verifying it is regular, owned by the effective UID, single-linked, and
+/// has no group or world permission bits (`0o077 == 0`).
 pub fn openOrCreateRegularAt(dir: Io.Dir, name: []const u8, mode: u32) OpenError!Io.File {
     if (comptime !supported) return error.Unsupported;
     var z_buf: [max_name_bytes + 1]u8 = undefined;
     const z = toSingleComponentName(&z_buf, name) orelse return error.NameTooLong;
-    const flags: posix.O = .{
+    // Create with O_CREAT | O_EXCL first and fall back to opening without O_CREAT
+    // on EEXIST, retrying ENOENT on a concurrent unlink. On Darwin 27.3.0,
+    // concurrent `openat(..., O_CREAT)` without `O_EXCL` can fail with ENOENT.
+    const create_flags: posix.O = .{
         .ACCMODE = .RDWR,
         .CREAT = true,
+        .EXCL = true,
         .NOFOLLOW = true,
         .NONBLOCK = true,
         .CLOEXEC = true,
         .NOCTTY = true,
     };
-    const fd = try rawOpenAt(dir.handle, z, flags, mode);
+    const open_flags: posix.O = .{
+        .ACCMODE = .RDWR,
+        .NOFOLLOW = true,
+        .NONBLOCK = true,
+        .CLOEXEC = true,
+        .NOCTTY = true,
+    };
+    const max_attempts = 16;
+    const fd = blk: {
+        for (0..max_attempts) |_| {
+            if (rawOpenAt(dir.handle, z, create_flags, mode)) |created_fd| {
+                break :blk created_fd;
+            } else |err| switch (err) {
+                error.PathAlreadyExists => {
+                    break :blk rawOpenAt(dir.handle, z, open_flags, 0) catch |open_err| switch (open_err) {
+                        error.FileNotFound => continue,
+                        else => return open_err,
+                    };
+                },
+                else => return err,
+            }
+        }
+        return error.FileNotFound;
+    };
     const info = statFd(fd) catch {
         _ = system.close(fd);
         return error.NotRegular;
     };
-    if (!isRegularOwnedSingleLink(info)) {
+    if (!isRegularOwnedSingleLink(info) or (info.mode & 0o077) != 0) {
         _ = system.close(fd);
         return error.NotRegular;
     }
@@ -484,7 +513,7 @@ pub fn validScope(scope: []const u8) bool {
     return true;
 }
 
-fn normalizeUuid32(raw: []const u8, out: []u8) ?[]const u8 {
+pub fn normalizeUuid32(raw: []const u8, out: []u8) ?[]const u8 {
     if (out.len < 32) return null;
     const trimmed = std.mem.trim(u8, raw, "\x00 \t\r\n");
     var n: usize = 0;
@@ -659,6 +688,33 @@ test "openOrCreatePrivateDirAt rejects symlinks and bad components" {
     const d = try openOrCreatePrivateDirAt(tmp.dir, "priv");
     defer d.close(std.testing.io);
     try std.testing.expect(isDirPrivate(try statFd(d.handle)));
+}
+
+test "openOrCreateRegularAt creates, reopens, and rejects symlinks, hard links, and group/world modes" {
+    if (comptime !supported) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const first = try openOrCreateRegularAt(tmp.dir, "coord.lock", 0o600);
+    const first_info = try statFd(first.handle);
+    first.close(std.testing.io);
+    const second = try openOrCreateRegularAt(tmp.dir, "coord.lock", 0o600);
+    const second_info = try statFd(second.handle);
+    second.close(std.testing.io);
+    try std.testing.expectEqual(first_info.ino, second_info.ino);
+
+    try tmp.dir.symLink(std.testing.io, "coord.lock", "sym.lock", .{});
+    try std.testing.expectError(error.SymLinkLoop, openOrCreateRegularAt(tmp.dir, "sym.lock", 0o600));
+    try tmp.dir.symLink(std.testing.io, "missing.lock", "dangling.lock", .{});
+    try std.testing.expectError(error.SymLinkLoop, openOrCreateRegularAt(tmp.dir, "dangling.lock", 0o600));
+
+    try tmp.dir.hardLink("coord.lock", tmp.dir, "hard.lock", std.testing.io, .{ .follow_symlinks = false });
+    try std.testing.expectError(error.NotRegular, openOrCreateRegularAt(tmp.dir, "coord.lock", 0o600));
+    unlinkAt(tmp.dir, "hard.lock");
+
+    const wide = try openOrCreateRegularAt(tmp.dir, "wide.lock", 0o600);
+    try wide.setPermissions(std.testing.io, .fromMode(0o644));
+    wide.close(std.testing.io);
+    try std.testing.expectError(error.NotRegular, openOrCreateRegularAt(tmp.dir, "wide.lock", 0o600));
 }
 
 test "scopeId returns a valid non-empty scope on supported platforms" {
