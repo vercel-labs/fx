@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
-  appendFileSync,
   chmodSync,
   copyFileSync,
   existsSync,
@@ -24,7 +23,6 @@ import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   fakeGatewayRoutedFinalText,
-  fakeGatewaySse,
   fakeGatewayToolCall,
   fakeShellRun,
   hasEmptyComposer,
@@ -92,13 +90,6 @@ test("slash menu selection index ignores the welcome header help hint", () => {
 
 function capturePaneHistory(session: TmuxSession, start = -120): string {
   return session.run(["capture-pane", "-t", session.name, "-p", "-S", String(start)], {
-    stdio: "pipe",
-    encoding: "utf-8",
-  });
-}
-
-function captureViewportEscapes(session: TmuxSession): string {
-  return session.run(["capture-pane", "-t", session.name, "-e", "-p"], {
     stdio: "pipe",
     encoding: "utf-8",
   });
@@ -2921,7 +2912,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         (pane) => !pane.includes("esc interrupt") && turnSettled(pane),
         5_000,
       );
-      await Bun.sleep(300);
+      await session.waitForComposer(5_000);
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(10_000)).toBe(true);
       await session.kill();
@@ -4338,10 +4329,13 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendLiteralText("workspace");
       await waitForSkillsMenu(session, 1);
       await session.sendKeys("Enter");
-      grid = await session.capturePaneGrid();
-      expect(composerContains(grid.join("\n"), "workspace-menu")).toBe(true);
-      expect(grid.join("\n")).toContain("𝒇x");
-      expect(grid.join("\n")).not.toContain("↑↓ navigate");
+      const selectedSkillPane = await session.waitForPane(
+        (current) => composerContains(current, "workspace-menu") && !current.includes("↑↓ navigate"),
+        5_000,
+      );
+      expect(composerContains(selectedSkillPane, "workspace-menu")).toBe(true);
+      expect(selectedSkillPane).toContain("𝒇x");
+      expect(selectedSkillPane).not.toContain("↑↓ navigate");
       expect(capturePaneHistory(session, -1000)).not.toContain("Unknown command");
       expect(session.isAlive()).toBe(true);
 
@@ -4757,8 +4751,12 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         5_000,
       );
       await session.sendKeys("Enter");
-      await session.waitForText(`» Switched to ${selectedModel}`, 5_000);
-      pane = await session.capturePane();
+      pane = await session.waitForPane(
+        (current) =>
+          current.includes(`» Switched to ${selectedModel}`) &&
+          composerContains(current, "hello drXaft"),
+        5_000,
+      );
       expect(composerContains(pane, "hello drXaft")).toBe(true);
       expect(composerContains(pane, "/model")).toBe(false);
 
@@ -7177,8 +7175,11 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await waitForSkillsMenu(session, 4);
 
       releaseApproval();
-      await session.waitForText("catalog-approval.txt", 10_000);
-      expect(await session.capturePane()).not.toContain("↑↓ navigate");
+      const approvalPane = await session.waitForPane(
+        (pane) => pane.includes("Apply this change?") && pane.includes("catalog-approval.txt"),
+        10_000,
+      );
+      expect(approvalPane).not.toContain("↑↓ navigate");
 
       await session.sendKeys("3");
       let grid = await waitForSkillsMenu(session, 4);
@@ -9180,7 +9181,8 @@ describe.skipIf(SKIP)("tui: every menu search is the composer text", () => {
     async () => {
       const { fixture, open } = await start();
       await open.sendText("/skills");
-      await open.waitForPane((pane) => pane.includes("long-notes"), 5_000);
+      const opened = await waitForSkillsMenu(open, 3);
+      expect(opened.join("\n")).toContain("long-notes");
       await open.pasteText(longSearch.slice(0, 256));
       await waitForSkillsMenu(open, 1);
       await open.sendLiteralText("zz");

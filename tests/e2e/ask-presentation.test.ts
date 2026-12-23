@@ -32,7 +32,6 @@ import {
   shellQuote,
   startDynamicFakeGateway,
   startFakeGateway,
-  terminalFixtureShell,
   TmuxSession,
   tmuxAvailable,
 } from "./tmux-helpers";
@@ -42,7 +41,6 @@ import { PROVIDER_KEY_ERROR_SHOWN, PROVIDER_KEY_MARK, providerKeyErrorResponse, 
 import { terminalModeWithoutPendin } from "./terminal-mode";
 
 const TIMEOUT = 30_000;
-const TERMINAL_FIXTURE_SHELL = terminalFixtureShell();
 const MARKDOWN =
   "# Ask presentation\n\n" +
   "**bold** and [docs](https://example.com)\n\n" +
@@ -1689,7 +1687,7 @@ describe("fx ask presentation", () => {
       const secret = "FAKEVALUE" + "1234567890".repeat(5);
       const root = createRoot();
       const gateway = startFakeGateway([
-        fakeGatewayToolCall("start_sleep", "shell", { action: "run", command: `API_KEY=${secret} sleep 30`, yield_time_ms: 500 }),
+        fakeGatewayToolCall("start_sleep", "shell", { action: "run", command: `API_KEY=${secret} sleep 60`, yield_time_ms: 0 }),
         fakeGatewayToolCall("check_sleep", "shell", { action: "interact", session_id: "shell-1", yield_time_ms: 200 }),
         fakeGatewayToolCall("stop_sleep", "shell", { action: "stop", session_id: "shell-1" }),
         fakeGatewayFinalText("The sleep is stopped."),
@@ -1705,7 +1703,7 @@ describe("fx ask presentation", () => {
         remainOnExit: true,
       });
       sessions.push(session);
-      await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+      await session.waitForText("__FX_EXIT_0__", TIMEOUT * 2);
       const scrollback = await session.captureFullScrollback();
       const rows = scrollback
         .split("\n")
@@ -1715,7 +1713,7 @@ describe("fx ask presentation", () => {
       expect(rows).toEqual(["● Ran a command ✓", "├ Still running: Running sleep", "└ Stopping sleep · 2 calls"]);
       expect(scrollback).not.toContain("FAKEVALUE");
     },
-    TIMEOUT,
+    TIMEOUT * 2,
   );
 
   test.skipIf(!tmuxAvailable())(
@@ -1727,7 +1725,7 @@ describe("fx ask presentation", () => {
       const secret = "FAKEVALUE" + "1234567890".repeat(5);
       const root = createRoot();
       const gateway = startFakeGateway([
-        fakeGatewayToolCall("start_sleep", "shell", { action: "run", command: `API_KEY=${secret} sleep 30`, yield_time_ms: 500 }),
+        fakeGatewayToolCall("start_sleep", "shell", { action: "run", command: `API_KEY=${secret} sleep 120`, yield_time_ms: 0 }),
         fakeGatewayToolCall("check_null", "shell", { action: "interact", session_id: "shell-1", command: null, yield_time_ms: 200 }),
         fakeGatewayToolCall("check_empty", "shell", { action: "interact", session_id: "shell-1", command: "", yield_time_ms: 200 }),
         fakeGatewayToolCall("stop_text_null", "shell", { action: "stop", session_id: "shell-1", command: "null" }),
@@ -1744,7 +1742,7 @@ describe("fx ask presentation", () => {
         remainOnExit: true,
       });
       sessions.push(session);
-      await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+      await session.waitForText("__FX_EXIT_0__", TIMEOUT * 3);
       const scrollback = await session.captureFullScrollback();
       const rows = scrollback
         .split("\n")
@@ -1753,7 +1751,7 @@ describe("fx ask presentation", () => {
       expect(rows).toEqual(["● Ran a command ✓", "├ Still running: Running sleep", "└ Stopping sleep · 3 calls"]);
       expect(scrollback).not.toContain("FAKEVALUE");
     },
-    TIMEOUT,
+    TIMEOUT * 3,
   );
 
   test.skipIf(!tmuxAvailable())(

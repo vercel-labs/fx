@@ -242,6 +242,74 @@ test("two automatic compactions in one session keep the toolbox menu the convers
   expectMenuKept(run);
 }, 120_000);
 
+test("a compacted turn's image leaves a note with its saved file, which read_file opens again", async () => {
+  const logo = readFileSync(join(import.meta.dir, "fixtures/placeholder-logo.png"));
+  const logoBase64 = logo.toString("base64");
+  const note = /\[There was an image here \(Image #1\), saved at ("(?:[^"\\]|\\.)*"); read_file it to see it again\.\]/;
+  // The text the model reads: every message's text parts.
+  const noted = (request: any) => request.prompt.map((m: any) => typeof m.content === "string" ? m.content : m.content.map((p: any) => p.type === "text" ? p.text : "").join("\n")).join("\n").match(note);
+  const root = mkdtempSync(join(tmpdir(), "fx-image-note-")), home = join(root, "home"), cwd = join(root, "workspace");
+  mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+  mkdirSync(cwd, { mode: 0o700 });
+  const model = "fixture/vision";
+  writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({ model, auto_upgrade: false }), { mode: 0o600 });
+  let phase = "seed";
+  const bodies: string[] = [];
+  const gateway = startDynamicFakeGateway((raw: string) => {
+    const request = JSON.parse(raw);
+    if (request.tools?.length === 0 && request.toolChoice?.type === "none") return fakeGatewayFinalText("Turn 1\nIn between: none");
+    bodies.push(raw);
+    if (phase === "seed") return finalTextWithoutUsage(`SEED_DONE\n${BIG_REPLY}`);
+    // The model opens the image again by the path its note names.
+    if (raw.includes(logoBase64)) return fakeGatewayFinalText("LOGO_SEEN_AGAIN");
+    const found = noted(request);
+    if (!found) return fakeGatewayFinalText("NO_NOTE");
+    return fakeGatewayToolCall("call_logo", "read_file", { path: JSON.parse(found[1]) });
+  }, { models: [{ id: model, type: "language", tags: ["vision", "file-input", "tool-use"], context_window: 128000, max_tokens: 8192 }] });
+  const env: Record<string, string> = {
+    PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: root,
+    AI_GATEWAY_API_KEY: "synthetic-image-note", FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1",
+    FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_MODEL: model,
+    FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+  };
+  async function ask(args: string[], label: string) {
+    const stdout = join(root, `${label}.stdout`), stderr = join(root, `${label}.stderr`);
+    const child = bunSpawnFx(["ask", "--json", "--full-access", ...args], { cwd, env, stdin: "ignore", stdout: Bun.file(stdout), stderr: Bun.file(stderr) });
+    const timer = setTimeout(() => child.kill("SIGKILL"), 60_000);
+    try {
+      expect(await child.exited).toBe(0);
+      return JSON.parse(readFileSync(stdout, "utf8"));
+    } finally { clearTimeout(timer); }
+  }
+  let passed = false;
+  try {
+    // As `fx ask --image` sends it: no placeholder in the text.
+    const seed = await ask(["--image", join(import.meta.dir, "fixtures/placeholder-logo.png"), "Remember the logo."], "seed");
+    expect(bodies[0]).toContain(logoBase64);
+    phase = "continue";
+    const result = await ask(["--resume", seed.session_id, "What did the logo say?"], "continue");
+    expect(result.output).toBe("LOGO_SEEN_AGAIN");
+    expect(endedLogLines(home, seed.session_id).filter((line: any) => line.kind === "compacted").length).toBe(1);
+    // The compaction took the image out of the request and said where it is.
+    const compacted = bodies[1]!;
+    expect(compacted).not.toContain(logoBase64);
+    expect(compacted).toContain("<compacted_conversation>");
+    const found = noted(JSON.parse(compacted));
+    expect(found).not.toBeNull();
+    const path: string = JSON.parse(found![1]!);
+    expect(path.startsWith(sessionDir(home, seed.session_id))).toBe(true);
+    expect(readFileSync(path).equals(logo)).toBe(true);
+    // read_file of that path gives the model the image again.
+    expect(bodies[2]).toContain(logoBase64);
+    passed = true;
+  } finally {
+    gateway.stop();
+    if (passed) rmSync(root, { recursive: true, force: true });
+    else { writeFileSync(join(root, "requests.json"), JSON.stringify(bodies.map((raw) => JSON.parse(raw)), null, 1)); console.error(`image note evidence retained: ${root}`); }
+  }
+}, 120_000);
+
 // How a toolbox change note opens (src/core/tooling/toolbox.zig renderChangeNote).
 const TOOLBOX_CHANGE_NOTE = "The toolbox now holds something other than the toolbox menu above lists.";
 

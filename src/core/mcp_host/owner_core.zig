@@ -602,6 +602,12 @@ fn endCall(state: *State, call: *Call) void {
     }
 }
 
+/// Whether the route table knows `id`: it said hello and its leave has not stepped.
+pub fn hasClient(state: *const State, id: ClientId) bool {
+    const index = @backingInt(id);
+    return index != 0 and index <= max_clients and state.clients[index - 1] != null;
+}
+
 fn clientOrRefuse(state: *State, id: ClientId, out: *Output) ?ClientId {
     const index = @backingInt(id);
     if (index == 0 or index > max_clients or state.clients[index - 1] == null) {

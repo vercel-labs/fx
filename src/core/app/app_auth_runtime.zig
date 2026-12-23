@@ -650,24 +650,17 @@ pub fn Runtime(comptime App: type) type {
             switch (selection) {
                 .selected => app.model_cache.reset(),
                 .unchanged => {},
-                .missing => {
-                    var configured_body: ?[]u8 = null;
-                    defer if (configured_body) |body| app.alloc.free(body);
-                    try app.writeDomainNotice(.{
-                        .topic = "auth",
-                        .tone = .warning,
-                        .body = switch (provider) {
-                            .gateway => credentials.missing_interactive_credential_message,
-                            .codex => credentials.missing_chatgpt_interactive_credential_message,
-                            .grok => credentials.missing_grok_interactive_credential_message,
-                            .google => credentials.missingGoogleInteractiveMessage(app.alloc),
-                            .configured => blk: {
-                                configured_body = try configuredMissingText(app, provider);
-                                break :blk configured_body.?;
-                            },
-                        },
-                    }, true);
-                },
+                .missing => try app.writeDomainNotice(.{
+                    .topic = "auth",
+                    .tone = .warning,
+                    .body = switch (provider) {
+                        .gateway => credentials.missing_interactive_credential_message,
+                        .codex => credentials.missing_chatgpt_interactive_credential_message,
+                        .grok => credentials.missing_grok_interactive_credential_message,
+                        .google => credentials.missingGoogleInteractiveMessage(app.alloc),
+                        .configured => profile_paths.displayText("Configured provider authentication is unavailable. Check the connection's auth in ~/.fx/settings.json."),
+                    },
+                }, true),
                 .failed => |failure| {
                     debug_trace.logf("auth", "resumed credential unavailable source={t} err={s}", .{ failure.source, @errorName(failure.err) });
                     const body = try credentialFailureText(app.alloc, failure);
@@ -678,25 +671,14 @@ pub fn Runtime(comptime App: type) type {
             app.shell.render_requests.request(.footer);
         }
 
-        /// The notice for a custom connection whose credential is missing: its
-        /// auth is set in the mod it came from, or in settings.json. Caller owns the text.
-        fn configuredMissingText(app: *App, provider: model_provider.ProviderId) ![]u8 {
-            const where = try config_runtime.connectionAuthHome(app.alloc, provider_runtime.configuredDefinition(app, provider));
-            defer app.alloc.free(where);
-            return app.alloc.print("Configured provider authentication is unavailable. Check the connection's auth in {s}.", .{where});
-        }
-
         fn missingPromptCredential(app: *App, agent: *AppAgent, provider: model_provider.ProviderId) !bool {
             if (provider != .gateway) {
                 if (compactionOwnsCredentialFeedback(app, agent)) return false;
-                var configured_body: ?[]u8 = null;
-                defer if (configured_body) |body| app.alloc.free(body);
-                if (provider == .configured) configured_body = try configuredMissingText(app, provider);
                 try app.writeDomainNotice(.{
                     .topic = "auth",
                     .tone = .warning,
-                    .body = if (configured_body) |body|
-                        body
+                    .body = if (provider == .configured)
+                        profile_paths.displayText("Configured provider authentication is unavailable. Check the connection's auth in ~/.fx/settings.json.")
                     else if (provider == .google)
                         credentials.missingGoogleInteractiveMessage(app.alloc)
                     else if (provider == .grok)
@@ -2394,14 +2376,11 @@ pub fn Runtime(comptime App: type) type {
             switch (selection) {
                 .selected, .unchanged => {},
                 .missing => {
-                    const where = try config_runtime.connectionAuthHome(app.alloc, definition);
-                    defer app.alloc.free(where);
-                    const body = try app.alloc.print(
-                        "Configured provider authentication is unavailable. Check the connection's auth in {s}. The current provider is unchanged.",
-                        .{where},
-                    );
-                    defer app.alloc.free(body);
-                    try writeSwitchFailure(app, agent, .{ .topic = "auth", .tone = .warning, .body = body }, true, .provider);
+                    try writeSwitchFailure(app, agent, .{
+                        .topic = "auth",
+                        .tone = .warning,
+                        .body = profile_paths.displayText("Configured provider authentication is unavailable. Check the connection's auth in ~/.fx/settings.json. The current provider is unchanged."),
+                    }, true, .provider);
                     return;
                 },
                 .failed => |failure| {
@@ -7768,8 +7747,8 @@ test "a resumed session whose custom connection changed or was removed names tha
         const text = try Runtime(TestApp).credentialFailureText(alloc, .{ .source = .configured, .err = err });
         defer alloc.free(text);
         const want = switch (err) {
-            error.ConfiguredProviderChanged => "configured provider: This session's custom connection changed in ~/.fx/settings.json or its mod after the session was saved: its protocol, base_url, or auth. Change it back, or start a new session.",
-            error.ConfiguredProviderRemoved => "configured provider: This session's custom connection is no longer in ~/.fx/settings.json or an installed mod. Add it back, or start a new session.",
+            error.ConfiguredProviderChanged => "configured provider: This session's custom connection changed in ~/.fx/settings.json after the session was saved: its protocol, base_url, or auth. Change it back, or start a new session.",
+            error.ConfiguredProviderRemoved => "configured provider: This session's custom connection is no longer in ~/.fx/settings.json. Add it back, or start a new session.",
             else => unreachable,
         };
         try std.testing.expectEqualStrings(want, text);
@@ -9267,43 +9246,6 @@ test "a configured connection whose bearer variable is unset is refused and chan
     const settings_after = try tmp.dir.readFileAlloc(std.testing.io, ".fx/settings.json", alloc, .limited(1 << 16));
     defer alloc.free(settings_after);
     try std.testing.expectEqualStrings(settings_before, settings_after);
-}
-
-const mod_vault_providers_json =
-    "{\"vault\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{\"type\":\"bearer\",\"env\":\"FX_TEST_MOD_VAULT_UNSET\"},\"model_metadata\":{\"vault-model\":{}}}}";
-
-/// Replaces the registry's connections with `vault`, as if it came from the mod `demo-kit`.
-fn useModVault(alloc: std.mem.Allocator, app: *ConfiguredSwitchApp) !void {
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, mod_vault_providers_json, .{});
-    defer parsed.deinit();
-    app.provider_selection.definitions.deinit(alloc);
-    app.provider_selection.definitions = try configured_provider.Registry.parse_located_for_mod(alloc, parsed.value, null, .{ .name = "demo-kit", .dir = "/Users/example/mods/demo-kit" });
-}
-
-test "the configured missing-credential text names the mod, or settings.json, by where the connection came from" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(home);
-    var env = try StartupCredentialTestEnv.install(alloc, &.{
-        .{ "HOME", home },
-        .{ "AI_GATEWAY_API_KEY", "gateway-test-key" },
-    });
-    defer env.deinit(alloc);
-    var app = try openConfiguredSwitchApp(alloc, &tmp, home);
-    defer app.deinit();
-
-    const from_settings = try bindConfiguredTest(&app, "vault");
-    const settings_text = try Runtime(ConfiguredSwitchApp).configuredMissingText(&app, from_settings);
-    defer alloc.free(settings_text);
-    try std.testing.expectEqualStrings("Configured provider authentication is unavailable. Check the connection's auth in ~/.fx/settings.json.", settings_text);
-
-    try useModVault(alloc, &app);
-    const from_mod = try bindConfiguredTest(&app, "vault");
-    const mod_text = try Runtime(ConfiguredSwitchApp).configuredMissingText(&app, from_mod);
-    defer alloc.free(mod_text);
-    try std.testing.expectEqualStrings("Configured provider authentication is unavailable. Check the connection's auth in mod demo-kit.", mod_text);
 }
 
 const configured_switch_settings_local_moved =

@@ -11,7 +11,16 @@ pub const interactive_mode_enable_sequence = "\x1b[>4;2m\x1b[>1u\x1b[?2004h\x1b[
 const interactive_mode_enable_without_paste_events_sequence = "\x1b[>4;2m\x1b[>1u\x1b[?2004h\x1b[?7l";
 const tmux_interactive_mode_enable_sequence = "\x1b[>4;2m\x1b[?2004h\x1b[?7l";
 const bracketed_paste_enable_sequence = "\x1b[?2004h";
+pub const paste_events_enable_sequence = "\x1b[?5522h";
 pub const paste_events_disable_sequence = "\x1b[?5522l";
+const paste_events_mode_query_sequence = "\x1b[?5522$p";
+pub const paste_events_disable_with_fence_sequence =
+    paste_events_disable_sequence ++ paste_events_mode_query_sequence ++ theme_response_fence_query;
+
+/// Frame-attached DEC mode 5522 transition so paste-event suppression commits
+/// atomically with the frame that shows or hides a decision/auth surface
+/// (`disable` before painted cells; `enable` after painted cells, R1.8, R4.1).
+pub const PasteEventsTransition = enum { none, disable, enable };
 const bracketed_and_paste_events_enable_sequence = "\x1b[?2004h\x1b[?5522h";
 pub const theme_notification_enable_sequence = "\x1b[?2031h";
 pub const theme_notification_disable_sequence = "\x1b[?2031l";
@@ -34,7 +43,10 @@ pub fn themeColorsResetSequence(foreground: bool, background: bool) []const u8 {
     if (background) return background_reset_sequence;
     return "";
 }
+const alternate_screen_enter_sequence = "\x1b[?1049h";
 pub const alternate_screen_leave_sequence = "\x1b[?1049l";
+const kitty_keyboard_push_sequence = "\x1b[>1u";
+const kitty_keyboard_pop_sequence = "\x1b[<u";
 
 /// Sets the terminal's default text color with OSC 10, or returns it to the
 /// terminal's own with OSC 110 when `rgb` is null.
@@ -51,16 +63,39 @@ pub fn writeBackground(writer: *std.Io.Writer, rgb: ?shared_theme.Rgb) std.Io.Wr
 }
 pub const alternate_mouse_tracking_leave_sequence = "\x1b[?1000l\x1b[?1006l";
 
-pub fn alternateScreenLeaveSequence(mouse_tracking_active: bool) []const u8 {
+pub fn alternateScreenEnterSequence(kitty_keyboard_active: bool) []const u8 {
+    return if (kitty_keyboard_active)
+        alternate_screen_enter_sequence ++ kitty_keyboard_push_sequence
+    else
+        alternate_screen_enter_sequence;
+}
+
+pub fn alternateScreenLeaveSequence(
+    mouse_tracking_active: bool,
+    kitty_keyboard_active: bool,
+) []const u8 {
     return if (mouse_tracking_active)
-        alternate_mouse_tracking_leave_sequence ++ alternate_screen_leave_sequence
+        if (kitty_keyboard_active)
+            alternate_mouse_tracking_leave_sequence ++ kitty_keyboard_pop_sequence ++ alternate_screen_leave_sequence
+        else
+            alternate_mouse_tracking_leave_sequence ++ alternate_screen_leave_sequence
+    else if (kitty_keyboard_active)
+        kitty_keyboard_pop_sequence ++ alternate_screen_leave_sequence
     else
         alternate_screen_leave_sequence;
 }
 
-pub fn alternateScreenFrameRestoreSequence(mouse_tracking_active: bool) []const u8 {
+pub fn alternateScreenFrameRestoreSequence(
+    mouse_tracking_active: bool,
+    kitty_keyboard_active: bool,
+) []const u8 {
     return if (mouse_tracking_active)
-        alternate_mouse_tracking_leave_sequence ++ alternate_screen_leave_sequence ++ "\x1b[?25l"
+        if (kitty_keyboard_active)
+            alternate_mouse_tracking_leave_sequence ++ kitty_keyboard_pop_sequence ++ alternate_screen_leave_sequence ++ "\x1b[?25l"
+        else
+            alternate_mouse_tracking_leave_sequence ++ alternate_screen_leave_sequence ++ "\x1b[?25l"
+    else if (kitty_keyboard_active)
+        kitty_keyboard_pop_sequence ++ alternate_screen_leave_sequence ++ "\x1b[?25l"
     else
         alternate_screen_leave_sequence ++ "\x1b[?25l";
 }
@@ -228,14 +263,30 @@ test "layoutFromSize keeps the footer's rows inside a terminal of 1 to 3 rows" {
     try std.testing.expectEqual(@as(u16, 5), two.hint_row);
 }
 
-test "alternate screen leave sequence includes active mouse modes exactly once" {
+test "alternate screen enter and leave sequences manage mouse and kitty keyboard modes" {
+    try std.testing.expectEqualStrings(
+        alternate_screen_enter_sequence,
+        alternateScreenEnterSequence(false),
+    );
+    try std.testing.expectEqualStrings(
+        alternate_screen_enter_sequence ++ kitty_keyboard_push_sequence,
+        alternateScreenEnterSequence(true),
+    );
     try std.testing.expectEqualStrings(
         alternate_screen_leave_sequence,
-        alternateScreenLeaveSequence(false),
+        alternateScreenLeaveSequence(false, false),
+    );
+    try std.testing.expectEqualStrings(
+        kitty_keyboard_pop_sequence ++ alternate_screen_leave_sequence,
+        alternateScreenLeaveSequence(false, true),
     );
     try std.testing.expectEqualStrings(
         alternate_mouse_tracking_leave_sequence ++ alternate_screen_leave_sequence,
-        alternateScreenLeaveSequence(true),
+        alternateScreenLeaveSequence(true, false),
+    );
+    try std.testing.expectEqualStrings(
+        alternate_mouse_tracking_leave_sequence ++ kitty_keyboard_pop_sequence ++ alternate_screen_leave_sequence,
+        alternateScreenLeaveSequence(true, true),
     );
 }
 
@@ -269,11 +320,19 @@ test "foreground sets the terminal's default text color or returns it" {
 test "alternate screen frame restore leaves the cursor hidden for repaint" {
     try std.testing.expectEqualStrings(
         alternate_screen_leave_sequence ++ "\x1b[?25l",
-        alternateScreenFrameRestoreSequence(false),
+        alternateScreenFrameRestoreSequence(false, false),
+    );
+    try std.testing.expectEqualStrings(
+        kitty_keyboard_pop_sequence ++ alternate_screen_leave_sequence ++ "\x1b[?25l",
+        alternateScreenFrameRestoreSequence(false, true),
     );
     try std.testing.expectEqualStrings(
         alternate_mouse_tracking_leave_sequence ++ alternate_screen_leave_sequence ++ "\x1b[?25l",
-        alternateScreenFrameRestoreSequence(true),
+        alternateScreenFrameRestoreSequence(true, false),
+    );
+    try std.testing.expectEqualStrings(
+        alternate_mouse_tracking_leave_sequence ++ kitty_keyboard_pop_sequence ++ alternate_screen_leave_sequence ++ "\x1b[?25l",
+        alternateScreenFrameRestoreSequence(true, true),
     );
 }
 

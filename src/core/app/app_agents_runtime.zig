@@ -739,6 +739,7 @@ test "wait card: the note reason names the kind and never the item" {
     // request's picker is noted once, by its wait, with the wait's reason.
     try std.testing.expect(questionNoteReason(.agent_question, false) == null);
     try std.testing.expect(questionNoteReason(.route_recovery, false) == null);
+    try std.testing.expect(questionNoteReason(.compaction, false) == null);
     try std.testing.expectEqualStrings("an MCP server asks for input", questionNoteReason(.mcp_elicitation, false).?);
     try std.testing.expectEqualStrings("an MCP server asks to sign in", questionNoteReason(.mcp_elicitation, true).?);
     // Each reason is a fixed sentence: no URL, field name or value can ride it.
@@ -1239,7 +1240,7 @@ fn matchesSearchText(name: []const u8, title: []const u8, purpose: []const u8, s
 /// field value or a URL (`R4.8`).
 fn questionNoteReason(source: worker_runtime.QuestionPromptSource, sign_in: bool) ?[]const u8 {
     return switch (source) {
-        .agent_question, .route_recovery => null,
+        .agent_question, .route_recovery, .compaction => null,
         .mcp_elicitation => if (sign_in) "an MCP server asks to sign in" else "an MCP server asks for input",
     };
 }
@@ -2035,6 +2036,11 @@ pub fn Runtime(comptime App: type) type {
         /// signs in for the subagent that waits, never for what the screen
         /// waits for.
         pub fn agentWaitsForSignIn(app: *App, agent: *AppAgent) bool {
+            if (comptime @hasField(@TypeOf(agent.*), "worker")) {
+                if (comptime @hasDecl(@TypeOf(agent.worker), "recoverySignInWaiting")) {
+                    if (agent.worker.recoverySignInWaiting()) return true;
+                }
+            }
             if (agent == agents.screenAgentOf(app)) {
                 if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return false;
                 return app.shell.worker_status_state().waitsForSignIn();
@@ -4158,10 +4164,10 @@ pub fn Runtime(comptime App: type) type {
         /// The person answered a subagent's request on its own screen, so the
         /// registry binding goes with it. An agent that is not a hosted child
         /// does nothing.
-        pub fn withdrawAnsweredApproval(app: *App, agent: *AppAgent) void {
+        pub fn withdrawAnsweredApproval(app: *App, agent: *AppAgent, request_id: u64) void {
             const child = hostedOf(app, agent) orelse return;
             const host = hostOf(app, child) orelse return;
-            _ = host.withdrawAnsweredApproval(child.id);
+            _ = host.withdrawAnsweredApproval(child.id, request_id);
         }
 
         fn hostedOf(app: *App, agent: *const AppAgent) ?*ChildAgent {
@@ -5850,6 +5856,7 @@ pub fn Runtime(comptime App: type) type {
             const host = hostOf(app, child) orelse return;
             switch (lifecycle) {
                 .authoritative_started => |started| {
+                    if (runInFlight(app, agent) == null) return;
                     var arena_state = std.heap.ArenaAllocator.init(app.alloc);
                     defer arena_state.deinit();
                     const arena = arena_state.allocator();
@@ -5876,13 +5883,22 @@ pub fn Runtime(comptime App: type) type {
                     host.noteChildCall(child.id, started.id.call_id, label);
                 },
                 .terminal => |terminal| {
-                    host.noteChildCall(child.id, terminal.id.call_id, null);
+                    if (runInFlight(app, agent) != null) host.noteChildCall(child.id, terminal.id.call_id, null);
                     const memory = terminal.result_memory orelse return;
                     const crossing = memory.quiet_crossing orelse return;
                     host.noteChildQuiet(child.id, child.displayName(), crossing);
                 },
                 .provisional, .progress, .command_status, .turn_finished => {},
             }
+        }
+
+        /// Records a hosted subagent's latest turn phase on its host, for status.
+        pub fn noteChildTurnPhase(app: *App, agent: *AppAgent, update: types.TurnPhaseUpdate) void {
+            if (agent.role != .subagent) return;
+            if (runInFlight(app, agent) == null) return;
+            const child = hostedOf(app, agent) orelse return;
+            const host = hostOf(app, child) orelse return;
+            host.noteChildPhase(child.id, update.step_id, update.phase);
         }
 
         /// Keeps a child's terminal provider error for the parent.
@@ -6899,4 +6915,25 @@ test "monitor activity: instanceState reports monitoring with lower priority tha
     try std.testing.expect(agent.monitors.remove(mon_id));
     agent.finished_unseen = false;
     try std.testing.expectEqual(InstanceState.idle, instanceState(&agent, false, .done, .live));
+}
+
+test "agentWaitsForSignIn sees a hidden worker's sign-in wait before its status event drains" {
+    const FakeApp = struct {
+        main_agent: agents.Agent = .{},
+        other_agent: agents.Agent = .{},
+        child_agents: std.ArrayList(*ChildAgent) = .empty,
+        main_screen: ScreenSlot = .{},
+        screen_owner: ?*agents.Agent = null,
+        shell: struct {} = .{},
+    };
+    var app: FakeApp = .{};
+    app.screen_owner = &app.other_agent;
+    defer app.main_agent.worker.deinit(std.testing.allocator);
+    defer app.other_agent.worker.deinit(std.testing.allocator);
+
+    try std.testing.expect(!Runtime(FakeApp).agentWaitsForSignIn(&app, &app.main_agent));
+    app.main_agent.worker.setRecoverySignInWaiting(true);
+    try std.testing.expect(Runtime(FakeApp).agentWaitsForSignIn(&app, &app.main_agent));
+    app.main_agent.worker.requestRecoveryContinue();
+    try std.testing.expect(!Runtime(FakeApp).agentWaitsForSignIn(&app, &app.main_agent));
 }

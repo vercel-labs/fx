@@ -15,7 +15,6 @@ import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   fakeGatewayHeldDecision,
-  fakeGatewayPermissionDecision,
   fakeGatewayToolCall,
   fakeShellRun,
   startDynamicFakeGateway,

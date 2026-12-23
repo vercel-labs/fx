@@ -1,0 +1,926 @@
+name: Dev
+
+# Every 30 minutes, take main's newest commit, wait for its pr.yml push run on
+# main (gate job `CI`) to pass, build the four dev binaries and the web
+# artifacts, and publish the commit to the dev channel when they pass. When
+# that gate fails on main's head, the run builds and publishes main's newest
+# commit whose pr.yml push run on main passed (gate job `CI`) instead, if it is
+# newer than the commit the channel names. The run still fails, so the gate's
+# failure stays visible. A manual dispatch runs the gate and the builds and
+# never publishes.
+#
+# The publish steps and fx-web deploy run only when the repository variable
+# FX_NEW_CI is 'true'.
+on:
+  schedule:
+    # GitHub can start a scheduled run some minutes late, and late more often
+    # at the top of the hour.
+    - cron: "7,37 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Runs for different commits overlap, so a slow gate does not hold back the
+# next commit. A second run for the same commit waits for the first.
+concurrency:
+  group: dev-${{ github.event_name }}-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Plan
+    if: github.event_name == 'workflow_dispatch' || vars.FX_NEW_CI == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      needed: ${{ steps.plan.outputs.needed }}
+    steps:
+      - name: Decide whether this commit needs a dev build
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BUILD_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != schedule ]; then
+            echo "A manual dispatch always runs the gate."
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # releases.fx.sh can serve a cached dev.json for minutes after a
+          # publish, so check this workflow's own recent scheduled runs first
+          # before falling back to dev.json.
+          runs=$(timeout 60 gh api "repos/${REPO}/actions/workflows/dev.yml/runs?event=schedule&per_page=30" --jq '.workflow_runs[] | select(.conclusion != "skipped") | "\(.id) \(.head_sha) \(.status // "")"') || runs=""
+          while read -r id sha status; do
+            if [ -z "$id" ] || [ "$id" = "${RUN_ID:-}" ]; then
+              continue
+            fi
+            if [ "$sha" = "$BUILD_SHA" ] && [ "$status" = in_progress ]; then
+              echo "Run ${id} is already building ${BUILD_SHA}."
+              echo "needed=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            pointed=$(timeout 60 gh api --paginate "repos/${REPO}/actions/runs/${id}/jobs?filter=all&per_page=100" --jq '.jobs[] | select(.name == "publish" or (.name | startswith("publish "))) | select(any(.steps[]?; .name == "Point dev channel at this commit" and .conclusion == "success" and .completed_at != null)) | .name' < /dev/null) || continue
+            while IFS= read -r job; do
+              if [ -z "$job" ]; then
+                continue
+              fi
+              published_sha=$sha
+              if [ "$job" != publish ]; then
+                published_sha=${job#publish }
+              fi
+              if ! [[ "$published_sha" =~ ^[0-9a-f]{40}$ ]]; then
+                continue
+              fi
+              if [ "$published_sha" = "$BUILD_SHA" ]; then
+                echo "Run ${id} already pointed the dev channel at ${BUILD_SHA}."
+                echo "needed=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            done <<< "$pointed"
+          done <<< "$runs"
+          CURRENT_SHA=$(curl -fsS --max-time 30 https://releases.fx.sh/dev.json | jq -r '.commit // empty') || CURRENT_SHA=""
+          if [ "$CURRENT_SHA" = "$BUILD_SHA" ]; then
+            echo "The dev channel already names ${BUILD_SHA}."
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "The dev channel names ${CURRENT_SHA:-no readable commit}; build ${BUILD_SHA}."
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  # Waits for the newest pr.yml push run on main for this commit and requires
+  # its gate job `CI` to pass. If attempt 1 fails on main, waits briefly for
+  # main-ci-rerun.yml to start attempt 2 (`--failed`) and then waits for attempt
+  # 2 to finish.
+  gate:
+    name: Dev gate
+    needs: plan
+    if: needs.plan.outputs.needed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 130
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Wait for pr.yml CI gate on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.sha }}
+          RUN_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          import time
+
+          repo = os.environ["REPO"]
+          head_sha = os.environ["HEAD_SHA"]
+          run_ref = os.environ["RUN_REF"]
+          workflow_path = ".github/workflows/pr.yml"
+          branch = "main"
+          gate_job_name = "CI"
+          poll_seconds = float(os.environ.get("DEV_GATE_POLL_SECONDS", "20"))
+          # On main, give GitHub up to 5 minutes to create the push run after a merge.
+          # On another ref, check once and fail right away if no main push run exists.
+          default_appear = 5 * 60 if run_ref == "refs/heads/main" else 0
+          appear_timeout_seconds = float(os.environ.get("DEV_GATE_APPEAR_TIMEOUT_SECONDS", str(default_appear)))
+          # Allow time for attempt 1 plus an automatic --failed attempt 2 rerun.
+          total_timeout_seconds = float(os.environ.get("DEV_GATE_TOTAL_TIMEOUT_SECONDS", str(120 * 60)))
+          # Give main-ci-rerun.yml up to 3 minutes after attempt 1 fails on main to
+          # start attempt 2 before treating the failure as final.
+          default_rerun_grace = 3 * 60 if run_ref == "refs/heads/main" else 0
+          rerun_grace_seconds = float(os.environ.get("DEV_GATE_RERUN_GRACE_SECONDS", str(default_rerun_grace)))
+          max_consecutive_errors = 5
+
+          def gh_api_pages(path: str, *, paginate: bool) -> list[dict]:
+              cmd = ["gh", "api"]
+              if paginate:
+                  cmd.append("--paginate")
+              cmd.append(path)
+              completed = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+              if completed.returncode != 0:
+                  reason = (completed.stderr or completed.stdout or "").strip()
+                  raise RuntimeError(f"gh api {path} exited {completed.returncode}: {reason}")
+              decoder = json.JSONDecoder()
+              text = completed.stdout
+              index = 0
+              pages: list[dict] = []
+              while True:
+                  while index < len(text) and text[index].isspace():
+                      index += 1
+                  if index >= len(text):
+                      break
+                  page, index = decoder.raw_decode(text, index)
+                  if not isinstance(page, dict):
+                      raise RuntimeError(f"gh api {path} returned non-object JSON")
+                  pages.append(page)
+              if not pages:
+                  raise RuntimeError(f"gh api {path} returned empty output")
+              return pages
+
+          started = time.monotonic()
+          runs_consecutive_errors = 0
+          jobs_consecutive_errors = 0
+          last_state: tuple | None = None
+          first_attempt_failed_at: dict[int, float] = {}
+
+          while True:
+              elapsed = time.monotonic() - started
+              if elapsed >= total_timeout_seconds:
+                  print(
+                      f"::error::Timed out after {int(elapsed)}s waiting for pr.yml push run on {branch} for {head_sha}",
+                      flush=True,
+                  )
+                  sys.exit(1)
+
+              runs_path = (
+                  f"repos/{repo}/actions/workflows/pr.yml/runs"
+                  f"?branch={branch}&event=push&head_sha={head_sha}&per_page=30"
+              )
+              try:
+                  pages = gh_api_pages(runs_path, paginate=False)
+                  raw_runs = pages[0].get("workflow_runs")
+                  if not isinstance(raw_runs, list):
+                      raise RuntimeError("workflow_runs is not a list")
+                  runs_consecutive_errors = 0
+              except Exception as exc:
+                  runs_consecutive_errors += 1
+                  print(
+                      f"::warning::Could not query pr.yml runs ({runs_consecutive_errors}/{max_consecutive_errors}): {exc}",
+                      flush=True,
+                  )
+                  if runs_consecutive_errors >= max_consecutive_errors:
+                      print(f"::error::Giving up after {max_consecutive_errors} consecutive runs API errors", flush=True)
+                      sys.exit(1)
+                  time.sleep(poll_seconds)
+                  continue
+
+              matching = [
+                  run
+                  for run in raw_runs
+                  if isinstance(run, dict)
+                  and run.get("path") == workflow_path
+                  and run.get("event") == "push"
+                  and run.get("head_branch") == branch
+                  and run.get("head_sha") == head_sha
+                  and isinstance(run.get("head_repository"), dict)
+                  and run["head_repository"].get("full_name") == repo
+                  and isinstance(run.get("id"), int)
+              ]
+
+              if not matching:
+                  if elapsed >= appear_timeout_seconds:
+                      print(
+                          f"::error::No pr.yml push run on {branch} found for {head_sha} after {int(elapsed)}s",
+                          flush=True,
+                      )
+                      sys.exit(1)
+                  state = ("missing",)
+                  if state != last_state:
+                      print(f"Waiting for pr.yml push run on {branch} for {head_sha} to appear...", flush=True)
+                      last_state = state
+                  time.sleep(poll_seconds)
+                  continue
+
+              newest = max(matching, key=lambda r: (r.get("run_number") or 0, r["id"]))
+              run_id = newest["id"]
+              run_attempt = newest.get("run_attempt") if isinstance(newest.get("run_attempt"), int) else 1
+              run_status = newest.get("status")
+              run_conclusion = newest.get("conclusion")
+              run_url = newest.get("html_url") or f"run {run_id}"
+
+              if run_status != "completed":
+                  state = ("running", run_id, run_attempt, run_status)
+                  if state != last_state:
+                      print(
+                          f"Waiting for pr.yml run {run_id} attempt {run_attempt} ({run_status}): {run_url}",
+                          flush=True,
+                      )
+                      last_state = state
+                  time.sleep(poll_seconds)
+                  continue
+
+              if run_conclusion == "failure" and run_attempt == 1 and rerun_grace_seconds > 0:
+                  failed_since = first_attempt_failed_at.setdefault(run_id, time.monotonic())
+                  waited = time.monotonic() - failed_since
+                  if waited < rerun_grace_seconds:
+                      state = ("awaiting_rerun", run_id)
+                      if state != last_state:
+                          print(
+                              f"pr.yml run {run_id} attempt 1 failed; waiting up to {int(rerun_grace_seconds)}s "
+                              f"for automatic attempt 2 rerun: {run_url}",
+                              flush=True,
+                          )
+                          last_state = state
+                      time.sleep(poll_seconds)
+                      continue
+
+              jobs_path = f"repos/{repo}/actions/runs/{run_id}/jobs?filter=latest&per_page=100"
+              try:
+                  job_pages = gh_api_pages(jobs_path, paginate=True)
+                  jobs = [
+                      job
+                      for page in job_pages
+                      for job in (page.get("jobs") or [])
+                      if isinstance(job, dict)
+                  ]
+                  jobs_consecutive_errors = 0
+              except Exception as exc:
+                  jobs_consecutive_errors += 1
+                  print(
+                      f"::warning::Could not read jobs of run {run_id} ({jobs_consecutive_errors}/{max_consecutive_errors}): {exc}",
+                      flush=True,
+                  )
+                  if jobs_consecutive_errors >= max_consecutive_errors:
+                      print(f"::error::Giving up after {max_consecutive_errors} consecutive jobs API errors", flush=True)
+                      sys.exit(1)
+                  time.sleep(poll_seconds)
+                  continue
+
+              ci_jobs = [job for job in jobs if job.get("name") == gate_job_name]
+              if (
+                  run_conclusion == "success"
+                  and len(ci_jobs) == 1
+                  and ci_jobs[0].get("status") == "completed"
+                  and ci_jobs[0].get("conclusion") == "success"
+              ):
+                  print(
+                      f"pr.yml run {run_id} attempt {run_attempt} passed "
+                      f"(gate job {gate_job_name}: success): {run_url}",
+                      flush=True,
+                  )
+                  sys.exit(0)
+
+              ci_summary = (
+                  f"{ci_jobs[0].get('status')}/{ci_jobs[0].get('conclusion')}"
+                  if len(ci_jobs) == 1
+                  else f"found {len(ci_jobs)} jobs named {gate_job_name}"
+              )
+              print(
+                  f"::error::pr.yml run {run_id} attempt {run_attempt} did not pass for {head_sha} "
+                  f"(run conclusion: {run_conclusion}, gate job {gate_job_name}: {ci_summary}): {run_url}",
+                  flush=True,
+              )
+              sys.exit(1)
+          PY
+
+  # Runs only when the gate on main's head did not pass, and picks main's
+  # newest green commit if it is newer than the channel. It runs after a
+  # failed gate, so success() cannot guard the jobs after it; each checks the
+  # results it needs by name.
+  select:
+    name: Select the green commit to build
+    needs: [plan, gate]
+    if: ${{ !cancelled() && needs.plan.outputs.needed == 'true' && needs.gate.result != 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      needed: ${{ steps.pick.outputs.needed }}
+      sha: ${{ steps.pick.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The pick walks main's first-parent history.
+          fetch-depth: 0
+
+      - name: Read the commit dev.json names
+        id: channel
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          CHANNEL_SHA=""
+          # A manual dispatch never publishes, so it builds its pick whatever
+          # the channel names.
+          if [ "$EVENT_NAME" = schedule ]; then
+            CHANNEL_SHA=$(curl -fsS --max-time 30 https://releases.fx.sh/dev.json | jq -r '.commit // empty') || CHANNEL_SHA=""
+          fi
+          echo "dev.json names ${CHANNEL_SHA:-no readable commit}."
+          echo "sha=${CHANNEL_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Pick the commit to build
+        id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          GATE_RESULT: ${{ needs.gate.result }}
+          HEAD_SHA: ${{ github.sha }}
+          CHANNEL_SHA: ${{ steps.channel.outputs.sha }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+
+          from scripts import green_main
+          from scripts.zig_imports import show_error
+
+          repo = os.environ["REPO"]
+          branch = "main"
+          workflow_path = ".github/workflows/pr.yml"
+          gate_job_name = "CI"
+
+          def decode_pages(text: str) -> list[dict]:
+              decoder = json.JSONDecoder()
+              index = 0
+              pages: list[dict] = []
+              while True:
+                  while index < len(text) and text[index].isspace():
+                      index += 1
+                  if index >= len(text):
+                      break
+                  page, index = decoder.raw_decode(text, index)
+                  if not isinstance(page, dict):
+                      raise green_main.GreenMainError("gh api returned non-object JSON")
+                  pages.append(page)
+              if not pages:
+                  raise green_main.GreenMainError("gh api returned empty output")
+              return pages
+
+          def ci_gate_passed(run_id: int) -> bool:
+              answer = green_main.run_child([
+                  "gh", "api", "--paginate",
+                  f"repos/{repo}/actions/runs/{run_id}/jobs?filter=latest&per_page=100",
+              ])
+              pages = decode_pages(answer)
+              jobs = [
+                  job
+                  for page in pages
+                  for job in (page.get("jobs") or [])
+                  if isinstance(job, dict)
+              ]
+              ci_jobs = [job for job in jobs if job.get("name") == gate_job_name]
+              return (
+                  len(ci_jobs) == 1
+                  and ci_jobs[0].get("status") == "completed"
+                  and ci_jobs[0].get("conclusion") == "success"
+              )
+
+          def find_newest_green_pr_run() -> str | None:
+              history = green_main.first_parent_history(f"origin/{branch}", green_main.run_child)
+              path = (
+                  f"repos/{repo}/actions/workflows/pr.yml/runs"
+                  f"?branch={branch}&event=push&status=success&per_page={green_main.GREEN_RUNS_PER_PAGE}"
+              )
+              answer = green_main.run_child(["gh", "api", path])
+              try:
+                  runs = json.loads(answer)["workflow_runs"]
+                  if not isinstance(runs, list) or not all(isinstance(item, dict) for item in runs):
+                      raise TypeError
+              except (json.JSONDecodeError, TypeError, KeyError):
+                  raise green_main.GreenMainError("gh api did not return a list of workflow runs") from None
+
+              runs_by_sha: dict[str, dict] = {}
+              for item in runs:
+                  head_repo = item.get("head_repository")
+                  sha = item.get("head_sha")
+                  run_id = item.get("id")
+                  if not (
+                      item.get("path") == workflow_path
+                      and item.get("event") == "push"
+                      and item.get("head_branch") == branch
+                      and item.get("status") == "completed"
+                      and item.get("conclusion") == "success"
+                      and isinstance(head_repo, dict)
+                      and head_repo.get("full_name") == repo
+                      and isinstance(sha, str)
+                      and isinstance(run_id, int)
+                  ):
+                      continue
+                  prev = runs_by_sha.get(sha)
+                  if prev is None or ((item.get("run_number") or 0), run_id) > ((prev.get("run_number") or 0), prev["id"]):
+                      runs_by_sha[sha] = item
+
+              for sha in history:
+                  candidate = runs_by_sha.get(sha)
+                  if candidate is not None and ci_gate_passed(candidate["id"]):
+                      return sha
+              return None
+
+          try:
+              sha, why = green_main.pick(
+                  gate_result=os.environ["GATE_RESULT"],
+                  head=os.environ["HEAD_SHA"],
+                  find_green=find_newest_green_pr_run,
+                  channel=os.environ["CHANNEL_SHA"],
+                  is_ancestor=green_main.git_is_ancestor,
+              )
+              print(why)
+              green_main.write_outputs({"needed": "true" if sha else "false", "sha": sha or ""})
+          except green_main.GreenMainError as error:
+              show_error("green_main", error)
+              sys.exit(1)
+          PY
+
+  # main's head builds beside its gate, as it always did, so a passing gate
+  # publishes without waiting for a build.
+  build:
+    name: Build main's head (${{ matrix.name }})
+    needs: plan
+    if: needs.plan.outputs.needed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            target: x86_64-linux
+          - name: linux-aarch64
+            target: aarch64-linux
+          - name: macos-x86_64
+            target: x86_64-macos
+          - name: macos-aarch64
+            target: aarch64-macos
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          # The build number counts main's history (build.zig readBuildNumber).
+          fetch-depth: 0
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: dev-release-${{ matrix.name }}
+
+      - name: Build dev binary
+        env:
+          FX_GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.FX_GOOGLE_OAUTH_CLIENT_SECRET }}
+        run: zig build -Doptimize=ReleaseSafe -Dtarget=${{ matrix.target }} -Dupdate-channel=dev
+
+      - name: Save Zig cache
+        if: vars.FX_NEW_CI == 'true'
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
+
+      - name: Package
+        run: |
+          package_dir="$RUNNER_TEMP/fx-package-${{ matrix.name }}"
+          mkdir -p "$package_dir"
+          cp zig-out/bin/fx LICENSE THIRD_PARTY_NOTICES.md "$package_dir/"
+          tar -czf fx-${{ matrix.name }}.tar.gz -C "$package_dir" fx LICENSE THIRD_PARTY_NOTICES.md
+          sha256sum fx-${{ matrix.name }}.tar.gz > fx-${{ matrix.name }}.tar.gz.sha256
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dev-head-fx-${{ matrix.name }}
+          path: |
+            fx-${{ matrix.name }}.tar.gz
+            fx-${{ matrix.name }}.tar.gz.sha256
+
+  # Web artifacts for main's head.
+  build-web:
+    name: Build main's head (web)
+    needs: plan
+    if: needs.plan.outputs.needed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: dev-release-web
+
+      - name: Build terminal WASM
+        run: zig build -Doptimize=ReleaseSafe -Dwasm-surface=term
+
+      - name: Save Zig cache
+        if: vars.FX_NEW_CI == 'true'
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
+
+      - name: Package web artifacts
+        run: |
+          cp sdk/fx-sdk.js fx-sdk.js
+          cp sdk/core-output.js core-output.js
+          cp sdk/tool-observation.js tool-observation.js
+          cp sdk/wasm-module.js wasm-module.js
+          cp zig-out/bin/fx-term.wasm fx-term.wasm
+          sha256sum fx-sdk.js > fx-sdk.js.sha256
+          sha256sum core-output.js > core-output.js.sha256
+          sha256sum tool-observation.js > tool-observation.js.sha256
+          sha256sum wasm-module.js > wasm-module.js.sha256
+          sha256sum fx-term.wasm > fx-term.wasm.sha256
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dev-head-fx-web
+          path: |
+            fx-sdk.js
+            fx-sdk.js.sha256
+            core-output.js
+            core-output.js.sha256
+            tool-observation.js
+            tool-observation.js.sha256
+            wasm-module.js
+            wasm-module.js.sha256
+            fx-term.wasm
+            fx-term.wasm.sha256
+
+  # Only after a failed gate: build main's newest green commit that select picked.
+  build-green:
+    name: Build main's newest green commit (${{ matrix.name }})
+    needs: select
+    if: ${{ !cancelled() && needs.select.result == 'success' && needs.select.outputs.needed == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            target: x86_64-linux
+          - name: linux-aarch64
+            target: aarch64-linux
+          - name: macos-x86_64
+            target: x86_64-macos
+          - name: macos-aarch64
+            target: aarch64-macos
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.select.outputs.sha }}
+          # The build number counts main's history (build.zig readBuildNumber).
+          fetch-depth: 0
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: dev-release-${{ matrix.name }}
+
+      - name: Build dev binary
+        env:
+          FX_GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.FX_GOOGLE_OAUTH_CLIENT_SECRET }}
+        run: zig build -Doptimize=ReleaseSafe -Dtarget=${{ matrix.target }} -Dupdate-channel=dev
+
+      - name: Save Zig cache
+        if: vars.FX_NEW_CI == 'true'
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
+
+      - name: Package
+        run: |
+          package_dir="$RUNNER_TEMP/fx-package-${{ matrix.name }}"
+          mkdir -p "$package_dir"
+          cp zig-out/bin/fx LICENSE THIRD_PARTY_NOTICES.md "$package_dir/"
+          tar -czf fx-${{ matrix.name }}.tar.gz -C "$package_dir" fx LICENSE THIRD_PARTY_NOTICES.md
+          sha256sum fx-${{ matrix.name }}.tar.gz > fx-${{ matrix.name }}.tar.gz.sha256
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dev-green-fx-${{ matrix.name }}
+          path: |
+            fx-${{ matrix.name }}.tar.gz
+            fx-${{ matrix.name }}.tar.gz.sha256
+
+  # Only after a failed gate: web artifacts for the green commit select picked.
+  build-green-web:
+    name: Build main's newest green commit (web)
+    needs: select
+    if: ${{ !cancelled() && needs.select.result == 'success' && needs.select.outputs.needed == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.select.outputs.sha }}
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: dev-release-web
+
+      - name: Build terminal WASM
+        run: zig build -Doptimize=ReleaseSafe -Dwasm-surface=term
+
+      - name: Save Zig cache
+        if: vars.FX_NEW_CI == 'true'
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
+
+      - name: Package web artifacts
+        run: |
+          cp sdk/fx-sdk.js fx-sdk.js
+          cp sdk/core-output.js core-output.js
+          cp sdk/tool-observation.js tool-observation.js
+          cp sdk/wasm-module.js wasm-module.js
+          cp zig-out/bin/fx-term.wasm fx-term.wasm
+          sha256sum fx-sdk.js > fx-sdk.js.sha256
+          sha256sum core-output.js > core-output.js.sha256
+          sha256sum tool-observation.js > tool-observation.js.sha256
+          sha256sum wasm-module.js > wasm-module.js.sha256
+          sha256sum fx-term.wasm > fx-term.wasm.sha256
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dev-green-fx-web
+          path: |
+            fx-sdk.js
+            fx-sdk.js.sha256
+            core-output.js
+            core-output.js.sha256
+            tool-observation.js
+            tool-observation.js.sha256
+            wasm-module.js
+            wasm-module.js.sha256
+            fx-term.wasm
+            fx-term.wasm.sha256
+
+  publish:
+    needs: [gate, build, build-web, select, build-green, build-green-web]
+    # main's head when its gate passed and its builds did, or else the green
+    # commit that select picked once its builds passed.
+    if: ${{ !cancelled() && github.event_name == 'schedule' && github.ref == 'refs/heads/main' && ((needs.gate.result == 'success' && needs.build.result == 'success' && needs.build-web.result == 'success') || (needs.select.outputs.needed == 'true' && needs.build-green.result == 'success' && needs.build-green-web.result == 'success')) }}
+    # The channel step of a later run reads the published commit from this
+    # name, since the commit can differ from the run's own.
+    name: publish ${{ needs.gate.result == 'success' && github.sha || needs.select.outputs.sha }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Gates for different commits can end in any order, so publishes go one at
+    # a time and each reads the channel the one before it wrote. queue: max
+    # keeps every waiting publish, so an older commit's publish cannot replace
+    # a newer one's.
+    concurrency:
+      group: dev-publish
+      cancel-in-progress: false
+      queue: max
+    # The channel step reads this workflow's runs.
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      updated: ${{ steps.point-dev.outputs.updated }}
+    env:
+      RELEASE_SHA: ${{ needs.gate.result == 'success' && github.sha || needs.select.outputs.sha }}
+      BLOB_READ_WRITE_TOKEN: ${{ secrets.BLOB_READ_WRITE_TOKEN }}
+    steps:
+      # The scripts come from this workflow's commit, and the version from
+      # the commit it publishes.
+      - uses: actions/checkout@v4
+        with:
+          # The forward-only rule compares this commit with the one the
+          # channel names, so it needs main's history.
+          fetch-depth: 0
+
+      # Take only the set this job publishes: main's head's when its gate
+      # passed, or the green commit's.
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ${{ needs.gate.result == 'success' && 'dev-head' || 'dev-green' }}-*
+          merge-multiple: true
+
+      - name: Publish immutable dev artifacts
+        if: vars.FX_NEW_CI == 'true'
+        run: |
+          set -euo pipefail
+
+          for FILE in fx-*.tar.gz fx-*.tar.gz.sha256; do
+            [ -f "$FILE" ] || continue
+            CONTENT_TYPE="application/octet-stream"
+            [[ "$FILE" == *.sha256 ]] && CONTENT_TYPE="text/plain"
+            [[ "$FILE" == *.tar.gz ]] && CONTENT_TYPE="application/gzip"
+
+            HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
+              -X PUT "https://blob.vercel-storage.com/cli/dev/${RELEASE_SHA}/${FILE}" \
+              -H "Authorization: Bearer ${BLOB_READ_WRITE_TOKEN}" \
+              -H "x-api-version: 7" \
+              -H "x-content-type: ${CONTENT_TYPE}" \
+              -H "x-add-random-suffix: 0" \
+              -H "x-cache-control-max-age: 31536000" \
+              --data-binary "@${FILE}")
+            echo "Uploaded ${FILE} for ${RELEASE_SHA} ($HTTP_CODE)"
+            if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then
+              echo "::error::Failed to upload ${FILE} to the dev channel ($HTTP_CODE)"
+              exit 1
+            fi
+          done
+
+      - name: Publish immutable web artifacts
+        if: vars.FX_NEW_CI == 'true'
+        run: |
+          set -euo pipefail
+
+          sha256sum --check fx-sdk.js.sha256
+          sha256sum --check core-output.js.sha256
+          sha256sum --check tool-observation.js.sha256
+          sha256sum --check wasm-module.js.sha256
+          sha256sum --check fx-term.wasm.sha256
+
+          for FILE in fx-sdk.js fx-sdk.js.sha256 core-output.js core-output.js.sha256 tool-observation.js tool-observation.js.sha256 wasm-module.js wasm-module.js.sha256 fx-term.wasm fx-term.wasm.sha256; do
+            CONTENT_TYPE="application/octet-stream"
+            [[ "$FILE" == *.js ]] && CONTENT_TYPE="text/javascript"
+            [[ "$FILE" == *.wasm ]] && CONTENT_TYPE="application/wasm"
+            [[ "$FILE" == *.sha256 ]] && CONTENT_TYPE="text/plain"
+
+            HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
+              -X PUT "https://blob.vercel-storage.com/cli/dev/${RELEASE_SHA}/web/${FILE}" \
+              -H "Authorization: Bearer ${BLOB_READ_WRITE_TOKEN}" \
+              -H "x-api-version: 7" \
+              -H "x-content-type: ${CONTENT_TYPE}" \
+              -H "x-add-random-suffix: 0" \
+              -H "x-cache-control-max-age: 31536000" \
+              --data-binary "@${FILE}")
+            echo "Uploaded web/${FILE} for ${RELEASE_SHA} ($HTTP_CODE)"
+            if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then
+              echo "::error::Failed to upload ${FILE} to the dev web channel ($HTTP_CODE)"
+              exit 1
+            fi
+          done
+
+      # releases.fx.sh has served dev.json more than 5 minutes past its
+      # 60-second cache age, so the commit the channel names comes from this
+      # workflow's own runs: the newest publish, in any attempt, that pointed
+      # the channel at its commit. A publish job named "publish <commit>"
+      # published that commit; one named "publish", from before the name
+      # carried it, published its run's own commit.
+      # When GitHub cannot answer, the channel is left empty, so only main's
+      # newest commit may replace it. dev.json is read only when the runs show
+      # no such publish.
+      - name: Find the commit the dev channel names
+        id: channel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -uo pipefail
+          unknown() {
+            echo "::warning::$1; only main's newest commit may replace the dev channel"
+            echo "sha=" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+          channel_sha=""
+          latest=""
+          runs=$(timeout 60 gh api "repos/${REPO}/actions/workflows/dev.yml/runs?event=schedule&per_page=30" --jq '.workflow_runs[] | "\(.id) \(.head_sha)"') ||
+            unknown "could not list this workflow's runs"
+          while read -r id sha; do
+            if [ -z "$id" ]; then
+              continue
+            fi
+            # gh reads nothing from the loop's input, and a job that has not
+            # started has no steps; a missing time would print "null", which
+            # sorts after every timestamp.
+            pointed=$(timeout 60 gh api --paginate "repos/${REPO}/actions/runs/${id}/jobs?filter=all&per_page=100" --jq '.jobs[] | select(.name == "publish" or (.name | startswith("publish "))) | .name as $job | .steps[]? | select(.name == "Point dev channel at this commit" and .conclusion == "success" and .completed_at != null) | "\(.completed_at) \($job)"' < /dev/null | sort | tail -n 1) ||
+              unknown "could not read the jobs of run ${id}"
+            if [ -z "$pointed" ]; then
+              continue
+            fi
+            pointed_at=${pointed%% *}
+            job=${pointed#* }
+            published_sha=$sha
+            if [ "$job" != publish ]; then
+              published_sha=${job#publish }
+            fi
+            if ! [[ "$published_sha" =~ ^[0-9a-f]{40}$ ]]; then
+              unknown "run ${id} published a commit its job does not name: ${job}"
+            fi
+            if [[ "$pointed_at" > "$latest" ]]; then
+              latest=$pointed_at
+              channel_sha=$published_sha
+            fi
+          done <<< "$runs"
+          if [ -z "$channel_sha" ]; then
+            echo "::warning::no recent run pointed the dev channel; reading dev.json"
+            channel_sha=$(curl -fsS --max-time 30 https://releases.fx.sh/dev.json | jq -r '.commit // empty') || channel_sha=""
+          fi
+          echo "The dev channel names ${channel_sha:-no readable commit}."
+          echo "sha=${channel_sha}" >> "$GITHUB_OUTPUT"
+
+      - name: Decide whether the dev channel moves
+        id: forward
+        env:
+          CHANNEL_SHA: ${{ steps.channel.outputs.sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CHANNEL_SHA" ]; then
+            echo "::warning::could not find the commit the dev channel names; only main's newest commit may replace it"
+          fi
+          MAIN_SHA=$(timeout 60 git ls-remote origin refs/heads/main | cut -f1) || MAIN_SHA=""
+          bash scripts/dev-channel-forward.sh "$CHANNEL_SHA" "$RELEASE_SHA" "$MAIN_SHA"
+
+      - name: Point dev channel at this commit
+        id: point-dev
+        if: vars.FX_NEW_CI == 'true' && steps.forward.outputs.move == 'true'
+        run: |
+          set -euo pipefail
+          VERSION=$(git show "${RELEASE_SHA}:src/version.zig" | grep 'pub const version' | head -1 | sed 's/.*"\(.*\)".*/\1/')
+          # The same number the binary carries (build.zig readBuildNumber).
+          # fx installs a dev build only when this number is higher.
+          BUILD=$(git rev-list --count --first-parent "$RELEASE_SHA")
+          jq -n --arg version "$VERSION" --arg commit "$RELEASE_SHA" --argjson build "$BUILD" \
+            '{version: $version, commit: $commit, build: $build}' > "$RUNNER_TEMP/dev.json"
+
+          HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
+            -X PUT "https://blob.vercel-storage.com/cli/dev.json" \
+            -H "Authorization: Bearer ${BLOB_READ_WRITE_TOKEN}" \
+            -H "x-api-version: 7" \
+            -H "x-content-type: application/json" \
+            -H "x-add-random-suffix: 0" \
+            -H "x-cache-control-max-age: 60" \
+            --data-binary "@$RUNNER_TEMP/dev.json")
+          echo "Updated dev.json to ${RELEASE_SHA} ($HTTP_CODE)"
+          if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then
+            echo "::error::Failed to update dev.json ($HTTP_CODE)"
+            exit 1
+          fi
+          echo "updated=true" >> "$GITHUB_OUTPUT"
+
+  # The site redeploys after dev.json names the new build. It is a job of its
+  # own, so a failed deploy fails the run and shows as this job, not as a
+  # failed publish, and it does not hold the publish queue.
+  deploy-web:
+    name: Deploy fx-web
+    needs: publish
+    if: ${{ !cancelled() && vars.FX_NEW_CI == 'true' && needs.publish.outputs.updated == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: {}
+    env:
+      FX_WEB_DEPLOY_HOOK_URL: ${{ secrets.FX_WEB_DEPLOY_HOOK_URL }}
+    steps:
+      - name: Deploy fx-web
+        if: env.FX_WEB_DEPLOY_HOOK_URL != ''
+        run: |
+          curl --fail --silent --show-error \
+            --retry 3 --retry-all-errors --max-time 30 \
+            -X POST "$FX_WEB_DEPLOY_HOOK_URL"
