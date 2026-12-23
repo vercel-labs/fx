@@ -56,6 +56,7 @@ const io_mod = @import("../shared/io.zig");
 const testing_tmpfs = @import("../shared/testing_tmpfs.zig");
 const close_latch = @import("../shared/close_latch.zig");
 const types = @import("../shared/types.zig");
+const compactor = @import("../compactor/compactor.zig");
 const tool_result_errors = @import("../tooling/tool_result_errors.zig");
 const tool_presentation = @import("../tooling/tool_presentation.zig");
 const session_usage = @import("../session_usage/session_usage.zig");
@@ -8403,6 +8404,9 @@ fn restoreFrom(src: Source, alloc: Allocator, sa: Allocator, state: sm.State, nu
     replay_sink.kept = &kept;
     try replay(src, alloc, from, skip_offset, replay_sink);
     if (skip_offset != null) history.items[0].compacted_summary.kept_turns = kept.count;
+    // The log holds the kept turns with their reasoning; a checkpoint that
+    // kept them without it says so (D125).
+    try compactor.dropKeptReasoning(alloc, history.items);
     if (numbers) |n| n.trim.* = .{};
     // The cut covers steps of the turn the compaction names. A turn
     // superseded after the cut and written again afresh, as fx wrote one

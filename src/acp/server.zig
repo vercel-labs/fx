@@ -7880,17 +7880,19 @@ test "a catalog load that ends between the ACP loop's send and its wait still wa
     try fixture.request(new_session_line_2);
     try fixture.expectResultReply(2);
     fixture.awaitReadEnded();
-    // The loop's wait read the read's wake, and its take starts the load
-    // the catalog holds.
-    catalog_update.drainWakeForTest(&fixture.state);
+    // `takeEndedStartupRead` joins the startup read worker so its wake byte
+    // has already landed before we drain the pipe while the catalog is held.
     takeEndedStartupRead(&fixture.state);
+    catalog_update.drainWakeForTest(&fixture.state);
     try std.testing.expect(fixture.state.capability_resolver.loadRunning());
     catalog_update.sendLanded(&fixture.state, std.testing.allocator);
 
     // The load ends now, before the loop decides how to wait: its wake byte
     // shows it ended.
-    catalog.released.set(io);
     var wake = [_]std.posix.pollfd{.{ .fd = fixture.state.catalog_wake.fds[0], .events = std.posix.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 0), try std.posix.poll(&wake, 0));
+    catalog.released.set(io);
+    wake[0].revents = 0;
     try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&wake, @intCast(HeldKeychainFixture.oauth_session.FakeOAuthKeychain.hold_limit_ms)));
     try std.testing.expect(fixture.state.capability_resolver.loadEnded());
     // Its byte is gone, as when the loop's last wait read it.
@@ -8062,9 +8064,9 @@ test "a catalog update that waits for working subagents goes out when they go qu
         try fixture.request(new_session_line_2);
         try fixture.expectResultReply(2);
         fixture.awaitReadEnded();
-        catalog_update.drainWakeForTest(&fixture.state);
         // The loop takes the read, which starts the load the catalog holds.
         takeEndedStartupRead(&fixture.state);
+        catalog_update.drainWakeForTest(&fixture.state);
 
         // A subagent works, as after its parent's prompt ended.
         var held: subagent_test_host.HeldWorksForTest = undefined;
@@ -8136,9 +8138,9 @@ test "a catalog update that waits for working subagents goes out when they go qu
         try fixture.request(new_session_line_2);
         try fixture.expectResultReply(2);
         fixture.awaitReadEnded();
-        catalog_update.drainWakeForTest(&fixture.state);
         // The loop takes the read, which starts the load the catalog holds.
         takeEndedStartupRead(&fixture.state);
+        catalog_update.drainWakeForTest(&fixture.state);
 
         // A subagent works, so the prompt sent now skips the catalog wait.
         var held: subagent_test_host.HeldWorksForTest = undefined;
@@ -8222,9 +8224,9 @@ test "a session/load while subagents work keeps the catalog update for a load th
     const session_id = try fixture.sessionIdOf(2);
     defer alloc.free(session_id);
     fixture.awaitReadEnded();
-    catalog_update.drainWakeForTest(&fixture.state);
     // The loop takes the read, which starts the load the catalog holds.
     takeEndedStartupRead(&fixture.state);
+    catalog_update.drainWakeForTest(&fixture.state);
 
     var held: subagent_test_host.HeldWorksForTest = undefined;
     try held.init(false);

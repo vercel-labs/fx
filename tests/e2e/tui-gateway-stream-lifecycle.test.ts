@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHeldSseStream, sseData } from "./fixtures/tool-stream-parity";
 import { processAlive as isProcessAlive } from "./process-alive";
+import { parseToolResultJson } from "./tool-result-json";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -106,7 +107,7 @@ for (const variant of ["joined", "stopped", "late"] as const) test.skipIf(!tmuxA
     const last = request.prompt.at(-1);
     if (last?.role !== "tool") return null;
     const part = (Array.isArray(last.content) ? last.content : []).find((p: any) => p.type === "tool-result");
-    return part ? { id: part.toolCallId as string, output: JSON.parse(part.output.value) } : null;
+    return part ? { id: part.toolCallId as string, output: parseToolResultJson(part.output) } : null;
   };
   const host = startDynamicFakeGateway(raw => {
     try {
@@ -294,7 +295,7 @@ test.skipIf(!tmuxAvailable())("a parent's stop of a subagent turn stops the comm
     const last = request.prompt.at(-1);
     if (last?.role !== "tool") return null;
     const part = (Array.isArray(last.content) ? last.content : []).find((p: any) => p.type === "tool-result");
-    return part ? { id: part.toolCallId as string, output: JSON.parse(part.output.value) } : null;
+    return part ? { id: part.toolCallId as string, output: parseToolResultJson(part.output) } : null;
   };
   const host = startDynamicFakeGateway(raw => {
     try {
@@ -386,7 +387,7 @@ test.skipIf(!tmuxAvailable())("closing a subagent while its steered tty command 
     const last = request.prompt.at(-1);
     if (last?.role !== "tool") return null;
     const part = (Array.isArray(last.content) ? last.content : []).find((p: any) => p.type === "tool-result");
-    return part ? { id: part.toolCallId as string, output: JSON.parse(part.output.value) } : null;
+    return part ? { id: part.toolCallId as string, output: parseToolResultJson(part.output) } : null;
   };
   const host = startDynamicFakeGateway(raw => {
     try {
@@ -2163,11 +2164,13 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     await session!.waitForStableComposer(TIMEOUT);
     expect(queuedGateway.requests).toHaveLength(2);
     expect(JSON.parse(queuedGateway.requests[0]!.body).reasoning).toBeUndefined();
-    expect(JSON.parse(queuedGateway.requests[1]!.body).reasoning).toBe("low");
+    expect(JSON.parse(queuedGateway.requests[1]!.body).reasoning).toBeUndefined();
     expect(existsSync(join(root!, "workspace", sentinel))).toBe(false);
     const scrollback = await session!.captureFullScrollback();
     // The notice wraps at the pane's width.
-    expect(scrollback.replace(/\s+/g, " ")).toContain("Asking the model to do it in smaller steps, at low effort.");
+    const normalizedScrollback = scrollback.replace(/\s+/g, " ");
+    expect(normalizedScrollback).toContain("Asking the model to do it in smaller steps.");
+    expect(normalizedScrollback).not.toContain("low effort");
     expect(scrollback).not.toContain("did not run them");
     expect(scrollback).not.toContain("The response hit the provider's length limit and may be incomplete.");
     expect(scrollback).not.toContain("UnknownToolLifecycleIdentity");
@@ -2175,7 +2178,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     await session!.sendText("Confirm a later prompt is still usable.");
     await session!.waitForReplyAndTurnEnd("LATER_PROMPT_OK", TIMEOUT);
     await session!.waitForStableComposer(TIMEOUT);
-    // The later prompt goes back to the selected effort.
+    // The later prompt keeps the selected effort.
     expect(queuedGateway.requests).toHaveLength(3);
     expect(JSON.parse(queuedGateway.requests[2]!.body).reasoning).toBeUndefined();
     await session!.sendText("/quit");
@@ -10885,7 +10888,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
             request: { action: "run", command: "cat source.txt", profile: "clean", yield_time_ms: 30000 },
           });
         }
-        const handle = (JSON.parse(source) as { full_output_handle: string | null }).full_output_handle;
+        const handle = parseToolResultJson<{ full_output_handle: string | null }>(source).full_output_handle;
         if (!handle) return new Response("missing saved output handle", { status: 500 });
         return fakeGatewaySse([
           {

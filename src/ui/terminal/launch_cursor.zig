@@ -118,6 +118,10 @@ pub const LaunchCursor = struct {
     candidate_deadline_ms: i64 = 0,
     /// Whether `launch_cursor_unknown` was already traced for `miss`.
     miss_traced: bool = false,
+    /// Deadline for an unanswered launch CPR query (even after an out-of-order
+    /// DA1 fence cleared `waiting()`) so active paste strips at most that 1 late
+    /// launch CPR within the launch deadline (`RULES.md` R1.8, R3.8).
+    late_cpr_deadline_ms: i64 = 0,
 
     /// Clears the previous query outcome so the same `LaunchCursor` can ask
     /// again (such as after a job-control resume), keeping any unread held
@@ -138,6 +142,7 @@ pub const LaunchCursor = struct {
         self.asked = false;
         self.position = null;
         self.miss = null;
+        self.late_cpr_deadline_ms = 0;
         self.held_len = remaining;
         self.held_taken = 0;
         self.delivery_ends = next_delivery_ends;
@@ -150,14 +155,32 @@ pub const LaunchCursor = struct {
     /// `cursor_reply_deadline_ms` later.
     pub fn noteAsked(self: *LaunchCursor, now_ms: i64) void {
         // A parser that has not begun can always begin.
-        self.probe.begin(.ansi_tagged, std.math.add(i64, now_ms, cursor_reply_deadline_ms) catch std.math.maxInt(i64)) catch unreachable;
+        const deadline_ms = std.math.add(i64, now_ms, cursor_reply_deadline_ms) catch std.math.maxInt(i64);
+        self.probe.begin(.ansi_tagged, deadline_ms) catch unreachable;
         self.asked = true;
+        self.late_cpr_deadline_ms = deadline_ms;
     }
 
     /// The host has no rows of its own above fx, such as a JavaScript host's
     /// fresh terminal, so fx starts at the top without asking.
     pub fn noteFreshSurface(self: *LaunchCursor) void {
         self.position = .{ .row = 1, .col = 1 };
+        self.late_cpr_deadline_ms = 0;
+    }
+
+    /// Whether the single launch CPR query is still unanswered and within its
+    /// launch response deadline (`RULES.md` R1.8, R3.8).
+    pub fn hasOutstandingLateCpr(self: *const LaunchCursor, now_ms: i64) bool {
+        return self.asked and
+            self.position == null and
+            self.late_cpr_deadline_ms != 0 and
+            now_ms < self.late_cpr_deadline_ms;
+    }
+
+    /// Records that a late out-of-order launch CPR pair arriving mid-paste was
+    /// consumed so subsequent pasted CPR bytes remain untouched.
+    pub fn noteLateCprConsumed(self: *LaunchCursor) void {
+        self.late_cpr_deadline_ms = 0;
     }
 
     /// Whether fx still waits for the answer.
@@ -186,6 +209,7 @@ pub const LaunchCursor = struct {
             .forward => |bytes| self.hold(bytes.slice()),
             .position => |position| {
                 self.position = position;
+                self.late_cpr_deadline_ms = 0;
                 self.moveDeliveryEndsOffAnswer();
             },
             // Only a parser that gave up reports a late answer, and fx stops
@@ -310,6 +334,7 @@ pub const LaunchCursor = struct {
             },
             .position => |position| {
                 self.position = position;
+                self.late_cpr_deadline_ms = 0;
                 self.candidate_deadline_ms = 0;
                 return .{ .position = position };
             },

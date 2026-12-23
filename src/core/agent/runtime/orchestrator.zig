@@ -294,14 +294,13 @@ fn outputLimitNote(arena: Allocator, limit: ?u32, ran: usize, cut: usize, cut_to
 }
 
 /// What fx shows when it goes on after a cut reply: the raised limit the
-/// next requests allow, if any, and whether the next step reasons at low
-/// effort.
-fn outputLimitNotice(arena: Allocator, limit: ?u32, ran: usize, raised: ?u32, low_effort: bool) ![]const u8 {
+/// next requests allow, if any.
+fn outputLimitNotice(arena: Allocator, limit: ?u32, ran: usize, raised: ?u32) ![]const u8 {
     const reached = try outputLimitName(arena, limit);
     const raise_text = if (raised) |tokens| try arena.print(" The next requests allow {d} output tokens.", .{tokens}) else "";
     if (ran == 0) return try arena.print(
-        "The reply reached {s} before its tool call was complete. Asking the model to do it in smaller steps{s}.{s}",
-        .{ reached, if (low_effort) ", at low effort" else "", raise_text },
+        "The reply reached {s} before its tool call was complete. Asking the model to do it in smaller steps.{s}",
+        .{ reached, raise_text },
     );
     return try arena.print(
         "The reply reached {s} and was cut off. fx ran its {d} complete tool {s} and asked the model to continue in smaller steps.{s}",
@@ -390,7 +389,7 @@ const ContinuedAnswer = struct {
 
 /// What fx shows after a reply cut off before any tool call, as it asks the
 /// model to go on.
-fn outputLimitTextNotice(arena: Allocator, limit: ?u32, text: bool, raised: ?u32, low_effort: bool) ![]const u8 {
+fn outputLimitTextNotice(arena: Allocator, limit: ?u32, text: bool, raised: ?u32) ![]const u8 {
     const reached = try outputLimitName(arena, limit);
     const raise_text = if (raised) |tokens| try arena.print(" The next requests allow {d} output tokens.", .{tokens}) else "";
     if (text) return try arena.print(
@@ -398,8 +397,8 @@ fn outputLimitTextNotice(arena: Allocator, limit: ?u32, text: bool, raised: ?u32
         .{ reached, raise_text },
     );
     return try arena.print(
-        "The reply reached {s} before any text or tool call. Asking the model to take a smaller step{s}.{s}",
-        .{ reached, if (low_effort) ", at low effort" else "", raise_text },
+        "The reply reached {s} before any text or tool call. Asking the model to take a smaller step.{s}",
+        .{ reached, raise_text },
     );
 }
 
@@ -421,15 +420,15 @@ test "output limit notes say what ran, what was cut, and how to go on" {
     );
     try std.testing.expectEqualStrings(
         "The reply reached the output limit of 32768 tokens and was cut off. fx ran its 6 complete tool calls and asked the model to continue in smaller steps. The next requests allow 65536 output tokens.",
-        try outputLimitNotice(arena, 32_768, 6, 65_536, false),
+        try outputLimitNotice(arena, 32_768, 6, 65_536),
     );
     try std.testing.expectEqualStrings(
         "The reply reached its output limit before its tool call was complete. Asking the model to do it in smaller steps.",
-        try outputLimitNotice(arena, null, 0, null, false),
+        try outputLimitNotice(arena, null, 0, null),
     );
     try std.testing.expectEqualStrings(
-        "The reply reached the output limit of 8000 tokens before its tool call was complete. Asking the model to do it in smaller steps, at low effort.",
-        try outputLimitNotice(arena, 8_000, 0, null, true),
+        "The reply reached the output limit of 8000 tokens before its tool call was complete. Asking the model to do it in smaller steps.",
+        try outputLimitNotice(arena, 8_000, 0, null),
     );
     try std.testing.expectEqualStrings(
         "The reply reached the output limit of 65536 tokens 3 times in a row before its tool calls were complete, so fx did not run them. Continue with a follow-up prompt if needed.",
@@ -449,11 +448,11 @@ test "output limit notes say what ran, what was cut, and how to go on" {
     );
     try std.testing.expectEqualStrings(
         "The reply reached the output limit of 32768 tokens and was cut off. Asking the model to continue from where it stopped. The next requests allow 65536 output tokens.",
-        try outputLimitTextNotice(arena, 32_768, true, 65_536, false),
+        try outputLimitTextNotice(arena, 32_768, true, 65_536),
     );
     try std.testing.expectEqualStrings(
-        "The reply reached its output limit before any text or tool call. Asking the model to take a smaller step, at low effort.",
-        try outputLimitTextNotice(arena, null, false, null, true),
+        "The reply reached its output limit before any text or tool call. Asking the model to take a smaller step.",
+        try outputLimitTextNotice(arena, null, false, null),
     );
 }
 
@@ -6544,6 +6543,26 @@ fn streamReplaySafe(
     return stream_ctx.interruption_source_or("").len == 0 and !stream_ctx.saw_tool_start;
 }
 
+/// The request carries the compaction block `writer` wrote: only a
+/// checkpoint's block has a text fallback, and it keeps its replay only for
+/// the model that wrote it (`types.projectProviderReplay`).
+fn sendsCompactionBlock(messages: []const ChatMessage, writer: model_provider.ProviderSelection) bool {
+    for (messages) |message| {
+        const replay = message.provider_replay orelse continue;
+        if (message.replay_fallback != null and replay.matches(writer)) return true;
+    }
+    return false;
+}
+
+test "only a request that carries its own model's compaction block sends one" {
+    const writer: model_provider.ProviderSelection = .{ .provider = .gateway, .model = "anthropic/claude-fable-5.2" };
+    const block = ChatMessage{ .role = .assistant, .content = "summary", .provider_replay = .{ .source = writer, .parts_json = "[]" }, .replay_fallback = "fx's text", .context_origin = .handoff };
+    const signed_reply = ChatMessage{ .role = .assistant, .content = "reply", .provider_replay = .{ .source = writer, .parts_json = "[]" } };
+    try std.testing.expect(sendsCompactionBlock(&.{ block, signed_reply }, writer));
+    try std.testing.expect(!sendsCompactionBlock(&.{signed_reply}, writer));
+    try std.testing.expect(!sendsCompactionBlock(&.{block}, .{ .provider = .gateway, .model = "openai/gpt-6.1-sol" }));
+}
+
 /// Whether the current attempt has shown no output. A provider refuses a
 /// request for its size or its context before any output, so a reply an
 /// earlier attempt streamed, such as one restarted or restored when a turn
@@ -8225,8 +8244,8 @@ fn sentHistory(job: QueuedPrompt) []const HistoryTurn {
 /// The options of the compaction request made from a step's own `options`.
 /// On a model that takes effort changes as messages, it names the session's
 /// first effort, the one a provider block saves as `reasoning_anchor`, even
-/// when the step names another: a lower-effort resend after a cut reply,
-/// or a resend without the updates a fallback refused (D106).
+/// when the step names another: a resend without the updates a fallback refused
+/// (D106).
 /// After such a refusal it sends no updates, as the compaction's own resend
 /// does (`text_completion.zig` compactWithProvider).
 fn compactionRequestOptions(
@@ -12601,12 +12620,12 @@ fn compactWithProgress(
 }
 
 /// What the person reads when the provider writes no compaction block for
-/// this compaction: fx's own summary of every turn follows, which takes
-/// longer than the block. Null for a compaction with no request to hand the
-/// provider: only a typed `/compact` has none, and it asked the person first
+/// this compaction: fx's own summary follows, which takes longer than the
+/// block. Null for a compaction with no request to hand the provider: only a
+/// typed `/compact` has none, and it asked the person first
 /// (`compaction_note.local_compaction_question`).
 fn ownSummaryNotice(reason: compactor.OwnSummaryReason) ?[]const u8 {
-    const after = "so fx is writing its own summary of every turn. This can take a few minutes.";
+    const after = "so fx is writing its own summary. This can take a few minutes.";
     const too_long = "The conversation is too long for the provider to compact, " ++ after;
     return switch (reason) {
         .block_failed => |failure| switch (failure) {
@@ -13488,6 +13507,9 @@ fn processQueuedPromptLoop(
     // cleared it since: a later count of the turn is checked against it
     // (`Agent.calibrateFromTurnRequest`).
     var calibrated_in_turn = false;
+    // The provider refused a request for the compaction block its model
+    // wrote, so the next compaction drops it (`compactor.Request.drop_block`).
+    var drop_block = false;
     // What this turn's automatic compactions achieved, which holds or stops
     // the next one after compactions that made no progress
     // (`tests/tla/compaction/CompactionHold.tla`).
@@ -13632,11 +13654,6 @@ fn processQueuedPromptLoop(
     var empty_reply_nudged = false;
     // The limit the turn's one retry of an empty, cut-short reply set. Later
     // steps keep it until the catalog names a limit of its own.
-    // The effort of the next step when it resends a reply that hit its output
-    // limit with nothing usable; null when the next step is not a resend. A
-    // resend's own reply is never resent, so one such reply costs at most one
-    // more request.
-    var length_resend_effort: ?types.ReasoningEffort = null;
     // Replies in a row cut off at the output limit. A step that ends without
     // a cut starts the count again
     // (`tests/tla/agent_runtime/OutputLimit.tla` EveryCutGetsNote).
@@ -13765,9 +13782,6 @@ fn processQueuedPromptLoop(
             pending_context_notes.clearRetainingCapacity();
         }
         current_step_index = step + 1;
-        var resend_effort = length_resend_effort;
-        length_resend_effort = null;
-        var step_effort = resend_effort orelse job.agent_settings.effort;
         if (deps.observer) |observer| if (!joined_by_steering) observer.beginStep(current_step_index);
         var step_scope: StepExitScope = .{
             .deps = deps,
@@ -13983,6 +13997,8 @@ fn processQueuedPromptLoop(
         // screen; its resends do not repeat it.
         var auth_reason_shown = false;
         var assistant_prefill_recovery_used = false;
+        // This step dropped a compaction block its provider refused.
+        var refused_block_dropped = false;
         // Malformed tool calls this step has answered with feedback.
         var malformed_tool_call_feedbacks: usize = 0;
         var skip_next_preflight_refresh = false;
@@ -14124,11 +14140,8 @@ fn processQueuedPromptLoop(
                 // The effort and speed picked with the model apply from this
                 // request on, as the line that announced the pick says, and
                 // every later save of the turn names that speed as the
-                // person's. A lower effort that a cut reply of the old model
-                // asked for was that model's, so it goes with it.
+                // person's.
                 settings.applyTo(&job.agent_settings);
-                resend_effort = null;
-                step_effort = job.agent_settings.effort;
                 route_fast_mode = model_capabilities.requestsFastMode(job.agent_settings.fast_mode, job.agent_settings.ultrafast_mode);
                 selected_fast_mode = route_fast_mode;
                 // The picked model's levels and Fast support decide this
@@ -14457,8 +14470,8 @@ fn processQueuedPromptLoop(
                 debug_trace.eventf("history", "assistant_tail_continued", step_ctx, "messages={d}", .{noted_messages.len});
             }
             last_gateway_message_count = gateway_instructions.items.len + request_messages.len;
-            var provider_opts = config.requestProviderOptions(try model_capabilities.resolveUltrafastProviderOptions(request_capabilities, job.provider, gateway_model, step_effort, attempt_fast_mode, job.agent_settings.ultrafast_mode), job.agent_settings.gatewayRouting(job.provider));
-            runtime_telemetry.traceGatewayProviderOptions(step_ctx, gateway_model, attempt_fast_mode, step_effort, provider_opts);
+            var provider_opts = config.requestProviderOptions(try model_capabilities.resolveUltrafastProviderOptions(request_capabilities, job.provider, gateway_model, job.agent_settings.effort, attempt_fast_mode, job.agent_settings.ultrafast_mode), job.agent_settings.gatewayRouting(job.provider));
+            runtime_telemetry.traceGatewayProviderOptions(step_ctx, gateway_model, attempt_fast_mode, job.agent_settings.effort, provider_opts);
             // An effort the model does not list runs at the level it fits to
             // (`model_capabilities.effectiveEffort`), or names none when
             // nothing fits, and no turn prints a notice about it
@@ -14497,13 +14510,11 @@ fn processQueuedPromptLoop(
             // The anchor and the saved updates go only to a model that takes
             // effort changes as messages: a subagent's request can go on on
             // another model after a wait (`applyContinuedSelection`), and that
-            // model gets its own effort (D106). A resend after a reply cut
-            // while it reasoned names its lower effort itself, so that effort
-            // applies; the next step names the anchor again. So does a
-            // request the recovery module sends again without its updates
-            // after a provider refused them.
+            // model gets its own effort (D106). A request the recovery module
+            // sends again without its updates after a provider refused them
+            // names the turn's effort itself.
             const takes_effort_updates = deps.agent_stream_provider.effortUpdates(gateway_model);
-            if (effort_anchor) |anchor| if (resend_effort == null and takes_effort_updates and !request_recovery.send.no_effort_updates) {
+            if (effort_anchor) |anchor| if (takes_effort_updates and !request_recovery.send.no_effort_updates) {
                 provider_opts = model_capabilities.withEffortUpdates(request_capabilities, provider_opts, anchor);
             };
             var sent_effort_labels_buffer: [256]u8 = undefined;
@@ -14633,13 +14644,13 @@ fn processQueuedPromptLoop(
                 }
                 const usable_tokens = size.usable_tokens;
                 const compact_at_tokens = size.compact_at_tokens;
-                const next_compaction = compaction_headway.next(size, measured_request_cost.estimated_input_tokens, overflow_pending or refold_kept != null);
+                const next_compaction = compaction_headway.next(size, measured_request_cost.estimated_input_tokens, overflow_pending or refold_kept != null or drop_block);
                 if (has_new_compactable_context) switch (next_compaction) {
                     .send => {},
                     .hold => compactor.traceLog(false, "automatic compaction held: the last one made no progress estimated_tokens={d} hold_until_tokens={any} no_progress={d}", .{ measured_request_cost.estimated_input_tokens, compaction_headway.hold_until_tokens, compaction_headway.no_progress }),
                     .compact => if (compaction_headway.hold_until_tokens) |until| {
-                        if (overflow_pending or refold_kept != null)
-                            compactor.traceLog(false, "compaction runs while automatic compaction is held overflow={} refold={} estimated_tokens={d} hold_until_tokens={d}", .{ overflow_pending, refold_kept != null, measured_request_cost.estimated_input_tokens, until })
+                        if (overflow_pending or refold_kept != null or drop_block)
+                            compactor.traceLog(false, "compaction runs while automatic compaction is held overflow={} refold={} drop_block={} estimated_tokens={d} hold_until_tokens={d}", .{ overflow_pending, refold_kept != null, drop_block, measured_request_cost.estimated_input_tokens, until })
                         else
                             compactor.traceLog(false, "automatic compaction hold released estimated_tokens={d} hold_until_tokens={d}", .{ measured_request_cost.estimated_input_tokens, until });
                     },
@@ -14791,6 +14802,7 @@ fn processQueuedPromptLoop(
                             // The effort this compaction's request named.
                             .reasoning_anchor = if (!takes_effort_updates) null else if (effort_anchor) |*anchor| anchor.label() else null,
                             .fold_every_turn = refold_kept != null,
+                            .drop_block = drop_block,
                         },
                     });
                     // The turn's duration leaves out the compaction, as its
@@ -14826,6 +14838,7 @@ fn processQueuedPromptLoop(
                         return err;
                     };
                     refold_kept = null;
+                    drop_block = false;
                     if (compacted) |outcome| {
                         user_hooks.postCompact(arena, "auto", outcome.cut.turns, outcome.model_text.len);
                         const raw_history_turns = history_range.rawHistoryTurnCount(compaction_history);
@@ -14834,6 +14847,13 @@ fn processQueuedPromptLoop(
                             .steering = outcome.cut.steering,
                         } else .{};
                         compacted_suffix_len += try runtime_execution_memory.retainedMessageOffset(within_turn_suffix.items[compacted_suffix_len..], active_cut);
+                        // The steps of this turn that fx's own summary kept go
+                        // without their reasoning, as its kept turns do
+                        // (`compactor.withoutReasoning`); the turn's history
+                        // is built from these messages when it ends.
+                        if (outcome.checkpoint.kept_without_reasoning) {
+                            for (within_turn_suffix.items[compacted_suffix_len..]) |*message| message.provider_replay = null;
+                        }
                         explicit_note_index = try keepExplicitSkillNote(arena, &within_turn_suffix, skills.explicit, explicit_note_index, compacted_suffix_len);
                         const next_history = try arena.alloc(HistoryTurn, outcome.retained_history.len + 1);
                         next_history[0] = .{ .compacted_summary = outcome.checkpoint };
@@ -15792,7 +15812,7 @@ fn processQueuedPromptLoop(
                         sent_effort_updates,
                         sent_effort_labels.buffered(),
                         gateway_model,
-                        step_effort.label(),
+                        job.agent_settings.effort.label(),
                     });
                     stream_result.deinit(arena);
                     stream_result_set = false;
@@ -15802,6 +15822,30 @@ fn processQueuedPromptLoop(
                     continue;
                 };
                 debug_trace.logf("recovery", "effort update refusal kept count={d} reason=the recovery module sends no request without them", .{sent_effort_updates});
+            };
+
+            // A provider can refuse the compaction block its model wrote, such
+            // as an AI Gateway fallback without on-demand compaction, and the
+            // session would send that block again on every request. Once per
+            // step, any refusal of a request that carries it drops it: the
+            // checkpoint goes on as fx's exact text, which it keeps beside the
+            // block, and the turns after it stay without their reasoning,
+            // asking no model (`compactor.Request.drop_block`). The compaction
+            // saves it like any other and the request goes again; a second
+            // refusal ends the step as before.
+            if (response_failure) |failure| if (failure.kind == .invalid_request and !refused_block_dropped and
+                !config.cancel_flag.load(.seq_cst) and attemptReplaySafe(&stream_ctx) and
+                sendsCompactionBlock(request_data.messages, .{ .provider = job.provider, .model = gateway_model }))
+            {
+                compactor.traceLog(true, "provider refused its compaction block model={s}; fx drops it for its own text", .{gateway_model});
+                refused_block_dropped = true;
+                drop_block = true;
+                stream_result.deinit(arena);
+                stream_result_set = false;
+                // A refused request reached no model.
+                recovery_strategy = resend_strategy.select(.definitely_unsent, .none);
+                reset_stream_for_next_attempt = true;
+                continue;
             };
 
             // fx refreshed the login after a 401, or took the one another fx
@@ -16958,14 +17002,6 @@ fn processQueuedPromptLoop(
                 }
             }
             const ran = if (action == .run_complete_calls) calls.complete.len else 0;
-            // A reply with nothing to run or show may have spent its limit
-            // reasoning, so the step after its note reasons less when the
-            // model offers it.
-            const lowered_effort = if ((action == .ask_smaller_steps or action == .act_now) and resend_effort == null)
-                model_capabilities.lengthResendEffort(request_capabilities, step_effort)
-            else
-                null;
-            if (lowered_effort) |effort| length_resend_effort = effort;
             const again = output_limit_cuts > 1;
             const note = if (tool_cut)
                 try outputLimitNote(arena, sent_output_limit, ran, calls.cut, calls.cut_tool, again)
@@ -16979,7 +17015,7 @@ fn processQueuedPromptLoop(
                 output_limit_cuts,
                 sent_output_limit,
                 raised,
-                if (lowered_effort) |effort| effort.label() else step_effort.label(),
+                job.agent_settings.effort.label(),
             });
             diagnostics.recordOutputLimitStop(.{
                 .model = job.model,
@@ -17003,9 +17039,9 @@ fn processQueuedPromptLoop(
                 },
             });
             const notice = if (tool_cut)
-                try outputLimitNotice(arena, sent_output_limit, ran, raised, lowered_effort != null)
+                try outputLimitNotice(arena, sent_output_limit, ran, raised)
             else
-                try outputLimitTextNotice(arena, sent_output_limit, action == .continue_text, raised, lowered_effort != null);
+                try outputLimitTextNotice(arena, sent_output_limit, action == .continue_text, raised);
             // The notice starts a line of its own when the stream's last shown
             // byte left a line open: cut text, text before a call the provider
             // dropped, text after a cut call's start, or text before a start
