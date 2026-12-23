@@ -5627,11 +5627,6 @@ pub fn Runtime(comptime App: type) type {
                 app.shell.render_requests.request(.footer);
                 return;
             }
-            if (interrupt_rt.cancelScheduledCompaction(app, agent)) {
-                if (comptime @hasDecl(App, "playCancelSound")) app.playCancelSound();
-                _ = disarmEscapeClear(app);
-                return;
-            }
             if (interrupt_rt.dismissCompactionFeedback(app, agent)) {
                 _ = disarmEscapeClear(app);
                 return;
@@ -24940,6 +24935,39 @@ test "route recovery question cancel stays local" {
     try std.testing.expect(!app.agent().question_prompt.isActive());
     try std.testing.expect(!app.agent().stream.active);
     try std.testing.expectEqual(@as(usize, 0), countOccurrences(app.transcript.items, "Route failed. What should fx do?"));
+}
+
+test "a /compact question answered or dismissed cancels no turn and writes no question block" {
+    // The compaction's own line ("Compaction cancelled." or "Context
+    // compacted") says how it ended; the question has no turn to stop.
+    const alloc = std.testing.allocator;
+    const opts = [_]types.QuestionOption{
+        .{ .label = "Yes", .description = null },
+        .{ .label = "No", .description = null },
+    };
+    const entries = [_]types.QuestionBatchEntry{
+        .{ .question = "This compaction will happen locally. Continue?", .options = &opts },
+    };
+    for ([_]bool{ false, true }) |dismiss| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.agent().worker.question_source = .compaction;
+        try app.agent().question_prompt.syncFrom(alloc, &entries);
+        if (dismiss) {
+            try input_question_runtime.QuestionRuntime(RoutingFakeApp).cancelQuestionPrompt(&app, (&app).agent());
+            try std.testing.expect(app.agent().worker.question_cancelled);
+            try std.testing.expect(!app.agent().worker.cancel_requested);
+        } else {
+            try std.testing.expectEqual(
+                question_prompt.QuestionInputEvent.all_decided,
+                try app.agent().question_prompt.apply(alloc, .submit),
+            );
+            try Runtime(RoutingFakeApp).submitQuestionBatch(&app, (&app).agent());
+            try std.testing.expectEqual(@as(usize, 1), app.agent().worker.submitted_question_count);
+        }
+        try std.testing.expect(!app.agent().question_prompt.isActive());
+        try std.testing.expectEqual(@as(usize, 0), countOccurrences(app.transcript.items, "Continue?"));
+    }
 }
 
 test "app_input_runtime submits multi-question answers in entry order" {

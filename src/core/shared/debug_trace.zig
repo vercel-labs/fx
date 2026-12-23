@@ -9,8 +9,12 @@ const Allocator = std.mem.Allocator;
 /// environment holds no `FX_TRACE*`, and the log's formatting is not built.
 const trace_compiled_in = build_options.trace_log;
 
-/// Whether this build targets the headless libfx ACP kernel (no `/trace` UI).
-pub const is_libfx_kernel = build_options.libfx_kernel;
+/// Whether this artifact includes `/trace` (`core/app/trace_report.zig`) and
+/// should keep in-memory diagnostic rings. Headless `libfx_kernel` artifacts
+/// (`fx-core.wasm`, `libfx-napi`) never import `core/app/`, so gating collection
+/// out here drops ~640 KiB of write-only `.bss` ring buffers from `fx-core.wasm`
+/// (`RULES.md` R1.8, R6.2).
+pub const local_diagnostics_enabled = !build_options.libfx_kernel;
 
 const State = struct {
     configured: bool = false,

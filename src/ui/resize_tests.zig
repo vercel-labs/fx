@@ -140,6 +140,15 @@ pub const Harness = struct {
         self.read_offset += n;
     }
 
+    /// Returns all raw wire bytes written to the test terminal so far. Caller frees.
+    pub fn readAllWritten(self: *Harness) ![]u8 {
+        const total = try self.file.length(io_mod.getIo());
+        const buf = try self.alloc.alloc(u8, @intCast(total));
+        errdefer self.alloc.free(buf);
+        const n = try self.file.readPositionalAll(io_mod.getIo(), buf, 0);
+        return self.alloc.realloc(buf, n);
+    }
+
     pub fn driveResize(self: *Harness, cols: u16, rows: u16, footer_rows: u16, settled: bool) !void {
         const new_layout = layoutFor(cols, rows, footer_rows);
         try self.vt.resize(cols, rows);
@@ -3292,7 +3301,7 @@ fn nonBlankRunLength(h: *Harness, first: u16) !u16 {
     return count;
 }
 
-test "an open table draws its rows as the committed table does" {
+test "an open table stays held until closed then commits once at final width" {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 80, 30, 4);
     defer h.deinit();
@@ -3302,31 +3311,23 @@ test "an open table draws its rows as the committed table does" {
     defer open.deinit();
     try open.push("| name | value |\n| --- | --- |\n| a | 1 |\n| b | 2 |\n| c | 3");
 
+    // While open, no table rows or raw pipes appear on screen (UI-3.6).
+    try std.testing.expect(!try gridHasText(&h, "name"));
+    try std.testing.expect(!try gridHasText(&h, "| --- |"));
+
+    try open.push("\n\nDone.\n");
     const first = try findRowContaining(&h, "name");
     const count = try nonBlankRunLength(&h, first);
     try std.testing.expect(count >= 4);
-    var open_text: std.ArrayList(u8) = .empty;
-    defer open_text.deinit(alloc);
-    try appendRows(&h, first, count, &open_text);
-    try std.testing.expect(std.mem.find(u8, open_text.items, "| --- |") == null);
-    try std.testing.expect(std.mem.find(u8, open_text.items, "| a |") == null);
-    var open_styled: std.ArrayList(u8) = .empty;
-    defer open_styled.deinit(alloc);
-    try appendStyledRows(&h, first, count, &open_styled);
-
-    try open.push("\n\nDone.\n");
-    try std.testing.expectEqual(first, try findRowContaining(&h, "name"));
     var committed_text: std.ArrayList(u8) = .empty;
     defer committed_text.deinit(alloc);
     try appendRows(&h, first, count, &committed_text);
-    try std.testing.expectEqualStrings(committed_text.items, open_text.items);
-    var committed_styled: std.ArrayList(u8) = .empty;
-    defer committed_styled.deinit(alloc);
-    try appendStyledRows(&h, first, count, &committed_styled);
-    try std.testing.expectEqualStrings(committed_styled.items, open_styled.items);
+    try std.testing.expect(std.mem.find(u8, committed_text.items, "| --- |") == null);
+    try std.testing.expect(std.mem.find(u8, committed_text.items, "value") != null);
+    _ = try findRowContaining(&h, "Done.");
 }
 
-test "a table header with no delimiter yet draws as a header, never as raw pipes" {
+test "a table header with no delimiter yet stays held and never draws raw pipes" {
     var h = try Harness.init(std.testing.allocator, 80, 30, 4);
     defer h.deinit();
     try h.shell.initViewport(&h.metrics, 1);
@@ -3335,15 +3336,11 @@ test "a table header with no delimiter yet draws as a header, never as raw pipes
     defer open.deinit();
     try open.push("| name | value |");
 
-    const row = try findRowContaining(&h, "name");
-    var buf: std.ArrayList(u8) = .empty;
-    defer buf.deinit(h.alloc);
-    try h.vt.rowTextTrimmed(row, &buf);
-    try std.testing.expect(std.mem.find(u8, buf.items, "|") == null);
-    try std.testing.expect(std.mem.find(u8, buf.items, "value") != null);
+    try std.testing.expect(!try gridHasText(&h, "| name"));
+    try std.testing.expect(!try gridHasText(&h, "value"));
 }
 
-test "an open code fence draws its lines as the committed block does" {
+test "an open code fence stays held until closed then commits once at final width" {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 80, 30, 4);
     defer h.deinit();
@@ -3353,30 +3350,23 @@ test "an open code fence draws its lines as the committed block does" {
     defer open.deinit();
     try open.push("```zig\nconst a = 1;\nconst b = 2;\nconst c = 3");
 
-    const open_top = (try findRowContaining(&h, "const a")) - 1;
-    const open_bottom = try findRowContaining(&h, "const c");
-    var open_text: std.ArrayList(u8) = .empty;
-    defer open_text.deinit(alloc);
-    try appendRows(&h, open_top, open_bottom - open_top + 1, &open_text);
-    try std.testing.expect(std.mem.find(u8, open_text.items, "const c = 3") != null);
-    try std.testing.expect(std.mem.find(u8, open_text.items, "```") == null);
-    var open_styled: std.ArrayList(u8) = .empty;
-    defer open_styled.deinit(alloc);
-    try appendStyledRows(&h, open_top, open_bottom - open_top + 1, &open_styled);
-    try std.testing.expect(std.mem.find(u8, open_styled.items, "\x1b[") != null);
+    // While open, no code rows, border rules, or fences appear on screen (UI-3.6).
+    try std.testing.expect(!try gridHasText(&h, "const a"));
+    try std.testing.expect(!try gridHasText(&h, "```"));
 
     try open.push("\n```\n\nDone.\n");
     const committed_top = (try findRowContaining(&h, "const a")) - 1;
-    try std.testing.expectEqual(open_top, committed_top);
     const committed_bottom = try findRowContaining(&h, "const c");
     var committed_text: std.ArrayList(u8) = .empty;
     defer committed_text.deinit(alloc);
     try appendRows(&h, committed_top, committed_bottom - committed_top + 1, &committed_text);
-    try std.testing.expectEqualStrings(committed_text.items, open_text.items);
+    try std.testing.expect(std.mem.find(u8, committed_text.items, "const c = 3") != null);
+    try std.testing.expect(std.mem.find(u8, committed_text.items, "```") == null);
     var committed_styled: std.ArrayList(u8) = .empty;
     defer committed_styled.deinit(alloc);
     try appendStyledRows(&h, committed_top, committed_bottom - committed_top + 1, &committed_styled);
-    try std.testing.expectEqualStrings(committed_styled.items, open_styled.items);
+    try std.testing.expect(std.mem.find(u8, committed_styled.items, "\x1b[") != null);
+    _ = try findRowContaining(&h, "Done.");
 }
 
 const tall_table_header = "| n | v |\n| --- | --- |\n";
@@ -3407,7 +3397,136 @@ fn gridHasText(h: *Harness, needle: []const u8) !bool {
     return false;
 }
 
-test "a tall open table freezes at the last preview that fit and enters no history until it commits" {
+test "cancelling a held open code block or table escapes terminal controls on the unfinished line" {
+    const alloc = std.testing.allocator;
+    const payload_line = "echo \x1b]52;c;cHdu\x07 \x1b[31mred\x1b[0m \xc2\x9b31m \xc2\x9d52;c;cHdu\xc2\x9c";
+
+    // 1. Held open code block cancelled mid-line (Ctrl+C / Esc Esc).
+    {
+        var h = try Harness.init(alloc, 80, 24, 4);
+        defer h.deinit();
+        try h.shell.initViewport(&h.metrics, 1);
+
+        var processor = assistant_presentation.MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(alloc);
+        try processor.pushWithCompletions(alloc, "```sh\ncommitted_ok \x1b]52;c;cHdu\x07\n" ++ payload_line, &out, .{});
+
+        var raw = (try processor.heldBlockRaw(alloc)) orelse return error.TestUnexpectedResult;
+        defer raw.deinit(alloc);
+        // Neither committed bytes nor open_line may contain raw ESC, BEL, or C1 controls.
+        try std.testing.expect(std.mem.findScalar(u8, raw.committed, 0x1b) == null);
+        try std.testing.expect(std.mem.findScalar(u8, raw.committed, 0x07) == null);
+        try std.testing.expect(std.mem.findScalar(u8, raw.open_line, 0x1b) == null);
+        try std.testing.expect(std.mem.findScalar(u8, raw.open_line, 0x07) == null);
+        try std.testing.expect(std.mem.find(u8, raw.open_line, "\xc2\x9b") == null);
+        try std.testing.expect(std.mem.find(u8, raw.open_line, "\xc2\x9d") == null);
+        try std.testing.expect(std.mem.find(u8, raw.open_line, "\xc2\x9c") == null);
+
+        try h.shell.applyHeldBlockUpdate(alloc, .{
+            .progress = processor.heldBlockProgress(),
+            .reset = true,
+            .language = raw.language,
+            .committed_delta = raw.committed,
+            .open_line = raw.open_line,
+        });
+        try h.shell.freezeAssistantTail(alloc, "cancel");
+        try h.renderTranscriptFrame();
+        try h.flush();
+
+        // Wire output must never emit the attacker-controlled OSC 52 sequence.
+        const wire = try h.readAllWritten();
+        defer alloc.free(wire);
+        try std.testing.expect(std.mem.find(u8, wire, "\x1b]52;c;") == null);
+        try std.testing.expect(std.mem.find(u8, wire, "\xc2\x9b") == null);
+        try std.testing.expect(std.mem.find(u8, wire, "\xc2\x9d") == null);
+        // Visible escaped forms appear in the rendered code row.
+        try std.testing.expect(try gridHasText(&h, "echo"));
+        try std.testing.expect(try gridHasText(&h, "\\x1b]52;c;cHdu\\x07"));
+    }
+
+    // 2. Defense-in-depth: even if a raw open_line reaches TranscriptRuntime directly,
+    //    freezeAssistantTail must still escape it before building CodeBlockPayload.
+    {
+        var h = try Harness.init(alloc, 80, 24, 4);
+        defer h.deinit();
+        try h.shell.initViewport(&h.metrics, 1);
+
+        try h.shell.applyHeldBlockUpdate(alloc, .{
+            .progress = .{ .kind = .code, .lines = 1 },
+            .reset = true,
+            .language = "sh\x1b]52;c;bGFuZw==\x07",
+            .committed_delta = "",
+            .open_line = payload_line,
+        });
+        try h.shell.freezeAssistantTail(alloc, "cancel");
+        try h.renderTranscriptFrame();
+        try h.flush();
+
+        const wire = try h.readAllWritten();
+        defer alloc.free(wire);
+        try std.testing.expect(std.mem.find(u8, wire, "\x1b]52;c;") == null);
+        try std.testing.expect(std.mem.find(u8, wire, "\xc2\x9b") == null);
+        try std.testing.expect(std.mem.find(u8, wire, "\xc2\x9d") == null);
+        try std.testing.expect(try gridHasText(&h, "\\x1b]52;c;cHdu\\x07"));
+    }
+
+    // 3. Held open table cancelled mid-row with OSC 52 / CSI / C1 controls.
+    {
+        var h = try Harness.init(alloc, 80, 24, 4);
+        defer h.deinit();
+        try h.shell.initViewport(&h.metrics, 1);
+
+        var processor = assistant_presentation.MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(alloc);
+        try processor.pushWithCompletions(alloc, "| k | v |\n|---|---|\n| row1 | " ++ payload_line, &out, .{});
+
+        var raw = (try processor.heldBlockRaw(alloc)) orelse return error.TestUnexpectedResult;
+        defer raw.deinit(alloc);
+        try std.testing.expect(std.mem.findScalar(u8, raw.open_line, 0x1b) == null);
+        try std.testing.expect(std.mem.find(u8, raw.open_line, "\xc2\x9b") == null);
+
+        try h.shell.applyHeldBlockUpdate(alloc, .{
+            .progress = processor.heldBlockProgress(),
+            .reset = true,
+            .language = raw.language,
+            .committed_delta = raw.committed,
+            .open_line = raw.open_line,
+        });
+        try h.shell.freezeAssistantTail(alloc, "cancel");
+        try h.renderTranscriptFrame();
+        try h.flush();
+
+        const wire = try h.readAllWritten();
+        defer alloc.free(wire);
+        try std.testing.expect(std.mem.find(u8, wire, "\x1b]52;c;") == null);
+        try std.testing.expect(try gridHasText(&h, "row1"));
+    }
+
+    // 4. Reply end without closing fence (EOF flush) also escapes controls on the wire.
+    {
+        var h = try Harness.init(alloc, 80, 24, 4);
+        defer h.deinit();
+        try h.shell.initViewport(&h.metrics, 1);
+
+        var open = DocumentStream{ .h = &h };
+        defer open.deinit();
+        try open.push("```sh\n" ++ payload_line);
+        try open.finish();
+
+        const wire = try h.readAllWritten();
+        defer alloc.free(wire);
+        try std.testing.expect(std.mem.find(u8, wire, "\x1b]52;c;") == null);
+        try std.testing.expect(std.mem.find(u8, wire, "\xc2\x9b") == null);
+        try std.testing.expect(std.mem.find(u8, wire, "\xc2\x9d") == null);
+        try std.testing.expect(try gridHasText(&h, "\\x1b]52;c;cHdu\\x07"));
+    }
+}
+
+test "a tall open table stays held off screen and history until it commits once" {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 80, 24, 4);
     defer h.deinit();
@@ -3418,34 +3537,14 @@ test "a tall open table freezes at the last preview that fit and enters no histo
     try open.push("Intro\n");
     try open.push(tall_table_header);
 
-    var frozen_screen: std.ArrayList(u8) = .empty;
-    defer frozen_screen.deinit(alloc);
-    var frozen_row: usize = 0;
     for (tall_table_rows, 1..) |row, row_num| {
         try open.push(row);
         var marker_buf: [24]u8 = undefined;
         const marker = try std.mem.print(&marker_buf, "row {d}", .{row_num});
-        if (try gridHasText(&h, marker)) {
-            try std.testing.expectEqual(@as(usize, 0), frozen_row);
-            frozen_screen.clearRetainingCapacity();
-            try appendScreenText(&h, &frozen_screen);
-        } else {
-            if (frozen_row == 0) {
-                frozen_row = row_num;
-                try std.testing.expect(frozen_screen.items.len > 0);
-            }
-            var current_screen: std.ArrayList(u8) = .empty;
-            defer current_screen.deinit(alloc);
-            try appendScreenText(&h, &current_screen);
-            try std.testing.expectEqualStrings(frozen_screen.items, current_screen.items);
-        }
+        try std.testing.expect(!try gridHasText(&h, marker));
     }
-    // Boxed table height for R single-line data rows is 3 + 2*R (top, header, sep, R rows, R-1 dividers, bottom).
-    // 20 reply rows above footer - 1 blank separator = 19 rows -> R = 8 fits (1 + 19 = 20 exact fit); R = 9 overflows (22 > 20).
-    try std.testing.expectEqual(@as(usize, 9), frozen_row);
-    try std.testing.expect(historyOffset(&h) <= 1);
-    try std.testing.expect(!try gridHasText(&h, "row 60"));
-    _ = try findRowContaining(&h, "row 8");
+    try std.testing.expectEqual(@as(u32, 0), historyOffset(&h));
+    _ = try findRowContaining(&h, "Intro");
 
     try open.push("\n\nDone.\n");
 
@@ -3573,18 +3672,7 @@ test "oversized 95-row table and 95-line code block freeze at exact fit and comm
                     try pushAndRender(&stream, &probe, &input, &approval, completions, "```zig\n", true);
                 }
 
-                // Reply area above default 3-row footer + 3-row activity reservation = size.rows - 6.
-                // Minus 1 separator row: boxed table height is 3 + 2*R; code block height is L + 2.
-                const reply_area: usize = size.rows - 6;
-                const expected_fit: usize = if (kind == .table)
-                    (reply_area - 1 - 3) / 2
-                else
-                    reply_area - 1 - 2;
                 const prefix = if (kind == .table) "TROW" else "CLIN";
-
-                var frozen_screen: std.ArrayList(u8) = .empty;
-                defer frozen_screen.deinit(alloc);
-                var saw_freeze = false;
 
                 switch (delivery) {
                     .individual => {
@@ -3598,52 +3686,25 @@ test "oversized 95-row table and 95-line code block freeze at exact fit and comm
 
                             var marker_buf: [24]u8 = undefined;
                             const marker = try std.mem.print(&marker_buf, "{s}{d:0>2}", .{ prefix, i });
-                            if (i <= expected_fit) {
-                                _ = try findRowContaining(&h, marker);
-                                frozen_screen.clearRetainingCapacity();
-                                try appendScreenText(&h, &frozen_screen);
-                            } else {
-                                saw_freeze = true;
-                                try std.testing.expect(!try gridHasText(&h, marker));
-                                var current: std.ArrayList(u8) = .empty;
-                                defer current.deinit(alloc);
-                                try appendScreenText(&h, &current);
-                                try std.testing.expectEqualStrings(frozen_screen.items, current.items);
-                            }
+                            try std.testing.expect(!try gridHasText(&h, marker));
                         }
-                        try std.testing.expect(saw_freeze);
+                        try std.testing.expectEqual(@as(u32, 0), historyOffset(&h));
                     },
                     .burst => {
-                        const burst1_rows: usize = @min(expected_fit, 5);
-                        var burst1: std.ArrayList(u8) = .empty;
-                        defer burst1.deinit(alloc);
-                        for (1..burst1_rows + 1) |i| {
+                        var burst: std.ArrayList(u8) = .empty;
+                        defer burst.deinit(alloc);
+                        for (1..96) |i| {
                             var row_buf: [64]u8 = undefined;
                             const line = if (kind == .table)
                                 try std.mem.print(&row_buf, "| {s}{d:0>2} | {d} |\n", .{ prefix, i, i })
                             else
                                 try std.mem.print(&row_buf, "const {s}{d:0>2} = {d};\n", .{ prefix, i, i });
-                            try burst1.appendSlice(alloc, line);
+                            try burst.appendSlice(alloc, line);
                         }
-                        try pushAndRender(&stream, &probe, &input, &approval, completions, burst1.items, true);
-                        try appendScreenText(&h, &frozen_screen);
-
-                        var burst2: std.ArrayList(u8) = .empty;
-                        defer burst2.deinit(alloc);
-                        for (burst1_rows + 1..96) |i| {
-                            var row_buf: [64]u8 = undefined;
-                            const line = if (kind == .table)
-                                try std.mem.print(&row_buf, "| {s}{d:0>2} | {d} |\n", .{ prefix, i, i })
-                            else
-                                try std.mem.print(&row_buf, "const {s}{d:0>2} = {d};\n", .{ prefix, i, i });
-                            try burst2.appendSlice(alloc, line);
-                        }
-                        try pushAndRender(&stream, &probe, &input, &approval, completions, burst2.items, true);
+                        try pushAndRender(&stream, &probe, &input, &approval, completions, burst.items, true);
+                        try std.testing.expect(!try gridHasText(&h, if (kind == .table) "TROW01" else "CLIN01"));
                         try std.testing.expect(!try gridHasText(&h, if (kind == .table) "TROW95" else "CLIN95"));
-                        var current: std.ArrayList(u8) = .empty;
-                        defer current.deinit(alloc);
-                        try appendScreenText(&h, &current);
-                        try std.testing.expectEqualStrings(frozen_screen.items, current.items);
+                        try std.testing.expectEqual(@as(u32, 0), historyOffset(&h));
                     },
                 }
 
@@ -3729,11 +3790,10 @@ test "a paused block stays paused across resize and following prose appears afte
         try stream.push(try std.mem.print(&buf, "const RLIN{d:0>2} = {d};\n", .{ i, i }));
         try feedPhysicalProbeFrom(&h, &probe, &probe_offset);
     }
-    // 20 rows - 1 gap - 2 borders = 17 lines fit; line 18 overflows and pauses.
-    _ = try findRowContaining(&h, "RLIN17");
-    try std.testing.expect(!try gridHasText(&h, "RLIN18"));
+    try std.testing.expect(!try gridHasText(&h, "RLIN01"));
+    try std.testing.expect(!try gridHasText(&h, "RLIN25"));
 
-    // Grow terminal to 155x79: paused block must stay paused until closure.
+    // Grow terminal to 155x79: held block stays held until closure and renders at final width.
     try probe.grid.resize(155, 79);
     try h.driveResize(155, 79, 4, true);
     try feedPhysicalProbeFrom(&h, &probe, &probe_offset);
@@ -3743,8 +3803,7 @@ test "a paused block stays paused across resize and following prose appears afte
         try stream.push(try std.mem.print(&buf, "const RLIN{d:0>2} = {d};\n", .{ i, i }));
         try feedPhysicalProbeFrom(&h, &probe, &probe_offset);
     }
-    _ = try findRowContaining(&h, "RLIN17");
-    try std.testing.expect(!try gridHasText(&h, "RLIN18"));
+    try std.testing.expect(!try gridHasText(&h, "RLIN01"));
     try std.testing.expect(!try gridHasText(&h, "RLIN40"));
 
     try stream.push("```\n\nAFTER_RESIZE_PROSE\n");
@@ -3772,14 +3831,12 @@ test "cancelling or ending an oversized paused block commits all received rows o
         try stream.push(try std.mem.print(&buf, "| CROW{d:0>2} | {d} |\n", .{ i, i }));
         try feedPhysicalProbeFrom(&h, &probe, &probe_offset);
     }
-    // Paused at row 8 (1 + 3 + 2*8 = 20 exact fit); rows 9..30 are received in assistant_tail but not shown yet.
-    _ = try findRowContaining(&h, "CROW08");
+    // Held off screen while open; cancelling flushes the processor and commits all 30 received rows once.
+    try std.testing.expect(!try gridHasText(&h, "CROW01"));
     try std.testing.expect(!try gridHasText(&h, "CROW30"));
 
-    // User cancels with Esc -> freezeAssistantTail commits all 30 received rows once.
-    try h.shell.freezeAssistantTail(alloc, "cancel");
-    try h.renderTranscriptFrame();
-    try h.flush();
+    // User cancels with Esc -> flushAssistantStream commits all 30 received rows once.
+    try stream.finish();
     try feedPhysicalProbeFrom(&h, &probe, &probe_offset);
 
     try expectMarkersOnceInOrder(alloc, &h, &probe, "CROW", 30);
@@ -3807,8 +3864,7 @@ test "wrapped code lines count toward exact fit and unclosed EOF commits all rec
         try stream.push(try std.mem.print(&buf, "WLIN{d:0>2}_0123456789_0123456789_0123456789_end\n", .{i}));
         try feedPhysicalProbeFrom(&h, &probe, &probe_offset);
     }
-    _ = try findRowContaining(&h, "WLIN08");
-    try std.testing.expect(!try gridHasText(&h, "WLIN09"));
+    try std.testing.expect(!try gridHasText(&h, "WLIN01"));
     try std.testing.expect(!try gridHasText(&h, "WLIN15"));
 
     // Reply ends without closing fence -> finish() flushes and commits all 15 lines once.
@@ -3835,10 +3891,9 @@ test "shrinking terminal during an open block recalculates space and pauses with
         try stream.push(try std.mem.print(&buf, "const SLIN{d:0>2} = {d};\n", .{ i, i }));
         try feedPhysicalProbeFrom(&h, &probe, &probe_offset);
     }
-    // 25 lines easily fit in 75 reply rows at 155x79.
-    _ = try findRowContaining(&h, "SLIN25");
+    try std.testing.expect(!try gridHasText(&h, "SLIN01"));
 
-    // Shrink terminal to 80x24 (20 reply rows): 25 lines exceed 20 rows, so block pauses and keeps its fitting prefix visible.
+    // Shrink terminal to 80x24 while open: block remains held off screen and commits cleanly at 80x24 upon close.
     try probe.grid.resize(80, 24);
     try h.driveResize(80, 24, 4, true);
     try feedPhysicalProbeFrom(&h, &probe, &probe_offset);
@@ -3848,9 +3903,7 @@ test "shrinking terminal during an open block recalculates space and pauses with
         try stream.push(try std.mem.print(&buf, "const SLIN{d:0>2} = {d};\n", .{ i, i }));
         try feedPhysicalProbeFrom(&h, &probe, &probe_offset);
     }
-    _ = try findRowContaining(&h, "SLIN01");
-    _ = try findRowContaining(&h, "SLIN17");
-    try std.testing.expect(!try gridHasText(&h, "SLIN18"));
+    try std.testing.expect(!try gridHasText(&h, "SLIN01"));
     try std.testing.expect(!try gridHasText(&h, "SLIN35"));
 
     try stream.push("```\n\nAFTER_SHRINK\n");
@@ -3942,17 +3995,23 @@ test "standalone prepareTranscriptSource leaves live pause state untouched and m
     try std.testing.expect(std.mem.find(u8, standalone.bytes, "x_29") != null);
     try std.testing.expect(h.shell.tail_block_previews.pausedBlock() == null);
 
-    // 2. Interactive TUI frame pauses the oversized code block, then a mismatched
+    // 2. Interactive TUI frame pauses an oversized code-block tail entry, then a mismatched
     // staged code block (different language / unrelated content) must NOT be promoted on cancel.
     h.shell.clearAssistantTail(alloc);
     h.shell.clearAssistantTail(alloc); // idempotent clear must not double-free
-    var stream = DocumentStream{ .h = &h };
-    defer stream.deinit();
-    try stream.push("Intro.\n\n```zig\n");
+    var klin_code: std.ArrayList(u8) = .empty;
+    defer klin_code.deinit(alloc);
     for (1..25) |i| {
         var line_buf: [32]u8 = undefined;
-        try stream.push(try std.mem.print(&line_buf, "const KLIN{d:0>2} = {d};\n", .{ i, i }));
+        try klin_code.appendSlice(alloc, try std.mem.print(&line_buf, "const KLIN{d:0>2} = {d};\n", .{ i, i }));
     }
+    var klin_events = [_]assistant_presentation.Event{.{ .code_block = .{
+        .language = @constCast("zig"),
+        .code = klin_code.items,
+    } }};
+    transcript_store.setAssistantTail(&h.shell, alloc, try transcript_store.tailEntriesFromEvents(alloc, &klin_events));
+    try h.renderTranscriptFrame();
+    try h.flush();
     try std.testing.expect(h.shell.tail_block_previews.pausedBlock() != null);
 
     // Stage an unrelated code block with a different language and content.
@@ -3982,23 +4041,24 @@ test "closing an oversized paused block unlocks live updates for a same-kind fol
     var stream = DocumentStream{ .h = &h };
     defer stream.deinit();
 
-    // First oversized table freezes on overflow, then closes.
+    // First oversized table stays held until it closes.
     try stream.push("| id | val |\n| --- | --- |\n");
     for (1..25) |i| {
         var buf: [48]u8 = undefined;
         try stream.push(try std.mem.print(&buf, "| TONE{d:0>2} | {d} |\n", .{ i, i }));
     }
-    try std.testing.expect(h.shell.tail_block_previews.pausedBlock() != null);
+    try std.testing.expect(!try gridHasText(&h, "TONE01"));
     try std.testing.expect(!try gridHasText(&h, "TONE24"));
 
-    // Close table 1 and immediately start a second table (same kind).
+    // Close table 1 (commits all 24 rows) and immediately start a second table (held until it closes).
     try stream.push("\n| next | val |\n| --- | --- |\n| TTWO01 | 1 |\n");
     try feedPhysicalProbeFrom(&h, &probe, &probe_offset);
-    try std.testing.expect(h.shell.tail_block_previews.pausedBlock() == null);
-    _ = try findRowContaining(&h, "TTWO01");
+    try std.testing.expect(!try gridHasText(&h, "TTWO01"));
     try stream.push("| TTWO02 | 2 |\n");
-    _ = try findRowContaining(&h, "TTWO02");
+    try std.testing.expect(!try gridHasText(&h, "TTWO02"));
     try stream.push("\n");
+    try feedPhysicalProbeFrom(&h, &probe, &probe_offset);
+    _ = try findRowContaining(&h, "TTWO02");
 
     // Same check for two consecutive code blocks.
     try stream.push("```zig\n");
@@ -4006,14 +4066,13 @@ test "closing an oversized paused block unlocks live updates for a same-kind fol
         var buf: [48]u8 = undefined;
         try stream.push(try std.mem.print(&buf, "const CONE{d:0>2} = {d};\n", .{ i, i }));
     }
-    try std.testing.expect(h.shell.tail_block_previews.pausedBlock() != null);
+    try std.testing.expect(!try gridHasText(&h, "CONE01"));
     try std.testing.expect(!try gridHasText(&h, "CONE24"));
 
     try stream.push("```\n\n```zig\nconst CTWO01 = 1;\n");
-    try std.testing.expect(h.shell.tail_block_previews.pausedBlock() == null);
-    _ = try findRowContaining(&h, "CTWO01");
+    try std.testing.expect(!try gridHasText(&h, "CTWO01"));
     try stream.push("const CTWO02 = 2;\n");
-    _ = try findRowContaining(&h, "CTWO02");
+    try std.testing.expect(!try gridHasText(&h, "CTWO02"));
     try stream.push("```\n");
     try stream.finish();
     try feedPhysicalProbeFrom(&h, &probe, &probe_offset);
@@ -4082,9 +4141,7 @@ test "shrinking from 155x79 to 80x24 while paused keeps fitting preview visible 
             try applyProvisionalTail(&h, &stream.processor);
             try renderFrame(&h, &probe, &input, &approval, true);
         }
-        try std.testing.expect(h.shell.tail_block_previews.pausedBlock() != null);
-
-        // Shrink 155x79 -> 80x24 while paused at row 80: fitting preview stays visible (never blank).
+        // Shrink 155x79 -> 80x24 while block is held: intro stays visible and block remains held until close.
         try probe.grid.resize(80, 24);
         probe.history.clearRetainingCapacity();
         try h.vt.resize(80, 24);
@@ -4093,13 +4150,9 @@ test "shrinking from 155x79 to 80x24 while paused keeps fitting preview visible 
 
         var first_marker: [16]u8 = undefined;
         const m01 = try std.mem.print(&first_marker, "{s}01", .{prefix});
-        _ = try findRowContaining(&h, m01);
+        try std.testing.expect(!try gridHasText(&h, m01));
 
-        var frozen_after_shrink: std.ArrayList(u8) = .empty;
-        defer frozen_after_shrink.deinit(alloc);
-        try appendRows(&h, 1, 18, &frozen_after_shrink);
-
-        // Rows 81..94 arrive while paused: screen stays frozen and non-blank.
+        // Rows 81..94 arrive while held: screen stays clean without partial block rows.
         for (81..95) |i| {
             var buf: [64]u8 = undefined;
             const row = if (is_table)
@@ -4110,11 +4163,7 @@ test "shrinking from 155x79 to 80x24 while paused keeps fitting preview visible 
             try stream.commitText(&stream.formatted);
             try applyProvisionalTail(&h, &stream.processor);
             try renderFrame(&h, &probe, &input, &approval, true);
-            _ = try findRowContaining(&h, m01);
-            var cur: std.ArrayList(u8) = .empty;
-            defer cur.deinit(alloc);
-            try appendRows(&h, 1, 18, &cur);
-            try std.testing.expectEqualStrings(frozen_after_shrink.items, cur.items);
+            try std.testing.expect(!try gridHasText(&h, m01));
         }
 
         const closing = if (is_table)
@@ -4186,11 +4235,13 @@ test "cancelling a paused table with committed rows in scrollback does not hit I
         try applyProvisionalTail(&h, &stream.processor);
         try renderFrame(&h, &probe, &input, &approval, true);
     }
-    try std.testing.expect(h.shell.tail_block_previews.pausedBlock() != null);
+    try std.testing.expect(!try gridHasText(&h, "XTBL01"));
     try std.testing.expect(!try gridHasText(&h, "XTBL60"));
 
-    // Mirrors Esc Esc cancellation: freeze tail, append Cancelled line, drop Generating activity row, then paint.
-    try h.shell.freezeAssistantTail(alloc, "cancel");
+    // Mirrors Esc Esc cancellation: flush held table into committed transcript, append Cancelled line, drop Generating activity row, then paint.
+    try stream.processor.flushWithCompletions(alloc, &stream.formatted, completions);
+    try stream.commitText(&stream.formatted);
+    try applyProvisionalTail(&h, &stream.processor);
     _ = try h.shell.appendRawTranscriptEntry(alloc, "▪ Cancelled · What can fx do differently?\n");
     try renderFrame(&h, &probe, &input, &approval, false);
     if (h.shell.render_requests.hasPending()) {
@@ -4254,7 +4305,6 @@ test "held 60-line code block streamed in 8-byte chunks at 80x24 keeps preview a
         var code_cb = assistant_presentation.CodeBlockCompletion{ .ctx = &stream, .deliver = DocumentStream.deliverCode };
         const completions = assistant_presentation.MarkdownCompletions{ .table = &table_cb, .code = &code_cb };
 
-        var saw_pause = false;
         var pos: usize = 0;
         while (pos < payload.items.len) {
             const end = @min(pos + 8, payload.items.len);
@@ -4262,16 +4312,11 @@ test "held 60-line code block streamed in 8-byte chunks at 80x24 keeps preview a
             try stream.commitText(&stream.formatted);
             try applyProvisionalTail(&h, &stream.processor);
             try renderFrame(&h, &probe, &input, &approval, true);
-            if (h.shell.tail_block_previews.pausedBlock()) |paused| {
-                saw_pause = true;
-                const slot = h.shell.tail_block_previews.slotAt(paused.index) orelse return error.TestUnexpectedResult;
-                // A paused block that had a fitting preview must not reset and drop its preview mid-line.
-                try std.testing.expect(slot.preview_entry != null);
-                _ = try findRowContaining(&h, "CLN01");
+            if (stream.processor.heldBlockProgress() != null) {
+                try std.testing.expect(!try gridHasText(&h, "CLN01"));
             }
             pos = end;
         }
-        try std.testing.expect(saw_pause);
 
         try stream.processor.flushWithCompletions(alloc, &stream.formatted, completions);
         try stream.commitText(&stream.formatted);
@@ -4343,15 +4388,16 @@ test "dropped stream during held table at 40x12 with wrapped retry banner commit
         try applyProvisionalTail(&h, &stream.processor);
         try renderFrame(&h, &probe, &input, &approval, true, "Generating", .thinking);
     }
-    try std.testing.expect(h.shell.tail_block_previews.pausedBlock() != null);
+    try std.testing.expect(!try gridHasText(&h, "DRP01"));
 
-    // At 40x12, the wrapped warning retry notice shrinks the reply area by one row so even a 1-row
-    // table preview cannot fit, leaving an empty-view anchor (total_visual_rows == visual_offset).
+    // At 40x12, the wrapped warning retry notice shrinks the reply area while the table is held.
     try renderFrame(&h, &probe, &input, &approval, true, "⚠ Connection lost · retrying in 1s (try 2)", .warning);
     try std.testing.expect(!try gridHasText(&h, "DRP01"));
 
-    // Freeze the held table on drop and append the restart notice (as retry recovery does).
-    try h.shell.freezeAssistantTail(alloc, "drop");
+    // Flush the held table and append the restart notice (verifying clean commit without blank scrollback).
+    try stream.processor.flushWithCompletions(alloc, &stream.formatted, completions);
+    try stream.commitText(&stream.formatted);
+    try applyProvisionalTail(&h, &stream.processor);
     _ = try h.shell.appendRawTranscriptEntry(alloc, "↻ Restarted the answer\n");
     try renderFrame(&h, &probe, &input, &approval, true, "Connection lost · retrying (try 2)", .thinking);
     for (0..8) |_| {
@@ -4577,8 +4623,6 @@ test "a 49-row open table never loses visible rows when it commits" {
     try applyProvisionalTail(&h, &stream.processor);
     try renderFrame(&h, &probe, &input, &approval, true);
 
-    var max_seen: usize = 0;
-    var saw_table = false;
     for (1..49) |i| {
         var row_buf: [32]u8 = undefined;
         const chunk = try std.mem.print(&row_buf, "| row {d:0>2} | {d} |\n", .{ i, i });
@@ -4586,27 +4630,22 @@ test "a 49-row open table never loses visible rows when it commits" {
         try stream.commitText(&stream.formatted);
         try applyProvisionalTail(&h, &stream.processor);
         try renderFrame(&h, &probe, &input, &approval, true);
-        const present = try countPresentTableRows(alloc, &h, &probe, 49);
-        if (present > 0) saw_table = true;
-        try std.testing.expect(!saw_table or present >= max_seen);
-        max_seen = @max(max_seen, present);
+        // Open table rows stay held until closure (UI-3.6).
+        try std.testing.expectEqual(@as(usize, 0), try countPresentTableRows(alloc, &h, &probe, 49));
     }
-    try std.testing.expect(saw_table);
 
     try stream.processor.pushWithCompletions(alloc, "| row 49 | 49 |\n\nDone.\n", &stream.formatted, completions);
     try stream.commitText(&stream.formatted);
     try applyProvisionalTail(&h, &stream.processor);
     try renderFrame(&h, &probe, &input, &approval, true);
     const at_commit = try countPresentTableRows(alloc, &h, &probe, 49);
-    try std.testing.expect(at_commit >= max_seen);
-    max_seen = @max(max_seen, at_commit);
+    try std.testing.expectEqual(@as(usize, 49), at_commit);
 
     try stream.processor.flushWithCompletions(alloc, &stream.formatted, completions);
     try stream.commitText(&stream.formatted);
     try applyProvisionalTail(&h, &stream.processor);
     try renderFrame(&h, &probe, &input, &approval, false);
     const after_finish = try countPresentTableRows(alloc, &h, &probe, 49);
-    try std.testing.expect(after_finish >= max_seen);
     try std.testing.expectEqual(@as(usize, 49), after_finish);
 }
 
@@ -4661,8 +4700,6 @@ test "a 49-row open table committing mid-growth into a code block never loses vi
     try applyProvisionalTail(&h, &stream.processor);
     try renderFrame(&h, &probe, &input, &approval, true);
 
-    var max_seen: usize = 0;
-    var saw_table = false;
     for (1..21) |i| {
         var row_buf: [32]u8 = undefined;
         const chunk = try std.mem.print(&row_buf, "| row {d:0>2} | {d} |\n", .{ i, i });
@@ -4670,12 +4707,8 @@ test "a 49-row open table committing mid-growth into a code block never loses vi
         try stream.commitText(&stream.formatted);
         try applyProvisionalTail(&h, &stream.processor);
         try renderFrame(&h, &probe, &input, &approval, true);
-        const present = try countPresentTableRows(alloc, &h, &probe, 49);
-        if (present > 0) saw_table = true;
-        try std.testing.expect(!saw_table or present >= max_seen);
-        max_seen = @max(max_seen, present);
+        try std.testing.expectEqual(@as(usize, 0), try countPresentTableRows(alloc, &h, &probe, 49));
     }
-    try std.testing.expect(saw_table);
 
     var rest: std.ArrayList(u8) = .empty;
     defer rest.deinit(alloc);
@@ -4689,8 +4722,8 @@ test "a 49-row open table committing mid-growth into a code block never loses vi
     try applyProvisionalTail(&h, &stream.processor);
     try renderFrame(&h, &probe, &input, &approval, true);
     const at_commit = try countPresentTableRows(alloc, &h, &probe, 49);
-    try std.testing.expect(at_commit >= max_seen);
-    max_seen = @max(max_seen, at_commit);
+    try std.testing.expectEqual(@as(usize, 49), at_commit);
+    const max_seen: usize = at_commit;
 
     try stream.processor.pushWithCompletions(alloc, "```\n\nDone.\n", &stream.formatted, completions);
     try stream.commitText(&stream.formatted);

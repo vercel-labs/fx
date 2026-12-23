@@ -1485,9 +1485,14 @@ pub fn Runtime(comptime App: type) type {
             }
             if (shell_runtime.resizeBlocksFrameCommit(&app.shell)) return;
             if (app.shell.sessionScrollbackHandoffPending()) return;
+            var froze_held_block = false;
+            if (app.shell.hasHeldBlock()) {
+                app.shell.freezeAssistantTail(app.alloc, "exit") catch {};
+                froze_held_block = true;
+            }
 
             if (app.terminal.fullTranscriptScreenActive() or app.shell.fullTranscriptActive()) {
-                if (!app.shell.fullTranscriptOwesPrimaryRows()) return;
+                if (!froze_held_block and !app.shell.fullTranscriptOwesPrimaryRows()) return;
                 // Best effort: if closing the alternate screen fails on exit,
                 // `shutdownInteractiveShellForProcessExit` still restores modes.
                 app_lifecycle.closeFullTranscript(
@@ -1499,7 +1504,7 @@ pub fn Runtime(comptime App: type) type {
             } else if (app.terminal.alternate_screen_owner != .none) {
                 return;
             } else if (app.shell.terminal_reset_pending or
-                (!app.shell.flow_unwritten and !app.shell.historyCatchupPending()))
+                (!froze_held_block and !app.shell.flow_unwritten and !app.shell.historyCatchupPending()))
             {
                 return;
             }

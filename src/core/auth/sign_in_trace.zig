@@ -8,14 +8,11 @@
 //! second ring keeps only the newest failed events, so a failure stays in the
 //! report however many successful events come after it.
 const std = @import("std");
-const build_options = @import("build_options");
+const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
 
-/// `/trace` reports do not exist in the libfx ACP kernel (`fx-core.wasm` and
-/// `libfx.node`), so the ring buffers are omitted there to save static memory
-/// and format-string code size.
-const enabled = !build_options.libfx_kernel;
+const enabled = debug_trace.local_diagnostics_enabled;
 
 pub const ring_capacity = 32;
 /// Failed events kept apart from the window, so later events never push them
