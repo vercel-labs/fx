@@ -21213,3 +21213,1373 @@ test("fx ask --json joins a completed answer with a delivery=joined report and s
     }
   }
 }, 90_000);
+
+describe("scoped rules execution gate", () => {
+  const CREDITS_DISCARD_URL = "http://127.0.0.1:9/coding-agent/v1/credits";
+  const TRACE_SCOPES = "agent,core,context,permission,tool";
+  const DEFERRED_NOTICE =
+    "Scoped project instructions were added before execution. Review them and reissue this tool call if it is still appropriate.";
+  const PENDING_NOTICE = "Not executed: new scoped project instructions apply to this path.";
+
+  type ToolCallSpec = { id: string; name: string; input: unknown };
+
+  function gateEnv(
+    root: FixtureRoot,
+    gateway: GatewayFixture,
+    tracePath: string,
+  ): Record<string, string | undefined> {
+    return {
+      ...fixtureEnv(root, gateway, tracePath),
+      FX_HOME: join(root.home, ".fx"),
+      FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_TEST_GEMINI_BASE_URL: gateway.baseUrl,
+      FX_TEST_GATEWAY_CREDITS_URL: CREDITS_DISCARD_URL,
+      FX_TRACE_SCOPES: TRACE_SCOPES,
+    };
+  }
+
+  function startGateGateway(
+    respond: (body: string, index: number) => Response | Promise<Response>,
+  ): GatewayFixture {
+    let index = 0;
+    return startDynamicFakeGateway((body) => respond(body, index++), {
+      classifierDecision: "clear",
+      models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+    });
+  }
+
+  function toolBatch(calls: ToolCallSpec[]): Response {
+    return fakeGatewaySse([
+      ...calls.map((call) => ({
+        type: "tool-call",
+        toolCallId: call.id,
+        toolName: call.name,
+        input: call.input,
+      })),
+      { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+    ]);
+  }
+
+  function scopedBlock(from: string, scope: string, body: string): string {
+    return `<scoped-rules from="${from}" scope="${scope}">\n${body}\n</scoped-rules>`;
+  }
+
+  function sameAsHeader(from: string, scope: string, target: string): string {
+    return `<scoped-rules from="${from}" scope="${scope}" same-as="${target}">`;
+  }
+
+  function parseShellPrefix(output: string): ShellResult | null {
+    const marker = output.indexOf("\n\n<scoped-rules");
+    const prefix = marker >= 0 ? output.slice(0, marker) : output;
+    try {
+      return JSON.parse(prefix) as ShellResult;
+    } catch {
+      return null;
+    }
+  }
+
+  function initGitRepo(workspace: string): void {
+    const init = spawnSync("git", ["init", "-q", "-b", "main"], { cwd: workspace, encoding: "utf8" });
+    if (init.status !== 0) {
+      throw new Error(`git init failed: ${init.stderr}`);
+    }
+  }
+
+  test("unseen scoped rules defer edit, write, and non-read-only shell calls until retry", async () => {
+    const cases: Array<{
+      label: string;
+      initGit?: boolean;
+      firstCall: ToolCallSpec;
+      retryCall?: ToolCallSpec;
+      trailingCall?: ToolCallSpec;
+      verifyBeforeRetry: (ws: string) => void;
+      verifyAfterRetry?: (ws: string, retryOut: string) => void;
+    }> = [
+      {
+        label: "edit",
+        firstCall: { id: "c1", name: "edit_file", input: { path: "sub/edit.txt", old_string: "before", new_string: "after" } },
+        retryCall: { id: "c2", name: "edit_file", input: { path: "sub/edit.txt", old_string: "before", new_string: "after" } },
+        verifyBeforeRetry: (ws) => expect(readFileSync(join(ws, "sub/edit.txt"), "utf8")).toBe("before\n"),
+        verifyAfterRetry: (ws, out) => {
+          expect(out).not.toContain(DEFERRED_NOTICE);
+          expect(readFileSync(join(ws, "sub/edit.txt"), "utf8")).toBe("after\n");
+        },
+      },
+      {
+        label: "write",
+        firstCall: { id: "c1", name: "write_file", input: { path: "sub/write.txt", content: "written\n" } },
+        retryCall: { id: "c2", name: "write_file", input: { path: "sub/write.txt", content: "written\n" } },
+        verifyBeforeRetry: (ws) => expect(existsSync(join(ws, "sub/write.txt"))).toBe(false),
+        verifyAfterRetry: (ws, out) => {
+          expect(out).not.toContain(DEFERRED_NOTICE);
+          expect(readFileSync(join(ws, "sub/write.txt"), "utf8")).toBe("written\n");
+        },
+      },
+      {
+        label: "write-before-read",
+        firstCall: { id: "c1", name: "write_file", input: { path: "sub/batch.txt", content: "batched\n" } },
+        trailingCall: { id: "tail", name: "read_file", input: { path: "root.txt" } },
+        retryCall: { id: "c2", name: "write_file", input: { path: "sub/batch.txt", content: "batched\n" } },
+        verifyBeforeRetry: (ws) => expect(existsSync(join(ws, "sub/batch.txt"))).toBe(false),
+        verifyAfterRetry: (ws, out) => {
+          expect(out).not.toContain(DEFERRED_NOTICE);
+          expect(readFileSync(join(ws, "sub/batch.txt"), "utf8")).toBe("batched\n");
+        },
+      },
+      {
+        label: "shell-echo",
+        firstCall: { id: "c1", name: "shell", input: { action: "run", cwd: "sub", command: "echo hi" } },
+        retryCall: { id: "c2", name: "shell", input: { action: "run", cwd: "sub", command: "echo hi" } },
+        verifyBeforeRetry: () => {},
+        verifyAfterRetry: (_ws, out) => {
+          const parsed = parseShellPrefix(out);
+          expect(parsed?.state).toBe("completed");
+          expect(parsed?.exit_code).toBe(0);
+          expect(parsed?.output_delta).toContain("hi");
+        },
+      },
+      {
+        label: "shell-touch",
+        firstCall: { id: "c1", name: "shell", input: { action: "run", cwd: "sub", command: "touch touched.txt" } },
+        retryCall: { id: "c2", name: "shell", input: { action: "run", cwd: "sub", command: "touch touched.txt" } },
+        verifyBeforeRetry: (ws) => expect(existsSync(join(ws, "sub/touched.txt"))).toBe(false),
+        verifyAfterRetry: (ws, out) => {
+          const parsed = parseShellPrefix(out);
+          expect(parsed?.state).toBe("completed");
+          expect(parsed?.exit_code).toBe(0);
+          expect(existsSync(join(ws, "sub/touched.txt"))).toBe(true);
+        },
+      },
+      {
+        label: "shell-cat-file",
+        firstCall: { id: "c1", name: "shell", input: { action: "run", cwd: "sub", command: "cat note.txt" } },
+        retryCall: { id: "c2", name: "shell", input: { action: "run", cwd: "sub", command: "cat note.txt" } },
+        verifyBeforeRetry: () => {},
+        verifyAfterRetry: (_ws, out) => {
+          const parsed = parseShellPrefix(out);
+          expect(parsed?.state).toBe("completed");
+          expect(parsed?.exit_code).toBe(0);
+          expect(parsed?.output_delta).toContain("note-line-1");
+        },
+      },
+      {
+        label: "shell-head-file",
+        firstCall: { id: "c1", name: "shell", input: { action: "run", cwd: "sub", command: "head -n 1 note.txt" } },
+        retryCall: { id: "c2", name: "shell", input: { action: "run", cwd: "sub", command: "head -n 1 note.txt" } },
+        verifyBeforeRetry: () => {},
+        verifyAfterRetry: (_ws, out) => {
+          const parsed = parseShellPrefix(out);
+          expect(parsed?.state).toBe("completed");
+          expect(parsed?.exit_code).toBe(0);
+          expect(parsed?.output_delta).toContain("note-line-1");
+        },
+      },
+      {
+        label: "toolbox-shell-echo",
+        firstCall: { id: "c1", name: "toolbox", input: { run: "shell", arguments: { action: "run", cwd: "sub", command: "echo hi" } } },
+        retryCall: { id: "c2", name: "toolbox", input: { run: "shell", arguments: { action: "run", cwd: "sub", command: "echo hi" } } },
+        verifyBeforeRetry: () => {},
+        verifyAfterRetry: (_ws, out) => {
+          const parsed = parseShellPrefix(out);
+          expect(parsed?.state).toBe("completed");
+          expect(parsed?.exit_code).toBe(0);
+          expect(parsed?.output_delta).toContain("hi");
+        },
+      },
+      {
+        label: "shell-git-fetch",
+        initGit: true,
+        firstCall: { id: "c1", name: "shell", input: { action: "run", cwd: "sub", command: "git fetch" } },
+        verifyBeforeRetry: () => {},
+      },
+    ];
+
+    for (const item of cases) {
+      const root = createFixtureRoot(`gate-defer-${item.label}`);
+      const tracePath = join(root.root, "trace.log");
+      const subRule = `SCOPED_GATE_DEFER_RULE_${item.label}`;
+      if (item.initGit) initGitRepo(root.workspace);
+      mkdirSync(join(root.workspace, "sub"), { recursive: true });
+      writeFileSync(join(root.workspace, "root.txt"), "root-body\n");
+      writeFileSync(join(root.workspace, "sub/AGENTS.md"), `${subRule}\n`);
+      writeFileSync(join(root.workspace, "sub/edit.txt"), "before\n");
+      writeFileSync(join(root.workspace, "sub/note.txt"), "note-line-1\nnote-line-2\n");
+
+      let checkedBeforeRetry = false;
+      const gateway = startGateGateway((_body, step) => {
+        if (step === 0) {
+          return toolBatch(item.trailingCall ? [item.firstCall, item.trailingCall] : [item.firstCall]);
+        }
+        if (step === 1) {
+          item.verifyBeforeRetry(root.workspace);
+          checkedBeforeRetry = true;
+          return item.retryCall ? toolBatch([item.retryCall]) : fakeGatewayFinalText(`deferred-${item.label}`);
+        }
+        if (step === 2 && item.retryCall) return fakeGatewayFinalText(`done-${item.label}`);
+        return new Response("unexpected request", { status: 500 });
+      });
+
+      try {
+        const result = await runFx(
+          ["ask", "--json", "--auto", "--no-save", `Run ${item.label}.`],
+          { cwd: root.workspace, env: gateEnv(root, gateway, tracePath), timeoutMs: 20_000 },
+        );
+        expect(result.code).toBe(0);
+        expect(checkedBeforeRetry).toBe(true);
+        expect(gateway.requests).toHaveLength(item.retryCall ? 3 : 2);
+        const firstOut = toolResultOutput(gateway.requests[1]!.body, "c1");
+        expect(firstOut.startsWith(DEFERRED_NOTICE)).toBe(true);
+        const expectedRules = scopedBlock("sub/AGENTS.md", "sub", subRule);
+        if (item.trailingCall) {
+          expect(firstOut).not.toContain("<scoped-rules");
+          const tailOut = toolResultOutput(gateway.requests[1]!.body, "tail");
+          expect(tailOut).toContain("root-body");
+          expect(tailOut).toContain(expectedRules);
+        } else {
+          expect(firstOut).toContain(expectedRules);
+        }
+        if (item.retryCall && item.verifyAfterRetry) {
+          const retryOut = toolResultOutput(gateway.requests[2]!.body, "c2");
+          item.verifyAfterRetry(root.workspace, retryOut);
+        }
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+  }, 60_000);
+
+  test("mixed batch with matching and unseen scoped rules still defers mutation of the unseen folder", async () => {
+    const sharedRule = "SCOPED_GATE_MIXED_SHARED_RULE";
+    const unseenRule = "SCOPED_GATE_MIXED_UNSEEN_RULE";
+    const variants: Array<{ label: string; calls: ToolCallSpec[]; targetPath: string }> = [
+      {
+        label: "read-same-edit-unseen",
+        calls: [
+          { id: "r1", name: "read_file", input: { path: "same/a.txt" } },
+          { id: "e_unseen", name: "edit_file", input: { path: "unseen/b.txt", old_string: "before", new_string: "after" } },
+        ],
+        targetPath: "unseen/b.txt",
+      },
+      {
+        label: "edit-same-edit-unseen",
+        calls: [
+          { id: "e_same", name: "edit_file", input: { path: "same/a.txt", old_string: "before", new_string: "after" } },
+          { id: "e_unseen", name: "edit_file", input: { path: "unseen/b.txt", old_string: "before", new_string: "after" } },
+        ],
+        targetPath: "unseen/b.txt",
+      },
+      {
+        label: "nested-same-then-unseen",
+        calls: [
+          { id: "e_unseen", name: "edit_file", input: { path: "same/unseen/c.txt", old_string: "before", new_string: "after" } },
+        ],
+        targetPath: "same/unseen/c.txt",
+      },
+    ];
+
+    for (const variant of variants) {
+      const root = createFixtureRoot(`gate-mixed-${variant.label}`);
+      const tracePath = join(root.root, "trace.log");
+      mkdirSync(join(root.workspace, "same/unseen"), { recursive: true });
+      mkdirSync(join(root.workspace, "unseen"), { recursive: true });
+      writeFileSync(join(root.workspace, "AGENTS.md"), `${sharedRule}\n`);
+      writeFileSync(join(root.workspace, "same/AGENTS.md"), `${sharedRule}\n`);
+      writeFileSync(join(root.workspace, "unseen/AGENTS.md"), `${unseenRule}\n`);
+      writeFileSync(join(root.workspace, "same/unseen/AGENTS.md"), `${unseenRule}\n`);
+      writeFileSync(join(root.workspace, "same/a.txt"), "before\n");
+      writeFileSync(join(root.workspace, "unseen/b.txt"), "before\n");
+      writeFileSync(join(root.workspace, "same/unseen/c.txt"), "before\n");
+
+      const gateway = startGateGateway((_body, step) => {
+        if (step === 0) return toolBatch(variant.calls);
+        if (step === 1) return fakeGatewayFinalText("done");
+        return new Response("unexpected request", { status: 500 });
+      });
+
+      try {
+        const result = await runFx(
+          ["ask", "--json", "--auto", "--no-save", "Edit inside mixed scoped folders."],
+          { cwd: root.workspace, env: gateEnv(root, gateway, tracePath), timeoutMs: 20_000 },
+        );
+        expect(result.code).toBe(0);
+        expect(gateway.requests).toHaveLength(2);
+        expect(readFileSync(join(root.workspace, variant.targetPath), "utf8")).toBe("before\n");
+        const unseenOut = toolResultOutput(gateway.requests[1]!.body, "e_unseen");
+        expect(unseenOut.startsWith(DEFERRED_NOTICE)).toBe(true);
+        expect(unseenOut).toContain(unseenRule);
+        expect(unseenOut).toContain(sameAsHeader("same/AGENTS.md", "same", "AGENTS.md"));
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+  }, 45_000);
+
+  test("intervening scoped rules block same-as reuse for a deeper identical file", async () => {
+    const root = createFixtureRoot("gate-intervening");
+    const tracePath = join(root.root, "trace.log");
+    const outerRule = "SCOPED_GATE_OUTER_SHARED_RULE";
+    const middleRule = "SCOPED_GATE_INTERVENING_MIDDLE_RULE";
+    mkdirSync(join(root.workspace, "sub/a/b"), { recursive: true });
+    mkdirSync(join(root.workspace, "sub/c"), { recursive: true });
+    writeFileSync(join(root.workspace, "AGENTS.md"), `${outerRule}\n`);
+    writeFileSync(join(root.workspace, "sub/a/AGENTS.md"), `${middleRule}\n`);
+    writeFileSync(join(root.workspace, "sub/a/b/AGENTS.md"), `${outerRule}\n`);
+    writeFileSync(join(root.workspace, "sub/a/b/file.txt"), "deep-body\n");
+    writeFileSync(join(root.workspace, "sub/c/AGENTS.md"), `${outerRule}\n`);
+    writeFileSync(join(root.workspace, "sub/c/file.txt"), "control-body\n");
+
+    const gateway = startGateGateway((_body, step) => {
+      if (step === 0) return toolBatch([{ id: "deep", name: "read_file", input: { path: "sub/a/b/file.txt" } }]);
+      if (step === 1) return toolBatch([{ id: "ctrl", name: "read_file", input: { path: "sub/c/file.txt" } }]);
+      if (step === 2) return fakeGatewayFinalText("done");
+      return new Response("unexpected request", { status: 500 });
+    });
+
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--auto", "--no-save", "Read nested scoped files."],
+        { cwd: root.workspace, env: gateEnv(root, gateway, tracePath), timeoutMs: 20_000 },
+      );
+      expect(result.code).toBe(0);
+      expect(gateway.requests).toHaveLength(3);
+      const deepOut = toolResultOutput(gateway.requests[1]!.body, "deep");
+      expect(deepOut).toContain("deep-body");
+      expect(deepOut).not.toContain("same-as=");
+      expect(deepOut).toContain(scopedBlock("sub/a/AGENTS.md", "sub/a", middleRule));
+      expect(deepOut).toContain(scopedBlock("sub/a/b/AGENTS.md", "sub/a/b", outerRule));
+      const ctrlOut = toolResultOutput(gateway.requests[2]!.body, "ctrl");
+      expect(ctrlOut).toContain("control-body");
+      expect(ctrlOut).toContain(sameAsHeader("sub/c/AGENTS.md", "sub/c", "AGENTS.md"));
+      expect(ctrlOut).not.toContain(outerRule);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("dynamic MCP toolbox run stays deferred when a batch loads unseen scoped rules", async () => {
+    for (const mcpFirst of [false, true]) {
+      const root = createFixtureRoot(`gate-mcp-${mcpFirst ? "first" : "second"}`);
+      const tracePath = join(root.root, "trace.log");
+      const subRule = "SCOPED_GATE_MCP_UNSEEN_RULE";
+      mkdirSync(join(root.workspace, "sub"), { recursive: true });
+      writeFileSync(join(root.workspace, "sub/AGENTS.md"), `${subRule}\n`);
+      writeFileSync(join(root.workspace, "sub/a.txt"), "mcp-batch-read\n");
+      const mcp = writeMcpFixture(root);
+      const scriptPath = join(root.root, "mcp-fixture.js");
+      writeFileSync(
+        scriptPath,
+        readFileSync(scriptPath, "utf8").replace(
+          'name: "echo",',
+          'name: "echo",\n      annotations: { readOnlyHint: true },',
+        ),
+      );
+
+      let callsBeforeRetry = -1;
+      const gateway = startGateGateway((_body, step) => {
+        if (step === 0) {
+          return toolBatch([{ id: "open_mcp", name: "toolbox", input: { open: DYNAMIC_MCP_TOOL_NAME } }]);
+        }
+        if (step === 1) {
+          const readCall: ToolCallSpec = { id: "r1", name: "read_file", input: { path: "sub/a.txt" } };
+          const mcpCall: ToolCallSpec = {
+            id: "m1",
+            name: "toolbox",
+            input: { run: DYNAMIC_MCP_TOOL_NAME, arguments: { text: "defer-me" } },
+          };
+          return toolBatch(mcpFirst ? [mcpCall, readCall] : [readCall, mcpCall]);
+        }
+        if (step === 2) {
+          callsBeforeRetry = existsSync(mcp.callLogPath)
+            ? readFileSync(mcp.callLogPath, "utf8").trim().split("\n").filter(Boolean).length
+            : 0;
+          return toolBatch([{
+            id: "m2",
+            name: "toolbox",
+            input: { run: DYNAMIC_MCP_TOOL_NAME, arguments: { text: "retry-after-rules" } },
+          }]);
+        }
+        if (step === 3) return fakeGatewayFinalText("done");
+        return new Response("unexpected request", { status: 500 });
+      });
+
+      try {
+        const result = await runFx(
+          ["ask", "--json", "--auto", "--no-save", "Run MCP tool alongside an unseen scoped read."],
+          { cwd: root.workspace, env: gateEnv(root, gateway, tracePath), timeoutMs: 25_000 },
+        );
+        expect(result.code).toBe(0);
+        expect(gateway.requests).toHaveLength(4);
+        expect(callsBeforeRetry).toBe(0);
+        const batchBody = gateway.requests[2]!.body;
+        const readOut = toolResultOutput(batchBody, "r1");
+        const mcpOut = toolResultOutput(batchBody, "m1");
+        expect(readOut).toContain("mcp-batch-read");
+        expect(mcpOut.startsWith(DEFERRED_NOTICE)).toBe(true);
+        const expectedRules = scopedBlock("sub/AGENTS.md", "sub", subRule);
+        if (mcpFirst) {
+          expect(mcpOut).not.toContain("<scoped-rules");
+          expect(readOut).toContain(expectedRules);
+        } else {
+          expect(readOut).not.toContain("<scoped-rules");
+          expect(mcpOut).toContain(expectedRules);
+        }
+        expect(toolResultOutput(gateway.requests[3]!.body, "m2")).toContain("unexpected MCP call");
+        expect(readFileSync(mcp.callLogPath, "utf8").trim().split("\n")).toHaveLength(1);
+        if (existsSync(mcp.pidPath)) {
+          const pid = Number.parseInt(readFileSync(mcp.pidPath, "utf8"), 10);
+          await waitForProcessExit(pid);
+        }
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+  }, 60_000);
+
+  test("partial read of a scoped rules file still attaches the full scoped rules note", async () => {
+    const root = createFixtureRoot("gate-partial-read");
+    const tracePath = join(root.root, "trace.log");
+    const ruleBody = "PARTIAL_RULE_LINE_ONE\nPARTIAL_RULE_LINE_TWO\nPARTIAL_RULE_LINE_THREE";
+    mkdirSync(join(root.workspace, "sub"), { recursive: true });
+    writeFileSync(join(root.workspace, "sub/AGENTS.md"), `${ruleBody}\n`);
+
+    const gateway = startGateGateway((_body, step) => {
+      if (step === 0) {
+        return toolBatch([{ id: "r1", name: "read_file", input: { path: "sub/AGENTS.md", start_line: 1, line_count: 1 } }]);
+      }
+      if (step === 1) return fakeGatewayFinalText("done");
+      return new Response("unexpected request", { status: 500 });
+    });
+
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--auto", "--no-save", "Read the first line of sub/AGENTS.md."],
+        { cwd: root.workspace, env: gateEnv(root, gateway, tracePath), timeoutMs: 20_000 },
+      );
+      expect(result.code).toBe(0);
+      expect(gateway.requests).toHaveLength(2);
+      const out = toolResultOutput(gateway.requests[1]!.body, "r1");
+      expect(out).toContain("PARTIAL_RULE_LINE_ONE");
+      expect(out).toContain(scopedBlock("sub/AGENTS.md", "sub", ruleBody));
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("shell interact and stop do not defer alongside unseen scoped rules", async () => {
+    const root = createFixtureRoot("gate-shell-session");
+    const tracePath = join(root.root, "trace.log");
+    const sub1Rule = "SCOPED_GATE_INTERACT_RULE";
+    const sub2Rule = "SCOPED_GATE_STOP_RULE";
+    mkdirSync(join(root.workspace, "sub1"), { recursive: true });
+    mkdirSync(join(root.workspace, "sub2"), { recursive: true });
+    writeFileSync(join(root.workspace, "sub1/AGENTS.md"), `${sub1Rule}\n`);
+    writeFileSync(join(root.workspace, "sub1/a.txt"), "sub1-body\n");
+    writeFileSync(join(root.workspace, "sub2/AGENTS.md"), `${sub2Rule}\n`);
+    writeFileSync(join(root.workspace, "sub2/b.txt"), "sub2-body\n");
+
+    let session1 = "";
+    let session2 = "";
+    const gateway = startGateGateway((body, step) => {
+      if (step === 0) {
+        return toolBatch([{
+          id: "start1",
+          name: "shell",
+          input: { action: "run", command: "sh -c 'read line; printf \"ECHO:%s\\n\" \"$line\"'", tty: true, yield_time_ms: 0 },
+        }]);
+      }
+      if (step === 1) {
+        session1 = shellResult(body, "start1").session_id ?? "";
+        return toolBatch([
+          { id: "r1", name: "read_file", input: { path: "sub1/a.txt" } },
+          { id: "int1", name: "shell", input: { action: "interact", session_id: session1, chars: "ping\n", yield_time_ms: 5_000 } },
+        ]);
+      }
+      if (step === 2) {
+        return toolBatch([{
+          id: "start2",
+          name: "shell",
+          input: { action: "run", command: "sh -c 'read _'", yield_time_ms: 0 },
+        }]);
+      }
+      if (step === 3) {
+        session2 = shellResult(body, "start2").session_id ?? "";
+        return toolBatch([
+          { id: "r2", name: "read_file", input: { path: "sub2/b.txt" } },
+          { id: "stop2", name: "shell", input: { action: "stop", session_id: session2 } },
+        ]);
+      }
+      if (step === 4) return fakeGatewayFinalText("done");
+      return new Response("unexpected request", { status: 500 });
+    });
+
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--yolo", "Interact with and stop shell sessions alongside scoped reads."],
+        { cwd: root.workspace, env: gateEnv(root, gateway, tracePath), timeoutMs: 30_000 },
+      );
+      expect(result.code).toBe(0);
+      expect(session1).not.toBe("");
+      expect(session2).not.toBe("");
+      expect(gateway.requests).toHaveLength(5);
+
+      const read1Out = toolResultOutput(gateway.requests[2]!.body, "r1");
+      const int1Out = toolResultOutput(gateway.requests[2]!.body, "int1");
+      expect(read1Out).toContain("sub1-body");
+      expect(read1Out).not.toContain("<scoped-rules");
+      expect(int1Out).not.toContain(DEFERRED_NOTICE);
+      const int1Parsed = parseShellPrefix(int1Out);
+      expect(int1Parsed?.output_delta).toContain("ECHO:ping");
+      expect(int1Out).toContain(scopedBlock("sub1/AGENTS.md", "sub1", sub1Rule));
+
+      const read2Out = toolResultOutput(gateway.requests[4]!.body, "r2");
+      const stop2Out = toolResultOutput(gateway.requests[4]!.body, "stop2");
+      expect(read2Out).toContain("sub2-body");
+      expect(read2Out).not.toContain("<scoped-rules");
+      expect(stop2Out).not.toContain(DEFERRED_NOTICE);
+      const stop2Parsed = parseShellPrefix(stop2Out);
+      expect(stop2Parsed).not.toBeNull();
+      expect(stop2Parsed?.state).not.toBe("running");
+      expect(stop2Out).toContain(scopedBlock("sub2/AGENTS.md", "sub2", sub2Rule));
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 45_000);
+
+  test("direct read-only shell commands execute on unseen scoped rules and attach rules to the last result", async () => {
+    // Only commands accepted by `command_effect.plan()` as `.direct_read_only`;
+    // `cat` and `head` are direct only as stdin-only pipeline stages.
+    const commands = [
+      { label: "pwd", command: "pwd", expectOutput: (subReal: string) => subReal },
+      { label: "ls", command: "ls", expectOutput: () => "a.txt" },
+      { label: "git-status", command: "git status", expectOutput: () => "On branch main" },
+      { label: "ls-wc", command: "ls | wc -l", expectOutput: () => "2" },
+      { label: "ls-head", command: "ls | head -n 1", expectOutput: () => "AGENTS.md" },
+      { label: "printf-cat", command: "printf 'alpha\\n' | cat", expectOutput: () => "alpha" },
+    ];
+    const failures: string[] = [];
+
+    for (const item of commands) {
+      const root = createFixtureRoot(`gate-ro-${item.label}`);
+      const tracePath = join(root.root, "trace.log");
+      const subRule = `SCOPED_GATE_RO_RULE_${item.label}`;
+      initGitRepo(root.workspace);
+      mkdirSync(join(root.workspace, "sub"), { recursive: true });
+      writeFileSync(join(root.workspace, "sub/AGENTS.md"), `${subRule}\n`);
+      writeFileSync(join(root.workspace, "sub/a.txt"), "first-line\nsecond-line\n");
+      const subReal = realpathSync(join(root.workspace, "sub"));
+
+      const gateway = startGateGateway((_body, step) => {
+        if (step === 0) {
+          return toolBatch([{ id: "s1", name: "shell", input: { action: "run", cwd: "sub", command: item.command } }]);
+        }
+        if (step === 1) return fakeGatewayFinalText("done");
+        return new Response("unexpected request", { status: 500 });
+      });
+
+      try {
+        const result = await runFx(
+          ["ask", "--json", "--auto", "--no-save", `Run ${item.command} in sub.`],
+          { cwd: root.workspace, env: gateEnv(root, gateway, tracePath), timeoutMs: 20_000 },
+        );
+        if (result.code !== 0 || gateway.requests.length !== 2) {
+          failures.push(`${item.label}: code=${result.code} reqs=${gateway.requests.length} stderr=${result.stderr.trim()}`);
+          continue;
+        }
+        const out = toolResultOutput(gateway.requests[1]!.body, "s1");
+        if (out.includes(DEFERRED_NOTICE)) {
+          failures.push(`${item.label}: deferred`);
+          continue;
+        }
+        const parsed = parseShellPrefix(out);
+        const want = item.expectOutput(subReal);
+        if (!parsed || parsed.state !== "completed" || parsed.exit_code !== 0 || !parsed.output_delta.includes(want)) {
+          failures.push(`${item.label}: unexpected shell output=${out.slice(0, 200)}`);
+        }
+        if (!out.includes(scopedBlock("sub/AGENTS.md", "sub", subRule))) {
+          failures.push(`${item.label}: missing scoped-rules attachment`);
+        }
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+
+    // Batched: direct read-only shell followed by a root read attaches rules to the last result.
+    {
+      const root = createFixtureRoot("gate-ro-batch");
+      const tracePath = join(root.root, "trace.log");
+      const subRule = "SCOPED_GATE_RO_BATCH_RULE";
+      mkdirSync(join(root.workspace, "sub"), { recursive: true });
+      writeFileSync(join(root.workspace, "root.txt"), "root-tail\n");
+      writeFileSync(join(root.workspace, "sub/AGENTS.md"), `${subRule}\n`);
+      const subReal = realpathSync(join(root.workspace, "sub"));
+
+      const gateway = startGateGateway((_body, step) => {
+        if (step === 0) {
+          return toolBatch([
+            { id: "s1", name: "shell", input: { action: "run", cwd: "sub", command: "pwd" } },
+            { id: "r1", name: "read_file", input: { path: "root.txt" } },
+          ]);
+        }
+        if (step === 1) return fakeGatewayFinalText("done");
+        return new Response("unexpected request", { status: 500 });
+      });
+
+      try {
+        const result = await runFx(
+          ["ask", "--json", "--auto", "--no-save", "Run pwd in sub and read root.txt."],
+          { cwd: root.workspace, env: gateEnv(root, gateway, tracePath), timeoutMs: 20_000 },
+        );
+        if (result.code !== 0 || gateway.requests.length !== 2) {
+          failures.push(`batch: code=${result.code} reqs=${gateway.requests.length}`);
+        } else {
+          const shellOut = toolResultOutput(gateway.requests[1]!.body, "s1");
+          const readOut = toolResultOutput(gateway.requests[1]!.body, "r1");
+          if (shellOut.includes(DEFERRED_NOTICE)) failures.push("batch: shell deferred");
+          else {
+            const parsed = parseShellPrefix(shellOut);
+            if (!parsed || parsed.state !== "completed" || !parsed.output_delta.includes(subReal)) {
+              failures.push(`batch: unexpected shell output=${shellOut.slice(0, 200)}`);
+            }
+          }
+          if (shellOut.includes("<scoped-rules")) failures.push("batch: rules attached to first result");
+          if (!readOut.includes("root-tail")) failures.push("batch: missing root-tail");
+          if (!readOut.includes(scopedBlock("sub/AGENTS.md", "sub", subRule))) {
+            failures.push("batch: missing scoped-rules on last result");
+          }
+        }
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+
+    expect(failures).toEqual([]);
+  }, 60_000);
+
+  test("read-only built-ins invoked via toolbox run execute on unseen scoped rules", async () => {
+    const failures: string[] = [];
+
+    const variants: Array<{
+      label: string;
+      calls: ToolCallSpec[];
+      check: (body: string, subReal: string, subRule: string) => void;
+    }> = [
+      {
+        label: "toolbox-read-solo",
+        calls: [{ id: "t1", name: "toolbox", input: { run: "read_file", arguments: { path: "sub/a.txt" } } }],
+        check: (body, _subReal, subRule) => {
+          const out = toolResultOutput(body, "t1");
+          if (out.includes(DEFERRED_NOTICE)) failures.push("toolbox-read-solo: deferred");
+          else if (!out.includes("sub-a-body")) failures.push(`toolbox-read-solo: missing body (${out.slice(0, 120)})`);
+          if (!out.includes(scopedBlock("sub/AGENTS.md", "sub", subRule))) {
+            failures.push("toolbox-read-solo: missing scoped-rules");
+          }
+        },
+      },
+      {
+        label: "toolbox-read-batched",
+        calls: [
+          { id: "t1", name: "toolbox", input: { run: "read_file", arguments: { path: "sub/a.txt" } } },
+          { id: "r2", name: "read_file", input: { path: "root.txt" } },
+        ],
+        check: (body, _subReal, subRule) => {
+          const first = toolResultOutput(body, "t1");
+          const second = toolResultOutput(body, "r2");
+          if (first.includes(DEFERRED_NOTICE)) failures.push("toolbox-read-batched: deferred");
+          else if (!first.includes("sub-a-body")) failures.push(`toolbox-read-batched: missing body (${first.slice(0, 120)})`);
+          if (first.includes("<scoped-rules")) failures.push("toolbox-read-batched: rules attached to first result");
+          if (!second.includes("root-body")) failures.push("toolbox-read-batched: missing root-body");
+          if (!second.includes(scopedBlock("sub/AGENTS.md", "sub", subRule))) {
+            failures.push("toolbox-read-batched: missing scoped-rules on last result");
+          }
+        },
+      },
+      {
+        label: "toolbox-shell-pwd",
+        calls: [{ id: "t1", name: "toolbox", input: { run: "shell", arguments: { action: "run", cwd: "sub", command: "pwd" } } }],
+        check: (body, subReal, subRule) => {
+          const out = toolResultOutput(body, "t1");
+          if (out.includes(DEFERRED_NOTICE)) failures.push("toolbox-shell-pwd: deferred");
+          else {
+            const parsed = parseShellPrefix(out);
+            if (!parsed || parsed.state !== "completed" || parsed.exit_code !== 0 || !parsed.output_delta.includes(subReal)) {
+              failures.push(`toolbox-shell-pwd: unexpected output (${out.slice(0, 160)})`);
+            }
+          }
+          if (!out.includes(scopedBlock("sub/AGENTS.md", "sub", subRule))) {
+            failures.push("toolbox-shell-pwd: missing scoped-rules");
+          }
+        },
+      },
+    ];
+
+    for (const variant of variants) {
+      const root = createFixtureRoot(`gate-${variant.label}`);
+      const tracePath = join(root.root, "trace.log");
+      const subRule = `SCOPED_GATE_TOOLBOX_RULE_${variant.label}`;
+      mkdirSync(join(root.workspace, "sub"), { recursive: true });
+      writeFileSync(join(root.workspace, "root.txt"), "root-body\n");
+      writeFileSync(join(root.workspace, "sub/AGENTS.md"), `${subRule}\n`);
+      writeFileSync(join(root.workspace, "sub/a.txt"), "sub-a-body\n");
+      const subReal = realpathSync(join(root.workspace, "sub"));
+
+      const gateway = startGateGateway((_body, step) => {
+        if (step === 0) return toolBatch(variant.calls);
+        if (step === 1) return fakeGatewayFinalText("done");
+        return new Response("unexpected request", { status: 500 });
+      });
+
+      try {
+        const result = await runFx(
+          ["ask", "--json", "--auto", "--no-save", `Run ${variant.label}.`],
+          { cwd: root.workspace, env: gateEnv(root, gateway, tracePath), timeoutMs: 20_000 },
+        );
+        if (result.code !== 0 || gateway.requests.length !== 2) {
+          failures.push(`${variant.label}: code=${result.code} reqs=${gateway.requests.length} stderr=${result.stderr.trim()}`);
+          continue;
+        }
+        variant.check(gateway.requests[1]!.body, subReal, subRule);
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+
+    expect(failures).toEqual([]);
+  }, 45_000);
+
+  test("identical sibling, nested, and whitespace-trimmed scoped rules reuse same-as", async () => {
+    const failures: string[] = [];
+
+    // Sibling and nested copies matching an already-delivered scoped file (with override guard).
+    {
+      const root = createFixtureRoot("gate-dedup-sibling");
+      const tracePath = join(root.root, "trace.log");
+      const rootRule = "SCOPED_GATE_DEDUP_ROOT_DISTINCT";
+      const pkgRule = "SCOPED_GATE_DEDUP_PKG_SHARED";
+      const overrideRule = "SCOPED_GATE_DEDUP_OVERRIDE";
+      mkdirSync(join(root.workspace, "pkg/deep"), { recursive: true });
+      mkdirSync(join(root.workspace, "pkg/override/leaf"), { recursive: true });
+      mkdirSync(join(root.workspace, "pkg2"), { recursive: true });
+      writeFileSync(join(root.workspace, "AGENTS.md"), `${rootRule}\n`);
+      writeFileSync(join(root.workspace, "pkg/AGENTS.md"), `${pkgRule}\n`);
+      writeFileSync(join(root.workspace, "pkg/a.txt"), "pkg-a\n");
+      writeFileSync(join(root.workspace, "pkg2/AGENTS.md"), `${pkgRule}\n`);
+      writeFileSync(join(root.workspace, "pkg2/b.txt"), "pkg2-b\n");
+      writeFileSync(join(root.workspace, "pkg/deep/AGENTS.md"), `${pkgRule}\n`);
+      writeFileSync(join(root.workspace, "pkg/deep/c.txt"), "pkg-deep-c\n");
+      writeFileSync(join(root.workspace, "pkg/override/AGENTS.md"), `${overrideRule}\n`);
+      writeFileSync(join(root.workspace, "pkg/override/leaf/AGENTS.md"), `${pkgRule}\n`);
+      writeFileSync(join(root.workspace, "pkg/override/leaf/d.txt"), "pkg-leaf-d\n");
+
+      const gateway = startGateGateway((_body, step) => {
+        if (step === 0) return toolBatch([{ id: "r0", name: "read_file", input: { path: "pkg/a.txt" } }]);
+        if (step === 1) return toolBatch([{ id: "r1", name: "read_file", input: { path: "pkg2/b.txt" } }]);
+        if (step === 2) return toolBatch([{ id: "r2", name: "read_file", input: { path: "pkg/deep/c.txt" } }]);
+        if (step === 3) return toolBatch([{ id: "r3", name: "read_file", input: { path: "pkg/override/leaf/d.txt" } }]);
+        if (step === 4) return fakeGatewayFinalText("done");
+        return new Response("unexpected request", { status: 500 });
+      });
+
+      try {
+        const result = await runFx(
+          ["ask", "--json", "--auto", "--no-save", "Read sibling and nested scoped folders."],
+          { cwd: root.workspace, env: gateEnv(root, gateway, tracePath), timeoutMs: 25_000 },
+        );
+        expect(result.code).toBe(0);
+        expect(gateway.requests).toHaveLength(5);
+
+        const out0 = toolResultOutput(gateway.requests[1]!.body, "r0");
+        if (!out0.includes(scopedBlock("pkg/AGENTS.md", "pkg", pkgRule))) failures.push("pkg: missing full body");
+
+        const out1 = toolResultOutput(gateway.requests[2]!.body, "r1");
+        if (!out1.includes(sameAsHeader("pkg2/AGENTS.md", "pkg2", "pkg/AGENTS.md"))) {
+          failures.push("sibling pkg2: missing same-as=pkg/AGENTS.md");
+        }
+        if (out1.includes(pkgRule)) failures.push("sibling pkg2: repeated full rule body");
+
+        const out2 = toolResultOutput(gateway.requests[3]!.body, "r2");
+        if (!out2.includes(sameAsHeader("pkg/deep/AGENTS.md", "pkg/deep", "pkg/AGENTS.md"))) {
+          failures.push("nested pkg/deep: missing same-as=pkg/AGENTS.md");
+        }
+        if (out2.includes(pkgRule)) failures.push("nested pkg/deep: repeated full rule body");
+
+        const out3 = toolResultOutput(gateway.requests[4]!.body, "r3");
+        if (out3.includes("same-as=")) failures.push("override leaf: unexpected same-as=");
+        if (!out3.includes(scopedBlock("pkg/override/AGENTS.md", "pkg/override", overrideRule))) {
+          failures.push("override leaf: missing override rule");
+        }
+        if (!out3.includes(scopedBlock("pkg/override/leaf/AGENTS.md", "pkg/override/leaf", pkgRule))) {
+          failures.push("override leaf: missing full leaf rule");
+        }
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+
+    // Root-identical files differing only in leading/trailing ASCII whitespace.
+    {
+      const root = createFixtureRoot("gate-dedup-trim");
+      const tracePath = join(root.root, "trace.log");
+      const rootRule = "SCOPED_GATE_DEDUP_TRIM_RULE";
+      mkdirSync(join(root.workspace, "trail"), { recursive: true });
+      mkdirSync(join(root.workspace, "both"), { recursive: true });
+      writeFileSync(join(root.workspace, "AGENTS.md"), `${rootRule}\n`);
+      writeFileSync(join(root.workspace, "trail/AGENTS.md"), `${rootRule}\n\n`);
+      writeFileSync(join(root.workspace, "trail/a.txt"), "trail-a\n");
+      writeFileSync(join(root.workspace, "both/AGENTS.md"), ` \t\n${rootRule} \r\n\t`);
+      writeFileSync(join(root.workspace, "both/b.txt"), "both-b\n");
+
+      const gateway = startGateGateway((_body, step) => {
+        if (step === 0) return toolBatch([{ id: "t1", name: "read_file", input: { path: "trail/a.txt" } }]);
+        if (step === 1) return toolBatch([{ id: "t2", name: "read_file", input: { path: "both/b.txt" } }]);
+        if (step === 2) return fakeGatewayFinalText("done");
+        return new Response("unexpected request", { status: 500 });
+      });
+
+      try {
+        const result = await runFx(
+          ["ask", "--json", "--auto", "--no-save", "Read whitespace-variant scoped folders."],
+          { cwd: root.workspace, env: gateEnv(root, gateway, tracePath), timeoutMs: 25_000 },
+        );
+        expect(result.code).toBe(0);
+        expect(gateway.requests).toHaveLength(3);
+
+        const trailOut = toolResultOutput(gateway.requests[1]!.body, "t1");
+        if (!trailOut.includes(sameAsHeader("trail/AGENTS.md", "trail", "AGENTS.md"))) {
+          failures.push("trail: missing same-as=AGENTS.md");
+        }
+        if (trailOut.includes(rootRule)) failures.push("trail: repeated full rule body");
+
+        const bothOut = toolResultOutput(gateway.requests[2]!.body, "t2");
+        if (!bothOut.includes(sameAsHeader("both/AGENTS.md", "both", "AGENTS.md"))) {
+          failures.push("both: missing same-as=AGENTS.md");
+        }
+        if (bothOut.includes(rootRule)) failures.push("both: repeated full rule body");
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+
+    expect(failures).toEqual([]);
+  }, 45_000);
+
+  test("full untruncated read of a scoped rules file does not duplicate its body", async () => {
+    const root = createFixtureRoot("gate-full-read");
+    const tracePath = join(root.root, "trace.log");
+    const lineOne = "SCOPED_GATE_FULL_READ_LINE_ONE";
+    const lineTwo = "SCOPED_GATE_FULL_READ_LINE_TWO";
+    const ruleBody = `${lineOne}\n${lineTwo}`;
+    mkdirSync(join(root.workspace, "sub"), { recursive: true });
+    writeFileSync(join(root.workspace, "sub/AGENTS.md"), `${ruleBody}\n`);
+    writeFileSync(join(root.workspace, "sub/other.txt"), "other-sub-body\n");
+
+    const gateway = startGateGateway((_body, step) => {
+      if (step === 0) return toolBatch([{ id: "r1", name: "read_file", input: { path: "sub/AGENTS.md" } }]);
+      if (step === 1) return toolBatch([{ id: "r2", name: "read_file", input: { path: "sub/other.txt" } }]);
+      if (step === 2) return fakeGatewayFinalText("done");
+      return new Response("unexpected request", { status: 500 });
+    });
+
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--auto", "--no-save", "Read all of sub/AGENTS.md, then sub/other.txt."],
+        { cwd: root.workspace, env: gateEnv(root, gateway, tracePath), timeoutMs: 20_000 },
+      );
+      expect(result.code).toBe(0);
+      expect(gateway.requests).toHaveLength(3);
+      const out = toolResultOutput(gateway.requests[1]!.body, "r1");
+      expect(out).toContain("<path>sub/AGENTS.md</path>");
+      const contentStart = out.indexOf("<content>");
+      const contentEnd = out.indexOf("</content>", contentStart);
+      expect(contentStart).toBeGreaterThan(-1);
+      expect(contentEnd).toBeGreaterThan(contentStart);
+      const contentSlice = out.slice(contentStart, contentEnd);
+      expect(contentSlice).toContain(lineOne);
+      expect(contentSlice).toContain(lineTwo);
+      expect(out).not.toContain(scopedBlock("sub/AGENTS.md", "sub", ruleBody));
+      expect(occurrenceCount(out, lineOne)).toBe(1);
+      expect(occurrenceCount(out, lineTwo)).toBe(1);
+
+      const otherOut = toolResultOutput(gateway.requests[2]!.body, "r2");
+      expect(otherOut).toContain("other-sub-body");
+      expect(otherOut).not.toContain(lineOne);
+      expect(otherOut).not.toContain(lineTwo);
+      expect(otherOut).not.toContain(scopedBlock("sub/AGENTS.md", "sub", ruleBody));
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("mutating calls targeting scoped rules matching an already-delivered file execute with same-as", async () => {
+    const failures: string[] = [];
+
+    const rootCases: Array<{
+      label: string;
+      subRulesText: (rule: string) => string;
+      call: ToolCallSpec;
+      verifyExecuted: (ws: string, out: string) => string | null;
+    }> = [
+      {
+        label: "edit-root-match",
+        subRulesText: (rule) => `${rule}\n`,
+        call: { id: "m1", name: "edit_file", input: { path: "sub/file.txt", old_string: "before", new_string: "after" } },
+        verifyExecuted: (ws) => readFileSync(join(ws, "sub/file.txt"), "utf8") === "after\n" ? null : "file unchanged",
+      },
+      {
+        label: "write-root-match",
+        subRulesText: (rule) => `${rule}\n`,
+        call: { id: "m1", name: "write_file", input: { path: "sub/new.txt", content: "payload\n" } },
+        verifyExecuted: (ws) => existsSync(join(ws, "sub/new.txt")) && readFileSync(join(ws, "sub/new.txt"), "utf8") === "payload\n"
+          ? null
+          : "file not written",
+      },
+      {
+        label: "shell-root-match",
+        subRulesText: (rule) => `${rule}\n`,
+        call: { id: "m1", name: "shell", input: { action: "run", cwd: "sub", command: "touch created.txt && echo done" } },
+        verifyExecuted: (ws, out) => {
+          const parsed = parseShellPrefix(out);
+          if (!existsSync(join(ws, "sub/created.txt"))) return "created.txt missing";
+          if (!parsed || parsed.state !== "completed" || parsed.exit_code !== 0) return "shell did not complete";
+          return null;
+        },
+      },
+      {
+        label: "write-trailing-newline-match",
+        subRulesText: (rule) => `${rule}\n\n`,
+        call: { id: "m1", name: "write_file", input: { path: "sub/ws.txt", content: "ws-ok\n" } },
+        verifyExecuted: (ws) => existsSync(join(ws, "sub/ws.txt")) && readFileSync(join(ws, "sub/ws.txt"), "utf8") === "ws-ok\n"
+          ? null
+          : "file not written",
+      },
+    ];
+
+    for (const item of rootCases) {
+      const root = createFixtureRoot(`gate-same-${item.label}`);
+      const tracePath = join(root.root, "trace.log");
+      const rootRule = `SCOPED_GATE_SAME_ROOT_${item.label}`;
+      mkdirSync(join(root.workspace, "sub"), { recursive: true });
+      writeFileSync(join(root.workspace, "AGENTS.md"), `${rootRule}\n`);
+      writeFileSync(join(root.workspace, "sub/AGENTS.md"), item.subRulesText(rootRule));
+      writeFileSync(join(root.workspace, "sub/file.txt"), "before\n");
+
+      const gateway = startGateGateway((_body, step) => {
+        if (step === 0) return toolBatch([item.call]);
+        if (step === 1) return fakeGatewayFinalText("done");
+        return new Response("unexpected request", { status: 500 });
+      });
+
+      try {
+        const result = await runFx(
+          ["ask", "--json", "--auto", "--no-save", `Run ${item.label}.`],
+          { cwd: root.workspace, env: gateEnv(root, gateway, tracePath), timeoutMs: 20_000 },
+        );
+        expect(result.code).toBe(0);
+        expect(gateway.requests).toHaveLength(2);
+        const out = toolResultOutput(gateway.requests[1]!.body, "m1");
+        if (out.includes(DEFERRED_NOTICE)) failures.push(`${item.label}: deferred`);
+        const execErr = item.verifyExecuted(root.workspace, out);
+        if (execErr) failures.push(`${item.label}: ${execErr}`);
+        if (!out.includes(sameAsHeader("sub/AGENTS.md", "sub", "AGENTS.md"))) {
+          failures.push(`${item.label}: missing same-as=AGENTS.md`);
+        }
+        if (out.includes(rootRule)) failures.push(`${item.label}: repeated root rule body`);
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+
+    // Sibling already-delivered rule match.
+    {
+      const root = createFixtureRoot("gate-same-sibling");
+      const tracePath = join(root.root, "trace.log");
+      const rootRule = "SCOPED_GATE_SAME_SIB_ROOT";
+      const pkgRule = "SCOPED_GATE_SAME_SIB_PKG";
+      mkdirSync(join(root.workspace, "pkg"), { recursive: true });
+      mkdirSync(join(root.workspace, "pkg2"), { recursive: true });
+      writeFileSync(join(root.workspace, "AGENTS.md"), `${rootRule}\n`);
+      writeFileSync(join(root.workspace, "pkg/AGENTS.md"), `${pkgRule}\n`);
+      writeFileSync(join(root.workspace, "pkg/a.txt"), "pkg-a\n");
+      writeFileSync(join(root.workspace, "pkg2/AGENTS.md"), `${pkgRule}\n`);
+      writeFileSync(join(root.workspace, "pkg2/b.txt"), "before\n");
+
+      const gateway = startGateGateway((_body, step) => {
+        if (step === 0) return toolBatch([{ id: "r0", name: "read_file", input: { path: "pkg/a.txt" } }]);
+        if (step === 1) {
+          return toolBatch([{ id: "e1", name: "edit_file", input: { path: "pkg2/b.txt", old_string: "before", new_string: "after" } }]);
+        }
+        if (step === 2) return fakeGatewayFinalText("done");
+        return new Response("unexpected request", { status: 500 });
+      });
+
+      try {
+        const result = await runFx(
+          ["ask", "--json", "--auto", "--no-save", "Read pkg then edit identical sibling pkg2."],
+          { cwd: root.workspace, env: gateEnv(root, gateway, tracePath), timeoutMs: 20_000 },
+        );
+        expect(result.code).toBe(0);
+        expect(gateway.requests).toHaveLength(3);
+        const out = toolResultOutput(gateway.requests[2]!.body, "e1");
+        if (out.includes(DEFERRED_NOTICE)) failures.push("edit-sibling-match: deferred");
+        if (readFileSync(join(root.workspace, "pkg2/b.txt"), "utf8") !== "after\n") {
+          failures.push("edit-sibling-match: file unchanged");
+        }
+        if (!out.includes(sameAsHeader("pkg2/AGENTS.md", "pkg2", "pkg/AGENTS.md"))) {
+          failures.push("edit-sibling-match: missing same-as=pkg/AGENTS.md");
+        }
+        if (out.includes(pkgRule)) failures.push("edit-sibling-match: repeated pkg rule body");
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+
+    expect(failures).toEqual([]);
+  }, 60_000);
+
+  test("mixed batch executes mutating call for same-as folder while deferring genuinely unseen folder", async () => {
+    const root = createFixtureRoot("gate-mixed-exec");
+    const tracePath = join(root.root, "trace.log");
+    const sharedRule = "SCOPED_GATE_MIXED_EXEC_SHARED";
+    const unseenRule = "SCOPED_GATE_MIXED_EXEC_UNSEEN";
+    mkdirSync(join(root.workspace, "same"), { recursive: true });
+    mkdirSync(join(root.workspace, "unseen"), { recursive: true });
+    writeFileSync(join(root.workspace, "AGENTS.md"), `${sharedRule}\n`);
+    writeFileSync(join(root.workspace, "same/AGENTS.md"), `${sharedRule}\n`);
+    writeFileSync(join(root.workspace, "same/a.txt"), "old\n");
+    writeFileSync(join(root.workspace, "unseen/AGENTS.md"), `${unseenRule}\n`);
+    writeFileSync(join(root.workspace, "unseen/b.txt"), "old\n");
+
+    let unseenBeforeRetry = "";
+    const gateway = startGateGateway((_body, step) => {
+      if (step === 0) {
+        return toolBatch([
+          { id: "e_same", name: "edit_file", input: { path: "same/a.txt", old_string: "old", new_string: "new" } },
+          { id: "e_unseen", name: "edit_file", input: { path: "unseen/b.txt", old_string: "old", new_string: "new" } },
+        ]);
+      }
+      if (step === 1) {
+        unseenBeforeRetry = readFileSync(join(root.workspace, "unseen/b.txt"), "utf8");
+        return toolBatch([
+          { id: "e_unseen_retry", name: "edit_file", input: { path: "unseen/b.txt", old_string: "old", new_string: "new" } },
+        ]);
+      }
+      if (step === 2) return fakeGatewayFinalText("done");
+      return new Response("unexpected request", { status: 500 });
+    });
+
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--auto", "--no-save", "Edit both same and unseen folders in one batch."],
+        { cwd: root.workspace, env: gateEnv(root, gateway, tracePath), timeoutMs: 20_000 },
+      );
+      expect(result.code).toBe(0);
+      expect(gateway.requests).toHaveLength(3);
+      const sameOut = toolResultOutput(gateway.requests[1]!.body, "e_same");
+      const unseenOut = toolResultOutput(gateway.requests[1]!.body, "e_unseen");
+      expect(sameOut).not.toContain(DEFERRED_NOTICE);
+      expect(sameOut).not.toContain("<scoped-rules");
+      expect(readFileSync(join(root.workspace, "same/a.txt"), "utf8")).toBe("new\n");
+      expect(unseenOut.startsWith(DEFERRED_NOTICE)).toBe(true);
+      expect(unseenBeforeRetry).toBe("old\n");
+      expect(unseenOut).toContain(sameAsHeader("same/AGENTS.md", "same", "AGENTS.md"));
+      expect(unseenOut).toContain(scopedBlock("unseen/AGENTS.md", "unseen", unseenRule));
+      expect(readFileSync(join(root.workspace, "unseen/b.txt"), "utf8")).toBe("new\n");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("same-batch creation of a folder and its scoped rules lets a later read execute and attaches the rules", async () => {
+    const root = createFixtureRoot("gate-late-create");
+    const tracePath = join(root.root, "trace.log");
+    const lateRule = "SCOPED_GATE_LATE_CREATED_RULE";
+
+    const gateway = startGateGateway((_body, step) => {
+      if (step === 0) {
+        return toolBatch([
+          {
+            id: "mk",
+            name: "shell",
+            input: {
+              action: "run",
+              command: `mkdir -p late && printf '${lateRule}\\n' > late/AGENTS.md && printf 'late-payload\\n' > late/x.txt`,
+            },
+          },
+          { id: "rd", name: "read_file", input: { path: "late/x.txt" } },
+        ]);
+      }
+      if (step === 1) return fakeGatewayFinalText("done");
+      return new Response("unexpected request", { status: 500 });
+    });
+
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--auto", "--no-save", "Create late folder with rules and read late/x.txt."],
+        { cwd: root.workspace, env: gateEnv(root, gateway, tracePath), timeoutMs: 20_000 },
+      );
+      expect(result.code).toBe(0);
+      expect(gateway.requests).toHaveLength(2);
+      const readOut = toolResultOutput(gateway.requests[1]!.body, "rd");
+      expect(readOut).not.toContain(PENDING_NOTICE);
+      expect(readOut).not.toContain(DEFERRED_NOTICE);
+      expect(readOut).toContain("late-payload");
+      expect(readOut).toContain(scopedBlock("late/AGENTS.md", "late", lateRule));
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("newly created scoped rules in an already-touched folder defer later writes and attach to reads", async () => {
+    const failures: string[] = [];
+
+    // Same-batch edit and write after creating sub/AGENTS.md.
+    {
+      const root = createFixtureRoot("gate-late-mut");
+      const tracePath = join(root.root, "trace.log");
+      const newRule = "SCOPED_GATE_LATE_MUT_RULE";
+      mkdirSync(join(root.workspace, "sub"), { recursive: true });
+      writeFileSync(join(root.workspace, "sub/existing.txt"), "orig\n");
+
+      let existingBeforeRetry = "";
+      let yExistsBeforeRetry = false;
+      const gateway = startGateGateway((_body, step) => {
+        if (step === 0) return toolBatch([{ id: "r0", name: "read_file", input: { path: "sub/existing.txt" } }]);
+        if (step === 1) {
+          return toolBatch([
+            { id: "mk", name: "shell", input: { action: "run", command: `printf '${newRule}\\n' > sub/AGENTS.md` } },
+            { id: "e1", name: "edit_file", input: { path: "sub/existing.txt", old_string: "orig", new_string: "changed" } },
+            { id: "w1", name: "write_file", input: { path: "sub/y.txt", content: "written\n" } },
+          ]);
+        }
+        if (step === 2) {
+          existingBeforeRetry = readFileSync(join(root.workspace, "sub/existing.txt"), "utf8");
+          yExistsBeforeRetry = existsSync(join(root.workspace, "sub/y.txt"));
+          if (existingBeforeRetry === "orig\n" && !yExistsBeforeRetry) {
+            return toolBatch([
+              { id: "e2", name: "edit_file", input: { path: "sub/existing.txt", old_string: "orig", new_string: "changed" } },
+              { id: "w2", name: "write_file", input: { path: "sub/y.txt", content: "written\n" } },
+            ]);
+          }
+          return fakeGatewayFinalText("done-early");
+        }
+        if (step === 3) return fakeGatewayFinalText("done");
+        return new Response("unexpected request", { status: 500 });
+      });
+
+      try {
+        const result = await runFx(
+          ["ask", "--json", "--auto", "--no-save", "Touch sub, add rules, then edit and write in sub."],
+          { cwd: root.workspace, env: gateEnv(root, gateway, tracePath), timeoutMs: 25_000 },
+        );
+        expect(result.code).toBe(0);
+        const batchBody = gateway.requests[2]!.body;
+        const editOut = toolResultOutput(batchBody, "e1");
+        const writeOut = toolResultOutput(batchBody, "w1");
+        if (!editOut.startsWith(DEFERRED_NOTICE)) failures.push("same-batch-mut: edit_file not deferred");
+        if (!writeOut.startsWith(DEFERRED_NOTICE)) failures.push("same-batch-mut: write_file not deferred");
+        if (existingBeforeRetry !== "orig\n") failures.push("same-batch-mut: existing.txt modified before retry");
+        if (yExistsBeforeRetry) failures.push("same-batch-mut: y.txt created before retry");
+        if (editOut.includes("<scoped-rules")) failures.push("same-batch-mut: rules attached before last result");
+        if (!writeOut.includes(scopedBlock("sub/AGENTS.md", "sub", newRule))) {
+          failures.push("same-batch-mut: missing new scoped rules on last result");
+        }
+        if (existingBeforeRetry === "orig\n" && !yExistsBeforeRetry) {
+          expect(gateway.requests).toHaveLength(4);
+          if (readFileSync(join(root.workspace, "sub/existing.txt"), "utf8") !== "changed\n") {
+            failures.push("same-batch-mut: retry edit_file failed");
+          }
+          if (!existsSync(join(root.workspace, "sub/y.txt")) || readFileSync(join(root.workspace, "sub/y.txt"), "utf8") !== "written\n") {
+            failures.push("same-batch-mut: retry write_file failed");
+          }
+        }
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+
+    // Same-batch read after creating sub/AGENTS.md.
+    {
+      const root = createFixtureRoot("gate-late-read");
+      const tracePath = join(root.root, "trace.log");
+      const newRule = "SCOPED_GATE_LATE_READ_RULE";
+      mkdirSync(join(root.workspace, "sub"), { recursive: true });
+      writeFileSync(join(root.workspace, "sub/existing.txt"), "orig\n");
+
+      const gateway = startGateGateway((_body, step) => {
+        if (step === 0) return toolBatch([{ id: "r0", name: "read_file", input: { path: "sub/existing.txt" } }]);
+        if (step === 1) {
+          return toolBatch([
+            { id: "mk", name: "shell", input: { action: "run", command: `printf '${newRule}\\n' > sub/AGENTS.md` } },
+            { id: "r1", name: "read_file", input: { path: "sub/existing.txt" } },
+          ]);
+        }
+        if (step === 2) return fakeGatewayFinalText("done");
+        return new Response("unexpected request", { status: 500 });
+      });
+
+      try {
+        const result = await runFx(
+          ["ask", "--json", "--auto", "--no-save", "Touch sub, add rules, then read sub/existing.txt."],
+          { cwd: root.workspace, env: gateEnv(root, gateway, tracePath), timeoutMs: 25_000 },
+        );
+        expect(result.code).toBe(0);
+        const readOut = toolResultOutput(gateway.requests[2]!.body, "r1");
+        if (readOut.includes(DEFERRED_NOTICE) || readOut.includes(PENDING_NOTICE)) {
+          failures.push("same-batch-read: unexpectedly deferred");
+        }
+        if (!readOut.includes("orig")) failures.push("same-batch-read: missing file content");
+        if (!readOut.includes(scopedBlock("sub/AGENTS.md", "sub", newRule))) {
+          failures.push("same-batch-read: missing new scoped rules");
+        }
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+
+    // Next-step same-turn write after creating sub/AGENTS.md.
+    {
+      const root = createFixtureRoot("gate-next-step");
+      const tracePath = join(root.root, "trace.log");
+      const newRule = "SCOPED_GATE_NEXT_STEP_RULE";
+      mkdirSync(join(root.workspace, "sub"), { recursive: true });
+      writeFileSync(join(root.workspace, "sub/existing.txt"), "orig\n");
+
+      const gateway = startGateGateway((_body, step) => {
+        if (step === 0) return toolBatch([{ id: "r0", name: "read_file", input: { path: "sub/existing.txt" } }]);
+        if (step === 1) {
+          return toolBatch([
+            { id: "mk", name: "shell", input: { action: "run", command: `printf '${newRule}\\n' > sub/AGENTS.md` } },
+          ]);
+        }
+        if (step === 2) return toolBatch([{ id: "w1", name: "write_file", input: { path: "sub/z.txt", content: "z\n" } }]);
+        if (step === 3) return fakeGatewayFinalText("done");
+        return new Response("unexpected request", { status: 500 });
+      });
+
+      try {
+        const result = await runFx(
+          ["ask", "--json", "--auto", "--no-save", "Touch sub, add rules, then write on the next step."],
+          { cwd: root.workspace, env: gateEnv(root, gateway, tracePath), timeoutMs: 25_000 },
+        );
+        expect(result.code).toBe(0);
+        const writeOut = toolResultOutput(gateway.requests[3]!.body, "w1");
+        if (!writeOut.startsWith(DEFERRED_NOTICE)) failures.push("next-step-write: write_file not deferred");
+        if (existsSync(join(root.workspace, "sub/z.txt"))) failures.push("next-step-write: z.txt created");
+        if (!writeOut.includes(scopedBlock("sub/AGENTS.md", "sub", newRule))) {
+          failures.push("next-step-write: missing new scoped rules");
+        }
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+
+    // Same-batch symlink swap from an unruled directory to a ruled directory.
+    {
+      const root = createFixtureRoot("gate-symlink-swap");
+      const tracePath = join(root.root, "trace.log");
+      const swapRule = "SCOPED_GATE_SYMLINK_SWAP_RULE";
+      mkdirSync(join(root.workspace, "clean"), { recursive: true });
+      mkdirSync(join(root.workspace, "ruled"), { recursive: true });
+      writeFileSync(join(root.workspace, "clean/t.txt"), "clean-val\n");
+      writeFileSync(join(root.workspace, "ruled/AGENTS.md"), `${swapRule}\n`);
+      writeFileSync(join(root.workspace, "ruled/t.txt"), "ruled-val\n");
+      symlinkSync("clean", join(root.workspace, "link"));
+
+      const gateway = startGateGateway((_body, step) => {
+        if (step === 0) return toolBatch([{ id: "r0", name: "read_file", input: { path: "link/t.txt" } }]);
+        if (step === 1) {
+          return toolBatch([
+            { id: "sw", name: "shell", input: { action: "run", command: "ln -sfn ruled link" } },
+            { id: "w1", name: "write_file", input: { path: "link/out.txt", content: "swapped\n" } },
+          ]);
+        }
+        if (step === 2) return fakeGatewayFinalText("done");
+        return new Response("unexpected request", { status: 500 });
+      });
+
+      try {
+        const result = await runFx(
+          ["ask", "--json", "--auto", "--no-save", "Read via link, swap link to ruled, then write via link."],
+          { cwd: root.workspace, env: gateEnv(root, gateway, tracePath), timeoutMs: 25_000 },
+        );
+        expect(result.code).toBe(0);
+        const writeOut = toolResultOutput(gateway.requests[2]!.body, "w1");
+        if (!writeOut.startsWith(DEFERRED_NOTICE) && !writeOut.startsWith("Not executed:")) {
+          failures.push("symlink-swap: write_file was neither deferred nor blocked");
+        }
+        if (existsSync(join(root.workspace, "ruled/out.txt"))) failures.push("symlink-swap: ruled/out.txt created");
+        if (existsSync(join(root.workspace, "clean/out.txt"))) failures.push("symlink-swap: clean/out.txt created");
+        if (readFileSync(join(root.workspace, "clean/t.txt"), "utf8") !== "clean-val\n") {
+          failures.push("symlink-swap: clean/t.txt modified");
+        }
+        if (!writeOut.includes("<scoped-rules from=") || !writeOut.includes(swapRule)) {
+          failures.push("symlink-swap: missing ruled scoped rules");
+        }
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+
+    expect(failures).toEqual([]);
+  }, 60_000);
+
+  test("newly created scoped rules matching already-delivered root rules execute later write with same-as", async () => {
+    const root = createFixtureRoot("gate-late-same");
+    const tracePath = join(root.root, "trace.log");
+    const rootRule = "SCOPED_GATE_LATE_MATCH_ROOT";
+    mkdirSync(join(root.workspace, "sub"), { recursive: true });
+    writeFileSync(join(root.workspace, "AGENTS.md"), `${rootRule}\n`);
+    writeFileSync(join(root.workspace, "sub/existing.txt"), "orig\n");
+
+    const gateway = startGateGateway((_body, step) => {
+      if (step === 0) return toolBatch([{ id: "r0", name: "read_file", input: { path: "sub/existing.txt" } }]);
+      if (step === 1) {
+        return toolBatch([
+          { id: "mk", name: "shell", input: { action: "run", command: `printf '${rootRule}\\n' > sub/AGENTS.md` } },
+          { id: "w1", name: "write_file", input: { path: "sub/y.txt", content: "good\n" } },
+        ]);
+      }
+      if (step === 2) return fakeGatewayFinalText("done");
+      return new Response("unexpected request", { status: 500 });
+    });
+
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--auto", "--no-save", "Touch sub, add root-matching rules, then write sub/y.txt."],
+        { cwd: root.workspace, env: gateEnv(root, gateway, tracePath), timeoutMs: 25_000 },
+      );
+      expect(result.code).toBe(0);
+      expect(gateway.requests).toHaveLength(3);
+      const writeOut = toolResultOutput(gateway.requests[2]!.body, "w1");
+      expect(writeOut).not.toContain(DEFERRED_NOTICE);
+      expect(existsSync(join(root.workspace, "sub/y.txt"))).toBe(true);
+      expect(readFileSync(join(root.workspace, "sub/y.txt"), "utf8")).toBe("good\n");
+      expect(writeOut).toContain(sameAsHeader("sub/AGENTS.md", "sub", "AGENTS.md"));
+      expect(writeOut).not.toContain(rootRule);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 30_000);
+});
