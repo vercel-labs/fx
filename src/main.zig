@@ -1682,7 +1682,7 @@ const App = struct {
         // Children close first: they borrow main's session store.
         AgentsAppRuntime.shutdownChildren(self);
         shutdown_trace.beginCloseStage("session_close", "draft_flush");
-        SessionAppRuntime.flushDraftForExit(self, main_agent);
+        SessionAppRuntime.flushDraftForExitBefore(self, main_agent, handover_ms);
         // The resume command is the first instance's, or the launched
         // instance's the user quit from, which its teardown kept.
         const resume_handoff = SessionAppRuntime.finalizePersistenceWithResumeHandoff(self, main_agent) orelse
@@ -15740,6 +15740,108 @@ test "closing the first instance while its interrupted-turn hint waits drops the
     const trace = try io_mod.readFileToEnd(alloc, &trace_file, 1024 * 1024);
     defer alloc.free(trace);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "event=interrupted_turn_hint_dropped reason=first_instance_closed"));
+}
+
+test "closing the first instance on the input loop while its draft open task runs hands it off without blocking" {
+    if (comptime builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
+    const draft_saver = @import("core/session/draft_saver.zig");
+    const input_loop_guard = @import("core/shared/input_loop_guard.zig");
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+
+    const Hold = struct {
+        var inside: std.atomic.Value(u32) = .init(0);
+        var gate: std.atomic.Value(u32) = .init(0);
+
+        fn reset() void {
+            inside.store(0, .seq_cst);
+            gate.store(0, .seq_cst);
+        }
+
+        fn pause() void {
+            const zio = io_mod.getIo();
+            inside.store(1, .seq_cst);
+            zio.futexWake(u32, &inside.raw, std.math.maxInt(u32));
+            const until = io_mod.awakeMilliTimestamp() + 10_000;
+            while (gate.load(.seq_cst) == 0) {
+                const left_ms = until - io_mod.awakeMilliTimestamp();
+                if (left_ms <= 0) break;
+                zio.futexWaitTimeout(u32, &gate.raw, 0, .{ .duration = .{ .raw = .fromMilliseconds(left_ms), .clock = .awake } }) catch |err| switch (err) {
+                    // Canceled wakes the loop, which re-checks `gate` and deadline.
+                    error.Canceled => {},
+                };
+            }
+            inside.store(0, .seq_cst);
+        }
+
+        fn waitInside() void {
+            const zio = io_mod.getIo();
+            while (inside.load(.seq_cst) == 0) {
+                zio.futexWaitTimeout(u32, &inside.raw, 0, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch |err| switch (err) {
+                    // Canceled wakes the loop, which re-checks `inside`.
+                    error.Canceled => {},
+                };
+            }
+        }
+
+        fn letGo() void {
+            gate.store(1, .seq_cst);
+            io_mod.getIo().futexWake(u32, &gate.raw, std.math.maxInt(u32));
+        }
+
+        fn letGoOnceReported(seen: u32) void {
+            const until = io_mod.awakeMilliTimestamp() + 10_000;
+            while (gate.load(.seq_cst) == 0 and input_loop_guard.reportCountForTest() == seen) {
+                if (io_mod.awakeMilliTimestamp() >= until) break;
+                io_mod.getIo().futexWaitTimeout(u32, &gate.raw, 0, .{ .duration = .{ .raw = .fromMilliseconds(1), .clock = .awake } }) catch |err| switch (err) {
+                    // Canceled when the defer cancels this helper on pass; exit and let go.
+                    error.Canceled => break,
+                };
+            }
+            letGo();
+        }
+    };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const folder = try std.Io.Dir.path.join(alloc, &.{ root, "drafts", "workspace" });
+    defer alloc.free(folder);
+
+    Hold.reset();
+    draft_saver.test_before_run = Hold.pause;
+    defer {
+        draft_saver.test_before_run = null;
+        Hold.letGo();
+        session_persistence.awaitHandedOffTasks(null);
+    }
+
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io);
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    _ = try addTestInstanceAgent(&app, "second");
+    App.SessionAppRuntime.queueInterruptedTurnHint(&app);
+    app.main_agent.session_persistence.draft = .{ .alloc = alloc };
+    try app.main_agent.session_persistence.draft.rebind(1, .{ .folder = folder, .kind = .new_session }, 64 * 1024, 1_000);
+    Hold.waitInside();
+
+    const reports = input_loop_guard.reportCountForTest();
+    var release_if_reported = try io.concurrent(Hold.letGoOnceReported, .{reports});
+    defer release_if_reported.cancel(io);
+    input_loop_guard.enter();
+    try App.AgentsAppRuntime.closeFirstInstance(&app);
+    input_loop_guard.leave();
+
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expectEqual(@as(usize, 1), session_persistence.handedOffTasksForTest());
+    Hold.letGo();
+    session_persistence.awaitHandedOffTasks(null);
+    try std.testing.expectEqual(@as(usize, 0), session_persistence.handedOffTasksForTest());
 }
 
 // The per-step refresh of a selected MCP tool reads the host's rules through the agent's own deps, in
