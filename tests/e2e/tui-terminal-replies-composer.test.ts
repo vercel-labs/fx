@@ -462,3 +462,72 @@ test(
   },
   TIMEOUT,
 );
+
+async function expectExitsWithZero(timeoutMs: number): Promise<void> {
+  const proc = ptyFx!;
+  const outcome = await Promise.race([
+    proc.exited.then((code) => ({ kind: "exited" as const, code })),
+    Bun.sleep(timeoutMs).then(() => ({ kind: "timeout" as const })),
+  ]);
+  expect(outcome).toEqual({ kind: "exited", code: 0 });
+}
+
+for (const gapMs of [35, 60, 110]) {
+  test(
+    `bare Esc followed by /quit after ${gapMs}ms exits instead of pairing as Meta-/`,
+    async () => {
+      await startFx(40, ["ok"]);
+      write("\x1b");
+      await Bun.sleep(gapMs);
+      write("/quit\r");
+      await expectExitsWithZero(5_000);
+      expect(gateway!.requestCount()).toBe(0);
+    },
+    TIMEOUT,
+  );
+}
+
+test(
+  "bare Esc followed by /quit across a SIGSTOP stall exits instead of pairing as Meta-/",
+  async () => {
+    await startFx(40, ["ok"]);
+    write("\x1b");
+    // Give fx a short moment (< 30 ms) to read 0x1b before stopping it so 0x1b
+    // is held in-process across the 500 ms stall while /quit waits unread.
+    await Bun.sleep(10);
+    const pid = ptyFx!.pid;
+    process.kill(pid, "SIGSTOP");
+    try {
+      write("/quit\r");
+      await Bun.sleep(500);
+    } finally {
+      process.kill(pid, "SIGCONT");
+    }
+    await expectExitsWithZero(5_000);
+    expect(gateway!.requestCount()).toBe(0);
+  },
+  TIMEOUT,
+);
+
+test(
+  "atomic ESC+/ still pairs as Meta-/ and split bracketed paste after bare Esc still pastes",
+  async () => {
+    await startFx(40, ["ok", "ok"]);
+    // Atomic ESC + / (0 ms gap): legacy Meta-/ swallows '/', leaving "hi".
+    write("\x1b/hi\r");
+    await waitForRequests(1);
+    expect(userText(0)).toBe("hi");
+    await waitFor(() => turnsFinished() >= 1, "first turn end");
+
+    // Split bracketed paste start (`\x1b`, then 60 ms gap, then `[200~...`):
+    // LateMarker still catches `[200~` so pasted `/quit` is text, not exit.
+    write("\x1b");
+    await Bun.sleep(60);
+    write("[200~pasted /quit\x1b[201~");
+    await waitFor(() => visibleText(ptyOutput).includes("pasted /quit"), "pasted text in composer");
+    write("\r");
+    await waitForRequests(2);
+    expect(userText(1)).toBe("pasted /quit");
+  },
+  TIMEOUT,
+);

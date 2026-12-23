@@ -1120,6 +1120,7 @@ pub fn Runtime(comptime App: type) type {
             app: *App,
             agent: *AppAgent,
             paste_active: bool,
+            arrival_ms: ?i64,
         ) input_action.TerminalDecodeContext {
             if (paste_active) {
                 return .{
@@ -1130,12 +1131,13 @@ pub fn Runtime(comptime App: type) type {
                 };
             }
             return .{
-                .now_ms = io_mod.milliTimestamp(),
+                .now_ms = arrival_ms orelse io_mod.milliTimestamp(),
                 .paste_active = false,
                 .cancel_pending = interrupt_rt.hasActiveOperation(app, agent),
                 .question_freeform_selected = agent.question_prompt.isFreeformSelected(),
                 .orphan_control_string = strictControlStringWindowActive(app, agent),
                 .paste_marker_no_idle_timeout = pasteMarkerNoIdleTimeoutActive(app, agent),
+                .escape_timeout_ms = terminalActionTimeoutMs(app, input_action.escape_timeout_ms),
             };
         }
 
@@ -1155,9 +1157,17 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn prepareTerminalDecode(app: *App, agent: *AppAgent) !?input_action.TerminalDecodeContext {
+            return prepareTerminalDecodeAt(app, agent, null);
+        }
+
+        pub fn prepareTerminalDecodeAt(
+            app: *App,
+            agent: *AppAgent,
+            arrival_ms: ?i64,
+        ) !?input_action.TerminalDecodeContext {
             if (!try app_worker_runtime.Runtime(App).authorizeInteractiveAdmission(app, agent)) return null;
             const paste_active = terminalPasteActive(app);
-            return terminalDecodeContext(app, agent, paste_active);
+            return terminalDecodeContext(app, agent, paste_active, arrival_ms);
         }
 
         fn ingressIgnored(ingress: input_action.TerminalInputIngress) bool {
@@ -1490,6 +1500,16 @@ pub fn Runtime(comptime App: type) type {
             input_limits: paste_framing.InputLimits,
             max_prompt_history: usize,
         ) !void {
+            return handleTerminalByteAcrossSessionTransitionAt(app, byte, null, input_limits, max_prompt_history);
+        }
+
+        pub fn handleTerminalByteAcrossSessionTransitionAt(
+            app: *App,
+            byte: u8,
+            arrival_ms: ?i64,
+            input_limits: paste_framing.InputLimits,
+            max_prompt_history: usize,
+        ) !void {
             const session_rt = app_session_runtime.Runtime(App);
             defer session_rt.finishDeferredSessionInputReplay(app, agents.screenAgentOf(app));
             while (true) {
@@ -1511,7 +1531,7 @@ pub fn Runtime(comptime App: type) type {
                 if (agents.screenAgentOf(app).session_persistence.pending_live_session_policy == null and
                     !app.terminal_input_runtime.hasDeferredSessionInput()) break;
             }
-            try handleTerminalByteWithLimits(app, byte, input_limits, max_prompt_history);
+            try handleTerminalByteWithLimitsAt(app, byte, arrival_ms, input_limits, max_prompt_history);
         }
 
         pub fn flushDeferredSessionInput(
@@ -1550,7 +1570,17 @@ pub fn Runtime(comptime App: type) type {
             input_limits: paste_framing.InputLimits,
             max_prompt_history: usize,
         ) !void {
-            const context = try prepareTerminalDecode(app, agents.screenAgentOf(app)) orelse return;
+            return handleTerminalByteWithLimitsAt(app, byte, null, input_limits, max_prompt_history);
+        }
+
+        pub fn handleTerminalByteWithLimitsAt(
+            app: *App,
+            byte: u8,
+            arrival_ms: ?i64,
+            input_limits: paste_framing.InputLimits,
+            max_prompt_history: usize,
+        ) !void {
+            const context = try prepareTerminalDecodeAt(app, agents.screenAgentOf(app), arrival_ms) orelse return;
             // Only a byte that admission let in is the late rest's.
             if (app.input_runtime.late_paste.active()) app.input_runtime.late_paste.noteByte(io_mod.milliTimestamp());
             if (context.paste_active) {

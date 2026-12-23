@@ -219,6 +219,7 @@ const loop_timeout = @import("ui/loop_timeout.zig");
 const loop_wake = @import("core/agent/loop_wake.zig");
 const footer_runtime = @import("ui/footer/runtime.zig");
 const ui_input = @import("ui/input/runtime.zig");
+const input_action = @import("core/input/input_action.zig");
 const paste_framing = @import("core/input/paste_framing.zig");
 const registered_entities = @import("core/input/registered_entities.zig");
 const ui_render = @import("ui/render.zig");
@@ -274,7 +275,7 @@ const max_read_file_bytes: usize = 50 * 1024;
 const max_read_file_lines: usize = tool_dispatch.default_max_read_file_lines;
 const max_read_file_line_len: usize = 2000;
 const max_command_output_bytes: usize = 64 * 1024;
-const input_escape_timeout_ms: i64 = 30;
+const input_escape_timeout_ms: i64 = input_action.escape_timeout_ms;
 
 const max_prompt_history: usize = 100;
 
@@ -4543,9 +4544,14 @@ const App = struct {
     }
 
     fn handleTerminalInputByte(self: *App, byte: u8) !void {
-        try InputAppRuntime.handleTerminalByteAcrossSessionTransition(
+        try self.handleTerminalInputByteAt(byte, null);
+    }
+
+    fn handleTerminalInputByteAt(self: *App, byte: u8, arrival_ms: ?i64) !void {
+        try InputAppRuntime.handleTerminalByteAcrossSessionTransitionAt(
             self,
             byte,
+            arrival_ms,
             input_limits,
             max_prompt_history,
         );
@@ -5493,6 +5499,10 @@ const App = struct {
     }
 
     fn handleAfterThemeMonitorByte(self: *App, byte: u8) !void {
+        try self.handleAfterThemeMonitorByteAt(byte, null);
+    }
+
+    fn handleAfterThemeMonitorByteAt(self: *App, byte: u8, arrival_ms: ?i64) !void {
         if (try self.routeActivePasteTransportByte(byte)) return;
         if (comptime !host_target.is_wasm) {
             const launch = &self.terminal_input_runtime.terminal_launch_cursor;
@@ -5518,14 +5528,18 @@ const App = struct {
                 }
             }
         }
-        try self.handleAfterLaunchCursorByte(byte);
+        try self.handleAfterLaunchCursorByteAt(byte, arrival_ms);
     }
 
     fn handleAfterLaunchCursorByte(self: *App, byte: u8) !void {
+        try self.handleAfterLaunchCursorByteAt(byte, null);
+    }
+
+    fn handleAfterLaunchCursorByteAt(self: *App, byte: u8, arrival_ms: ?i64) !void {
         if (try self.routeActivePasteTransportByte(byte)) return;
         if (!self.terminal_input_runtime.terminal_cursor_probe.interceptsInput()) {
             if (try self.beginNativeClearProbe(byte)) return;
-            try self.handleTerminalInputByte(byte);
+            try self.handleTerminalInputByteAt(byte, arrival_ms);
             return;
         }
 
@@ -5602,7 +5616,10 @@ const App = struct {
                     InputAppRuntime.adoptAbandonedControlString(self, now_ms);
                 }
                 for (batch, 0..) |forwarded_byte, index| {
-                    try self.handleAfterThemeMonitorByte(forwarded_byte);
+                    try self.handleAfterThemeMonitorByteAt(
+                        forwarded_byte,
+                        forwarded.arrivalMsAt(index, now_ms),
+                    );
                     if (self.should_exit) {
                         traceForwardedDropAfterExit("theme monitor", batch.len - index - 1);
                         return;
@@ -5635,7 +5652,8 @@ const App = struct {
                     }
                 },
                 .theme_monitor => {
-                    try self.handleAfterThemeMonitorByte(byte);
+                    const deferred_arrival_ms = self.terminal_input_runtime.terminal_theme_monitor.deferredArrivalMs();
+                    try self.handleAfterThemeMonitorByteAt(byte, deferred_arrival_ms);
                     if (!self.terminal_input_runtime.terminal_theme_monitor.hasPendingInput()) {
                         try InputAppRuntime.settlePendingControlStringAtDeliveryEnd(
                             self,
@@ -6526,8 +6544,44 @@ test "poll timeout stays active 8 ms while theme monitor buffers an escape byte"
     app.terminal_input_runtime.terminal_theme_monitor.start();
     try std.testing.expectEqual(@as(i32, 250), App.loopPollTimeoutMs(&app, 8));
 
-    try std.testing.expectEqual(.pending, app.terminal_input_runtime.terminal_theme_monitor.feed(0x1b, 1_000));
+    const now_ms = io_mod.milliTimestamp();
+    try std.testing.expectEqual(.pending, app.terminal_input_runtime.terminal_theme_monitor.feed(0x1b, now_ms));
     try std.testing.expectEqual(@as(i32, 8), App.loopPollTimeoutMs(&app, 8));
+
+    // Once the buffered Escape is past its 30 ms hold, poll wakes immediately
+    // instead of overshooting by an 8 ms active tick.
+    app.terminal_input_runtime.terminal_theme_monitor.candidate_deadline_ms = now_ms - 1;
+    try std.testing.expectEqual(@as(i32, 0), App.loopPollTimeoutMs(&app, 8));
+}
+
+test "bare Escape held in theme monitor for 35ms executes /quit instead of Meta-/" {
+    // 1. Direct forward path: 0x1b is still held in theme_monitor when "/quit\r" arrives 35 ms later.
+    {
+        var app = App{ .alloc = std.testing.allocator };
+        defer app.deinit();
+        app.terminal_input_runtime.terminal_theme_monitor.start();
+
+        const now_ms = io_mod.milliTimestamp();
+        try std.testing.expectEqual(.pending, app.terminal_input_runtime.terminal_theme_monitor.feed(0x1b, now_ms - 35));
+        for ("/quit\r") |byte| try app.handleThemeMonitorByte(byte);
+        try std.testing.expect(app.should_exit);
+    }
+
+    // 2. Deferred handoff path: theme_monitor.poll hands off 0x1b at 30 ms, then "/quit\r" arrives at 35 ms.
+    {
+        var app = App{ .alloc = std.testing.allocator };
+        defer app.deinit();
+        app.terminal_input_runtime.terminal_theme_monitor.start();
+
+        const now_ms = io_mod.milliTimestamp();
+        try std.testing.expectEqual(.pending, app.terminal_input_runtime.terminal_theme_monitor.feed(0x1b, now_ms - 35));
+        app.terminal_input_runtime.terminal_theme_monitor.poll(now_ms - 5);
+        while (App.loopNextCollectedByte(&app)) |deferred| {
+            try App.loopHandleByte(&app, deferred);
+        }
+        for ("/quit\r") |byte| try app.handleThemeMonitorByte(byte);
+        try std.testing.expect(app.should_exit);
+    }
 }
 
 test "inside tmux, a report read right after a frame set fx's background is dropped as fx's own echo" {

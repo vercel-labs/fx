@@ -136,6 +136,10 @@ pub const TerminalInputEvent = union(enum) {
     action: DecodedTerminalAction,
 };
 
+/// Quiet wait before a standalone bare Escape (`0x1b`) flushes as `.escape`
+/// instead of pairing with a following byte as a legacy Alt/Meta key (R1.8).
+pub const escape_timeout_ms: i64 = 30;
+
 /// Core-owned facts sampled before UI advances its terminal decoder.
 pub const TerminalDecodeContext = struct {
     now_ms: i64,
@@ -152,6 +156,10 @@ pub const TerminalDecodeContext = struct {
     /// after `ESC`) never quiet-expires into raw typing; it ends only on a
     /// non-matching byte, Esc, or Ctrl+C (R4.1).
     paste_marker_no_idle_timeout: bool = false,
+    /// Bare-Escape expiry timeout in ms when evaluating an incoming byte against
+    /// a held lone `0x1b` (`stage == 1`). When null, incoming bytes do not expire
+    /// `stage == 1` by timestamp.
+    escape_timeout_ms: ?i64 = null,
 };
 
 /// One terminal byte produces at most one event. When a decoded action must be

@@ -52,6 +52,9 @@ pub const Decoder = struct {
     /// Set when flushing a double bare Escape (`\x1b\x1b`) so the replayed
     /// second `0x1b` emits `.escape` immediately without waiting another timeout.
     pending_double_escape: bool = false,
+    /// Optional byte to replay after the second `.escape` of a flushed double
+    /// bare Escape (for example when a non-introducer byte arrives after expiry).
+    pending_double_escape_then: ?u8 = null,
     /// Retains protocol ownership when a control-string introducer (`ESC ]`,
     /// `ESC P`, `ESC _`, `ESC ^`, `ESC X`) stalls on a decision/auth surface so
     /// fragmented tails cannot arrive as raw approval/answer keys (R4.1).
@@ -256,8 +259,11 @@ pub const Decoder = struct {
         }
         if (self.pending_double_escape) {
             self.pending_double_escape = false;
+            const then = self.pending_double_escape_then;
+            self.pending_double_escape_then = null;
             if (byte == 0x1b) {
                 appendAction(&ingress, .escape, false, null);
+                ingress.replay_byte_after_routing = then;
                 return ingress;
             }
         }
@@ -334,6 +340,21 @@ pub const Decoder = struct {
         }
 
         if (self.stage != 0) {
+            if (escape_parser.isBareEscapeStage(self.stage)) {
+                if (context.escape_timeout_ms) |timeout_ms| {
+                    if (context.now_ms - self.started_ms >= timeout_ms and
+                        !escape_parser.isEscapeSequenceIntroducerByte(byte))
+                    {
+                        self.expireBareEscape(
+                            context.now_ms,
+                            context.paste_marker_no_idle_timeout,
+                            byte,
+                            &ingress,
+                        );
+                        return ingress;
+                    }
+                }
+            }
             if (byte == 0x03 and escape_parser.isCsiStage(self.stage)) {
                 if (escape_parser.startsPasteStartMarker(self.stage, self.param, self.param2)) {
                     debug_trace.logf("input", "discard pending paste start marker reason=ctrl_c", .{});
@@ -823,6 +844,17 @@ pub const Decoder = struct {
             return ingress;
         }
 
+        self.expireBareEscape(now_ms, paste_marker_no_idle_timeout, null, &ingress);
+        return ingress;
+    }
+
+    fn expireBareEscape(
+        self: *Decoder,
+        now_ms: i64,
+        paste_marker_no_idle_timeout: bool,
+        replay_after: ?u8,
+        ingress: *input_action.TerminalInputIngress,
+    ) void {
         const was_cancel_pending = self.cancel_pending;
         const was_double = escape_parser.isDoubleBareEscapeStage(self.stage);
         const no_idle = self.paste_marker_no_idle_timeout or paste_marker_no_idle_timeout;
@@ -835,12 +867,14 @@ pub const Decoder = struct {
         }
         self.reset();
         self.late_marker = LateMarker.open(0, now_ms, no_idle);
-        appendAction(&ingress, .escape, was_cancel_pending, null);
+        appendAction(ingress, .escape, was_cancel_pending, null);
         if (was_double) {
             self.pending_double_escape = true;
+            self.pending_double_escape_then = replay_after;
             ingress.replay_byte_after_routing = 0x1b;
+        } else if (replay_after) |next_byte| {
+            ingress.replay_byte_after_routing = next_byte;
         }
-        return ingress;
     }
 
     /// Decides the Esc a legacy mouse report took as its column or row byte.
@@ -2845,4 +2879,100 @@ test "dropping held LateMarker or partial paste start marker bytes on Esc or Ctr
     try std.testing.expect(std.mem.find(u8, trace, "late paste marker held bytes dropped bytes=2 reason=ctrl_c") != null);
     try std.testing.expect(std.mem.find(u8, trace, "discard pending paste start marker reason=ctrl_c") != null);
     try std.testing.expect(std.mem.find(u8, trace, "discard pending paste start marker reason=escape") != null);
+}
+
+test "bare Escape expires by timestamp on non-introducer bytes while keeping split protocol introducers intact" {
+    // 1. Within timeout (29 ms): ESC + '/' pairs as Meta-/ (.ignore).
+    {
+        var decoder = Decoder{};
+        _ = decoder.feed(0x1b, .{ .now_ms = 1_000, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = 30 });
+        const meta = decoder.feed('/', .{ .now_ms = 1_029, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = 30 });
+        try std.testing.expectEqual(input_action.Action.ignore, meta.event.?.action.action);
+        try std.testing.expect(meta.replay_byte_after_routing == null);
+    }
+
+    // 2. At or past timeout (30 ms and 500 ms stall): ESC expires as .escape and replays '/'.
+    for ([_]i64{ 30, 35, 500 }) |gap_ms| {
+        var decoder = Decoder{};
+        _ = decoder.feed(0x1b, .{ .now_ms = 1_000, .paste_active = false, .cancel_pending = true, .escape_timeout_ms = 30 });
+        const expired = decoder.feed('/', .{ .now_ms = 1_000 + gap_ms, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = 30 });
+        try std.testing.expectEqual(input_action.Action.escape, expired.event.?.action.action);
+        try std.testing.expect(expired.event.?.action.cancel_pending);
+        try std.testing.expectEqual(@as(?u8, '/'), expired.replay_byte_after_routing);
+        const replayed = decoder.feedReplay('/', .{ .now_ms = 1_000 + gap_ms, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = 30 });
+        try std.testing.expectEqual(@as(u8, '/'), replayed.event.?.raw.byte);
+    }
+
+    // 3. Double bare Escape (`\x1b\x1b`) followed by '/' after a stall emits two Escapes then '/'.
+    {
+        var decoder = Decoder{};
+        _ = decoder.feed(0x1b, .{ .now_ms = 2_000, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = 30 });
+        _ = decoder.feed(0x1b, .{ .now_ms = 2_005, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = 30 });
+        const first = decoder.feed('/', .{ .now_ms = 2_505, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = 30 });
+        try std.testing.expectEqual(input_action.Action.escape, first.event.?.action.action);
+        try std.testing.expectEqual(@as(?u8, 0x1b), first.replay_byte_after_routing);
+        const second = decoder.feedReplay(0x1b, .{ .now_ms = 2_505, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = 30 });
+        try std.testing.expectEqual(input_action.Action.escape, second.event.?.action.action);
+        try std.testing.expectEqual(@as(?u8, '/'), second.replay_byte_after_routing);
+        const slash = decoder.feedReplay('/', .{ .now_ms = 2_505, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = 30 });
+        try std.testing.expectEqual(@as(u8, '/'), slash.event.?.raw.byte);
+    }
+
+    // 4. Split bracketed-paste start (`\x1b` + 500 ms stall + `[200~`) still enters paste without spurious .escape.
+    {
+        var decoder = Decoder{};
+        _ = decoder.feed(0x1b, .{ .now_ms = 3_000, .paste_active = false, .cancel_pending = false, .paste_marker_no_idle_timeout = true, .escape_timeout_ms = 30 });
+        var paste_started = false;
+        for ("[200~") |byte| {
+            const ing = decoder.feed(byte, .{ .now_ms = 3_500, .paste_active = false, .cancel_pending = false, .paste_marker_no_idle_timeout = true, .escape_timeout_ms = 30 });
+            if (ing.event) |ev| {
+                try std.testing.expect(ev == .action);
+                try std.testing.expect(ev.action.action != .escape);
+                if (ev.action.action == .paste_start) paste_started = true;
+            }
+        }
+        try std.testing.expect(paste_started);
+    }
+
+    // 5. Split arrow key (`\x1b` + 500 ms + `[A`) and split DECRPM (`\x1b` + 500 ms + `[?5522;2$y`) stay CSI.
+    {
+        var decoder = Decoder{};
+        _ = decoder.feed(0x1b, .{ .now_ms = 4_000, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = 30 });
+        try std.testing.expect(decoder.feed('[', .{ .now_ms = 4_500, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = 30 }).event == null);
+        const up = decoder.feed('A', .{ .now_ms = 4_500, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = 30 });
+        try std.testing.expectEqual(input_action.Action.cursor_up, up.event.?.action.action);
+    }
+    {
+        var decoder = Decoder{};
+        _ = decoder.feed(0x1b, .{ .now_ms = 5_000, .paste_active = false, .cancel_pending = false, .paste_marker_no_idle_timeout = true, .escape_timeout_ms = 30 });
+        for ("[?5522;2$y") |byte| {
+            const ing = decoder.feed(byte, .{ .now_ms = 5_500, .paste_active = false, .cancel_pending = false, .paste_marker_no_idle_timeout = true, .escape_timeout_ms = 30 });
+            if (ing.event) |ev| try std.testing.expectEqual(input_action.Action.ignore, ev.action.action);
+        }
+    }
+
+    // 6. Split OSC on a decision surface (`\x1b` + 500 ms + `]5522;...`) enters control string, never raw keys.
+    {
+        var decoder = Decoder{};
+        const decision_ctx = input_action.TerminalDecodeContext{
+            .now_ms = 6_500,
+            .paste_active = false,
+            .cancel_pending = false,
+            .orphan_control_string = true,
+            .paste_marker_no_idle_timeout = true,
+            .escape_timeout_ms = 30,
+        };
+        _ = decoder.feed(0x1b, .{
+            .now_ms = 6_000,
+            .paste_active = false,
+            .cancel_pending = false,
+            .orphan_control_string = true,
+            .paste_marker_no_idle_timeout = true,
+            .escape_timeout_ms = 30,
+        });
+        for ("]5522;a") |byte| {
+            const ing = decoder.feed(byte, decision_ctx);
+            try std.testing.expect(ing.event == null);
+        }
+    }
 }

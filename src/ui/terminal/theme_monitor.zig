@@ -3,13 +3,18 @@ const builtin = @import("builtin");
 const clipboard_protocol = @import("clipboard_protocol.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const image_protocol = @import("image_protocol.zig");
+const input_action = @import("../../core/input/input_action.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const mode_rearm = @import("mode_rearm.zig");
 const theme_protocol = @import("theme_protocol.zig");
 
-// OSC 11 shares Escape's prefix: allow fragmented replies without imposing
-// the cursor probe's full 100 ms delay on a standalone Escape key.
+// OSC 11 shares Escape's prefix: allow fragmented multi-byte replies without
+// imposing the cursor probe's full 100 ms delay.
 pub const response_idle_timeout_ms: i64 = 75;
+/// Maximum hold for a lone `0x1b` candidate before handing it off to
+/// `terminal_action_decoder`, matching `input_action.escape_timeout_ms` so a
+/// standalone Escape key never waits longer than its 30 ms timeout (R1.8).
+const lone_escape_idle_timeout_ms: i64 = input_action.escape_timeout_ms;
 /// How long a read waits for the terminal's answers to its fence and to its
 /// background query. Every terminal answers the fence (DA1), and a read
 /// ends at its answers, so this bounds a terminal that answers nothing, or
@@ -41,9 +46,17 @@ const ThemeUpdate = struct {
 pub const ForwardBytes = struct {
     storage: [max_candidate_bytes + 1]u8 = undefined,
     len: u8 = 0,
+    /// Number of leading bytes in `storage` that were held in `candidate` from
+    /// an earlier read (`buffered_started_ms`), before the current incoming byte.
+    buffered_len: u8 = 0,
+    buffered_started_ms: i64 = 0,
 
     pub fn slice(self: *const ForwardBytes) []const u8 {
         return self.storage[0..self.len];
+    }
+
+    pub fn arrivalMsAt(self: *const ForwardBytes, index: usize, now_ms: i64) i64 {
+        return if (index < self.buffered_len) self.buffered_started_ms else now_ms;
     }
 };
 
@@ -100,10 +113,12 @@ pub const Monitor = struct {
     enabled: bool = false,
     candidate: [max_candidate_bytes]u8 = undefined,
     candidate_len: u8 = 0,
+    candidate_started_ms: i64 = 0,
     candidate_deadline_ms: i64 = 0,
     deferred: [max_candidate_bytes]u8 = undefined,
     deferred_start: u8 = 0,
     deferred_len: u8 = 0,
+    deferred_started_ms: i64 = 0,
     deferred_input_in_flight: bool = false,
     query_state: QueryState = .idle,
     theme_dirty: bool = false,
@@ -416,12 +431,12 @@ pub const Monitor = struct {
         };
     }
 
-    /// Deadline for holding a lone `0x1b` candidate: while an OSC 11 background
-    /// query is outstanding, anchor the hold absolutely from when the query was
-    /// sent (never extended per Escape byte) so stale queries cannot impose a
-    /// fresh 75 ms hold on user Esc presses.
+    /// Deadline for holding a lone `0x1b` candidate: bounded by
+    /// `lone_escape_idle_timeout_ms` (30 ms), and while an OSC 11 background
+    /// query is outstanding, also anchored from when the query was sent so
+    /// stale queries cannot extend a user Esc press.
     fn loneEscapeCandidateDeadlineMs(self: *const Monitor, now_ms: i64) i64 {
-        const relative = io_mod.addMillis(now_ms, response_idle_timeout_ms);
+        const relative = io_mod.addMillis(now_ms, lone_escape_idle_timeout_ms);
         return switch (self.query_state) {
             .awaiting_background => |query| @min(
                 relative,
@@ -429,6 +444,21 @@ pub const Monitor = struct {
             ),
             else => relative,
         };
+    }
+
+    /// Milliseconds until buffered candidate/deferred bytes need the input loop
+    /// to wake and poll, or null when no timed candidate hold is active.
+    pub fn nextInputWakeMs(self: *const Monitor, now_ms: i64) ?i32 {
+        if (self.deferred_start < self.deferred_len) return 0;
+        if (self.candidate_len == 0 or self.holdsDecisionFenceCsiCandidate()) return null;
+        const remaining = self.candidate_deadline_ms - now_ms;
+        if (remaining <= 0) return 0;
+        return @intCast(@min(remaining, std.math.maxInt(i32)));
+    }
+
+    /// Original arrival timestamp of the bytes currently queued in `deferred`.
+    pub fn deferredArrivalMs(self: *const Monitor) i64 {
+        return self.deferred_started_ms;
     }
 
     /// The image query went out (`image_protocol.query`): its answer is
@@ -519,8 +549,10 @@ pub const Monitor = struct {
         }
         if (self.candidate_len == 1 and byte == 0x1b) {
             self.decision_fence_decrpm_confirmed = false;
+            const prior_started_ms = self.candidate_started_ms;
+            self.candidate_started_ms = now_ms;
             self.candidate_deadline_ms = self.loneEscapeCandidateDeadlineMs(now_ms);
-            return forwardByte(byte);
+            return forwardBufferedByte(byte, prior_started_ms);
         }
         if (self.holdsDecisionFenceCsiCandidate() and (byte == 0x1b or byte == 0x03)) {
             debug_trace.logf(
@@ -530,6 +562,7 @@ pub const Monitor = struct {
             );
             self.decision_fence_decrpm_confirmed = false;
             self.candidate_len = 0;
+            self.candidate_started_ms = 0;
             self.candidate_deadline_ms = 0;
             self.candidate_holds_clipboard = false;
             return self.feed(byte, now_ms);
@@ -541,6 +574,7 @@ pub const Monitor = struct {
 
         const clipboard_start = clipboard_replies and
             clipboard_protocol.replyStartIsCertain(self.candidate[0..self.candidate_len]);
+        if (self.candidate_len == 0) self.candidate_started_ms = now_ms;
         self.candidate[self.candidate_len] = byte;
         self.candidate_len += 1;
         const candidate = self.candidate[0..self.candidate_len];
@@ -659,7 +693,8 @@ pub const Monitor = struct {
                 self.noteAbandonedControlString(candidate[0 .. candidate.len - 2]);
                 self.candidate[0] = 0x1b;
                 self.candidate_len = 1;
-                self.candidate_deadline_ms = io_mod.addMillis(now_ms, response_idle_timeout_ms);
+                self.candidate_started_ms = now_ms;
+                self.candidate_deadline_ms = self.loneEscapeCandidateDeadlineMs(now_ms);
                 return self.feed(byte, now_ms);
             }
             if (!std.mem.endsWith(u8, candidate, "\x07") and
@@ -998,7 +1033,9 @@ pub const Monitor = struct {
         @memcpy(self.deferred[0..self.candidate_len], self.candidate[0..self.candidate_len]);
         self.deferred_start = 0;
         self.deferred_len = self.candidate_len;
+        self.deferred_started_ms = self.candidate_started_ms;
         self.candidate_len = 0;
+        self.candidate_started_ms = 0;
         self.candidate_deadline_ms = 0;
     }
 
@@ -1006,13 +1043,18 @@ pub const Monitor = struct {
         var forwarded = ForwardBytes{};
         @memcpy(forwarded.storage[0..self.candidate_len], self.candidate[0..self.candidate_len]);
         forwarded.len = self.candidate_len;
+        forwarded.buffered_len = self.candidate_len -| 1;
+        forwarded.buffered_started_ms = self.candidate_started_ms;
         self.candidate_len = 0;
+        self.candidate_started_ms = 0;
         self.candidate_deadline_ms = 0;
         return .{ .forward = forwarded };
     }
 
     fn forwardCandidateWith(self: *Monitor, byte: u8) FeedResult {
+        const prior_len = self.candidate_len;
         var forwarded = self.forwardCandidate().forward;
+        forwarded.buffered_len = prior_len;
         forwarded.storage[forwarded.len] = byte;
         forwarded.len += 1;
         return .{ .forward = forwarded };
@@ -1198,6 +1240,15 @@ fn forwardByte(byte: u8) FeedResult {
     return .{ .forward = forwarded };
 }
 
+fn forwardBufferedByte(byte: u8, started_ms: i64) FeedResult {
+    var forwarded = ForwardBytes{};
+    forwarded.storage[0] = byte;
+    forwarded.len = 1;
+    forwarded.buffered_len = 1;
+    forwarded.buffered_started_ms = started_ms;
+    return .{ .forward = forwarded };
+}
+
 fn beginBackgroundSampleForTest(monitor: *Monitor, now_ms: i64) !void {
     try std.testing.expectEqual(QueryRequest.response_fence, monitor.takeQueryRequest(now_ms).?);
     for (response_fence) |byte| _ = monitor.feed(byte, now_ms + 1);
@@ -1208,13 +1259,55 @@ test "theme monitor is due when a held reply start reaches its deadline" {
     var monitor = Monitor{};
     monitor.start();
     try std.testing.expect(!monitor.due(std.math.maxInt(i64)));
+    try std.testing.expectEqual(@as(?i32, null), monitor.nextInputWakeMs(0));
+
+    // A lone `0x1b` expires at `lone_escape_idle_timeout_ms` (30 ms) and wakes on time.
     _ = monitor.feed(0x1b, 0);
-    try std.testing.expect(!monitor.due(response_idle_timeout_ms - 1));
-    monitor.poll(response_idle_timeout_ms - 1);
+    try std.testing.expectEqual(@as(?i32, @intCast(lone_escape_idle_timeout_ms)), monitor.nextInputWakeMs(0));
+    try std.testing.expectEqual(@as(?i32, 1), monitor.nextInputWakeMs(lone_escape_idle_timeout_ms - 1));
+    try std.testing.expect(!monitor.due(lone_escape_idle_timeout_ms - 1));
+    monitor.poll(lone_escape_idle_timeout_ms - 1);
     try std.testing.expectEqual(@as(usize, 1), monitor.candidate_len);
-    try std.testing.expect(monitor.due(response_idle_timeout_ms));
-    monitor.poll(response_idle_timeout_ms);
+    try std.testing.expectEqual(@as(?i32, 0), monitor.nextInputWakeMs(lone_escape_idle_timeout_ms));
+    try std.testing.expect(monitor.due(lone_escape_idle_timeout_ms));
+    monitor.poll(lone_escape_idle_timeout_ms);
     try std.testing.expectEqual(@as(usize, 0), monitor.candidate_len);
+    try std.testing.expectEqual(@as(i64, 0), monitor.deferredArrivalMs());
+    try std.testing.expectEqual(@as(?i32, 0), monitor.nextInputWakeMs(lone_escape_idle_timeout_ms));
+    try std.testing.expectEqual(@as(?u8, 0x1b), monitor.takeDeferredByte());
+    try std.testing.expect(monitor.consumeDeferredInputDispatch());
+
+    // A multi-byte reply prefix (`ESC [`) keeps `response_idle_timeout_ms` (75 ms).
+    try std.testing.expectEqual(FeedResult.pending, monitor.feed(0x1b, 100));
+    try std.testing.expectEqual(FeedResult.pending, monitor.feed('[', 100));
+    try std.testing.expect(!monitor.due(100 + response_idle_timeout_ms - 1));
+    try std.testing.expect(monitor.due(100 + response_idle_timeout_ms));
+    monitor.poll(100 + response_idle_timeout_ms);
+    try std.testing.expectEqual(@as(usize, 0), monitor.candidate_len);
+    try std.testing.expectEqual(@as(i64, 100), monitor.deferredArrivalMs());
+}
+
+test "theme monitor preserves buffered Escape arrival timestamp across forward and double-Esc" {
+    var monitor = Monitor{};
+    monitor.start();
+
+    // Lone Esc at t=1_000 followed by '/' at t=1_035: forwarded batch keeps
+    // 1_000 for the buffered 0x1b and 1_035 for the incoming '/'.
+    try std.testing.expectEqual(FeedResult.pending, monitor.feed(0x1b, 1_000));
+    const slash = monitor.feed('/', 1_035);
+    try std.testing.expect(slash == .forward);
+    try std.testing.expectEqualStrings("\x1b/", slash.forward.slice());
+    try std.testing.expectEqual(@as(i64, 1_000), slash.forward.arrivalMsAt(0, 1_035));
+    try std.testing.expectEqual(@as(i64, 1_035), slash.forward.arrivalMsAt(1, 1_035));
+
+    // Double Esc: first Esc arrived at t=2_000, second at t=2_040 -> forwarded
+    // first Esc preserves 2_000 while candidate holds the second Esc at 2_040.
+    try std.testing.expectEqual(FeedResult.pending, monitor.feed(0x1b, 2_000));
+    const second = monitor.feed(0x1b, 2_040);
+    try std.testing.expect(second == .forward);
+    try std.testing.expectEqualStrings("\x1b", second.forward.slice());
+    try std.testing.expectEqual(@as(i64, 2_000), second.forward.arrivalMsAt(0, 2_040));
+    try std.testing.expectEqual(@as(i64, 2_040), monitor.candidate_started_ms);
 }
 
 test "theme monitor queues a fenced background sample for a theme notification" {
