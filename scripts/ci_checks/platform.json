@@ -141,13 +141,24 @@
       "jobs": [
         "macos-unit",
         "macos-build",
-        "macos-e2e",
         "macos-store-lock"
       ],
       "measure": {
         "e2e": "tests/e2e/macos-platform-tests.json"
       },
-      "why": "macOS arm64 unit tests, build, platform E2E shards, and Keychain store lock driver."
+      "why": "macOS arm64 unit tests, build, and Keychain store lock driver."
+    },
+    "macos-e2e": {
+      "covers": [],
+      "own": [],
+      "labels": [
+        "macos",
+        "ci:macos"
+      ],
+      "jobs": [
+        "macos-e2e"
+      ],
+      "why": "macOS arm64 platform E2E shards (runs with group macos on pull_request and merge_group; skipped on push to main where nightly.yml runs full macOS E2E)."
     },
     "macos-sdk-native": {
       "covers": [
