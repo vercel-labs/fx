@@ -19,7 +19,7 @@ import { latestTraceReportPath, readTraceReport } from "./trace-report";
 import { NONBLOCKING_TTY, owesTerminal, requireTerminalScope, stopBusyReader } from "./busy-terminal";
 import { FX_BIN, makeSkillFixtureRoot, runFx } from "../evals/eval-helpers";
 import { EVAL_ERROR_PREFIX } from "./shell-eval-error";
-import { waitForCondition, waitForFileState } from "./fixtures/shared-helpers";
+import { waitForCondition, waitForFileState, withoutEscapes } from "./fixtures/shared-helpers";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -37,6 +37,7 @@ import {
   tmuxAvailable,
 } from "./tmux-helpers";
 import { SECRET_CUT_MARKER, expectShownFreeText, namesSecret, withoutCallDetails } from "./ask-tool-calls";
+import { bunSpawnFx } from "./fx-spawn";
 import { PtySession } from "./pty-session";
 import { PROVIDER_KEY_ERROR_SHOWN, PROVIDER_KEY_MARK, providerKeyErrorResponse, providerKeyTooLargeResponse } from "./provider-key-error";
 import { terminalModeWithoutPendin } from "./terminal-mode";
@@ -6006,5 +6007,616 @@ describe("fx ask's late probe answers and pasted text", () => {
     expect(exit?.signal ?? String(exit?.code)).toMatch(/SIGTERM|143/);
     expect(pasteModeOn(ask.pty.output())).toBe(false);
     expect(existsSync(ask.files.approved)).toBe(false);
+  }, TIMEOUT * 3);
+});
+
+describe("code tab indent and blockquote wrapping stay bounded", () => {
+  const MAX_CODE_LINE_BYTES = 100 * 1024;
+  const MAX_BLOCKQUOTE_INPUT_BYTES = 10 * 1024;
+  const OUTPUT_MULTIPLIER = 10;
+  const OUTPUT_OVERHEAD_BYTES = 64 * 1024;
+  const MAX_RSS_DELTA_KIB = 32 * 1024;
+  const RSS_KILL_GUARD_KIB = 512 * 1024;
+  const RSS_POLL_INTERVAL_MS = 5;
+  const WATCHDOG_TIMEOUT_MS = 15_000;
+  const HANG_GUARD_MS = 10_000;
+  const PS_TIMEOUT_MS = 5_000;
+  const HEAD_CAPTURE_BYTES = 32 * 1024;
+  // 64 KiB keeps CODE_BODY_END (13 chars) intact on main when cols=80 repeats
+  // 2,000 tabs + 77 spaces before each single wrapped character (~27 KiB).
+  const TAIL_CAPTURE_BYTES = 64 * 1024;
+  const MAX_PROBE_TAIL_CHARS = 64;
+  const CODE_BODY_END = "CODE_BODY_END";
+  const CODE_END_MARKER = "CODE_DONE";
+  const QUOTE_BODY_END = "QUOTE_BODY_END";
+  const QUOTE_END_MARKER = "QUOTE_DONE";
+
+  const SMALL_PURE_TABS = 20;
+  const SMALL_MIX_TABS = 10;
+  const SMALL_MIX_SPACES = 10;
+  const SMALL_EXTRA_LINES_ALLOWANCE = 16;
+  const SMALL_EXTRA_BYTES_20 = 500;
+  const SMALL_EXTRA_BYTES_7 = 300;
+  const SMALL_UNBOXED_TABS = 6;
+  const SMALL_MIX_UNBOXED_TABS = 3;
+  const SMALL_MIX_UNBOXED_SPACES = 3;
+
+  const NORMAL_CODE_BLOCK = "```\n    hello world\n```\n";
+  const LONG_PLAIN_CODE_LINE = `${"a".repeat(10_000)}${CODE_BODY_END}`;
+  const LONG_PLAIN_CODE_BLOCK = `\`\`\`\n${LONG_PLAIN_CODE_LINE}\n\`\`\`\n\n${CODE_END_MARKER}\n`;
+  const SMALL_BLOCKQUOTE = `> quoted line\n> ${QUOTE_BODY_END}\n\n${QUOTE_END_MARKER}\n`;
+
+  const FENCED_TAB_80_LINE = `${"\t".repeat(2_000)}${" ".repeat(77)}${"a".repeat(2_000)}${CODE_BODY_END}`;
+  const FENCED_TAB_80 = `\`\`\`\n${FENCED_TAB_80_LINE}\n\`\`\`\n\n${CODE_END_MARKER}\n`;
+  const FENCED_TABS_ONLY_20_LINE = `${"\t".repeat(2_000)}${"a".repeat(2_000)}${CODE_BODY_END}`;
+  const FENCED_TABS_ONLY_20 = `\`\`\`\n${FENCED_TABS_ONLY_20_LINE}\n\`\`\`\n\n${CODE_END_MARKER}\n`;
+  // Small inputs stay well below any byte cap, proving tabs carry visible width
+  // so continuation indentation is dropped once indent fills the 20-col panel
+  // (accepting any tab width in 1..8, raw or expanded to spaces on line 1).
+  const SMALL_TABS_20 = `\`\`\`\n${"\t".repeat(SMALL_PURE_TABS)}${"a".repeat(800)}${CODE_BODY_END}\n\`\`\`\n\n${CODE_END_MARKER}\n`;
+  const SMALL_MIXED_20 = `\`\`\`\n${"\t".repeat(SMALL_MIX_TABS)}${" ".repeat(SMALL_MIX_SPACES)}${"a".repeat(800)}${CODE_BODY_END}\n\`\`\`\n\n${CODE_END_MARKER}\n`;
+  const SMALL_SPACES_20_800 = `\`\`\`\n${" ".repeat(SMALL_PURE_TABS)}${"a".repeat(800)}${CODE_BODY_END}\n\`\`\`\n\n${CODE_END_MARKER}\n`;
+
+  const INDENTED_4_SPACE_LINE = `    ${FENCED_TAB_80_LINE}`;
+  const INDENTED_4_SPACE = `${INDENTED_4_SPACE_LINE}\n\n${CODE_END_MARKER}\n`;
+  const INDENTED_SINGLE_TAB_LINE = `\t${FENCED_TAB_80_LINE}`;
+  const INDENTED_SINGLE_TAB = `${INDENTED_SINGLE_TAB_LINE}\n\n${CODE_END_MARKER}\n`;
+  // Exercise both space-before-tab (ind4) and tab-before-space (indTab) on small lines.
+  const SMALL_IND4_20 = `    ${" ".repeat(SMALL_MIX_SPACES)}${"\t".repeat(SMALL_MIX_TABS)}${"a".repeat(600)}${CODE_BODY_END}\n\n${CODE_END_MARKER}\n`;
+  const SMALL_INDTAB_20 = `\t${"\t".repeat(SMALL_MIX_TABS)}${" ".repeat(SMALL_MIX_SPACES)}${"a".repeat(600)}${CODE_BODY_END}\n\n${CODE_END_MARKER}\n`;
+  const SMALL_SPACES_20_600 = `\`\`\`\n${" ".repeat(SMALL_PURE_TABS)}${"a".repeat(600)}${CODE_BODY_END}\n\`\`\`\n\n${CODE_END_MARKER}\n`;
+
+  const UNBOXED_NARROW_7_LINE = `${"\t".repeat(1_500)}${" ".repeat(4)}${"a".repeat(1_500)}${CODE_BODY_END}`;
+  const UNBOXED_NARROW_7 = `\`\`\`\n${UNBOXED_NARROW_7_LINE}\n\`\`\`\n\n${CODE_END_MARKER}\n`;
+  const SMALL_SPACES_7 = `\`\`\`\n${" ".repeat(SMALL_UNBOXED_TABS)}${"a".repeat(600)}${CODE_BODY_END}\n\`\`\`\n\n${CODE_END_MARKER}\n`;
+  const SMALL_UNBOXED_7 = `\`\`\`\n${"\t".repeat(SMALL_UNBOXED_TABS)}${"a".repeat(600)}${CODE_BODY_END}\n\`\`\`\n\n${CODE_END_MARKER}\n`;
+  const SMALL_MIXED_7 = `\`\`\`\n${"\t".repeat(SMALL_MIX_UNBOXED_TABS)}${" ".repeat(SMALL_MIX_UNBOXED_SPACES)}${"a".repeat(600)}${CODE_BODY_END}\n\`\`\`\n\n${CODE_END_MARKER}\n`;
+
+  const LAZY_BLOCKQUOTE_300 = `${"> ".repeat(300)}x\n${"a\n".repeat(299)}${QUOTE_BODY_END}\n\n${QUOTE_END_MARKER}\n`;
+  const LAZY_BLOCKQUOTE_32 = `${"> ".repeat(32)}x\n${"a\n".repeat(399)}${QUOTE_BODY_END}\n\n${QUOTE_END_MARKER}\n`;
+  const LAZY_BLOCKQUOTE_8 = `${"> ".repeat(8)}x\n${"a\n".repeat(4_499)}${QUOTE_BODY_END}\n\n${QUOTE_END_MARKER}\n`;
+  const LAZY_BLOCKQUOTE_2000 = `${"> ".repeat(2_000)}x\n${"a\n".repeat(14)}${QUOTE_BODY_END}\n\n${QUOTE_END_MARKER}\n`;
+  const WRAPPED_BLOCKQUOTE_38 = `${"> ".repeat(38)}${"a".repeat(2_000)}${QUOTE_BODY_END}\n\n${QUOTE_END_MARKER}\n`;
+  const BROKEN_BLOCKQUOTE = `${"> ".repeat(300)}x\n\n${"a\n".repeat(299)}${QUOTE_BODY_END}\n\n${QUOTE_END_MARKER}\n`;
+
+  type RssSample = { kind: "ok"; kib: number } | { kind: "gone" } | { kind: "eperm" };
+  type PtyBoundedRun = {
+    inputBytes: number;
+    ptyBytes: number;
+    tabCount: number;
+    newlineCount: number;
+    headStripped: string;
+    tailStripped: string;
+    peakRssKib: number;
+    rssSamples: number;
+    rssBlockedBySandbox: boolean;
+    elapsedMs: number;
+    exit: { code: number | null; signal: string | null };
+    killReason: string | null;
+    stderr: string;
+    crash: boolean;
+    gatewayRequests: number;
+  };
+
+  function outputByteLimit(input: string): number {
+    return OUTPUT_MULTIPLIER * Buffer.byteLength(input) + OUTPUT_OVERHEAD_BYTES;
+  }
+
+  function withoutChrome(text: string): string {
+    return withoutWhitespace(text).replace(/[│─]/g, "");
+  }
+
+  function codeAskEnv(
+    home: string,
+    fxHome: string,
+    gateway: ReturnType<typeof startFakeGateway>,
+  ): Record<string, string> {
+    // Copy gatewayEnv first so isolation overrides and all 4 loopback URLs always win.
+    const env: Record<string, string> = {};
+    for (const [name, value] of Object.entries(gatewayEnv(home, gateway))) {
+      if (value !== undefined) env[name] = value;
+    }
+    Object.assign(env, {
+      PATH: "/usr/bin:/bin",
+      TERM: "xterm-256color",
+      FX_HOME: fxHome,
+      FX_SOUND: "0",
+      FX_AUTO_UPGRADE: "0",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GEMINI_BASE_URL: gateway.baseUrl,
+    });
+    return env;
+  }
+
+  function sampleRssKib(pid: number): RssSample {
+    try {
+      const raw = execFileSync("ps", ["-o", "rss=", "-p", String(pid)], {
+        encoding: "utf8",
+        timeout: PS_TIMEOUT_MS,
+      }).trim();
+      if (raw === "") return { kind: "gone" };
+      const kib = Number.parseInt(raw, 10);
+      if (!Number.isSafeInteger(kib) || kib < 0) {
+        throw new Error(`unexpected ps rss output for pid ${pid}: ${JSON.stringify(raw)}`);
+      }
+      if (kib === 0) return { kind: "gone" };
+      return { kind: "ok", kib };
+    } catch (error) {
+      const { status, code, signal } = (error ?? {}) as { status?: number | null; code?: string; signal?: string | null };
+      // macOS sandbox profiles block posix_spawn on setuid /bin/ps with EPERM.
+      if (code === "EPERM") return { kind: "eperm" };
+      if (status === 1 && code === undefined && !signal) return { kind: "gone" };
+      throw new Error(`ps -o rss= -p ${pid} failed`, { cause: error });
+    }
+  }
+
+  function formatRun(label: string, run: PtyBoundedRun): string {
+    return `${label}(in=${run.inputBytes}B pty=${run.ptyBytes}B tabs=${run.tabCount} nl=${run.newlineCount} ` +
+      `rss=${run.peakRssKib}KiB samples=${run.rssSamples} rssEperm=${run.rssBlockedBySandbox} ` +
+      `ms=${run.elapsedMs} exit=${run.exit.code}/${run.exit.signal} kill=${run.killReason} ` +
+      `crash=${run.crash} reqs=${run.gatewayRequests} stderr=${JSON.stringify(run.stderr.slice(0, 200))})`;
+  }
+
+  async function runAskBoundedInPty(options: {
+    prompt: string;
+    reply: string;
+    cols?: number;
+    rows?: number;
+  }): Promise<PtyBoundedRun> {
+    const { root, home, workspace } = createShortRoot();
+    const fxHome = join(root, "fx");
+    mkdirSync(fxHome, { recursive: true });
+    const stderrPath = join(root, "stderr.log");
+    const gateway = startFakeGateway([fakeGatewayFinalText(options.reply)]);
+    gateways.push(gateway);
+
+    let ptyBytes = 0;
+    let tabCount = 0;
+    let newlineCount = 0;
+    let headRaw = "";
+    let tailRaw = "";
+    let probeBuf = "";
+    let sawOsc11 = false;
+    let sawDa1 = false;
+    let probed = false;
+    const decoder = new TextDecoder();
+
+    const appendTail = (text: string) => {
+      tailRaw = tailRaw.length + text.length <= TAIL_CAPTURE_BYTES
+        ? tailRaw + text
+        : (tailRaw + text).slice(-TAIL_CAPTURE_BYTES);
+    };
+
+    const terminal = new Bun.Terminal({
+      cols: options.cols ?? 80,
+      rows: options.rows ?? 24,
+      data(term, chunk) {
+        const bytes = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+        ptyBytes += bytes.byteLength;
+        for (let i = 0; i < bytes.byteLength; i++) {
+          const byte = bytes[i];
+          if (byte === 0x09) tabCount += 1;
+          else if (byte === 0x0a) newlineCount += 1;
+        }
+        const text = typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
+        if (headRaw.length < HEAD_CAPTURE_BYTES) {
+          headRaw += text.slice(0, HEAD_CAPTURE_BYTES - headRaw.length);
+        }
+        appendTail(text);
+        if (!probed) {
+          const window = probeBuf + text;
+          if (window.includes("\x1b]11;?")) sawOsc11 = true;
+          if (window.includes("\x1b[c")) sawDa1 = true;
+          if (window.includes("\x1b[6n")) {
+            probed = true;
+            let answer = "";
+            if (sawOsc11) answer += "\x1b]11;rgb:0000/0000/0000\x1b\\";
+            if (sawDa1) answer += "\x1b[?62;22c";
+            probeBuf = "";
+            try {
+              term.write(`${answer}\x1b[1;1R`);
+            } catch {
+              // The PTY master may already be closing if fx exited right after probing.
+            }
+          } else {
+            probeBuf = window.slice(-MAX_PROBE_TAIL_CHARS);
+          }
+        }
+      },
+    });
+
+    const startedAt = performance.now();
+    const proc = bunSpawnFx(["ask", "--no-save", "--", options.prompt], {
+      cwd: workspace,
+      env: codeAskEnv(home, fxHome, gateway),
+      terminal,
+      stderr: Bun.file(stderrPath),
+    });
+
+    let exited = false;
+    const exitedPromise = proc.exited.then(() => {
+      exited = true;
+    });
+    let peakRssKib = 0;
+    let rssSamples = 0;
+    let rssBlockedBySandbox = false;
+    let killReason: string | null = null;
+    const deadline = startedAt + WATCHDOG_TIMEOUT_MS;
+
+    try {
+      while (!exited) {
+        if (!rssBlockedBySandbox) {
+          const sample = sampleRssKib(proc.pid);
+          if (sample.kind === "ok") {
+            rssSamples += 1;
+            if (sample.kib > peakRssKib) peakRssKib = sample.kib;
+            if (sample.kib > RSS_KILL_GUARD_KIB) {
+              killReason = `rss=${sample.kib}KiB>${RSS_KILL_GUARD_KIB}KiB`;
+              proc.kill("SIGKILL");
+              break;
+            }
+          } else if (sample.kind === "eperm") {
+            rssBlockedBySandbox = true;
+          }
+        }
+        const remainingMs = deadline - performance.now();
+        if (remainingMs <= 0) {
+          killReason = `timeout>${WATCHDOG_TIMEOUT_MS}ms`;
+          proc.kill("SIGKILL");
+          break;
+        }
+        await Promise.race([
+          exitedPromise,
+          Bun.sleep(Math.min(rssBlockedBySandbox ? 50 : RSS_POLL_INTERVAL_MS, remainingMs)),
+        ]);
+      }
+      await exitedPromise;
+      // Flush any trailing PTY data callback queued right before process exit.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    } finally {
+      if (!exited) {
+        try {
+          proc.kill("SIGKILL");
+        } catch {
+          // Process already exited before teardown signaled it.
+        }
+        await proc.exited;
+      }
+      try {
+        terminal.close();
+      } catch {
+        // Terminal master was already closed.
+      }
+      gateway.stop();
+    }
+
+    const tail = decoder.decode();
+    if (tail && headRaw.length < HEAD_CAPTURE_BYTES) {
+      headRaw += tail.slice(0, HEAD_CAPTURE_BYTES - headRaw.length);
+    }
+    if (tail) appendTail(tail);
+
+    return {
+      inputBytes: Buffer.byteLength(options.reply),
+      ptyBytes,
+      tabCount,
+      newlineCount,
+      headStripped: withoutEscapes(headRaw),
+      tailStripped: withoutEscapes(tailRaw),
+      peakRssKib,
+      rssSamples,
+      rssBlockedBySandbox,
+      elapsedMs: Math.round(performance.now() - startedAt),
+      exit: { code: proc.exitCode, signal: proc.signalCode ?? null },
+      killReason,
+      stderr: existsSync(stderrPath) ? readFileSync(stderrPath, "utf8") : "",
+      crash: existsSync(join(fxHome, "diagnostics", "last-crash.jsonl")),
+      gatewayRequests: gateway.requests.length,
+    };
+  }
+
+  function expectCleanPtyExit(run: PtyBoundedRun, detail: string) {
+    expect(run.exit, detail).toEqual({ code: 0, signal: null });
+    expect(run.killReason, detail).toBeNull();
+    expect(run.crash, detail).toBe(false);
+    expect(run.stderr, detail).toBe("");
+    expect(run.gatewayRequests, detail).toBe(1);
+    expect(run.elapsedMs, detail).toBeLessThanOrEqual(HANG_GUARD_MS);
+    if (!run.rssBlockedBySandbox) {
+      expect(run.rssSamples, detail).toBeGreaterThan(0);
+      expect(run.peakRssKib, detail).toBeGreaterThan(0);
+    }
+  }
+
+  function expectRssDeltaBounded(run: PtyBoundedRun, baseline: PtyBoundedRun, detail: string) {
+    if (!run.rssBlockedBySandbox && !baseline.rssBlockedBySandbox) {
+      expect(run.peakRssKib - baseline.peakRssKib, detail).toBeLessThanOrEqual(MAX_RSS_DELTA_KIB);
+    }
+  }
+
+  function rssDeltaOk(run: PtyBoundedRun, baseline: PtyBoundedRun): boolean {
+    return run.peakRssKib - baseline.peakRssKib <= MAX_RSS_DELTA_KIB;
+  }
+
+  test("normal fenced code block, long plain line, small blockquote, and piped tabbed output stay intact", async () => {
+    const normal = await runAskBoundedInPty({ prompt: "Show the code.", reply: NORMAL_CODE_BLOCK });
+    const normalLimit = outputByteLimit(NORMAL_CODE_BLOCK);
+    const normalDetail = `${formatRun("normal", normal)} limit=${normalLimit}B`;
+    expectCleanPtyExit(normal, normalDetail);
+    expect(normal.headStripped, normalDetail).toContain("hello world");
+    expect(normal.headStripped, normalDetail).toContain("─");
+    expect(normal.headStripped, normalDetail).not.toContain("```");
+    expect(normal.ptyBytes, normalDetail).toBeLessThanOrEqual(normalLimit);
+
+    expect(Buffer.byteLength(LONG_PLAIN_CODE_LINE)).toBeLessThanOrEqual(MAX_CODE_LINE_BYTES);
+    const longPlain = await runAskBoundedInPty({ prompt: "Show the long line.", reply: LONG_PLAIN_CODE_BLOCK });
+    const longLimit = outputByteLimit(LONG_PLAIN_CODE_BLOCK);
+    const longDetail = `${formatRun("long10k", longPlain)} limit=${longLimit}B base=${normal.peakRssKib}KiB`;
+    expectCleanPtyExit(longPlain, longDetail);
+    expect(withoutChrome(longPlain.tailStripped), longDetail).toContain(CODE_BODY_END);
+    expect(withoutChrome(longPlain.tailStripped), longDetail).toContain(CODE_END_MARKER);
+    expect(longPlain.ptyBytes, longDetail).toBeLessThanOrEqual(longLimit);
+    expectRssDeltaBounded(longPlain, normal, longDetail);
+
+    const quote = await runAskBoundedInPty({ prompt: "Show the quote.", reply: SMALL_BLOCKQUOTE });
+    const quoteDetail = `${formatRun("smallQuote", quote)} base=${normal.peakRssKib}KiB`;
+    expectCleanPtyExit(quote, quoteDetail);
+    expect(quote.headStripped, quoteDetail).toContain("│");
+    expect(quote.headStripped, quoteDetail).toContain("quoted line");
+    expect(withoutChrome(quote.tailStripped), quoteDetail).toContain(QUOTE_BODY_END);
+    expect(withoutChrome(quote.tailStripped), quoteDetail).toContain(QUOTE_END_MARKER);
+    expectRssDeltaBounded(quote, normal, quoteDetail);
+
+    const { root, home, workspace } = createShortRoot();
+    const fxHome = join(root, "fx");
+    mkdirSync(fxHome, { recursive: true });
+    const gateway = startFakeGateway([fakeGatewayFinalText(FENCED_TAB_80)]);
+    gateways.push(gateway);
+    const piped = await runFx(["ask", "--no-save", "--", "Show raw tabs."], {
+      cwd: workspace,
+      env: { ...codeAskEnv(home, fxHome, gateway), VERCEL_OIDC_TOKEN: undefined },
+      timeoutMs: WATCHDOG_TIMEOUT_MS,
+    });
+    expect(piped.code, piped.stderr).toBe(0);
+    expect(piped.stderr).toBe("");
+    expect(gateway.requests).toHaveLength(1);
+    expect(piped.stdout).toBe(FENCED_TAB_80);
+  }, TIMEOUT);
+
+  test("fenced code blocks drop repeated tab continuation indent and stay bounded", async () => {
+    expect(Buffer.byteLength(FENCED_TAB_80_LINE)).toBeLessThanOrEqual(MAX_CODE_LINE_BYTES);
+    expect(Buffer.byteLength(FENCED_TABS_ONLY_20_LINE)).toBeLessThanOrEqual(MAX_CODE_LINE_BYTES);
+
+    const smallSpaces = await runAskBoundedInPty({ prompt: "Show code.", reply: SMALL_SPACES_20_800, cols: 20 });
+    const fenced80 = await runAskBoundedInPty({ prompt: "Show code.", reply: FENCED_TAB_80, cols: 80 });
+    const fenced20 = await runAskBoundedInPty({ prompt: "Show code.", reply: FENCED_TABS_ONLY_20, cols: 20 });
+    const smallTabs = await runAskBoundedInPty({ prompt: "Show code.", reply: SMALL_TABS_20, cols: 20 });
+    const smallMixed = await runAskBoundedInPty({ prompt: "Show code.", reply: SMALL_MIXED_20, cols: 20 });
+
+    const limit80 = outputByteLimit(FENCED_TAB_80);
+    const limit20 = outputByteLimit(FENCED_TABS_ONLY_20);
+    const maxSmallNl = smallSpaces.newlineCount + SMALL_EXTRA_LINES_ALLOWANCE;
+    const maxSmallBytes = smallSpaces.ptyBytes + SMALL_EXTRA_BYTES_20;
+    const detail = [
+      `${formatRun("fenced80", fenced80)} limit80=${limit80}B`,
+      `${formatRun("fenced20", fenced20)} limit20=${limit20}B`,
+      formatRun("smallSpaces", smallSpaces),
+      formatRun("smallTabs", smallTabs),
+      `${formatRun("smallMixed", smallMixed)} maxSmallNl=${maxSmallNl} maxSmallBytes=${maxSmallBytes}B`,
+    ].join(" ");
+
+    for (const run of [smallSpaces, fenced80, fenced20, smallTabs, smallMixed]) {
+      expectCleanPtyExit(run, detail);
+      const visible = withoutChrome(run.tailStripped);
+      expect(visible, detail).toContain(CODE_BODY_END);
+      expect(visible, detail).toContain(CODE_END_MARKER);
+    }
+
+    const rssChecked = !smallSpaces.rssBlockedBySandbox && !fenced80.rssBlockedBySandbox &&
+      !fenced20.rssBlockedBySandbox && !smallTabs.rssBlockedBySandbox && !smallMixed.rssBlockedBySandbox;
+    expect(
+      {
+        fenced80Bounded: fenced80.ptyBytes <= limit80,
+        fenced20Bounded: fenced20.ptyBytes <= limit20,
+        smallTabsNotRepeated: smallTabs.tabCount <= SMALL_PURE_TABS,
+        smallTabsLinesBounded: smallTabs.newlineCount <= maxSmallNl,
+        smallTabsBytesBounded: smallTabs.ptyBytes <= maxSmallBytes,
+        smallMixedTabsNotRepeated: smallMixed.tabCount <= SMALL_MIX_TABS,
+        smallMixedIndentDropped: smallMixed.newlineCount <= maxSmallNl,
+        smallMixedBytesBounded: smallMixed.ptyBytes <= maxSmallBytes,
+        ...(rssChecked
+          ? {
+            fenced80RssBounded: rssDeltaOk(fenced80, smallSpaces),
+            fenced20RssBounded: rssDeltaOk(fenced20, smallSpaces),
+            smallTabsRssBounded: rssDeltaOk(smallTabs, smallSpaces),
+            smallMixedRssBounded: rssDeltaOk(smallMixed, smallSpaces),
+          }
+          : {}),
+      },
+      detail,
+    ).toEqual({
+      fenced80Bounded: true,
+      fenced20Bounded: true,
+      smallTabsNotRepeated: true,
+      smallTabsLinesBounded: true,
+      smallTabsBytesBounded: true,
+      smallMixedTabsNotRepeated: true,
+      smallMixedIndentDropped: true,
+      smallMixedBytesBounded: true,
+      ...(rssChecked
+        ? {
+          fenced80RssBounded: true,
+          fenced20RssBounded: true,
+          smallTabsRssBounded: true,
+          smallMixedRssBounded: true,
+        }
+        : {}),
+    });
+  }, TIMEOUT * 2);
+
+  test("indented and narrow unboxed code blocks stay bounded under tab indentation", async () => {
+    expect(Buffer.byteLength(INDENTED_4_SPACE_LINE)).toBeLessThanOrEqual(MAX_CODE_LINE_BYTES);
+    expect(Buffer.byteLength(INDENTED_SINGLE_TAB_LINE)).toBeLessThanOrEqual(MAX_CODE_LINE_BYTES);
+    expect(Buffer.byteLength(UNBOXED_NARROW_7_LINE)).toBeLessThanOrEqual(MAX_CODE_LINE_BYTES);
+
+    const smallSpaces20 = await runAskBoundedInPty({ prompt: "Show code.", reply: SMALL_SPACES_20_600, cols: 20 });
+    const ind4 = await runAskBoundedInPty({ prompt: "Show code.", reply: INDENTED_4_SPACE, cols: 80 });
+    const indTab = await runAskBoundedInPty({ prompt: "Show code.", reply: INDENTED_SINGLE_TAB, cols: 80 });
+    const smallInd4 = await runAskBoundedInPty({ prompt: "Show code.", reply: SMALL_IND4_20, cols: 20 });
+    const smallIndTab = await runAskBoundedInPty({ prompt: "Show code.", reply: SMALL_INDTAB_20, cols: 20 });
+    const smallSpaces7 = await runAskBoundedInPty({ prompt: "Show code.", reply: SMALL_SPACES_7, cols: 7 });
+    const unboxed7 = await runAskBoundedInPty({ prompt: "Show code.", reply: UNBOXED_NARROW_7, cols: 7 });
+    const smallUnboxed7 = await runAskBoundedInPty({ prompt: "Show code.", reply: SMALL_UNBOXED_7, cols: 7 });
+    const smallMixed7 = await runAskBoundedInPty({ prompt: "Show code.", reply: SMALL_MIXED_7, cols: 7 });
+
+    const limitInd4 = outputByteLimit(INDENTED_4_SPACE);
+    const limitIndTab = outputByteLimit(INDENTED_SINGLE_TAB);
+    const limitUnboxed7 = outputByteLimit(UNBOXED_NARROW_7);
+    const maxIndNl = smallSpaces20.newlineCount + SMALL_EXTRA_LINES_ALLOWANCE;
+    const maxIndBytes = smallSpaces20.ptyBytes + SMALL_EXTRA_BYTES_20;
+    const maxUb7Nl = smallSpaces7.newlineCount + SMALL_EXTRA_LINES_ALLOWANCE;
+    const maxUb7Bytes = smallSpaces7.ptyBytes + SMALL_EXTRA_BYTES_7;
+    const detail = [
+      formatRun("smallSpaces20", smallSpaces20),
+      `${formatRun("ind4", ind4)} limitInd4=${limitInd4}B`,
+      `${formatRun("indTab", indTab)} limitIndTab=${limitIndTab}B`,
+      formatRun("smallInd4", smallInd4),
+      `${formatRun("smallIndTab", smallIndTab)} maxIndNl=${maxIndNl} maxIndBytes=${maxIndBytes}B`,
+      formatRun("smallSpaces7", smallSpaces7),
+      `${formatRun("unboxed7", unboxed7)} limitUnboxed7=${limitUnboxed7}B`,
+      formatRun("smallUnboxed7", smallUnboxed7),
+      `${formatRun("smallMixed7", smallMixed7)} maxUb7Nl=${maxUb7Nl} maxUb7Bytes=${maxUb7Bytes}B`,
+    ].join(" ");
+
+    const allRuns = [
+      smallSpaces20,
+      ind4,
+      indTab,
+      smallInd4,
+      smallIndTab,
+      smallSpaces7,
+      unboxed7,
+      smallUnboxed7,
+      smallMixed7,
+    ];
+    for (const run of allRuns) {
+      expectCleanPtyExit(run, detail);
+      const visible = withoutChrome(run.tailStripped);
+      expect(visible, detail).toContain(CODE_BODY_END);
+      expect(visible, detail).toContain(CODE_END_MARKER);
+    }
+
+    const rssChecked = allRuns.every((run) => !run.rssBlockedBySandbox);
+    expect(
+      {
+        ind4Bounded: ind4.ptyBytes <= limitInd4,
+        indTabBounded: indTab.ptyBytes <= limitIndTab,
+        smallInd4TabsNotRepeated: smallInd4.tabCount <= SMALL_MIX_TABS,
+        smallInd4IndentDropped: smallInd4.newlineCount <= maxIndNl,
+        smallInd4BytesBounded: smallInd4.ptyBytes <= maxIndBytes,
+        smallIndTabTabsNotRepeated: smallIndTab.tabCount <= SMALL_MIX_TABS,
+        smallIndTabIndentDropped: smallIndTab.newlineCount <= maxIndNl,
+        smallIndTabBytesBounded: smallIndTab.ptyBytes <= maxIndBytes,
+        unboxed7Bounded: unboxed7.ptyBytes <= limitUnboxed7,
+        smallUnboxed7TabsNotRepeated: smallUnboxed7.tabCount <= SMALL_UNBOXED_TABS,
+        smallUnboxed7LinesBounded: smallUnboxed7.newlineCount <= maxUb7Nl,
+        smallUnboxed7BytesBounded: smallUnboxed7.ptyBytes <= maxUb7Bytes,
+        smallMixed7TabsNotRepeated: smallMixed7.tabCount <= SMALL_MIX_UNBOXED_TABS,
+        smallMixed7IndentDropped: smallMixed7.newlineCount <= maxUb7Nl,
+        smallMixed7BytesBounded: smallMixed7.ptyBytes <= maxUb7Bytes,
+        ...(rssChecked
+          ? {
+            ind4RssBounded: rssDeltaOk(ind4, smallSpaces20),
+            indTabRssBounded: rssDeltaOk(indTab, smallSpaces20),
+            unboxed7RssBounded: rssDeltaOk(unboxed7, smallSpaces7),
+            smallRssBounded: rssDeltaOk(smallInd4, smallSpaces20) &&
+              rssDeltaOk(smallIndTab, smallSpaces20) &&
+              rssDeltaOk(smallUnboxed7, smallSpaces7) &&
+              rssDeltaOk(smallMixed7, smallSpaces7),
+          }
+          : {}),
+      },
+      detail,
+    ).toEqual({
+      ind4Bounded: true,
+      indTabBounded: true,
+      smallInd4TabsNotRepeated: true,
+      smallInd4IndentDropped: true,
+      smallInd4BytesBounded: true,
+      smallIndTabTabsNotRepeated: true,
+      smallIndTabIndentDropped: true,
+      smallIndTabBytesBounded: true,
+      unboxed7Bounded: true,
+      smallUnboxed7TabsNotRepeated: true,
+      smallUnboxed7LinesBounded: true,
+      smallUnboxed7BytesBounded: true,
+      smallMixed7TabsNotRepeated: true,
+      smallMixed7IndentDropped: true,
+      smallMixed7BytesBounded: true,
+      ...(rssChecked
+        ? {
+          ind4RssBounded: true,
+          indTabRssBounded: true,
+          unboxed7RssBounded: true,
+          smallRssBounded: true,
+        }
+        : {}),
+    });
+  }, TIMEOUT * 3);
+
+  test("lazy and deeply nested blockquote rendering stays bounded", async () => {
+    const cases = [
+      ["lazy300", LAZY_BLOCKQUOTE_300],
+      ["lazy32", LAZY_BLOCKQUOTE_32],
+      ["lazy8", LAZY_BLOCKQUOTE_8],
+      ["lazy2000", LAZY_BLOCKQUOTE_2000],
+      ["wrap38", WRAPPED_BLOCKQUOTE_38],
+    ] as const;
+    expect(Buffer.byteLength(BROKEN_BLOCKQUOTE)).toBeLessThanOrEqual(MAX_BLOCKQUOTE_INPUT_BYTES);
+    for (const [, reply] of cases) {
+      expect(Buffer.byteLength(reply)).toBeLessThanOrEqual(MAX_BLOCKQUOTE_INPUT_BYTES);
+    }
+
+    const broken = await runAskBoundedInPty({ prompt: "Show quote.", reply: BROKEN_BLOCKQUOTE, cols: 80 });
+    const runs = new Map<string, { run: PtyBoundedRun; limit: number }>();
+    for (const [label, reply] of cases) {
+      runs.set(label, {
+        run: await runAskBoundedInPty({ prompt: "Show quote.", reply, cols: 80 }),
+        limit: outputByteLimit(reply),
+      });
+    }
+
+    const brokenLimit = outputByteLimit(BROKEN_BLOCKQUOTE);
+    const detail = [
+      `${formatRun("broken", broken)} brokenLimit=${brokenLimit}B`,
+      ...[...runs.entries()].map(([label, { run, limit }]) => `${formatRun(label, run)} ${label}Limit=${limit}B`),
+    ].join(" ");
+
+    expectCleanPtyExit(broken, detail);
+    expect(withoutChrome(broken.tailStripped), detail).toContain(QUOTE_BODY_END);
+    expect(withoutChrome(broken.tailStripped), detail).toContain(QUOTE_END_MARKER);
+    const brokenBodyLine = broken.tailStripped.split(/\r?\n/).findLast((line) => line.includes(QUOTE_BODY_END));
+    expect(brokenBodyLine, detail).toBeDefined();
+    expect(brokenBodyLine!, detail).not.toContain("│");
+    expect(broken.ptyBytes, detail).toBeLessThanOrEqual(brokenLimit);
+
+    const results: Record<string, boolean> = {};
+    const expected: Record<string, boolean> = {};
+    for (const [label, { run, limit }] of runs) {
+      expectCleanPtyExit(run, detail);
+      const visible = withoutChrome(run.tailStripped);
+      expect(visible, detail).toContain(QUOTE_BODY_END);
+      expect(visible, detail).toContain(QUOTE_END_MARKER);
+      results[`${label}Bounded`] = run.ptyBytes <= limit;
+      expected[`${label}Bounded`] = true;
+      if (!run.rssBlockedBySandbox && !broken.rssBlockedBySandbox) {
+        results[`${label}RssBounded`] = rssDeltaOk(run, broken);
+        expected[`${label}RssBounded`] = true;
+      }
+    }
+    expect(results, detail).toEqual(expected);
   }, TIMEOUT * 3);
 });
