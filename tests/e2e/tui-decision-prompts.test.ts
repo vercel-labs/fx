@@ -2058,7 +2058,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
         FX_RECORD: tapePath,
       });
       await ctx.session.sendLiteralText("1");
-      await ctx.session.waitForText("program status approval handled", TIMEOUT);
+      await ctx.session.waitForReplyAndTurnEnd("program status approval handled", TIMEOUT);
       await ctx.session.sendText("/quit");
       expect(await ctx.session.waitForSessionEnd(TIMEOUT)).toBe(true);
       expect(readFileSync(ctx.stderrPath, "utf8")).toBe("");
@@ -6099,4 +6099,113 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
     await ctx.session.waitForText("seen approval handled", TIMEOUT);
     expect(existsSync(join(ctx.root.workspace, "generic-preview-accepted.txt"))).toBe(true);
   }, 60_000);
+
+  test(
+    "split paste start marker with 1.5 s pause neither approves an approval card nor submits in the composer",
+    async () => {
+      // 1. Approval card: `ESC[2` -> 1.5 s pause -> `00~1\r\x1b[201~` must NOT approve.
+      const ctx = await openApprovalPrompt("split marker approval", { FX_TRACE_SCOPES: "input,permission" });
+      const marker = join(ctx.root.workspace, "generic-preview-accepted.txt");
+      await ctx.session.sendHexBytes(["1b", "5b", "32"]);
+      await Bun.sleep(1_500);
+      await ctx.session.sendHexBytes(concatHex(textHex("00~1\r"), PASTE_END));
+      await waitForDropTrace(ctx.tracePath, 2, 1);
+      const pane = await waitForPaneState(ctx.session, "approval still open after split paste", (value) =>
+        value.includes(APPROVAL_PROMPT),
+      );
+      expectNoForbiddenComposerText(pane);
+      expect(existsSync(marker)).toBe(false);
+      expect(approvalAnswersIn(ctx.tracePath)).toEqual([]);
+
+      await resolveApprovalWithDeny(ctx.session);
+      await ctx.session.waitForText("split marker approval handled", TIMEOUT);
+      expect(existsSync(marker)).toBe(false);
+      await assertProcessAliveAndClean(ctx);
+
+      if (session) {
+        await session.kill();
+        session = null;
+      }
+
+      // 2. Composer: `ESC[2` -> 1.5 s pause -> `00~pasted\rsecond\x1b[201~` pastes without submitting.
+      const compCtx = await launchScenario([]);
+      await compCtx.session.sendHexBytes(["1b", "5b", "32"]);
+      await Bun.sleep(1_500);
+      await compCtx.session.sendHexBytes(concatHex(textHex("00~pasted\rsecond"), PASTE_END));
+      await waitForInputTrace(compCtx.tracePath, "paste end owner=composer bytes=13");
+      const compPane = await waitForPaneState(compCtx.session, "pasted text in composer", (value) =>
+        value.includes("pasted") && value.includes("second"),
+      );
+      expect(compPane).toContain("pasted");
+      expect(compPane).toContain("second");
+      expect(compCtx.gateway.requests).toHaveLength(0);
+      await assertProcessAliveAndClean(compCtx);
+    },
+    90_000,
+  );
+
+  test(
+    "typing '[' and literal '[200~hello' after Esc and unheld expiry on the composer shows them promptly",
+    async () => {
+      const ctx = await launchScenario([]);
+
+      // 1. Bare Esc followed by >6 s quiet expiry: lone '[' must appear promptly (<500 ms), not hidden for 1000 ms.
+      ctx.session.sendKeysImmediate(["Escape"]);
+      await Bun.sleep(6_200);
+      const sentAt = Date.now();
+      ctx.session.sendLiteralImmediate("[");
+      const bracketPane = await waitForPaneState(ctx.session, "lone '[' prompt visibility after Esc", (value) =>
+        value.includes("┃ ["),
+      );
+      const elapsedMs = Date.now() - sentAt;
+      expect(bracketPane).toContain("┃ [");
+      expect(elapsedMs).toBeLessThan(600);
+
+      // 2. Bare Esc followed by >6 s quiet expiry: literal '[200~hello' stays literal text, never enters bracketed paste.
+      await ctx.session.sendKeys("C-u");
+      ctx.session.sendKeysImmediate(["Escape"]);
+      await Bun.sleep(6_200);
+      await ctx.session.sendLiteralText("[200~hello");
+      const literalPane = await waitForPaneState(ctx.session, "literal [200~hello after Esc", (value) =>
+        value.includes("[200~hello"),
+      );
+      expect(literalPane).toContain("[200~hello");
+      expect(traceLinesWith(ctx.tracePath, "paste begin")).toEqual([]);
+      await assertProcessAliveAndClean(ctx);
+
+      if (session) {
+        await session.kill();
+        session = null;
+      }
+
+      // 3. Composer: LateMarker(2) from ESC[2 stays open past 6 s (7 s pause) without submitting.
+      const compCtx = await launchScenario([]);
+      await compCtx.session.sendHexBytes(["1b", "5b", "32"]);
+      await Bun.sleep(7_000);
+      await compCtx.session.sendHexBytes(concatHex(textHex("00~pasted\rsecond"), PASTE_END));
+      await waitForInputTrace(compCtx.tracePath, "paste end owner=composer bytes=13");
+      expect(compCtx.gateway.requests).toHaveLength(0);
+      await assertProcessAliveAndClean(compCtx);
+
+      if (session) {
+        await session.kill();
+        session = null;
+      }
+
+      // 4. Approval card: ESC[2 + Esc logs discard trace, and bare Esc closing the card
+      //    keeps catching a late split=1 [200~1\r paste at 7 s without submitting a prompt.
+      const appCtx = await openApprovalPrompt("split marker close", { FX_TRACE_SCOPES: "input,permission" });
+      await appCtx.session.sendHexBytes(["1b", "5b", "32"]);
+      await appCtx.session.sendHexBytes(["1b"]);
+      await waitForInputTrace(appCtx.tracePath, "discard pending paste start marker reason=escape");
+      await appCtx.session.waitForText("Cancelled", TIMEOUT);
+      const reqsAfterDeny = appCtx.gateway.requests.length;
+      await Bun.sleep(7_000);
+      await appCtx.session.sendHexBytes(concatHex(textHex("[200~1\r"), PASTE_END));
+      await waitForInputTrace(appCtx.tracePath, "paste end owner=composer bytes=2");
+      expect(appCtx.gateway.requests).toHaveLength(reqsAfterDeny);
+      await assertProcessAliveAndClean(appCtx);
+    },
+    120_000,
+  );
 });

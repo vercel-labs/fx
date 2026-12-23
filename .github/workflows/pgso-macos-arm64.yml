@@ -69,6 +69,7 @@ jobs:
         uses: ./.github/actions/setup-pgso
         with:
           llvm: "true"
+          tmux: "true"
 
       - name: Test the PGSO driver
         env:

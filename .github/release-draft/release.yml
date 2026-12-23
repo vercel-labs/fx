@@ -1,7 +1,7 @@
-# Draft replacement for release.yml and the 10 release/PGSO/publish workflows:
+# Draft replacement for release.yml and the 9 release/PGSO/publish workflows:
 #   release.yml, pgso-linux-x86_64.yml, pgso-linux-arm64.yml,
 #   pgso-macos-arm64.yml, pgso-bisect.yml, pgso-bisect-round.yml,
-#   receive-pgso.yml, receive-release-pgso.yml, sign-macos-arm64-from-run.yml,
+#   receive-pgso.yml, sign-macos-arm64-from-run.yml,
 #   publish-libfx.yml, cdn-backfill.yml.
 #
 # Lives at .github/release-draft/release.yml so GitHub does not run it until
@@ -178,13 +178,12 @@ concurrency:
   queue: max
 
 jobs:
-  # ---- Release version gate and external staging (from release.yml) ----
+  # ---- Release version gate (from release.yml) ----
   check-version:
     if: ((github.event_name == 'push' && inputs.mode == '') || (github.event_name == 'workflow_dispatch' && inputs.action == 'release')) && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
-      external: ${{ github.event_name == 'push' && inputs.mode == '' && vars.FX_EXTERNAL_BUILDS == 'true' }}
       needed: ${{ steps.check.outputs.needed }}
       publish: ${{ steps.check.outputs.publish }}
       version: ${{ steps.check.outputs.version }}
@@ -238,31 +237,6 @@ jobs:
       - name: Check pinned provider client versions
         if: steps.check.outputs.publish == 'true'
         run: scripts/check-provider-versions.sh
-
-  stage-external:
-    name: Create the temporary release upload draft
-    needs: check-version
-    if: needs.check-version.outputs.publish == 'true' && needs.check-version.outputs.external == 'true'
-    environment: release-inbox
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: write
-    outputs:
-      draft-id: ${{ steps.create.outputs.draft-id }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-      - name: Create an unpublished draft for this version push
-        id: create
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SIGNERS: ${{ vars.FX_RELEASE_INBOX_SIGNERS }}
-        run: |
-          test -n "$SIGNERS"
-          test "$GITHUB_RUN_ATTEMPT" = 1
-          python3 -m scripts.release_inbox create
 
   # ---- PGSO Linux arm64 (from pgso-linux-arm64.yml) ----
   pgso-linux-arm64-unit-tests:
@@ -439,6 +413,7 @@ jobs:
 
       - name: Build immutable seed artifacts
         env:
+          PGSO_BUILD_WORKERS: "2"
           # Only release runs ask for it; nightly and dispatched runs build without it.
           FX_GOOGLE_OAUTH_CLIENT_SECRET: ${{ ((github.event_name == 'push' && inputs.mode == '') || inputs.action == 'release') && secrets.FX_GOOGLE_OAUTH_CLIENT_SECRET || '' }}
         run: |
@@ -616,6 +591,8 @@ jobs:
         run: chmod +x "$RUNNER_TEMP/fx-pgso-seed/instrumented/fx" "$RUNNER_TEMP/fx-pgso-seed/control/bin/fx"
 
       - name: Build the one production candidate
+        env:
+          PGSO_BUILD_WORKERS: "2"
         run: |
           python3 -m scripts.pgso.distributed candidate \
             --seed-dir "$RUNNER_TEMP/fx-pgso-seed" \
@@ -969,7 +946,7 @@ jobs:
     needs: check-version
     if: >-
       !cancelled() && (
-        (needs.check-version.result == 'success' && needs.check-version.outputs.needed == 'true' && needs.check-version.outputs.external == 'false') ||
+        (needs.check-version.result == 'success' && needs.check-version.outputs.needed == 'true') ||
         (inputs.action == 'pgso' && inputs.target == 'x86_64-linux') ||
         (inputs.mode == 'pgso' && inputs.target == 'x86_64-linux')
       )
@@ -1101,7 +1078,7 @@ jobs:
     needs: check-version
     if: >-
       !cancelled() && (
-        (needs.check-version.result == 'success' && needs.check-version.outputs.needed == 'true' && needs.check-version.outputs.external == 'false') ||
+        (needs.check-version.result == 'success' && needs.check-version.outputs.needed == 'true') ||
         (inputs.action == 'pgso' && inputs.target == 'x86_64-linux') ||
         (inputs.mode == 'pgso' && inputs.target == 'x86_64-linux')
       )
@@ -1138,6 +1115,7 @@ jobs:
 
       - name: Build immutable seed artifacts
         env:
+          PGSO_BUILD_WORKERS: "2"
           # Only release runs ask for it; nightly and dispatched runs build without it.
           FX_GOOGLE_OAUTH_CLIENT_SECRET: ${{ ((github.event_name == 'push' && inputs.mode == '') || inputs.action == 'release') && secrets.FX_GOOGLE_OAUTH_CLIENT_SECRET || '' }}
         run: |
@@ -1315,6 +1293,8 @@ jobs:
         run: chmod +x "$RUNNER_TEMP/fx-pgso-seed/instrumented/fx" "$RUNNER_TEMP/fx-pgso-seed/control/bin/fx"
 
       - name: Build the one production candidate
+        env:
+          PGSO_BUILD_WORKERS: "2"
         run: |
           python3 -m scripts.pgso.distributed candidate \
             --seed-dir "$RUNNER_TEMP/fx-pgso-seed" \
@@ -1663,6 +1643,45 @@ jobs:
           retention-days: ${{ ((github.event_name == 'push' && inputs.mode == '') || inputs.action == 'release') && 90 || inputs.evidence-retention-days || 14 }}
 
   # ---- PGSO macOS arm64 (from pgso-macos-arm64.yml) ----
+  pgso-macos-arm64-driver-tests:
+    name: PGSO macos-arm64 / Test the PGSO driver
+    needs: check-version
+    if: >-
+      !cancelled() && (
+        (needs.check-version.result == 'success' && needs.check-version.outputs.needed == 'true') ||
+        (inputs.action == 'pgso' && inputs.target == 'aarch64-macos') ||
+        (inputs.mode == 'pgso' && inputs.target == 'aarch64-macos')
+      )
+    runs-on: macos-15
+    timeout-minutes: 45
+    permissions:
+      actions: read
+      contents: read
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+      FX_SOUND: "0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.mode == 'pgso' && inputs.ref || '' }}
+          fetch-depth: 0
+
+      - name: Require native arm64 host
+        run: test "$(uname -m)" = arm64
+
+      - name: Setup pinned tools
+        id: setup
+        uses: ./.github/actions/setup-pgso
+        with:
+          llvm: "true"
+          tmux: "true"
+
+      - name: Test the PGSO driver
+        env:
+          FX_PGSO_LLVM_BIN: ${{ steps.setup.outputs.llvm-bin }}
+        run: python3 -m unittest discover -s scripts/pgso/tests -v
+
   pgso-macos-arm64-benchmark-seed:
     name: PGSO macos-arm64 / Build benchmark seed (${{ matrix.benchmark }})
     needs: check-version
@@ -1731,7 +1750,7 @@ jobs:
     needs: check-version
     if: >-
       !cancelled() && (
-        (needs.check-version.result == 'success' && needs.check-version.outputs.needed == 'true' && needs.check-version.outputs.external == 'false') ||
+        (needs.check-version.result == 'success' && needs.check-version.outputs.needed == 'true') ||
         (inputs.action == 'pgso' && inputs.target == 'aarch64-macos') ||
         (inputs.mode == 'pgso' && inputs.target == 'aarch64-macos')
       )
@@ -1766,9 +1785,8 @@ jobs:
           bun: "true"
           hyperfine: "true"
 
-      - name: Test the PGSO driver
-        run: python3 -m unittest discover -s scripts/pgso/tests -v
-
+      # Keep PGSO_BUILD_WORKERS at 1 on macos-15 seed: two concurrent full fx
+      # Zig builds need ~8-9 GiB RSS and OOM a 7 GB macos-15 runner.
       - name: Build immutable seed artifacts
         env:
           # Only release runs ask for it; nightly and dispatched runs build without it.
@@ -1941,6 +1959,8 @@ jobs:
         run: chmod +x "$RUNNER_TEMP/fx-pgso-seed/instrumented/fx" "$RUNNER_TEMP/fx-pgso-seed/control/bin/fx"
 
       - name: Build the one production candidate
+        env:
+          PGSO_BUILD_WORKERS: "2"
         run: |
           python3 -m scripts.pgso.distributed candidate \
             --seed-dir "$RUNNER_TEMP/fx-pgso-seed" \
@@ -2218,7 +2238,7 @@ jobs:
 
   pgso-macos-arm64-aggregate:
     name: PGSO macos-arm64 / Aggregate release eligibility
-    needs: [pgso-macos-arm64-candidate, pgso-macos-arm64-benchmark-relink, pgso-macos-arm64-behavior, pgso-macos-arm64-measure]
+    needs: [pgso-macos-arm64-driver-tests, pgso-macos-arm64-candidate, pgso-macos-arm64-benchmark-relink, pgso-macos-arm64-behavior, pgso-macos-arm64-measure]
     runs-on: macos-15
     timeout-minutes: 20
     outputs:
@@ -2294,123 +2314,6 @@ jobs:
           if-no-files-found: error
           retention-days: ${{ ((github.event_name == 'push' && inputs.mode == '') || inputs.action == 'release') && 90 || inputs.evidence-retention-days || 14 }}
 
-  # ---- External release inbox receivers (from receive-release-pgso.yml) ----
-  receive-linux-x86_64:
-    name: Receive release x86_64-linux
-    needs: [check-version, stage-external]
-    if: github.event_name == 'push' && inputs.mode == '' && github.ref == 'refs/heads/main' && needs.check-version.outputs.external == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 310
-    environment: release-inbox
-    permissions:
-      # GitHub requires push access to see an unpublished draft.
-      contents: write
-    outputs:
-      artifact-id: ${{ steps.upload.outputs.artifact-id }}
-      draft-id: ${{ needs.stage-external.outputs.draft-id }}
-    env:
-      TARGET: x86_64-linux
-    steps:
-      - name: Check the caller before receiving files
-        env:
-          CALLER: ${{ github.workflow_ref }}
-        run: |
-          test "$CALLER" = "$GITHUB_REPOSITORY/.github/workflows/release.yml@refs/heads/main"
-          test "$GITHUB_RUN_ATTEMPT" = 1
-
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-
-      - name: Wait for the signed receipt
-        env:
-          GH_TOKEN: ${{ github.token }}
-          DRAFT_ID: ${{ needs.stage-external.outputs.draft-id }}
-        run: |
-          python3 -m scripts.release_inbox receive --target "$TARGET" \
-            --input-dir "$RUNNER_TEMP/incoming"
-
-      - name: Verify the candidate and qualification evidence
-        env:
-          SIGNERS: ${{ vars.FX_RELEASE_INBOX_SIGNERS }}
-        run: |
-          test -n "$SIGNERS"
-          printf '%s\n' "$SIGNERS" > "$RUNNER_TEMP/allowed-signers"
-          python3 -m scripts.release_handoff import-one --target "$TARGET" \
-            --mode release --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
-            --commit "$GITHUB_SHA" --allowed-signers "$RUNNER_TEMP/allowed-signers" \
-            --input-dir "$RUNNER_TEMP/incoming" --output-dir "$RUNNER_TEMP/fx-pgso-aggregate"
-
-      - name: Upload verified evidence
-        id: upload
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: pgso-linux-x86_64-${{ github.sha }}-attempt-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/fx-pgso-aggregate/candidate/fx
-            ${{ runner.temp }}/fx-pgso-aggregate/manifest.json
-          if-no-files-found: error
-          retention-days: 90
-
-  receive-macos-arm64:
-    name: Receive release aarch64-macos
-    needs: [check-version, stage-external]
-    if: github.event_name == 'push' && inputs.mode == '' && github.ref == 'refs/heads/main' && needs.check-version.outputs.external == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 310
-    environment: release-inbox
-    permissions:
-      # GitHub requires push access to see an unpublished draft.
-      contents: write
-    outputs:
-      artifact-id: ${{ steps.upload.outputs.artifact-id }}
-      draft-id: ${{ needs.stage-external.outputs.draft-id }}
-    env:
-      TARGET: aarch64-macos
-    steps:
-      - name: Check the caller before receiving files
-        env:
-          CALLER: ${{ github.workflow_ref }}
-        run: |
-          test "$CALLER" = "$GITHUB_REPOSITORY/.github/workflows/release.yml@refs/heads/main"
-          test "$GITHUB_RUN_ATTEMPT" = 1
-
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-
-      - name: Wait for the signed receipt
-        env:
-          GH_TOKEN: ${{ github.token }}
-          DRAFT_ID: ${{ needs.stage-external.outputs.draft-id }}
-        run: |
-          python3 -m scripts.release_inbox receive --target "$TARGET" \
-            --input-dir "$RUNNER_TEMP/incoming"
-
-      - name: Verify the candidate and qualification evidence
-        env:
-          SIGNERS: ${{ vars.FX_RELEASE_INBOX_SIGNERS }}
-        run: |
-          test -n "$SIGNERS"
-          printf '%s\n' "$SIGNERS" > "$RUNNER_TEMP/allowed-signers"
-          python3 -m scripts.release_handoff import-one --target "$TARGET" \
-            --mode release --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
-            --commit "$GITHUB_SHA" --allowed-signers "$RUNNER_TEMP/allowed-signers" \
-            --input-dir "$RUNNER_TEMP/incoming" --output-dir "$RUNNER_TEMP/fx-pgso-aggregate"
-
-      - name: Upload verified evidence
-        id: upload
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: pgso-evidence-macos-arm64-${{ github.sha }}-attempt-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/fx-pgso-aggregate/candidate/fx
-            ${{ runner.temp }}/fx-pgso-aggregate/manifest.json
-          if-no-files-found: error
-          retention-days: 90
-
   # ---- External dry-run inbox receiver (from receive-pgso.yml, via workflow_call) ----
   receive-dry-run:
     name: Receive dry-run ${{ inputs.target }}
@@ -2469,33 +2372,9 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # ---- Release artifact selection, packaging, signing, verification, and publishing (from release.yml) ----
-  build-linux-x86_64:
-    name: Select the verified x86_64-linux artifact
-    needs: [check-version, pgso-linux-x86_64-aggregate, receive-linux-x86_64]
-    if: ${{ !cancelled() && needs.check-version.result == 'success' && needs.check-version.outputs.needed == 'true' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    outputs:
-      artifact-id: ${{ steps.select.outputs.artifact-id }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-      - name: Require exactly one verified artifact
-        id: select
-        env:
-          EXTERNAL: ${{ needs.check-version.outputs.external }}
-          HOSTED_RESULT: ${{ needs.pgso-linux-x86_64-aggregate.result }}
-          HOSTED_ID: ${{ needs.pgso-linux-x86_64-aggregate.outputs.artifact-id }}
-          RECEIVED_RESULT: ${{ needs.receive-linux-x86_64.result }}
-          RECEIVED_ID: ${{ needs.receive-linux-x86_64.outputs.artifact-id }}
-        run: python3 -m scripts.release_artifact
-
+  # ---- Release packaging, signing, verification, and publishing (from release.yml) ----
   package-linux:
-    needs: [check-version, pgso-linux-arm64-aggregate, build-linux-x86_64]
+    needs: [check-version, pgso-linux-arm64-aggregate, pgso-linux-x86_64-aggregate]
     if: needs.check-version.outputs.needed == 'true'
     name: Package ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
@@ -2514,7 +2393,7 @@ jobs:
           - name: linux-x86_64
             runner: ubuntu-24.04
             arch: x86_64
-            artifact-id: ${{ needs.build-linux-x86_64.outputs.artifact-id }}
+            artifact-id: ${{ needs.pgso-linux-x86_64-aggregate.outputs.artifact-id }}
     env:
       ARCH: ${{ matrix.arch }}
       ARCHIVE: fx-${{ matrix.name }}.tar.gz
@@ -2617,34 +2496,9 @@ jobs:
           path: zig-out/bin/fx
           if-no-files-found: error
 
-  build-macos-arm64:
-    name: Select the verified aarch64-macos artifact
-    needs: [check-version, pgso-macos-arm64-aggregate, receive-macos-arm64]
-    if: ${{ !cancelled() && needs.check-version.result == 'success' && needs.check-version.outputs.needed == 'true' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    outputs:
-      artifact-id: ${{ steps.select.outputs.artifact-id }}
-      draft-id: ${{ needs.receive-macos-arm64.outputs.draft-id }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-      - name: Require exactly one verified artifact
-        id: select
-        env:
-          EXTERNAL: ${{ needs.check-version.outputs.external }}
-          HOSTED_RESULT: ${{ needs.pgso-macos-arm64-aggregate.result }}
-          HOSTED_ID: ${{ needs.pgso-macos-arm64-aggregate.outputs.artifact-id }}
-          RECEIVED_RESULT: ${{ needs.receive-macos-arm64.result }}
-          RECEIVED_ID: ${{ needs.receive-macos-arm64.outputs.artifact-id }}
-        run: python3 -m scripts.release_artifact
-
   sign-macos:
-    needs: [check-version, build-macos-arm64, build-macos-x86_64, package-linux]
-    if: ${{ !cancelled() && needs.check-version.outputs.needed == 'true' && needs.build-macos-x86_64.result == 'success' && (needs.check-version.outputs.external == 'false' || (needs.check-version.outputs.external == 'true' && github.run_attempt == '1' && needs.build-macos-arm64.result == 'success' && needs.package-linux.result == 'success')) }}
+    needs: [check-version, pgso-macos-arm64-aggregate, build-macos-x86_64, package-linux]
+    if: ${{ !cancelled() && needs.check-version.outputs.needed == 'true' && needs.build-macos-x86_64.result == 'success' }}
     name: Sign macOS
     runs-on: macos-15
     environment: apple-signing
@@ -2713,17 +2567,17 @@ jobs:
       # hand, beside sign-macos-arm64-from-run.yml's arm64 archive. The job then
       # fails here, and release does not run.
       - name: Stop when the arm64 candidate did not qualify
-        if: needs.build-macos-arm64.result != 'success'
+        if: needs.pgso-macos-arm64-aggregate.result != 'success'
         env:
-          ARM64_RESULT: ${{ needs.build-macos-arm64.result }}
+          ARM64_RESULT: ${{ needs.pgso-macos-arm64-aggregate.result }}
         run: |
-          echo "::error::build-macos-arm64 ended with $ARM64_RESULT, so this run signs only the Intel binary"
+          echo "::error::pgso-macos-arm64-aggregate ended with $ARM64_RESULT, so this run signs only the Intel binary"
           exit 1
 
       - name: Download eligible candidate
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          artifact-ids: ${{ needs.build-macos-arm64.outputs.artifact-id }}
+          artifact-ids: ${{ needs.pgso-macos-arm64-aggregate.outputs.artifact-id }}
           merge-multiple: true
           path: ${{ runner.temp }}/fx-pgso-aggregate
 
@@ -2835,7 +2689,7 @@ jobs:
           "$RUNNER_TEMP/fx-macos-x86_64/unpacked/fx" help
 
   release:
-    needs: [check-version, package-linux, build-macos-arm64, sign-macos, verify-macos-x86_64]
+    needs: [check-version, package-linux, pgso-macos-arm64-aggregate, sign-macos, verify-macos-x86_64]
     if: needs.check-version.outputs.publish == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.action == 'release' && inputs.validate_only)
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -2853,13 +2707,6 @@ jobs:
         with:
           pattern: fx-*
           merge-multiple: true
-
-      - name: Remove the verified release upload draft
-        if: needs.check-version.outputs.external == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          DRAFT_ID: ${{ needs.build-macos-arm64.outputs.draft-id }}
-        run: python3 -m scripts.release_inbox discard
 
       - name: Create git tag
         env:

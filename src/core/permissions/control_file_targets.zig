@@ -996,6 +996,8 @@ test "every agent folder is listed, however many, so a symlinked one after them 
 }
 
 test "an agent folder fx may not search makes every target count, and a profile file behind a later folder is still found" {
+    const testing_permissions = @import("testing_permissions");
+    try testing_permissions.skipIfReadPermissionsBypassed();
     const alloc = std.testing.allocator;
     var fx: SymlinkFixture = undefined;
     try fx.init(alloc);
@@ -1028,15 +1030,11 @@ test "an agents folder that cannot be listed makes every target count, and the r
     try fx.init(alloc);
     defer fx.deinit(alloc);
     const io = io_mod.getIo();
+    const testing_permissions = @import("testing_permissions");
+    try testing_permissions.skipIfReadPermissionsBypassed();
     try fx.tmp.dir.createDirPath(io, "home/.fx/agents");
     try fx.tmp.dir.setFilePermissions(io, "home/.fx/agents", .fromMode(0o000), .{});
     defer fx.tmp.dir.setFilePermissions(io, "home/.fx/agents", .fromMode(0o700), .{}) catch {};
-    // A process that reads every folder anyway, as root does, lists it fine; there is nothing to fail then.
-    if (fx.tmp.dir.openDir(io, "home/.fx/agents", .{ .iterate = true })) |opened| {
-        var dir = opened;
-        dir.close(io);
-        return error.SkipZigTest;
-    } else |_| {}
     try std.testing.expectEqual(Control.unchecked, try fx.classifyAt(alloc, "home/dotfiles/anything/prompt.md"));
     try std.testing.expectEqual(Control.unchecked, try fx.classifyAt(alloc, "home/dotfiles/anything/notes.md"));
     // The places of the control files still count as themselves.
@@ -1058,13 +1056,10 @@ test "a plain agent folder fx may not search, whose profile links to a file outs
     try fx.tmp.dir.createDirPath(io, "home/.fx/agents/helper");
     try fx.link(alloc, "home/dotfiles/real-prompt.txt", "home/.fx/agents/helper/prompt.md", false);
     try std.testing.expectEqual(Control.person_only, try fx.classifyAt(alloc, "home/dotfiles/real-prompt.txt"));
+    const testing_permissions = @import("testing_permissions");
+    try testing_permissions.skipIfReadPermissionsBypassed();
     try fx.tmp.dir.setFilePermissions(io, "home/.fx/agents/helper", .fromMode(0o000), .{});
     defer fx.tmp.dir.setFilePermissions(io, "home/.fx/agents/helper", .fromMode(0o700), .{}) catch {};
-    if (fx.tmp.dir.openDir(io, "home/.fx/agents/helper", .{ .iterate = true })) |opened| {
-        var dir = opened;
-        dir.close(io);
-        return error.SkipZigTest;
-    } else |_| {}
     // The link's file, missing or not, and any other file: fx cannot tell which one the profile leads to.
     try std.testing.expectEqual(Control.unchecked, try fx.classifyAt(alloc, "home/dotfiles/real-prompt.txt"));
     try std.testing.expectEqual(Control.unchecked, try fx.classifyAt(alloc, "home/dotfiles/other.txt"));
@@ -1077,13 +1072,12 @@ test "a plain agent folder fx may not search, whose profile links to a file outs
 }
 
 /// Makes folder `path`, relative to the fixture's top folder, unsearchable; the caller gives it back its mode. Returns
-/// false when this process lists the folder anyway, as root does; the caller then skips.
+/// false when this process bypasses read/search permissions, so the caller skips.
 fn lockFolder(dir: std.Io.Dir, path: []const u8) !bool {
-    const io = io_mod.getIo();
-    try dir.setFilePermissions(io, path, .fromMode(0o000), .{});
-    var opened = dir.openDir(io, path, .{ .iterate = true }) catch return true;
-    opened.close(io);
-    return false;
+    const testing_permissions = @import("testing_permissions");
+    if (testing_permissions.canBypassReadPermissions()) return false;
+    try dir.setFilePermissions(io_mod.getIo(), path, .fromMode(0o000), .{});
+    return true;
 }
 
 test "a dangling relative link with .. inside a symlinked control folder is the file the system would make" {

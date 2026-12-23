@@ -13313,10 +13313,13 @@ async function startDelegatingSession() {
 // exact last request, as the child's, linked to main.
 test.skipIf(!tmuxAvailable())("a subagent turn main started warms the subagent's cache with its trace headers", async () => {
   const { host, mainId } = await startDelegatingSession();
-  const childTurn = host.requests.find((request) =>
+  const findChildTurn = () => host.requests.find((request) =>
     request.body.includes("You are the subagent") && JSON.parse(request.body).maxOutputTokens !== 1);
-  expect(childTurn).toBeDefined();
-  const childId = childTurn!.headers.get("x-session-id");
+  // `subagent` message returns as soon as the child is queued; wait for the
+  // child's own turn request to reach the fake gateway before inspecting it.
+  await waitForCondition(() => findChildTurn() !== undefined, "the subagent's first request", TIMEOUT);
+  const childTurn = findChildTurn()!;
+  const childId = childTurn.headers.get("x-session-id");
   expect(childId).toBeTruthy();
   expect(childId).not.toBe(mainId);
 
@@ -13324,7 +13327,7 @@ test.skipIf(!tmuxAvailable())("a subagent turn main started warms the subagent's
     JSON.parse(request.body).maxOutputTokens === 1 && request.headers.get("x-session-id") === childId);
   await waitForCondition(() => childPing() !== undefined, "the subagent's first ping", WARM_TTL_MS * 3);
   expect(traceOf(childPing()!.headers)).toEqual({ session: childId, trace: childId, kind: "subagent", parent: mainId });
-  expect(JSON.parse(childPing()!.body)).toEqual({ ...JSON.parse(childTurn!.body), maxOutputTokens: 1 });
+  expect(JSON.parse(childPing()!.body)).toEqual({ ...JSON.parse(childTurn.body), maxOutputTokens: 1 });
 }, 60_000);
 
 // A person can type on a subagent's own screen. That turn keeps the child's
@@ -15696,7 +15699,7 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
         await run.tmuxSession.waitForAllText([`Model '${ALPHA}' not found`, ...rejection], TIMEOUT);
         expect(requestSettings(run.sent.at(-1)!.body)).toEqual({ reasoning: "low", speed: "fast" });
         await run.tmuxSession.sendText(`/model ${BETA} high normal`);
-        const continued = await run.tmuxSession.waitForReplyAndTurnEnd(`_${BETA}`, TIMEOUT);
+        const continued = await run.tmuxSession.waitForReplyAndTurnEnd(`REPLY_2_${BETA}`, TIMEOUT);
         expect(continued).toContain(`Continuing with ${BETA} (effort: high, speed: normal)`);
         expect(run.sent.at(-1)!.model).toBe(BETA);
         expect(requestSettings(run.sent.at(-1)!.body)).toEqual({ reasoning: "high", speed: undefined });
@@ -15707,7 +15710,7 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
         await run.tmuxSession.waitForAllText([`Model '${BETA}' not found`, ...rejection], TIMEOUT);
         expect(requestSettings(run.sent.at(-1)!.body)).toEqual({ reasoning: "high", speed: undefined });
         await run.tmuxSession.sendText(`/model ${GAMMA} low fast`);
-        await run.tmuxSession.waitForReplyAndTurnEnd(`_${GAMMA}`, TIMEOUT);
+        await run.tmuxSession.waitForReplyAndTurnEnd(`REPLY_4_${GAMMA}`, TIMEOUT);
         expect(run.sent.at(-1)!.model).toBe(GAMMA);
         expect(requestSettings(run.sent.at(-1)!.body)).toEqual({ reasoning: "low", speed: "fast" });
 
@@ -15722,31 +15725,42 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
         await run.tmuxSession.sendText("/model");
         await run.tmuxSession.waitForAllText(["esc close", GAMMA], TIMEOUT);
         await run.tmuxSession.sendLiteral("model-gamma");
-        await run.tmuxSession.waitForAllText(["esc close", GAMMA], TIMEOUT);
+        await run.tmuxSession.waitForPane((pane) => {
+          const menuAt = pane.lastIndexOf("models");
+          if (menuAt === -1) return false;
+          const menu = pane.slice(menuAt);
+          return (lastComposerLine(pane)?.includes("model-gamma") ?? false) && menu.includes(GAMMA) && !menu.includes(BETA);
+        }, TIMEOUT);
         await run.tmuxSession.sendKeys("Enter");
         await run.tmuxSession.waitForPane(
-          (pane) => (lastComposerLine(pane)?.includes(`/model ${GAMMA}`) ?? false) && pane.includes("high"),
+          (pane) => (lastComposerLine(pane)?.includes(`/model ${GAMMA}`) ?? false) && pane.includes("model-gamma · low · ⚡︎"),
           TIMEOUT,
         );
-        // Move off the current effort and speed in both rows.
-        const effortStage = await run.tmuxSession.capturePane();
-        const effortLine = lastComposerLine(effortStage) ?? "";
+        // Move off the current effort and speed in both rows, waiting on the footer preview transition.
         await run.tmuxSession.sendKeys("Down");
-        await run.tmuxSession.waitForPane((pane) => pane !== effortStage, TIMEOUT);
+        await run.tmuxSession.waitForPane((pane) => pane.includes("model-gamma · medium · ⚡︎"), TIMEOUT);
         await run.tmuxSession.sendKeys("Enter");
-        const speedStage = await run.tmuxSession.waitForPane(
-          (pane) => (lastComposerLine(pane) ?? "") !== effortLine && pane.includes("fast"),
+        await run.tmuxSession.waitForPane((pane) => {
+          const stageMarker = `/model ${GAMMA} medium`;
+          const stageAt = pane.lastIndexOf(stageMarker);
+          if (stageAt === -1) return false;
+          const below = pane.slice(stageAt);
+          return (lastComposerLine(pane)?.includes(stageMarker) ?? false) && below.includes("normal") && below.includes("fast");
+        }, TIMEOUT);
+        await run.tmuxSession.sendKeys("Down");
+        await run.tmuxSession.waitForPane(
+          (pane) => pane.includes("model-gamma · medium") && !pane.includes("model-gamma · medium · ⚡︎"),
           TIMEOUT,
         );
-        await run.tmuxSession.sendKeys("Down");
-        await run.tmuxSession.waitForPane((pane) => pane !== speedStage, TIMEOUT);
         await run.tmuxSession.sendKeys("Enter");
-        const picked = await run.tmuxSession.waitForReplyAndTurnEnd(`_${GAMMA}`, TIMEOUT);
+        const picked = await run.tmuxSession.waitForReplyAndTurnEnd(`REPLY_6_${GAMMA}`, TIMEOUT);
         const announced = [...picked.matchAll(new RegExp(`Continuing with ${GAMMA} \\(effort: (\\w+), speed: (\\w+)\\)`, "g"))].at(-1);
         expect(announced).toBeDefined();
         const [, effort, speed] = announced!;
         const pickedSettings = { reasoning: effort, speed: speed === "fast" ? "fast" : undefined };
+        expect(pickedSettings).toEqual({ reasoning: "medium", speed: undefined });
         expect(pickedSettings).not.toEqual(rejectedSettings);
+        expect(run.sent).toHaveLength(6);
         expect(run.sent.at(-1)!.model).toBe(GAMMA);
         expect(requestSettings(run.sent.at(-1)!.body)).toEqual(pickedSettings);
         expect(readFileSync(run.stderrPath, "utf8")).toBe("");
