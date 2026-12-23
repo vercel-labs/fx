@@ -6492,10 +6492,23 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
         }),
       });
       try {
-        // 1. Answer launch probes so native-clear probing is active on the first prompt.
-        expect(await pty.waitForOutput((out) => out.includes("\x1b[6n"), TIMEOUT)).toBe(true);
+        // 1. Answer launch probes and wait for both the first committed frame
+        //    (`Run /help`) and launch DA1 completion (`theme_held_writes_sent`)
+        //    before typing: `OSC 7501 state=idle` is emitted during pass 1
+        //    `collect_facts` before `commitFrame` sets `has_committed_frame`,
+        //    so typing right on `state=idle` can race ahead of the first frame
+        //    and legitimately skip `native_clear_probe` (`RULES.md` R7.3).
+        expect(
+          await pty.waitForOutput((out) => out.includes("\x1b[6n") && out.includes("\x1b[c"), TIMEOUT),
+        ).toBe(true);
         pty.write("\x1b[1;1R\x1b[1;2R\x1b[?62;22c");
-        expect(await pty.waitForOutput((out) => out.includes("\x1b]7501;state=idle:app=fx\x1b\\"), TIMEOUT)).toBe(true);
+        expect(
+          await pty.waitForOutput(
+            (out) => out.includes("\x1b]7501;state=idle:app=fx\x1b\\") && out.includes("Run /help"),
+            TIMEOUT,
+          ),
+        ).toBe(true);
+        await waitForInputTrace(tracePath, "theme_held_writes_sent");
 
         // 2. Submit a prompt (starting a native-clear probe) so the approval opens
         //    with an active CPR drain fence (`cpr_fence_started`).
