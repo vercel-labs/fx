@@ -5574,9 +5574,7 @@ fn onWebSearchProgress(raw_ctx: *anyopaque, _: []const u8, progress: types.WebSe
     const alloc = std.heap.c_allocator;
     const line = tool_presentation.formatWebSearchProgressPlain(alloc, progress) catch return;
     defer alloc.free(line);
-    ctx.web_search_progress_mutex.lockUncancelable(io_mod.getIo());
-    defer ctx.web_search_progress_mutex.unlock(io_mod.getIo());
-    ctx.writeLine(line) catch {};
+    writeWebProgressLine(ctx, alloc, line);
 }
 
 fn onWebFetchProgress(raw_ctx: *anyopaque, _: []const u8, progress: types.WebFetchProgress) void {
@@ -5585,9 +5583,22 @@ fn onWebFetchProgress(raw_ctx: *anyopaque, _: []const u8, progress: types.WebFet
     const alloc = std.heap.c_allocator;
     const line = tool_presentation.formatWebFetchProgressPlain(alloc, progress) catch return;
     defer alloc.free(line);
+    writeWebProgressLine(ctx, alloc, line);
+}
+
+/// Writes a web search or fetch progress line to stderr. The query and the
+/// address in it are the model's, so they show as terminal-safe text, as
+/// other outside text does (`AskContext.writeSafeLine`). `alloc` is the
+/// progress callback's own, since the callback can run on another thread.
+fn writeWebProgressLine(ctx: *AskContext, alloc: Allocator, line: []const u8) void {
+    const safe = text_utils.dupeTerminalSafeText(alloc, line) catch |err| {
+        debug_trace.logf("cli_ask", "dropped a web progress line: bytes={d}: {s}", .{ line.len, @errorName(err) });
+        return;
+    };
+    defer alloc.free(safe);
     ctx.web_search_progress_mutex.lockUncancelable(io_mod.getIo());
     defer ctx.web_search_progress_mutex.unlock(io_mod.getIo());
-    ctx.writeLine(line) catch {};
+    ctx.writeLine(safe) catch {};
 }
 
 fn pushSystemNotice(raw_ctx: *anyopaque, text: []const u8) !void {
@@ -7923,6 +7934,30 @@ test "a chosen effort stands on a provider with no catalog, which leaves the res
     }
     try std.testing.expect(!ctx.capability_resolver.answered());
     try std.testing.expectEqual(@as(usize, 0), stderr_capture.bytes.items.len);
+}
+
+// From #6218's review (FXC-4528): the plain web progress lines wrote the
+// model's query and address to stderr as they came, escapes and all.
+test "fx ask's plain web progress lines show the model's query and address as terminal-safe text" {
+    const alloc = std.testing.allocator;
+    var stdout_capture = TestCapture{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture = TestCapture{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer ctx.deinit();
+    const query = "\x1b[31mred\x1b[0m \x1b]8;;https://a.example\x07docs\x1b]8;;\x07";
+    onWebSearchProgress(&ctx, "call_search", .{ .query_started = query });
+    onWebSearchProgress(&ctx, "call_search", .{ .results_received = .{ .query = query, .result_count = 2 } });
+    onWebFetchProgress(&ctx, "call_fetch", .{ .fetching = "https://a.example/\x1b[2Jpage" });
+    onWebFetchProgress(&ctx, "call_fetch", .{ .converting = "https://a.example/\x1b[2Jpage" });
+    const written = stderr_capture.bytes.items;
+    errdefer std.debug.print("stderr: {f}\n", .{std.zig.fmtString(written)});
+    try std.testing.expect(std.mem.findScalar(u8, written, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, written, 0x07) == null);
+    for ([_][]const u8{ "Searching ", "Found 2 results for ", "Fetching https://a.example/", "Converting https://a.example/", "red", "docs", "page" }) |part| {
+        try std.testing.expect(std.mem.find(u8, written, part) != null);
+    }
 }
 
 test "fx ask's report sink queues a report as its subagent's message" {
