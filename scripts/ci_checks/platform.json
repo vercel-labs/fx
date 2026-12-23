@@ -131,6 +131,7 @@
         "src/ui/shell_runtime.zig",
         "src/ui/terminal/late_answers.zig",
         "src/ui/terminal/terminal.zig",
+        "src/ui/terminal/theme_monitor.zig",
         "src/ui/transcript/io.zig"
       ],
       "own": [
