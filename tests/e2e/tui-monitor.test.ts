@@ -2403,7 +2403,7 @@ scenario("monitor switcher opens on Down with active monitors alone, preserves C
   await shell.session.sendKeys("Escape");
   await shell.session.waitForPane((pane) => menuShown(pane, "agents · monitors", 3), 15_000);
   await shell.session.sendKeys("Escape");
-  await shell.session.waitForPane((pane) => !menuShown(pane, "agents · monitors", 3), 15_000);
+  await shell.session.waitForPane((pane) => !menuShown(pane, "agents · monitors"), 15_000);
 
   // 4. Ctrl+X with a draft opens the combined picker, supports filtering and detail, and restores the draft on Esc back.
   await shell.session.sendLiteral("keep this draft");

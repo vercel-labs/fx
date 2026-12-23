@@ -5613,7 +5613,7 @@ async function showAgent(session: TmuxSession, agent: string) {
   await selectAgent(session, agent);
   await session.sendKeys("Enter");
   // The list's header is gone once Enter kept the highlighted agent.
-  await session.waitForPane((pane) => !menuShown(pane, "agents", 1), 10_000);
+  await session.waitForPane((pane) => !menuShown(pane, "agents"), 10_000);
 }
 
 // Opens the agent list and highlights `agent`'s row: the list's search box

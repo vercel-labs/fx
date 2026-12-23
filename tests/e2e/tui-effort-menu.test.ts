@@ -320,7 +320,7 @@ test.skipIf(!tmuxAvailable())("/effort lists the model's levels with the one in 
   await session.sendText("/effort");
   await waitForEffortMenu(current, "high     current");
   await session.sendKeys("Escape");
-  await session.waitForPane((pane) => !menuShown(pane, "effort", 5), 5_000);
+  await session.waitForPane((pane) => !menuShown(pane, "effort"), 5_000);
   // A typed character stays in the composer as the menu's query, and Esc
   // closes the menu.
   await session.sendText("/effort");
@@ -328,7 +328,7 @@ test.skipIf(!tmuxAvailable())("/effort lists the model's levels with the one in 
   await session.sendLiteral("x");
   await session.waitForPane((pane) => menuShown(pane, "effort", 1) && /^┃ x$/m.test(pane), 5_000);
   await session.sendKeys("Escape");
-  await session.waitForPane((pane) => !menuShown(pane, "effort", 1), 5_000);
+  await session.waitForPane((pane) => !menuShown(pane, "effort"), 5_000);
   await session.sendKeys("C-u");
   expect(savedEffort(current)).toBe("high");
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
@@ -1033,7 +1033,7 @@ test.skipIf(!tmuxAvailable())("Ctrl+P over the open /effort menu closes it with 
   await session.sendLiteral("h");
   await session.waitForPane((pane) => menuShown(pane, "effort", 2) && /^┃ h$/m.test(pane), 5_000);
   await session.sendKeys("C-p");
-  await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "models") === 2 && !menuShown(pane, "effort", 2) && /^┃ *$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "models") === 2 && !menuShown(pane, "effort") && /^┃ *$/m.test(pane), 5_000);
   await session.sendLiteral("plain");
   await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "models") === 1, 5_000);
   await session.sendKeys("Enter");
@@ -1080,7 +1080,7 @@ test.skipIf(!tmuxAvailable())("Tab over the open /effort menu leaves its query a
     await session.waitForPane((pane) => menuShown(pane, "effort", 5) && /^┃ *$/m.test(pane), 5_000);
   }
   await session.sendKeys("Escape");
-  await session.waitForPane((pane) => !menuShown(pane, "effort", 5), 5_000);
+  await session.waitForPane((pane) => !menuShown(pane, "effort"), 5_000);
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
   await quit(current);
   // No frame showed a completion that Tab wrote into the query.
@@ -1398,7 +1398,7 @@ test.skipIf(!tmuxAvailable())("a short terminal shows one level at a time, ↓ s
   await waitForEffortMenu(current, "effort  acme/thinker");
   for (let step = 1; step < LEVELS.length; step++) await press(session, "Down");
   await session.sendKeys("Escape");
-  await session.waitForPane((pane) => !menuShown(pane, "effort", 5), 5_000);
+  await session.waitForPane((pane) => !menuShown(pane, "effort"), 5_000);
   await quit(current);
 
   const views = menuViews(current, "short");
@@ -1490,7 +1490,7 @@ test.skipIf(!tmuxAvailable())("Ctrl+T steps from default through the model's lev
   await waitForEffortMenu(current);
   await press(session, "Up");
   await session.sendKeys("C-t");
-  await session.waitForPane((pane) => !menuShown(pane, "effort", 5) && pane.includes("auto · thinker · low"), 5_000);
+  await session.waitForPane((pane) => !menuShown(pane, "effort") && pane.includes("auto · thinker · low"), 5_000);
   expect(savedEffort(current)).toBe("low");
 
   // The status line names each level, and the draft stays as typed. After

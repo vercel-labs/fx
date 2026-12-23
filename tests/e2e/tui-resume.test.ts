@@ -14660,7 +14660,9 @@ test.skipIf(!tmuxAvailable())(
       await waitForSessionPicker(active);
       await active.waitForPane((pane) => {
         const plain = stripAnsi(pane);
-        return menuShown(plain, "sessions", 10) && plain.includes("Load more");
+        return menuShown(plain, "sessions") &&
+          plain.includes(`Save ${savedMarkers[10]!}.`) &&
+          plain.includes("Load more");
       }, TIMEOUT);
       // A search that matches no saved session has nothing more to load.
       await active.sendLiteralText("NO_SAVED_SESSION_MATCHES");
@@ -14682,14 +14684,16 @@ test.skipIf(!tmuxAvailable())(
       await active.sendKeys("C-u");
       await active.waitForPane((pane) => {
         const plain = stripAnsi(pane);
-        return menuShown(plain, "sessions", 10) && plain.includes("Load more");
+        return menuShown(plain, "sessions") &&
+          plain.includes(`Save ${savedMarkers[10]!}.`) &&
+          plain.includes("Load more");
       }, TIMEOUT);
       for (let index = 0; index < 10; index += 1) {
         await active.sendKeys("Down");
       }
       await active.waitForPane((pane) => {
         const plain = stripAnsi(pane);
-        return menuShown(plain, "sessions", 11) &&
+        return menuShown(plain, "sessions") &&
           plain.includes(`Save ${savedMarkers[0]}.`) &&
           !plain.includes("Load more");
       }, TIMEOUT);
