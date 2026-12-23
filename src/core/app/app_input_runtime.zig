@@ -1454,6 +1454,10 @@ pub fn Runtime(comptime App: type) type {
         pub fn adoptAbandonedControlString(app: *App, now: i64) void {
             const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
             const reader = &app.terminal_input_runtime.terminal_clipboard_reader;
+            if (monitor.takeDroppedDecisionFenceCsi() and decisionOrAuthSurfaceVisible(app)) {
+                app.terminal_input_runtime.decision_dropped_input_guard = true;
+                syncOrphanDiscardHint(app);
+            }
             const monitor_abandoned = monitor.takeAbandonedControlString();
             const clipboard_abandoned = reader.takeAbandonedOsc();
             if (monitor_abandoned == null and !clipboard_abandoned) return;

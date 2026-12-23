@@ -11156,6 +11156,173 @@ test "theme monitor 75 ms timeout deferred drain preserves held_across_gap at 70
     }
 }
 
+test "decision fence clearing mid-CSI before CPR fence clears latches sticky guard so following n and Enter never approve" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var written_file = try tmp.dir.createFile(io, "written", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    const idle_stdin = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (idle_stdin) |fd| {
+        _ = std.c.close(fd);
+    };
+
+    const Surface = enum { command_approval, file_approval, question };
+    const Ordering = enum { decision_fence_drops_csi_then_n_then_cpr_clear, same_read_da1_aborts_csi_then_n };
+    const prefixes = [_][]const u8{ "\x1b[?", "\x1b[?1;2" };
+
+    for ([_]Surface{ .command_approval, .file_approval, .question }) |surface| {
+        for (prefixes) |prefix| {
+            for ([_]Ordering{ .decision_fence_drops_csi_then_n_then_cpr_clear, .same_read_da1_aborts_csi_then_n }) |ordering| {
+                errdefer std.debug.print(
+                    "fence overlap fail surface={} prefix={s} ordering={}\n",
+                    .{ surface, prefix, ordering },
+                );
+                var trace_log = try ExitDropTrace.start(alloc, "input,permission,theme");
+                defer trace_log.deinit(alloc);
+
+                var app = nativeClearProbeExitTestApp(alloc, written_file);
+                defer app.deinit();
+                app.terminal.stdin_fd = idle_stdin[0];
+                app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+                try app.shell.initBacking(alloc);
+                try app.shell.enableShadowVt(alloc);
+                app.shell.has_committed_frame = true;
+                app.shell.footer_viewport.has_frame = true;
+                app.shell.footer_viewport.cursor = .{ .row = 12, .col = 3 };
+                app.terminal_input_runtime.terminal_theme_monitor.start();
+
+                switch (surface) {
+                    .command_approval => try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{
+                        .label = "shell.run echo hi",
+                    })),
+                    .file_approval => try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{
+                        .label = "edit src/main.zig",
+                        .file = .{
+                            .kind = .edit,
+                            .intent = .mutation,
+                            .preview = .{
+                                .path = "note.txt",
+                                .lines = &.{.{ .op = .addition, .new_line = 1, .text = "after" }},
+                                .additions = 1,
+                                .deletions = 0,
+                                .truncated = false,
+                            },
+                            .scope = .workspace_files,
+                        },
+                    })),
+                    .question => {
+                        const options = [_]types.QuestionOption{
+                            .{ .label = "Yes", .description = "" },
+                            .{ .label = "No", .description = "" },
+                        };
+                        const entries = [_]types.QuestionBatchEntry{
+                            .{ .question = "Proceed?", .options = &options },
+                        };
+                        try app.main_agent.question_prompt.syncFrom(alloc, &entries);
+                    },
+                }
+                app.shell.render_requests.request(.modal);
+                try flushFrameForTest(&app);
+
+                const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+                switch (ordering) {
+                    .decision_fence_drops_csi_then_n_then_cpr_clear => {
+                        // Decision fence at DA1 #1, CPR fence armed at DA1 #2.
+                        monitor.beginDecisionFenceWithProbes(0);
+                        monitor.beginCprOnlyDecisionFenceWithProbes(1);
+                        try std.testing.expect(monitor.decisionFencePending());
+                        try std.testing.expect(monitor.cprFencePending());
+
+                        // Held private CSI arrives while decision fence is pending.
+                        for (prefix) |byte| try app.handleThemeMonitorByte(byte);
+                        try App.loopSettleInputDeliveryEpoch(&app);
+
+                        // DECRPM 5522 + DA1 #1 arrive and clear decision_fence_target
+                        // while cpr_fence_target is still pending.
+                        for ("\x1b[?5522;2$y\x1b[?62;22c") |byte| try app.handleThemeMonitorByte(byte);
+                        try App.loopSettleInputDeliveryEpoch(&app);
+                        try std.testing.expect(!monitor.decisionFencePending());
+                        try std.testing.expect(monitor.cprFencePending());
+
+                        // User 'n' arrives between decision_fence_cleared and cpr_fence_cleared,
+                        // then DA1 #2 clears cpr_fence_target, then Enter arrives.
+                        try app.handleThemeMonitorByte('n');
+                        try App.loopSettleInputDeliveryEpoch(&app);
+                        for ("\x1b[?62;22c") |byte| try app.handleThemeMonitorByte(byte);
+                        try std.testing.expect(!monitor.cprFencePending());
+                        try app.handleThemeMonitorByte('\r');
+                    },
+                    .same_read_da1_aborts_csi_then_n => {
+                        // Decision fence already cleared; CPR fence pending at DA1 #1.
+                        monitor.beginCprOnlyDecisionFenceWithProbes(1);
+                        try std.testing.expect(!monitor.decisionFencePending());
+                        try std.testing.expect(monitor.cprFencePending());
+
+                        // Held private CSI immediately aborted by DA1 in the SAME read
+                        // (0 ms gap, no delivery end), then 'n', then Enter.
+                        for (prefix) |byte| try app.handleThemeMonitorByte(byte);
+                        for ("\x1b[?62;22c") |byte| try app.handleThemeMonitorByte(byte);
+                        try std.testing.expect(!monitor.cprFencePending());
+                        try app.handleThemeMonitorByte('n');
+                        try app.handleThemeMonitorByte('\r');
+                    },
+                }
+
+                try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+                try std.testing.expect(app.terminal_input_runtime.orphanDiscardHintActive());
+                const trace = try trace_log.read(alloc);
+                defer alloc.free(trace);
+                try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "approval response submitted"));
+                try std.testing.expect(std.mem.find(u8, trace, "reason=dropped_input_before_enter") != null);
+                switch (surface) {
+                    .command_approval, .file_approval => try std.testing.expect(app.main_agent.approval_prompt.isActive()),
+                    .question => try std.testing.expect(app.main_agent.question_prompt.isActive()),
+                }
+
+                // Trusted arrow clears the sticky guard cleanly.
+                for ("\x1b[B") |byte| try app.handleThemeMonitorByte(byte);
+                try std.testing.expect(!app.terminal_input_runtime.decision_dropped_input_guard);
+                try std.testing.expect(!app.terminal_input_runtime.orphanDiscardHintActive());
+            }
+        }
+    }
+
+    // Normal fence completion (DECRPM 5522 + DA1 #1 + DA1 #2 with no interrupted CSI)
+    // must never latch the sticky guard or hint.
+    {
+        var app = nativeClearProbeExitTestApp(alloc, written_file);
+        defer app.deinit();
+        app.terminal.stdin_fd = idle_stdin[0];
+        app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+        try app.shell.initBacking(alloc);
+        try app.shell.enableShadowVt(alloc);
+        app.shell.has_committed_frame = true;
+        app.shell.footer_viewport.has_frame = true;
+        app.shell.footer_viewport.cursor = .{ .row = 12, .col = 3 };
+        app.terminal_input_runtime.terminal_theme_monitor.start();
+        try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{ .label = "shell.run echo hi" }));
+        app.shell.render_requests.request(.modal);
+        try flushFrameForTest(&app);
+
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.beginDecisionFenceWithProbes(0);
+        monitor.beginCprOnlyDecisionFenceWithProbes(1);
+        for ("\x1b[?5522;2$y\x1b[?62;22c\x1b[?62;22c") |byte| try app.handleThemeMonitorByte(byte);
+        try std.testing.expect(!monitor.decisionFencePending());
+        try std.testing.expect(!monitor.cprFencePending());
+        try std.testing.expect(!app.terminal_input_runtime.decision_dropped_input_guard);
+        try std.testing.expect(!app.terminal_input_runtime.orphanDiscardHintActive());
+    }
+}
+
 test "aborted paste marker ESC[2 followed by trusted bare Esc cancels open approval and keeps later split paste in composer" {
     const InputAppRuntime = App.InputAppRuntime;
     const input_limits = App.input_limits;
