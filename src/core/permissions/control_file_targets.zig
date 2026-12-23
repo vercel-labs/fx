@@ -122,7 +122,7 @@ fn check(arena: std.mem.Allocator, workspace_root: []const u8, written: ?[]const
         }
         for (person_only_folders) |person_folder| {
             switch (try resolveUnder(arena, folder.resolved, &.{person_folder})) {
-                .resolved => |path| if (name_fold.isInside(path, target)) return .{ .control = .person_only },
+                .resolved => |path| if (name_fold.eql(path, target) or name_fold.isInside(path, target)) return .{ .control = .person_only },
                 .nothing => {},
                 .unchecked => |place| unchecked = unchecked orelse place,
             }
@@ -230,7 +230,7 @@ fn placeUnder(root: []const u8, path: []const u8) ?Control {
     if (partsEqual(rest, &.{"settings.json"})) return .settings;
     if (isProfileFile(rest)) return .person_only;
     for (person_only_folders) |person_folder| {
-        if (isInsideFolderNamed(rest, person_folder)) return .person_only;
+        if (name_fold.eql(rest, person_folder) or isInsideFolderNamed(rest, person_folder)) return .person_only;
     }
     return null;
 }

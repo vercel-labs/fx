@@ -1,8 +1,11 @@
 //! Low-level POSIX helpers for Intercom discovery and spool files.
 //!
-//! Uses only `std` and `std.posix.system` (never `std.c`) so standalone TLA+
-//! lab drivers compile without `-lc` on Linux. On unsupported platforms every
-//! operation fails closed at runtime with `error.Unsupported` or `null`.
+//! Uses `std.os.linux` directly on Linux (paired with `std.os.linux.errno`,
+//! avoiding `std.posix.system` -> `std.c` divergence when `link_libc = true`)
+//! and `std.posix.system` on macOS. Never imports `std.c` directly, so
+//! standalone TLA+ lab drivers compile without `-lc` on Linux. On unsupported
+//! platforms every operation fails closed at runtime with `error.Unsupported`
+//! or `null`.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -10,32 +13,45 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const posix = std.posix;
 const system = posix.system;
+const linux = std.os.linux;
 
 pub const supported = builtin.target.os.tag == .linux or builtin.target.os.tag == .macos;
 pub const max_scope_bytes = 64;
 const max_name_bytes = 255;
 
 pub const DirStamp = struct {
+    dev: u64,
     ino: u64,
     size: u64,
     mtime_ns: i128,
     ctime_ns: i128,
 
     pub fn eql(a: DirStamp, b: DirStamp) bool {
-        return a.ino == b.ino and a.size == b.size and a.mtime_ns == b.mtime_ns and a.ctime_ns == b.ctime_ns;
+        return a.dev == b.dev and a.ino == b.ino and a.size == b.size and a.mtime_ns == b.mtime_ns and a.ctime_ns == b.ctime_ns;
     }
 };
 
-/// Returns `(ino, size, mtime_ns, ctime_ns)` for `dir` without inspecting `nlink`.
+/// Returns `(dev, ino, size, mtime_ns, ctime_ns)` for a private directory `dir`
+/// without inspecting `nlink`.
 pub fn dirStamp(dir: Io.Dir) ?DirStamp {
     const info = statFd(dir.handle) catch return null;
-    if (!isDirOwned(info)) return null;
+    if (!isDirPrivate(info)) return null;
     return .{
+        .dev = info.dev,
         .ino = info.ino,
         .size = info.size,
         .mtime_ns = info.mtime_ns,
         .ctime_ns = info.ctime_ns,
     };
+}
+
+/// Whether single-component `name` inside `parent` still refers to the same
+/// `(dev, ino)` directory as `dir`.
+pub fn dirStillAt(parent: Io.Dir, dir: Io.Dir, name: []const u8) bool {
+    const held = statFd(dir.handle) catch return false;
+    const at_path = statAtNoFollow(parent.handle, name) catch return false;
+    return (at_path.mode & posix.S.IFMT) == posix.S.IFDIR and
+        held.dev == at_path.dev and held.ino == at_path.ino;
 }
 
 const FileInfo = struct {
@@ -62,10 +78,17 @@ pub const OpenError = error{
     Unsupported,
     Unexpected,
 };
+pub const PrivateDirError = error{ NotOwned, InvalidName } || OpenError || StatError;
 const LockResult = enum { acquired, busy, unsupported };
 pub const LockError = error{ Unsupported, Unexpected };
 pub const SyncError = error{ InputOutput, Unsupported, Unexpected };
 pub const RenameError = error{ FileNotFound, AccessDenied, IsDir, NotDir, NotSameFileSystem, NameTooLong, Unsupported, Unexpected };
+
+fn effectiveUid() u32 {
+    if (comptime builtin.target.os.tag == .linux) return linux.geteuid();
+    if (comptime builtin.target.os.tag == .macos) return @intCast(system.geteuid());
+    return std.math.maxInt(u32);
+}
 
 /// Returns the current process ID as a positive `i32`.
 pub fn processId() i32 {
@@ -73,39 +96,100 @@ pub fn processId() i32 {
     return @intCast(system.getpid());
 }
 
-/// Whether `info` describes a regular file owned by the current UID with a
+/// Reads the OS hostname into `buf` without hitting `std.posix.gethostname`'s
+/// 64-byte glibc truncation/unreachable trap. Returns `""` on failure or
+/// unsupported platforms (callers sanitize via `contact.recordHost`, which
+/// copies `"unknown"` into the destination buffer).
+pub fn hostName(buf: *[255]u8) []const u8 {
+    if (comptime builtin.target.os.tag == .macos) {
+        var raw: [256]u8 = undefined;
+        var len: usize = raw.len;
+        if (posix.errno(system.sysctlbyname("kern.hostname", &raw, &len, null, 0)) != .SUCCESS) {
+            return "";
+        }
+        const slice = std.mem.trimEnd(u8, raw[0..len], "\x00");
+        const n = @min(slice.len, buf.len);
+        @memcpy(buf[0..n], slice[0..n]);
+        return buf[0..n];
+    } else if (comptime builtin.target.os.tag == .linux) {
+        var uts: linux.utsname = undefined;
+        if (linux.errno(linux.uname(&uts)) != .SUCCESS) return "";
+        const slice = std.mem.sliceTo(&uts.nodename, 0);
+        const n = @min(slice.len, buf.len);
+        @memcpy(buf[0..n], slice[0..n]);
+        return buf[0..n];
+    } else {
+        return "";
+    }
+}
+
+/// Whether `info` describes a regular file owned by the effective UID with a
 /// single hard link (rejects FIFOs, devices, sockets, and hard-link aliasing).
 pub fn isRegularOwnedSingleLink(info: FileInfo) bool {
     if (comptime !supported) return false;
     return (info.mode & posix.S.IFMT) == posix.S.IFREG and
         info.nlink == 1 and
-        info.uid == @as(u32, @intCast(system.getuid()));
+        info.uid == effectiveUid();
 }
 
-/// Whether `info` describes a directory owned by the current UID.
-pub fn isDirOwned(info: FileInfo) bool {
+/// Whether `info` describes a directory owned by the effective UID with no
+/// group or world permission bits (`mode & 0o077 == 0`).
+fn isDirPrivate(info: FileInfo) bool {
     if (comptime !supported) return false;
     return (info.mode & posix.S.IFMT) == posix.S.IFDIR and
-        info.uid == @as(u32, @intCast(system.getuid()));
+        info.uid == effectiveUid() and
+        (info.mode & 0o077) == 0;
+}
+
+/// Opens an existing single-component directory inside `parent` without
+/// following symlinks, verifying it is owned by the effective UID and has no
+/// group/other permission bits (`0o077 == 0`).
+pub fn openPrivateDirAt(parent: Io.Dir, name: []const u8) PrivateDirError!Io.Dir {
+    if (comptime !supported) return error.Unsupported;
+    var z_buf: [max_name_bytes + 1]u8 = undefined;
+    const z = toSingleComponentName(&z_buf, name) orelse return error.InvalidName;
+    const fd = try rawOpenAt(parent.handle, z, .{
+        .ACCMODE = .RDONLY,
+        .DIRECTORY = true,
+        .NOFOLLOW = true,
+        .NONBLOCK = true,
+        .CLOEXEC = true,
+    }, 0);
+    const info = statFd(fd) catch |err| {
+        _ = system.close(fd);
+        return err;
+    };
+    if (!isDirPrivate(info)) {
+        _ = system.close(fd);
+        return error.NotOwned;
+    }
+    return .{ .handle = fd };
+}
+
+/// Opens or creates (`0o700`) a single-component directory inside `parent`
+/// without following symlinks, failing closed if it is not owned by the
+/// effective UID or has any group/other permission bits set.
+pub fn openOrCreatePrivateDirAt(parent: Io.Dir, name: []const u8) PrivateDirError!Io.Dir {
+    if (comptime !supported) return error.Unsupported;
+    return openPrivateDirAt(parent, name) catch |err| switch (err) {
+        error.FileNotFound => {
+            var z_buf: [max_name_bytes + 1]u8 = undefined;
+            const z = toSingleComponentName(&z_buf, name) orelse return error.InvalidName;
+            try rawMkdirAt(parent.handle, z, 0o700);
+            return openPrivateDirAt(parent, name);
+        },
+        else => return err,
+    };
 }
 
 /// Stats an open file descriptor without referencing its path.
-pub fn statFd(fd: posix.fd_t) StatError!FileInfo {
+fn statFd(fd: posix.fd_t) StatError!FileInfo {
     if (comptime builtin.target.os.tag == .linux) {
-        var stx: system.Statx = undefined;
-        const mask: system.STATX = .{
-            .TYPE = true,
-            .MODE = true,
-            .NLINK = true,
-            .UID = true,
-            .MTIME = true,
-            .CTIME = true,
-            .INO = true,
-            .SIZE = true,
-        };
+        var stx: linux.Statx = std.mem.zeroes(linux.Statx);
+        const mask = requiredLinuxStatxMask();
         while (true) {
-            const rc = system.statx(fd, "", system.AT.EMPTY_PATH, mask, &stx);
-            switch (posix.errno(rc)) {
+            const rc = linux.statx(fd, "", linux.AT.EMPTY_PATH, mask, &stx);
+            switch (linux.errno(rc)) {
                 .SUCCESS => return fromLinuxStatx(stx),
                 .INTR => continue,
                 .NOENT => return error.FileNotFound,
@@ -134,22 +218,13 @@ pub fn statFd(fd: posix.fd_t) StatError!FileInfo {
 pub fn statAtNoFollow(dir_fd: posix.fd_t, name: []const u8) StatError!FileInfo {
     if (comptime !supported) return error.Unsupported;
     var z_buf: [max_name_bytes + 1]u8 = undefined;
-    const z = toPosixName(&z_buf, name) orelse return error.NameTooLong;
+    const z = toSingleComponentName(&z_buf, name) orelse return error.NameTooLong;
     if (comptime builtin.target.os.tag == .linux) {
-        var stx: system.Statx = undefined;
-        const mask: system.STATX = .{
-            .TYPE = true,
-            .MODE = true,
-            .NLINK = true,
-            .UID = true,
-            .MTIME = true,
-            .CTIME = true,
-            .INO = true,
-            .SIZE = true,
-        };
+        var stx: linux.Statx = std.mem.zeroes(linux.Statx);
+        const mask = requiredLinuxStatxMask();
         while (true) {
-            const rc = system.statx(dir_fd, z, system.AT.SYMLINK_NOFOLLOW, mask, &stx);
-            switch (posix.errno(rc)) {
+            const rc = linux.statx(dir_fd, z, linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT, mask, &stx);
+            switch (linux.errno(rc)) {
                 .SUCCESS => return fromLinuxStatx(stx),
                 .INTR => continue,
                 .NOENT => return error.FileNotFound,
@@ -188,12 +263,13 @@ pub fn stillAt(dir: Io.Dir, file: Io.File, name: []const u8) bool {
 pub fn openRegularAt(dir: Io.Dir, name: []const u8, read_write: bool) OpenError!Io.File {
     if (comptime !supported) return error.Unsupported;
     var z_buf: [max_name_bytes + 1]u8 = undefined;
-    const z = toPosixName(&z_buf, name) orelse return error.NameTooLong;
+    const z = toSingleComponentName(&z_buf, name) orelse return error.NameTooLong;
     const flags: posix.O = .{
         .ACCMODE = if (read_write) .RDWR else .RDONLY,
         .NOFOLLOW = true,
         .NONBLOCK = true,
         .CLOEXEC = true,
+        .NOCTTY = true,
     };
     const fd = try rawOpenAt(dir.handle, z, flags, 0);
     const info = statFd(fd) catch {
@@ -207,18 +283,46 @@ pub fn openRegularAt(dir: Io.Dir, name: []const u8, read_write: bool) OpenError!
     return .{ .handle = fd, .flags = .{ .nonblocking = true } };
 }
 
-/// Creates a brand-new regular file at `name` in `dir` with `O_CREAT | O_EXCL |
-/// O_NOFOLLOW | O_CLOEXEC`.
-pub fn createExclusiveAt(dir: Io.Dir, name: []const u8, read_write: bool, mode: posix.mode_t) OpenError!Io.File {
+/// Opens or creates a regular read-write file at `name` in `dir` (for
+/// non-unlinked coordination locks such as `.take.lock` and `drain.lock`),
+/// verifying it is regular, owned by the effective UID, and single-linked.
+pub fn openOrCreateRegularAt(dir: Io.Dir, name: []const u8, mode: u32) OpenError!Io.File {
     if (comptime !supported) return error.Unsupported;
     var z_buf: [max_name_bytes + 1]u8 = undefined;
-    const z = toPosixName(&z_buf, name) orelse return error.NameTooLong;
+    const z = toSingleComponentName(&z_buf, name) orelse return error.NameTooLong;
+    const flags: posix.O = .{
+        .ACCMODE = .RDWR,
+        .CREAT = true,
+        .NOFOLLOW = true,
+        .NONBLOCK = true,
+        .CLOEXEC = true,
+        .NOCTTY = true,
+    };
+    const fd = try rawOpenAt(dir.handle, z, flags, mode);
+    const info = statFd(fd) catch {
+        _ = system.close(fd);
+        return error.NotRegular;
+    };
+    if (!isRegularOwnedSingleLink(info)) {
+        _ = system.close(fd);
+        return error.NotRegular;
+    }
+    return .{ .handle = fd, .flags = .{ .nonblocking = true } };
+}
+
+/// Creates a brand-new regular file at `name` in `dir` with `O_CREAT | O_EXCL |
+/// O_NOFOLLOW | O_CLOEXEC`.
+pub fn createExclusiveAt(dir: Io.Dir, name: []const u8, read_write: bool, mode: u32) OpenError!Io.File {
+    if (comptime !supported) return error.Unsupported;
+    var z_buf: [max_name_bytes + 1]u8 = undefined;
+    const z = toSingleComponentName(&z_buf, name) orelse return error.NameTooLong;
     const flags: posix.O = .{
         .ACCMODE = if (read_write) .RDWR else .WRONLY,
         .CREAT = true,
         .EXCL = true,
         .NOFOLLOW = true,
         .CLOEXEC = true,
+        .NOCTTY = true,
     };
     const fd = try rawOpenAt(dir.handle, z, flags, mode);
     return .{ .handle = fd, .flags = .{ .nonblocking = false } };
@@ -245,8 +349,8 @@ pub fn tryLock(file: Io.File, exclusive: bool) LockError!LockResult {
     }
 }
 
-/// Reads `file` up to `buf.len` bytes, returning `error.StreamTooLong` if a
-/// byte past `buf.len` exists or `max_bytes` is exceeded.
+/// Reads `file` up to `@min(buf.len, max_bytes)` bytes, returning
+/// `error.StreamTooLong` if at least one more byte remains in `file`.
 pub fn readFileLimited(file: Io.File, buf: []u8, max_bytes: usize) error{ StreamTooLong, ReadFailed }![]u8 {
     if (comptime !supported) return error.ReadFailed;
     const cap = @min(buf.len, max_bytes +| 1);
@@ -264,6 +368,20 @@ pub fn readFileLimited(file: Io.File, buf: []u8, max_bytes: usize) error{ Stream
         }
     }
     if (total > max_bytes) return error.StreamTooLong;
+    if (total == buf.len) {
+        var extra: [1]u8 = undefined;
+        while (true) {
+            const rc = system.read(file.handle, &extra, 1);
+            switch (posix.errno(rc)) {
+                .SUCCESS => {
+                    if (@as(usize, @intCast(rc)) > 0) return error.StreamTooLong;
+                    break;
+                },
+                .INTR => continue,
+                else => return error.ReadFailed,
+            }
+        }
+    }
     return buf[0..total];
 }
 
@@ -285,7 +403,8 @@ pub fn writeAll(file: Io.File, data: []const u8) error{WriteFailed}!void {
     }
 }
 
-/// Flushes `file` data and metadata to storage.
+/// Flushes `file` data and metadata to storage (matches repository D3 `fsync`
+/// durability contract; does not issue macOS `F_FULLFSYNC`).
 pub fn syncFile(file: Io.File) SyncError!void {
     if (comptime !supported) return error.Unsupported;
     while (true) {
@@ -304,6 +423,7 @@ pub fn syncDir(dir: Io.Dir) void {
     while (true) {
         switch (posix.errno(system.fsync(dir.handle))) {
             .INTR => continue,
+            // Some virtual filesystems return EINVAL/EROFS on directory fsync.
             else => return,
         }
     }
@@ -314,14 +434,14 @@ pub fn renameAt(old_dir: Io.Dir, old_name: []const u8, new_dir: Io.Dir, new_name
     if (comptime !supported) return error.Unsupported;
     var old_buf: [max_name_bytes + 1]u8 = undefined;
     var new_buf: [max_name_bytes + 1]u8 = undefined;
-    const old_z = toPosixName(&old_buf, old_name) orelse return error.NameTooLong;
-    const new_z = toPosixName(&new_buf, new_name) orelse return error.NameTooLong;
+    const old_z = toSingleComponentName(&old_buf, old_name) orelse return error.NameTooLong;
+    const new_z = toSingleComponentName(&new_buf, new_name) orelse return error.NameTooLong;
     while (true) {
         switch (posix.errno(system.renameat(old_dir.handle, old_z, new_dir.handle, new_z))) {
             .SUCCESS => return,
             .INTR => continue,
             .NOENT => return error.FileNotFound,
-            .ACCES, .PERM => return error.AccessDenied,
+            .ACCES, .PERM, .ROFS => return error.AccessDenied,
             .ISDIR => return error.IsDir,
             .NOTDIR => return error.NotDir,
             .XDEV => return error.NotSameFileSystem,
@@ -335,8 +455,14 @@ pub fn renameAt(old_dir: Io.Dir, old_name: []const u8, new_dir: Io.Dir, new_name
 pub fn unlinkAt(dir: Io.Dir, name: []const u8) void {
     if (comptime !supported) return;
     var z_buf: [max_name_bytes + 1]u8 = undefined;
-    const z = toPosixName(&z_buf, name) orelse return;
-    _ = system.unlinkat(dir.handle, z, 0);
+    const z = toSingleComponentName(&z_buf, name) orelse return;
+    while (true) {
+        switch (posix.errno(system.unlinkat(dir.handle, z, 0))) {
+            .INTR => continue,
+            // Best-effort cleanup: concurrent unlink/ENOENT is expected.
+            else => return,
+        }
+    }
 }
 
 /// Computes the boot-and-namespace-scoped discovery directory name into `buf`.
@@ -365,30 +491,69 @@ pub fn scopeId(buf: *[max_scope_bytes]u8) ?[]const u8 {
     }
 }
 
-/// Opens or creates a regular read-write file at `name` in `dir` with
-/// `O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, verifying it is a
-/// regular, UID-owned, single-link file.
-pub fn openOrCreateRegularAt(dir: Io.Dir, name: []const u8, mode: posix.mode_t) OpenError!Io.File {
+pub const HardLinkError = error{ PathAlreadyExists, FileNotFound, NotSameFileSystem, NameTooLong, Unsupported, Unexpected };
+
+/// Creates a hard link `new_name` in `new_dir` pointing to `old_name` in
+/// `old_dir` without following symlinks (`flags = 0`). Uses raw syscalls so
+/// `EPERM`, `EOPNOTSUPP`, `ENOSYS`, `EINVAL`, and Darwin raw errno `102` map
+/// cleanly to `error.Unsupported` instead of `Io.Dir.hardLink`'s `Unexpected`.
+fn hardLinkAt(old_dir: Io.Dir, old_name: []const u8, new_dir: Io.Dir, new_name: []const u8) HardLinkError!void {
     if (comptime !supported) return error.Unsupported;
-    var z_buf: [max_name_bytes + 1]u8 = undefined;
-    const z = toPosixName(&z_buf, name) orelse return error.NameTooLong;
-    const flags: posix.O = .{
-        .ACCMODE = .RDWR,
-        .CREAT = true,
-        .NOFOLLOW = true,
-        .NONBLOCK = true,
-        .CLOEXEC = true,
-    };
-    const fd = try rawOpenAt(dir.handle, z, flags, mode);
-    const info = statFd(fd) catch {
-        _ = system.close(fd);
-        return error.NotRegular;
-    };
-    if (!isRegularOwnedSingleLink(info)) {
-        _ = system.close(fd);
-        return error.NotRegular;
+    var old_buf: [max_name_bytes + 1]u8 = undefined;
+    var new_buf: [max_name_bytes + 1]u8 = undefined;
+    const old_z = toSingleComponentName(&old_buf, old_name) orelse return error.NameTooLong;
+    const new_z = toSingleComponentName(&new_buf, new_name) orelse return error.NameTooLong;
+    while (true) {
+        const err = if (comptime builtin.target.os.tag == .linux)
+            linux.errno(linux.linkat(old_dir.handle, old_z, new_dir.handle, new_z, 0))
+        else
+            posix.errno(system.linkat(old_dir.handle, old_z, new_dir.handle, new_z, 0));
+        if (err == .SUCCESS) return;
+        if (err == .INTR) continue;
+        if (comptime builtin.target.os.tag == .macos) {
+            if (@backingInt(err) == 102) return error.Unsupported;
+        }
+        return switch (err) {
+            .EXIST => error.PathAlreadyExists,
+            .NOENT => error.FileNotFound,
+            .XDEV => error.NotSameFileSystem,
+            .NAMETOOLONG => error.NameTooLong,
+            .ACCES, .PERM, .ROFS, .OPNOTSUPP, .NOSYS, .INVAL => error.Unsupported,
+            else => error.Unexpected,
+        };
     }
-    return .{ .handle = fd, .flags = .{ .nonblocking = true } };
+}
+
+/// Atomically renames `old_name` to `new_name` only if `new_name` does not
+/// already exist (`RENAME_NOREPLACE` on Linux, `hardLinkAt` + `unlinkAt`
+/// fallback on macOS or Linux kernels/filesystems returning `ENOSYS`/`EINVAL`/
+/// `EOPNOTSUPP`). Never calls `Io.Dir.renamePreserve`.
+pub fn renameNoReplaceAt(old_dir: Io.Dir, old_name: []const u8, new_dir: Io.Dir, new_name: []const u8) HardLinkError!void {
+    if (comptime !supported) return error.Unsupported;
+    if (comptime builtin.target.os.tag == .linux) {
+        var old_buf: [max_name_bytes + 1]u8 = undefined;
+        var new_buf: [max_name_bytes + 1]u8 = undefined;
+        const old_z = toSingleComponentName(&old_buf, old_name) orelse return error.NameTooLong;
+        const new_z = toSingleComponentName(&new_buf, new_name) orelse return error.NameTooLong;
+        const noreplace: u32 = 1; // Linux RENAME_NOREPLACE
+        while (true) {
+            const err = linux.errno(linux.renameat2(old_dir.handle, old_z, new_dir.handle, new_z, noreplace));
+            if (err == .SUCCESS) return;
+            if (err == .INTR) continue;
+            if (err == .NOSYS or err == .INVAL or err == .OPNOTSUPP) break;
+            return switch (err) {
+                .EXIST, .NOTEMPTY => error.PathAlreadyExists,
+                .NOENT => error.FileNotFound,
+                .XDEV => error.NotSameFileSystem,
+                .NAMETOOLONG => error.NameTooLong,
+                .ACCES, .PERM, .ROFS => error.Unsupported,
+                else => error.Unexpected,
+            };
+        }
+    }
+    try hardLinkAt(old_dir, old_name, new_dir, new_name);
+    // Unlink the staging name immediately so no nlink == 2 orphan survives syncDir.
+    unlinkAt(old_dir, old_name);
 }
 
 /// Writes 32 lowercase hexadecimal random characters into `out`.
@@ -444,15 +609,16 @@ fn normalizeUuid32(raw: []const u8, out: []u8) ?[]const u8 {
 }
 
 fn readProcSmall(path: []const u8, buf: []u8) ?[]const u8 {
+    if (buf.len == 0) return null;
     var z_buf: [max_name_bytes + 1]u8 = undefined;
-    const z = toPosixName(&z_buf, path) orelse return null;
+    const z = toPosixPath(&z_buf, path) orelse return null;
     const fd = rawOpenAt(system.AT.FDCWD, z, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0) catch return null;
     defer _ = system.close(fd);
     const file: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
-    return readFileLimited(file, buf, buf.len - 1) catch null;
+    return readFileLimited(file, buf, buf.len) catch null;
 }
 
-fn toPosixName(buf: *[max_name_bytes + 1]u8, name: []const u8) ?[*:0]const u8 {
+fn toPosixPath(buf: *[max_name_bytes + 1]u8, name: []const u8) ?[*:0]const u8 {
     if (name.len == 0 or name.len > max_name_bytes) return null;
     if (std.mem.findScalar(u8, name, 0) != null) return null;
     @memcpy(buf[0..name.len], name);
@@ -460,17 +626,24 @@ fn toPosixName(buf: *[max_name_bytes + 1]u8, name: []const u8) ?[*:0]const u8 {
     return buf[0..name.len :0];
 }
 
-fn rawOpenAt(dir_fd: posix.fd_t, z: [*:0]const u8, flags: posix.O, mode: posix.mode_t) OpenError!posix.fd_t {
+fn toSingleComponentName(buf: *[max_name_bytes + 1]u8, name: []const u8) ?[*:0]const u8 {
+    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return null;
+    if (std.mem.findScalar(u8, name, '/') != null) return null;
+    return toPosixPath(buf, name);
+}
+
+fn rawMkdirAt(dir_fd: posix.fd_t, z: [*:0]const u8, mode: u32) OpenError!void {
     while (true) {
-        const rc = system.openat(dir_fd, z, flags, mode);
-        switch (posix.errno(rc)) {
-            .SUCCESS => return @intCast(rc),
+        const err = if (comptime builtin.target.os.tag == .linux)
+            linux.errno(linux.mkdirat(dir_fd, z, mode))
+        else
+            posix.errno(system.mkdirat(dir_fd, z, @intCast(mode)));
+        switch (err) {
+            .SUCCESS, .EXIST => return,
             .INTR => continue,
             .NOENT => return error.FileNotFound,
-            .EXIST => return error.PathAlreadyExists,
-            .ACCES, .PERM => return error.AccessDenied,
+            .ACCES, .PERM, .ROFS => return error.AccessDenied,
             .LOOP => return error.SymLinkLoop,
-            .ISDIR => return error.IsDir,
             .NOTDIR => return error.NotDir,
             .NAMETOOLONG => return error.NameTooLong,
             else => return error.Unexpected,
@@ -478,7 +651,51 @@ fn rawOpenAt(dir_fd: posix.fd_t, z: [*:0]const u8, flags: posix.O, mode: posix.m
     }
 }
 
-fn fromLinuxStatx(stx: anytype) FileInfo {
+fn rawOpenAt(dir_fd: posix.fd_t, z: [*:0]const u8, flags: posix.O, mode: u32) OpenError!posix.fd_t {
+    while (true) {
+        const rc = if (comptime builtin.target.os.tag == .macos)
+            system.openat(dir_fd, z, flags, @as(c_uint, mode))
+        else
+            system.openat(dir_fd, z, flags, @as(posix.mode_t, @intCast(mode)));
+        const err = posix.errno(rc);
+        if (err == .SUCCESS) return @intCast(rc);
+        if (err == .INTR) continue;
+        if (comptime builtin.target.os.tag == .macos) {
+            // Darwin returns raw EOPNOTSUPP (102) when opening a Unix socket.
+            if (@backingInt(err) == 102) return error.NotRegular;
+        }
+        return switch (err) {
+            .NOENT => error.FileNotFound,
+            .EXIST => error.PathAlreadyExists,
+            .ACCES, .PERM, .ROFS => error.AccessDenied,
+            .LOOP => error.SymLinkLoop,
+            .ISDIR => error.IsDir,
+            .NOTDIR => error.NotDir,
+            .NAMETOOLONG => error.NameTooLong,
+            .OPNOTSUPP, .NXIO => error.NotRegular,
+            else => error.Unexpected,
+        };
+    }
+}
+
+fn requiredLinuxStatxMask() linux.STATX {
+    return .{
+        .TYPE = true,
+        .MODE = true,
+        .NLINK = true,
+        .UID = true,
+        .MTIME = true,
+        .CTIME = true,
+        .INO = true,
+        .SIZE = true,
+    };
+}
+
+fn fromLinuxStatx(stx: linux.Statx) StatError!FileInfo {
+    const m = stx.mask;
+    if (!m.TYPE or !m.MODE or !m.NLINK or !m.UID or !m.MTIME or !m.CTIME or !m.INO or !m.SIZE) {
+        return error.Unsupported;
+    }
     const dev: u64 = (@as(u64, stx.dev_major) << 32) | @as(u64, stx.dev_minor);
     return .{
         .dev = dev,
@@ -494,12 +711,12 @@ fn fromLinuxStatx(stx: anytype) FileInfo {
 
 fn fromDarwinStat(st: anytype) FileInfo {
     return .{
-        .dev = @as(u64, @bitCast(@as(i64, st.dev))),
+        .dev = @as(u64, @intCast(@as(u32, @bitCast(st.dev)))),
         .ino = st.ino,
         .mode = st.mode,
         .nlink = st.nlink,
         .uid = st.uid,
-        .size = @intCast(st.size),
+        .size = @as(u64, @intCast(@max(st.size, 0))),
         .mtime_ns = @as(i128, st.mtimespec.sec) * std.time.ns_per_s + st.mtimespec.nsec,
         .ctime_ns = @as(i128, st.ctimespec.sec) * std.time.ns_per_s + st.ctimespec.nsec,
     };
@@ -515,12 +732,12 @@ test "normalizeUuid32 strips dashes, NULs, and lowercases" {
     try std.testing.expect(normalizeUuid32("01234567-89AB-CDEF-0123-456789ABCDEG", &out) == null);
 }
 
-test "openRegularAt rejects symlinks and hard-linked files" {
+test "openRegularAt rejects symlinks, hard links, and readFileLimited catches overflow at buf.len" {
     if (comptime !supported) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const f = try createExclusiveAt(tmp.dir, "real.txt", true, 0o600);
-    try writeAll(f, "ok");
+    try writeAll(f, "abcd");
     f.close(std.testing.io);
     try std.testing.expectError(error.PathAlreadyExists, createExclusiveAt(tmp.dir, "real.txt", true, 0o600));
     try tmp.dir.symLink(std.testing.io, "real.txt", "link.txt", .{});
@@ -531,6 +748,24 @@ test "openRegularAt rejects symlinks and hard-linked files" {
     const ok = try openRegularAt(tmp.dir, "real.txt", false);
     defer ok.close(std.testing.io);
     try std.testing.expect(stillAt(tmp.dir, ok, "real.txt"));
+    var small: [3]u8 = undefined;
+    try std.testing.expectError(error.StreamTooLong, readFileLimited(ok, &small, 10));
+}
+
+test "openOrCreatePrivateDirAt rejects symlinks and bad components" {
+    if (comptime !supported) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDir(std.testing.io, "target", .fromMode(0o700));
+    try tmp.dir.symLink(std.testing.io, "target", "sym", .{});
+    const sym_res = openPrivateDirAt(tmp.dir, "sym");
+    // Linux returns ELOOP (SymLinkLoop); macOS returns ENOTDIR (NotDir) for O_DIRECTORY|O_NOFOLLOW.
+    try std.testing.expect(sym_res == error.SymLinkLoop or sym_res == error.NotDir);
+    try std.testing.expectError(error.InvalidName, openPrivateDirAt(tmp.dir, ".."));
+    try std.testing.expectError(error.InvalidName, openPrivateDirAt(tmp.dir, "a/b"));
+    const d = try openOrCreatePrivateDirAt(tmp.dir, "priv");
+    defer d.close(std.testing.io);
+    try std.testing.expect(isDirPrivate(try statFd(d.handle)));
 }
 
 test "scopeId returns a valid non-empty scope on supported platforms" {

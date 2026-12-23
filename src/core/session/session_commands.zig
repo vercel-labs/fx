@@ -6,7 +6,6 @@ const app_permission_runtime = @import("../app/app_permission_runtime.zig");
 const app_session_runtime = @import("../app/app_session_runtime.zig");
 const app_commands = @import("../app/app_commands.zig");
 const app_agent_runtime = @import("../app/app_agent_runtime.zig");
-const app_agents_runtime = @import("../app/app_agents_runtime.zig");
 const app_hook_gate_runtime = @import("../app/app_hook_gate_runtime.zig");
 const runtime_user_hooks = @import("../agent/runtime/user_hooks.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
@@ -2024,7 +2023,7 @@ pub fn Commands(comptime App: type) type {
             // A catalog's model id and a subagent's name are outside text, so
             // their escapes show as text (R4.6).
             if (agent != agents.screenAgentOf(app)) {
-                var name_buf: [app_agents_runtime.max_instance_label_bytes]u8 = undefined;
+                var name_buf: [agents.max_instance_label_bytes]u8 = undefined;
                 const subagent = if (comptime agents.hasAgentField(App, "role")) agent.role == .subagent else true;
                 const verb: []const u8 = if (subagent or resumed_wait)
                     " continues with "

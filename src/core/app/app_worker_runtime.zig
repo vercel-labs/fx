@@ -25,7 +25,6 @@ const io_mod = @import("../shared/io.zig");
 const permission_request = @import("../permissions/permission_request.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const shared_theme = @import("../shared/theme.zig");
-const agent_frame = @import("../shared/agent_frame.zig");
 const types = @import("../shared/types.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const full_transcript_metadata = @import("../output/full_transcript_metadata.zig");
@@ -761,6 +760,78 @@ test "earlier notices wait below the later turns as many as the turn marks' ring
 pub fn Runtime(comptime App: type) type {
     return struct {
         const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
+
+        fn releasingCancelledHeld(agent: *const AppAgent) bool {
+            if (comptime !@hasField(AppAgent, "releasing_cancelled_held_assistant")) return false;
+            return agent.releasing_cancelled_held_assistant;
+        }
+
+        fn setReleasingCancelledHeld(agent: *AppAgent, active: bool) void {
+            if (comptime !@hasField(AppAgent, "releasing_cancelled_held_assistant")) return;
+            agent.releasing_cancelled_held_assistant = active;
+        }
+
+        fn cancelledHeldTargetLine(agent: *const AppAgent) u32 {
+            if (comptime @hasField(AppAgent, "cancel_line_entry_id")) {
+                if (agent.cancel_line_entry_id != 0) return agent.cancel_line_entry_id;
+            }
+            if (comptime !@hasField(AppAgent, "cancel_notice")) return 0;
+            const notice = agent.cancel_notice orelse return 0;
+            return if (notice.shown_on == .line) notice.line else 0;
+        }
+
+        fn insertCancelledHeldText(app: *App, agent: *const AppAgent, text: []const u8) !bool {
+            if (!releasingCancelledHeld(agent)) return false;
+            if (comptime !@hasDecl(@TypeOf(app.shell), "insertAssistantTextBeforePinnedLine")) return false;
+            const line = cancelledHeldTargetLine(agent);
+            if (line == 0) return false;
+            return app.shell.insertAssistantTextBeforePinnedLine(app.alloc, line, text);
+        }
+
+        fn insertCancelledHeldTable(app: *App, agent: *const AppAgent, table: assistant_presentation.TablePayload) !bool {
+            if (!releasingCancelledHeld(agent)) return false;
+            if (comptime !@hasDecl(@TypeOf(app.shell), "insertAssistantTableBeforePinnedLine")) return false;
+            const line = cancelledHeldTargetLine(agent);
+            if (line == 0) return false;
+            var owned = try table.clone(app.alloc);
+            var handed_off = false;
+            errdefer if (!handed_off) owned.deinit(app.alloc);
+            const inserted = try app.shell.insertAssistantTableBeforePinnedLine(app.alloc, line, owned);
+            if (!inserted) {
+                owned.deinit(app.alloc);
+                handed_off = true;
+                return false;
+            }
+            handed_off = true;
+            return true;
+        }
+
+        fn insertCancelledHeldCodeBlock(app: *App, agent: *const AppAgent, block: assistant_presentation.CodeBlockPayload) !bool {
+            if (!releasingCancelledHeld(agent)) return false;
+            if (comptime !@hasDecl(@TypeOf(app.shell), "insertAssistantCodeBlockBeforePinnedLine")) return false;
+            const line = cancelledHeldTargetLine(agent);
+            if (line == 0) return false;
+            var owned = try block.clone(app.alloc);
+            var handed_off = false;
+            errdefer if (!handed_off) owned.deinit(app.alloc);
+            const inserted = try app.shell.insertAssistantCodeBlockBeforePinnedLine(app.alloc, line, owned);
+            if (!inserted) {
+                owned.deinit(app.alloc);
+                handed_off = true;
+                return false;
+            }
+            handed_off = true;
+            return true;
+        }
+
+        fn insertCancelledHeldThematicRule(app: *App, agent: *const AppAgent) !bool {
+            if (!releasingCancelledHeld(agent)) return false;
+            if (comptime !@hasDecl(@TypeOf(app.shell), "insertAssistantThematicRuleBeforePinnedLine")) return false;
+            const line = cancelledHeldTargetLine(agent);
+            if (line == 0) return false;
+            return app.shell.insertAssistantThematicRuleBeforePinnedLine(app.alloc, line);
+        }
+
         fn cancelledToolStartAdmission(
             presenter: activity_runtime.LifecyclePresenter,
             id: types.ToolLifecycleId,
@@ -777,7 +848,10 @@ pub fn Runtime(comptime App: type) type {
             batch_events: []const WorkerEvent,
         ) CancelledEventAdmission {
             return switch (event) {
-                .assistant_presentation,
+                .assistant_presentation => |presentation| switch (presentation) {
+                    .cancelled_held_begin, .cancelled_held_end => .admit,
+                    else => .drop,
+                },
                 .open_model_picker,
                 .open_google_api_key_picker,
                 .open_provider_picker,
@@ -785,6 +859,7 @@ pub fn Runtime(comptime App: type) type {
                 .command_output,
                 .turn_token_update,
                 .turn_phase_update,
+                .turn_held_block_update,
                 .diff_block,
                 => .drop,
                 .route_recovery_status => .drop,
@@ -1954,7 +2029,14 @@ pub fn Runtime(comptime App: type) type {
                 defer if (drain_owns_current) {
                     worker_runtime.freeWorkerEvent(batch.alloc, event);
                 };
-                if (interrupted_segment) {
+                const admit_cancelled_held = releasingCancelledHeld(agent) and switch (event) {
+                    .assistant_presentation => |presentation| switch (presentation) {
+                        .text, .table, .code_block, .thematic_rule => true,
+                        else => false,
+                    },
+                    else => false,
+                };
+                if (interrupted_segment and !admit_cancelled_held) {
                     switch (cancelledEventAdmission(
                         handlers.tool_lifecycle,
                         event,
@@ -2050,7 +2132,19 @@ pub fn Runtime(comptime App: type) type {
                         else
                             session_notices.resumed_request_notice);
                     },
-                    .append_user_feedback, .append_agent_message => |text| {
+                    .append_user_feedback => |text| {
+                        if (!try requireAssistantTextDrain(handlers)) {
+                            try retainClaimedEventAndSuffix(agent, &batch, "assistant_text_drain_blocked");
+                            drain_owns_current = false;
+                            break :events;
+                        }
+                        try handlers.write_user_prompt(handlers.ctx, .{ .text = text, .author = .user });
+                        if (agent.stream.active and agent.stream.phase != .working) {
+                            agent.stream.phase = .working;
+                            app.shell.render_requests.request(.footer);
+                        }
+                    },
+                    .append_agent_message => |msg| {
                         if (!try requireAssistantTextDrain(handlers)) {
                             try retainClaimedEventAndSuffix(agent, &batch, "assistant_text_drain_blocked");
                             drain_owns_current = false;
@@ -2058,13 +2152,7 @@ pub fn Runtime(comptime App: type) type {
                         }
                         // A subagent's message draws as its card, and a
                         // linked session's as the peer's.
-                        const author: types.MessageAuthor = if (event == .append_user_feedback)
-                            .user
-                        else if (try agent_frame.isPeerFrame(app.alloc, text))
-                            .peer
-                        else
-                            .child;
-                        try handlers.write_user_prompt(handlers.ctx, .{ .text = text, .author = author });
+                        try handlers.write_user_prompt(handlers.ctx, .{ .text = msg.text, .author = msg.author });
                         // The model has not read the message yet, so the
                         // row says Working until it thinks or writes
                         // (`tests/tla/activity_row/ActivityRow.tla` ThinkingNeedsReason).
@@ -2081,8 +2169,12 @@ pub fn Runtime(comptime App: type) type {
                         }
                         switch (presentation) {
                             .text => |text| {
-                                try handlers.append_text(handlers.ctx, text);
-                                noteStreamedPiece(app, agent);
+                                if (try insertCancelledHeldText(app, agent, text)) {
+                                    noteStreamedPiece(app, agent);
+                                } else {
+                                    try handlers.append_text(handlers.ctx, text);
+                                    noteStreamedPiece(app, agent);
+                                }
                                 debug_trace.eventf(
                                     "worker",
                                     "assistant_chunk_applied",
@@ -2092,19 +2184,31 @@ pub fn Runtime(comptime App: type) type {
                                 );
                             },
                             .table => |table| {
-                                drain_owns_current = false;
-                                try handlers.append_table(handlers.ctx, table);
-                                noteStreamedPiece(app, agent);
+                                if (try insertCancelledHeldTable(app, agent, table)) {
+                                    noteStreamedPiece(app, agent);
+                                } else {
+                                    drain_owns_current = false;
+                                    try handlers.append_table(handlers.ctx, table);
+                                    noteStreamedPiece(app, agent);
+                                }
                             },
                             .code_block => |block| {
-                                drain_owns_current = false;
-                                try handlers.append_code_block(handlers.ctx, block);
-                                noteStreamedPiece(app, agent);
+                                if (try insertCancelledHeldCodeBlock(app, agent, block)) {
+                                    noteStreamedPiece(app, agent);
+                                } else {
+                                    drain_owns_current = false;
+                                    try handlers.append_code_block(handlers.ctx, block);
+                                    noteStreamedPiece(app, agent);
+                                }
                             },
                             .thematic_rule => {
-                                drain_owns_current = false;
-                                try handlers.append_thematic_rule(handlers.ctx);
-                                noteStreamedPiece(app, agent);
+                                if (try insertCancelledHeldThematicRule(app, agent)) {
+                                    noteStreamedPiece(app, agent);
+                                } else {
+                                    drain_owns_current = false;
+                                    try handlers.append_thematic_rule(handlers.ctx);
+                                    noteStreamedPiece(app, agent);
+                                }
                             },
                             .assistant_tail => |tail| {
                                 if (!isSubagent(app, agent)) {
@@ -2150,6 +2254,8 @@ pub fn Runtime(comptime App: type) type {
                                     app.shell.markOperationalText();
                                 }
                             },
+                            .cancelled_held_begin => setReleasingCancelledHeld(agent, true),
+                            .cancelled_held_end => setReleasingCancelledHeld(agent, false),
                             .attempt_restart => |fallback| {
                                 if (!try replaceRestartedAttempt(app)) {
                                     if (handlers.append_restart_notice) |append_notice| {
@@ -2214,7 +2320,7 @@ pub fn Runtime(comptime App: type) type {
                                         agent,
                                         agent.worker.activeTurnId(),
                                         switch (question_snapshot.source) {
-                                            .agent_question, .mcp_elicitation => .question,
+                                            .agent_question, .mcp_elicitation, .compaction => .question,
                                             .route_recovery => .route_recovery,
                                         },
                                     );
@@ -2307,23 +2413,18 @@ pub fn Runtime(comptime App: type) type {
                         // already continued this worker before its queued
                         // `.need_user` status drained.
                         const worker_still_waiting = if (comptime @hasField(@TypeOf(agent.*), "worker"))
-                            if (comptime @hasDecl(@TypeOf(agent.worker), "recoverySignInWaiting"))
+                            if (comptime @hasDecl(@TypeOf(agent.worker), "recoverySignInWaitingForUser"))
+                                agent.worker.recoverySignInWaitingForUser()
+                            else if (comptime @hasDecl(@TypeOf(agent.worker), "recoverySignInWaiting"))
                                 agent.worker.recoverySignInWaiting()
                             else
                                 true
                         else
                             true;
                         if (!was_waiting_for_sign_in and app.shell.worker_status_state().waitsForSignIn() and worker_still_waiting) {
-                            const peer_turn = if (comptime @hasField(@TypeOf(agent.*), "worker"))
-                                if (comptime @hasDecl(@TypeOf(agent.worker), "activeTurnIsPeer"))
-                                    agent.worker.activeTurnIsPeer()
-                                else
-                                    false
-                            else
-                                false;
-                            if (!peer_turn) if (comptime @hasDecl(App, "beginRecoverySignIn")) {
+                            if (comptime @hasDecl(App, "beginRecoverySignIn")) {
                                 if (agent == app.screenAgent()) try app.beginRecoverySignIn(agent);
-                            };
+                            }
                         }
                         app.shell.render_requests.request(.footer);
                         try recordRouteRecoveryNotice(app, status.*);
@@ -2376,6 +2477,9 @@ pub fn Runtime(comptime App: type) type {
                     },
                     .turn_phase_update => |update| {
                         applyTurnPhase(app, agent, update);
+                    },
+                    .turn_held_block_update => |held| {
+                        applyTurnHeldBlock(app, agent, held.*);
                     },
                     .diff_block => |payload| {
                         // The handler takes the payload; the box is the drain's.
@@ -2769,7 +2873,12 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn resetStream(app: *App, agent: *AppAgent, clear_route_recovery: bool) void {
+            setReleasingCancelledHeld(agent, false);
+            if (comptime @hasField(AppAgent, "cancel_line_entry_id")) agent.cancel_line_entry_id = 0;
             agent.stream = .{};
+            if (comptime @hasDecl(@TypeOf(app.shell), "clearHeldBlockBuffer")) {
+                if (!isSubagent(app, agent)) app.shell.clearHeldBlockBuffer();
+            }
             if (clear_route_recovery) {
                 if (comptime @hasDecl(@TypeOf(agent.worker), "noteRecoveryStatusShown")) agent.worker.noteRecoveryStatusShown();
                 if (app.shell.worker_status_state().clear()) {
@@ -2823,10 +2932,23 @@ pub fn Runtime(comptime App: type) type {
             }
             agent.stream.phase = activity_status.shownTurnPhase(agent.stream.phase, update.phase);
             agent.stream.phase_step_id = update.step_id;
+            if (agent.stream.phase != .generating) agent.stream.held_block = null;
             // Also when the phase stays: its first update comes as the turn's
             // first step begins, which ends the turn's wait to start, so the
             // row shows the turn's word at once.
             app.shell.render_requests.request(.footer);
+        }
+
+        fn applyTurnHeldBlock(app: *App, agent: *AppAgent, held: types.HeldBlockUpdate) void {
+            if (!agent.stream.active) return;
+            const changed = !std.meta.eql(agent.stream.held_block, held.progress);
+            agent.stream.held_block = held.progress;
+            if (comptime @hasDecl(@TypeOf(app.shell), "applyHeldBlockUpdate")) {
+                if (!isSubagent(app, agent)) {
+                    app.shell.applyHeldBlockUpdate(app.alloc, held) catch {};
+                }
+            }
+            if (changed) app.shell.render_requests.request(.footer);
         }
     };
 }
@@ -5671,6 +5793,7 @@ test "core.app_worker_runtime emits question and route recovery attention only f
     }{
         .{ .source = .agent_question, .expected = .question },
         .{ .source = .mcp_elicitation, .expected = .question },
+        .{ .source = .compaction, .expected = .question },
         .{ .source = .route_recovery, .expected = .route_recovery },
     };
 

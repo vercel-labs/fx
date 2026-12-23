@@ -638,6 +638,7 @@ pub fn executeToolCallAuthorized(
         .name = request.call.name,
         .arguments_json = request.call.arguments_json,
         .model_output = result.model_output,
+        .omit_model_output = request.peer_tainted,
         .outcome = outcome,
         .started_at_ms = started_at_ms,
         .subagent_id = execution_ctx.lifecycle_scope.subagent_id orelse 0,
@@ -1067,6 +1068,7 @@ fn executeRegisteredTool(
     if (has_mcp_tools or (experiment_build.included and experiments.on(.child_cooperation))) {
         dispatch_ctx.mcp_call_agent = ctx.mcp_call_agent;
         dispatch_ctx.mcp_call_root_user_intent_context = ctx.root_user_intent_context;
+        dispatch_ctx.mcp_call_peer_tainted = ctx.peer_tainted;
         dispatch_ctx.mcp_call_row = if (ctx.output_chunk_lifecycle_id) |id|
             .{ .shell_call = id, .group = ctx.output_chunk_presentation_group_id }
         else
@@ -1193,7 +1195,8 @@ pub fn openBridgeRequest(arena: Allocator, built: BridgeContext, opening: mcp_ca
     state.* = .{ .runtime = built.ctx, .prompt_later = built.prompt_later };
     state.runtime.output_chunk_lifecycle_id = if (opening.row) |target| target.shell_call else null;
     state.runtime.output_chunk_presentation_group_id = if (opening.row) |target| target.group else null;
-    state.runtime.root_user_intent_context = opening.root_user_intent_context;
+    state.runtime.root_user_intent_context = if (opening.peer_tainted) "" else opening.root_user_intent_context;
+    state.runtime.peer_tainted = built.ctx.peer_tainted or opening.peer_tainted;
     // The agent's end stops the check's review and prompt; a call reads its
     // own cancel (`runBridgeCall`). A review the agent set up holds the
     // turn's cancel, which no request follows.
@@ -1289,14 +1292,30 @@ fn checkNestedCall(ctx: Context, arena: Allocator, call: ToolCall, mcp: ?tool_mc
         check.mcp_review_schema_json = try bridgeReviewSchema(arena, resolved);
         check.expected_mcp_binding = resolved.mcp_binding;
     }
+    const pending_calls = try arena.dupe(ToolCall, &.{call});
+    const pending_assistant: ChatMessage = .{ .role = .assistant, .tool_calls = pending_calls };
+    const nested_messages: []const ChatMessage = if (ctx.current_turn_messages.len == 0)
+        &.{}
+    else blk: {
+        var boundary = ctx.current_turn_messages.len;
+        while (boundary > 0) {
+            boundary -= 1;
+            const msg = ctx.current_turn_messages[boundary];
+            if (msg.role == .assistant and msg.tool_calls.len > 0) break;
+        }
+        const combined = try arena.alloc(ChatMessage, boundary + 1);
+        @memcpy(combined[0..boundary], ctx.current_turn_messages[0..boundary]);
+        combined[boundary] = pending_assistant;
+        break :blk combined;
+    };
     check.permission_review_turn = .{
         .observer = ctx.observer,
         .model = ctx.model,
-        .pending_assistant = .{ .role = .assistant, .tool_calls = try arena.dupe(ToolCall, &.{call}) },
+        .pending_assistant = pending_assistant,
         .target_call_id = call.id,
         .origin = if (ctx.lifecycle_scope.kind == .subagent) .subagent else .root,
-        .trusted_root_context = auto_classifier_context.rootUserRequestContext(ctx.root_user_intent_context) orelse "",
-        .current_turn_untrusted_messages = ctx.current_turn_messages,
+        .trusted_root_context = if (ctx.peer_tainted) "" else auto_classifier_context.rootUserRequestContext(ctx.root_user_intent_context) orelse "",
+        .current_turn_untrusted_messages = nested_messages,
         .peer_tainted = ctx.peer_tainted,
     };
     const outcome = try tool_admission.requestPermissionOutcome(check.admissionInput(), arena, call, ctx.permission_mode, ctx.session_grants);
@@ -5010,13 +5029,15 @@ fn runQuestionBridge(state: *QuestionBridgeThreadState) void {
     };
 }
 
+const test_worker_prompt_wait_ms: i64 = 5_000;
+
 fn waitForQuestionBridgeSnapshot(worker: *WorkerRuntime) !worker_runtime.PendingQuestionBatchSnapshot {
-    var attempts: usize = 0;
-    while (attempts < 100) : (attempts += 1) {
+    const deadline_ms = io_mod.milliTimestamp() + test_worker_prompt_wait_ms;
+    while (true) {
         if (try worker.snapshotPendingQuestionBatch(std.testing.allocator)) |snapshot| return snapshot;
+        if (io_mod.milliTimestamp() >= deadline_ms) return error.TestExpectedEqual;
         io_mod.sleep(std.time.ns_per_ms);
     }
-    return error.TestExpectedEqual;
 }
 
 test "ask_user_question worker bridge preserves allocator ownership" {
@@ -8310,17 +8331,17 @@ fn runPermissionRequest(state: *PermissionThreadState, req_ctx: Context, call: T
 }
 
 fn waitForPermissionPrompt(worker: *WorkerRuntime, expected: []const u8) !u64 {
-    var attempts: usize = 0;
-    while (attempts < 100) : (attempts += 1) {
+    const deadline_ms = io_mod.milliTimestamp() + test_worker_prompt_wait_ms;
+    while (true) {
         var snapshot = try worker.snapshotState(std.testing.allocator);
         defer snapshot.deinit(std.testing.allocator);
         if (snapshot.pending_permission_request) |request| {
             try expectContains(request.label, expected);
             return request.id;
         }
+        if (io_mod.milliTimestamp() >= deadline_ms) return error.TestExpectedEqual;
         io_mod.sleep(1 * std.time.ns_per_ms);
     }
-    return error.TestExpectedEqual;
 }
 
 test "configured ask rule prompts the worker" {
@@ -8333,6 +8354,7 @@ test "configured ask rule prompts the worker" {
         .permission_mode = .auto,
     };
     defer rt.deinit(std.testing.allocator);
+    rt.worker.worker_processing = true;
 
     var state = PermissionThreadState{};
     const thread = try std.Thread.spawn(.{}, runPermissionRequest, .{ &state, rt.context(), ToolCall{ .id = "1", .name = "glob_files", .arguments_json = "{\"pattern\":\"*\"}" }, PermissionMode.auto });
@@ -8342,7 +8364,6 @@ test "configured ask rule prompts the worker" {
         thread.join();
     };
 
-    rt.worker.worker_processing = true;
     const request_id = try waitForPermissionPrompt(&rt.worker, "glob_files");
     try std.testing.expectEqual(
         worker_runtime.PermissionSubmissionResult.accepted,

@@ -1,5 +1,6 @@
 #!/bin/sh
 # Model-check IntercomDiscovery.tla and IntercomSpool.tla.
+# CI does not run this check.
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 set -eu
 

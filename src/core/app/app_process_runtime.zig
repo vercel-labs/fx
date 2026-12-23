@@ -100,7 +100,11 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasField(AppAgent, "role")) {
                 if (agent.role != .instance) return;
             }
-            if (agent.worker_thread != null or agent.worker.stopRequested()) return;
+            const stopped = if (comptime @hasDecl(@TypeOf(agent.worker), "closedForAdmission"))
+                agent.worker.closedForAdmission()
+            else
+                agent.worker.stopRequested();
+            if (agent.worker_thread != null or stopped) return;
             try startAgentWorkerThread(app, agent);
             debug_trace.eventf("host", "worker_started", .{}, "screen={d}", .{agentScreenId(agent)});
         }

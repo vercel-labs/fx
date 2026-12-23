@@ -78,9 +78,9 @@ fn missingFallback(alloc: Allocator) !DisplayMetadata {
 pub fn hasNonPeerTurn(history: []const session.HistoryTurn) bool {
     for (history) |turn| {
         switch (turn) {
-            .assistant => |entry| if (entry.user.author != .peer) return true,
-            .interrupted => |entry| if (entry.user.author != .peer) return true,
-            .compacted_summary => {},
+            .assistant => |entry| if (!entry.user.author.framedBySender()) return true,
+            .interrupted => |entry| if (!entry.user.author.framedBySender()) return true,
+            .compacted_summary => return true,
         }
     }
     return false;
@@ -137,7 +137,7 @@ fn firstPromptCandidate(history: []const session.HistoryTurn) ?PromptCandidate {
 }
 
 fn promptCandidateFromUser(user: session.UserTurn) ?PromptCandidate {
-    if (user.author == .peer) return null;
+    if (user.author.framedBySender()) return null;
     const trimmed = std.mem.trim(u8, user.text, " \t\r\n");
     if (isCanonicalImageOnlyText(user.text, user.images)) return .image_only;
     if (trimmed.len > 0 and !isSlashCommandOnly(trimmed)) return .{ .text = user.text };
@@ -595,4 +595,13 @@ fn fuzzSessionTitle(_: void, smith: *std.testing.Smith) !void {
         try std.testing.expectEqual(trimmed[0], trimmed[trimmed.len - 1]);
         try std.testing.expectEqualStrings(std.mem.trim(u8, trimmed[1 .. trimmed.len - 1], " \t"), title);
     }
+}
+
+test "hasNonPeerTurn treats compacted summary as non-peer and skips peer or child framed turns" {
+    const compacted = [_]session.HistoryTurn{.{ .compacted_summary = .{ .summary = @constCast("earlier"), .removed_turn_count = 1, .compaction_count = 1 } }};
+    try std.testing.expect(hasNonPeerTurn(&compacted));
+    var child_turn = makeAssistantTurn("report");
+    child_turn.assistant.user.author = .child;
+    const child_only = [_]session.HistoryTurn{child_turn};
+    try std.testing.expect(!hasNonPeerTurn(&child_only));
 }

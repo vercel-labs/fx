@@ -20,6 +20,8 @@ const tool_args = @import("../tooling/tool_args.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const types = @import("../shared/types.zig");
 const tool_names = @import("../mcp/tool_names.zig");
+const experiment_build = @import("../config/experiment_build.zig");
+const build_options = @import("build_options");
 
 pub const PermissionMode = types.PermissionMode;
 pub const ToolPermissionDecision = types.ToolPermissionDecision;
@@ -2175,10 +2177,16 @@ pub fn sessionGrantMatch(grants: []const types.PermissionGrant, tool_name: []con
         return null;
     }
 
+    const is_session_message = if (comptime experiment_build.native and build_options.builtin_tools)
+        std.mem.eql(u8, permission, "session_message") or std.mem.startsWith(u8, permission, "session_message:")
+    else
+        false;
+    if (is_session_message and (pattern.len == 0 or std.mem.eql(u8, pattern, "*"))) return null;
+
     const shell_epoch = shell_snapshot.processOwner().approvalEpoch();
     const exact = isCommandGrantPermission(permission) or
         std.mem.startsWith(u8, permission, reminder_grant_prefix) or
-        std.mem.eql(u8, permission, "session_message");
+        is_session_message;
     for (grants) |grant| {
         if (exact) {
             // Command, monitor command, and reminder grants match exact permission

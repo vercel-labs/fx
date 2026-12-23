@@ -76,7 +76,7 @@ pub fn validId(id: []const u8) bool {
 /// Whether `contact` is one a record can hold, as `decode` checks it.
 pub fn valid(contact: Contact) bool {
     const launch_ok = if (contact.launch_id) |lid| validSafeToken(lid, max_launch_id_bytes) else true;
-    const doorbell_ok = if (contact.doorbell) |db| printable(db, max_doorbell_bytes, false) and std.Io.Dir.path.isAbsolutePosix(db) else true;
+    const doorbell_ok = if (contact.doorbell) |db| validDoorbellPath(db) else true;
     return validId(contact.id) and
         printable(contact.title, max_title_bytes, true) and
         printable(contact.folder, max_folder_bytes, false) and std.Io.Dir.path.isAbsolutePosix(contact.folder) and
@@ -107,7 +107,13 @@ pub fn recordHost(raw: []const u8, buf: *[max_host_bytes]u8) []const u8 {
         index += width;
     }
     const trimmed = std.mem.trim(u8, buf[0..len], " ");
-    return if (trimmed.len > 0) trimmed else "unknown";
+    if (trimmed.len > 0) {
+        if (trimmed.ptr != buf.ptr) @memmove(buf[0..trimmed.len], trimmed);
+        return buf[0..trimmed.len];
+    }
+    const fallback = "unknown";
+    @memcpy(buf[0..fallback.len], fallback);
+    return buf[0..fallback.len];
 }
 
 /// `raw` as a record's title: each control character as a space, cut at a
@@ -187,20 +193,11 @@ pub fn decode(arena: std.mem.Allocator, bytes: []const u8) DecodeError!Contact {
     if (found != version) return error.Incompatible;
     const wire = std.json.parseFromSliceLeaky(WireDecode, arena, bytes, options) catch |err| return parseError(err);
     const state = std.meta.stringToEnum(State, wire.state) orelse return error.Invalid;
-    // Lenient optional decoding so newer fx releases can add blocked reasons or
-    // optional metadata formats without dropping an otherwise valid contact.
-    const blocked: ?Blocked = switch (wire.blocked) {
-        .string => |s| std.meta.stringToEnum(Blocked, s),
-        else => null,
-    };
-    const launch_id: ?[]const u8 = switch (wire.launch_id) {
-        .string => |s| if (validSafeToken(s, max_launch_id_bytes)) s else null,
-        else => null,
-    };
-    const doorbell: ?[]const u8 = switch (wire.doorbell) {
-        .string => |s| if (printable(s, max_doorbell_bytes, false) and std.Io.Dir.path.isAbsolutePosix(s)) s else null,
-        else => null,
-    };
+    // Lenient optional decoding via streaming `LenientString` (skips non-string
+    // values without building `std.json.Value` DOM trees in `arena`).
+    const blocked: ?Blocked = if (wire.blocked.value) |s| std.meta.stringToEnum(Blocked, s) else null;
+    const launch_id: ?[]const u8 = if (wire.launch_id.value) |s| if (validSafeToken(s, max_launch_id_bytes)) s else null else null;
+    const doorbell: ?[]const u8 = if (wire.doorbell.value) |s| if (validDoorbellPath(s)) s else null else null;
     const contact: Contact = .{
         .id = wire.id,
         .title = wire.title,
@@ -235,6 +232,47 @@ const WireEncode = struct {
     doorbell: ?[]const u8 = null,
 };
 
+fn LenientString(comptime max_len: usize) type {
+    return struct {
+        value: ?[]const u8 = null,
+
+        pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!@This() {
+            _ = options;
+            const peek = try source.peekNextTokenType();
+            if (peek != .string) {
+                try source.skipValue();
+                return .{ .value = null };
+            }
+            var buf: [max_len]u8 = undefined;
+            var len: usize = 0;
+            var overflow = false;
+            while (true) {
+                const tok = try source.next();
+                const chunk: []const u8 = switch (tok) {
+                    .string => |s| s,
+                    .partial_string => |s| s,
+                    .partial_string_escaped_1 => |*a| a[0..],
+                    .partial_string_escaped_2 => |*a| a[0..],
+                    .partial_string_escaped_3 => |*a| a[0..],
+                    .partial_string_escaped_4 => |*a| a[0..],
+                    else => return error.UnexpectedToken,
+                };
+                if (!overflow) {
+                    if (len + chunk.len <= max_len) {
+                        @memcpy(buf[len..][0..chunk.len], chunk);
+                        len += chunk.len;
+                    } else {
+                        overflow = true;
+                    }
+                }
+                if (tok == .string) break;
+            }
+            if (overflow) return .{ .value = null };
+            return .{ .value = try allocator.dupe(u8, buf[0..len]) };
+        }
+    };
+}
+
 const WireDecode = struct {
     version: i64,
     id: []const u8,
@@ -246,10 +284,21 @@ const WireDecode = struct {
     pid: i32,
     started_ms: i64,
     host: []const u8,
-    blocked: std.json.Value = .null,
-    launch_id: std.json.Value = .null,
-    doorbell: std.json.Value = .null,
+    blocked: LenientString(32) = .{},
+    launch_id: LenientString(max_launch_id_bytes) = .{},
+    doorbell: LenientString(max_doorbell_bytes) = .{},
 };
+
+fn validDoorbellPath(path: []const u8) bool {
+    if (!printable(path, max_doorbell_bytes, false)) return false;
+    if (!std.Io.Dir.path.isAbsolutePosix(path)) return false;
+    if (path.len <= 1 or path[path.len - 1] == '/') return false;
+    var it = std.mem.splitScalar(u8, path[1..], '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
+    }
+    return true;
+}
 
 fn parseError(err: anyerror) DecodeError {
     return if (err == error.OutOfMemory) error.OutOfMemory else error.Invalid;
@@ -448,16 +497,29 @@ test "recordTitle makes any title one a record holds" {
     const fitted = recordTitle(&trailing_c1, &buf);
     try std.testing.expectEqual(@as(usize, max_title_bytes), fitted.len);
     try std.testing.expectEqual(@as(u8, ' '), fitted[max_title_bytes - 1]);
-    // recordHost falls back to "unknown" when empty or only control chars.
-    var host_buf: [max_host_bytes]u8 = undefined;
-    try std.testing.expectEqualStrings("unknown", recordHost("", &host_buf));
-    try std.testing.expectEqualStrings("unknown", recordHost("\x07\x1b", &host_buf));
-    try std.testing.expectEqualStrings("studio", recordHost("studio", &host_buf));
-    // Unknown blocked value decodes leniently to null.
+    // recordHost always copies the result into host_buf (including "unknown" fallback and trimmed input).
+    var host_buf: [max_host_bytes]u8 = @splat(0xaa);
+    const h_empty = recordHost("", &host_buf);
+    try std.testing.expectEqualStrings("unknown", h_empty);
+    try std.testing.expectEqual(@intFromPtr(&host_buf), @intFromPtr(h_empty.ptr));
+    const h_ctrl = recordHost("\x07\x1b", &host_buf);
+    try std.testing.expectEqualStrings("unknown", h_ctrl);
+    try std.testing.expectEqual(@intFromPtr(&host_buf), @intFromPtr(h_ctrl.ptr));
+    const h_pad = recordHost("  studio  ", &host_buf);
+    try std.testing.expectEqualStrings("studio", h_pad);
+    try std.testing.expectEqual(@intFromPtr(&host_buf), @intFromPtr(h_pad.ptr));
+    // Unknown blocked value and nested arrays decode leniently to null without allocating a Value DOM.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const unknown_blocked = try decode(arena.allocator(), "{\"version\":1,\"id\":\"a\",\"title\":\"\",\"folder\":\"/\",\"mode\":\"ask\",\"state\":\"idle\",\"activity_ms\":0,\"pid\":1,\"started_ms\":0,\"host\":\"h\",\"blocked\":\"future_reason\"}");
+    const unknown_blocked = try decode(arena.allocator(), "{\"version\":1,\"id\":\"a\",\"title\":\"\",\"folder\":\"/\",\"mode\":\"ask\",\"state\":\"idle\",\"activity_ms\":0,\"pid\":1,\"started_ms\":0,\"host\":\"h\",\"blocked\":\"future_reason\",\"launch_id\":[[1,2]],\"doorbell\":\"/tmp/../x\"}");
     try std.testing.expect(unknown_blocked.blocked == null);
+    try std.testing.expect(unknown_blocked.launch_id == null);
+    try std.testing.expect(unknown_blocked.doorbell == null);
+    try std.testing.expect(!validDoorbellPath("/"));
+    try std.testing.expect(!validDoorbellPath("/tmp/"));
+    try std.testing.expect(!validDoorbellPath("/tmp//a"));
+    try std.testing.expect(!validDoorbellPath("/tmp/../a"));
+    try std.testing.expect(validDoorbellPath("/tmp/fx.sock"));
 }
 
 test "encode refuses a contact decode would refuse" {

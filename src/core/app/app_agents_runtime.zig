@@ -360,7 +360,7 @@ pub const AgentsMenu = struct {
 
 /// Room for an instance's formatted label, including a disambiguated session
 /// handle (`adj-noun.ffff`, 22 bytes) and multi-instance position (` 64/64`).
-pub const max_instance_label_bytes = 48;
+pub const max_instance_label_bytes = agents.max_instance_label_bytes;
 /// Room for a subagent row's state with the time its turn has run, such
 /// as "working 59m59s".
 const activity_bytes = 32;
@@ -742,6 +742,7 @@ test "wait card: the note reason names the kind and never the item" {
     // request's picker is noted once, by its wait, with the wait's reason.
     try std.testing.expect(questionNoteReason(.agent_question, false) == null);
     try std.testing.expect(questionNoteReason(.route_recovery, false) == null);
+    try std.testing.expect(questionNoteReason(.compaction, false) == null);
     try std.testing.expectEqualStrings("an MCP server asks for input", questionNoteReason(.mcp_elicitation, false).?);
     try std.testing.expectEqualStrings("an MCP server asks to sign in", questionNoteReason(.mcp_elicitation, true).?);
     // Each reason is a fixed sentence: no URL, field name or value can ride it.
@@ -1242,7 +1243,7 @@ fn matchesSearchText(name: []const u8, title: []const u8, purpose: []const u8, s
 /// field value or a URL (`R4.8`).
 fn questionNoteReason(source: worker_runtime.QuestionPromptSource, sign_in: bool) ?[]const u8 {
     return switch (source) {
-        .agent_question, .route_recovery => null,
+        .agent_question, .route_recovery, .compaction => null,
         .mcp_elicitation => if (sign_in) "an MCP server asks to sign in" else "an MCP server asks for input",
     };
 }
@@ -2581,7 +2582,7 @@ pub fn Runtime(comptime App: type) type {
             return matchesSearchText(noteName(app, target, &buf), targetAgent(app, target).session_title.items, purposeOf(target), search);
         }
 
-        fn walkieTalkieOn(app: *App) bool {
+        inline fn walkieTalkieOn(app: *App) bool {
             if (comptime !experiment_build.native or !intercom.supported) return false;
             if (comptime !@hasField(App, "intercom")) return false;
             if (comptime @FieldType(App, "intercom") == void) return false;
@@ -2589,6 +2590,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn instanceHandle(app: *App, child: ?*ChildAgent, buf: []u8) ?[]const u8 {
+            if (comptime !experiment_build.native or !intercom.supported) return null;
             if (!walkieTalkieOn(app)) return null;
             if (child) |value| if (value.agent.role == .subagent) return null;
             const agent = targetAgent(app, child);
@@ -5334,6 +5336,7 @@ pub fn Runtime(comptime App: type) type {
         /// Adds a new top-level instance, last among the hosted agents, with a
         /// placeholder id until its session names it.
         pub fn addInstance(app: *App) !*ChildAgent {
+            if (openInstanceCount(app) >= agents.max_instances) return error.TooManyInstances;
             const child = try app.alloc.create(ChildAgent);
             errdefer app.alloc.destroy(child);
             child.* = .{ .id = try app.alloc.dupe(u8, "instance"), .agent = .{ .app = @ptrCast(app), .role = .instance, .screen_id = takeScreenId(app) } };
