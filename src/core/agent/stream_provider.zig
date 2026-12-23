@@ -262,10 +262,12 @@ pub const AttemptEvidence = struct {
     /// told that the network is down. Borrowed until the attempt's failure is
     /// handled.
     unreachable_text: ?[]const u8 = null,
-    /// A request that a stop ended after its reply's finish, with the price
-    /// that reply confirmed, so fx can still record it. Only AI Gateway's
-    /// native transport sets it; the host transport returns such a reply.
+    /// Confirmed price receipt kept when a stop ended the reply after finish.
+    /// Only AI Gateway's native transport sets it; the host transport returns such a reply.
     stopped_receipt: ?session_usage.Receipt = null,
+    /// SHA-256 fingerprint of the cut stream when `GatewayStreamRepetition`
+    /// fires, used to relax the third identical retry to 64 KiB.
+    repetition_fingerprint: ?[32]u8 = null,
     host_buf: [255]u8 = undefined,
     host_len: u8 = 0,
     dns_error_buf: [24]u8 = undefined,
@@ -783,6 +785,9 @@ pub const ModelRequest = struct {
     admission: Admission = .{},
     cancel_flag: *std.atomic.Value(bool),
     provider_attempt_owner: ProviderAttemptOwner = .transport,
+    /// When true, raise the gateway repetition cut threshold from 8 KiB to
+    /// 64 KiB for this single attempt after two identical repetition cuts.
+    relaxed_repetition_limit: bool = false,
 
     pub fn data(self: ModelRequest) RequestData {
         return .{

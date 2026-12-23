@@ -6676,7 +6676,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         /⚠ Gateway error · in \ds \(try 4\)/,
         TIMEOUT,
       );
-      await session!.sendInterruptEscapePair(TIMEOUT);
+      await session!.sendKeys("Escape");
       await session!.waitForText("▪ Cancelled", TIMEOUT);
       await session!.waitForComposer(TIMEOUT);
       const scrollback = await session!.captureFullScrollback();
@@ -16922,5 +16922,196 @@ describe.skipIf(!tmuxAvailable())("TUI streaming repetition recovery", () => {
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
     TIMEOUT * 2,
+  );
+
+  test(
+    "pressing Escape twice quickly during a retry wait stops the turn and keeps the composer draft",
+    async () => {
+      const draft = "KEEP_MY_RETRY_DRAFT";
+      const { queuedGateway, stderrPath } = await launchRouteRecoveryTui(
+        "fx-tui-retry-double-esc-draft-",
+        [
+          () => retryAfterUnavailable(15),
+          fakeGatewayFinalText("SHOULD_NOT_SEND_AFTER_DOUBLE_ESC"),
+        ],
+        { width: 100 },
+      );
+
+      await session!.sendText("Trigger a retry wait.");
+      await session!.waitForText(/Gateway error · in \d+s \(try 2\)/, TIMEOUT);
+      expect(queuedGateway.requests).toHaveLength(1);
+
+      await session!.sendLiteralText(draft);
+      await session!.waitForPane(
+        (pane) => lastComposerLine(pane)?.includes(draft) ?? false,
+        TIMEOUT,
+      );
+
+      // Press Escape twice quickly: the first cancels the retry wait, and the
+      // second must not clear the unsent draft.
+      session!.sendKeysImmediate(["Escape", "Escape"]);
+      let settledSince: number | null = null;
+      const paneAfter = await session!.waitForPane((pane) => {
+        const ok =
+          pane.includes("Cancelled") &&
+          !pane.includes("Cancelling") &&
+          !pane.includes("Gateway error · in") &&
+          (lastComposerLine(pane)?.includes(draft) ?? false);
+        if (!ok) {
+          settledSince = null;
+          return false;
+        }
+        settledSince ??= Date.now();
+        return Date.now() - settledSince >= 300;
+      }, TIMEOUT);
+      expect(lastComposerLine(paneAfter)).toContain(draft);
+      expect(paneAfter).not.toContain("SHOULD_NOT_SEND_AFTER_DOUBLE_ESC");
+      expect(queuedGateway.requests).toHaveLength(1);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "requested file with 20 KB of zeros finishes in the terminal on the third try",
+    async () => {
+      const encoder = new TextEncoder();
+      const content = "0".repeat(20 * 1024);
+      const args = { path: "zeros-20k.txt", content };
+      const serialized = JSON.stringify(args);
+      const chunkSize = 512;
+      const makeWriteResponse = (attempt: number): Response => {
+        let offset = 0;
+        let cancelled = false;
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(`data: ${JSON.stringify({ type: "tool-input-start", id: `w_tui_z_${attempt}`, toolName: "write_file" })}\n\n`),
+            );
+          },
+          pull(controller) {
+            if (cancelled) return;
+            if (offset < serialized.length) {
+              const slice = serialized.slice(offset, offset + chunkSize);
+              offset += chunkSize;
+              controller.enqueue(
+                encoder.encode(`data: ${JSON.stringify({ type: "tool-input-delta", id: `w_tui_z_${attempt}`, delta: slice })}\n\n`),
+              );
+              return;
+            }
+            controller.enqueue(
+              encoder.encode(`data: ${JSON.stringify({ type: "tool-input-end", id: `w_tui_z_${attempt}` })}\n\n`),
+            );
+            controller.enqueue(
+              encoder.encode(`data: ${JSON.stringify({ type: "tool-call", toolCallId: `w_tui_z_${attempt}`, toolName: "write_file", input: args })}\n\n`),
+            );
+            controller.enqueue(
+              encoder.encode(`data: ${JSON.stringify({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } })}\n\n`),
+            );
+            try {
+              controller.close();
+            } catch {}
+          },
+          cancel() {
+            cancelled = true;
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream; charset=utf-8" },
+        });
+      };
+
+      const { queuedGateway, stderrPath, tracePath } = await launchRouteRecoveryTui(
+        "fx-tui-zeros-20k-",
+        [
+          () => makeWriteResponse(1),
+          () => makeWriteResponse(2),
+          () => makeWriteResponse(3),
+          () => fakeGatewayFinalText("TUI_ZEROS_20K_WRITTEN"),
+        ],
+        { width: 100, cmd: `${shellQuote(FX_BIN)} --yolo`, traceScopes: "gateway,stream" },
+      );
+
+      await session!.sendText("Create zeros-20k.txt with 20 KB of zeros.");
+      await session!.waitForReplyAndTurnEnd("TUI_ZEROS_20K_WRITTEN", TIMEOUT);
+      expect(queuedGateway.requests).toHaveLength(4);
+      const targetPath = join(root!, "workspace", "zeros-20k.txt");
+      expect(existsSync(targetPath)).toBe(true);
+      expect(readFileSync(targetPath, "utf8")).toBe(content);
+      const limits = [...readFileSync(tracePath, "utf8").matchAll(/event=repetition_cut [^\n]*limit_bytes=(\d+)/g)].map(
+        (m) => Number(m[1]),
+      );
+      expect(limits).toEqual([8192, 8192]);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "identical endless repeating replies cut every third try at 64 KiB and Escape stops the wait",
+    async () => {
+      const encoder = new TextEncoder();
+      const makeEndlessZeros = (attempt: number): Response => {
+        const frame = encoder.encode(`data: ${JSON.stringify({ type: "text-delta", id: `t_endless_${attempt}`, delta: "0".repeat(256) })}\n\n`);
+        let sent = 0;
+        let cancelled = false;
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "text-start", id: `t_endless_${attempt}` })}\n\n`));
+          },
+          pull(controller) {
+            if (cancelled || sent >= 2_000) {
+              try {
+                controller.close();
+              } catch {}
+              return;
+            }
+            sent += 1;
+            controller.enqueue(frame);
+          },
+          cancel() {
+            cancelled = true;
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream; charset=utf-8" },
+        });
+      };
+
+      const { queuedGateway, stderrPath, tracePath } = await launchRouteRecoveryTui(
+        "fx-tui-endless-64k-cadence-",
+        [
+          () => makeEndlessZeros(1),
+          () => makeEndlessZeros(2),
+          () => makeEndlessZeros(3),
+          () => makeEndlessZeros(4),
+          () => makeEndlessZeros(5),
+          () => makeEndlessZeros(6),
+          () => fakeGatewayFinalText("SHOULD_NOT_SEND_7"),
+        ],
+        { width: 100, traceScopes: "gateway,stream" },
+      );
+
+      await session!.sendText("Keep printing zeros.");
+      // After 6 identical cuts (backoff ~1+2+4+8+16 = 31s), wait for try 7 (30s slot) and cancel with one Esc.
+      await session!.waitForText(/The model repeated itself · in \d+s \(try 7\)/, TIMEOUT * 3);
+      expect(queuedGateway.requests).toHaveLength(6);
+
+      await session!.sendKeys("Escape");
+      await session!.waitForPane(
+        (pane) => pane.includes("Cancelled") && !pane.includes("The model repeated itself · in"),
+        TIMEOUT,
+      );
+      await session!.waitForStableComposer(TIMEOUT);
+      expect(queuedGateway.requests).toHaveLength(6);
+      const limits = [...readFileSync(tracePath, "utf8").matchAll(/event=repetition_cut [^\n]*limit_bytes=(\d+)/g)].map(
+        (m) => Number(m[1]),
+      );
+      expect(limits).toEqual([8192, 8192, 65536, 8192, 8192, 65536]);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT * 4,
   );
 });

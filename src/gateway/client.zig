@@ -2747,6 +2747,7 @@ pub const StreamRequest = struct {
     on_tool_input_progress: ?ToolInputProgressCallback = null,
     on_provider_tool_result: ?ProviderToolResultCallback = null,
     on_provider_tool_start: ?StreamCallback = null,
+    relaxed_repetition_limit: bool = false,
     provider_attempt_owner: ProviderAttemptOwner = .transport,
     /// The conversation the reply answers, borrowed until the stream returns:
     /// the reply's calls may not take its call ids.
@@ -3532,6 +3533,10 @@ fn streamGatewayCompletionCoreWithOptions(
             request.conversation,
             request.api_key,
             model,
+            .{
+                .relaxed = request.relaxed_repetition_limit,
+                .fingerprint_out = if (request.attempt_evidence) |ev| &ev.repetition_fingerprint else null,
+            },
         ) catch |err| {
             // Skip `discardRemaining()` in `std.http.Client.Request.deinit` and
             // shut down the socket immediately before wiping `transfer_buf` or
@@ -3543,6 +3548,10 @@ fn streamGatewayCompletionCoreWithOptions(
             }
             if (err == error.GatewayStreamRepetition) {
                 traceSseTermination(.{ .requested_model = model, .ctx = trace_ctx }, "repetition", null);
+                debug_trace.eventf("gateway", "repetition_cut", trace_ctx, "attempt={d} limit_bytes={d}", .{
+                    attempt + 1,
+                    sse.RepetitionDetector.repeatLimitBytes(request.relaxed_repetition_limit),
+                });
             } else if (err == error.GatewayStreamTooLarge) {
                 traceSseTermination(.{ .requested_model = model, .ctx = trace_ctx }, "stream_too_large", null);
             }
@@ -7151,6 +7160,7 @@ pub fn consumeGatewaySseStream(
     /// The key the request sent, which the failure detail masks.
     key: ?[]const u8,
     requested_model: ?[]const u8,
+    repetition: sse.RepetitionDetector.Options,
 ) !types.ModelCompletion {
     return consumeSseStreamBounded(
         alloc,
@@ -7174,6 +7184,7 @@ pub fn consumeGatewaySseStream(
         conversation,
         key,
         requested_model,
+        repetition,
     );
 }
 
@@ -7302,7 +7313,7 @@ fn consumeSseStreamTracedWithEarly(
     key: ?[]const u8,
     requested_model: ?[]const u8,
 ) !types.ModelCompletion {
-    return consumeSseStreamBounded(alloc, reader, callback_ctx, on_content_chunk, on_tool_start, on_early_tool_start, on_reasoning_chunk, on_reasoning_start, on_tool_input_chunk, on_tool_input_progress, on_provider_tool_result, null, cancel_flag, resolved_model_trace, expected_provider_tool_name, content_capture_limit, max_sse_aggregate_bytes, progress_watch, conversation, key, requested_model);
+    return consumeSseStreamBounded(alloc, reader, callback_ctx, on_content_chunk, on_tool_start, on_early_tool_start, on_reasoning_chunk, on_reasoning_start, on_tool_input_chunk, on_tool_input_progress, on_provider_tool_result, null, cancel_flag, resolved_model_trace, expected_provider_tool_name, content_capture_limit, max_sse_aggregate_bytes, progress_watch, conversation, key, requested_model, .{});
 }
 
 fn consumeSseStreamBounded(
@@ -7328,7 +7339,9 @@ fn consumeSseStreamBounded(
     /// The key the request sent, which the failure detail masks.
     key: ?[]const u8,
     requested_model: ?[]const u8,
+    repetition: sse.RepetitionDetector.Options,
 ) !types.ModelCompletion {
+    const repeat_limit = sse.RepetitionDetector.repeatLimitBytes(repetition.relaxed);
     var scope = SseStreamScope{ .alloc = alloc, .wiping = .init(alloc), .provider_failure_detail = .{ .key = key } };
     defer scope.release();
     // Blocks come straight from `alloc`, so the completion may own them.
@@ -7495,7 +7508,10 @@ fn consumeSseStreamBounded(
         } else if (std.mem.eql(u8, event_type, "text-delta")) {
             if (root.object.get("delta")) |delta_val| {
                 if (delta_val == .string and delta_val.string.len > 0) {
-                    if (try scope.text_repetition.feed(alloc, delta_val.string)) return error.GatewayStreamRepetition;
+                    if (try scope.text_repetition.feedWithLimit(alloc, delta_val.string, repeat_limit)) {
+                        if (repetition.fingerprint_out) |out| out.* = scope.text_repetition.cutFingerprint('t');
+                        return error.GatewayStreamRepetition;
+                    }
                     try scope.content_buf.appendSlice(alloc, capturedText(delta_val.string, content_capture_limit, scope.content_buf.items.len));
                     on_content_chunk(callback_ctx, delta_val.string);
                 }
@@ -7505,7 +7521,10 @@ fn consumeSseStreamBounded(
         } else if (std.mem.eql(u8, event_type, "reasoning-delta")) {
             const delta = if (root.object.get("delta")) |value| if (value == .string) value.string else "" else "";
             if (delta.len > 0) {
-                if (try scope.reasoning_repetition.feed(alloc, delta)) return error.GatewayStreamRepetition;
+                if (try scope.reasoning_repetition.feedWithLimit(alloc, delta, repeat_limit)) {
+                    if (repetition.fingerprint_out) |out| out.* = scope.reasoning_repetition.cutFingerprint('r');
+                    return error.GatewayStreamRepetition;
+                }
                 if (reasoning_is_reply) {
                     try scope.content_buf.appendSlice(alloc, capturedText(delta, content_capture_limit, scope.content_buf.items.len));
                     on_content_chunk(callback_ctx, delta);
@@ -7564,7 +7583,10 @@ fn consumeSseStreamBounded(
                 if (delta_value != .string) continue;
                 const prev_len = record.arguments.items.len;
                 try record.arguments.appendSlice(alloc, delta_value.string);
-                if (try record.repetition.feedSlice(alloc, record.arguments.items, prev_len)) return error.GatewayStreamRepetition;
+                if (try record.repetition.feedSliceWithLimit(alloc, record.arguments.items, prev_len, repeat_limit)) {
+                    if (repetition.fingerprint_out) |out| out.* = record.repetition.cutFingerprint('i', record.name.items, record.arguments.items, false);
+                    return error.GatewayStreamRepetition;
+                }
                 if (on_tool_input_chunk) |callback| callback(callback_ctx, delta_value.string);
                 if (on_tool_input_progress) |callback| callback(callback_ctx, record.id.items, record.arguments.items);
             } else {
@@ -8301,7 +8323,7 @@ test "a reply to an alias keeps the model the gateway routed it to, and every ot
         const Noop = struct {
             fn chunk(_: *anyopaque, _: []const u8) void {}
         };
-        var completion = try consumeGatewaySseStream(alloc, &reader, undefined, Noop.chunk, null, null, null, null, null, &cancel_flag, null, .{}, null, case.requested);
+        var completion = try consumeGatewaySseStream(alloc, &reader, undefined, Noop.chunk, null, null, null, null, null, &cancel_flag, null, .{}, null, case.requested, .{});
         defer deinitGatewayCompletion(alloc, &completion);
         try std.testing.expectEqual(types.ProviderFinishReason.stop, completion.finish_reason.?);
         try std.testing.expectEqualStrings("hi", completion.content.?);
@@ -10363,7 +10385,7 @@ test "Gateway separates provider message items in assistant text" {
         var reader = std.Io.Reader.fixed(payload.written());
         var cancelled = std.atomic.Value(bool).init(false);
         const first_len = "Hi! What would you like help with?".len;
-        var completion = try consumeGatewaySseStream(alloc, &reader, &chunks, Chunks.record, null, null, null, null, null, &cancelled, first_len + 1, .{}, null, null);
+        var completion = try consumeGatewaySseStream(alloc, &reader, &chunks, Chunks.record, null, null, null, null, null, &cancelled, first_len + 1, .{}, null, null, .{});
         defer deinitGatewayCompletion(alloc, &completion);
         try std.testing.expectEqualStrings("Hi! What would you like help with?\n", completion.content.?);
         try std.testing.expectEqualStrings(cases[0].expected, chunks.text.items);
@@ -18704,10 +18726,10 @@ test "streaming repetition breaker: SSE channels abort on 8 KiB repeat past 16 K
     const wire = "data: {\"type\":\"text-delta\",\"id\":\"t1\",\"delta\":\"ok\"}\n\ndata: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"stop\"}}\n\n";
     var under = std.Io.Reader.fixed(wire);
     var cancel_cap = std.atomic.Value(bool).init(false);
-    var under_comp = try consumeSseStreamBounded(alloc, &under, undefined, Noop.chunk, null, null, null, null, null, null, null, null, &cancel_cap, null, null, null, wire.len, null, .{}, null, null);
+    var under_comp = try consumeSseStreamBounded(alloc, &under, undefined, Noop.chunk, null, null, null, null, null, null, null, null, &cancel_cap, null, null, null, wire.len, null, .{}, null, null, .{});
     deinitGatewayCompletion(alloc, &under_comp);
     var over = std.Io.Reader.fixed(wire);
-    try std.testing.expectError(error.GatewayStreamTooLarge, consumeSseStreamBounded(alloc, &over, undefined, Noop.chunk, null, null, null, null, null, null, null, null, &cancel_cap, null, null, null, wire.len - 1, null, .{}, null, null));
+    try std.testing.expectError(error.GatewayStreamTooLarge, consumeSseStreamBounded(alloc, &over, undefined, Noop.chunk, null, null, null, null, null, null, null, null, &cancel_cap, null, null, null, wire.len - 1, null, .{}, null, null, .{}));
 
     // providerExecuted propagates on tool-input-start (including empty name) and tool-call.
     const Capture = struct {
@@ -18730,7 +18752,7 @@ test "streaming repetition breaker: SSE channels abort on 8 KiB repeat past 16 K
         "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"stop\"}}\n\n";
     var cap = Capture{};
     var prov_reader = std.Io.Reader.fixed(prov_wire);
-    var prov_comp = try consumeSseStreamBounded(alloc, &prov_reader, &cap, Capture.chunk, null, null, null, null, null, null, null, Capture.onProv, &cancel_cap, null, null, null, max_sse_aggregate_bytes, null, .{}, null, null);
+    var prov_comp = try consumeSseStreamBounded(alloc, &prov_reader, &cap, Capture.chunk, null, null, null, null, null, null, null, Capture.onProv, &cancel_cap, null, null, null, max_sse_aggregate_bytes, null, .{}, null, null, .{});
     deinitGatewayCompletion(alloc, &prov_comp);
     try std.testing.expectEqual(@as(usize, 3), cap.count);
     try std.testing.expectEqualStrings("", cap.bufs[0][0..cap.lens[0]]);

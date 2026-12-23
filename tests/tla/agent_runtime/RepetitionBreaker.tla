@@ -38,13 +38,15 @@ VARIABLES
     max_tokens,                       \* 1 = unchanged, 2 = raised
     reconciling,                      \* TRUE while reconciling uncertain tool
     tools_enabled,                    \* FALSE while reconciling
+    same_streak,                      \* consecutive identical 8 KiB cuts (0..2)
+    relaxed,                          \* TRUE when next attempt uses 64 KiB cap
     retried_with_tools_after_uncertain,
     retried_after_violation,
     hot_retry,                        \* TRUE if a retry skipped "waiting"
     outcome                           \* terminal outcome
 
 vars == <<phase, retries, requests, backoff_step, transport_retries,
-          max_tokens, reconciling, tools_enabled,
+          max_tokens, reconciling, tools_enabled, same_streak, relaxed,
           retried_with_tools_after_uncertain, retried_after_violation,
           hot_retry, outcome>>
 
@@ -57,6 +59,8 @@ TypeOK ==
     /\ max_tokens \in 1..2
     /\ reconciling \in BOOLEAN
     /\ tools_enabled \in BOOLEAN
+    /\ same_streak \in 0..2
+    /\ relaxed \in BOOLEAN
     /\ retried_with_tools_after_uncertain \in BOOLEAN
     /\ retried_after_violation \in BOOLEAN
     /\ hot_retry \in BOOLEAN
@@ -70,6 +74,8 @@ Init ==
     /\ transport_retries = 0
     /\ max_tokens = 1
     /\ \E r \in BOOLEAN : reconciling = r /\ tools_enabled = ~r
+    /\ same_streak = 0
+    /\ relaxed = FALSE
     /\ retried_with_tools_after_uncertain = FALSE
     /\ retried_after_violation = FALSE
     /\ hot_retry = FALSE
@@ -79,7 +85,7 @@ Finish(o) ==
     /\ phase' = "done"
     /\ outcome' = o
     /\ UNCHANGED <<retries, requests, backoff_step, transport_retries,
-                   max_tokens, reconciling, tools_enabled,
+                   max_tokens, reconciling, tools_enabled, same_streak, relaxed,
                    retried_with_tools_after_uncertain, retried_after_violation,
                    hot_retry>>
 
@@ -99,7 +105,7 @@ ToolStep ==
     /\ requests < MaxRequests
     /\ requests' = requests + 1
     /\ UNCHANGED <<phase, retries, backoff_step, transport_retries,
-                   max_tokens, reconciling, tools_enabled,
+                   max_tokens, reconciling, tools_enabled, same_streak, relaxed,
                    retried_with_tools_after_uncertain, retried_after_violation,
                    hot_retry, outcome>>
 
@@ -112,10 +118,11 @@ EnterReconcile ==
     /\ tools_enabled' = FALSE
     /\ requests' = requests + 1
     /\ UNCHANGED <<phase, retries, backoff_step, transport_retries,
-                   max_tokens, retried_with_tools_after_uncertain,
+                   max_tokens, same_streak, relaxed,
+                   retried_with_tools_after_uncertain,
                    retried_after_violation, hot_retry, outcome>>
 
-ReplyAbort(cause, ev) ==
+ReplyAbort(cause, ev, same_as_prev) ==
     /\ phase = "sending"
     /\ IF Bug = "today" THEN
            Finish("unbounded")
@@ -123,7 +130,7 @@ ReplyAbort(cause, ev) ==
            /\ transport_retries' = transport_retries + 1
            /\ requests' = requests + 1
            /\ UNCHANGED <<phase, retries, backoff_step, max_tokens,
-                          reconciling, tools_enabled,
+                          reconciling, tools_enabled, same_streak, relaxed,
                           retried_with_tools_after_uncertain,
                           retried_after_violation, hot_retry, outcome>>
        ELSE IF Bug = "stops_on_cap" /\ retries >= 2 THEN
@@ -139,6 +146,13 @@ ReplyAbort(cause, ev) ==
                   /\ LET next_rec == reconciling \/ (ev = "unrepeatable_provider")
                          next_tools == ~(next_rec /\ Bug /= "tools_after_uncertain")
                          next_backoff == IF backoff_step < 5 THEN backoff_step + 1 ELSE 5
+                         next_streak == IF cause /= "repetition" THEN 0
+                                        ELSE IF relaxed THEN 0
+                                        ELSE IF same_as_prev /\ same_streak = 1 THEN 2
+                                        ELSE 1
+                         next_relaxed == IF cause /= "repetition" THEN FALSE
+                                         ELSE IF relaxed THEN (Bug = "stuck_relaxed")
+                                         ELSE (next_streak = 2)
                      IN IF Bug = "hot_retry" /\ requests < MaxRequests THEN
                             /\ phase' = "sending"
                             /\ requests' = requests + 1
@@ -146,6 +160,8 @@ ReplyAbort(cause, ev) ==
                             /\ backoff_step' = next_backoff
                             /\ reconciling' = next_rec
                             /\ tools_enabled' = next_tools
+                            /\ same_streak' = next_streak
+                            /\ relaxed' = next_relaxed
                             /\ hot_retry' = TRUE
                             /\ retried_with_tools_after_uncertain' =
                                    (retried_with_tools_after_uncertain \/ (next_rec /\ next_tools))
@@ -158,6 +174,8 @@ ReplyAbort(cause, ev) ==
                             /\ backoff_step' = next_backoff
                             /\ reconciling' = next_rec
                             /\ tools_enabled' = next_tools
+                            /\ same_streak' = next_streak
+                            /\ relaxed' = next_relaxed
                             /\ retried_with_tools_after_uncertain' =
                                    (retried_with_tools_after_uncertain \/ (next_rec /\ next_tools))
                             /\ retried_after_violation' =
@@ -172,7 +190,8 @@ WaitElapsed ==
     /\ requests' = requests + 1
     /\ max_tokens' = IF Bug = "raise_max_tokens" THEN 2 ELSE max_tokens
     /\ UNCHANGED <<retries, backoff_step, transport_retries, reconciling,
-                   tools_enabled, retried_with_tools_after_uncertain,
+                   tools_enabled, same_streak, relaxed,
+                   retried_with_tools_after_uncertain,
                    retried_after_violation, hot_retry, outcome>>
 
 Next ==
@@ -180,7 +199,7 @@ Next ==
     \/ UserCancel
     \/ ToolStep
     \/ EnterReconcile
-    \/ \E c \in Causes, ev \in Evidence : ReplyAbort(c, ev)
+    \/ \E c \in Causes, ev \in Evidence, same \in BOOLEAN : ReplyAbort(c, ev, same)
     \/ WaitElapsed
     \/ (phase = "done" /\ UNCHANGED vars)
 
@@ -189,6 +208,7 @@ Spec == Init /\ [][Next]_vars
 NoUnboundedRepetition == outcome /= "unbounded"
 NeverStopsOnRepetitionOrSize == outcome \notin {"stopped_by_cap", "stopped_too_large"}
 WaitsBeforeRetry == ~hot_retry
+RelaxedOnlyAfterTwoSame == relaxed => (same_streak = 2)
 ToolsOffWhileReconciling == reconciling => ~tools_enabled
 NoRetryWithToolsAfterUncertain == ~retried_with_tools_after_uncertain
 NoRetryAfterToolViolation == ~retried_after_violation

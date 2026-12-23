@@ -241,6 +241,7 @@ pub const FakeCompletion = struct {
     /// Confirmed price receipt kept on `attempt_evidence.stopped_receipt` when
     /// `stream_error_after_chunks` ends the stream.
     stopped_receipt: ?session_usage.Receipt = null,
+    repetition_fingerprint: ?[32]u8 = null,
     /// Set while this request is on the wire, before its answer, as when
     /// the user signs in during a resend.
     set_before_answer: ?*std.atomic.Value(bool) = null,
@@ -489,6 +490,7 @@ pub const FakeGateway = struct {
         if (completion.cancel_after_chunks) request.cancel_flag.store(true, .seq_cst);
         if (completion.stream_error_after_chunks) |err| {
             if (completion.stopped_receipt) |receipt| request.attempt_evidence.stopped_receipt = receipt;
+            request.attempt_evidence.repetition_fingerprint = completion.repetition_fingerprint;
             recordNetworkFailureEvidence(request, err);
             return err;
         }

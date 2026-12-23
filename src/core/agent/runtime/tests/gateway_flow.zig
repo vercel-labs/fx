@@ -21680,3 +21680,63 @@ test "streaming repetition breaker: keeps tools off on clean repeat and pauses w
         }
     }
 }
+
+test "streaming repetition breaker: relaxes every third identical cut to 64 KiB then resets to 8 KiB" {
+    const alloc = std.testing.allocator;
+    const Tracker = struct {
+        var relaxed: [16]bool = @splat(false);
+        var count: usize = 0;
+        fn observe(req: agent_stream_provider.ModelRequest) !void {
+            relaxed[count] = req.relaxed_repetition_limit;
+            count += 1;
+        }
+    };
+    const same_fp: [32]u8 = @splat(0x42);
+    const same_completions = [_]FakeCompletion{
+        .{ .chunks = &.{"SAME_1"}, .stream_error_after_chunks = error.GatewayStreamRepetition, .repetition_fingerprint = same_fp },
+        .{ .chunks = &.{"SAME_2"}, .stream_error_after_chunks = error.GatewayStreamRepetition, .repetition_fingerprint = same_fp },
+        .{ .chunks = &.{"SAME_3"}, .stream_error_after_chunks = error.GatewayStreamRepetition, .repetition_fingerprint = same_fp },
+        .{ .chunks = &.{"SAME_4"}, .stream_error_after_chunks = error.GatewayStreamRepetition, .repetition_fingerprint = same_fp },
+        .{ .chunks = &.{"SAME_5"}, .stream_error_after_chunks = error.GatewayStreamRepetition, .repetition_fingerprint = same_fp },
+        .{ .chunks = &.{"SAME_6"}, .stream_error_after_chunks = error.GatewayStreamRepetition, .repetition_fingerprint = same_fp },
+        .{ .chunks = &.{"SAME_7"}, .stream_error_after_chunks = error.GatewayStreamRepetition, .repetition_fingerprint = same_fp },
+        .{ .content = "DONE_8" },
+    };
+    Tracker.count = 0;
+    {
+        var gateway = FakeGateway.init(alloc, &same_completions);
+        defer gateway.deinit();
+        gateway.observe_request = Tracker.observe;
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        try std.testing.expectEqual(@as(usize, 8), Tracker.count);
+        try std.testing.expectEqualSlices(bool, &.{ false, false, true, false, false, true, false, false }, Tracker.relaxed[0..8]);
+        try expectBodyContains(&gateway, 1, "small command");
+        try expectBodyContains(&gateway, 1, "pieces under 8 KiB");
+        try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
+    }
+    var diff_completions: [6]FakeCompletion = undefined;
+    for (0..5) |i| {
+        diff_completions[i] = .{
+            .chunks = &.{"DIFF"},
+            .stream_error_after_chunks = error.GatewayStreamRepetition,
+            .repetition_fingerprint = @splat(@as(u8, @intCast(i + 1))),
+        };
+    }
+    diff_completions[5] = .{ .content = "DONE_DIFF" };
+    Tracker.count = 0;
+    {
+        var gateway = FakeGateway.init(alloc, &diff_completions);
+        defer gateway.deinit();
+        gateway.observe_request = Tracker.observe;
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        try std.testing.expectEqual(@as(usize, 6), Tracker.count);
+        try std.testing.expectEqualSlices(bool, &.{ false, false, false, false, false, false }, Tracker.relaxed[0..6]);
+        try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
+    }
+}
