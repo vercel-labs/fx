@@ -340,7 +340,7 @@ const WireDecode = struct {
     doorbell: LenientString(max_doorbell_bytes) = .{},
 };
 
-fn validDoorbellPath(path: []const u8) bool {
+pub fn validDoorbellPath(path: []const u8) bool {
     if (!printable(path, max_doorbell_bytes, false)) return false;
     if (!std.Io.Dir.path.isAbsolutePosix(path)) return false;
     if (path.len <= 1 or path[path.len - 1] == '/') return false;

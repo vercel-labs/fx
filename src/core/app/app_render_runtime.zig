@@ -3158,6 +3158,7 @@ pub fn Runtime(comptime App: type) type {
                 .commit_frame = App.loopCommitFrame,
                 .poll_timeout_ms = if (comptime @hasDecl(App, "loopPollTimeoutMs")) App.loopPollTimeoutMs else null,
                 .owed_output_handle = if (comptime @hasDecl(App, "loopOwedOutputHandle")) App.loopOwedOutputHandle else null,
+                .extra_read_handle = if (comptime @hasDecl(App, "loopExtraReadHandle")) App.loopExtraReadHandle else null,
                 .collected_delivery_ended = if (comptime @hasDecl(App, "loopCollectedDeliveryEnded")) App.loopCollectedDeliveryEnded else null,
                 .close_signal_pending = if (comptime @hasDecl(App, "loopCloseSignalPending")) App.loopCloseSignalPending else null,
             };

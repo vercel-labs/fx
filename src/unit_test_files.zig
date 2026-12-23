@@ -375,6 +375,7 @@ test {
     _ = @import("core/intercom/contact.zig");
     _ = @import("core/intercom/contacts.zig");
     _ = @import("core/intercom/core.zig");
+    _ = @import("core/intercom/doorbell.zig");
     _ = @import("core/intercom/spool.zig");
     _ = @import("core/intercom/sys.zig");
     _ = @import("core/live_steering/live_steering.zig");

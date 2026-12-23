@@ -1498,6 +1498,7 @@ const App = struct {
 
     pub fn applyReadyUpgradeShortcut(self: *App, agent: *agents.Agent) !void {
         try UpgradeAppRuntime.applyReadyUpgrade(self, agent);
+        if (self.restartReleasing() or self.should_exit) self.detachIntercomDoorbell();
     }
 
     pub fn prepareResumeHandoffForUpgrade(_: *App, agent: *agents.Agent) !void {
@@ -1522,7 +1523,9 @@ const App = struct {
     pub fn takeUpgradeRelaunchRequest(
         self: *App,
     ) ?auto_upgrade.RelaunchRequest {
-        return UpgradeAppRuntime.takeRelaunchForExit(self);
+        const req = UpgradeAppRuntime.takeRelaunchForExit(self);
+        if (req != null) self.detachIntercomDoorbell();
+        return req;
     }
 
     /// Reads `--control-key-fd` once, before the app starts: a start can run
@@ -2062,6 +2065,9 @@ const App = struct {
         defer self.program_status.invalidate();
         defer AgentsAppRuntime.invalidateSubagentStatus(self);
         try SessionAppRuntime.suspendToJobControl(self, footer_rows);
+        if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) {
+            IntercomAppRuntime.noteResume(self);
+        }
         // The suspend restore turned theme notifications off, and the theme
         // may have changed while fx was stopped.
         self.terminal_input_runtime.terminal_theme_monitor.requestRearm();
@@ -2238,6 +2244,25 @@ const App = struct {
     pub fn loopOwedOutputHandle(ctx: *anyopaque) ?std.posix.fd_t {
         const self: *App = @ptrCast(@alignCast(ctx));
         return self.shell.owedOutputHandle();
+    }
+
+    pub fn loopExtraReadHandle(ctx: *anyopaque) std.posix.fd_t {
+        const self: *const App = @ptrCast(@alignCast(ctx));
+        return self.intercomDoorbellFd();
+    }
+
+    fn intercomDoorbellFd(self: *const App) std.posix.fd_t {
+        if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) {
+            if (self.restartReleasing() or self.should_exit) return -1;
+            return IntercomAppRuntime.doorbellFd(self);
+        }
+        return -1;
+    }
+
+    fn detachIntercomDoorbell(self: *App) void {
+        if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) {
+            IntercomAppRuntime.detachDoorbell(self);
+        }
     }
 
     pub fn loopPollTimeoutMs(ctx: *anyopaque, default_timeout_ms: i32) i32 {
@@ -4918,6 +4943,7 @@ const App = struct {
 
         if (comptime !host_target.is_wasm) {
             UpgradeAppRuntime.collectUpgradeFacts(self);
+            if (self.restartReleasing() or self.should_exit) self.detachIntercomDoorbell();
         }
         app_permission_runtime.Runtime(App).tick(
             self,
