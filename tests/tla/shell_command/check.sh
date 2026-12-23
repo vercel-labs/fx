@@ -39,7 +39,7 @@ CDPATH='' cd -- "$(dirname -- "$0")/."
 tlc_verdicts "$@" <<'EOF'
 GitAdmission git-admission - -deadlock
 GitAdmission git-admission-mutation HoldSafety -deadlock
-GitAdmission git-admission-nul-mutation NulConfigSafety -deadlock
+GitAdmission git-admission-nul-mutation DirectNeverFires -deadlock
 GitAdmission git-admission-capture-mutation CaptureNeverFires -deadlock
 GitAdmission git-admission-capture-index-mutation CaptureLeavesUserIndex -deadlock
 ShellContract proposed -

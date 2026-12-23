@@ -833,14 +833,16 @@ fn appendGitCheck(checks: *std.ArrayList(Check), alloc: Allocator, workspace_roo
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     switch (try safe_git.prepare(arena_state.allocator(), workspace_root)) {
-        .ready => try appendCheck(checks, alloc, .git, .ok, "git is installed and this folder is in a repository"),
+        .ready => if (try safe_git.repoConfigHasNullByte(arena_state.allocator(), workspace_root))
+            try checks.append(alloc, .{ .name = .git, .status = .warn, .detail = safe_git.repo_config_null_byte_warning, .fix = "remove the null byte from the repository's git config" })
+        else
+            try appendCheck(checks, alloc, .git, .ok, "git is installed and this folder is in a repository"),
         .refused => |reason| {
             const text: struct { []const u8, []const u8 } = switch (reason) {
                 .git_missing => .{ "git was not found where fx looks for it, such as /usr/bin/git; fx pr and fx issue need it", "install git" },
                 .git_version_unknown => .{ "fx could not read the version of git", "git --version" },
                 .git_too_old => .{ "git is too old for fx", "update git" },
                 .repo_config_unavailable => .{ "fx could not read this repository's git config", "git config --list --show-origin" },
-                .repo_config_null_byte => .{ safe_git.repo_config_null_byte_warning, "remove the null byte from the repository's git config" },
                 .unsupported_filter_name => .{ "this repository's git config names a filter fx cannot turn off, so fx does not run git here", "rename that filter in the repository's git config so its name has no =" },
                 .repository_mismatch => .{ "git would use a different repository than the one fx read here", "check GIT_DIR and GIT_WORK_TREE" },
                 .hook_config_unavailable => .{ "fx could not list the hooks your git config defines", "git config --get-regexp '^hook\\..*\\.command$'" },

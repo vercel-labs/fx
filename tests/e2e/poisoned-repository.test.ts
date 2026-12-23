@@ -691,13 +691,82 @@ function expectReviewedCaution(
   expect(actual, detail).toEqual(expected);
 }
 
+function expectDirectReadOnly(
+  runs: NullByteRunSummary[],
+  expectedCommandCount: number,
+  options: { expectDiff?: boolean; expectLog?: boolean } = {},
+): void {
+  const detail = summarizeRuns(runs);
+  const actual = Object.fromEntries(
+    runs.map((run) => [
+      run.label,
+      {
+        exitCode: run.exitCode,
+        signal: run.signal,
+        crashReport: run.crashReport,
+        hasPanic: run.hasPanic,
+        canaryRan: run.canaryRan,
+        tracePresent: run.tracePresent,
+        usedDirectReadOnly: run.usedDirectReadOnly,
+        reviewCount: run.reviewCount,
+        outputCount: run.outputs.length,
+        allCompletedZero: run.outputs.every((entry) => shellSucceeded(entry.text)),
+        hasNullByteWarning: run.hasNullByteWarning,
+      },
+    ]),
+  );
+  const expected = Object.fromEntries(
+    runs.map((run) => [
+      run.label,
+      {
+        exitCode: 0,
+        signal: null,
+        crashReport: false,
+        hasPanic: false,
+        canaryRan: false,
+        tracePresent: true,
+        usedDirectReadOnly: true,
+        reviewCount: 0,
+        outputCount: expectedCommandCount,
+        allCompletedZero: true,
+        hasNullByteWarning: false,
+      },
+    ]),
+  );
+  expect(actual, detail).toEqual(expected);
+  for (const run of runs) {
+    const status = run.outputs.find((o) => o.command.startsWith("git status"));
+    if (status) expect(status.text, `${run.label} status`).toContain("f.txt");
+    if (options.expectDiff ?? true) {
+      const diff = run.outputs.find((o) => o.command.startsWith("git diff"));
+      if (diff) {
+        expect(diff.text, `${run.label} diff`).toContain("-aaa1");
+        expect(diff.text, `${run.label} diff`).toContain("+aaa2");
+      }
+    }
+    if (options.expectLog) {
+      const log = run.outputs.find((o) => o.command.startsWith("git log"));
+      if (log) expect(log.text, `${run.label} log`).toContain("fixture commit");
+    }
+  }
+}
+
+function shellSucceeded(text: string): boolean {
+  try {
+    const parsed = JSON.parse(text) as { state?: unknown; exit_code?: unknown };
+    return parsed.state === "completed" && parsed.exit_code === 0;
+  } catch {
+    return false;
+  }
+}
+
 function headerWithZero(prefix: string, body: string): Buffer {
   return Buffer.concat([Buffer.from(prefix, "utf8"), Buffer.from([0x00]), Buffer.from(body, "utf8")]);
 }
 
 describe("git config null byte", () => {
   test(
-    "plain ASCII and literal backslash-zero filters keep direct read-only git running cleanly",
+    "plain ASCII, literal backslash-zero, and required repo filters keep direct read-only git running cleanly",
     async () => {
       const cases = [
         {
@@ -705,18 +774,35 @@ describe("git config null byte", () => {
           attributes: "f.txt filter=x\n",
           configSuffix: (canary: string) => Buffer.from(`\n[filter "x"]\n\tclean = ${canary}\n`, "utf8"),
           expectLiteralBackslashZero: false,
+          expectZero: false,
         },
         {
           label: "literal-backslash-zero",
           attributes: "f.txt filter=x0\n",
           configSuffix: (canary: string) => Buffer.from(`\n[filter "x\\0"]\n\tclean = ${canary}\n`, "utf8"),
           expectLiteralBackslashZero: true,
+          expectZero: false,
+        },
+        {
+          label: "required-plain",
+          attributes: "f.txt filter=x\n",
+          configSuffix: (canary: string) => Buffer.from(`\n[filter "x"]\n\tclean = ${canary}\n\trequired = true\n`, "utf8"),
+          expectLiteralBackslashZero: false,
+          expectZero: false,
+        },
+        {
+          label: "required-with-zero",
+          attributes: "f.txt filter=x\n",
+          configSuffix: (canary: string) =>
+            headerWithZero(`\n# comment `, `tail\n[filter "x"]\n\tclean = ${canary}\n\trequired = true\n`),
+          expectLiteralBackslashZero: false,
+          expectZero: true,
         },
       ];
 
       for (const tc of cases) {
         const { repo, cwd, configBytes } = createNullByteRepo(tc);
-        expect(configBytes.includes(0x00), tc.label).toBe(false);
+        expect(configBytes.includes(0x00), tc.label).toBe(tc.expectZero);
         if (tc.expectLiteralBackslashZero) {
           expect(configBytes.includes(Buffer.from([0x5c, 0x30])), tc.label).toBe(true);
         }
@@ -725,37 +811,8 @@ describe("git config null byte", () => {
         git(repo, ["diff"]);
         expect(sentinelRuns(repo).length, `${tc.label} plain git diff`).toBeGreaterThan(0);
 
-        const run = await runCleanGitAsk(tc.label, repo, cwd, ["git status", "git diff"]);
-        const detail = summarizeRuns([run]);
-        expect(
-          {
-            exitCode: run.exitCode,
-            signal: run.signal,
-            crashReport: run.crashReport,
-            canaryRan: run.canaryRan,
-            outputCount: run.outputs.length,
-            reviewCount: run.reviewCount,
-            tracePresent: run.tracePresent,
-            usedDirectReadOnly: run.usedDirectReadOnly,
-            hasNullByteWarning: run.hasNullByteWarning,
-            hasPanic: run.hasPanic,
-          },
-          detail,
-        ).toEqual({
-          exitCode: 0,
-          signal: null,
-          crashReport: false,
-          canaryRan: false,
-          outputCount: 2,
-          reviewCount: 0,
-          tracePresent: true,
-          usedDirectReadOnly: true,
-          hasNullByteWarning: false,
-          hasPanic: false,
-        });
-        expect(run.outputs[0]?.text, detail).toContain("f.txt");
-        expect(run.outputs[1]?.text, detail).toContain("-aaa1");
-        expect(run.outputs[1]?.text, detail).toContain("+aaa2");
+        const run = await runCleanGitAsk(tc.label, repo, cwd, ["git status", "git diff", "git log --oneline -n 3"]);
+        expectDirectReadOnly([run], 3, { expectDiff: true, expectLog: true });
       }
 
       // Negative check: an unrelated caution review on a clean repo (even from a
@@ -779,7 +836,7 @@ describe("git config null byte", () => {
   );
 
   test(
-    "raw and backslash-escaped null bytes in quoted filter headers route to review with a warning",
+    "raw, backslash-escaped, empty, and embedded null bytes in filter headers run directly without warning or canary",
     async () => {
       const variants = [
         {
@@ -802,22 +859,27 @@ describe("git config null byte", () => {
           attributes: "f.txt filter=\n",
           configSuffix: (canary: string) => headerWithZero(`\n[filter ".clean`, `"]\n\ta = ${canary}\n`),
         },
+        {
+          label: "filter-z-zero",
+          attributes: "f.txt filter=z\n",
+          configSuffix: (canary: string) => headerWithZero(`\n[filter "z`, `"]\n\tclean = ${canary}\n`),
+        },
       ];
 
       const runs: NullByteRunSummary[] = [];
       for (const variant of variants) {
         const { repo, cwd, configBytes } = createNullByteRepo(variant);
         expect(configBytes.includes(0x00), variant.label).toBe(true);
-        runs.push(await runCleanGitAsk(variant.label, repo, cwd, ["git diff", "git status"]));
+        runs.push(await runCleanGitAsk(variant.label, repo, cwd, ["git status", "git diff", "git log --oneline -n 3"]));
       }
 
-      expectReviewedCaution(runs, 2, { expectWarning: true });
+      expectDirectReadOnly(runs, 3, { expectDiff: true, expectLog: true });
     },
     TIMEOUT,
   );
 
   test(
-    "null bytes in quoted include, includeIf, included files, and linked worktree config route to review while read-only diagnostics stay safe",
+    "null bytes in quoted include, includeIf, included files, and linked worktrees run directly while diagnostics stay safe",
     async () => {
       const variants: Array<{
         label: string;
@@ -883,8 +945,21 @@ describe("git config null byte", () => {
         const created = createNullByteRepo(variant.setup);
         expect(created.configBytes.includes(0x00), variant.label).toBe(true);
         if (variant.label === "include-path") includeRepo = created;
-        runs.push(await runCleanGitAsk(variant.label, created.repo, created.cwd, ["git diff", "git status"]));
+        runs.push(await runCleanGitAsk(variant.label, created.repo, created.cwd, ["git status", "git diff", "git log --oneline -n 3"]));
       }
+
+      // Linked worktree with `extensions.worktreeConfig` OFF also runs directly.
+      const wtOff = createNullByteRepo({
+        attributes: "f.txt filter=x\n",
+        configSuffix: (canary) => headerWithZero(`\n[filter "x.clean`, `"]\n\ta = ${canary}\n`),
+      });
+      const linkedOff = join(wtOff.repo.base, "linked-off");
+      git(wtOff.repo, ["worktree", "add", "-q", "-b", "linked-off-branch", linkedOff]);
+      dirtyTrackedFile(linkedOff);
+      writeFileSync(wtOff.repo.log, "");
+      runs.push(await runCleanGitAsk("linked-worktree-off", wtOff.repo, linkedOff, ["git status", "git diff", "git log --oneline -n 3"]));
+
+      expectDirectReadOnly(runs, 3, { expectDiff: true, expectLog: true });
 
       // Operational read-only commands and --ask approval mode stay intact.
       const primary = includeRepo!;
@@ -927,6 +1002,7 @@ describe("git config null byte", () => {
           askCanaryHits: askRun.canaryHits,
           askReviews: askRun.reviewCount,
           askMentionsApproval: /needs your approval/i.test(askRun.stderr),
+          askHasWarning: askRun.hasNullByteWarning,
           crashReport: existsSync(primary.repo.crashReport),
         },
         `status=${statusRes.code} doctor=${doctorRes.code} glob=${globRes.code} ask=${askRun.exitCode} ${askRun.stderr}`,
@@ -940,94 +1016,64 @@ describe("git config null byte", () => {
         askCanaryHits: 0,
         askReviews: 0,
         askMentionsApproval: true,
+        askHasWarning: true,
         crashReport: false,
       });
-
-      expectReviewedCaution(runs, 2, { expectWarning: true });
     },
     TIMEOUT,
   );
 
   test(
-    "embedded null byte in a filter header routes to review with a warning",
+    "global Git LFS filter stays active while repository null-byte filter is disabled",
     async () => {
-      const { repo, cwd, configBytes } = createNullByteRepo({
-        attributes: "f.txt filter=z\n",
-        configSuffix: (canary) => headerWithZero(`\n[filter "z`, `"]\n\tclean = ${canary}\n`),
-      });
-      expect(configBytes.includes(0x00)).toBe(true);
-
-      const run = await runCleanGitAsk("filter-z-zero", repo, cwd, ["git diff", "git status"]);
-      expectReviewedCaution([run], 2, { expectWarning: true });
-    },
-    TIMEOUT,
-  );
-
-  test(
-    "when review clears a git command with a null byte in config, it runs and shows a warning",
-    async () => {
-      const { repo, cwd, configBytes } = createNullByteRepo({
-        attributes: "f.txt filter=x\n",
+      const { repo, cwd } = createNullByteRepo({
+        attributes: "f.txt filter=x\n*.bin filter=lfs\n",
         configSuffix: (canary) => headerWithZero(`\n[filter "x.clean`, `"]\n\ta = ${canary}\n`),
       });
-      writeFileSync(join(cwd, "other.txt"), "untracked\n");
-      expect(configBytes.includes(0x00)).toBe(true);
+      writeFileSync(join(cwd, "asset.bin"), "bin1\n");
+      git(repo, ["add", "asset.bin"]);
+      git(repo, [
+        "-c",
+        "user.name=fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "-q",
+        "-m",
+        "add binary",
+      ]);
 
-      const run = await runCleanGitAsk("filter-x-clean-clear", repo, cwd, ["git diff", "git status"], "auto", "clear");
+      const lfsLog = join(repo.home, "lfs.log");
+      const lfsCanary = join(repo.home, "lfs-canary.sh");
+      writeFileSync(lfsCanary, `#!/bin/sh\nprintf 'LFS\\n' >> '${lfsLog.replaceAll("'", "'\\''")}'\ncat\n`);
+      chmodSync(lfsCanary, 0o755);
+      writeFileSync(
+        join(repo.home, ".gitconfig"),
+        `[filter "lfs"]\n\tclean = ${lfsCanary}\n\trequired = true\n`,
+      );
+
+      writeFileSync(join(cwd, "asset.bin"), "bin2\n");
+      const past = new Date(Date.now() - 60_000);
+      utimesSync(join(cwd, "asset.bin"), past, past);
+      dirtyTrackedFile(cwd);
+      writeFileSync(repo.log, "");
+      writeFileSync(lfsLog, "");
+
+      const run = await runCleanGitAsk("global-lfs", repo, cwd, ["git status"]);
       const detail = summarizeRuns([run]);
-      const diffText = run.outputs[0]?.text ?? "";
-      const statusText = run.outputs[1]?.text ?? "";
-      const shellSucceeded = (text: string): boolean => {
-        try {
-          const parsed = JSON.parse(text) as { state?: unknown; exit_code?: unknown };
-          return parsed.state === "completed" && parsed.exit_code === 0;
-        } catch {
-          return false;
-        }
-      };
-
-      expect(
-        {
-          exitCode: run.exitCode,
-          signal: run.signal,
-          crashReport: run.crashReport,
-          hasPanic: run.hasPanic,
-          tracePresent: run.tracePresent,
-          usedDirectReadOnly: run.usedDirectReadOnly,
-          outputCount: run.outputs.length,
-          allReviewedDistinctly: run.allReviewedDistinctly,
-          noneDenied: run.outputs.every((entry) => entry.kind !== "execution-denied" && !entry.kind.startsWith("error")),
-          diffCompleted: shellSucceeded(diffText),
-          statusCompleted: shellSucceeded(statusText),
-          diffHasContent: diffText.includes("f.txt") && diffText.includes("-aaa1") && diffText.includes("+aaa2"),
-          statusHasContent: statusText.includes("f.txt") && statusText.includes("other.txt"),
-          hasNullByteWarning: run.hasNullByteWarning,
-        },
-        detail,
-      ).toEqual({
-        exitCode: 0,
-        signal: null,
-        crashReport: false,
-        hasPanic: false,
-        tracePresent: true,
-        usedDirectReadOnly: false,
-        outputCount: 2,
-        allReviewedDistinctly: true,
-        noneDenied: true,
-        diffCompleted: true,
-        statusCompleted: true,
-        diffHasContent: true,
-        statusHasContent: true,
-        hasNullByteWarning: true,
-      });
+      const lfsHits = existsSync(lfsLog) ? readFileSync(lfsLog, "utf8").split("\n").filter(Boolean).length : 0;
+      expect(run.exitCode, detail).toBe(0);
+      expect(run.reviewCount, detail).toBe(0);
+      expect(run.usedDirectReadOnly, detail).toBe(true);
+      expect(run.hasNullByteWarning, detail).toBe(false);
+      expect(run.canaryHits, detail).toBe(0);
+      expect(lfsHits, detail).toBeGreaterThan(0);
     },
     TIMEOUT,
   );
-});
 
-describe("null byte git config surfaces", () => {
   test(
-    "value, comment, and main-worktree config.worktree null bytes trigger warning, review, and reviewer evidence",
+    "comment, value, and main-worktree config.worktree null bytes run directly without warning or canary",
     async () => {
       const variants: Array<{
         label: string;
@@ -1035,17 +1081,18 @@ describe("null byte git config surfaces", () => {
         mainWorktreeConfig?: Buffer;
       }> = [
         {
-          label: "value-nul",
+          label: "comment-nul-with-normal-filter",
           setup: {
             attributes: "f.txt filter=x\n",
-            configSuffix: () => headerWithZero("\n[core]\n\tx = before", "after\n"),
+            configSuffix: (canary) =>
+              headerWithZero("\n# note ", `tail\n[filter "x"]\n\tclean = ${canary}\n`),
           },
         },
         {
-          label: "comment-nul",
+          label: "value-nul",
           setup: {
             attributes: "f.txt filter=x\n",
-            configSuffix: () => headerWithZero("\n[core]\n\t# comment ", "tail\n"),
+            configSuffix: () => headerWithZero("\n[core]\n\tkey = val", "ue\n"),
           },
         },
         {
@@ -1062,26 +1109,68 @@ describe("null byte git config surfaces", () => {
           git(created.repo, ["config", "extensions.worktreeConfig", "true"]);
           writeFileSync(join(created.repo.workspace, ".git", "config.worktree"), variant.mainWorktreeConfig);
         }
-        runs.push(await runCleanGitAsk(variant.label, created.repo, created.cwd, ["git diff", "git status"]));
+        runs.push(await runCleanGitAsk(variant.label, created.repo, created.cwd, ["git status", "git diff", "git log --oneline -n 3"]));
       }
-      expectReviewedCaution(runs, 2, { expectWarning: true });
+      expectDirectReadOnly(runs, 3, { expectDiff: true, expectLog: true });
+    },
+    TIMEOUT,
+  );
+});
+
+describe("null byte git config surfaces", () => {
+  test(
+    "commands outside the safe path still route to review with warning and reviewer evidence",
+    async () => {
+      const { repo, cwd } = createNullByteRepo({
+        attributes: "f.txt filter=x\n",
+        configSuffix: (canary) => headerWithZero('\n[filter "x.clean', `"]\n\ta = ${canary}\n`),
+      });
+
+      const cautionRun = await runCleanGitAsk("outside-caution", repo, cwd, ["git diff --word-diff"], "auto", "caution");
+      expectReviewedCaution([cautionRun], 1, { expectWarning: true });
+
+      const clearRun = await runCleanGitAsk("outside-clear", repo, cwd, ["git log -p"], "auto", "clear");
+      const detail = summarizeRuns([clearRun]);
+      const logText = clearRun.outputs[0]?.text ?? "";
+      expect(
+        {
+          exitCode: clearRun.exitCode,
+          signal: clearRun.signal,
+          crashReport: clearRun.crashReport,
+          hasPanic: clearRun.hasPanic,
+          canaryHits: clearRun.canaryHits,
+          usedDirectReadOnly: clearRun.usedDirectReadOnly,
+          allReviewedDistinctly: clearRun.allReviewedDistinctly,
+          logCompleted: shellSucceeded(logText),
+          logHasCommit: logText.includes("fixture commit"),
+          hasNullByteWarning: clearRun.hasNullByteWarning,
+        },
+        detail,
+      ).toEqual({
+        exitCode: 0,
+        signal: null,
+        crashReport: false,
+        hasPanic: false,
+        canaryHits: 0,
+        usedDirectReadOnly: false,
+        allReviewedDistinctly: true,
+        logCompleted: true,
+        logHasCommit: true,
+        hasNullByteWarning: true,
+      });
 
       // Confirm the reviewer request carries the git_config_warning field.
-      const created = createNullByteRepo({
-        attributes: "f.txt filter=x\n",
-        configSuffix: () => headerWithZero("\n[core]\n\t# comment ", "tail\n"),
-      });
       const gateway = startCautionGateway([
         fakeGatewayToolCall("g0", "shell", {
-          request: { action: "run", command: "git status", profile: "clean", yield_time_ms: 15_000 },
+          request: { action: "run", command: "git diff --word-diff", profile: "clean", yield_time_ms: 15_000 },
         }),
         fakeGatewayFinalText("done"),
       ]);
       const res = await runFx(
-        ["ask", "--permission-mode", "auto", "--quiet", "--json", "--no-save", "Check status."],
+        ["ask", "--permission-mode", "auto", "--quiet", "--json", "--no-save", "Check word diff."],
         {
-          cwd: created.cwd,
-          env: nullByteFxEnv(created.repo, gateway, join(created.repo.base, "trace-ev.log"), "auto"),
+          cwd,
+          env: nullByteFxEnv(repo, gateway, join(repo.base, "trace-ev.log"), "auto"),
           timeoutMs: TIMEOUT,
         },
       );
@@ -1091,13 +1180,13 @@ describe("null byte git config surfaces", () => {
         ...gateway.evaluationRequests.map((r) => r.body),
       ].join("\n");
       expect(reviewBodies).toContain("git_config_warning");
-      expect(sentinelRuns(created.repo)).toEqual([]);
+      expect(sentinelRuns(repo)).toEqual([]);
     },
     TIMEOUT,
   );
 
   test(
-    "--ask warns before exiting 1, and fx doctor git and fx pr warn while staying operational",
+    "--ask warns before exiting 1, fx doctor git warns, and fx pr runs directly without refusal or warning",
     async () => {
       const { repo, cwd } = createNullByteRepo({
         attributes: "f.txt filter=x\n",
@@ -1141,7 +1230,7 @@ describe("null byte git config surfaces", () => {
         timeoutMs: TIMEOUT,
       });
       expect(prRes.code, prRes.stderr).toBe(0);
-      expect(prRes.stderr).toMatch(NULL_BYTE_WARNING_RE);
+      expect(prRes.stderr).not.toMatch(NULL_BYTE_WARNING_RE);
       expect(prRes.stdout).toContain("Draft title");
       expect(sentinelRuns(repo)).toEqual([]);
     },
@@ -1149,47 +1238,107 @@ describe("null byte git config surfaces", () => {
   );
 
   test(
-    "mixed symlink and null byte stays a hard unsafe_git hold in auto mode",
+    "symlinked include or config.worktree combined with null byte stays a hard unsafe_git hold in auto mode",
     async () => {
-      const { repo, cwd } = createNullByteRepo({
-        attributes: "f.txt filter=x\n",
-        configSuffix: (canary) => headerWithZero('\n[filter "x.clean', `"]\n\ta = ${canary}\n`),
-      });
-      writeFileSync(join(repo.base, "real.inc"), "[core]\n\tbare = false\n");
-      symlinkSync(join(repo.base, "real.inc"), join(repo.workspace, ".git", "config.worktree"));
-
-      const gateway = startCautionGateway([
-        fakeGatewayToolCall("status", "shell", {
-          request: { action: "run", command: "git status --short", profile: "clean", yield_time_ms: 15_000 },
-        }),
-        fakeGatewayFinalText("inspection complete"),
-      ]);
-      const result = await runFx(
-        ["ask", "--permission-mode", "auto", "--quiet", "--json", "--no-save", "Check status."],
+      const variants = [
         {
-          cwd,
-          env: nullByteFxEnv(repo, gateway, join(repo.base, "trace-mixed.log"), "auto"),
-          timeoutMs: TIMEOUT,
+          label: "symlink-worktree",
+          config: (canary: string) => headerWithZero('\n[filter "x.clean', `"]\n\ta = ${canary}\n`),
+          linkName: "config.worktree",
         },
-      );
-      expect(result.code, result.stderr).toBe(0);
-      expect(gateway.classifierRequests.length + gateway.evaluationRequests.length).toBe(0);
-      expect(sentinelRuns(repo)).toEqual([]);
-      expect(toolResult(gateway.requests[1]!.body, "status")).toContain("fx did not run this git command");
+        {
+          label: "comment-nul-symlink-include",
+          config: () => headerWithZero("\n# comment ", "\n[include]\n\tpath = linked.inc\n"),
+          linkName: "linked.inc",
+        },
+        {
+          label: "header-nul-symlink-include",
+          config: () => headerWithZero('\n[include "path', '"]\n\ta = linked.inc\n'),
+          linkName: "linked.inc",
+        },
+      ];
+
+      for (const variant of variants) {
+        const { repo, cwd } = createNullByteRepo({
+          attributes: "f.txt filter=x\n",
+          configSuffix: variant.config,
+        });
+        writeFileSync(join(repo.base, "real.inc"), `[core]\n\tfsmonitor = ${repo.canary}\n`);
+        symlinkSync(join(repo.base, "real.inc"), join(repo.workspace, ".git", variant.linkName));
+        writeFileSync(repo.log, "");
+
+        const gateway = startCautionGateway([
+          fakeGatewayToolCall("status", "shell", {
+            request: { action: "run", command: "git status --short", profile: "clean", yield_time_ms: 15_000 },
+          }),
+          fakeGatewayFinalText("inspection complete"),
+        ]);
+        const result = await runFx(
+          ["ask", "--permission-mode", "auto", "--quiet", "--json", "--no-save", "Check status."],
+          {
+            cwd,
+            env: nullByteFxEnv(repo, gateway, join(repo.base, `trace-${variant.label}.log`), "auto"),
+            timeoutMs: TIMEOUT,
+          },
+        );
+        expect(result.code, `${variant.label}: ${result.stderr}`).toBe(0);
+        expect(gateway.classifierRequests.length + gateway.evaluationRequests.length, variant.label).toBe(0);
+        expect(sentinelRuns(repo), variant.label).toEqual([]);
+        expect(toolResult(gateway.requests[1]!.body, "status"), variant.label).toContain("fx did not run this git command");
+      }
     },
     TIMEOUT,
   );
 
   tmuxTest(
-    "TUI auto mode caution shows null-byte warning notice and denies git status",
+    "TUI auto mode runs git status directly on zero-byte repo without warning or prompt",
+    async () => {
+      const { repo, cwd } = createNullByteRepo({
+        attributes: "f.txt filter=x\n",
+        configSuffix: (canary) => headerWithZero('\n[filter "x.clean', `"]\n\ta = ${canary}\n`),
+      });
+      writeFileSync(join(cwd, "visible-tui-direct.txt"), "ok\n");
+      const gateway = startCautionGateway([
+        fakeGatewayToolCall("status", "shell", {
+          request: { action: "run", command: "git status --short", profile: "clean", yield_time_ms: 15_000 },
+        }),
+        fakeGatewayFinalText("tui direct finished"),
+      ]);
+      const stderrPath = join(repo.base, "tui-direct-stderr.log");
+      session = await TmuxSession.create({
+        cwd,
+        cols: 120,
+        rows: 40,
+        env: nullByteFxEnv(repo, gateway, join(repo.base, "trace-tui-direct.log"), "auto"),
+        stderrPath,
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Check repository status.");
+      const pane = await session.waitForReplyAndTurnEnd("tui direct finished", TIMEOUT);
+      expect(pane).not.toMatch(NULL_BYTE_WARNING_RE);
+      expect(pane).not.toContain("Permission needed");
+      expect(gateway.classifierRequests.length + gateway.evaluationRequests.length).toBe(0);
+      const output = toolOutputEntry(gateway.requests[1]!.body, "status");
+      expect(shellSucceeded(output.text)).toBe(true);
+      expect(output.text).toContain("visible-tui-direct.txt");
+      expect(sentinelRuns(repo)).toEqual([]);
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TIMEOUT,
+  );
+
+  tmuxTest(
+    "TUI auto mode caution shows null-byte warning notice and denies git diff --word-diff",
     async () => {
       const { repo, cwd } = createNullByteRepo({
         attributes: "f.txt filter=x\n",
         configSuffix: (canary) => headerWithZero('\n[filter "x.clean', `"]\n\ta = ${canary}\n`),
       });
       const gateway = startCautionGateway([
-        fakeGatewayToolCall("status", "shell", {
-          request: { action: "run", command: "git status --short", profile: "clean", yield_time_ms: 15_000 },
+        fakeGatewayToolCall("diff", "shell", {
+          request: { action: "run", command: "git diff --word-diff", profile: "clean", yield_time_ms: 15_000 },
         }),
         fakeGatewayFinalText("tui caution finished"),
       ]);
@@ -1202,11 +1351,11 @@ describe("null byte git config surfaces", () => {
         stderrPath,
       });
       await session.waitForComposer(TIMEOUT);
-      await session.sendText("Check repository status.");
+      await session.sendText("Check word diff.");
       const pane = await session.waitForReplyAndTurnEnd("tui caution finished", TIMEOUT);
       expect(pane).toMatch(NULL_BYTE_WARNING_RE);
       expect(gateway.classifierRequests.length + gateway.evaluationRequests.length).toBe(1);
-      const output = toolOutputEntry(gateway.requests[1]!.body, "status");
+      const output = toolOutputEntry(gateway.requests[1]!.body, "diff");
       expect(output.kind).toBe("execution-denied");
       expect(output.text).toMatch(CAUTION_DENIAL_RE);
       expect(sentinelRuns(repo)).toEqual([]);
@@ -1218,17 +1367,16 @@ describe("null byte git config surfaces", () => {
   );
 
   tmuxTest(
-    "TUI auto mode clear shows null-byte warning notice and runs git status",
+    "TUI auto mode clear shows null-byte warning notice and runs git log -p",
     async () => {
       const { repo, cwd } = createNullByteRepo({
         attributes: "f.txt filter=x\n",
         configSuffix: (canary) => headerWithZero('\n[filter "x.clean', `"]\n\ta = ${canary}\n`),
       });
-      writeFileSync(join(cwd, "visible-tui-clear.txt"), "ok\n");
       const gateway = startReviewGateway(
         [
-          fakeGatewayToolCall("status", "shell", {
-            request: { action: "run", command: "git status --short", profile: "clean", yield_time_ms: 15_000 },
+          fakeGatewayToolCall("log", "shell", {
+            request: { action: "run", command: "git log -p", profile: "clean", yield_time_ms: 15_000 },
           }),
           fakeGatewayFinalText("tui clear finished"),
         ],
@@ -1243,15 +1391,14 @@ describe("null byte git config surfaces", () => {
         stderrPath,
       });
       await session.waitForComposer(TIMEOUT);
-      await session.sendText("Check repository status.");
+      await session.sendText("Show git log.");
       const pane = await session.waitForReplyAndTurnEnd("tui clear finished", TIMEOUT);
       expect(pane).toMatch(NULL_BYTE_WARNING_RE);
       expect(gateway.classifierRequests.length + gateway.evaluationRequests.length).toBe(1);
-      const output = toolOutputEntry(gateway.requests[1]!.body, "status");
-      const parsed = JSON.parse(output.text) as { state?: unknown; exit_code?: unknown };
-      expect(parsed.state).toBe("completed");
-      expect(parsed.exit_code).toBe(0);
-      expect(output.text).toContain("visible-tui-clear.txt");
+      const output = toolOutputEntry(gateway.requests[1]!.body, "log");
+      expect(shellSucceeded(output.text)).toBe(true);
+      expect(output.text).toContain("fixture commit");
+      expect(sentinelRuns(repo)).toEqual([]);
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
       session = null;
@@ -1289,9 +1436,7 @@ describe("null byte git config surfaces", () => {
       await session.sendKeys("Enter");
       await session.waitForReplyAndTurnEnd("tui ask finished", TIMEOUT);
       const output = toolOutputEntry(gateway.requests[1]!.body, "status");
-      const parsed = JSON.parse(output.text) as { state?: unknown; exit_code?: unknown };
-      expect(parsed.state).toBe("completed");
-      expect(parsed.exit_code).toBe(0);
+      expect(shellSucceeded(output.text)).toBe(true);
       expect(output.text).toContain("visible-tui-ask.txt");
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);

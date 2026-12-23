@@ -613,8 +613,6 @@ pub const ApprovalReason = enum {
     planning_failure,
     /// fx could not apply its git safety settings in this directory.
     unsafe_git,
-    /// A repository git config file holds a null byte.
-    git_config_null_byte,
 };
 
 pub const EnvironmentProfile = enum {
@@ -1141,7 +1139,7 @@ fn planGit(
         return .{ .approval_required = .command_owned_input };
     const ready = switch (try git.get(alloc)) {
         .ready => |ready| ready,
-        .refused => |reason| return .{ .approval_required = if (reason == .repo_config_null_byte) .git_config_null_byte else .unsafe_git },
+        .refused => return .{ .approval_required = .unsafe_git },
     };
     return switch (subcommand) {
         .status => planGitStatus(alloc, ready, words[2..]),
@@ -1790,7 +1788,7 @@ test "planner blanks repository filters and falls back to review when safe git r
     var admission = try planWithGit(std.testing.allocator, "git status --short", "/workspace", false, .linux, with_filter);
     defer admission.deinit(std.testing.allocator);
     const argv = admission.direct_read_only.stages[0].argv;
-    for ([_][]const u8{ "filter.evil.clean=", "filter.evil.smudge=", "filter.evil.process=" }) |override| {
+    for ([_][]const u8{ "filter.evil.clean=", "filter.evil.smudge=", "filter.evil.process=", "filter.evil.required=false" }) |override| {
         for (argv, 0..) |arg, index| {
             if (std.mem.eql(u8, arg, override)) {
                 try std.testing.expectEqualStrings("-c", argv[index - 1]);
@@ -1808,13 +1806,11 @@ test "planner blanks repository filters and falls back to review when safe git r
     try expectApprovalWithGit("git status --ignored", false, .linux, .unsupported_argument, test_git);
 }
 
-test "git config null byte maps refusal and detects startsWithGit" {
-    const nul_refused: GitSource = .{ .fixed = .{ .refused = .repo_config_null_byte } };
-    for ([_][]const u8{ "git status", "git diff --stat", "git log --oneline -n 5", "git status --short | wc -l" }) |command| {
-        try expectApprovalWithGit(command, false, .linux, .git_config_null_byte, nul_refused);
-    }
+test "git config null byte helper detects startsWithGit and keeps unavailable refusal unsafe_git" {
     const unavail: GitSource = .{ .fixed = .{ .refused = .repo_config_unavailable } };
-    try expectApprovalWithGit("git status", false, .linux, .unsafe_git, unavail);
+    for ([_][]const u8{ "git status", "git diff --stat", "git log --oneline -n 5", "git status --short | wc -l" }) |command| {
+        try expectApprovalWithGit(command, false, .linux, .unsafe_git, unavail);
+    }
 
     try std.testing.expect(startsWithGit("git"));
     try std.testing.expect(startsWithGit("git status"));

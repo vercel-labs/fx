@@ -65,12 +65,22 @@ const RepoFilters = struct {
     /// Absolute git directory of the repository containing the root, found
     /// the way git discovers one, or null outside a repository.
     git_dir: ?[]const u8,
+    /// Absolute worktree root holding `.git`, or null outside a repository.
+    worktree_root: ?[]const u8 = null,
+    /// Absolute shared git directory holding `config`, or null outside a repository.
+    common_dir: ?[]const u8 = null,
     /// Filter driver names with a `clean`, `smudge` or `process` command.
+    /// Empty when `has_null_byte` is true because the config could not be parsed as data.
     names: []const []const u8,
+    /// Whether repository config failed to parse as data solely because at
+    /// least one file contained a null byte.
+    has_null_byte: bool = false,
 
     /// Frees memory owned by the allocator passed to `repoFilters`.
     pub fn deinit(self: RepoFilters, alloc: Allocator) void {
         if (self.git_dir) |git_dir| alloc.free(git_dir);
+        if (self.worktree_root) |worktree_root| alloc.free(worktree_root);
+        if (self.common_dir) |common_dir| alloc.free(common_dir);
         for (self.names) |name| alloc.free(name);
         alloc.free(self.names);
     }
@@ -118,7 +128,7 @@ pub fn ignoreFiles(arena: Allocator, workspace_root: []const u8) Allocator.Error
     return result;
 }
 
-const RepoFiltersError = error{ OutOfMemory, RepoConfigUnavailable, RepoConfigNullByte };
+const RepoFiltersError = error{ OutOfMemory, RepoConfigUnavailable };
 
 /// Finds the repository containing the absolute `workspace_root` and every
 /// filter driver its own config defines: `config`, `config.worktree` and the
@@ -141,6 +151,7 @@ pub fn repoFilters(alloc: Allocator, workspace_root: []const u8) RepoFiltersErro
     };
     const context = try git_config.Context.fromEnvironment(arena, found);
     const loaded = try git_config.loadRepositoryEveryInclude(arena, &context);
+    var has_null_byte = false;
     if (loaded.unavailable.len > 0) {
         var all_null_byte = true;
         for (loaded.unavailable) |source| {
@@ -149,12 +160,27 @@ pub fn repoFilters(alloc: Allocator, workspace_root: []const u8) RepoFiltersErro
                 debug_trace.logf("indexer", "filter names unavailable reason={s} path={s}", .{ source.reason, source.path });
             }
         }
-        return if (all_null_byte) error.RepoConfigNullByte else error.RepoConfigUnavailable;
+        if (!all_null_byte) return error.RepoConfigUnavailable;
+        has_null_byte = true;
+    }
+
+    const git_dir: ?[]const u8 = if (found) |repository| try alloc.dupe(u8, repository.git_dir) else null;
+    errdefer if (git_dir) |path| alloc.free(path);
+    const worktree_root: ?[]const u8 = if (found) |repository| try alloc.dupe(u8, repository.worktree_root) else null;
+    errdefer if (worktree_root) |path| alloc.free(path);
+    const common_dir: ?[]const u8 = if (found) |repository| try alloc.dupe(u8, repository.common_dir) else null;
+    errdefer if (common_dir) |path| alloc.free(path);
+    if (has_null_byte) {
+        return .{
+            .git_dir = git_dir,
+            .worktree_root = worktree_root,
+            .common_dir = common_dir,
+            .names = &.{},
+            .has_null_byte = true,
+        };
     }
 
     const names = try git_config.filterDriverNames(arena, loaded);
-    const git_dir: ?[]const u8 = if (found) |repository| try alloc.dupe(u8, repository.git_dir) else null;
-    errdefer if (git_dir) |path| alloc.free(path);
     const owned = try alloc.alloc([]const u8, names.len);
     var copied: usize = 0;
     errdefer {
@@ -165,7 +191,13 @@ pub fn repoFilters(alloc: Allocator, workspace_root: []const u8) RepoFiltersErro
         owned[copied] = try alloc.dupe(u8, name);
         copied += 1;
     }
-    return .{ .git_dir = git_dir, .names = owned };
+    return .{
+        .git_dir = git_dir,
+        .worktree_root = worktree_root,
+        .common_dir = common_dir,
+        .names = owned,
+        .has_null_byte = false,
+    };
 }
 
 test {
@@ -222,7 +254,7 @@ test "repoFilters returns the repository and its drivers and fails closed on unr
     try std.testing.expectError(error.RepoConfigUnavailable, repoFilters(alloc, "relative"));
 }
 
-test "git config null byte returns RepoConfigNullByte unless mixed with other failure" {
+test "git config null byte sets has_null_byte with git_dir unless mixed with other failure" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -234,7 +266,15 @@ test "git config null byte returns RepoConfigNullByte unless mixed with other fa
     try writeTestFile(tmp.dir, "only-nul/.git/config.worktree", "# comment\x00\n");
     const only_nul = try std.Io.Dir.path.join(alloc, &.{ root, "only-nul" });
     defer alloc.free(only_nul);
-    try std.testing.expectError(error.RepoConfigNullByte, repoFilters(alloc, only_nul));
+    const only_nul_filters = try repoFilters(alloc, only_nul);
+    defer only_nul_filters.deinit(alloc);
+    const expected_git_dir = try std.Io.Dir.path.join(alloc, &.{ only_nul, ".git" });
+    defer alloc.free(expected_git_dir);
+    try std.testing.expect(only_nul_filters.has_null_byte);
+    try std.testing.expectEqual(@as(usize, 0), only_nul_filters.names.len);
+    try std.testing.expectEqualStrings(expected_git_dir, only_nul_filters.git_dir.?);
+    try std.testing.expectEqualStrings(only_nul, only_nul_filters.worktree_root.?);
+    try std.testing.expectEqualStrings(expected_git_dir, only_nul_filters.common_dir.?);
 
     try makeTestRepo(tmp.dir, "mixed-inc");
     try writeTestFile(tmp.dir, "mixed-inc/.git/config", "[include]\n\tpath = a\n[include]\n\tpath = b\n");
