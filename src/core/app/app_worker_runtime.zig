@@ -2132,15 +2132,27 @@ pub fn Runtime(comptime App: type) type {
                         else
                             session_notices.resumed_request_notice);
                     },
-                    .append_user_feedback, .append_agent_message => |text| {
+                    .append_user_feedback => |text| {
                         if (!try requireAssistantTextDrain(handlers)) {
                             try retainClaimedEventAndSuffix(agent, &batch, "assistant_text_drain_blocked");
                             drain_owns_current = false;
                             break :events;
                         }
-                        // A subagent's message draws as its card.
-                        const author: types.MessageAuthor = if (event == .append_agent_message) .child else .user;
-                        try handlers.write_user_prompt(handlers.ctx, .{ .text = text, .author = author });
+                        try handlers.write_user_prompt(handlers.ctx, .{ .text = text, .author = .user });
+                        if (agent.stream.active and agent.stream.phase != .working) {
+                            agent.stream.phase = .working;
+                            app.shell.render_requests.request(.footer);
+                        }
+                    },
+                    .append_agent_message => |msg| {
+                        if (!try requireAssistantTextDrain(handlers)) {
+                            try retainClaimedEventAndSuffix(agent, &batch, "assistant_text_drain_blocked");
+                            drain_owns_current = false;
+                            break :events;
+                        }
+                        // A subagent's message draws as its card, and a
+                        // linked session's as the peer's.
+                        try handlers.write_user_prompt(handlers.ctx, .{ .text = msg.text, .author = msg.author });
                         // The model has not read the message yet, so the
                         // row says Working until it thinks or writes
                         // (`tests/tla/activity_row/ActivityRow.tla` ThinkingNeedsReason).

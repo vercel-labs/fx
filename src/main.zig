@@ -2658,7 +2658,7 @@ const App = struct {
         if (try subagent_reports.row(self.alloc, user)) |shown| {
             defer shown.deinit(self.alloc);
             const entry_id = try self.writeCompletedToolStatusReturningEntryId(shown.outcome, shown.status, true);
-            try self.shell.attachSubagentReportDetail(self.alloc, entry_id, subagent_reports.Row.call, shown.result(io_mod.milliTimestamp()), shown.from_monitor);
+            try self.shell.attachSubagentReportDetail(self.alloc, entry_id, subagent_reports.Row.call, shown.result(io_mod.milliTimestamp()), shown.source);
             return;
         }
         _ = try self.shell.writeUserPromptCard(
@@ -15014,7 +15014,7 @@ test "after the first instance closes, any other event left in its slot is dropp
     const gpa = std.heap.c_allocator;
     try app.main_agent.worker.pushEvent(gpa, .{ .prompt_given_back = .{ .text = @constCast("closed prompt") } });
     try app.main_agent.worker.pushEvent(gpa, .{ .notification = .{ .kind = .turn_end } });
-    try app.main_agent.worker.pushEvent(gpa, .{ .append_agent_message = @constCast("closed message") });
+    try app.main_agent.worker.pushEvent(gpa, .{ .append_agent_message = .{ .text = @constCast("closed message") } });
     try App.AgentsAppRuntime.tickChildren(&app, {}, App.tickAgentInContext);
 
     try std.testing.expectEqual(false, app.main_agent.worker.hasPendingEvents());
@@ -15865,7 +15865,7 @@ test "a compaction held behind a finished turn is saved once the pulse reveals t
     // immediately without waiting for timed word steps, so the subagent's
     // message, finished turn, and compaction all settle on the first pulse.
     try agent.worker.pushEvent(gpa, .{ .assistant_presentation = .{ .text = @constCast("Words that flush at once before the boundary") } });
-    try agent.worker.pushEvent(gpa, .{ .append_agent_message = @constCast("A subagent's message") });
+    try agent.worker.pushEvent(gpa, .{ .append_agent_message = .{ .text = @constCast("A subagent's message") } });
     const turn: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("first") }, .assistant = @constCast("answer") } };
     try agent.worker.pushEvent(gpa, .{ .finish_prompt = &.{ .turn = turn, .turn_id = 41 } });
 

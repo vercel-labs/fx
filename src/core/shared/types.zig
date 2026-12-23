@@ -2912,6 +2912,26 @@ pub const MessageAuthor = enum {
     /// One of this agent's own subagents, reporting or messaging it. The
     /// sender frames the text, as `subagent/reports.zig` does.
     child,
+    /// The agent of another fx session. fx frames its explicit text as
+    /// `agent_frame.peerMessage` writes it, with no words of either person (D125).
+    peer,
+
+    /// Whether the sender framed the text as another agent's message, so no
+    /// reader takes it for the user's words or a parent's steering.
+    pub fn framedBySender(self: MessageAuthor) bool {
+        return switch (self) {
+            .user, .parent => false,
+            .child, .peer => true,
+        };
+    }
+};
+
+/// Which kind of background sender produced a `subagent_report` transcript row
+/// (`src/core/subagent/reports.zig` `Row.source`).
+pub const UpdateSource = enum {
+    subagent,
+    monitor,
+    peer,
 };
 
 pub const UserTurn = struct {

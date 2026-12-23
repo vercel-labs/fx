@@ -92,7 +92,7 @@ pub const Turn = struct {
 fn fromAgent(author: types.MessageAuthor) bool {
     return switch (author) {
         .user, .parent => false,
-        .child => true,
+        .child, .peer => true,
     };
 }
 

@@ -104,10 +104,10 @@ pub const ToolDetailRecord = struct {
     /// (src/core/subagent/reports.zig, Row), not a call main made. Its call
     /// has no id, so only this mark tells the two apart.
     subagent_report: bool = false,
-    /// Whether that report row shows a monitor's message, not a subagent's
-    /// (src/core/subagent/reports.zig, Row.from_monitor). Set only with
+    /// Which kind of background sender produced that report row
+    /// (src/core/subagent/reports.zig, Row.source). Set only with
     /// `subagent_report`.
-    from_monitor: bool = false,
+    update_source: types.UpdateSource = .subagent,
     /// Whether the call, a shell check, found its session's command ended,
     /// which its status (`Observed`) does not say when the command passed
     /// (`checkFoundCommandEnded` in src/core/agent/runtime/tool_presentation.zig).
@@ -3713,6 +3713,9 @@ fn renderEntryToBlockForPresentationInterruptible(
             break :blk try normalizeOwnedRenderedBlock(alloc, kind, rendered);
         },
         .user_turn => |e| blk: {
+            if (e.turn.author == .peer) {
+                break :blk try normalizeOwnedRenderedBlock(alloc, kind, try alloc.dupe(u8, "● Message received from another session\n"));
+            }
             const card = try user_message_card.buildUserPromptCardWithSkillTokensForTerminalPresentationInterruptible(
                 alloc,
                 e.turn.text,

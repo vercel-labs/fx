@@ -14186,7 +14186,7 @@ test "a subagent's report after a live command group leaves the reply from the a
         .stored_output_bytes = 9,
     };
     const report_id = try h.shell.writeCompletedToolStatusReturningEntryId(alloc, &h.metrics, .completed, "reviewer completed · Reviewed.", true);
-    try h.shell.attachSubagentReportDetail(alloc, report_id, report_call, report_result, false);
+    try h.shell.attachSubagentReportDetail(alloc, report_id, report_call, report_result, .subagent);
     _ = try paintCompactGroup(&h, 1);
     try expectGridContains(&h, "● Running printf one");
     try expectGridNotContains(&h, "✓");

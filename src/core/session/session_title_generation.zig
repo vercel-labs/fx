@@ -231,6 +231,7 @@ fn userPiece(user: types.UserTurn) ?Piece {
         .user => "User",
         .parent => "Parent agent",
         .child => "Subagent",
+        .peer => "Another session",
     };
     const piece = textPiece(label, user.text) orelse return null;
     if (isSlashCommandOnly(piece.text)) return null;
