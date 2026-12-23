@@ -10809,15 +10809,15 @@ describe("acp: model-independent", () => {
             .map((message) => acpContentText(message.content))
             .join("\n");
           expect(prompt.length).toBeLessThan(64 * 1024);
-          // The instructions keep the one omission their own gather made (the
-          // workspace is not below home); the resources' 32 retained records and
-          // the summary of the other 96 ride in the turn's note.
-          expect(prompt.match(/<project-rules-omitted from=/g)).toHaveLength(33);
+          // Non-ancestor workspace topology stays trace-only; only the resources'
+          // 32 retained records and the summary of the other 96 ride in the turn's note.
+          expect(prompt.match(/<project-rules-omitted from=/g)).toHaveLength(32);
           expect(prompt).toContain("https://example.test/resource/0");
           expect(prompt).not.toContain("https://example.test/resource/127");
           expect(prompt).toContain('<project-rules-omitted-summary omitted_count="96"');
           expect(prompt).toContain('reasons="unsafe target:96"');
           expect(acpInstructions(gateway.requests[0]!.body)).not.toContain("https://example.test/resource/0");
+          expect(acpInstructions(gateway.requests[0]!.body)).not.toContain("project-rules-omitted");
           expect(prompt).toMatch(/records_sha256="[0-9a-f]{24}"/);
 
           const notices = result.messages

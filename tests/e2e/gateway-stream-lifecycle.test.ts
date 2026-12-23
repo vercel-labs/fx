@@ -10744,7 +10744,9 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
             case 2: {
               const page = toolResultOutput(body, "retrieval-page");
               expect(page).toContain(token);
-              expect(page).toContain("tool result truncated");
+              expect(page).toContain("stopped at 65536-byte limit after 1 matches");
+              expect(page).toContain("</command_output_query>");
+              expect(page.length).toBeLessThanOrEqual(65536);
               expect(page).not.toContain(tail);
               return fakeGatewaySse([
                 { type: "reasoning-start", id: "retained_reasoning" },
@@ -10810,15 +10812,29 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           const latest = await runFx(["session", "last", "--json"], { cwd: root.workspace, env });
           expect(latest.code).toBe(0);
           const sessionId = JSON.parse(latest.stdout).id;
-          // The clipped page keeps its whole copy as one of the session's blobs,
-          // beside the command's own output, and the session names it.
+          // The capped query page fits within 64 KiB as one of the session's
+          // blobs beside the command's own output, with no secondary overflow spill.
           const blobs = join(sessionDir(root.home, sessionId), "blobs");
-          const pages = readdirSync(blobs)
+          const savedBlobs = readdirSync(blobs)
             .filter((hash) => !sourceHandle.includes(hash))
-            .map((hash) => ({ hash, body: readFileSync(join(blobs, hash), "utf8") }))
-            .filter((page) => Buffer.byteLength(page.body) > 65536 && page.body.includes(token) && page.body.includes(tail));
+            .map((hash) => ({ hash, body: readFileSync(join(blobs, hash), "utf8") }));
+          const pages = savedBlobs.filter(
+            (page) =>
+              page.body.startsWith("<command_output_query ") &&
+              Buffer.byteLength(page.body) <= 65536 &&
+              page.body.includes(token) &&
+              page.body.includes("stopped at 65536-byte limit after 1 matches") &&
+              page.body.includes("</command_output_query>") &&
+              !page.body.includes(tail),
+          );
           expect(pages).toHaveLength(1);
-          expect(savedText(root.home, sessionId)).toContain(pages[0]!.hash);
+          const overflowPages = savedBlobs.filter(
+            (page) => Buffer.byteLength(page.body) > 65536 && page.body.includes(token) && page.body.includes(tail),
+          );
+          expect(overflowPages).toHaveLength(0);
+          const saved = savedText(root.home, sessionId);
+          expect(saved).toContain(pages[0]!.hash);
+          expect(saved).not.toContain("result-read_tool_result");
           // The compacted command is saved as T1 with the handle of its whole output.
           expect(readFileSync(compactionRecordPath(root.home, sessionId, "compacted-T1.txt")!, "utf8")).toContain(sourceHandle);
           const resumed = await runFx(["ask", "--json", "--resume", sessionId, "Recover the clipped tail from the saved retrieval without rerunning the command."], { cwd: root.workspace, env, timeoutMs: 30000 });
