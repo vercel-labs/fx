@@ -11239,8 +11239,8 @@ test.skipIf(!tmuxAvailable())(
         await session.waitForPane((pane) => pane.includes("DELIVER_TUI_SENT_TWO") || pane.includes("DELIVER_TUI_MAIN_DONE"), 45_000);
         // The reason first: the effort change was delivered.
         expect(results.deliver_tui_m2, results.deliver_tui_m2).toContain('"ok":true');
-        expect(results.deliver_tui_m3, results.deliver_tui_m3).toContain('"ok":true');
         await session.waitForPane((pane) => pane.includes("DELIVER_TUI_MAIN_DONE"), 45_000);
+        expect(results.deliver_tui_m3, results.deliver_tui_m3).toContain('"ok":true');
         const second = deliverTuiChildSettings(context.requests, "DELIVER_TUI_TASK_TWO");
         expect(second.length, "the effort message reached the subagent once").toBe(1);
         expect(second[0]!.model, "the effort message kept the model").toBe(MODEL_A);
