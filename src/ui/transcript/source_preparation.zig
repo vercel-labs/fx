@@ -87,7 +87,7 @@ pub fn trailingAssistantTurnIndexInterruptible(
         try build_checkpoint.tick(checkpoint);
         index -= 1;
         switch (entries[index]) {
-            .assistant_turn => |turn| return if (turn.inline_hidden) null else index,
+            .assistant_turn => |turn| return if (turn.inline_hidden or turn.sealed) null else index,
             .raw_bytes => |raw| if (raw.class == .command_output) continue else return null,
             .semantic_notice => |notice| if (notice.visibility == .full_only) continue else return null,
             else => return null,
@@ -2296,7 +2296,7 @@ fn entryIndex(entries: []const transcript_blocks.TranscriptEntry, entry_id: ?u32
 
 pub fn liveToolRows(self: anytype) ?u16 {
     if (comptime !@hasField(@TypeOf(self.*), "tail_preview_max_rows")) return null;
-    const last = self.notebook.tool_details.getLastOrNull() orelse return null;
+    const last = self.notebook.tool_details.last() orelse return null;
     const group = last.presentation_group_id orelse return null;
     if (last.origin != .live or group.turn_id <= self.finalizedToolTurnWatermark()) return null;
     const capacity = self.tail_preview_max_rows orelse return null;
@@ -2609,11 +2609,22 @@ fn buildLineIndex(
             if (scan_from < bytes.len) try starts.append(alloc, scan_from);
         }
     }
-    if (starts.items.len == 0) try starts.append(alloc, 0);
+    if (starts.items.len == 0) {
+        if (bytes.len >= 512) {
+            try starts.ensureTotalCapacity(alloc, bytes.len / 48 + 16);
+        }
+        try starts.append(alloc, 0);
+    }
     var index = scan_from;
-    while (index < bytes.len) : (index += 1) {
-        try build_checkpoint.tick(checkpoint);
-        if (bytes[index] == '\n' and index + 1 < bytes.len) try starts.append(alloc, index + 1);
+    while (index < bytes.len) {
+        if (std.mem.findScalarPos(u8, bytes, index, '\n')) |nl| {
+            try build_checkpoint.consume(checkpoint, nl - index + 1);
+            if (nl + 1 < bytes.len) try starts.append(alloc, nl + 1);
+            index = nl + 1;
+        } else {
+            try build_checkpoint.consume(checkpoint, bytes.len - index);
+            break;
+        }
     }
     try visual_rows.ensureTotalCapacity(alloc, starts.items.len);
     if (cached) |lines| {

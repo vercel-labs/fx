@@ -4,6 +4,7 @@ import { writeFile } from "node:fs/promises";
 import { EventEmitter } from "node:events";
 import { afterEach, describe, expect, test } from "bun:test";
 import { processAlive, processGroupAlive } from "./process-alive";
+import { parseToolResultJson } from "./tool-result-json";
 import { createConfiguredProviderFixture, completion as configuredCompletion, neverAnswers, toolCompletion as configuredToolCompletion } from "./fixtures/chat-completions";
 import { execFileSync, spawn as nodeSpawn, type ChildProcess } from "node:child_process";
 import {
@@ -24,7 +25,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join } from "node:path";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { FX_BIN, fxChildEnv, HAS_API_KEY, makeSkillFixtureRoot, pinnedClientVersions, REPO_ROOT, runFx, runTeardownSync } from "../evals/eval-helpers";
 import { waitForPath } from "./fixtures/shared-helpers";
@@ -34,21 +35,17 @@ import {
   findUnavailableCapabilityReferences,
   parseGatewayRequest,
   serializedToolNames,
-  toolShapesWithoutDescriptions,
 } from "./conditional-guidance-oracle";
 import { LineQueue } from "./line-queue";
 import { RAW_ANSWER, RAW_KEYS, RAW_STATE, expectRawRetry, rawLinesAt, rawRequests } from "./mcp-raw-rounds";
-import { expectPermissionModeContext } from "./permission-mode-context";
-import { jpegPixelSize, paddedPng, pngPixelSize, solidPng } from "./fixtures/image-encoding";
+import { jpegPixelSize, paddedPng, solidPng } from "./fixtures/image-encoding";
 import { childLines, childWork, copyV1Fixture, endedLogLines, logLines, logLinesWithCopies, parseCompleteJsonlLines, rebuildLog, savedSessionIds, savedText, sessionDir } from "./saved-sessions";
 import { bearer, rotateFxLogin, startFakeIssuer, storedFxLoginToken, unauthorized, writeFxLogin } from "./fx-login-fakes";
 import { ignoresFileModes } from "./file-modes";
-import { processAlive } from "./process-alive";
 import { PROVIDER_KEY_ERROR_SHOWN, PROVIDER_KEY_MARK, providerKeyErrorResponse, providerKeyTooLargeResponse } from "./provider-key-error";
 import {
   expectedBuild,
   buildChannel,
-  canonicalSubagentIdForStore,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText as finalText,
   fakeGatewayRoutedFinalText,
@@ -72,6 +69,7 @@ import {
   tokenPassUsedUpRouting,
   turnSettled,
 } from "./tmux-helpers";
+import { FAMILIES, blockKeyOf, lastUserText, leadingSystem, startProviderGateway } from "./provider-compaction-gateway";
 import {
   MODERN_HTTP_TOOL_RESULT,
   MODERN_MCP_VERSION,
@@ -306,12 +304,6 @@ function acpSkillOpenKeys(body: string, name: string): string[] {
     .map((line) => /^- [^ ]+ \(open as ([^)]+)\)/.exec(line)?.[1] ?? name);
 }
 
-function acpTurnContextWorkspaceRoot(body: string): string {
-  const match = /^workspace_root: (.+)$/m.exec(acpPromptText(body));
-  if (!match) throw new Error("Missing workspace_root in the turn context");
-  return match[1]!;
-}
-
 /** Whether the request's latest user message is a subagent's report (`src/core/subagent/reports.zig`). */
 function acpLatestUserIsReport(raw: string): boolean {
   const latest = JSON.stringify(JSON.parse(raw).prompt?.filter((item: any) => item.role === "user").at(-1)?.content ?? "");
@@ -388,6 +380,31 @@ function expectAcpPromptExtends(previousBody: string, nextBody: string) {
 
 function acpPromptText(body: string): string {
   return acpGatewayRequest(body).prompt
+    .map((message) => acpContentText(message.content))
+    .join("\n");
+}
+
+/**
+ * The runtime context active for `body`: the latest `<fx-context-update>`
+ * block fx appended to a user message or tool result, or the initial system
+ * messages when none was appended (`src/builtins/system_prompt.md`).
+ */
+function acpLatestRuntimeContext(body: string): string {
+  const messages = acpGatewayRequest(body).prompt;
+  const pattern = /<fx-context-update>[\s\S]*?<\/fx-context-update>/g;
+  let latest: string | undefined;
+  for (const message of messages) {
+    const parts = Array.isArray(message.content) ? message.content : [message.content];
+    for (const part of parts) {
+      const text = part && typeof part === "object" && (part as Record<string, unknown>).type === "tool-result"
+        ? acpContentText((part as Record<string, unknown>).output)
+        : acpContentText(part);
+      for (const match of text.matchAll(pattern)) latest = match[0];
+    }
+  }
+  if (latest !== undefined) return latest;
+  return messages
+    .filter((message) => message.role === "system")
     .map((message) => acpContentText(message.content))
     .join("\n");
 }
@@ -7575,60 +7592,175 @@ describe("acp: model-independent", () => {
     );
   }
 
-  // A /compact runs outside a request, so a model whose provider writes
-  // compaction blocks gets fx's own summary, and fx says so first.
-  for (const notices of [true, false]) {
+  // A /compact on a model whose provider writes compaction blocks asks
+  // first, as the terminal's does: automatic compaction stays with the
+  // provider, and a typed /compact is fx's own summary, at once.
+  const localCompactionQuestion = "This compaction will happen locally, not server-side, and the model may lose some saved thinking. Continue?";
+  const nativeCompactSession = async (
+    family: (typeof FAMILIES)[keyof typeof FAMILIES],
+    notices: boolean,
+    prefix: string,
+    options: { turns?: number; hooks?: (root: ReturnType<typeof createIsolatedRoot>) => Record<string, unknown> } = {},
+  ) => {
+    const root = createIsolatedRoot(prefix);
+    if (options.hooks) await trustCompactHooks(root, options.hooks(root));
+    // Turn 1 reads a large file, so fx's own summary needs a request.
+    writeFileSync(join(root.workspace, "notes.txt"), "ACP_MANUAL_COMPACT_NATIVE_LINE\n".repeat(3_500));
+    const started = startProviderGateway({
+      models: [{ id: family.model, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }],
+      defaultModel: family.model,
+      step: (request) => {
+        const turn = Number(lastUserText(request.body).match(/TURN (\d+)/)?.[1] ?? 0);
+        if (turn === 1 && request.body.prompt.at(-1)?.role !== "tool") return { kind: "read", path: "notes.txt" };
+        return { kind: "final", text: `Turn ${turn} done.` };
+      },
+      compaction: () => ({ kind: "block" }),
+    });
+    client = await AcpClient.create({ cwd: root.workspace, env: { ...fakeGatewayEnv(root, started.gateway), FX_MODEL: family.model } });
+    await startNoticeSession(client, root.workspace, notices ? { session: { notices: {} } } : {});
+    for (let turn = 1; turn <= (options.turns ?? 6); turn += 1) {
+      expect((await noticeTurn(client, `TURN ${turn} Continue.`)).stopReason).toBe("end_turn");
+    }
+    const compactedLines = () => savedSessionIds(root.home).flatMap((id) => logLines(root.home, id)).filter((line) => line.kind === "compacted").length;
+    return { root, ...started, compactedLines };
+  };
+  const permissionAsks = (messages: any[]) => messages.filter((message) => message.method === "session/request_permission");
+
+  for (const { family, notices } of [
+    { family: FAMILIES.anthropic, notices: true },
+    { family: FAMILIES.openai, notices: false },
+  ]) {
     test(
-      `ACP /compact on GPT-6 ${notices ? "with" : "without"} client notices says the provider compacts only right before a request`,
+      `ACP /compact on ${family.model} ${notices ? "with" : "without"} client notices asks first: No does nothing, Yes writes fx's own summary at once`,
       async () => {
-        const model = "openai/gpt-6.1-sol";
-        const warning = "The provider compacts only right before a request, so fx is writing its own summary of every turn. This can take a few minutes.";
-        const root = createIsolatedRoot("fx-acp-manual-compact-own-summary-");
-        writeFileSync(join(root.workspace, "notes.txt"), "ACP_MANUAL_COMPACT_OWN_SUMMARY_LINE\n".repeat(3_500));
-        const gateway = startFakeGateway([
-          fakeGatewayToolCall("compact_own_summary_read", "read_file", { path: "notes.txt" }),
-          finalText("Read notes.txt."),
-          finalText("Second reply."),
-          finalText("Condensed notes from reading notes.txt."),
-          finalText("Condensed notes from reading notes.txt."),
-          finalText("ACP_AFTER_COMPACT_OWN_SUMMARY"),
-        ], {
-          models: [{ id: model, type: "language", tags: ["tool-use", "reasoning"], context_window: 128_000 }],
-        });
+        const { root, gateway, edits, observed, counts, compactedLines } = await nativeCompactSession(family, notices, "fx-acp-manual-compact-native-");
         try {
-          client = await AcpClient.create({ cwd: root.workspace, env: { ...fakeGatewayEnv(root, gateway), FX_MODEL: model } });
-          await startNoticeSession(client, root.workspace, notices ? { session: { notices: {} } } : {});
-          expect((await noticeTurn(client, "Read notes.txt.")).stopReason).toBe("end_turn");
-          expect((await noticeTurn(client, "Short follow-up.")).stopReason).toBe("end_turn");
-          const before = gateway.requests.length;
+          const before = observed.length;
+          client!.setPermissionOption("reject_once");
+          const declined = await runPrompt(client!, "/compact", TIMEOUT);
+          expect(declined.promptResult.result?.stopReason).toBe("end_turn");
+          const asked = permissionAsks(declined.messages);
+          expect(asked).toHaveLength(1);
+          expect(asked[0].params.toolCall.title).toBe(localCompactionQuestion);
+          expect(asked[0].params.options.map((option: any) => [option.optionId, option.name])).toEqual([["allow_once", "Yes"], ["reject_once", "No"]]);
+          const no = noticeUpdates(declined.messages);
+          expect([...no.notices.map((notice) => notice.title), ...no.messages.map((message) => message.text.trim())]).toEqual(["Compaction cancelled."]);
+          if (notices) expect(no.notices).toEqual([{ severity: "info", title: "Compaction cancelled." }]);
+          expect({ requests: observed.length - before, compacted: compactedLines() }).toEqual({ requests: 0, compacted: 0 });
 
-          const compact = await noticeTurn(client, "/compact");
-          expect(compact.stopReason).toBe("end_turn");
-          const shown = [...compact.notices.map((notice) => notice.title), ...compact.messages.map((message) => message.text)];
-          // Without client notices the warning joins the turn's text after a blank line.
-          expect(shown.filter((text) => text.trim() === warning)).toHaveLength(1);
-          if (notices) expect(compact.notices.filter((notice) => notice.title === warning).map((notice) => notice.severity)).toEqual(["warning"]);
-          else expect(compact.notices).toEqual([]);
-          const summaries = gateway.requests.slice(before);
-          expect(summaries.length).toBeGreaterThanOrEqual(1);
-          for (const request of summaries) expect(request.body).not.toContain("compacts only right before a request");
+          client!.setPermissionOption("allow_once");
+          const accepted = await runPrompt(client!, "/compact", TIMEOUT);
+          expect(accepted.promptResult.result?.stopReason).toBe("end_turn");
+          expect(permissionAsks(accepted.messages)).toHaveLength(1);
+          const yes = noticeUpdates(accepted.messages);
+          // The question said it all: no note about saved thinking, no warning.
+          expect([...yes.notices.map((notice) => notice.title), ...yes.messages.map((message) => message.text.trim())].filter(Boolean)).toEqual([]);
+          expect({ provider: counts.provider, compacted: compactedLines() }).toEqual({ provider: 0, compacted: 1 });
+          expect(counts.fx).toBeGreaterThanOrEqual(1);
 
-          const afterCompact = gateway.requests.length;
-          const next = await noticeTurn(client, "Continue after compact.");
+          const afterCompact = observed.length;
+          const next = await noticeTurn(client!, "TURN 7 Continue.");
           expect(next.stopReason).toBe("end_turn");
-          expect(gateway.requests).toHaveLength(afterCompact + 1);
-          expect(gateway.requests[afterCompact]!.body).not.toContain("compacts only right before a request");
-          expect(next.messages.map((message) => message.text).join("")).toContain("ACP_AFTER_COMPACT_OWN_SUMMARY");
-          expect(client.stderr).toBe("");
+          expect(counts.provider).toBe(0);
+          const seventh = observed.slice(afterCompact).find((request) => request.kind === "agent" && lastUserText(request.body).includes("TURN 7"))!;
+          const conversation = seventh.body.prompt.slice(leadingSystem(seventh.body.prompt));
+          expect(JSON.stringify(conversation[0])).toContain("<compacted_conversation>");
+          expect(conversation.some((message) => blockKeyOf(message) !== null)).toBe(false);
+          for (const request of observed) expect(JSON.stringify(request.body)).not.toContain("will happen locally");
+          expect(edits).toEqual([]);
+          expect(client!.stderr).toBe("");
         } finally {
           await client?.close();
           gateway.stop();
           rmSync(root.root, { recursive: true, force: true });
         }
       },
-      TIMEOUT,
+      LIVE_TIMEOUT,
     );
   }
+
+  test(
+    "ACP /compact on a native model with too few turns to compact says so and asks nothing",
+    async () => {
+      // /compact keeps the newest turn, so a session of one has nothing to compact.
+      const { root, gateway, observed, counts, compactedLines } = await nativeCompactSession(FAMILIES.anthropic, true, "fx-acp-manual-compact-native-short-", { turns: 1 });
+      try {
+        const before = observed.length;
+        const compact = await runPrompt(client!, "/compact", TIMEOUT);
+        expect(permissionAsks(compact.messages)).toHaveLength(0);
+        expect(compact.promptResult.error).toEqual(expect.objectContaining({ code: -32600, message: "No context to compact." }));
+        expect({ requests: observed.length - before, provider: counts.provider, fx: counts.fx, compacted: compactedLines() }).toEqual({ requests: 0, provider: 0, fx: 0, compacted: 0 });
+        expect(client!.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    "[dev-experiment:hooks] ACP /compact on a native model runs PreCompact only after Yes, and both hooks get the manual trigger",
+    async () => {
+      const payload = (root: { root: string }, name: string) => join(root.root, `${name}.json`);
+      const { root, gateway, compactedLines } = await nativeCompactSession(FAMILIES.anthropic, true, "fx-acp-manual-compact-native-hooks-", {
+        hooks: (root) => ({
+          PreCompact: [{ hooks: [{ type: "command", command: `cat > '${payload(root, "pre-compact")}'` }] }],
+          PostCompact: [{ hooks: [{ type: "command", command: `cat > '${payload(root, "post-compact")}'` }] }],
+        }),
+      });
+      try {
+        // No: the question comes first, so no hook runs.
+        client!.setPermissionOption("reject_once");
+        expect((await runPrompt(client!, "/compact", TIMEOUT)).promptResult.result?.stopReason).toBe("end_turn");
+        expect([existsSync(payload(root, "pre-compact")), existsSync(payload(root, "post-compact"))]).toEqual([false, false]);
+
+        client!.setPermissionOption("allow_once");
+        expect((await runPrompt(client!, "/compact", TIMEOUT)).promptResult.result?.stopReason).toBe("end_turn");
+        expect(compactedLines()).toBe(1);
+        for (const [name, event] of [["pre-compact", "PreCompact"], ["post-compact", "PostCompact"]] as const) {
+          const hook = JSON.parse(readFileSync(payload(root, name), "utf8"));
+          expect({ event: hook.hook_event_name, surface: hook.fx_surface, trigger: hook.trigger }).toEqual({ event, surface: "acp", trigger: "manual" });
+        }
+        expect(client!.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    "ACP /compact on a native model ends cancelled when the client stops it while fx asks, and compacts nothing",
+    async () => {
+      const { root, gateway, observed, counts, compactedLines } = await nativeCompactSession(FAMILIES.anthropic, true, "fx-acp-manual-compact-native-cancel-");
+      try {
+        const before = observed.length;
+        client!.setHoldPermissionRequests(true);
+        const promptId = 7_001;
+        client!.send({ jsonrpc: "2.0", id: promptId, method: "session/prompt", params: { prompt: [{ type: "text", text: "/compact" }] } });
+        let answer: any = null;
+        while (!answer) {
+          const line = await client!.readLine(TIMEOUT) as any;
+          if (line.method === "session/request_permission") client!.send({ jsonrpc: "2.0", method: "session/cancel", params: {} });
+          if (line.id === promptId) answer = line;
+        }
+        expect(answer.result?.stopReason).toBe("cancelled");
+        expect({ requests: observed.length - before, provider: counts.provider, fx: counts.fx, compacted: compactedLines() }).toEqual({ requests: 0, provider: 0, fx: 0, compacted: 0 });
+        client!.setHoldPermissionRequests(false);
+        expect((await noticeTurn(client!, "TURN 7 Continue.")).stopReason).toBe("end_turn");
+        expect(client!.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
 
   test(
     "ACP /compact that names calls to rerun is an ordinary prompt, not a compaction",
@@ -10668,15 +10800,15 @@ describe("acp: model-independent", () => {
             .map((message) => acpContentText(message.content))
             .join("\n");
           expect(prompt.length).toBeLessThan(64 * 1024);
-          // The instructions keep the one omission their own gather made (the
-          // workspace is not below home); the resources' 32 retained records and
-          // the summary of the other 96 ride in the turn's note.
-          expect(prompt.match(/<project-rules-omitted from=/g)).toHaveLength(33);
+          // Non-ancestor workspace topology stays trace-only; only the resources'
+          // 32 retained records and the summary of the other 96 ride in the turn's note.
+          expect(prompt.match(/<project-rules-omitted from=/g)).toHaveLength(32);
           expect(prompt).toContain("https://example.test/resource/0");
           expect(prompt).not.toContain("https://example.test/resource/127");
           expect(prompt).toContain('<project-rules-omitted-summary omitted_count="96"');
           expect(prompt).toContain('reasons="unsafe target:96"');
           expect(acpInstructions(gateway.requests[0]!.body)).not.toContain("https://example.test/resource/0");
+          expect(acpInstructions(gateway.requests[0]!.body)).not.toContain("project-rules-omitted");
           expect(prompt).toMatch(/records_sha256="[0-9a-f]{24}"/);
 
           const notices = result.messages
@@ -14098,7 +14230,7 @@ describe("acp: model-independent", () => {
           if (message.role !== "tool" || !Array.isArray(message.content)) continue;
           for (const part of message.content) {
             if (part.toolCallId !== callId) continue;
-            const page = JSON.parse(part.output.value) as { mcp_tools: Array<{ name: string; description: string }> };
+            const page = parseToolResultJson<{ mcp_tools: Array<{ name: string; description: string }> }>(part.output);
             return Object.fromEntries(page.mcp_tools.map((row) => [/^The (.+) tool of the listed-tools fixture$/.exec(row.description)![1]!, row.name]));
           }
         }
@@ -25947,8 +26079,8 @@ describe("acp: model-independent", () => {
         const second = await runPrompt(client, "Ask the waiter again.", TIMEOUT);
         expect(second.promptResult.result.stopReason).toBe("end_turn");
         const bodies = gateway.requests.slice(base).map((request) => request.body);
-        // The turn's list of subagents still names the waiter, idle.
-        expect(acpPromptText(bodies[0]!)).toContain("- waiter: idle");
+        // The turn's active runtime context still names the waiter, idle.
+        expect(acpLatestRuntimeContext(bodies[0]!)).toContain("- waiter: idle");
         // The waiter answers its second message with its first exchange in its conversation.
         const childBody = bodies.find((body) => !body.includes('"name":"subagent"') && body.includes("RELOAD_SECOND_TASK"));
         expect(childBody).toBeDefined();
@@ -26961,7 +27093,7 @@ describe("acp: model-independent", () => {
         const reason = "the session's MCP servers changed after it began. Work that starts later sees the current servers.";
         expect(reloadMcpResult(gateway, "child_open_tool")).toBe(staleMcpRefusal(MCP_TOOL_NAME));
         expect(reloadMcpResult(gateway, "child_open_server")).toBe(`MCP server fixture is not available to this work: ${reason}`);
-        const search = JSON.parse(reloadMcpResult(gateway, "child_search"));
+        const search = parseToolResultJson(reloadMcpResult(gateway, "child_search"));
         expect(search.mcp_state).toBe("servers_changed");
         expect(search.mcp_error).toBe(`MCP search is not available to this work: ${reason}`);
         expect(reloadMcpResult(gateway, "child_run_bash")).toBe("No tool named bash is in the toolbox. Use toolbox search to find it.");
@@ -28263,9 +28395,13 @@ describe("acp: model-independent", () => {
           env: fakeGatewayEnv(root, gateway),
         });
         await startAutoSession(client);
+        client.setHoldPermissionRequests(true);
         sendPrompt(client, 296, "Request permission and wait.");
-        await waitForCondition("the permission fixture request", () => gateway.requests.length === 1);
-        await Bun.sleep(50);
+        await waitForCondition(
+          "the pending permission request",
+          () => client!.rawLines.some((line) => JSON.parse(line).method === "session/request_permission"),
+          TIMEOUT,
+        );
         client.endStdin();
         expect(await client.waitForExit()).toBe(0);
         expect(existsSync(target)).toBe(false);
@@ -29606,29 +29742,6 @@ function processAlive(pid: number): boolean {
   } catch {
     return false;
   }
-}
-
-function acpSkillLocations(body: string, name: string): string[] {
-  return acpTaggedBlock(body, "available_skills").split("\n")
-    .filter((line) => line.startsWith(`- ${name}: `))
-    .map((line) => {
-      const start = line.lastIndexOf(" (location: ");
-      if (start < 0 || !line.endsWith(")")) throw new Error("Malformed skill location");
-      return line.slice(start + " (location: ".length, -1);
-    });
-}
-
-function acpSkillPath(body: string, location: string): string {
-  const match = /^skill:[0-9a-f]{16}:(\d+)\/(.+)$/.exec(location);
-  if (!match) throw new Error(`Invalid scoped skill location: ${location}`);
-  const prefix = `Root ${match[1]}: `;
-  const root = acpTaggedBlock(body, "available_skills").split("\n")
-    .find((line) => line.startsWith(prefix));
-  if (!root) throw new Error(`Missing root for ${location}`);
-  // A root inside the workspace is shown relative to the turn context's workspace_root.
-  const shown = root.slice(prefix.length);
-  const base = isAbsolute(shown) ? shown : join(acpTurnContextWorkspaceRoot(body), shown);
-  return join(base, decodeURIComponent(match[2]!));
 }
 
 /// Named pipes that hold a shell command between writes. A step waits on
