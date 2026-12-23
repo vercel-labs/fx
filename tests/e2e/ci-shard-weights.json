@@ -44,6 +44,7 @@
   { "file": "preloaded-libraries.test.ts", "weight": 1 },
   { "file": "tui-agent.test.ts", "weight": 1 },
   { "file": "tui-auth-source-selection.test.ts", "weight": 780, "parts": 2 },
+  { "file": "tui-cache-warming-stop.test.ts", "weight": 135 },
   { "file": "tui-command-permissions.test.ts", "weight": 130 },
   { "file": "tui-compaction-activity.test.ts", "weight": 84 },
   { "file": "tui-composer-edit-contracts.test.ts", "weight": 105 },

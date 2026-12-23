@@ -56,6 +56,7 @@
     "verify-theme-cli": 4,
     "verify-toolbox": 4,
     "verify-tui-auth-source-selection": 821,
+    "verify-tui-cache-warming-stop": 135,
     "verify-tui-compaction-activity": 103,
     "verify-tui-composer-edit-contracts": 113,
     "verify-tui-control-dir": 82,
