@@ -568,6 +568,7 @@ pub fn run(
             .root_user_evidence_complete = message.root_user_evidence_complete,
             .session_child_capability = turn.childCapability() catch null,
             .subagent_id = trace_context.subagent_id,
+            .subagent_name = turn.child_name orelse "",
             .trace_chat = config.tool_context.trace_chat,
             .context_limits = config.tool_context.context_limits,
         },

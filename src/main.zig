@@ -51,6 +51,7 @@ pub const std_options: std.Options = .{
 };
 
 const app_lifecycle = @import("core/app/app_lifecycle.zig");
+const network_watch = @import("core/network_watch/network_watch.zig");
 const provider_runtime = @import("core/app/provider_runtime.zig");
 const auth_runtime = @import("core/auth/auth_runtime.zig");
 const command_auth = if (build_options.libfx) struct {} else @import("core/auth/command_auth.zig");
@@ -947,7 +948,7 @@ const App = struct {
     rex_session_rename_enabled: bool = true,
     /// Resolved `cache_warming` preference: ping a waiting Claude
     /// conversation's prompt cache so it stays alive.
-    cache_warming: bool = true,
+    cache_warming: std.atomic.Value(bool) = .init(true),
 
     metrics: Metrics = .{},
     pub fn screenAgent(self: anytype) @TypeOf(&self.main_agent) {
@@ -1572,6 +1573,7 @@ const App = struct {
         // screen, so quitting from a subagent's screen stops main.
         const main_agent = &self.main_agent;
         var shutdown_trace = app_lifecycle.ShutdownStageTrace.init();
+        if (SessionAppRuntime.activeSessionId(main_agent)) |id| shutdown_trace.setSessionId(id);
         // First, so a /trace job whose git ends during the stages below writes no file; `trace_job_wait` waits for it
         // within the exit's deadline.
         self.trace_job.cancel();
@@ -1759,6 +1761,7 @@ const App = struct {
         // and the tool images the terminal drew go (`closer.setRemoveFiles`).
         shutdown_trace.begin("save_and_stop");
         _ = closer.finishExit();
+        network_watch.shutdown();
         if (was_interactive) app_lifecycle.writeLastShutdownReport(self.alloc, &shutdown_trace);
         return .{ .handoff = resume_handoff, .failure = shutdown_failure, .dropped_prompts = dropped_prompts };
     }
@@ -1776,6 +1779,7 @@ const App = struct {
         // screen, so quitting from a subagent's screen stops main.
         const main_agent = &self.main_agent;
         var shutdown_trace = app_lifecycle.ShutdownStageTrace.init();
+        if (SessionAppRuntime.activeSessionId(main_agent)) |id| shutdown_trace.setSessionId(id);
         // First, so a /trace job whose git ends during the stages below writes no file; `trace_job_join` awaits it.
         self.trace_job.cancel();
         // First too, so an MCP reload changes no host from here on; the MCP stop awaits it.
@@ -1942,6 +1946,7 @@ const App = struct {
         WorkspaceAppRuntime.deinit(self);
         self.workspace_identity.deinit(self.alloc);
         if (self.workspace_root.len > 0) self.alloc.free(self.workspace_root);
+        network_watch.shutdown();
         if (was_interactive) app_lifecycle.writeLastShutdownReport(self.alloc, &shutdown_trace);
     }
 
@@ -3078,6 +3083,7 @@ const App = struct {
             },
             .user_prompt_already_presented = user_prompt_already_presented,
             .stale_shell_handles = agent.session.takeStaleShellHandles(),
+            .warming_epoch = agent.session.warmingEpoch(),
         };
     }
 

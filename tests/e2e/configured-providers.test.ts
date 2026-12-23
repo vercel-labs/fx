@@ -2486,7 +2486,7 @@ describe("custom connection behind a private CA", () => {
       const json = JSON.parse(result.stdout);
       expect(json.output).toBe("Recovered after TLS truncation.");
       expect(json.recovery).toEqual({ state: "recovered", attempt: 2, cause: "dropped" });
-      expect(result.stderr).toMatch(/^\[notice\] Secure connection ended early · retrying in 1s \(try 2\)$/m);
+      expect(result.stderr).toMatch(/^\[notice\] Secure connection ended early · in 1s \(try 2\)$/m);
       expect(trace).toContain("err=ReadFailed socket_err=TlsConnectionTruncated");
     } finally {
       for (const socket of tlsSockets) socket.destroy();

@@ -1502,10 +1502,13 @@ fn collectShellIdsWithKey(alloc: Allocator, text: []const u8, key: []const u8, o
 
 pub const SessionRuntime = struct {
     agent: kernel_agent.Agent = .{},
-    /// Keeps this conversation's Claude prompt cache warm while it waits;
-    /// created by its first use. Every history rewrite disarms it, since
-    /// the next request no longer starts with the armed one.
+    /// The conversation's cache warmer, created on first use. Every history
+    /// rewrite disarms it, since the next request no longer starts with the
+    /// armed one. Guarded by `cache_warmer_lock` (lock order:
+    /// `cache_warmer_lock -> Warmer.mutex`; always released before `destroy`
+    /// or `leave`).
     cache_warmer_lock: std.Io.Mutex = .init,
+    warming_epoch: std.atomic.Value(u64) = .init(0),
     cache_warmer: ?*cache_warmer.Warmer = null,
     context_notice_hashes: std.AutoHashMapUnmanaged(u64, void) = .empty,
     context_notice_lock: std.Io.Mutex = .init,
@@ -1576,7 +1579,7 @@ pub const SessionRuntime = struct {
         self.cache_warmer_lock.lockUncancelable(io);
         defer self.cache_warmer_lock.unlock(io);
         if (self.cache_warmer == null) {
-            self.cache_warmer = cache_warmer.Warmer.create() catch |err| {
+            self.cache_warmer = cache_warmer.Warmer.createWithEpoch(self.warming_epoch.load(.monotonic)) catch |err| {
                 debug_trace.logf("cache_warming", "event=unavailable err={s}", .{@errorName(err)});
                 return null;
             };
@@ -1584,8 +1587,29 @@ pub const SessionRuntime = struct {
         return self.cache_warmer;
     }
 
+    /// Current cache-warming epoch for this session. Stamped once when a turn
+    /// is queued so completions from before an invalidation cannot arm.
+    pub fn warmingEpoch(self: *const SessionRuntime) u64 {
+        if (comptime host_target.is_wasm) return 0;
+        return self.warming_epoch.load(.acquire);
+    }
+
+    /// Advances `warming_epoch` and disarms (or cancels when `cancel_in_flight`
+    /// is true) the session's warmer in place without freeing it while a worker
+    /// may still hold a borrowed pointer (`RULES.md` R1.8, R2.1).
+    pub fn invalidateCacheWarming(self: *SessionRuntime, why: []const u8, cancel_in_flight: bool) void {
+        if (comptime host_target.is_wasm) return;
+        const io = io_mod.getIo();
+        self.cache_warmer_lock.lockUncancelable(io);
+        defer self.cache_warmer_lock.unlock(io);
+        const next_epoch = self.warming_epoch.load(.monotonic) +% 1;
+        self.warming_epoch.store(next_epoch, .release);
+        if (self.cache_warmer) |warmer| warmer.invalidate(why, cancel_in_flight);
+    }
+
     /// Stops the warmer and its pings. The warmer is created again if the
-    /// conversation is used after this.
+    /// conversation is used after this. Call only after the agent's worker
+    /// has been joined (or on an idle ACP session).
     pub fn closeCacheWarmer(self: *SessionRuntime) void {
         if (comptime host_target.is_wasm) return;
         const io = io_mod.getIo();
@@ -1593,7 +1617,7 @@ pub const SessionRuntime = struct {
         const warmer = self.cache_warmer;
         self.cache_warmer = null;
         self.cache_warmer_lock.unlock(io);
-        if (warmer) |w| w.destroy();
+        if (warmer) |owned| owned.destroy();
     }
 
     /// `closeCacheWarmer` for an agent's close on the input loop: warming
@@ -1606,7 +1630,7 @@ pub const SessionRuntime = struct {
         const warmer = self.cache_warmer;
         self.cache_warmer = null;
         self.cache_warmer_lock.unlock(io);
-        if (warmer) |w| w.leave();
+        if (warmer) |owned| owned.leave();
     }
 
     pub fn disarmCacheWarming(self: *SessionRuntime, why: []const u8) void {
@@ -5946,4 +5970,97 @@ test "SessionRuntime cache warmer lifecycle guards creation, disarm, close, and 
     try std.testing.expect(runtime.cache_warmer == null);
     try std.testing.expect(runtime.cacheWarmer() != null);
     _ = second;
+}
+
+test "cache warming stop: SessionRuntime preserves epoch across lazy creation and compaction disarm" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var rt = SessionRuntime.init(4);
+    defer rt.deinit(alloc);
+
+    // Invalidations before first cacheWarmer() are retained via createWithEpoch.
+    try std.testing.expectEqual(@as(u64, 0), rt.warmingEpoch());
+    rt.invalidateCacheWarming("logout", true);
+    rt.invalidateCacheWarming("model", false);
+    try std.testing.expectEqual(@as(u64, 2), rt.warmingEpoch());
+    try std.testing.expect(rt.cache_warmer == null);
+
+    const warmer = rt.cacheWarmer().?;
+    try std.testing.expectEqual(@as(u64, 2), warmer.state.epoch);
+
+    const IdleProvider = struct {
+        fn stream(_: ?*anyopaque, _: Allocator, _: @import("../agent/stream_provider.zig").ModelRequest) anyerror!@import("../agent/stream_provider.zig").Result {
+            return error.TestUnexpectedResult;
+        }
+    };
+    const body =
+        \\{"prompt":[],"maxOutputTokens":64}
+    ;
+    // Stale epoch 0 is ignored; current epoch 2 arms.
+    warmer.arm(.{
+        .provider = .{ .context = null, .stream_fn = IdleProvider.stream },
+        .model = "anthropic/claude-opus-5.5",
+        .session_id = "s",
+        .agent_trace = .{ .kind = .main },
+        .body = body,
+        .api_key = "k",
+        .credential_source = .ai_gateway_api_key,
+        .account_id = null,
+        .gateway_team = null,
+        .started_ms = io_mod.milliTimestamp(),
+        .epoch = 0,
+    });
+    try std.testing.expect(!warmer.state.armed);
+    warmer.arm(.{
+        .provider = .{ .context = null, .stream_fn = IdleProvider.stream },
+        .model = "anthropic/claude-opus-5.5",
+        .session_id = "s",
+        .agent_trace = .{ .kind = .main },
+        .body = body,
+        .api_key = "k",
+        .credential_source = .ai_gateway_api_key,
+        .account_id = null,
+        .gateway_team = null,
+        .started_ms = io_mod.milliTimestamp(),
+        .epoch = 2,
+    });
+    try std.testing.expect(warmer.state.armed);
+
+    // History rewrite disarm preserves epoch 2 so a subsequent step can re-arm.
+    rt.disarmCacheWarming("history_compacted");
+    try std.testing.expect(!warmer.state.armed);
+    try std.testing.expectEqual(@as(u64, 2), rt.warmingEpoch());
+    try std.testing.expectEqual(@as(u64, 2), warmer.state.epoch);
+
+    // leaveCacheWarmer clears pointer and unlocks before leaving the warmer.
+    rt.leaveCacheWarmer();
+    try std.testing.expect(rt.cache_warmer == null);
+    cache_warmer.awaitLeft();
+}
+
+test "cache warming stop: SessionRuntime concurrent cacheWarmer and invalidate keep epoch consistent" {
+    if (comptime host_target.is_wasm or @import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    for (0..32) |_| {
+        var rt = SessionRuntime.init(4);
+        defer rt.deinit(alloc);
+        const Worker = struct {
+            fn open(session: *SessionRuntime) void {
+                _ = session.cacheWarmer();
+            }
+            fn inv(session: *SessionRuntime) void {
+                for (0..8) |_| session.invalidateCacheWarming("logout", true);
+            }
+        };
+        var f1 = try std.Io.concurrent(io, Worker.open, .{&rt});
+        var f2 = try std.Io.concurrent(io, Worker.inv, .{&rt});
+        f1.await(io);
+        f2.await(io);
+        const warmer = rt.cacheWarmer().?;
+        try std.testing.expectEqual(@as(u64, 8), rt.warmingEpoch());
+        try std.testing.expectEqual(@as(u64, 8), warmer.state.epoch);
+        rt.closeCacheWarmer();
+        try std.testing.expect(rt.cache_warmer == null);
+    }
 }

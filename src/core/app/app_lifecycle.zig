@@ -16,6 +16,7 @@ const profile_paths = @import("../shared/profile_paths.zig");
 const shared_theme = @import("../shared/theme.zig");
 const signal_disposition = @import("../shared/signal_disposition.zig");
 const job_stop = @import("../shared/job_stop.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const themes = @import("../themes/themes.zig");
 const record_tape = @import("../workspace/record_tape.zig");
 const types = @import("../shared/types.zig");
@@ -1148,6 +1149,7 @@ pub const ShutdownStageTrace = struct {
     pub const max_recorded_stages = 24;
     // Includes the final prompt saves, child sessions, and main session.
     const max_close_steps = 64;
+    const max_session_id_bytes = 128;
     const CloseStep = struct { stage: usize, name: []const u8, step_ms: i64 };
 
     pub const Stage = struct {
@@ -1166,6 +1168,18 @@ pub const ShutdownStageTrace = struct {
     close_len: usize = 0,
     close_current: ?usize = null,
     close_since_ms: i64 = 0,
+    session_id_buf: [max_session_id_bytes]u8 = @splat(0),
+    session_id_len: u8 = 0,
+
+    pub fn setSessionId(self: *ShutdownStageTrace, id: []const u8) void {
+        const kept = text_utils.utf8PrefixByBytes(id, self.session_id_buf.len);
+        @memcpy(self.session_id_buf[0..kept.len], kept);
+        self.session_id_len = @intCast(kept.len);
+    }
+
+    pub fn sessionId(self: *const ShutdownStageTrace) []const u8 {
+        return self.session_id_buf[0..self.session_id_len];
+    }
 
     pub fn traceSessionClose(self: *ShutdownStageTrace) CloseTrace.Scope {
         return CloseTrace.start(.{ .context = self, .begin_fn = beginCloseStep });
@@ -1289,6 +1303,15 @@ fn writeLastShutdownReportInner(alloc: Allocator, trace: *const ShutdownStageTra
     try out.writer.print("{d}", .{io_mod.milliTimestamp()});
     try out.writer.writeAll(",\"total_ms\":");
     try out.writer.print("{d}", .{trace.totalMs()});
+    if (comptime builtin.target.os.tag != .wasi and builtin.target.os.tag != .windows and builtin.target.os.tag != .freestanding) {
+        try out.writer.writeAll(",\"pid\":");
+        try out.writer.print("{d}", .{std.c.getpid()});
+    }
+    const session_id = trace.sessionId();
+    if (session_id.len > 0) {
+        try out.writer.writeAll(",\"session_id\":");
+        try text_utils.writeJsonCompact(session_id, &out.writer);
+    }
     try out.writer.writeAll(",\"stages\":[");
     for (trace.recordedStages(), 0..) |stage, index| {
         if (index > 0) try out.writer.writeByte(',');
@@ -1469,6 +1492,7 @@ test "the last shutdown report write is traced when it starts and ends, and save
     try debug_trace.configureForTestWithScopes(alloc, trace_path, "shutdown");
 
     var trace = ShutdownStageTrace.init();
+    trace.setSessionId("sess-shutdown-1");
     trace.begin("session_close");
     writeLastShutdownReport(alloc, &trace);
 
@@ -1491,6 +1515,12 @@ test "the last shutdown report write is traced when it starts and ends, and save
     };
     defer alloc.free(report);
     try std.testing.expect(std.mem.startsWith(u8, report, "{\"version\":1,\"recorded_at_ms\":"));
+    try std.testing.expect(std.mem.find(u8, report, "\"session_id\":\"sess-shutdown-1\"") != null);
+    if (comptime builtin.target.os.tag != .wasi and builtin.target.os.tag != .windows and builtin.target.os.tag != .freestanding) {
+        var pid_buf: [32]u8 = undefined;
+        const pid_field = try std.mem.print(&pid_buf, "\"pid\":{d}", .{std.c.getpid()});
+        try std.testing.expect(std.mem.find(u8, report, pid_field) != null);
+    }
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, report, "\"name\":"));
     try std.testing.expect(std.mem.find(u8, report, "\"name\":\"session_close\"") != null);
 }

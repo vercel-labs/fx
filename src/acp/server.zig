@@ -736,20 +736,21 @@ fn credentialReadyAt(
     return true;
 }
 
-fn optionalSlicesEqual(a: ?[]const u8, b: ?[]const u8) bool {
+fn optionalBytesEqual(a: ?[]const u8, b: ?[]const u8) bool {
     const left = a orelse return b == null;
     const right = b orelse return false;
     return std.mem.eql(u8, left, right);
 }
 
-fn disarmActiveCacheWarmer(state: *ServerState, why: []const u8) void {
-    if (comptime host_target.is_wasm) {
-        _ = .{ state, why };
-        return;
-    }
-    if (state.active_session) |*active| {
-        active.session_rt.disarmCacheWarming(why);
-    }
+fn sameCredentialAuthority(
+    source_a: ?types.CredentialSource,
+    account_a: ?[]const u8,
+    team_a: ?[]const u8,
+    source_b: types.CredentialSource,
+    account_b: ?[]const u8,
+    team_b: ?[]const u8,
+) bool {
+    return source_a == source_b and optionalBytesEqual(account_a, account_b) and optionalBytesEqual(team_a, team_b);
 }
 
 fn syncActiveHostManagedToken(state: *const ServerState) void {
@@ -810,22 +811,21 @@ fn clearToHostManagedLocked(state: *ServerState) void {
     const previous_team = state.gateway_team;
     const previous_account = state.account_id;
     state.invalidated_fx_route = null;
-    if (state.active_session) |*active| {
-        active.api_key = &.{};
-        active.credential_source = .host_managed;
-        active.credential_refresh_after_ms = null;
-        active.account_id = null;
-    }
     state.api_key = &.{};
     state.credential_source = .host_managed;
     state.credential_refresh_after_ms = null;
     state.account_id = null;
     state.gateway_team = null;
+    if (state.active_session) |*active| {
+        const changed = active.credential_source != .host_managed;
+        active.api_key = &.{};
+        active.credential_source = .host_managed;
+        active.credential_refresh_after_ms = null;
+        active.account_id = null;
+        if (changed) active.session_rt.invalidateCacheWarming("credential_changed", true);
+    }
     if (previous_source) |src| {
-        if (src != .host_managed) {
-            state.bumpAuthEpoch();
-            disarmActiveCacheWarmer(state, "auth_changed");
-        }
+        if (src != .host_managed) state.bumpAuthEpoch();
     }
     syncActiveHostManagedToken(state);
     if (previous_key.len > 0 or previous_team != null) pointWebSearchAtSession(state);
@@ -877,8 +877,8 @@ pub fn invalidateCredentialAfterUnauthorized(state: *ServerState, source: types.
             cleared_any = true;
         }
         if (cleared_any) pointWebSearchAtSession(state);
+        active.session_rt.invalidateCacheWarming("auth_invalidated", true);
     }
-    disarmActiveCacheWarmer(state, "auth_invalidated");
     if (cleared_any) syncActiveHostManagedToken(state);
     if (cleared_key.len > 0) secret.zeroAndFree(state.alloc, cleared_key);
     if (cleared_team) |team| state.alloc.free(team);
@@ -896,12 +896,27 @@ pub fn adoptServerCredential(state: *ServerState, credential: *credentials.Crede
     const previous_account = state.account_id;
     const next_team = if (credential.team_id) |team| team else credential.team_slug;
     const switched = if (previous_source) |src|
-        src != credential.source or
-            !optionalSlicesEqual(previous_account, credential.account_id) or
-            !optionalSlicesEqual(previous_team, next_team)
+        !sameCredentialAuthority(
+            src,
+            previous_account,
+            previous_team,
+            credential.source,
+            credential.account_id,
+            next_team,
+        )
     else
         false;
-    const token_changed = !std.mem.eql(u8, previous_key, credential.token);
+    const authority_changed = if (state.active_session) |*active|
+        !sameCredentialAuthority(
+            active.credential_source,
+            active.account_id,
+            previous_team,
+            credential.source,
+            credential.account_id,
+            next_team,
+        )
+    else
+        false;
     if (state.active_session) |*active| active.api_key = &.{};
 
     state.api_key = credential.token;
@@ -924,15 +939,9 @@ pub fn adoptServerCredential(state: *ServerState, credential: *credentials.Crede
         active.credential_source = state.credential_source;
         active.credential_refresh_after_ms = state.credential_refresh_after_ms;
         active.account_id = state.account_id;
+        if (authority_changed) active.session_rt.invalidateCacheWarming("credential_changed", true);
     }
-    if (previous_source != null) {
-        if (switched) {
-            state.bumpAuthEpoch();
-            disarmActiveCacheWarmer(state, "auth_changed");
-        } else if (token_changed) {
-            disarmActiveCacheWarmer(state, "auth_changed");
-        }
-    }
+    if (switched) state.bumpAuthEpoch();
     syncActiveHostManagedToken(state);
     // The web search runtime borrows the key and the team, so it points at the new ones first.
     pointWebSearchAtSession(state);
@@ -6956,11 +6965,13 @@ fn commitActiveSessionProvider(
     const staged_model = try alloc.dupe(u8, model);
     errdefer alloc.free(staged_model);
     try session.sink.preferenceChosen(alloc, &session.session_rt, sessions.liveSession(session), .{ .provider = .{ .id = provider, .model = model } });
+    const changed = !session.provider.eql(provider) or !std.mem.eql(u8, session.model, model);
     alloc.free(session.model);
     session.model = staged_model;
     session.provider = provider;
     session.run_sources.provider = .flag;
     session.run_sources.model = .flag;
+    if (changed) session.session_rt.invalidateCacheWarming("provider", true);
 }
 
 fn commitActiveSessionModel(
@@ -6973,9 +6984,11 @@ fn commitActiveSessionModel(
     const staged_model = try alloc.dupe(u8, value);
     errdefer alloc.free(staged_model);
     try session.sink.preferenceChosen(alloc, &session.session_rt, sessions.liveSession(session), .{ .model = value });
+    const changed = !std.mem.eql(u8, session.model, value);
     alloc.free(session.model);
     session.model = staged_model;
     session.run_sources.model = .flag;
+    if (changed) session.session_rt.invalidateCacheWarming("model", false);
 }
 
 fn commitActiveSessionEffort(
@@ -6986,8 +6999,10 @@ fn commitActiveSessionEffort(
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
     try session.sink.preferenceChosen(alloc, &session.session_rt, sessions.liveSession(session), .{ .effort = effort });
+    const changed = !std.mem.eql(u8, session.turn_settings.effort.label(), effort.label());
     session.turn_settings.effort = effort;
     session.run_sources.effort = .flag;
+    if (changed) session.session_rt.invalidateCacheWarming("effort", false);
 }
 
 fn parseConfigBool(value: []const u8) ?bool {
@@ -7131,8 +7146,10 @@ fn commitActiveSessionFast(alloc: Allocator, session: *ActiveSessionState, fast:
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
     try session.sink.preferenceChosen(alloc, &session.session_rt, sessions.liveSession(session), .{ .fast_mode = fast });
+    const changed = session.turn_settings.fast_mode != fast;
     session.turn_settings.fast_mode = fast;
     session.run_sources.fast_mode = .flag;
+    if (changed) session.session_rt.invalidateCacheWarming("fast", false);
 }
 
 fn activeSessionCapabilities(state: *ServerState, session: *const ActiveSessionState) model_capabilities.Capabilities {
@@ -7253,8 +7270,10 @@ pub fn commitActiveSessionUltrafast(
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
     try session.sink.preferenceChosen(alloc, &session.session_rt, sessions.liveSession(session), .{ .ultrafast_mode = ultrafast });
+    const changed = session.turn_settings.ultrafast_mode != ultrafast;
     session.turn_settings.ultrafast_mode = ultrafast;
     session.run_sources.ultrafast_mode = .flag;
+    if (changed) session.session_rt.invalidateCacheWarming("ultrafast", false);
 }
 
 /// Handles the older `session/set_mode`, modeled with the `mode` option in
@@ -10311,6 +10330,8 @@ test "ACP ultrafast writes preserve v2 baselines across other preference changes
     defer v2.close();
     var active: ActiveSessionState = undefined;
     active.session_write_mutex = .init;
+    active.session_rt.initInto(4);
+    defer active.session_rt.deinit(alloc);
     active.sink = .{ .v2 = v2 };
     active.run_sources = .{};
     active.model = try alloc.dupe(u8, "old-model");
@@ -10364,6 +10385,8 @@ test "ACP keeps a model the client picks on FX_PROVIDER's provider only once the
     defer v2.close();
     var active: ActiveSessionState = undefined;
     active.session_write_mutex = .init;
+    active.session_rt.initInto(4);
+    defer active.session_rt.deinit(alloc);
     active.sink = .{ .v2 = v2 };
     // The session runs on FX_PROVIDER's provider.
     active.run_sources = .{ .provider = .env };
@@ -10397,6 +10420,8 @@ test "ACP model commits honor the active session write boundary" {
     var active: ActiveSessionState = undefined;
     active.sink = .none;
     active.session_write_mutex = .init;
+    active.session_rt.initInto(4);
+    defer active.session_rt.deinit(alloc);
     active.model = try alloc.dupe(u8, "old-model");
     defer alloc.free(active.model);
 
@@ -11504,4 +11529,171 @@ test "ACP refresh checks expected identity before binding index.last and post-40
 
     state.route_binding.clear();
     try std.testing.expectError(error.CredentialAuthorityChanged, selectCredentialForProvider(&state, .gateway));
+}
+
+test "cache warming stop: ACP credential and config commits stop stale warming" {
+    const alloc = std.testing.allocator;
+    const armBody =
+        \\{"prompt":[],"maxOutputTokens":64}
+    ;
+    const IdleProvider = struct {
+        fn stream(_: ?*anyopaque, _: Allocator, _: @import("../core/agent/stream_provider.zig").ModelRequest) anyerror!@import("../core/agent/stream_provider.zig").Result {
+            return error.TestUnexpectedResult;
+        }
+    };
+    const rearm = struct {
+        fn run(session: *ActiveSessionState, warmer: *@import("../core/agent/runtime/cache_warmer.zig").Warmer) void {
+            warmer.arm(.{
+                .provider = .{ .context = null, .stream_fn = IdleProvider.stream },
+                .model = "anthropic/claude-opus-5.5",
+                .session_id = "s-warm",
+                .agent_trace = .{ .kind = .main },
+                .body = armBody,
+                .api_key = "tok-old",
+                .credential_source = .fx_login,
+                .account_id = "acct-1",
+                .gateway_team = "team-1",
+                .started_ms = io_mod.milliTimestamp(),
+                .epoch = session.session_rt.warmingEpoch(),
+            });
+        }
+    }.run;
+    const Capture = struct {
+        fn write(_: ?*anyopaque, _: []const u8) anyerror!void {}
+    };
+    var cap: u8 = 0;
+    var state = ServerState{
+        .alloc = alloc,
+        .cfg = prompt_handler.testServerConfig(),
+        .writer = jsonrpc.Writer.initCallback(&cap, Capture.write),
+    };
+    defer state.capability_resolver.deinit(alloc);
+    state.api_key = try alloc.dupe(u8, "tok-old");
+    defer if (state.api_key.len > 0) secret.zeroAndFree(alloc, state.api_key);
+    state.credential_source = .fx_login;
+    state.account_id = try alloc.dupe(u8, "acct-1");
+    defer if (state.account_id) |v| alloc.free(v);
+    state.gateway_team = try alloc.dupe(u8, "team-1");
+    defer if (state.gateway_team) |v| alloc.free(v);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var store = try session_adapter.Store.open(alloc, home);
+    defer store.deinit(alloc);
+    const v2 = try session_adapter.Session.create(alloc, &store, home, .acp, .{
+        .preferences = .{ .model = @constCast("anthropic/claude-opus-5.5"), .effort = .auto, .fast_mode = false },
+        .language = types.ConversationLanguage.default(),
+        .permission_state = .{},
+    });
+    state.active_session = .{
+        .session_id = try alloc.dupe(u8, "s-warm"),
+        .sink = .{ .v2 = v2 },
+        .model = try alloc.dupe(u8, "anthropic/claude-opus-5.5"),
+        .provider = .gateway,
+        .mode = "default",
+        .workspace_root = "/tmp",
+        .api_key = state.api_key,
+        .credential_source = .fx_login,
+        .account_id = state.account_id,
+        .agent_step_limit = 1,
+        .turn_settings = .{ .max_tool_result_bytes = 1024 },
+        .permission_mode = .ask,
+        .permission_rules = .{},
+        .session_rt = session_runtime.SessionRuntime.init(4),
+        .cancel_flag = std.atomic.Value(bool).init(false),
+        .pending_prompt_id = null,
+    };
+    defer destroyActiveSession(&state);
+    const active = &state.active_session.?;
+    const warmer = active.session_rt.cacheWarmer().?;
+
+    // Same authority token refresh preserves warming and epoch.
+    rearm(active, warmer);
+    const epoch0 = active.session_rt.warmingEpoch();
+    var same_auth: credentials.Credential = .{
+        .token = try alloc.dupe(u8, "tok-refreshed"),
+        .source = .fx_login,
+        .account_id = try alloc.dupe(u8, "acct-1"),
+        .team_id = try alloc.dupe(u8, "team-1"),
+    };
+    adoptServerCredential(&state, &same_auth);
+    same_auth.deinit(alloc);
+    try std.testing.expect(warmer.state.armed);
+    try std.testing.expectEqual(epoch0, active.session_rt.warmingEpoch());
+
+    // Different team cancels warming and advances epoch.
+    var other_team: credentials.Credential = .{
+        .token = try alloc.dupe(u8, "tok-team2"),
+        .source = .fx_login,
+        .account_id = try alloc.dupe(u8, "acct-1"),
+        .team_id = try alloc.dupe(u8, "team-2"),
+    };
+    adoptServerCredential(&state, &other_team);
+    other_team.deinit(alloc);
+    try std.testing.expect(!warmer.state.armed);
+    try std.testing.expectEqual(epoch0 + 1, active.session_rt.warmingEpoch());
+
+    // Different account and different source also cancel warming.
+    rearm(active, warmer);
+    var other_acct: credentials.Credential = .{
+        .token = try alloc.dupe(u8, "tok-acct2"),
+        .source = .fx_login,
+        .account_id = try alloc.dupe(u8, "acct-2"),
+        .team_id = try alloc.dupe(u8, "team-2"),
+    };
+    adoptServerCredential(&state, &other_acct);
+    other_acct.deinit(alloc);
+    try std.testing.expect(!warmer.state.armed);
+
+    rearm(active, warmer);
+    var other_source: credentials.Credential = .{
+        .token = try alloc.dupe(u8, "tok-env"),
+        .source = .ai_gateway_api_key,
+    };
+    adoptServerCredential(&state, &other_source);
+    other_source.deinit(alloc);
+    try std.testing.expect(!warmer.state.armed);
+
+    // Switching to host_managed cancels warming; repeating it is a no-op.
+    rearm(active, warmer);
+    state.cfg.auth_mode = .host_managed;
+    try std.testing.expect(try selectCredentialForProvider(&state, .gateway));
+    try std.testing.expect(!warmer.state.armed);
+    const epoch_hm = active.session_rt.warmingEpoch();
+    rearm(active, warmer);
+    try std.testing.expect(try selectCredentialForProvider(&state, .gateway));
+    try std.testing.expect(warmer.state.armed);
+    try std.testing.expectEqual(epoch_hm, active.session_rt.warmingEpoch());
+
+    // Config commits disarm only on actual change.
+    rearm(active, warmer);
+    try commitActiveSessionModel(alloc, active, "anthropic/claude-opus-5.5");
+    try std.testing.expect(warmer.state.armed);
+    try commitActiveSessionModel(alloc, active, "anthropic/claude-sonnet-5.5");
+    try std.testing.expect(!warmer.state.armed);
+
+    rearm(active, warmer);
+    try commitActiveSessionEffort(alloc, active, .auto);
+    try std.testing.expect(warmer.state.armed);
+    try commitActiveSessionEffort(alloc, active, .literal("high"));
+    try std.testing.expect(!warmer.state.armed);
+
+    rearm(active, warmer);
+    try commitActiveSessionFast(alloc, active, false);
+    try std.testing.expect(warmer.state.armed);
+    try commitActiveSessionFast(alloc, active, true);
+    try std.testing.expect(!warmer.state.armed);
+
+    rearm(active, warmer);
+    try commitActiveSessionUltrafast(alloc, active, false);
+    try std.testing.expect(warmer.state.armed);
+    try commitActiveSessionUltrafast(alloc, active, true);
+    try std.testing.expect(!warmer.state.armed);
+
+    rearm(active, warmer);
+    try commitActiveSessionProvider(alloc, active, .gateway, "anthropic/claude-sonnet-5.5");
+    try std.testing.expect(warmer.state.armed);
+    try commitActiveSessionProvider(alloc, active, .codex, "openai/gpt-5");
+    try std.testing.expect(!warmer.state.armed);
 }

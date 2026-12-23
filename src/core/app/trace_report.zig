@@ -78,7 +78,7 @@
 //!   `active_turn` {`processing`, `stream_active`, `queued`}: the trace was
 //!   taken during a turn, so it may be partial; `interrupted_turn`
 //!   {`in_flight_tool`, `completed_tools`, a count}; `session_title`
-//!   {`status`, `reason`, `detail`}; `network_call`, for the newest 3 failed
+//!   {`status`, `reason`, `detail`}; `network_call`, for the newest 16 failed
 //!   calls, with `call` holding the `network_call` fields; `os_error`, for
 //!   the newest 3, with the `os_error` fields; `tool_call`, for
 //!   the newest 5 calls that did not succeed, with `call` {`at`, `name`,
@@ -104,7 +104,8 @@
 //!   tool), `started_at`, `age_ms`, and when known `first_output_at`,
 //!   `last_progress_at`, and `deadline_at`.
 //! - `last_shutdown`: `status` (`recorded`, `none`, or `unreadable`),
-//!   `total_ms`, `recorded_at`, and `stages`, a list of {`name`, `step_ms`}.
+//!   `total_ms`, `recorded_at`, optional `pid` and `session_id` (when recorded),
+//!   and `stages`, a list of {`name`, `step_ms`}.
 //!   `finished_prompts_settle`, `children_close` and `session_close` can also
 //!   have `steps` with those fields. They are part of the stage total; times
 //!   for the same operation across multiple children are added together.
@@ -194,7 +195,7 @@
 //!   `turns_retained`,
 //!   `turns_omitted`, and `tool_calls` {`retained`, `not_succeeded`}, its
 //!   calls in the tool-call window. A subagent that is not open has only
-//!   `open`, `session_id`, and the fields from `task` on. Masked text is cut
+//!   `open`, `name` (when recorded), `session_id`, and the fields from `task` on. Masked text is cut
 //!   at 400 bytes; a cut `last_reason`, `title`, or `status` comes with
 //!   `<name>_bytes`, its whole masked length. A secret that a display cut
 //!   short and marked with `...` or `…` is masked too.
@@ -213,11 +214,18 @@
 //!   `turns_evicted`. Then a `network_turn` per retained turn: `turn_id`,
 //!   `calls`, `errors`, `subagent_calls`, `total_ms`, `first_started_at`.
 //!   Then a `network_call` per retained call, oldest first: `at`, `model`,
-//!   `kind` (`gateway` for every model call, whatever its provider, or
-//!   `web_search` or `web_fetch_target`), `provider` (model calls only: the
+//!   `kind` (`gateway` for every model call, whatever its provider,
+//!   `auto_review` for safety reviewer calls, or `web_search` or
+//!   `web_fetch_target`), `provider` (model calls only: the
 //!   provider the call went to, `gateway`, `google`, `codex`, `grok`, or a
-//!   custom connection's id), `source`, `error`, `status`, `duration_ms`,
-//!   `response_bytes`, `input_tokens` and `output_tokens` (each left out when
+//!   custom connection's id), `source`, `error`, `status`, `duration_ms`
+//!   (wall-clock milliseconds),
+//!   optional `awake_ms` (elapsed awake clock milliseconds), optional
+//!   `request_bytes`, `response_bytes`, optional `host` (hostname only),
+//!   `dns_error`, `so_error`, `x_vercel_id`, `delivery` (`definitely_unsent`
+//!   or `possibly_sent`), and `backoff_step` and `offline_step` (emitted on
+//!   gateway calls whenever non-null, including `0`, and omitted on unrelated
+//!   calls), `input_tokens` and `output_tokens` (each left out when
 //!   the reply reported no usage, so 0 is a reported zero),
 //!   `web_search_requests` (web search calls only), `stop_reason`, `provider_stop_reason`, `turn_id`, `step_id`, and
 //!   the masked `gateway_error`, `gateway_schema`, and `request_shape`. A
@@ -247,7 +255,7 @@
 //!   request, and a failed one has `recovered_on_try` when a later try of the
 //!   same request answered and the ring holds it.
 //!   The `network` record also has `kept_failures`, the failed calls kept
-//!   apart from the ring, at most 32, which later successful calls never
+//!   apart from the ring, at most 64 on native builds (32 on wasm), which later successful calls never
 //!   push out (0 when none failed); `session.errors` counts every failed
 //!   call. Then a `failed_network_call` per kept failure, oldest first, with
 //!   the `network_call` fields; the `network_call` problems come from these.
@@ -259,6 +267,19 @@
 //!   `EINVAL`, when the call left one; a `lookup` has none. A request that
 //!   failed with the error `Unexpected` in one of those calls has an
 //!   `os_error` near the time it ended.
+//!   The `network` record also has `net_steps`, the connection open steps
+//!   begun this session. Then a `net_step` per kept one, at most 32, oldest
+//!   first: `kind` (`lookup`, a DNS lookup; `connect`, one TCP connect;
+//!   `open`, a request's whole connection open, with any proxy tunnel and
+//!   TLS), `target` (the host name with key-bearing hosts replaced by
+//!   `[redacted]`, or for a `connect` the IP address and port), `started_at`,
+//!   `duration_ms` (measured on the `.awake` clock, unlike
+//!   `network_call.duration_ms`, which is wall-clock time paired with
+//!   `awake_ms`), and `result` (`ok`, an error name,
+//!   or `running` for a step that had not ended when the trace was taken,
+//!   whose `duration_ms` is its time so far). When an `open` lasts much
+//!   longer than the `connect` that started with it, the rest of its time
+//!   went to the proxy tunnel or to TLS.
 //! - `model_catalog`: `cache` {`state`, `entries`, `last_attempt_age_ms`, and
 //!   after a failure `failure`, `retryable`, `http_status`,
 //!   `anonymous_fallback`}; `selected_model` {`model`, `image_input`,
@@ -376,7 +397,8 @@
 //!   `high`, or `critical`, when the reviewer decided), `reason` (why no
 //!   decision came, or the error's name), `tool`, `origin` (`root` or
 //!   `subagent`), `reused`, `elapsed_ms` (left out for a reused hold),
-//!   `attempts` (each send to the reviewer: `result`, `elapsed_ms`, `error`,
+//!   `attempts` (each send to the reviewer: `result`, optional `started_at`
+//!   when recorded, `elapsed_ms`, `error`,
 //!   `http_status`, and `gateway_reason`, AI Gateway's masked reason for a
 //!   refused send, at most 160 bytes), `attempts_omitted`, `call_id`,
 //!   `call_id_bytes` and `call_id_sha256` as a `tool_call` has them,
@@ -473,7 +495,9 @@
 //!   `surface=<name> was=<name> cols=<n> rows=<n>`. A name is `composer`,
 //!   `full_transcript`, `file_approval`, `approval`, `question`,
 //!   `wait_card`, `compact_command`, or a picker, such as `models`, `slash`,
-//!   or `file`. They never hold keys or text the person typed.
+//!   or `file`. `status` events record footer worker status transitions using
+//!   only enum tags and attempt counts (such as `waiting attempt=2 cause=offline`,
+//!   `retrying attempt=2`, `api_status`, or `cleared`). They never hold keys or text the person typed.
 //! - `transcript`: `entries` in the transcript and `emitted`; then a
 //!   `transcript_entry` per entry that has text: `at`, `kind` (`raw`, `user`,
 //!   `assistant`, `assistant_table`, `assistant_code_block`,
@@ -539,7 +563,7 @@ pub const notice_text = "Private diagnostic report. It may include prompts, file
 const tool_args_max_bytes: usize = 1200;
 const result_preview_max_bytes: usize = 180;
 const pending_items_shown: usize = 3;
-const network_problems_shown: usize = 3;
+const network_problems_shown: usize = 16;
 const os_error_problems_shown: usize = 3;
 const tool_problems_shown: usize = 5;
 const compaction_problems_shown: usize = 3;
@@ -1993,6 +2017,8 @@ fn writeLastShutdown(r: *Records, contents: ?[]const u8) !void {
     try r.text("status", "recorded");
     if (root.get("total_ms")) |value| if (value == .integer) try r.number("total_ms", value.integer);
     if (root.get("recorded_at_ms")) |value| if (value == .integer) try r.time("recorded_at", value.integer);
+    if (root.get("pid")) |value| if (value == .integer and value.integer > 0) try r.number("pid", value.integer);
+    if (root.get("session_id")) |value| if (value == .string) try r.optionalText("session_id", value.string);
     if (root.get("stages")) |stages| if (stages == .array) {
         try r.beginArray("stages");
         for (stages.array.items) |stage| {
@@ -2465,7 +2491,7 @@ fn writeSubagentRecords(r: *Records, input: SubagentsInput) !void {
         const child_opt = findTraceChild(input.registry, row.id);
         try r.writeFields(.{
             .open = boolVal(true),
-            .name = optText(row.name),
+            .name = optMasked(row.name),
             .session_id = row.id,
             .profile = row.profile,
             .state = row.state,
@@ -2493,6 +2519,7 @@ fn writeSubagentRecords(r: *Records, input: SubagentsInput) !void {
         try r.begin("subagent");
         try r.writeFields(.{
             .open = boolVal(false),
+            .name = optMasked(input.turns[index].name()),
             .session_id = session_id,
         });
         try endSubagentRecord(r, input, session_id);
@@ -2541,6 +2568,7 @@ fn endSubagentRecord(r: *Records, input: SubagentsInput, session_id: []const u8)
         shown += 1;
         try r.writeRecord("subagent_turn", .{
             .session_id = session_id,
+            .name = optMasked(turn.name()),
             .source = sourceId(turn.subagent_id),
             .outcome = turn.outcome(),
             .model = optText(turn.model()),
@@ -2618,7 +2646,16 @@ noinline fn writeNetworkCallFields(r: *Records, call: *const diagnostics.Network
         .@"try" = nzU64(call.try_number),
         .recovered_on_try = nzU64(recoveredOnTry(call, window) orelse 0),
         .duration_ms = call.duration_ms,
+        .awake_ms = optU64(if (call.awake_ms) |ms| @as(u64, ms) else null),
+        .request_bytes = nzU64(call.request_bytes),
         .response_bytes = call.response_bytes,
+        .host = optText(redactedHost(call.host())),
+        .dns_error = optText(call.dnsError()),
+        .so_error = optText(call.soError()),
+        .x_vercel_id = optMasked(redactedHost(call.xVercelId())),
+        .delivery = maybeText(if (call.delivery) |delivery| @tagName(delivery) else null),
+        .backoff_step = optU64(if (call.backoff_step) |step| @as(u64, step) else null),
+        .offline_step = optU64(if (call.offline_step) |step| @as(u64, step) else null),
         .input_tokens = optU64(if (call.input_tokens) |t| @as(u64, t) else null),
         .output_tokens = optU64(if (call.output_tokens) |t| @as(u64, t) else null),
         .cache_read_tokens = optU64(if (call.cache_read_tokens) |t| @as(u64, t) else null),
@@ -2716,6 +2753,7 @@ noinline fn writeNetwork(r: *Records, chat: u64, restored_history: bool) !void {
         .turns_evicted = optU64(if (lifetime) |totals| totals.evicted_turns else null),
         .kept_failures = kept_count,
         .os_errors = diagnostics.osErrorCount(),
+        .net_steps = diagnostics.netStepCount(),
     });
     try r.end();
 
@@ -2739,12 +2777,32 @@ noinline fn writeNetwork(r: *Records, chat: u64, restored_history: bool) !void {
         try writeNetworkCallFields(r, call, calls);
         try r.end();
     }
+    try writeNetSteps(r);
     if (comptime !diagnostics.os_errors_kept) return;
     var notes: [diagnostics.os_error_capacity]diagnostics.OsError = undefined;
     for (notes[0..diagnostics.snapshotOsErrors(&notes)]) |note| {
         try r.begin("os_error");
         try writeOsErrorFields(r, note);
         try r.end();
+    }
+}
+
+fn redactedHost(value: []const u8) []const u8 {
+    return if (text_utils.textHoldsDelimitedKey(value)) "[redacted]" else value;
+}
+
+fn writeNetSteps(r: *Records) !void {
+    if (comptime !diagnostics.net_steps_kept) return;
+    const buf = try r.arena.alloc(diagnostics.NetStep, diagnostics.net_step_capacity);
+    for (buf[0..diagnostics.snapshotNetSteps(buf)]) |*step| {
+        const target = step.target();
+        try r.writeRecord("net_step", .{
+            .kind = @tagName(step.kind),
+            .target = if (step.kind == .connect) target else redactedHost(target),
+            .started_at = timeMs(step.started_at_ms),
+            .duration_ms = step.duration_ms,
+            .result = step.result.name(),
+        });
     }
 }
 
@@ -3462,6 +3520,7 @@ noinline fn writeAutoReviewFields(r: *Records, review: *const diagnostics.AutoRe
         for (attempts) |*attempt| {
             try r.writeItem(.{
                 .result = @tagName(attempt.result),
+                .started_at = timeMs(attempt.started_at_ms),
                 .elapsed_ms = attempt.elapsed_ms,
                 .@"error" = optText(attempt.errorName()),
                 .http_status = nzU64(attempt.http_status),
@@ -8213,6 +8272,67 @@ test "trace network calls keep web search counts, stop reasons, and schema diagn
     try std.testing.expectEqualStrings("gateway", try testString(problem_call, "kind"));
 }
 
+test "trace network writes each connection open step, a running one too" {
+    if (comptime !diagnostics.net_steps_kept) return error.SkipZigTest;
+    const net_steps = @import("../net_steps/net_steps.zig");
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+
+    const io = io_mod.getIo();
+    const lookup = net_steps.begin(io, .lookup, "gateway.example");
+    net_steps.finish(io, lookup, null);
+    var address: std.Io.net.IpAddress = .{ .ip4 = .loopback(8443) };
+    const connect = net_steps.beginConnect(io, &address);
+    net_steps.finish(io, connect, error.ConnectionRefused);
+    _ = net_steps.begin(io, .open, "gateway.example");
+
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeNetwork(&w.records, 0, false);
+    var trace = try w.trace();
+    defer trace.deinit();
+
+    try std.testing.expectEqual(@as(i64, 3), try testInt(try trace.one("network"), "net_steps"));
+    try std.testing.expectEqual(@as(usize, 3), trace.count("net_step"));
+    const first = try trace.nth("net_step", 0);
+    try std.testing.expectEqualStrings("lookup", try testString(first, "kind"));
+    try std.testing.expectEqualStrings("gateway.example", try testString(first, "target"));
+    try std.testing.expectEqualStrings("ok", try testString(first, "result"));
+    try std.testing.expect(try testInt(first, "started_at_ms") > 0);
+    try std.testing.expect(try testInt(first, "duration_ms") >= 0);
+    const second = try trace.nth("net_step", 1);
+    try std.testing.expectEqualStrings("connect", try testString(second, "kind"));
+    try std.testing.expectEqualStrings("127.0.0.1:8443", try testString(second, "target"));
+    try std.testing.expectEqualStrings("ConnectionRefused", try testString(second, "result"));
+    const third = try trace.nth("net_step", 2);
+    try std.testing.expectEqualStrings("open", try testString(third, "kind"));
+    try std.testing.expectEqualStrings("running", try testString(third, "result"));
+
+    const secret_lookup = net_steps.begin(io, .lookup, "api.vck_FakeKey0123456789abcdef.example.com");
+    net_steps.finish(io, secret_lookup, error.UnknownHostName);
+    var raw_call: diagnostics.NetworkCall = .{ .started_at_ms = 5_000, .duration_ms = 12, .status = 200 };
+    const raw_host = "api.vck_FakeKey0123456789abcdef.example.com";
+    @memcpy(raw_call.host_buf[0..raw_host.len], raw_host);
+    raw_call.host_len = raw_host.len;
+    diagnostics.recordNetworkCall(raw_call);
+    const masked_w = try TestWriter.create();
+    defer masked_w.destroy();
+    try writeNetwork(&masked_w.records, 0, false);
+    var masked_trace = try masked_w.trace();
+    defer masked_trace.deinit();
+    try std.testing.expectEqualStrings("[redacted]", try testString(try masked_trace.nth("net_step", 3), "target"));
+    try std.testing.expectEqualStrings("[redacted]", try testString(try masked_trace.one("network_call"), "host"));
+
+    diagnostics.resetSession();
+    const after = try TestWriter.create();
+    defer after.destroy();
+    try writeNetwork(&after.records, 0, false);
+    var cleared = try after.trace();
+    defer cleared.deinit();
+    try std.testing.expectEqual(@as(usize, 0), cleared.count("net_step"));
+    try std.testing.expectEqual(@as(i64, 0), try testInt(try cleared.one("network"), "net_steps"));
+}
+
 test "trace network names the OS error behind a call that failed as Unexpected" {
     const os_errors = @import("../shared/os_errors.zig");
     diagnostics.resetForTest();
@@ -8340,8 +8460,8 @@ test "trace problems list the newest kept failures the windows no longer hold" {
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
 
-    // Five failures of each kind, then enough successes to fill every window.
-    const failures = 5;
+    // More failures of each kind than the problems section shows, then enough successes to fill every window.
+    const failures = @max(network_problems_shown, compaction_problems_shown, model_catalog_problems_shown) + 2;
     for (0..failures) |index| {
         var call: diagnostics.NetworkCall = .{ .started_at_ms = 1_000, .status = 500, .step_id = index + 1 };
         call.setModel("provider/model-a");
@@ -8884,7 +9004,7 @@ test "trace network section reports session totals and window coverage" {
     try std.testing.expectEqual(@as(i64, 2), try testInt(turn_one, "calls"));
     try std.testing.expectEqual(@as(i64, 1), try testInt(turn_one, "errors"));
     const turn_two = try trace.nth("network_turn", 1);
-    try std.testing.expectEqual(@as(i64, 32), try testInt(turn_two, "calls"));
+    try std.testing.expectEqual(@as(i64, diagnostics.network_ring_capacity), try testInt(turn_two, "calls"));
     try std.testing.expectEqual(@as(i64, 0), try testInt(turn_two, "errors"));
     try std.testing.expectEqual(diagnostics.network_ring_capacity, trace.count("network_call"));
 }
@@ -9306,6 +9426,114 @@ test "trace last shutdown reads only the name and elapsed time of a valid close 
     try std.testing.expectEqualStrings("index_lock_wait", try testString(steps[0].object, "name"));
     try std.testing.expectEqual(@as(i64, 563), try testInt(steps[0].object, "step_ms"));
     try expectAbsent(steps[0].object, "extra");
+}
+
+test "trace last shutdown emits optional pid and session_id when valid" {
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeLastShutdown(&w.records,
+        \\{"version":1,"total_ms":15,"recorded_at_ms":1700000000000,"pid":4242,"session_id":"sess-abc","stages":[]}
+    );
+    var trace = try w.trace();
+    defer trace.deinit();
+    const record = try trace.one("last_shutdown");
+    try std.testing.expectEqual(@as(i64, 4242), try testInt(record, "pid"));
+    try std.testing.expectEqualStrings("sess-abc", try testString(record, "session_id"));
+
+    const old = try TestWriter.create();
+    defer old.destroy();
+    try writeLastShutdown(&old.records,
+        \\{"version":1,"total_ms":10,"recorded_at_ms":1700000000000,"pid":0,"session_id":"","stages":[]}
+    );
+    var old_trace = try old.trace();
+    defer old_trace.deinit();
+    const old_record = try old_trace.one("last_shutdown");
+    try expectAbsent(old_record, "pid");
+    try expectAbsent(old_record, "session_id");
+}
+
+test "trace serializes enriched network call, review attempt started_at, and closed subagent name" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+
+    var call: diagnostics.NetworkCall = .{
+        .kind = .auto_review,
+        .started_at_ms = 1_700_000_001_000,
+        .duration_ms = 25,
+        .awake_ms = 0,
+        .status = 503,
+        .request_bytes = 320,
+        .delivery = .possibly_sent,
+        .backoff_step = 0,
+        .offline_step = 2,
+    };
+    call.setModel("provider/reviewer");
+    call.setHost("https://user:secret@example.com:443/v1");
+    call.setDnsError("EAI_AGAIN");
+    call.setSoError("ECONNRESET");
+    call.setXVercelId("iad1::req-7");
+    diagnostics.recordNetworkCall(call);
+
+    var send = diagnostics.AutoReviewAttempt.init(.timed_out, 50, "Timeout", 0, "");
+    send.started_at_ms = 1_700_000_002_000;
+    const plain_send = diagnostics.AutoReviewAttempt.init(.answered, 10, "", 0, "");
+    const sends = [_]diagnostics.AutoReviewAttempt{ send, plain_send };
+    diagnostics.recordAutoReview(.{
+        .outcome = .clear,
+        .call_id = "call_1",
+        .tool_name = "shell",
+        .attempts = &sends,
+        .at_ms = 1_700_000_002_100,
+    });
+
+    diagnostics.recordSubagentTurnStart(.{
+        .subagent_id = 11,
+        .session_id = "child-closed",
+        .name = "build-worker",
+        .model = "openai/gpt-5",
+        .effort = "high",
+        .prompt = "run checks",
+        .started_at_ms = 1_700_000_003_000,
+    });
+    var turns_buf: [1]diagnostics.SubagentTurn = undefined;
+    const turn_count = diagnostics.snapshotSubagentTurns(&turns_buf);
+
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeNetwork(&w.records, 0, false);
+    try writeNetworkProblems(&w.records, 0);
+    try writeAutoReviews(&w.records, 0);
+    try writeSubagentRecords(&w.records, .{ .turns = turns_buf[0..turn_count], .turns_total = turn_count });
+    var trace = try w.trace();
+    defer trace.deinit();
+
+    for ([_]std.json.ObjectMap{
+        try trace.one("network_call"),
+        try trace.one("failed_network_call"),
+        try testObject(try trace.one("problem"), "call"),
+    }) |entry| {
+        try std.testing.expectEqualStrings("auto_review", try testString(entry, "kind"));
+        try std.testing.expectEqualStrings("example.com", try testString(entry, "host"));
+        try std.testing.expectEqualStrings("EAI_AGAIN", try testString(entry, "dns_error"));
+        try std.testing.expectEqualStrings("ECONNRESET", try testString(entry, "so_error"));
+        try std.testing.expectEqualStrings("iad1::req-7", try testString(entry, "x_vercel_id"));
+        try std.testing.expectEqual(@as(i64, 320), try testInt(entry, "request_bytes"));
+        try std.testing.expectEqual(@as(i64, 0), try testInt(entry, "awake_ms"));
+        try std.testing.expectEqualStrings("possibly_sent", try testString(entry, "delivery"));
+        try std.testing.expectEqual(@as(i64, 0), try testInt(entry, "backoff_step"));
+        try std.testing.expectEqual(@as(i64, 2), try testInt(entry, "offline_step"));
+    }
+    try expectNotIn(w.out.written(), "secret");
+
+    const attempt_items = (try trace.one("auto_review")).get("attempts").?.array.items;
+    try std.testing.expectEqualStrings("2023-11-14T22:13:22.000Z", try testString(attempt_items[0].object, "started_at"));
+    try std.testing.expectEqual(@as(i64, 1_700_000_002_000), try testInt(attempt_items[0].object, "started_at_ms"));
+    try expectAbsent(attempt_items[1].object, "started_at");
+    try expectAbsent(attempt_items[1].object, "started_at_ms");
+
+    const closed = try trace.one("subagent");
+    try std.testing.expect(!try testBool(closed, "open"));
+    try std.testing.expectEqualStrings("build-worker", try testString(closed, "name"));
 }
 
 test "trace failed calls and in-flight arguments mask a secret that a line break splits" {

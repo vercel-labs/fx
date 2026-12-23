@@ -46,6 +46,10 @@ pub const TraceContext = struct {
     /// line counts tries (`RequestRecovery.tryNumber`); 0 for a request that
     /// is not a turn's own.
     try_number: u16 = 0,
+    /// Recovery backoff step for this send (`recovery.State.backoff_step`); 0 when unset.
+    backoff_step: u8 = 0,
+    /// Recovery offline probe step for this send (`recovery.State.offline_step`); 0 when unset.
+    offline_step: u8 = 0,
 };
 
 var state_mutex: std.Io.Mutex = .init;
