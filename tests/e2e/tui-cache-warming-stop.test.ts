@@ -713,8 +713,9 @@ tmuxTest("mid-turn model, effort, fast, and logout changes do not re-arm a stale
           );
         }
 
-        // Guard against hitting the 0.9 * TTL late cutoff before releasing the
-        // held turn, which would suppress arming even on an unfixed binary.
+        // Guard against hitting the 0.9 * TTL ping interval (strictly below the
+        // 0.95 * TTL late cutoff) before releasing the held turn, which would
+        // suppress arming even on an unfixed binary.
         expect(Date.now() - sentAt, `${kind} elapsed ms before held turn release`).toBeLessThan(MID_TURN_TTL_MS * 0.9);
         const marker = `HELD_${kind.toUpperCase()}_DONE`;
         held.sendRaw(sseData({ type: "text-delta", id: "answer_1", delta: marker }));
@@ -1015,8 +1016,9 @@ tmuxTest("logout during a running subagent turn does not re-arm stale warming or
     expect(session.paneStatus(), "fx alive after /logout").toEqual({ dead: false, status: null });
     await waitUntil(() => issuer.revocations.length >= 2, "logout to revoke tokens", TIMEOUT);
 
-    // Guard against hitting the 0.9 * TTL late cutoff before releasing the
-    // held subagent turn, which would suppress arming even on an unfixed binary.
+    // Guard against hitting the 0.9 * TTL ping interval (strictly below the
+    // 0.95 * TTL late cutoff) before releasing the held subagent turn, which
+    // would suppress arming even on an unfixed binary.
     expect(Date.now() - sentAt, "elapsed ms before held subagent release").toBeLessThan(MID_TURN_TTL_MS * 0.9);
     expect(anySessionLogContains(subj.home, "HELD_CHILD_DONE"), "marker absent before releasing child stream").toBe(false);
     sendChildChunk(sseData({ type: "text-delta", id: "answer_1", delta: "HELD_CHILD_DONE" }));

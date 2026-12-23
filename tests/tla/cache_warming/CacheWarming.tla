@@ -182,7 +182,7 @@ Cancel ==
     /\ pingStale' = (inflight \/ pingStale)
     /\ sendStale' = (sending \/ sendStale)
     /\ pingCanceled' = (inflight /\ (pingCanceled \/ Bug # "no_cancel_inflight"))
-    /\ uncanceledPing' = (uncanceledPing \/ (inflight /\ ~pingCanceled /\ Bug = "no_cancel_inflight"))
+    /\ uncanceledPing' = (uncanceledPing \/ (inflight /\ ~pingCanceled'))
     /\ UNCHANGED <<sending, sendAge, touchAge, reqAge, pings, inflight,
                    pingAge, pingHit, cacheAge, slept, evicted, staleStop, writes,
                    timedOut, pingRefused, staleResend, staleArm>>

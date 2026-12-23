@@ -1507,7 +1507,7 @@ pub const SessionRuntime = struct {
     /// `cache_warmer_mutex -> Warmer.mutex`; always released before `destroy`
     /// or `leave`).
     cache_warmer_mutex: std.Io.Mutex = .init,
-    warming_epoch: u64 = 0,
+    warming_epoch: std.atomic.Value(u64) = .init(0),
     cache_warmer: ?*cache_warmer.Warmer = null,
     context_notice_hashes: std.AutoHashMapUnmanaged(u64, void) = .empty,
     context_notice_lock: std.Io.Mutex = .init,
@@ -1574,7 +1574,7 @@ pub const SessionRuntime = struct {
         self.cache_warmer_mutex.lockUncancelable(io);
         defer self.cache_warmer_mutex.unlock(io);
         if (self.cache_warmer == null) {
-            self.cache_warmer = cache_warmer.Warmer.createWithEpoch(self.warming_epoch) catch |err| {
+            self.cache_warmer = cache_warmer.Warmer.createWithEpoch(self.warming_epoch.load(.monotonic)) catch |err| {
                 debug_trace.logf("cache_warming", "event=unavailable err={s}", .{@errorName(err)});
                 return null;
             };
@@ -1584,12 +1584,9 @@ pub const SessionRuntime = struct {
 
     /// Current cache-warming epoch for this session. Stamped once when a turn
     /// is queued so completions from before an invalidation cannot arm.
-    pub fn warmingEpoch(self: *SessionRuntime) u64 {
+    pub fn warmingEpoch(self: *const SessionRuntime) u64 {
         if (comptime host_target.is_wasm) return 0;
-        const io = io_mod.getIo();
-        self.cache_warmer_mutex.lockUncancelable(io);
-        defer self.cache_warmer_mutex.unlock(io);
-        return self.warming_epoch;
+        return self.warming_epoch.load(.acquire);
     }
 
     /// Advances `warming_epoch` and disarms (or cancels when `cancel_in_flight`
@@ -1600,7 +1597,8 @@ pub const SessionRuntime = struct {
         const io = io_mod.getIo();
         self.cache_warmer_mutex.lockUncancelable(io);
         defer self.cache_warmer_mutex.unlock(io);
-        self.warming_epoch +%= 1;
+        const next_epoch = self.warming_epoch.load(.monotonic) +% 1;
+        self.warming_epoch.store(next_epoch, .release);
         if (self.cache_warmer) |warmer| warmer.invalidate(why, cancel_in_flight);
     }
 

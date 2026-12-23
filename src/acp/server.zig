@@ -10809,7 +10809,4 @@ test "cache warming stop: ACP credential and config commits stop stale warming" 
     try std.testing.expect(warmer.state.armed);
     try commitActiveSessionProvider(alloc, active, .codex, "openai/gpt-5");
     try std.testing.expect(!warmer.state.armed);
-
-    state.cache_warming = false;
-    try std.testing.expect(!state.cache_warming);
 }

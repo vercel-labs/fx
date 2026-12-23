@@ -1369,6 +1369,7 @@ pub fn Runtime(comptime App: type) type {
             // is the only way one can be remembered; clearing otherwise is a
             // no-op against a store that holds nothing.
             if (app.auth.credentialSource() == .fx_login) forgetCredentialSource(app);
+            errdefer if (result.session_deleted) app_agents_runtime.Runtime(App).cancelAllCacheWarmers(app, "logout");
             const changed = try app.auth.reconcileAfterFxLoginLogout(app.alloc);
             applyCredentialChange(app, changed);
             if (!changed and result.session_deleted) {
@@ -1937,6 +1938,7 @@ pub fn Runtime(comptime App: type) type {
                     }, true);
                     rememberCredentialSource(app, .gemini_api_key);
                     if (keySaveSwitchesTo(app, agent, saved, .google)) {
+                        if (saved.changed) app_agents_runtime.Runtime(App).cancelAllCacheWarmers(app, "credential_changed");
                         try switchProviderWithPreferredSource(app, agent, .google, false, .manual, .gemini_api_key);
                     } else {
                         applyCredentialChange(app, saved.changed);
@@ -1980,7 +1982,9 @@ pub fn Runtime(comptime App: type) type {
             if (try refuseCredentialChange(app, agent, .source_choice)) return;
             forgetCredentialSource(app);
             app.auth.closePicker(app.alloc);
-            applyCredentialChange(app, try app.auth.reselectByPrecedence(app.alloc));
+            const changed = try app.auth.reselectByPrecedence(app.alloc);
+            applyCredentialChange(app, changed);
+            if (!changed) app_agents_runtime.Runtime(App).cancelAllCacheWarmers(app, "credential_changed");
             try app.writeDomainNotice(.{
                 .topic = "auth",
                 .tone = .neutral,
@@ -5897,6 +5901,7 @@ const TestAuth = struct {
     select_result: ?bool = false,
     sign_in_transition: login_flow.SignInTransition = .none,
     logout_changed: bool = false,
+    reselect_changed: bool = true,
     selected_credential: ?credentials.Credential = null,
     logout_reconcile_error: ?anyerror = null,
     refresh_change: auth_transition.CredentialChange = .none,
@@ -6275,7 +6280,7 @@ const TestAuth = struct {
 
     fn reselectByPrecedence(self: *TestAuth, _: std.mem.Allocator) !bool {
         self.reselect_count += 1;
-        return true;
+        return self.reselect_changed;
     }
 
     fn closePicker(self: *TestAuth, _: std.mem.Allocator) void {
@@ -8592,6 +8597,13 @@ test "gemini API key save switches to Google and persists preference despite dam
         provider_selection: provider_runtime.Runtime,
         workspace_root: []const u8,
         main_agent: struct {
+            session: struct {
+                cancels: usize = 0,
+
+                pub fn invalidateCacheWarming(self: *@This(), _: []const u8, cancel_in_flight: bool) void {
+                    if (cancel_in_flight) self.cancels += 1;
+                }
+            } = .{},
             submission: @import("input_submit_runtime.zig").State = .{},
             stream: struct { active: bool = false } = .{},
             worker: struct {
@@ -8682,6 +8694,7 @@ test "gemini API key save switches to Google and persists preference despite dam
         .changed = true,
         .switch_provider = true,
     } });
+    try std.testing.expectEqual(@as(usize, 1), app.main_agent.session.cancels);
     var waited_ms: usize = 0;
     while (app.auth.provider_preparation) |task| : (waited_ms += 1) {
         if (task.done.load(.acquire)) break;
@@ -9567,4 +9580,16 @@ test "cache warming stop: adoptProviderSwitch and finishProviderSwitch cancel wa
         false,
     ));
     try std.testing.expectEqual(@as(usize, 1), sapp.main_agent.session.cancels);
+
+    // applyAutomaticCredential cancels even when reselectByPrecedence keeps the same source kind.
+    var auto_app: TestApp = .{};
+    defer auto_app.deinit();
+    auto_app.auth.reselect_changed = false;
+    try Runtime(TestApp).applyAutomaticCredential(&auto_app, auto_app.agent());
+    try std.testing.expectEqual(@as(usize, 1), auto_app.main_agent.session.cancels);
+
+    // applyLogoutResult cancels via errdefer when reconcile fails after deleting the session.
+    auto_app.auth.logout_reconcile_error = error.OutOfMemory;
+    try std.testing.expectError(error.OutOfMemory, Runtime(TestApp).applyLogoutResult(&auto_app, .{ .session_deleted = true }));
+    try std.testing.expectEqual(@as(usize, 2), auto_app.main_agent.session.cancels);
 }
