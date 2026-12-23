@@ -18,27 +18,14 @@ import {
   fakeShellRun,
   startDynamicFakeGateway,
 } from "./tmux-helpers";
+import { ignoresFileModes } from "./file-modes";
 
 const TIMEOUT = 90_000;
 const SETTINGS = { sandbox: "none", permission_mode: "auto", yolo_acknowledged: true, ...(process.env.FX_E2E_BUILD_CHANNEL === "dev" ? { experimental: { hooks: true } } : {}) };
 const CONTROL_FILE_REFUSAL = "is one of fx's control files";
 
-// Whether this process can list a folder it may not search: root, or a process with CAP_DAC_OVERRIDE, can.
-const FOLDER_PERMISSIONS_IGNORED = (() => {
-  const probe = mkdtempSync(join(tmpdir(), "fx-folder-permissions-"));
-  const locked = join(probe, "locked");
-  mkdirSync(locked);
-  chmodSync(locked, 0o000);
-  try {
-    readdirSync(locked);
-    return true;
-  } catch {
-    return false;
-  } finally {
-    chmodSync(locked, 0o700);
-    rmSync(probe, { recursive: true, force: true });
-  }
-})();
+// Whether this process can bypass file/folder permissions, as root or CAP_DAC_OVERRIDE / CAP_DAC_READ_SEARCH can.
+const FOLDER_PERMISSIONS_IGNORED = ignoresFileModes();
 if (FOLDER_PERMISSIONS_IGNORED) console.log("control-file-permissions: this process ignores folder permissions, so the unsearchable agent folder tests skip");
 
 const cleanups: string[] = [];

@@ -912,6 +912,7 @@ fn serveOnThread(io: std.Io, gpa: Allocator, home: []const u8, stop: *std.atomic
 
 fn waitForSocket(alloc: Allocator, home: []const u8) ![]u8 {
     const path = try owner.socketPathForTest(alloc, home);
+    errdefer alloc.free(path);
     const deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + 5_000;
     while (std.Io.Clock.awake.now(testing.io).toMilliseconds() < deadline) {
         const address = std.Io.net.UnixAddress.init(path) catch return error.NameTooLong;
@@ -951,6 +952,35 @@ fn welcomingOwner(io: std.Io, path: []const u8, stop: *std.Io.Event) void {
 }
 
 fn wakeNothing(_: *anyopaque) void {}
+
+fn wakeEvent(context: *anyopaque) void {
+    const event: *std.Io.Event = @ptrCast(@alignCast(context));
+    event.set(testing.io);
+}
+
+/// Waits for `client.isClosed()` using its `Wake` event. Resets `woken` before
+/// `isClosed()` so a wake from `markClosed` (which sets `closed` under mutex
+/// before calling `wake`) cannot be lost (RULES.md R7.3).
+fn waitClosed(client: *owner_client.Client, woken: *std.Io.Event, limit_ms: i64) !void {
+    const deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + limit_ms;
+    while (true) {
+        woken.reset();
+        if (client.isClosed()) return;
+        const left = deadline - std.Io.Clock.awake.now(testing.io).toMilliseconds();
+        if (left <= 0) return error.ClientNeverClosed;
+        woken.waitTimeout(testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(left) } }) catch {};
+    }
+}
+
+/// Waits until the fake server records at least one "slow" call.
+/// Kept sleep: the fake server is a separate `sh` process that appends to a file.
+fn waitForSlowCall(fixture: *const fake_server.Fixture) !void {
+    const deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + 10_000;
+    while (fixture.slowCalls() == 0) {
+        if (std.Io.Clock.awake.now(testing.io).toMilliseconds() > deadline) return error.CallNeverReachedServer;
+        testing.io.sleep(.fromMilliseconds(10), .awake) catch {};
+    }
+}
 
 fn sharedFor(alloc: Allocator, home: []const u8, woken: *u8) !Shared {
     return Shared.init(.{
@@ -1220,8 +1250,14 @@ test "a call in flight when the connection closes ends as lost, and its server r
     const path = try waitForSocket(alloc, home);
     defer alloc.free(path);
 
-    var woken: u8 = 0;
-    var shared = try sharedFor(alloc, home, &woken);
+    var woken: std.Io.Event = .unset;
+    var shared = try Shared.init(.{
+        .io = testing.io,
+        .gpa = alloc,
+        .fx_home = home,
+        .spawn_owner = false,
+        .wake = .{ .context = &woken, .wake = wakeEvent },
+    });
     defer shared.deinit();
     const argv = [_][]const u8{fixture.server};
     // Two servers with two keys, so the second one's registration can come
@@ -1233,23 +1269,13 @@ test "a call in flight when the connection closes ends as lost, and its server r
 
     // A call that never answers, so it is in flight when the owner goes.
     const handle = try shared.call("a", "slow", "{}");
-    const slow_deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + 10_000;
-    while (fixture.slowCalls() == 0) {
-        if (std.Io.Clock.awake.now(testing.io).toMilliseconds() > slow_deadline) return error.CallNeverReachedServer;
-        // Polls for the fake server to note the call, a bounded wait.
-        testing.io.sleep(.fromMilliseconds(10), .awake) catch {};
-    }
+    try waitForSlowCall(&fixture);
 
     // The owner goes away with the call in flight.
     stop.store(true, .release);
     first_owner.join();
     first_joined = true;
-    const closed_deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + 5_000;
-    while (!shared.client.isClosed()) {
-        if (std.Io.Clock.awake.now(testing.io).toMilliseconds() > closed_deadline) return error.ClientNeverClosed;
-        // Polls for the reader to see the socket end, a bounded wait.
-        testing.io.sleep(.fromMilliseconds(10), .awake) catch {};
-    }
+    try waitClosed(&shared.client, &woken, 5_000);
 
     // A new owner serves the same fx home.
     var stop_next = std.atomic.Value(bool).init(false);
@@ -1291,18 +1317,19 @@ test "a call through the owner answers, and two sessions get one process" {
     defer fixture.deinit();
     var stop = std.atomic.Value(bool).init(false);
     const thread = try std.Thread.spawn(.{}, serveOnThread, .{ testing.io, alloc, home, &stop });
-    var joined = false;
-    defer if (!joined) {
+    defer {
         stop.store(true, .release);
         thread.join();
-    };
+    }
     const path = try waitForSocket(alloc, home);
     defer alloc.free(path);
 
     var woken_a: u8 = 0;
     var woken_b: u8 = 0;
     var first = try sharedFor(alloc, home, &woken_a);
+    defer first.deinit();
     var second = try sharedFor(alloc, home, &woken_b);
+    defer second.deinit();
     const argv = [_][]const u8{fixture.server};
     try first.add("fake", .{ .name = "fake", .transport = .{ .stdio = .{ .argv = &argv } }, .timeouts = .{ .start_ms = 15_000 } });
     try second.add("fake", .{ .name = "fake", .transport = .{ .stdio = .{ .argv = &argv } }, .timeouts = .{ .start_ms = 15_000 } });
@@ -1311,12 +1338,6 @@ test "a call through the owner answers, and two sessions get one process" {
     const second_call = try second.call("fake", "echo", "{\"text\":\"pid\"}");
     const second_event = try takeCalled(&second, "fake", second_call);
     try testing.expectEqualStrings(try pidOf(try resultContent(first_event)), try pidOf(try resultContent(second_event)));
-
-    first.deinit();
-    second.deinit();
-    stop.store(true, .release);
-    thread.join();
-    joined = true;
 }
 
 test "an owner that goes away ends a call in flight as lost" {
@@ -1331,6 +1352,11 @@ test "an owner that goes away ends a call in flight as lost" {
     defer fixture.deinit();
     var stop = std.atomic.Value(bool).init(false);
     const thread = try std.Thread.spawn(.{}, serveOnThread, .{ testing.io, alloc, home, &stop });
+    var joined = false;
+    defer if (!joined) {
+        stop.store(true, .release);
+        thread.join();
+    };
     const path = try waitForSocket(alloc, home);
     defer alloc.free(path);
 
@@ -1340,30 +1366,15 @@ test "an owner that goes away ends a call in flight as lost" {
     const argv = [_][]const u8{fixture.server};
     try shared.add("fake", .{ .name = "fake", .transport = .{ .stdio = .{ .argv = &argv } }, .timeouts = .{ .start_ms = 15_000 } });
     const handle = try shared.call("fake", "echo", "{\"text\":\"slow\"}");
-    // The call must be in flight when the owner stops, and the owner tells the
-    // session nothing when it takes the call.
-    testing.io.sleep(.fromMilliseconds(200), .awake) catch {};
+    // Wait until the call reaches the fake server before stopping the owner.
+    try waitForSlowCall(&fixture);
     stop.store(true, .release);
     thread.join();
+    joined = true;
 
-    const deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + 10_000;
-    var lost = false;
-    while (std.Io.Clock.awake.now(testing.io).toMilliseconds() < deadline) {
-        if (shared.take()) |event| {
-            switch (event.kind) {
-                .called => |called| if (called.call == handle) {
-                    try testing.expectEqual(engine.Outcome.lost, called.outcome);
-                    lost = called.maybe_ran;
-                },
-                else => {},
-            }
-            if (lost) break;
-        } else {
-            // Polls for the lost call's event, bounded by the deadline above.
-            testing.io.sleep(.fromMilliseconds(10), .awake) catch {};
-        }
-    }
-    try testing.expect(lost);
+    const event = try takeCalled(&shared, "fake", handle);
+    try testing.expectEqual(engine.Outcome.lost, event.kind.called.outcome);
+    try testing.expect(event.kind.called.maybe_ran);
 }
 
 test "a refused call ends as never run, and the other calls stay in flight" {

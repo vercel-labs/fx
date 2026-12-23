@@ -97,11 +97,39 @@ export class PtySession {
       { cwd: opts.cwd, env: { PATH: "/usr/bin:/bin" }, terminal },
     );
     const deadline = Date.now() + 5_000;
-    while (!existsSync(ttyFile) || readFileSync(ttyFile, "utf8").trim() === "") {
-      if (Date.now() > deadline) throw new Error("the PTY wrapper never wrote its terminal name");
-      await Bun.sleep(5);
+    let ttyPath = "";
+    try {
+      for (;;) {
+        if (existsSync(ttyFile)) {
+          const raw = readFileSync(ttyFile, "utf8");
+          if (raw.endsWith("\n") && raw.trim() !== "") {
+            ttyPath = raw.trim();
+            break;
+          }
+        }
+        if (proc.exitCode !== null) {
+          throw new Error(`the PTY wrapper exited with status ${proc.exitCode} before writing its terminal name`);
+        }
+        if (Date.now() > deadline) throw new Error("the PTY wrapper never wrote its terminal name");
+        await Bun.sleep(5);
+      }
+    } catch (err) {
+      if (proc.exitCode === null) {
+        try {
+          process.kill(proc.pid, "SIGKILL");
+        } catch {
+          // Process already exited.
+        }
+        await proc.exited;
+      }
+      try {
+        terminal.close();
+      } catch {
+        // Terminal already closed.
+      }
+      throw err;
     }
-    session = new PtySession(terminal, proc, readFileSync(ttyFile, "utf8").trim(), stderrPath);
+    session = new PtySession(terminal, proc, ttyPath, stderrPath);
     session.text = pending.join("");
     return session;
   }

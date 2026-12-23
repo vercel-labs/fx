@@ -1059,7 +1059,7 @@ test("always fails", () => {
   });
 
   // The scheduled full macOS run names the failed files in its issue from
-  // this list (.github/workflows/macos-e2e.yml).
+  // this list (.github/workflows/nightly.yml).
   test("FX_E2E_FAILED_UNITS lists each unit that still fails after its retry, and the tests never see it", () => {
     withFixtureDir((dir) => {
       const seenPath = join(dir, "seen.log");

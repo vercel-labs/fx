@@ -37,6 +37,10 @@ pub const Skill = struct {
     source: SkillSource,
     /// Owned with discovered entries. Null keeps managed skills strict.
     read_authority: ?[]const u8 = null,
+    /// Owned with discovered entries when the skill's root directory itself
+    /// may traverse a symlink inside an authority (for example `~/.fx/skills`
+    /// symlinked inside `$HOME` while candidate symlinks stay `link_not_followed`).
+    root_read_authority: ?[]const u8 = null,
     metadata_inode: std.Io.File.INode = 0,
     metadata_size: u64 = 0,
     metadata_mtime: std.Io.Timestamp = .zero,

@@ -17,10 +17,11 @@ const paste_events_mode_query_sequence = "\x1b[?5522$p";
 pub const paste_events_disable_with_fence_sequence =
     paste_events_disable_sequence ++ paste_events_mode_query_sequence ++ theme_response_fence_query;
 
-/// Frame-attached DEC mode 5522 transition so paste-event suppression commits
-/// atomically with the frame that shows or hides a decision/auth surface
-/// (`disable` before painted cells; `enable` after painted cells, R1.8, R4.1).
-pub const PasteEventsTransition = enum { none, disable, enable };
+/// Frame-attached DEC mode 5522 / DA1 decision-fence transition so paste-event
+/// suppression and the CPR drain fence commit atomically with the frame that
+/// shows or hides a decision/auth surface (`disable`/`fence_only` before
+/// painted cells; `enable` after painted cells, R1.8, R4.1).
+pub const PasteEventsTransition = enum { none, disable, enable, fence_only };
 const bracketed_and_paste_events_enable_sequence = "\x1b[?2004h\x1b[?5522h";
 pub const theme_notification_enable_sequence = "\x1b[?2031h";
 pub const theme_notification_disable_sequence = "\x1b[?2031l";

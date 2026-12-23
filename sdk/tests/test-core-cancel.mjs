@@ -10,7 +10,7 @@ const defaultWasm = resolve(scriptDir, "../../zig-out/bin/fx-core.wasm");
 const wasmPath = resolve(process.argv[2] || defaultWasm);
 
 if (!supportsJspi()) {
-  console.error("Node JSPI is disabled. Run with: node --experimental-wasm-jspi sdk/scripts/test-core-cancel.mjs");
+  console.error("Node JSPI is disabled. Run with: node --experimental-wasm-jspi sdk/tests/test-core-cancel.mjs");
   process.exit(2);
 }
 

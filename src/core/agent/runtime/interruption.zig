@@ -45,6 +45,42 @@ pub fn persistInterruptedTurnOnce(
         terminal_materializing,
         null,
         null,
+        &.{},
+        .turn,
+    );
+}
+
+/// Persists a turn cancelled mid-step along with the remaining queued sibling
+/// calls that never ran (`finishPendingCancelledCalls`).
+pub fn persistInterruptedTurnWithPendingOnce(
+    hooks: *const AgentRuntimeDeps,
+    finalization: *TurnFinalizationGuard,
+    job: QueuedPrompt,
+    partial_assistant: ?[]const u8,
+    active_tool_call: ?ToolCall,
+    completed_tool_names: [][]u8,
+    persisted: *bool,
+    trace_ctx: TraceContext,
+    current_turn_messages: []const types.ChatMessage,
+    retained_candidate: ?[]const u8,
+    terminal_materializing: *bool,
+    cancelled_pending_calls: []const ToolCall,
+) !void {
+    return persistInterruptedTurnWithPresentation(
+        hooks,
+        finalization,
+        job,
+        partial_assistant,
+        active_tool_call,
+        completed_tool_names,
+        persisted,
+        trace_ctx,
+        current_turn_messages,
+        retained_candidate,
+        terminal_materializing,
+        null,
+        null,
+        cancelled_pending_calls,
         .turn,
     );
 }
@@ -78,6 +114,7 @@ pub fn persistCancelledTurnOnce(
         terminal_materializing,
         null,
         null,
+        &.{},
         origin,
     );
 }
@@ -95,6 +132,7 @@ pub fn persistInterruptedCommandTurnOnce(
     retained_candidate: ?[]const u8,
     terminal_materializing: *bool,
     cancelled_command: ?types.CancelledCommandPresentation,
+    cancelled_pending_calls: []const ToolCall,
 ) !void {
     return persistInterruptedTurnWithPresentation(
         hooks,
@@ -110,6 +148,7 @@ pub fn persistInterruptedCommandTurnOnce(
         terminal_materializing,
         cancelled_command,
         null,
+        cancelled_pending_calls,
         .turn,
     );
 }
@@ -130,6 +169,7 @@ pub fn persistInterruptedWaitTurnOnce(
     retained_candidate: ?[]const u8,
     terminal_materializing: *bool,
     cancelled_wait: types.CancelledWaitPresentation,
+    cancelled_pending_calls: []const ToolCall,
 ) !void {
     return persistInterruptedTurnWithPresentation(
         hooks,
@@ -145,6 +185,7 @@ pub fn persistInterruptedWaitTurnOnce(
         terminal_materializing,
         null,
         cancelled_wait,
+        cancelled_pending_calls,
         .turn,
     );
 }
@@ -154,6 +195,29 @@ pub fn persistInterruptedWaitTurnOnce(
 fn cancelQuestion(hooks: *const AgentRuntimeDeps, finalization: *const TurnFinalizationGuard) types.CancelQuestion {
     const decided = hooks.cancel_question orelse return .ask;
     return decided(hooks.ctx, finalization.turn_id);
+}
+
+fn dupePendingCancelledCalls(
+    alloc: Allocator,
+    calls: []const ToolCall,
+    active_tool_call: ?ToolCall,
+) ![]ToolCall {
+    if (calls.len == 0) return &.{};
+    var out: std.ArrayList(ToolCall) = .empty;
+    errdefer {
+        for (out.items) |call| types.freeToolCall(alloc, call);
+        out.deinit(alloc);
+    }
+    for (calls) |call| {
+        if (call.provenance == .provider_executed and call.provider_result != null) continue;
+        if (active_tool_call) |active| if (std.mem.eql(u8, active.id, call.id)) continue;
+        try out.append(alloc, try execution_memory_helpers.dupePersistedToolCall(alloc, call));
+    }
+    if (out.items.len == 0) {
+        out.deinit(alloc);
+        return &.{};
+    }
+    return out.toOwnedSlice(alloc);
 }
 
 fn persistInterruptedTurnWithPresentation(
@@ -170,6 +234,7 @@ fn persistInterruptedTurnWithPresentation(
     terminal_materializing: *bool,
     cancelled_command: ?types.CancelledCommandPresentation,
     cancelled_wait: ?types.CancelledWaitPresentation,
+    cancelled_pending_calls: []const ToolCall,
     cancellation_origin: types.CancellationOrigin,
 ) !void {
     if (persisted.*) return;
@@ -184,6 +249,12 @@ fn persistInterruptedTurnWithPresentation(
     defer if (durable_active_tool_call) |call| {
         types.freeToolCall(std.heap.c_allocator, call);
     };
+    const durable_pending_calls = try dupePendingCancelledCalls(
+        std.heap.c_allocator,
+        cancelled_pending_calls,
+        active_tool_call,
+    );
+    defer types.freeToolCallSlice(std.heap.c_allocator, durable_pending_calls);
     const full_execution = try runtime_execution_memory.buildInterruptedExecutionMemory(
         std.heap.c_allocator,
         current_turn_messages,
@@ -219,6 +290,7 @@ fn persistInterruptedTurnWithPresentation(
             .execution = execution,
             .cancelled_command = cancelled_command,
             .cancelled_wait = cancelled_wait,
+            .cancelled_pending_calls = durable_pending_calls,
             .steering_handoff = handed_off,
             .cancellation_origin = cancellation_origin,
             .cancel_question = cancelQuestion(hooks, finalization),
@@ -267,6 +339,7 @@ fn persistInterruptedTurnWithPresentation(
         .execution = execution,
         .cancelled_command = cancelled_command,
         .cancelled_wait = cancelled_wait,
+        .cancelled_pending_calls = durable_pending_calls,
         .steering_handoff = handed_off,
         .cancellation_origin = cancellation_origin,
         .cancel_question = cancelQuestion(hooks, finalization),
