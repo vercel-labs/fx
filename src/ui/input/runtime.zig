@@ -1060,6 +1060,9 @@ pub const Runtime = struct {
     /// end in it any more (`owed_replies.zig`).
     pub fn noteDeliverySettled(self: *Runtime) void {
         if (self.terminal_launch_cursor.heldBytes().len == 0) self.terminal_launch_cursor.owed.end();
+        self.terminal_theme_monitor.noteDeliveryEnd();
+        self.terminal_launch_cursor.noteDeliveryEnd();
+        self.terminal_cursor_probe.noteDeliveryEnd();
         self.terminal_action_decoder.noteDeliveryEnd();
     }
 
