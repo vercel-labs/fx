@@ -42,6 +42,11 @@ const ThemeUpdate = struct {
 pub const ForwardBytes = struct {
     storage: [max_candidate_bytes + 1]u8 = undefined,
     len: u8 = 0,
+    /// Number of leading bytes in `storage[0..len]` that were held across a
+    /// read boundary or >= 30 ms gap before a rejecting byte triggered
+    /// forwarding (`RULES.md` R3.8, R4.1).
+    held_prefix_len: u8 = 0,
+    held_across_gap: bool = false,
 
     pub fn slice(self: *const ForwardBytes) []const u8 {
         return self.storage[0..self.len];
@@ -102,6 +107,8 @@ pub const Monitor = struct {
     candidate: [max_candidate_bytes]u8 = undefined,
     candidate_len: u8 = 0,
     candidate_deadline_ms: i64 = 0,
+    candidate_started_ms: i64 = 0,
+    candidate_held_across_gap: bool = false,
     deferred: [max_candidate_bytes]u8 = undefined,
     deferred_start: u8 = 0,
     deferred_len: u8 = 0,
@@ -687,6 +694,16 @@ pub const Monitor = struct {
             self.candidate[1] == '[';
     }
 
+    /// Marks any incomplete candidate held at the end of a terminal read
+    /// delivery as held across a read boundary so downstream decoders preserve
+    /// gap provenance when the candidate is later forwarded (`RULES.md` R3.8,
+    /// R4.1).
+    pub fn noteDeliveryEnd(self: *Monitor) void {
+        if (self.candidate_len > 0) {
+            self.candidate_held_across_gap = true;
+        }
+    }
+
     pub fn feed(self: *Monitor, byte: u8, now_ms: i64) FeedResult {
         if (!self.enabled) return forwardByte(byte);
         if (self.candidate_len == 0 and byte != 0x1b) {
@@ -717,6 +734,12 @@ pub const Monitor = struct {
 
         const clipboard_start = clipboard_replies and
             clipboard_protocol.replyStartIsCertain(self.candidate[0..self.candidate_len]);
+        if (self.candidate_len == 0) {
+            self.candidate_started_ms = now_ms;
+            self.candidate_held_across_gap = false;
+        } else if (now_ms - self.candidate_started_ms >= 30) {
+            self.candidate_held_across_gap = true;
+        }
         self.candidate[self.candidate_len] = byte;
         self.candidate_len += 1;
         const candidate = self.candidate[0..self.candidate_len];
@@ -1205,14 +1228,20 @@ pub const Monitor = struct {
         self.deferred_len = self.candidate_len;
         self.candidate_len = 0;
         self.candidate_deadline_ms = 0;
+        self.candidate_started_ms = 0;
+        self.candidate_held_across_gap = false;
     }
 
     fn forwardCandidate(self: *Monitor) FeedResult {
         var forwarded = ForwardBytes{};
         @memcpy(forwarded.storage[0..self.candidate_len], self.candidate[0..self.candidate_len]);
         forwarded.len = self.candidate_len;
+        forwarded.held_prefix_len = if (self.candidate_len > 1) self.candidate_len - 1 else 0;
+        forwarded.held_across_gap = self.candidate_held_across_gap;
         self.candidate_len = 0;
         self.candidate_deadline_ms = 0;
+        self.candidate_started_ms = 0;
+        self.candidate_held_across_gap = false;
         return .{ .forward = forwarded };
     }
 
@@ -1225,15 +1254,21 @@ pub const Monitor = struct {
         var forwarded = ForwardBytes{};
         @memcpy(forwarded.storage[0..prefix_len], self.candidate[0..prefix_len]);
         forwarded.len = prefix_len;
+        forwarded.held_prefix_len = prefix_len;
+        forwarded.held_across_gap = self.candidate_held_across_gap;
         self.candidate[0] = 0x1b;
         self.candidate_len = 1;
         self.candidate_holds_clipboard = false;
+        self.candidate_started_ms = now_ms;
+        self.candidate_held_across_gap = false;
         self.candidate_deadline_ms = self.loneEscapeCandidateDeadlineMs(now_ms);
         return .{ .forward = forwarded };
     }
 
     fn forwardCandidateWith(self: *Monitor, byte: u8) FeedResult {
+        const prefix_len = self.candidate_len;
         var forwarded = self.forwardCandidate().forward;
+        forwarded.held_prefix_len = prefix_len;
         forwarded.storage[forwarded.len] = byte;
         forwarded.len += 1;
         return .{ .forward = forwarded };
@@ -3011,6 +3046,38 @@ test "clearDecisionFence preserves bare CSI introducer for paste handoff while d
     defer alloc.free(trace);
     try std.testing.expect(std.mem.find(u8, trace, "decision_fence_csi_candidate_dropped bytes=2") == null);
     try std.testing.expect(std.mem.find(u8, trace, "decision_fence_csi_candidate_dropped bytes=3 reason=surface_closed") != null);
+}
+
+test "theme monitor propagates held_across_gap provenance for private CSI across 40/50/60 ms gaps" {
+    for ([_][]const u8{ "\x1b[?", "\x1b[?1;2" }) |prefix| {
+        for ([_]i64{ 40, 50, 60 }) |gap_ms| {
+            var monitor = Monitor{};
+            defer monitor.deinit();
+            monitor.start();
+
+            for (prefix) |byte| {
+                try std.testing.expectEqual(FeedResult.pending, monitor.feed(byte, 1000));
+            }
+            const res = monitor.feed('n', 1000 + gap_ms);
+            try std.testing.expect(res == .forward);
+            try std.testing.expect(res.forward.held_across_gap);
+            try std.testing.expectEqual(@as(u8, @intCast(prefix.len)), res.forward.held_prefix_len);
+            try std.testing.expectEqual(@as(usize, prefix.len + 1), res.forward.slice().len);
+        }
+    }
+
+    // Whole unknown private CSI arriving in one read at 0 ms gap never sets held_across_gap.
+    {
+        var monitor = Monitor{};
+        defer monitor.deinit();
+        monitor.start();
+        for ("\x1b[?99") |byte| {
+            try std.testing.expectEqual(FeedResult.pending, monitor.feed(byte, 2000));
+        }
+        const res = monitor.feed('n', 2000);
+        try std.testing.expect(res == .forward);
+        try std.testing.expect(!res.forward.held_across_gap);
+    }
 }
 
 test "macos appearance watcher gate and refresh request" {

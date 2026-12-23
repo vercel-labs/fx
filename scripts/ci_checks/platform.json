@@ -1229,6 +1229,19 @@
       },
       "why": "Fuzz target gateway_event_class covering src/gateway/client.zig."
     },
+    "fuzz:gateway_initial_prompt_tokens": {
+      "covers": [
+        "src/gateway/client.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/gateway_initial_prompt_tokens/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "gateway_initial_prompt_tokens"
+      },
+      "why": "Fuzz target gateway_initial_prompt_tokens covering src/gateway/client.zig."
+    },
     "fuzz:gateway_json_decode": {
       "covers": [
         "src/gateway/client.zig"

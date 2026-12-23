@@ -6492,10 +6492,23 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
         }),
       });
       try {
-        // 1. Answer launch probes so native-clear probing is active on the first prompt.
-        expect(await pty.waitForOutput((out) => out.includes("\x1b[6n"), TIMEOUT)).toBe(true);
+        // 1. Answer launch probes and wait for both the first committed frame
+        //    (`Run /help`) and launch DA1 completion (`theme_held_writes_sent`)
+        //    before typing: `OSC 7501 state=idle` is emitted during pass 1
+        //    `collect_facts` before `commitFrame` sets `has_committed_frame`,
+        //    so typing right on `state=idle` can race ahead of the first frame
+        //    and legitimately skip `native_clear_probe` (`RULES.md` R7.3).
+        expect(
+          await pty.waitForOutput((out) => out.includes("\x1b[6n") && out.includes("\x1b[c"), TIMEOUT),
+        ).toBe(true);
         pty.write("\x1b[1;1R\x1b[1;2R\x1b[?62;22c");
-        expect(await pty.waitForOutput((out) => out.includes("\x1b]7501;state=idle:app=fx\x1b\\"), TIMEOUT)).toBe(true);
+        expect(
+          await pty.waitForOutput(
+            (out) => out.includes("\x1b]7501;state=idle:app=fx\x1b\\") && out.includes("Run /help"),
+            TIMEOUT,
+          ),
+        ).toBe(true);
+        await waitForInputTrace(tracePath, "theme_held_writes_sent");
 
         // 2. Submit a prompt (starting a native-clear probe) so the approval opens
         //    with an active CPR drain fence (`cpr_fence_started`).
@@ -6529,6 +6542,82 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
         expect(pty.stderr()).toBe("");
       } finally {
         await pty.dispose();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "held private CSI prefix across 50, 75, and 80 ms gaps completed by non-reply letter latches sticky guard across DA1 so Enter never approves",
+    async () => {
+      for (const prefix of ["\x1b[?", "\x1b[?1;2"]) {
+        for (const gapMs of [50, 75, 80]) {
+          const root = createIsolatedRoot("ask");
+          const tracePath = join(root.root, `held-private-csi-${gapMs}-trace.log`);
+          const gateway = startFakeGateway([
+            outerCommandCall(),
+            outerText("held private csi deny handled"),
+          ]);
+          gateways.push(gateway);
+          const ptyDir = join(root.root, "pty");
+          mkdirSync(ptyDir, { recursive: true });
+          const pty = await PtySession.launch({
+            bin: FX_BIN,
+            cwd: root.workspace,
+            dir: ptyDir,
+            cols: 120,
+            rows: 36,
+            env: definedStringEnv({
+              PATH: process.env.PATH ?? "/usr/bin:/bin",
+              TERM: "xterm-ghostty",
+              TERM_PROGRAM: "ghostty",
+              TERM_PROGRAM_VERSION: "1.3.1",
+              FX_SOUND: "0",
+              FX_TRACE_LOG: tracePath,
+              FX_TRACE_SCOPES: "input,permission,theme",
+              ...fakeGatewayEnv(root, gateway),
+            }),
+          });
+          try {
+            // 1. Settle launch probes so startup is idle and theme_monitor is active.
+            expect(await pty.waitForOutput((out) => out.includes("\x1b[6n"), TIMEOUT)).toBe(true);
+            pty.write("\x1b[1;1R\x1b[1;2R\x1b[?62;22c");
+            expect(await pty.waitForOutput((out) => out.includes("\x1b]7501;state=idle:app=fx\x1b\\"), TIMEOUT)).toBe(true);
+
+            // 2. Open the approval and clear the initial CPR fence with DA1.
+            pty.write("Run the generic approval fixture.\r");
+            expect(await pty.waitForOutput((out) => out.includes(APPROVAL_PROMPT), TIMEOUT)).toBe(true);
+            await waitForInputTrace(tracePath, "cpr_fence_started");
+            pty.write("\x1b[?62;22c");
+            await waitForInputTrace(tracePath, "cpr_fence_cleared");
+
+            // 3. Send incomplete private CSI prefix (`ESC[?` or `ESC[?1;2`), pause
+            //    50, 75, or 80 ms (straddling theme_monitor's 75 ms timeout drain),
+            //    then send user 'n', DA1, and Enter: sticky guard must latch and block Enter.
+            pty.write(prefix);
+            await Bun.sleep(gapMs);
+            pty.write("n");
+            await waitForInputTrace(tracePath, "held csi completed by non-reply byte");
+            pty.write("\x1b[?62;22c\r");
+            await waitForInputTrace(tracePath, "reason=dropped_input_before_enter");
+
+            expect(existsSync(join(root.workspace, "generic-preview-accepted.txt"))).toBe(false);
+            expect(pty.output()).toContain("Ignoring terminal data. Press an arrow key to continue.");
+
+            // 4. Trusted arrow navigation clears the guard and denies cleanly.
+            pty.write("\x1b[B\x1b[B\r");
+            expect(
+              await pty.waitForOutput((out) => out.includes("held private csi deny handled"), TIMEOUT),
+            ).toBe(true);
+            expect(existsSync(join(root.workspace, "generic-preview-accepted.txt"))).toBe(false);
+
+            pty.write("/quit\r");
+            expect(await pty.waitForExit(TIMEOUT)).toEqual({ code: 0, signal: null });
+            expect(pty.stderr()).toBe("");
+          } finally {
+            await pty.dispose();
+          }
+        }
       }
     },
     TIMEOUT,

@@ -5424,6 +5424,107 @@ test "filtered duplicate provider-executed call after recovery does not poison c
     try std.testing.expectEqual(@as(usize, 120), resumed.request_token_calibration.?.cost.exact_input_tokens);
 }
 
+test "continued reply calibrates and reports context usage from initial_input_tokens while keeping billed usage" {
+    const alloc = std.testing.allocator;
+    const model = "google/gemini-4-neon";
+    const route = "gateway\x00" ++ model;
+    const completions = [_]FakeCompletion{.{
+        .content = "long decode reply",
+        .finish_reason = .stop,
+        .usage = .{ .input_tokens = 91_394, .output_tokens = 67_110, .cache_read_tokens = 70_000 },
+        .initial_input_tokens = 13_600,
+    }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.record_usages = true;
+    var fixture = PromptFixture{};
+    const config = fixture.config();
+    const lifecycle = test_support.testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, config.workspace_root);
+    var agent: runtime_agent.Agent = .{};
+    defer agent.deinit(alloc);
+    var job = fixture.job();
+    job.model = @constCast(model);
+
+    try test_support.runFakePromptOnAgent(&agent, &gateway, &hooks, config, job, lifecycle);
+    try std.testing.expectEqualStrings("long decode reply", hooks.finish_assistant_text.?);
+    // Live calibration uses initial_input_tokens, not the summed multi-hop total.
+    try std.testing.expectEqual(@as(usize, 13_600), agent.request_token_calibration.?.cost.exact_input_tokens);
+    // Context meter receives initial_input_tokens, keeps output_tokens, and clears
+    // summed cache counts so `Usage` preserves its cached-within-input invariant.
+    try std.testing.expectEqual(@as(usize, 1), hooks.reported_usages.items.len);
+    try std.testing.expectEqual(@as(?u64, 13_600), hooks.reported_usages.items[0].input_tokens);
+    try std.testing.expectEqual(@as(?u64, 67_110), hooks.reported_usages.items[0].output_tokens);
+    try std.testing.expectEqual(@as(?u64, null), hooks.reported_usages.items[0].cache_read_tokens);
+    // Billing paths and saved call record input_tokens keep the summed total and cache counts.
+    try std.testing.expectEqual(@as(?u64, 91_394), agent.turn_usage.input_tokens);
+    try std.testing.expectEqual(@as(usize, 1), hooks.recorded_usages.items.len);
+    try std.testing.expectEqual(@as(?u64, 91_394), hooks.recorded_usages.items[0].input_tokens);
+    try std.testing.expectEqual(@as(?u64, 70_000), hooks.recorded_usages.items[0].cache_read_tokens);
+    const saved_calls = hooks.history_turns.items[0].assistant.execution.model_calls;
+    try std.testing.expectEqual(@as(?u64, 13_600), saved_calls[0].initial_input_tokens);
+    try std.testing.expectEqual(@as(?u64, 91_394), saved_calls[0].input_tokens);
+
+    // Resumed agent recovers calibration from initial_input_tokens.
+    var resumed: runtime_agent.Agent = .{};
+    defer resumed.deinit(alloc);
+    resumed.restoreRequestTokenCalibration(hooks.history_turns.items, route);
+    try std.testing.expectEqual(@as(usize, 13_600), resumed.request_token_calibration.?.cost.exact_input_tokens);
+
+    // Oversized initial_input_tokens falls back to summed total and is stripped from the saved record.
+    const invalid_completions = [_]FakeCompletion{.{
+        .content = "fallback reply",
+        .finish_reason = .stop,
+        .usage = .{ .input_tokens = 91_394, .output_tokens = 50, .cache_read_tokens = 70_000 },
+        .initial_input_tokens = 200_000,
+    }};
+    var invalid_gateway = FakeGateway.init(alloc, &invalid_completions);
+    defer invalid_gateway.deinit();
+    var invalid_hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer invalid_hooks.deinit();
+    invalid_hooks.record_usages = true;
+    var invalid_agent: runtime_agent.Agent = .{};
+    defer invalid_agent.deinit(alloc);
+    try test_support.runFakePromptOnAgent(&invalid_agent, &invalid_gateway, &invalid_hooks, config, job, lifecycle);
+    try std.testing.expectEqual(@as(usize, 91_394), invalid_agent.request_token_calibration.?.cost.exact_input_tokens);
+    try std.testing.expectEqual(@as(?u64, 91_394), invalid_hooks.reported_usages.items[0].input_tokens);
+    try std.testing.expectEqual(@as(?u64, 70_000), invalid_hooks.reported_usages.items[0].cache_read_tokens);
+    try std.testing.expectEqual(@as(?u64, null), invalid_hooks.history_turns.items[0].assistant.execution.model_calls[0].initial_input_tokens);
+
+    // Provider-executed tool steps still skip calibration and context meter even with initial_input_tokens.
+    const provider_calls = [_]ToolCall{.{
+        .id = "provider_init_1",
+        .name = "exa_search",
+        .arguments_json = "{\"query\":\"zig\"}",
+        .provider_result = "{\"results\":[]}",
+        .provenance = .provider_executed,
+    }};
+    const tool_completions = [_]FakeCompletion{
+        .{
+            .tool_calls = &provider_calls,
+            .finish_reason = .tool_calls,
+            .usage = .{ .input_tokens = 91_394, .output_tokens = 50 },
+            .initial_input_tokens = 13_600,
+        },
+        .{
+            .content = "done",
+            .finish_reason = .stop,
+            .usage = .{ .input_tokens = 500, .output_tokens = 10 },
+        },
+    };
+    var tool_gateway = FakeGateway.init(alloc, &tool_completions);
+    defer tool_gateway.deinit();
+    var tool_hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer tool_hooks.deinit();
+    var tool_agent: runtime_agent.Agent = .{};
+    defer tool_agent.deinit(alloc);
+    try test_support.runFakePromptOnAgent(&tool_agent, &tool_gateway, &tool_hooks, config, job, lifecycle);
+    try std.testing.expectEqual(@as(usize, 1), tool_hooks.reported_usages.items.len);
+    try std.testing.expectEqual(@as(?u64, 500), tool_hooks.reported_usages.items[0].input_tokens);
+    try std.testing.expectEqual(@as(usize, 500), tool_agent.request_token_calibration.?.cost.exact_input_tokens);
+}
+
 test "provider-executed tool steps skip context meter report_usage while keeping billing" {
     const alloc = std.testing.allocator;
     const model = "fixture/provider-tool-context-meter";
@@ -10800,29 +10901,36 @@ test "processQueuedPrompt shows a failure fx compacts and sends again inside a r
     turns.init();
     var job = fixture.job();
     job.history = &turns.history;
-    // fx retries the 503 as try 2; try 2 is too long, so fx compacts, in
-    // two notes requests, and sends it again inside try 2, which answers.
+    // fx retries the 503 as try 2; try 2 is too long, so fx compacts and
+    // sends it again inside try 2, which answers. The fixture's Claude asks
+    // its provider first for a block over the part an earlier request
+    // carried; the provider answers with no block, so fx writes its own
+    // summary, in two notes requests.
     var gateway = FakeGateway.init(alloc, &.{
         .{ .status = .service_unavailable, .retry_after_seconds = 1 },
         size_refusal,
+        .{ .content = "No block here." },
         .{ .content = "Facts:\nF1 (T1): the build ran" },
         .{ .content = "Facts:\nF2 (T1): the build ran" },
         .{ .content = "Answered after the compaction" },
     });
     defer gateway.deinit();
+    gateway.allow_compaction_reply_tail = true;
 
     try runFakePrompt(&gateway, &hooks, config, job);
 
     const live = hooks.model_calls.items;
-    try std.testing.expectEqual(@as(usize, 5), live.len);
+    try std.testing.expectEqual(@as(usize, 6), live.len);
     try std.testing.expectEqual(@as(?u32, 2), live[0].next_try);
     try std.testing.expectEqual(types.ModelCallOutcome.failed, live[1].outcome);
     try std.testing.expectEqual(@as(?u32, null), live[1].next_try);
-    try std.testing.expectEqual(types.ModelCallPurpose.compaction, live[2].purpose);
-    try std.testing.expectEqual(types.ModelCallPurpose.compaction, live[3].purpose);
-    try std.testing.expectEqual(types.ModelCallOutcome.completed, live[4].outcome);
-    try std.testing.expectEqual(@as(?u32, 2), live[4].recovered_on_try);
-    try std.testing.expectEqual(@as(?u32, null), live[4].resent_as_try);
+    // The provider's block request, then fx's two notes requests.
+    for (live[2..5]) |row| try std.testing.expectEqual(types.ModelCallPurpose.compaction, row.purpose);
+    try std.testing.expect(std.mem.find(u8, gateway.request_bodies.items[2], "\"compaction\":{") != null);
+    try std.testing.expectEqual(types.ModelCallOutcome.completed, live[5].outcome);
+    try std.testing.expectEqual(@as(?u32, 2), live[5].recovered_on_try);
+    try std.testing.expectEqual(@as(?u32, null), live[5].resent_as_try);
+    try std.testing.expectEqualStrings("Answered after the compaction", hooks.finish_assistant_text.?);
     try expectReplayMatchesLive(&hooks);
 }
 

@@ -307,6 +307,10 @@ pub const LaunchCursor = struct {
         return self.taken_ends_delivery;
     }
 
+    pub fn noteDeliveryEnd(self: *LaunchCursor) void {
+        self.probe.noteDeliveryEnd();
+    }
+
     /// Feeds one event-loop byte after the first frame (or during Pass 1) while
     /// listening asynchronously for a late launch cursor answer (`RULES.md` R2.1).
     pub fn feedEventLoop(self: *LaunchCursor, byte: u8, now_ms: i64) cursor_probe.FeedResult {
