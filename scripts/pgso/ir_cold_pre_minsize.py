@@ -63,6 +63,7 @@ from scripts.pgso.model import (
     read_text,
     write_text,
 )
+from scripts.pgso.runner import PipelineCancelled
 from scripts.zig_imports import display, show_error
 
 MAX_SMALL_CALLEE_INSNS = 150
@@ -522,15 +523,17 @@ def apply_warning_round_update(
     k_roots: set[str],
     prep_callees: Mapping[str, Iterable[str]],
     prep_insns: Mapping[str, int],
+    hot_cone_pinned: set[str] | None = None,
 ) -> None:
     """Apply one deterministic convergence update from profile-use warning targets."""
     round_cold_mark = set(cold_mark)
     round_force_cold = set(force_cold_warned)
     round_unmarkable = round_cold_mark - round_force_cold
+    protected_unmarked = hot_cone_pinned if hot_cone_pinned is not None else set()
     hot_unmark: set[str] = set()
     hops = min(attempt, 4)
     for fn in sorted(converge_targets):
-        if fn in hot_or_startup or (fn in k_roots and attempt <= 2):
+        if fn in hot_or_startup or fn in k_roots or fn in protected_unmarked:
             hot_unmark |= expand_hash_warning_cone(fn, prep_callees, prep_insns, hops=hops)
         elif fn in pinned_unmarked:
             cone = expand_hash_warning_cone(fn, prep_callees, prep_insns, hops=hops)
@@ -550,6 +553,7 @@ def apply_warning_round_update(
     if hot_unmark:
         force_cold_warned -= hot_unmark
         cold_mark -= hot_unmark
+        protected_unmarked |= hot_unmark
 
 
 def _compact_selector_summary(path: pathlib.Path) -> dict[str, Any] | None:
@@ -905,7 +909,7 @@ def main(argv: list[str] | None = None) -> int:
             write_text(args.output, renamed_text, "renamed profile text")
         else:
             raise RuntimeError(f"unsupported command: {args.command}")
-    except Exception as error:
+    except (Exception, PipelineCancelled) as error:
         show_error("ir_cold_pre_minsize", error)
         return 1
     print(json.dumps(result, sort_keys=True))

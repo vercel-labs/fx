@@ -1,12 +1,13 @@
-"""Linux only: fx's Zig unit tests, run on code that went through the PGSO transforms.
+"""fx's Zig unit tests, built through PGSO transforms and differentially checked against ReleaseSafe.
 
-The fx candidate's only behavior check is the E2E corpus. This step builds the
-unit test executable (`zig build install-test`) through the candidate's IR
-passes, outliners, and code generation, without a profile, and runs it.
-Every function is marked `minsize` first, so the size-only paths, the AArch64
-homogeneous prologue and epilogue, and both outliners reach as much code as
-they can. The executable is relinked with Zig's own link of the control test
-executable, the way scripts/pgso/linux.py relinks the fx candidate.
+Builds both the plain ReleaseSafe unit test executable (`zig build install-test`)
+and the PGSO-transformed unit test executable (every function marked `minsize`
+and `cold` so the size-only paths, the AArch64 homogeneous prologue and epilogue,
+and both outliners including the x86_64 `conservative-pgo` MachineOutliner reach
+as much code as they can, outlined in four parts, custom IR size passes, code
+generation, and relinking) on Linux (aarch64/x86_64) and macOS (aarch64), runs
+both, and requires exact parity of exit code, summary counts, and every per-test
+outcome.
 """
 from __future__ import annotations
 
@@ -16,11 +17,19 @@ import os
 import pathlib
 import re
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
-from scripts import unit_test_shards
-from scripts.pgso import linux
-from scripts.pgso.model import PgsoError, checked_is_file, copy_notes, write_text_replacing
+from scripts import child_process, unit_test_shards
+from scripts.clean_git import clean_git_environment, git_command
+from scripts.pgso import linux, macos, platforms
+from scripts.pgso.model import (
+    PgsoError,
+    checked_is_file,
+    copy_executable,
+    copy_notes,
+    read_sha256,
+    write_text_replacing,
+)
 from scripts.pgso.pipeline import (
     PROFILE_PREPARATION_PASSES,
     ArtifactSpec,
@@ -39,19 +48,31 @@ from scripts.pgso.pipeline import (
     run_with_zeroext_i16,
     zeroext_i16_evidence,
 )
-from scripts.pgso.runner import display_line, error_with_notes, run_checked, show
+from scripts.pgso.runner import (
+    CommandFailed,
+    build_workers,
+    display_line,
+    entry_text,
+    error_with_notes,
+    run_build_steps,
+    run_checked,
+    show,
+)
 from scripts.pgso.toolchain import Toolchain
+from scripts.zig_imports import display
 
 SELECTOR = "unit_tests"
-TARGETS = (linux.ARM64.TARGET, linux.X86_64.TARGET)
+TARGETS = (linux.ARM64.TARGET, linux.X86_64.TARGET, macos.TARGET)
 # One IR outliner run over the whole unit test module needs more memory than
 # a 16 GB Linux runner has. Each of four parts needs under 5 GB.
 OUTLINE_PARTS = 4
 
 # The fx candidate's profile-use passes without the profile, after every
-# function is marked `minsize`.
+# function is marked `minsize` and `cold` so x86_64 `conservative-pgo`
+# MachineOutliner outlines the transformed unit tests too.
 OPTIMIZE_FLAGS = (
     "-force-attribute=minsize",
+    "-force-attribute=cold",
     f"-passes=forceattrs,{PROFILE_PREPARATION_PASSES},default<O2>,mergefunc",
 )
 
@@ -106,11 +127,13 @@ def optimize_argv(toolchain: Toolchain, paths: PipelinePaths) -> tuple[str, ...]
 def object_argv(toolchain: Toolchain, paths: PipelinePaths) -> tuple[str, ...]:
     """llc as for the fx candidate, with its code generation and platform flags.
 
-    The tests are built position independent (see build.zig's `install-test`).
+    Linux tests are built position independent (see build.zig's `install-test`).
     llc ignores the bitcode's PIE level, and on x86_64 the default static
     model emits absolute relocations that the PIE link rejects.
     """
     argv = candidate_object_argv(toolchain, dataclasses.replace(paths, selector="fx"))
+    if toolchain.target == macos.TARGET:
+        return argv
     return (*argv[:-3], "-relocation-model=pic", *argv[-3:])
 
 
@@ -177,9 +200,19 @@ def outline_in_parts(
         source.with_name(f"{paths.binary_name}.outlined.{index}.bc")
         for index in range(OUTLINE_PARTS)
     )
-    for index, (part, outlined_part) in enumerate(zip(parts, outlined_parts)):
+    def outline_part(index: int, part: pathlib.Path, outlined_part: pathlib.Path) -> None:
         _require_nonempty_file(part, f"unit test IR partition {index}")
         _outline_and_check(toolchain, paths, part, outlined_part, f"{name}-part-{index}")
+
+    run_build_steps(
+        tuple(
+            lambda index=index, part=part, outlined_part=outlined_part: outline_part(
+                index, part, outlined_part
+            )
+            for index, (part, outlined_part) in enumerate(zip(parts, outlined_parts))
+        ),
+        workers=build_workers(),
+    )
     run_checked(
         link_parts_argv(toolchain, outlined_parts, output),
         cwd=paths.root,
@@ -288,7 +321,11 @@ def _link_transformed(
     *,
     enable_outliner_suffix: bool = True,
 ) -> None:
-    if enable_outliner_suffix and toolchain.target == linux.ARM64.TARGET and getattr(toolchain, "llvm_mc", None) is not None:
+    if (
+        enable_outliner_suffix
+        and toolchain.target in (linux.ARM64.TARGET, macos.TARGET)
+        and getattr(toolchain, "llvm_mc", None) is not None
+    ):
         run_checked(
             (str(toolchain.opt), "-S", str(paths.profile_use_bitcode), "-o", str(paths.profile_use_ir)),
             cwd=paths.root, env=os.environ.copy(), timeout_s=900,
@@ -305,14 +342,222 @@ def _link_transformed(
             log_path=paths.logs / "unit-tests-object.json", require_empty_stderr=True,
         )
         _require_nonempty_file(paths.profile_use_object, "unit test object")
-    link_result = run_checked(
-        link_argv(toolchain, paths), cwd=paths.root, env=os.environ.copy(), timeout_s=900,
-        log_path=paths.logs / "link-unit-tests.json", require_empty_stderr=False,
-    )
-    if link_result.stderr_truncated:
-        raise PgsoError("unit test linker stderr exceeded the capture limit")
-    check_link_stderr(link_result.stderr)
+    if toolchain.target == macos.TARGET:
+        macos.link_candidate_binary(toolchain, paths)
+    else:
+        link_result = run_checked(
+            link_argv(toolchain, paths), cwd=paths.root, env=os.environ.copy(), timeout_s=900,
+            log_path=paths.logs / "link-unit-tests.json", require_empty_stderr=False,
+        )
+        if link_result.stderr_truncated:
+            raise PgsoError("unit test linker stderr exceeded the capture limit")
+        check_link_stderr(link_result.stderr)
     _require_nonempty_file(paths.candidate_binary, "transformed unit test executable")
+
+
+def parse_test_outcomes(output: str) -> dict[str, str]:
+    """Map every executed Zig test name to its outcome: OK, SKIP, FAIL, or CRASH."""
+    outcomes: dict[str, str] = {}
+    running: str | None = None
+    for line in output.splitlines():
+        if match := _TEST_LINE.match(line):
+            if running is not None:
+                outcomes[running] = "CRASH"
+                running = None
+            name, result = match[1], match[2]
+            if "FAIL" in result:
+                outcomes[name] = "FAIL"
+            elif result.endswith("OK"):
+                outcomes[name] = "OK"
+            elif result.endswith("SKIP"):
+                outcomes[name] = "SKIP"
+            else:
+                running = name
+        elif running is not None:
+            stripped = line.strip()
+            if line.startswith("FAIL"):
+                outcomes[running] = "FAIL"
+                running = None
+            elif stripped in ("OK", "SKIP"):
+                outcomes[running] = stripped
+                running = None
+    if running is not None:
+        outcomes[running] = "CRASH"
+    return outcomes
+
+
+def _capture_unit_run(binary: pathlib.Path, repo_root: pathlib.Path, log_path: pathlib.Path) -> dict[str, object]:
+    """Run one test executable once, capturing exit status, summary, and per-test outcomes."""
+    returncode = 0
+    error_text: str | None = None
+    try:
+        result = run_checked(
+            (str(binary),),
+            cwd=repo_root,
+            env=os.environ.copy(),
+            timeout_s=RUN_TIMEOUT_S,
+            log_path=log_path,
+            stdin_pipe=True,
+            max_capture_chars=RUN_CAPTURE_CHARS,
+        )
+        stderr = result.stderr
+    except CommandFailed as error:
+        try:
+            logged = json.loads(log_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            logged = {}
+        returncode = int(logged.get("returncode", -1)) if isinstance(logged, dict) else -1
+        stderr = str(logged.get("stderr", "")) if isinstance(logged, dict) else ""
+        error_text = error_with_notes(error)
+    except PgsoError as error:
+        returncode = -1
+        stderr = _logged_stderr(log_path)
+        error_text = error_with_notes(error)
+
+    try:
+        summary: dict[str, int] | None = parse_test_summary(stderr)
+    except PgsoError:
+        summary = None
+    outcomes = parse_test_outcomes(stderr)
+    return {
+        "binary": str(binary),
+        "log": str(log_path),
+        "returncode": returncode,
+        "summary": summary,
+        "outcomes": outcomes,
+        "failed_tests": failed_tests(stderr),
+        "error": error_text,
+    }
+
+
+def compare_unit_test_runs(
+    control: Mapping[str, object],
+    candidate: Mapping[str, object],
+) -> list[dict[str, object]]:
+    """Return every behavioral divergence between control and transformed unit-test runs."""
+    mismatches: list[dict[str, object]] = []
+    if control.get("returncode") != candidate.get("returncode"):
+        mismatches.append({
+            "kind": "returncode",
+            "test_name": None,
+            "control": control.get("returncode"),
+            "candidate": candidate.get("returncode"),
+        })
+    if control.get("summary") != candidate.get("summary"):
+        mismatches.append({
+            "kind": "summary",
+            "test_name": None,
+            "control": control.get("summary"),
+            "candidate": candidate.get("summary"),
+        })
+    ctrl_outcomes = control.get("outcomes") if isinstance(control.get("outcomes"), Mapping) else {}
+    cand_outcomes = candidate.get("outcomes") if isinstance(candidate.get("outcomes"), Mapping) else {}
+    for name in sorted(set(ctrl_outcomes) | set(cand_outcomes)):
+        c_val = ctrl_outcomes.get(name, "<MISSING>")
+        t_val = cand_outcomes.get(name, "<MISSING>")
+        if c_val != t_val:
+            mismatches.append({
+                "kind": "test_outcome",
+                "test_name": name,
+                "control": c_val,
+                "candidate": t_val,
+            })
+    return mismatches
+
+
+def _append_unit_diff_summary(
+    mismatches: Sequence[Mapping[str, object]],
+    *,
+    target: str,
+    shard: tuple[int, int] | None,
+) -> None:
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not summary_path:
+        return
+    label = f"{target} ({shard[0]}/{shard[1]})" if shard is not None else target
+    lines = [
+        f"### Unit-test differential mismatch on {label}",
+        "",
+        "| Kind | Test | Control (ReleaseSafe) | Candidate (PGSO) |",
+        "| --- | --- | --- | --- |",
+    ]
+    for item in mismatches[:25]:
+        test_name = display_line(str(item.get("test_name") or "-"))
+        ctrl = display_line(str(item.get("control")))
+        cand = display_line(str(item.get("candidate")))
+        lines.append(f"| `{item['kind']}` | `{test_name}` | `{ctrl}` | `{cand}` |")
+    if len(mismatches) > 25:
+        lines.append(f"\n*({len(mismatches) - 25} more mismatches in `logs/unit-tests-diff.json`)*")
+    lines.append("")
+    try:
+        with open(summary_path, "a", encoding="utf-8") as stream:
+            stream.write("\n".join(lines) + "\n")
+    except OSError as error:
+        show(sys.stderr, f"Unit-test differential could not write step summary: {entry_text(str(error))}\n")
+
+
+def run_differential_tests(
+    control_binary: pathlib.Path,
+    candidate_binary: pathlib.Path,
+    repo_root: pathlib.Path,
+    logs_dir: pathlib.Path,
+    *,
+    target: str = "",
+    shard: tuple[int, int] | None = None,
+) -> dict[str, object]:
+    """Run plain ReleaseSafe and PGSO-transformed unit tests and require exact parity."""
+    control_run = _capture_unit_run(control_binary, repo_root, logs_dir / "unit-tests-control.json")
+    candidate_run = _capture_unit_run(candidate_binary, repo_root, logs_dir / "unit-tests.json")
+    mismatches = compare_unit_test_runs(control_run, candidate_run)
+
+    diff_record: dict[str, object] = {
+        "schema_version": 1,
+        "status": "passed",
+        "control": {k: v for k, v in control_run.items() if k != "outcomes"},
+        "candidate": {k: v for k, v in candidate_run.items() if k != "outcomes"},
+        "control_test_count": len(control_run["outcomes"]),
+        "candidate_test_count": len(candidate_run["outcomes"]),
+        "mismatches": mismatches,
+    }
+    ctrl_summary = control_run["summary"]
+    cand_summary = candidate_run["summary"]
+    both_passed = (
+        control_run["returncode"] == 0
+        and candidate_run["returncode"] == 0
+        and isinstance(ctrl_summary, dict)
+        and isinstance(cand_summary, dict)
+        and ctrl_summary["failed"] == 0
+        and cand_summary["failed"] == 0
+        and ctrl_summary["passed"] > 0
+    )
+    if mismatches or not both_passed:
+        diff_record["status"] = "failed"
+    write_text_replacing(logs_dir / "unit-tests-diff.json", json.dumps(diff_record, indent=2) + "\n", "unit test diff")
+
+    if mismatches:
+        _append_unit_diff_summary(mismatches, target=target, shard=shard)
+        preview = "; ".join(
+            f"{m['kind']}[{m['test_name'] or '-'}]: control={m['control']!r} vs candidate={m['candidate']!r}"
+            for m in mismatches[:5]
+        )
+        show(sys.stderr, f"PGSO unit-test differential mismatch: {display(f'({len(mismatches)}): {preview}')}\n")
+        raise PgsoError(
+            f"transformed unit tests diverged from ReleaseSafe control ({len(mismatches)} mismatches): {preview}"
+        )
+    if not both_passed:
+        raise PgsoError(
+            f"unit tests failed on both control and transformed binaries: "
+            f"control={control_run['error'] or ctrl_summary}; candidate={candidate_run['error'] or cand_summary}"
+        )
+    assert isinstance(cand_summary, dict)
+    return {
+        **cand_summary,
+        "retried": False,
+        "differential_status": "passed",
+        "control_passed": ctrl_summary["passed"],
+        "control_skipped": ctrl_summary["skipped"],
+        "mismatches": 0,
+    }
 
 
 def _run_once(binary: pathlib.Path, repo_root: pathlib.Path, log_path: pathlib.Path) -> dict[str, int]:
@@ -417,6 +662,50 @@ def shard_filters(repo_root: pathlib.Path, shard: tuple[int, int]) -> tuple[str,
     return tuple(unit_test_shards.filters(files, index - 1, count, run_seconds))
 
 
+def _unit_test_source_sha(repo_root: pathlib.Path) -> str:
+    env_sha = os.environ.get("GITHUB_SHA", "").strip()
+    try:
+        completed = child_process.run(
+            git_command(repo_root, "rev-parse", "HEAD"),
+            env=clean_git_environment(),
+            timeout_s=15,
+            text=True,
+            check=True,
+        )
+        sha = completed.stdout.strip()
+        if len(sha) == 40:
+            return sha
+    except Exception:
+        pass
+    return env_sha
+
+
+def _unit_test_identity(
+    toolchain: Toolchain,
+    repo_root: pathlib.Path,
+    update_channel: str,
+) -> dict[str, str]:
+    host_arch = platforms.for_target(toolchain.target).HOST_ARCH
+    return {
+        "source_sha": _unit_test_source_sha(repo_root),
+        "target": toolchain.target,
+        "host_arch": host_arch,
+        "zig_version": str(getattr(toolchain, "zig_version", "") or ""),
+        "llvm_version": str(getattr(toolchain, "llvm_version", "") or ""),
+        "update_channel": update_channel,
+    }
+
+
+def _stage_control_product_exe(paths: PipelinePaths) -> None:
+    """Copy the product `fx` binary built by `emit_bitcode` into the control
+    prefix so `control/bin/fx-test` (which embeds `test_paths.product_exe =
+    <control_prefix>/bin/fx`) can run self-exe and tooling tests."""
+    control_fx = paths.control_binary.parent / "fx"
+    ir_fx = paths.ir_prefix / "bin" / "fx"
+    if not checked_is_file(control_fx) and checked_is_file(ir_fx):
+        copy_executable(ir_fx, control_fx, "ir product binary", "control product binary")
+
+
 def transformed_unit_tests(
     toolchain: Toolchain,
     repo_root: pathlib.Path,
@@ -426,7 +715,7 @@ def transformed_unit_tests(
     shard: tuple[int, int] | None = None,
 ) -> dict[str, object]:
     if toolchain.target not in TARGETS:
-        raise PgsoError(f"transformed unit tests run only on Linux, not {toolchain.target}")
+        raise PgsoError(f"transformed unit tests do not support target {toolchain.target}")
     filters = shard_filters(repo_root, shard) if shard is not None else ()
     spec = ArtifactSpec(
         repo_root=repo_root,
@@ -436,13 +725,60 @@ def transformed_unit_tests(
         test_filters=filters,
     )
     paths = PipelinePaths.create(output_dir, selector=SELECTOR)
-    build_control(toolchain, spec, paths)
-    emit_bitcode(toolchain, spec, paths)
+    run_build_steps(
+        (
+            lambda: build_control(toolchain, spec, paths),
+            lambda: emit_bitcode(toolchain, spec, paths),
+        ),
+        workers=build_workers(),
+    )
+    _stage_control_product_exe(paths)
     passes = build_transformed(toolchain, paths)
-    tests = run_tests(paths.candidate_binary, repo_root, paths.logs / "unit-tests.json")
+    control_sha = read_sha256(paths.control_binary, "control unit test executable") if checked_is_file(paths.control_binary) else ""
+    candidate_sha = read_sha256(paths.candidate_binary, "transformed unit test executable") if checked_is_file(paths.candidate_binary) else ""
+    shard_label = f"{shard[0]}/{shard[1]}" if shard is not None else None
+    identity = _unit_test_identity(toolchain, repo_root, update_channel)
+    try:
+        tests = run_differential_tests(
+            paths.control_binary,
+            paths.candidate_binary,
+            repo_root,
+            paths.logs,
+            target=toolchain.target,
+            shard=shard,
+        )
+    except PgsoError as error:
+        failed_manifest: dict[str, object] = {
+            "schema_version": 1,
+            "phase": "unit_tests",
+            "status": "failed",
+            "target": toolchain.target,
+            "identity": identity,
+            "shard": shard_label,
+            "control_sha256": control_sha,
+            "candidate_sha256": candidate_sha,
+            "error": error_with_notes(error),
+        }
+        write_text_replacing(output_dir / "manifest.json", json.dumps(failed_manifest, indent=2) + "\n", "unit test manifest")
+        raise
     summary: dict[str, object] = {"binary": str(paths.candidate_binary), "passes": passes, "tests": tests}
-    if shard is not None:
-        summary["shard"] = f"{shard[0]}/{shard[1]}"
+    if shard_label is not None:
+        summary["shard"] = shard_label
+    manifest: dict[str, object] = {
+        "schema_version": 1,
+        "phase": "unit_tests",
+        "status": "passed",
+        "target": toolchain.target,
+        "identity": identity,
+        "shard": shard_label,
+        "control_sha256": control_sha,
+        "candidate_sha256": candidate_sha,
+        "passed": tests["passed"],
+        "skipped": tests["skipped"],
+        "failed": 0,
+        "mismatches": int(tests["mismatches"]),
+    }
+    write_text_replacing(output_dir / "manifest.json", json.dumps(manifest, indent=2) + "\n", "unit test manifest")
     # The console also carries progress messages. Give consumers a separate JSON result.
     write_text_replacing(output_dir / "unit-summary.json", json.dumps(summary) + "\n", "unit test summary")
     return summary

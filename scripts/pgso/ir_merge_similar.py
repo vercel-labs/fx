@@ -2033,6 +2033,15 @@ def _display_rule() -> Callable[[str], str]:
     return display_line
 
 
+def _pipeline_cancelled() -> type[BaseException]:
+    root = str(pathlib.Path(__file__).resolve().parents[2])
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    from scripts.pgso.runner import PipelineCancelled
+
+    return PipelineCancelled
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Merge structurally identical cold functions in LLVM bitcode.")
     parser.add_argument("--libllvm", required=True, type=pathlib.Path)
@@ -2051,7 +2060,7 @@ def main(argv: list[str] | None = None) -> int:
             min_insts=args.min_insts,
             exclude_functions=_read_exclude_functions(args.exclude_functions),
         )
-    except (OSError, RuntimeError) as error:
+    except (OSError, RuntimeError, _pipeline_cancelled()) as error:
         display = _display_rule()
         sys.stderr.write(f"ir_merge_similar: {display(str(error))}\n")
         return 1

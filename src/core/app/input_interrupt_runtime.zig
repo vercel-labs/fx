@@ -81,21 +81,6 @@ pub fn InterruptRuntime(comptime App: type) type {
             return true;
         }
 
-        /// Cancels a `/compact` that waits for the next message, as the note
-        /// before it says Esc does. The worker sets that request only while
-        /// it works, and only this thread gives it work, so once it is idle
-        /// the request is this thread's to clear.
-        pub fn cancelScheduledCompaction(app: *App, agent: *AppAgent) bool {
-            if (comptime !agents.hasAgentField(App, "session")) return false;
-            if (comptime !@hasField(@TypeOf(agent.session), "agent")) return false;
-            if (agent.stream.active or agent.worker.isProcessing() or agent.worker.queuedPromptCount() > 0) return false;
-            if (!agent.session.agent.cancelRequestedCompaction()) return false;
-            const id = agent.worker.beginCompactionActivity(.manual, null);
-            agent.worker.settleCompactionActivity(id, .{ .outcome = .cancelled });
-            app.shell.render_requests.request(.footer);
-            return true;
-        }
-
         /// Stops the active work that `press` reached, and keeps the key and
         /// what it stopped for `/trace` (`diagnostics.recordKeyStop`), also
         /// when the screen update after the stop fails.
@@ -216,7 +201,10 @@ pub fn InterruptRuntime(comptime App: type) type {
                     if (mark_due)
                         line_entry = try shell_runtime.writeTurnCancelling(app.alloc, &app.shell, &app.metrics, question)
                     else
-                        try shell_runtime.writeTurnCancellation(app.alloc, &app.shell, &app.metrics, true, question);
+                        line_entry = try shell_runtime.writeTurnCancellationReturningEntryId(app.alloc, &app.shell, &app.metrics, true, question);
+                    if (comptime @hasField(AppAgent, "cancel_line_entry_id")) {
+                        agent.cancel_line_entry_id = line_entry;
+                    }
                 }
             }
             if (comptime @hasField(AppAgent, "cancel_notice")) {
@@ -350,44 +338,6 @@ pub fn InterruptRuntime(comptime App: type) type {
             return cancellationTarget(agent.stream.active, status);
         }
     };
-}
-
-const ScheduledCompactionApp = struct {
-    main_agent: struct {
-        worker: worker_runtime.WorkerRuntime = .{},
-        session: struct { agent: @import("../agent/runtime/agent.zig").Agent = .{} } = .{},
-        stream: struct { active: bool = false } = .{},
-    } = .{},
-    shell: struct { render_requests: @import("../../ui/render_request.zig").RenderRequestState = .{} } = .{},
-
-    fn agent(self: anytype) @TypeOf(&self.main_agent) {
-        return &self.main_agent;
-    }
-};
-
-test "Esc cancels a /compact that waits for the next message, and the row says it was cancelled" {
-    var app: ScheduledCompactionApp = .{};
-    defer app.agent().worker.deinit(std.testing.allocator);
-    defer app.agent().session.agent.deinit(std.testing.allocator);
-    try std.testing.expect(!InterruptRuntime(ScheduledCompactionApp).cancelScheduledCompaction(&app, app.agent()));
-    try std.testing.expectEqual(@as(?@import("../output/compaction_activity.zig").Operation, null), app.agent().worker.compactionActivitySnapshot().operation);
-
-    app.agent().session.agent.requestCompaction("fixture/model");
-    try std.testing.expect(InterruptRuntime(ScheduledCompactionApp).cancelScheduledCompaction(&app, app.agent()));
-    try std.testing.expect(app.agent().session.agent.requested_compaction == null);
-    const shown = app.agent().worker.compactionActivitySnapshot().operation.?;
-    try std.testing.expectEqual(@import("../output/compaction_activity.zig").Outcome.cancelled, shown.phase.terminal.outcome);
-    try std.testing.expect(shown.visible(@import("../shared/io.zig").milliTimestamp()));
-}
-
-test "Esc leaves a waiting /compact alone while a turn streams, since that turn may be compacting" {
-    var app: ScheduledCompactionApp = .{};
-    defer app.agent().worker.deinit(std.testing.allocator);
-    defer app.agent().session.agent.deinit(std.testing.allocator);
-    app.agent().session.agent.requestCompaction("fixture/model");
-    app.agent().stream.active = true;
-    try std.testing.expect(!InterruptRuntime(ScheduledCompactionApp).cancelScheduledCompaction(&app, app.agent()));
-    try std.testing.expect(app.agent().session.agent.requested_compaction != null);
 }
 
 test "idle compaction feedback dismissal is scoped and never cancels active work" {

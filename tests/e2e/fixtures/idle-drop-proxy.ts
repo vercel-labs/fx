@@ -74,6 +74,10 @@ export async function startIdleDropProxy(target: string, drop: IdleDrop, idleMs 
           port: Number(upstreamUrl.port),
           socket: {
             open(upstream) {
+              if (client.data.dropped || !clients.has(client)) {
+                upstream.end();
+                return;
+              }
               client.data.upstream = upstream;
               for (const chunk of client.data.early) send(upstream, client.data.toUpstream, chunk);
               client.data.early = [];
@@ -127,7 +131,13 @@ export async function startIdleDropProxy(target: string, drop: IdleDrop, idleMs 
       return dropped;
     },
     stop() {
-      for (const client of clients) client.terminate();
+      for (const client of [...clients]) {
+        clients.delete(client);
+        client.data.dropped = true;
+        if (client.data.timer) clearTimeout(client.data.timer);
+        client.data.upstream?.end();
+        client.terminate();
+      }
       server.stop(true);
     },
   };

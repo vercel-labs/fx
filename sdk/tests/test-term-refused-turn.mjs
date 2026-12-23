@@ -3,7 +3,8 @@
 // terminal waiting for the person, as the native terminal does. Esc must end
 // that wait and give the composer back, and `abort()` must end it too, so
 // the host's own work goes on after `exited`. `/exit` must end fx in that
-// wait even when fx holds it for a terminal reply that never comes. While a
+// wait at once whether the clear probe answered or is still unanswered, with
+// no extra bytes written after exit and no crash on a late cursor reply. While a
 // turn waits on the model, the input's own clocks must keep running: the
 // "esc again" hint ends after its window, and a stalled paste lands. Two lone
 // Escs must also cancel a turn whose reply is still streaming and give the
@@ -36,10 +37,15 @@ if (!supportsJspi()) {
 const wasm = await readFile(wasmPath);
 const encoder = new TextEncoder();
 const refusedStatus = "The provider rejected this request";
-// fx asks where two cells land before it clears the line in place; the reply
-// says each moved one column, so fx keeps asking on later input.
+// fx asks where two cells land to detect an external terminal clear without
+// holding user input (`RULES.md` R2.1).
 const clearProbe = "\x1b[1G\x1b[6n\x1b[2G\x1b[6n";
-const clearProbeReply = "\x1b[9;1R\x1b[9;2R";
+function matchingClearProbeReply(output) {
+  const beforeProbe = output.slice(0, output.lastIndexOf(clearProbe));
+  const matches = [...beforeProbe.matchAll(/\x1b\[(\d+);\d+H/g)];
+  const row = matches.length ? matches[matches.length - 1][1] : "5";
+  return `\x1b[${row};1R\x1b[${row};2R`;
+}
 const escHint = "esc again to interrupt";
 const exitDeadlineMs = 5000;
 // The program status clear that ends fx's exit restore.
@@ -473,24 +479,88 @@ async function escScenario() {
   await expectExit(terminal, "after Esc");
 }
 
-// The first prompt's clear probe gets its reply, so fx asks again when `/`
-// starts the next input and holds `/exit` for that reply. No reply comes, so
-// fx replays `/exit` when the wait ends, and that ends fx with no other byte.
+// The clear probe never holds input (`RULES.md` R2.1, R3.8):
+// (a) Once the first prompt's clear probe receives its matching reply, `/exit`
+//     right after the refused status sends its pre-frame clear probe and exits
+//     at once without waiting for that probe's reply or timeout, and writes no
+//     extra bytes after exit.
+// (b) When a clear probe is still outstanding with no reply, the prompt and
+//     `/exit` both act at once without waiting for the probe timeout, with no
+//     bytes written after exit.
+// (c) A late cursor-position reply arriving after `/exit` neither crashes nor
+//     writes extra bytes.
 async function probeTimeoutExitScenario() {
-  const gateway = createFakeGateway();
-  const terminal = await start(gateway);
-  const diagnostics = () => `probes=${countOf(terminal.capture.text(), clearProbe)}, requests=${gateway.modelBodies.length}, output=${JSON.stringify(terminal.capture.text().slice(-1500))}`;
-  terminal.runtime.write("FIRST_PROMPT_REFUSED\r");
-  await waitFor(() => countOf(terminal.capture.text(), clearProbe) === 1, "the first prompt's clear probe", diagnostics);
-  terminal.runtime.write(clearProbeReply);
-  await waitFor(
-    () => gateway.modelBodies.length === 1 && terminal.capture.text().includes(refusedStatus),
-    "the refused request's status",
-    diagnostics,
-  );
-  terminal.runtime.write("/exit\r");
-  await waitFor(() => countOf(terminal.capture.text(), clearProbe) === 2, "the clear probe that holds /exit", diagnostics);
-  await expectExit(terminal, `after the held /exit: ${diagnostics()}`);
+  // (a) Answered first probe -> `/exit` sends its pre-frame probe and exits at
+  // once without waiting for the second probe's reply, with no bytes after exit.
+  {
+    const gateway = createFakeGateway();
+    const terminal = await start(gateway);
+    const diagnostics = () => `probes=${countOf(terminal.capture.text(), clearProbe)}, requests=${gateway.modelBodies.length}, output=${JSON.stringify(terminal.capture.text().slice(-1500))}`;
+    terminal.runtime.write("FIRST_PROMPT_REFUSED\r");
+    await waitFor(() => countOf(terminal.capture.text(), clearProbe) === 1, "the first prompt's clear probe", diagnostics);
+    terminal.runtime.write(matchingClearProbeReply(terminal.capture.text()));
+    await waitFor(
+      () => gateway.modelBodies.length === 1 && terminal.capture.text().includes(refusedStatus),
+      "the refused request's status",
+      diagnostics,
+    );
+    terminal.runtime.write("/exit\r");
+    await expectExit(terminal, `after answered probe /exit: ${diagnostics()}`);
+    if (countOf(terminal.capture.text(), clearProbe) !== 2) {
+      throw new Error(`expected a pre-frame clear probe on /exit without waiting for it: ${diagnostics()}`);
+    }
+    const bytesAtExit = terminal.capture.text().length;
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    if (terminal.capture.text().length !== bytesAtExit) {
+      throw new Error(`fx wrote ${terminal.capture.text().length - bytesAtExit} extra bytes after exit: ${diagnostics()}`);
+    }
+  }
+
+  // (b) & (c) Unanswered outstanding probe -> prompt and `/exit` both act at
+  // once without waiting for timeout, and a late CPR reply after `/exit` does
+  // not crash or emit extra bytes.
+  {
+    const gateway = createFakeGateway();
+    const terminal = await start(gateway);
+    const diagnostics = () => `probes=${countOf(terminal.capture.text(), clearProbe)}, requests=${gateway.modelBodies.length}, output=${JSON.stringify(terminal.capture.text().slice(-1500))}`;
+    terminal.runtime.write("FIRST_PROMPT_REFUSED\r");
+    await waitFor(
+      () => countOf(terminal.capture.text(), clearProbe) === 1 &&
+        gateway.modelBodies.length === 1 &&
+        terminal.capture.text().includes(refusedStatus),
+      "the refused request without any cursor probe reply",
+      diagnostics,
+    );
+    const lateReply = matchingClearProbeReply(terminal.capture.text());
+    terminal.runtime.write("/exit\r");
+    await expectExit(terminal, `after unanswered probe /exit: ${diagnostics()}`);
+    const bytesAtExit = terminal.capture.text().length;
+    terminal.runtime.write(lateReply);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    if (terminal.capture.text().length !== bytesAtExit) {
+      throw new Error(`fx wrote ${terminal.capture.text().length - bytesAtExit} extra bytes after late CPR reply: ${diagnostics()}`);
+    }
+  }
+
+  // (b2) & (c2) `/exit` typed immediately behind an unanswered probe while it
+  // is actively waiting (well before its 100 ms timeout) plus a late CPR reply
+  // in the same/following stream.
+  {
+    const gateway = createFakeGateway();
+    const terminal = await start(gateway);
+    const diagnostics = () => `probes=${countOf(terminal.capture.text(), clearProbe)}, output=${JSON.stringify(terminal.capture.text().slice(-1500))}`;
+    terminal.runtime.write("a");
+    await waitFor(() => countOf(terminal.capture.text(), clearProbe) === 1, "the active clear probe", diagnostics);
+    const lateReply = matchingClearProbeReply(terminal.capture.text());
+    terminal.runtime.write(`\x15/exit\r${lateReply}`);
+    await expectExit(terminal, `while clear probe is actively outstanding: ${diagnostics()}`);
+    const bytesAtExit = terminal.capture.text().length;
+    terminal.runtime.write(lateReply);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    if (terminal.capture.text().length !== bytesAtExit) {
+      throw new Error(`fx wrote ${terminal.capture.text().length - bytesAtExit} extra bytes after active-probe exit: ${diagnostics()}`);
+    }
+  }
 }
 
 // One Esc during a turn that waits on the model arms the interrupt and shows

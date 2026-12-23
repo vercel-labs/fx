@@ -17,6 +17,7 @@ const model_capabilities = @import("../config/model_capabilities.zig");
 const model_provider = @import("../config/model_provider.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
+const testing_event = @import("../shared/testing_event.zig");
 const stored_login_testing = @import("../auth/stored_login_testing.zig");
 
 const Allocator = std.mem.Allocator;
@@ -513,6 +514,19 @@ fn finish(alloc: Allocator, request: Request, sent: Sent) !Outcome {
         },
         .completed => |completed| completed.completion,
     };
+    const usage = completion.usage;
+    debug_trace.logf(
+        "session",
+        "event=title_generation_usage session={s} input_tokens={?d} output_tokens={?d} cache_read_tokens={?d} cache_write_tokens={?d} reasoning_tokens={?d}",
+        .{
+            request.session_id orelse "",
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.cache_read_tokens,
+            usage.cache_write_tokens,
+            usage.reasoning_tokens,
+        },
+    );
     const content = completion.content orelse return .{ .unavailable = .{ .reason = .empty_content } };
     const sanitized = try sanitizeGeneratedTitle(alloc, content);
     if (sanitized == null) {
@@ -538,6 +552,7 @@ pub const Task = struct {
     thread: ?std.Thread = null,
     done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     cancel_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    cancel_event: if (builtin.is_test) std.Io.Event else void = if (builtin.is_test) .unset else {},
     session_id: []u8,
     model: []u8,
     prompt_excerpt: []u8,
@@ -594,7 +609,10 @@ pub const Task = struct {
         const prompt_excerpt = try alloc.dupe(u8, init.prompt_excerpt);
         errdefer alloc.free(prompt_excerpt);
         const api_key: ?[]u8 = if (init.api_key) |value| try alloc.dupe(u8, value) else null;
-        errdefer if (api_key) |value| alloc.free(value);
+        errdefer if (api_key) |value| {
+            std.crypto.secureZero(u8, value);
+            alloc.free(value);
+        };
         const gateway_team: ?[]u8 = if (init.gateway_team) |value| try alloc.dupe(u8, value) else null;
         errdefer if (gateway_team) |value| alloc.free(value);
         const account_id: ?[]u8 = if (init.account_id) |value| try alloc.dupe(u8, value) else null;
@@ -656,6 +674,11 @@ pub const Task = struct {
 
     pub fn cancel(self: *Task) void {
         self.cancel_requested.store(true, .release);
+        if (comptime builtin.is_test) self.cancel_event.set(io_mod.getIo());
+    }
+
+    pub fn isCancelled(self: *const Task) bool {
+        return self.cancel_requested.load(.seq_cst);
     }
 
     /// Joins like `join`, but cancels the call once `owner_cancel` is set or
@@ -1177,13 +1200,11 @@ test "run honors an already-set cancel flag" {
 /// once the title call is cancelled, or after a bound, so a regression fails
 /// instead of hanging.
 const HeadWaitProvider = struct {
-    fn stream(_: ?*anyopaque, _: Allocator, request: stream_provider.ModelRequest) anyerror!stream_provider.Result {
+    fn stream(raw: ?*anyopaque, _: Allocator, request: stream_provider.ModelRequest) anyerror!stream_provider.Result {
         try request.admission.admit();
-        const started = io_mod.milliTimestamp();
-        while (!request.cancel_flag.load(.seq_cst)) {
-            if (io_mod.milliTimestamp() - started > 5_000) return error.TitleCallNotCancelled;
-            io_mod.sleep(std.time.ns_per_ms);
-        }
+        const cancel_event: *std.Io.Event = @ptrCast(@alignCast(raw.?));
+        if (!testing_event.setInTime(cancel_event)) return error.TitleCallNotCancelled;
+        if (!request.cancel_flag.load(.acquire)) return error.TitleCallNotCancelled;
         return error.Cancelled;
     }
 };
@@ -1349,6 +1370,7 @@ test "joinOrCancel cancels a title call when the turn is cancelled" {
         .stream_provider = .{ .stream_fn = HeadWaitProvider.stream },
     });
     defer task.destroy();
+    task.stream_provider.context = &task.cancel_event;
     try task.spawn();
     var turn_cancel = std.atomic.Value(bool).init(true);
     task.joinOrCancel(&turn_cancel, after_turn_grace_ms);
@@ -1365,6 +1387,7 @@ test "joinOrCancel cancels a title call that outlasts the grace after the turn" 
         .stream_provider = .{ .stream_fn = HeadWaitProvider.stream },
     });
     defer task.destroy();
+    task.stream_provider.context = &task.cancel_event;
     try task.spawn();
     var turn_cancel = std.atomic.Value(bool).init(false);
     const started = io_mod.milliTimestamp();
@@ -1424,6 +1447,7 @@ test "joinOrCancel with zero grace drops a pending title without waiting and kee
         .stream_provider = .{ .stream_fn = HeadWaitProvider.stream },
     });
     defer pending.destroy();
+    pending.stream_provider.context = &pending.cancel_event;
     try pending.spawn();
     var turn_cancel = std.atomic.Value(bool).init(false);
     const started = io_mod.milliTimestamp();
@@ -1440,6 +1464,7 @@ test "joinOrCancel with zero grace drops a pending title without waiting and kee
         .stream_provider = .{ .stream_fn = HeadWaitProvider.stream },
     });
     defer cancelled_task.destroy();
+    cancelled_task.stream_provider.context = &cancelled_task.cancel_event;
     try cancelled_task.spawn();
     var cancelled_flag = std.atomic.Value(bool).init(true);
     const cancelled_started = io_mod.milliTimestamp();
@@ -1542,6 +1567,76 @@ test "joining a title request on the input loop is reported while it runs, and n
     ended.destroy();
     input_loop_guard.leave();
     try std.testing.expectEqual(held.seen + 1, input_loop_guard.reportCountForTest());
+}
+
+test "title generation task reports cancellation after finishing and logs numeric usage only" {
+    const alloc = std.testing.allocator;
+    const Fast = struct {
+        fn stream(_: ?*anyopaque, _: Allocator, request: stream_provider.ModelRequest) anyerror!stream_provider.Result {
+            try request.admission.admit();
+            return .{ .completed = .{
+                .completion = .{
+                    .content = "Secret Prompt Title",
+                    .finish_reason = .stop,
+                    .usage = .{
+                        .input_tokens = 42,
+                        .output_tokens = 7,
+                        .cache_read_tokens = 12,
+                        .cache_write_tokens = 3,
+                        .reasoning_tokens = 1,
+                    },
+                },
+                .ownership = .borrowed,
+            } };
+        }
+    };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ home, "title-usage.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "session");
+
+    var cancel = std.atomic.Value(bool).init(false);
+    const outcome = try run(alloc, .{
+        .stream_provider = .{ .stream_fn = Fast.stream },
+        .model = "test/title",
+        .api_key = "key",
+        .session_id = "sess-usage",
+        .prompt_excerpt = "secret prompt text",
+        .cancel_flag = &cancel,
+    });
+    defer switch (outcome) {
+        .generated => |title| alloc.free(title),
+        .unavailable => {},
+    };
+    try std.testing.expect(outcome == .generated);
+
+    debug_trace.resetForTest();
+    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &file, 64 * 1024);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "event=title_generation_usage session=sess-usage input_tokens=42 output_tokens=7 cache_read_tokens=12 cache_write_tokens=3 reasoning_tokens=1") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "Secret Prompt Title") == null);
+    try std.testing.expect(std.mem.find(u8, trace, "secret prompt text") == null);
+
+    const task = try Task.create(.{
+        .session_id = "sess-cancel",
+        .model = "test/title",
+        .prompt_excerpt = "hello",
+        .stream_provider = .{ .stream_fn = Fast.stream },
+    });
+    defer task.destroy();
+    task.done.store(true, .release);
+    try std.testing.expect(!task.isCancelled());
+    task.cancel();
+    try std.testing.expect(task.isDone());
+    try std.testing.expect(task.isCancelled());
 }
 
 test "reasoningFor returns none only on AI Gateway when the model lists none" {

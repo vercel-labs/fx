@@ -379,6 +379,26 @@ fn append_entry(alloc: Allocator, entries: *std.ArrayList(catalog.ModelCatalogEn
     try entries.append(alloc, entry);
 }
 
+test "a custom connection never asks its provider for a compaction block, on every protocol, though its Claude and GPT replies still bind" {
+    const alloc = std.testing.allocator;
+    var registry = try definitions.Registry.parse_json(alloc,
+        \\{"chat":{"protocol":"openai-chat-completions","base_url":"http://localhost:1234/v1","auth":{"type":"none"}},
+        \\ "responses":{"protocol":"openai-responses","base_url":"http://localhost:1234/v1","auth":{"type":"none"}},
+        \\ "messages":{"protocol":"anthropic-messages","base_url":"http://localhost:1234/v1","auth":{"type":"none"}}}
+    );
+    defer registry.deinit(alloc);
+    for ([_][]const u8{ "chat", "responses", "messages" }) |id| {
+        errdefer std.debug.print("failed connection: {s}\n", .{id});
+        const adapter = bundle(registry.get(id).?).agent_stream.?;
+        try std.testing.expect(adapter.provider_compaction_fn == null);
+        for ([_][]const u8{ "claude-opus-4-6", "anthropic/claude-opus-5.5", "gpt-6.1-sol", "openai/gpt-6.3-astra" }) |model| {
+            try std.testing.expect(adapter.providerCompaction(model) == null);
+            // fx's own summary keeps no turn of these, as on any route.
+            try std.testing.expect(adapter.bindsReasoning(model));
+        }
+    }
+}
+
 test "configured connections never claim an authoritative model catalog" {
     const alloc = std.testing.allocator;
     var registry = try definitions.Registry.parse_json(alloc,

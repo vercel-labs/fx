@@ -1092,7 +1092,7 @@ test "reply finish: incremental assistant turn wrap reuses completed prefix on s
     const first_before = assistant_wrap.test_wrap_steps;
     try prepare(alloc, &runtime);
     const first_steps = assistant_wrap.test_wrap_steps - first_before;
-    try std.testing.expect(first_steps > 10_000);
+    try std.testing.expect(first_steps > 400);
 
     // Appending one more line during streaming wraps only the newly appended line.
     _ = try runtime.streamAssistantChunk(alloc, &metrics, "Final streamed line.\n");

@@ -7,6 +7,7 @@
 // does; nothing else is ever stopped.
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { runTeardown } from "../../../evals/eval-helpers";
 import { TmuxSession, shellQuote, startFakeGateway, type FakeGatewayResponse } from "../../tmux-helpers";
 import { NONBLOCKING_TTY, stopBusyReader } from "../../busy-terminal";
 import type { Run } from "./run";
@@ -68,19 +69,28 @@ export class Ask {
     if (opts.askPermission) env.FX_PERMISSION_MODE = undefined;
     const cols = opts.cols ?? 80;
     const rows = opts.rows ?? 20;
-    const session = await TmuxSession.create({
-      width: cols,
-      height: rows,
-      cwd: run.workspace,
-      isolated: true,
-      remainOnExit: true,
-      minimumHistoryLines: opts.historyLines ?? 5000,
-      env,
-      cmd: `/bin/sh -c ${shellQuote(script)}`,
-    });
-    session.startPaneOutputCapture(files.raw);
-    const serverPid = Number(session.run(["display-message", "-p", "#{pid}"], { encoding: "utf8" }).trim());
-    return new Ask(session, run, gateway, serverPid, files, cols, rows);
+    let session: TmuxSession | undefined;
+    try {
+      session = await TmuxSession.create({
+        width: cols,
+        height: rows,
+        cwd: run.workspace,
+        isolated: true,
+        remainOnExit: true,
+        minimumHistoryLines: opts.historyLines ?? 5000,
+        env,
+        cmd: `/bin/sh -c ${shellQuote(script)}`,
+      });
+      session.startPaneOutputCapture(files.raw);
+      const serverPid = Number(session.run(["display-message", "-p", "#{pid}"], { encoding: "utf8" }).trim());
+      return new Ask(session, run, gateway, serverPid, files, cols, rows);
+    } catch (err) {
+      await runTeardown([
+        ["session.kill", async () => { await session?.kill(); }],
+        ["gateway.stop", () => gateway.stop()],
+      ], true);
+      throw err;
+    }
   }
 
   go(): void {
@@ -116,8 +126,12 @@ export class Ask {
 
   resumeTerminal(): void {
     if (!this.stopped) return;
-    process.kill(this.serverPid, "SIGCONT");
     this.stopped = false;
+    try {
+      process.kill(this.serverPid, "SIGCONT");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ESRCH") throw err;
+    }
   }
 
   /// fx ask's exit status. With `marker`, also waits until the shell's line
@@ -171,8 +185,10 @@ export class Ask {
   }
 
   async stop(): Promise<void> {
-    this.resumeTerminal();
-    await this.session.kill();
-    this.gateway.stop();
+    await runTeardown([
+      ["resumeTerminal", () => this.resumeTerminal()],
+      ["session.kill", () => this.session.kill()],
+      ["gateway.stop", () => this.gateway.stop()],
+    ]);
   }
 }
