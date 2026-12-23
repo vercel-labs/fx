@@ -75,7 +75,7 @@ def listed_modules(listed_text: str) -> list[str]:
 
 
 def ci_runs_the_list(ci: str) -> bool:
-    """Whether ci.yml's text has the step that runs the list, once, and names
+    """Whether pr.yml's text has the step that runs the list, once, and names
     the list nowhere else outside a comment."""
     named = sum("scripts/tests/ci_modules.txt" in code_of(line) for line in ci.splitlines())
     start = step_start(ci, STEP_NAME)
@@ -85,13 +85,13 @@ def ci_runs_the_list(ci: str) -> bool:
 
 
 def runs_module(ci: str, listed_text: str, module: str) -> bool:
-    """Whether ci.yml's text `ci` runs `module`, such as
+    """Whether pr.yml's text `ci` runs `module`, such as
     "scripts.tests.test_zig_cache", through the list in `listed_text`."""
     return ci_runs_the_list(ci) and module in listed_modules(listed_text)
 
 
 def ci_runs_module(module: str) -> bool:
-    """Whether the real ci.yml runs `module` through the real list."""
+    """Whether the real pr.yml runs `module` through the real list."""
     return runs_module(CI.read_text(encoding="utf-8"), LIST.read_text(encoding="utf-8"), module)
 
 

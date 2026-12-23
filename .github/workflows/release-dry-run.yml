@@ -204,7 +204,7 @@ jobs:
           ARTIFACT_ID: ${{ matrix.artifact-id }}
           EXTERNAL: ${{ needs.select.outputs.external }}
         run: |
-          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]] || exit 1
           if [ "$EXTERNAL" = true ]; then
             test "$GITHUB_RUN_ATTEMPT" = 1
           fi
@@ -233,6 +233,15 @@ jobs:
           if actual != expected:
               sys.exit(f"candidate SHA-256 {actual} is not the qualified {expected}")
           EOF
+
+      - name: Guard qualified PGSO candidate
+        run: |
+          python3 -m scripts.release_guard check-candidate \
+            --manifest "$RUNNER_TEMP/fx-pgso/manifest.json" \
+            --binary "$RUNNER_TEMP/fx-pgso/candidate/fx" \
+            --target "${ARCH}-linux" \
+            --commit "$(git rev-parse HEAD)" \
+            --version-file src/version.zig
 
       - name: Check stable feature set
         run: python3 -m scripts.check_stable --run "$RUNNER_TEMP/fx-pgso/candidate/fx"
@@ -286,7 +295,7 @@ jobs:
           ARTIFACT_ID: ${{ needs.build-macos-arm64.outputs.artifact-id || needs.receive-macos-arm64.outputs.artifact-id }}
           EXTERNAL: ${{ needs.select.outputs.external }}
         run: |
-          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]] || exit 1
           if [ "$EXTERNAL" = true ]; then
             test "$GITHUB_RUN_ATTEMPT" = 1
           fi
@@ -313,6 +322,15 @@ jobs:
 
       - name: Confirm release eligibility
         run: python3 -m scripts.pgso report --output-dir "$RUNNER_TEMP/fx-pgso-aggregate" >/dev/null
+
+      - name: Guard qualified PGSO candidate
+        run: |
+          python3 -m scripts.release_guard check-candidate \
+            --manifest "$RUNNER_TEMP/fx-pgso-aggregate/manifest.json" \
+            --binary "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx" \
+            --target aarch64-macos \
+            --commit "$(git rev-parse HEAD)" \
+            --version-file src/version.zig
 
       - name: Smoke-test the unsigned candidate
         run: |

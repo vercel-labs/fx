@@ -1111,36 +1111,37 @@ const CatchUp = struct {
     }
 };
 
-/// Seams for tests. Production code reads and writes them only under
-/// `builtin.is_test`, so a release build has none.
+/// Seams for tests, kept thread-local so concurrent `capture` calls in test
+/// threads never race on shared hook state. Production code reads and writes
+/// them only under `builtin.is_test`, so a release build has none.
 const test_hooks = struct {
     /// Replaces `first_capture_budget_ms`.
-    var first_capture_budget_ms_override: ?i64 = null;
+    threadlocal var first_capture_budget_ms_override: ?i64 = null;
     /// Expires the per-run deadline right as `Run.setUp` starts, to prove the
     /// one-time setup budget outlives an exhausted per-run deadline without sleeping.
-    var expire_run_deadline_at_setup: bool = false;
+    threadlocal var expire_run_deadline_at_setup: bool = false;
     /// Replaces `copy_batch_objects`.
-    var copy_batch_objects: ?usize = null;
+    threadlocal var copy_batch_objects: ?usize = null;
     /// The packs a copy writes before it stops as if its deadline passed.
-    var copy_packs_before_timeout: ?usize = null;
+    threadlocal var copy_packs_before_timeout: ?usize = null;
     /// Replaces `index_batch_paths`.
-    var index_batch_paths: ?usize = null;
+    threadlocal var index_batch_paths: ?usize = null;
     /// The batches a catching-up capture finishes before its next batch runs
     /// out of time, without running git.
-    var index_batches_before_timeout: ?usize = null;
+    threadlocal var index_batches_before_timeout: ?usize = null;
     /// The next passes over every path that stop as if their deadline
     /// passed, without running git.
-    var index_pass_timeouts: usize = 0;
+    threadlocal var index_pass_timeouts: usize = 0;
     /// The paths the last capture added in batches.
-    var index_batched_paths: usize = 0;
+    threadlocal var index_batched_paths: usize = 0;
     /// Replaces the time an index run has left when it starts.
-    var index_time_left_ms: ?i64 = null;
+    threadlocal var index_time_left_ms: ?i64 = null;
     /// A path suffix whose presence check fails as if access were denied.
-    var access_denied_suffix: ?[]const u8 = null;
+    threadlocal var access_denied_suffix: ?[]const u8 = null;
     /// Whether the last capture's setup chose the first-capture budget.
-    var first_budget: ?bool = null;
+    threadlocal var first_budget: ?bool = null;
     /// The objects the last copy packed.
-    var copied_objects: usize = 0;
+    threadlocal var copied_objects: usize = 0;
 };
 
 /// Copies into the store every object `tree` reaches that it might hold only
@@ -2979,16 +2980,22 @@ fn replaceWithFifo(repos: TestRepos, absolute: []const u8) !void {
 const FifoGuard = struct {
     path: [:0]const u8,
     after_ms: i64,
-    done: std.atomic.Value(bool) = .init(false),
+    done: std.Io.Event = .unset,
 
     fn run(self: *FifoGuard) void {
-        const started: std.Io.Clock.Timestamp = .now(testing.io, .awake);
-        while (!self.done.load(.acquire)) {
-            if (started.durationTo(.now(testing.io, .awake)).raw.toMilliseconds() >= self.after_ms) {
-                const fd = std.c.open(self.path, .{ .ACCMODE = .WRONLY, .NONBLOCK = true });
-                if (fd >= 0) _ = std.c.close(fd);
-            }
-            io_mod.sleep(20 * std.time.ns_per_ms);
+        if (self.after_ms > 0) {
+            self.done.waitTimeout(testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(self.after_ms) } }) catch |err| switch (err) {
+                error.Timeout => {},
+                error.Canceled => return,
+            };
+        }
+        while (!self.done.isSet()) {
+            const fd = std.c.open(self.path, .{ .ACCMODE = .WRONLY, .NONBLOCK = true });
+            if (fd >= 0) _ = std.c.close(fd);
+            self.done.waitTimeout(testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(20) } }) catch |err| switch (err) {
+                error.Timeout => {},
+                error.Canceled => return,
+            };
         }
     }
 };
@@ -3004,7 +3011,7 @@ fn captureBesideFifo(repos: TestRepos, repo: Repository, fifo: []const u8, budge
     var guard: FifoGuard = .{ .path = try repos.arena.dupeSentinel(u8, fifo, 0), .after_ms = guard_ms };
     const thread = try std.Thread.spawn(.{}, FifoGuard.run, .{&guard});
     defer {
-        guard.done.store(true, .release);
+        guard.done.set(testing.io);
         thread.join();
     }
     var request = repos.request(repo, "pipe", .{});
@@ -3774,8 +3781,8 @@ test "capture store: captures of two worktrees running at the same time each rec
     const side = try repos.repository("wt-side");
     // The store and both capture indexes exist before the race: this test is
     // about per-worktree intermediates, not store creation. The API has no
-    // hook to pause a capture, so unlike run.sh's barrier the interleaving is
-    // left to the scheduler over several rounds.
+    // hook to pause a capture, so the interleaving is left to the scheduler
+    // over several rounds.
     _ = try expectComplete(try repos.captureRepo(main, "wm"));
     _ = try expectComplete(try repos.captureRepo(side, "ws"));
 
@@ -3795,6 +3802,67 @@ test "capture store: captures of two worktrees running at the same time each rec
         try captureConcurrently(&jobs);
         try testing.expectEqualStrings(expected_main, try expectComplete(jobs[0].outcome orelse return error.TestCaptureReturnedError));
         try testing.expectEqualStrings(expected_side, try expectComplete(jobs[1].outcome orelse return error.TestCaptureReturnedError));
+    }
+}
+
+test "capture store: concurrent captures keep test hook state isolated per thread" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repos = try TestRepos.init(arena_state.allocator(), tmp.dir);
+    defer repos.deinit();
+    try repos.initRepo("iso-a");
+    try repos.initRepo("iso-b");
+    try repos.write("iso-a/base.txt", "base-a\n");
+    try repos.write("iso-b/base.txt", "base-b\n");
+    _ = try repos.gitIn("iso-a", &.{ "add", "-A" });
+    _ = try repos.gitIn("iso-b", &.{ "add", "-A" });
+    try repos.commit("iso-a", "init a");
+    try repos.commit("iso-b", "init b");
+    const repo_a = try repos.repository("iso-a");
+    const repo_b = try repos.repository("iso-b");
+
+    const HookJob = struct {
+        arena_state: std.heap.ArenaAllocator,
+        request: Request,
+        outcome: ?Outcome = null,
+        saw_first_budget: ?bool = null,
+        saw_copied_objects: usize = 0,
+        saw_batched_paths: usize = std.math.maxInt(usize),
+
+        fn run(job: *@This()) void {
+            test_hooks.first_budget = null;
+            test_hooks.copied_objects = 0;
+            test_hooks.index_batched_paths = 99;
+            job.outcome = capture(job.arena_state.allocator(), job.request) catch null;
+            job.saw_first_budget = test_hooks.first_budget;
+            job.saw_copied_objects = test_hooks.copied_objects;
+            job.saw_batched_paths = test_hooks.index_batched_paths;
+        }
+    };
+
+    for (0..4) |round| {
+        try repos.write(try repos.arena.print("iso-a/staged-{d}.txt", .{round}), try repos.arena.print("a-{d}\n", .{round}));
+        try repos.write(try repos.arena.print("iso-b/staged-{d}.txt", .{round}), try repos.arena.print("b-{d}\n", .{round}));
+        _ = try repos.gitIn("iso-a", &.{ "add", "-A" });
+        _ = try repos.gitIn("iso-b", &.{ "add", "-A" });
+        var jobs = [_]HookJob{
+            .{ .arena_state = .init(testing.allocator), .request = repos.request(repo_a, "sa", .{}) },
+            .{ .arena_state = .init(testing.allocator), .request = repos.request(repo_b, "sb", .{}) },
+        };
+        defer for (&jobs) |*job| job.arena_state.deinit();
+        const t0 = try std.Thread.spawn(.{}, HookJob.run, .{&jobs[0]});
+        const t1 = try std.Thread.spawn(.{}, HookJob.run, .{&jobs[1]});
+        t0.join();
+        t1.join();
+        for (jobs) |job| {
+            _ = try expectComplete(job.outcome orelse return error.TestCaptureReturnedError);
+            try testing.expectEqual(@as(?bool, round == 0), job.saw_first_budget);
+            try testing.expect(job.saw_copied_objects >= 1);
+            try testing.expectEqual(@as(usize, 0), job.saw_batched_paths);
+        }
     }
 }
 

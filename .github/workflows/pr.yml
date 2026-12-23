@@ -120,7 +120,7 @@ jobs:
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
         run: |
           if [ "$EVENT_NAME" = "push" ]; then
-            python3 -m scripts.select_checks --all > "$RUNNER_TEMP/plan.json"
+            python3 -m scripts.select_checks --all --exclude-group macos-e2e > "$RUNNER_TEMP/plan.json"
           else
             base="$BASE_SHA"
             head="$HEAD_SHA"
@@ -4196,7 +4196,7 @@ jobs:
   macos-e2e:
     name: macOS arm64 platform E2E (shard ${{ matrix.shard.label }})
     needs: [plan, macos-build]
-    if: contains(fromJSON(needs.plan.outputs.groups), 'macos')
+    if: contains(fromJSON(needs.plan.outputs.groups), 'macos-e2e')
     runs-on: macos-15
     timeout-minutes: 60
     strategy:

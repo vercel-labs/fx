@@ -1033,7 +1033,7 @@ class MacosSigningWorkflowTests(unittest.TestCase):
             sign_release,
         )
         self.assertIn(
-            "needs: [check-version, package-linux, build-macos-arm64, sign-macos, verify-macos-x86_64]",
+            "needs: [check-version, build-linux-aarch64, build-linux-x86_64, build-macos-arm64, build-macos-x86_64, package-linux, sign-macos, verify-macos-x86_64, verify-release]",
             release,
         )
         workflow_call = trigger_blocks(pgso)["workflow_call"]
@@ -1288,7 +1288,7 @@ class IntelReleaseWorkflowTests(unittest.TestCase):
         self.assertTrue(has_line(verify, f"{binary} help"))
         download = workflow_step(self.verify, "      - name: Download the Intel release artifact\n")
         self.assertTrue(has_line(download, "name: fx-macos-x86_64"))
-        self.assertIn("    needs: [check-version, package-linux, build-macos-arm64, sign-macos, verify-macos-x86_64]\n", self.release)
+        self.assertIn("    needs: [check-version, build-linux-aarch64, build-linux-x86_64, build-macos-arm64, build-macos-x86_64, package-linux, sign-macos, verify-macos-x86_64, verify-release]\n", self.release)
 
     def test_the_unpack_step_refuses_an_archive_that_is_not_the_one_named(self) -> None:
         unpack = workflow_step(self.verify, "      - name: Unpack the archive it names\n")
@@ -1558,7 +1558,17 @@ class ReleaseWorkflowStructureTests(unittest.TestCase):
         "needs.check-version.outputs.publish == 'true'"
         " && !(github.event_name == 'workflow_dispatch' && inputs.validate_only)"
     )
-    RELEASE_NEEDS = ["check-version", "package-linux", "build-macos-arm64", "sign-macos", "verify-macos-x86_64"]
+    RELEASE_NEEDS = [
+        "check-version",
+        "build-linux-aarch64",
+        "build-linux-x86_64",
+        "build-macos-arm64",
+        "build-macos-x86_64",
+        "package-linux",
+        "sign-macos",
+        "verify-macos-x86_64",
+        "verify-release",
+    ]
 
     def setUp(self) -> None:
         self.workflow = read_workflow(RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8"))

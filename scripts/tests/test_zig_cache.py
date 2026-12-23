@@ -113,7 +113,7 @@ def zig_cache_problems(workflows: dict[str, str]) -> list[str]:
     return found
 
 
-# macos.yml runs only for pull requests, so macos-zig-cache.yml saves main's
+# pr.yml runs macOS jobs only for pull requests, so maintenance.yml saves main's
 # entries for its jobs, and must build what they build for the entry to help.
 MACOS = "pr.yml"
 MACOS_JOBS = frozenset({"macos-unit", "macos-build"})

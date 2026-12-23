@@ -1425,7 +1425,7 @@ jobs:
           ARTIFACT_ID: ${{ matrix.artifact-id }}
           EXTERNAL: ${{ needs.dry-run-select.outputs.external }}
         run: |
-          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]] || exit 1
           if [ "$EXTERNAL" = true ]; then
             test "$GITHUB_RUN_ATTEMPT" = 1
           fi
@@ -1507,7 +1507,7 @@ jobs:
           ARTIFACT_ID: ${{ needs.dry-run-build-macos-arm64.outputs.artifact-id || needs.dry-run-receive-macos-arm64.outputs.artifact-id }}
           EXTERNAL: ${{ needs.dry-run-select.outputs.external }}
         run: |
-          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]] || exit 1
           if [ "$EXTERNAL" = true ]; then
             test "$GITHUB_RUN_ATTEMPT" = 1
           fi
@@ -2633,7 +2633,7 @@ jobs:
           set -euo pipefail
           evidence_dir="$RUNNER_TEMP/fx-binary-size-evidence"
           base="$(cat "$evidence_dir/base-sha.txt")"
-          [[ "$base" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$base" =~ ^[0-9a-f]{40}$ ]] || exit 1
           echo "BASE_SHA=$base" >> "$GITHUB_ENV"
           chmod +x "$evidence_dir/head-fx"
           if [ -f "$evidence_dir/base-fx" ]; then
@@ -2798,7 +2798,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SIGNED_RUN: ${{ inputs.signed_run }}
         run: |
-          [[ "$SIGNED_RUN" =~ ^[1-9][0-9]*$ ]]
+          [[ "$SIGNED_RUN" =~ ^[1-9][0-9]*$ ]] || exit 1
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SIGNED_RUN" > "$RUNNER_TEMP/signed-source.json"
           jq -e --arg repo "$GITHUB_REPOSITORY" '
             .conclusion == "success" and .head_branch == "main" and
@@ -2880,8 +2880,8 @@ jobs:
           SIGNED_RUN: ${{ inputs.signed_run }}
         run: |
           test -z "$SIGNED_RUN"
-          [[ "$CONTROL_ARTIFACT" =~ ^[1-9][0-9]*$ ]]
-          [[ "$CANDIDATE_ARTIFACT" =~ ^[1-9][0-9]*$ ]]
+          [[ "$CONTROL_ARTIFACT" =~ ^[1-9][0-9]*$ ]] || exit 1
+          [[ "$CANDIDATE_ARTIFACT" =~ ^[1-9][0-9]*$ ]] || exit 1
           test "$CONTROL_ARTIFACT" != "$CANDIDATE_ARTIFACT"
           mkdir -p "$FX_PGSO_COMPARE_INPUT"
           for lane in control candidate; do
@@ -2894,7 +2894,7 @@ jobs:
               (.name | test("^pgso-evidence-macos-arm64-[a-f0-9]{40}(-attempt-[1-9][0-9]*)?$"))
             ' "$FX_PGSO_COMPARE_INPUT/$lane-artifact.json"
             run_id=$(jq -er .workflow_run.id "$FX_PGSO_COMPARE_INPUT/$lane-artifact.json")
-            [[ "$run_id" =~ ^[1-9][0-9]*$ ]]
+            [[ "$run_id" =~ ^[1-9][0-9]*$ ]] || exit 1
             gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" > "$FX_PGSO_COMPARE_INPUT/$lane-run.json"
             jq -e --arg repo "$GITHUB_REPOSITORY" --arg lane "$lane" '
               .status == "completed" and .conclusion == "success" and
@@ -2932,7 +2932,7 @@ jobs:
         run: |
           for lane in control candidate; do
             source_sha=$(jq -er .evidence.identity.source_sha "$FX_PGSO_COMPARE_INPUT/$lane/manifest.json")
-            [[ "$source_sha" =~ ^[a-f0-9]{40}$ ]]
+            [[ "$source_sha" =~ ^[a-f0-9]{40}$ ]] || exit 1
             gh api "repos/$GITHUB_REPOSITORY/git/commits/$source_sha" > "$FX_PGSO_COMPARE_INPUT/$lane-source.json"
           done
           if jq -e '.event == "workflow_dispatch"' "$FX_PGSO_COMPARE_INPUT/candidate-run.json" > /dev/null; then
