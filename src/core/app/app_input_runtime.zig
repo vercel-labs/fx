@@ -1087,6 +1087,9 @@ pub fn Runtime(comptime App: type) type {
                 .stalled => .stalled,
                 .session_switch => .session_reset,
             });
+            if (comptime @hasField(@TypeOf(app.terminal_input_runtime), "paste_reply_filter")) {
+                app.terminal_input_runtime.paste_reply_filter.reset();
+            }
             // Its sender may only have paused: what it still sends is dropped.
             app.input_runtime.late_paste.begin(owner, now);
             // A menu that borrows the composer for its search acts on Enter,
@@ -1243,7 +1246,14 @@ pub fn Runtime(comptime App: type) type {
             defer {
                 const paste_is_active = terminalPasteActive(app);
                 if (!paste_was_active and paste_is_active) {
-                    shell_runtime.suspendResizeCursorProbeForPaste(&app.terminal_input_runtime.terminal_cursor_probe);
+                    const native_clear_waiting = if (comptime @hasField(@TypeOf(app.terminal_input_runtime), "native_clear_probe"))
+                        app.terminal_input_runtime.native_clear_probe.active() or
+                            app.terminal_input_runtime.native_clear_probe.awaitingLateResponse()
+                    else
+                        false;
+                    if (!native_clear_waiting) {
+                        shell_runtime.suspendResizeCursorProbeForPaste(&app.terminal_input_runtime.terminal_cursor_probe);
+                    }
                 } else if (paste_was_active and !paste_is_active) {
                     shell_runtime.resumeResizeCursorProbeAfterPaste(
                         &app.terminal_input_runtime.terminal_cursor_probe,

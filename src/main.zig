@@ -5463,7 +5463,6 @@ const App = struct {
     }
 
     fn handleAfterThemeMonitorByte(self: *App, byte: u8) !void {
-        if (try self.routeActivePasteTransportByte(byte)) return;
         if (comptime !host_target.is_wasm) {
             const launch = &self.terminal_input_runtime.terminal_launch_cursor;
             if (launch.waiting()) {
@@ -5512,7 +5511,32 @@ const App = struct {
         try self.handleAfterLaunchCursorByte(byte);
     }
 
+    fn nativeClearProbeExpectsReply(self: *const App) bool {
+        const probe = &self.terminal_input_runtime.native_clear_probe;
+        return (probe.active() or probe.awaitingLateResponse()) and
+            self.terminal_input_runtime.terminal_cursor_probe.interceptsInput();
+    }
+
     fn handleAfterLaunchCursorByte(self: *App, byte: u8) !void {
+        if (self.nativeClearProbeExpectsReply()) {
+            if (self.terminal_input_runtime.native_clear_probe.active()) {
+                try self.handleNativeClearProbeInput(byte);
+                return;
+            }
+            self.terminal_input_runtime.terminal_cursor_probe.noteInputActivity(io_mod.milliTimestamp());
+            switch (self.terminal_input_runtime.terminal_cursor_probe.feed(byte)) {
+                .pending => {},
+                .position => {},
+                .late_response => {
+                    if (!self.terminal_input_runtime.terminal_cursor_probe.interceptsInput()) {
+                        self.terminal_input_runtime.native_clear_probe.finishLateResponse();
+                    }
+                    debug_trace.logf("native_clear", "native_clear_probe_late_response_discarded", .{});
+                },
+                .forward => |forwarded| try self.handleForwardedProbeBatch(forwarded),
+            }
+            return;
+        }
         if (try self.routeActivePasteTransportByte(byte)) return;
         if (!self.terminal_input_runtime.terminal_cursor_probe.interceptsInput()) {
             self.beginNativeClearProbe(byte);
@@ -5556,6 +5580,7 @@ const App = struct {
             {
                 self.terminal_input_runtime.terminal_action_decoder.noteDeliveryEnd();
             }
+            if (try self.routeActivePasteTransportByte(byte)) continue;
             try self.handleTerminalInputByteWithReplay(byte, index < forwarded.held_prefix_len);
             if (self.should_exit) {
                 traceForwardedDropAfterExit("cursor probe", batch.len - index - 1);
@@ -5708,6 +5733,14 @@ const App = struct {
                 return;
             },
             .paste => {
+                const launch_waiting = if (comptime !host_target.is_wasm)
+                    self.terminal_input_runtime.terminal_launch_cursor.waiting()
+                else
+                    false;
+                if (launch_waiting or self.nativeClearProbeExpectsReply()) {
+                    try self.handleAfterThemeMonitorByte(byte);
+                    return;
+                }
                 const routed = try self.routeActivePasteTransportByte(byte);
                 std.debug.assert(routed);
                 return;
@@ -10203,6 +10236,145 @@ test "launch cursor fence drains held candidate bytes in wire order before keys 
     // Esc arrived before `b`, so `Esc b` moved back one word instead of inserting `b` at the end.
     try std.testing.expectEqualStrings("hello world", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, "hello ".len), app.input_runtime.edit_state.cursor);
+}
+
+test "active paste reply: launch CPR OSC11 and DA1 arriving mid-paste never leak into composer" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = nativeClearProbeExitTestApp(alloc, sink);
+    defer app.deinit();
+    app.terminal_input_runtime.terminal_theme_monitor.start();
+    app.terminal_input_runtime.terminal_theme_monitor.noteLaunchBackgroundQuerySent(null, io_mod.milliTimestamp());
+    app.terminal_input_runtime.terminal_launch_cursor.noteAsked(io_mod.milliTimestamp());
+
+    // Bracketed paste starts before the launch replies arrive.
+    for ("\x1b[200~P3MARK-L1\rL2\r") |byte| try App.loopHandleByte(&app, byte);
+    while (App.loopNextCollectedByte(&app)) |deferred| try App.loopHandleByte(&app, deferred);
+    try App.loopSettleInputDeliveryEpoch(&app);
+
+    // Launch CPR pair, OSC 11 background reply, and DA1 arrive while paste is active.
+    for ("\x1b[6;1R\x1b[6;2R\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[?62;22c") |byte| try App.loopHandleByte(&app, byte);
+    while (App.loopNextCollectedByte(&app)) |deferred| try App.loopHandleByte(&app, deferred);
+    try App.loopSettleInputDeliveryEpoch(&app);
+
+    // Paste finishes.
+    for ("L3\x1b[201~") |byte| try App.loopHandleByte(&app, byte);
+    while (App.loopNextCollectedByte(&app)) |deferred| try App.loopHandleByte(&app, deferred);
+    try App.loopSettleInputDeliveryEpoch(&app);
+
+    try std.testing.expect(!app.terminal_input_runtime.terminal_launch_cursor.waiting());
+    try std.testing.expectEqualStrings("P3MARK-L1\nL2\nL3", app.input_runtime.edit_state.input.items);
+}
+
+test "active paste reply: in-flight native clear probe CPR arriving mid-paste settles without leaking" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var app = nativeClearProbeExitTestApp(alloc, sink);
+    defer app.deinit();
+    app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+    try app.shell.initBacking(alloc);
+    app.shell.has_committed_frame = true;
+    app.shell.footer_viewport.has_frame = true;
+    app.shell.footer_viewport.cursor = .{ .row = 12, .col = 3 };
+    app.terminal_input_runtime.terminal_theme_monitor.start();
+
+    // Typing 'a' queues a non-blocking native-clear probe.
+    try App.loopHandleByte(&app, 'a');
+    try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
+
+    // Paste starts while the native-clear CPR reply is still in flight.
+    for ("\x1b[200~MID") |byte| try App.loopHandleByte(&app, byte);
+    for ("\x1b[12;1R\x1b[12;2R") |byte| try App.loopHandleByte(&app, byte);
+    for ("END\x1b[201~") |byte| try App.loopHandleByte(&app, byte);
+    while (App.loopNextCollectedByte(&app)) |deferred| try App.loopHandleByte(&app, deferred);
+    try App.loopSettleInputDeliveryEpoch(&app);
+
+    try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.active());
+    try std.testing.expectEqualStrings("aMIDEND", app.input_runtime.edit_state.input.items);
+}
+
+test "active paste reply: bounded stripping consumes only outstanding unexpired replies and preserves extras" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = nativeClearProbeExitTestApp(alloc, sink);
+    defer app.deinit();
+    const now_ms = io_mod.milliTimestamp();
+    app.terminal_input_runtime.terminal_theme_monitor.start();
+    // Simulate out-of-order launch where OSC 11 + DA1 were sent, DA1 answered
+    // early, and the one outstanding OSC 11 reply arrives mid-paste alongside
+    // a second literal OSC 11 pasted by the user.
+    app.terminal_input_runtime.terminal_theme_monitor.noteLaunchBackgroundQuerySent(null, now_ms);
+    for ("\x1b[?62;22c") |byte| try App.loopHandleByte(&app, byte);
+    try std.testing.expect(!app.terminal_input_runtime.terminal_theme_monitor.ownsInput());
+    try std.testing.expect(app.terminal_input_runtime.terminal_theme_monitor.hasOutstandingOsc11(now_ms));
+
+    for ("\x1b[200~A\x1b]11;rgb:0000/0000/0000\x1b\\B\x1b]11;rgb:ffff/ffff/ffff\x1b\\C\x1b[201~") |byte| {
+        try App.loopHandleByte(&app, byte);
+    }
+    while (App.loopNextCollectedByte(&app)) |deferred| try App.loopHandleByte(&app, deferred);
+    try App.loopSettleInputDeliveryEpoch(&app);
+    // Only the 1 outstanding OSC 11 was stripped; the 2nd literal OSC 11 stays intact.
+    try std.testing.expectEqualStrings("AB]11;rgb:ffff/ffff/ffff\\C", app.input_runtime.edit_state.input.items);
+
+    // Once the query deadline has expired, even the first literal OSC 11 / DA1 stays intact.
+    app.input_runtime.edit_state.input.clearRetainingCapacity();
+    app.input_runtime.edit_state.cursor = 0;
+    app.terminal_input_runtime.terminal_theme_monitor.noteLaunchBackgroundQuerySent(null, now_ms - 10_000);
+    app.terminal_input_runtime.terminal_theme_monitor.da1_outstanding_deadline_ms = now_ms - 1;
+    app.terminal_input_runtime.terminal_theme_monitor.poll(now_ms);
+    for ("\x1b[200~X\x1b]11;rgb:0000/0000/0000\x1b\\Y\x1b[?62;22cZ\x1b[201~") |byte| {
+        try App.loopHandleByte(&app, byte);
+    }
+    while (App.loopNextCollectedByte(&app)) |deferred| try App.loopHandleByte(&app, deferred);
+    try App.loopSettleInputDeliveryEpoch(&app);
+    try std.testing.expectEqualStrings("X]11;rgb:0000/0000/0000\\Y[?62;22cZ", app.input_runtime.edit_state.input.items);
+}
+
+test "active paste reply: settled session preserves literal CPR pair OSC11 DA1 and DEC2031 pastes" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = nativeClearProbeExitTestApp(alloc, sink);
+    defer app.deinit();
+    app.terminal_input_runtime.terminal_theme_monitor.start();
+
+    // Settled session: zero queries outstanding. Pasting a terminal-log fixture
+    // containing literal CPR pair, OSC 11 (ST and BEL), DA1, and DEC-2031 must
+    // preserve every non-ESC character verbatim (`RULES.md` R3.8).
+    for ("\x1b[200~BEGIN \x1b[6;1R\x1b[6;2R \x1b]11;rgb:0000/0000/0000\x1b\\ \x1b]11;rgb:ffff/ffff/ffff\x07 \x1b[?62;22c \x1b[?997;1n END\x1b[201~") |byte| {
+        try App.loopHandleByte(&app, byte);
+    }
+    while (App.loopNextCollectedByte(&app)) |deferred| try App.loopHandleByte(&app, deferred);
+    try App.loopSettleInputDeliveryEpoch(&app);
+    try std.testing.expectEqualStrings(
+        "BEGIN [6;1R[6;2R ]11;rgb:0000/0000/0000\\ ]11;rgb:ffff/ffff/ffff [?62;22c [?997;1n END",
+        app.input_runtime.edit_state.input.items,
+    );
+
+    // Pasting ONLY an OSC 11 reply in a settled session must not collapse to an empty paste.
+    app.input_runtime.edit_state.input.clearRetainingCapacity();
+    app.input_runtime.edit_state.cursor = 0;
+    for ("\x1b[200~\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[201~") |byte| {
+        try App.loopHandleByte(&app, byte);
+    }
+    while (App.loopNextCollectedByte(&app)) |deferred| try App.loopHandleByte(&app, deferred);
+    try App.loopSettleInputDeliveryEpoch(&app);
+    try std.testing.expectEqualStrings(
+        "]11;rgb:0000/0000/0000\\",
+        app.input_runtime.edit_state.input.items,
+    );
 }
 
 test "launch cursor fence draining held CPR bytes on an open approval or question at launch never approves or cancels" {
