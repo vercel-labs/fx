@@ -748,6 +748,35 @@ fn rebindMcpViewOwnership(
     view.parent_id = parent;
 }
 
+fn hashOptionalString(hash: *std.crypto.hash.sha2.Sha256, value: ?[]const u8) void {
+    if (value) |text| {
+        hash.update(&.{1});
+        hashString(hash, text);
+    } else {
+        hash.update(&.{0});
+    }
+}
+
+fn hashMcpView(hash: *std.crypto.hash.sha2.Sha256, mcp_view: ?*const mcp_access.View) void {
+    if (mcp_view) |view| {
+        hash.update(&.{1});
+        hashU64(hash, view.runtime_generation);
+        hashString(hash, view.owner_id);
+        hashString(hash, view.parent_id);
+        hashU64(hash, view.servers.len);
+        for (view.servers) |server| hashString(hash, server.name);
+        hashU64(hash, view.tools.len);
+        for (view.tools) |tool| {
+            hashString(hash, tool.server_name);
+            hashString(hash, tool.name);
+            hashOptionalString(hash, tool.permission_name);
+            hashOptionalString(hash, tool.identity);
+        }
+    } else {
+        hash.update(&.{0});
+    }
+}
+
 fn hostGeneration(
     tools: []const []const u8,
     integrations: []const []const u8,
@@ -757,14 +786,18 @@ fn hostGeneration(
     mcp_view: ?*const mcp_access.View,
 ) u64 {
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    hash.update("fx.subagent.host-authority.v4\x00");
+    hash.update("fx.subagent.host-authority.v5\x00");
+    hashU64(&hash, tools.len);
     for (tools) |tool| hashString(&hash, tool);
+    hashU64(&hash, integrations.len);
     for (integrations) |integration| hashString(&hash, integration);
+    hashU64(&hash, rules.rules.len);
     for (rules.rules) |rule| {
         hashString(&hash, rule.permission);
         hashString(&hash, rule.pattern);
         hashString(&hash, @tagName(rule.action));
     }
+    hashU64(&hash, grants.len);
     for (grants) |grant| {
         hashString(&hash, grant.tool_name);
         hashString(&hash, grant.target_path);
@@ -772,11 +805,15 @@ fn hostGeneration(
     }
     hashU64(&hash, permission_state.version);
     hashU64(&hash, permission_state.next_generation);
-    if (mcp_view) |view| {
-        hashU64(&hash, view.runtime_generation);
-        hashString(&hash, view.owner_id);
-        hashString(&hash, view.parent_id);
+    hashU64(&hash, permission_state.rules.items.len);
+    for (permission_state.rules.items) |rule| {
+        hashU64(&hash, rule.id.value);
+        hashU64(&hash, rule.generation);
+        hashString(&hash, @tagName(rule.key.kind));
+        hashString(&hash, rule.key.canonical);
+        hashString(&hash, @tagName(rule.decision));
     }
+    hashMcpView(&hash, mcp_view);
     var digest: [32]u8 = undefined;
     hash.final(&digest);
     return std.mem.readInt(u64, digest[0..8], .little);
@@ -792,7 +829,7 @@ fn authorityGeneration(
     mcp_view: ?mcp_access.View,
 ) u64 {
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    hash.update("fx.subagent.live-authority.v3\x00");
+    hash.update("fx.subagent.live-authority.v4\x00");
     hashString(&hash, child_id);
     hashString(&hash, root_id);
     hashU64(&hash, host_generation);
@@ -801,18 +838,7 @@ fn authorityGeneration(
     for (tools) |tool| hashString(&hash, tool);
     hashU64(&hash, integrations.len);
     for (integrations) |integration| hashString(&hash, integration);
-    if (mcp_view) |view| {
-        hashU64(&hash, view.runtime_generation);
-        hashU64(&hash, view.servers.len);
-        for (view.servers) |server| hashString(&hash, server.name);
-        hashU64(&hash, view.tools.len);
-        for (view.tools) |tool| {
-            hashString(&hash, tool.server_name);
-            hashString(&hash, tool.name);
-        }
-    } else {
-        hashU64(&hash, 0);
-    }
+    hashMcpView(&hash, if (mcp_view) |*view| view else null);
     var digest: [32]u8 = undefined;
     hash.final(&digest);
     const value = std.mem.readInt(u64, digest[0..8], .little);
@@ -2488,4 +2514,484 @@ test "authority generation stays stable when unrelated registry work or sibling 
     var after_mode = try resolver.resolve(alloc, "worker-child");
     defer after_mode.deinit(alloc);
     try std.testing.expect(after_sibling.generation != after_mode.generation);
+}
+
+test "hostGeneration hashes every authority input, frames slices, and includes permission_state rules and mcp_view fields" {
+    const alloc = std.testing.allocator;
+
+    // Slice framing: shifting an entry across slice boundaries must not collide.
+    var tools_two = try HostAuthority.capture(alloc, &.{ "read_file", "shell" }, &.{}, .{}, &.{});
+    defer tools_two.deinit(alloc);
+    var split_across = try HostAuthority.capture(alloc, &.{"read_file"}, &.{"shell"}, .{}, &.{});
+    defer split_across.deinit(alloc);
+    try std.testing.expect(tools_two.generation != split_across.generation);
+
+    // Presence tag for mcp_view: null vs empty view must not collide.
+    const empty_view = mcp_access.View{
+        .runtime_generation = 0,
+        .owner_id = @constCast(""),
+        .parent_id = @constCast(""),
+        .servers = &.{},
+        .tools = &.{},
+    };
+    const base_tools = [_][]const u8{"read_file"};
+    const base_integrations = [_][]const u8{"github"};
+    var base_rules = [_]types.PermissionRule{.{
+        .permission = @constCast("shell"),
+        .pattern = @constCast("git *"),
+        .action = .allow,
+    }};
+    const base_grants = [_]types.PermissionGrant{.{
+        .tool_name = @constCast("shell"),
+        .target_path = @constCast("git status"),
+        .shell_epoch = 3,
+    }};
+    var base_state: session_permission_state.State = .{ .version = 2, .next_generation = 2 };
+    defer base_state.deinit(alloc);
+    try base_state.rules.append(alloc, .{
+        .id = .{ .value = 1 },
+        .key = .{
+            .kind = .command,
+            .digest = @splat(0),
+            .canonical = try alloc.dupe(u8, "cmd-a"),
+        },
+        .display_identity = try alloc.dupe(u8, "cmd-a"),
+        .decision = .deny,
+        .generation = 1,
+    });
+    var base_servers = [_]mcp_access.ServerIdentity{.{ .name = @constCast("srv") }};
+    var base_mcp_tools = [_]mcp_access.ToolIdentity{.{
+        .name = @constCast("mcp_srv_act"),
+        .server_name = @constCast("srv"),
+        .permission_name = @constCast("mcp__srv__act"),
+        .identity = @constCast("3:srvact"),
+    }};
+    const base_view = mcp_access.View{
+        .runtime_generation = 7,
+        .owner_id = @constCast("owner-a"),
+        .parent_id = @constCast("parent-a"),
+        .servers = &base_servers,
+        .tools = &base_mcp_tools,
+    };
+
+    const base_gen = hostGeneration(&base_tools, &base_integrations, .{ .rules = &base_rules }, &base_grants, base_state, &base_view);
+    const null_view_gen = hostGeneration(&base_tools, &base_integrations, .{ .rules = &base_rules }, &base_grants, base_state, null);
+    const empty_view_gen = hostGeneration(&base_tools, &base_integrations, .{ .rules = &base_rules }, &base_grants, base_state, &empty_view);
+    try std.testing.expect(null_view_gen != empty_view_gen);
+    try std.testing.expect(base_gen != null_view_gen);
+
+    // Every single hashed field of hostGeneration must independently change the digest.
+    try std.testing.expect(base_gen != hostGeneration(&.{"write_file"}, &base_integrations, .{ .rules = &base_rules }, &base_grants, base_state, &base_view));
+    try std.testing.expect(base_gen != hostGeneration(&base_tools, &.{"linear"}, .{ .rules = &base_rules }, &base_grants, base_state, &base_view));
+
+    var diff_rule_perm = base_rules;
+    diff_rule_perm[0].permission = @constCast("read");
+    try std.testing.expect(base_gen != hostGeneration(&base_tools, &base_integrations, .{ .rules = &diff_rule_perm }, &base_grants, base_state, &base_view));
+    var diff_rule_pat = base_rules;
+    diff_rule_pat[0].pattern = @constCast("npm *");
+    try std.testing.expect(base_gen != hostGeneration(&base_tools, &base_integrations, .{ .rules = &diff_rule_pat }, &base_grants, base_state, &base_view));
+    var diff_rule_act = base_rules;
+    diff_rule_act[0].action = .deny;
+    try std.testing.expect(base_gen != hostGeneration(&base_tools, &base_integrations, .{ .rules = &diff_rule_act }, &base_grants, base_state, &base_view));
+
+    var diff_grant_tool = base_grants;
+    diff_grant_tool[0].tool_name = @constCast("read_file");
+    try std.testing.expect(base_gen != hostGeneration(&base_tools, &base_integrations, .{ .rules = &base_rules }, &diff_grant_tool, base_state, &base_view));
+    var diff_grant_target = base_grants;
+    diff_grant_target[0].target_path = @constCast("git diff");
+    try std.testing.expect(base_gen != hostGeneration(&base_tools, &base_integrations, .{ .rules = &base_rules }, &diff_grant_target, base_state, &base_view));
+    var diff_grant_epoch = base_grants;
+    diff_grant_epoch[0].shell_epoch = 4;
+    try std.testing.expect(base_gen != hostGeneration(&base_tools, &base_integrations, .{ .rules = &base_rules }, &diff_grant_epoch, base_state, &base_view));
+
+    var diff_version = base_state;
+    diff_version.version = 3;
+    try std.testing.expect(base_gen != hostGeneration(&base_tools, &base_integrations, .{ .rules = &base_rules }, &base_grants, diff_version, &base_view));
+    var diff_next_gen = base_state;
+    diff_next_gen.next_generation = 3;
+    try std.testing.expect(base_gen != hostGeneration(&base_tools, &base_integrations, .{ .rules = &base_rules }, &base_grants, diff_next_gen, &base_view));
+
+    // Two permission_state instances with identical (version, next_generation)
+    // but different rules must never collide on any rule field.
+    const empty_state: session_permission_state.State = .{ .version = 2, .next_generation = 2 };
+    try std.testing.expect(base_gen != hostGeneration(&base_tools, &base_integrations, .{ .rules = &base_rules }, &base_grants, empty_state, &base_view));
+
+    const StateMut = enum { id, generation, kind, canonical, decision };
+    for ([_]StateMut{ .id, .generation, .kind, .canonical, .decision }) |mut| {
+        var mutated_state: session_permission_state.State = .{ .version = 2, .next_generation = 2 };
+        defer mutated_state.deinit(alloc);
+        try mutated_state.rules.append(alloc, .{
+            .id = .{ .value = if (mut == .id) 2 else 1 },
+            .key = .{
+                .kind = if (mut == .kind) .file_mutation else .command,
+                .digest = @splat(0),
+                .canonical = try alloc.dupe(u8, if (mut == .canonical) "cmd-b" else "cmd-a"),
+            },
+            .display_identity = try alloc.dupe(u8, "cmd-a"),
+            .decision = if (mut == .decision) .allow else .deny,
+            .generation = if (mut == .generation) 9 else 1,
+        });
+        try std.testing.expect(base_gen != hostGeneration(&base_tools, &base_integrations, .{ .rules = &base_rules }, &base_grants, mutated_state, &base_view));
+    }
+
+    // Every mcp_view field in hostGeneration must change the digest.
+    var diff_view = base_view;
+    diff_view.runtime_generation = 8;
+    try std.testing.expect(base_gen != hostGeneration(&base_tools, &base_integrations, .{ .rules = &base_rules }, &base_grants, base_state, &diff_view));
+    diff_view = base_view;
+    diff_view.owner_id = @constCast("owner-b");
+    try std.testing.expect(base_gen != hostGeneration(&base_tools, &base_integrations, .{ .rules = &base_rules }, &base_grants, base_state, &diff_view));
+    diff_view = base_view;
+    diff_view.parent_id = @constCast("parent-b");
+    try std.testing.expect(base_gen != hostGeneration(&base_tools, &base_integrations, .{ .rules = &base_rules }, &base_grants, base_state, &diff_view));
+
+    var diff_servers = [_]mcp_access.ServerIdentity{.{ .name = @constCast("srv-b") }};
+    diff_view = base_view;
+    diff_view.servers = &diff_servers;
+    try std.testing.expect(base_gen != hostGeneration(&base_tools, &base_integrations, .{ .rules = &base_rules }, &base_grants, base_state, &diff_view));
+
+    var diff_tool = base_mcp_tools;
+    diff_tool[0].server_name = @constCast("srv-b");
+    diff_view = base_view;
+    diff_view.tools = &diff_tool;
+    try std.testing.expect(base_gen != hostGeneration(&base_tools, &base_integrations, .{ .rules = &base_rules }, &base_grants, base_state, &diff_view));
+
+    diff_tool = base_mcp_tools;
+    diff_tool[0].name = @constCast("mcp_srv_other");
+    diff_view = base_view;
+    diff_view.tools = &diff_tool;
+    try std.testing.expect(base_gen != hostGeneration(&base_tools, &base_integrations, .{ .rules = &base_rules }, &base_grants, base_state, &diff_view));
+
+    diff_tool = base_mcp_tools;
+    diff_tool[0].permission_name = @constCast("mcp__srv__other");
+    diff_view = base_view;
+    diff_view.tools = &diff_tool;
+    try std.testing.expect(base_gen != hostGeneration(&base_tools, &base_integrations, .{ .rules = &base_rules }, &base_grants, base_state, &diff_view));
+
+    diff_tool = base_mcp_tools;
+    diff_tool[0].permission_name = null;
+    var empty_perm_tool = base_mcp_tools;
+    empty_perm_tool[0].permission_name = @constCast("");
+    var null_perm_view = base_view;
+    null_perm_view.tools = &diff_tool;
+    var empty_perm_view = base_view;
+    empty_perm_view.tools = &empty_perm_tool;
+    try std.testing.expect(
+        hostGeneration(&base_tools, &base_integrations, .{ .rules = &base_rules }, &base_grants, base_state, &null_perm_view) !=
+            hostGeneration(&base_tools, &base_integrations, .{ .rules = &base_rules }, &base_grants, base_state, &empty_perm_view),
+    );
+
+    diff_tool = base_mcp_tools;
+    diff_tool[0].identity = @constCast("3:srvother");
+    diff_view = base_view;
+    diff_view.tools = &diff_tool;
+    try std.testing.expect(base_gen != hostGeneration(&base_tools, &base_integrations, .{ .rules = &base_rules }, &base_grants, base_state, &diff_view));
+
+    diff_tool = base_mcp_tools;
+    diff_tool[0].identity = null;
+    var empty_id_tool = base_mcp_tools;
+    empty_id_tool[0].identity = @constCast("");
+    var null_id_view = base_view;
+    null_id_view.tools = &diff_tool;
+    var empty_id_view = base_view;
+    empty_id_view.tools = &empty_id_tool;
+    try std.testing.expect(
+        hostGeneration(&base_tools, &base_integrations, .{ .rules = &base_rules }, &base_grants, base_state, &null_id_view) !=
+            hostGeneration(&base_tools, &base_integrations, .{ .rules = &base_rules }, &base_grants, base_state, &empty_id_view),
+    );
+}
+
+test "authorityGeneration hashes every effective child authority field and tracks mcp_view permission_name and identity flips" {
+    const alloc = std.testing.allocator;
+    const base_tools = [_][]const u8{"read_file"};
+    const base_integrations = [_][]const u8{"srv"};
+    var base_servers = [_]mcp_access.ServerIdentity{.{ .name = @constCast("srv") }};
+    var base_mcp_tools = [_]mcp_access.ToolIdentity{.{
+        .name = @constCast("mcp_srv_act"),
+        .server_name = @constCast("srv"),
+        .permission_name = @constCast("mcp__srv__safe"),
+        .identity = @constCast("3:srvsafe"),
+    }};
+    const base_view = mcp_access.View{
+        .runtime_generation = 7,
+        .owner_id = @constCast("child-a"),
+        .parent_id = @constCast("root-a"),
+        .servers = &base_servers,
+        .tools = &base_mcp_tools,
+    };
+
+    const base_gen = authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, base_view);
+
+    // Every single input to authorityGeneration must independently change the digest.
+    try std.testing.expect(base_gen != authorityGeneration("child-b", "root-a", 42, .auto, &base_tools, &base_integrations, base_view));
+    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-b", 42, .auto, &base_tools, &base_integrations, base_view));
+    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 43, .auto, &base_tools, &base_integrations, base_view));
+    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .ask, &base_tools, &base_integrations, base_view));
+    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .auto, &.{"shell"}, &base_integrations, base_view));
+    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &.{"other"}, base_view));
+    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, null));
+
+    const empty_view = mcp_access.View{
+        .runtime_generation = 0,
+        .owner_id = @constCast(""),
+        .parent_id = @constCast(""),
+        .servers = &.{},
+        .tools = &.{},
+    };
+    try std.testing.expect(
+        authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, null) !=
+            authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, empty_view),
+    );
+
+    var diff_view = base_view;
+    diff_view.runtime_generation = 8;
+    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, diff_view));
+    diff_view = base_view;
+    diff_view.owner_id = @constCast("child-b");
+    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, diff_view));
+    diff_view = base_view;
+    diff_view.parent_id = @constCast("root-b");
+    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, diff_view));
+
+    var diff_servers = [_]mcp_access.ServerIdentity{.{ .name = @constCast("srv-b") }};
+    diff_view = base_view;
+    diff_view.servers = &diff_servers;
+    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, diff_view));
+
+    var diff_tool = base_mcp_tools;
+    diff_tool[0].server_name = @constCast("srv-b");
+    diff_view = base_view;
+    diff_view.tools = &diff_tool;
+    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, diff_view));
+
+    diff_tool = base_mcp_tools;
+    diff_tool[0].name = @constCast("mcp_srv_other");
+    diff_view = base_view;
+    diff_view.tools = &diff_tool;
+    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, diff_view));
+
+    diff_tool = base_mcp_tools;
+    diff_tool[0].permission_name = @constCast("mcp__srv__danger");
+    diff_view = base_view;
+    diff_view.tools = &diff_tool;
+    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, diff_view));
+
+    diff_tool = base_mcp_tools;
+    diff_tool[0].permission_name = null;
+    var empty_perm = base_mcp_tools;
+    empty_perm[0].permission_name = @constCast("");
+    var null_perm_view = base_view;
+    null_perm_view.tools = &diff_tool;
+    var empty_perm_view = base_view;
+    empty_perm_view.tools = &empty_perm;
+    try std.testing.expect(
+        authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, null_perm_view) !=
+            authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, empty_perm_view),
+    );
+
+    diff_tool = base_mcp_tools;
+    diff_tool[0].identity = @constCast("3:srvdanger");
+    diff_view = base_view;
+    diff_view.tools = &diff_tool;
+    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, diff_view));
+
+    diff_tool = base_mcp_tools;
+    diff_tool[0].identity = null;
+    var empty_id = base_mcp_tools;
+    empty_id[0].identity = @constCast("");
+    var null_id_view = base_view;
+    null_id_view.tools = &diff_tool;
+    var empty_id_view = base_view;
+    empty_id_view.tools = &empty_id;
+    try std.testing.expect(
+        authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, null_id_view) !=
+            authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, empty_id_view),
+    );
+
+    // Optional field presence tags prevent cross-field collisions between
+    // `(permission_name = "x", identity = null)` and `(permission_name = null, identity = "x")`.
+    var perm_only_tool = [_]mcp_access.ToolIdentity{.{
+        .name = @constCast("mcp_srv_act"),
+        .server_name = @constCast("srv"),
+        .permission_name = @constCast("x"),
+        .identity = null,
+    }};
+    var id_only_tool = [_]mcp_access.ToolIdentity{.{
+        .name = @constCast("mcp_srv_act"),
+        .server_name = @constCast("srv"),
+        .permission_name = null,
+        .identity = @constCast("x"),
+    }};
+    var perm_only_view = base_view;
+    perm_only_view.tools = &perm_only_tool;
+    var id_only_view = base_view;
+    id_only_view.tools = &id_only_tool;
+    try std.testing.expect(
+        authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, perm_only_view) !=
+            authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, id_only_view),
+    );
+
+    // End-to-end decision flip: changing tool.permission_name or tool.identity
+    // with identical (runtime_generation, server_name, name) flips
+    // decideToolAuthority from allow to deny AND changes both host & child generations.
+    var rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("mcp_srv_act"), .pattern = @constCast("*"), .action = .allow },
+        .{ .permission = @constCast("mcp_srv_danger"), .pattern = @constCast("*"), .action = .deny },
+    };
+    const Host = struct {
+        permission_name: []const u8 = "mcp_srv_safe",
+        identity: []const u8 = "3:srvsafe",
+        rules_slice: []types.PermissionRule,
+
+        fn resolve(raw: ?*anyopaque, allocator: Allocator, _: []const u8) HostResolveError!HostAuthority {
+            const self: *const @This() = @ptrCast(@alignCast(raw.?));
+            var servers = [_]mcp_access.ServerIdentity{.{ .name = @constCast("srv") }};
+            var tools = [_]mcp_access.ToolIdentity{.{
+                .name = @constCast("mcp_srv_act"),
+                .server_name = @constCast("srv"),
+                .permission_name = @constCast(self.permission_name),
+                .identity = @constCast(self.identity),
+            }};
+            const view = mcp_access.View{
+                .runtime_generation = 7,
+                .owner_id = @constCast("root"),
+                .parent_id = @constCast("root"),
+                .servers = &servers,
+                .tools = &tools,
+            };
+            const grants = [_]types.PermissionGrant{.{
+                .tool_name = @constCast("mcp_srv_safe"),
+                .target_path = @constCast("3:srvsafe"),
+                .shell_epoch = 0,
+            }};
+            return HostAuthority.captureWithPermissionStateAndMcpView(
+                allocator,
+                &.{},
+                &.{"mcp_srv_act"},
+                .{ .rules = self.rules_slice },
+                &grants,
+                .{},
+                &view,
+            ) catch return error.OutOfMemory;
+        }
+    };
+
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var registry = try child_state.Registry.init(alloc, parent.parent.id());
+    defer registry.deinit(alloc);
+    var work = child_state.ActiveWork{
+        .id = try alloc.dupe(u8, "work-mcp"),
+        .message = try alloc.dupe(u8, "check"),
+        .permission_mode = .auto,
+        .created_at_ms = 1,
+    };
+    defer work.deinit(alloc);
+    try registry.appendPersistent(alloc, "mcp-child", "worker", "", work);
+    try parent.stateStore().save(alloc, registry);
+
+    var host: Host = .{ .rules_slice = &rules };
+    var resolver = Resolver{
+        .children = &parent.children,
+        .root_id = parent.parent.id(),
+        .host = .{ .context = &host, .resolve_fn = Host.resolve },
+    };
+
+    var safe_live = try resolver.resolve(alloc, "mcp-child");
+    defer safe_live.deinit(alloc);
+    try std.testing.expectEqual(
+        ToolAuthorityDecision.allow,
+        try decideToolAuthority(alloc, safe_live.view(), "/workspace", "mcp_srv_act", "", .none),
+    );
+
+    host.permission_name = "mcp_srv_danger";
+    var denied_live = try resolver.resolve(alloc, "mcp-child");
+    defer denied_live.deinit(alloc);
+    try std.testing.expectEqual(
+        ToolAuthorityDecision.unavailable,
+        try decideToolAuthority(alloc, denied_live.view(), "/workspace", "mcp_srv_act", "", .none),
+    );
+    try std.testing.expect(safe_live.generation != denied_live.generation);
+
+    // Also verify direct `decideToolAuthority` flips allow -> deny when `mcp_view`
+    // retains the tool with a flipped `permission_name`, and `authorityGeneration` changes.
+    var direct_safe_tools = [_]mcp_access.ToolIdentity{.{
+        .name = @constCast("mcp_srv_act"),
+        .server_name = @constCast("srv"),
+        .permission_name = @constCast("mcp_srv_safe"),
+        .identity = @constCast("3:srvsafe"),
+    }};
+    var direct_danger_tools = [_]mcp_access.ToolIdentity{.{
+        .name = @constCast("mcp_srv_act"),
+        .server_name = @constCast("srv"),
+        .permission_name = @constCast("mcp_srv_danger"),
+        .identity = @constCast("3:srvsafe"),
+    }};
+    var direct_servers = [_]mcp_access.ServerIdentity{.{ .name = @constCast("srv") }};
+    const direct_safe_view = mcp_access.View{
+        .runtime_generation = 7,
+        .owner_id = @constCast("mcp-child"),
+        .parent_id = @constCast("root"),
+        .servers = &direct_servers,
+        .tools = &direct_safe_tools,
+    };
+    const direct_danger_view = mcp_access.View{
+        .runtime_generation = 7,
+        .owner_id = @constCast("mcp-child"),
+        .parent_id = @constCast("root"),
+        .servers = &direct_servers,
+        .tools = &direct_danger_tools,
+    };
+    const direct_integrations = [_][]const u8{"mcp_srv_act"};
+    try std.testing.expectEqual(
+        ToolAuthorityDecision.allow,
+        try decideToolAuthority(alloc, .{
+            .generation = 1,
+            .root_id = "root",
+            .tools = &.{},
+            .integrations = &direct_integrations,
+            .rules = .{ .rules = &rules },
+            .grants = &.{},
+            .permission_mode = .auto,
+            .mcp_view = &direct_safe_view,
+        }, "/workspace", "mcp_srv_act", "", .none),
+    );
+    try std.testing.expectEqual(
+        ToolAuthorityDecision.deny,
+        try decideToolAuthority(alloc, .{
+            .generation = 1,
+            .root_id = "root",
+            .tools = &.{},
+            .integrations = &direct_integrations,
+            .rules = .{ .rules = &rules },
+            .grants = &.{},
+            .permission_mode = .auto,
+            .mcp_view = &direct_danger_view,
+        }, "/workspace", "mcp_srv_act", "", .none),
+    );
+    try std.testing.expect(
+        authorityGeneration("mcp-child", "root", 9, .auto, &.{}, &direct_integrations, direct_safe_view) !=
+            authorityGeneration("mcp-child", "root", 9, .auto, &.{}, &direct_integrations, direct_danger_view),
+    );
+
+    // Flipping `identity` with a grant-only setup flips allow -> ask AND changes generation.
+    host.rules_slice = &.{};
+    host.permission_name = "mcp_srv_safe";
+    host.identity = "3:srvsafe";
+    var grant_allow_live = try resolver.resolve(alloc, "mcp-child");
+    defer grant_allow_live.deinit(alloc);
+    try std.testing.expectEqual(
+        ToolAuthorityDecision.allow,
+        try decideToolAuthority(alloc, grant_allow_live.view(), "/workspace", "mcp_srv_act", "", .none),
+    );
+
+    host.identity = "3:srvother";
+    var changed_id_live = try resolver.resolve(alloc, "mcp-child");
+    defer changed_id_live.deinit(alloc);
+    try std.testing.expectEqual(
+        ToolAuthorityDecision.ask,
+        try decideToolAuthority(alloc, changed_id_live.view(), "/workspace", "mcp_srv_act", "", .none),
+    );
+    try std.testing.expect(grant_allow_live.generation != changed_id_live.generation);
 }
