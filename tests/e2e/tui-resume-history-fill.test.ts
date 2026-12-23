@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
 import { owesTerminal, refusalAfterStop, refusalOfStoppedTerminal, requireTerminalScope, stopBusyReader } from "./busy-terminal";
-import { DONE, FRAME_BYTES, PROMPT_ROW, TIMEOUT, TRANSCRIPT_VIEW_HINT, endedFrames, exitStatus, frameFacts, historyWritten, measureResizes, outputEvents, owedFrameTails, paintedRead, progressSent, resumeWithLiveTurn, type OutputEvent } from "./resume-fill-harness";
+import { DONE, FRAME_BYTES, PROMPT_ROW, TIMEOUT, TRANSCRIPT_VIEW_HINT, endedFrames, exitStatus, frameFacts, historyWritten, measureResizes, outputEvents, owedFrameTails, paintedRead, progressSent, resumeWithLiveTurn, settledScrollbackRead, type OutputEvent } from "./resume-fill-harness";
 import { composerContains, tmuxAvailable, turnSettled } from "./tmux-helpers";
 
 /// The stress cases run only with `FX_RESUME_FILL_STRESS=1`. They take
@@ -105,6 +105,26 @@ describe("the harness reads only what fx traces after the stop", () => {
     const last = trace.lastIndexOf("transcript_transition_commit state=");
     expect(last).toBeGreaterThan(first);
     expect(refusalAfterStop(trace, beforeStop.length)).toBe(last);
+  });
+
+  test("a control write refused after the stop (progress owed with blocked=true) counts as a refusal", () => {
+    // When the 5 s progress report is the first write to hit EAGAIN on a
+    // stopped terminal, writeControlBytes sets blocked=true and queues the
+    // control bytes without logging err=WouldBlock; fx then plans no frames.
+    const controlRefusal =
+      "4 [terminal] terminal_state owed_bytes=0 blocked=true\n" +
+      "4 [terminal] terminal_state owed_bytes=11 blocked=true\n" +
+      "4 [terminal] progress owed bytes=11 owed_total=11 owed_progress=1 owed_titles=0\n";
+    const trace = beforeStop + controlRefusal;
+    const expected = trace.indexOf("terminal_state owed_bytes=11 blocked=true", beforeStop.length);
+    expect(refusalAfterStop(trace, beforeStop.length)).toBe(expected);
+  });
+
+  test("an in-flight frame tail before err=WouldBlock and commit is not mistaken for a control refusal", () => {
+    const inFlightFrame =
+      "4 [terminal] frame owed bytes=3054\n" +
+      "4 [terminal] terminal_state owed_bytes=3054 blocked=true\n";
+    expect(refusalAfterStop(beforeStop + inFlightFrame, beforeStop.length)).toBeNull();
   });
 
   // The reader stops only where fx owes the terminal nothing and is not
@@ -214,6 +234,19 @@ describe("the harness reads tmux only while fx owes the terminal nothing", () =>
     const after = cutTurnEnd + "3 [terminal] terminal_state owed_bytes=0 blocked=false\n3 [terminal] owed bytes drained\n";
     expect(paintedRead(pane, drained, after, turnEnded)).toBe(false);
     expect(paintedRead(pane, after, after, turnEnded)).toBe(true);
+  });
+
+  test("scrollback capture waits until history catchup is settled, no new commit lands, and tmux is outside a synchronized frame", () => {
+    const pendingCatchup = drained +
+      "2 [scroll] transcript_transition_commit state=stable start=14988 visual_offset=14988 history_visual_offset=14986\n";
+    const settled = pendingCatchup +
+      "3 [scroll] transcript_transition_commit state=stable start=14988 visual_offset=14988 history_visual_offset=14988\n";
+    const nextFrame = settled +
+      "4 [scroll] transcript_transition_commit state=stable start=14988 visual_offset=14988 history_visual_offset=14988\n";
+    expect(settledScrollbackRead(pendingCatchup, pendingCatchup, true)).toBe(false);
+    expect(settledScrollbackRead(settled, nextFrame, true)).toBe(false);
+    expect(settledScrollbackRead(settled, settled, false)).toBe(false);
+    expect(settledScrollbackRead(settled, settled, true)).toBe(true);
   });
 });
 

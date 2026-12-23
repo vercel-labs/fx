@@ -47,16 +47,23 @@ export function requireTerminalScope(scopes: string): void {
 }
 
 /// Where the commit of the frame a stopped terminal refused begins in `trace`:
-/// the last `transcript_transition_commit` after a refused write
-/// (`err=WouldBlock`), both traced after `stoppedAt`, or null while there is
-/// none. A refused write or a commit from before the stop never counts.
+/// the last `transcript_transition_commit` after a refused frame write
+/// (`err=WouldBlock`), both traced after `stoppedAt`, or the `terminal_state`
+/// line of a refused control write (such as an OSC 9;4 progress report that
+/// hit EAGAIN first, setting `blocked=true` with owed control bytes and no
+/// frame write in flight), or null while there is none. A refused write or a
+/// commit from before the stop never counts.
 export function refusalAfterStop(trace: string, stoppedAt: number): number | null {
   const sinceStop = trace.slice(stoppedAt);
   const refused = sinceStop.indexOf("err=WouldBlock");
-  if (refused === -1) return null;
-  const commit = sinceStop.lastIndexOf("transcript_transition_commit state=");
-  if (commit < refused) return null;
-  return stoppedAt + commit;
+  if (refused !== -1) {
+    const commit = sinceStop.lastIndexOf("transcript_transition_commit state=");
+    if (commit < refused) return null;
+    return stoppedAt + commit;
+  }
+  if (sinceStop.includes("frame owed bytes=")) return null;
+  const controlBlocked = /terminal_state owed_bytes=[1-9]\d* blocked=true/.exec(sinceStop);
+  return controlBlocked === null ? null : stoppedAt + controlBlocked.index;
 }
 
 /// How often the stop helper reads the trace while fx owes the terminal bytes.

@@ -317,7 +317,9 @@ while True:
         try: out = os.read(master, 65536)
         except OSError: out = b""
         if not out: break
-        os.write(1, out)
+        view = memoryview(out)
+        while view:
+            view = view[os.write(1, view):]
 status = fx.wait()
 exit_file = os.path.join(folder, "exit")
 with open(exit_file + ".tmp", "w") as f: f.write(str(status))
@@ -440,6 +442,21 @@ export function paintedRead(read: string, before: string, after: string, shows: 
   return !owesTerminal(before) && !owedAnywhere(after.slice(before.length)) && shows(read);
 }
 
+/// Whether a scrollback capture from tmux is settled: fx had written every
+/// history row (`historyWritten(before)`), owed nothing and committed no new
+/// frame while tmux answered, and tmux was outside a synchronized frame
+/// (`cursorVisible`: every fx frame starts with `\x1b[?2026h\x1b[?25l` and
+/// ends with `\x1b[?2026l\x1b[?25h`, so `#{cursor_flag}` is `0` while tmux is
+/// mid-frame inside a catch-up scroll that temporarily erases top viewport
+/// rows before repainting them).
+export function settledScrollbackRead(before: string, after: string, cursorVisible: boolean): boolean {
+  const delta = after.slice(before.length);
+  return cursorVisible &&
+    historyWritten(before) &&
+    !owedAnywhere(delta) &&
+    !delta.includes("transcript_transition_commit state=");
+}
+
 /// Every read of tmux that a check compares goes through here. It reads
 /// only while fx owes the terminal nothing, and reads again until the read
 /// is `paintedRead`, returning both the read and the settled trace snapshot.
@@ -449,6 +466,7 @@ async function readPainted(
   read: () => Promise<string>,
   shows?: (read: string) => boolean,
   timeout = TIMEOUT * 2,
+  settled: (before: string, after: string) => boolean = () => true,
 ): Promise<{ value: string; trace: string }> {
   const deadline = Date.now() + timeout;
   for (;;) {
@@ -456,7 +474,7 @@ async function readPainted(
     if (!owesTerminal(before)) {
       const value = await read();
       const after = trace();
-      if (paintedRead(value, before, after, shows)) return { value, trace: after };
+      if (paintedRead(value, before, after, shows) && settled(before, after)) return { value, trace: after };
     }
     if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}, read while fx owed the terminal nothing.`);
     await Bun.sleep(25);
@@ -1038,7 +1056,23 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
         key_shown: await readPainted(trace, "the key after the clear in the composer", () => session.capturePane(), (pane) => composerContains(pane, "y"), TIMEOUT).then(() => true, () => false),
       };
     }
-    const { value: scrollback, trace: settledTrace } = await readPainted(trace, "the scrollback", () => session.captureFullScrollback());
+    const cursorVisible = () =>
+      session.run(["display-message", "-p", "-t", session.name, "#{cursor_flag}"], { encoding: "utf8" }).trim() === "1";
+    let cursorVisibleBefore = false;
+    let cursorVisibleAfter = false;
+    const { value: scrollback, trace: settledTrace } = await readPainted(
+      trace,
+      "the scrollback",
+      async () => {
+        cursorVisibleBefore = cursorVisible();
+        const value = await session.captureFullScrollback();
+        cursorVisibleAfter = cursorVisible();
+        return value;
+      },
+      undefined,
+      TIMEOUT * 2,
+      (before, after) => settledScrollbackRead(before, after, cursorVisibleBefore && cursorVisibleAfter),
+    );
     if (process.env.FX_RESUME_FILL_KEEP) writeFileSync(join(root, "scrollback.txt"), scrollback);
     await terminal.kill();
     terminal = undefined;
