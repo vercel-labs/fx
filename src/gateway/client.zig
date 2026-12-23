@@ -5448,6 +5448,25 @@ fn replaceProviderFailureMessage(
     try replaceProviderFailureDetail(alloc, current, combined);
 }
 
+/// The words of a `stream-start` warning that the provider removed a
+/// compaction part of the request, or null. The AI SDK names the part's kind,
+/// such as `openai.compaction` (vercel/ai#26605):
+/// `{"type":"unsupported","feature":"custom content part 'openai.compaction'","details":"..."}`.
+fn removedCompactionWarning(root: std.json.Value) ?[]const u8 {
+    const warnings = root.object.get("warnings") orelse return null;
+    if (warnings != .array) return null;
+    for (warnings.array.items) |warning| {
+        if (warning != .object) continue;
+        const kind = jsonValueString(warning.object.get("type") orelse continue) orelse continue;
+        const feature = jsonValueString(warning.object.get("feature") orelse continue) orelse continue;
+        if (!std.mem.eql(u8, kind, "unsupported")) continue;
+        if (!std.mem.startsWith(u8, feature, "custom content part '") or !std.mem.endsWith(u8, feature, ".compaction'")) continue;
+        if (warning.object.get("details")) |details| if (jsonValueString(details)) |text| return text;
+        return feature;
+    }
+    return null;
+}
+
 fn jsonValueString(value: std.json.Value) ?[]const u8 {
     return if (value == .string and value.string.len > 0) value.string else null;
 }
@@ -6479,6 +6498,8 @@ fn consumeSseStreamTracedWithEarly(
     // The finish named a gateway stream timeout.
     var finish_timeout = false;
     var error_event_class: ?ErrorEventClass = null;
+    // The provider removed the request's compaction block (`removedCompactionWarning`).
+    var removed_compaction_block = false;
     var data_event_count: usize = 0;
 
     scope.event_reader = .{ .max_event_bytes = max_sse_event_line_bytes };
@@ -6556,6 +6577,20 @@ fn consumeSseStreamTracedWithEarly(
             on_content_chunk(callback_ctx, separator);
         }
         if (content_capture_limit == null) try scope.replay.observe(root, scope.content_buf.items.len, separated);
+
+        // A provider that cannot send the request's compaction block, such as
+        // AI Gateway's Bedrock fallback with an `openai.compaction` part,
+        // removes it and answers anyway, saying so only in this warning. That
+        // reply was written without what the block stood for, so fx stops
+        // before any of it and the turn drops the block as for a refusal
+        // (`compactor.Request.drop_block`).
+        if (std.mem.eql(u8, event_type, "stream-start")) if (removedCompactionWarning(root)) |warning| {
+            try replaceProviderFailureMessage(wiping_alloc, &scope.provider_failure_detail, warning);
+            removed_compaction_block = true;
+            finish_reason_holder = .provider_error;
+            traceSseTermination(resolved_model_trace, "removed_compaction_block", finish_reason_holder);
+            break;
+        };
 
         if (std.mem.eql(u8, event_type, "response-metadata")) {
             if (root.object.get("modelId")) |model_val| {
@@ -6997,7 +7032,10 @@ fn consumeSseStreamTracedWithEarly(
         finish_reason_holder = finish;
     }
     completion.provider_result_identity_failure = provider_result_identity_failure;
-    completion.provider_failure_cause = streamFailureCause(error_event_class, finish_reason_holder, finish_timeout);
+    completion.provider_failure_cause = if (removed_compaction_block)
+        .removed_compaction_block
+    else
+        streamFailureCause(error_event_class, finish_reason_holder, finish_timeout);
     completion.provider_failure_detail = scope.provider_failure_detail.text;
     scope.provider_failure_detail.text = null;
     completion.generation_id = scope.generation_id;
@@ -8532,6 +8570,34 @@ fn testStreamOutcome(payload: []const u8) !types.ModelCompletion {
         fn chunk(_: *anyopaque, _: []const u8) void {}
     };
     return consumeSseStream(std.testing.allocator, &reader, undefined, Noop.chunk, null, &cancel_flag);
+}
+
+test "a stream that starts by saying the provider removed the compaction block stops before any of its reply" {
+    const reply = "data: {\"type\":\"text-delta\",\"id\":\"t\",\"delta\":\"REPLY WITHOUT ITS BLOCK\"}\n\n" ++
+        "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"stop\",\"raw\":\"end_turn\"}}\n\n";
+    // The warning the AI SDK's Bedrock provider gives (vercel/ai#26605).
+    const removed = "data: {\"type\":\"stream-start\",\"warnings\":[{\"type\":\"unsupported\",\"feature\":\"custom content part 'openai.compaction'\",\"details\":\"Amazon Bedrock cannot replay custom content of kind 'openai.compaction'. It was removed from the assistant message.\"}]}\n\n";
+    var stopped = try testStreamOutcome(removed ++ reply);
+    defer deinitGatewayCompletion(std.testing.allocator, &stopped);
+    try std.testing.expectEqual(types.ProviderFailureCause.removed_compaction_block, stopped.provider_failure_cause.?);
+    try std.testing.expectEqual(types.ProviderFinishReason.provider_error, stopped.finish_reason.?);
+    try std.testing.expect(stopped.content == null);
+    try std.testing.expect(std.mem.find(u8, stopped.provider_failure_detail.?, "cannot replay custom content of kind 'openai.compaction'") != null);
+
+    // Other warnings, and a custom part that is no compaction block, leave
+    // the reply as it was.
+    inline for ([_][]const u8{
+        "data: {\"type\":\"stream-start\",\"warnings\":[]}\n\n",
+        "data: {\"type\":\"stream-start\",\"warnings\":[{\"type\":\"unsupported\",\"feature\":\"temperature\"}]}\n\n",
+        "data: {\"type\":\"stream-start\",\"warnings\":[{\"type\":\"unsupported\",\"feature\":\"custom content part 'openai.reasoning'\"}]}\n\n",
+        "data: {\"type\":\"stream-start\",\"warnings\":[{\"type\":\"other\",\"message\":\"custom content part 'openai.compaction'\"}]}\n\n",
+    }) |start| {
+        errdefer std.debug.print("failed case: {s}\n", .{start});
+        var served = try testStreamOutcome(start ++ reply);
+        defer deinitGatewayCompletion(std.testing.allocator, &served);
+        try std.testing.expectEqualStrings("REPLY WITHOUT ITS BLOCK", served.content.?);
+        try std.testing.expect(served.provider_failure_cause == null);
+    }
 }
 
 test "consumeSseStream names the error a provider's wrapper nests in the notice detail" {

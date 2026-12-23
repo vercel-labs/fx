@@ -225,8 +225,11 @@ def shard_run_problems(ci: str, listed: str) -> list[str]:
 
 MACOS_YML = REPO_ROOT / ".github" / "workflows" / "pr.yml"
 MACOS_UNIT_JOB = "macos-unit"
-MACOS_FILTERS = 'python3 -m scripts.unit_test_shards filters "$UNIT_SHARD" "$UNIT_SHARD_COUNT"'
+MACOS_UNIT_BUILD_JOB = "macos-unit-build"
+MACOS_BUILD_FILTERS = 'python3 -m scripts.ci_unit_bundle build-filters --shard "$UNIT_SHARD" --count "$UNIT_SHARD_COUNT"'
+MACOS_RUN_CMD = "python3 -m scripts.ci_unit_bundle run-sharded"
 MACOS_SIGNING = "python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos"
+MACOS_BUILD_STEP = "      - name: Cross-compile macOS arm64 unit test shard\n"
 MACOS_RUN_STEP = "      - name: Run unit tests\n"
 MACOS_SIGNING_STEP = "      - name: Test signing and release routing\n"
 MACOS_SIGNING_GATE = "        if: matrix.shard == 0\n"
@@ -238,42 +241,48 @@ def macos_unit_shards(workflow: str) -> list[tuple[int, str]]:
     return [(int(index), label) for index, label in re.findall(r'(?m)^          - shard: (\d+)\n            label: "([^"]*)"$', job)]
 
 
-def macos_runs_test_on_shard_zero(run: str) -> bool:
-    """Whether the macOS unit step `run`, with `#` comments removed, builds
-    `zig build test` on shard 0 and `zig build "$step"` on every shard."""
-    run = shards._without_comments(run, shards._YAML_COMMENT)
-    return all(shards._has_snippet(run, snippet) for snippet in ('if [ "$UNIT_SHARD" = 0 ]; then', 'step="test"', 'zig build "$step"'))
+def macos_unit_build_shards(workflow: str) -> list[tuple[int, str]]:
+    """Each (index, label) of the Linux cross-compile macOS unit build matrix, in order."""
+    job = workflow_job(without_yaml_comments(workflow), MACOS_UNIT_BUILD_JOB)
+    return [(int(index), label) for index, label in re.findall(r'(?m)^          - \{shard: (\d+), label: "([^"]*)"\}$', job)]
 
 
 def macos_unit_problems(workflow: str) -> list[str]:
-    """What the macOS workflow lacks to run fx's unit tests in shards by the
-    rules Linux follows, with `#` comments removed. An empty list means it has
-    all of them."""
-    job = workflow_job(without_yaml_comments(workflow), MACOS_UNIT_JOB)
+    """What the macOS cross-compile + runner unit jobs lack, with `#` comments
+    removed. An empty list means they satisfy every invariant."""
+    clean = without_yaml_comments(workflow)
+    job = workflow_job(clean, MACOS_UNIT_JOB)
+    build_job = workflow_job(clean, MACOS_UNIT_BUILD_JOB)
     found = []
     entries = macos_unit_shards(workflow)
     count = len(entries)
     if count < 2 or entries != [(i, f"{i + 1}/{count}") for i in range(count)]:
         found.append(f"the unit matrix is {entries}, not shards 0 to n-1 labeled 1/n to n/n")
+    build_entries = macos_unit_build_shards(workflow)
+    build_count = len(build_entries)
+    if build_count < 2 or build_entries != [(i, f"{i + 1}/{build_count}") for i in range(build_count)]:
+        found.append(f"the build matrix is {build_entries}, not shards 0 to n-1 labeled 1/n to n/n")
     if "      UNIT_SHARD: ${{ matrix.shard }}\n" not in job:
         found.append("does not take UNIT_SHARD from the matrix")
     if "      UNIT_SHARD_COUNT: ${{ strategy.job-total }}\n" not in job:
         found.append("does not take UNIT_SHARD_COUNT from the matrix's size")
-    if MACOS_FILTERS not in job:
-        found.append(f"does not run {MACOS_FILTERS!r}")
-    start = step_start(job, MACOS_RUN_STEP)
-    run = job[start:] if start != -1 else ""
-    build = shard_build(run)
-    write = run.find(IMPORTS_WRITE)
-    if write == -1 or build is None or write > build.start():
+    if MACOS_BUILD_FILTERS not in build_job:
+        found.append(f"does not run {MACOS_BUILD_FILTERS!r}")
+    bstart = step_start(build_job, MACOS_BUILD_STEP)
+    brun = build_job[bstart:] if bstart != -1 else ""
+    write = brun.find(IMPORTS_WRITE)
+    bundle_pos = brun.find("zig build install-test-bundle ")
+    fx_pos = brun.find("zig build install-test-bundle-fx ")
+    if write == -1 or bundle_pos == -1 or fx_pos == -1 or write > bundle_pos or write > fx_pos:
         found.append("does not write the imports file before the shard build")
-    if not passes_shard_filters(build):
-        found.append(f"does not pass {SHARD_FILTERS} to the shard build")
-    # macOS has no job for `zig build test-other`, so its shard 0 runs `zig
-    # build test`, the only step that also runs the session manager, fuzz seed,
-    # flight recorder lab, and benchmark tests.
-    if not macos_runs_test_on_shard_zero(run):
-        found.append("does not run `zig build test` on shard 0")
+    if f" {SHARD_FILTERS}" not in brun or "-Dportable-test-paths=true" not in brun:
+        found.append(f"does not pass {SHARD_FILTERS} and -Dportable-test-paths=true to the shard build")
+    if 'if [ "$UNIT_SHARD" = 0 ]; then' not in brun:
+        found.append("does not build `install-test-bundle` on shard 0")
+    rstart = step_start(job, MACOS_RUN_STEP)
+    rrun = job[rstart:] if rstart != -1 else ""
+    if MACOS_RUN_CMD not in rrun or f"--build-count {build_count}" not in rrun or "--timeout 600" not in rrun:
+        found.append("does not run the sharded bundle runner with matching build-count and timeout")
     signing = job.count(MACOS_SIGNING)
     signing_step = step_or_empty(job, MACOS_SIGNING_STEP)
     if signing != 1 or not signing_step.startswith(MACOS_SIGNING_GATE + "        run: "):
@@ -285,7 +294,7 @@ TSAN_JOB = "tsan"
 TSAN_RUN_STEP = "      - name: Run the unit tests\n"
 TSAN_SUMMARY_STEP = "      - name: Summarize races\n"
 # The ThreadSanitizer shards take their filters from the same command as macOS's.
-TSAN_FILTERS = MACOS_FILTERS
+TSAN_FILTERS = 'python3 -m scripts.unit_test_shards filters "$UNIT_SHARD" "$UNIT_SHARD_COUNT"'
 TSAN_OTHER_ENTRY = ("other", "other builds")
 
 
@@ -937,29 +946,38 @@ class UnitTestShardTests(unittest.TestCase):
         job = workflow[start:end]
         for needle in (
             "- shard: 1\n",
-            IMPORTS_WRITE,
-            MACOS_FILTERS,
-            'step="test"\n',
             "UNIT_SHARD_COUNT: ${{ strategy.job-total }}",
             "if: matrix.shard == 0",
+            MACOS_RUN_CMD,
         ):
             with self.subTest(needle=needle):
                 broken = workflow[:start] + with_line_commented(job, needle) + workflow[end:]
                 self.assertNotEqual([], macos_unit_problems(broken))
-        with self.subTest(dropped=SHARD_FILTERS):
-            unfiltered = workflow[:start] + job.replace(f" {SHARD_FILTERS}", "", 1) + workflow[end:]
-            self.assertNotEqual(workflow, unfiltered)
-            self.assertNotEqual([], macos_unit_problems(unfiltered))
         relabeled = workflow[:start] + job.replace('label: "2/2"', 'label: "2/4"', 1) + workflow[end:]
         self.assertNotEqual(workflow, relabeled)
         self.assertNotEqual([], macos_unit_problems(relabeled))
 
+        bstart, bend = workflow_job_span(workflow, MACOS_UNIT_BUILD_JOB)
+        bjob = workflow[bstart:bend]
+        for needle in (
+            IMPORTS_WRITE,
+            MACOS_BUILD_FILTERS,
+            'if [ "$UNIT_SHARD" = 0 ]; then',
+        ):
+            with self.subTest(build_needle=needle):
+                broken = workflow[:bstart] + with_line_commented(bjob, needle) + workflow[bend:]
+                self.assertNotEqual([], macos_unit_problems(broken))
+        with self.subTest(dropped=SHARD_FILTERS):
+            unfiltered = workflow[:bstart] + bjob.replace(f" {SHARD_FILTERS}", "") + workflow[bend:]
+            self.assertNotEqual(workflow, unfiltered)
+            self.assertNotEqual([], macos_unit_problems(unfiltered))
+
     def test_a_deeper_run_step_line_does_not_stand_for_a_renamed_macos_run_step(self) -> None:
         workflow = MACOS_YML.read_text(encoding="utf-8")
-        start, end = workflow_job_span(workflow, MACOS_UNIT_JOB)
-        for decoy in ("  " + MACOS_RUN_STEP, "    " + MACOS_RUN_STEP):
+        start, end = workflow_job_span(workflow, MACOS_UNIT_BUILD_JOB)
+        for decoy in ("  " + MACOS_BUILD_STEP, "    " + MACOS_BUILD_STEP):
             with self.subTest(decoy=decoy):
-                job = workflow[start:end].replace(MACOS_RUN_STEP, decoy + "      - name: Unit tests\n", 1)
+                job = workflow[start:end].replace(MACOS_BUILD_STEP, decoy + "      - name: Build shard\n", 1)
                 broken = workflow[:start] + job + workflow[end:]
                 self.assertNotEqual(workflow, broken)
                 self.assertIn("does not write the imports file before the shard build", macos_unit_problems(broken))

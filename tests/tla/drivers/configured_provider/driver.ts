@@ -376,6 +376,9 @@ async function requestPart(out: string): Promise<number> {
     const dropped = await check(sessions, "drop_undeclared");
     console.log(`self-check, request, the model of fx that left out an undeclared effort: ${dropped.verdict} (must be REJECTED)`);
     if (dropped.verdict !== "REJECTED") return dropped.verdict === "TOOL_ERROR" ? 2 : 1;
+    const lowered = await check(sessions, "resend_lowers");
+    console.log(`self-check, request, the model of fx that lowered effort on a cut resend: ${lowered.verdict} (must be REJECTED)`);
+    if (lowered.verdict !== "REJECTED") return lowered.verdict === "TOOL_ERROR" ? 2 : 1;
     // One notice added to a session whose configured effort the model does
     // not declare: the design prints none.
     const undeclared = sessions.findIndex((s) => s.configured !== "auto" && !s.def.declared.includes(s.configured) && s.sent.length > 0);
