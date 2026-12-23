@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const json_decode = @import("json_decode.zig");
+const json_depth = @import("json_depth.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -48,7 +49,7 @@ pub fn isFrame(text: []const u8) bool {
 }
 
 /// The `source` of a peer session's message frame (D125).
-const peer_source = "intercom";
+pub const peer_source = "intercom";
 
 /// A message from the agent of another fx session:
 /// only the explicit text and what fx knows of its delivery.
@@ -132,6 +133,7 @@ pub fn wrapParentPeerTainted(alloc: Allocator, text: []const u8) error{OutOfMemo
 pub fn peerSender(alloc: Allocator, text: []const u8) error{OutOfMemory}!?std.json.Parsed(PeerSender) {
     if (!std.mem.startsWith(u8, text, message_header)) return null;
     const json_line = std.mem.trimEnd(u8, text[message_header.len..], "\n");
+    if (json_depth.exceeds(json_line)) return null;
     const parsed = json_decode.text_only.parseFromSlice(PeerSender, alloc, json_line, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
@@ -185,18 +187,27 @@ fn scanJsonString(scanner: *std.json.Scanner, out: []u8, out_len: *usize, total_
     }
 }
 
+const peer_stack_buf_bytes = 512;
+
+comptime {
+    const need_bytes = @divCeil(json_depth.max_depth, 8);
+    std.debug.assert(need_bytes + need_bytes / 2 + std.atomic.cache_line <= peer_stack_buf_bytes);
+}
+
 /// Zero-heap-allocation equivalent of `isPeerFrame` for callers without an
 /// allocator (such as `checkpoint.agentOpener`). Scans top-level keys and
 /// values (including JSON escape chunks) using a bounded stack buffer and
-/// rejects duplicate `PeerSender` keys or non-string field values without
-/// allocating.
+/// rejects duplicate `PeerSender` keys, non-string field values, or nesting
+/// past `json_depth.max_depth` without allocating.
 pub fn isPeerFrameNoAlloc(text: []const u8) bool {
     if (!std.mem.startsWith(u8, text, message_header)) return false;
     const json_line = std.mem.trimEnd(u8, text[message_header.len..], "\n");
-    var buf: [512]u8 = undefined;
+    if (json_depth.exceeds(json_line)) return false;
+    var buf: [peer_stack_buf_bytes]u8 = undefined;
     var fba: std.heap.FixedBufferAllocator = .init(&buf);
     var scanner: std.json.Scanner = .initCompleteInput(fba.allocator(), json_line);
     defer scanner.deinit();
+    scanner.ensureTotalStackCapacity(json_depth.max_depth) catch return false;
     const first = scanner.next() catch return false;
     if (first != .object_begin) return false;
     const Field = enum(u3) { source = 0, agent = 1, peer_id = 2, message_id = 3, message = 4 };
@@ -248,6 +259,42 @@ pub fn isPeerFrameNoAlloc(text: []const u8) bool {
     }
     const eof = scanner.next() catch return false;
     return eof == .end_of_document and source_ok and agent_ok and peer_id_ok and message_id_ok;
+}
+
+/// Whether `text` begins with `message_header` and its JSON object carries a
+/// top-level `"source":"intercom"` string field, even when other peer fields
+/// are missing or a later field is truncated. Keeps incomplete or damaged saved
+/// peer steering attributed to `.peer` (D125).
+pub fn hasPeerSource(text: []const u8) bool {
+    if (!std.mem.startsWith(u8, text, message_header)) return false;
+    const json_line = std.mem.trimEnd(u8, text[message_header.len..], "\n");
+    if (json_depth.exceeds(json_line)) return false;
+    var buf: [peer_stack_buf_bytes]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&buf);
+    var scanner: std.json.Scanner = .initCompleteInput(fba.allocator(), json_line);
+    defer scanner.deinit();
+    scanner.ensureTotalStackCapacity(json_depth.max_depth) catch return false;
+    const first = scanner.next() catch return false;
+    if (first != .object_begin) return false;
+    while (true) {
+        const peek = scanner.peekNextTokenType() catch return false;
+        if (peek == .object_end) return false;
+        if (peek != .string) return false;
+        var key_buf: [16]u8 = undefined;
+        var key_len: usize = 0;
+        var key_total: usize = 0;
+        var key_overflow = false;
+        if (!scanJsonString(&scanner, &key_buf, &key_len, &key_total, &key_overflow)) return false;
+        if (!key_overflow and std.mem.eql(u8, key_buf[0..key_len], "source")) {
+            var val_buf: [16]u8 = undefined;
+            var val_len: usize = 0;
+            var val_total: usize = 0;
+            var val_overflow = false;
+            if (!scanJsonString(&scanner, &val_buf, &val_len, &val_total, &val_overflow)) return false;
+            return !val_overflow and std.mem.eql(u8, val_buf[0..val_len], peer_source);
+        }
+        scanner.skipValue() catch return false;
+    }
 }
 
 /// The subagent and work a report came from.
@@ -414,4 +461,230 @@ test "isPeerFrameNoAlloc matches isPeerFrame across escapes, duplicates, and non
     try std.testing.expect(!isPeerFrameNoAlloc(cases[3]));
     try std.testing.expect(!isPeerFrameNoAlloc(cases[5]));
     try std.testing.expect(!isPeerFrameNoAlloc(cases[6]));
+
+    // Both predicates share `json_depth.max_depth` on nested unknown fields.
+    try std.testing.expect(try isPeerFrame(alloc, fuzz_at_depth_peer_frame));
+    try std.testing.expect(isPeerFrameNoAlloc(fuzz_at_depth_peer_frame));
+    try std.testing.expect(!try isPeerFrame(alloc, fuzz_past_depth_peer_frame));
+    try std.testing.expect(!isPeerFrameNoAlloc(fuzz_past_depth_peer_frame));
+    try std.testing.expect(!try isPeerFrame(alloc, fuzz_deep_peer_frame));
+    try std.testing.expect(!isPeerFrameNoAlloc(fuzz_deep_peer_frame));
+
+    // Incomplete or truncated peer frames still report their top-level source.
+    try std.testing.expect(hasPeerSource(message_header ++ "{\"agent\":\"@peer\",\"source\":\"intercom\","));
+    try std.testing.expect(hasPeerSource(message_header ++ "{\"agent\":\"@frontend\",\"source\":\"intercom\",\"peer_id\":\"peer_1\",\"message\":\"hi\"}\n"));
+    try std.testing.expect(hasPeerSource(message_header ++ "{\"\\u0073ource\":\"inter\\u0063om\"}\n"));
+    try std.testing.expect(!hasPeerSource(message_header ++ "{\"agent\":\"reviewer\",\"message\":\"{\\\"source\\\":\\\"intercom\\\"}\"}\n"));
+    try std.testing.expect(!hasPeerSource(message_header ++ "{\"agent\":\"reviewer\",\"nested\":{\"source\":\"intercom\"}}\n"));
+    try std.testing.expect(!hasPeerSource(report_header ++ "{\"source\":\"intercom\"}\n"));
+}
+
+const agent_frame_peer_buffer_bytes = 16384;
+
+const fuzz_deep_peer_frame = blk: {
+    const open: [2584]u8 = @splat('[');
+    const close: [2584]u8 = @splat(']');
+    break :blk message_header ++
+        "{\"agent\":\"@a\",\"source\":\"intercom\",\"peer_id\":\"p\",\"message_id\":\"m\",\"x\":" ++
+        &open ++ &close ++ "}\n";
+};
+
+const fuzz_at_depth_peer_frame = blk: {
+    const open: [63]u8 = @splat('[');
+    const close: [63]u8 = @splat(']');
+    break :blk message_header ++
+        "{\"agent\":\"@a\",\"source\":\"intercom\",\"peer_id\":\"p\",\"message_id\":\"m\",\"x\":" ++
+        &open ++ &close ++ "}\n";
+};
+
+const fuzz_past_depth_peer_frame = blk: {
+    const open: [64]u8 = @splat('[');
+    const close: [64]u8 = @splat(']');
+    break :blk message_header ++
+        "{\"agent\":\"@a\",\"source\":\"intercom\",\"peer_id\":\"p\",\"message_id\":\"m\",\"x\":" ++
+        &open ++ &close ++ "}\n";
+};
+
+fn checkPeerFrameCandidate(alloc: Allocator, candidate: []const u8) !void {
+    if (monitorHeaderLen(candidate)) |header_len| {
+        try std.testing.expect(header_len <= candidate.len);
+        try std.testing.expect(header_len == monitor_header.len or header_len == legacy_monitor_header.len);
+        try std.testing.expect(isFrame(candidate));
+    }
+    const has_peer = try isPeerFrame(alloc, candidate);
+    try std.testing.expectEqual(has_peer, isPeerFrameNoAlloc(candidate));
+    const has_source = hasPeerSource(candidate);
+    if (has_peer) try std.testing.expect(has_source);
+    if (try peerSender(alloc, candidate)) |parsed| {
+        defer parsed.deinit();
+        try std.testing.expect(has_peer);
+        try std.testing.expect(isFrame(candidate));
+        try std.testing.expect(std.mem.startsWith(u8, candidate, message_header));
+        try std.testing.expect(monitorHeaderLen(candidate) == null);
+        try std.testing.expectEqualStrings(peer_source, parsed.value.source);
+        try std.testing.expect(parsed.value.agent.len > 0);
+        try std.testing.expect(parsed.value.peer_id.len > 0);
+        try std.testing.expect(parsed.value.message_id.len > 0);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(parsed.value.agent));
+        try std.testing.expect(std.unicode.utf8ValidateSlice(parsed.value.peer_id));
+        try std.testing.expect(std.unicode.utf8ValidateSlice(parsed.value.message_id));
+        try std.testing.expect(std.unicode.utf8ValidateSlice(parsed.value.message));
+    } else {
+        try std.testing.expect(!has_peer);
+    }
+}
+
+fn checkPeerMessageRoundTrip(
+    alloc: Allocator,
+    name: []const u8,
+    peer_id: []const u8,
+    message_id: []const u8,
+    body: []const u8,
+    after: []const u8,
+) !void {
+    const fuzz_seed = @import("fuzz_seed");
+    const valid = name.len > 0 and peer_id.len > 0 and message_id.len > 0 and
+        std.unicode.utf8ValidateSlice(name) and
+        std.unicode.utf8ValidateSlice(peer_id) and
+        std.unicode.utf8ValidateSlice(message_id) and
+        std.unicode.utf8ValidateSlice(body);
+    const built = peerMessage(alloc, .{
+        .name = name,
+        .peer_id = peer_id,
+        .message_id = message_id,
+        .text = body,
+    }) catch |err| switch (err) {
+        error.InvalidPeerMessage => {
+            try std.testing.expect(!valid);
+            return;
+        },
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    defer alloc.free(built);
+    try std.testing.expect(valid);
+    try std.testing.expect(isFrame(built));
+    try std.testing.expect(std.mem.startsWith(u8, built, message_header));
+    try std.testing.expect(std.mem.endsWith(u8, built, "\n"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, built, "\n"));
+    try std.testing.expect(monitorHeaderLen(built) == null);
+    try expectNoSender(alloc, built);
+    try std.testing.expect(try isPeerFrame(alloc, built));
+    try std.testing.expect(isPeerFrameNoAlloc(built));
+    try std.testing.expect(hasPeerSource(built));
+    const parsed = (try peerSender(alloc, built)) orelse return error.TestUnexpectedResult;
+    defer parsed.deinit();
+    const expected_agent = try std.mem.concat(alloc, u8, &.{ "@", name });
+    defer alloc.free(expected_agent);
+    try fuzz_seed.expectEqualEscaped(expected_agent, parsed.value.agent);
+    try std.testing.expectEqualStrings(peer_source, parsed.value.source);
+    try fuzz_seed.expectEqualEscaped(peer_id, parsed.value.peer_id);
+    try fuzz_seed.expectEqualEscaped(message_id, parsed.value.message_id);
+    try fuzz_seed.expectEqualEscaped(body, parsed.value.message);
+
+    const extended = try std.mem.concat(alloc, u8, &.{ built, after });
+    defer alloc.free(extended);
+    const trailing_ws_only = std.mem.trim(u8, after, " \t\r\n").len == 0;
+    try std.testing.expectEqual(trailing_ws_only, try isPeerFrame(alloc, extended));
+    try std.testing.expectEqual(trailing_ws_only, isPeerFrameNoAlloc(extended));
+}
+
+fn fuzzAgentFramePeer(_: void, smith: *std.testing.Smith) !void {
+    const alloc = std.testing.allocator;
+    var text_buf: [agent_frame_peer_buffer_bytes]u8 = undefined;
+    const text = text_buf[0..smith.slice(&text_buf)];
+    var name_buf: [64]u8 = undefined;
+    const name = name_buf[0..smith.slice(&name_buf)];
+    var peer_id_buf: [64]u8 = undefined;
+    const peer_id = peer_id_buf[0..smith.slice(&peer_id_buf)];
+    var message_id_buf: [64]u8 = undefined;
+    const message_id = message_id_buf[0..smith.slice(&message_id_buf)];
+    var body_buf: [256]u8 = undefined;
+    const body = body_buf[0..smith.slice(&body_buf)];
+    var after_buf: [64]u8 = undefined;
+    const after = after_buf[0..smith.slice(&after_buf)];
+
+    try checkPeerFrameCandidate(alloc, text);
+
+    // Prefix-guided probe reaches the JSON scanner even when `text` mutates
+    // away from the fixed header line.
+    const prefixed = try std.mem.concat(alloc, u8, &.{ message_header, body });
+    defer alloc.free(prefixed);
+    try checkPeerFrameCandidate(alloc, prefixed);
+
+    try checkPeerMessageRoundTrip(alloc, name, peer_id, message_id, body, after);
+}
+
+const fuzz_peer_roundtrip_seeds = seeds: {
+    const seed = @import("fuzz_seed");
+    const valid = message_header ++
+        "{\"agent\":\"@frontend\",\"source\":\"intercom\",\"peer_id\":\"peer_1\",\"message_id\":\"m1\",\"message\":\"hi\"}\n";
+    break :seeds [_][]const u8{
+        seed.encode(&.{ .{ .bytes = valid }, .{ .bytes = "frontend" }, .{ .bytes = "peer_1" }, .{ .bytes = "m1" }, .{ .bytes = "hello" } }),
+        seed.encode(&.{ .{ .bytes = "" }, .{ .bytes = "a\"b\\c\n\x1b]2;x\x07\x00" }, .{ .bytes = "peer_1234567890_long" }, .{ .bytes = "msg\r\t1" }, .{ .bytes = "line1\nline2" } }),
+        seed.encode(&.{ .{ .bytes = "" }, .{ .bytes = "caf\u{e9}" }, .{ .bytes = "p\u{1f600}" }, .{ .bytes = "m1" }, .{ .bytes = "" } }),
+        seed.encode(&.{ .{ .bytes = "" }, .{ .bytes = "" }, .{ .bytes = "peer_1" }, .{ .bytes = "m1" }, .{ .bytes = "hi" } }),
+        seed.encode(&.{ .{ .bytes = "" }, .{ .bytes = "frontend" }, .{ .bytes = "" }, .{ .bytes = "m1" }, .{ .bytes = "hi" } }),
+        seed.encode(&.{ .{ .bytes = "" }, .{ .bytes = "frontend" }, .{ .bytes = "peer_1" }, .{ .bytes = "" }, .{ .bytes = "hi" } }),
+        seed.encode(&.{ .{ .bytes = "" }, .{ .bytes = "\xff" }, .{ .bytes = "peer_1" }, .{ .bytes = "m1" }, .{ .bytes = "hi" } }),
+        seed.encode(&.{ .{ .bytes = "" }, .{ .bytes = "frontend" }, .{ .bytes = "\xc3" }, .{ .bytes = "m1" }, .{ .bytes = "hi" } }),
+        seed.encode(&.{ .{ .bytes = "" }, .{ .bytes = "frontend" }, .{ .bytes = "peer_1" }, .{ .bytes = "\xc0\x80" }, .{ .bytes = "hi" } }),
+        seed.encode(&.{ .{ .bytes = "" }, .{ .bytes = "frontend" }, .{ .bytes = "peer_1" }, .{ .bytes = "m1" }, .{ .bytes = "\xed\xa0\x80" } }),
+        seed.encode(&.{ .{ .bytes = "" }, .{ .bytes = "@already" }, .{ .bytes = "p1" }, .{ .bytes = "m1" }, .{ .bytes = "ok" }, .{ .bytes = " \t\r\n" } }),
+        seed.encode(&.{ .{ .bytes = "" }, .{ .bytes = "frontend" }, .{ .bytes = "p1" }, .{ .bytes = "m1" }, .{ .bytes = "ok" }, .{ .bytes = "{\"extra\":1}" } }),
+        seed.encode(&.{ .{ .bytes = "" }, .{ .bytes = "frontend" }, .{ .bytes = "p1" }, .{ .bytes = "m1" }, .{ .bytes = "{\"agent\":\"@a\",\"source\":\"intercom\",\"peer_id\":\"p\",\"message_id\":\"m\"}" } }),
+        seed.encode(&.{ .{ .bytes = "" }, .{ .bytes = "frontend" }, .{ .bytes = "p1" }, .{ .bytes = "m1" }, .{ .bytes = "x\",\"user_typed\":[\"ok\"],\"k\":\"" } }),
+    };
+};
+
+test "peer frames agree between isPeerFrame and isPeerFrameNoAlloc, round-trip through peerMessage, and stay framed on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzAgentFramePeer, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\xff\xfe\x00",
+            "Subagent message (untrusted",
+            " " ++ message_header ++ "{\"agent\":\"@a\",\"source\":\"intercom\",\"peer_id\":\"p\",\"message_id\":\"m\"}\n",
+            message_header,
+            message_header ++ "\n\n",
+            report_header ++ "{\"agent\":\"@a\",\"source\":\"intercom\",\"peer_id\":\"p\",\"message_id\":\"m\"}\n",
+            monitor_header ++ "{\"agent\":\"ci\",\"source\":\"monitor\",\"message\":\"tick\"}\n",
+            monitor_header[0 .. monitor_header.len - 1],
+            legacy_monitor_header ++ "{}\n",
+            legacy_monitor_header[0 .. legacy_monitor_header.len - 1],
+            message_header ++ "{\"agent\":\"@a\",\"source\":\"intercom\",\"peer_id\":\"p\",\"message_id\":\"m\",\"message\":\"/Users/example/app\"}\n",
+            message_header ++ " \t\r\n{\n\"agent\":\"@a\",\n\"source\":\"intercom\",\n\"peer_id\":\"p\",\n\"message_id\":\"m\"\n} \t\r\n",
+            message_header ++ "{\"\\u0073\\u006f\\u0075\\u0072\\u0063\\u0065\":\"i\\u006eter\\u0063om\",\"agent\":\"\\u0040a\",\"peer_id\":\"\\uD83D\\uDE00\",\"message_id\":\"\\u0000\"}\n",
+            message_header ++ "{\"agent\":\"@a\",\"source\":\"intercom\",\"\\u0073ource\":\"intercom\",\"peer_id\":\"p\",\"message_id\":\"m\"}\n",
+            message_header ++ "{\"agent\":\"@a\",\"source\":\"intercom\",\"peer_id\":\"p\",\"message_id\":\"m\",\"message_id\":\"m2\"}\n",
+            message_header ++ "{\"agent\":\"@a\",\"source\":\"intercom\",\"peer_id\":\"p\",\"message_id\":\"m\",\"x\":1,\"x\":2}\n",
+            message_header ++ "{\"agent\":\"@a\",\"source\":\"intercom\\u0000\",\"peer_id\":\"p\",\"message_id\":\"m\"}\n",
+            message_header ++ "{\"agent\":\"@a\",\"source\":\"intercom12345678\",\"peer_id\":\"p\",\"message_id\":\"m\"}\n",
+            message_header ++ "{\"agent\":\"@a\",\"source\":\"intercom123456789\",\"peer_id\":\"p\",\"message_id\":\"m\"}\n",
+            message_header ++ "{\"agent\":\"@a\",\"source\":\"intercom\",\"peer_id\":\"p\",\"message_id\":\"m\",\"message_id123456\":1,\"message_id1234567\":2}\n",
+            message_header ++ "{\"agent\":\"@a\",\"source\":\"inter\\/com\",\"peer_id\":\"p\",\"message_id\":\"m\"}\n",
+            message_header ++ "{\"agent\":\"a\",\"source\":\"intercom\",\"peer_id\":\"p\",\"message_id\":\"m\"}\n",
+            message_header ++ "{\"agent\":\"@a\",\"source\":\"intercom\",\"peer_id\":\"p\",\"message_id\":\"m\",\"message\":null}\n",
+            message_header ++ "{\"agent\":\"@a\",\"source\":\"intercom\",\"peer_id\":\"p\",\"message_id\":\"m\",\"message\":true}\n",
+            message_header ++ "{\"agent\":\"@a\",\"source\":\"intercom\",\"peer_id\":\"p\",\"message_id\":\"m\",\"message\":[104,105]}\n",
+            message_header ++ "{\"agent\":\"@a\",\"source\":\"intercom\",\"peer_id\":\"p\",\"message_id\":\"m\",}\n",
+            message_header ++ "{\"agent\":\"@a\",\"source\":\"intercom\",\"peer_id\":\"p\",\"message_id\":\"m\"} {}\n",
+            message_header ++ "{\"agent\":\"@a\",\"source\":\"intercom\",\"peer_id\":\"p\",\"message_id\":\"m\",\"x\":\"\\uD800\"}\n",
+            message_header ++ "{\"agent\":\"@a\",\"source\":\"intercom\",\"peer_id\":\"p\",\"message_id\":\"m\",\"x\":\"\\uDC00\"}\n",
+            message_header ++ "{\"agent\":\"@a\",\"source\":\"intercom\",\"peer_id\":\"p\",\"message_id\":\"m\",\"x\":\"\xff\"}\n",
+            message_header ++ "{\"agent\":\"@a\",\"source\":\"intercom\",\"peer_id\":\"p\",\"message_id\":\"m\",\"x\":01}\n",
+            message_header ++ "{\"agent\":\"@a\",\"source\":\"intercom\",\"peer_id\":\"p\",\"message_id\":\"m\",\"\":1}\n",
+            message_header ++ "\xef\xbb\xbf{\"agent\":\"@a\",\"source\":\"intercom\",\"peer_id\":\"p\",\"message_id\":\"m\"}\n",
+            message_header ++ "{\"agent\":\"@peer\",\"source\":\"intercom\",",
+            fuzz_at_depth_peer_frame,
+            fuzz_past_depth_peer_frame,
+            fuzz_deep_peer_frame,
+        }) ++ fuzz_peer_roundtrip_seeds ++ @import("fuzz_corpus").agent_frame_peer.*),
+    });
+}
+
+test "every saved input of the agent_frame_peer fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").agent_frame_peer, agent_frame_peer_buffer_bytes);
+}
+
+test "every seed of the agent_frame_peer fuzz target is read to its last byte" {
+    try @import("fuzz_seed").expectSeedsReadWhole({}, fuzzAgentFramePeer, &fuzz_peer_roundtrip_seeds);
 }

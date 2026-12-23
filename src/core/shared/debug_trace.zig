@@ -44,6 +44,9 @@ pub const TraceContext = struct {
     /// line counts tries (`RequestRecovery.tryNumber`); 0 for a request that
     /// is not a turn's own.
     try_number: u16 = 0,
+    /// True when the turn was opened or steered by a peer session message, so
+    /// rejected/failed tool-call diagnostics omit arguments and model output.
+    peer_tainted: bool = false,
 };
 
 var state_mutex: std.Io.Mutex = .init;
