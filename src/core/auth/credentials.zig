@@ -666,7 +666,7 @@ fn resolvePreferringWith(
         break :blk null;
     };
     if (stored) |credential| {
-        if (oauth_session.v2EndedMarkerPresent()) {
+        if (oauth_session.v2EndedMarkerPresentWith(binding)) {
             var owned = credential;
             owned.deinit(alloc);
             debug_trace.logf("auth", "stored key suppressed after retired v2 fx login", .{});
@@ -1876,6 +1876,7 @@ fn refreshFxSessionSteps(
     };
     mutation.save(alloc, replacement) catch |err| {
         debug_trace.logf("auth", "fx login refresh save failed err={s}", .{@errorName(err)});
+        if (err == error.SessionChanged) return error.SessionChanged;
         const settled = try settleFailedFxRefresh(alloc, mutation, session, progress, .save_failed, rotated_refresh_token);
         // The kept login holds the rotated token, so a later refresh can use it.
         if (settled == .keep_with_rotated_token) return error.CredentialRefreshNotSaved;
@@ -1940,7 +1941,10 @@ fn settleFailedFxRefresh(
         },
         .mark_ended => {
             keepRetiredTeam(alloc, mutation, session);
-            mutation.markEnded(alloc) catch return error.OAuthSessionCleanupUncertain;
+            mutation.markEnded(alloc) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                return error.OAuthSessionCleanupUncertain;
+            };
         },
         .keep => {},
         .keep_with_rotated_token => {
@@ -1948,6 +1952,7 @@ fn settleFailedFxRefresh(
             kept.refresh_token = rotated.?;
             mutation.save(alloc, kept) catch |err| {
                 debug_trace.logf("auth", "fx login rotated refresh token not saved err={s}", .{@errorName(err)});
+                if (err == error.SessionChanged) return error.SessionChanged;
                 return error.CredentialRefreshPersistenceUncertain;
             };
         },
@@ -1961,13 +1966,11 @@ fn retire_fx_session(
     session: *const oauth_session.Session,
 ) !void {
     keepRetiredTeam(alloc, mutation, session);
-    const result = mutation.delete(alloc) catch return error.OAuthSessionCleanupUncertain;
+    const result = mutation.retire(alloc) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return error.OAuthSessionCleanupUncertain;
+    };
     if (result.local_cleanup_failed) return error.OAuthSessionCleanupUncertain;
-    if (result.session_deleted) {
-        mutation.markV2Ended(alloc) catch |err| {
-            debug_trace.logf("auth", "retired fx login ended marker not written err={s}", .{@errorName(err)});
-        };
-    }
 }
 
 /// A later sign-in, in this fx process or another, starts on the retired
@@ -2015,7 +2018,7 @@ fn takeCredentialFromSession(session: *oauth_session.Session, refreshed_at_ms: ?
     };
 }
 
-fn credentialRefreshAfterMs(expires_at_ms: i64, refreshed_at_ms: ?i64) i64 {
+pub fn credentialRefreshAfterMs(expires_at_ms: i64, refreshed_at_ms: ?i64) i64 {
     const refresh_after_ms = oauth_session.refresh_deadline_ms(expires_at_ms);
     const refreshed_at = refreshed_at_ms orelse return refresh_after_ms;
     if (refresh_after_ms > refreshed_at) return refresh_after_ms;
@@ -4660,4 +4663,40 @@ test "loadStoredSource and sourceExists resolve a bound team-slug login after an
     var resolved = (try loadStoredSourceWith(alloc, .fx_login, null)) orelse return error.TestExpectedCredential;
     defer resolved.deinit(alloc);
     try std.testing.expectEqualStrings("new-id-token", resolved.token);
+}
+
+test "refreshFxSession and settleFailedFxRefresh propagate SessionChanged, and retire_fx_session propagates OutOfMemory" {
+    const alloc = std.testing.allocator;
+    var home = try AccountLoginHome.install(alloc, &.{}, 1, "openid offline_access");
+    defer home.deinit();
+
+    var mutation = (try oauth_session.beginExistingMutation(alloc)).?;
+    defer mutation.deinit();
+    var session = (try mutation.load(alloc)).?;
+    defer session.deinit(alloc);
+
+    // retire_fx_session propagates OutOfMemory instead of returning OAuthSessionCleanupUncertain.
+    try std.testing.expectError(
+        error.OutOfMemory,
+        retire_fx_session(std.testing.failing_allocator, &mutation, &session),
+    );
+
+    // Swing the entry pin so mutation.save reports SessionChanged on both save paths.
+    try home.tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = ".fx/logins/acct_test_1.team-id.json",
+        .data = "{\"version\":2,\"account_id\":\"acct_test_1\",\"team_id\":\"team-id\",\"credential\":\"acct_other\"}\n",
+        .flags = .{ .permissions = .fromMode(0o600) },
+    });
+    var refresh = FxLoginRefreshProbe{
+        .token_body = "{\"access_token\":\"new-access\",\"refresh_token\":\"rot-1\",\"expires_in\":3600,\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\"}",
+    };
+    try std.testing.expectError(
+        error.SessionChanged,
+        refreshFxSession(alloc, refresh.provider(), &mutation, &session),
+    );
+    var progress: IssuerProgress = .{};
+    try std.testing.expectError(
+        error.SessionChanged,
+        settleFailedFxRefresh(alloc, &mutation, &session, &progress, .save_failed, @constCast("rot-2")),
+    );
 }

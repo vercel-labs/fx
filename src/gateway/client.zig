@@ -5434,7 +5434,7 @@ fn replaceProviderFailureDetail(alloc: std.mem.Allocator, current: *FailureDetai
     var cut_buf: [provider_failure_detail_max_bytes]u8 = undefined;
     defer std.crypto.secureZero(u8, &cut_buf);
     const owned = try alloc.dupe(u8, text_utils.cutOutsideLinks(&cut_buf, trimmed));
-    if (current.text) |old| alloc.free(old);
+    if (current.text) |old| secret.zeroAndFree(alloc, old);
     current.text = owned;
 }
 
@@ -5443,8 +5443,8 @@ fn replaceProviderFailureMessage(
     current: *FailureDetail,
     text: []const u8,
 ) !void {
-    const combined = try alloc.print("provider_error: {s}", .{text});
-    defer alloc.free(combined);
+    const combined = try secret.allocPrint(alloc, "provider_error: {s}", .{text});
+    defer secret.zeroAndFree(alloc, combined);
     try replaceProviderFailureDetail(alloc, current, combined);
 }
 
@@ -5844,8 +5844,8 @@ fn captureErrorObjectFields(
     const message = if (object.get("message")) |value| jsonValueString(value) else null;
     if (code) |code_text| {
         if (message) |message_text| {
-            const combined = try alloc.print("{s}: {s}", .{ code_text, message_text });
-            defer alloc.free(combined);
+            const combined = try secret.allocPrint(alloc, "{s}: {s}", .{ code_text, message_text });
+            defer secret.zeroAndFree(alloc, combined);
             try replaceProviderFailureDetail(alloc, current, combined);
             return true;
         }
@@ -5920,7 +5920,7 @@ fn replaceProviderFailureRendered(alloc: std.mem.Allocator, current: *FailureDet
         return;
     }
     const rendered = try stringifyJsonValueOwned(alloc, value);
-    defer alloc.free(rendered);
+    defer secret.zeroAndFree(alloc, rendered);
     try replaceProviderFailureDetail(alloc, current, rendered);
 }
 

@@ -994,6 +994,9 @@ pub const RouteRecoveryStatus = struct {
     kind: Kind,
     /// Set with `need_user`: the prompt the module asks fx to show.
     need: ?recovery.Status.Need = null,
+    /// True while a sign-in wait has a poll resend in flight; `kind` and
+    /// `need` stay `need_user` / `sign_in` until it answers.
+    polling: bool = false,
     /// The module's wording, shared by every host. Empty for `recovered` and
     /// for terminal outcomes.
     text: recovery.Text = .{},
@@ -1042,6 +1045,7 @@ pub const RouteRecoveryStatus = struct {
         return .{
             .kind = kind,
             .need = status.need,
+            .polling = status.polling,
             .text = status.text,
             .short = status.short,
             .attempt = attempt,
@@ -1266,6 +1270,7 @@ test "route recovery status carries the module's status and labels with its text
     const status = RouteRecoveryStatus.fromRecovery(module, 3).?;
     try std.testing.expectEqual(RouteRecoveryStatus.Kind.need_user, status.kind);
     try std.testing.expectEqual(recovery.Status.Need.content_filter, status.need.?);
+    try std.testing.expect(!status.polling);
     try std.testing.expectEqual(@as(usize, 3), status.attempt);
     try std.testing.expect(status.fromModule());
     try std.testing.expectEqualStrings("Blocked by content filter · Esc, then rephrase", status.short.slice());
@@ -1276,6 +1281,11 @@ test "route recovery status carries the module's status and labels with its text
     const label = status.label(&label_buf);
     try std.testing.expectEqualStrings("Blocked by the content filter · press Esc and rephrase", label);
     try std.testing.expectEqual(@intFromPtr(&label_buf), @intFromPtr(label.ptr));
+
+    const polling_status = RouteRecoveryStatus.fromRecovery(.{ .kind = .need_user, .need = .sign_in, .polling = true }, 4).?;
+    try std.testing.expect(polling_status.polling);
+    try std.testing.expectEqual(RouteRecoveryStatus.Kind.need_user, polling_status.kind);
+    try std.testing.expectEqual(recovery.Status.Need.sign_in, polling_status.need.?);
 
     try std.testing.expect(RouteRecoveryStatus.fromRecovery(.{ .kind = .clear }, 3) == null);
 }

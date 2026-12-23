@@ -300,14 +300,17 @@
         "src/core/app/trace_report.zig",
         "src/core/auth/chatgpt_oauth.zig",
         "src/core/auth/command_helper.zig",
+        "src/core/auth/credential_authority.zig",
         "src/core/auth/credentials.zig",
         "src/core/auth/google_oauth.zig",
         "src/core/auth/google_session.zig",
         "src/core/auth/grok_oauth.zig",
+        "src/core/auth/jwt_claims.zig",
         "src/core/auth/login_flow.zig",
         "src/core/auth/login_store.zig",
         "src/core/auth/oauth.zig",
         "src/core/auth/oauth_session.zig",
+        "src/core/auth/oauth_transport.zig",
         "src/core/auth/pending_revocation.zig",
         "src/core/auth/subscription_session.zig",
         "src/core/cli/ask_tool_call_json.zig",
@@ -316,6 +319,7 @@
         "src/core/cli/decision_exit_fuzz.zig",
         "src/core/cli/doctor_child_status.zig",
         "src/core/compactor/compactor.zig",
+        "src/core/config/config_runtime.zig",
         "src/core/config/configured_provider.zig",
         "src/core/config/fast_talker.zig",
         "src/core/config/tool_placement.zig",
@@ -393,6 +397,7 @@
         "src/core/shared/gateway_error_format.zig",
         "src/core/shared/lexical_relevance.zig",
         "src/core/shared/net_proxy.zig",
+        "src/core/shared/profile_paths.zig",
         "src/core/shared/provider_order.zig",
         "src/core/shared/termux.zig",
         "src/core/shared/text_utils.zig",
@@ -949,6 +954,32 @@
       },
       "why": "Fuzz target copy_targets covering src/core/app/copy_targets.zig."
     },
+    "fuzz:credential_authority_v2": {
+      "covers": [
+        "src/core/auth/credential_authority.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/credential_authority_v2/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "credential_authority_v2"
+      },
+      "why": "Fuzz target credential_authority_v2 covering src/core/auth/credential_authority.zig."
+    },
+    "fuzz:credential_roundtrip_size": {
+      "covers": [
+        "src/core/auth/oauth_session.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/credential_roundtrip_size/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "credential_roundtrip_size"
+      },
+      "why": "Fuzz target credential_roundtrip_size covering src/core/auth/oauth_session.zig."
+    },
     "fuzz:decided_open_length": {
       "covers": [
         "src/core/agent/presentation/inline_render.zig"
@@ -1208,6 +1239,19 @@
         "zig-test": "fuzzy_match"
       },
       "why": "Fuzz target fuzzy_match covering src/core/shared/fuzzy_match.zig."
+    },
+    "fuzz:fx_home_canonical_alias": {
+      "covers": [
+        "src/core/shared/profile_paths.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/fx_home_canonical_alias/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "fx_home_canonical_alias"
+      },
+      "why": "Fuzz target fx_home_canonical_alias covering src/core/shared/profile_paths.zig."
     },
     "fuzz:fx_login_replace_rejected": {
       "covers": [
@@ -1689,6 +1733,19 @@
         "zig-test": "journal_crash_count"
       },
       "why": "Fuzz target journal_crash_count covering src/core/agent/runtime/journal.zig."
+    },
+    "fuzz:jwt_claims_parse": {
+      "covers": [
+        "src/core/auth/jwt_claims.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/jwt_claims_parse/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "jwt_claims_parse"
+      },
+      "why": "Fuzz target jwt_claims_parse covering src/core/auth/jwt_claims.zig."
     },
     "fuzz:kept_sign_outs": {
       "covers": [
@@ -2288,6 +2345,32 @@
       },
       "why": "Fuzz target no_cause covering src/core/shared/gateway_error_format.zig."
     },
+    "fuzz:oauth_discovery_and_opener_url": {
+      "covers": [
+        "src/core/auth/oauth.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/oauth_discovery_and_opener_url/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "oauth_discovery_and_opener_url"
+      },
+      "why": "Fuzz target oauth_discovery_and_opener_url covering src/core/auth/oauth.zig."
+    },
+    "fuzz:oauth_error_classify": {
+      "covers": [
+        "src/core/auth/oauth_transport.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/oauth_error_classify/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "oauth_error_classify"
+      },
+      "why": "Fuzz target oauth_error_classify covering src/core/auth/oauth_transport.zig."
+    },
     "fuzz:oauth_reply_secrets": {
       "covers": [
         "src/core/auth/oauth.zig"
@@ -2547,6 +2630,19 @@
         "zig-test": "recent_file"
       },
       "why": "Fuzz target recent_file covering src/core/session_manager/recent.zig."
+    },
+    "fuzz:redaction_unicode_escapes": {
+      "covers": [
+        "src/gateway/chat_completions_protocol.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/redaction_unicode_escapes/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "redaction_unicode_escapes"
+      },
+      "why": "Fuzz target redaction_unicode_escapes covering src/gateway/chat_completions_protocol.zig."
     },
     "fuzz:regex_compile": {
       "covers": [
@@ -2963,6 +3059,19 @@
         "zig-test": "session_work_provenance"
       },
       "why": "Fuzz target session_work_provenance covering src/core/session/session_codec.zig."
+    },
+    "fuzz:settings_partial_recovery": {
+      "covers": [
+        "src/core/config/config_runtime.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/settings_partial_recovery/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "settings_partial_recovery"
+      },
+      "why": "Fuzz target settings_partial_recovery covering src/core/config/config_runtime.zig."
     },
     "fuzz:sgr_ends_styles": {
       "covers": [

@@ -6573,6 +6573,17 @@ fn attemptReplaySafe(
 ) bool {
     return stream_ctx.raw_text.items.len == 0 and !stream_ctx.saw_tool_start;
 }
+
+/// Whether an `.unauthorized` response may enter the interactive `.refused`
+/// resend wait or `.sign_in` wait instead of failing terminally. Checked
+/// before `beginRecoveryAttempt()` clears per-attempt delta flags, and also
+/// inspects `raw_text` so staged bytes count as partial output even while
+/// `interruption_source_or` is still empty.
+fn authRecoveryReplaySafe(
+    stream_ctx: *const runtime_assistant_stream.StreamChunkContext,
+) bool {
+    return !stream_ctx.hasDeliveredPartialOutput() and stream_ctx.raw_text.items.len == 0;
+}
 fn appendRecoveryConversationContext(
     alloc: Allocator,
     messages: *std.ArrayList(ChatMessage),
@@ -7143,6 +7154,32 @@ test "auth replay is blocked after reasoning or tool-input deltas are delivered"
         .delivery_safe = stream_ctx.interruption_source_or("").len == 0 and !stream_ctx.hasDeliveredPartialOutput(),
         .already_replayed = false,
     }) != .refresh_and_replay);
+}
+
+test "authRecoveryReplaySafe blocks unauthorized recovery waits after partial output" {
+    const support = @import("tests/support.zig");
+    const alloc = std.testing.allocator;
+    var fake = support.FakeAgentRuntimeDeps.init(alloc);
+    defer fake.deinit();
+    const deps = fake.deps();
+    var stream_ctx = runtime_assistant_stream.StreamChunkContext{ .hooks = &deps, .turn_id = 84, .alloc = alloc };
+    defer stream_ctx.deinit();
+
+    try std.testing.expect(authRecoveryReplaySafe(&stream_ctx));
+
+    runtime_assistant_stream.onStreamReasoningChunk(&stream_ctx, "plan");
+    try std.testing.expect(!authRecoveryReplaySafe(&stream_ctx));
+    try stream_ctx.beginRecoveryAttempt();
+    try std.testing.expect(authRecoveryReplaySafe(&stream_ctx));
+
+    runtime_assistant_stream.onStreamToolInputChunk(&stream_ctx, "{\"cmd\":\"pwd\"}");
+    try std.testing.expect(!authRecoveryReplaySafe(&stream_ctx));
+    try stream_ctx.beginRecoveryAttempt();
+
+    try stream_ctx.raw_text.appendSlice(alloc, "partial");
+    try std.testing.expect(!authRecoveryReplaySafe(&stream_ctx));
+    try stream_ctx.beginRecoveryAttempt();
+    try std.testing.expect(!authRecoveryReplaySafe(&stream_ctx));
 }
 
 /// Saved as `max_provider_attempts` in the recovery checkpoint. Attempts no
@@ -16088,6 +16125,7 @@ fn processQueuedPromptLoop(
             // it. Esc during the wait falls through to the cancel path
             // below. A host that cannot ask ends the turn as before.
             if (response_failure) |failure| if (failure.kind == .unauthorized and auth_retry_used and
+                authRecoveryReplaySafe(&stream_ctx) and
                 hasAuthRotationsRemaining(&request_recovery) and
                 gatewayLogin(job.credential_source) and
                 request_recovery.canAskUser() and !config.cancel_flag.load(.seq_cst))
@@ -16186,7 +16224,9 @@ fn processQueuedPromptLoop(
                     try pushWaitingHttpFailureReason(deps, arena, failure, job, request_capabilities);
                     http_failure_notice_shown = true;
                 }
-                if (needsUserFailureKind(arena, failure, job.credential_source)) |kind| {
+                if (needsUserFailureKind(arena, failure, job.credential_source)) |kind| if (kind != .sign_in or
+                    authRecoveryReplaySafe(&stream_ctx))
+                {
                     const model_rejected = kind == .rejected and gateway_error_format.namesModelNotFound(
                         arena,
                         failureStatus(failure),
@@ -16292,7 +16332,7 @@ fn processQueuedPromptLoop(
                             cancelled_model_rejection = model_rejected and step_cancel.answeredNothing(&stream_ctx);
                         },
                     }
-                }
+                };
             };
 
             var attempt_completion = response_completion;

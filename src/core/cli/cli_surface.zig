@@ -1807,6 +1807,8 @@ fn runCliTeams(
         .show_refusal => return error.TeamValidationFailed,
         .switch_now, .switch_with_warning, .check_first => {},
     }
+    _ = try selection.refreshIfNeededWith(alloc, cancellable.provider(), null);
+    if (cliTeamsStopped(cancel_flag)) return error.Cancelled;
     var candidate = try selection.validationCredential(alloc, selected_index);
     defer candidate.deinit(alloc);
     switch (try validateCliTeamCredential(validation_context, candidate)) {
@@ -7254,6 +7256,12 @@ const DoctorProbes = struct {
         // The terminal hung up while a sign-in refresh waited: doctor starts
         // no check.
         if (self.hangup_watch.hungUp()) return error.TerminalHungUp;
+        if (startup.model_requests_blocked) {
+            debug_trace.logf("doctor", "provider check skipped: model requests blocked", .{});
+            startup.deinit(probe_alloc);
+            probe_alloc.destroy(startup);
+            return;
+        }
         var available = cfg.provider_set;
         available.definitions = startup.configured_providers.definitions;
         const catalog = available.select(startup.provider).cli_model_catalog orelse return;
@@ -12317,4 +12325,32 @@ test "status reports host managed label when auth_mode is host_managed" {
     defer parsed.deinit();
     try std.testing.expectEqualStrings("host managed", parsed.value.object.get("auth").?.string);
     try std.testing.expect(parsed.value.object.get("auth_help") == null);
+}
+
+test "DoctorProbes.startCatalog skips catalog probe when model requests are blocked" {
+    const Stub = struct {
+        fn load(
+            alloc: Allocator,
+            transport: oauth_transport.Provider,
+            secret_store: host.SecretStore,
+            default_model: []const u8,
+            default_agent_step_limit: usize,
+        ) !startup_state.StartupState {
+            var state = try stubLoadStartupState(alloc, transport, secret_store, default_model, default_agent_step_limit);
+            state.model_requests_blocked = true;
+            return state;
+        }
+    };
+    var capture = CaptureOutput.init(std.testing.allocator);
+    defer capture.deinit();
+    var fetch_probe: ModelFetchProbe = .{};
+    var cfg = testConfig();
+    cfg.provider_set.gateway.cli_model_catalog = fetch_probe.provider();
+    var deps = capture.deps();
+    deps.load_startup_state = Stub.load;
+    var hangup_watch: StdoutHangupWatch = .{};
+    var probes: DoctorProbes = .{ .deadline = 0, .limit_ms = 0, .hangup_watch = &hangup_watch };
+    try probes.startCatalog(cfg, deps, "example/model");
+    try std.testing.expect(probes.catalog == null);
+    try std.testing.expect(!fetch_probe.called);
 }

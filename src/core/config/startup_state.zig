@@ -741,6 +741,47 @@ fn checkRefusedStartupDiagnostics(diagnostics: []const config_runtime.ConfigDiag
     }
 }
 
+fn isWorkspaceDiagnosticKey(key: []const u8, workspace_root: []const u8) bool {
+    const prefix = "workspaces.";
+    return std.mem.startsWith(u8, key, prefix) and std.mem.eql(u8, key[prefix.len..], workspace_root);
+}
+
+fn isSettingOrWorkspaceField(key: []const u8, workspace_root: []const u8, field: []const u8) bool {
+    if (std.mem.eql(u8, key, field)) return true;
+    const prefix = "workspaces.";
+    if (!std.mem.startsWith(u8, key, prefix)) return false;
+    const rest = key[prefix.len..];
+    if (!std.mem.startsWith(u8, rest, workspace_root)) return false;
+    const suffix = rest[workspace_root.len..];
+    return suffix.len == 1 + field.len and suffix[0] == '.' and std.mem.eql(u8, suffix[1..], field);
+}
+
+/// Returns true when user settings diagnostics make routing unsafe to fall open
+/// to default Gateway selection. Whole-file failures, corrupt workspace maps,
+/// and broken `provider_strict`/`provider_order` always block even when a
+/// provider flag or `FX_PROVIDER` is set; broken `provider` blocks only when
+/// no provider override is active.
+fn diagnosticsBlockModelRequests(
+    diagnostics: []const config_runtime.ConfigDiagnostic,
+    workspace_root: []const u8,
+    provider_unoverridden: bool,
+) bool {
+    for (diagnostics) |diagnostic| {
+        if (diagnostic.layer != .user) continue;
+        if (diagnostic.ignoresFile()) return true;
+        const key = diagnostic.setting_key orelse continue;
+        if (std.mem.eql(u8, key, "workspaces") or
+            isWorkspaceDiagnosticKey(key, workspace_root) or
+            isSettingOrWorkspaceField(key, workspace_root, "provider_strict") or
+            isSettingOrWorkspaceField(key, workspace_root, "provider_order") or
+            (provider_unoverridden and isSettingOrWorkspaceField(key, workspace_root, "provider")))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 fn loadStartupStateForWorkspace(alloc: Allocator, workspace_root: []const u8, default_model: []const u8, default_agent_step_limit: usize) !StartupState {
     const owned_workspace_root = try alloc.dupe(u8, workspace_root);
     return loadStartupStateFromOwnedWorkspace(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, owned_workspace_root, default_model, default_agent_step_limit, .local, null, null, null, null);
@@ -928,18 +969,11 @@ fn loadStartupStateWithKeychainReadAndBinding(
     // invalid, non-string, or missing from `providers`, keep `fx` open for
     // repair while blocking model sends so we never silently switch to
     // `gateway` (`RULES.md` R4.7).
-    if (auth_mode == .local and provider_override == null and config_runtime.providerEnvOverride() == null) {
-        var broken_provider = false;
-        for (detailed.diagnostics) |diagnostic| {
-            if (diagnostic.layer != .user) continue;
-            const key = diagnostic.setting_key orelse continue;
-            if (std.mem.eql(u8, key, "provider") or
-                (std.mem.startsWith(u8, key, "workspaces.") and std.mem.endsWith(u8, key, ".provider")))
-            {
-                broken_provider = true;
-            }
+    if (auth_mode == .local) {
+        const provider_unoverridden = provider_override == null and config_runtime.providerEnvOverride() == null;
+        if (diagnosticsBlockModelRequests(detailed.diagnostics, state.workspace_root, provider_unoverridden)) {
+            state.model_requests_blocked = true;
         }
-        if (broken_provider) state.model_requests_blocked = true;
     }
 
     state.workspace_access = try workspace_access.WorkspaceAccess.init(
@@ -2248,24 +2282,24 @@ test "startup succeeds with defaults and warnings on broken user settings while 
     const env = try TestEnv.install(alloc, &.{.{ .key = "HOME", .value = home_root }});
     defer env.deinit();
 
-    // Malformed JSON: starts with defaults + malformed_settings diagnostic.
+    // Malformed JSON: starts with defaults + malformed_settings diagnostic, blocks model requests.
     try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{broken");
     {
         var state = try loadStartupStateForWorkspace(alloc, workspace_root, "default/model", 25);
         defer state.deinit(alloc);
-        try std.testing.expect(!state.model_requests_blocked);
+        try std.testing.expect(state.model_requests_blocked);
         try std.testing.expectEqualStrings("default/model", state.configured_model);
         try std.testing.expectEqual(@as(usize, 1), state.config_diagnostics.len);
         try std.testing.expectEqual(config_runtime.ConfigDiagnosticCause.malformed_settings, state.config_diagnostics[0].cause);
     }
 
-    // Oversized settings.json: starts with defaults + settings_too_large diagnostic.
+    // Oversized settings.json: starts with defaults + settings_too_large diagnostic, blocks model requests.
     const oversized: [65 * 1024]u8 = @splat(' ');
     try writeFixtureFile(tmp.dir, "home/.fx/settings.json", &oversized);
     {
         var state = try loadStartupStateForWorkspace(alloc, workspace_root, "default/model", 25);
         defer state.deinit(alloc);
-        try std.testing.expect(!state.model_requests_blocked);
+        try std.testing.expect(state.model_requests_blocked);
         try std.testing.expectEqualStrings("default/model", state.configured_model);
         try std.testing.expectEqual(@as(usize, 1), state.config_diagnostics.len);
         try std.testing.expectEqual(config_runtime.ConfigDiagnosticCause.settings_too_large, state.config_diagnostics[0].cause);
@@ -2304,13 +2338,13 @@ test "startup succeeds with defaults and warnings on broken user settings while 
         try std.testing.expect(state.model_requests_blocked);
     }
 
-    // Unsafe durable path (directory where settings.json belongs): starts with defaults + warning, not blocked.
+    // Unsafe durable path (directory where settings.json belongs): starts with defaults + warning, blocks model requests.
     try tmp.dir.deleteFile(io_mod.getIo(), "home/.fx/settings.json");
     try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/settings.json");
     {
         var state = try loadStartupStateForWorkspace(alloc, workspace_root, "default/model", 25);
         defer state.deinit(alloc);
-        try std.testing.expect(!state.model_requests_blocked);
+        try std.testing.expect(state.model_requests_blocked);
         try std.testing.expectEqualStrings("default/model", state.configured_model);
         try std.testing.expectEqual(@as(usize, 1), state.config_diagnostics.len);
         try std.testing.expectEqual(config_runtime.ConfigDiagnosticCause.durable_path_unsafe, state.config_diagnostics[0].cause);
@@ -2398,5 +2432,62 @@ test "loadSavedPermissionMode drops yolo when global or workspace permission is 
     const bad_ws = try alloc.print("{{\"permission_mode\":\"yolo\",\"workspaces\":{{\"{s}\":{{\"permission\":\"bad\"}}}}}}", .{ws});
     defer alloc.free(bad_ws);
     try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/settings.json", .data = bad_ws });
-    try std.testing.expect((try loadSavedPermissionMode(alloc, home, ws)) != .yolo);
+    try std.testing.expectEqual(PermissionMode.ask, try loadSavedPermissionMode(alloc, home, ws));
+
+    // Omitted or auto permission_mode still reloads and clamps to ask when permission is invalid.
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/settings.json", .data = "{\"permission\":\"bad\"}" });
+    try std.testing.expectEqual(PermissionMode.ask, try loadSavedPermissionMode(alloc, home, ws));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/settings.json", .data = "{\"permission_mode\":\"auto\",\"permission\":\"bad\"}" });
+    try std.testing.expectEqual(PermissionMode.ask, try loadSavedPermissionMode(alloc, home, ws));
+}
+
+test "startup blocks model requests on workspace map, routing failures, and whole-file diagnostics" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    try tmp.dir.createDirPath(io, "home/.fx");
+    try tmp.dir.createDirPath(io, "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+
+    const env = try TestEnv.install(alloc, &.{.{ .key = "HOME", .value = home_root }});
+    defer env.deinit();
+
+    const bad_ws_entry = try alloc.print("{{\"workspaces\":{{\"{s}\":\"invalid\"}}}}", .{workspace_root});
+    defer alloc.free(bad_ws_entry);
+
+    for ([_][]const u8{
+        "[]",
+        "{\"workspaces\":123}",
+        bad_ws_entry,
+        "{\"provider_strict\":\"yes\"}",
+        "{\"provider_order\":\"azure\"}",
+    }) |payload| {
+        try writeFixtureFile(tmp.dir, "home/.fx/settings.json", payload);
+        var state = try loadEmbeddedStartupState(alloc, home_root, workspace_root, "default/model", 25, .gateway, null);
+        defer state.deinit(alloc);
+        try std.testing.expect(state.model_requests_blocked);
+    }
+
+    // An invalid models entry (including inside a workspace) keeps partial recovery unblocked.
+    const bad_models = try alloc.print("{{\"models\":{{\"gateway\":\" bad \"}},\"workspaces\":{{\"{s}\":{{\"models\":{{\"provider\":\" bad \"}}}}}}}}", .{workspace_root});
+    defer alloc.free(bad_models);
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", bad_models);
+    {
+        var state = try loadStartupStateForWorkspace(alloc, workspace_root, "default/model", 25);
+        defer state.deinit(alloc);
+        try std.testing.expect(!state.model_requests_blocked);
+    }
+
+    // A stale provider alone stays unblocked when an explicit provider override is supplied.
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"provider\":\"missing\"}");
+    {
+        var state = try loadEmbeddedStartupState(alloc, home_root, workspace_root, "default/model", 25, .gateway, null);
+        defer state.deinit(alloc);
+        try std.testing.expect(!state.model_requests_blocked);
+    }
 }

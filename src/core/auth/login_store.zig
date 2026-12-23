@@ -255,11 +255,19 @@ pub const Index = struct {
     last: ?[]u8 = null,
     /// Every key whose entry is in use, each once.
     keys: std.ArrayList([]u8) = .empty,
+    /// Keys retired after a terminal refresh refusal, sharing `max_index_keys`
+    /// with `keys` and omitted from JSON when empty.
+    ended_keys: std.ArrayList([]u8) = .empty,
+    /// True when the last listed login was retired (leaving `keys` empty);
+    /// omitted from JSON when false.
+    last_ended: bool = false,
 
     pub fn deinit(self: *Index, alloc: Allocator) void {
         if (self.last) |value| alloc.free(value);
         for (self.keys.items) |key| alloc.free(key);
         self.keys.deinit(alloc);
+        for (self.ended_keys.items) |key| alloc.free(key);
+        self.ended_keys.deinit(alloc);
         self.* = undefined;
     }
 
@@ -270,15 +278,69 @@ pub const Index = struct {
         return false;
     }
 
-    /// Lists `key`, and makes it `last` when `make_last`.
+    pub fn containsEnded(self: *const Index, key: []const u8) bool {
+        for (self.ended_keys.items) |ended| {
+            if (std.mem.eql(u8, ended, key)) return true;
+        }
+        return false;
+    }
+
+    /// Removes `key` from `ended_keys` when present. Returns true if removed.
+    pub fn removeEnded(self: *Index, alloc: Allocator, key: []const u8) bool {
+        for (self.ended_keys.items, 0..) |ended, position| {
+            if (!std.mem.eql(u8, ended, key)) continue;
+            alloc.free(self.ended_keys.orderedRemove(position));
+            return true;
+        }
+        return false;
+    }
+
+    /// Adds `key` to `ended_keys` when not already listed or ended, evicting
+    /// the oldest ended keys if needed to keep `keys.len + ended_keys.len`
+    /// within `max_index_keys`. Returns true if inserted.
+    pub fn addEnded(self: *Index, alloc: Allocator, key: []const u8) !bool {
+        if (!validKey(key)) return error.InvalidLoginKey;
+        if (self.contains(key)) return error.InvalidLoginKey;
+        if (self.containsEnded(key)) return false;
+        if (self.keys.items.len >= max_index_keys) return error.TooManyLogins;
+        const owned = try alloc.dupe(u8, key);
+        errdefer alloc.free(owned);
+        try self.ended_keys.ensureUnusedCapacity(alloc, 1);
+        while (self.keys.items.len + self.ended_keys.items.len >= max_index_keys and self.ended_keys.items.len > 0) {
+            alloc.free(self.ended_keys.orderedRemove(0));
+        }
+        self.ended_keys.appendAssumeCapacity(owned);
+        return true;
+    }
+
+    /// Clears `ended_keys` and resets `last_ended`. Returns true if either changed.
+    pub fn clearEnded(self: *Index, alloc: Allocator) bool {
+        const changed = self.ended_keys.items.len > 0 or self.last_ended;
+        for (self.ended_keys.items) |key| alloc.free(key);
+        self.ended_keys.clearRetainingCapacity();
+        self.last_ended = false;
+        return changed;
+    }
+
+    /// Lists `key`, removing it from `ended_keys` (and evicting the oldest ended
+    /// keys if needed to stay within `max_index_keys` total), clears
+    /// `last_ended`, and makes `key` `last` when `make_last`.
     pub fn add(self: *Index, alloc: Allocator, key: []const u8, make_last: bool) !void {
         if (!validKey(key)) return error.InvalidLoginKey;
         if (!self.contains(key)) {
             if (self.keys.items.len >= max_index_keys) return error.TooManyLogins;
             const owned = try alloc.dupe(u8, key);
             errdefer alloc.free(owned);
-            try self.keys.append(alloc, owned);
+            try self.keys.ensureUnusedCapacity(alloc, 1);
+            _ = self.removeEnded(alloc, key);
+            while (self.keys.items.len + self.ended_keys.items.len >= max_index_keys and self.ended_keys.items.len > 0) {
+                alloc.free(self.ended_keys.orderedRemove(0));
+            }
+            self.keys.appendAssumeCapacity(owned);
+        } else {
+            _ = self.removeEnded(alloc, key);
         }
+        self.last_ended = false;
         if (make_last) try self.setLast(alloc, key);
     }
 
@@ -338,6 +400,23 @@ pub fn parseIndex(alloc: Allocator, bytes: []const u8) !Index {
         },
         else => return error.InvalidLoginIndex,
     };
+    if (object.get("ended_keys")) |ended| {
+        if (ended != .array) return error.InvalidLoginIndex;
+        if (index.keys.items.len + ended.array.items.len > max_index_keys) return error.InvalidLoginIndex;
+        for (ended.array.items) |key| {
+            if (key != .string or !validKey(key.string) or index.contains(key.string) or index.containsEnded(key.string)) {
+                return error.InvalidLoginIndex;
+            }
+            const owned = try alloc.dupe(u8, key.string);
+            errdefer alloc.free(owned);
+            try index.ended_keys.append(alloc, owned);
+        }
+    }
+    if (object.get("last_ended")) |last_ended| {
+        if (last_ended != .bool) return error.InvalidLoginIndex;
+        if (last_ended.bool and index.keys.items.len > 0) return error.InvalidLoginIndex;
+        index.last_ended = last_ended.bool;
+    }
     return index;
 }
 
@@ -360,7 +439,19 @@ fn writeIndex(alloc: Allocator, index: *const Index) ![]u8 {
         if (position > 0) try writer.writeAll(",");
         try text_utils.writeJsonCompact(key, writer);
     }
-    try writer.writeAll("]}\n");
+    try writer.writeAll("]");
+    if (index.ended_keys.items.len > 0) {
+        try writer.writeAll(",\"ended_keys\":[");
+        for (index.ended_keys.items, 0..) |key, position| {
+            if (position > 0) try writer.writeAll(",");
+            try text_utils.writeJsonCompact(key, writer);
+        }
+        try writer.writeAll("]");
+    }
+    if (index.last_ended) {
+        try writer.writeAll(",\"last_ended\":true");
+    }
+    try writer.writeAll("}\n");
     return out.toOwnedSlice();
 }
 
@@ -450,6 +541,12 @@ fn fuzzParseIndex(_: void, smith: *std.testing.Smith) anyerror!void {
     };
     defer index.deinit(alloc);
     for (index.keys.items) |key| try std.testing.expect(validKey(key));
+    for (index.ended_keys.items) |key| {
+        try std.testing.expect(validKey(key));
+        try std.testing.expect(!index.contains(key));
+    }
+    try std.testing.expect(index.keys.items.len + index.ended_keys.items.len <= max_index_keys);
+    try std.testing.expect(!(index.last_ended and index.keys.items.len > 0));
     if (index.last) |last| try std.testing.expect(index.contains(last));
     // What fx writes for that index reads back as the same index.
     const text = try stringifyIndex(alloc, &index);
@@ -459,6 +556,9 @@ fn fuzzParseIndex(_: void, smith: *std.testing.Smith) anyerror!void {
     try std.testing.expectEqualDeep(index.last, again.last);
     try std.testing.expectEqual(index.keys.items.len, again.keys.items.len);
     for (index.keys.items, again.keys.items) |key, read| try std.testing.expectEqualStrings(key, read);
+    try std.testing.expectEqual(index.ended_keys.items.len, again.ended_keys.items.len);
+    for (index.ended_keys.items, again.ended_keys.items) |key, read| try std.testing.expectEqualStrings(key, read);
+    try std.testing.expectEqual(index.last_ended, again.last_ended);
 }
 
 test "a login index parses or is refused on fuzzed bytes, and what parses writes back the same" {
@@ -584,4 +684,67 @@ test "makeGrantId writes a lowercase grant id distinct from the old record" {
     try std.testing.expect(!isGrantId("g00010203040506fg"));
     try std.testing.expect(!isGrantId(old_record_credential));
     try std.testing.expect(!isGrantId(""));
+}
+
+test "index ended_keys and last_ended omit defaults, share max_index_keys, and reject invalid shapes" {
+    const alloc = std.testing.allocator;
+    var index: Index = .{};
+    defer index.deinit(alloc);
+
+    try index.add(alloc, "team_a", true);
+    try index.remove(alloc, "team_a");
+    try std.testing.expect(try index.addEnded(alloc, "team_a"));
+    try std.testing.expect(!try index.addEnded(alloc, "team_a"));
+    index.last_ended = true;
+
+    const encoded = try stringifyIndex(alloc, &index);
+    defer alloc.free(encoded);
+    try std.testing.expectEqualStrings("{\"version\":2,\"last\":null,\"keys\":[],\"ended_keys\":[\"team_a\"],\"last_ended\":true}\n", encoded);
+
+    var decoded = try parseIndex(alloc, encoded);
+    defer decoded.deinit(alloc);
+    try std.testing.expect(decoded.last_ended);
+    try std.testing.expect(decoded.containsEnded("team_a"));
+
+    // Adding the key back clears it from ended_keys and clears last_ended.
+    try decoded.add(alloc, "team_a", true);
+    try std.testing.expect(!decoded.last_ended);
+    try std.testing.expect(!decoded.containsEnded("team_a"));
+    const clean = try stringifyIndex(alloc, &decoded);
+    defer alloc.free(clean);
+    try std.testing.expectEqualStrings("{\"version\":2,\"last\":\"team_a\",\"keys\":[\"team_a\"]}\n", clean);
+
+    // Empty ended_keys and false last_ended are omitted when re-serialized.
+    var empty_defaults = try parseIndex(alloc, "{\"version\":2,\"last\":null,\"keys\":[],\"ended_keys\":[],\"last_ended\":false}");
+    defer empty_defaults.deinit(alloc);
+    const empty_text = try stringifyIndex(alloc, &empty_defaults);
+    defer alloc.free(empty_text);
+    try std.testing.expectEqualStrings("{\"version\":2,\"last\":null,\"keys\":[]}\n", empty_text);
+
+    // Evicts oldest ended key so live keys stay within max_index_keys total.
+    var capped: Index = .{};
+    defer capped.deinit(alloc);
+    var key_buf: [32]u8 = undefined;
+    for (0..max_index_keys) |i| {
+        const k = try std.mem.print(&key_buf, "ended_{d}", .{i});
+        _ = try capped.addEnded(alloc, k);
+    }
+    try std.testing.expectEqual(max_index_keys, capped.ended_keys.items.len);
+    try capped.add(alloc, "live_1", true);
+    try std.testing.expectEqual(@as(usize, 1), capped.keys.items.len);
+    try std.testing.expectEqual(max_index_keys - 1, capped.ended_keys.items.len);
+    try std.testing.expect(!capped.containsEnded("ended_0"));
+    try std.testing.expect(capped.clearEnded(alloc));
+    try std.testing.expect(!capped.clearEnded(alloc));
+
+    for ([_][]const u8{
+        "{\"version\":2,\"last\":\"a\",\"keys\":[\"a\"],\"ended_keys\":[\"a\"]}",
+        "{\"version\":2,\"last\":null,\"keys\":[],\"ended_keys\":[\"a\",\"a\"]}",
+        "{\"version\":2,\"last\":null,\"keys\":[],\"ended_keys\":[\"../x\"]}",
+        "{\"version\":2,\"last\":null,\"keys\":[],\"ended_keys\":{}}",
+        "{\"version\":2,\"last\":\"a\",\"keys\":[\"a\"],\"last_ended\":true}",
+        "{\"version\":2,\"last\":null,\"keys\":[],\"last_ended\":1}",
+    }) |bad| {
+        try std.testing.expectError(error.InvalidLoginIndex, parseIndex(alloc, bad));
+    }
 }

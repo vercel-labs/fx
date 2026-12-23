@@ -4450,7 +4450,7 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .push_session_notice = pushSessionNotice,
         .push_command_output_complete = pushCommandOutputComplete,
         .push_http_error = pushHttpError,
-        .refresh_gateway_credential = refreshGatewayCredential,
+        .refresh_gateway_credential = if (ctx.state.cfg.minimalKernel()) null else refreshGatewayCredential,
         .available_model_capabilities = availableModelCapabilities,
         .resolve_model_capabilities = resolveModelCapabilities,
         .model_catalog_failure = modelCatalogFailure,

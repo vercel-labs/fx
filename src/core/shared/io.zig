@@ -1900,7 +1900,7 @@ pub const TimedAdvisoryLock = struct {
     }
 };
 
-fn validateRelativeLeaf(name: []const u8) !void {
+pub fn validateRelativeLeaf(name: []const u8) error{DurablePathUnsafe}!void {
     if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) {
         return error.DurablePathUnsafe;
     }

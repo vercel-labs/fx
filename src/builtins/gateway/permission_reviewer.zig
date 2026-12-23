@@ -51,6 +51,9 @@ const GatewayConfig = struct {
     stream_fn: StreamFn = streamGatewayReviewer,
     reload_ctx: *anyopaque = @ptrCast(&default_stream_ctx),
     reload_fn: ReloadFn = reloadStoredGatewayToken,
+    /// Set when the caller provides a `credential_refresher` that owns the
+    /// single stored-then-forced renewal and adopts the refreshed key.
+    has_credential_refresher: bool = false,
     /// Replacement token adopted after a 401 rotation, kept across follow-up
     /// retries in the same review and wiped in `reviewGatewayConfig` (R4.8).
     rotated_api_key: ?[]u8 = null,
@@ -129,6 +132,7 @@ fn reviewGatewayConfig(
 ) !permission_auto_classifier.ParseOutcome {
     var local = config;
     local.rotated_key_alloc = alloc;
+    local.has_credential_refresher = local.has_credential_refresher or request.review_turn.credential_refresher != null;
     defer if (local.rotated_api_key) |key| secret.zeroAndFree(alloc, key);
     var reviewer = permission_auto_classifier.Reviewer.withTransportModel(
         .{
@@ -189,6 +193,15 @@ fn deinitOwnedStream(raw_ctx: *anyopaque, alloc: Allocator) void {
 }
 
 fn reloadStoredGatewayToken(_: *anyopaque, alloc: Allocator, config: *const GatewayConfig, rejected: []const u8) Allocator.Error!?[]u8 {
+    return reloadStoredGatewayTokenWith(alloc, config, rejected, auth_runtime.storedReplacement);
+}
+
+fn reloadStoredGatewayTokenWith(
+    alloc: Allocator,
+    config: *const GatewayConfig,
+    rejected: []const u8,
+    stored_fn: *const fn (Allocator, auth_runtime.SharedSignIn, []const u8) Allocator.Error!?credentials.Credential,
+) Allocator.Error!?[]u8 {
     if (config.credential_source == .host_managed) return null;
     if (config.credential_source == null or config.credential_source == credentials.gateway_endpoint_source) {
         if (gateway_endpoint.requestFile()) |name| {
@@ -198,8 +211,9 @@ fn reloadStoredGatewayToken(_: *anyopaque, alloc: Allocator, config: *const Gate
             };
         }
     }
+    if (config.has_credential_refresher) return null;
     const sign_in = auth_runtime.SharedSignIn.forSource(config.credential_source, config.account_id, config.team) orelse return null;
-    var stored = (try auth_runtime.storedReplacement(alloc, sign_in, rejected)) orelse return null;
+    var stored = (try stored_fn(alloc, sign_in, rejected)) orelse return null;
     defer stored.deinit(alloc);
     return try alloc.dupe(u8, stored.token);
 }
@@ -1050,4 +1064,54 @@ test "gateway reviewer retains a rotated token across retries after a transient 
     try std.testing.expectEqualStrings("initial-key", stream.seen(0));
     try std.testing.expectEqualStrings("rotated-key", stream.seen(1));
     try std.testing.expectEqualStrings("rotated-key", stream.seen(2));
+}
+
+test "gateway reviewer skips stored replacement when a credential refresher owns renewal" {
+    const FakeRefresher = struct {
+        fn renew(
+            _: *anyopaque,
+            _: ?types.CredentialSource,
+            _: ?[]const u8,
+            _: []const u8,
+        ) error{OutOfMemory}!?permission_auto_classifier.RefreshedCredential {
+            return null;
+        }
+    };
+    const FakeStored = struct {
+        var calls: usize = 0;
+
+        fn lookup(_: Allocator, _: auth_runtime.SharedSignIn, _: []const u8) Allocator.Error!?credentials.Credential {
+            calls += 1;
+            return null;
+        }
+    };
+    const SpyReload = struct {
+        fn run(_: *anyopaque, alloc: Allocator, cfg: *const GatewayConfig, rejected: []const u8) Allocator.Error!?[]u8 {
+            return reloadStoredGatewayTokenWith(alloc, cfg, rejected, FakeStored.lookup);
+        }
+    };
+    var dummy: u8 = 0;
+    FakeStored.calls = 0;
+
+    var with_stream = FakeStream{ .outcomes = &.{ .unauthorized_http, .valid } };
+    var with_cfg = testConfig(&with_stream, null);
+    with_cfg.credential_source = .fx_login;
+    with_cfg.reload_ctx = @ptrCast(&dummy);
+    with_cfg.reload_fn = SpyReload.run;
+    var with_req = testRequest();
+    with_req.review_turn.credential_refresher = .{ .context = @ptrCast(&dummy), .renew_fn = FakeRefresher.renew };
+    const with_out = try reviewGatewayConfig(with_cfg, std.testing.allocator, with_req, reviewer_model);
+    try std.testing.expectEqual(permission_auto_classifier.InvalidReason.transport_permanent, with_out.invalid);
+    try std.testing.expectEqual(@as(usize, 1), with_stream.calls);
+    try std.testing.expectEqual(@as(usize, 0), FakeStored.calls);
+
+    var without_stream = FakeStream{ .outcomes = &.{ .unauthorized_http, .valid } };
+    var without_cfg = testConfig(&without_stream, null);
+    without_cfg.credential_source = .fx_login;
+    without_cfg.reload_ctx = @ptrCast(&dummy);
+    without_cfg.reload_fn = SpyReload.run;
+    const without_out = try reviewGatewayConfig(without_cfg, std.testing.allocator, testRequest(), reviewer_model);
+    try std.testing.expectEqual(permission_auto_classifier.InvalidReason.transport_permanent, without_out.invalid);
+    try std.testing.expectEqual(@as(usize, 1), without_stream.calls);
+    try std.testing.expectEqual(@as(usize, 1), FakeStored.calls);
 }

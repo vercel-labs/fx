@@ -1505,6 +1505,7 @@ pub const SessionRuntime = struct {
     /// Keeps this conversation's Claude prompt cache warm while it waits;
     /// created by its first use. Every history rewrite disarms it, since
     /// the next request no longer starts with the armed one.
+    cache_warmer_lock: std.Io.Mutex = .init,
     cache_warmer: ?*cache_warmer.Warmer = null,
     context_notice_hashes: std.AutoHashMapUnmanaged(u64, void) = .empty,
     context_notice_lock: std.Io.Mutex = .init,
@@ -1571,6 +1572,9 @@ pub const SessionRuntime = struct {
     /// WebAssembly, which has no threads, or when it cannot be created.
     pub fn cacheWarmer(self: *SessionRuntime) ?*cache_warmer.Warmer {
         if (comptime host_target.is_wasm) return null;
+        const io = io_mod.getIo();
+        self.cache_warmer_lock.lockUncancelable(io);
+        defer self.cache_warmer_lock.unlock(io);
         if (self.cache_warmer == null) {
             self.cache_warmer = cache_warmer.Warmer.create() catch |err| {
                 debug_trace.logf("cache_warming", "event=unavailable err={s}", .{@errorName(err)});
@@ -1584,9 +1588,12 @@ pub const SessionRuntime = struct {
     /// conversation is used after this.
     pub fn closeCacheWarmer(self: *SessionRuntime) void {
         if (comptime host_target.is_wasm) return;
-        const warmer = self.cache_warmer orelse return;
+        const io = io_mod.getIo();
+        self.cache_warmer_lock.lockUncancelable(io);
+        const warmer = self.cache_warmer;
         self.cache_warmer = null;
-        warmer.destroy();
+        self.cache_warmer_lock.unlock(io);
+        if (warmer) |w| w.destroy();
     }
 
     /// `closeCacheWarmer` for an agent's close on the input loop: warming
@@ -1594,13 +1601,19 @@ pub const SessionRuntime = struct {
     /// (`cache_warmer.Warmer.leave`).
     pub fn leaveCacheWarmer(self: *SessionRuntime) void {
         if (comptime host_target.is_wasm) return;
-        const warmer = self.cache_warmer orelse return;
+        const io = io_mod.getIo();
+        self.cache_warmer_lock.lockUncancelable(io);
+        const warmer = self.cache_warmer;
         self.cache_warmer = null;
-        warmer.leave();
+        self.cache_warmer_lock.unlock(io);
+        if (warmer) |w| w.leave();
     }
 
-    fn disarmCacheWarming(self: *SessionRuntime, why: []const u8) void {
+    pub fn disarmCacheWarming(self: *SessionRuntime, why: []const u8) void {
         if (comptime host_target.is_wasm) return;
+        const io = io_mod.getIo();
+        self.cache_warmer_lock.lockUncancelable(io);
+        defer self.cache_warmer_lock.unlock(io);
         if (self.cache_warmer) |warmer| warmer.disarm(why);
     }
 
@@ -5910,4 +5923,27 @@ test "a compacted turn's image leaves a note naming its saved file" {
     const text = try compactedTextForTest(arena, &history, "");
     try std.testing.expect(std.mem.find(u8, text, "User 1:\n[There was an image here (Image #1), saved at \"/Users/example/.fx/sessions/v2/s/blobs/ab\"; read_file it to see it again.]\nWhat does [Image #1] say?\n") != null);
     try std.testing.expect(std.mem.find(u8, text, "User 2:\n[There was an image here (Image #2), not saved.]\nDescribe the chart.\n") != null);
+}
+
+test "SessionRuntime cache warmer lifecycle guards creation, disarm, close, and leave" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    var runtime = SessionRuntime.init(4);
+    defer runtime.deinit(std.testing.allocator);
+
+    runtime.disarmCacheWarming("auth_changed");
+    try std.testing.expect(runtime.cache_warmer == null);
+
+    const first = runtime.cacheWarmer() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(first, runtime.cacheWarmer().?);
+    runtime.disarmCacheWarming("auth_changed");
+    try std.testing.expectEqual(first, runtime.cache_warmer.?);
+
+    runtime.closeCacheWarmer();
+    try std.testing.expect(runtime.cache_warmer == null);
+
+    const second = runtime.cacheWarmer() orelse return error.TestUnexpectedResult;
+    runtime.leaveCacheWarmer();
+    try std.testing.expect(runtime.cache_warmer == null);
+    try std.testing.expect(runtime.cacheWarmer() != null);
+    _ = second;
 }

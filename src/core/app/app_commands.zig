@@ -2137,7 +2137,15 @@ pub fn Handlers(comptime App: type) type {
             const source = app.auth.credentialSource();
             const renewal: ?credits_lookup.Renewal = if (source) |active|
                 if (credentials.sourceRefreshable(active) and app.auth.credentialNeedsRefresh())
-                    .{ .transport = app.auth.oauthTransport(), .source = active, .account_id = app.auth.accountId() }
+                    .{
+                        .transport = app.auth.oauthTransport(),
+                        .source = active,
+                        .account_id = app.auth.accountId(),
+                        .route_binding = if (comptime @hasDecl(@TypeOf(app.auth), "routeBinding"))
+                            app.auth.routeBinding()
+                        else
+                            null,
+                    }
                 else
                     null
             else

@@ -307,7 +307,9 @@ pub fn Store(comptime spec: Spec, comptime invalid_session: anytype, comptime un
 
 /// Opens the existing profile folder in `home_dir` and makes it private.
 pub fn openExistingPrivateFxDir(home_dir: *io_mod.VerifiedDir) !io_mod.VerifiedDir {
-    var dir = try home_dir.dir.openDir(io_mod.getIo(), profile_paths.rootName(), .{
+    const root_name = profile_paths.rootName();
+    try io_mod.validateRelativeLeaf(root_name);
+    var dir = try home_dir.dir.openDir(io_mod.getIo(), root_name, .{
         .iterate = true,
         .follow_symlinks = false,
     });

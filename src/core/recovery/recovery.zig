@@ -182,6 +182,9 @@ pub const Status = struct {
     kind: Kind,
     /// Set when `kind` is `need_user`; tells fx which prompt to show.
     need: ?Need = null,
+    /// True while a sign-in wait has a poll resend in flight; `kind` and
+    /// `need` stay `need_user` / `sign_in` until it answers.
+    polling: bool = false,
     /// Canonical wording, shared by every host.
     text: Text = .{},
     /// A form that fits 46 columns; empty when `text` already does.
@@ -1100,6 +1103,7 @@ fn signInStatus(state: *const State, now_ms: u64) Status {
     return .{
         .kind = .need_user,
         .need = .sign_in,
+        .polling = state.polling,
         .text = text,
         .short = textOf("{s} · waiting {s}", .{ reason, waited.slice() }),
     };
@@ -1830,6 +1834,7 @@ test "a wait for a sign-in resends on its own after three minutes and keeps the 
     // The wait counts up every second and sends nothing before its end.
     const early = step(&state, .tick, 2_000);
     try testing.expect(early.send == null);
+    try testing.expect(!early.status.?.polling);
     try testing.expectEqualStrings("Sign-in expired · waiting 1s · next try in 2m 59s", early.status.?.text.slice());
     const last_second = step(&state, .tick, 180_999);
     try testing.expect(last_second.send == null);
@@ -1839,6 +1844,7 @@ test "a wait for a sign-in resends on its own after three minutes and keeps the 
     try testing.expectEqual(Send{}, polled.send.?);
     try testing.expectEqual(Status.Kind.need_user, polled.status.?.kind);
     try testing.expectEqual(Status.Need.sign_in, polled.status.?.need.?);
+    try testing.expect(polled.status.?.polling);
     try testing.expectEqualStrings("Sign-in expired · waiting 3m 00s · trying again", polled.status.?.text.slice());
     try testing.expectEqual(@as(u16, 2), state.attempt);
     // The record says a send is in flight, and holds no need.
@@ -1848,10 +1854,14 @@ test "a wait for a sign-in resends on its own after three minutes and keeps the 
 
     // The resend keeps the sign-in status.
     const later = step(&state, .tick, 190_000);
-    if (later.status) |status| try testing.expectEqual(Status.Kind.need_user, status.kind);
+    if (later.status) |status| {
+        try testing.expectEqual(Status.Kind.need_user, status.kind);
+        try testing.expect(status.polling);
+    }
     // A refusal waits again, and the status counts the whole wait.
     const again = fail(&state, .sign_in, 191_000);
     try testing.expect(again.send == null);
+    try testing.expect(!again.status.?.polling);
     try testing.expectEqualStrings("Sign-in expired · waiting 3m 10s · next try in 3m 00s", again.status.?.text.slice());
     try testing.expectEqual(@as(u64, 371_000), state.wait_until_ms);
 }

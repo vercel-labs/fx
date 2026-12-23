@@ -1245,7 +1245,7 @@ pub fn loadMergedSettingsDetailedFor(
         }
     }
 
-    try dropFullAccessOnPermissionFailure(
+    try clampPermissionsOnFailure(
         alloc,
         &detailed_merge_state,
         if (user_root) |parsed| parsed.value.object else null,
@@ -1792,21 +1792,14 @@ fn mergeDetailedUserFieldsFallback(
     var single: std.json.ObjectMap = .empty;
     defer single.deinit(alloc);
     var merged_any = false;
-    var permission_rules_failed = false;
     var it = object.iterator();
     while (it.next()) |entry| {
         const key = entry.key_ptr.*;
         if (isSkippedFallbackKey(key) or isDeferredUserField(key)) continue;
-        const diag_before = state.diagnostics.items.len;
         try mergeSingleUserField(alloc, state, &single, key, entry.value_ptr.*, layer, parse_workspace_statusline, source, permission_source, workspace_prefix, &merged_any);
-        if ((std.mem.eql(u8, key, "permission") or std.mem.eql(u8, key, "permissions")) and state.diagnostics.items.len > diag_before) {
-            permission_rules_failed = true;
-        }
     }
-    if (!permission_rules_failed) {
-        if (object.get("permission_mode")) |mode_value| {
-            try mergeSingleUserField(alloc, state, &single, "permission_mode", mode_value, layer, parse_workspace_statusline, source, permission_source, workspace_prefix, &merged_any);
-        }
+    if (object.get("permission_mode")) |mode_value| {
+        try mergeSingleUserField(alloc, state, &single, "permission_mode", mode_value, layer, parse_workspace_statusline, source, permission_source, workspace_prefix, &merged_any);
     }
     const older_status_line = comptime settings_keys.olderName("status_line").?;
     const older_sound = comptime settings_keys.olderName("sound").?;
@@ -1847,11 +1840,52 @@ fn mergeDetailedSettingsLayer(
     }
 }
 
-fn isPermissionDiagnosticKey(key: []const u8) bool {
+fn isWorkspaceFieldKey(key: []const u8, workspace_root: []const u8, field: []const u8) bool {
+    const prefix = "workspaces.";
+    if (!std.mem.startsWith(u8, key, prefix)) return false;
+    const rest = key[prefix.len..];
+    if (!std.mem.startsWith(u8, rest, workspace_root)) return false;
+    const suffix = rest[workspace_root.len..];
+    return suffix.len == 1 + field.len and suffix[0] == '.' and std.mem.eql(u8, suffix[1..], field);
+}
+
+fn isPermissionDiagnosticKey(key: []const u8, workspace_root: []const u8) bool {
     return std.mem.eql(u8, key, "permission") or
         std.mem.eql(u8, key, "permissions") or
-        std.mem.endsWith(u8, key, ".permission") or
-        std.mem.endsWith(u8, key, ".permissions");
+        std.mem.eql(u8, key, "permission_mode") or
+        isWorkspaceFieldKey(key, workspace_root, "permission") or
+        isWorkspaceFieldKey(key, workspace_root, "permissions") or
+        isWorkspaceFieldKey(key, workspace_root, "permission_mode");
+}
+
+fn isWorkspacePermissionFailureKey(key: []const u8, workspace_root: []const u8) bool {
+    return isWorkspaceFieldKey(key, workspace_root, "permission") or
+        isWorkspaceFieldKey(key, workspace_root, "permissions");
+}
+
+fn stripAllowPermissionRules(alloc: Allocator, ruleset: *types.PermissionRuleSet) Allocator.Error!void {
+    var keep_count: usize = 0;
+    for (ruleset.rules) |rule| {
+        if (rule.action != .allow) keep_count += 1;
+    }
+    if (keep_count == ruleset.rules.len) return;
+    if (keep_count == 0) {
+        ruleset.deinit(alloc);
+        return;
+    }
+    const kept = try alloc.alloc(types.PermissionRule, keep_count);
+    var out: usize = 0;
+    for (ruleset.rules) |rule| {
+        if (rule.action == .allow) {
+            alloc.free(rule.permission);
+            alloc.free(rule.pattern);
+            continue;
+        }
+        kept[out] = rule;
+        out += 1;
+    }
+    alloc.free(ruleset.rules);
+    ruleset.rules = kept;
 }
 
 fn hasUserDiagnosticKey(diagnostics: []const ConfigDiagnostic, key: []const u8) bool {
@@ -1864,63 +1898,71 @@ fn hasUserDiagnosticKey(diagnostics: []const ConfigDiagnostic, key: []const u8) 
     return false;
 }
 
-/// Drops an effective `.yolo` (`full-access`) mode when either user scope had
-/// a failed `permission` setting or carries the unsupported plural
-/// `permissions` key, recording a diagnostic for each unrecorded `permissions`
-/// key so failed or unrecognized rules cannot silently pair with full access.
-fn dropFullAccessOnPermissionFailure(
+/// Clamps `permission_mode` to `.ask` when either user scope had a failed
+/// `permission` or `permission_mode` setting, or when effective `.yolo`
+/// (`full-access`) pairs with the unsupported plural `permissions` key
+/// (recording a diagnostic for each unrecorded `permissions` key). Also removes
+/// inherited global `allow` rules when the active workspace's `permission`
+/// override fails so a broken tightening cannot stay permissive.
+fn clampPermissionsOnFailure(
     alloc: Allocator,
     state: *const DetailedSettingsMergeState,
     user_root_object: ?std.json.ObjectMap,
     workspace_object: ?std.json.ObjectMap,
 ) Allocator.Error!void {
-    if (state.settings.permission_mode != .yolo) return;
-
-    var should_drop = false;
+    var should_clamp = false;
+    var workspace_permission_failed = false;
     for (state.diagnostics.items) |diagnostic| {
         if (diagnostic.layer != .user) continue;
-        if (diagnostic.setting_key) |key| {
-            if (isPermissionDiagnosticKey(key)) {
-                should_drop = true;
-                break;
+        const key = diagnostic.setting_key orelse continue;
+        if (isPermissionDiagnosticKey(key, state.workspace_root)) should_clamp = true;
+        if (isWorkspacePermissionFailureKey(key, state.workspace_root)) workspace_permission_failed = true;
+    }
+
+    if (state.settings.permission_mode == .yolo) {
+        if (user_root_object) |root_obj| {
+            if (root_obj.contains("permissions")) {
+                should_clamp = true;
+                if (!hasUserDiagnosticKey(state.diagnostics.items, "permissions")) {
+                    const key = try alloc.dupe(u8, "permissions");
+                    errdefer alloc.free(key);
+                    try state.diagnostics.append(alloc, .{
+                        .layer = .user,
+                        .cause = .malformed_settings,
+                        .setting_key = key,
+                    });
+                }
+            }
+        }
+
+        if (workspace_object) |ws_obj| {
+            if (ws_obj.contains("permissions")) {
+                should_clamp = true;
+                workspace_permission_failed = true;
+                const ws_key = try alloc.print("workspaces.{s}.permissions", .{state.workspace_root});
+                if (hasUserDiagnosticKey(state.diagnostics.items, ws_key)) {
+                    alloc.free(ws_key);
+                } else {
+                    errdefer alloc.free(ws_key);
+                    try state.diagnostics.append(alloc, .{
+                        .layer = .user,
+                        .cause = .malformed_settings,
+                        .setting_key = ws_key,
+                    });
+                }
             }
         }
     }
 
-    if (user_root_object) |root_obj| {
-        if (root_obj.contains("permissions")) {
-            should_drop = true;
-            if (!hasUserDiagnosticKey(state.diagnostics.items, "permissions")) {
-                const key = try alloc.dupe(u8, "permissions");
-                errdefer alloc.free(key);
-                try state.diagnostics.append(alloc, .{
-                    .layer = .user,
-                    .cause = .malformed_settings,
-                    .setting_key = key,
-                });
-            }
+    if (workspace_permission_failed) {
+        try stripAllowPermissionRules(alloc, &state.settings.permission_rules);
+        if (state.settings.permission_rules.rules.len == 0) {
+            state.settings.has_permission_rules = false;
         }
     }
 
-    if (workspace_object) |ws_obj| {
-        if (ws_obj.contains("permissions")) {
-            should_drop = true;
-            const ws_key = try alloc.print("workspaces.{s}.permissions", .{state.workspace_root});
-            if (hasUserDiagnosticKey(state.diagnostics.items, ws_key)) {
-                alloc.free(ws_key);
-            } else {
-                errdefer alloc.free(ws_key);
-                try state.diagnostics.append(alloc, .{
-                    .layer = .user,
-                    .cause = .malformed_settings,
-                    .setting_key = ws_key,
-                });
-            }
-        }
-    }
-
-    if (should_drop) {
-        state.settings.permission_mode = null;
+    if (should_clamp and state.settings.permission_mode != .ask) {
+        state.settings.permission_mode = .ask;
         state.sources.permission_mode = .compiled_default;
     }
 }
@@ -2539,15 +2581,18 @@ fn mergeProfileSettingsFromValue(
 }
 
 pub fn loadStartupStatusSettingsFromPaths(alloc: Allocator, paths: Paths) !StartupStatusSettings {
-    var status = loadStartupStatusSettingsFromPathsFast(alloc, paths) catch |err| switch (err) {
+    var has_permission = false;
+    var reloaded = false;
+    var status = loadStartupStatusSettingsFromPathsFast(alloc, paths, &has_permission) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => blk: {
+            reloaded = true;
             var detailed = try loadMergedSettingsDetailedFor(alloc, paths.home_dir, paths.workspace_root, .chosen_by_caller);
             defer detailed.deinit(alloc);
             break :blk try startupStatusSettingsFromSettings(alloc, detailed.settings);
         },
     };
-    if (status.permission_mode == .yolo) {
+    if (!reloaded and status.permission_mode != .ask and (has_permission or status.permission_mode == .yolo)) {
         errdefer status.deinit(alloc);
         var detailed = try loadMergedSettingsDetailedFor(alloc, paths.home_dir, paths.workspace_root, .chosen_by_caller);
         defer detailed.deinit(alloc);
@@ -2556,7 +2601,7 @@ pub fn loadStartupStatusSettingsFromPaths(alloc: Allocator, paths: Paths) !Start
     return status;
 }
 
-fn loadStartupStatusSettingsFromPathsFast(alloc: Allocator, paths: Paths) !StartupStatusSettings {
+fn loadStartupStatusSettingsFromPathsFast(alloc: Allocator, paths: Paths, has_permission: *bool) !StartupStatusSettings {
     var settings = StartupStatusSettings{};
     errdefer settings.deinit(alloc);
 
@@ -2565,19 +2610,19 @@ fn loadStartupStatusSettingsFromPathsFast(alloc: Allocator, paths: Paths) !Start
 
     if (try readOptionalFile(alloc, paths.workspace_settings)) |workspace_text| {
         defer alloc.free(workspace_text);
-        var workspace_settings = try parseStartupStatusSettingsJson(alloc, workspace_text, null, .project);
+        var workspace_settings = try parseStartupStatusSettingsJson(alloc, workspace_text, null, .project, has_permission);
         defer workspace_settings.deinit(alloc);
         mergeStartupStatusSettings(&settings, &workspace_settings, alloc);
     }
 
     if (user_text) |text| {
-        var user_settings = try parseStartupStatusSettingsJson(alloc, text, null, .profile);
+        var user_settings = try parseStartupStatusSettingsJson(alloc, text, null, .profile, has_permission);
         defer user_settings.deinit(alloc);
         mergeStartupStatusSettings(&settings, &user_settings, alloc);
     }
 
     if (user_text) |text| {
-        var override_settings = try parseStartupStatusSettingsJson(alloc, text, paths.workspace_root, .profile);
+        var override_settings = try parseStartupStatusSettingsJson(alloc, text, paths.workspace_root, .profile, has_permission);
         defer override_settings.deinit(alloc);
         mergeStartupStatusSettings(&settings, &override_settings, alloc);
     }
@@ -2808,11 +2853,12 @@ fn parseStartupStatusSettingsJson(
     json_text: []const u8,
     target_workspace: ?[]const u8,
     layer: SettingsLayer,
+    has_permission: *bool,
 ) !StartupStatusSettings {
     var scanner = std.json.Scanner.initCompleteInput(alloc, json_text);
     defer scanner.deinit();
 
-    var settings = try parseStartupStatusObject(&scanner, alloc, target_workspace, layer);
+    var settings = try parseStartupStatusObject(&scanner, alloc, target_workspace, layer, has_permission);
     errdefer settings.deinit(alloc);
     try expectConfigJsonToken(try scanner.next(), .end_of_document);
     return settings;
@@ -2823,6 +2869,7 @@ fn parseStartupStatusObject(
     alloc: Allocator,
     target_workspace: ?[]const u8,
     layer: SettingsLayer,
+    has_permission: *bool,
 ) anyerror!StartupStatusSettings {
     try expectConfigJsonToken(try scanner.next(), .object_begin);
     var settings = StartupStatusSettings{};
@@ -2838,7 +2885,7 @@ fn parseStartupStatusObject(
 
                 if (target_workspace) |workspace| {
                     if (std.mem.eql(u8, key.text, "workspaces")) {
-                        var workspace_settings = try parseStartupStatusWorkspaceOverrides(scanner, alloc, workspace);
+                        var workspace_settings = try parseStartupStatusWorkspaceOverrides(scanner, alloc, workspace, has_permission);
                         defer workspace_settings.deinit(alloc);
                         mergeStartupStatusSettings(&settings, &workspace_settings, alloc);
                     } else {
@@ -2848,6 +2895,9 @@ fn parseStartupStatusObject(
                     try readStartupStatusModel(scanner, alloc, &settings);
                 } else if (layer == .profile and std.mem.eql(u8, key.text, "permission_mode")) {
                     settings.permission_mode = try readStartupStatusPermissionMode(scanner);
+                } else if (layer == .profile and (std.mem.eql(u8, key.text, "permission") or std.mem.eql(u8, key.text, "permissions"))) {
+                    has_permission.* = true;
+                    try scanner.skipValue();
                 } else if (std.mem.eql(u8, key.text, "max_agent_steps")) {
                     settings.max_agent_steps = try readStartupStatusUsize(scanner);
                 } else {
@@ -2862,7 +2912,7 @@ fn parseStartupStatusObject(
     }
 }
 
-fn parseStartupStatusWorkspaceOverrides(scanner: *std.json.Scanner, alloc: Allocator, target_workspace: []const u8) anyerror!StartupStatusSettings {
+fn parseStartupStatusWorkspaceOverrides(scanner: *std.json.Scanner, alloc: Allocator, target_workspace: []const u8, has_permission: *bool) anyerror!StartupStatusSettings {
     try expectConfigJsonToken(try scanner.next(), .object_begin);
     var settings = StartupStatusSettings{};
     errdefer settings.deinit(alloc);
@@ -2876,7 +2926,7 @@ fn parseStartupStatusWorkspaceOverrides(scanner: *std.json.Scanner, alloc: Alloc
                 defer key.deinit(alloc);
 
                 if (std.mem.eql(u8, key.text, target_workspace)) {
-                    var workspace_settings = try parseStartupStatusObject(scanner, alloc, null, .profile);
+                    var workspace_settings = try parseStartupStatusObject(scanner, alloc, null, .profile, has_permission);
                     defer workspace_settings.deinit(alloc);
                     mergeStartupStatusSettings(&settings, &workspace_settings, alloc);
                 } else {
@@ -8106,7 +8156,7 @@ test "clearSavedGatewayFxLoginSourceForWorkspace clears only matching fx_login e
     try std.testing.expectEqualStrings(unchanged, after_bytes);
 }
 
-test "full-access permission_mode drops on cross-scope permission failure or plural permissions" {
+test "permission_mode clamps to ask on cross-scope permission failure or plural permissions" {
     const alloc = std.testing.allocator;
     const io = io_mod.getIo();
     var tmp = std.testing.tmpDir(.{});
@@ -8120,7 +8170,7 @@ test "full-access permission_mode drops on cross-scope permission failure or plu
     const home = try TestHome.install(alloc, home_root);
     defer home.deinit();
 
-    // Global invalid permission + workspace yolo -> dropped to null (default auto).
+    // Global invalid permission + workspace yolo -> clamped to ask.
     {
         const text = try alloc.print(
             "{{\"permission\":\"bad\",\"workspaces\":{{\"{s}\":{{\"permission_mode\":\"yolo\"}}}}}}\n",
@@ -8130,12 +8180,12 @@ test "full-access permission_mode drops on cross-scope permission failure or plu
         try writeFixtureFile(tmp.dir, "home/.fx/settings.json", text);
         var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
         defer detailed.deinit(alloc);
-        try std.testing.expectEqual(@as(?types.PermissionMode, null), detailed.settings.permission_mode);
+        try std.testing.expectEqual(@as(?types.PermissionMode, .ask), detailed.settings.permission_mode);
         try std.testing.expectEqual(ConfigSource.compiled_default, detailed.sources.permission_mode);
         try std.testing.expect(hasUserDiagnosticKey(detailed.diagnostics, "permission"));
     }
 
-    // Global yolo + workspace invalid permission -> dropped to null (default auto).
+    // Global yolo + workspace invalid permission -> clamped to ask.
     {
         const text = try alloc.print(
             "{{\"permission_mode\":\"yolo\",\"workspaces\":{{\"{s}\":{{\"permission\":\"bad\"}}}}}}\n",
@@ -8145,7 +8195,7 @@ test "full-access permission_mode drops on cross-scope permission failure or plu
         try writeFixtureFile(tmp.dir, "home/.fx/settings.json", text);
         var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
         defer detailed.deinit(alloc);
-        try std.testing.expectEqual(@as(?types.PermissionMode, null), detailed.settings.permission_mode);
+        try std.testing.expectEqual(@as(?types.PermissionMode, .ask), detailed.settings.permission_mode);
         try std.testing.expectEqual(ConfigSource.compiled_default, detailed.sources.permission_mode);
     }
 
@@ -8162,7 +8212,7 @@ test "full-access permission_mode drops on cross-scope permission failure or plu
         try std.testing.expectEqual(@as(?types.PermissionMode, .ask), detailed.settings.permission_mode);
     }
 
-    // Global plural permissions + yolo or full-access -> emits diagnostic and drops permission_mode.
+    // Global plural permissions + yolo or full-access -> emits diagnostic and clamps to ask.
     for ([_][]const u8{ "yolo", "full-access" }) |mode_word| {
         const text = try alloc.print(
             "{{\"permissions\":{{\"deny\":[\"shell\"]}},\"permission_mode\":\"{s}\"}}\n",
@@ -8172,12 +8222,12 @@ test "full-access permission_mode drops on cross-scope permission failure or plu
         try writeFixtureFile(tmp.dir, "home/.fx/settings.json", text);
         var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
         defer detailed.deinit(alloc);
-        try std.testing.expectEqual(@as(?types.PermissionMode, null), detailed.settings.permission_mode);
+        try std.testing.expectEqual(@as(?types.PermissionMode, .ask), detailed.settings.permission_mode);
         try std.testing.expectEqual(ConfigSource.compiled_default, detailed.sources.permission_mode);
         try std.testing.expect(hasUserDiagnosticKey(detailed.diagnostics, "permissions"));
     }
 
-    // Global plural permissions + workspace yolo -> emits diagnostic and drops permission_mode.
+    // Global plural permissions + workspace yolo -> emits diagnostic and clamps to ask.
     {
         const text = try alloc.print(
             "{{\"permissions\":\"bad\",\"workspaces\":{{\"{s}\":{{\"permission_mode\":\"yolo\"}}}}}}\n",
@@ -8187,11 +8237,11 @@ test "full-access permission_mode drops on cross-scope permission failure or plu
         try writeFixtureFile(tmp.dir, "home/.fx/settings.json", text);
         var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
         defer detailed.deinit(alloc);
-        try std.testing.expectEqual(@as(?types.PermissionMode, null), detailed.settings.permission_mode);
+        try std.testing.expectEqual(@as(?types.PermissionMode, .ask), detailed.settings.permission_mode);
         try std.testing.expect(hasUserDiagnosticKey(detailed.diagnostics, "permissions"));
     }
 
-    // Global yolo + workspace plural permissions -> emits workspace diagnostic and drops permission_mode.
+    // Global yolo + workspace plural permissions -> emits workspace diagnostic and clamps to ask.
     {
         const text = try alloc.print(
             "{{\"permission_mode\":\"yolo\",\"workspaces\":{{\"{s}\":{{\"permissions\":{{\"deny\":[\"shell\"]}}}}}}}}\n",
@@ -8203,7 +8253,7 @@ test "full-access permission_mode drops on cross-scope permission failure or plu
         defer detailed.deinit(alloc);
         const expected_key = try alloc.print("workspaces.{s}.permissions", .{workspace_root});
         defer alloc.free(expected_key);
-        try std.testing.expectEqual(@as(?types.PermissionMode, null), detailed.settings.permission_mode);
+        try std.testing.expectEqual(@as(?types.PermissionMode, .ask), detailed.settings.permission_mode);
         try std.testing.expect(hasUserDiagnosticKey(detailed.diagnostics, expected_key));
     }
 
@@ -8223,6 +8273,58 @@ test "full-access permission_mode drops on cross-scope permission failure or plu
         defer detailed.deinit(alloc);
         try std.testing.expectEqual(@as(?types.PermissionMode, null), detailed.settings.permission_mode);
         try std.testing.expectEqual(@as(usize, 0), detailed.diagnostics.len);
+    }
+
+    // Same-scope invalid permission with ask/auto/omitted/invalid permission_mode clamps to ask.
+    for ([_][]const u8{
+        "{\"permission\":\"bad\",\"permission_mode\":\"ask\"}\n",
+        "{\"permission\":\"bad\",\"permission_mode\":\"auto\"}\n",
+        "{\"permission\":\"bad\"}\n",
+        "{\"permission_mode\":\"invalid\"}\n",
+        "{\"permission\":\"bad\",\"permission_mode\":\"invalid\"}\n",
+    }) |payload| {
+        try writeFixtureFile(tmp.dir, "home/.fx/settings.json", payload);
+        var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+        defer detailed.deinit(alloc);
+        try std.testing.expectEqual(@as(?types.PermissionMode, .ask), detailed.settings.permission_mode);
+        var paths = try discoverPathsFromHome(alloc, home_root, workspace_root);
+        defer paths.deinit(alloc);
+        var fast = try loadStartupStatusSettingsFromPaths(alloc, paths);
+        defer fast.deinit(alloc);
+        try std.testing.expectEqual(@as(?types.PermissionMode, .ask), fast.permission_mode);
+    }
+
+    // Workspace invalid permission strips inherited global allow rules while keeping deny and ask.
+    {
+        const text = try alloc.print(
+            "{{\"permission\":{{\"bash\":\"allow\",\"edit\":\"deny\",\"write\":\"ask\"}},\"permission_mode\":\"auto\",\"workspaces\":{{\"{s}\":{{\"permission\":\"bad\"}}}}}}\n",
+            .{workspace_root},
+        );
+        defer alloc.free(text);
+        try writeFixtureFile(tmp.dir, "home/.fx/settings.json", text);
+        var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+        defer detailed.deinit(alloc);
+        try std.testing.expectEqual(@as(?types.PermissionMode, .ask), detailed.settings.permission_mode);
+        try std.testing.expect(detailed.settings.has_permission_rules);
+        try std.testing.expectEqual(@as(usize, 2), detailed.settings.permission_rules.rules.len);
+        for (detailed.settings.permission_rules.rules) |rule| {
+            try std.testing.expect(rule.action != .allow);
+        }
+    }
+
+    // Workspace invalid permission clears has_permission_rules when only global allow rules existed.
+    {
+        const text = try alloc.print(
+            "{{\"permission\":{{\"bash\":\"allow\"}},\"workspaces\":{{\"{s}\":{{\"permission\":\"bad\"}}}}}}\n",
+            .{workspace_root},
+        );
+        defer alloc.free(text);
+        try writeFixtureFile(tmp.dir, "home/.fx/settings.json", text);
+        var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+        defer detailed.deinit(alloc);
+        try std.testing.expectEqual(@as(?types.PermissionMode, .ask), detailed.settings.permission_mode);
+        try std.testing.expect(!detailed.settings.has_permission_rules);
+        try std.testing.expectEqual(@as(usize, 0), detailed.settings.permission_rules.rules.len);
     }
 }
 
@@ -8289,7 +8391,7 @@ fn fuzzSettingsPartialRecovery(_: void, smith: *std.testing.Smith) !void {
                 }
             }
         }
-        try dropFullAccessOnPermissionFailure(alloc, &merge_state, parsed.value.object, workspace_object);
+        try clampPermissionsOnFailure(alloc, &merge_state, parsed.value.object, workspace_object);
         try appendIgnoredProjectProfileSettingDiagnostics(alloc, &diagnostics, parsed.value);
     }
     if (credentialSourceForProvider(settings, .gateway)) |source| {
@@ -8301,6 +8403,7 @@ fn fuzzSettingsPartialRecovery(_: void, smith: *std.testing.Smith) !void {
 }
 
 test "settings_partial_recovery: partial settings recovery never fails fatally on fuzzed JSON" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").settings_partial_recovery, settings_partial_recovery_buffer_bytes);
     const seeds = @import("fuzz_seed").slices(.{
         "",
         "{}",

@@ -156,7 +156,10 @@ fn teamRefusalText(alloc: std.mem.Allocator, team: login_flow.Team) std.mem.Allo
             .no_access => alloc.print(prefix ++ "this login has no access to the team (HTTP {d}). Choose another team, or ask a team owner for access.", .{ name, slug, refused.http_status }),
             .login_not_accepted_here => alloc.print(prefix ++ "AI Gateway did not accept this login for the team (HTTP {d}). Choose another team, or ask a team owner for access.", .{ name, slug, refused.http_status }),
             .no_models => alloc.print(prefix ++ "AI Gateway lists no models for the team. Choose another team.", .{ name, slug }),
-            .refused => alloc.print(prefix ++ "AI Gateway refused the team (HTTP {d}). Choose another team.", .{ name, slug, refused.http_status }),
+            .refused => if (refused.http_status == 0)
+                alloc.print(prefix ++ "this login cannot authorize the team. Choose another team.", .{ name, slug })
+            else
+                alloc.print(prefix ++ "AI Gateway refused the team (HTTP {d}). Choose another team.", .{ name, slug, refused.http_status }),
         },
         .usable, .unchecked, .busy, .needs_team_sign_in => alloc.print(prefix ++ "AI Gateway did not accept the team.", .{ name, slug }),
     };
@@ -326,19 +329,21 @@ fn teamSignInKeptText(
 }
 
 /// The teams the old login could use and the new one cannot, or null when
-/// there are none (`team_readiness.lostWithNewLogin`). The caller owns the
-/// returned text.
+/// there are none (`team_readiness.lostWithNewLoginTruncated`). When
+/// `skip_missing` is true (truncated new team list), teams absent from
+/// `new_teams` are not reported as lost. The caller owns the returned text.
 fn teamsLostText(
     alloc: std.mem.Allocator,
     old_teams: []const login_flow.Team,
     new_teams: []const login_flow.Team,
+    skip_missing: bool,
 ) std.mem.Allocator.Error!?[]u8 {
     var text: std.Io.Writer.Allocating = .init(alloc);
     defer text.deinit();
     var lost: usize = 0;
     for (old_teams) |old| {
         const now = teamWithId(new_teams, old.id);
-        if (!team_readiness.lostWithNewLogin(old.state, if (now) |team| team.state else null)) continue;
+        if (!team_readiness.lostWithNewLoginTruncated(old.state, if (now) |team| team.state else null, skip_missing)) continue;
         const mark = if (now) |team| team_readiness.rowMark(team.state) else "not in the team list";
         // The team's name and slug come from Vercel.
         text.writer.print("{s}{f} ({f}): {s}", .{ if (lost == 0) "" else "; ", text_utils.terminalSafe(old.name), text_utils.terminalSafe(old.slug), mark }) catch return error.OutOfMemory;
@@ -376,7 +381,7 @@ fn noUsableTeamText(alloc: std.mem.Allocator, teams: []const login_flow.Team) st
         const refused = team.state.refused;
         text.writer.print("\n{f}: {s}", .{ text_utils.terminalSafe(team.name), team_readiness.rowMark(team.state) }) catch return error.OutOfMemory;
         switch (refused.reason) {
-            .no_access, .refused => text.writer.print(" (HTTP {d})", .{refused.http_status}) catch return error.OutOfMemory,
+            .no_access, .refused => if (refused.http_status != 0) text.writer.print(" (HTTP {d})", .{refused.http_status}) catch return error.OutOfMemory,
             // The mark already names the status, or there is none to name.
             .login_not_accepted_here, .no_models => {},
         }
@@ -428,7 +433,7 @@ test "team notices draw escapes in a team's name and slug as text" {
     try texts.append(alloc, try teamChoiceText(alloc, target, true));
     try texts.append(alloc, try teamChoiceText(alloc, target, false));
     // A team the old login could use and the new one cannot find.
-    try texts.append(alloc, (try teamsLostText(alloc, &.{testTeam("team_l", slug, name, .usable)}, &.{})).?);
+    try texts.append(alloc, (try teamsLostText(alloc, &.{testTeam("team_l", slug, name, .usable)}, &.{}, false)).?);
     for (texts.items) |text| {
         try std.testing.expect(std.mem.find(u8, text, shown_name ++ " (" ++ shown_slug ++ ")") != null);
         try std.testing.expect(std.mem.findScalar(u8, text, 0x1b) == null);
@@ -472,10 +477,13 @@ test "a team sign-in names each team the old login could use and the new one can
         testTeam("team_me", "personal-team", "Personal Team", .usable),
         testTeam("team_p", "internal-playground", "Internal Playground", .usable),
     };
-    const lost = (try teamsLostText(alloc, &old, &new)).?;
+    const lost = (try teamsLostText(alloc, &old, &new, false)).?;
     defer alloc.free(lost);
     try std.testing.expectEqualStrings("With the new login, fx cannot use these teams as before: Vercel Labs (vercel-labs): needs SSO sign-in; Field Team (field-team): not in the team list.", lost);
-    try std.testing.expectEqual(@as(?[]u8, null), try teamsLostText(alloc, new[1..], new[1..]));
+    const lost_truncated = (try teamsLostText(alloc, &old, &new, true)).?;
+    defer alloc.free(lost_truncated);
+    try std.testing.expectEqualStrings("With the new login, fx cannot use this team as before: Vercel Labs (vercel-labs): needs SSO sign-in.", lost_truncated);
+    try std.testing.expectEqual(@as(?[]u8, null), try teamsLostText(alloc, new[1..], new[1..], false));
 }
 
 test "a loaded team list says when no team can serve and no sign-in can help" {
@@ -941,6 +949,10 @@ pub fn Runtime(comptime App: type) type {
                 provider_runtime.providerOf(app, agent)
             else
                 .gateway;
+            const active_provider: model_provider.ProviderId = if (comptime provider_runtime.supported(App))
+                provider_runtime.activeProviderOf(app, agent)
+            else
+                .gateway;
             const provider_inventory = if (comptime @hasDecl(@TypeOf(app.auth), "pickerView")) inventory: {
                 try app.auth.refreshSourceInventory(app.alloc);
                 break :inventory app.auth.pickerView().available_sources;
@@ -962,18 +974,17 @@ pub fn Runtime(comptime App: type) type {
             }
             // A sign-out of the selected provider changes the credential a waiting prompt would use.
             if (logout_provider.eql(selected_provider) and try refuseCredentialChange(app, agent, .sign_out)) return;
-            // A gateway sign-out must wait while another agent's gateway turn is active;
-            // signing out of Codex/Grok/Google while on `.gateway` stays allowed. Check
-            // before cancelling a parked `.awaiting_auth` prompt so a refused sign-out
-            // never discards it.
-            if (logout_provider == .gateway and otherAgentActiveOnGateway(app, agent)) {
+            // A sign-out must wait while another agent's turn on that provider is
+            // active. Check before cancelling a parked `.awaiting_auth` prompt so
+            // a refused sign-out never discards it.
+            if (otherAgentActiveOnProvider(app, agent, logout_provider)) {
                 try writeAuthNotice(app, .{ .topic = "auth", .tone = .warning, .body = sign_out_busy_message });
                 return;
             }
-            const hold_turn_start = logout_provider.eql(selected_provider);
+            const hold_turn_start = logout_provider.eql(selected_provider) or logout_provider.eql(active_provider);
             // A parked `.awaiting_auth` prompt holds the turn-start gate itself; release
             // it once the worker is otherwise idle so `/logout` can proceed.
-            if (hold_turn_start and promptAwaitsSignIn(agent) and !agent.stream.active and agent.worker.queuedPromptCount() == 0) {
+            if (logout_provider.eql(selected_provider) and promptAwaitsSignIn(agent) and !agent.stream.active and agent.worker.queuedPromptCount() == 0) {
                 cancelPromptRetryAfterAuth(app, agent);
             }
             if (hold_turn_start and (agent.stream.active or !agent.worker.tryHoldTurnStart())) {
@@ -982,8 +993,8 @@ pub fn Runtime(comptime App: type) type {
             }
             defer if (hold_turn_start) agent.worker.releaseTurnStartHold();
             // Re-check after acquiring the turn-start hold in case another agent
-            // started a gateway turn concurrently.
-            if (logout_provider == .gateway and otherAgentActiveOnGateway(app, agent)) {
+            // started a turn on the same provider concurrently.
+            if (otherAgentActiveOnProvider(app, agent, logout_provider)) {
                 try writeAuthNotice(app, .{ .topic = "auth", .tone = .warning, .body = sign_out_busy_message });
                 return;
             }
@@ -1793,25 +1804,28 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Handles `Esc` while the sign-in picker is showing: declines a
-        /// pending SSO account mismatch, or records a deferred cancel with a
-        /// status note when the sign-in is already saving. Returns `false` so
-        /// normal escape handling closes or steps back the picker otherwise.
+        /// pending SSO account mismatch, or atomically cancels and records a
+        /// deferred cancel with a status note when the sign-in is already
+        /// saving or pending settlement. Returns `false` so normal escape
+        /// handling closes or steps back the picker otherwise.
         pub fn handleSignInEscape(app: *App, agent: *AppAgent) !bool {
             if (!app.auth.signInEntryActive()) return false;
             if (pendingSsoAccountMismatch(app) != null) {
                 try declinePendingSsoAccountMismatch(app, agent);
                 return true;
             }
-            if (signInIsSaving(app)) {
-                recordCancelWhileSaving(app);
-                try status_note.showOn(app, .{
-                    .topic = "auth",
-                    .tone = .neutral,
-                    .body = cancel_while_saving_notice,
-                });
-                return true;
+            const outcome = cancelActiveSignIn(app);
+            switch (outcome) {
+                .saving, .pending_settlement => {
+                    try deferCancelWhileSettling(app, outcome);
+                    return true;
+                },
+                .cancelled => {
+                    markTeamSignInCancelRequested(app);
+                    return false;
+                },
+                .idle => return false,
             }
-            return false;
         }
 
         /// Opens the code entry of a sign-in that takes a code, so a paste
@@ -1819,6 +1833,20 @@ pub fn Runtime(comptime App: type) type {
         pub fn openCodeEntryForPaste(app: *App) void {
             if (!app.auth.signInEntryActive() or app.auth.signInCodeEntryActive()) return;
             if (app.auth.toggleSignInCodeEntry()) app.shell.render_requests.request(.footer);
+        }
+
+        fn cancelActiveSignIn(app: *App) login_flow.CancelOutcome {
+            const Auth = @TypeOf(app.auth);
+            if (comptime @hasDecl(Auth, "cancelSignInOutcome")) {
+                return app.auth.cancelSignInOutcome(app.alloc);
+            }
+            if (comptime @hasField(Auth, "sign_in_flow")) {
+                const Flow = @TypeOf(app.auth.sign_in_flow);
+                if (comptime @hasDecl(Flow, "cancelOutcome")) {
+                    return app.auth.sign_in_flow.cancelOutcome(app.alloc);
+                }
+            }
+            return if (signInIsSaving(app)) .saving else .idle;
         }
 
         fn signInIsSaving(app: *App) bool {
@@ -1835,7 +1863,7 @@ pub fn Runtime(comptime App: type) type {
             return false;
         }
 
-        fn recordCancelWhileSaving(app: *App) void {
+        fn markTeamSignInCancelRequested(app: *App) void {
             const Auth = @TypeOf(app.auth);
             if (comptime @hasField(Auth, "team_sign_in")) {
                 if (app.auth.team_sign_in) |*request| {
@@ -1844,20 +1872,31 @@ pub fn Runtime(comptime App: type) type {
                     }
                 }
             }
-            debug_trace.logf("auth", "sign-in cancel deferred reason=saving", .{});
+        }
+
+        fn deferCancelWhileSettling(app: *App, outcome: login_flow.CancelOutcome) !void {
+            markTeamSignInCancelRequested(app);
+            debug_trace.logf("auth", "sign-in cancel deferred reason={t}", .{outcome});
             sign_in_trace.record(.team_sso, false, "outcome=cancel_deferred_saving", .{});
             app.shell.render_requests.request(.footer);
+            try status_note.showOn(app, .{
+                .topic = "auth",
+                .tone = .neutral,
+                .body = cancel_while_saving_notice,
+            });
         }
 
         fn cancelAndPopPickerStage(app: *App, agent: *AppAgent) !void {
-            if (app.auth.signInEntryActive() and signInIsSaving(app)) {
-                recordCancelWhileSaving(app);
-                try status_note.showOn(app, .{
-                    .topic = "auth",
-                    .tone = .neutral,
-                    .body = cancel_while_saving_notice,
-                });
-                return;
+            if (app.auth.signInEntryActive()) {
+                const outcome = cancelActiveSignIn(app);
+                switch (outcome) {
+                    .saving, .pending_settlement => {
+                        try deferCancelWhileSettling(app, outcome);
+                        return;
+                    },
+                    .cancelled => markTeamSignInCancelRequested(app),
+                    .idle => {},
+                }
             }
             const Auth = @TypeOf(app.auth);
             const from_provider_picker = if (comptime @hasDecl(Auth, "pickerView") and @hasDecl(Auth, "signInFromProviderPicker"))
@@ -3836,12 +3875,15 @@ pub fn Runtime(comptime App: type) type {
                 });
             }
             try app.auth.refreshSourceInventory(app.alloc);
-            if (try teamsLostText(app.alloc, request.old_teams.items, new_teams)) |lost| {
+            const teams_truncated = selection.truncation != .none;
+            const truncation_warning = selectionTruncationWarning(selection);
+            if (try teamsLostText(app.alloc, request.old_teams.items, new_teams, teams_truncated)) |lost| {
                 defer app.alloc.free(lost);
                 try writeAuthNotice(app, .{ .topic = "auth", .tone = .warning, .body = lost });
             }
             // A saved login means `afterTeamSignIn` found the team.
             app.auth.adoptTeamSelection(app.alloc, selection);
+            try writeTruncatedTeamsWarning(app, truncation_warning);
             sign_in_trace.record(.team_sso, false, "outcome=selected", .{});
             _ = try applyTeamChoice(app, agent, target_index.?);
         }
@@ -3869,7 +3911,7 @@ pub fn Runtime(comptime App: type) type {
                 return false;
             };
             defer candidate.deinit(app.alloc);
-            if (comptime @hasDecl(@TypeOf(app.auth), "beginProviderPreparation") and @hasDecl(App, "providerCatalog") and !host_target.is_wasm) {
+            if (comptime @hasDecl(@TypeOf(app.auth), "beginProviderPreparation") and @hasDecl(App, "providerCatalog") and !host_target.is_wasm and !@import("builtin").single_threaded) {
                 const catalog_provider = app.providerCatalog(.gateway) orelse return false;
                 var settings = config_runtime.loadMergedSettings(app.alloc, app.workspace_root) catch |err| {
                     debug_trace.logf("auth", "team preparation settings failed err={s}", .{@errorName(err)});
@@ -3892,6 +3934,35 @@ pub fn Runtime(comptime App: type) type {
                 });
                 return false;
             } else {
+                if (comptime @hasDecl(@TypeOf(selection.*), "refreshIfNeededWith") and
+                    @hasField(@TypeOf(selection.*), "session") and
+                    @hasField(@TypeOf(app.auth), "oauth_transport"))
+                {
+                    if (selection.session) |session| {
+                        if (std.mem.eql(u8, session.access_token, candidate.token)) {
+                            const refreshed = selection.refreshIfNeededWith(
+                                app.alloc,
+                                app.auth.oauth_transport,
+                                authRouteBinding(app),
+                            ) catch |err| switch (err) {
+                                error.OutOfMemory => return error.OutOfMemory,
+                                else => blk: {
+                                    debug_trace.logf("auth", "team validation refresh failed err={s}", .{@errorName(err)});
+                                    break :blk false;
+                                },
+                            };
+                            if (refreshed) {
+                                if (selection.validationCredential(app.alloc, index)) |updated| {
+                                    candidate.deinit(app.alloc);
+                                    candidate = updated;
+                                } else |err| {
+                                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                                    debug_trace.logf("auth", "team validation credential reload failed err={s}", .{@errorName(err)});
+                                }
+                            }
+                        }
+                    }
+                }
                 var validation = try validateTeamCredential(app, candidate);
                 defer validation.deinit(app.alloc);
                 return finishTeamChoice(app, agent, index, validation, null, false, false);
@@ -3912,6 +3983,9 @@ pub fn Runtime(comptime App: type) type {
             {
                 debug_trace.logf("auth", "team preparation discarded reason=selection_changed", .{});
                 return false;
+            }
+            if (comptime @TypeOf(selection.*) == login_flow.TeamSelection) {
+                _ = task.takeRefreshedTeamSession(app.alloc, selection);
             }
             // While the gateway endpoint is set, the login went to no Gateway
             // address, so the team is kept unchecked for when the setting is
@@ -3998,8 +4072,10 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.logf("auth", "team change failed err={s}", .{@errorName(err)});
                 app.auth.closePicker(app.alloc);
                 cancelPromptRetryAfterAuth(app, agent);
-                const raw_body = switch (err) {
+                const any_err: anyerror = err;
+                const raw_body = switch (any_err) {
                     error.SessionChanged, error.NoSession => "The fx login session changed before the team could be saved.",
+                    error.TeamNeedsSignIn => "That Vercel team requires its own sign-in; run /login to sign in to it. The current team is unchanged.",
                     else => "Could not change the Vercel team. The current team is unchanged.",
                 };
                 try writeSwitchFailure(app, agent, .{
@@ -4149,7 +4225,17 @@ pub fn Runtime(comptime App: type) type {
                 return .{ .accepted = .{} };
             }
             const access = credentials.catalogAccessAt(candidate, io_mod.milliTimestamp());
-            if (access.authorizationCredential() == null) return .{ .accepted = .{ .unanswered_status = 0 } };
+            switch (access) {
+                .authenticated => {},
+                .host_managed => return .{ .accepted = .{ .unanswered_status = 0 } },
+                .public_only => |reason| switch (reason) {
+                    .fx_login_refresh_required, .credential_refresh_required => return .{ .accepted = .{ .unanswered_status = 0 } },
+                    else => {
+                        debug_trace.logf("auth", "team catalog validation rejected reason={t}", .{reason});
+                        return .{ .rejected = .{ .refused = .{ .reason = .refused, .http_status = 0 } } };
+                    },
+                },
+            }
             const provider = app.providerCatalog(.gateway) orelse return .{ .accepted = .{ .unanswered_status = 0 } };
             var cancelled = std.atomic.Value(bool).init(false);
             const fetched = provider.fetch(app.alloc, .{
@@ -5062,6 +5148,12 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasField(App, "credits_lookup")) {
                 app.credits_lookup.cancel();
             }
+            if (comptime @hasField(App, "token_pass_check")) {
+                const TokenPass = @FieldType(App, "token_pass_check");
+                if (comptime @hasField(TokenPass, "lookup")) {
+                    app.token_pass_check.lookup.cancel();
+                }
+            }
             if (comptime @hasField(App, "usage_dashboard")) {
                 app.usage_dashboard.forget();
             }
@@ -5082,24 +5174,29 @@ pub fn Runtime(comptime App: type) type {
             const AgentType = @TypeOf(agent.*);
             if (comptime !@hasField(AgentType, "session")) return;
             const Session = @FieldType(AgentType, "session");
-            if (comptime @hasField(Session, "cache_warmer")) {
-                if (comptime !host_target.is_wasm) {
-                    if (agent.session.cache_warmer) |warmer| warmer.disarm("auth_changed");
-                }
+            if (comptime @hasDecl(Session, "disarmCacheWarming")) {
+                agent.session.disarmCacheWarming("auth_changed");
             }
         }
 
-        fn otherAgentActiveOnGateway(app: *App, current: *const AppAgent) bool {
+        fn otherAgentActiveOnProvider(app: *App, current: *const AppAgent, target: model_provider.ProviderId) bool {
             if (comptime !@hasField(App, "child_agents") or !@hasField(App, "main_agent")) return false;
             if (comptime !@hasField(AppAgent, "stream") and !@hasField(AppAgent, "worker")) return false;
-            if (&app.main_agent != current and agentActiveOnGateway(app, &app.main_agent)) return true;
+            if (&app.main_agent != current and agentActiveOnProvider(app, &app.main_agent, target)) return true;
             for (app.child_agents.items) |child| {
-                if (&child.agent != current and agentActiveOnGateway(app, &child.agent)) return true;
+                if (&child.agent != current and agentActiveOnProvider(app, &child.agent, target)) return true;
             }
             return false;
         }
 
-        fn agentActiveOnGateway(app: *App, candidate: *AppAgent) bool {
+        fn requestPollsForSignIn(agent: *const AppAgent) bool {
+            if (comptime !@hasField(AppAgent, "worker")) return false;
+            const Worker = @FieldType(AppAgent, "worker");
+            if (comptime !@hasDecl(Worker, "recoverySignInPolling")) return false;
+            return agent.worker.recoverySignInPolling();
+        }
+
+        fn agentActiveOnProvider(app: *App, candidate: *AppAgent, target: model_provider.ProviderId) bool {
             const stream_active = if (comptime @hasField(AppAgent, "stream")) candidate.stream.active else false;
             const worker_busy = if (comptime @hasField(AppAgent, "worker")) blk: {
                 const Worker = @FieldType(AppAgent, "worker");
@@ -5108,11 +5205,11 @@ pub fn Runtime(comptime App: type) type {
                 break :blk processing or queued;
             } else false;
             if (!stream_active and !worker_busy) return false;
-            // A hidden turn parked waiting for a sign-in is not actively
-            // sending a Gateway request and must not block `/logout`.
-            if (requestWaitsForSignIn(app, candidate)) return false;
+            // A hidden turn parked waiting for a sign-in is not actively sending
+            // a request unless a sign-in poll resend is currently in flight.
+            if (requestWaitsForSignIn(app, candidate) and !requestPollsForSignIn(candidate)) return false;
             if (comptime !provider_runtime.supported(App)) return true;
-            return provider_runtime.providerOf(app, candidate).eql(.gateway);
+            return provider_runtime.activeProviderOf(app, candidate).eql(target);
         }
 
         fn startupVaultEpochChanged(app: *App) bool {
@@ -10296,6 +10393,10 @@ test "credential invalidation fans out to cache warmers, credits lookup, usage d
     };
     const FakeSession = struct {
         cache_warmer: ?*FakeWarmer = null,
+
+        pub fn disarmCacheWarming(self: *@This(), why: []const u8) void {
+            if (self.cache_warmer) |warmer| warmer.disarm(why);
+        }
     };
     const FakeAgent = struct {
         session: FakeSession = .{},
@@ -10346,6 +10447,15 @@ test "credential invalidation fans out to cache warmers, credits lookup, usage d
                 self.cancels += 1;
             }
         } = .{},
+        token_pass_check: struct {
+            lookup: struct {
+                cancels: usize = 0,
+
+                pub fn cancel(self: *@This()) void {
+                    self.cancels += 1;
+                }
+            } = .{},
+        } = .{},
         usage_dashboard: struct {
             forgets: usize = 0,
 
@@ -10385,6 +10495,7 @@ test "credential invalidation fans out to cache warmers, credits lookup, usage d
     try std.testing.expectEqualStrings("auth_changed", main_warmer.last_why);
     try std.testing.expectEqual(@as(usize, 1), child_warmer.disarms);
     try std.testing.expectEqual(@as(usize, 1), app.credits_lookup.cancels);
+    try std.testing.expectEqual(@as(usize, 1), app.token_pass_check.lookup.cancels);
     try std.testing.expectEqual(@as(usize, 1), app.usage_dashboard.forgets);
     try std.testing.expectEqual(@as(usize, 1), app.model_cache.reset_count);
     try std.testing.expectEqual(@as(usize, 1), app.warmups);
@@ -10396,6 +10507,7 @@ test "credential invalidation fans out to cache warmers, credits lookup, usage d
     try std.testing.expectEqual(@as(usize, 2), main_warmer.disarms);
     try std.testing.expectEqual(@as(usize, 2), child_warmer.disarms);
     try std.testing.expectEqual(@as(usize, 2), app.credits_lookup.cancels);
+    try std.testing.expectEqual(@as(usize, 2), app.token_pass_check.lookup.cancels);
     try std.testing.expectEqual(@as(usize, 2), app.usage_dashboard.forgets);
     try std.testing.expectEqual(@as(usize, 2), app.model_cache.reset_count);
     try std.testing.expectEqual(@as(usize, 1), app.warmups);
@@ -10803,41 +10915,111 @@ test "waitingPromptCredentialHolds detects admitted_source_name, account, and te
     try std.testing.expect(!R.waitingPromptCredentialHolds(&app, &app.main_agent, .on_screen));
 }
 
-test "agentActiveOnGateway checks worker processing and queued prompts while ignoring sign-in waits" {
+test "agentActiveOnProvider checks processing, queued, polling sign-in waits, and active provider" {
+    const FakeSelection = struct { provider: model_provider.ProviderId };
+    const FakeChildRun = struct { admission: struct { provider: model_provider.ProviderId } };
     const BusyAgent = struct {
         stream: struct { active: bool = false } = .{},
         worker: struct {
             processing: bool = false,
             queued: usize = 0,
+            polling: bool = false,
+            selection: ?FakeSelection = null,
             pub fn isProcessing(self: *const @This()) bool {
                 return self.processing;
             }
             pub fn queuedPromptCount(self: *const @This()) usize {
                 return self.queued;
             }
+            pub fn recoverySignInPolling(self: *const @This()) bool {
+                return self.polling;
+            }
+            pub fn activeTurnSelection(self: *@This()) ?FakeSelection {
+                return self.selection;
+            }
         } = .{},
+        child_run: ?FakeChildRun = null,
         waits_for_sign_in: bool = false,
+    };
+    const BusyChild = struct {
+        agent: BusyAgent = .{},
     };
     const BusyApp = struct {
         main_agent: BusyAgent = .{},
+        child_agents: std.ArrayList(*BusyChild) = .empty,
+        selected_provider: model_provider.ProviderId = .gateway,
+        selected_model: std.ArrayList(u8) = .empty,
         pub fn agentWaitsForSignIn(_: *@This(), candidate: *BusyAgent) bool {
             return candidate.waits_for_sign_in;
         }
     };
     const R = Runtime(BusyApp);
     var app: BusyApp = .{};
-    try std.testing.expect(!R.agentActiveOnGateway(&app, &app.main_agent));
+    defer app.child_agents.deinit(std.testing.allocator);
+    try std.testing.expect(!R.agentActiveOnProvider(&app, &app.main_agent, .gateway));
 
     app.main_agent.worker.processing = true;
-    try std.testing.expect(R.agentActiveOnGateway(&app, &app.main_agent));
+    try std.testing.expect(R.agentActiveOnProvider(&app, &app.main_agent, .gateway));
 
     app.main_agent.waits_for_sign_in = true;
-    try std.testing.expect(!R.agentActiveOnGateway(&app, &app.main_agent));
+    try std.testing.expect(!R.agentActiveOnProvider(&app, &app.main_agent, .gateway));
 
+    app.main_agent.worker.polling = true;
+    try std.testing.expect(R.agentActiveOnProvider(&app, &app.main_agent, .gateway));
+
+    app.main_agent.worker.polling = false;
     app.main_agent.waits_for_sign_in = false;
     app.main_agent.worker.processing = false;
     app.main_agent.worker.queued = 1;
-    try std.testing.expect(R.agentActiveOnGateway(&app, &app.main_agent));
+    try std.testing.expect(R.agentActiveOnProvider(&app, &app.main_agent, .gateway));
+
+    var child: BusyChild = .{
+        .agent = .{
+            .stream = .{ .active = true },
+            .child_run = .{ .admission = .{ .provider = .codex } },
+        },
+    };
+    try app.child_agents.append(std.testing.allocator, &child);
+    try std.testing.expect(R.otherAgentActiveOnProvider(&app, &app.main_agent, .codex));
+    try std.testing.expect(!R.otherAgentActiveOnProvider(&app, &app.main_agent, .gateway));
+
+    child.agent.worker.selection = .{ .provider = .grok };
+    try std.testing.expect(R.otherAgentActiveOnProvider(&app, &app.main_agent, .grok));
+    try std.testing.expect(!R.otherAgentActiveOnProvider(&app, &app.main_agent, .codex));
+}
+
+test "validateTeamCredential rejects non-refresh public_only access and defers refresh-required access" {
+    const alloc = std.testing.allocator;
+    var app: TestApp = .{};
+    defer app.deinit();
+    const R = Runtime(TestApp);
+    var token = "tok".*;
+    var team_id = "team_example".*;
+
+    var missing_team = try R.validateTeamCredential(&app, .{ .token = &token, .source = .fx_login });
+    defer missing_team.deinit(alloc);
+    try std.testing.expect(missing_team == .rejected);
+    try std.testing.expectEqual(@as(usize, 0), app.team_catalog_fetches);
+
+    const refusal_text = try teamRefusalText(alloc, testTeam("team_example", "example", "Example", missing_team.rejected));
+    defer alloc.free(refusal_text);
+    try std.testing.expect(std.mem.find(u8, refusal_text, "HTTP 0") == null);
+
+    var configured = try R.validateTeamCredential(&app, .{ .token = &token, .source = .configured });
+    defer configured.deinit(alloc);
+    try std.testing.expect(configured == .rejected);
+    try std.testing.expectEqual(@as(usize, 0), app.team_catalog_fetches);
+
+    var refresh_due = try R.validateTeamCredential(&app, .{
+        .token = &token,
+        .source = .fx_login,
+        .team_id = &team_id,
+        .refresh_after_ms = 1,
+    });
+    defer refresh_due.deinit(alloc);
+    try std.testing.expect(refresh_due == .accepted);
+    try std.testing.expectEqual(@as(?u16, 0), refresh_due.accepted.unanswered_status);
+    try std.testing.expectEqual(@as(usize, 0), app.team_catalog_fetches);
 }
 
 test "handleSignInEscape defers cancel during saving and declines pending SSO mismatch" {
@@ -10923,5 +11105,39 @@ test "handleSignInEscape defers cancel during saving and declines pending SSO mi
         try std.testing.expectEqual(@as(usize, 1), app.auth.pop_count);
         try std.testing.expect(!app.main_agent.retry_after_auth);
         try std.testing.expect(std.mem.find(u8, app.notices.items, "Declined sign-in from the different Vercel account.") != null);
+    }
+
+    // 3. Esc during `.pending_settlement` via cancelSignInOutcome defers cancel and keeps picker open.
+    {
+        const PendingApp = struct {
+            alloc: std.mem.Allocator = std.testing.allocator,
+            main_agent: EscapeAgent = .{},
+            shell: struct { render_requests: TestRenderRequests = .{} } = .{},
+            status_notes: std.ArrayList(u8) = .empty,
+            auth: struct {
+                sign_in_active: bool = true,
+                team_sign_in: ?struct { cancel_requested: bool = false } = .{ .cancel_requested = false },
+                pub fn signInEntryActive(self: *const @This()) bool {
+                    return self.sign_in_active;
+                }
+                pub fn cancelSignInOutcome(_: *@This(), _: std.mem.Allocator) login_flow.CancelOutcome {
+                    return .pending_settlement;
+                }
+                pub fn popPickerStage(_: *@This(), _: std.mem.Allocator) bool {
+                    return false;
+                }
+            } = .{},
+            pub fn showStatusNote(self: *@This(), notice: types.SemanticNotice) !void {
+                try self.status_notes.appendSlice(self.alloc, notice.body);
+            }
+            pub fn writeDomainNotice(_: *@This(), _: types.SemanticNotice, _: bool) !void {}
+            pub fn flushBeforeBlockingExternalWork(_: *@This()) !void {}
+        };
+        var app: PendingApp = .{};
+        defer app.status_notes.deinit(alloc);
+        try std.testing.expect(try Runtime(PendingApp).handleSignInEscape(&app, &app.main_agent));
+        try std.testing.expect(app.auth.sign_in_active);
+        try std.testing.expect(app.auth.team_sign_in.?.cancel_requested);
+        try std.testing.expect(std.mem.find(u8, app.status_notes.items, "Sign-in is already saving") != null);
     }
 }

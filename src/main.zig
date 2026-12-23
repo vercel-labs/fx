@@ -1108,10 +1108,12 @@ const App = struct {
             launch.modifiers.saved_directories_suppressed,
         );
         if (comptime !host_target.is_wasm) {
-            app.provider_selection.ensureGatewayHttpPool();
-            if (app.provider_selection.selection().provider == .gateway) {
-                if (app.provider_selection.gateway_http_pool) |pool| {
-                    if (gateway_client.resolveChatUrlForWarmup(builtin_gateway.agentChatUrl())) |url| pool.warmAsync(url);
+            if (!app.provider_selection.model_requests_blocked) {
+                app.provider_selection.ensureGatewayHttpPool();
+                if (app.provider_selection.selection().provider == .gateway) {
+                    if (app.provider_selection.gateway_http_pool) |pool| {
+                        if (gateway_client.resolveChatUrlForWarmup(builtin_gateway.agentChatUrl())) |url| pool.warmAsync(url);
+                    }
                 }
             }
         }
@@ -2938,7 +2940,7 @@ const App = struct {
         // task gives it. An instance's turn uses its own model and provider:
         // the app's selection for the first, a launched one's own session
         // choice.
-        const child_run = agent.child_run;
+        const child_run = if (agent.child_run) |*current| current else null;
         const titled_like_main = if (child_run) |current| current.credential == null else true;
         if (recovery_checkpoint == null and titled_like_main) {
             SessionAppRuntime.maybeStartSessionTitleGeneration(self, agent, prompt);

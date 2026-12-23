@@ -2673,7 +2673,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         defer alloc.free(notice);
         try options.deps.write_stderr(options.deps.stderr_ctx, notice);
     }
-    if (startup.model_requests_blocked and options.provider_override == null and config_runtime.providerEnvOverride() == null) {
+    if (startup.model_requests_blocked) {
         return error.InvalidProfileConfiguration;
     }
 

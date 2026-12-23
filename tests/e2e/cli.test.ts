@@ -6081,8 +6081,8 @@ describe("cli: status", () => {
           { settings: { effort: null, permission_mode: "bogus" }, key: "effort", value: "auto", origin: "global" },
           { settings: { first_call_tool_choice: " Auto ", permission_mode: "bogus" }, key: "first_call_tool_choice", value: "auto", origin: "global" },
           { settings: { update_channel: "STABLE", permission_mode: "bogus" }, key: "update_channel", value: "stable", origin: "global" },
-          // ...while the invalid key itself is not attributed to the file.
-          { settings: { effort: null, permission_mode: "bogus" }, key: "permission_mode", value: "auto", origin: "default" },
+          // ...while the invalid key itself clamps to ask and is not attributed to the file.
+          { settings: { effort: null, permission_mode: "bogus" }, key: "permission_mode", value: "ask", origin: "default" },
           // Provider and workspace entries also merge alongside an invalid sibling.
           { settings: { provider: "GATEWAY", permission_mode: "bogus" }, key: "provider", value: "gateway", origin: "global" },
           { settings: { provider: "gateway", permission_mode: "bogus" }, key: "provider", value: "gateway", origin: "global" },
@@ -6091,7 +6091,7 @@ describe("cli: status", () => {
           // Inside a workspace entry, valid fields still merge while an invalid sibling stays at its default.
           { settings: { workspaces: { [cwd]: { provider: "GATEWAY", permission_mode: "bogus" } } }, key: "provider", value: "gateway", origin: "workspace" },
           { settings: { max_agent_steps: 7, workspaces: { [cwd]: { max_agent_steps: 9, permission_mode: "bogus" } } }, key: "max_agent_steps", value: 9, origin: "workspace" },
-          { settings: { max_agent_steps: 7, workspaces: { [cwd]: { max_agent_steps: 9, permission_mode: "bogus" } } }, key: "permission_mode", value: "auto", origin: "default" },
+          { settings: { max_agent_steps: 7, workspaces: { [cwd]: { max_agent_steps: 9, permission_mode: "bogus" } } }, key: "permission_mode", value: "ask", origin: "default" },
           // A refused non-object workspace entry still leaves the top level in place.
           { settings: { max_agent_steps: 7, workspaces: { [cwd]: "bogus" } }, key: "max_agent_steps", value: 7, origin: "global" },
           // A workspace entry never sets update_channel.

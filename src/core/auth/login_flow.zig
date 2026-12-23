@@ -19,6 +19,7 @@ const oauth = @import("oauth.zig");
 const oauth_session = @import("oauth_session.zig");
 const oauth_transport = @import("oauth_transport.zig");
 const pending_revocation = @import("pending_revocation.zig");
+const poll_once = @import("../shared/poll_once.zig");
 const secret = @import("secret.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
@@ -95,6 +96,7 @@ const LoginError = error{
     NoRefreshToken,
     NoTeams,
     InvalidTeamSelection,
+    TeamNeedsSignIn,
     FxLoginAccountChanged,
     AccountMismatchDeclined,
 };
@@ -188,8 +190,17 @@ const SelectedTeam = struct {
     }
 };
 
+fn selectionMatchesTeam(session: oauth_session.Session, selected: Team) bool {
+    if (session.team_id) |id| return std.mem.eql(u8, id, selected.id);
+    if (session.team_slug) |slug| return std.mem.eql(u8, slug, selected.slug);
+    return false;
+}
+
 pub const TeamSelection = struct {
     session: ?oauth_session.Session = null,
+    /// Wall-clock timestamp (ms) when `session` was issued or last refreshed by
+    /// this selection, used to compute `validationCredential().refresh_after_ms`.
+    refreshed_at_ms: ?i64 = null,
     teams: std.ArrayList(Team) = .empty,
     /// True when pagination stopped before the end (`truncation != .none`).
     truncated: bool = false,
@@ -227,9 +238,21 @@ pub const TeamSelection = struct {
         if (selected_index >= self.teams.items.len) return LoginError.InvalidTeamSelection;
         const selected = self.teams.items[selected_index];
 
-        const token = try alloc.dupe(u8, session.access_token);
+        const is_no_team = session.team_id == null and session.team_slug == null;
+        var stored_target: ?oauth_session.Session = if (!is_no_team and !selectionMatchesTeam(session, selected))
+            oauth_session.loadStoredTeam(alloc, session.account_id, selected.id, selected.slug) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => null,
+            }
+        else
+            null;
+        defer if (stored_target) |*stored| stored.deinit(alloc);
+        const effective = stored_target orelse session;
+        const refreshed_at_ms: ?i64 = if (stored_target != null) null else self.refreshed_at_ms;
+
+        const token = try alloc.dupe(u8, effective.access_token);
         errdefer secret.zeroAndFree(alloc, token);
-        const account_id = if (session.account_id) |value| try alloc.dupe(u8, value) else null;
+        const account_id = if (effective.account_id) |value| try alloc.dupe(u8, value) else null;
         errdefer if (account_id) |value| alloc.free(value);
         const team_id = try alloc.dupe(u8, selected.id);
         errdefer alloc.free(team_id);
@@ -241,8 +264,37 @@ pub const TeamSelection = struct {
             .account_id = account_id,
             .team_id = team_id,
             .team_slug = team_slug,
-            .refresh_after_ms = oauth_session.refresh_deadline_ms(session.expires_at_ms),
+            .refresh_after_ms = credentials.credentialRefreshAfterMs(effective.expires_at_ms, refreshed_at_ms),
         };
+    }
+
+    /// Refreshes `self.session` through the session mutation lock when its
+    /// refresh deadline has passed (accounting for `self.refreshed_at_ms`).
+    /// Returns true when `self.session` was refreshed and replaced in place,
+    /// updating `self.refreshed_at_ms`. Returns `LoginError.SessionChanged` if
+    /// the stored login moved or rotated outside this selection.
+    pub fn refreshIfNeededWith(
+        self: *TeamSelection,
+        alloc: Allocator,
+        transport: oauth_transport.Provider,
+        binding: ?*oauth_session.RouteBinding,
+    ) !bool {
+        const session = self.session orelse return LoginError.NoSession;
+        const now_ms = io_mod.milliTimestamp();
+        if (credentials.credentialRefreshAfterMs(session.expires_at_ms, self.refreshed_at_ms) > now_ms) return false;
+
+        var mutation = (try oauth_session.beginSessionMutationWith(alloc, session, binding)) orelse return LoginError.SessionChanged;
+        defer mutation.deinit();
+        var current = (try mutation.load(alloc)) orelse return LoginError.SessionChanged;
+        errdefer current.deinit(alloc);
+        if (!sameCredentialState(session, current)) return LoginError.SessionChanged;
+
+        try credentials.refreshFxSession(alloc, transport, &mutation, &current);
+        const refreshed_at_ms = io_mod.milliTimestamp();
+        if (self.session) |*old| old.deinit(alloc);
+        self.session = current;
+        self.refreshed_at_ms = refreshed_at_ms;
+        return true;
     }
 
     pub fn select(self: *const TeamSelection, alloc: Allocator, selected_index: usize) !SelectedTeam {
@@ -259,27 +311,68 @@ pub const TeamSelection = struct {
         if (selected_index >= self.teams.items.len) return LoginError.InvalidTeamSelection;
         const selected = self.teams.items[selected_index];
 
-        // The pick changes the login this list came from, by its own key.
-        var mutation = (try oauth_session.beginSessionMutationWith(alloc, session, binding)) orelse return LoginError.SessionChanged;
-        defer mutation.deinit();
-        var current = (try mutation.load(alloc)) orelse return LoginError.SessionChanged;
-        defer current.deinit(alloc);
-        if (!sameCredentialState(session, current)) return LoginError.SessionChanged;
-
         const selected_team_id = try alloc.dupe(u8, selected.id);
-        const selected_team_slug = alloc.dupe(u8, selected.slug) catch |err| {
-            alloc.free(selected_team_id);
-            return err;
-        };
-        if (current.team_id) |value| alloc.free(value);
-        if (current.team_slug) |value| alloc.free(value);
-        current.team_id = selected_team_id;
-        current.team_slug = selected_team_slug;
+        errdefer alloc.free(selected_team_id);
+        const selected_team_slug = try alloc.dupe(u8, selected.slug);
+        errdefer alloc.free(selected_team_slug);
 
-        try mutation.save(alloc, current);
-        auth_runtime.resetRequestPathCredentialVerification();
-        current.team_id = null;
-        current.team_slug = null;
+        const is_no_team = session.team_id == null and session.team_slug == null;
+        const same_team = selectionMatchesTeam(session, selected);
+        var switch_to_stored = false;
+        var is_isolated_grant = false;
+        {
+            // The pick changes the login this list came from, by its own key.
+            var mutation = (try oauth_session.beginSessionMutationWith(alloc, session, binding)) orelse return LoginError.SessionChanged;
+            defer mutation.deinit();
+            var current = (try mutation.load(alloc)) orelse return LoginError.SessionChanged;
+            defer current.deinit(alloc);
+            if (!sameCredentialState(session, current)) return LoginError.SessionChanged;
+
+            is_isolated_grant = if (comptime @typeInfo(oauth_session.Mutation) == .@"union") switch (mutation) {
+                .key => |*km| login_store.isGrantId(km.credential.slice()) and !login_store.namesNoTeam(km.key.slice()),
+                .old_record => false,
+            } else false;
+
+            if (!same_team and is_isolated_grant) {
+                switch_to_stored = true;
+            } else if (!same_team and !is_no_team) {
+                if (try oauth_session.loadStoredTeam(alloc, session.account_id, selected.id, selected.slug)) |stored_val| {
+                    var stored = stored_val;
+                    stored.deinit(alloc);
+                    switch_to_stored = true;
+                }
+            }
+
+            if (!switch_to_stored) {
+                if (current.team_id) |value| alloc.free(value);
+                if (current.team_slug) |value| alloc.free(value);
+                current.team_id = selected_team_id;
+                current.team_slug = selected_team_slug;
+                defer {
+                    current.team_id = null;
+                    current.team_slug = null;
+                }
+                try mutation.save(alloc, current);
+                auth_runtime.resetRequestPathCredentialVerification();
+            }
+        }
+
+        if (switch_to_stored) {
+            const switched = try oauth_session.switchToStoredTeamWith(
+                alloc,
+                session.account_id,
+                selected.id,
+                selected.slug,
+                binding,
+            );
+            if (!switched) {
+                if (is_isolated_grant) {
+                    return if (comptime host_target.is_wasm) error.TeamSignInUnavailable else LoginError.TeamNeedsSignIn;
+                }
+                return LoginError.SessionChanged;
+            }
+            auth_runtime.resetRequestPathCredentialVerification();
+        }
         return .{
             .id = selected_team_id,
             .slug = selected_team_slug,
@@ -727,6 +820,16 @@ pub const SignInTransition = union(enum) {
     cancelled,
 };
 
+/// Atomic result of `SignInRuntime.cancelOutcome`, distinguishing an active
+/// cancellation from a save already past its gate or an unpolled terminal
+/// `.succeeded`/`.failed` transition waiting for `pollTransition`.
+pub const CancelOutcome = enum {
+    cancelled,
+    saving,
+    pending_settlement,
+    idle,
+};
+
 pub const PreparedLogin = struct {
     metadata: oauth.Metadata,
     device: oauth.DeviceAuthorization,
@@ -1132,9 +1235,13 @@ pub const SignInRuntime = struct {
     /// True once when the last non-SSO save replaced a credential shared with
     /// other teams on the same account. Guarded by `mutex`.
     replaced_shared_credential: bool = false,
-    /// Uncommitted cross-account SSO sign-in awaiting confirmation. Guarded by
-    /// `mutex`.
+    /// Uncommitted cross-account SSO sign-in awaiting confirmation. Promoted
+    /// from `staged_account_mismatch` by `pollTransition` once the attempt's
+    /// worker has set `done`. Guarded by `mutex`.
     pending_account_mismatch: ?PendingAccountMismatch = null,
+    /// Cross-account SSO sign-in published by the worker before `pollTransition`
+    /// observes `attempt.done`. Guarded by `mutex`.
+    staged_account_mismatch: ?PendingAccountMismatch = null,
 
     /// Starts an fx login sign-in. On native hosts the issuer discovery and
     /// device-code request run on the sign-in worker, so the input loop never
@@ -1285,6 +1392,22 @@ pub const SignInRuntime = struct {
         return pending.selection.take();
     }
 
+    /// Takes the pending cross-account SSO sign-in awaiting confirmation and
+    /// moves its owned token slices into a `DiscardedSignIn` without
+    /// allocating, so callers can revoke them off the input loop without losing
+    /// tokens on out-of-memory. Frees the remaining metadata and team list with
+    /// `alloc`.
+    pub fn takePendingAccountMismatch(self: *Self, alloc: Allocator) ?DiscardedSignIn {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        const pending = self.pending_account_mismatch orelse {
+            self.mutex.unlock(io_mod.getIo());
+            return null;
+        };
+        self.pending_account_mismatch = null;
+        self.mutex.unlock(io_mod.getIo());
+        return takePendingMismatchTokens(alloc, pending);
+    }
+
     /// Declines the pending cross-account SSO sign-in held by `self`, revoking
     /// (or queueing via `pending_revocation`) its uncommitted tokens and
     /// freeing it.
@@ -1386,6 +1509,8 @@ pub const SignInRuntime = struct {
         }
         const stale_mismatch = self.pending_account_mismatch;
         self.pending_account_mismatch = null;
+        const stale_staged = self.staged_account_mismatch;
+        self.staged_account_mismatch = null;
         self.dropDiscarded(alloc);
         self.state = .polling;
         self.failure = null;
@@ -1395,6 +1520,7 @@ pub const SignInRuntime = struct {
         self.replaced_shared_credential = false;
         self.mutex.unlock(io_mod.getIo());
         if (stale_mismatch) |pending| discardPendingMismatch(alloc, pending);
+        if (stale_staged) |staged| discardPendingMismatch(alloc, staged);
 
         if (cooperative) return true;
         attempt.future = io_mod.getIo().concurrent(run, .{ self, attempt }) catch |err| {
@@ -1421,19 +1547,38 @@ pub const SignInRuntime = struct {
     /// (`tests/tla/gemini_auth/GoogleSignInCancel.tla` ToldMatchesSaved). A
     /// caller off the input loop that must report that end calls `awaitSave`.
     pub fn cancel(self: *Self, alloc: Allocator) bool {
+        return self.cancelOutcome(alloc) == .cancelled;
+    }
+
+    /// Atomically cancels a running sign-in or pending/staged account mismatch
+    /// under `self.mutex`. Returns `.saving` when the save already passed its
+    /// gate and `.pending_settlement` when a non-mismatch `.succeeded` or
+    /// `.failed` outcome is waiting for `pollTransition`, leaving the current
+    /// attempt intact for `awaitSave` and `pollTransition`.
+    pub fn cancelOutcome(self: *Self, alloc: Allocator) CancelOutcome {
         self.mutex.lockUncancelable(io_mod.getIo());
         if (self.state == .saving) {
             self.mutex.unlock(io_mod.getIo());
             self.reapRetired();
-            return false;
+            return .saving;
+        }
+        const mismatch_failed = self.state == .failed and
+            ((if (self.failure) |err| err == error.FxLoginAccountChanged else false) or self.staged_account_mismatch != null);
+        if (self.state == .succeeded or (self.state == .failed and !mismatch_failed)) {
+            self.mutex.unlock(io_mod.getIo());
+            self.reapRetired();
+            return .pending_settlement;
         }
         const attempt = self.attempt;
         self.attempt = null;
         if (attempt) |running| running.cancel.store(true, .seq_cst);
         const pending_mismatch = self.pending_account_mismatch;
         self.pending_account_mismatch = null;
-        const cancelled = self.state == .polling;
+        const staged_mismatch = self.staged_account_mismatch;
+        self.staged_account_mismatch = null;
+        const cancelled = self.state == .polling or mismatch_failed;
         if (cancelled) {
+            self.failure = null;
             self.state = .cancelled;
             self.state_changed.broadcast(io_mod.getIo());
         }
@@ -1441,16 +1586,10 @@ pub const SignInRuntime = struct {
         self.mutex.unlock(io_mod.getIo());
 
         if (pending_mismatch) |pending| {
-            var owned = pending;
-            defer owned.deinit(alloc);
-            if (owned.selection.session) |session| {
-                if (DiscardedSignIn.copy(alloc, session.access_token, session.refresh_token, session.issuer, session.client_id)) |dropped| {
-                    self.keepDropped(alloc, dropped);
-                } else |_| {
-                    // Best-effort token copy during cancel; `owned.deinit` still wipes the session (R3.1).
-                    debug_trace.logf("auth", "sign-in dropped mismatched account tokens on cancel reason=out_of_memory", .{});
-                }
-            }
+            if (takePendingMismatchTokens(alloc, pending)) |dropped| self.keepDropped(alloc, dropped);
+        }
+        if (staged_mismatch) |staged| {
+            if (takePendingMismatchTokens(alloc, staged)) |dropped| self.keepDropped(alloc, dropped);
         }
         if (attempt) |running| {
             if (running.future == null) {
@@ -1463,7 +1602,7 @@ pub const SignInRuntime = struct {
             }
         }
         self.reapRetired();
-        return cancelled or pending_mismatch != null;
+        return if (cancelled or pending_mismatch != null or staged_mismatch != null) .cancelled else .idle;
     }
 
     /// For the owner's end, off the input loop: stops the sign-in, awaits
@@ -1476,6 +1615,14 @@ pub const SignInRuntime = struct {
         if (self.attempt) |ended| {
             self.attempt = null;
             if (ended.reap()) |dropped| self.keepDropped(alloc, dropped);
+        }
+        if (self.pending_account_mismatch) |*pending| {
+            pending.deinit(alloc);
+            self.pending_account_mismatch = null;
+        }
+        if (self.staged_account_mismatch) |*staged| {
+            staged.deinit(alloc);
+            self.staged_account_mismatch = null;
         }
         if (self.completion) |*selection| selection.deinit(alloc);
         self.completion = null;
@@ -1706,24 +1853,40 @@ pub const SignInRuntime = struct {
             if (attempt.reap()) |dropped| self.keepDropped(alloc, dropped);
         }
 
-        self.mutex.lockUncancelable(io_mod.getIo());
-        defer self.mutex.unlock(io_mod.getIo());
-        const state = self.state;
-        self.state = .idle;
-        return switch (state) {
-            .succeeded => blk: {
-                const completion = self.completion orelse break :blk .{ .failed = error.LoginCompletionMissing };
-                self.completion = null;
-                break :blk .{ .succeeded = completion };
-            },
-            .failed => blk: {
-                const failure = self.failure orelse error.OAuthRequestFailed;
-                self.failure = null;
-                break :blk .{ .failed = failure };
-            },
-            .cancelled => .cancelled,
-            .idle, .polling, .saving => .none,
+        var stale_pending: ?PendingAccountMismatch = null;
+        var stale_staged: ?PendingAccountMismatch = null;
+        const transition: SignInTransition = locked: {
+            self.mutex.lockUncancelable(io_mod.getIo());
+            defer self.mutex.unlock(io_mod.getIo());
+            const state = self.state;
+            self.state = .idle;
+            switch (state) {
+                .succeeded => {
+                    const completion = self.completion orelse break :locked .{ .failed = error.LoginCompletionMissing };
+                    self.completion = null;
+                    break :locked .{ .succeeded = completion };
+                },
+                .failed => {
+                    const failure = self.failure orelse error.OAuthRequestFailed;
+                    self.failure = null;
+                    if (self.staged_account_mismatch) |staged| {
+                        stale_pending = self.pending_account_mismatch;
+                        self.pending_account_mismatch = staged;
+                        self.staged_account_mismatch = null;
+                    }
+                    break :locked .{ .failed = failure };
+                },
+                .cancelled => {
+                    stale_staged = self.staged_account_mismatch;
+                    self.staged_account_mismatch = null;
+                    break :locked .cancelled;
+                },
+                .idle, .polling, .saving => break :locked .none,
+            }
         };
+        if (stale_pending) |stale| discardPendingMismatch(alloc, stale);
+        if (stale_staged) |stale| discardPendingMismatch(alloc, stale);
+        return transition;
     }
 
     /// Tests only: waits up to `timeout_ms` until the sign-in published its
@@ -2016,8 +2179,8 @@ pub const SignInRuntime = struct {
             debug_trace.logf("auth", "sign-in discarded mismatched account session after cancel", .{});
             return;
         }
-        const previous = self.pending_account_mismatch;
-        self.pending_account_mismatch = pending;
+        const previous = self.staged_account_mismatch;
+        self.staged_account_mismatch = pending;
         self.failure = LoginError.FxLoginAccountChanged;
         self.state = .failed;
         self.state_changed.broadcast(io_mod.getIo());
@@ -2122,6 +2285,31 @@ fn buildPendingAccountMismatch(
     };
 }
 
+fn takePendingMismatchTokens(alloc: Allocator, pending: PendingAccountMismatch) ?DiscardedSignIn {
+    var owned = pending;
+    defer owned.deinit(alloc);
+    if (owned.selection.session) |*session| {
+        const access_token = session.access_token;
+        session.access_token = &.{};
+        const refresh_token: ?[]u8 = if (session.refresh_token.len > 0) blk: {
+            const value = session.refresh_token;
+            session.refresh_token = &.{};
+            break :blk value;
+        } else null;
+        const issuer = session.issuer;
+        session.issuer = &.{};
+        const client_id = session.client_id;
+        session.client_id = &.{};
+        return .{
+            .access_token = access_token,
+            .refresh_token = refresh_token,
+            .issuer = issuer,
+            .client_id = client_id,
+        };
+    }
+    return null;
+}
+
 fn discardPendingMismatch(alloc: Allocator, pending: PendingAccountMismatch) void {
     var owned = pending;
     defer owned.deinit(alloc);
@@ -2198,6 +2386,7 @@ fn completeSignInWithBinding(
     // The new login starts on the person's team, so the team picker selects
     // it and closing the picker keeps it.
     selection.session = try take_login_session(alloc, issuer_url, client_id, token, saved.team, now_ms);
+    selection.refreshed_at_ms = now_ms;
     errdefer if (comptime !host_target.is_wasm) if (selection.session) |unsaved| keepUnsavedSession(alloc, unsaved, error.TeamRequestFailed);
 
     var saves_new_login = true;
@@ -2289,8 +2478,11 @@ fn completeTeamSignIn(
     fetched.teams = .empty;
     errdefer selection.deinit(alloc);
     const target_index = teamIndexById(selection.teams.items, context.team_id);
+    if (target_index == null and selection.truncation != .none) return error.TeamRequestFailed;
     const target: ?*const Team = if (target_index) |index| &selection.teams.items[index] else null;
-    selection.session = try take_login_session(alloc, issuer_url, client_id, token, target, io_mod.milliTimestamp());
+    const now_ms = io_mod.milliTimestamp();
+    selection.session = try take_login_session(alloc, issuer_url, client_id, token, target, now_ms);
+    selection.refreshed_at_ms = now_ms;
     errdefer if (comptime !host_target.is_wasm) if (selection.session) |unsaved| if (context.account_mismatch == null) keepUnsavedSession(alloc, unsaved, error.TeamRequestFailed);
     if (context.checker) |checker| {
         // The save rests on the team itself, so fx asks about it first, by
@@ -2437,6 +2629,7 @@ const CliInterruptOptions = struct {
 pub const CliInterrupt = if (supports_cli_interrupt) struct {
     var caught_signal = std.atomic.Value(CaughtSignal).init(.none);
     var cancel_target = std.atomic.Value(?*std.atomic.Value(bool)).init(null);
+    var active_scope = std.atomic.Value(bool).init(false);
 
     fn handle(sig: std.posix.SIG) callconv(.c) void {
         if (sig == .HUP) {
@@ -2447,6 +2640,13 @@ pub const CliInterrupt = if (supports_cli_interrupt) struct {
         if (cancel_target.load(.seq_cst)) |flag| flag.store(true, .seq_cst);
     }
 
+    /// Returns the pending stop error recorded by an active `CliInterrupt.Scope`,
+    /// or null when no scope is installed or no signal was caught.
+    pub fn pendingStopError() ?error{ Interrupted, TerminalHungUp } {
+        if (!active_scope.load(.acquire)) return null;
+        return caught_signal.load(.seq_cst).stopError();
+    }
+
     pub const Scope = struct {
         old_sigint: ?std.posix.Sigaction = null,
         old_sighup: ?std.posix.Sigaction = null,
@@ -2454,10 +2654,14 @@ pub const CliInterrupt = if (supports_cli_interrupt) struct {
         pub fn install(options: CliInterruptOptions) Scope {
             caught_signal.store(.none, .seq_cst);
             cancel_target.store(options.cancel, .seq_cst);
-            return .{
+            const scope: Scope = .{
                 .old_sigint = take(std.posix.SIG.INT),
                 .old_sighup = if (options.hang_up) take(std.posix.SIG.HUP) else null,
             };
+            if (scope.old_sigint != null or scope.old_sighup != null) {
+                active_scope.store(true, .release);
+            }
+            return scope;
         }
 
         fn take(sig: std.posix.SIG) ?std.posix.Sigaction {
@@ -2470,9 +2674,11 @@ pub const CliInterrupt = if (supports_cli_interrupt) struct {
         }
 
         pub fn deinit(self: *Scope) void {
+            const had_handler = self.old_sigint != null or self.old_sighup != null;
             if (self.old_sigint) |*old| std.posix.sigaction(std.posix.SIG.INT, old, null);
             if (self.old_sighup) |*old| std.posix.sigaction(std.posix.SIG.HUP, old, null);
             self.* = .{};
+            if (had_handler) active_scope.store(false, .release);
             cancel_target.store(null, .seq_cst);
         }
 
@@ -2482,6 +2688,10 @@ pub const CliInterrupt = if (supports_cli_interrupt) struct {
         }
     };
 } else struct {
+    pub fn pendingStopError() ?error{ Interrupted, TerminalHungUp } {
+        return null;
+    }
+
     pub const Scope = struct {
         pub fn install(_: CliInterruptOptions) Scope {
             return .{};
@@ -2902,6 +3112,7 @@ pub fn loadTeamSelectionWith(
     transport: oauth_transport.Provider,
     binding: ?*oauth_session.RouteBinding,
 ) !TeamSelection {
+    var refreshed_at_ms: ?i64 = null;
     var session = blk: {
         // Check read-only first so listing teams while signed out or holding a
         // fresh login does not open FX_HOME for write or create auth.lock.
@@ -2927,6 +3138,7 @@ pub fn loadTeamSelectionWith(
         try credentials.readyOldLoginForPick(alloc, transport, &mutation, &loaded);
         if (loaded.expired(io_mod.milliTimestamp())) {
             try credentials.refreshFxSession(alloc, transport, &mutation, &loaded);
+            refreshed_at_ms = io_mod.milliTimestamp();
         }
         break :blk loaded;
     };
@@ -2935,6 +3147,7 @@ pub fn loadTeamSelectionWith(
     const fetched = try fetchTeamsWithMeta(alloc, transport, session.access_token, session.issuer);
     return .{
         .session = session,
+        .refreshed_at_ms = refreshed_at_ms,
         .teams = fetched.teams,
         .truncated = fetched.truncated,
         .truncation = fetched.truncation,
@@ -4505,35 +4718,54 @@ fn readTeamPickerKeyFromFd(fd: std.posix.fd_t) !TeamPickerKey {
 }
 
 fn readTeamPickerKeyFromFdWithDecoder(fd: std.posix.fd_t, decoder: *TeamPickerKeyDecoder) !TeamPickerKey {
+    return readTeamPickerKeyFromFdWithDecoderAndStop(fd, decoder, CliInterrupt.pendingStopError);
+}
+
+fn readTeamPickerKeyFromFdWithDecoderAndStop(
+    fd: std.posix.fd_t,
+    decoder: *TeamPickerKeyDecoder,
+    pending_stop: *const fn () ?error{ Interrupted, TerminalHungUp },
+) !TeamPickerKey {
     while (true) {
-        if (decoder.needsEscapeTimeout()) {
-            var fds = [_]std.posix.pollfd{.{
-                .fd = fd,
-                .events = std.posix.POLL.IN,
-                .revents = 0,
-            }};
-            const ready = std.posix.poll(&fds, 25) catch |err| {
-                if (terminal_hangup.terminalGone(fd, err)) return error.TerminalHungUp;
-                return err;
-            };
-            if (ready == 0) {
-                if (decoder.flushEscapeTimeout()) |key| return key;
+        if (pending_stop()) |stop_err| return stop_err;
+        const needs_escape = decoder.needsEscapeTimeout();
+        var fds = [_]std.posix.pollfd{.{
+            .fd = fd,
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        }};
+        const outcome = poll_once.pollOnce(&fds, 25) catch |err| {
+            if (pending_stop()) |stop_err| return stop_err;
+            if (terminal_hangup.terminalGone(fd, err)) return error.TerminalHungUp;
+            return err;
+        };
+        if (pending_stop()) |stop_err| return stop_err;
+        switch (outcome) {
+            .interrupted => continue,
+            .timed_out => {
+                if (needs_escape) {
+                    if (decoder.flushEscapeTimeout()) |key| return key;
+                }
                 continue;
-            }
-            if ((fds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0 and
-                terminal_hangup.terminalInputGone(fd))
-            {
-                return error.TerminalHungUp;
-            }
-            if ((fds[0].revents & std.posix.POLL.IN) == 0) {
-                if (terminal_hangup.terminalInputGone(fd)) return error.TerminalHungUp;
+            },
+            .ready => {},
+        }
+        if ((fds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0 and
+            terminal_hangup.terminalInputGone(fd))
+        {
+            return error.TerminalHungUp;
+        }
+        if ((fds[0].revents & std.posix.POLL.IN) == 0) {
+            if (terminal_hangup.terminalInputGone(fd)) return error.TerminalHungUp;
+            if (needs_escape) {
                 if (decoder.flushEscapeTimeout()) |key| return key;
-                continue;
             }
+            continue;
         }
 
         var byte_buf: [1]u8 = undefined;
         const n = std.posix.read(fd, byte_buf[0..1]) catch |err| {
+            if (pending_stop()) |stop_err| return stop_err;
             if (terminal_hangup.terminalGone(fd, err)) return error.TerminalHungUp;
             return err;
         };
@@ -4556,6 +4788,19 @@ fn pickerCloseSignalMask() std.posix.sigset_t {
     return mask;
 }
 
+/// Returns true when `prev` is an active `CliInterrupt.handle` disposition for
+/// `SIGINT` or `SIGHUP` (without `SA_SIGINFO`), so `picker_close_signals` leaves
+/// `CliInterrupt` in charge of clean teardown while keeping `SIGTERM` installed.
+fn isCliInterruptAction(
+    sig: std.posix.SIG,
+    prev: std.posix.Sigaction,
+    cli_handler: std.posix.Sigaction.handler_fn,
+) bool {
+    if (sig != .INT and sig != .HUP) return false;
+    if ((prev.flags & std.posix.SA.SIGINFO) != 0) return false;
+    return prev.handler.handler == cli_handler;
+}
+
 /// Restores bracketed paste mode and the original terminal attributes when
 /// SIGTERM, SIGHUP, or an outside SIGINT terminates the process while
 /// `TeamPickerRawMode` is active, leaving ignored signals ignored
@@ -4575,6 +4820,12 @@ const picker_close_signals = if (supports_cli_interrupt) struct {
             .flags = 0,
         };
         for (signals, &old) |sig, *slot| {
+            var prev: std.posix.Sigaction = undefined;
+            std.posix.sigaction(sig, null, &prev);
+            if (isCliInterruptAction(sig, prev, CliInterrupt.handle)) {
+                slot.* = null;
+                continue;
+            }
             slot.* = signal_disposition.installUnlessIgnored(sig, &action);
         }
     }
@@ -8888,4 +9139,331 @@ test "picker_close_signals action mask blocks SIGTERM, SIGHUP, and SIGINT" {
     try std.testing.expect(std.posix.sigismember(&mask, std.posix.SIG.TERM));
     try std.testing.expect(std.posix.sigismember(&mask, std.posix.SIG.HUP));
     try std.testing.expect(std.posix.sigismember(&mask, std.posix.SIG.INT));
+}
+
+test "isCliInterruptAction skips INT and HUP only for plain CliInterrupt handler and keeps TERM" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const Handlers = struct {
+        fn cli(_: std.posix.SIG) callconv(.c) void {}
+        fn other(_: std.posix.SIG) callconv(.c) void {}
+    };
+    const empty = std.posix.sigemptyset();
+    const cli_plain: std.posix.Sigaction = .{ .handler = .{ .handler = Handlers.cli }, .mask = empty, .flags = 0 };
+    const cli_siginfo: std.posix.Sigaction = .{ .handler = .{ .handler = Handlers.cli }, .mask = empty, .flags = std.posix.SA.SIGINFO };
+    const other_plain: std.posix.Sigaction = .{ .handler = .{ .handler = Handlers.other }, .mask = empty, .flags = 0 };
+    const default_act: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = empty, .flags = 0 };
+    const ignored_act: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.IGN }, .mask = empty, .flags = 0 };
+
+    try std.testing.expect(isCliInterruptAction(.INT, cli_plain, Handlers.cli));
+    try std.testing.expect(isCliInterruptAction(.HUP, cli_plain, Handlers.cli));
+    try std.testing.expect(!isCliInterruptAction(.TERM, cli_plain, Handlers.cli));
+    try std.testing.expect(!isCliInterruptAction(.INT, cli_siginfo, Handlers.cli));
+    try std.testing.expect(!isCliInterruptAction(.HUP, cli_siginfo, Handlers.cli));
+    try std.testing.expect(!isCliInterruptAction(.INT, other_plain, Handlers.cli));
+    try std.testing.expect(!isCliInterruptAction(.INT, default_act, Handlers.cli));
+    try std.testing.expect(!isCliInterruptAction(.HUP, ignored_act, Handlers.cli));
+}
+
+test "readTeamPickerKeyFromFdWithDecoderAndStop checks pending stop before and after pollOnce" {
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+
+    const StopStub = struct {
+        var calls: usize = 0;
+        var trigger_on_call: usize = 0;
+        var err_to_return: error{ Interrupted, TerminalHungUp } = error.Interrupted;
+
+        fn check() ?error{ Interrupted, TerminalHungUp } {
+            const current = calls;
+            calls += 1;
+            if (current >= trigger_on_call) return err_to_return;
+            return null;
+        }
+    };
+
+    const pty = try test_pty.TestPty.open();
+    const master: std.Io.File = .{ .handle = pty.master, .flags = .{ .nonblocking = false } };
+    defer master.close(io_mod.getIo());
+    const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
+    defer slave.close(io_mod.getIo());
+
+    // Stop already pending before pollOnce returns immediately.
+    StopStub.calls = 0;
+    StopStub.trigger_on_call = 0;
+    StopStub.err_to_return = error.Interrupted;
+    var decoder = TeamPickerKeyDecoder{};
+    try std.testing.expectError(error.Interrupted, readTeamPickerKeyFromFdWithDecoderAndStop(slave.handle, &decoder, StopStub.check));
+    try std.testing.expectEqual(@as(usize, 1), StopStub.calls);
+
+    // Stop arriving after pollOnce starts is observed on the post-poll check.
+    StopStub.calls = 0;
+    StopStub.trigger_on_call = 1;
+    StopStub.err_to_return = error.TerminalHungUp;
+    decoder = .{};
+    try std.testing.expectError(error.TerminalHungUp, readTeamPickerKeyFromFdWithDecoderAndStop(slave.handle, &decoder, StopStub.check));
+    try std.testing.expectEqual(@as(usize, 2), StopStub.calls);
+}
+
+test "SignInRuntime.cancelOutcome distinguishes saving, pending_settlement, cancelled, and idle" {
+    const alloc = std.testing.allocator;
+    var runtime: SignInRuntime = .{};
+    defer runtime.deinit(alloc);
+
+    try std.testing.expectEqual(CancelOutcome.idle, runtime.cancelOutcome(alloc));
+    try std.testing.expect(!runtime.cancel(alloc));
+
+    runtime.state = .saving;
+    try std.testing.expectEqual(CancelOutcome.saving, runtime.cancelOutcome(alloc));
+    try std.testing.expectEqual(SignInState.saving, runtime.state);
+
+    runtime.state = .succeeded;
+    try std.testing.expectEqual(CancelOutcome.pending_settlement, runtime.cancelOutcome(alloc));
+    try std.testing.expectEqual(SignInState.succeeded, runtime.state);
+
+    runtime.state = .failed;
+    runtime.failure = error.OAuthRequestFailed;
+    try std.testing.expectEqual(CancelOutcome.pending_settlement, runtime.cancelOutcome(alloc));
+    try std.testing.expectEqual(SignInState.failed, runtime.state);
+    try std.testing.expectEqual(@as(?anyerror, error.OAuthRequestFailed), runtime.failure);
+
+    runtime.state = .idle;
+    runtime.failure = null;
+}
+
+test "publishAccountMismatch stages until attempt done and cancel clears staged mismatch" {
+    const alloc = std.testing.allocator;
+
+    // 1. Staged mismatch stays hidden until attempt.done is set and pollTransition promotes it.
+    {
+        var runtime: SignInRuntime = .{};
+        defer runtime.deinit(alloc);
+        try std.testing.expect(try runtime.startPreparedCooperative(alloc, try makeTestPreparedLogin(alloc), .{}));
+        const attempt = runtime.attempt.?;
+
+        var token = try testTokenSet(alloc);
+        defer token.deinit(alloc);
+        token.account_id = try alloc.dupe(u8, "acct_other");
+        var selection: TeamSelection = .{
+            .session = try take_login_session(alloc, "https://vercel.com", "client", &token, null, 1_700_000_000_000),
+        };
+        defer selection.deinit(alloc);
+        const pending = try buildPendingAccountMismatch(alloc, &selection, "acct_expected");
+
+        runtime.publishAccountMismatch(attempt, pending);
+        try std.testing.expect(runtime.staged_account_mismatch != null);
+        try std.testing.expect(runtime.pendingAccountMismatch() == null);
+        try std.testing.expect(!runtime.snapshot().awaiting_account_mismatch_confirmation);
+        try std.testing.expectEqual(std.meta.Tag(SignInTransition).none, std.meta.activeTag(runtime.pollTransition(alloc)));
+
+        attempt.done.set(io_mod.getIo());
+        switch (runtime.pollTransition(alloc)) {
+            .failed => |err| try std.testing.expectEqual(@as(anyerror, LoginError.FxLoginAccountChanged), err),
+            else => return error.TestUnexpectedResult,
+        }
+        try std.testing.expectEqual(SignInState.idle, runtime.state);
+        try std.testing.expectEqual(@as(?anyerror, null), runtime.failure);
+        try std.testing.expect(runtime.staged_account_mismatch == null);
+        try std.testing.expect(runtime.pendingAccountMismatch() != null);
+        try std.testing.expect(runtime.snapshot().awaiting_account_mismatch_confirmation);
+    }
+
+    // 2. Cancel before pollTransition takes staged mismatch into keepDropped and clears to .cancelled.
+    {
+        var runtime: SignInRuntime = .{};
+        defer runtime.deinit(alloc);
+        try std.testing.expect(try runtime.startPreparedCooperative(alloc, try makeTestPreparedLogin(alloc), .{}));
+        const attempt = runtime.attempt.?;
+
+        var token = try testTokenSet(alloc);
+        defer token.deinit(alloc);
+        token.account_id = try alloc.dupe(u8, "acct_other");
+        var selection: TeamSelection = .{
+            .session = try take_login_session(alloc, "https://vercel.com", "client", &token, null, 1_700_000_000_000),
+        };
+        defer selection.deinit(alloc);
+        const pending = try buildPendingAccountMismatch(alloc, &selection, "acct_expected");
+
+        runtime.publishAccountMismatch(attempt, pending);
+        try std.testing.expectEqual(CancelOutcome.cancelled, runtime.cancelOutcome(alloc));
+        try std.testing.expectEqual(SignInState.cancelled, runtime.state);
+        try std.testing.expectEqual(@as(?anyerror, null), runtime.failure);
+        try std.testing.expect(runtime.staged_account_mismatch == null);
+        try std.testing.expect(runtime.pendingAccountMismatch() == null);
+        try std.testing.expectEqual(SignInTransition.cancelled, runtime.pollTransition(alloc));
+
+        var dropped = runtime.takeDiscarded() orelse return error.TestUnexpectedResult;
+        defer dropped.deinit(alloc);
+        try std.testing.expect(dropped.access_token.len > 0);
+        try std.testing.expect(dropped.refresh_token != null);
+    }
+}
+
+test "takePendingAccountMismatch moves owned slices without allocating" {
+    var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{});
+    const alloc = failing.allocator();
+
+    var runtime: SignInRuntime = .{};
+    defer runtime.deinit(alloc);
+
+    var token = try testTokenSet(alloc);
+    defer token.deinit(alloc);
+    token.account_id = try alloc.dupe(u8, "acct_other");
+    var selection: TeamSelection = .{
+        .session = try take_login_session(alloc, "https://vercel.com", "client", &token, null, 1_700_000_000_000),
+    };
+    defer selection.deinit(alloc);
+    try selection.teams.append(alloc, try dupeTeam(alloc, "team_1", "team-one", "Team One", .{}));
+    runtime.pending_account_mismatch = try buildPendingAccountMismatch(alloc, &selection, "acct_expected");
+
+    const allocs_before = failing.alloc_index;
+    failing.fail_index = allocs_before;
+
+    var dropped = runtime.takePendingAccountMismatch(alloc) orelse return error.TestUnexpectedResult;
+    defer dropped.deinit(alloc);
+    try std.testing.expectEqual(allocs_before, failing.alloc_index);
+    try std.testing.expect(!failing.has_induced_failure);
+    try std.testing.expect(runtime.pendingAccountMismatch() == null);
+    try std.testing.expectEqualStrings("https://vercel.com", dropped.issuer);
+    try std.testing.expectEqualStrings("client", dropped.client_id);
+    try std.testing.expect(dropped.access_token.len > 0);
+    try std.testing.expect(dropped.refresh_token != null);
+    try std.testing.expect(runtime.takePendingAccountMismatch(alloc) == null);
+}
+
+test "completeTeamSignIn fails before consuming token when target is absent from truncated list" {
+    const alloc = std.testing.allocator;
+    const TruncatedTransport = struct {
+        fn provider() oauth_transport.Provider {
+            return .{ .context = null, .execute_fn = execute };
+        }
+
+        fn execute(_: ?*anyopaque, req_alloc: Allocator, request: oauth_transport.Request) !oauth_transport.Response {
+            if (std.mem.find(u8, request.url, "until=1612") != null) return error.OAuthRequestFailed;
+            return .{
+                .disposition = .accepted,
+                .body = try req_alloc.dupe(
+                    u8,
+                    "{\"teams\":[{\"id\":\"team_other\",\"slug\":\"other\",\"name\":\"Other\"}],\"pagination\":{\"next\":1612}}",
+                ),
+            };
+        }
+    };
+
+    const answers: TeamAnswers = .{ .answers = &.{} };
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    const context = try testTeamSignInContext(alloc, "team_missing_target", &answers, &cancel_flag);
+    defer TeamSignInContext.deinit(context, alloc);
+
+    var token = try testTokenSet(alloc);
+    defer token.deinit(alloc);
+
+    try std.testing.expectError(
+        error.TeamRequestFailed,
+        completeTeamSignIn(context, alloc, TruncatedTransport.provider(), "https://vercel.test", "client", &token),
+    );
+    // Token remains intact so the caller keeps/revokes it instead of seeing an empty slice.
+    try std.testing.expect(token.access_token.len > 0);
+}
+
+test "TeamSelection.validationCredential respects refreshed_at_ms and refreshIfNeededWith skips fresh sessions" {
+    const alloc = std.testing.allocator;
+    var token = try testTokenSet(alloc);
+    defer token.deinit(alloc);
+    token.expires_in = 30;
+    const issued_at_ms: i64 = 100_000;
+    const expires_at_ms: i64 = 130_000;
+    var selection: TeamSelection = .{
+        .session = try take_login_session(alloc, "https://vercel.com", "client", &token, null, issued_at_ms),
+        .refreshed_at_ms = issued_at_ms,
+    };
+    defer selection.deinit(alloc);
+    try selection.teams.append(alloc, try dupeTeam(alloc, "team_1", "team-one", "Team One", .{}));
+
+    var candidate = try selection.validationCredential(alloc, 0);
+    defer candidate.deinit(alloc);
+    try std.testing.expectEqual(@as(?i64, expires_at_ms), candidate.refresh_after_ms);
+
+    // Without refreshed_at_ms, refresh_after_ms uses the 60-second skew deadline.
+    selection.refreshed_at_ms = null;
+    var skewed = try selection.validationCredential(alloc, 0);
+    defer skewed.deinit(alloc);
+    try std.testing.expectEqual(@as(?i64, 70_000), skewed.refresh_after_ms);
+
+    // A far-future session returns false without touching transport or store.
+    const far_future = io_mod.milliTimestamp() + 3_600_000;
+    selection.session.?.expires_at_ms = far_future;
+    try std.testing.expect(!try selection.refreshIfNeededWith(alloc, oauth_transport.unavailable_provider, null));
+}
+
+test "TeamSelection switches cleanly from isolated SSO grant to stored team and returns TeamNeedsSignIn when absent" {
+    if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return error.SkipZigTest;
+    if (comptime @typeInfo(oauth_session.Mutation) != .@"union") return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try env.put("FX_DISABLE_KEYCHAIN", "1");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var binding: oauth_session.RouteBinding = .init();
+    const shared_session: oauth_session.Session = .{
+        .issuer = @constCast("https://vercel.com"),
+        .client_id = @constCast("client"),
+        .access_token = @constCast("tok-shared"),
+        .refresh_token = @constCast("ref-shared"),
+        .expires_at_ms = 4_102_444_800_000,
+        .scope = @constCast(oauth.default_scope),
+        .token_type = @constCast("Bearer"),
+        .team_id = @constCast("team_1"),
+        .team_slug = @constCast("one"),
+        .account_id = @constCast("acct_1"),
+    };
+    try oauth_session.saveNewSessionWith(alloc, shared_session, &binding);
+
+    const sso_session: oauth_session.Session = .{
+        .issuer = @constCast("https://vercel.com"),
+        .client_id = @constCast("client"),
+        .access_token = @constCast("tok-sso"),
+        .refresh_token = @constCast("ref-sso"),
+        .expires_at_ms = 4_102_444_800_000,
+        .scope = @constCast(oauth.default_scope),
+        .token_type = @constCast("Bearer"),
+        .team_id = @constCast("team_2"),
+        .team_slug = @constCast("two"),
+        .account_id = @constCast("acct_1"),
+    };
+    _ = try oauth_session.saveSsoGrantWith(alloc, sso_session, save_gate.open, &binding);
+
+    const loaded_grant = (try oauth_session.loadWith(alloc, &binding)) orelse return error.TestUnexpectedResult;
+    var selection: TeamSelection = .{ .session = loaded_grant };
+    defer selection.deinit(alloc);
+    try selection.teams.append(alloc, try dupeTeam(alloc, "team_1", "one", "One", .{}));
+    try selection.teams.append(alloc, try dupeTeam(alloc, "team_2", "two", "Two", .{}));
+    try selection.teams.append(alloc, try dupeTeam(alloc, "team_3", "three", "Three", .{}));
+
+    // validationCredential for stored team_1 uses team_1's stored token, not the isolated SSO grant.
+    var cand = try selection.validationCredential(alloc, 0);
+    defer cand.deinit(alloc);
+    try std.testing.expectEqualStrings("tok-shared", cand.token);
+
+    // Switching from isolated grant to team_3 (no stored entry) returns TeamNeedsSignIn.
+    try std.testing.expectError(LoginError.TeamNeedsSignIn, selection.selectWith(alloc, 2, &binding));
+
+    // Switching from isolated grant back to stored team_1 succeeds and keeps team_2's grant untouched.
+    var switched = try selection.selectWith(alloc, 0, &binding);
+    defer switched.deinit(alloc);
+    try std.testing.expectEqualStrings("team_1", switched.id);
+
+    var active = (try oauth_session.loadWith(alloc, &binding)) orelse return error.TestUnexpectedResult;
+    defer active.deinit(alloc);
+    try std.testing.expectEqualStrings("tok-shared", active.access_token);
+
+    var grant_still_present = (try oauth_session.loadStoredTeam(alloc, "acct_1", "team_2", "two")) orelse return error.TestUnexpectedResult;
+    defer grant_still_present.deinit(alloc);
+    try std.testing.expectEqualStrings("tok-sso", grant_still_present.access_token);
 }

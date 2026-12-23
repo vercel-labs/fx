@@ -446,6 +446,11 @@ pub const ServerState = struct {
     gateway_team: ?[]u8 = null,
     auth_epoch: std.atomic.Value(usize) = .init(0),
     route_binding: oauth_session.RouteBinding = .init(),
+    /// Set when HTTP 401 invalidates a previously bound `fx_login` route so a
+    /// subsequent automatic re-select cannot silently switch to another source,
+    /// account, or team; cleared on matching re-adoption, explicit
+    /// `authenticate`, or switching to host-managed auth.
+    invalidated_fx_route: ?InvalidatedFxRoute = null,
     selected_model: []u8 = &.{},
     provider: model_provider.ProviderId = .gateway,
     configured_model: []u8 = &.{},
@@ -743,7 +748,7 @@ fn disarmActiveCacheWarmer(state: *ServerState, why: []const u8) void {
         return;
     }
     if (state.active_session) |*active| {
-        if (active.session_rt.cache_warmer) |warmer| warmer.disarm(why);
+        active.session_rt.disarmCacheWarming(why);
     }
 }
 
@@ -758,11 +763,53 @@ fn syncActiveHostManagedToken(state: *const ServerState) void {
     }
 }
 
+const InvalidatedFxRoute = struct {
+    identity: ?credential_authority.Identity = null,
+};
+
+fn credentialMatchesInvalidatedFxRoute(credential: credentials.Credential, invalidated: InvalidatedFxRoute) bool {
+    if (credential.source != .fx_login) return false;
+    const expected = invalidated.identity orelse return false;
+    const next_team = credential.team_id orelse credential.team_slug;
+    const actual = credential_authority.deriveFor(.{
+        .source = .fx_login,
+        .account_id = credential.account_id,
+        .grant_id = null,
+        .team_id = next_team,
+    }) orelse return false;
+    return actual.eql(expected);
+}
+
+fn credentialMatchesTeam(credential: credentials.Credential, expected_team: []const u8) bool {
+    if (credential.team_id) |team_id| {
+        if (std.mem.eql(u8, expected_team, team_id)) return true;
+    }
+    if (credential.team_slug) |team_slug| {
+        if (std.mem.eql(u8, expected_team, team_slug)) return true;
+    }
+    return false;
+}
+
+fn expectFxLoginIdentity(
+    credential: credentials.Credential,
+    expected_account_id: ?[]const u8,
+    expected_team: ?[]const u8,
+) error{ FxLoginAccountChanged, CredentialAuthorityChanged }!void {
+    if (expected_account_id) |expected| {
+        const actual = credential.accountId() orelse return error.FxLoginAccountChanged;
+        if (!std.mem.eql(u8, expected, actual)) return error.FxLoginAccountChanged;
+    }
+    if (expected_team) |team| {
+        if (!credentialMatchesTeam(credential, team)) return error.CredentialAuthorityChanged;
+    }
+}
+
 fn clearToHostManagedLocked(state: *ServerState) void {
     const previous_source = state.credential_source;
     const previous_key = state.api_key;
     const previous_team = state.gateway_team;
     const previous_account = state.account_id;
+    state.invalidated_fx_route = null;
     if (state.active_session) |*active| {
         active.api_key = &.{};
         active.credential_source = .host_managed;
@@ -804,6 +851,16 @@ pub fn invalidateCredentialAfterUnauthorized(state: *ServerState, source: types.
         cleared_key = state.api_key;
         cleared_team = state.gateway_team;
         cleared_account = state.account_id;
+        if (source == .fx_login and state.route_binding.isBound()) {
+            state.invalidated_fx_route = .{
+                .identity = credential_authority.deriveFor(.{
+                    .source = .fx_login,
+                    .account_id = cleared_account,
+                    .grant_id = null,
+                    .team_id = cleared_team,
+                }),
+            };
+        }
         state.api_key = &.{};
         state.credential_source = null;
         state.credential_refresh_after_ms = null;
@@ -850,6 +907,7 @@ pub fn adoptServerCredential(state: *ServerState, credential: *credentials.Crede
     state.api_key = credential.token;
     credential.token = &.{};
     state.credential_source = credential.source;
+    if (credential.source == .fx_login) state.invalidated_fx_route = null;
     state.credential_refresh_after_ms = credential.refresh_after_ms;
     state.account_id = credential.account_id;
     credential.account_id = null;
@@ -919,6 +977,11 @@ pub fn selectCredentialForProvider(
     if (prepared) |*credential| {
         state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
         defer state.subagent_authority_mutex.unlock(io_mod.getIo());
+        if (provider == .gateway) if (state.invalidated_fx_route) |invalidated| {
+            if (!credentialMatchesInvalidatedFxRoute(credential.*, invalidated)) {
+                return error.CredentialAuthorityChanged;
+            }
+        };
         adoptServerCredential(state, credential);
     }
     return true;
@@ -1027,6 +1090,7 @@ fn prepareBoundCredential(
     provider: model_provider.ProviderId,
     preferred: ?credentials.Source,
 ) auth_runtime.CredentialPreparationError!?credentials.Credential {
+    if (state.cfg.minimalKernel()) return null;
     return auth_runtime.prepareCredentialWith(
         alloc,
         transport,
@@ -1047,6 +1111,26 @@ fn makeCredentialForRoute(
     provider: model_provider.ProviderId,
     in_use_source: ?types.CredentialSource,
 ) RouteCredentialError!credentials.Credential {
+    const invalidated_fx: ?InvalidatedFxRoute = if (provider == .gateway) blk: {
+        state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+        defer state.subagent_authority_mutex.unlock(io_mod.getIo());
+        break :blk state.invalidated_fx_route;
+    } else null;
+    if (invalidated_fx) |invalidated| {
+        if (!state.route_binding.isBound()) return error.CredentialAuthorityChanged;
+        var rebound = (try prepareBoundCredential(
+            state,
+            alloc,
+            transport,
+            .gateway,
+            .fx_login,
+        )) orelse return error.ProviderCredentialUnavailable;
+        if (!credentialMatchesInvalidatedFxRoute(rebound, invalidated)) {
+            rebound.deinit(alloc);
+            return error.CredentialAuthorityChanged;
+        }
+        return rebound;
+    }
     if (provider == .gateway and state.cfg.credential_override != null) return .{
         .token = try alloc.dupe(u8, state.cfg.credential_override.?),
         .source = .ai_gateway_api_key,
@@ -1082,6 +1166,8 @@ test "ACP credential preparation preserves the existing borrowed credential" {
     state.subagent_authority_mutex = .init;
     state.auth_epoch = .init(0);
     state.route_binding = .init();
+    state.invalidated_fx_route = null;
+    state.cfg.minimal_kernel = false;
     state.cfg.auth_mode = .local;
     state.cfg.credential_override = "next-token";
     state.active_session = null;
@@ -1104,6 +1190,8 @@ test "ACP provider routes are host-managed only when configured and never leak i
     state.subagent_authority_mutex = .init;
     state.auth_epoch = .init(0);
     state.route_binding = .init();
+    state.invalidated_fx_route = null;
+    state.cfg.minimal_kernel = false;
     state.cfg.auth_mode = .local;
     state.cfg.provider_auth_mode = .host_managed;
     state.cfg.credential_override = "gateway-key";
@@ -1172,6 +1260,7 @@ pub fn refreshModelCredential(
     rejected_token: ?[]const u8,
 ) !?[]u8 {
     const state: *ServerState = @ptrCast(@alignCast(raw));
+    if (state.cfg.minimalKernel()) return null;
     const expected_team: ?[]u8 = if (source == .fx_login) team: {
         state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
         defer state.subagent_authority_mutex.unlock(io_mod.getIo());
@@ -1181,6 +1270,27 @@ pub fn refreshModelCredential(
     if (mode == .if_needed and auth_runtime.requestPathCredentialVerifiedRecently(source, expected_account_id, expected_team, &state.route_binding)) {
         debug_trace.logf("auth", "credential refresh skipped source={t} reason=verified_recently", .{source});
         return null;
+    }
+    if (source == .fx_login and (expected_account_id != null or expected_team != null)) {
+        if (!state.route_binding.isBound()) {
+            var probe_binding: oauth_session.RouteBinding = .init();
+            var stored = (try credentials.loadStoredSourceWith(state.alloc, .fx_login, &probe_binding)) orelse return null;
+            defer stored.deinit(state.alloc);
+            try expectFxLoginIdentity(stored, expected_account_id, expected_team);
+            if (probe_binding.isBound()) state.route_binding.adoptIfUnbound(&probe_binding);
+        } else if (mode != .stored) {
+            var probe_binding: oauth_session.RouteBinding = .init();
+            probe_binding.copyFrom(&state.route_binding);
+            const maybe_stored = credentials.loadStoredSourceWith(state.alloc, .fx_login, &probe_binding) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => null,
+            };
+            if (maybe_stored) |found| {
+                var stored = found;
+                defer stored.deinit(state.alloc);
+                try expectFxLoginIdentity(stored, expected_account_id, expected_team);
+            }
+        }
     }
     var refreshed = (try auth_runtime.refreshCredentialForRoute(
         state.cfg.gateway_provider.oauth_transport,
@@ -4077,6 +4187,7 @@ test "ordinary ACP ignores private libfx capabilities" {
 /// model. `initialize` never waits for the check; a new session and a prompt
 /// do (`awaitTokenPassForNewSession`, `awaitTokenPassForPrompt`).
 fn startTokenPassCheck(state: *ServerState, alloc: Allocator, model_source: config_runtime.ModelSource) void {
+    if (state.cfg.minimalKernel()) return;
     if (state.provider != .gateway) return;
     const source = state.credential_source orelse return;
     const api_key: ?[]const u8 = if (state.api_key.len > 0) state.api_key else null;
@@ -4141,6 +4252,7 @@ pub fn settleStartupCredentialForSessionStart(state: *ServerState, start_model: 
 /// opening that provider's saved chat; null for the server's own.
 pub fn awaitTokenPassForSessionStart(state: *ServerState, start_model: bool, credential: ?*const credentials.Credential) !void {
     if (comptime host_target.is_wasm) return;
+    if (state.cfg.minimalKernel()) return;
     std.debug.assert(state.active_prompt == null);
     // A start model that nothing chose follows the check, which needs the
     // credential. A chosen one answers now, and the check starts once the
@@ -4309,6 +4421,7 @@ const TokenPassFixture = struct {
             .api_key = &self.api_key,
             .credential_source = .ai_gateway_api_key,
         };
+        self.state.cfg.minimal_kernel = false;
         self.state.cfg.home_override = self.home_path;
         self.state.cfg.provider_set = @import("../core/gateway/provider_set.zig").gateway_only(.{ .credits = self.credits.provider() });
         self.state.configured_model = try alloc.dupe(u8, "example/built-in-default");
@@ -4743,13 +4856,13 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         });
     };
     defer startup.deinit(alloc);
-    if (startup.model_requests_blocked) {
+    if (!state.cfg.minimalKernel() and startup.model_requests_blocked) {
         return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_request,
             .message = "Configured provider settings are invalid; repair profile settings and restart fx.",
         });
     }
-    if (state.cfg.auth_mode == .local and startup.credential == null and
+    if (!state.cfg.minimalKernel() and state.cfg.auth_mode == .local and startup.credential == null and
         !(startup.provider == .gateway and state.cfg.credential_override != null))
     {
         if (startup.credential_load_failure) |failure| {
@@ -4827,7 +4940,8 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     // for `fx ask`; a libfx host reads no settings, so its startup keeps
     // AI Gateway and the name binds to the host's connections below.
     state.provider = startup.provider;
-    state.process_provider_override = state.cfg.provider_override != null or config_runtime.providerEnvOverride() != null;
+    state.process_provider_override = state.cfg.provider_override != null or
+        (!state.cfg.minimalKernel() and config_runtime.providerEnvOverride() != null);
     state.configured_providers.deinit(alloc);
     state.configured_providers = startup.configured_providers;
     startup.configured_providers = .{};
@@ -4875,6 +4989,8 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
             break :override &routed_credential.?;
         } else if (startup_credential_is_final)
             &startup_credential.?
+        else if (state.cfg.minimalKernel())
+            null
         else routed: {
             const preferred = if (model_provider.authorizesCredential(state.provider, startup.credential_source_preference))
                 startup.credential_source_preference
@@ -5146,7 +5262,14 @@ fn handleAuthenticate(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Messa
     }
     // The sign-in runs in another process, so the launch's read is stale.
     supersedeStartupCredential(state);
-    if (state.credential_source == null) state.route_binding.clear();
+    {
+        state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+        defer state.subagent_authority_mutex.unlock(io_mod.getIo());
+        if (state.credential_source == null) {
+            state.route_binding.clear();
+            state.invalidated_fx_route = null;
+        }
+    }
     const prepared = prepareCredentialForProvider(state, state.provider) catch |err|
         return state.writer.writeError(alloc, msg.id, signInRequiredError(alloc, err, state.provider) orelse return err);
     // A live credential already fits the route; nothing else to take.
@@ -5204,6 +5327,7 @@ const startup_credential_poll_ns: u64 = 10 * std.time.ns_per_ms;
 /// Whether the launch credential `initialize` left to its read is not the
 /// server's yet.
 pub fn startupCredentialPending(state: *const ServerState) bool {
+    if (state.cfg.minimalKernel()) return false;
     return state.startup_credential != null;
 }
 
@@ -5211,6 +5335,7 @@ pub fn startupCredentialPending(state: *const ServerState) bool {
 /// (`catalog_update.waitForInputOrLoad`): one the loop has not taken stays
 /// until it does, even once it ended.
 pub fn startupReadProgress(state: *const ServerState) catalog_update.Progress {
+    if (state.cfg.minimalKernel()) return .none;
     const pending = state.startup_credential orelse return .none;
     const read = pending.read orelse return .none;
     return if (read.isFinished()) .ended else .running;
@@ -5223,6 +5348,7 @@ fn startupReadRunning(state: *const ServerState) bool {
 /// Whether the launch credential read is the credential `provider` takes:
 /// the server's provider, whose sign-in it reads.
 pub fn startupCredentialCovers(state: *const ServerState, provider: model_provider.ProviderId) bool {
+    if (state.cfg.minimalKernel()) return false;
     return state.startup_credential != null and provider.same_authority(state.provider);
 }
 
@@ -5241,6 +5367,7 @@ fn startModelWaitsForStartupCredential(state: *const ServerState) bool {
 /// ended read that another credential replaced.
 fn takeEndedStartupRead(state: *ServerState) void {
     if (comptime host_target.is_wasm) return;
+    if (state.cfg.minimalKernel()) return;
     if (state.abandoned_startup_read) |read| if (read.isFinished()) {
         state.abandoned_startup_read = null;
         read.deinit();
@@ -5285,6 +5412,7 @@ fn takeStartupRead(state: *ServerState) void {
 /// (`answerDispatchFailure`).
 pub fn settleStartupCredential(state: *ServerState) !void {
     if (comptime host_target.is_wasm) return;
+    if (state.cfg.minimalKernel()) return;
     const read = (state.startup_credential orelse return).read;
     if (read) |running| {
         try awaitStartupCredentialRead(state, running);
@@ -5327,6 +5455,7 @@ fn adoptStartupCredential(state: *ServerState, credential: *credentials.Credenti
 /// the launch read. Returns false, and takes nothing, otherwise. Call it with
 /// no prompt running, since the active session takes the credential too.
 pub fn adoptFirstSignIn(state: *ServerState, provider: model_provider.ProviderId, credential: *credentials.Credential) bool {
+    if (state.cfg.minimalKernel()) return false;
     const model_source = takeAwaitedSignIn(state, provider) orelse return false;
     {
         state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
@@ -5341,6 +5470,7 @@ pub fn adoptFirstSignIn(state: *ServerState, provider: model_provider.ProviderId
 /// sign-in for the server's own provider arrives; null when it left none or
 /// the sign-in is for another provider.
 fn takeAwaitedSignIn(state: *ServerState, provider: model_provider.ProviderId) ?config_runtime.ModelSource {
+    if (state.cfg.minimalKernel()) return null;
     const model_source = state.awaiting_first_sign_in orelse return null;
     if (!provider.same_authority(state.provider)) return null;
     state.awaiting_first_sign_in = null;
@@ -5360,6 +5490,7 @@ fn startSignInChecks(state: *ServerState, model_source: config_runtime.ModelSour
 /// no longer the server's, so nothing takes it. A read that still runs is
 /// freed once it ends (`takeEndedStartupRead`) or at shutdown.
 pub fn supersedeStartupCredential(state: *ServerState) void {
+    if (state.cfg.minimalKernel()) return;
     const pending = state.startup_credential orelse return;
     state.startup_credential = null;
     // The server's own sign-in is still to come, so the first one starts
@@ -5390,6 +5521,7 @@ fn awaitStartupCredentialRead(state: *ServerState, read: *startup_credential_rea
 /// `initialize` comes again. A Keychain read cannot be interrupted, so this
 /// waits for it.
 fn dropStartupCredential(state: *ServerState) void {
+    if (state.cfg.minimalKernel()) return;
     if (state.abandoned_startup_read) |read| {
         state.abandoned_startup_read = null;
         read.deinit();
@@ -6292,7 +6424,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                     .token = try alloc.dupe(u8, state.cfg.credential_override.?),
                     .source = .ai_gateway_api_key,
                 }
-            else if (target == .gateway and state.cfg.minimalKernel())
+            else if (state.cfg.minimalKernel())
                 return state.writer.writeError(alloc, msg.id, missingSignInError(alloc, target))
             else credential: {
                 const prepared = prepareBoundCredential(
@@ -6371,7 +6503,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                     .message = "Provider returned no supported models",
                 });
             }
-            var settings = try loadMergedSettings(state, alloc, state.workspace_root);
+            var settings: config_runtime.Settings = if (state.cfg.minimalKernel()) .{} else try loadMergedSettings(state, alloc, state.workspace_root);
             defer settings.deinit(alloc);
             const saved_model = settings.models.get(target);
             var selected_model = if (target == .configured)
@@ -10101,6 +10233,7 @@ test "ACP publishes an account-bound refreshed Codex token for later prompts" {
     state.subagent_authority_mutex = .init;
     state.auth_epoch = .init(0);
     state.route_binding = .init();
+    state.invalidated_fx_route = null;
     state.web_search_runtime = web_search_runtime.Runtime.init(.{});
     state.cfg.credential_override = null;
     state.cfg.gateway_retry_count = 0;
@@ -10157,6 +10290,7 @@ test "ACP rejects a refreshed Gateway login for another team and takes one for t
     state.subagent_authority_mutex = .init;
     state.auth_epoch = .init(0);
     state.route_binding = .init();
+    state.invalidated_fx_route = null;
     state.web_search_runtime = web_search_runtime.Runtime.init(.{});
     state.cfg.credential_override = null;
     state.cfg.gateway_retry_count = 0;
@@ -10202,6 +10336,7 @@ test "ACP rejects refreshed Codex tokens for another account" {
     state.subagent_authority_mutex = .init;
     state.auth_epoch = .init(0);
     state.route_binding = .init();
+    state.invalidated_fx_route = null;
     state.cfg.credential_override = null;
     state.api_key = try alloc.dupe(u8, "stale-token");
     state.account_id = try alloc.dupe(u8, "acct-1");
@@ -10237,6 +10372,7 @@ test "ACP bumps auth_epoch, clears live credential on 401, and syncs host-manage
     state.subagent_authority_mutex = .init;
     state.auth_epoch = .init(0);
     state.route_binding = .init();
+    state.invalidated_fx_route = null;
     defer secret.clearActiveHostManagedTokenFor(@intFromPtr(&state));
     state.web_search_runtime = web_search_runtime.Runtime.init(.{});
     state.cfg.credential_override = "override-secret";
@@ -11048,4 +11184,111 @@ test "ACP seedSessionCredentialIdentity writes once for unset v2 sessions withou
     var durable = try reopened.durableState(alloc, workspace);
     defer durable.deinit(alloc);
     try std.testing.expect(durable.state.credential_identity.?.eql(first));
+}
+
+test "ACP initialize rejects corrupt settings, bad workspaces, and broken routing despite provider override" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    if (io_mod.getenv("FX_PROVIDER") != null) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    for ([_]struct { payload: []const u8, override: ?model_provider.ProviderId }{
+        .{ .payload = "{broken", .override = null },
+        .{ .payload = "{\"workspaces\":123}", .override = null },
+        .{ .payload = "{\"provider_strict\":\"yes\"}", .override = .gateway },
+        .{ .payload = "{\"provider_order\":\"azure\"}", .override = .gateway },
+    }) |case| {
+        var fixture: HeldKeychainFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        try fixture.home.tmp.dir.writeFile(io_mod.getIo(), .{
+            .sub_path = ".fx/settings.json",
+            .data = case.payload,
+        });
+        fixture.keychain.hold_loads.store(false, .release);
+        fixture.state.cfg.auth_mode = .local;
+        fixture.state.cfg.provider_override = case.override;
+
+        var msg = try jsonrpc.parseMessage(alloc, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}");
+        defer jsonrpc.freeMessage(alloc, &msg);
+        fixture.state.handled_request = &msg;
+        defer fixture.state.handled_request = null;
+
+        try handleInitialize(&fixture.state, alloc, &msg);
+        try std.testing.expect(!fixture.state.initialized);
+        try fixture.expectErrorReply(1, ErrorCode.invalid_request, "Configured provider settings are invalid; repair profile settings and restart fx.");
+    }
+}
+
+test "ACP refresh checks expected identity before binding index.last and post-401 re-select stays pinned" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var home: @import("../core/auth/stored_login_testing.zig").StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    const other_login = "{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\"," ++
+        "\"access_token\":\"other-access\",\"refresh_token\":\"other-refresh\",\"expires_at_ms\":4102444800000," ++
+        "\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\",\"account_id\":\"acct_other\",\"team_id\":\"team_other\"}";
+    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc };
+    defer keychain.deinit();
+    keychain.install();
+    try oauth_session.seedLoginForTest(alloc, &keychain, other_login);
+    defer oauth_session.FakeOAuthKeychain.uninstall();
+
+    var cfg = prompt_handler.testServerConfig();
+    cfg.auth_mode = .local;
+    cfg.minimal_kernel = false;
+    var state = ServerState{
+        .alloc = alloc,
+        .cfg = cfg,
+        .writer = jsonrpc.Writer.init(),
+    };
+    defer state.deinit();
+
+    // Unbound refresh with mismatched account or team fails before binding or rotating.
+    state.gateway_team = try alloc.dupe(u8, "team_expected");
+    try std.testing.expectError(
+        error.FxLoginAccountChanged,
+        refreshModelCredential(@ptrCast(&state), alloc, .fx_login, .force, "acct_expected", "rejected-tok"),
+    );
+    try std.testing.expect(!state.route_binding.isBound());
+    try std.testing.expectError(
+        error.CredentialAuthorityChanged,
+        refreshModelCredential(@ptrCast(&state), alloc, .fx_login, .force, "acct_other", "rejected-tok"),
+    );
+    try std.testing.expect(!state.route_binding.isBound());
+
+    // Post-401 re-select on a previously bound fx_login refuses to switch to a different credential.
+    var fx_cred = blk: {
+        const tok = try alloc.dupe(u8, "expected-access");
+        errdefer secret.zeroAndFree(alloc, tok);
+        const acct = try alloc.dupe(u8, "acct_expected");
+        errdefer alloc.free(acct);
+        const team = try alloc.dupe(u8, "team_expected");
+        break :blk credentials.Credential{
+            .token = tok,
+            .source = .fx_login,
+            .account_id = acct,
+            .team_id = team,
+        };
+    };
+    defer fx_cred.deinit(alloc);
+    {
+        state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+        defer state.subagent_authority_mutex.unlock(io_mod.getIo());
+        adoptServerCredential(&state, &fx_cred);
+    }
+    try state.route_binding.bind("acct_expected.team_expected");
+    invalidateCredentialAfterUnauthorized(&state, .fx_login);
+    try std.testing.expect(state.invalidated_fx_route != null);
+
+    state.cfg.credential_override = "override-key";
+    if (selectCredentialForProvider(&state, .gateway)) |selected| {
+        try std.testing.expect(!selected);
+    } else |err| {
+        try std.testing.expect(err == error.CredentialAuthorityChanged);
+    }
+    try std.testing.expect(state.credential_source == null);
+
+    state.route_binding.clear();
+    try std.testing.expectError(error.CredentialAuthorityChanged, selectCredentialForProvider(&state, .gateway));
 }
