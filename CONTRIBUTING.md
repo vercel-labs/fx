@@ -97,7 +97,7 @@ Every root `tests/e2e/*.test.ts` file needs an entry in the first three files be
 | `tests/e2e/ci-shard-weights.json` | A weight that balances the eight CI shards: the file's run time on CI in seconds |
 | `scripts/pgso/shard-weights.json` | Needed only for a training or verification scenario: its run time in a PGSO shard in seconds, under `scenarios`. Until a PGSO run measures it, use its weight in `ci-shard-weights.json` |
 | `tests/e2e/macos-platform-tests.json` | Needed only when the file branches on `process.platform` or `platform()` being `darwin` or `linux` |
-| `tests/e2e/macos-shard-weights.json` | Needed for every root file: the file's macOS run time on CI in seconds, which balances the three pull request macOS shards, for the files in `macos-platform-tests.json`, and the six shards of the scheduled full macOS run (`.github/workflows/macos-e2e.yml`), for every file; `tests/e2e/ci-shards.test.ts` checks that each shard fits its time limit with one retry of its biggest file. A file too long for that sets `"parts"` and imports `describe`, `expect`, and `test` from `./e2e-part` |
+| `tests/e2e/macos-shard-weights.json` | Needed for every root file: the file's macOS run time on CI in seconds, which balances the pull request macOS shards in `.github/workflows/pr.yml`, for the files in `macos-platform-tests.json`, and the scheduled full macOS shards in `.github/workflows/nightly.yml`, for every file; `tests/e2e/ci-shards.test.ts` checks that each shard fits its time limit with one retry of its biggest file. A file too long for that sets `"parts"` and imports `describe`, `expect`, and `test` from `./e2e-part` |
 
 The corpus drives the macOS arm64 PGSO build, which profiles fx on the training files, optimizes the code they exercise for speed, and compiles the functions they show to be cold for size. Classify a file as training when it covers common or performance-sensitive behavior. Use verification-only for correctness, recovery, security, or rare behavior that the build must pass without treating it as hot. Use an intentional exclusion only for coverage that requires a dev build, is nondeterministic, needs the network or credentials, involves sound, or tests the harness itself, and record the reason. A test added to an existing file inherits that file's classification, and removing a file means removing its entries.
 
@@ -132,7 +132,7 @@ zig build fuzz -Dfuzz-target=sse_framing -Dfuzz-extra-input=/tmp/input   # and o
 
 When the search finds a failure, Zig 0.17 prints `error: test '...'` but still exits with status 0, so read the output. Without a limit, `--fuzz` runs until you stop it and opens Zig's web interface.
 
-The Fuzz workflow fuzzes each target on `main` every night for about 20 minutes, and for two minutes on a pull request that changes the fuzzing setup. When the nightly run finds a failure, it uploads the failing input as an artifact and opens an issue titled `Nightly fuzz failure: <target>`, or comments on that issue if it is already open. To fix the failure, copy the input into `tests/fuzz/corpus/<target>/` and run `zig build fuzz -Dfuzz-target=<target>` to reproduce it. That build uses Debug by default, which adds allocation stack traces to leak reports. Keep the input file in the fix's pull request, so `zig build test` replays it on every pull request after that.
+The `fuzz` suite in `.github/workflows/nightly.yml` fuzzes each target on `main` every night for about 20 minutes, and `.github/workflows/pr.yml` runs a short search on pull requests that change affected decoders or the fuzzing setup. When the nightly run finds a failure, it uploads the failing input as an artifact and opens an issue titled `Nightly fuzz failure: <target>`, or comments on that issue if it is already open. To fix the failure, copy the input into `tests/fuzz/corpus/<target>/` and run `zig build fuzz -Dfuzz-target=<target>` to reproduce it. That build uses Debug by default, which adds allocation stack traces to leak reports. Keep the input file in the fix's pull request, so `zig build test` replays it on every pull request after that.
 
 A saved input holds the values the test reads from its `std.testing.Smith`, in order. For example, a test that calls `smith.slice` reads a 4-byte little-endian length and then that many bytes. Inputs that the fuzzer saves are already in this form. Inline seeds go through `@import("fuzz_seed").slices`, which writes each one in this form for a test whose first read is `smith.slice`. A seed written as a plain string would lose its first four bytes to the length. A target whose first read is `smith.slice` names the size of the buffer that slice reads into once, as a constant, and checks its saved files in a test next to its fuzz test, with `try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").<target>, <buffer_bytes>);`. Smith reads a saved length past the buffer as an empty slice, so that check refuses it. A session manager target uses `testing_corpus.expectSavedSlicesWithin` in the same way.
 
@@ -146,11 +146,11 @@ To add a target, write the fuzz test in the file it covers and add an entry to `
 TSAN_OPTIONS=halt_on_error=0:abort_on_error=0 zig build test -Dsanitize-thread=true -p /tmp/fx-tsan
 ```
 
-Without those options, the sanitizer aborts a test binary once it has reported a race, so that binary's later tests don't run. The Thread Sanitizer workflow runs the unit tests this way on `main` every night and lists each race in its job summary. It reports races without failing. A sanitized suite runs slower, so a few tests that depend on timing fail in it, such as the `command_runner` tests of output read after a command exits. Those failures aren't races.
+Without those options, the sanitizer aborts a test binary once it has reported a race, so that binary's later tests don't run. The `tsan` suite in `.github/workflows/nightly.yml` runs the unit tests this way on `main` every night and lists each race in its job summary. It reports races without failing. A sanitized suite runs slower, so a few tests that depend on timing fail in it, such as the `command_runner` tests of output read after a command exits. Those failures aren't races.
 
 ### Check startup performance
 
-The `Startup Latency` check fails a pull request when any benchmarked command takes longer than 2 ms on the Linux CI runner. To measure before you push, run:
+The `Startup Latency` check holds every benchmarked command to a 2 ms mean on the Linux CI runner; a command over 2 ms is re-measured once, and the check fails when the second measurement is also over 2 ms. To measure before you push, run:
 
 ```bash
 ./benchmarks/startup.sh --quick
@@ -241,33 +241,17 @@ Only maintainers can add labels. Maintainers add the label when they open the pu
 
 CI runs on every push to a pull request, including drafts. Linux x86_64 gates every change, because most fx behavior is the same on every platform. A result counts only for the exact commit it ran on, so each new push needs a new passing run.
 
-These five checks must pass before a pull request merges:
+One required check must pass before a pull request merges:
 
 | Check | What it runs |
 | --- | --- |
-| `Build & Test` | Formatting, the PGSO corpus, the public-surface, compactor-boundary, and indexer-boundary checks, the ReleaseSafe unit tests, the TLA+ model checks and drivers that run on every pull request, and the SDK package jobs, including the libfx durable-session model check when the change needs it |
-| `E2E (deterministic)` | Every end-to-end file, split across twelve weighted shards, plus the MCP conformance baseline |
-| `Shellcheck` | `bash -n` and `shellcheck` on the scripts listed in the job, such as `benchmarks/startup.sh` and `scripts/detect-macos-need.sh` |
-| `Startup Latency` | The benchmarked CLI commands on a ReleaseSafe build, each held to 2 ms, plus the interactive performance test in `tests/e2e/tui-performance.test.ts` |
-| `macOS arm64` | The macOS checks when the change needs them, and otherwise a pass without starting a macOS runner |
+| `CI` | Gate job of `.github/workflows/pr.yml` (`scripts/ci_gate.py`). Requires every always-on job (Shellcheck, static checks, script tests, ReleaseSafe and stable builds, Linux x86_64 and arm64 unit tests, macOS cross-compile and x86_64 build, benchmarks, binary size, session compatibility, arch-v2, and eval helper tests) plus every check group and E2E file chosen by the `Plan` job (`scripts/select_checks.py` and `scripts/ci_checks/*.json`). |
 
-CI retries a failed end-to-end file once. A file that passes only on the retry gets a warning annotation, and you should investigate it as a possible race.
+Pull request E2E runs do not retry failed files (`FX_E2E_NO_RETRY=1`).
 
-`scripts/detect-macos-need.sh` decides whether a change needs macOS. It runs the macOS checks when the change touches:
+The `Plan` job in `.github/workflows/pr.yml` (`scripts/select_checks.py` and `scripts/ci_checks/platform.json`) decides whether a pull request runs the `macos` and `macos-sdk-native` groups, using their covered folders, own files, nightly coverage map entries, and the `macos` / `ci:macos` labels. Changes to `build.zig`, `build.zig.zon`, `.github/workflows/`, or the CI selector run every group.
 
-- A Zig file's macOS, BSD, or Linux code: a changed line that picks a path by the build's OS (such as `builtin.os.tag == .macos`, `isDarwin()`, or `std.os.linux`) or imports a darwin file, or a changed line in or next to such code, in a function or struct it is or picks, or in a function that calls it. A file named for macOS, such as `darwin_pidinfo.zig`, counts whole, and so does a file that is not UTF-8 or whose brackets do not balance. A `.macos` passed as data, a comment, or a string does not count. `scripts/zig_platform_code.py` decides
-- `build.zig` or `build.zig.zon`
-- The macOS signing script
-- The signing tests that the macOS unit job runs, `scripts/tests/test_macos_signing.py` and `scripts/tests/test_signed_macos.py`, and every file they load, such as `scripts/compare_signed_macos.py` and the `scripts/pgso/` modules it imports
-- The native SDK addon
-- An end-to-end file listed in `tests/e2e/macos-platform-tests.json`
-- A shared end-to-end helper that reads the platform
-- A TLA+ driver that only macOS runs, one that `.github/workflows/macos.yml` names, or a local file it imports or a model it checks
-- The macOS checks themselves: `.github/workflows/macos.yml`, `scripts/detect-macos-need.sh`, and the scripts and E2E runner files they use, such as `scripts/ci-diff-base.sh`, `scripts/download-tla2tools.sh`, and `tests/e2e/ci-run-files.sh`
-
-When the detector can't read the change, the `macOS arm64` check fails instead of passing.
-
-`scripts/detect-ci-need.sh` decides whether a pull request runs CI's six model checks. The libfx durable-session model check takes about 45 minutes in all, split over four `SDK durable model check` parts that run side by side (`scripts/sdk-model-check.sh`), and runs when the change touches:
+`scripts/select_checks.py` and `scripts/ci_checks/` decide which model checks a pull request runs. The `sdk-model` group splits the libfx durable-session model check across ten parallel shards (`scripts/sdk-model-check.sh --shard`), and runs when the change touches:
 
 - `sdk/`
 - The SDK models in `tests/tla/sdk/` or their drivers in `tests/tla/drivers/*.mjs` and `tests/tla/drivers/sdk/`
@@ -294,13 +278,13 @@ The `TLA+ transcript window model` job takes about 4 minutes and runs its checks
 
 The `TLA+ subagent deep models`, `TLA+ subagent, turn cancel, and session models`, and `TLA+ subagent and session-write drivers` jobs run in parallel, take 10 to 14 minutes, and run their checks when the change touches:
 
-- `src/core/subagent/`, `src/core/session/`, `src/core/agent/worker_runtime.zig`, `src/core/agent/runtime/parallel_execution.zig`, `src/core/app/app_session_runtime.zig`, `src/core/app/input_submit_runtime.zig`, `src/core/app/app_agents_runtime.zig`, `src/core/session_manager/log.zig`, `src/core/session_manager/storage.zig`, or `src/core/session_manager/session.zig`
+- `src/core/subagent/`, `src/core/session/`, `src/core/agent/worker_runtime.zig`, `src/core/agent/runtime/parallel_execution.zig`, `src/core/app/app_session_runtime.zig`, `src/core/app/input_submit_runtime.zig`, `src/core/app/app_agents_runtime.zig`, `src/core/session_manager/log.zig`, `src/core/session_manager/storage.zig`, `src/core/session_manager/session.zig`, `src/core/execution/managed_execution_contract.zig`, or `src/tools/shell/`
 - The models in `tests/tla/subagent/`, `tests/tla/turn_cancel/`, and `tests/tla/submit_gate/`, the session-write, live sessions, and accepted-input models in `tests/tla/session/`, or their drivers in `tests/tla/drivers/subagent/`, `tests/tla/drivers/turn_cancel/`, `tests/tla/drivers/session/write.test.ts`, `tests/tla/drivers/session/live.test.ts`, and `tests/tla/drivers/session/accepted-input.test.ts`
 - The shared code in `tests/tla/lib/` and `tests/tla/drivers/lib/`, or the helpers those drivers load: `tests/e2e/tmux-helpers.ts` and the `tests/e2e/fixtures/held-replies.ts` it imports, `tests/e2e/saved-sessions.ts`, `tests/evals/eval-helpers.ts`, `tests/e2e/fixtures/mcp-modern-http.ts`, and `tests/e2e/fixtures/shared-helpers.ts`
 
 The `TLA+ shell quiet notice model` job takes about 2 minutes and runs its checks when the change touches:
 
-- `src/core/execution/quiet_notice.zig`, `src/core/execution/managed_execution.zig`, or `src/tools/shell/`
+- `src/core/execution/quiet_notice.zig`, `src/core/execution/managed_execution.zig`, `src/core/execution/managed_execution_contract.zig`, or `src/tools/shell/`
 - The model in `tests/tla/managed_execution/` or its drivers in `tests/tla/drivers/managed_execution/`
 - The shared code in `tests/tla/lib/`, `tests/tla/drivers/lib/`, and `tests/tla/drivers/graph.mjs`, or the helpers those drivers load: `tests/e2e/tmux-helpers.ts` and the `tests/e2e/fixtures/held-replies.ts` it imports, and `tests/evals/eval-helpers.ts`
 
@@ -310,11 +294,11 @@ The `TLA+ ACP models and drivers` job takes about 5 minutes and runs its checks 
 - The models in `tests/tla/acp/` or their drivers in `tests/tla/drivers/acp/`
 - The code those drivers share: `tests/tla/drivers/lib/` and `tests/tla/lib/`, or the helpers they load: the fake Gateway in `tests/e2e/tmux-helpers.ts` and the `tests/e2e/fixtures/held-replies.ts` it imports, `tests/evals/eval-helpers.ts`, and the saved-session helpers in `tests/e2e/saved-sessions.ts`
 
-All six run when the change touches `build.zig`, `build.zig.zon`, `.github/workflows/ci.yml`, `scripts/detect-ci-need.sh`, `scripts/ci-diff-base.sh`, `scripts/clean-git.sh`, `scripts/download-tla2tools.sh`, or `scripts/download-verified.sh`, and on every push to `main`. When the detector can't read the change, `Build & Test` fails instead of passing.
+All groups run when the change touches `build.zig`, `build.zig.zon`, `.github/workflows/`, `scripts/select_checks.py`, `scripts/ci_gate.py`, or `scripts/ci_checks/`, and on every push to `main`. When `Plan` can't read the change, `CI` fails instead of passing.
 
-Other workflows and benchmark jobs also report on pull requests, such as the `Examples` workflow when `examples/` changes and the `Shell command overhead` benchmark when the shell tool or the command runner changes. Only the five checks above are required to merge, but look into any check that fails. Two of the others need more explanation:
+All pull request checks — including `examples`, `bench-shell-overhead`, and Linux `binary-size` — run inside `.github/workflows/pr.yml` behind the `CI` gate. Two areas need more explanation:
 
-- The binary size workflow builds the Linux release targets for the pull request and its base commit on native runners, reports the size change, and smoke-tests each binary. The macOS targets are measured after the merge, on each push to `main`. Growth of 52,429 bytes (0.05 MiB) or more on a platform adds a warning. Investigate growth you can't explain.
+- The `binary-size` job in `pr.yml` builds the Linux release targets for the pull request and its base commit on native runners, reports the size change, and smoke-tests each binary. The macOS targets are measured in `.github/workflows/nightly.yml` (`binary-size-macos`). Growth of 52,429 bytes (0.05 MiB) or more on a platform adds a warning. Investigate growth you can't explain.
 - The macOS arm64 PGSO workflow does not run on pull requests. The release dry run runs it every night on `main`, and stable releases always run it. A change to the PGSO pipeline runs it with the command in the table below. [scripts/pgso/README.md](scripts/pgso/README.md) explains the pipeline and its acceptance gates.
 - The Linux arm64 PGSO workflow, `.github/workflows/pgso-linux-arm64.yml`, runs in the same nightly release dry run. It qualifies a Linux candidate with the same sharded jobs as the macOS workflow. The stable release always runs it and ships its candidate as the Linux arm64 binary. `.github/workflows/pgso-linux-x86_64.yml` qualifies a Linux x86_64 candidate the same way, and the stable release ships it as the Linux x86_64 binary.
 
@@ -322,24 +306,25 @@ Other runs start only on request:
 
 | Run | Command |
 | --- | --- |
-| macOS checks (branches in `vercel-labs/fx`) | `gh workflow run macos.yml --ref your-branch`, or add the `ci:macos` label |
-| libfx durable-session and MCP model checks | `gh workflow run ci.yml --ref your-branch` |
+| macOS checks on a PR | Add the `macos` or `ci:macos` label, then re-run `PR` (`gh run rerun <run-id>`) or close and reopen the PR |
+| Full macOS E2E | `gh workflow run nightly.yml --ref your-branch -f suite=macos-e2e` |
+| libfx durable-session and TLA+ model checks | Add the `ci:sdk` / `ci:tla-*` label and re-run `PR`, or run `gh workflow run nightly.yml --ref your-branch -f suite=tla` / `-f suite=sdk-model` |
 | PGSO qualification | `gh workflow run pgso-macos-arm64.yml --ref your-branch` |
 | Linux PGSO qualification | `gh workflow run pgso-linux-arm64.yml --ref your-branch` or `pgso-linux-x86_64.yml` |
-| Live ACP suite | `gh workflow run ci.yml --ref your-branch -f acp_live=true` |
-| Long-turn memory benchmark | `gh workflow run bench.yml --ref your-branch -f long_turn_memory=true` |
-| Agent capacity benchmark | `gh workflow run bench.yml --ref your-branch -f agent_capacity=true` |
-| libfx runtime benchmark | `gh workflow run bench.yml --ref your-branch -f libfx_runtime=true` |
-| Fuzzing of one target | `gh workflow run fuzz.yml --ref your-branch -f target=<target>` |
-| Unit tests with ThreadSanitizer | `gh workflow run tsan.yml --ref your-branch` |
+| Live ACP suite | `gh workflow run nightly.yml --ref your-branch -f suite=acp-live` |
+| Long-turn memory benchmark | `gh workflow run nightly.yml --ref your-branch -f suite=long-turn-memory` |
+| Agent capacity benchmark | `gh workflow run nightly.yml --ref your-branch -f suite=agent-capacity` |
+| libfx runtime benchmark | `gh workflow run nightly.yml --ref your-branch -f suite=libfx-ttft` |
+| Fuzzing of one target | `gh workflow run nightly.yml --ref your-branch -f suite=fuzz -f target=<target>` |
+| Unit tests with ThreadSanitizer | Add the `ci:tsan` label and re-run `PR`, or run `gh workflow run nightly.yml --ref your-branch -f suite=tsan` |
 
-Only maintainers can start these runs or add the `ci:macos` label, and `gh workflow run --ref` takes only branches in `vercel-labs/fx`. For a fork pull request, ask a maintainer to add `ci:macos`, and then a push or a close and reopen starts the macOS run. If CI doesn't start at all on your first pull request, a maintainer may need to approve the workflow run.
+Only maintainers can start these runs or add the `ci:macos` label, and `gh workflow run --ref` takes only branches in `vercel-labs/fx`. Adding a label never cancels or restarts a running `PR` check; re-run `PR` (`gh run rerun <run-id>`), push, or close and reopen so `Plan` reads the updated labels. Pull requests targeting a non-`main` branch run no `PR` check until retargeted to `main` and reopened or pushed. If CI doesn't start at all on your first pull request, a maintainer may need to approve the workflow run.
 
 ## Mark it ready for review
 
 Mark the pull request ready when all of these hold for its current commit:
 
-1. All five required checks passed. A queued, cancelled, skipped, or failed run doesn't count, and neither does a run on an earlier commit.
+1. The required `CI` check passed. A queued, cancelled, skipped, or failed run doesn't count, and neither does a run on an earlier commit.
 2. You ran `./zig-out/bin/fx` through the changed behavior.
 3. The diff against `main` contains only the files this change needs.
 4. The documentation that describes the behavior is up to date.
@@ -378,23 +363,9 @@ For example:
 
 Maintainers prepare each release in a pull request that bumps `pub const version` in `src/version.zig` and adds the new entry to `CHANGELOG.md`. When that pull request merges, the release workflow finds no tag for the new version, builds the binaries for every platform, creates the tag, and publishes the GitHub Release along with the binaries that the install script and `fx upgrade` download. Later pushes to `main` under the same version don't start a release. If a release fails and needs a fix, merge the fix, then run **Actions > Release** on `main` with `validate_only` off. Never create a version tag by hand. The [Releasing](AGENTS.md#releasing) section of AGENTS.md describes the changelog format and release markers.
 
-By default GitHub builds all four release targets. To use dedicated builders for version pushes, first restrict the `release-inbox` environment to `main`. Set its `FX_RELEASE_INBOX_SIGNERS` variable to the production principals and Ed25519 public keys in OpenSSH allowed signers format. Use different keys and principals from the dry run. Each dedicated builder needs the approved release build inputs. Check both builders and the coordinator before setting the repository variable `FX_EXTERNAL_BUILDS` to `true`. Manual runs, including validation, still use GitHub builders.
+Releases always build all four targets on GitHub-hosted runners.
 
-For an external release, join the **Release** run that the version push started. Do not dispatch another run. GitHub builds Linux arm64 and macOS Intel. The coordinator uploads the qualified Linux x86_64 and macOS arm64 binaries and their evidence to the unpublished `fx-staging-release-<run-id>-1` draft. GitHub waits up to five hours for each signed receipt. The signature binds the release mode, run, attempt, commit, target, and file digests. Neither a rehearsal receipt nor an artifact from a previous attempt can replace it.
-
-GitHub packages the verified Linux binary and checks the macOS binary again before signing. The Apple and publication approvals still apply. The publish job removes the complete staging draft before creating the version tag. If a transfer fails, inspect the original run and its draft. Never publish the staging draft. Reconnect to the original coordinator job if it is still active. Rerunning failed jobs cannot recover an external upload. A manual release rebuilds on GitHub.
-
-For v0.0.21 only, use **Actions > Recover v0.0.21** on `main` after the original Release run ends without publishing. This workflow requires both Mac jobs to have succeeded. It checks the original binaries against pinned hashes and builds only Linux arm64 and x86_64 with `ReleaseSafe`. It runs no new PGSO builds. The Apple and release approvals still apply. It tags the original version commit, not the workflow commit. After publication, run **Publish libfx** with channel `stable` and tag `v0.0.21`.
-
-To rehearse without signing or publishing, use **Actions > Release dry run**. Leave `external_builds` off to build all four targets on GitHub. The nightly run also uses GitHub runners.
-
-For a coordinated rehearsal on `main`, the maintainer's coordinator dispatches **Release dry run** with `external_builds` enabled. The run uses its own commit, not the latest green commit. GitHub builds Linux arm64 and macOS Intel. The other two jobs wait up to three hours for the Linux x86_64 and macOS arm64 builds. Each must have a signed receipt for this run, attempt, commit, and target. GitHub verifies each external build before a separate read-only job runs that binary on its native platform. The Intel smoke test runs independently. Start a fresh run instead of rerunning jobs. An external rehearsal doesn't change the nightly issue or qualify a binary for signing.
-
-The workflow creates a temporary, unpublished GitHub release named `fx-staging-dry-run-<run-id>-1`. The coordinator uploads each binary, manifest, and native test report, then the receipt and its signature. GitHub checks the draft ID, commit, run, attempt, and file digests. Only the verified candidate and PGSO manifest become Actions artifacts. Keep private information out of both. After all four targets pass, the workflow removes its staging draft. If a run fails, inspect its draft and remove it without publishing it.
-
-Restrict the `dry-run-inbox` environment to `main`. Set `FX_INBOX_SIGNERS` to the allowed dry-run principals and Ed25519 public keys. The staging jobs need `Contents: write` to access the unpublished draft. They never run the uploaded binaries.
-
-Run the coordinator on a trusted maintainer machine. It uses the local GitHub CLI account to dispatch the workflow and upload files. GitHub can't restrict `Contents: write` to a single draft. That permission also allows changes to other releases and tags. Keep the GitHub login and the private receipt key off both builders. For automation, use short-lived credentials scoped to this repository and the permissions needed for dispatch and uploads.
+To rehearse without signing or publishing, use **Actions > Release dry run**. Both manual dispatches and the nightly run build all four targets on GitHub-hosted runners.
 
 To check release artifacts without publishing anything, run **Actions > Release** on `main` with `validate_only` enabled. The run builds every target, runs the PGSO qualification, and notarizes the macOS binaries. It creates no tag or GitHub Release, uploads nothing to the CDN, and changes no update channel.
 

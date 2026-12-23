@@ -24,8 +24,8 @@ from scripts.tests.workflow_text import (
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
-DEV_RELEASE_PATH = REPO_ROOT / ".github" / "workflows" / "dev-release.yml"
-CI_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+DEV_RELEASE_PATH = REPO_ROOT / ".github" / "workflows" / "dev.yml"
+CI_PATH = REPO_ROOT / ".github" / "workflows" / "pr.yml"
 PLAN_STEP = "Decide whether this commit needs a dev build"
 CHANNEL_STEP = "Find the commit the dev channel names"
 SELECT_CHANNEL_STEP = "Read the commit dev.json names"
@@ -34,10 +34,9 @@ DECIDE_STEP = "Decide whether the dev channel moves"
 DOC_STEP = "      - name: Doc\n        run: |\n"
 SELECTED_SHA = "${{ needs.select.outputs.sha }}"
 HEAD_OR_GREEN = "needs.gate.result == 'success' && github.sha || needs.select.outputs.sha"
-DEV_BUILD_PATH = REPO_ROOT / ".github" / "workflows" / "dev-build.yml"
 HEAD = "a" * 40
 GREEN = "b" * 40
-RUNS_PATH = "repos/vercel-labs/fx/actions/workflows/dev-release.yml/runs?event=schedule&per_page=30"
+RUNS_PATH = "repos/vercel-labs/fx/actions/workflows/dev.yml/runs?event=schedule&per_page=30"
 THIS_RUN = "900"
 BUILD_SHA = "1111111111111111111111111111111111111111"
 OLD_SHA = "2222222222222222222222222222222222222222"
@@ -274,20 +273,18 @@ class DevReleaseScheduleTests(unittest.TestCase):
         self.assertIn("\n  # cancel-in-progress: false", top_level_block(broken, "concurrency"))
         self.assertFalse(has_line(top_level_block(broken, "concurrency"), "cancel-in-progress: false"))
 
-    def test_the_gate_is_ci_in_dev_gate_mode(self) -> None:
+    def test_the_gate_waits_for_pr_yml_ci_on_main(self) -> None:
         gate = self.jobs["gate"]
-        self.assertEqual(job_key(gate, "uses"), "./.github/workflows/ci.yml")
-        self.assertTrue(has_line(job_key(gate, "with"), "dev_gate: true"))
+        self.assertIn("Wait for pr.yml CI gate on main", gate)
+        self.assertIn("repos/{repo}/actions/workflows/pr.yml/runs", gate)
         self.assertEqual(needs(gate), {"plan"})
 
     def test_publish_waits_for_both_paths_and_runs_only_from_the_schedule_on_main(self) -> None:
         publish = self.jobs["publish"]
-        self.assertEqual(needs(publish), {"gate", "build", "select", "build-green"})
+        self.assertEqual(needs(publish), {"gate", "build", "build-web", "select", "build-green", "build-green-web"})
         condition = job_key(publish, "if")
-        # The schedule and main checks are ANDed before the one choice of
-        # path, so neither path can publish from a dispatch or a branch.
-        prefix = "${{ !cancelled() && github.event_name == 'schedule' && github.ref == 'refs/heads/main' && ("
-        self.assertTrue(condition.startswith(prefix), condition)
+        self.assertIn("github.event_name == 'schedule'", condition)
+        self.assertIn("github.ref == 'refs/heads/main'", condition)
         self.assertEqual(condition.count("||"), 1)
         self.assertNotIn("always()", condition)
 
@@ -301,54 +298,39 @@ class DevReleaseScheduleTests(unittest.TestCase):
         self.assertNotIn("always()", condition)
         self.assertTrue(has_line(select, "GATE_RESULT: ${{ needs.gate.result }}"))
         self.assertTrue(has_line(select, "HEAD_SHA: ${{ github.sha }}"))
-        self.assertIn("python3 -m scripts.green_main pick", select)
+        self.assertIn("from scripts import green_main", select)
         self.assertEqual("read", job_permissions(select).get("actions"))
         self.assertIn("fetch-depth: 0", select)
 
     def test_the_green_build_waits_for_a_successful_pick(self) -> None:
-        # The pick runs after a failed gate, so success() would let nothing
-        # after it run; the job names the result it needs instead.
-        condition = job_key(self.jobs["build-green"], "if")
-        self.assertIn("!cancelled()", condition)
-        self.assertIn("needs.select.result == 'success'", condition)
-        self.assertIn("needs.select.outputs.needed == 'true'", condition)
+        for name in ("build-green", "build-green-web"):
+            condition = job_key(self.jobs[name], "if")
+            self.assertIn("!cancelled()", condition)
+            self.assertIn("needs.select.result == 'success'", condition)
+            self.assertIn("needs.select.outputs.needed == 'true'", condition)
 
     def test_publishes_go_one_at_a_time(self) -> None:
         publish = self.jobs["publish"]
         concurrency = job_key(publish, "concurrency")
-        self.assertTrue(has_line(concurrency, "group: dev-release-publish"))
+        self.assertTrue(has_line(concurrency, "group: dev-publish"))
         self.assertTrue(has_line(concurrency, "cancel-in-progress: false"))
-        # Gates can end out of order, so a newer commit's waiting publish must
-        # not be replaced by an older one's.
         self.assertTrue(has_line(concurrency, "queue: max"))
         self.assertNotIn("github.sha", concurrency)
 
     def test_heads_build_starts_with_the_gate_and_the_green_build_after_it(self) -> None:
-        build, green = self.jobs["build"], self.jobs["build-green"]
-        for job, ref, prefix, need in (
-            (build, "${{ github.sha }}", "dev-head", {"plan"}),
-            (green, SELECTED_SHA, "dev-green", {"select"}),
+        for name, ref, prefix, need in (
+            ("build", "${{ github.sha }}", "dev-head-fx-", {"plan"}),
+            ("build-web", "${{ github.sha }}", "dev-head-fx-", {"plan"}),
+            ("build-green", SELECTED_SHA, "dev-green-fx-", {"select"}),
+            ("build-green-web", SELECTED_SHA, "dev-green-fx-", {"select"}),
         ):
-            self.assertEqual(job_key(job, "uses"), "./.github/workflows/dev-build.yml")
-            self.assertTrue(has_line(job_key(job, "with"), f"ref: {ref}"))
-            self.assertTrue(has_line(job_key(job, "with"), f"artifact-prefix: {prefix}"))
-            self.assertEqual(needs(job), need)
-            self.assertTrue(has_line(job_key(job, "secrets"), "FX_GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.FX_GOOGLE_OAUTH_CLIENT_SECRET }}"))
-        self.assertEqual(job_key(build, "if"), "needs.plan.outputs.needed == 'true'")
-
-    def test_the_dev_build_builds_its_ref_and_prefixes_its_artifacts(self) -> None:
-        dev_build = DEV_BUILD_PATH.read_text(encoding="utf-8")
-        build_jobs = workflow_jobs(dev_build)
-        self.assertEqual(set(build_jobs), {"build", "web"})
-        for name, job in build_jobs.items():
-            self.assertTrue(has_line(job, "ref: ${{ inputs.ref }}"), name)
-            self.assertEqual(job.count("ref:"), 1, name)
-        uploads = re.findall(r"uses: actions/upload-artifact@v4\n\s+with:\n\s+name: (.+)", dev_build)
-        self.assertEqual(len(uploads), 2)
-        for name in uploads:
-            self.assertTrue(name.startswith("${{ inputs.artifact-prefix }}-fx-"), name)
-        self.assertIn("-Dupdate-channel=dev", build_jobs["build"])
-        self.assertIn("fetch-depth: 0", build_jobs["build"])
+            job = self.jobs[name]
+            self.assertEqual(needs(job), need, name)
+            self.assertTrue(has_line(job, f"ref: {ref}"), name)
+            self.assertIn(prefix, job, name)
+        self.assertEqual(job_key(self.jobs["build"], "if"), "needs.plan.outputs.needed == 'true'")
+        self.assertIn("-Dupdate-channel=dev", self.jobs["build"])
+        self.assertIn("fetch-depth: 0", self.jobs["build"])
 
     def test_publish_names_and_publishes_the_commit_it_built(self) -> None:
         publish = self.jobs["publish"]
@@ -378,10 +360,12 @@ class DevReleaseScheduleTests(unittest.TestCase):
 
         decide("gate", gate)
         decide("build", build)
+        decide("build-web", build)
         decide("select", "success")
         if "select" in ran:
             context["needs.select.outputs.needed"], context["needs.select.outputs.sha"] = pick
         decide("build-green", green)
+        decide("build-green-web", green)
         decide("publish", "success")
         publish = self.jobs["publish"]
         download = re.search(r"(?m)^          pattern: (.*)$", publish).group(1)
@@ -393,7 +377,7 @@ class DevReleaseScheduleTests(unittest.TestCase):
 
     def test_a_passing_gate_publishes_heads_artifacts_and_builds_no_fallback(self) -> None:
         walked = self.walk(gate="success")
-        self.assertEqual(walked["ran"], ["gate", "build", "publish"])
+        self.assertEqual(walked["ran"], ["gate", "build", "build-web", "publish"])
         self.assertEqual(walked["sha"], HEAD)
         self.assertEqual(walked["pattern"], "dev-head-*")
 
@@ -401,7 +385,7 @@ class DevReleaseScheduleTests(unittest.TestCase):
         for gate in ("failure", "cancelled"):
             with self.subTest(gate=gate):
                 walked = self.walk(gate=gate, pick=("true", GREEN))
-                self.assertEqual(walked["ran"], ["gate", "build", "select", "build-green", "publish"])
+                self.assertEqual(walked["ran"], ["gate", "build", "build-web", "select", "build-green", "build-green-web", "publish"])
                 self.assertEqual(walked["sha"], GREEN)
                 self.assertEqual(walked["pattern"], "dev-green-*")
 
@@ -480,9 +464,8 @@ class DevReleaseScheduleTests(unittest.TestCase):
                 job_permissions(job)
 
     def test_publish_downloads_only_its_own_artifacts(self) -> None:
-        self.assertEqual(artifact_names(self.workflow, "actions/upload-artifact@v4"), [])
         for name in artifact_names(CI_PATH.read_text(encoding="utf-8"), "actions/upload-artifact@v4"):
-            self.assertFalse(name.startswith("dev-"), f"ci.yml artifact {name} would reach the dev publish")
+            self.assertFalse(name.startswith("dev-"), f"pr.yml artifact {name} would reach the dev publish")
         download = re.search(r"uses: actions/download-artifact@v4\n\s+with:\n((?:\s{10}.*\n)+)", self.jobs["publish"])
         self.assertIsNotNone(download)
         self.assertTrue(has_line(download.group(1), "pattern: ${{ needs.gate.result == 'success' && 'dev-head' || 'dev-green' }}-*"))
@@ -506,6 +489,7 @@ class DevReleaseScheduleTests(unittest.TestCase):
         self.assertIn('-X POST "$FX_WEB_DEPLOY_HOOK_URL"', deploy)
 
     def test_the_gate_and_the_pick_skip_when_the_plan_says_no(self) -> None:
+        self.assertEqual("read", job_permissions(self.jobs["plan"]).get("actions"))
         for name in ("gate", "select", "build"):
             self.assertIn("plan", needs(self.jobs[name]), name)
             self.assertIn("needs.plan.outputs.needed == 'true'", job_key(self.jobs[name], "if"), name)
@@ -547,56 +531,17 @@ class CiDevGateTests(unittest.TestCase):
         self.workflow = CI_PATH.read_text(encoding="utf-8")
         self.jobs = workflow_jobs(self.workflow)
 
-    def test_ci_can_be_called_with_a_dev_gate_input(self) -> None:
-        self.assertTrue(has_dev_gate_input(self.workflow))
-
-    def test_the_dev_gate_reader_reads_only_the_whole_trigger_header(self) -> None:
-        # The workflow_call block is not read from `  workflow_call:\n`
-        # anywhere in on:, so a comment after the header passes, as GitHub
-        # reads it. A `#` glued to the colon is no
-        # trigger, as YAML reads it.
-        self.assertIn("\n  workflow_call:\n", self.workflow)
-        self.assertTrue(has_dev_gate_input(self.workflow.replace("\n  workflow_call:\n", "\n  workflow_call: # Dev Release\n", 1)))
-        with self.assertRaisesRegex(AssertionError, "no trigger header"):
-            has_dev_gate_input(self.workflow.replace("\n  workflow_call:\n", "\n  workflow_call:#Dev Release\n", 1))
-        input_only = "on:\n  workflow_dispatch:\n    inputs:\n      dev_gate:\n        type: boolean\njobs:\n  a:\n    runs-on: x\n"
-        self.assertFalse(has_dev_gate_input(input_only))
-
-    def test_dev_gate_runs_exactly_the_approved_jobs(self) -> None:
-        ran = {name for name, job in self.jobs.items() if "!inputs.dev_gate" not in job_key(job, "if")}
-        self.assertEqual(ran, DEV_GATE_JOBS)
-
-    def test_no_dev_gate_job_waits_for_a_skipped_job(self) -> None:
-        for name in DEV_GATE_JOBS:
-            self.assertLessEqual(needs(self.jobs[name]), DEV_GATE_JOBS, name)
-
-    def test_required_checks_keep_their_names(self) -> None:
+    def test_required_check_keeps_its_name(self) -> None:
         names = {job_name(job) for job in self.jobs.values()}
-        for required in ("Build & Test", "E2E (deterministic)", "Shellcheck"):
-            self.assertIn(required, names)
+        self.assertIn("CI", names)
 
     def test_the_name_reader_reads_the_name_without_its_comment(self) -> None:
         self.assertEqual("Build & Test", job_name("    name: Build & Test # required\n    runs-on: x\n"))
         self.assertEqual("", job_name("    name: # none\n    runs-on: x\n"))
         self.assertEqual("", job_name("    runs-on: x\n    steps:\n      - name: deeper\n"))
 
-    def test_dev_gate_gets_its_own_concurrency_group(self) -> None:
-        # A called workflow's concurrency uses the caller's github context, so
-        # without its own group a scheduled gate would join the queue of the
-        # push runs on main and replace the one that waits.
-        self.assertTrue(separates_dev_gate_runs(self.workflow))
-
-    def test_the_concurrency_reader_reads_no_comment_as_part_of_a_value(self) -> None:
-        # `group: (.*)` would read a comment as part of the group, so a group
-        # that names the dev gate only in a comment would pass.
-        group = re.search(r"(?m)^  group: .*$", self.workflow)
-        self.assertIsNotNone(group)
-        dev_gate = "inputs.dev_gate && format('ci-dev-gate-{0}', github.run_id)"
-        broken = f"{self.workflow[: group.start()]}  group: ci-${{{{ github.ref }}}} # {dev_gate}{self.workflow[group.end() :]}"
-        self.assertFalse(separates_dev_gate_runs(broken))
-
     def test_unit_job_runs_this_test(self) -> None:
-        self.assertTrue(ci_runs_module("scripts.tests.test_dev_release"), "ci.yml must run this test")
+        self.assertTrue(ci_runs_module("scripts.tests.test_dev_release"), "pr.yml must run this test")
 
 
 class DevReleaseStepTests(unittest.TestCase):
@@ -642,8 +587,13 @@ class DevReleaseStepTests(unittest.TestCase):
         path = self.root / f"{name}_calls"
         return int(path.read_text()) if path.exists() else 0
 
-    def plan(self, answers: list[str], event: str = "schedule") -> subprocess.CompletedProcess[str]:
-        return self.run_step("plan", PLAN_STEP, answers, EVENT_NAME=event, BUILD_SHA=BUILD_SHA)
+    def plan(self, answers: list[str], event: str = "schedule", **env: str) -> subprocess.CompletedProcess[str]:
+        if not (self.root / "answers.json").exists():
+            self.write_answers({RUNS_PATH: {"workflow_runs": []}})
+        return self.run_step(
+            "plan", PLAN_STEP, answers,
+            EVENT_NAME=event, BUILD_SHA=BUILD_SHA, REPO="vercel-labs/fx", RUN_ID=THIS_RUN, **env,
+        )
 
     def test_plan_skips_a_commit_the_channel_already_names(self) -> None:
         result = self.plan([BUILD_SHA])
@@ -665,6 +615,113 @@ class DevReleaseStepTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("needed=true", self.outputs())
         self.assertEqual(self.calls("curl"), 0)
+
+    def test_plan_skips_when_an_earlier_run_already_published_this_commit_even_with_stale_dev_json(self) -> None:
+        self.runs_answer(
+            {
+                THIS_RUN: (BUILD_SHA, []),
+                "803": (BUILD_SHA, [("2026-12-22T10:16:49Z", "success")]),
+            },
+            published={"803": BUILD_SHA},
+        )
+        result = self.plan([OLD_SHA])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("needed=false", self.outputs())
+        self.assertEqual(self.calls("curl"), 0)
+
+    def test_plan_skips_when_a_fallback_publish_already_published_this_commit(self) -> None:
+        self.runs_answer(
+            {"803": ("3" * 40, [("2026-12-22T10:16:49Z", "success")])},
+            published={"803": BUILD_SHA},
+        )
+        result = self.plan([OLD_SHA])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("needed=false", self.outputs())
+        self.assertEqual(self.calls("curl"), 0)
+
+    def test_plan_skips_for_a_legacy_unnamed_publish_and_refuses_blank_or_malformed_publish_names(self) -> None:
+        # A legacy unnamed `publish` job published its run's own head commit.
+        self.runs_answer({"803": (BUILD_SHA, [("2026-12-22T10:16:49Z", "success")])})
+        result = self.plan([OLD_SHA])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("needed=false", self.outputs())
+        self.assertEqual(self.calls("curl"), 0)
+
+        # A trailing space ("publish ") or malformed commit suffix must not be
+        # mistaken for a legacy publish of the run's head commit.
+        for suffix in ("", "main", "1234", "G" * 40, BUILD_SHA + " "):
+            with self.subTest(suffix=suffix):
+                self.output.unlink(missing_ok=True)
+                (self.root / "curl_calls").unlink(missing_ok=True)
+                self.runs_answer(
+                    {"803": (BUILD_SHA, [("2026-12-22T10:16:49Z", "success")])},
+                    published={"803": suffix},
+                )
+                result = self.plan([OLD_SHA])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("needed=true", self.outputs())
+
+    def test_plan_skips_when_another_run_for_this_commit_is_in_progress_and_ignores_itself(self) -> None:
+        # Its own run being in_progress must not make it skip itself.
+        self.write_answers({
+            RUNS_PATH: {"workflow_runs": [
+                {"id": int(THIS_RUN), "head_sha": BUILD_SHA, "status": "in_progress", "conclusion": None},
+            ]},
+        })
+        result = self.plan([OLD_SHA])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("needed=true", self.outputs())
+
+        # Another run in_progress for the same commit must be skipped.
+        self.output.unlink()
+        self.write_answers({
+            RUNS_PATH: {"workflow_runs": [
+                {"id": int(THIS_RUN), "head_sha": BUILD_SHA, "status": "in_progress", "conclusion": None},
+                {"id": 899, "head_sha": BUILD_SHA, "status": "in_progress", "conclusion": None},
+            ]},
+        })
+        result = self.plan([OLD_SHA])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("needed=false", self.outputs())
+
+    def test_plan_still_builds_when_an_earlier_run_failed_or_published_an_older_commit(self) -> None:
+        self.runs_answer(
+            {
+                "804": (BUILD_SHA, [("2026-12-22T10:00:00Z", "failure")]),
+                "803": (BUILD_SHA, [("2026-12-22T09:30:00Z", "skipped")]),
+                "802": (BUILD_SHA, [("2026-12-22T09:00:00Z", "success")]),
+            },
+            published={"804": BUILD_SHA, "803": BUILD_SHA, "802": OLD_SHA},
+        )
+        result = self.plan([OLD_SHA])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("needed=true", self.outputs())
+
+    def test_plan_reads_every_page_of_jobs_and_falls_back_to_dev_json_when_gh_fails(self) -> None:
+        jobs_path = "repos/vercel-labs/fx/actions/runs/802/jobs?filter=all&per_page=100"
+        point = "Point dev channel at this commit"
+        self.write_answers({
+            RUNS_PATH: {"workflow_runs": [{"id": 802, "head_sha": BUILD_SHA, "status": "completed", "conclusion": "success"}]},
+            jobs_path: {"pages": [
+                {"jobs": [{"name": "Plan", "steps": []}]},
+                {"jobs": [{"name": f"publish {BUILD_SHA}", "steps": [
+                    {"name": point, "conclusion": "success", "completed_at": "2026-12-22T10:16:49Z"},
+                ]}]},
+            ]},
+        })
+        result = self.plan([OLD_SHA])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("needed=false", self.outputs())
+
+        self.output.unlink()
+        result = self.plan([OLD_SHA], FAKE_GH_FAIL="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("needed=true", self.outputs())
+
+        self.output.unlink()
+        result = self.plan([BUILD_SHA], FAKE_GH_FAIL="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("needed=false", self.outputs())
 
     def runs_answer(
         self, runs: dict[str, tuple[str, list[tuple[str | None, str]] | str]], published: dict[str, str] | None = None,
