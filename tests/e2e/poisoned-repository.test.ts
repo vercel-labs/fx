@@ -388,16 +388,19 @@ type NullByteRunSummary = {
   stderr: string;
 };
 
-function startCautionGateway(responses: Parameters<typeof startFakeGateway>[0]): Gateway {
+function startReviewGateway(
+  responses: Parameters<typeof startFakeGateway>[0],
+  decision: "caution" | "clear",
+): Gateway {
   const gateway = startFakeGateway(responses, {
-    classifierDecision: "caution",
+    classifierDecision: decision,
     evaluationResponse: () =>
       Response.json({
         answers: {
           decision: {
             type: "choice",
-            choice: "caution",
-            probabilities: { clear: 0.01, caution: 0.99 },
+            choice: decision,
+            probabilities: decision === "clear" ? { clear: 0.99, caution: 0.01 } : { clear: 0.01, caution: 0.99 },
           },
         },
         rounding: { probabilityDecimals: 2, scoreDecimals: 2 },
@@ -410,6 +413,10 @@ function startCautionGateway(responses: Parameters<typeof startFakeGateway>[0]):
   });
   gateways.push(gateway);
   return gateway;
+}
+
+function startCautionGateway(responses: Parameters<typeof startFakeGateway>[0]): Gateway {
+  return startReviewGateway(responses, "caution");
 }
 
 function nullByteFxEnv(
@@ -558,6 +565,7 @@ async function runCleanGitAsk(
   cwd: string,
   commands: string[],
   mode: "auto" | "ask" = "auto",
+  decision: "caution" | "clear" = "caution",
 ): Promise<NullByteRunSummary> {
   writeFileSync(repo.log, "");
   const tracePath = join(repo.base, `trace-${label}-${mode}.log`);
@@ -567,7 +575,7 @@ async function runCleanGitAsk(
     }),
   );
   responses.push(fakeGatewayFinalText("inspection complete"));
-  const gateway = startCautionGateway(responses);
+  const gateway = startReviewGateway(responses, decision);
 
   const result = await runFx(
     ["ask", "--permission-mode", mode, "--quiet", "--json", "--no-save", "Inspect the repository status and diff."],
@@ -950,6 +958,67 @@ describe("git config null byte", () => {
 
       const run = await runCleanGitAsk("filter-z-zero", repo, cwd, ["git diff", "git status"]);
       expectReviewedCaution([run], 2, { expectWarning: true });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "when review clears a git command with a null byte in config, it runs and shows a warning",
+    async () => {
+      const { repo, cwd, configBytes } = createNullByteRepo({
+        attributes: "f.txt filter=x\n",
+        configSuffix: (canary) => headerWithZero(`\n[filter "x.clean`, `"]\n\ta = ${canary}\n`),
+      });
+      writeFileSync(join(cwd, "other.txt"), "untracked\n");
+      expect(configBytes.includes(0x00)).toBe(true);
+
+      const run = await runCleanGitAsk("filter-x-clean-clear", repo, cwd, ["git diff", "git status"], "auto", "clear");
+      const detail = summarizeRuns([run]);
+      const diffText = run.outputs[0]?.text ?? "";
+      const statusText = run.outputs[1]?.text ?? "";
+      const shellSucceeded = (text: string): boolean => {
+        try {
+          const parsed = JSON.parse(text) as { state?: unknown; exit_code?: unknown };
+          return parsed.state === "completed" && parsed.exit_code === 0;
+        } catch {
+          return false;
+        }
+      };
+
+      expect(
+        {
+          exitCode: run.exitCode,
+          signal: run.signal,
+          crashReport: run.crashReport,
+          hasPanic: run.hasPanic,
+          tracePresent: run.tracePresent,
+          usedDirectReadOnly: run.usedDirectReadOnly,
+          outputCount: run.outputs.length,
+          allReviewedDistinctly: run.allReviewedDistinctly,
+          noneDenied: run.outputs.every((entry) => entry.kind !== "execution-denied" && !entry.kind.startsWith("error")),
+          diffCompleted: shellSucceeded(diffText),
+          statusCompleted: shellSucceeded(statusText),
+          diffHasContent: diffText.includes("f.txt") && diffText.includes("-aaa1") && diffText.includes("+aaa2"),
+          statusHasContent: statusText.includes("f.txt") && statusText.includes("other.txt"),
+          hasNullByteWarning: run.hasNullByteWarning,
+        },
+        detail,
+      ).toEqual({
+        exitCode: 0,
+        signal: null,
+        crashReport: false,
+        hasPanic: false,
+        tracePresent: true,
+        usedDirectReadOnly: false,
+        outputCount: 2,
+        allReviewedDistinctly: true,
+        noneDenied: true,
+        diffCompleted: true,
+        statusCompleted: true,
+        diffHasContent: true,
+        statusHasContent: true,
+        hasNullByteWarning: true,
+      });
     },
     TIMEOUT,
   );
