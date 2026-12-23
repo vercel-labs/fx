@@ -101,6 +101,13 @@ TEST_STEP_BUILDS: dict[str, tuple[str, tuple[str, ...]]] = {
             "test_step.dependOn(&runTests(b, b.addTest(.{ .root_module = fuzz_seed })).step);",
         ),
     ),
+    "its own testing_permissions module in zig build test": (
+        "core/shared/testing_permissions.zig",
+        (
+            'root_source_file = b.path("src/core/shared/testing_permissions.zig")',
+            "test_step.dependOn(&runTests(b, b.addTest(.{ .root_module = testing_permissions })).step);",
+        ),
+    ),
     "the protocol module's own tests in zig build test": (
         "protocol/protocol.zig",
         (
@@ -150,6 +157,7 @@ OUTSIDE_FX_TESTS = {
     "core/session_manager/testing_corpus": "zig build test-session-manager",
     "core/session_manager/trace": "zig build test-session-manager (hooks)",
     "fuzz_seed": "its own module in zig build test",
+    "core/shared/testing_permissions": "its own testing_permissions module in zig build test",
     "core/flight_recorder/lab": "zig build test-flight-recorder-lab",
     "core/flight_recorder/lab_script": "zig build test-flight-recorder-lab",
 }

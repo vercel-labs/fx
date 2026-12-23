@@ -88,7 +88,9 @@ pub const EventBoundary = struct {
 
 pub fn decodeManifest(alloc: Allocator, bytes: []const u8) !Manifest {
     if (bytes.len == 0 or bytes.len > manifest_max_bytes) return error.ManifestTooLarge;
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{
+    var parse_scratch: [8192]u8 = undefined;
+    var parse_buf: std.heap.BufferFirstAllocator = .init(&parse_scratch, alloc);
+    var parsed = std.json.parseFromSlice(std.json.Value, parse_buf.allocator(), bytes, .{
         .parse_numbers = false,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,

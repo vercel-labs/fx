@@ -1,11 +1,7 @@
-"""Verify a signed external PGSO handoff without running or signing its candidate.
+"""Verify a signed external dry-run PGSO handoff without running or signing its candidate.
 
-Two modes exist. A dry run (`--mode dry-run`) is the rehearsal. A release
-(`--mode release`) is the production handoff, which the production workflow
-verifies with the signers file it writes from the production environment. The
-signed payload names its mode, so a handoff of one mode never verifies as the
-other. Both modes stage files only; the receipt is never eligible for signing
-here.
+Only dry-run rehearsals (`--mode dry-run`) are accepted. Production releases
+always build on GitHub-hosted runners; release-mode handoffs are refused.
 """
 
 from __future__ import annotations
@@ -32,7 +28,7 @@ from scripts.pgso.runner import entry_text, json_result, show
 DEFAULT_CORPUS = distributed.DEFAULT_CORPUS
 SIGNATURE_NAMESPACE = "fx-release-handoff"
 EXTERNAL_TARGETS = ("aarch64-macos", "x86_64-linux")
-ALLOWED_MODES = ("dry-run", "release")
+ALLOWED_MODES = ("dry-run",)
 EXPECTED_LINUX_UNIT_SHARDS = (1, 2, 3, 4, 5)
 MAX_HANDOFF_BYTES = 64 * 1024
 MAX_SIG_BYTES = 64 * 1024
@@ -401,7 +397,7 @@ def _commit_sha_arg(text: str) -> str:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python3 -m scripts.release_handoff", description=__doc__)
-    one = parser.add_subparsers(required=True).add_parser("import-one", help="verify and stage one external handoff: a dry run or a release")
+    one = parser.add_subparsers(required=True).add_parser("import-one", help="verify and stage one external dry-run handoff")
     one.add_argument("--input-dir", required=True, type=Path)
     one.add_argument("--output-dir", required=True, type=Path)
     one.add_argument("--run-id", required=True, type=_positive_int)
@@ -410,7 +406,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     one.add_argument("--target", required=True, choices=EXTERNAL_TARGETS)
     one.add_argument("--mode", required=True, choices=ALLOWED_MODES)
     one.add_argument("--allowed-signers", required=True, type=Path,
-                     help="signer policy file; release mode trusts only the file the production workflow wrote")
+                     help="signer policy file for dry-run rehearsals")
     one.add_argument("--corpus", type=Path, default=DEFAULT_CORPUS, dest="corpus_path")
     one.add_argument("--ssh-keygen", default="ssh-keygen")
     one.add_argument("--json", action="store_true")
@@ -424,8 +420,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if as_json:
         show(sys.stdout, json_result(receipt, indent=2, sort_keys=True))
     else:
-        label = "release" if receipt["mode"] == "release" else "dry-run"
-        show(sys.stdout, f"Verified {label} handoff for {receipt['target']}. Not eligible for signing.\n")
+        show(sys.stdout, f"Verified dry-run handoff for {receipt['target']}. Not eligible for signing.\n")
     return 0
 
 
