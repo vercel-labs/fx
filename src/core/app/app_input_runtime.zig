@@ -1123,6 +1123,7 @@ pub fn Runtime(comptime App: type) type {
             app: *App,
             agent: *AppAgent,
             paste_active: bool,
+            arrival_ms: ?i64,
         ) input_action.TerminalDecodeContext {
             if (paste_active) {
                 return .{
@@ -1141,6 +1142,8 @@ pub fn Runtime(comptime App: type) type {
                 .decision_surface_focused = orphanControlStringSurfaceActive(app, agent),
                 .cpr_fence_active = cprFenceActive(app, agent),
                 .paste_marker_no_idle_timeout = pasteMarkerNoIdleTimeoutActive(app, agent),
+                .escape_timeout_ms = terminalActionTimeoutMs(app, input_action.escape_timeout_ms),
+                .escape_arrival_ms = arrival_ms,
             };
         }
 
@@ -1159,10 +1162,14 @@ pub fn Runtime(comptime App: type) type {
             return activeCompactCommandMenu(app) == null;
         }
 
-        pub fn prepareTerminalDecode(app: *App, agent: *AppAgent) !?input_action.TerminalDecodeContext {
+        pub fn prepareTerminalDecodeAt(
+            app: *App,
+            agent: *AppAgent,
+            arrival_ms: ?i64,
+        ) !?input_action.TerminalDecodeContext {
             if (!try app_worker_runtime.Runtime(App).authorizeInteractiveAdmission(app, agent)) return null;
             const paste_active = terminalPasteActive(app);
-            return terminalDecodeContext(app, agent, paste_active);
+            return terminalDecodeContext(app, agent, paste_active, arrival_ms);
         }
 
         fn ingressIgnored(ingress: input_action.TerminalInputIngress) bool {
@@ -1184,6 +1191,7 @@ pub fn Runtime(comptime App: type) type {
         pub const ReplayByte = struct {
             byte: u8,
             untrusted: bool = false,
+            arrival_ms: ?i64 = null,
         };
 
         fn replayByteFromIngress(ingress: input_action.TerminalInputIngress) ?ReplayByte {
@@ -1191,6 +1199,7 @@ pub fn Runtime(comptime App: type) type {
             return .{
                 .byte = byte,
                 .untrusted = ingress.replay_byte_untrusted,
+                .arrival_ms = ingress.replay_byte_arrival_ms,
             };
         }
 
@@ -1618,7 +1627,7 @@ pub fn Runtime(comptime App: type) type {
                     input_limits,
                     max_prompt_history,
                 ) orelse return;
-                var context = try prepareTerminalDecode(app, agents.screenAgentOf(app)) orelse return;
+                var context = try prepareTerminalDecodeAt(app, agents.screenAgentOf(app), replay.arrival_ms) orelse return;
                 context.from_reply_hold = replay.untrusted;
                 ingress = app.terminal_input_runtime.decodeReplayedTerminalByte(replay.byte, context);
             }
@@ -1627,6 +1636,16 @@ pub fn Runtime(comptime App: type) type {
         pub fn handleTerminalByteAcrossSessionTransition(
             app: *App,
             byte: u8,
+            input_limits: paste_framing.InputLimits,
+            max_prompt_history: usize,
+        ) !void {
+            return handleTerminalByteAcrossSessionTransitionAt(app, byte, null, input_limits, max_prompt_history);
+        }
+
+        pub fn handleTerminalByteAcrossSessionTransitionAt(
+            app: *App,
+            byte: u8,
+            arrival_ms: ?i64,
             input_limits: paste_framing.InputLimits,
             max_prompt_history: usize,
         ) !void {
@@ -1651,7 +1670,7 @@ pub fn Runtime(comptime App: type) type {
                 if (agents.screenAgentOf(app).session_persistence.pending_live_session_policy == null and
                     !app.terminal_input_runtime.hasDeferredSessionInput()) break;
             }
-            try handleTerminalByteWithLimits(app, byte, input_limits, max_prompt_history);
+            try handleTerminalByteWithLimitsAt(app, byte, arrival_ms, input_limits, max_prompt_history);
         }
 
         pub fn flushDeferredSessionInput(
@@ -1690,7 +1709,17 @@ pub fn Runtime(comptime App: type) type {
             input_limits: paste_framing.InputLimits,
             max_prompt_history: usize,
         ) !void {
-            const context = try prepareTerminalDecode(app, agents.screenAgentOf(app)) orelse return;
+            return handleTerminalByteWithLimitsAt(app, byte, null, input_limits, max_prompt_history);
+        }
+
+        pub fn handleTerminalByteWithLimitsAt(
+            app: *App,
+            byte: u8,
+            arrival_ms: ?i64,
+            input_limits: paste_framing.InputLimits,
+            max_prompt_history: usize,
+        ) !void {
+            const context = try prepareTerminalDecodeAt(app, agents.screenAgentOf(app), arrival_ms) orelse return;
             // Only a byte that admission let in is the late rest's.
             if (app.input_runtime.late_paste.active()) app.input_runtime.late_paste.noteByte(io_mod.milliTimestamp());
             if (context.paste_active) {
@@ -6366,6 +6395,8 @@ const RoutingWorker = struct {
 
 const RoutingPacer = struct {
     pub fn clear(_: *RoutingPacer, _: std.mem.Allocator) void {}
+
+    pub fn discardDeferredPresentationForVisualEpoch(_: *RoutingPacer, _: std.mem.Allocator) void {}
 
     pub fn takeDeferredSaveFailure(_: *RoutingPacer) ?anyerror {
         return null;
