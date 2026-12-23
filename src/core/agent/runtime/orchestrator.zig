@@ -18689,7 +18689,7 @@ fn processQueuedPromptLoop(
                                     tool_call,
                                     safe_output,
                                     prepared_terminal.memory,
-                                    .{ .increment_error = true },
+                                    .{ .increment_error = true, .escalate = terminal.kind != .validation_failure },
                                 );
                             },
                             .file_mutation_failure => {
@@ -18867,7 +18867,7 @@ fn processQueuedPromptLoop(
                         tool_call,
                         safe_tool_output,
                         prepared.memory,
-                        .{ .increment_error = true },
+                        .{ .increment_error = true, .escalate = false },
                     );
                     continue;
                 }

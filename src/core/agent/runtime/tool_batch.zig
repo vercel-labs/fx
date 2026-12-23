@@ -55,6 +55,9 @@ const ToolResultAccounting = struct {
     status: ?types.PersistedToolStatus = null,
     /// The tool ran, so the user's post-tool hooks see this result.
     post_hook: bool = false,
+    /// False for pre-execution rejections (such as validation failures) that
+    /// keep their own hard-stop path and structured JSON error payloads.
+    escalate: bool = true,
 };
 
 pub const denied_accounting: ToolResultAccounting = .{
@@ -166,7 +169,7 @@ pub fn appendToolResultContent(
     // final output, so a hook's replacement keeps the escalation text.
     var escalated = false;
     if (batch.identical_failure_escalation) |escalation| {
-        if (accounting.increment_error) {
+        if (accounting.increment_error and accounting.escalate) {
             if (isEscalationEligible(tool_call, .none, false, model_output)) {
                 const failure_fingerprint = if (result_memory) |mem| mem.failureFingerprint() else null;
                 const failure_count = try escalation.observe(
