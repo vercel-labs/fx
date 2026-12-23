@@ -1,4 +1,5 @@
 const std = @import("std");
+const compact_tables = @import("../../shared/compact_tables.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -551,9 +552,9 @@ fn packProfileTable(comptime specs: []const ProfileSpec) struct {
     const intern = struct {
         fn put(buf: []u8, len: *usize, bytes: []const u8) u16 {
             if (bytes.len == 0) return 0;
-            if (std.mem.find(u8, buf[0..len.*], bytes)) |existing| {
+            if (compact_tables.enabled) if (std.mem.find(u8, buf[0..len.*], bytes)) |existing| {
                 return @intCast(existing);
-            }
+            };
             const off = len.*;
             if (off + bytes.len > std.math.maxInt(u16)) @compileError("packed language pool exceeds u16");
             @memcpy(buf[off..][0..bytes.len], bytes);

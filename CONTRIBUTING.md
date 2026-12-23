@@ -56,6 +56,18 @@ These rules apply to every change:
 
 If a coding agent helps with your change, point it at AGENTS.md. Any prose the agent writes for your contribution, including pull request titles and descriptions, commit messages, documentation, and issues, must follow the `technical-writer` skill in `.fx/skills/technical-writer/`.
 
+### Rebuild quickly while prototyping
+
+On a Mac, this command rebuilds fx each time you save a file under `src/`, in about 8 seconds on an M5 Pro:
+
+```bash
+python3 -m scripts.quick_build
+```
+
+Leave it running and start `./zig-out/bin/fx` in another terminal. A failed build prints its errors and keeps the last working fx. Add `--once` to build one time and exit. The command stops a build that uses more than 4 GB of memory.
+
+Use the result only to try a change. It's a Debug build for Intel that runs under Rosetta on Apple silicon, without debug info or the trace log that `FX_TRACE_LOG` turns on. Run `zig build` before you test, debug, or measure.
+
 ### Add or change a command, flag, or setting
 
 Commands, flags, settings, environment variables, slash commands, and `--json` output are what people and scripts rely on, so fx gives them all one shape. Someone who knows git and the Unix command line should be able to guess what a control is called, where it goes, and which source wins when two disagree:

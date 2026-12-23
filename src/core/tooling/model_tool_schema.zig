@@ -1,4 +1,5 @@
 const std = @import("std");
+const compact_tables = @import("../shared/compact_tables.zig");
 const text_utils = @import("../shared/text_utils.zig");
 
 pub const description_max_bytes: usize = 1024;
@@ -309,9 +310,9 @@ pub fn packMany(comptime specs: anytype) SchemaSetType(@TypeOf(specs)) {
             fn internBytes(b: []u8, bl: *usize, bytes: []const u8) PackedSpan {
                 if (bytes.len == 0) return .{ .off = 0, .len = 0 };
                 if (bytes.len > std.math.maxInt(u16)) @compileError("tool schema string exceeds u16");
-                if (std.mem.find(u8, b[0..bl.*], bytes)) |existing| {
+                if (compact_tables.enabled) if (std.mem.find(u8, b[0..bl.*], bytes)) |existing| {
                     return .{ .off = @intCast(existing), .len = @intCast(bytes.len) };
-                }
+                };
                 const off = bl.*;
                 if (off + bytes.len >= std.math.maxInt(u16)) @compileError("tool schema blob exceeds u16");
                 @memcpy(b[off..][0..bytes.len], bytes);

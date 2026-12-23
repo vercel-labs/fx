@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const compact_tables = @import("compact_tables.zig");
 const unicode_data = @import("unicode_display_data.zig");
 
 const PackedRange = packed struct(u32) {
@@ -173,8 +174,16 @@ const rgi_build = blk: {
     };
 };
 
+/// The trie as generated, in the shape of `rgi_build`.
+const rgi_plain = struct {
+    const root = 0;
+    const nodes = &unicode_data.rgi_trie_nodes;
+    const edges = &unicode_data.rgi_trie_edges;
+};
+
 const RgiData = @TypeOf(rgi_build);
-const rgi_data: RgiData = rgi_build;
+const rgi_data = if (compact_tables.enabled) @as(RgiData, rgi_build) else rgi_plain;
+const RgiNodeIndex = if (compact_tables.enabled) u8 else u32;
 
 pub const DecodedRune = struct {
     len: usize,
@@ -1177,7 +1186,7 @@ test "a codepoint may be inside an emoji sequence only when one that starts befo
 }
 
 fn matchRgiSequence(text: []const u8, index: usize) usize {
-    var node_index: u8 = rgi_data.root;
+    var node_index: RgiNodeIndex = rgi_data.root;
     var cursor = index;
     var longest: usize = 0;
     var depth: usize = 0;
@@ -1193,7 +1202,7 @@ fn matchRgiSequence(text: []const u8, index: usize) usize {
     return longest;
 }
 
-fn findTrieChild(node_index: u8, codepoint: u21) ?u8 {
+fn findTrieChild(node_index: RgiNodeIndex, codepoint: u21) ?RgiNodeIndex {
     const node = rgi_data.nodes[node_index];
     const edge_start: usize = node.edge_start;
     var low = edge_start;
@@ -1201,7 +1210,7 @@ fn findTrieChild(node_index: u8, codepoint: u21) ?u8 {
     while (low < high) {
         const middle = low + (high - low) / 2;
         const edge = rgi_data.edges[middle];
-        const edge_codepoint = rgi_data.codepoints[edge.cp_id];
+        const edge_codepoint = if (compact_tables.enabled) rgi_data.codepoints[edge.cp_id] else edge.codepoint;
         if (codepoint < edge_codepoint) {
             high = middle;
         } else if (codepoint > edge_codepoint) {
