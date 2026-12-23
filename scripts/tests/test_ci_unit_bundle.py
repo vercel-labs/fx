@@ -514,8 +514,29 @@ class FatalSignalReportingTests(unittest.TestCase):
                     try std.testing.expect((status & 0x7f) != 0 and (status & 0x7f) != 0x7f);
                 }
             }
+
+            test "two threads crash at once without splitting fatal line" {
+                const Barrier = struct {
+                    ready: std.atomic.Value(u32) = .init(0),
+                    fn crash(b: *@This()) void {
+                        _ = b.ready.fetchAdd(1, .acq_rel);
+                        while (b.ready.load(.acquire) < 2) std.atomic.spinLoopHint();
+                        const p: *volatile u8 = @ptrFromInt(0x10);
+                        p.* = 1;
+                    }
+                };
+                var barrier: Barrier = .{};
+                const t = try std.Thread.spawn(.{}, Barrier.crash, .{&barrier});
+                defer t.join();
+                Barrier.crash(&barrier);
+            }
+
+            test "utf8 truncation __UTF8_LONG__" {
+                const p: *volatile u8 = @ptrFromInt(0x10);
+                p.* = 1;
+            }
             """
-        )
+        ).replace("__UTF8_LONG__", "é" * 550)
 
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
@@ -542,12 +563,12 @@ class FatalSignalReportingTests(unittest.TestCase):
 
             env = ci_unit_bundle.clean_tmux_env()
 
-            # 1. Unfiltered run passes test 1, then segfaults on test 2/6:
-            #    must name test [2/6] and terminate by signal.
+            # 1. Unfiltered run passes test 1, then segfaults on test 2/8:
+            #    must name test [2/8] and terminate by signal.
             segv = subprocess.run([str(bin_path)], env=env, capture_output=True, text=True, check=False)
             self.assertLess(segv.returncode, 0, segv.stderr)
             self.assertIn(
-                "ci_test_runner: fatal signal SIGSEGV (11) during test [2/6]: crash_probe.test.intentional segfault prints this name",
+                "ci_test_runner: fatal signal SIGSEGV (11) during test [2/8]: crash_probe.test.intentional segfault prints this name",
                 segv.stderr,
             )
             self.assertEqual(segv.stderr.count("ci_test_runner: fatal signal "), 1, segv.stderr)
@@ -581,6 +602,37 @@ class FatalSignalReportingTests(unittest.TestCase):
             )
             self.assertEqual(forked.returncode, 0, forked.stderr)
             self.assertNotIn("ci_test_runner: fatal signal ", forked.stderr)
+
+            # 4. Concurrent two-thread crash: single intact fatal line in 30/30 runs.
+            expected_line = (
+                "ci_test_runner: fatal signal SIGSEGV (11) during test [1/1]: "
+                "crash_probe.test.two threads crash at once without splitting fatal line"
+            )
+            for run_idx in range(30):
+                both = subprocess.run(
+                    [str(bin_path), "--test-filter=two threads crash at once"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertLess(both.returncode, 0, f"run {run_idx}: {both.stderr}")
+                lines = both.stderr.splitlines()
+                self.assertIn(expected_line, lines, f"run {run_idx} split line:\n{both.stderr}")
+                self.assertEqual(both.stderr.count("ci_test_runner: fatal signal "), 1, both.stderr)
+
+            # 5. Long multi-byte UTF-8 test name truncates cleanly on a codepoint boundary.
+            utf8_res = subprocess.run(
+                [str(bin_path), "--test-filter=utf8 truncation"],
+                env=env,
+                capture_output=True,
+                check=False,
+            )
+            self.assertLess(utf8_res.returncode, 0)
+            decoded = utf8_res.stderr.decode("utf-8")
+            fatal_lines = [l for l in decoded.splitlines() if l.startswith("ci_test_runner: fatal signal ")]
+            self.assertEqual(len(fatal_lines), 1, decoded)
+            self.assertTrue(fatal_lines[0].endswith("é"), fatal_lines[0])
 
 
 if __name__ == "__main__":

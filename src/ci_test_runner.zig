@@ -24,28 +24,48 @@ var log_err_count: usize = 0;
 const runner_threaded_io: Io = Io.Threaded.global_single_threaded.io();
 
 /// Async-signal-safe fatal-signal reporter for POSIX CI test bundles.
-/// Double-buffers the pre-formatted active test line (`" during test [i/N]: <name>\n"`)
-/// so any thread catching SIGSEGV/SIGBUS/SIGABRT/SIGILL writes the running test
-/// name and index to stderr with raw `write(2)` — no allocation, no locks —
-/// before chaining to Zig's handler or restoring `SIG_DFL` and re-raising.
+/// Double-buffers the active test metadata (`index`, `total`, `name`) so each
+/// test records only register stores + one atomic release, and any thread
+/// catching SIGSEGV/SIGBUS/SIGABRT/SIGILL formats the full line on the stack
+/// (with UTF-8-safe truncation) and emits it in a single raw `write(2)` before
+/// chaining to Zig's handler or restoring `SIG_DFL` and re-raising.
 const FatalSignal = if (builtin.target.os.tag != .windows and builtin.target.os.tag != .wasi) struct {
     const posix = std.posix;
     const sigs = [_]posix.SIG{ .SEGV, .BUS, .ABRT, .ILL };
-    const buf_cap = 1024;
+    const line_cap = 1024;
     const idle_slot: u8 = 2;
 
-    var slots: [2][buf_cap]u8 = undefined;
-    var slot_lens: [2]usize = .{ 0, 0 };
+    const ActiveTest = struct {
+        index: usize = 0,
+        total: usize = 0,
+        name_ptr: [*]const u8 = "",
+        name_len: usize = 0,
+    };
+
+    var slots: [2]ActiveTest = .{ .{}, .{} };
     var active_slot: std.atomic.Value(u8) = .init(idle_slot);
     var next_slot: u8 = 0;
 
     var runner_pid: posix.pid_t = 0;
     var prev_actions: [sigs.len]posix.Sigaction = undefined;
-    var handling: std.atomic.Value(bool) = .init(false);
+    // Owning thread ID (non-zero once a thread enters `handle`), plus a
+    // completion flag so a second concurrently crashing thread waits cleanly
+    // instead of interleaving stderr or terminating mid-write, while
+    // same-thread re-entry (e.g. SIGSEGV -> abort() -> SIGABRT) never waits.
+    var owner_tid: std.atomic.Value(u64) = .init(0);
+    var wrote_done: std.atomic.Value(bool) = .init(false);
     var alt_stack_mem: [32 * 1024]u8 align(16) = undefined;
 
     fn currentPid() posix.pid_t {
         return if (builtin.target.os.tag == .linux) std.os.linux.getpid() else std.c.getpid();
+    }
+
+    fn currentTid() u64 {
+        if (comptime builtin.target.os.tag == .linux) {
+            return @intCast(std.os.linux.gettid());
+        } else {
+            return @intFromPtr(std.c.pthread_self());
+        }
     }
 
     fn installAltStack() void {
@@ -68,7 +88,8 @@ const FatalSignal = if (builtin.target.os.tag != .windows and builtin.target.os.
 
     fn install() void {
         runner_pid = currentPid();
-        handling.store(false, .release);
+        owner_tid.store(0, .release);
+        wrote_done.store(false, .release);
         active_slot.store(idle_slot, .release);
         installAltStack();
         const act: posix.Sigaction = .{
@@ -90,20 +111,83 @@ const FatalSignal = if (builtin.target.os.tag != .windows and builtin.target.os.
 
     fn setActive(index: usize, total: usize, test_name: []const u8) void {
         const slot = next_slot;
-        const dst = &slots[slot];
-        const prefix = std.mem.print(dst[0 .. buf_cap - 1], " during test [{d}/{d}]: ", .{ index, total }) catch return;
-        const avail = (buf_cap - 1) - prefix.len;
-        const copy_len = @min(test_name.len, avail);
-        @memcpy(dst[prefix.len .. prefix.len + copy_len], test_name[0..copy_len]);
-        const end = prefix.len + copy_len;
-        dst[end] = '\n';
-        slot_lens[slot] = end + 1;
+        slots[slot] = .{
+            .index = index,
+            .total = total,
+            .name_ptr = test_name.ptr,
+            .name_len = test_name.len,
+        };
         active_slot.store(slot, .release);
         next_slot = slot ^ 1;
     }
 
     fn clearActive() void {
         active_slot.store(idle_slot, .release);
+    }
+
+    fn appendSlice(buf: []u8, pos: *usize, text: []const u8) void {
+        if (pos.* >= buf.len) return;
+        const n = @min(text.len, buf.len - pos.*);
+        @memcpy(buf[pos.* .. pos.* + n], text[0..n]);
+        pos.* += n;
+    }
+
+    fn appendUtf8Prefix(buf: []u8, pos: *usize, text: []const u8) void {
+        if (pos.* >= buf.len) return;
+        const avail = buf.len - pos.*;
+        var n = @min(text.len, avail);
+        if (n < text.len) {
+            while (n > 0 and (text[n] & 0xC0) == 0x80) : (n -= 1) {}
+        }
+        @memcpy(buf[pos.* .. pos.* + n], text[0..n]);
+        pos.* += n;
+    }
+
+    fn appendUint(buf: []u8, pos: *usize, value: usize) void {
+        var digits: [24]u8 = undefined;
+        var len: usize = 0;
+        var v = value;
+        if (v == 0) {
+            digits[0] = '0';
+            len = 1;
+        } else {
+            while (v > 0) : (v /= 10) {
+                digits[len] = @intCast('0' + (v % 10));
+                len += 1;
+            }
+            var l: usize = 0;
+            var r: usize = len - 1;
+            while (l < r) : ({
+                l += 1;
+                r -= 1;
+            }) {
+                const tmp = digits[l];
+                digits[l] = digits[r];
+                digits[r] = tmp;
+            }
+        }
+        appendSlice(buf, pos, digits[0..len]);
+    }
+
+    fn formatFatalLine(buf: *[line_cap]u8, sig: posix.SIG) []const u8 {
+        var pos: usize = 0;
+        const body = buf[0 .. line_cap - 1];
+        appendSlice(body, &pos, "ci_test_runner: fatal signal ");
+        appendSlice(body, &pos, signalLabel(sig));
+        const slot = active_slot.load(.acquire);
+        if (slot < 2) {
+            const active = slots[slot];
+            appendSlice(body, &pos, " during test [");
+            appendUint(body, &pos, active.index);
+            appendSlice(body, &pos, "/");
+            appendUint(body, &pos, active.total);
+            appendSlice(body, &pos, "]: ");
+            appendUtf8Prefix(body, &pos, active.name_ptr[0..active.name_len]);
+        } else {
+            appendSlice(body, &pos, " outside test");
+        }
+        buf[pos] = '\n';
+        return buf[0 .. pos + 1];
     }
 
     fn writeStderrRaw(bytes: []const u8) void {
@@ -148,14 +232,25 @@ const FatalSignal = if (builtin.target.os.tag != .windows and builtin.target.os.
     fn handle(sig: posix.SIG, info: *const posix.siginfo_t, ctx: ?*anyopaque) callconv(.c) void {
         // Only print for the test runner itself, not forked children in
         // intentional-fault unit tests such as `pgso_inflate`.
-        if (currentPid() == runner_pid and !handling.swap(true, .acq_rel)) {
-            writeStderrRaw("ci_test_runner: fatal signal ");
-            writeStderrRaw(signalLabel(sig));
-            const slot = active_slot.load(.acquire);
-            if (slot < 2) {
-                writeStderrRaw(slots[slot][0..slot_lens[slot]]);
-            } else {
-                writeStderrRaw(" outside test\n");
+        if (currentPid() == runner_pid) {
+            const tid = currentTid();
+            const existing = owner_tid.cmpxchgStrong(0, tid, .acq_rel, .acquire);
+            if (existing == null) {
+                var line_buf: [line_cap]u8 = undefined;
+                const line = formatFatalLine(&line_buf, sig);
+                writeStderrRaw(line);
+                wrote_done.store(true, .release);
+            } else if (existing.? != tid) {
+                // Another thread won and is emitting the diagnostic + terminating
+                // the process. Wait (bounded) so we neither interleave stderr nor
+                // kill the process mid-write; fall through if the owner stalled.
+                var spins: usize = 0;
+                while (!wrote_done.load(.acquire) and spins < 10_000_000) : (spins += 1) {
+                    std.atomic.spinLoopHint();
+                }
+                while (spins < 50_000_000) : (spins += 1) {
+                    std.atomic.spinLoopHint();
+                }
             }
         }
 
