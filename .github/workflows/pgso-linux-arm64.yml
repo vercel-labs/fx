@@ -103,7 +103,10 @@ jobs:
         with:
           name: pgso-linux-arm64-unit-tests-${{ github.sha }}-shard-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
           overwrite: true
-          path: ${{ runner.temp }}/fx-pgso-unit-tests/logs
+          path: |
+            ${{ runner.temp }}/fx-pgso-unit-tests/manifest.json
+            ${{ runner.temp }}/fx-pgso-unit-tests/unit-summary.json
+            ${{ runner.temp }}/fx-pgso-unit-tests/logs
           if-no-files-found: warn
           retention-days: ${{ inputs.evidence-retention-days || 14 }}
 
@@ -596,9 +599,68 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  differential:
+    name: Differential check (control vs candidate)
+    needs: candidate
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+
+      - name: Require native arm64 host
+        run: test "$(uname -m)" = aarch64
+
+      - name: Setup pinned tools
+        id: setup
+        uses: ./.github/actions/setup-pgso
+        with:
+          bun: "true"
+
+      - name: Install E2E dependencies
+        run: bun install --frozen-lockfile
+        working-directory: tests/e2e
+
+      - name: Download candidate
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.candidate.outputs.artifact-id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/fx-pgso-candidate
+
+      - name: Restore executable mode
+        run: chmod +x "$RUNNER_TEMP/fx-pgso-candidate/candidate/fx" "$RUNNER_TEMP/fx-pgso-candidate/control/bin/fx"
+
+      - name: Run corpus differential check
+        run: |
+          python3 -m scripts.pgso.distributed differential \
+            --candidate-dir "$RUNNER_TEMP/fx-pgso-candidate" \
+            --output-dir "$RUNNER_TEMP/fx-pgso-differential" \
+            --bun "${{ steps.setup.outputs.bun-bin }}"
+
+      - name: Upload differential evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pgso-linux-arm64-differential-${{ github.sha }}-attempt-${{ github.run_attempt }}
+          overwrite: true
+          path: |
+            ${{ runner.temp }}/fx-pgso-differential/manifest.json
+            ${{ runner.temp }}/fx-pgso-differential/failure.json
+            ${{ runner.temp }}/fx-pgso-differential/differential/diff
+            ${{ runner.temp }}/fx-pgso-differential/differential/control/logs
+            ${{ runner.temp }}/fx-pgso-differential/differential/candidate/logs
+            ${{ runner.temp }}/fx-pgso-differential/differential/control/traces
+            ${{ runner.temp }}/fx-pgso-differential/differential/candidate/traces
+            ${{ runner.temp }}/fx-pgso-differential/driver-logs
+          if-no-files-found: warn
+          retention-days: 14
+
   aggregate:
     name: Aggregate release eligibility
-    needs: [unit-tests, candidate, benchmark-relink, behavior, measure]
+    needs: [unit-tests, candidate, benchmark-relink, behavior, differential, measure]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     outputs:
@@ -631,6 +693,18 @@ jobs:
           pattern: pgso-linux-arm64-behavior-${{ github.sha }}-*
           path: ${{ runner.temp }}/fx-pgso-behavior
 
+      - name: Download differential evidence
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: pgso-linux-arm64-differential-${{ github.sha }}-*
+          path: ${{ runner.temp }}/fx-pgso-differential
+
+      - name: Download unit test evidence
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: pgso-linux-arm64-unit-tests-${{ github.sha }}-*
+          path: ${{ runner.temp }}/fx-pgso-unit-tests
+
       - name: Download startup evidence
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -652,6 +726,8 @@ jobs:
             --candidate-dir "$RUNNER_TEMP/fx-pgso-candidate" \
             --benchmarks-dir "$RUNNER_TEMP/fx-pgso-benchmark-relinks" \
             --behavior-dir "$RUNNER_TEMP/fx-pgso-behavior" \
+            --differential-dir "$RUNNER_TEMP/fx-pgso-differential" \
+            --unit-tests-dir "$RUNNER_TEMP/fx-pgso-unit-tests" \
             --startup-dir "$RUNNER_TEMP/fx-pgso-startup" \
             --heavy-dir "$RUNNER_TEMP/fx-pgso-heavy" \
             --output-dir "$RUNNER_TEMP/fx-pgso-aggregate"

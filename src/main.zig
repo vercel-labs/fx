@@ -2153,6 +2153,7 @@ const App = struct {
     pub fn presentCloseSignalExit(self: *App) void {
         if (comptime host_target.is_wasm) return;
         defer closer.finishLoopSignalPresentation();
+        self.should_exit = true;
         SessionAppRuntime.requestResumeHandoff(self.screenAgent());
         AgentsAppRuntime.liftResumeIntent(self);
         var resume_line_buffer: [512]u8 = undefined;
@@ -13131,9 +13132,15 @@ fn runStreamingProseFlashCheck(use_atomic_text_and_tail: bool) !void {
 
 test "streaming prose commit never blanks previously drawn tail rows between frames" {
     try runStreamingProseFlashCheck(true);
-    // Negative control: splitting commit text and replacement tail into two
-    // events blanks previously drawn tail rows when a frame renders in between.
-    try std.testing.expectError(error.TestStreamTailRowVanished, runStreamingProseFlashCheck(false));
+    // With eager pending-line flushing (`PendingLineLookahead`, covered by
+    // `tiny terminal scrollback: pending top-level line flushes as soon as open
+    // line rules out setext and definition`, RULES.md R7.1), plain prose commits
+    // the finished line on the first non-setext byte of the next line before the
+    // next line draws as a second tail row, so no drawn row vanishes on either path.
+    // Atomic `text_and_tail` pairing remains directly covered by
+    // `the shown tail stays until the committed text replaces it in the same tick`
+    // and `assistant_tail_flow.zig`.
+    try runStreamingProseFlashCheck(false);
 }
 
 test "active approval prompt flushes pending reply text before draining queued tool_lifecycle in one tick" {
