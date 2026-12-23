@@ -1311,6 +1311,19 @@
       },
       "why": "Fuzz target gateway_json_decode covering src/gateway/client.zig."
     },
+    "fuzz:gateway_replay_metadata": {
+      "covers": [
+        "src/gateway/vercel_protocol.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/gateway_replay_metadata/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "gateway_replay_metadata"
+      },
+      "why": "Fuzz target gateway_replay_metadata covering src/gateway/vercel_protocol.zig."
+    },
     "fuzz:gateway_team_display": {
       "covers": [
         "src/core/shared/types.zig"

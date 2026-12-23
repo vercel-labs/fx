@@ -36,6 +36,7 @@ const durable_model = @import("../core/shared/durable_model.zig");
 const served_model = @import("../core/config/served_model.zig");
 const token_pass = @import("../core/gateway/token_pass.zig");
 const vercel_model_policy = @import("vercel_model_policy.zig");
+const vercel_protocol = @import("vercel_protocol.zig");
 const gateway_base_url = @import("../core/shared/gateway_base_url.zig");
 const gateway_endpoint = @import("../core/gateway_endpoint/gateway_endpoint.zig");
 const raw_answer_testing = @import("raw_answer_testing.zig");
@@ -4570,7 +4571,7 @@ const StreamedToolInputState = enum {
 
 const GatewayReplayBuilder = struct {
     const max_bytes = types.ProviderReplay.max_bytes;
-    const Kind = enum { text, reasoning, tool_call, custom };
+    const Kind = vercel_protocol.ReplayPartKind;
     /// The `custom` parts a later request must send back, by kind: OpenAI's
     /// compaction block. Other custom events, such as Anthropic's
     /// `message_start`, describe the stream and are never replayed.
@@ -4582,7 +4583,6 @@ const GatewayReplayBuilder = struct {
         offset: usize = 0,
         length: usize = 0,
         metadata: ?[]u8 = null,
-        has_provider_metadata: bool = false,
         ended: bool = false,
 
         fn deinit(self: *Part, alloc: std.mem.Allocator) void {
@@ -4595,7 +4595,6 @@ const GatewayReplayBuilder = struct {
     alloc: std.mem.Allocator,
     parts: std.ArrayList(Part) = .empty,
     retained_bytes: usize = 0,
-    needed: bool = false,
     /// A reasoning block's text is reply text, as the stream shows it: its
     /// part keeps the span of the content it showed, so a replay sends the
     /// signed block once and not its text again.
@@ -4653,7 +4652,6 @@ const GatewayReplayBuilder = struct {
             index = self.parts.items.len - 1;
         }
         const part = &self.parts.items[index.?];
-        if (kind == .reasoning) self.needed = true;
         if (std.mem.endsWith(u8, event, "-delta") and kind != .tool_call) {
             const delta = root.object.get("delta") orelse return;
             if (delta != .string) return error.InvalidProviderState;
@@ -4674,15 +4672,8 @@ const GatewayReplayBuilder = struct {
         }
         if (std.mem.endsWith(u8, event, "-end") or std.mem.eql(u8, event, "tool-call")) part.ended = true;
         if (root.object.get("providerMetadata")) |metadata| {
-            if (metadata != .object) return error.InvalidProviderState;
-            for (metadata.object.values()) |options| if (options != .object) return error.InvalidProviderState;
-            for (metadata.object.keys()) |key| {
-                if (!std.mem.eql(u8, key, "gateway")) {
-                    self.needed = true;
-                    part.has_provider_metadata = true;
-                }
-            }
-            if (part.has_provider_metadata and id.len == 0) return error.InvalidProviderState;
+            if (!try vercel_protocol.hasReplayMetadata(metadata, kind, .keep)) return;
+            if (id.len == 0) return error.InvalidProviderState;
             const merged = try mergeReplayMetadata(self.alloc, part.metadata, metadata);
             errdefer self.alloc.free(merged);
             const previous_len = if (part.metadata) |previous| previous.len else 0;
@@ -4715,15 +4706,12 @@ const GatewayReplayBuilder = struct {
         } else false;
         if (!replayed) return;
         const metadata = root.object.get("providerMetadata") orelse return error.InvalidProviderState;
-        if (metadata != .object) return error.InvalidProviderState;
-        for (metadata.object.values()) |options| if (options != .object) return error.InvalidProviderState;
-        const merged = try mergeReplayMetadata(self.alloc, null, metadata);
+        const merged = try vercel_protocol.sanitizeReplayMetadata(self.alloc, metadata, .custom, .keep) orelse return;
         errdefer self.alloc.free(merged);
         try self.reserve(@sizeOf(Part) + kind_value.string.len + merged.len);
         const owned_kind = try self.alloc.dupe(u8, kind_value.string);
         errdefer self.alloc.free(owned_kind);
-        try self.parts.append(self.alloc, .{ .kind = .custom, .id = owned_kind, .metadata = merged, .has_provider_metadata = true, .ended = true });
-        self.needed = true;
+        try self.parts.append(self.alloc, .{ .kind = .custom, .id = owned_kind, .metadata = merged, .ended = true });
     }
 
     // Without positions a terminal reply puts all text after its searches,
@@ -4739,8 +4727,35 @@ const GatewayReplayBuilder = struct {
         return false;
     }
 
-    fn finish(self: *GatewayReplayBuilder, content: []const u8, calls: []const types.ToolCall) !?[]u8 {
-        if (!self.needed and !self.hasProviderContinuation(calls)) return null;
+    fn finish(self: *GatewayReplayBuilder, content: []const u8, calls: []const types.ToolCall, text_openai: vercel_model_policy.OpenAITextMetadata) !?[]u8 {
+        if (text_openai == .strip) {
+            for (self.parts.items) |*part| {
+                if (part.kind != .text) continue;
+                const old = part.metadata orelse continue;
+                const parsed = try std.json.parseFromSlice(std.json.Value, self.alloc, old, .{});
+                defer parsed.deinit();
+                const stripped = try vercel_protocol.sanitizeReplayMetadata(self.alloc, parsed.value, .text, .strip);
+                errdefer if (stripped) |s| self.alloc.free(s);
+                const new_len = if (stripped) |s| s.len else 0;
+                if (new_len > old.len) {
+                    try self.reserve(new_len - old.len);
+                } else {
+                    self.retained_bytes -= old.len - new_len;
+                }
+                self.alloc.free(old);
+                part.metadata = stripped;
+            }
+        }
+        var has_needed = self.hasProviderContinuation(calls);
+        if (!has_needed) {
+            for (self.parts.items) |part| {
+                if (part.kind == .reasoning or part.metadata != null) {
+                    has_needed = true;
+                    break;
+                }
+            }
+        }
+        if (!has_needed) return null;
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         errdefer out.deinit();
         try out.writer.writeByte('[');
@@ -4758,7 +4773,7 @@ const GatewayReplayBuilder = struct {
                     }
                 }
                 const call = canonical_call orelse {
-                    if (part.has_provider_metadata) return error.InvalidProviderState;
+                    if (part.metadata != null) return error.InvalidProviderState;
                     continue;
                 };
                 for (self.parts.items[0..index]) |prior| {
@@ -4875,7 +4890,7 @@ fn mergeReplayMetadata(alloc: std.mem.Allocator, previous: ?[]const u8, next: st
     else
         std.json.Value{ .object = .empty };
     try mergeReplayObject(arena, &merged, next);
-    return stringifyJsonValueOwned(alloc, merged);
+    return (try vercel_protocol.sanitizeReplayMetadata(alloc, merged, .reasoning, .keep)) orelse error.InvalidProviderState;
 }
 
 fn mergeReplayObject(alloc: std.mem.Allocator, target: *std.json.Value, next: std.json.Value) !void {
@@ -6128,6 +6143,28 @@ fn parseSseTokenTotal(usage_value: std.json.Value, key: []const u8) ?u64 {
 /// Extracts the gateway's resolved provider slug from finish routing
 /// metadata. Display-only: absent or malformed routing never fails the
 /// stream, it just leaves the completion without routing detail.
+fn isValidResolvedProviderSlug(value: std.json.Value) bool {
+    if (value != .string or value.string.len == 0 or value.string.len > 128) return false;
+    for (value.string) |byte| if (byte < 0x21 or byte > 0x7e) return false;
+    return true;
+}
+
+/// Zero-allocation routing classifier for replay-metadata retention; fails
+/// closed on any malformed field so OOM or bad types never retain text tags.
+fn classifySseResolvedProvider(root: std.json.Value) vercel_model_policy.CapturedProvider {
+    if (root != .object) return .other_or_malformed;
+    const provider_metadata = root.object.get("providerMetadata") orelse return .absent;
+    if (provider_metadata != .object) return .other_or_malformed;
+    const gateway = provider_metadata.object.get("gateway") orelse return .absent;
+    if (gateway != .object) return .other_or_malformed;
+    const routing = gateway.object.get("routing") orelse return .absent;
+    if (routing != .object) return .other_or_malformed;
+    const provider_value = routing.object.get("finalProvider") orelse
+        routing.object.get("resolvedProvider") orelse return .absent;
+    if (!isValidResolvedProviderSlug(provider_value)) return .other_or_malformed;
+    return if (std.mem.eql(u8, provider_value.string, "openai")) .openai else .other_or_malformed;
+}
+
 fn parseSseResolvedProvider(alloc: std.mem.Allocator, root: std.json.Value) ?[]const u8 {
     if (root != .object) return null;
     const provider_metadata = root.object.get("providerMetadata") orelse return null;
@@ -6138,11 +6175,7 @@ fn parseSseResolvedProvider(alloc: std.mem.Allocator, root: std.json.Value) ?[]c
     if (routing != .object) return null;
     const provider_value = routing.object.get("finalProvider") orelse
         routing.object.get("resolvedProvider") orelse return null;
-    if (provider_value != .string or provider_value.string.len == 0 or
-        provider_value.string.len > 128) return null;
-    for (provider_value.string) |byte| {
-        if (byte < 0x21 or byte > 0x7e) return null;
-    }
+    if (!isValidResolvedProviderSlug(provider_value)) return null;
     return alloc.dupe(u8, provider_value.string) catch null;
 }
 
@@ -6433,6 +6466,7 @@ fn consumeSseStreamTracedWithEarly(
     var finish_usage: types.Usage = .{};
     var finish_initial_input_tokens: ?u64 = null;
     var finish_service_tier: ?types.ProviderServiceTier = null;
+    var finish_captured_provider: vercel_model_policy.CapturedProvider = .absent;
     var finish_token_pass_used_up = false;
     var finish_debit: gateway_charge.Debit = .absent;
     var generation_metadata_invalid = false;
@@ -6928,6 +6962,7 @@ fn consumeSseStreamTracedWithEarly(
             finish_usage = finish_event.usage;
             finish_initial_input_tokens = finish_event.initial_input_tokens;
             scope.finish_resolved_provider = parseSseResolvedProvider(alloc, root);
+            finish_captured_provider = classifySseResolvedProvider(root);
             scope.finish_routed_model = try parseSseRoutedModel(alloc, root, requested_model);
             finish_service_tier = parseSseServiceTier(root);
             finish_token_pass_used_up = parseSseTokenPassUsedUp(root);
@@ -6951,8 +6986,9 @@ fn consumeSseStreamTracedWithEarly(
     // Anthropic ends an on-demand compaction reply with its own stop reason,
     // and the block it wrote is replayed like any finished reply.
     const compaction_finish = finish_reason_holder == .other and std.mem.eql(u8, finish_raw.slice(), "compaction");
+    const text_openai = vercel_model_policy.openAITextMetadataForCapture(requested_model, finish_captured_provider, scope.finish_routed_model);
     if (finish_reason_holder == .stop or finish_reason_holder == .tool_calls or compaction_finish) {
-        completion.provider_state_json = scope.replay.finish(completion.content orelse "", completion.tool_calls) catch |err| switch (err) {
+        completion.provider_state_json = scope.replay.finish(completion.content orelse "", completion.tool_calls, text_openai) catch |err| switch (err) {
             // The replay writes only to an allocating buffer, not the network.
             error.WriteFailed => return error.OutOfMemory,
             else => return err,
@@ -6963,7 +6999,7 @@ fn consumeSseStreamTracedWithEarly(
         // A part the cut left open, or state over the size cap, cannot be
         // replayed; the next request then goes without provider state, as a
         // cut reply's always did, so a cut reply never fails here.
-        completion.provider_state_json = scope.replay.finish(completion.content orelse "", completion.tool_calls) catch |err| switch (err) {
+        completion.provider_state_json = scope.replay.finish(completion.content orelse "", completion.tool_calls, text_openai) catch |err| switch (err) {
             error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
             else => null,
         };
@@ -7476,7 +7512,6 @@ fn fuzzGatewayChunkedStream(_: void, smith: *std.testing.Smith) !void {
 /// reasoning and its text, once and in stream order. Without its reasoning,
 /// a model's progress updates go back as the reply's own text.
 fn expectNextRequestSendsEachByteOnce(arena: std.mem.Allocator, completion: types.ModelCompletion, streamed: []const u8, writes_updates: bool) !void {
-    const vercel_protocol = @import("vercel_protocol.zig");
     const replay: ?types.ProviderReplay = if (completion.provider_state_json) |parts|
         .{ .source = .{ .provider = .gateway, .model = "fuzzed/model" }, .parts_json = parts }
     else
@@ -7490,7 +7525,6 @@ fn expectNextRequestSendsEachByteOnce(arena: std.mem.Allocator, completion: type
 /// The text and reasoning that the request after `completion` sends for its
 /// reply, joined in the order sent. Allocated in `arena`.
 fn sentAssistantText(arena: std.mem.Allocator, completion: types.ModelCompletion, replay: ?types.ProviderReplay) ![]const u8 {
-    const vercel_protocol = @import("vercel_protocol.zig");
     var messages: std.ArrayList(types.ChatMessage) = .empty;
     try messages.append(arena, .{ .role = .user, .content = "go" });
     try messages.append(arena, .{ .role = .assistant, .content = completion.content orelse "", .tool_calls = completion.tool_calls, .provider_replay = replay });
@@ -9312,7 +9346,7 @@ test "Gateway separates provider message items in assistant text" {
         defer chunks.text.deinit(alloc);
         var reader = std.Io.Reader.fixed(payload.written());
         var cancelled = std.atomic.Value(bool).init(false);
-        var completion = try consumeSseStream(alloc, &reader, &chunks, Chunks.record, null, &cancelled);
+        var completion = try consumeGatewaySseStream(alloc, &reader, &chunks, Chunks.record, null, null, null, null, &cancelled, null, .{}, null, "openai/gpt-5.5");
         defer deinitGatewayCompletion(alloc, &completion);
         const content = completion.content.?;
         try std.testing.expectEqualStrings(case.expected, content);
@@ -9365,7 +9399,7 @@ test "Gateway separates provider message items in assistant text" {
         defer chunks.text.deinit(alloc);
         var reader = std.Io.Reader.fixed(payload.written());
         var cancelled = std.atomic.Value(bool).init(false);
-        var completion = try consumeSseStream(alloc, &reader, &chunks, Chunks.record, null, &cancelled);
+        var completion = try consumeGatewaySseStream(alloc, &reader, &chunks, Chunks.record, null, null, null, null, &cancelled, null, .{}, null, "openai/gpt-5.5");
         defer deinitGatewayCompletion(alloc, &completion);
         try std.testing.expectEqualStrings("Searching.\n\nFound it.", completion.content.?);
         try std.testing.expectEqualStrings(completion.content.?, chunks.text.items);
@@ -9393,7 +9427,7 @@ test "Gateway separates provider message items in assistant text" {
         defer chunks.text.deinit(alloc);
         var reader = std.Io.Reader.fixed(payload.written());
         var cancelled = std.atomic.Value(bool).init(false);
-        var completion = try consumeSseStream(alloc, &reader, &chunks, Chunks.record, null, &cancelled);
+        var completion = try consumeGatewaySseStream(alloc, &reader, &chunks, Chunks.record, null, null, null, null, &cancelled, null, .{}, null, "openai/gpt-5.5");
         defer deinitGatewayCompletion(alloc, &completion);
         try std.testing.expectEqualStrings("One.\n\nTwo.", completion.content.?);
         const parsed = try std.json.parseFromSlice(std.json.Value, alloc, completion.provider_state_json.?, .{});
@@ -9421,6 +9455,22 @@ test "Gateway separates provider message items in assistant text" {
         try std.testing.expectEqualStrings(cases[0].expected, chunks.text.items);
         try std.testing.expect(completion.provider_state_json == null);
     }
+
+    // Non-OpenAI and unknown models keep the separator while dropping text-only replay.
+    for ([_]?[]const u8{ "zai/glm-5.3", null }) |model| {
+        var payload: std.Io.Writer.Allocating = .init(alloc);
+        defer payload.deinit();
+        for (captured) |message| try Fixture.message(&payload.writer, message);
+        try Fixture.event(&payload.writer, .{ .type = "finish", .finishReason = .{ .unified = "stop" } });
+        var chunks: Chunks = .{};
+        defer chunks.text.deinit(alloc);
+        var reader = std.Io.Reader.fixed(payload.written());
+        var cancelled = std.atomic.Value(bool).init(false);
+        var completion = try consumeGatewaySseStream(alloc, &reader, &chunks, Chunks.record, null, null, null, null, &cancelled, null, .{}, null, model);
+        defer deinitGatewayCompletion(alloc, &completion);
+        try std.testing.expectEqualStrings(cases[0].expected, completion.content.?);
+        try std.testing.expect(completion.provider_state_json == null);
+    }
 }
 
 test "Gateway replay assembly is allocation-safe and rejects incomplete metadata" {
@@ -9440,7 +9490,7 @@ test "Gateway replay assembly is allocation-safe and rejects incomplete metadata
                 defer parsed.deinit();
                 try replay.observe(parsed.value, 0, false);
             }
-            const output = (replay.finish("", &.{}) catch |err| switch (err) {
+            const output = (replay.finish("", &.{}, .keep) catch |err| switch (err) {
                 error.WriteFailed => return error.OutOfMemory,
                 else => return err,
             }).?;
@@ -9456,7 +9506,7 @@ test "Gateway replay assembly is allocation-safe and rejects incomplete metadata
     const incomplete = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"type\":\"reasoning-start\",\"id\":\"r\",\"providerMetadata\":{\"anthropic\":{\"signature\":\"partial\"}}}", .{});
     defer incomplete.deinit();
     try replay.observe(incomplete.value, 0, false);
-    try std.testing.expectError(error.InvalidProviderState, replay.finish("", &.{}));
+    try std.testing.expectError(error.InvalidProviderState, replay.finish("", &.{}, .keep));
     try std.testing.expectError(error.ProviderStateTooLarge, replay.reserve(types.ProviderReplay.max_bytes));
 }
 
@@ -16977,6 +17027,7 @@ test "consumeSseStreamTraced releases every owned resource cleanly on OOM and er
             if (completion.resolved_provider) |p| try std.testing.expectEqualStrings("anthropic", p);
             try std.testing.expectEqualStrings("provider_error: transient gateway detail", completion.provider_failure_detail.?);
             try std.testing.expect(completion.provider_state_json != null);
+            try std.testing.expect(std.mem.find(u8, completion.provider_state_json.?, "gateway") == null);
         }
     };
 
@@ -17055,4 +17106,84 @@ test "OpenJob.start rejects CRLF in authorization and extra headers before spawn
     try std.testing.expectError(error.InvalidHttpHeader, OpenJob.start(null, .POST, uri, .{
         .extra_headers = &.{.{ .name = "x-goog-api-key", .value = "k\nEvil: 1" }},
     }, null));
+}
+
+test "gateway replay capture filters openai text metadata, routing, and gateway-only parts" {
+    const alloc = std.testing.allocator;
+    const Noop = struct {
+        fn chunk(_: *anyopaque, _: []const u8) void {}
+    };
+    const run = struct {
+        fn call(a: std.mem.Allocator, stream: []const u8, model: ?[]const u8) !?[]u8 {
+            var reader = std.Io.Reader.fixed(stream);
+            var cancelled = std.atomic.Value(bool).init(false);
+            var completion = try consumeGatewaySseStream(a, &reader, undefined, Noop.chunk, null, null, null, null, &cancelled, null, .{}, null, model);
+            defer deinitGatewayCompletion(a, &completion);
+            return if (completion.provider_state_json) |s| try a.dupe(u8, s) else null;
+        }
+    }.call;
+
+    const text_ev =
+        "data: {\"type\":\"text-start\",\"id\":\"t1\",\"providerMetadata\":{\"gateway\":{\"generationId\":\"g\"},\"openai\":{\"itemId\":\"t1\",\"phase\":\"final_answer\"}}}\n\n" ++
+        "data: {\"type\":\"text-delta\",\"id\":\"t1\",\"delta\":\"hi\"}\n\n" ++
+        "data: {\"type\":\"text-end\",\"id\":\"t1\"}\n\n";
+    for ([_]struct { model: ?[]const u8, finish: []const u8, keep: bool }{
+        .{ .model = "zai/glm-5.3", .finish = "{}", .keep = false },
+        .{ .model = "openai/gpt-5.5", .finish = "{}", .keep = true },
+        .{ .model = "openai/gpt-5.5", .finish = "{\"gateway\":{\"routing\":{\"finalProvider\":\"openai\"}}}", .keep = true },
+        .{ .model = "openai/gpt-5.5", .finish = "{\"gateway\":{\"routing\":{\"finalProvider\":\"azure\"}}}", .keep = false },
+        .{ .model = "openai/gpt-5.5", .finish = "{\"gateway\":{\"routing\":{\"finalProvider\":7,\"resolvedProvider\":\"openai\"}}}", .keep = false },
+        .{ .model = "openai/gpt-5.5", .finish = "{\"gateway\":{\"routing\":{\"finalProvider\":\"\",\"resolvedProvider\":\"azure\"}}}", .keep = false },
+        .{ .model = "openai/gpt-5.5", .finish = "{\"gateway\":{\"routing\":{\"finalProvider\":\"openai \",\"resolvedProvider\":\"openai\"}}}", .keep = false },
+        .{ .model = "openai/gpt-oss-120b", .finish = "{\"gateway\":{\"routing\":{\"finalProvider\":\"openai\"}}}", .keep = false },
+        .{ .model = "router/coding", .finish = "{\"gateway\":{\"routing\":{\"finalProvider\":\"openai\",\"canonicalSlug\":\"openai/gpt-5\"}}}", .keep = true },
+        .{ .model = "router/coding", .finish = "{\"gateway\":{\"routing\":{\"finalProvider\":\"openai\"}}}", .keep = false },
+        .{ .model = "router/coding", .finish = "{\"gateway\":{\"routing\":{\"finalProvider\":\"openai\",\"canonicalSlug\":\"openai/gpt-oss-120b\"}}}", .keep = false },
+        .{ .model = "router/coding", .finish = "{\"gateway\":{\"routing\":{\"canonicalSlug\":\"openai/gpt-5\"}}}", .keep = false },
+    }) |case| {
+        const stream = try alloc.print("{s}data: {{\"type\":\"finish\",\"finishReason\":{{\"unified\":\"stop\"}},\"providerMetadata\":{s}}}\n\n", .{ text_ev, case.finish });
+        defer alloc.free(stream);
+        const state = try run(alloc, stream, case.model);
+        defer if (state) |s| alloc.free(s);
+        try std.testing.expectEqual(case.keep, state != null);
+        if (state) |s| try std.testing.expect(std.mem.find(u8, s, "gateway") == null and std.mem.find(u8, s, "final_answer") != null);
+    }
+
+    const gw_custom = try run(alloc, "data: {\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerMetadata\":{\"gateway\":{\"id\":\"g\"}}}\n\ndata: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"stop\"}}\n\n", "openai/gpt-6.1-sol");
+    defer if (gw_custom) |s| alloc.free(s);
+    try std.testing.expect(gw_custom == null);
+
+    const gw_empty_id = try run(alloc, "data: {\"type\":\"text-start\",\"id\":\"\",\"providerMetadata\":{\"gateway\":{\"id\":\"g\"}}}\n\ndata: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"stop\"}}\n\n", "openai/gpt-5.5");
+    defer if (gw_empty_id) |s| alloc.free(s);
+    try std.testing.expect(gw_empty_id == null);
+
+    const gw_bad = "data: {\"type\":\"text-start\",\"id\":\"t1\",\"providerMetadata\":{\"gateway\":\"bad\"}}\n\ndata: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"stop\"}}\n\n";
+    try std.testing.expectError(error.InvalidProviderState, run(alloc, gw_bad, "openai/gpt-5.5"));
+
+    const cut_gw_reasoning = "data: {\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":{\"gateway\":{\"id\":\"g\"}}}\n\ndata: {\"type\":\"reasoning-delta\",\"id\":\"r1\",\"delta\":\"think\"}\n\ndata: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"length\"}}\n\n";
+    const cut_state = (try run(alloc, cut_gw_reasoning, "openai/gpt-5.5")).?;
+    defer alloc.free(cut_state);
+    try std.testing.expect(std.mem.find(u8, cut_state, "gateway") == null);
+
+    const mixed_custom = (try run(alloc, "data: {\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerMetadata\":{\"gateway\":{\"id\":\"g\"},\"openai\":{\"itemId\":\"c1\",\"encryptedContent\":\"e\"}}}\n\ndata: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"stop\"}}\n\n", "openai/gpt-6.1-sol")).?;
+    defer alloc.free(mixed_custom);
+    try std.testing.expect(std.mem.find(u8, mixed_custom, "gateway") == null and std.mem.find(u8, mixed_custom, "\"c1\"") != null);
+
+    const StripOom = struct {
+        fn check(a: std.mem.Allocator) !void {
+            var rb = GatewayReplayBuilder{ .alloc = a };
+            defer rb.deinit();
+            const ev = try std.json.parseFromSlice(std.json.Value, a, "{\"type\":\"text-start\",\"id\":\"t1\",\"providerMetadata\":{\"openai\":{\"itemId\":\"t1\",\"extra\":1}}}", .{});
+            defer ev.deinit();
+            try rb.observe(ev.value, 0, false);
+            const before = rb.retained_bytes;
+            const out = (rb.finish("", &.{}, .strip) catch |err| switch (err) {
+                error.WriteFailed => return error.OutOfMemory,
+                else => return err,
+            }).?;
+            defer a.free(out);
+            try std.testing.expect(rb.retained_bytes < before and std.mem.find(u8, out, "\"itemId\"") == null and std.mem.find(u8, out, "\"extra\":1") != null);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, StripOom.check, .{});
 }
