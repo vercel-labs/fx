@@ -3513,14 +3513,15 @@ const App = struct {
         return false;
     }
 
+    fn agentIntercomSessionId(agent: *const agents.Agent) ?[]const u8 {
+        if (agent.session_persistence.v2) |v2| return v2.id();
+        if (agent.session_persistence.js_host_session) |*owner| return owner.state.id;
+        return null;
+    }
+
     pub fn isIntercomPeerMuted(self: *const App, agent: *const agents.Agent) bool {
         if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) {
-            const id = if (agent.session_persistence.v2) |v2|
-                v2.id()
-            else if (agent.session_persistence.js_host_session) |*owner|
-                owner.state.id
-            else
-                return false;
+            const id = agentIntercomSessionId(agent) orelse return false;
             return IntercomAppRuntime.isPeerMuted(self, id);
         }
         return false;
@@ -3531,6 +3532,45 @@ const App = struct {
             return IntercomAppRuntime.hasPendingPeerActivity(self, agent);
         }
         return false;
+    }
+
+    pub fn answerPeerMessageApproval(self: *App, agent: *agents.Agent, decision: types.ToolPermissionDecision) void {
+        if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) {
+            IntercomAppRuntime.answerPeerMessageApproval(self, agent, decision);
+        }
+    }
+
+    pub fn preemptPeerMessageApproval(self: *App, agent: *agents.Agent) void {
+        if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) {
+            IntercomAppRuntime.preemptPeerMessageApproval(self, agent);
+        }
+    }
+
+    pub fn noteIntercomPermissionModeChanged(self: *App, agent: *agents.Agent, old_mode: types.PermissionMode, new_mode: types.PermissionMode) void {
+        if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) {
+            IntercomAppRuntime.notePermissionModeChanged(self, agent, old_mode, new_mode);
+        }
+    }
+
+    pub fn clearIntercomGrants(self: *App, agent: *agents.Agent) void {
+        if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) {
+            IntercomAppRuntime.clearGrants(self, agent);
+        }
+    }
+
+    pub fn hasHeldPeerMessage(self: *const App) bool {
+        if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) {
+            return IntercomAppRuntime.hasHeldPeerMessage(self);
+        }
+        return false;
+    }
+
+    pub fn deferredHeldPeerCount(self: *const App, agent: *const agents.Agent) usize {
+        if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) {
+            const id = agentIntercomSessionId(agent) orelse return 0;
+            return IntercomAppRuntime.deferredHeldPeerCount(self, id);
+        }
+        return 0;
     }
 
     fn noteIntercomLocalUserTurn(self: *App, agent: *agents.Agent) void {

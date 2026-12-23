@@ -273,6 +273,139 @@ pub const PeerClass = enum {
         if (std.mem.eql(u8, raw, "full-access")) return .full_access;
         return null;
     }
+
+    /// Lower privilege class (`.prompting < .full_access`).
+    pub fn min(a: PeerClass, b: PeerClass) PeerClass {
+        return if (a == .prompting or b == .prompting) .prompting else .full_access;
+    }
+
+    /// Effective sender class combining the message's `from_mode` and the live
+    /// `Contact.mode`. Fails closed (`null`) if either is unknown or they
+    /// disagree, so neither direction crosses classes silently (`RULES.md` R4.2).
+    pub fn effectiveSender(from_class: ?PeerClass, contact_class: ?PeerClass) ?PeerClass {
+        const claimed = from_class orelse return null;
+        const live = contact_class orelse return null;
+        if (claimed != live) return null;
+        return min(claimed, live);
+    }
+
+    /// User-facing label for a permission mode string (`full access`, never `yolo`).
+    pub fn modeUiLabel(raw: []const u8) []const u8 {
+        if (std.mem.eql(u8, raw, "ask")) return "ask";
+        if (std.mem.eql(u8, raw, "auto")) return "auto";
+        if (std.mem.eql(u8, raw, "full-access") or
+            std.mem.eql(u8, raw, "full access") or
+            std.mem.eql(u8, raw, "yolo")) return "full access";
+        return "unknown";
+    }
+};
+
+/// Why an inbound peer message was held pending explicit user approval.
+pub const HoldReason = enum {
+    cross_class,
+    untrusted_folder,
+};
+
+/// Maximum ephemeral cross-class/untrusted-folder sender grants per session.
+const max_peer_grants: usize = 64;
+
+const PeerGrant = struct {
+    sender_id: [contact.max_id_bytes]u8 = undefined,
+    sender_len: u8 = 0,
+    sender_started_ms: i64 = 0,
+    sender_class: PeerClass = .prompting,
+    recipient_class: PeerClass = .prompting,
+    seq: u64 = 0,
+
+    fn senderId(self: *const PeerGrant) []const u8 {
+        return self.sender_id[0..@min(@as(usize, self.sender_len), contact.max_id_bytes)];
+    }
+};
+
+/// Fixed-capacity set of ephemeral session-scoped peer grants keyed by
+/// `(sender_id, sender_started_ms, sender_class, recipient_class)`. Allocate
+/// lazily per offered session. Never accepts or matches `"cli"`.
+pub const PeerGrantSet = struct {
+    entries: [max_peer_grants]PeerGrant = undefined,
+    len: u8 = 0,
+    next_seq: u64 = 1,
+
+    pub fn contains(
+        self: *const PeerGrantSet,
+        sender_id: []const u8,
+        sender_started_ms: i64,
+        sender_class: PeerClass,
+        recipient_class: PeerClass,
+    ) bool {
+        if (sender_id.len == 0 or std.mem.eql(u8, sender_id, "cli")) return false;
+        const n = self.count();
+        for (self.entries[0..n]) |*entry| {
+            if (entry.sender_started_ms == sender_started_ms and
+                entry.sender_class == sender_class and
+                entry.recipient_class == recipient_class and
+                std.mem.eql(u8, entry.senderId(), sender_id))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Inserts or refreshes a grant. Rejects `"cli"`, invalid IDs, and negative
+    /// launch timestamps. Evicts the oldest entry when full.
+    pub fn insert(
+        self: *PeerGrantSet,
+        sender_id: []const u8,
+        sender_started_ms: i64,
+        sender_class: PeerClass,
+        recipient_class: PeerClass,
+    ) bool {
+        if (!contact.validId(sender_id) or std.mem.eql(u8, sender_id, "cli")) return false;
+        if (sender_started_ms < 0) return false;
+        const seq = self.next_seq;
+        self.next_seq +|= 1;
+        const n = self.count();
+        for (self.entries[0..n]) |*entry| {
+            if (entry.sender_started_ms == sender_started_ms and
+                entry.sender_class == sender_class and
+                entry.recipient_class == recipient_class and
+                std.mem.eql(u8, entry.senderId(), sender_id))
+            {
+                entry.seq = seq;
+                return true;
+            }
+        }
+        const idx: usize = if (n < max_peer_grants) blk: {
+            self.len = @intCast(n + 1);
+            break :blk n;
+        } else self.oldestIndex();
+        var item: PeerGrant = .{
+            .sender_len = @intCast(sender_id.len),
+            .sender_started_ms = sender_started_ms,
+            .sender_class = sender_class,
+            .recipient_class = recipient_class,
+            .seq = seq,
+        };
+        @memcpy(item.sender_id[0..sender_id.len], sender_id);
+        self.entries[idx] = item;
+        return true;
+    }
+
+    pub fn count(self: *const PeerGrantSet) usize {
+        return @min(@as(usize, self.len), max_peer_grants);
+    }
+
+    fn oldestIndex(self: *const PeerGrantSet) usize {
+        var victim: usize = 0;
+        var oldest = self.entries[0].seq;
+        for (self.entries[1..max_peer_grants], 1..) |entry, i| {
+            if (entry.seq < oldest) {
+                oldest = entry.seq;
+                victim = i;
+            }
+        }
+        return victim;
+    }
 };
 
 /// Canonical rejection reason for an inbound peer message.
@@ -706,6 +839,47 @@ pub const WatchSet = struct {
         return n;
     }
 };
+
+test "PeerClass effectiveSender, modeUiLabel, and PeerGrantSet fail closed and reject cli" {
+    try std.testing.expectEqual(PeerClass.prompting, PeerClass.min(.prompting, .full_access));
+    try std.testing.expectEqual(PeerClass.prompting, PeerClass.min(.full_access, .prompting));
+    try std.testing.expectEqual(PeerClass.full_access, PeerClass.min(.full_access, .full_access));
+    try std.testing.expectEqual(@as(?PeerClass, .prompting), PeerClass.effectiveSender(.prompting, .prompting));
+    try std.testing.expectEqual(@as(?PeerClass, .full_access), PeerClass.effectiveSender(.full_access, .full_access));
+    try std.testing.expectEqual(@as(?PeerClass, null), PeerClass.effectiveSender(.prompting, .full_access));
+    try std.testing.expectEqual(@as(?PeerClass, null), PeerClass.effectiveSender(.full_access, .prompting));
+    try std.testing.expectEqual(@as(?PeerClass, null), PeerClass.effectiveSender(null, .prompting));
+    try std.testing.expectEqual(@as(?PeerClass, null), PeerClass.effectiveSender(.full_access, null));
+    try std.testing.expectEqual(@as(?PeerClass, null), PeerClass.classifyMode("yolo"));
+    try std.testing.expectEqualStrings("ask", PeerClass.modeUiLabel("ask"));
+    try std.testing.expectEqualStrings("auto", PeerClass.modeUiLabel("auto"));
+    try std.testing.expectEqualStrings("full access", PeerClass.modeUiLabel("full-access"));
+    try std.testing.expectEqualStrings("full access", PeerClass.modeUiLabel("yolo"));
+    try std.testing.expectEqualStrings("unknown", PeerClass.modeUiLabel("other"));
+
+    var grants: PeerGrantSet = .{};
+    try std.testing.expect(!grants.insert("cli", 1_000, .prompting, .full_access));
+    try std.testing.expect(!grants.insert("", 1_000, .prompting, .full_access));
+    try std.testing.expect(!grants.insert("../bad", 1_000, .prompting, .full_access));
+    try std.testing.expect(!grants.insert("peer-a", -1, .prompting, .full_access));
+    try std.testing.expect(!grants.contains("cli", 1_000, .prompting, .full_access));
+
+    try std.testing.expect(grants.insert("peer-a", 1_000, .full_access, .prompting));
+    try std.testing.expect(grants.contains("peer-a", 1_000, .full_access, .prompting));
+    try std.testing.expect(!grants.contains("peer-a", 2_000, .full_access, .prompting));
+    try std.testing.expect(!grants.contains("peer-a", 1_000, .prompting, .prompting));
+    try std.testing.expect(!grants.contains("peer-a", 1_000, .full_access, .full_access));
+
+    // Fill past capacity and verify oldest eviction keeps newest entry.
+    var name_buf: [24]u8 = undefined;
+    for (0..max_peer_grants + 5) |i| {
+        const name = std.mem.print(&name_buf, "p-{d}", .{i}) catch unreachable;
+        try std.testing.expect(grants.insert(name, 100, .full_access, .prompting));
+    }
+    try std.testing.expectEqual(max_peer_grants, grants.count());
+    try std.testing.expect(!grants.contains("peer-a", 1_000, .full_access, .prompting));
+    try std.testing.expect(grants.contains("p-68", 100, .full_access, .prompting));
+}
 
 test "IdleDebounce enforces 500 ms quiet window, 2 s max cap, bump, clear, and clock edges" {
     var d: IdleDebounce = .{};

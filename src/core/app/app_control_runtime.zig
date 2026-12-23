@@ -62,6 +62,7 @@ const worker_runtime = @import("../agent/worker_runtime.zig");
 const execution_memory = @import("../agent/execution_memory.zig");
 const runtime_execution_memory = @import("../agent/runtime/execution_memory.zig");
 const permission_request = @import("../permissions/permission_request.zig");
+const approval_prompt = @import("../permissions/approval_prompt.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const input_question_runtime = @import("input_question_runtime.zig");
 const input_approval_runtime = @import("input_approval_runtime.zig");
@@ -838,10 +839,18 @@ fn questionPromptHash(prompt: *const question_prompt.QuestionPrompt, source: wor
 /// with the same request id. Keyed by the control key, as `seenDigest` is,
 /// so the agent, which picks the label and the arguments, cannot make a
 /// second request that hashes the same.
-fn approvalWaitHash(key: *const Key, owner: usize, request: permission_request.PermissionRequest) u64 {
+const approval_wait_domain = "fx-control-approval-v1\x00";
+const peer_message_wait_domain = "fx-control-peer-message-v1\x00";
+
+fn approvalWaitHashWithDomain(
+    key: *const Key,
+    owner: usize,
+    request: permission_request.PermissionRequest,
+    is_peer_message: bool,
+) u64 {
     var out: [mac_bytes]u8 = undefined;
     var hmac = HmacSha256.init(key);
-    hmac.update("fx-control-approval-v1\x00");
+    hmac.update(if (is_peer_message) peer_message_wait_domain else approval_wait_domain);
     hmac.update(std.mem.asBytes(&owner));
     hmac.update(std.mem.asBytes(&request.id));
     hashField(&hmac, request.label);
@@ -856,6 +865,15 @@ fn approvalWaitHash(key: *const Key, owner: usize, request: permission_request.P
     hashField(&hmac, if (request.mcp_tool) |name| name.tool else null);
     hmac.final(&out);
     return std.mem.readInt(u64, out[0..8], .little);
+}
+
+fn approvalWaitHash(key: *const Key, owner: usize, request: permission_request.PermissionRequest) u64 {
+    return approvalWaitHashWithDomain(key, owner, request, approval_prompt.isPeerMessageRequestId(request.id));
+}
+
+fn isPeerMessagePrompt(prompt: anytype) bool {
+    if (comptime @hasDecl(@TypeOf(prompt), "isPeerMessage")) return prompt.isPeerMessage();
+    return false;
 }
 
 /// Adds `value` with its length, so two fields never run together.
@@ -1230,16 +1248,18 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
 
-            if (agent.approval_prompt.isActive()) {
+            if (agent.approval_prompt.isActive() and !isPeerMessagePrompt(agent.approval_prompt)) {
                 const req = agent.approval_prompt.request orelse return;
                 const view = req.view();
-                const hash = approvalWaitHash(&app.control.key, approvalOwner(app, agent), view);
-                if (app.control.wait_file_present and app.control.active_wait_hash == hash) return;
-                const wait_id = nextWaitId(app) orelse return;
-                const payload = encodeApprovalWaitJson(app.alloc, session_id, wait_id, view) catch return;
-                defer app.alloc.free(payload);
-                writeWait(app, payload, hash);
-                return;
+                if (!approval_prompt.isPeerMessageRequestId(view.id)) {
+                    const hash = approvalWaitHash(&app.control.key, approvalOwner(app, agent), view);
+                    if (app.control.wait_file_present and app.control.active_wait_hash == hash) return;
+                    const wait_id = nextWaitId(app) orelse return;
+                    const payload = encodeApprovalWaitJson(app.alloc, session_id, wait_id, view) catch return;
+                    defer app.alloc.free(payload);
+                    writeWait(app, payload, hash);
+                    return;
+                }
             }
 
             if (app.control.wait_file_present) {
@@ -1591,6 +1611,9 @@ pub fn Runtime(comptime App: type) type {
                     }
                     const req = agent.approval_prompt.request orelse return .{ .status = .rejected, .reason = "no_active_approval" };
                     const view = req.view();
+                    if (isPeerMessagePrompt(agent.approval_prompt) or approval_prompt.isPeerMessageRequestId(view.id)) {
+                        return .{ .status = .rejected, .reason = "peer_message_not_controllable" };
+                    }
                     const answer: ApprovalAnswer = .{ .wait_id = a.wait_id, .request_id = a.request_id, .allows = a.decision != .deny };
                     const shown: ShownApproval = .{ .wait_id = app.control.active_wait_id, .hash = app.control.active_wait_hash };
                     const open: OpenApproval = .{
@@ -2015,6 +2038,35 @@ test "a late allow for one worker's request never allows another worker's reques
     try std.testing.expectEqualStrings("wrong_request_id", approvalMismatch(.{ .wait_id = "w_2", .request_id = 2, .allows = true }, .{ .wait_id = "w_2", .hash = hash_b }, open_b).?);
     // A bare deny answers whatever is open.
     try std.testing.expectEqual(@as(?[]const u8, null), approvalMismatch(.{ .wait_id = null, .request_id = null, .allows = false }, .{ .wait_id = "w_2", .hash = hash_b }, open_b));
+}
+
+test "peer message approvals are domain-separated in approvalWaitHash and rejected by control checks" {
+    const key: Key = @splat(9);
+    const owner: usize = 0x3000;
+    const req: permission_request.PermissionRequest = .{ .id = 5, .label = "peer_message @a -> @b" };
+    const tool_hash = approvalWaitHashWithDomain(&key, owner, req, false);
+    const peer_hash = approvalWaitHashWithDomain(&key, owner, req, true);
+    try std.testing.expect(tool_hash != peer_hash);
+
+    var prompt = approval_prompt.ApprovalPrompt{};
+    defer prompt.deinit(std.testing.allocator);
+    try prompt.syncPeerMessage(std.testing.allocator, 5, req.label, .{
+        .from_label = "@a",
+        .to_label = "@b",
+        .from_mode = "full access",
+        .to_mode = "auto",
+        .preview = "hi",
+        .reason = .cross_class,
+        .allow_session = true,
+    });
+    const peer_view = prompt.request.?.view();
+    try std.testing.expect(isPeerMessagePrompt(prompt));
+    try std.testing.expect(approval_prompt.isPeerMessageRequestId(peer_view.id));
+    try std.testing.expect(approvalWaitHash(&key, owner, peer_view) != approvalWaitHash(&key, owner, req));
+    try std.testing.expectEqual(
+        approvalWaitHashWithDomain(&key, owner, peer_view, true),
+        approvalWaitHash(&key, owner, peer_view),
+    );
 }
 
 test "an MCP approval shows its server, tool, and argument preview, and offers only a deny when it cannot" {

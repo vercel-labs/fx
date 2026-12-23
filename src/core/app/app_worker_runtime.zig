@@ -1333,9 +1333,17 @@ pub fn Runtime(comptime App: type) type {
             const snapshot = agent.worker.snapshotState(app.alloc) catch return;
             defer snapshot.deinit(app.alloc);
 
-            // Read before the sync: one its parent was to answer did not ask
-            // the person, so a replacement that waits on them signals.
-            const person_was_asked = agent.approval_prompt.isActive() and approvalWaitsOnPerson(app, agent);
+            // Read before the sync: one its parent was to answer (or a
+            // host-owned peer message) did not ask the person for a worker
+            // approval, so a replacement that waits on them signals.
+            const peer_message_before = if (comptime @hasDecl(
+                @TypeOf(agent.approval_prompt),
+                "isPeerMessage",
+            ))
+                agent.approval_prompt.isPeerMessage()
+            else
+                false;
+            const person_was_asked = agent.approval_prompt.isActive() and !peer_message_before and approvalWaitsOnPerson(app, agent);
             // Every agent's approval comes from its own worker, a subagent's
             // as main's. A subagent's is labeled with its name, on its
             // own screen and when main's screen shows it.
@@ -1362,7 +1370,12 @@ pub fn Runtime(comptime App: type) type {
                 agent.approval_prompt.rule_management != null
             else
                 false;
-            const approval_changed = if (keep_lent or (management_active and pending_request == null))
+            if (!keep_lent and peer_message_before and pending_request != null) {
+                if (comptime @hasDecl(App, "preemptPeerMessageApproval")) {
+                    app.preemptPeerMessageApproval(agent);
+                }
+            }
+            const approval_changed = if (keep_lent or ((management_active or peer_message_before) and pending_request == null))
                 false
             else
                 agent.approval_prompt.syncRequest(app.alloc, pending_request) catch false;
@@ -1408,9 +1421,17 @@ pub fn Runtime(comptime App: type) type {
             if (approval_changed or review_changed) {
                 app.shell.render_requests.request(.modal);
             }
-            // An approval its parent is to answer gets no attention signal
-            // as it opens (`announceUnansweredApprovals`).
-            if (!person_was_asked and agent.approval_prompt.isActive() and approvalWaitsOnPerson(app, agent)) {
+            const peer_message_now = if (comptime @hasDecl(
+                @TypeOf(agent.approval_prompt),
+                "isPeerMessage",
+            ))
+                agent.approval_prompt.isPeerMessage()
+            else
+                false;
+            // An approval its parent is to answer (or a host-owned peer
+            // message, which coalesces on 0 -> 1 hold count) gets no worker
+            // attention signal here (`announceUnansweredApprovals`).
+            if (!person_was_asked and agent.approval_prompt.isActive() and !peer_message_now and approvalWaitsOnPerson(app, agent)) {
                 if (comptime @hasDecl(App, "dispatchAttentionRequired")) {
                     app.dispatchAttentionRequired(agent, snapshot.active_turn_id, .permission);
                 }
@@ -1431,7 +1452,7 @@ pub fn Runtime(comptime App: type) type {
                 }
             }
 
-            const modal_active = agent.approval_prompt.isActive() or agent.question_prompt.isActive();
+            const modal_active = (agent.approval_prompt.isActive() and !peer_message_now) or agent.question_prompt.isActive();
             const worker_events_pending = if (comptime @hasField(@TypeOf(snapshot), "pending_event_count"))
                 snapshot.pending_event_count > 0
             else
@@ -1573,7 +1594,14 @@ pub fn Runtime(comptime App: type) type {
                 agent.session_persistence.pending_request_resume != null
             else
                 false;
-            const activity: program_status.Activity = if (agent.approval_prompt.isActive())
+            const is_peer_message = if (comptime @hasDecl(
+                @TypeOf(agent.approval_prompt),
+                "isPeerMessage",
+            ))
+                agent.approval_prompt.isPeerMessage()
+            else
+                false;
+            const activity: program_status.Activity = if (agent.approval_prompt.isActive() and !is_peer_message)
                 .{ .blocked = .{ .kind = .permission, .message = permissionMessage(agent, &message) } }
             else if (agent.question_prompt.isActive())
                 .{ .blocked = .{ .kind = .question, .message = questionMessage(agent, &message) } }

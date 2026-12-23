@@ -520,7 +520,7 @@ fn instanceStateWithMonitors(
     worker: WorkerRead,
     monitors_enabled: bool,
 ) InstanceState {
-    if (agent.approval_prompt.isActive()) return .needs_approval;
+    if (agent.approval_prompt.isActive() and !agent.approval_prompt.isPeerMessage()) return .needs_approval;
     if (agent.question_prompt.isActive()) return .has_question;
     if (request_waits) return .needs_you;
     if (worker.inFlight(agent)) return .working;
@@ -1634,7 +1634,7 @@ pub fn Runtime(comptime App: type) type {
                 return awaited != lent.id;
             }
             const prompt = &agent.approval_prompt;
-            const shown: ?u64 = if (prompt.rule_management != null) null else if (prompt.request) |request| request.id else null;
+            const shown: ?u64 = if (prompt.rule_management != null or prompt.isPeerMessage()) null else if (prompt.request) |request| request.id else null;
             return awaited != shown;
         }
 
@@ -1733,12 +1733,13 @@ pub fn Runtime(comptime App: type) type {
             if (viewPickerHoldsItem(app)) return;
             if (viewSignInHoldsItem(app)) return;
             if (viewHookHoldsPick(app, borrower)) return;
-            if (borrower.approval_prompt.isActive() or borrower.question_prompt.isActive() or borrower.wait_card_prompt.isActive()) return;
+            const borrower_has_peer_message = borrower.approval_prompt.isPeerMessage();
+            if ((borrower.approval_prompt.isActive() and !borrower_has_peer_message) or borrower.question_prompt.isActive() or borrower.wait_card_prompt.isActive()) return;
             var oldest: ?struct { child: *ChildAgent, kind: PromptKind, asked: u64 } = null;
             for (app.child_agents.items) |child| {
                 if (!lendsTo(app, child, borrower)) continue;
                 const approval = &child.agent.approval_prompt;
-                if (approval.isActive() and approval.rule_management == null and !parentRoutedApproval(app, child)) {
+                if (approval.isActive() and approval.rule_management == null and !approval.isPeerMessage() and !parentRoutedApproval(app, child)) {
                     if (oldest == null or child.approval_asked < oldest.?.asked) oldest = .{ .child = child, .kind = .approval, .asked = child.approval_asked };
                 }
                 if (child.agent.question_prompt.isActive()) {
@@ -1749,6 +1750,13 @@ pub fn Runtime(comptime App: type) type {
                 }
             }
             const lent = oldest orelse return;
+            if (borrower_has_peer_message) {
+                if (comptime @hasDecl(App, "preemptPeerMessageApproval")) {
+                    app.preemptPeerMessageApproval(borrower);
+                } else {
+                    return;
+                }
+            }
             switch (lent.kind) {
                 .approval => lendApproval(app, borrower, lent.child),
                 .question => lendQuestion(app, borrower, lent.child),
@@ -2689,9 +2697,13 @@ pub fn Runtime(comptime App: type) type {
             var state: InstanceState = .needs_approval;
             var count: usize = 0;
             if (app.agent_on_screen != null and firstOpen(app)) {
-                // Main's own request, not a subagent's that main also shows.
-                const main_waiting = if (app.main_agent.approval_prompt.request) |request|
-                    request.origin == .active_session
+                // Main's own request, not a subagent's that main also shows, and
+                // not a host-owned peer message hold (shown on-screen separately).
+                const main_waiting = if (!app.main_agent.approval_prompt.isPeerMessage())
+                    if (app.main_agent.approval_prompt.request) |request|
+                        request.origin == .active_session
+                    else
+                        false
                 else
                     false;
                 const asks = app.main_agent.question_prompt.isActive();
@@ -2707,7 +2719,7 @@ pub fn Runtime(comptime App: type) type {
                 if (viewShows(app, child)) continue;
                 // A request main answers is not a wait for the person: the
                 // screen shows no prompt for it and the footer stays quiet.
-                const approval = child.agent.approval_prompt.isActive() and !parentRoutedApproval(app, child);
+                const approval = child.agent.approval_prompt.isActive() and !child.agent.approval_prompt.isPeerMessage() and !parentRoutedApproval(app, child);
                 const asks = child.agent.question_prompt.isActive();
                 if (!approval and !asks and !requestWaitsForUser(app, child)) continue;
                 if (!found) {
@@ -4157,11 +4169,17 @@ pub fn Runtime(comptime App: type) type {
         /// shows its own label. A single instance shows "main" when the
         /// picker offers subagents or monitors. Valid until the next call.
         pub fn footerIndicator(app: *App) []const u8 {
+            const held_prefix = " · ";
+            var held_buf: [40]u8 = undefined;
+            const held_suffix = formatHeldPeerSuffix(instanceDeferredHeldPeerCount(app, app.agent_on_screen), &held_buf);
             if (openAgentCount(app) <= 1 and !hasActiveMonitors(app)) {
                 var handle_buf: [max_instance_label_bytes]u8 = undefined;
                 if (instanceHandle(app, app.agent_on_screen, &handle_buf)) |handle| {
                     const suffix = if (instancePeerMuted(app, app.agent_on_screen)) " · muted" else "";
-                    return std.mem.print(&app.instances.label_buf, "@{s}{s}", .{ handle, suffix }) catch "";
+                    return std.mem.print(&app.instances.label_buf, "@{s}{s}{s}", .{ handle, suffix, held_suffix }) catch "";
+                }
+                if (held_suffix.len > held_prefix.len) {
+                    return std.mem.print(&app.instances.label_buf, "{s}", .{held_suffix[held_prefix.len..]}) catch "";
                 }
                 return "";
             }
@@ -4169,7 +4187,19 @@ pub fn Runtime(comptime App: type) type {
             const name = footerName(app, &name_buf);
             const key = switchKey(app);
             const separator = if (composerIdle(app)) " " else " · ";
-            return std.mem.print(&app.instances.label_buf, "{s}{s}{s}", .{ name, separator, key }) catch key;
+            return std.mem.print(&app.instances.label_buf, "{s}{s}{s}{s}", .{ name, held_suffix, separator, key }) catch key;
+        }
+
+        fn formatHeldPeerSuffix(count: usize, buf: *[40]u8) []const u8 {
+            if (count == 0) return "";
+            if (count == 1) return " · 1 held peer message";
+            return std.mem.print(buf, " · {d} held peer messages", .{count}) catch "";
+        }
+
+        fn instanceDeferredHeldPeerCount(app: *App, child: ?*ChildAgent) usize {
+            if (comptime !@hasDecl(App, "deferredHeldPeerCount")) return 0;
+            if (child) |value| if (value.agent.role == .subagent) return 0;
+            return app.deferredHeldPeerCount(targetAgent(app, child));
         }
 
         /// The agent on screen as the indicator names it: a subagent's own
@@ -4270,7 +4300,7 @@ pub fn Runtime(comptime App: type) type {
         pub fn announceUnansweredApprovals(app: *App) void {
             for (app.child_agents.items) |child| {
                 const prompt = &child.agent.approval_prompt;
-                if (!prompt.isActive() or prompt.rule_management != null) continue;
+                if (!prompt.isActive() or prompt.rule_management != null or prompt.isPeerMessage()) continue;
                 // Each approval has its own stamp, so one that opens right
                 // after another closed is announced too.
                 if (child.announced_approval == child.approval_asked) continue;

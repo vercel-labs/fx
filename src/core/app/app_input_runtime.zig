@@ -5731,6 +5731,11 @@ pub fn Runtime(comptime App: type) type {
             }
 
             if (prompt_shows and agent.approval_prompt.isActive()) {
+                if (comptime @hasDecl(@TypeOf(agent.approval_prompt), "isPeerMessage")) {
+                    if (agent.approval_prompt.isPeerMessage()) {
+                        try approval_rt.cancelApprovalOperation(app, agent);
+                    }
+                }
                 _ = disarmEscapeClear(app);
                 return;
             }
@@ -6067,6 +6072,16 @@ const FakeApprovalCancelApp = struct {
     notice_topic: std.ArrayList(u8) = .empty,
     notice_body: std.ArrayList(u8) = .empty,
     notice_tone: types.NoticeTone = .information,
+    last_peer_decision: ?types.ToolPermissionDecision = null,
+    peer_stop_calls: usize = 0,
+
+    pub fn answerPeerMessageApproval(self: *FakeApprovalCancelApp, _: anytype, decision: types.ToolPermissionDecision) void {
+        self.last_peer_decision = decision;
+    }
+
+    pub fn noteUserStop(self: *FakeApprovalCancelApp, _: anytype) void {
+        self.peer_stop_calls += 1;
+    }
 
     pub fn slashRegistry(_: *const FakeApprovalCancelApp) command_specs.SlashRegistry {
         return routing_test_slash_registry;
@@ -22816,6 +22831,47 @@ test "approval cancellation uses one worker-owned terminal transition" {
     try std.testing.expectEqual(@as(usize, 0), app.transcript.items.len);
     try std.testing.expectEqual(transcript_runtime.RawEntryClass.unknown_raw, app.last_class);
     try std.testing.expect(app.shell.render_requests.hasReason(.modal));
+}
+
+test "escape denies peer_message in both active and idle states without cancelling the running turn" {
+    const alloc = std.testing.allocator;
+    const meta: approval_prompt.PeerMessageView = .{
+        .from_label = "@round-yak",
+        .to_label = "@calm-oak",
+        .from_mode = "full access",
+        .to_mode = "auto",
+        .preview = "ping",
+        .reason = .cross_class,
+        .allow_session = true,
+    };
+
+    // Active state (`was_cancel_pending = true`): Esc denies peer_message and leaves stream/worker running.
+    {
+        var app = FakeApprovalCancelApp{ .alloc = alloc };
+        defer app.deinit();
+        app.agent().stream.active = true;
+        try app.agent().approval_prompt.syncPeerMessage(alloc, 1, "peer_message @round-yak -> @calm-oak", meta);
+        try Runtime(FakeApprovalCancelApp).resolveEscape(&app, app.agent(), true, 1_000);
+        try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .deny), app.last_peer_decision);
+        try std.testing.expect(!app.agent().worker.cancel_requested);
+        try std.testing.expect(app.agent().stream.active);
+        try std.testing.expect(!app.pacer.cleared);
+        try std.testing.expectEqual(@as(usize, 0), app.peer_stop_calls);
+        try std.testing.expect(!app.agent().approval_prompt.isActive());
+    }
+
+    // Idle state (`was_cancel_pending = false`): Esc still denies peer_message.
+    {
+        var app = FakeApprovalCancelApp{ .alloc = alloc };
+        defer app.deinit();
+        app.agent().stream.active = false;
+        try app.agent().approval_prompt.syncPeerMessage(alloc, 2, "peer_message @round-yak -> @calm-oak", meta);
+        try Runtime(FakeApprovalCancelApp).resolveEscape(&app, app.agent(), false, 1_000);
+        try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .deny), app.last_peer_decision);
+        try std.testing.expect(!app.agent().worker.cancel_requested);
+        try std.testing.expectEqual(@as(usize, 0), app.peer_stop_calls);
+        try std.testing.expect(!app.agent().approval_prompt.isActive());
+    }
 }
 
 test "escape on a freeform draft arms then clears before cancelling the batch" {
