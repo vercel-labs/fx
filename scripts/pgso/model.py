@@ -144,6 +144,16 @@ def present(path: pathlib.Path) -> bool:
     return True
 
 
+def entry_present(path: pathlib.Path) -> bool:
+    """Like `present`, without following a final symlink, so a dangling
+    symlink is still reported as present instead of absent."""
+    try:
+        path.lstat()
+    except (FileNotFoundError, NotADirectoryError, ValueError):
+        return False
+    return True
+
+
 def checked_is_file(path: pathlib.Path) -> bool:
     """Path.is_file(), except that a path that is there and cannot be checked
     raises its OSError on every Python (`present`)."""

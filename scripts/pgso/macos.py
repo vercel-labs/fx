@@ -18,6 +18,7 @@ from scripts.pgso.model import (
     PgsoError,
     checked_is_dir,
     checked_is_file,
+    entry_present,
     make_folder,
     move_file,
     path_error,
@@ -367,6 +368,7 @@ def map_temporal_symbols(
     )
     if (
         len(count) != 1
+        or not profile_names
         or len(set(profile_names)) != len(profile_names)
         or (
             int(count[0]) != len(profile_names)
@@ -380,6 +382,8 @@ def map_temporal_symbols(
             line.strip() for line in startup_order_text.splitlines()
             if line.strip() and not line.startswith("#")
         ]
+        if not startup_names:
+            raise PgsoError("invalid temporal function order")
         seen_names: set[str] = set()
         merged_names: list[str] = []
         for name in (*startup_names, *profile_names):
@@ -389,8 +393,6 @@ def map_temporal_symbols(
         names = tuple(merged_names)
     else:
         names = profile_names
-    if not names:
-        raise PgsoError("invalid temporal function order")
     symbols = _candidate_text_symbols(symbol_text)
     ordered: list[str] = []
     addresses: set[int] = set()
@@ -702,6 +704,13 @@ def _link_temporal_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None
         remove_file(runtime_object, "candidate compiler runtime object", missing_ok=True)
 
 
+def _read_optional_startup_order(paths: PipelinePaths) -> str | None:
+    if entry_present(paths.startup_order):
+        _require_nonempty_file(paths.startup_order, "startup function order")
+        return read_text(paths.startup_order, "startup function order")
+    return None
+
+
 def _link_with_runtime(
     toolchain: Toolchain,
     paths: PipelinePaths,
@@ -736,11 +745,7 @@ def _link_with_runtime(
     )
     if symbols.stdout_truncated:
         raise PgsoError("candidate object symbols exceeded the bounded capture limit")
-    startup_order_text = (
-        read_text(paths.startup_order, "startup function order")
-        if checked_is_file(paths.startup_order)
-        else None
-    )
+    startup_order_text = _read_optional_startup_order(paths)
     ordered, mapping = map_temporal_symbols(
         read_text(order_path, "candidate profile order"),
         symbols.stdout,

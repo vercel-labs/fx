@@ -254,12 +254,35 @@ class PgsoPipelineTests(unittest.TestCase):
         self.assertEqual(("_startup_first", "l_beta", "l_gamma"), ordered)
         self.assertEqual(3, evidence["profile_functions"])
         self.assertEqual([], evidence["unmapped_symbols"])
-        with self.assertRaises(PgsoError):
-            map_temporal_symbols(
-                "# Ordered 1 functions\nbeta\ngamma\n",
-                "l_beta t 8 0\nl_gamma t 10 0\n",
-                startup_order_text="startup_first\n",
-            )
+        for order_text, startup_text in (
+            ("# Ordered 1 functions\nbeta\ngamma\n", "startup_first\n"),
+            ("# Ordered 10 functions\nbeta\ngamma\n", ""),
+            ("# Ordered 10 functions\nbeta\ngamma\n", "# comment only\n\n"),
+            ("# Ordered 100 functions\n", "startup_first\n"),
+        ):
+            with self.subTest(order_text=order_text, startup_text=startup_text), self.assertRaises(PgsoError):
+                map_temporal_symbols(
+                    order_text,
+                    "_startup_first T 0 0\nl_beta t 8 0\nl_gamma t 10 0\n",
+                    startup_order_text=startup_text,
+                )
+
+    def test_macos_optional_startup_order_requires_nonempty_regular_file_when_present(self) -> None:
+        from scripts.pgso import macos
+
+        self.assertIsNone(macos._read_optional_startup_order(self.paths))
+        self.paths.startup_order.write_text("startup_first\n", encoding="utf-8")
+        self.assertEqual("startup_first\n", macos._read_optional_startup_order(self.paths))
+        for kind in ("empty", "dir", "symlink"):
+            sub_paths = PipelinePaths.create(self.root / f"mac-startup-{kind}")
+            if kind == "empty":
+                sub_paths.startup_order.write_text("", encoding="utf-8")
+            elif kind == "dir":
+                sub_paths.startup_order.mkdir()
+            else:
+                sub_paths.startup_order.symlink_to(sub_paths.logs / "missing.txt")
+            with self.subTest(kind=kind), self.assertRaises(PgsoError):
+                macos._read_optional_startup_order(sub_paths)
 
     def test_temporal_order_rejects_ambiguous_empty_or_malformed_input(self) -> None:
         for order, symbols in (

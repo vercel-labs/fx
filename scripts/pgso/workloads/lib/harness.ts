@@ -71,11 +71,75 @@ export function resolveBinary(argv: readonly string[] = process.argv): string {
   return bin;
 }
 
+const LOOPBACK_REFUSED_GATEWAY_BASE = "http://127.0.0.1:9";
+const NO_PROXY_LOOPBACK = "127.0.0.1,localhost,::1";
+
+let activeNoNetworkProxyUrl: string | undefined;
+
+export type NoNetworkGuard = {
+  proxyUrl: string;
+  attempts: readonly string[];
+  assertNoAttempts: () => void;
+  stop: () => void;
+};
+
+export function startNoNetworkGuard(): NoNetworkGuard {
+  const attempts: string[] = [];
+  const server = Bun.listen({
+    hostname: "127.0.0.1",
+    port: 0,
+    socket: {
+      open(socket) {
+        (socket as unknown as { _seen?: boolean })._seen = false;
+      },
+      data(socket, data) {
+        const state = socket as unknown as { _seen?: boolean };
+        if (!state._seen) {
+          state._seen = true;
+          const firstLine = Buffer.from(data).toString("utf8").split(/\r?\n/, 1)[0]?.trim() || "(empty)";
+          attempts.push(firstLine);
+        }
+        socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+        socket.end();
+      },
+      error() {},
+      close() {},
+    },
+  });
+  return {
+    proxyUrl: `http://127.0.0.1:${server.port}`,
+    attempts,
+    assertNoAttempts() {
+      if (attempts.length > 0) {
+        const preview = attempts.slice(0, 5).join("; ");
+        throw new Error(
+          `PGSO workload attempted ${attempts.length} non-loopback network connection(s): ${preview}`,
+        );
+      }
+    },
+    stop() {
+      server.stop(true);
+    },
+  };
+}
+
 export function workloadEnv(
   home: string,
   gateway?: Pick<GatewayLike, "baseUrl" | "chatUrl">,
   extra: Record<string, string | undefined> = {},
 ): Record<string, string | undefined> {
+  const proxyEnv = activeNoNetworkProxyUrl
+    ? {
+        HTTP_PROXY: activeNoNetworkProxyUrl,
+        HTTPS_PROXY: activeNoNetworkProxyUrl,
+        ALL_PROXY: activeNoNetworkProxyUrl,
+        http_proxy: activeNoNetworkProxyUrl,
+        https_proxy: activeNoNetworkProxyUrl,
+        all_proxy: activeNoNetworkProxyUrl,
+        NO_PROXY: NO_PROXY_LOOPBACK,
+        no_proxy: NO_PROXY_LOOPBACK,
+      }
+    : {};
   return {
     HOME: home,
     FX_DISABLE_KEYCHAIN: "1",
@@ -84,6 +148,7 @@ export function workloadEnv(
     FX_TEST_SKIP_ONBOARDING: "1",
     FX_E2E_DISABLE_DOTENV: "1",
     VERCEL_OIDC_TOKEN: undefined,
+    ...proxyEnv,
     ...(gateway
       ? {
           AI_GATEWAY_API_KEY: "synthetic-pgso-workload-key",
@@ -93,7 +158,13 @@ export function workloadEnv(
           FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
           FX_MODEL: FAKE_GATEWAY_MODEL,
         }
-      : { AI_GATEWAY_API_KEY: undefined }),
+      : {
+          AI_GATEWAY_API_KEY: undefined,
+          FX_GATEWAY_BASE_URL: LOOPBACK_REFUSED_GATEWAY_BASE,
+          FX_GATEWAY_CHAT_URL: `${LOOPBACK_REFUSED_GATEWAY_BASE}/coding-agent/v1/chat/completions`,
+          FX_TEST_GATEWAY_CHAT_URL: `${LOOPBACK_REFUSED_GATEWAY_BASE}/coding-agent/v1/chat/completions`,
+          FX_TEST_GATEWAY_MODELS_URL: `${LOOPBACK_REFUSED_GATEWAY_BASE}/coding-agent/v1/models`,
+        }),
     ...extra,
   };
 }
@@ -176,13 +247,19 @@ export async function runWorkload(
 ): Promise<void> {
   const started = Date.now();
   const ctx = new WorkloadContext(resolveBinary());
+  const guard = startNoNetworkGuard();
+  ctx.defer("stop(no-network-guard)", () => guard.stop());
+  const prevProxy = activeNoNetworkProxyUrl;
+  activeNoNetworkProxyUrl = guard.proxyUrl;
   let failed = false;
   try {
     await fn(ctx);
+    guard.assertNoAttempts();
   } catch (error) {
     failed = true;
     throw error;
   } finally {
+    activeNoNetworkProxyUrl = prevProxy;
     await ctx.teardown(failed);
   }
   const elapsedMs = Date.now() - started;

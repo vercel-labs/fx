@@ -991,6 +991,21 @@ class LoadNightProfileTests(unittest.TestCase):
         with self.assertRaises(PgsoError):
             stale.load_night_profile(legacy, "aarch64-macos")
 
+        # A directory or dangling symlink at a startup-list path must fail closed,
+        # never fall back to the pre-rollout 2-list path.
+        for kind in ("dir", "symlink"):
+            bad = self.root.parent / f"bad-mac-{kind}"
+            night_artifact(bad, target="aarch64-macos")
+            (bad / "logs" / "startup-exempt.txt").unlink()
+            (bad / "logs" / "startup-order.txt").unlink()
+            target_path = bad / "logs" / "startup-exempt.txt"
+            if kind == "dir":
+                target_path.mkdir()
+            else:
+                target_path.symlink_to(bad / "logs" / "missing-target.txt")
+            with self.subTest(kind=kind), self.assertRaises(PgsoError):
+                stale.load_night_profile(bad, "aarch64-macos")
+
     def test_another_target_is_refused(self) -> None:
         with self.assertRaisesRegex(PgsoError, "for 'x86_64-linux', not 'aarch64-linux'"):
             stale.load_night_profile(night_artifact(self.root, target="x86_64-linux"), "aarch64-linux")

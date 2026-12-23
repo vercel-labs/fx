@@ -76,8 +76,8 @@ from scripts.pgso import platforms
 from scripts.pgso.corpus import load_corpus, run_corpus
 from scripts.pgso.model import (
     PgsoError,
-    checked_is_file,
     copy_file,
+    entry_present,
     move_file,
     read_sha256,
     read_text,
@@ -632,7 +632,7 @@ def load_night_profile(directory: pathlib.Path, target: str) -> NightProfile:
     if (
         target == "aarch64-macos"
         and "startup_exemption" not in profile_record
-        and not any(checked_is_file(directory / "logs" / name) for name in STARTUP_LISTS)
+        and not any(entry_present(directory / "logs" / name) for name in STARTUP_LISTS)
     ):
         expected_lists = NIGHT_LISTS
     lists = {name: directory / "logs" / name for name in expected_lists}

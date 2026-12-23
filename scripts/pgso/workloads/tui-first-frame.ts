@@ -1,6 +1,7 @@
 import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { FAKE_GATEWAY_MODEL, startFakeGateway } from "../../../tests/e2e/tmux-helpers";
 import { fxChildEnv } from "../../../tests/evals/eval-helpers";
 import {
   assert,
@@ -14,6 +15,7 @@ import {
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 const FIRST_FRAME_SCRIPT = join(REPO_ROOT, "benchmarks", "first_frame.py");
 const SESSION_FIXTURE_SCRIPT = join(REPO_ROOT, "benchmarks", "session_list_fixture.py");
+const PICKER_PROBE_MODEL_ID = "synthetic-pgso/model-picker-catalog-probe";
 
 // Direct PTY interaction script (no tmux): launches fx on a pseudo-terminal,
 // answers terminal queries using benchmarks/first_frame.py's responder, opens
@@ -87,15 +89,29 @@ try:
     for seq in (b"\\x1b[B", b"\\x1b[B", b"\\x1b[A", b"05"):
         os.write(master, seq)
         pump_until(None, 0.04)
-    os.write(master, b"\\x1b")
-    pump_until(None, 0.08)
+    if not pump_until(b"Benchmark session 05", 5.0):
+        raise SystemExit("interactive /resume filter did not match Benchmark session 05")
 
-    # Open /model menu and dismiss it to train model picker presentation.
+    # Dismiss /resume with bare Esc and wait past fx's Esc disambiguation timeout
+    # until the picker closes and the main footer/composer redraws.
     seen = b""
-    os.write(master, b"/model\\r")
-    pump_until(b"model", 5.0)
     os.write(master, b"\\x1b")
+    if not pump_until(b"Esc", 0.35):
+        pass
+    pump_until(None, 0.25)
+
+    # Open /model menu and assert a catalog marker that only the model picker displays.
+    seen = b""
+    os.write(master, b"/model")
     pump_until(None, 0.08)
+    os.write(master, b"\\r")
+    model_marker = sys.argv[4].encode("utf-8")
+    if not pump_until(model_marker, 10.0):
+        raise SystemExit(
+            f"interactive /model picker did not render {sys.argv[4]!r}; tail={seen[-400:]!r}"
+        )
+    os.write(master, b"\\x1b")
+    pump_until(None, 0.35)
 
     # Clean exit via Ctrl+D so LLVM profile counters flush cleanly.
     os.write(master, b"\\x04")
@@ -165,6 +181,17 @@ function firstFrameEnvArgs(env: Record<string, string | undefined>): string[] {
 }
 
 await runWorkload("tui-first-frame", async (ctx) => {
+  const gateway = ctx.trackGateway(
+    "gateway",
+    startFakeGateway("ok", {
+      models: [
+        { id: PICKER_PROBE_MODEL_ID, type: "language", tags: ["tool-use"], context_window: 200_000 },
+        { id: "anthropic/claude-opus-4.7", type: "language", tags: ["tool-use"], context_window: 200_000 },
+        { id: "openai/gpt-5.4", type: "language", tags: ["tool-use"], context_window: 200_000 },
+        { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 128_000 },
+      ],
+    }),
+  );
   const bareRoot = ctx.createRoot("tui-first-frame-bare");
   const popRoot = ctx.createRoot("tui-first-frame-pop", {
     effort: "high",
@@ -209,7 +236,7 @@ await runWorkload("tui-first-frame", async (ctx) => {
     JSON.stringify({
       mcpServers: {
         local_tool: { command: "echo", args: ["ok"] },
-        remote_docs: { url: "https://example.invalid/mcp" },
+        remote_docs: { url: "http://127.0.0.1:9/mcp" },
       },
     }) + "\n",
     { mode: 0o600 },
@@ -253,8 +280,12 @@ await runWorkload("tui-first-frame", async (ctx) => {
     { mode: 0o600 },
   );
 
-  // 2. Bare interactive TUI launches to first frame (matches benchmarks/first_frame.py --isolated-home).
-  const bareEnv = workloadEnv(bareRoot.home);
+  // 2. Bare interactive TUI launches to first frame (matches benchmarks/first_frame.py --isolated-home,
+  //    pointing gateway/model fetches at the local deterministic fake gateway on 127.0.0.1).
+  const bareEnv = workloadEnv(bareRoot.home, gateway, {
+    AI_GATEWAY_API_KEY: undefined,
+    FX_MODEL: undefined,
+  });
   const bareLaunch = await runPython(
     [
       FIRST_FRAME_SCRIPT,
@@ -275,7 +306,10 @@ await runWorkload("tui-first-frame", async (ctx) => {
   assertEqual(bareLaunch.code, 0, `bare first_frame failed (stderr: ${bareLaunch.stderr})`);
 
   // 3. Populated interactive TUI launches to first frame (sessions + settings + mcp + skills).
-  const popEnv = workloadEnv(popRoot.home);
+  const popEnv = workloadEnv(popRoot.home, gateway, {
+    AI_GATEWAY_API_KEY: undefined,
+    FX_MODEL: undefined,
+  });
   const popLaunch = await runPython(
     [
       FIRST_FRAME_SCRIPT,
@@ -326,7 +360,7 @@ await runWorkload("tui-first-frame", async (ctx) => {
 
   // 5. Interactive PTY /resume picker (40 sessions) + /model picker without tmux.
   const picker = await runPython(
-    ["-c", PTY_PICKER_SCRIPT, REPO_ROOT, ctx.bin, popRoot.workspace],
+    ["-c", PTY_PICKER_SCRIPT, REPO_ROOT, ctx.bin, popRoot.workspace, PICKER_PROBE_MODEL_ID],
     { cwd: REPO_ROOT, env: popEnv, timeoutMs: 45_000 },
   );
   assertEqual(picker.code, 0, `PTY /resume + /model picker failed (stderr: ${picker.stderr})`);
