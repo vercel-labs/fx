@@ -522,6 +522,264 @@ pub const PeerGuardState = struct {
     }
 };
 
+/// Quiet window (awake ms) before draining newly arrived mail on an idle chat.
+pub const debounce_quiet_ms: i64 = 500;
+/// Maximum delay (awake ms) from the first arrival before draining a burst.
+pub const debounce_max_ms: i64 = 2_000;
+/// Cumulative delivered body-byte cap per drain pass (always allows at least 1 message).
+pub const max_drain_batch_bytes: usize = 256 * 1024;
+/// Maximum distinct `notify_when_idle` watchers retained per session.
+pub const max_idle_watches: usize = 64;
+/// Lifetime (wall ms) of a persisted `notify_when_idle` watch before expiry.
+pub const idle_watch_ttl_ms: i64 = 12 * std.time.ms_per_hour;
+/// Interval (awake ms) between non-blocking `flock` probes for armed watchers.
+pub const watch_probe_interval_ms: i64 = 30_000;
+
+/// Pure monotonic-millisecond debounce timer used only while a chat is idle.
+pub const IdleDebounce = struct {
+    first_ms: ?i64 = null,
+    last_ms: ?i64 = null,
+
+    pub fn armOrBump(self: *IdleDebounce, now_ms: i64) void {
+        if (self.first_ms) |first| {
+            self.last_ms = @max(self.last_ms orelse first, now_ms);
+        } else {
+            self.first_ms = now_ms;
+            self.last_ms = now_ms;
+        }
+    }
+
+    pub fn deadlineMs(self: IdleDebounce) ?i64 {
+        const first = self.first_ms orelse return null;
+        const last = self.last_ms orelse first;
+        return @min(first +| debounce_max_ms, last +| debounce_quiet_ms);
+    }
+
+    pub fn ready(self: IdleDebounce, now_ms: i64) bool {
+        const deadline = self.deadlineMs() orelse return false;
+        return now_ms >= deadline;
+    }
+
+    pub fn clear(self: *IdleDebounce) void {
+        self.* = .{};
+    }
+
+    pub fn active(self: IdleDebounce) bool {
+        return self.first_ms != null;
+    }
+};
+
+/// One-shot session transition reported to `notify_when_idle` watchers.
+pub const WatchState = enum { blocked, idle, closed };
+
+/// Borrowed one-shot notification emitted when a watched session transitions.
+pub const WatchEvent = struct {
+    watcher_id: []const u8,
+    state: WatchState,
+};
+
+/// Single persisted `notify_when_idle` registration.
+pub const IdleWatch = struct {
+    watcher_id: [contact.max_id_bytes]u8 = undefined,
+    watcher_len: u8 = 0,
+    armed_ms: i64 = 0,
+    expires_ms: i64 = 0,
+
+    pub fn watcherId(self: *const IdleWatch) []const u8 {
+        return self.watcher_id[0..@min(@as(usize, self.watcher_len), contact.max_id_bytes)];
+    }
+
+    pub fn isExpired(self: IdleWatch, now_ms: i64) bool {
+        return now_ms >= self.expires_ms;
+    }
+};
+
+/// Fixed-capacity set of one-shot `notify_when_idle` watchers. Allocate lazily
+/// on the heap per session so idle chats without watchers pay zero RSS.
+pub const WatchSet = struct {
+    entries: [max_idle_watches]IdleWatch = undefined,
+    len: u8 = 0,
+
+    /// Prunes expired watches, then refreshes `watcher_id` if already armed or
+    /// inserts it when below `max_idle_watches`. Rejects invalid IDs and `"cli"`.
+    pub fn arm(self: *WatchSet, watcher_id: []const u8, now_ms: i64) bool {
+        if (!contact.validId(watcher_id) or std.mem.eql(u8, watcher_id, "cli")) return false;
+        _ = self.pruneExpired(now_ms);
+        const expires_ms = now_ms +| idle_watch_ttl_ms;
+        const n = self.count();
+        for (self.entries[0..n]) |*entry| {
+            if (std.mem.eql(u8, entry.watcherId(), watcher_id)) {
+                entry.armed_ms = now_ms;
+                entry.expires_ms = expires_ms;
+                return true;
+            }
+        }
+        if (n >= max_idle_watches) return false;
+        var item: IdleWatch = .{
+            .watcher_len = @intCast(watcher_id.len),
+            .armed_ms = now_ms,
+            .expires_ms = expires_ms,
+        };
+        @memcpy(item.watcher_id[0..watcher_id.len], watcher_id);
+        self.entries[n] = item;
+        self.len = @intCast(n + 1);
+        return true;
+    }
+
+    /// Inserts a validated `IdleWatch` loaded from disk, preserving its original
+    /// timestamps and deduplicating by `watcher_id`.
+    pub fn insertLoaded(self: *WatchSet, watch: IdleWatch) void {
+        const id = watch.watcherId();
+        if (!contact.validId(id) or std.mem.eql(u8, id, "cli")) return;
+        const n = self.count();
+        for (self.entries[0..n]) |*entry| {
+            if (std.mem.eql(u8, entry.watcherId(), id)) {
+                if (watch.armed_ms >= entry.armed_ms) entry.* = watch;
+                return;
+            }
+        }
+        if (n >= max_idle_watches) return;
+        self.entries[n] = watch;
+        self.len = @intCast(n + 1);
+    }
+
+    /// Removes every entry whose `expires_ms <= now_ms`. Returns `true` if changed.
+    pub fn pruneExpired(self: *WatchSet, now_ms: i64) bool {
+        const n = self.count();
+        var write: usize = 0;
+        for (0..n) |read| {
+            if (self.entries[read].isExpired(now_ms)) continue;
+            if (write != read) self.entries[write] = self.entries[read];
+            write += 1;
+        }
+        const changed = write != n;
+        self.len = @intCast(write);
+        return changed;
+    }
+
+    /// Removes `watcher_id` if present. Returns `true` if changed.
+    pub fn remove(self: *WatchSet, watcher_id: []const u8) bool {
+        const n = self.count();
+        var write: usize = 0;
+        for (0..n) |read| {
+            if (std.mem.eql(u8, self.entries[read].watcherId(), watcher_id)) continue;
+            if (write != read) self.entries[write] = self.entries[read];
+            write += 1;
+        }
+        const changed = write != n;
+        self.len = @intCast(write);
+        return changed;
+    }
+
+    pub fn isEmpty(self: *const WatchSet) bool {
+        return self.len == 0;
+    }
+
+    pub fn count(self: *const WatchSet) usize {
+        return @min(@as(usize, self.len), max_idle_watches);
+    }
+
+    pub fn slice(self: *const WatchSet) []const IdleWatch {
+        return self.entries[0..self.count()];
+    }
+
+    /// Drains all entries into `out` and empties the set (one-shot).
+    pub fn takeAll(self: *WatchSet, out: *[max_idle_watches]IdleWatch) usize {
+        const n = self.count();
+        @memcpy(out[0..n], self.entries[0..n]);
+        self.len = 0;
+        return n;
+    }
+};
+
+test "IdleDebounce enforces 500 ms quiet window, 2 s max cap, bump, clear, and clock edges" {
+    var d: IdleDebounce = .{};
+    try std.testing.expect(!d.active());
+    try std.testing.expect(d.deadlineMs() == null);
+    try std.testing.expect(!d.ready(0));
+
+    d.armOrBump(1_000);
+    try std.testing.expect(d.active());
+    try std.testing.expectEqual(@as(?i64, 1_500), d.deadlineMs());
+    try std.testing.expect(!d.ready(1_499));
+    try std.testing.expect(d.ready(1_500));
+
+    // Backwards timestamp does not rewind last_ms.
+    d.armOrBump(900);
+    try std.testing.expectEqual(@as(?i64, 1_500), d.deadlineMs());
+
+    // Bumping resets the quiet window without moving first_ms.
+    d.armOrBump(1_300);
+    try std.testing.expectEqual(@as(?i64, 1_000), d.first_ms);
+    try std.testing.expectEqual(@as(?i64, 1_800), d.deadlineMs());
+    try std.testing.expect(!d.ready(1_799));
+
+    // Continuous bursts are capped at first_ms + 2 s.
+    d.armOrBump(1_700);
+    d.armOrBump(2_100);
+    d.armOrBump(2_500);
+    d.armOrBump(2_900);
+    try std.testing.expectEqual(@as(?i64, 3_000), d.deadlineMs());
+    try std.testing.expect(!d.ready(2_999));
+    try std.testing.expect(d.ready(3_000));
+
+    d.clear();
+    try std.testing.expect(!d.active());
+    try std.testing.expect(d.deadlineMs() == null);
+
+    // Saturates cleanly near i64 bounds.
+    d.armOrBump(std.math.maxInt(i64) - 10);
+    try std.testing.expectEqual(@as(?i64, std.math.maxInt(i64)), d.deadlineMs());
+    d.clear();
+    d.armOrBump(std.math.minInt(i64));
+    try std.testing.expectEqual(@as(?i64, std.math.minInt(i64) + debounce_quiet_ms), d.deadlineMs());
+}
+
+test "WatchSet deduplicates, prunes TTL expiry, enforces cap 64, and drains one-shot" {
+    var ws: WatchSet = .{};
+    try std.testing.expect(ws.isEmpty());
+    try std.testing.expectEqual(@as(usize, 0), ws.count());
+    try std.testing.expect(!ws.arm("", 1_000));
+    try std.testing.expect(!ws.arm("cli", 1_000));
+    try std.testing.expect(!ws.arm("../bad", 1_000));
+
+    try std.testing.expect(ws.arm("watcher-a", 1_000));
+    try std.testing.expectEqual(@as(usize, 1), ws.count());
+    try std.testing.expectEqual(@as(i64, 1_000 + idle_watch_ttl_ms), ws.slice()[0].expires_ms);
+
+    // Re-arming deduplicates and refreshes timestamps.
+    try std.testing.expect(ws.arm("watcher-a", 5_000));
+    try std.testing.expectEqual(@as(usize, 1), ws.count());
+    try std.testing.expectEqual(@as(i64, 5_000 + idle_watch_ttl_ms), ws.slice()[0].expires_ms);
+
+    // Removing a watcher shrinks the set.
+    try std.testing.expect(!ws.remove("missing"));
+    try std.testing.expect(ws.remove("watcher-a"));
+    try std.testing.expect(ws.isEmpty());
+
+    // Fill to cap 64; 65th fails while unexpired, succeeds after expiry prune.
+    var name_buf: [24]u8 = undefined;
+    for (0..max_idle_watches) |i| {
+        const name = std.mem.print(&name_buf, "w-{d}", .{i}) catch unreachable;
+        try std.testing.expect(ws.arm(name, 10_000 + @as(i64, @intCast(i))));
+    }
+    try std.testing.expectEqual(max_idle_watches, ws.count());
+    try std.testing.expect(!ws.arm("w-overflow", 20_000));
+    // Re-arming an existing watcher still succeeds at capacity.
+    try std.testing.expect(ws.arm("w-1", 20_000));
+
+    // Expire only w-0 (armed at 10_000).
+    try std.testing.expect(ws.arm("w-overflow", 10_000 + idle_watch_ttl_ms));
+    try std.testing.expectEqual(max_idle_watches, ws.count());
+
+    // takeAll returns all entries and leaves the set empty.
+    var out: [max_idle_watches]IdleWatch = undefined;
+    const taken = ws.takeAll(&out);
+    try std.testing.expectEqual(max_idle_watches, taken);
+    try std.testing.expect(ws.isEmpty());
+    try std.testing.expectEqual(@as(usize, 0), ws.takeAll(&out));
+}
+
 test "DedupRing parses lowercase hex, ignores duplicates, and wraps at 256" {
     const parsed = DedupRing.parseHex16("0123456789abcdef0011223344556677").?;
     try std.testing.expectEqualSlices(u8, &.{

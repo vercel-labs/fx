@@ -31,6 +31,7 @@
 
 const std = @import("std");
 const contact = @import("contact.zig");
+const contacts = @import("contacts.zig");
 const core = @import("core.zig");
 const sys = @import("sys.zig");
 
@@ -48,9 +49,11 @@ const drain_lock_name = "drain.lock";
 const tmp_dir_name = "tmp";
 const new_dir_name = "new";
 const ack_dir_name = "ack";
+const watches_file_name = "watches.json";
 
 pub const max_message_bytes = 64 * 1024;
 const max_ack_bytes = 1024;
+const max_watches_bytes = 16_384;
 const max_name_bytes = 128;
 const max_reply_to_bytes = 128;
 const max_reason_bytes = 32;
@@ -89,7 +92,7 @@ pub const SenderMode = enum {
         };
     }
 
-    fn parse(raw: []const u8) ?SenderMode {
+    pub fn parse(raw: []const u8) ?SenderMode {
         if (std.mem.eql(u8, raw, "ask")) return .ask;
         if (std.mem.eql(u8, raw, "auto")) return .auto;
         if (std.mem.eql(u8, raw, "full-access")) return .full_access;
@@ -1166,6 +1169,288 @@ fn auditGcDir(io: Io, scope_dir: Io.Dir, repair: bool, result: *AuditResult) voi
     }
 }
 
+const WireWatch = struct {
+    watcher_id: []const u8,
+    armed_ms: i64,
+    expires_ms: i64,
+};
+
+/// Atomically persists `watches` to `<scope_dir>/inbox/<hash64>/watches.json`
+/// via `tmp/` + `O_EXCL` + `fsync` + `rename` + `trySyncDir`. Unlinks
+/// `watches.json` when no valid watches remain (without creating a missing inbox).
+pub fn saveWatches(io: Io, scope_dir: Io.Dir, session_id: []const u8, watches: []const core.IdleWatch) !void {
+    if (comptime !sys.supported) return error.Unsupported;
+    if (!validSessionId(session_id)) return error.InvalidId;
+
+    var wire_buf: [core.max_idle_watches]WireWatch = undefined;
+    var count: usize = 0;
+    for (watches) |*entry| {
+        if (count == core.max_idle_watches) break;
+        const id = entry.watcherId();
+        if (!validSessionId(id) or std.mem.eql(u8, id, session_id)) continue;
+        wire_buf[count] = .{
+            .watcher_id = id,
+            .armed_ms = entry.armed_ms,
+            .expires_ms = entry.expires_ms,
+        };
+        count += 1;
+    }
+
+    var hash_buf: [inbox_hash_bytes]u8 = undefined;
+    const hash_name = inboxDirHash(session_id, &hash_buf);
+    if (count == 0) {
+        const inbox_root = sys.openPrivateDirAt(scope_dir, inbox_dir_name) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return err,
+        };
+        defer inbox_root.close(io);
+        const inbox = sys.openPrivateDirAt(inbox_root, hash_name) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return err,
+        };
+        defer inbox.close(io);
+        sys.unlinkAt(inbox, watches_file_name);
+        try sys.trySyncDir(inbox);
+        return;
+    }
+
+    var payload_buf: [max_watches_bytes]u8 = undefined;
+    var w: Io.Writer = .fixed(&payload_buf);
+    std.json.Stringify.value(wire_buf[0..count], .{}, &w) catch return error.WatchesTooLarge;
+    const payload = w.buffered();
+
+    const inbox_root = try sys.openOrCreatePrivateDirAt(scope_dir, inbox_dir_name);
+    defer inbox_root.close(io);
+    const inbox = try sys.openOrCreatePrivateDirAt(inbox_root, hash_name);
+    defer inbox.close(io);
+    const tmp_dir = try sys.openOrCreatePrivateDirAt(inbox, tmp_dir_name);
+    defer tmp_dir.close(io);
+
+    var rand16: [16]u8 = undefined;
+    sys.randomHex16(io, &rand16);
+    var tmp_buf: ["watches-".len + 16 + ".tmp".len]u8 = undefined;
+    const tmp_name = std.mem.print(&tmp_buf, "watches-{s}.tmp", .{&rand16}) catch unreachable;
+    var tmp_created = false;
+    errdefer if (tmp_created) sys.unlinkAt(tmp_dir, tmp_name);
+    {
+        const f = try sys.createExclusiveAt(tmp_dir, tmp_name, false, 0o600);
+        tmp_created = true;
+        defer f.close(io);
+        try sys.writeAll(f, payload);
+        try sys.syncFile(f);
+    }
+    try sys.renameAt(tmp_dir, tmp_name, inbox, watches_file_name);
+    tmp_created = false;
+    try sys.trySyncDir(inbox);
+    try sys.trySyncDir(tmp_dir);
+}
+
+/// Safely reads `<scope_dir>/inbox/<hash64>/watches.json` (at most 16,384 bytes
+/// via `openRegularAt` and `readFileLimited`), skipping malformed, duplicate-older,
+/// and expired entries. Returns the number of entries written into `out`.
+pub fn loadWatches(io: Io, scope_dir: Io.Dir, session_id: []const u8, out: *[core.max_idle_watches]core.IdleWatch, now_ms: i64) usize {
+    if (comptime !sys.supported) return 0;
+    if (!validSessionId(session_id)) return 0;
+    var hash_buf: [inbox_hash_bytes]u8 = undefined;
+    const hash_name = inboxDirHash(session_id, &hash_buf);
+    const inbox_root = sys.openPrivateDirAt(scope_dir, inbox_dir_name) catch return 0;
+    defer inbox_root.close(io);
+    const inbox = sys.openPrivateDirAt(inbox_root, hash_name) catch return 0;
+    defer inbox.close(io);
+    const file = sys.openRegularAt(inbox, watches_file_name, false) catch return 0;
+    defer file.close(io);
+    var raw_buf: [max_watches_bytes + 1]u8 = undefined;
+    const raw = sys.readFileLimited(file, &raw_buf, max_watches_bytes) catch return 0;
+    return parseWatchesJson(raw, session_id, out, now_ms);
+}
+
+/// Non-blocking `flock(LOCK_SH | LOCK_NB)` probe on any contact lock matching
+/// `<watcher_id>.<nonce16>.lock` in `scope_dir`. Returns `true` only if a
+/// matching lock is `.busy`; `false` otherwise so crashed watchers are pruned.
+pub fn watcherAlive(io: Io, scope_dir: Io.Dir, watcher_id: []const u8) bool {
+    if (comptime !sys.supported) return false;
+    if (!validSessionId(watcher_id)) return false;
+    return contacts.hasBusyLockForId(io, scope_dir, watcher_id);
+}
+
+fn parseWatchesJson(raw: []const u8, session_id: []const u8, out: *[core.max_idle_watches]core.IdleWatch, now_ms: i64) usize {
+    if (raw.len == 0 or raw.len > max_watches_bytes or !std.unicode.utf8ValidateSlice(raw)) return 0;
+    var scan_buf: [4096]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&scan_buf);
+    var scanner: std.json.Scanner = .initCompleteInput(fba.allocator(), raw);
+    defer scanner.deinit();
+    if ((scanner.next() catch return 0) != .array_begin) return 0;
+
+    var count: usize = 0;
+    while (true) {
+        const peek = scanner.peekNextTokenType() catch return count;
+        if (peek == .array_end) {
+            _ = scanner.next() catch return count;
+            break;
+        }
+        if (peek != .object_begin) {
+            scanner.skipValue() catch return count;
+            continue;
+        }
+        const entry = (parseWatchObject(&scanner) catch return count) orelse continue;
+        const id = entry.watcherId();
+        if (!validSessionId(id) or std.mem.eql(u8, id, session_id)) continue;
+        if (entry.armed_ms < 0) continue;
+        const capped_expires = @min(
+            entry.expires_ms,
+            @min(entry.armed_ms +| core.idle_watch_ttl_ms, now_ms +| core.idle_watch_ttl_ms),
+        );
+        if (now_ms >= capped_expires) continue;
+        var normalized = entry;
+        normalized.expires_ms = capped_expires;
+
+        var replaced = false;
+        for (out[0..count]) |*existing| {
+            if (std.mem.eql(u8, existing.watcherId(), id)) {
+                if (normalized.armed_ms >= existing.armed_ms) existing.* = normalized;
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced and count < core.max_idle_watches) {
+            out[count] = normalized;
+            count += 1;
+        }
+    }
+    if ((scanner.next() catch return 0) != .end_of_document) return 0;
+    return count;
+}
+
+fn parseWatchObject(scanner: *std.json.Scanner) error{Invalid}!?core.IdleWatch {
+    if ((scanner.next() catch return error.Invalid) != .object_begin) return error.Invalid;
+    var id_buf: [contact.max_id_bytes]u8 = undefined;
+    var id_len: usize = 0;
+    var armed_ms: i64 = 0;
+    var expires_ms: i64 = 0;
+    var seen_id = false;
+    var seen_armed = false;
+    var seen_expires = false;
+    var valid = true;
+
+    while (true) {
+        const peek = scanner.peekNextTokenType() catch return error.Invalid;
+        if (peek == .object_end) {
+            _ = scanner.next() catch return error.Invalid;
+            break;
+        }
+        if (peek != .string) return error.Invalid;
+        var key_buf: [16]u8 = undefined;
+        const key = try readJsonStringFixed(scanner, &key_buf);
+        const val_type = scanner.peekNextTokenType() catch return error.Invalid;
+        if (key) |k| {
+            if (std.mem.eql(u8, k, "watcher_id")) {
+                if (seen_id or val_type != .string) {
+                    valid = false;
+                    scanner.skipValue() catch return error.Invalid;
+                } else {
+                    seen_id = true;
+                    if (try readJsonStringFixed(scanner, &id_buf)) |s| {
+                        id_len = s.len;
+                    } else {
+                        valid = false;
+                    }
+                }
+            } else if (std.mem.eql(u8, k, "armed_ms")) {
+                if (seen_armed or val_type != .number) {
+                    valid = false;
+                    scanner.skipValue() catch return error.Invalid;
+                } else {
+                    seen_armed = true;
+                    if (try readJsonInt64(scanner)) |v| {
+                        armed_ms = v;
+                    } else {
+                        valid = false;
+                    }
+                }
+            } else if (std.mem.eql(u8, k, "expires_ms")) {
+                if (seen_expires or val_type != .number) {
+                    valid = false;
+                    scanner.skipValue() catch return error.Invalid;
+                } else {
+                    seen_expires = true;
+                    if (try readJsonInt64(scanner)) |v| {
+                        expires_ms = v;
+                    } else {
+                        valid = false;
+                    }
+                }
+            } else {
+                scanner.skipValue() catch return error.Invalid;
+            }
+        } else {
+            scanner.skipValue() catch return error.Invalid;
+        }
+    }
+
+    if (!valid or !seen_id or !seen_armed or !seen_expires or id_len == 0 or id_len > contact.max_id_bytes) return null;
+    var item: core.IdleWatch = .{
+        .watcher_len = @intCast(id_len),
+        .armed_ms = armed_ms,
+        .expires_ms = expires_ms,
+    };
+    @memcpy(item.watcher_id[0..id_len], id_buf[0..id_len]);
+    return item;
+}
+
+fn readJsonStringFixed(scanner: *std.json.Scanner, buf: []u8) error{Invalid}!?[]const u8 {
+    var len: usize = 0;
+    var overflow = false;
+    while (true) {
+        const tok = scanner.next() catch return error.Invalid;
+        const chunk: []const u8 = switch (tok) {
+            .string => |s| s,
+            .partial_string => |s| s,
+            .partial_string_escaped_1 => |*a| a[0..],
+            .partial_string_escaped_2 => |*a| a[0..],
+            .partial_string_escaped_3 => |*a| a[0..],
+            .partial_string_escaped_4 => |*a| a[0..],
+            else => return error.Invalid,
+        };
+        if (!overflow) {
+            if (chunk.len <= buf.len - len) {
+                @memcpy(buf[len..][0..chunk.len], chunk);
+                len += chunk.len;
+            } else {
+                overflow = true;
+            }
+        }
+        if (tok == .string) return if (overflow) null else buf[0..len];
+    }
+}
+
+fn readJsonInt64(scanner: *std.json.Scanner) error{Invalid}!?i64 {
+    var buf: [32]u8 = undefined;
+    var len: usize = 0;
+    var overflow = false;
+    while (true) {
+        const tok = scanner.next() catch return error.Invalid;
+        const chunk: []const u8 = switch (tok) {
+            .number => |s| s,
+            .partial_number => |s| s,
+            else => return error.Invalid,
+        };
+        if (!overflow) {
+            if (chunk.len <= buf.len - len) {
+                @memcpy(buf[len..][0..chunk.len], chunk);
+                len += chunk.len;
+            } else {
+                overflow = true;
+            }
+        }
+        if (tok == .number) {
+            if (overflow) return null;
+            const slice = buf[0..len];
+            if (!std.json.isNumberFormattedLikeAnInteger(slice)) return null;
+            return std.fmt.parseInt(i64, slice, 10) catch null;
+        }
+    }
+}
+
 const testing = std.testing;
 
 fn sampleMsg(msg_id: []const u8) SpoolMessage {
@@ -1229,6 +1514,75 @@ test "spool enqueue dedupes, enforces 8 per sender, rejects non-empty retire, an
     try testing.expect(pollInboxStamp(io, tmp.dir, "target-b") == null);
 
     sweepExpired(io, tmp.dir, "missing", 9_999_999);
+}
+
+test "saveWatches and loadWatches write atomically, skip expired or malformed, unlink when empty, and watcherAlive probes flock" {
+    if (comptime !sys.supported) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    // Saving empty watches on a missing inbox succeeds without creating `inbox/`.
+    try saveWatches(io, tmp.dir, "target-w", &.{});
+    try testing.expectError(error.FileNotFound, sys.statAtNoFollow(tmp.dir.handle, inbox_dir_name));
+
+    var w_expired: core.IdleWatch = .{ .watcher_len = "w-old".len, .armed_ms = 1_000, .expires_ms = 5_000 };
+    @memcpy(w_expired.watcher_id[0.."w-old".len], "w-old");
+    var w_live: core.IdleWatch = .{ .watcher_len = "w-live".len, .armed_ms = 2_000, .expires_ms = 100_000 };
+    @memcpy(w_live.watcher_id[0.."w-live".len], "w-live");
+    try saveWatches(io, tmp.dir, "target-w", &.{ w_expired, w_live });
+
+    var hash_buf: [inbox_hash_bytes]u8 = undefined;
+    const hash_name = inboxDirHash("target-w", &hash_buf);
+    const inbox_root = try sys.openPrivateDirAt(tmp.dir, inbox_dir_name);
+    defer inbox_root.close(io);
+    const inbox = try sys.openPrivateDirAt(inbox_root, hash_name);
+    defer inbox.close(io);
+    _ = try sys.statAtNoFollow(inbox.handle, watches_file_name);
+    const tmp_dir = try sys.openPrivateDirAt(inbox, tmp_dir_name);
+    defer tmp_dir.close(io);
+    var tmp_it = tmp_dir.iterate();
+    try testing.expect((try tmp_it.next(io)) == null);
+
+    var loaded: [core.max_idle_watches]core.IdleWatch = undefined;
+    const n1 = loadWatches(io, tmp.dir, "target-w", &loaded, 10_000);
+    try testing.expectEqual(@as(usize, 1), n1);
+    try testing.expectEqualStrings("w-live", loaded[0].watcherId());
+    try testing.expectEqual(@as(i64, 2_000), loaded[0].armed_ms);
+    try testing.expectEqual(@as(i64, 100_000), loaded[0].expires_ms);
+
+    // Malformed, wrong-type, invalid-id, cli, and self entries are skipped.
+    sys.unlinkAt(inbox, watches_file_name);
+    try writeRawSpoolFile(
+        io,
+        inbox,
+        watches_file_name,
+        "[123,{\"watcher_id\":42,\"armed_ms\":1,\"expires_ms\":99999}," ++
+            "{\"watcher_id\":\"cli\",\"armed_ms\":1,\"expires_ms\":99999}," ++
+            "{\"watcher_id\":\"../x\",\"armed_ms\":1,\"expires_ms\":99999}," ++
+            "{\"watcher_id\":\"target-w\",\"armed_ms\":1,\"expires_ms\":99999}," ++
+            "{\"watcher_id\":\"w-bad-ts\",\"armed_ms\":-1,\"expires_ms\":99999}," ++
+            "{\"watcher_id\":\"w-good\",\"armed_ms\":1,\"expires_ms\":99999,\"extra\":[true]}]",
+    );
+    const n2 = loadWatches(io, tmp.dir, "target-w", &loaded, 10);
+    try testing.expectEqual(@as(usize, 1), n2);
+    try testing.expectEqualStrings("w-good", loaded[0].watcherId());
+
+    // Saving an empty slice unlinks watches.json.
+    try saveWatches(io, tmp.dir, "target-w", &.{});
+    try testing.expectError(error.FileNotFound, sys.statAtNoFollow(inbox.handle, watches_file_name));
+    try testing.expectEqual(@as(usize, 0), loadWatches(io, tmp.dir, "target-w", &loaded, 10));
+
+    // watcherAlive checks LOCK_SH|LOCK_NB on <id>.<nonce16>.lock.
+    var live_offer = try contacts.Offer.take(io, tmp.dir, "watcher-live");
+    defer live_offer.withdraw(io, tmp.dir);
+    try testing.expect(watcherAlive(io, tmp.dir, "watcher-live"));
+    try testing.expect(!watcherAlive(io, tmp.dir, "watcher-absent"));
+    try testing.expect(!watcherAlive(io, tmp.dir, "cli"));
+
+    const dead_offer = try contacts.Offer.take(io, tmp.dir, "watcher-dead");
+    dead_offer.lock.close(io);
+    try testing.expect(!watcherAlive(io, tmp.dir, "watcher-dead"));
 }
 
 fn writeRawSpoolFile(io: Io, dir: Io.Dir, name: []const u8, bytes: []const u8) !void {

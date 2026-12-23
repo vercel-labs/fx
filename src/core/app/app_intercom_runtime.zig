@@ -76,6 +76,14 @@ const OfferSlot = struct {
     /// Lazily allocated on the first drain or `noteUserStop`; freed by `resetSlot`.
     guards: ?*intercom.PeerGuardState = null,
     drain_retry_needed: bool = false,
+    debounce: intercom.IdleDebounce = .{},
+    /// Lazily allocated on the first armed or reloaded `notify_when_idle` watch;
+    /// freed by `resetSlot` or when emptied.
+    watches: ?*intercom.WatchSet = null,
+    watches_loaded: bool = false,
+    watches_next_probe_ms: i64 = 0,
+    last_watch_state: ?intercom.WatchState = null,
+    last_mode: intercom.SenderMode = .ask,
 
     fn matchesRetryId(self: *const OfferSlot, id: []const u8) bool {
         return self.retry_id_len == id.len and std.mem.eql(u8, self.retry_id_buf[0..self.retry_id_len], id);
@@ -142,6 +150,7 @@ pub fn Runtime(comptime App: type) type {
                     }
                     if (findChat(chats, slot.offer.chatId()) != null) continue;
                     debug_trace.logf("intercom", "event=withdrawn session={s}", .{slot.offer.chatId()});
+                    fireClosedWatches(app.alloc, state, slot, io, dir, now);
                     slot.offer.withdraw(io, dir);
                     resetSlot(app.alloc, slot);
                     snapshot_dirty = true;
@@ -221,7 +230,9 @@ pub fn Runtime(comptime App: type) type {
                         slot.backoff_ms = retry_after_ms;
                     }
 
+                    slot.last_mode = intercom.SenderMode.parse(chat.mode) orelse .ask;
                     pollAndDrainSlot(app, slot, chat, dir, awake_now, now);
+                    syncWatches(app, slot, chat, dir, awake_now, now);
                 }
             }
 
@@ -242,6 +253,9 @@ pub fn Runtime(comptime App: type) type {
                 if (!std.mem.eql(u8, slot.offer.chatId(), session_id)) continue;
                 debug_trace.logf("intercom", "event=withdrawn session={s} by=switch", .{slot.offer.chatId()});
                 if (state.dirs) |dirs| {
+                    if (slot.watches != null) {
+                        fireClosedWatches(app.alloc, state, slot, io, dirs.scope, io_mod.milliTimestamp());
+                    }
                     slot.offer.withdraw(io, dirs.scope);
                     resetSlot(app.alloc, slot);
                     _ = publishCloseSnapshot(dirs.scope, slots);
@@ -265,6 +279,9 @@ pub fn Runtime(comptime App: type) type {
                 for (slots) |*slot| {
                     if (slot.active) {
                         if (dirs_opt) |dirs| {
+                            if (slot.watches != null) {
+                                fireClosedWatches(app.alloc, state, slot, io, dirs.scope, io_mod.milliTimestamp());
+                            }
                             debug_trace.logf("intercom", "event=withdrawn session={s} by=exit", .{slot.offer.chatId()});
                             slot.offer.withdraw(io, dirs.scope);
                         }
@@ -303,6 +320,7 @@ pub fn Runtime(comptime App: type) type {
             const guards = ensureGuards(app.alloc, slot);
             const was_muted = if (guards) |g| g.muted else false;
             if (guards) |g| g.muted = true;
+            slot.debounce.clear();
             const dropped = agent.worker.dropPeerMessages(std.heap.c_allocator);
             if (app.intercom.dirs) |dirs| {
                 drainMutedSlot(slot, guards, id, dirs.scope, io_mod.milliTimestamp());
@@ -370,8 +388,141 @@ pub fn Runtime(comptime App: type) type {
             return false;
         }
 
+        /// Earliest `awake_now`-based deadline (ms) across active idle-debounce
+        /// timers and non-empty watch-probe schedules, or `null` when neither is
+        /// active (`+0 Hz` idle).
+        pub fn nextWakeMs(app: *const App) ?i64 {
+            const state = &app.intercom;
+            if (!state.enabled) return null;
+            const slots = state.slots orelse return null;
+            var earliest: ?i64 = null;
+            for (slots) |*slot| {
+                if (!slot.active) continue;
+                if (slot.debounce.deadlineMs()) |d| {
+                    earliest = if (earliest) |cur| @min(cur, d) else d;
+                }
+                if (slot.watches) |w| {
+                    if (!w.isEmpty()) {
+                        const d = slot.watches_next_probe_ms;
+                        earliest = if (earliest) |cur| @min(cur, d) else d;
+                    }
+                }
+            }
+            if (earliest != null and isCloseLatched()) return null;
+            return earliest;
+        }
+
+        fn turnInFlight(agent: *AppAgent) bool {
+            if (comptime agents.hasAgentField(App, "stream")) {
+                if (agent.stream.active) return true;
+            }
+            if (comptime @hasDecl(@TypeOf(agent.worker), "isProcessing")) {
+                if (agent.worker.isProcessing()) return true;
+            }
+            if (comptime @hasDecl(@TypeOf(agent.worker), "queuedPromptCount")) {
+                if (agent.worker.queuedPromptCount() > 0) return true;
+            }
+            return false;
+        }
+
+        fn hasActivePermissionOrQuestion(_: *const App, agent: *AppAgent) bool {
+            if (comptime agents.hasAgentField(App, "approval_prompt")) {
+                const is_rule_mgmt = if (comptime @hasField(@FieldType(AppAgent, "approval_prompt"), "rule_management"))
+                    agent.approval_prompt.rule_management != null
+                else
+                    false;
+                if (agent.approval_prompt.isActive() and !is_rule_mgmt) return true;
+            }
+            if (comptime agents.hasAgentField(App, "question_prompt")) {
+                if (agent.question_prompt.isActive()) {
+                    const is_recovery = if (comptime @hasDecl(@TypeOf(agent.worker), "pendingQuestionBatchSource"))
+                        agent.worker.pendingQuestionBatchSource() == .route_recovery
+                    else
+                        false;
+                    if (!is_recovery) return true;
+                }
+            }
+            if (comptime @hasDecl(@TypeOf(agent.worker), "awaitedPermissionRequestId")) {
+                if (agent.worker.awaitedPermissionRequestId() != null) return true;
+            }
+            if (comptime @hasDecl(@TypeOf(agent.worker), "hasPendingQuestionBatch")) {
+                if (agent.worker.hasPendingQuestionBatch()) {
+                    const is_recovery = if (comptime @hasDecl(@TypeOf(agent.worker), "pendingQuestionBatchSource"))
+                        agent.worker.pendingQuestionBatchSource() == .route_recovery
+                    else
+                        false;
+                    if (!is_recovery) return true;
+                }
+            }
+            return false;
+        }
+
+        fn isChatBusyOrWaiting(app: *App, agent: *AppAgent) bool {
+            if (turnInFlight(agent)) return true;
+            if (hasActivePermissionOrQuestion(app, agent)) return true;
+            if (comptime agents.hasAgentField(App, "wait_card_prompt")) {
+                if (agent.wait_card_prompt.isActive()) return true;
+            }
+            if (comptime agents.hasAgentField(App, "submission")) {
+                if (agent.submission.pending != null) return true;
+                if (comptime @hasField(@FieldType(AppAgent, "submission"), "compaction_pending")) {
+                    if (agent.submission.compaction_pending) return true;
+                }
+            }
+            return false;
+        }
+
+        fn isChatMonitoring(app: *const App, agent: *AppAgent) bool {
+            if (comptime !agents.hasAgentField(App, "monitors")) return false;
+            if (comptime @FieldType(AppAgent, "monitors") == void) return false;
+            if (comptime @hasField(App, "monitor_enabled")) {
+                if (!app.monitor_enabled) return false;
+            }
+            return agent.monitors.activity().count > 0;
+        }
+
+        fn hasHandoffMail(app: *App, agent: *AppAgent) bool {
+            if (comptime @hasField(App, "child_handoffs") and @hasField(App, "permission_state")) {
+                return AgentsRuntime.handoffMailWaiting(app, agent);
+            }
+            if (comptime @hasDecl(App, "handoffMailWaiting")) {
+                return app.handoffMailWaiting(agent);
+            }
+            return false;
+        }
+
+        fn isCompacting(agent: *AppAgent) bool {
+            if (comptime agents.hasAgentField(App, "submission")) {
+                if (comptime @hasField(@FieldType(AppAgent, "submission"), "compaction_pending")) {
+                    if (agent.submission.compaction_pending) return true;
+                }
+            }
+            if (comptime @hasDecl(@TypeOf(agent.worker), "contextCompactionStatus")) {
+                if (agent.worker.contextCompactionStatus() != .idle) return true;
+            }
+            return false;
+        }
+
+        fn evaluateWatchState(app: *App, slot: *const OfferSlot, agent: *AppAgent) ?intercom.WatchState {
+            if (hasActivePermissionOrQuestion(app, agent)) return .blocked;
+            if (comptime agents.hasAgentField(App, "wait_card_prompt")) {
+                if (agent.wait_card_prompt.isActive()) return null;
+            }
+            if (comptime agents.hasAgentField(App, "submission")) {
+                if (agent.submission.pending != null) return null;
+            }
+            if (turnInFlight(agent)) return null;
+            if (isChatMonitoring(app, agent)) return null;
+            if (hasHandoffMail(app, agent)) return null;
+            if (isCompacting(agent)) return null;
+            if (slot.debounce.active() or slot.drain_retry_needed) return null;
+            return .idle;
+        }
+
         fn pollAndDrainSlot(app: *App, slot: *OfferSlot, chat: Chat, scope_dir: std.Io.Dir, awake_now: i64, now: i64) void {
-            if (!slot.active or isCloseLatched() or awake_now < slot.inbox_next_poll_ms) return;
+            if (!slot.active or isCloseLatched()) return;
+            const debounce_due = slot.debounce.ready(awake_now);
+            if (awake_now < slot.inbox_next_poll_ms and !debounce_due) return;
             const io = io_mod.getIo();
             slot.inbox_next_poll_ms = awake_now +| inbox_poll_interval_ms;
             const stamp = intercom.pollInboxStamp(io, scope_dir, chat.id);
@@ -382,11 +533,73 @@ pub fn Runtime(comptime App: type) type {
             }
             if (stamp == null) {
                 slot.drain_retry_needed = false;
+                slot.debounce.clear();
                 return;
             }
-            if (stamp_changed or slot.drain_retry_needed) {
+            if (isChatBusyOrWaiting(app, chat.agent) or slot.drain_retry_needed) {
+                if (stamp_changed or slot.drain_retry_needed or slot.debounce.active()) {
+                    slot.debounce.clear();
+                    drainSlot(app, slot, chat, scope_dir, awake_now, now);
+                }
+                return;
+            }
+            if (stamp_changed) {
+                if (intercom.hasPendingMail(io, scope_dir, chat.id)) {
+                    slot.debounce.armOrBump(awake_now);
+                } else {
+                    slot.debounce.clear();
+                    return;
+                }
+            }
+            if (slot.debounce.ready(awake_now)) {
+                slot.debounce.clear();
                 drainSlot(app, slot, chat, scope_dir, awake_now, now);
             }
+        }
+
+        fn syncWatches(app: *App, slot: *OfferSlot, chat: Chat, scope_dir: std.Io.Dir, awake_now: i64, now: i64) void {
+            if (!slot.active or isCloseLatched()) return;
+            const io = io_mod.getIo();
+            loadWatchesIfNeeded(app.alloc, slot, io, scope_dir, chat.id, awake_now, now);
+            const watches = slot.watches orelse return;
+            if (watches.isEmpty()) {
+                releaseWatchesIfEmpty(app.alloc, slot);
+                return;
+            }
+            if (awake_now >= slot.watches_next_probe_ms) {
+                slot.watches_next_probe_ms = awake_now +| intercom.watch_probe_interval_ms;
+                var changed = watches.pruneExpired(now);
+                if (!watches.isEmpty()) {
+                    var snapshot: [intercom.max_idle_watches]intercom.IdleWatch = undefined;
+                    const n = watches.count();
+                    @memcpy(snapshot[0..n], watches.slice());
+                    for (snapshot[0..n]) |*entry| {
+                        if (!intercom.watcherAlive(io, scope_dir, entry.watcherId())) {
+                            if (watches.remove(entry.watcherId())) changed = true;
+                        }
+                    }
+                }
+                if (changed) persistWatches(watches.slice(), io, scope_dir, chat.id);
+                if (watches.isEmpty()) {
+                    slot.last_watch_state = null;
+                    releaseWatchesIfEmpty(app.alloc, slot);
+                    return;
+                }
+            }
+            const watch_state = evaluateWatchState(app, slot, chat.agent) orelse {
+                slot.last_watch_state = null;
+                return;
+            };
+            if (watches.pruneExpired(now)) {
+                persistWatches(watches.slice(), io, scope_dir, chat.id);
+                if (watches.isEmpty()) {
+                    slot.last_watch_state = null;
+                    releaseWatchesIfEmpty(app.alloc, slot);
+                    return;
+                }
+            }
+            const from_mode = intercom.SenderMode.parse(chat.mode) orelse slot.last_mode;
+            fireWatches(app.alloc, &app.intercom, slot, io, scope_dir, chat.id, from_mode, watch_state, now);
         }
 
         fn drainDeferred(app: *App, agent: *AppAgent) bool {
@@ -417,6 +630,8 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn drainSlot(app: *App, slot: *OfferSlot, chat: Chat, scope_dir: std.Io.Dir, awake_now: i64, now: i64) void {
+            slot.debounce.clear();
+            slot.last_mode = intercom.SenderMode.parse(chat.mode) orelse slot.last_mode;
             if (drainDeferred(app, chat.agent)) {
                 slot.drain_retry_needed = true;
                 return;
@@ -451,6 +666,13 @@ pub fn Runtime(comptime App: type) type {
 
             var arena = std.heap.ArenaAllocator.init(app.alloc);
             defer arena.deinit();
+
+            const has_batch = comptime @hasDecl(@TypeOf(chat.agent.worker), "beginBatch") and @hasDecl(@TypeOf(chat.agent.worker), "endBatch");
+            if (has_batch) chat.agent.worker.beginBatch();
+            defer if (has_batch) chat.agent.worker.endBatch();
+
+            var delivered_count: usize = 0;
+            var delivered_bytes: usize = 0;
 
             for (pending[0..limit]) |*entry| {
                 _ = arena.reset(.retain_capacity);
@@ -525,6 +747,11 @@ pub fn Runtime(comptime App: type) type {
                     continue;
                 }
 
+                if (delivered_count > 0 and delivered_bytes +| msg.body.len > intercom.max_drain_batch_bytes) {
+                    slot.drain_retry_needed = true;
+                    break;
+                }
+
                 switch (chat.agent.worker.tryReservePeerMessage()) {
                     .deferred => {
                         slot.drain_retry_needed = true;
@@ -590,6 +817,19 @@ pub fn Runtime(comptime App: type) type {
                     break;
                 };
                 guards.noteDelivered(id16, msg.from_id, msg.hop, awake_now);
+                delivered_count += 1;
+                delivered_bytes +|= msg.body.len;
+                if (msg.notify_when_idle and msg.source == .intercom) {
+                    loadWatchesIfNeeded(app.alloc, slot, io, scope_dir, chat.id, awake_now, now);
+                    if (ensureWatches(app.alloc, slot, awake_now)) |watches| {
+                        if (watches.arm(msg.from_id, now)) {
+                            slot.last_watch_state = null;
+                            persistWatches(watches.slice(), io, scope_dir, chat.id);
+                        } else {
+                            releaseWatchesIfEmpty(app.alloc, slot);
+                        }
+                    }
+                }
                 debug_trace.logf("intercom", "event=delivered session={s} bytes={d} hop={d} ack={s}", .{ chat.id, msg.body.len, msg.hop, @tagName(ack_res) });
             }
         }
@@ -683,6 +923,7 @@ pub fn Runtime(comptime App: type) type {
 
 fn resetSlot(alloc: Allocator, slot: *OfferSlot) void {
     if (slot.guards) |g| alloc.destroy(g);
+    if (slot.watches) |w| alloc.destroy(w);
     slot.* = .{};
 }
 
@@ -692,6 +933,113 @@ fn ensureGuards(alloc: Allocator, slot: *OfferSlot) ?*intercom.PeerGuardState {
     g.* = .{};
     slot.guards = g;
     return g;
+}
+
+fn ensureWatches(alloc: Allocator, slot: *OfferSlot, awake_now: i64) ?*intercom.WatchSet {
+    if (slot.watches) |w| return w;
+    const w = alloc.create(intercom.WatchSet) catch return null;
+    w.* = .{};
+    slot.watches = w;
+    slot.watches_next_probe_ms = awake_now +| intercom.watch_probe_interval_ms;
+    return w;
+}
+
+fn releaseWatchesIfEmpty(alloc: Allocator, slot: *OfferSlot) void {
+    const w = slot.watches orelse return;
+    if (!w.isEmpty()) return;
+    alloc.destroy(w);
+    slot.watches = null;
+}
+
+fn loadWatchesIfNeeded(
+    alloc: Allocator,
+    slot: *OfferSlot,
+    io: std.Io,
+    scope_dir: std.Io.Dir,
+    session_id: []const u8,
+    awake_now: i64,
+    now: i64,
+) void {
+    if (slot.watches_loaded) return;
+    slot.watches_loaded = true;
+    var loaded_buf: [intercom.max_idle_watches]intercom.IdleWatch = undefined;
+    const count = intercom.loadWatches(io, scope_dir, session_id, &loaded_buf, now);
+    if (count == 0) return;
+    const watches = alloc.create(intercom.WatchSet) catch return;
+    watches.* = .{};
+    for (loaded_buf[0..count]) |entry| watches.insertLoaded(entry);
+    slot.watches = watches;
+    slot.watches_next_probe_ms = awake_now;
+}
+
+fn persistWatches(watches: []const intercom.IdleWatch, io: std.Io, scope_dir: std.Io.Dir, session_id: []const u8) void {
+    intercom.saveWatches(io, scope_dir, session_id, watches) catch |err| {
+        debug_trace.logf("intercom", "event=watch_save_failed session={s} err={s}", .{ session_id, @errorName(err) });
+    };
+}
+
+fn watchStateBody(state: intercom.WatchState) []const u8 {
+    return switch (state) {
+        .blocked => "Session is now blocked.",
+        .idle => "Session is now idle.",
+        .closed => "Session is now closed.",
+    };
+}
+
+fn fireWatches(
+    alloc: Allocator,
+    state: *const State,
+    slot: *OfferSlot,
+    io: std.Io,
+    scope_dir: std.Io.Dir,
+    session_id: []const u8,
+    from_mode: intercom.SenderMode,
+    watch_state: intercom.WatchState,
+    now: i64,
+) void {
+    const watches = slot.watches orelse return;
+    if (watches.isEmpty()) {
+        releaseWatchesIfEmpty(alloc, slot);
+        return;
+    }
+    var pending: [intercom.max_idle_watches]intercom.IdleWatch = undefined;
+    const count = watches.takeAll(&pending);
+    slot.last_watch_state = watch_state;
+    releaseWatchesIfEmpty(alloc, slot);
+    persistWatches(&.{}, io, scope_dir, session_id);
+    const sent_ms = @max(now, 0);
+    var handle_buf: [intercom.max_handle_bytes]u8 = undefined;
+    const from_name = intercom.formatHandle(session_id, false, &handle_buf) orelse session_id;
+    const host = if (state.host().len > 0) state.host() else "unknown";
+    for (pending[0..count]) |*entry| {
+        if (entry.isExpired(now)) continue;
+        const event: intercom.WatchEvent = .{
+            .watcher_id = entry.watcherId(),
+            .state = watch_state,
+        };
+        var msg_id_buf: [intercom.msg_id_bytes]u8 = undefined;
+        intercom.randomHex32(io, &msg_id_buf);
+        _ = intercom.spoolEnqueue(io, scope_dir, .{
+            .msg_id = &msg_id_buf,
+            .source = .intercom,
+            .from_id = session_id,
+            .from_name = from_name,
+            .from_mode = from_mode,
+            .to_id = event.watcher_id,
+            .sent_ms = sent_ms,
+            .hop = 0,
+            .host = host,
+            .body = watchStateBody(event.state),
+            .notify_when_idle = false,
+        }, sent_ms) catch {
+            // Best-effort one-shot watch notice: ignore Busy, queue_full, or I/O errors so callers never block or loop.
+        };
+        debug_trace.logf("intercom", "event=watch_fired session={s} state={s}", .{ session_id, @tagName(event.state) });
+    }
+}
+
+fn fireClosedWatches(alloc: Allocator, state: *const State, slot: *OfferSlot, io: std.Io, scope_dir: std.Io.Dir, now: i64) void {
+    fireWatches(alloc, state, slot, io, scope_dir, slot.offer.chatId(), slot.last_mode, .closed, now);
 }
 
 fn findActiveSlot(state: *const State, session_id: []const u8) ?*OfferSlot {
@@ -812,7 +1160,7 @@ fn withdrawInvalidFolder(alloc: Allocator, state: *State, io: std.Io, folder: []
                 }
                 resetSlot(alloc, slot);
                 snapshot_dirty = true;
-            } else if (slot.retry_id_len > 0 or slot.guards != null) {
+            } else if (slot.retry_id_len > 0 or slot.guards != null or slot.watches != null) {
                 resetSlot(alloc, slot);
             }
         }
@@ -875,6 +1223,14 @@ fn slotFor(alloc: Allocator, slots: *[max_chats]OfferSlot, io: std.Io, dir: std.
                 alloc.destroy(g);
                 slot.guards = null;
             }
+            if (slot.watches) |w| {
+                alloc.destroy(w);
+                slot.watches = null;
+            }
+            slot.watches_loaded = false;
+            slot.watches_next_probe_ms = 0;
+            slot.last_watch_state = null;
+            slot.debounce.clear();
             slot.drain_retry_needed = false;
         }
         slot.setRetry(id, awake_now +| retry_after_ms);
@@ -883,10 +1239,28 @@ fn slotFor(alloc: Allocator, slots: *[max_chats]OfferSlot, io: std.Io, dir: std.
         return null;
     };
     const prev_guards = if (retry_slot != null) slot.guards else null;
+    const prev_watches = if (retry_slot != null) slot.watches else null;
+    const prev_watches_loaded = if (retry_slot != null) slot.watches_loaded else false;
+    const prev_watches_next_probe_ms = if (retry_slot != null) slot.watches_next_probe_ms else 0;
+    const prev_last_watch_state = if (retry_slot != null) slot.last_watch_state else null;
+    const prev_last_mode = if (retry_slot != null) slot.last_mode else .ask;
     if (retry_slot == null) {
         if (slot.guards) |g| alloc.destroy(g);
+        if (slot.watches) |w| alloc.destroy(w);
     }
-    slot.* = .{ .active = true, .offer = offer, .record = .{}, .retry_at_ms = 0, .backoff_ms = prev_backoff, .guards = prev_guards };
+    slot.* = .{
+        .active = true,
+        .offer = offer,
+        .record = .{},
+        .retry_at_ms = 0,
+        .backoff_ms = prev_backoff,
+        .guards = prev_guards,
+        .watches = prev_watches,
+        .watches_loaded = prev_watches_loaded,
+        .watches_next_probe_ms = prev_watches_next_probe_ms,
+        .last_watch_state = prev_last_watch_state,
+        .last_mode = prev_last_mode,
+    };
     created.* = true;
     debug_trace.logf("intercom", "event=offered session={s}", .{id});
     return slot;
@@ -1092,6 +1466,7 @@ const FakeV2 = struct {
 
 const FakeWorker = struct {
     const ReserveResult = enum { reserved, queue_full, deferred };
+    const CompactionStatus = enum { idle, queued, running };
     const Counts = struct { total: usize, sender: usize };
     const QueuedItem = struct {
         author: types.MessageAuthor,
@@ -1106,8 +1481,34 @@ const FakeWorker = struct {
     reserved: usize = 0,
     reserve_override: ?ReserveResult = null,
     active_peer_turn: bool = false,
+    processing: bool = false,
+    queued_prompts: usize = 0,
+    compaction_status: CompactionStatus = .idle,
+    batch_depth: usize = 0,
+    batch_count: usize = 0,
     queued: [64]QueuedItem = undefined,
     queued_len: usize = 0,
+
+    pub fn beginBatch(self: *@This()) void {
+        self.batch_depth += 1;
+        self.batch_count += 1;
+    }
+
+    pub fn endBatch(self: *@This()) void {
+        self.batch_depth -= 1;
+    }
+
+    pub fn isProcessing(self: *const @This()) bool {
+        return self.processing;
+    }
+
+    pub fn queuedPromptCount(self: *const @This()) usize {
+        return self.queued_prompts;
+    }
+
+    pub fn contextCompactionStatus(self: *const @This()) CompactionStatus {
+        return self.compaction_status;
+    }
 
     fn pushQueued(self: *@This(), author: types.MessageAuthor, sender_id: []const u8) void {
         if (self.queued_len == self.queued.len) return;
@@ -1174,7 +1575,32 @@ const FakeDrainApp = struct {
     const FakeAgent = struct {
         role: agents.Role = .instance,
         worker: FakeWorker = .{},
-        submission: struct { pending: ?u8 = null } = .{},
+        stream: struct { active: bool = false } = .{},
+        submission: struct { pending: ?u8 = null, compaction_pending: bool = false } = .{},
+        approval_prompt: struct {
+            active: bool = false,
+            pub fn isActive(self: @This()) bool {
+                return self.active;
+            }
+        } = .{},
+        question_prompt: struct {
+            active: bool = false,
+            pub fn isActive(self: @This()) bool {
+                return self.active;
+            }
+        } = .{},
+        wait_card_prompt: struct {
+            active: bool = false,
+            pub fn isActive(self: @This()) bool {
+                return self.active;
+            }
+        } = .{},
+        monitors: struct {
+            active_count: usize = 0,
+            pub fn activity(self: *const @This()) struct { count: usize } {
+                return .{ .count = self.active_count };
+            }
+        } = .{},
         session_persistence: struct {
             v2: ?*FakeV2 = null,
             js_host_session: ?struct { state: struct { id: []const u8 } } = null,
@@ -1205,6 +1631,7 @@ const FakeDrainApp = struct {
     shell: FakeShell = .{},
     should_exit: bool = false,
     untrusted_workspace: bool = false,
+    handoff_mail_waiting: bool = false,
     fail_post: bool = false,
     posted: std.ArrayList(Posted) = .empty,
     status_notes: usize = 0,
@@ -1217,6 +1644,10 @@ const FakeDrainApp = struct {
 
     pub fn workspaceUntrustedForPeer(self: *const @This()) bool {
         return self.untrusted_workspace;
+    }
+
+    pub fn handoffMailWaiting(self: *const @This(), _: *FakeAgent) bool {
+        return self.handoff_mail_waiting;
     }
 
     pub fn showStatusNote(self: *@This(), notice: types.SemanticNotice) void {
@@ -1787,4 +2218,346 @@ test "noteUserStop mutes active peer sessions, preserves child prompts, rejects 
     FakeDrainRuntime.withdrawSession(&app, "recv-second");
     try std.testing.expect(!slot2.active);
     try std.testing.expect(slot2.guards == null);
+}
+
+fn enqueueTestPeerMsg(
+    io: std.Io,
+    scope: std.Io.Dir,
+    id_num: usize,
+    from_id: []const u8,
+    to_id: []const u8,
+    body: []const u8,
+    now_ms: i64,
+    notify_when_idle: bool,
+) !void {
+    var id_buf: [intercom.msg_id_bytes]u8 = undefined;
+    const msg_id = makeTestMsgId(&id_buf, id_num);
+    try std.testing.expectEqual(intercom.EnqueueResult.queued, try intercom.spoolEnqueue(io, scope, .{
+        .msg_id = msg_id,
+        .source = .intercom,
+        .from_id = from_id,
+        .from_name = from_id,
+        .from_mode = .auto,
+        .to_id = to_id,
+        .sent_ms = now_ms,
+        .hop = 0,
+        .host = "studio",
+        .body = body,
+        .notify_when_idle = notify_when_idle,
+    }, now_ms));
+}
+
+fn popAllInboxBodies(alloc: Allocator, io: std.Io, scope: std.Io.Dir, session_id: []const u8, out: *std.ArrayList([]u8)) !void {
+    var ds = intercom.DrainSession.open(io, scope, session_id) orelse return;
+    defer ds.close(io);
+    var buf: [intercom.max_scan_entries]intercom.PendingEntry = undefined;
+    const n = ds.listPending(io, &buf);
+    var arena_state: std.heap.ArenaAllocator = .init(alloc);
+    defer arena_state.deinit();
+    for (buf[0..n]) |*entry| {
+        _ = arena_state.reset(.retain_capacity);
+        switch (ds.readMessage(arena_state.allocator(), io, entry)) {
+            .ok => |msg| {
+                try std.testing.expectEqual(@as(u8, 0), msg.hop);
+                const copy = try alloc.dupe(u8, msg.body);
+                errdefer alloc.free(copy);
+                try out.append(alloc, copy);
+            },
+            else => return error.TestUnexpectedResult,
+        }
+        ds.unlinkDuplicate(entry.name());
+    }
+}
+
+test "pollAndDrainSlot debounces idle mail 500 ms quiet / 2 s max and drains busy immediately" {
+    if (comptime !supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    defer resetCloseSnapshotForTest(io);
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var v2: FakeV2 = .{ .session_id = "recv-deb" };
+    var app: FakeDrainApp = undefined;
+    const slot = try initFakeDrainApp(alloc, io, &tmp, &v2, &app);
+    defer FakeDrainRuntime.withdrawAll(&app);
+    defer app.deinit();
+    const scope = app.intercom.dirs.?.scope;
+
+    var s1 = try publishTestContact(io, scope, "sender-1", "auto", "/Users/example/repo", "studio");
+    defer s1.withdraw(io, scope);
+    var s2 = try publishTestContact(io, scope, "sender-2", "auto", "/Users/example/repo", "studio");
+    defer s2.withdraw(io, scope);
+
+    const chat: FakeDrainRuntime.Chat = .{
+        .id = "recv-deb",
+        .title = "recv",
+        .mode = "auto",
+        .state = .idle,
+        .agent = &app.main_agent,
+    };
+
+    try std.testing.expectEqual(@as(?i64, null), FakeDrainRuntime.nextWakeMs(&app));
+
+    // Arrival at 1_000 arms 500 ms quiet window and leaves mail in new/.
+    try enqueueTestPeerMsg(io, scope, 0x301, "sender-1", "recv-deb", "first", 1_000, false);
+    FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 1_000, 1_000);
+    try std.testing.expectEqual(@as(usize, 0), app.posted.items.len);
+    try std.testing.expect(intercom.hasPendingMail(io, scope, "recv-deb"));
+    try std.testing.expectEqual(@as(?i64, 1_000 + intercom.debounce_quiet_ms), FakeDrainRuntime.nextWakeMs(&app));
+
+    // Still deferred before deadline; another arrival bumps deadline to 2_000.
+    FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 1_250, 1_250);
+    try std.testing.expectEqual(@as(usize, 0), app.posted.items.len);
+    try enqueueTestPeerMsg(io, scope, 0x302, "sender-1", "recv-deb", "second", 1_400, false);
+    slot.inbox_stamp.?.mtime_ns -|= 1;
+    FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 1_500, 1_500);
+    try std.testing.expectEqual(@as(usize, 0), app.posted.items.len);
+    try std.testing.expectEqual(@as(?i64, 1_500 + intercom.debounce_quiet_ms), FakeDrainRuntime.nextWakeMs(&app));
+
+    // At 2_000 quiet deadline, both drain together in a single batch even before inbox_next_poll_ms.
+    slot.inbox_next_poll_ms = 2_200;
+    FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 2_000, 2_000);
+    try std.testing.expectEqual(@as(usize, 2), app.posted.items.len);
+    try std.testing.expectEqual(@as(usize, 1), app.main_agent.worker.batch_count);
+    try std.testing.expectEqual(@as(usize, 0), app.main_agent.worker.batch_depth);
+    try std.testing.expectEqual(@as(?i64, null), FakeDrainRuntime.nextWakeMs(&app));
+
+    // Continuous burst is capped at 2 s from first arrival.
+    try enqueueTestPeerMsg(io, scope, 0x310, "sender-2", "recv-deb", "b0", 5_000, false);
+    slot.inbox_stamp.?.mtime_ns -|= 1;
+    FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 5_000, 5_000);
+    try std.testing.expectEqual(@as(?i64, 5_500), FakeDrainRuntime.nextWakeMs(&app));
+    var t: i64 = 5_400;
+    var seq: usize = 0x311;
+    while (t < 5_000 + intercom.debounce_max_ms) : ({
+        t += 400;
+        seq += 1;
+    }) {
+        try enqueueTestPeerMsg(io, scope, seq, "sender-2", "recv-deb", "burst", t, false);
+        slot.inbox_stamp.?.mtime_ns -|= 1;
+        FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, t, t);
+        try std.testing.expectEqual(@as(usize, 2), app.posted.items.len);
+    }
+    try std.testing.expectEqual(@as(?i64, 5_000 + intercom.debounce_max_ms), FakeDrainRuntime.nextWakeMs(&app));
+    slot.inbox_stamp.?.mtime_ns -|= 1;
+    FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 7_000, 7_000);
+    try std.testing.expect(app.posted.items.len > 2);
+    try std.testing.expectEqual(@as(?i64, null), FakeDrainRuntime.nextWakeMs(&app));
+
+    // Busy chat drains immediately with no debounce.
+    const before_busy = app.posted.items.len;
+    app.main_agent.worker.processing = true;
+    try enqueueTestPeerMsg(io, scope, 0x320, "sender-1", "recv-deb", "urgent", 10_000, false);
+    slot.inbox_stamp.?.mtime_ns -|= 1;
+    FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 10_000, 10_000);
+    try std.testing.expectEqual(before_busy + 1, app.posted.items.len);
+    try std.testing.expect(!slot.debounce.active());
+    try std.testing.expectEqual(@as(?i64, null), FakeDrainRuntime.nextWakeMs(&app));
+}
+
+test "drainSlot enforces 256 KiB batch cap while delivering at least one message" {
+    if (comptime !supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    defer resetCloseSnapshotForTest(io);
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var v2: FakeV2 = .{ .session_id = "recv-big" };
+    var app: FakeDrainApp = undefined;
+    const slot = try initFakeDrainApp(alloc, io, &tmp, &v2, &app);
+    defer FakeDrainRuntime.withdrawAll(&app);
+    defer app.deinit();
+    const scope = app.intercom.dirs.?.scope;
+
+    var s1 = try publishTestContact(io, scope, "sender-big-1", "auto", "/Users/example/repo", "studio");
+    defer s1.withdraw(io, scope);
+    var s2 = try publishTestContact(io, scope, "sender-big-2", "auto", "/Users/example/repo", "studio");
+    defer s2.withdraw(io, scope);
+
+    const chat: FakeDrainRuntime.Chat = .{
+        .id = "recv-big",
+        .title = "recv",
+        .mode = "auto",
+        .state = .idle,
+        .agent = &app.main_agent,
+    };
+
+    const big_body: [60_000]u8 = @splat('x');
+    for (0..5) |i| {
+        const sender = if (i < 3) "sender-big-1" else "sender-big-2";
+        try enqueueTestPeerMsg(io, scope, 0x400 + i, sender, "recv-big", &big_body, 1_000 + @as(i64, @intCast(i)), false);
+    }
+
+    FakeDrainRuntime.drainSlot(&app, slot, chat, scope, 2_000, 2_000);
+    try std.testing.expectEqual(@as(usize, 4), app.posted.items.len);
+    try std.testing.expect(slot.drain_retry_needed);
+    try std.testing.expect(intercom.hasPendingMail(io, scope, "recv-big"));
+
+    FakeDrainRuntime.drainSlot(&app, slot, chat, scope, 2_250, 2_250);
+    try std.testing.expectEqual(@as(usize, 5), app.posted.items.len);
+    try std.testing.expect(!slot.drain_retry_needed);
+    try std.testing.expect(!intercom.hasPendingMail(io, scope, "recv-big"));
+}
+
+test "notify_when_idle arms only on delivery, fires once on blocked/idle/closed, ignores hold, and prunes dead watchers" {
+    if (comptime !supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    defer resetCloseSnapshotForTest(io);
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var v2: FakeV2 = .{ .session_id = "recv-watch" };
+    var app: FakeDrainApp = undefined;
+    const slot = try initFakeDrainApp(alloc, io, &tmp, &v2, &app);
+    defer FakeDrainRuntime.withdrawAll(&app);
+    defer app.deinit();
+    const scope = try tmp.dir.openDir(io, "fx-home/intercom/v2/scope1", .{ .iterate = true });
+    defer scope.close(io);
+
+    var watcher = try publishTestContact(io, scope, "watcher-a", "auto", "/Users/example/repo", "studio");
+    defer watcher.withdraw(io, scope);
+    var watcher_dead = try publishTestContact(io, scope, "watcher-dead", "auto", "/Users/example/repo", "studio");
+    var dead_open = true;
+    defer if (dead_open) watcher_dead.withdraw(io, scope);
+    var full_sender = try publishTestContact(io, scope, "watcher-full", "full-access", "/Users/example/repo", "studio");
+    defer full_sender.withdraw(io, scope);
+
+    const chat: FakeDrainRuntime.Chat = .{
+        .id = "recv-watch",
+        .title = "recv",
+        .mode = "auto",
+        .state = .idle,
+        .agent = &app.main_agent,
+    };
+
+    var notices: std.ArrayList([]u8) = .empty;
+    defer {
+        for (notices.items) |item| alloc.free(item);
+        notices.deinit(alloc);
+    }
+
+    // Rejected/denied message never arms a watch.
+    try std.testing.expectEqual(intercom.EnqueueResult.queued, try intercom.spoolEnqueue(io, scope, .{
+        .msg_id = "00000000000000000000000000000501",
+        .source = .intercom,
+        .from_id = "watcher-full",
+        .from_name = "full",
+        .from_mode = .full_access,
+        .to_id = "recv-watch",
+        .sent_ms = 1_000,
+        .hop = 0,
+        .host = "studio",
+        .body = "denied",
+        .notify_when_idle = true,
+    }, 1_000));
+    FakeDrainRuntime.drainSlot(&app, slot, chat, scope, 1_000, 1_000);
+    try std.testing.expect(slot.watches == null);
+    try std.testing.expectEqual(@as(?i64, null), FakeDrainRuntime.nextWakeMs(&app));
+
+    // Delivered message arms watch and persists to watches.json.
+    app.main_agent.worker.processing = true;
+    try enqueueTestPeerMsg(io, scope, 0x502, "watcher-a", "recv-watch", "ping", 1_000, true);
+    FakeDrainRuntime.drainSlot(&app, slot, chat, scope, 1_000, 1_000);
+    try std.testing.expect(slot.watches != null);
+    try std.testing.expectEqual(@as(usize, 1), slot.watches.?.count());
+    try std.testing.expectEqual(@as(?i64, 1_000 + intercom.watch_probe_interval_ms), FakeDrainRuntime.nextWakeMs(&app));
+    var loaded: [intercom.max_idle_watches]intercom.IdleWatch = undefined;
+    try std.testing.expectEqual(@as(usize, 1), intercom.loadWatches(io, scope, "recv-watch", &loaded, 1_000));
+    try std.testing.expectEqual(@as(i64, 1_000 + intercom.idle_watch_ttl_ms), loaded[0].expires_ms);
+
+    // Busy, hold, monitoring, handoff mail, compaction, and active debounce suppress idle/blocked firing.
+    FakeDrainRuntime.syncWatches(&app, slot, chat, scope, 1_100, 1_100);
+    app.main_agent.worker.processing = false;
+    app.main_agent.wait_card_prompt.active = true;
+    FakeDrainRuntime.syncWatches(&app, slot, chat, scope, 1_200, 1_200);
+    app.main_agent.wait_card_prompt.active = false;
+    app.main_agent.monitors.active_count = 1;
+    FakeDrainRuntime.syncWatches(&app, slot, chat, scope, 1_300, 1_300);
+    app.main_agent.monitors.active_count = 0;
+    app.handoff_mail_waiting = true;
+    FakeDrainRuntime.syncWatches(&app, slot, chat, scope, 1_400, 1_400);
+    app.handoff_mail_waiting = false;
+    app.main_agent.submission.compaction_pending = true;
+    FakeDrainRuntime.syncWatches(&app, slot, chat, scope, 1_500, 1_500);
+    app.main_agent.submission.compaction_pending = false;
+    app.main_agent.worker.compaction_status = .running;
+    FakeDrainRuntime.syncWatches(&app, slot, chat, scope, 1_600, 1_600);
+    app.main_agent.worker.compaction_status = .idle;
+    slot.debounce.armOrBump(1_600);
+    FakeDrainRuntime.syncWatches(&app, slot, chat, scope, 1_700, 1_700);
+    slot.debounce.clear();
+    try popAllInboxBodies(alloc, io, scope, "watcher-a", &notices);
+    try std.testing.expectEqual(@as(usize, 0), notices.items.len);
+
+    // Permission approval fires `blocked` once and unlinks watches.json.
+    app.main_agent.approval_prompt.active = true;
+    FakeDrainRuntime.syncWatches(&app, slot, chat, scope, 1_800, 1_800);
+    FakeDrainRuntime.syncWatches(&app, slot, chat, scope, 1_900, 1_900);
+    app.main_agent.approval_prompt.active = false;
+    try popAllInboxBodies(alloc, io, scope, "watcher-a", &notices);
+    try std.testing.expectEqual(@as(usize, 1), notices.items.len);
+    try std.testing.expectEqualStrings("Session is now blocked.", notices.items[0]);
+    try std.testing.expect(slot.watches == null);
+    try std.testing.expectEqual(@as(usize, 0), intercom.loadWatches(io, scope, "recv-watch", &loaded, 2_000));
+    try std.testing.expectEqual(@as(?i64, null), FakeDrainRuntime.nextWakeMs(&app));
+
+    // Question prompt also fires `blocked` once.
+    const ws_q = ensureWatches(alloc, slot, 2_000) orelse return error.OutOfMemory;
+    try std.testing.expect(ws_q.arm("watcher-a", 2_000));
+    app.main_agent.question_prompt.active = true;
+    FakeDrainRuntime.syncWatches(&app, slot, chat, scope, 2_100, 2_100);
+    app.main_agent.question_prompt.active = false;
+    try popAllInboxBodies(alloc, io, scope, "watcher-a", &notices);
+    try std.testing.expectEqual(@as(usize, 2), notices.items.len);
+    try std.testing.expectEqualStrings("Session is now blocked.", notices.items[1]);
+    try std.testing.expect(slot.watches == null);
+
+    // Re-arm and clear all blockers -> fires `idle` once.
+    try enqueueTestPeerMsg(io, scope, 0x503, "watcher-a", "recv-watch", "again", 20_000, true);
+    FakeDrainRuntime.drainSlot(&app, slot, chat, scope, 20_000, 20_000);
+    FakeDrainRuntime.syncWatches(&app, slot, chat, scope, 20_000, 20_000);
+    FakeDrainRuntime.syncWatches(&app, slot, chat, scope, 20_100, 20_100);
+    try popAllInboxBodies(alloc, io, scope, "watcher-a", &notices);
+    try std.testing.expectEqual(@as(usize, 3), notices.items.len);
+    try std.testing.expectEqualStrings("Session is now idle.", notices.items[2]);
+    try std.testing.expect(slot.watches == null);
+
+    // Dead watcher is pruned at the 30 s probe without firing.
+    app.main_agent.worker.processing = true;
+    try enqueueTestPeerMsg(io, scope, 0x504, "watcher-dead", "recv-watch", "watch me", 30_000, true);
+    FakeDrainRuntime.drainSlot(&app, slot, chat, scope, 30_000, 30_000);
+    watcher_dead.lock.close(io);
+    dead_open = false;
+    FakeDrainRuntime.syncWatches(&app, slot, chat, scope, 30_000 + intercom.watch_probe_interval_ms, 30_000 + intercom.watch_probe_interval_ms);
+    try std.testing.expect(slot.watches == null);
+    try std.testing.expect(!intercom.hasPendingMail(io, scope, "watcher-dead"));
+    try std.testing.expectEqual(@as(usize, 0), intercom.loadWatches(io, scope, "recv-watch", &loaded, 70_000));
+
+    // withdrawSession fires `closed` once, unlinks watches.json, and frees watches.
+    var created = false;
+    const slot2 = slotFor(alloc, app.intercom.slots.?, io, scope, "recv-close", 0, &created) orelse return error.TestUnexpectedResult;
+    slot2.last_mode = .auto;
+    const ws2 = ensureWatches(alloc, slot2, 40_000) orelse return error.OutOfMemory;
+    try std.testing.expect(ws2.arm("watcher-a", io_mod.milliTimestamp()));
+    persistWatches(ws2.slice(), io, scope, "recv-close");
+    FakeDrainRuntime.withdrawSession(&app, "recv-close");
+    try std.testing.expect(!slot2.active);
+    try std.testing.expect(slot2.watches == null);
+    try std.testing.expectEqual(@as(usize, 0), intercom.loadWatches(io, scope, "recv-close", &loaded, 0));
+    try popAllInboxBodies(alloc, io, scope, "watcher-a", &notices);
+    try std.testing.expectEqual(@as(usize, 4), notices.items.len);
+    try std.testing.expectEqualStrings("Session is now closed.", notices.items[3]);
+
+    // withdrawAll also fires `closed` and frees watches cleanly (verified by testing.allocator).
+    const ws1 = ensureWatches(alloc, slot, 50_000) orelse return error.OutOfMemory;
+    try std.testing.expect(ws1.arm("watcher-a", io_mod.milliTimestamp()));
+    persistWatches(ws1.slice(), io, scope, "recv-watch");
+    FakeDrainRuntime.withdrawAll(&app);
+    try std.testing.expectEqual(@as(usize, 0), intercom.loadWatches(io, scope, "recv-watch", &loaded, 0));
+    try popAllInboxBodies(alloc, io, scope, "watcher-a", &notices);
+    try std.testing.expectEqual(@as(usize, 5), notices.items.len);
+    try std.testing.expectEqualStrings("Session is now closed.", notices.items[4]);
 }
