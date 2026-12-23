@@ -1,5 +1,4 @@
 import { afterEach, expect, test } from "./e2e-part";
-import { createHash } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -5636,7 +5635,10 @@ tmuxTest(
     );
     await session.waitForComposer(TIMEOUT);
     await session.sendText("Cancel the blocked Codex response.");
-    await Bun.sleep(300);
+    await session.waitForPane(
+      () => chatgptOauth!.requests.some((request) => request.path === "/chatgpt/responses"),
+      TIMEOUT,
+    );
     const cancelStarted = Date.now();
     await session.sendKeys("C-c");
     const cancelledPane = await session.waitForText(
@@ -11295,7 +11297,7 @@ async function expectLogoutWaitLine(
   }
 }
 
-test("fx logout codex on a terminal says it waits for OpenAI", async () => {
+tmuxTest("fx logout codex on a terminal says it waits for OpenAI", async () => {
   home = mkdtempSync(join(tmpdir(), "fx-codex-logout-wait-line-"));
   const codex = startFakeChatGptOAuth({ revokeDelayMs: REVOKE_DELAY_MS });
   try {
@@ -11325,7 +11327,7 @@ async function paneAfterExit(args: string, env: Record<string, string | undefine
   }
 }
 
-test("fx logout codex on a terminal prints no wait line when it sends nothing", async () => {
+tmuxTest("fx logout codex on a terminal prints no wait line when it sends nothing", async () => {
   home = mkdtempSync(join(tmpdir(), "fx-codex-logout-no-wait-line-"));
   const codex = startFakeChatGptOAuth();
   try {
@@ -11346,7 +11348,7 @@ test("fx logout codex on a terminal prints no wait line when it sends nothing", 
   }
 }, 60_000);
 
-test("fx logout codex on a terminal shows the wait line before a failed revocation's warning", async () => {
+tmuxTest("fx logout codex on a terminal shows the wait line before a failed revocation's warning", async () => {
   home = mkdtempSync(join(tmpdir(), "fx-codex-logout-wait-line-failure-"));
   const codex = startFakeChatGptOAuth({ revokeStatus: 503 });
   // A port that was just listening and is now closed refuses the connection.
@@ -11368,7 +11370,7 @@ test("fx logout codex on a terminal shows the wait line before a failed revocati
   }
 }, 60_000);
 
-test("fx logout grok on a terminal says it waits for xAI", async () => {
+tmuxTest("fx logout grok on a terminal says it waits for xAI", async () => {
   home = mkdtempSync(join(tmpdir(), "fx-grok-logout-wait-line-"));
   const grok = startFakeGrokOAuth({ revokeDelayMs: REVOKE_DELAY_MS });
   try {
@@ -11390,7 +11392,7 @@ test("fx logout grok on a terminal says it waits for xAI", async () => {
   }
 }, 60_000);
 
-test("fx logout on a terminal says it waits for the fx login's issuer", async () => {
+tmuxTest("fx logout on a terminal says it waits for the fx login's issuer", async () => {
   home = mkdtempSync(join(tmpdir(), "fx-cli-logout-wait-line-"));
   oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Number.POSITIVE_INFINITY, {
     revokeDelayMs: REVOKE_DELAY_MS,
@@ -15421,11 +15423,16 @@ tmuxTest(
 
     await session.sendKeys("Escape");
     await session.waitForPane((pane) => !pane.includes("loading teams..."), 1_000);
-    // Past the teams delay, the late list must not reopen a picker.
-    await Bun.sleep(3_500);
-    expect(await session.capturePane()).not.toContain("Vercel team · Search:");
+    // Wait until the delayed team list is dropped, then confirm the pane stays
+    // steady without reopening the picker.
+    const settledPane = await session.waitForSteadyPane(
+      () =>
+        existsSync(tracePath) &&
+        readFileSync(tracePath, "utf8").includes("team list dropped reason=picker_moved"),
+      TIMEOUT,
+    );
+    expect(settledPane).not.toContain("Vercel team · Search:");
     expect(oauth.requests.filter((request) => request.path === "/v2/teams")).toHaveLength(1);
-    expect(readFileSync(tracePath, "utf8")).toContain("team list dropped reason=picker_moved");
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
   60_000,

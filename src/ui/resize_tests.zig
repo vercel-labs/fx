@@ -15143,7 +15143,7 @@ fn fuzzResumedHistoryFill(_: void, smith: *std.testing.Smith) !void {
                 // busy one does; the next steps run while fx recovers from
                 // it, and the frames after them finish the work
                 // (`tests/tla/flow_ledger/FlowLedger.tla` FramePartial,
-                // Recover). The top bit also refuses the cleanup after the
+                // WholeFrame). The top bit also refuses the cleanup after the
                 // cut.
                 const cut = in.next();
                 var partial = PartialFrameSink{ .file = h.file, .block_cleanup = cut & 0x80 != 0, .shell = &h.shell };
@@ -20689,13 +20689,23 @@ test "closing Ctrl+O after job-control resume while streaming writes every line 
         try std.testing.expect(shell_before_seen);
         const after_suspend = shell_during_idx orelse return error.TestMissingShellDuringSuspend;
 
-        // Every line STREAM_LINE_01..40 must appear once, in exact order, after the suspend marker.
+        // `STREAM_LINE_01` was already committed on the primary screen before
+        // Ctrl+Z and stays readable above `SHELL_DURING_SUSPEND`, while
+        // `STREAM_LINE_02..40` stream after resume and land below it so every
+        // line appears once in order across scrollback and view (`RULES.md`
+        // R1.8; pinned by "job-control suspend and resume in a short session
+        // keeps rows readable without duplicating them").
         var found: usize = 0;
-        for (all.items[after_suspend + 1 ..]) |row| {
+        for (all.items, 0..) |row, idx| {
             if (std.mem.find(u8, row, "STREAM_LINE_") == null) continue;
             var want_buf: [32]u8 = undefined;
             const want = try std.mem.print(&want_buf, "STREAM_LINE_{d:0>2}", .{found + 1});
             try std.testing.expectEqualStrings(want, row);
+            if (found == 0) {
+                try std.testing.expect(idx < after_suspend);
+            } else {
+                try std.testing.expect(idx > after_suspend);
+            }
             found += 1;
         }
         try std.testing.expectEqual(line_count, found);
@@ -21411,4 +21421,199 @@ test "job-control suspend and resize narrower while stopped reflows without dupl
         found += 1;
     }
     try std.testing.expectEqual(line_count, found);
+}
+
+test "job-control suspend and resume in a short session keeps rows readable without duplicating them" {
+    const app_lifecycle = @import("../core/app/app_lifecycle.zig");
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 80, 24, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(80, 24);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try screen.feed("SHELL_BEFORE_SHORT\r\n");
+    try h.shell.initViewport(&h.metrics, 2);
+    try h.shell.writeTranscript(
+        alloc,
+        &h.metrics,
+        "SHORT-ONE short reply line.\nSHORT-TWO short reply line.\nSHORT-END\n",
+        true,
+    );
+    try fillFrame(&h, &screen, &input, &approval);
+    try std.testing.expect(h.shell.transcript_commit_state == .stable);
+    try std.testing.expectEqual(@as(u32, 0), h.shell.transcript_commit_state.stable.history_visual_offset);
+
+    var terminal = shell_runtime.TerminalState{};
+    _ = app_lifecycle.suspendTerminalForJobControl(&terminal, &h.shell, &h.metrics);
+    try capturePhysicalFrameInto(&h, &screen);
+
+    // Committed short-session rows stay readable while suspended in the shell.
+    var vis_buf: std.ArrayList(u8) = .empty;
+    defer vis_buf.deinit(alloc);
+    var row_buf: std.ArrayList(u8) = .empty;
+    defer row_buf.deinit(alloc);
+    var r: u16 = 1;
+    while (r <= screen.grid.rows) : (r += 1) {
+        row_buf.clearRetainingCapacity();
+        try screen.grid.rowTextTrimmed(r, &row_buf);
+        try vis_buf.appendSlice(alloc, row_buf.items);
+        try vis_buf.append(alloc, '\n');
+    }
+    try std.testing.expect(std.mem.find(u8, vis_buf.items, "SHORT-ONE") != null);
+    try std.testing.expect(std.mem.find(u8, vis_buf.items, "SHORT-END") != null);
+
+    try screen.feed("zsh: suspended\r\nSHELL_DURING_SHORT\r\nfg\r\n");
+    try h.shell.reanchorAfterJobControlResume(&h.metrics, screen.grid.cursor_row);
+    try fillFrame(&h, &screen, &input, &approval);
+
+    var all = try screen.allRows(alloc, h.shell.committed_frame_layout.footer_area.top -| 1);
+    defer freeFillRows(alloc, &all);
+    var one_count: usize = 0;
+    var two_count: usize = 0;
+    var end_count: usize = 0;
+    var shell_during_count: usize = 0;
+    for (all.items) |row| {
+        if (std.mem.find(u8, row, "SHORT-ONE") != null) one_count += 1;
+        if (std.mem.find(u8, row, "SHORT-TWO") != null) two_count += 1;
+        if (std.mem.find(u8, row, "SHORT-END") != null) end_count += 1;
+        if (std.mem.find(u8, row, "SHELL_DURING_SHORT") != null) shell_during_count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), one_count);
+    try std.testing.expectEqual(@as(usize, 1), two_count);
+    try std.testing.expectEqual(@as(usize, 1), end_count);
+    try std.testing.expectEqual(@as(usize, 1), shell_during_count);
+}
+
+test "job-control suspend and resume during early streaming with no scrollback does not duplicate rows" {
+    const app_lifecycle = @import("../core/app/app_lifecycle.zig");
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 80, 24, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(80, 24);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try screen.feed("SHELL_BEFORE_STREAM\r\n");
+    try h.shell.initViewport(&h.metrics, 2);
+    _ = try h.shell.streamAssistantChunk(
+        alloc,
+        &h.metrics,
+        "[S001] first streamed line.\n[S002] second streamed line.\n[S003] partial",
+    );
+    try fillFrame(&h, &screen, &input, &approval);
+    try std.testing.expect(h.shell.transcript_commit_state == .stable);
+    try std.testing.expectEqual(@as(u32, 0), h.shell.transcript_commit_state.stable.history_visual_offset);
+
+    var terminal = shell_runtime.TerminalState{};
+    _ = app_lifecycle.suspendTerminalForJobControl(&terminal, &h.shell, &h.metrics);
+    try capturePhysicalFrameInto(&h, &screen);
+
+    try screen.feed("SHELL_DURING_STREAM\r\n");
+    try h.shell.reanchorAfterJobControlResume(&h.metrics, screen.grid.cursor_row);
+    _ = try h.shell.streamAssistantChunk(
+        alloc,
+        &h.metrics,
+        " completed third line.\n[S004] fourth streamed line.\n",
+    );
+    try fillFrame(&h, &screen, &input, &approval);
+
+    var all = try screen.allRows(alloc, h.shell.committed_frame_layout.footer_area.top -| 1);
+    defer freeFillRows(alloc, &all);
+    var counts = [_]usize{ 0, 0, 0, 0 };
+    var partial_only_count: usize = 0;
+    for (all.items) |row| {
+        if (std.mem.find(u8, row, "[S001]") != null) counts[0] += 1;
+        if (std.mem.find(u8, row, "[S002]") != null) counts[1] += 1;
+        if (std.mem.find(u8, row, "[S003] partial completed") != null) {
+            counts[2] += 1;
+        } else if (std.mem.find(u8, row, "[S003]") != null) {
+            partial_only_count += 1;
+        }
+        if (std.mem.find(u8, row, "[S004]") != null) counts[3] += 1;
+    }
+    try std.testing.expectEqual([_]usize{ 1, 1, 1, 1 }, counts);
+    try std.testing.expectEqual(@as(usize, 0), partial_only_count);
+}
+
+test "job-control suspend and resume during a pending tool call keeps committed rows once and erases provisional tool row" {
+    const app_lifecycle = @import("../core/app/app_lifecycle.zig");
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 80, 24, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(80, 24);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try screen.feed("SHELL_BEFORE_APPROVAL\r\n");
+    try h.shell.initViewport(&h.metrics, 2);
+    try h.shell.writeTranscript(alloc, &h.metrics, "BEFORE-APPROVAL\n", true);
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = .{ .turn_id = 1, .call_id = "call_ap_short" },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"command\":\"printf APPROVED-OK\"}",
+    } });
+    try fillFrame(&h, &screen, &input, &approval);
+    try std.testing.expect(h.shell.transcript_commit_state == .stable);
+    try std.testing.expectEqual(@as(u32, 0), h.shell.transcript_commit_state.stable.history_visual_offset);
+    try std.testing.expect(h.shell.firstRunningToolEntryId() != null);
+
+    var terminal = shell_runtime.TerminalState{};
+    _ = app_lifecycle.suspendTerminalForJobControl(&terminal, &h.shell, &h.metrics);
+    try capturePhysicalFrameInto(&h, &screen);
+
+    // BEFORE-APPROVAL stays readable; provisional Running tool row is erased.
+    var vis_buf: std.ArrayList(u8) = .empty;
+    defer vis_buf.deinit(alloc);
+    var row_buf: std.ArrayList(u8) = .empty;
+    defer row_buf.deinit(alloc);
+    var r: u16 = 1;
+    while (r <= screen.grid.rows) : (r += 1) {
+        row_buf.clearRetainingCapacity();
+        try screen.grid.rowTextTrimmed(r, &row_buf);
+        try vis_buf.appendSlice(alloc, row_buf.items);
+        try vis_buf.append(alloc, '\n');
+    }
+    try std.testing.expect(std.mem.find(u8, vis_buf.items, "BEFORE-APPROVAL") != null);
+    try std.testing.expect(std.mem.find(u8, vis_buf.items, "Running") == null);
+
+    try screen.feed("SHELL_DURING_APPROVAL\r\n");
+    try h.shell.reanchorAfterJobControlResume(&h.metrics, screen.grid.cursor_row);
+    try fillFrame(&h, &screen, &input, &approval);
+
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = .{ .turn_id = 1, .call_id = "call_ap_short" },
+        .outcome = .{ .kind = .completed, .summary = "Ran printf APPROVED-OK" },
+        .result = "APPROVED-OK\n",
+    } });
+    try h.shell.writeTranscript(alloc, &h.metrics, "AFTER-APPROVAL\n", true);
+    try fillFrame(&h, &screen, &input, &approval);
+
+    var all = try screen.allRows(alloc, h.shell.committed_frame_layout.footer_area.top -| 1);
+    defer freeFillRows(alloc, &all);
+    var before_count: usize = 0;
+    var after_count: usize = 0;
+    var running_count: usize = 0;
+    var ran_count: usize = 0;
+    for (all.items) |row| {
+        if (std.mem.find(u8, row, "BEFORE-APPROVAL") != null) before_count += 1;
+        if (std.mem.find(u8, row, "AFTER-APPROVAL") != null) after_count += 1;
+        if (std.mem.find(u8, row, "Running ") != null) running_count += 1;
+        if (std.mem.find(u8, row, "Ran ") != null) ran_count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), before_count);
+    try std.testing.expectEqual(@as(usize, 1), after_count);
+    try std.testing.expectEqual(@as(usize, 0), running_count);
+    try std.testing.expectEqual(@as(usize, 1), ran_count);
 }

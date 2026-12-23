@@ -16853,15 +16853,11 @@ fn clipboardReadDone(read: *clipboard_read.Runtime) bool {
 }
 
 fn waitClipboardReadDone(read: *clipboard_read.Runtime) !void {
-    var waited_ms: usize = 0;
-    while (true) : (waited_ms += 1) {
-        read.mutex.lockUncancelable(std.testing.io);
-        const done = read.phase == .done;
-        read.mutex.unlock(std.testing.io);
-        if (done) return;
-        if (waited_ms > 10_000) return error.TestTimedOut;
-        io_mod.sleep(std.time.ns_per_ms);
-    }
+    read.waitFinished(.{ .duration = .{
+        .clock = .awake,
+        .raw = .fromMilliseconds(10_000),
+    } }) catch return error.TestTimedOut;
+    if (!clipboardReadDone(read)) return error.TestTimedOut;
 }
 
 /// Whether `read` has a read running or finished. Its task writes the
