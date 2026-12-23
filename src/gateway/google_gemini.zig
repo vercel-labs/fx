@@ -2433,7 +2433,7 @@ fn expectThinkingLevel(body: []const u8, want: ?[]const u8) !void {
     try std.testing.expectEqualDeep(want, level);
 }
 
-test "a Gemini API key Fast Talker request keeps the key, sends Hydrogen at low before any catalog answers, and never reaches AI Gateway" {
+test "a Gemini API key Fast Talker request keeps the key, sends Helium at minimal before any catalog answers, and never reaches AI Gateway" {
     const alloc = std.testing.allocator;
     const harness = try talker_route.Harness.start(alloc, std.testing.io, talker_google_route, &.{.{ .events = talker_replies.status }});
     defer harness.stop();
@@ -2450,8 +2450,8 @@ test "a Gemini API key Fast Talker request keeps the key, sends Hydrogen at low 
     try std.testing.expectEqualStrings("gemini-key-1", request.header("x-goog-api-key").?);
     try std.testing.expectEqual(null, request.header("authorization"));
     const body = request.body;
-    try std.testing.expect(std.mem.find(u8, body, "\"model\":\"gemini-4-hydrogen\"") != null);
-    try expectThinkingLevel(body, "low");
+    try std.testing.expect(std.mem.find(u8, body, "\"model\":\"gemini-helium\"") != null);
+    try expectThinkingLevel(body, "minimal");
     // A fresh interaction: nothing stored, no earlier one, one user input.
     try std.testing.expect(std.mem.find(u8, body, "\"store\":false") != null);
     try std.testing.expect(std.mem.find(u8, body, "previous_interaction_id") == null);
@@ -2475,12 +2475,12 @@ test "a Gemini plan Fast Talker request goes to the plan with its token, at the 
     const cases = [_]Case{
         // Flash-Lite takes minimal, so its default is minimal.
         .{ .settings = "{\"google\":{\"model\":\"gemini-3.5-flash-lite\"}}", .model = "gemini-3.5-flash-lite", .level = "minimal" },
-        .{ .settings = "{\"google\":{\"effort\":\"high\"}}", .model = "gemini-4-hydrogen", .level = "high" },
+        .{ .settings = "{\"google\":{\"effort\":\"high\"}}", .model = "gemini-helium", .level = "high" },
         // A fixed minimal would fail on Hydrogen: it gets its lowest level.
-        .{ .settings = "{\"google\":{\"effort\":\"minimal\"}}", .model = "gemini-4-hydrogen", .level = "low" },
+        .{ .settings = "{\"google\":{\"model\":\"gemini-4-hydrogen\",\"effort\":\"minimal\"}}", .model = "gemini-4-hydrogen", .level = "low" },
         .{ .settings = "{\"google\":{\"model\":\"gemini-4-carbon\",\"effort\":\"medium\"}}", .model = "gemini-4-carbon", .level = "medium" },
         // auto names no level, so Google picks the model's own.
-        .{ .settings = "{\"google\":{\"effort\":\"auto\"}}", .model = "gemini-4-hydrogen", .level = null },
+        .{ .settings = "{\"google\":{\"effort\":\"auto\"}}", .model = "gemini-helium", .level = null },
     };
     for (cases, 1..) |case, input| {
         errdefer std.debug.print("failed case: {s}\n", .{case.settings});

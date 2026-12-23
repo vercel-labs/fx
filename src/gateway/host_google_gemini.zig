@@ -463,7 +463,7 @@ test "host Google catalog returns the fixed Google table without a host fetch" {
     defer model_catalog.freeModelCatalog(std.testing.allocator, &catalog);
 
     try std.testing.expectEqual(@as(usize, 5), catalog.items.len);
-    try std.testing.expectEqualStrings("gemini-4-hydrogen", catalog.items[0].id);
+    try std.testing.expectEqualStrings("gemini-helium", catalog.items[0].id);
 }
 
 test "host Google plan rejects key-only models before a host fetch" {

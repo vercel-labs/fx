@@ -18,7 +18,14 @@ import { waitForNewTraceReport } from "./trace-report";
 const TIMEOUT = 30_000;
 const MODEL = "gemini-4-hydrogen";
 /** The model fx picks on the Google route when none is saved or named. */
-const DEFAULT_MODEL = "gemini-4-hydrogen";
+const DEFAULT_MODEL = "gemini-helium";
+const HELIUM_LIST = {
+  models: ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-helium", "gemini-4-carbon", "gemini-4-neon"].map((id) => ({
+    name: `models/${id}`, supportedGenerationMethods: ["generateContent"], thinking: true,
+  })),
+};
+/** Google's answer for a model an account cannot use. */
+const MODEL_NOT_FOUND = { error: { code: "model_not_found", message: "The specified model was not found." } };
 const TITLE_MODEL = "gemini-3.5-flash-lite";
 const TEST_API_KEY = "AIza-fake-gemini-key-for-e2e-tests";
 
@@ -340,7 +347,7 @@ describe("Google provider (Gemini API key)", () => {
   });
 
   test("Google diagnostics confirm a key with a live list", async () => {
-    const f = createGeminiFixture(() => textTurnResponse("unexpected"));
+    const f = createGeminiFixture(() => textTurnResponse("unexpected"), { modelList: HELIUM_LIST });
     const result = await runFx(["doctor", "auth"], { cwd: f.workspace, env: { ...f.env, FX_PROVIDER: "google" }, timeoutMs: TIMEOUT });
     expect(result.code).toBe(0);
     expect(result.stdout).toContain("Google accepted the credential");
@@ -388,7 +395,7 @@ describe("Google provider (Gemini API key)", () => {
     );
     expect(models.code).toBe(0);
     // Google lists Hydrogen first; fx shows Neon, Carbon, Hydrogen, then the rest in Google's order.
-    expect(JSON.parse(models.stdout).ids).toEqual(["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-3.8-flash"]);
+    expect(JSON.parse(models.stdout).ids).toEqual(["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-3.8-flash"]);
 
     const ask = await runFx(
       ["ask", "--provider", "google", "--model", "gemini-3.8-flash", "--no-save", "Say hello"],
@@ -476,6 +483,108 @@ describe("Google provider (Gemini API key)", () => {
     expect(user.content[0].type).toBe("text");
     expect(user.content[0].text.endsWith("whats this ?")).toBe(true);
     expect(user.content).toContainEqual({ type: "image", mime_type: "image/png", data: png.toString("base64") });
+  }, TIMEOUT);
+
+  test("with no model named, asks gemini-helium at the named effort with the attached image", async () => {
+    const f = createGeminiFixture(() => textTurnResponse("A small logo."), { modelList: HELIUM_LIST });
+    const image = join(f.workspace, "logo.png");
+    const png = readFileSync(join(import.meta.dir, "fixtures/placeholder-logo.png"));
+    writeFileSync(image, png);
+
+    const result = await runFx(
+      ["ask", "--provider", "google", "--effort", "minimal", "--no-save", "--image", image, "whats this ?"],
+      { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT },
+    );
+
+    if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+    expect(result.stdout).toContain("A small logo.");
+    expect(result.stderr).toBe("");
+    expect(f.requests).toHaveLength(1);
+    const body = f.requests[0]!.body;
+    expect(body.model).toBe("gemini-helium");
+    expect(body.generation_config.thinking_level).toBe("minimal");
+    expect(body.input.at(-1).content).toContainEqual({ type: "image", mime_type: "image/png", data: png.toString("base64") });
+  }, TIMEOUT);
+
+  test("gemini-helium takes each of its five thinking levels, and none on auto", async () => {
+    const f = createGeminiFixture(() => textTurnResponse("LEVEL_OK"), { modelList: HELIUM_LIST });
+    const levels = ["minimal", "low", "medium", "high", "xhigh"];
+    for (const level of [...levels, "auto"]) {
+      const result = await runFx(
+        ["ask", "--provider", "google", "--model", "gemini-helium", "--effort", level, "--no-save", "hello"],
+        { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT },
+      );
+      if (result.code !== 0) throw new Error(`${level}: ${result.stdout}${result.stderr}`);
+    }
+    expect(f.requests.map((request) => request.body.model)).toEqual(Array(6).fill("gemini-helium"));
+    expect(f.requests.map((request) => request.body.generation_config?.thinking_level)).toEqual([...levels, undefined]);
+  }, TIMEOUT * 2);
+
+  test("lists Helium first on the Google route, then Neon, Carbon, Hydrogen, with or without a live list", async () => {
+    const env = { FX_PROVIDER: "google" };
+    const live = createGeminiFixture(() => textTurnResponse("unused"), { modelList: HELIUM_LIST });
+    const listed = await runFx(["models", "--json"], { cwd: live.workspace, env: { ...live.env, ...env }, timeoutMs: TIMEOUT });
+    expect(JSON.parse(listed.stdout).ids).toEqual([
+      "gemini-helium", "gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-3.8-flash",
+    ]);
+
+    const down = createGeminiFixture(() => textTurnResponse("unused"), { modelListStatus: 500 });
+    const fallback = await runFx(["models", "--json"], { cwd: down.workspace, env: { ...down.env, ...env }, timeoutMs: TIMEOUT });
+    expect(JSON.parse(fallback.stdout).ids).toEqual([
+      "gemini-helium", "gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-3.5-flash-lite",
+    ]);
+  }, TIMEOUT);
+
+  test("a saved gemini-4-hydrogen stays the model of new chats", async () => {
+    const f = createGeminiFixture(() => textTurnResponse("SAVED_OK"), { modelList: HELIUM_LIST });
+    writeFileSync(join(f.fxHome, "settings.json"), JSON.stringify({ provider: "google", models: { google: "gemini-4-hydrogen" } }));
+    const result = await runFx(["ask", "--effort", "xhigh", "--no-save", "hello"], { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT });
+    if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+    expect(f.requests).toHaveLength(1);
+    expect(f.requests[0]!.body.model).toBe("gemini-4-hydrogen");
+    expect(f.requests[0]!.body.generation_config.thinking_level).toBe("xhigh");
+  }, TIMEOUT);
+
+  test("an account without gemini-helium gets an error for the default model, and fx picks no other model", async () => {
+    // FAKE_MODEL_LIST names no Helium.
+    const f = createGeminiFixture((request) =>
+      request.body.model === "gemini-helium" ? Response.json(MODEL_NOT_FOUND, { status: 404 }) : textTurnResponse("HYDROGEN_OK"));
+    const opts = { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT };
+    const refused = await runFx(["ask", "--provider", "google", "--no-save", "hello"], opts);
+    expect(refused.code).toBe(1);
+    expect(refused.stderr).toContain("HTTP 404");
+    expect(f.requests.map((request) => request.body.model)).toEqual(["gemini-helium"]);
+
+    const named = await runFx(["ask", "--provider", "google", "--model", "gemini-4-hydrogen", "--no-save", "hello"], opts);
+    expect(named.code).toBe(0);
+    expect(named.stdout).toContain("HYDROGEN_OK");
+  }, TIMEOUT);
+
+  test.skipIf(!tmuxAvailable())("TUI with no saved model runs gemini-helium at the level /effort picks", async () => {
+    const f = createGeminiFixture((_request, index) => textTurnResponse(`HELIUM_TUI_${index + 1}`), { modelList: HELIUM_LIST });
+    const session = await TmuxSession.create({
+      cmd: shellQuote(FX_BIN),
+      cwd: f.workspace,
+      env: { ...f.env, FX_PROVIDER: "google" },
+      width: 120,
+      height: 40,
+    });
+    try {
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("First turn.");
+      await session.waitForReplyAndTurnEnd("HELIUM_TUI_1", TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("/effort minimal");
+      await session.waitForPane((pane) => /effort (set to )?minimal/i.test(pane.replace("/effort minimal", "")), TIMEOUT);
+      await session.sendText("Second turn.");
+      await session.waitForReplyAndTurnEnd("HELIUM_TUI_2", TIMEOUT);
+      expect(f.requests.map((request) => request.body.model)).toEqual(["gemini-helium", "gemini-helium"]);
+      expect(f.requests.map((request) => request.body.generation_config?.thinking_level)).toEqual([undefined, "minimal"]);
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd()).toBe(true);
+    } finally {
+      await session.kill();
+    }
   }, TIMEOUT);
 
   test("counts thought tokens in the output, so a cut reply whose tool call never arrived gets the tool-call note", async () => {

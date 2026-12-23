@@ -31285,24 +31285,27 @@ test(
       expect(created.error).toBeUndefined();
 
       const canonicalOptions = [
-        "gemini-4-hydrogen",
+        "gemini-helium",
         "gemini-4-neon",
         "gemini-4-carbon",
+        "gemini-4-hydrogen",
         "gemini-3.5-flash-lite",
       ];
       const providerOpt = created.result.configOptions.find((o: any) => o.id === "provider");
       const modelOpt = created.result.configOptions.find((o: any) => o.id === "model");
       expect(providerOpt?.currentValue).toBe("google");
-      expect(modelOpt?.currentValue).toBe("gemini-4-hydrogen");
+      expect(modelOpt?.currentValue).toBe("gemini-helium");
+      expect(created.result.configOptions.find((o: any) => o.id === "effort")?.options.map((o: any) => o.value))
+        .toEqual(["auto", "minimal", "low", "medium", "high", "xhigh"]);
       expect(modelOpt?.options.map((o: any) => o.value)).toEqual(canonicalOptions);
 
       const turn1 = await runPrompt(client, "First Google turn.", TIMEOUT);
       expect(turn1.promptResult.result.stopReason).toBe("end_turn");
-      expect(JSON.stringify(turn1.messages)).toContain("ACP_GOOGLE_REPLY_1:gemini-4-hydrogen");
+      expect(JSON.stringify(turn1.messages)).toContain("ACP_GOOGLE_REPLY_1:gemini-helium");
       expect(google.requests[0]).toEqual({
         path: "/v1beta/interactions",
         apiKey: google.apiKey,
-        model: "gemini-4-hydrogen",
+        model: "gemini-helium",
         thinkingLevel: null,
       });
 
@@ -31327,7 +31330,7 @@ test(
       expect(switchedAlias.result.configOptions.find((o: any) => o.id === "model")?.currentValue)
         .toBe("gemini-flash-lite-latest");
       const aliasOptions = switchedAlias.result.configOptions.find((o: any) => o.id === "model").options;
-      expect(aliasOptions.map((o: any) => o.value)).toEqual([...canonicalOptions.slice(0, 3), "gemini-flash-lite-latest"]);
+      expect(aliasOptions.map((o: any) => o.value)).toEqual([...canonicalOptions.slice(0, 4), "gemini-flash-lite-latest"]);
       const aliasEffortOpt = switchedAlias.result.configOptions.find((o: any) => o.id === "effort");
       expect(aliasEffortOpt?.options.map((o: any) => o.value)).toEqual(["auto", "minimal", "low", "medium", "high"]);
 
