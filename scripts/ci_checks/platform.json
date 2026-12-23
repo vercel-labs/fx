@@ -132,7 +132,8 @@
         "src/ui/terminal/late_answers.zig",
         "src/ui/terminal/terminal.zig",
         "src/ui/terminal/theme_monitor.zig",
-        "src/ui/transcript/io.zig"
+        "src/ui/transcript/io.zig",
+        "src/core/intercom/sys.zig"
       ],
       "own": [
         "scripts/binary_size.py",
@@ -333,6 +334,7 @@
         "src/core/images/tool_image_display.zig",
         "src/core/input/paste_framing.zig",
         "src/core/intercom/contact.zig",
+        "src/core/intercom/contacts.zig",
         "src/core/mcp/elicitation.zig",
         "src/core/mcp/features/tools.zig",
         "src/core/mcp/tool_names.zig",
@@ -1676,6 +1678,19 @@
         "zig-test": "intercom_contact"
       },
       "why": "Fuzz target intercom_contact covering src/core/intercom/contact.zig."
+    },
+    "fuzz:intercom_contact_name": {
+      "covers": [
+        "src/core/intercom/contacts.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/intercom_contact_name/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "intercom_contact_name"
+      },
+      "why": "Fuzz target intercom_contact_name covering src/core/intercom/contacts.zig."
     },
     "fuzz:jev_decision": {
       "covers": [

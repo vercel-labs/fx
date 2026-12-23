@@ -21,12 +21,16 @@ pub const max_record_bytes = 16 * 1024;
 /// pass the 255-byte limit of most file systems.
 pub const max_id_bytes = 128;
 pub const max_title_bytes = 1024;
-pub const max_folder_bytes = 4096;
+const max_folder_bytes = 4096;
 const max_mode_bytes = 32;
 /// The longest host name a record holds, as POSIX's HOST_NAME_MAX.
 pub const max_host_bytes = 255;
+const max_launch_id_bytes = 64;
+/// Maximum POSIX `AF_UNIX` `sun_path` length excluding trailing NUL.
+const max_doorbell_bytes = 103;
 
 pub const State = enum { working, idle };
+pub const Blocked = enum { permission, question, hold };
 
 /// A chat as its record describes it. Every slice is borrowed: from the
 /// caller when it writes a record, from the decode's allocator when it reads.
@@ -49,6 +53,12 @@ pub const Contact = struct {
     /// computers share holds both computers' records; a reader lists only
     /// its own computer's.
     host: []const u8,
+    /// Why a session is currently blocked waiting on the user, if any.
+    blocked: ?Blocked = null,
+    /// Optional per-launch opaque identifier.
+    launch_id: ?[]const u8 = null,
+    /// Optional local Unix datagram doorbell socket path.
+    doorbell: ?[]const u8 = null,
 };
 
 pub const DecodeError = error{ Invalid, Incompatible, OutOfMemory };
@@ -63,19 +73,58 @@ pub fn validId(id: []const u8) bool {
     return true;
 }
 
+/// Whether `folder` can name a contact's working folder: a non-empty absolute
+/// POSIX path of at most `max_folder_bytes` with no control characters.
+pub fn validFolder(folder: []const u8) bool {
+    return printable(folder, max_folder_bytes, false) and std.Io.Dir.path.isAbsolutePosix(folder);
+}
+
 /// Whether `contact` is one a record can hold, as `decode` checks it.
 pub fn valid(contact: Contact) bool {
+    const launch_ok = if (contact.launch_id) |lid| validSafeToken(lid, max_launch_id_bytes) else true;
+    const doorbell_ok = if (contact.doorbell) |db| validDoorbellPath(db) else true;
     return validId(contact.id) and
         printable(contact.title, max_title_bytes, true) and
-        printable(contact.folder, max_folder_bytes, false) and std.Io.Dir.path.isAbsolutePosix(contact.folder) and
+        validFolder(contact.folder) and
         validMode(contact.mode) and
         printable(contact.host, max_host_bytes, false) and
-        contact.activity_ms >= 0 and contact.started_ms >= 0 and contact.pid > 0;
+        contact.activity_ms >= 0 and contact.started_ms >= 0 and contact.pid > 0 and
+        launch_ok and doorbell_ok;
+}
+
+/// `raw` sanitized for a contact's host field, falling back to `"unknown"` when
+/// empty after sanitization.
+pub fn recordHost(raw: []const u8, buf: *[max_host_bytes]u8) []const u8 {
+    var len: usize = 0;
+    var index: usize = 0;
+    while (index < raw.len) {
+        const width = std.unicode.utf8ByteSequenceLength(raw[index]) catch break;
+        if (index + width > raw.len) break;
+        const cp = decodeOne(raw[index..][0..width]) catch break;
+        if (isControl(cp)) {
+            if (len + 1 > buf.len) break;
+            buf[len] = ' ';
+            len += 1;
+        } else {
+            if (len + width > buf.len) break;
+            @memcpy(buf[len..][0..width], raw[index..][0..width]);
+            len += width;
+        }
+        index += width;
+    }
+    const trimmed = std.mem.trim(u8, buf[0..len], " ");
+    if (trimmed.len > 0) {
+        if (trimmed.ptr != buf.ptr) @memmove(buf[0..trimmed.len], trimmed);
+        return buf[0..trimmed.len];
+    }
+    const fallback = "unknown";
+    @memcpy(buf[0..fallback.len], fallback);
+    return buf[0..fallback.len];
 }
 
 /// `raw` as a record's title: each control character as a space, cut at a
 /// character boundary to `max_title_bytes`, and invalid UTF-8 dropped from
-/// the first bad byte. Borrows `buf` or `raw`.
+/// the first bad byte. Borrows `buf`.
 pub fn recordTitle(raw: []const u8, buf: *[max_title_bytes]u8) []const u8 {
     var len: usize = 0;
     var index: usize = 0;
@@ -83,11 +132,12 @@ pub fn recordTitle(raw: []const u8, buf: *[max_title_bytes]u8) []const u8 {
         const width = std.unicode.utf8ByteSequenceLength(raw[index]) catch break;
         if (index + width > raw.len) break;
         const cp = decodeOne(raw[index..][0..width]) catch break;
-        if (len + width > buf.len) break;
-        if (cp < 0x20 or (cp >= 0x7f and cp < 0xa0)) {
+        if (isControl(cp)) {
+            if (len + 1 > buf.len) break;
             buf[len] = ' ';
             len += 1;
         } else {
+            if (len + width > buf.len) break;
             @memcpy(buf[len..][0..width], raw[index..][0..width]);
             len += width;
         }
@@ -110,7 +160,7 @@ fn decodeOne(bytes: []const u8) !u21 {
 /// be read back, such as a title over `max_title_bytes`.
 pub fn encode(contact: Contact, writer: *std.Io.Writer) (std.Io.Writer.Error || error{Invalid})!void {
     if (!valid(contact)) return error.Invalid;
-    try std.json.Stringify.value(Wire{
+    try std.json.Stringify.value(WireEncode{
         .version = version,
         .id = contact.id,
         .title = contact.title,
@@ -121,38 +171,58 @@ pub fn encode(contact: Contact, writer: *std.Io.Writer) (std.Io.Writer.Error || 
         .pid = contact.pid,
         .started_ms = contact.started_ms,
         .host = contact.host,
-    }, .{}, writer);
+        .blocked = if (contact.blocked) |b| @tagName(b) else null,
+        .launch_id = contact.launch_id,
+        .doorbell = contact.doorbell,
+    }, .{ .emit_null_optional_fields = false }, writer);
 }
 
-/// Reads one record. Strings are allocated in `arena`, which the caller
-/// frees; on an error it may hold partial work.
+/// Reads one record. Strings are always allocated in `arena` (never aliasing
+/// `bytes`), which the caller frees; on an error it may hold partial work.
 pub fn decode(arena: std.mem.Allocator, bytes: []const u8) DecodeError!Contact {
     if (bytes.len > max_record_bytes) return error.Invalid;
     if (!std.unicode.utf8ValidateSlice(bytes)) return error.Invalid;
-    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .max_value_len = max_record_bytes };
+    const options: std.json.ParseOptions = .{
+        .ignore_unknown_fields = true,
+        .max_value_len = max_record_bytes,
+        .allocate = .alloc_always,
+        .duplicate_field_behavior = .@"error",
+    };
     // The version first, so a later format can change any other field.
-    const Versioned = struct { version: ?i64 = null };
-    const head = std.json.parseFromSliceLeaky(Versioned, arena, bytes, options) catch |err| return parseError(err);
-    const found = head.version orelse return error.Invalid;
+    const Versioned = struct { version: ?StrictInt(i64) = null };
+    const head = std.json.parseFromSliceLeaky(Versioned, arena, bytes, .{
+        .ignore_unknown_fields = true,
+        .max_value_len = max_record_bytes,
+        .duplicate_field_behavior = .@"error",
+    }) catch |err| return parseError(err);
+    const found = (head.version orelse return error.Invalid).value;
     if (found != version) return error.Incompatible;
-    const wire = std.json.parseFromSliceLeaky(Wire, arena, bytes, options) catch |err| return parseError(err);
-    const state = std.meta.stringToEnum(State, wire.state) orelse return error.Invalid;
+    const wire = std.json.parseFromSliceLeaky(WireDecode, arena, bytes, options) catch |err| return parseError(err);
+    const state = std.meta.stringToEnum(State, wire.state.value) orelse return error.Invalid;
+    // Lenient optional decoding via streaming `LenientString` (skips non-string
+    // values without building `std.json.Value` DOM trees in `arena`).
+    const blocked: ?Blocked = if (wire.blocked.value) |s| std.meta.stringToEnum(Blocked, s) else null;
+    const launch_id: ?[]const u8 = if (wire.launch_id.value) |s| if (validSafeToken(s, max_launch_id_bytes)) s else null else null;
+    const doorbell: ?[]const u8 = if (wire.doorbell.value) |s| if (validDoorbellPath(s)) s else null else null;
     const contact: Contact = .{
-        .id = wire.id,
-        .title = wire.title,
-        .folder = wire.folder,
-        .mode = wire.mode,
+        .id = wire.id.value,
+        .title = wire.title.value,
+        .folder = wire.folder.value,
+        .mode = wire.mode.value,
         .state = state,
-        .activity_ms = wire.activity_ms,
-        .pid = wire.pid,
-        .started_ms = wire.started_ms,
-        .host = wire.host,
+        .activity_ms = wire.activity_ms.value,
+        .pid = wire.pid.value,
+        .started_ms = wire.started_ms.value,
+        .host = wire.host.value,
+        .blocked = blocked,
+        .launch_id = launch_id,
+        .doorbell = doorbell,
     };
     if (!valid(contact)) return error.Invalid;
     return contact;
 }
 
-const Wire = struct {
+const WireEncode = struct {
     version: i64,
     id: []const u8,
     title: []const u8,
@@ -163,10 +233,138 @@ const Wire = struct {
     pid: i32,
     started_ms: i64,
     host: []const u8,
+    blocked: ?[]const u8 = null,
+    launch_id: ?[]const u8 = null,
+    doorbell: ?[]const u8 = null,
 };
+
+fn LenientString(comptime max_len: usize) type {
+    return struct {
+        value: ?[]const u8 = null,
+
+        pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!@This() {
+            _ = options;
+            const peek = try source.peekNextTokenType();
+            if (peek != .string) {
+                try source.skipValue();
+                return .{ .value = null };
+            }
+            var buf: [max_len]u8 = undefined;
+            var len: usize = 0;
+            var overflow = false;
+            while (true) {
+                const tok = try source.next();
+                const chunk: []const u8 = switch (tok) {
+                    .string => |s| s,
+                    .partial_string => |s| s,
+                    .partial_string_escaped_1 => |*a| a[0..],
+                    .partial_string_escaped_2 => |*a| a[0..],
+                    .partial_string_escaped_3 => |*a| a[0..],
+                    .partial_string_escaped_4 => |*a| a[0..],
+                    else => return error.UnexpectedToken,
+                };
+                if (!overflow) {
+                    if (len + chunk.len <= max_len) {
+                        @memcpy(buf[len..][0..chunk.len], chunk);
+                        len += chunk.len;
+                    } else {
+                        overflow = true;
+                    }
+                }
+                if (tok == .string) break;
+            }
+            if (overflow) return .{ .value = null };
+            return .{ .value = try allocator.dupe(u8, buf[0..len]) };
+        }
+    };
+}
+
+/// JSON string only (rejects `std.json`'s byte-array coercion for `[]const u8`,
+/// keeping `core/intercom/` `std`-only).
+const StrictString = struct {
+    value: []const u8,
+
+    pub fn jsonParse(
+        allocator: std.mem.Allocator,
+        source: anytype,
+        options: std.json.ParseOptions,
+    ) std.json.ParseError(@TypeOf(source.*))!StrictString {
+        if (try source.peekNextTokenType() != .string) return error.UnexpectedToken;
+        return switch (try source.nextAllocMax(allocator, options.allocate.?, options.max_value_len.?)) {
+            inline .string, .allocated_string => |s| .{ .value = s },
+            else => error.UnexpectedToken,
+        };
+    }
+};
+
+/// JSON integer number only (rejects quoted strings, `-0`, floats, scientific
+/// notation, and `f128` rounding).
+fn StrictInt(comptime T: type) type {
+    return struct {
+        value: T,
+
+        pub fn jsonParse(
+            allocator: std.mem.Allocator,
+            source: anytype,
+            options: std.json.ParseOptions,
+        ) std.json.ParseError(@TypeOf(source.*))!@This() {
+            if (try source.peekNextTokenType() != .number) return error.UnexpectedToken;
+            const token = try source.nextAllocMax(allocator, .alloc_if_needed, options.max_value_len.?);
+            defer switch (token) {
+                .allocated_number => |s| allocator.free(s),
+                else => {},
+            };
+            const slice = switch (token) {
+                inline .number, .allocated_number => |s| s,
+                else => return error.UnexpectedToken,
+            };
+            if (!std.json.isNumberFormattedLikeAnInteger(slice)) return error.InvalidNumber;
+            return .{ .value = try std.fmt.parseInt(T, slice, 10) };
+        }
+    };
+}
+
+const WireDecode = struct {
+    version: StrictInt(i64),
+    id: StrictString,
+    title: StrictString,
+    folder: StrictString,
+    mode: StrictString,
+    state: StrictString,
+    activity_ms: StrictInt(i64),
+    pid: StrictInt(i32),
+    started_ms: StrictInt(i64),
+    host: StrictString,
+    blocked: LenientString(32) = .{},
+    launch_id: LenientString(max_launch_id_bytes) = .{},
+    doorbell: LenientString(max_doorbell_bytes) = .{},
+};
+
+fn validDoorbellPath(path: []const u8) bool {
+    if (!printable(path, max_doorbell_bytes, false)) return false;
+    if (!std.Io.Dir.path.isAbsolutePosix(path)) return false;
+    if (path.len <= 1 or path[path.len - 1] == '/') return false;
+    var it = std.mem.splitScalar(u8, path[1..], '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
+    }
+    return true;
+}
 
 fn parseError(err: anyerror) DecodeError {
     return if (err == error.OutOfMemory) error.OutOfMemory else error.Invalid;
+}
+
+fn isControl(cp: u21) bool {
+    return cp < 0x20 or (cp >= 0x7f and cp < 0xa0);
+}
+
+fn validSafeToken(text: []const u8, max: usize) bool {
+    if (text.len == 0 or text.len > max or text[0] == '.') return false;
+    for (text) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '.' and c != '_' and c != '-') return false;
+    }
+    return true;
 }
 
 /// Whether `text` is valid UTF-8 of at most `max` bytes with no control
@@ -176,7 +374,7 @@ fn printable(text: []const u8, max: usize, allow_empty: bool) bool {
     if (text.len > max or (text.len == 0 and !allow_empty)) return false;
     var it = (std.unicode.Utf8View.init(text) catch return false).iterator();
     while (it.nextCodepoint()) |cp| {
-        if (cp < 0x20 or (cp >= 0x7f and cp < 0xa0)) return false;
+        if (isControl(cp)) return false;
     }
     return true;
 }
@@ -212,17 +410,27 @@ test "a record reads back as the contact it was written from" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    for ([_]Contact{ sample(), blk: {
-        var untitled = sample();
-        untitled.title = "";
-        untitled.state = .working;
-        untitled.title = "ünïcode 名前 \u{1F600}";
-        break :blk untitled;
-    } }) |contact| {
+    var untitled = sample();
+    untitled.title = "";
+    var unicode_working = sample();
+    unicode_working.state = .working;
+    unicode_working.title = "ünïcode 名前 \u{1F600}";
+    unicode_working.blocked = .hold;
+    unicode_working.launch_id = "launch-1";
+    unicode_working.doorbell = "/tmp/fx-doorbell.sock";
+    for ([_]Contact{ sample(), untitled, unicode_working }) |contact| {
         const bytes = try encoded(a, contact);
-        const back = try decode(a, bytes);
+        const mutable = try a.dupe(u8, bytes);
+        const back = try decode(a, mutable);
+        // Verify `.alloc_always`: clobbering the input buffer does not corrupt `back`.
+        @memset(mutable, ' ');
         try std.testing.expectEqualDeep(contact, back);
     }
+    // Optional null fields are omitted from JSON output.
+    const plain = try encoded(a, sample());
+    try std.testing.expect(std.mem.find(u8, plain, "\"blocked\"") == null);
+    try std.testing.expect(std.mem.find(u8, plain, "\"launch_id\"") == null);
+    try std.testing.expect(std.mem.find(u8, plain, "\"doorbell\"") == null);
 }
 
 test "a record of another version is incompatible, whatever else it holds" {
@@ -232,6 +440,9 @@ test "a record of another version is incompatible, whatever else it holds" {
     try std.testing.expectError(error.Incompatible, decode(arena.allocator(), "{\"version\":0}"));
     try std.testing.expectError(error.Invalid, decode(arena.allocator(), "{\"id\":\"x\"}"));
     try std.testing.expectError(error.Invalid, decode(arena.allocator(), "{\"version\":\"1\"}"));
+    try std.testing.expectError(error.Invalid, decode(arena.allocator(), "{\"version\":\"2\"}"));
+    try std.testing.expectError(error.Invalid, decode(arena.allocator(), "{\"version\":2.0}"));
+    try std.testing.expectError(error.Invalid, decode(arena.allocator(), "{\"version\":2e0}"));
 }
 
 test "a record a later fx extended still reads, and unknown fields are ignored" {
@@ -272,21 +483,59 @@ test "decode refuses every field it cannot check" {
         .{ .field = "started_ms", .value = "1.5" },
         .{ .field = "host", .value = "\"\"" },
         .{ .field = "title", .value = "null" },
+        .{ .field = "version", .value = "\"1\"" },
+        .{ .field = "version", .value = "\"+1\"" },
+        .{ .field = "version", .value = "\"0x1.0p0\"" },
+        .{ .field = "version", .value = "1.0" },
+        .{ .field = "version", .value = "1e0" },
+        .{ .field = "version", .value = "1.00000000000000000000000000000000000000001" },
+        .{ .field = "pid", .value = "\"1\"" },
+        .{ .field = "pid", .value = "\"4_2\"" },
+        .{ .field = "pid", .value = "\"0x1e0\"" },
+        .{ .field = "pid", .value = "1.0" },
+        .{ .field = "activity_ms", .value = "-0" },
+        .{ .field = "activity_ms", .value = "1e18" },
+        .{ .field = "activity_ms", .value = "1e-5000" },
+        .{ .field = "started_ms", .value = "\"0\"" },
+        .{ .field = "id", .value = "[97]" },
+        .{ .field = "id", .value = "[\"97\"]" },
+        .{ .field = "title", .value = "[]" },
+        .{ .field = "folder", .value = "[47]" },
+        .{ .field = "mode", .value = "[97,115,107]" },
+        .{ .field = "state", .value = "[105,100,108,101]" },
+        .{ .field = "host", .value = "[104]" },
     };
+    // Duplicate keys and individual bad fields are both rejected.
     for (cases) |case| {
-        var record: std.Io.Writer.Allocating = .init(a);
+        var dup_record: std.Io.Writer.Allocating = .init(a);
         const s = sample();
-        try record.writer.print(
+        try dup_record.writer.print(
             "{{\"version\":1,\"id\":\"{s}\",\"title\":\"{s}\",\"folder\":\"{s}\",\"mode\":\"{s}\",\"state\":\"idle\",\"activity_ms\":1,\"pid\":2,\"started_ms\":3,\"host\":\"{s}\",\"{s}\":{s}}}",
             .{ s.id, s.title, s.folder, s.mode, s.host, case.field, case.value },
         );
-        // A repeated key: the later value is the one std.json keeps, or it
-        // refuses the record; either way the bad value never reads as valid.
-        const result = decode(a, record.written());
-        if (result) |contact| {
-            std.debug.print("accepted bad {s}={s}: {any}\n", .{ case.field, case.value, contact });
-            return error.TestUnexpectedResult;
-        } else |err| try std.testing.expectEqual(error.Invalid, err);
+        try std.testing.expectError(error.Invalid, decode(a, dup_record.written()));
+
+        var single: std.Io.Writer.Allocating = .init(a);
+        try single.writer.writeAll("{");
+        const fields = [_]struct { k: []const u8, v: []const u8 }{
+            .{ .k = "version", .v = "1" },
+            .{ .k = "id", .v = "\"x7Qm2Kd9Bt4R\"" },
+            .{ .k = "title", .v = "\"backend\"" },
+            .{ .k = "folder", .v = "\"/Users/example/shop/api\"" },
+            .{ .k = "mode", .v = "\"auto\"" },
+            .{ .k = "state", .v = "\"idle\"" },
+            .{ .k = "activity_ms", .v = "1" },
+            .{ .k = "pid", .v = "2" },
+            .{ .k = "started_ms", .v = "3" },
+            .{ .k = "host", .v = "\"studio\"" },
+        };
+        for (fields, 0..) |f, idx| {
+            if (idx > 0) try single.writer.writeByte(',');
+            const val = if (std.mem.eql(u8, f.k, case.field)) case.value else f.v;
+            try single.writer.print("\"{s}\":{s}", .{ f.k, val });
+        }
+        try single.writer.writeByte('}');
+        try std.testing.expectError(error.Invalid, decode(a, single.written()));
     }
     try std.testing.expectError(error.Invalid, decode(a, "{\"version\":1,\"id\":\"\xff\"}"));
     try std.testing.expectError(error.Invalid, decode(a, "not json"));
@@ -315,6 +564,37 @@ test "recordTitle makes any title one a record holds" {
     var contact = sample();
     contact.title = recordTitle(&odd, &buf);
     try std.testing.expect(valid(contact));
+    // A 2-byte C1 control char at the last slot expands to a 1-byte space and fits.
+    var trailing_c1: [max_title_bytes + 1]u8 = undefined;
+    @memset(trailing_c1[0 .. max_title_bytes - 1], 'a');
+    trailing_c1[max_title_bytes - 1] = 0xc2;
+    trailing_c1[max_title_bytes] = 0x9b;
+    const fitted = recordTitle(&trailing_c1, &buf);
+    try std.testing.expectEqual(@as(usize, max_title_bytes), fitted.len);
+    try std.testing.expectEqual(@as(u8, ' '), fitted[max_title_bytes - 1]);
+    // recordHost always copies the result into host_buf (including "unknown" fallback and trimmed input).
+    var host_buf: [max_host_bytes]u8 = @splat(0xaa);
+    const h_empty = recordHost("", &host_buf);
+    try std.testing.expectEqualStrings("unknown", h_empty);
+    try std.testing.expectEqual(@intFromPtr(&host_buf), @intFromPtr(h_empty.ptr));
+    const h_ctrl = recordHost("\x07\x1b", &host_buf);
+    try std.testing.expectEqualStrings("unknown", h_ctrl);
+    try std.testing.expectEqual(@intFromPtr(&host_buf), @intFromPtr(h_ctrl.ptr));
+    const h_pad = recordHost("  studio  ", &host_buf);
+    try std.testing.expectEqualStrings("studio", h_pad);
+    try std.testing.expectEqual(@intFromPtr(&host_buf), @intFromPtr(h_pad.ptr));
+    // Unknown blocked value and nested arrays decode leniently to null without allocating a Value DOM.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const unknown_blocked = try decode(arena.allocator(), "{\"version\":1,\"id\":\"a\",\"title\":\"\",\"folder\":\"/\",\"mode\":\"ask\",\"state\":\"idle\",\"activity_ms\":0,\"pid\":1,\"started_ms\":0,\"host\":\"h\",\"blocked\":\"future_reason\",\"launch_id\":[[1,2]],\"doorbell\":\"/tmp/../x\"}");
+    try std.testing.expect(unknown_blocked.blocked == null);
+    try std.testing.expect(unknown_blocked.launch_id == null);
+    try std.testing.expect(unknown_blocked.doorbell == null);
+    try std.testing.expect(!validDoorbellPath("/"));
+    try std.testing.expect(!validDoorbellPath("/tmp/"));
+    try std.testing.expect(!validDoorbellPath("/tmp//a"));
+    try std.testing.expect(!validDoorbellPath("/tmp/../a"));
+    try std.testing.expect(validDoorbellPath("/tmp/fx.sock"));
 }
 
 test "encode refuses a contact decode would refuse" {
@@ -327,24 +607,156 @@ test "encode refuses a contact decode would refuse" {
     bad.folder = "shop";
     try std.testing.expectError(error.Invalid, encode(bad, &out.writer));
     try std.testing.expectEqual(@as(usize, 0), out.written().len);
+    try std.testing.expect(validFolder("/Users/example/shop"));
+    try std.testing.expect(!validFolder("relative"));
+    try std.testing.expect(!validFolder("/tmp/dir\nline2"));
+    try std.testing.expect(!validFolder("/tmp/dir\x1b[31m"));
+}
+
+test "worst-case valid contact fits in max_record_bytes and exact boundary records decode" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const max_contact: Contact = .{
+        .id = fuzzRepeatedSeed("", 'a', max_id_bytes, ""),
+        .title = fuzzRepeatedSeed("", '"', max_title_bytes, ""),
+        .folder = fuzzRepeatedSeed("/", '\\', max_folder_bytes - 1, ""),
+        .mode = fuzzRepeatedSeed("", 'a', max_mode_bytes, ""),
+        .state = .working,
+        .activity_ms = std.math.maxInt(i64),
+        .pid = std.math.maxInt(i32),
+        .started_ms = std.math.maxInt(i64),
+        .host = fuzzRepeatedSeed("", '"', max_host_bytes, ""),
+        .blocked = .permission,
+        .launch_id = fuzzRepeatedSeed("", 'a', max_launch_id_bytes, ""),
+        .doorbell = fuzzRepeatedSeed("/", '"', max_doorbell_bytes - 1, ""),
+    };
+    try std.testing.expect(valid(max_contact));
+    var fixed_buf: [max_record_bytes]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&fixed_buf);
+    try encode(max_contact, &writer);
+    try std.testing.expectEqual(@as(usize, 11_396), writer.buffered().len);
+    try std.testing.expectEqualDeep(max_contact, try decode(a, writer.buffered()));
+
+    const exact = fuzzRepeatedSeed(fuzz_valid_prefix, ' ', max_record_bytes - fuzz_valid_prefix.len - 1, "}");
+    try std.testing.expectEqual(@as(usize, max_record_bytes), exact.len);
+    _ = try decode(a, exact);
+    const over = fuzzRepeatedSeed(fuzz_valid_prefix, ' ', max_record_bytes - fuzz_valid_prefix.len, "}");
+    try std.testing.expectEqual(@as(usize, max_record_bytes + 1), over.len);
+    try std.testing.expectError(error.Invalid, decode(a, over));
 }
 
 /// One past the longest record, so a fuzzed input can be too long.
 const contact_decode_buffer_bytes = max_record_bytes + 1;
+const fuzz_valid_prefix = "{\"version\":1,\"id\":\"a\",\"title\":\"\",\"folder\":\"/\",\"mode\":\"ask\",\"state\":\"idle\",\"activity_ms\":0,\"pid\":1,\"started_ms\":0,\"host\":\"h\"";
+
+fn fuzzRepeatedSeed(comptime prefix: []const u8, comptime byte: u8, comptime count: usize, comptime suffix: []const u8) []const u8 {
+    return comptime blk: {
+        const mid: [count]u8 = @splat(byte);
+        const out = prefix[0..prefix.len].* ++ mid ++ suffix[0..suffix.len].*;
+        break :blk &out;
+    };
+}
+
+fn aliasesSlice(field: []const u8, backing: []const u8) bool {
+    if (field.len == 0 or backing.len == 0) return false;
+    const f_start = @intFromPtr(field.ptr);
+    const b_start = @intFromPtr(backing.ptr);
+    return f_start < b_start + backing.len and b_start < f_start + field.len;
+}
+
+fn expectSanitized(out: []const u8, buf: []const u8, allow_empty: bool) !void {
+    try std.testing.expectEqual(@intFromPtr(buf.ptr), @intFromPtr(out.ptr));
+    try std.testing.expect(out.len <= buf.len);
+    if (!allow_empty) try std.testing.expect(out.len > 0);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(out));
+    try std.testing.expect(printable(out, buf.len, allow_empty));
+}
 
 fn fuzzDecode(_: void, smith: *std.testing.Smith) anyerror!void {
+    const fuzz_seed = @import("fuzz_seed");
     var buffer: [contact_decode_buffer_bytes]u8 = undefined;
     const bytes = buffer[0..@intCast(smith.slice(&buffer))];
+
+    // Exercise sanitizers and validators on every fuzzed slice.
+    var host_buf: [max_host_bytes]u8 = undefined;
+    const host = recordHost(bytes, &host_buf);
+    try expectSanitized(host, &host_buf, false);
+    try std.testing.expect(host[0] != ' ' and host[host.len - 1] != ' ');
+    var host_buf2: [max_host_bytes]u8 = undefined;
+    try fuzz_seed.expectEqualEscaped(host, recordHost(host, &host_buf2));
+
+    var title_buf: [max_title_bytes]u8 = undefined;
+    const title = recordTitle(bytes, &title_buf);
+    try expectSanitized(title, &title_buf, true);
+    var title_buf2: [max_title_bytes]u8 = undefined;
+    try fuzz_seed.expectEqualEscaped(title, recordTitle(title, &title_buf2));
+
+    var probe = sample();
+    probe.host = host;
+    probe.title = title;
+    try std.testing.expect(valid(probe));
+
+    try std.testing.expectEqual(validId(bytes), validSafeToken(bytes, max_id_bytes));
+    if (validDoorbellPath(bytes)) {
+        try std.testing.expect(bytes.len >= 2 and bytes.len <= max_doorbell_bytes);
+        try std.testing.expect(bytes[0] == '/' and bytes[bytes.len - 1] != '/');
+        try std.testing.expect(std.mem.find(u8, bytes, "//") == null);
+        try std.testing.expect(std.mem.find(u8, bytes, "/./") == null);
+        try std.testing.expect(std.mem.find(u8, bytes, "/../") == null);
+        try std.testing.expect(!std.mem.endsWith(u8, bytes, "/."));
+        try std.testing.expect(!std.mem.endsWith(u8, bytes, "/.."));
+        try std.testing.expect(printable(bytes, max_doorbell_bytes, false));
+    }
+    if (validSafeToken(bytes, max_launch_id_bytes)) {
+        try std.testing.expect(bytes.len >= 1 and bytes.len <= max_launch_id_bytes and bytes[0] != '.');
+    }
+    if (validMode(bytes)) {
+        try std.testing.expect(bytes.len >= 1 and bytes.len <= max_mode_bytes);
+    }
+
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const contact = decode(arena.allocator(), bytes) catch return;
-    // What decodes is a contact fx would write, and it writes back the same.
+    const input_utf8 = std.unicode.utf8ValidateSlice(bytes);
+    const contact = decode(arena.allocator(), bytes) catch |err| {
+        if (bytes.len > max_record_bytes or !input_utf8) {
+            try std.testing.expectEqual(error.Invalid, err);
+        }
+        return;
+    };
+    // What decodes is within limits, owned by `arena`, fits `max_record_bytes`
+    // when encoded (matching `Offer.write`), omits null/derived fields, and is canonical.
+    try std.testing.expect(bytes.len <= max_record_bytes and input_utf8);
     try std.testing.expect(valid(contact));
-    const again = try encoded(arena.allocator(), contact);
-    try std.testing.expectEqualDeep(contact, try decode(arena.allocator(), again));
+    for ([_][]const u8{
+        contact.id,
+        contact.title,
+        contact.folder,
+        contact.mode,
+        contact.host,
+        contact.launch_id orelse "",
+        contact.doorbell orelse "",
+    }) |field| try std.testing.expect(!aliasesSlice(field, bytes));
+    var out_buf: [max_record_bytes]u8 = undefined;
+    var out_writer: std.Io.Writer = .fixed(&out_buf);
+    try encode(contact, &out_writer);
+    const again = out_writer.buffered();
+    if (contact.blocked == null) try std.testing.expect(std.mem.find(u8, again, ",\"blocked\":") == null);
+    if (contact.launch_id == null) try std.testing.expect(std.mem.find(u8, again, ",\"launch_id\":") == null);
+    if (contact.doorbell == null) try std.testing.expect(std.mem.find(u8, again, ",\"doorbell\":") == null);
+    try std.testing.expect(std.mem.find(u8, again, ",\"handle\":") == null);
+    @memset(bytes, '!');
+    const back = try decode(arena.allocator(), again);
+    try std.testing.expectEqualDeep(contact, back);
+    var canonical_buf: [max_record_bytes]u8 = undefined;
+    var canonical_writer: std.Io.Writer = .fixed(&canonical_buf);
+    try encode(back, &canonical_writer);
+    try fuzz_seed.expectEqualEscaped(again, canonical_writer.buffered());
 }
 
 test "an Intercom contact record decodes or is refused on fuzzed bytes, and what decodes writes back the same" {
+    @setEvalBranchQuota(100_000);
+    const p = fuzz_valid_prefix;
     try std.testing.fuzz({}, fuzzDecode, .{
         .corpus = &(@import("fuzz_seed").slices(.{
             "{\"version\":1,\"id\":\"x7Qm2Kd9Bt4R\",\"title\":\"backend\",\"folder\":\"/Users/example/shop\",\"mode\":\"auto\",\"state\":\"idle\",\"activity_ms\":1,\"pid\":2,\"started_ms\":3,\"host\":\"studio\"}",
@@ -354,6 +766,71 @@ test "an Intercom contact record decodes or is refused on fuzzed bytes, and what
             "{\"version\":1,\"id\":\"../a\"}",
             "\xff\x00{",
             "[]",
+            // v2 optional fields: valid enum variants, launch_id, doorbell, and derived-only handle.
+            p ++ ",\"blocked\":\"permission\",\"launch_id\":\"launch-1_a.2\",\"doorbell\":\"/tmp/fx.sock\"}",
+            p ++ ",\"blocked\":\"question\",\"doorbell\":\"/tmp/.sock\"}",
+            p ++ ",\"blocked\":\"h\\u006fld\",\"launch_id\":\"l\\u0031\",\"doorbell\":\"/tmp/\\u0061\"}",
+            p ++ ",\"handle\":\"round-yak\",\"blocked\":\"future_reason\"}",
+            p ++ ",\"handle\":{\"nested\":[1,2]},\"doorbell\":\"/tmp/\\\"q\\\\s\"}",
+            // LenientString wrong JSON types, escapes, and length boundaries.
+            p ++ ",\"blocked\":null,\"launch_id\":true,\"doorbell\":false}",
+            p ++ ",\"blocked\":0,\"launch_id\":1.5,\"doorbell\":[]}",
+            p ++ ",\"blocked\":{},\"launch_id\":[[1,2]],\"doorbell\":{\"a\":1,\"a\":2}}",
+            p ++ ",\"blocked\":\"\",\"launch_id\":\"\",\"doorbell\":\"\"}",
+            p ++ ",\"blocked\":\"\\uD800\"}",
+            fuzzRepeatedSeed(p ++ ",\"blocked\":", '[', 256, fuzzRepeatedSeed("", ']', 256, "}")),
+            fuzzRepeatedSeed(p ++ ",\"blocked\":\"", 'a', 33, "\"}"),
+            fuzzRepeatedSeed(p ++ ",\"launch_id\":\"", 'a', max_launch_id_bytes, "\"}"),
+            fuzzRepeatedSeed(p ++ ",\"launch_id\":\"", 'a', max_launch_id_bytes + 1, "\"}"),
+            fuzzRepeatedSeed(p ++ ",\"doorbell\":\"/", 'a', max_doorbell_bytes - 1, "\"}"),
+            fuzzRepeatedSeed(p ++ ",\"doorbell\":\"/", 'a', max_doorbell_bytes, "\"}"),
+            // Path traversal, empty segments, NUL, DEL, and C1 controls in doorbell/launch_id/title.
+            p ++ ",\"launch_id\":\".\",\"doorbell\":\"/\"}",
+            p ++ ",\"launch_id\":\"..\",\"doorbell\":\"/tmp/\"}",
+            p ++ ",\"launch_id\":\".hidden\",\"doorbell\":\"//tmp/a\"}",
+            p ++ ",\"launch_id\":\"a/b\",\"doorbell\":\"/tmp//a\"}",
+            p ++ ",\"doorbell\":\"/tmp/./a\"}",
+            p ++ ",\"doorbell\":\"/tmp/../a\"}",
+            p ++ ",\"doorbell\":\"/tmp/\\u002e\\u002e/a\"}",
+            p ++ ",\"doorbell\":\"/tmp/\\u002f\\u002fa\"}",
+            p ++ ",\"doorbell\":\"/tmp/a\\u0000\"}",
+            p ++ ",\"doorbell\":\"/tmp/a\\u007f\"}",
+            p ++ ",\"doorbell\":\"/tmp/a\\u0085\"}",
+            p ++ ",\"doorbell\":\"/tmp/a\\u009b\"}",
+            p ++ ",\"blocked\":\"hold\\u0000\",\"launch_id\":\"a\\u0085b\"}",
+            "{\"version\":1,\"id\":\"a\",\"title\":\"\\u0085\",\"folder\":\"/\",\"mode\":\"ask\",\"state\":\"idle\",\"activity_ms\":0,\"pid\":1,\"started_ms\":0,\"host\":\"h\"}",
+            "{\"version\":1,\"id\":\"a\",\"title\":\"\\u009b\",\"folder\":\"/\",\"mode\":\"ask\",\"state\":\"idle\",\"activity_ms\":0,\"pid\":1,\"started_ms\":0,\"host\":\"h\"}",
+            "{\"version\":1,\"id\":\"a\",\"title\":\"\xc2\x85\xc2\x9b\x7f\",\"folder\":\"/\",\"mode\":\"ask\",\"state\":\"idle\",\"activity_ms\":0,\"pid\":1,\"started_ms\":0,\"host\":\"h\"}",
+            "{\"version\":1,\"id\":\"a\",\"title\":\"\\uD83D\\uDE00\\u00a0\",\"folder\":\"/\",\"mode\":\"ask\",\"state\":\"idle\",\"activity_ms\":0,\"pid\":1,\"started_ms\":0,\"host\":\"h\"}",
+            // Duplicate keys (known, escaped, optional, unknown, nested).
+            p ++ ",\"version\":1}",
+            p ++ ",\"version\":2}",
+            p ++ ",\"\\u0069d\":\"b\"}",
+            p ++ ",\"blocked\":1,\"blocked\":\"hold\"}",
+            p ++ ",\"blocked\":\"hold\",\"\\u0062locked\":\"hold\"}",
+            p ++ ",\"extra\":1,\"extra\":2}",
+            p ++ ",\"extra\":{\"k\":1,\"k\":2}}",
+            // Exact max_record_bytes boundary and +1 overflow.
+            fuzzRepeatedSeed(p, ' ', max_record_bytes - p.len - 1, "}"),
+            fuzzRepeatedSeed(p, ' ', max_record_bytes - p.len, "}"),
+            // Type confusion, integer limits, version edge cases, and raw sanitizer/UTF-8 inputs.
+            "{\"version\":\"1\",\"id\":\"a\",\"title\":\"\",\"folder\":\"/\",\"mode\":\"ask\",\"state\":\"idle\",\"activity_ms\":0,\"pid\":1,\"started_ms\":0,\"host\":\"h\"}",
+            "{\"version\":1,\"id\":[97],\"title\":[],\"folder\":[47],\"mode\":[97,115,107],\"state\":[105,100,108,101],\"activity_ms\":1e18,\"pid\":2147483647,\"started_ms\":9223372036854775807,\"host\":[104]}",
+            "{\"version\":\"2\"}",
+            "{\"version\":-1}",
+            "{\"version\":null}",
+            "{\"version\":99999999999999999999}",
+            p ++ "} trailing",
+            "\xef\xbb\xbf" ++ p ++ "}",
+            "",
+            "\xc0\x80",
+            "\xed\xa0\x80",
+            "\xf4\x90\x80\x80",
+            "/tmp/../a",
+            "/tmp//a",
+            fuzzRepeatedSeed("", ' ', max_host_bytes, "studio"),
+            fuzzRepeatedSeed("", 'a', max_host_bytes - 1, "\xc2\x9b"),
+            fuzzRepeatedSeed("", 'a', max_title_bytes - 1, "\xc2\x9b"),
         }) ++ @import("fuzz_corpus").intercom_contact.*),
     });
 }

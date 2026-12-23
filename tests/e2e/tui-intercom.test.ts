@@ -7,14 +7,13 @@
 // each with the switch off as well as on.
 //
 // Discovery: an fx with `experimental.walkie_talkie` on offers the chat it has
-// open in `~/.fx/intercom/<id>.json`, beside a lock it holds, from its first
-// frame on, so another fx of the profile finds the chat before it holds a turn.
-// These tests read that folder as a reader's scan does; the scan's own rules
-// (stale records, locks, records a scan cannot read) are pinned by the tests
-// in src/core/intercom/contacts.zig and walked by
-// tests/tla/drivers/intercom/discovery.ts.
+// open in `~/.fx/intercom/v2/<scope>/<id>.<nonce16>.json`, beside a lock it
+// holds, from its first frame on, so another fx of the profile finds the chat
+// before it holds a turn. These tests read that folder as a reader's scan does;
+// the scan's own rules (stale records, locks, records a scan cannot read) are
+// pinned by the tests in src/core/intercom/contacts.zig.
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { runFx } from "../evals/eval-helpers";
@@ -92,8 +91,8 @@ for (const [label, setup] of [
       const resumed = await profile.launch({ args: ["--resume", id!] });
       await resumed.session.waitForText("HELLO_INTERCOM_OFF", TIMEOUT);
       expect(resumed.current()).toBe(id);
-      // It offered no chat: fx made no contacts folder.
-      expect(existsSync(contactsDir(profile))).toBe(false);
+      // It offered no chat: fx made no intercom folder at all.
+      expect(existsSync(join(profile.home, ".fx", "intercom"))).toBe(false);
       passed = true;
     } finally {
       await profile.close(!passed);
@@ -114,18 +113,48 @@ type Contact = {
   host: string;
 };
 
-function contactsDir(profile: Profile): string {
-  return join(profile.home, ".fx", "intercom");
+const SCOPE_DIR = /^[0-9a-f]{32}(?:-[0-9]+)?$/;
+
+function contactsDir(profile: Profile): string | null {
+  const v2 = join(profile.home, ".fx", "intercom", "v2");
+  if (!existsSync(v2)) return null;
+  const scopes = readdirSync(v2, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && SCOPE_DIR.test(entry.name))
+    .map((entry) => entry.name)
+    .sort();
+  if (scopes.length > 1) {
+    throw new Error(`expected at most one discovery scope dir, found: ${scopes.join(", ")}`);
+  }
+  return scopes.length > 0 ? join(v2, scopes[0]!) : null;
+}
+
+function contactFiles(profile: Profile): string[] {
+  const dir = contactsDir(profile);
+  if (!dir || !existsSync(dir)) return [];
+  return readdirSync(dir).filter((name) => name !== ".tmp");
+}
+
+function hasLockFor(profile: Profile, id: string): boolean {
+  return contactFiles(profile).some((name) => {
+    if (!name.endsWith(".lock")) return false;
+    const stem = name.slice(0, -".lock".length);
+    const dot = stem.lastIndexOf(".");
+    return dot > 0 && stem.slice(0, dot) === id && /^[0-9a-f]{16}$/.test(stem.slice(dot + 1));
+  });
 }
 
 /// Each record in the profile's contacts folder, by chat id.
 function contacts(profile: Profile): Record<string, Contact> {
   const dir = contactsDir(profile);
-  if (!existsSync(dir)) return {};
+  if (!dir || !existsSync(dir)) return {};
   const found: Record<string, Contact> = {};
   for (const name of readdirSync(dir)) {
     if (!name.endsWith(".json")) continue;
-    found[name.slice(0, -".json".length)] = JSON.parse(readFileSync(join(dir, name), "utf8"));
+    const stem = name.slice(0, -".json".length);
+    const dot = stem.lastIndexOf(".");
+    if (dot <= 0 || !/^[0-9a-f]{16}$/.test(stem.slice(dot + 1))) continue;
+    const id = stem.slice(0, dot);
+    found[id] = JSON.parse(readFileSync(join(dir, name), "utf8"));
   }
   return found;
 }
@@ -171,7 +200,7 @@ test.skipIf(!tmuxAvailable())("with experimental.walkie_talkie on, a chat is off
       host: hostname(),
     });
     expect(Object.keys(contacts(profile))).toEqual([id!]);
-    expect(existsSync(join(contactsDir(profile), `${id}.lock`))).toBe(true);
+    expect(hasLockFor(profile, id!)).toBe(true);
     expect(profile.disk()).toEqual({});
     expect(profile.gateway.requests.length).toBe(0);
     // `fx sessions --live` still lists only saved chats, as before.
@@ -198,19 +227,19 @@ test.skipIf(!tmuxAvailable())("with experimental.walkie_talkie on, a chat is off
     // /new lets the chat go and offers the new one.
     const next = await shell.newSession("/new");
     await waitForContacts(profile, (found) => found[next] !== undefined && found[id!] === undefined, "the switch");
-    expect(existsSync(join(contactsDir(profile), `${id}.lock`))).toBe(false);
+    expect(hasLockFor(profile, id!)).toBe(false);
 
     // A restart into the saved chat offers it again under the same id.
     await shell.quit();
     expect(contacts(profile)).toEqual({});
-    expect(readdirSync(contactsDir(profile))).toEqual([]);
+    expect(contactFiles(profile)).toEqual([]);
     const resumed = await launchIn(profile, "api", ["--resume", id!]);
     await waitForContacts(profile, (found) => found[id!] !== undefined, `chat ${id} again`);
     const again = contacts(profile)[id!]!;
     expect(again).toMatchObject({ id, title: "backend", pid: resumed.pid });
     expect(again.started_ms).toBeGreaterThanOrEqual(fresh.started_ms);
     await resumed.quit();
-    expect(readdirSync(contactsDir(profile))).toEqual([]);
+    expect(contactFiles(profile)).toEqual([]);
     expect(shell.stderrText()).toBe("");
     expect(resumed.stderrText()).toBe("");
     passed = true;

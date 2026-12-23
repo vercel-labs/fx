@@ -882,7 +882,7 @@ const App = struct {
     /// Intercom discovery: whether `experimental.walkie_talkie` was on at
     /// startup, and the records of the chats this process offers. Owned by
     /// `app_intercom_runtime.zig`.
-    intercom: if (experiment_build.native) app_intercom_runtime.State else void = if (experiment_build.native) .{} else {},
+    intercom: if (experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) app_intercom_runtime.State else void = if (experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) .{} else {},
     /// Inline `/monitor` catalog menu state, owned by `app_monitor_runtime.zig`.
     monitor_menu: if (monitor_mod.supported) monitor_mod.menu.State else void = if (monitor_mod.supported) .{} else {},
     pacer: assistant_pacer.AssistantPacer = .{},
@@ -1581,7 +1581,7 @@ const App = struct {
         self.mcp.cancelReload();
         // Before any session closes, so no Intercom record outlives its chat's writer lock
         // (`tests/tla/intercom/IntercomDiscovery.tla` Quit).
-        if (comptime experiment_build.native and host_profile.durable_sessions and !host_target.is_wasm) IntercomAppRuntime.withdrawAll(self);
+        if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) IntercomAppRuntime.withdrawAll(self);
         // Failed startups (no TTY, too small) never earn a shutdown report.
         const was_interactive = self.holdsTerminal();
         // The exit's last words are a fact of its start, so all they depend
@@ -1771,13 +1771,13 @@ const App = struct {
 
     fn removeFilesForClose() void {
         if (comptime experiment_build.included) tool_image_display.removeFolderForClose();
-        if (comptime experiment_build.native and host_profile.durable_sessions and !host_target.is_wasm) {
+        if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) {
             app_intercom_runtime.removeFilesForClose();
         }
     }
 
     pub fn withdrawIntercomSession(self: *App, session_id: []const u8) void {
-        if (comptime experiment_build.native and host_profile.durable_sessions and !host_target.is_wasm) {
+        if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) {
             IntercomAppRuntime.withdrawSession(self, session_id);
         }
     }
@@ -1795,7 +1795,7 @@ const App = struct {
         self.trace_job.cancel();
         // First too, so an MCP reload changes no host from here on; the MCP stop awaits it.
         self.mcp.cancelReload();
-        if (comptime experiment_build.native and host_profile.durable_sessions and !host_target.is_wasm) {
+        if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) {
             IntercomAppRuntime.withdrawAll(self);
         }
         // Only real interactive sessions earn a shutdown report; failed
@@ -1974,7 +1974,7 @@ const App = struct {
         InputAppRuntime.endLatePasteForExit(self);
         self.trace_job.cancel();
         self.mcp.cancelReload();
-        if (comptime experiment_build.native and host_profile.durable_sessions) IntercomAppRuntime.withdrawAll(self);
+        if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) IntercomAppRuntime.withdrawAll(self);
         app_lifecycle.closeOnHangup(AgentsAppRuntime.anyTurnProcessing(self));
     }
 
@@ -2200,7 +2200,7 @@ const App = struct {
         self.releaseTerminalTraced(&shutdown_trace, .clear_all);
         app_lifecycle.noteTerminalGivenBack();
         app_lifecycle.emitCloseSignalResumeLine(resume_line);
-        if (comptime experiment_build.native and host_profile.durable_sessions) IntercomAppRuntime.withdrawAll(self);
+        if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) IntercomAppRuntime.withdrawAll(self);
         closer.finishLoopSignalPresentation();
         closer.holdForCloseSignal();
     }
@@ -4881,7 +4881,7 @@ const App = struct {
             app_permission_runtime.monotonicMillis(),
         );
         InstancesAppRuntime.syncRecord(self);
-        if (comptime experiment_build.native and host_profile.durable_sessions and !host_target.is_wasm) IntercomAppRuntime.sync(self);
+        if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) IntercomAppRuntime.sync(self);
         if (comptime !host_target.is_wasm) {
             ControlAppRuntime.tick(self);
         }
