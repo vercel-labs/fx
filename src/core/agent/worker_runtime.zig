@@ -15998,7 +15998,7 @@ test "pushEvent stamps picker events with peer turn origin under worker_mutex" {
 
     runtime.worker_mutex.lockUncancelable(io_mod.getIo());
     runtime.worker_processing = true;
-    runtime.beginActiveTurnLocked(7, .peer);
+    runtime.beginActiveTurnLocked(7, .peer, true);
     runtime.worker_mutex.unlock(io_mod.getIo());
     try runtime.pushEvent(alloc, .{ .open_model_picker = .{} });
     try runtime.pushEvent(alloc, .{ .open_google_api_key_picker = .{} });
