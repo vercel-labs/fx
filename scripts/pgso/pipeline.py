@@ -11,7 +11,7 @@ import stat
 import sys
 import tempfile
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import Any, TypeVar
 
 T = TypeVar("T")
@@ -81,7 +81,7 @@ from scripts.zig_imports import display
 # such as a loop that only exits by returning an error. It warns and goes on, so
 # profile use allows exactly this warning; any other stderr still stops the build.
 _RETURN_PATH_WARNING = re.compile(
-    r"warning: \S+: Profile in (\S+) partially ignored, possibly due to the lack of a return path\."
+    r"warning: .+?: Profile in (.+?) partially ignored, possibly due to the lack of a return path\."
 )
 # A few such functions cost little; many would mean the profile no longer fits
 # the code, so past this the build stops instead of quietly getting worse.
@@ -130,12 +130,27 @@ GENERATION_FLAGS = (
     f"-passes={PROFILE_PREPARATION_PASSES},default<O2>",
 )
 
+# Keep up to 1000 temporal profile traces when merging (LLVM's default is 100)
+# so larger training corpora do not discard most startup-order traces.
+TEMPORAL_PROFILE_TRACE_RESERVOIR_SIZE = 1000
+TEMPORAL_PROFILE_TRACE_RESERVOIR_FLAG = (
+    f"--temporal-profile-trace-reservoir-size={TEMPORAL_PROFILE_TRACE_RESERVOIR_SIZE}"
+)
+
+# LLVM's default `-profile-summary-cutoff-hot` (990000) is inverted relative to
+# `PROFILE_SUMMARY_CUTOFF_COLD` (600000), so counters between the two thresholds
+# evaluate as both hot and cold. Matching them keeps
+# `HotCountThreshold >= ColdCountThreshold` (LLVM decrements the cold threshold
+# by 1 on a tie).
+PROFILE_SUMMARY_CUTOFF_HOT = PROFILE_SUMMARY_CUTOFF_COLD
+
 # Apply the profile to the whole program before outlining, so the outliner
 # sees the accepted whole-program optimization and profile metadata.
 USE_FLAGS = (
     "--disable-vp",
     "-pgo-kind=pgo-instr-use-pipeline",
     "-pgo-cold-func-opt=minsize",
+    f"-profile-summary-cutoff-hot={PROFILE_SUMMARY_CUTOFF_HOT}",
     f"-profile-summary-cutoff-cold={PROFILE_SUMMARY_CUTOFF_COLD}",
     f"-passes={PROFILE_PREPARATION_PASSES},default<O2>,mergefunc",
 )
@@ -144,6 +159,7 @@ USE_POST_PREP_FLAGS = (
     "--disable-vp",
     "-pgo-kind=pgo-instr-use-pipeline",
     "-pgo-cold-func-opt=minsize",
+    f"-profile-summary-cutoff-hot={PROFILE_SUMMARY_CUTOFF_HOT}",
     f"-profile-summary-cutoff-cold={PROFILE_SUMMARY_CUTOFF_COLD}",
     "-passes=default<O2>,mergefunc",
 )
@@ -186,6 +202,7 @@ COLD_PRE_MINSIZE_WARNING_PROBE_FLAGS = (
     "--inlinecold-threshold=75",
     "--inline-cold-callsite-threshold=75",
     "-pgo-cold-func-opt=minsize",
+    f"-profile-summary-cutoff-hot={PROFILE_SUMMARY_CUTOFF_HOT}",
     f"-profile-summary-cutoff-cold={PROFILE_SUMMARY_CUTOFF_COLD}",
     f"-passes={COLD_PRE_MINSIZE_WARNING_PROBE_PASSES}",
     "-disable-output",
@@ -210,8 +227,10 @@ IR_OUTLINER_FLAGS = (
 IR_OUTLINER_ROUNDS = 8
 
 # The platform adds the symbols that stay external (`public_api_flags`).
+# `opt` already verifies input and output unless `-disable-verify` is passed,
+# so omit a trailing `verify` pass that would run `VerifierPass` twice.
 OUTLINE_CLEANUP_FLAGS = (
-    "-passes=internalize,globalopt,ipsccp,deadargelim,constmerge,globaldce,mergefunc,verify",
+    "-passes=internalize,globalopt,ipsccp,deadargelim,constmerge,globaldce,mergefunc",
 )
 
 # Zig writes raw bitcode. LLVM's own writer, which the IR size passes use,
@@ -219,9 +238,10 @@ OUTLINE_CLEANUP_FLAGS = (
 BITCODE_MAGICS = (b"BC\xc0\xde", b"\xde\xc0\x17\x0b")
 
 # Drop the constants that `ir_size.py sparse-constants` left without uses and
-# the ones `ir_size.py overlay-constants` replaced with aliases.
+# the ones `ir_size.py overlay-constants` replaced with aliases. `opt` already
+# verifies input and output unless `-disable-verify` is passed.
 SPARSE_CLEANUP_FLAGS = (
-    "-passes=globaldce,verify",
+    "-passes=globaldce",
 )
 
 BENCHMARK_USE_FLAGS = (
@@ -232,9 +252,25 @@ BENCHMARK_USE_FLAGS = (
     f"-passes={PROFILE_PREPARATION_PASSES},default<O2>,mergefunc",
 )
 
+_AARCH64_TARGETS = frozenset({"aarch64-linux", "aarch64-macos"})
+
 FX_CODEGEN_FLAGS = (
     "-machine-outliner-reruns=1",
     "-homogeneous-prolog-epilog",
+)
+
+FX_AARCH64_CODEGEN_FLAGS = (
+    "-aarch64-min-jump-table-entries=6",
+)
+
+# Production `fx` and measured benchmark builds mark hot and startup functions
+# `nooutline` before code generation, so `always` outlines only cold functions
+# (including unprofiled IR-outlined helpers) while leaving hot code intact.
+FX_X86_64_CODEGEN_FLAGS = (
+    "-min-jump-table-entries=16",
+    "-enable-machine-outliner=always",
+    "-tail-merge-size=2",
+    "-tail-merge-threshold=400",
 )
 
 
@@ -590,6 +626,47 @@ def merge_similar_cold_argv(
     )
 
 
+IR_SRET_ERROR_SCRIPT = pathlib.Path(__file__).resolve().with_name("ir_sret_error.py")
+IR_LIFETIME_SCRIPT = pathlib.Path(__file__).resolve().with_name("ir_lifetime.py")
+INSERT_LIFETIME_MIN_BYTES = 32
+
+
+def sret_error_tag_argv(
+    toolchain: Toolchain,
+    source: pathlib.Path,
+    output: pathlib.Path,
+) -> tuple[str, ...]:
+    script = getattr(toolchain, "ir_sret_error", IR_SRET_ERROR_SCRIPT)
+    return (
+        sys.executable,
+        str(script),
+        "--libllvm",
+        str(toolchain.libllvm),
+        str(source),
+        str(output),
+    )
+
+
+def insert_lifetime_argv(
+    toolchain: Toolchain,
+    source: pathlib.Path,
+    output: pathlib.Path,
+    *,
+    min_bytes: int = INSERT_LIFETIME_MIN_BYTES,
+) -> tuple[str, ...]:
+    script = getattr(toolchain, "ir_lifetime", IR_LIFETIME_SCRIPT)
+    return (
+        sys.executable,
+        str(script),
+        "--libllvm",
+        str(toolchain.libllvm),
+        "--min-bytes",
+        str(min_bytes),
+        str(source),
+        str(output),
+    )
+
+
 def cold_pre_minsize_argv(
     toolchain: Toolchain,
     command: str,
@@ -758,13 +835,28 @@ def candidate_object_argv(
     # gates measure the code generation fx ships. A benchmark trained on its
     # own workload keeps the default code generation.
     production = production_flags or paths.selector == "fx"
-    codegen_flags = FX_CODEGEN_FLAGS if production else ()
+    platform_flags = toolchain.platform.candidate_object_flags(paths)
+    if production:
+        if toolchain.target in _AARCH64_TARGETS:
+            target_flags = FX_AARCH64_CODEGEN_FLAGS
+        elif toolchain.target == "x86_64-linux":
+            target_flags = FX_X86_64_CODEGEN_FLAGS
+            # Drop the platform's `conservative-pgo` default so llc does not see
+            # two conflicting `-enable-machine-outliner=` options (last wins).
+            platform_flags = tuple(
+                flag for flag in platform_flags if not flag.startswith("-enable-machine-outliner=")
+            )
+        else:
+            target_flags = ()
+        codegen_flags = (*FX_CODEGEN_FLAGS, *target_flags)
+    else:
+        codegen_flags = ()
     return (
         str(toolchain.llc),
         "-filetype=obj",
         "-O=2",
         *codegen_flags,
-        *toolchain.platform.candidate_object_flags(paths),
+        *platform_flags,
         str(paths.profile_use_bitcode),
         "-o",
         str(paths.profile_use_object),
@@ -1041,29 +1133,16 @@ def rewrite_sparse_constants(
     remove_file(zero_filled, "intermediate bitcode")
     cleanup_input = compacted
     if paths.selector in ("fx", "unit_tests"):
-        tail_merged = paths.profile_use_bitcode.with_name(
-            paths.profile_use_bitcode.name + ".tail-merged"
-        )
-        run_checked(
-            ir_size_argv(toolchain, "tail-merge-strings", compacted, tail_merged),
-            cwd=paths.root,
-            env=os.environ.copy(),
-            timeout_s=300,
-            log_path=paths.logs / "tail-merge-strings.json",
-            require_empty_stderr=True,
-        )
-        _require_nonempty_file(tail_merged, "tail-merged-strings bitcode")
-        remove_file(compacted, "intermediate bitcode")
         memops = paths.profile_use_bitcode.with_name(
             paths.profile_use_bitcode.name + ".memops"
         )
         cold_memops_options: tuple[str, ...] = (
             ("--fixed-helpers",)
-            if toolchain.target == "x86_64-linux" and paths.selector in ("fx", "unit_tests")
+            if toolchain.target == "x86_64-linux"
             else ()
         )
         run_checked(
-            ir_size_argv(toolchain, "cold-memops", tail_merged, memops, options=cold_memops_options),
+            ir_size_argv(toolchain, "cold-memops", compacted, memops, options=cold_memops_options),
             cwd=paths.root,
             env=os.environ.copy(),
             timeout_s=300,
@@ -1071,9 +1150,8 @@ def rewrite_sparse_constants(
             require_empty_stderr=True,
         )
         _require_nonempty_file(memops, "cold-memops bitcode")
-        remove_file(tail_merged, "intermediate bitcode")
+        remove_file(compacted, "intermediate bitcode")
         cleanup_input = memops
-    if paths.selector in ("fx", "unit_tests"):
         merged_similar = paths.profile_use_bitcode.with_name(
             paths.profile_use_bitcode.name + ".merged-similar"
         )
@@ -1133,11 +1211,11 @@ def rewrite_sparse_constants(
                     f"cold-rodata exclude list is empty: {display(str(cold_rodata_exclude_functions))}"
                 )
             cold_exclude_path = cold_rodata_exclude_functions
-        cold_rodata_options = (
-            ("--exclude-functions", str(cold_exclude_path))
-            if cold_exclude_path is not None
-            else ()
-        )
+        cold_rodata_options: tuple[str, ...] = ("--codec", "auto")
+        if cold_exclude_path is not None:
+            cold_rodata_options = (*cold_rodata_options, "--exclude-functions", str(cold_exclude_path))
+        if toolchain.target == "x86_64-linux":
+            cold_rodata_options = (*cold_rodata_options, "--guard-cc", "preserve_allcc")
         cold_rodata_result = run_checked(
             ir_size_argv(
                 toolchain,
@@ -1161,6 +1239,22 @@ def rewrite_sparse_constants(
         )
         remove_file(cleanup_input, "intermediate bitcode")
         cleanup_input = compressed_rodata
+        # Run after `compress-cold-rodata` so cold-only strings compress before
+        # suffix-sharing merges them with hot strings (saves rodata and guard calls).
+        tail_merged = paths.profile_use_bitcode.with_name(
+            paths.profile_use_bitcode.name + ".tail-merged"
+        )
+        run_checked(
+            ir_size_argv(toolchain, "tail-merge-strings", cleanup_input, tail_merged),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=300,
+            log_path=paths.logs / "tail-merge-strings.json",
+            require_empty_stderr=True,
+        )
+        _require_nonempty_file(tail_merged, "tail-merged-strings bitcode")
+        remove_file(cleanup_input, "intermediate bitcode")
+        cleanup_input = tail_merged
         ptr_overlaid = paths.profile_use_bitcode.with_name(
             paths.profile_use_bitcode.name + ".ptr-overlaid"
         )
@@ -1203,6 +1297,59 @@ def rewrite_sparse_constants(
         _require_nonempty_file(cold_sched, "cold-arm64-scheduling bitcode")
         remove_file(cleanup_input, "intermediate bitcode")
         cleanup_input = cold_sched
+    if paths.selector in ("fx", "unit_tests"):
+        sret_err = paths.profile_use_bitcode.with_name(
+            paths.profile_use_bitcode.name + ".sret-err"
+        )
+        run_checked(
+            sret_error_tag_argv(toolchain, cleanup_input, sret_err),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=300,
+            log_path=paths.logs / "sret-error-tag.json",
+            require_empty_stderr=True,
+        )
+        _require_nonempty_file(sret_err, "sret-error-tag bitcode")
+        remove_file(cleanup_input, "intermediate bitcode")
+        cleanup_input = sret_err
+        lifetime = paths.profile_use_bitcode.with_name(
+            paths.profile_use_bitcode.name + ".lifetime"
+        )
+        run_checked(
+            insert_lifetime_argv(toolchain, cleanup_input, lifetime),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=300,
+            log_path=paths.logs / "insert-lifetime.json",
+            require_empty_stderr=True,
+        )
+        _require_nonempty_file(lifetime, "insert-lifetime bitcode")
+        remove_file(cleanup_input, "intermediate bitcode")
+        cleanup_input = lifetime
+        # Run after all helper-emitting passes (`cold-memops`, `merge-similar-cold`,
+        # `compress-cold-rodata`) so every cold `minsize` helper gets
+        # `"frame-pointer"="non-leaf"` while hot functions stay `"none"`. Later
+        # `zeroext-i16` and `name-functions` only edit attributes or linkage.
+        cold_fp = paths.profile_use_bitcode.with_name(
+            paths.profile_use_bitcode.name + ".cold-fp"
+        )
+        run_checked(
+            ir_size_argv(
+                toolchain,
+                "cold-frame-pointer",
+                cleanup_input,
+                cold_fp,
+                options=("--mode", "non-leaf"),
+            ),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=300,
+            log_path=paths.logs / "cold-frame-pointer.json",
+            require_empty_stderr=True,
+        )
+        _require_nonempty_file(cold_fp, "cold-frame-pointer bitcode")
+        remove_file(cleanup_input, "intermediate bitcode")
+        cleanup_input = cold_fp
     run_checked(
         (
             str(toolchain.opt),
@@ -1284,7 +1431,7 @@ def _discover_compiler_runtime(
             str(paths.instrumented / "runtime-probe"),
         ),
         cwd=paths.root,
-        env=os.environ.copy(),
+        env=zig_build_env(paths),
         timeout_s=120,
         log_path=paths.logs / "compiler-runtime-probe.json",
     )
@@ -1467,6 +1614,7 @@ def _merge_profiles(
             (
                 str(toolchain.llvm_profdata),
                 "merge",
+                TEMPORAL_PROFILE_TRACE_RESERVOIR_FLAG,
                 "-o",
                 str(temporary),
                 *(str(path) for path in inputs),
@@ -1712,7 +1860,7 @@ def exempt_cold_startup_functions(
     exempt = (startup & cold) - benchmark_functions
 
     text_profile = paths.logs / "production.proftext"
-    profdata("merge", "--text", str(paths.merged_profile), "-o", str(text_profile),
+    profdata("merge", "--text", TEMPORAL_PROFILE_TRACE_RESERVOIR_FLAG, str(paths.merged_profile), "-o", str(text_profile),
              log_name="production-to-text.json")
     filtered, removed = remove_profile_records(read_text(text_profile, "production text profile"), exempt)
     if removed != exempt:
@@ -1758,9 +1906,12 @@ def collect_no_merge_functions(
     *,
     benchmark_profiles: Sequence[pathlib.Path] = (),
     startup_scenarios: Sequence[str] = (),
+    allowed_functions: Collection[str] | None = None,
 ) -> pathlib.Path | None:
     """Write every function executed by a benchmark or startup profile to
-    `paths.no_merge_functions` so `merge-similar-cold` leaves them untouched."""
+    `paths.no_merge_functions` so `merge-similar-cold` leaves them untouched.
+    When `allowed_functions` is given, drop names absent from it (for example
+    benchmark-only functions not defined in `fx`)."""
     profiles: list[tuple[str, pathlib.Path]] = []
     for index, profile in enumerate(benchmark_profiles):
         _require_nonempty_file(profile, "benchmark training profile")
@@ -1804,6 +1955,12 @@ def collect_no_merge_functions(
         if paths.selector == "fx":
             raise PgsoError("benchmark and startup profiles executed no functions")
         return None
+    if allowed_functions is not None:
+        excluded &= set(allowed_functions)
+        if not excluded:
+            if paths.selector == "fx":
+                raise PgsoError("benchmark and startup profiles executed no allowed functions")
+            return None
     write_text(
         paths.no_merge_functions,
         "".join(f"{name}\n" for name in sorted(excluded)),
@@ -2673,8 +2830,11 @@ def _converge_cold_pre_minsize(
     stage_dir: pathlib.Path,
     ctx: _ColdPreMinsizeContext,
     attempts_counter: list[int],
+    *,
+    check_stderr: Callable[[str], None] | None = None,
 ) -> tuple[pathlib.Path, dict[str, Any], set[str], int]:
     """Iterate profile-use rounds until warnings clear and hot `-O2` sets stabilize."""
+    validate_stderr = check_stderr or check_profile_use_stderr
     candidate_bc = stage_dir / "candidate.bc"
     cold_mark = set(ctx.cold_mark)
     pinned_unmarked: set[str] = set()
@@ -2715,7 +2875,7 @@ def _converge_cold_pre_minsize(
                 emit_progress(f"warning: {message}")
                 raise PgsoError(message)
             require_zero_hash_warnings(stderr)
-            check_profile_use_stderr(stderr)
+            validate_stderr(stderr)
             _require_bitcode_header(candidate_bc)
             cand_info = _inspect_bitcode_functions(
                 toolchain,
@@ -2763,7 +2923,7 @@ def _converge_cold_pre_minsize(
             break
         if attempt == COLD_PRE_MINSIZE_MAX_ROUNDS:
             require_zero_hash_warnings(probe_stderr)
-            check_profile_use_stderr(probe_stderr)
+            validate_stderr(probe_stderr)
             raise PgsoError(
                 f"cold pre-minsize did not converge within {COLD_PRE_MINSIZE_MAX_ROUNDS} rounds"
             )
@@ -2957,6 +3117,7 @@ def _refine_cold_pre_minsize(
     no_outline_functions: pathlib.Path | None,
     no_merge_functions: pathlib.Path | None,
     baseline_return_path_warnings: set[str] | None = None,
+    check_stderr: Callable[[str], None] | None = None,
 ) -> tuple[str, ...]:
     """Run single-module cold pre-minsize refinement; fall back to base on any guard trip."""
     protected = (
@@ -3000,8 +3161,9 @@ def _refine_cold_pre_minsize(
                 "cold pre-minsize summary",
             )
             return tuple(sorted(ctx.base_hot))
+        converge_kwargs: dict[str, Any] = {} if check_stderr is None else {"check_stderr": check_stderr}
         candidate_bc, cand_info, cold_mark, attempts_used = _converge_cold_pre_minsize(
-            toolchain, paths, stage_dir, ctx, attempts_counter
+            toolchain, paths, stage_dir, ctx, attempts_counter, **converge_kwargs
         )
         return _verify_and_finalize_cold_pre_minsize(
             toolchain, paths, stage_dir, ctx, candidate_bc, cand_info, cold_mark, attempts_used
@@ -3174,6 +3336,7 @@ def apply_profile(
     hot_no_outline: tuple[str, ...] = ()
     if production:
         if enable_cold_pre_minsize:
+            refine_kwargs: dict[str, Any] = {} if stderr_check is None else {"check_stderr": stderr_check}
             hot_no_outline = _refine_cold_pre_minsize(
                 toolchain,
                 paths,
@@ -3186,6 +3349,7 @@ def apply_profile(
                 baseline_return_path_warnings=extract_return_path_warning_functions(
                     profile_use.stderr
                 ),
+                **refine_kwargs,
             )
         else:
             hot_no_outline = _inspect_hot_functions(toolchain, paths)
@@ -3506,7 +3670,6 @@ def verify_release_safe_ir(ir_path: pathlib.Path) -> None:
     raise PgsoError(f"ReleaseSafe evidence missing: {missing}")
 
 
-_AARCH64_TARGETS = frozenset({"aarch64-linux", "aarch64-macos"})
 OUTLINER_SUFFIX_LOG = "outliner-suffix.json"
 
 
@@ -3663,8 +3826,9 @@ ZEROEXT_I16_TIMEOUT_S = 300
 
 
 def _stage_zeroext_i16(toolchain: Toolchain, paths: PipelinePaths, staged: pathlib.Path) -> dict:
+    options = ("--allow-hot",) if toolchain.target in _AARCH64_TARGETS else ()
     result = run_checked(
-        ir_size_argv(toolchain, "zeroext-i16", paths.profile_use_bitcode, staged),
+        ir_size_argv(toolchain, "zeroext-i16", paths.profile_use_bitcode, staged, options=options),
         cwd=paths.root,
         env=os.environ.copy(),
         timeout_s=ZEROEXT_I16_TIMEOUT_S,
@@ -3712,7 +3876,7 @@ def run_with_zeroext_i16(
     toolchain: Toolchain, paths: PipelinePaths, build: Callable[[PipelinePaths], T]
 ) -> T:
     """Use a separate module until both verification and code generation succeed."""
-    if toolchain.target not in ("aarch64-linux", "aarch64-macos"):
+    if toolchain.target not in _AARCH64_TARGETS:
         return build(paths)
     staged = paths.candidate / f"{paths.binary_name}.zeroext-{uuid.uuid4().hex}.bc"
     log = paths.logs / "zeroext-i16.json"

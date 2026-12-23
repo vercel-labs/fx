@@ -202,6 +202,22 @@ class ColdPreMinsizeUnitTests(unittest.TestCase):
         self.assertIn("__pgso_cold_pad_1\n# Func Hash:\n222\n# Num Counters:\n2\n# Counter Values:\n0\n0\n", renamed_text)
         self.assertIn("__pgso_cold_pad_2\n# Func Hash:\n333\n# Num Counters:\n1\n# Counter Values:\n1\n", renamed_text)
 
+    def test_rename_profile_text_handles_colon_file_prefix_and_zig_sentinel_colons(self) -> None:
+        from scripts.pgso import ir_cold_pre_minsize as mod
+
+        sentinel = "array_list.Aligned([:0]const u8,null).append"
+        proftext = (
+            ":ir\n\n"
+            "path/file.zig:cold_legacy\n"
+            "# Func Hash:\n10\n# Num Counters:\n1\n# Counter Values:\n0\n\n"
+            f"{sentinel}\n"
+            "# Func Hash:\n20\n# Num Counters:\n1\n# Counter Values:\n5\n\n"
+        )
+        renamed_text, stats = mod.rename_profile_text(proftext, {"cold_legacy", sentinel})
+        self.assertEqual({"kept": 0, "renamed": 2}, stats)
+        self.assertNotIn("cold_legacy", renamed_text)
+        self.assertNotIn(sentinel, renamed_text)
+
     def test_compute_keep_cone_never_marks_k_or_small_transitive_callees(self) -> None:
         from scripts.pgso import ir_cold_pre_minsize as mod
 
@@ -326,6 +342,17 @@ class ColdPreMinsizeUnitTests(unittest.TestCase):
         with self.assertRaisesRegex(PgsoError, "hash mismatch"):
             mod.require_zero_hash_warnings(stderr)
         mod.require_zero_hash_warnings("")
+
+    def test_extract_return_path_warning_functions_keeps_names_with_spaces(self) -> None:
+        from scripts.pgso import ir_cold_pre_minsize as mod
+
+        spaced = "array_hash_map.Custom([]const u8,false).ensureTotalCapacityContext"
+        stderr = (
+            "warning: fx.bc: Profile in plain_fn partially ignored, possibly due to the lack of a return path.\n"
+            f"warning: fx.bc: Profile in {spaced} partially ignored, possibly due to the lack of a return path.\n"
+            "warning: fx.bc: Profile in    partially ignored, possibly due to the lack of a return path.\n"
+        )
+        self.assertEqual({"plain_fn", spaced}, mod.extract_return_path_warning_functions(stderr))
 
     def test_compute_cold_reachable_excludes_hot_only_helpers(self) -> None:
         from scripts.pgso import ir_cold_pre_minsize as mod
@@ -670,10 +697,31 @@ attributes #0 = { optsize }
         self.assertLess(cand_info["insns"]["cold_caller"], base_info["insns"]["cold_caller"])
 
 
+def _patch_extra_ir_passes(case: unittest.TestCase, root: pathlib.Path) -> None:
+    """Stub `sret-error-tag` and `insert-lifetime` for fake-bitcode pipeline tests."""
+    for attr, name, tag in (
+        ("IR_SRET_ERROR_SCRIPT", "fake-ir-sret-error", "sret-error-tag"),
+        ("IR_LIFETIME_SCRIPT", "fake-ir-lifetime", "insert-lifetime"),
+    ):
+        script = root / name
+        script.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, pathlib, sys\n"
+            "pathlib.Path(sys.argv[-1]).write_bytes(pathlib.Path(sys.argv[-2]).read_bytes())\n"
+            f"print(json.dumps({{'pass': {tag!r}}}))\n",
+            encoding="utf-8",
+        )
+        script.chmod(0o755)
+        patcher = mock.patch.object(pipeline, attr, script)
+        patcher.start()
+        case.addCleanup(patcher.stop)
+
+
 class PipelineColdPreMinsizeFailClosedTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.root = pathlib.Path(self.tmp.name)
+        _patch_extra_ir_passes(self, self.root)
         self.paths = PipelinePaths.create(self.root / "run")
         self.paths.bitcode.write_bytes(b"BC\xc0\xdeseed")
         self.paths.merged_profile.write_bytes(b"prof")
@@ -2942,6 +2990,7 @@ class ColdPreMinsizeFallbackAndSummaryTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.root = pathlib.Path(self.temp.name)
+        _patch_extra_ir_passes(self, self.root)
 
     def tearDown(self) -> None:
         self.temp.cleanup()
@@ -3560,6 +3609,7 @@ class ColdPreMinsizeFastWarningProbeTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = pathlib.Path(self.tmp.name)
+        _patch_extra_ir_passes(self, self.root)
 
     def _write_exec(self, name: str, body: str) -> pathlib.Path:
         path = self.root / name
@@ -3946,6 +3996,7 @@ class ColdPreMinsizeKRootsProtectionTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(prefix="fx-pgso-kroots-")
         self.root = pathlib.Path(self.tmp.name)
+        _patch_extra_ir_passes(self, self.root)
         self.paths = PipelinePaths.create(self.root / "run")
         self.paths.bitcode.write_bytes(b"BC\xc0\xde" + b"seed")
         self.paths.merged_profile.write_bytes(b"prof")
