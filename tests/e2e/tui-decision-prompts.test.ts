@@ -6487,15 +6487,22 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
           TERM_PROGRAM_VERSION: "1.3.1",
           FX_SOUND: "0",
           FX_TRACE_LOG: tracePath,
-          FX_TRACE_SCOPES: "input,permission,theme",
+          FX_TRACE_SCOPES: "input,permission,theme,frame_schedule",
           ...fakeGatewayEnv(root, gateway),
         }),
       });
       try {
-        // 1. Answer launch probes so native-clear probing is active on the first prompt.
+        // 1. Answer launch probes and wait for both the launch theme probe to
+        //    settle and the first frame to commit: OSC 7501 `state=idle` is
+        //    written before the first frame commits, and submitting before that
+        //    commit can abort `first_frame` (`input_pending`) while
+        //    `has_committed_frame` is still false, skipping the native-clear
+        //    probe that arms `cpr_fence_started`.
         expect(await pty.waitForOutput((out) => out.includes("\x1b[6n"), TIMEOUT)).toBe(true);
         pty.write("\x1b[1;1R\x1b[1;2R\x1b[?62;22c");
         expect(await pty.waitForOutput((out) => out.includes("\x1b]7501;state=idle:app=fx\x1b\\"), TIMEOUT)).toBe(true);
+        await waitForInputTrace(tracePath, "theme_held_writes_sent");
+        await waitForInputTrace(tracePath, "attempt_end outcome=committed");
 
         // 2. Submit a prompt (starting a native-clear probe) so the approval opens
         //    with an active CPR drain fence (`cpr_fence_started`).
