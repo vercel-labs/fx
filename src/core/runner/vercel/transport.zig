@@ -6,6 +6,7 @@
 const std = @import("std");
 const fmt_rt = @import("../../shared/fmt_rt.zig");
 const io_mod = @import("../../shared/io.zig");
+const http_response = @import("../../shared/http_response.zig");
 const secret = @import("../../auth/secret.zig");
 const gateway_client = @import("../../../gateway/client.zig");
 const credentials = @import("credentials.zig");
@@ -215,7 +216,7 @@ const Operation = struct {
         // It holds the answer's bytes, and an answer can quote the token the request sent.
         var transfer_buffer: [16 * 1024]u8 = undefined;
         defer std.crypto.secureZero(u8, &transfer_buffer);
-        const reader = response.reader(&transfer_buffer);
+        const reader = http_response.bodyReader(&response, &transfer_buffer);
         const body = secret.allocRemaining(self.alloc, reader, .limited(self.max_bytes)) catch |err| switch (err) {
             error.StreamTooLong => return error.BodyTooLarge,
             else => return err,

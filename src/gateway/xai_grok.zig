@@ -6,6 +6,7 @@ const grok_session = @import("../core/auth/grok_session.zig");
 const secret = @import("../core/auth/secret.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const io_mod = @import("../core/shared/io.zig");
+const http_response = @import("../core/shared/http_response.zig");
 const testing_listener = @import("../core/shared/testing_listener.zig");
 const types = @import("../core/shared/types.zig");
 const durable_model = @import("../core/shared/durable_model.zig");
@@ -352,7 +353,7 @@ pub fn streamPrepared(
         const retry_after = gateway_client.retryAfterSeconds(response.head);
         var transfer: [16 * 1024]u8 = undefined;
         defer std.crypto.secureZero(u8, &transfer);
-        const reader = response.reader(&transfer);
+        const reader = http_response.bodyReader(&response, &transfer);
         const bounded_body = secret.allocRemaining(alloc, reader, .limited(max_error_body_bytes + 1)) catch |err| switch (err) {
             error.StreamTooLong => try alloc.dupe(u8, "xAI Grok error response exceeded the local limit"),
             else => return err,
@@ -378,7 +379,7 @@ pub fn streamPrepared(
     // Its frames, an error event's too, can quote the token.
     var transfer_buffer: [transfer_buffer_bytes]u8 = undefined;
     defer std.crypto.secureZero(u8, &transfer_buffer);
-    var result = completeFromStream(alloc, request, response.reader(&transfer_buffer), watch.progress()) catch |err|
+    var result = completeFromStream(alloc, request, http_response.bodyReader(&response, &transfer_buffer), watch.progress()) catch |err|
         return gateway_client.resolveTransportFailure(&watch, http_request, &response, err, "sse_consume_error", request.trace_ctx);
     if (watch.finish()) |err| {
         result.deinit(alloc);

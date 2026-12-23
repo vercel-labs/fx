@@ -11,6 +11,7 @@ const agent_stream_provider = @import("../core/agent/stream_provider.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const local_address = @import("../core/shared/local_address.zig");
 const http_pool = @import("../core/shared/http_pool.zig");
+const http_response = @import("../core/shared/http_response.zig");
 const http_decompress = @import("../core/shared/http_decompress.zig");
 const tls_roots = @import("../core/shared/tls_roots.zig");
 const net_proxy = @import("../core/shared/net_proxy.zig");
@@ -832,7 +833,7 @@ const UsageGetOperation = struct {
         // wiped, and the transfer buffer that held it is wiped too.
         var transfer_buffer: [16 * 1024]u8 = undefined;
         defer std.crypto.secureZero(u8, &transfer_buffer);
-        const reader = response.reader(&transfer_buffer);
+        const reader = http_response.bodyReader(&response, &transfer_buffer);
         const body = secret.allocRemaining(
             self.alloc,
             reader,
@@ -906,7 +907,10 @@ fn readGatewayGet(alloc: std.mem.Allocator, req: *std.http.Client.Request, max_b
     // grows through `secret.Wiping`, and the transfer buffer is wiped too.
     var transfer_buffer: [16 * 1024]u8 = undefined;
     defer std.crypto.secureZero(u8, &transfer_buffer);
-    const body = decodeGatewayJsonBody(alloc, response.head.content_encoding, response.reader(&transfer_buffer), max_bytes) catch |err| {
+    const body = if (http_response.isBodiless(&response)) blk: {
+        _ = http_response.bodyReader(&response, &transfer_buffer);
+        break :blk try alloc.alloc(u8, 0);
+    } else decodeGatewayJsonBody(alloc, response.head.content_encoding, http_response.bodyReader(&response, &transfer_buffer), max_bytes) catch |err| {
         return if (err == error.ReadFailed) bodyReadError(&response) else err;
     };
     if (require_whole_body and plainBodyCutOff(&response, body.len)) {
@@ -1076,12 +1080,15 @@ fn fetchGatewayJsonAtUrlCore(
         return err;
     };
     if (cancel_flag.load(.seq_cst)) return error.Cancelled;
-    if (failedGatewayJsonStatus(response.head.status)) |status| return .{ .http_status = status };
+    if (failedGatewayJsonStatus(response.head.status)) |status| {
+        http_response.finishIfBodiless(&response);
+        return .{ .http_status = status };
+    }
 
     // The request carried the key, and its answer can quote it.
     var transfer_buffer: [64 * 1024]u8 = undefined;
     defer std.crypto.secureZero(u8, &transfer_buffer);
-    const raw_reader = response.reader(&transfer_buffer);
+    const raw_reader = http_response.bodyReader(&response, &transfer_buffer);
     const body = decodeGatewayJsonBody(alloc, response.head.content_encoding, raw_reader, max_gateway_json_bytes) catch |err| {
         if (cancel_flag.load(.seq_cst)) return error.Cancelled;
         return if (err == error.ReadFailed) bodyReadError(&response) else err;
@@ -2886,7 +2893,7 @@ fn streamGatewayCompletionCoreWithOptions(
             defer err_body.deinit(err_alloc);
             var err_buf: [4096]u8 = undefined;
             defer std.crypto.secureZero(u8, &err_buf);
-            const err_reader = response.reader(&err_buf);
+            const err_reader = http_response.bodyReader(&response, &err_buf);
             // The status alone reports the failure, so a read that fails keeps
             // what came before it, and a notice out of memory leaves no body.
             err_reader.appendRemaining(err_alloc, &err_body, .limited(max_gateway_error_body_bytes + 1)) catch |err| switch (err) {
@@ -2919,7 +2926,7 @@ fn streamGatewayCompletionCoreWithOptions(
         // Its frames, an error event's too, can quote the key.
         var transfer_buf: [gateway_transfer_buffer_bytes]u8 = undefined;
         defer std.crypto.secureZero(u8, &transfer_buf);
-        const body_reader = response.reader(&transfer_buf);
+        const body_reader = http_response.bodyReader(&response, &transfer_buf);
         debug_trace.eventf("gateway", "before_sse_consume", trace_ctx, "attempt={d}", .{attempt + 1});
         var completion = consumeSseStreamTracedWithEarly(
             alloc,
@@ -3844,8 +3851,12 @@ fn readFetchResponseBody(
     options: std.http.Client.FetchOptions,
     require_whole_body: bool,
 ) !void {
+    if (http_response.isBodiless(response)) {
+        _ = http_response.bodyReader(response, &.{});
+        return;
+    }
     const response_writer = options.response_writer orelse {
-        _ = response.reader(&.{}).discardRemaining() catch |err| switch (err) {
+        _ = http_response.bodyReader(response, &.{}).discardRemaining() catch |err| switch (err) {
             error.ReadFailed => return bodyReadError(response),
         };
         return;
@@ -3867,7 +3878,7 @@ fn readFetchResponseBody(
     const transfer_buffer: []u8 = zstd_transfer_buffer orelse &small_transfer_buffer;
     var decompress: http_decompress.Decompress = undefined;
     const encoding = response.head.content_encoding;
-    const raw_reader = response.reader(transfer_buffer);
+    const raw_reader = http_response.bodyReader(response, transfer_buffer);
     const reader = http_decompress.Decompress.init(&decompress, raw_reader, decompress_buffer, encoding);
     const body_len = reader.streamRemaining(response_writer) catch |err| switch (err) {
         error.ReadFailed => {

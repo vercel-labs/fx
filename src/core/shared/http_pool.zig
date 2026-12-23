@@ -490,7 +490,7 @@ test "a pooled connection that held a request's key goes back wiped when the poo
     });
     try opened.request.sendBodiless();
     var response = try opened.request.receiveHead(&.{});
-    _ = try response.reader(&.{}).discardRemaining();
+    _ = try @import("http_response.zig").bodyReader(&response, &.{}).discardRemaining();
     opened.request.deinit();
     // The connection waits in the pool with the request's head in its block.
     try std.testing.expectEqual(@as(usize, 1), pool.freeConnectionCount());
@@ -567,7 +567,7 @@ test "a kept connection waits in the pool holding none of its last request or an
     try first.request.sendBodiless();
     var first_response = try first.request.receiveHead(&.{});
     var first_body_read: std.Io.Writer = .fixed(&body);
-    _ = try first_response.reader(&.{}).streamRemaining(&first_body_read);
+    _ = try @import("http_response.zig").bodyReader(&first_response, &.{}).streamRemaining(&first_body_read);
     try std.testing.expectEqualStrings(first_body, first_body_read.buffered());
     endRequest(&first.request);
 
@@ -583,7 +583,7 @@ test "a kept connection waits in the pool holding none of its last request or an
     try second.request.sendBodiless();
     var second_response = try second.request.receiveHead(&.{});
     var second_body_read: std.Io.Writer = .fixed(&body);
-    _ = try second_response.reader(&.{}).streamRemaining(&second_body_read);
+    _ = try @import("http_response.zig").bodyReader(&second_response, &.{}).streamRemaining(&second_body_read);
     try std.testing.expectEqualStrings("ok", second_body_read.buffered());
     endRequest(&second.request);
     try std.testing.expectEqual(@as(usize, 1), pool.freeConnectionCount());

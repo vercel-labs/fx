@@ -13,6 +13,7 @@ const chat_codec = @import("chat_completions_protocol.zig");
 const definitions = @import("../core/config/configured_provider.zig");
 const streams = @import("../core/agent/stream_provider.zig");
 const io = @import("../core/shared/io.zig");
+const http_response = @import("../core/shared/http_response.zig");
 const secret = @import("../core/auth/secret.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const request_deadlines = @import("request_deadlines.zig");
@@ -349,7 +350,7 @@ fn post(
     // The frames and an error body can quote the key.
     var transfer: [64 * 1024]u8 = undefined;
     defer std.crypto.secureZero(u8, &transfer);
-    const reader = response.reader(&transfer);
+    const reader = http_response.bodyReader(&response, &transfer);
     if (response.head.status != .ok) {
         var detail = secret.allocRemaining(alloc, reader, .limited(max_error_bytes)) catch |err| switch (err) {
             error.StreamTooLong => try alloc.dupe(u8, "Provider error response exceeded the local limit"),

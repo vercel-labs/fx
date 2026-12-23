@@ -574,6 +574,7 @@ test {
     _ = @import("core/shared/history_range.zig");
     _ = @import("core/shared/hold_marker.zig");
     _ = @import("core/shared/http_pool.zig");
+    _ = @import("core/shared/http_response.zig");
     _ = @import("core/shared/input_loop_guard.zig");
     _ = @import("core/shared/io.zig");
     _ = @import("core/shared/ipv6_loopback.zig");

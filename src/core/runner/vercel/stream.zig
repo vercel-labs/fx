@@ -8,6 +8,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const io_mod = @import("../../shared/io.zig");
+const http_response = @import("../../shared/http_response.zig");
 const secret = @import("../../auth/secret.zig");
 const gateway_client = @import("../../../gateway/client.zig");
 const credentials = @import("credentials.zig");
@@ -227,7 +228,7 @@ pub const Stream = struct {
         if (self.watch.armHead()) |err| return mapWatch(err);
         self.response = self.opened.request.receiveHead(&.{}) catch |err| return self.failure(err);
         if (self.watch.commitHead()) |err| return mapWatch(err);
-        self.body = self.response.reader(self.transfer);
+        self.body = http_response.bodyReader(&self.response, self.transfer);
         self.status = @backingInt(self.response.head.status);
     }
 

@@ -5,6 +5,7 @@ const secret = @import("../core/auth/secret.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const provider_set = @import("../core/gateway/provider_set.zig");
 const io_mod = @import("../core/shared/io.zig");
+const http_response = @import("../core/shared/http_response.zig");
 const testing_event = @import("../core/shared/testing_event.zig");
 const testing_listener = @import("../core/shared/testing_listener.zig");
 const types = @import("../core/shared/types.zig");
@@ -776,7 +777,7 @@ pub fn streamPrepared(
             null;
         var transfer: [error_transfer_buffer_bytes]u8 = undefined;
         defer std.crypto.secureZero(u8, &transfer);
-        const reader = response.reader(&transfer);
+        const reader = http_response.bodyReader(&response, &transfer);
         const body: ?[]u8 = secret.allocRemaining(alloc, reader, .limited(max_error_body_bytes)) catch |err| switch (err) {
             error.StreamTooLong => null,
             else => return watch.failure(err),
@@ -832,7 +833,7 @@ pub fn streamPrepared(
     defer std.crypto.secureZero(u8, &transfer_buffer);
     const consumed = gemini_interactions_protocol.consume_stream(
         alloc,
-        response.reader(&transfer_buffer),
+        http_response.bodyReader(&response, &transfer_buffer),
         request.data(),
         .{},
         request.events,

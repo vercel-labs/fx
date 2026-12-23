@@ -2,6 +2,7 @@ const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
+const http_response = @import("../shared/http_response.zig");
 const poll_once = @import("../shared/poll_once.zig");
 const self_exe = @import("../shared/self_exe.zig");
 const process_group = @import("../shared/process_group.zig");
@@ -540,7 +541,10 @@ fn fetchTextWithin(
     };
     defer req.deinit();
     defer clearConnection(active);
-    if (response.head.status != .ok) return error.FetchFailed;
+    if (response.head.status != .ok) {
+        http_response.finishIfBodiless(&response);
+        return error.FetchFailed;
+    }
     if (response.head.content_length) |content_length| {
         if (content_length > max_bytes) return error.FetchFailed;
     }
@@ -549,7 +553,7 @@ fn fetchTextWithin(
     defer out.deinit();
 
     var transfer_buf: [4096]u8 = undefined;
-    const body_reader = response.reader(&transfer_buf);
+    const body_reader = http_response.bodyReader(&response, &transfer_buf);
     var chunk: [1024]u8 = undefined;
     while (true) {
         if (controlCancelled(active)) return error.Cancelled;
@@ -753,14 +757,17 @@ fn downloadFileWithin(client: *std.http.Client, url: []const u8, dest_path: []co
     };
     defer req.deinit();
     defer clearConnection(active);
-    if (response.head.status != .ok) return error.DownloadFailed;
+    if (response.head.status != .ok) {
+        http_response.finishIfBodiless(&response);
+        return error.DownloadFailed;
+    }
 
     const total = response.head.content_length;
     const chunked = response.head.transfer_encoding != .none;
     if (progress) |p| p.start(p.ctx, total);
 
     var transfer_buf: [4096]u8 = undefined;
-    const body_reader = response.reader(&transfer_buf);
+    const body_reader = http_response.bodyReader(&response, &transfer_buf);
     var copy_buf: [64 * 1024]u8 = undefined;
     var downloaded: u64 = 0;
     while (true) {
