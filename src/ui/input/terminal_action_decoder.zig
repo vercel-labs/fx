@@ -49,6 +49,11 @@ pub const Decoder = struct {
     /// True if any byte accumulated in the currently pending escape/CSI/SS3/
     /// Kitty/mouse sequence carried untrusted replay provenance (`RULES.md` R4.1).
     pending_untrusted: bool = false,
+    /// True if any byte in the currently pending escape sequence came directly
+    /// from an upstream reply-hold replay (`context.from_reply_hold`), so a
+    /// reply-held CSI resolving to `.ignore` on a decision surface latches the
+    /// sticky dropped-input guard without false-latching normal terminal reports.
+    pending_from_reply_hold: bool = false,
     /// Provenance bit of the second `0x1b` while in double bare Escape (`\x1b\x1b`).
     second_escape_untrusted: bool = false,
     /// Provenance bit of the trailing `0x1b` in `control_string_escape_stage`.
@@ -630,6 +635,7 @@ pub const Decoder = struct {
                 }
                 self.cancel_pending = context.cancel_pending;
                 self.pending_untrusted = untrusted;
+                self.pending_from_reply_hold = context.from_reply_hold;
                 self.second_escape_untrusted = false;
                 self.csi_held_across_gap = false;
                 self.csi_prev_byte = 0;
@@ -641,11 +647,32 @@ pub const Decoder = struct {
             }
 
             const seq_untrusted = self.pending_untrusted or self.second_escape_untrusted or untrusted;
+            const seq_from_reply_hold = self.pending_from_reply_hold or context.from_reply_hold;
             if (self.stage != 0) {
                 self.started_ms = context.now_ms;
                 self.pending_untrusted = seq_untrusted;
+                self.pending_from_reply_hold = seq_from_reply_hold;
                 self.second_escape_untrusted = false;
                 self.csi_prev_byte = byte;
+            }
+
+            if (prior_stage == 1 and
+                self.stage == 0 and
+                context.decision_surface_focused and
+                (seq_untrusted or context.cpr_fence_active) and
+                byte != '[' and byte != 'O' and byte != 0x1b)
+            {
+                // An untrusted or probe-fenced `ESC` followed by a non-CSI/non-SS3
+                // byte (such as `ESC 1`, `ESC 3`, or `ESC \r` during a pending
+                // cursor probe) cannot be cleanly separated from a reply tail:
+                // treat the whole sequence as untrusted and emit cancel-only
+                // `.escape`, discarding the trailing byte so a following Enter
+                // can never affirm the unchanged default (`RULES.md` R4.1, R3.8).
+                const was_cancel_pending = self.takeCancelPending();
+                self.finishEscape();
+                ingress.discarded = .all;
+                appendAction(&ingress, .escape, was_cancel_pending, null, true);
+                return ingress;
             }
 
             if (prior_stage == 1 and
@@ -677,8 +704,15 @@ pub const Decoder = struct {
                     resolved == .ignore and
                     escape_parser.isCsiStage(prior_stage) and
                     !isRecognizedTerminalCsiReplyFinal(byte, prev_csi_byte);
+                const reply_hold_ignored_seq = seq_from_reply_hold and
+                    self.stage == 0 and
+                    context.decision_surface_focused and
+                    resolved == .ignore and
+                    prior_stage != 0;
                 if (held_csi_non_reply) {
                     debug_trace.logf("input", "held csi completed by non-reply byte", .{});
+                    ingress.discarded = .all;
+                } else if (reply_hold_ignored_seq) {
                     ingress.discarded = .all;
                 }
                 appendAction(
@@ -686,7 +720,7 @@ pub const Decoder = struct {
                     resolved,
                     was_cancel_pending,
                     if (seq_untrusted) null else chord,
-                    seq_untrusted or held_csi_non_reply,
+                    seq_untrusted or held_csi_non_reply or reply_hold_ignored_seq,
                 );
                 return ingress;
             }
@@ -705,11 +739,16 @@ pub const Decoder = struct {
                         context.decision_surface_focused and
                         escape_parser.isCsiStage(prior_stage) and
                         !isRecognizedTerminalCsiReplyFinal(byte, prev_csi_byte);
+                    const reply_hold_ignored_seq = seq_from_reply_hold and
+                        context.decision_surface_focused and
+                        prior_stage != 0;
                     if (held_csi_non_reply) {
                         debug_trace.logf("input", "held csi completed by non-reply byte", .{});
                         ingress.discarded = .all;
+                    } else if (reply_hold_ignored_seq) {
+                        ingress.discarded = .all;
                     }
-                    appendAction(&ingress, .ignore, false, null, seq_untrusted or held_csi_non_reply);
+                    appendAction(&ingress, .ignore, false, null, seq_untrusted or held_csi_non_reply or reply_hold_ignored_seq);
                 }
                 return ingress;
             }
@@ -725,7 +764,7 @@ pub const Decoder = struct {
         return ingress;
     }
 
-    fn isCprPlainByte(byte: u8) bool {
+    pub fn isCprPlainByte(byte: u8) bool {
         return byte == '[' or byte == ';' or byte == '?' or byte == 'R' or (byte >= '0' and byte <= '9');
     }
 
@@ -1344,10 +1383,14 @@ pub const Decoder = struct {
             return false;
         }
         if (lm.origin_untrusted and keep_open and lm.held_from == 0 and byte >= 0x20 and byte <= 0x7E) {
-            // An untrusted `ESC` flushed on a decision/auth surface, followed
-            // by `'['` (and optional `'2'`/`'0'`) and now a non-paste CSI byte
-            // (e.g., `[21;1R`): absorb the rest of the orphaned CSI without
-            // releasing held digits or trailing `;1R` as trusted keys (R4.1).
+            // An untrusted `ESC` flushed on a focused decision/auth surface,
+            // followed by `'['` (and optional `'2'`/`'0'`) and now a non-paste
+            // CSI byte (e.g. `[21;1R`): absorb the rest of the orphaned CSI
+            // without releasing held digits or trailing `;1R` as trusted keys
+            // (`RULES.md` R4.1). Once the surface has closed (`!keep_open`),
+            // `LateMarker` gives back non-paste bytes to `ComposerCprDrain` so
+            // exact `[row;colR` tails within 400 ms are absorbed while normal
+            // user typing like `[foo` stays intact (`RULES.md` R3.8).
             self.late_marker = .{};
             self.orphan_csi = .{ .active = true, .paste_next = null };
             debug_trace.logf("input", "orphan csi entered late_marker_origin_untrusted=true", .{});
@@ -1453,6 +1496,7 @@ pub const Decoder = struct {
         self.escape_arrival_ms = 0;
         self.cancel_pending = false;
         self.pending_untrusted = false;
+        self.pending_from_reply_hold = false;
         self.second_escape_untrusted = false;
         self.control_string_escape_untrusted = false;
         self.paste_marker_no_idle_timeout = false;

@@ -1214,14 +1214,16 @@ pub fn Runtime(comptime App: type) type {
 
         fn isUntrustedDecisionBlockedAction(action: input_action.Action) bool {
             return switch (action) {
-                // Bracketed-paste framing and no-op ignore stay intact so a
-                // paste whose `ESC[200` prefix passed through a cursor probe is
-                // still framed as a paste. Every other untrusted action,
-                // including `.escape`, is dropped with a trace on decision and
-                // auth surfaces so no terminal reply byte (such as a late ST
-                // `ESC \` or timed-out CPR `ESC`) can ever approve, answer, or
-                // cancel a prompt (`RULES.md` R4.1).
-                .paste_start, .paste_end, .ignore => false,
+                // Bracketed-paste framing, no-op ignore, and fail-safe cancel
+                // (`.escape` / Kitty `Ctrl+C`) stay allowed on decision and
+                // auth surfaces (`RULES.md` R4.1, R3.8): a lone `ESC` held by
+                // an in-flight cursor probe or fence and released on timeout
+                // cancels/denies rather than being swallowed, while any later
+                // CPR tail (`[6;1R`) is absorbed by `LateMarker.origin_untrusted`
+                // and the probe's late window. All affirmative and navigation
+                // actions remain blocked when untrusted.
+                .paste_start, .paste_end, .ignore, .escape => false,
+                .remapped_byte => |byte| byte != 0x03,
                 else => true,
             };
         }
@@ -1356,6 +1358,21 @@ pub fn Runtime(comptime App: type) type {
                                 return replay_byte;
                             }
                         }
+                        if (decoded.from_control_string_replay and
+                            decoded.action == .escape and
+                            decisionSurfaceActiveForReplayGuard(app, screen_agent))
+                        {
+                            // Only arm the bounded exact-grammar composer drain
+                            // when a cursor probe or CPR fence reply is actually
+                            // outstanding (`RULES.md` R3.8, R4.1).
+                            const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+                            if (monitor.cprFencePending() or
+                                app.terminal_input_runtime.terminal_cursor_probe.interceptsInput())
+                            {
+                                monitor.armComposerCprDrainFromPendingFence();
+                                app.terminal_input_runtime.composer_cpr_drain.arm(io_mod.milliTimestamp());
+                            }
+                        }
                         if (!decoded.from_control_string_replay) {
                             switch (decoded.action) {
                                 .cursor_up, .cursor_down, .cursor_left, .cursor_right => {
@@ -1394,7 +1411,12 @@ pub fn Runtime(comptime App: type) type {
         /// due deadline waits while terminal bytes wait.
         pub fn syncOrphanDiscardHint(app: *App) void {
             const rt = &app.terminal_input_runtime;
-            const show = decisionOrAuthSurfaceVisible(app) and rt.orphanDiscardHintActive();
+            const visible = decisionOrAuthSurfaceVisible(app);
+            if (!visible) {
+                rt.cpr_fence_hint_active = false;
+                rt.decision_dropped_input_guard = false;
+            }
+            const show = visible and rt.orphanDiscardHintActive();
             if (rt.orphan_discard_hint_shown == show) return;
             rt.orphan_discard_hint_shown = show;
             app.shell.render_requests.request(.footer);
@@ -1496,6 +1518,8 @@ pub fn Runtime(comptime App: type) type {
             const rt = &app.terminal_input_runtime;
 
             if (decision_visible) {
+                rt.composer_cpr_drain.clear();
+                rt.terminal_theme_monitor.clearComposerCprDrain();
                 if (strictControlStringWindowActiveWithTmux(app, agent, tmux)) {
                     const now_ms = io_mod.milliTimestamp();
                     if (rt.terminal_theme_monitor.takeInFlightControlStringIntroducer()) |is_osc| {
@@ -1555,6 +1579,19 @@ pub fn Runtime(comptime App: type) type {
             input_limits: paste_framing.InputLimits,
             max_prompt_history: usize,
         ) !void {
+            if (app.terminal_input_runtime.composer_cpr_drain.flushExpired(now)) |held| {
+                app.terminal_input_runtime.terminal_theme_monitor.clearComposerCprDrain();
+                const screen_agent = agents.screenAgentOf(app);
+                for (held.slice()) |replayed_byte| {
+                    try handleRawTerminalInputWithLimits(
+                        app,
+                        screen_agent,
+                        .{ .byte = replayed_byte },
+                        input_limits,
+                        max_prompt_history,
+                    );
+                }
+            }
             const timeout_ms = terminalActionTimeoutMs(app, escape_timeout_ms);
             const screen_agent = agents.screenAgentOf(app);
             const no_idle_paste_marker = pasteMarkerNoIdleTimeoutActive(app, screen_agent);
@@ -2268,10 +2305,11 @@ pub fn Runtime(comptime App: type) type {
             }
 
             // Replayed bytes from an unclosed or malformed control string
-            // (`OSC`/`DCS`/`APC`/`PM`/`SOS`) must never answer an auth picker
-            // or any decision/confirmation prompt (R4.1, R3.8); they remain
-            // text only when the composer or a search filter owns input.
-            if (raw.from_control_string_replay) {
+            // (`OSC`/`DCS`/`APC`/`PM`/`SOS`) must never affirm an auth picker
+            // or any decision/confirmation prompt (R4.1, R3.8); cancel-direction
+            // `Ctrl+C` (`0x03`, after `dropLatePasteEvent` already filtered
+            // stalled paste bytes) stays fail-safe.
+            if (raw.from_control_string_replay and byte != 0x03) {
                 if (comptime runtime_profile.allows(App, .native_auth)) {
                     if (authPickerShows(app, agent)) {
                         if (cprFenceActive(app, agent)) app.terminal_input_runtime.cpr_fence_hint_active = true;
@@ -2286,6 +2324,30 @@ pub fn Runtime(comptime App: type) type {
                     app.terminal_input_runtime.decision_dropped_input_guard = true;
                     debug_trace.logf("input", "dropped replayed control-string byte surface=decision_prompt", .{});
                     return;
+                }
+            }
+
+            if (!decisionOrAuthSurfaceVisible(app)) {
+                switch (app.terminal_input_runtime.composer_cpr_drain.feed(byte, io_mod.milliTimestamp())) {
+                    .pass => {},
+                    .pending => return,
+                    .consumed => {
+                        app.terminal_input_runtime.terminal_theme_monitor.clearComposerCprDrain();
+                        debug_trace.logf("input", "dropped post-cancel cpr tail surface=composer", .{});
+                        return;
+                    },
+                    .replay => |held| {
+                        app.terminal_input_runtime.terminal_theme_monitor.clearComposerCprDrain();
+                        for (held.slice()) |replayed_byte| {
+                            try handleRawTerminalInputWithLimits(
+                                app,
+                                agent,
+                                .{ .byte = replayed_byte },
+                                input_limits,
+                                max_prompt_history,
+                            );
+                        }
+                    },
                 }
             }
 
