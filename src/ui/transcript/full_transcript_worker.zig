@@ -6,6 +6,8 @@ const session_child_store = @import("../../core/session/session_child_store.zig"
 const types = @import("../../core/shared/types.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const io_mod = @import("../../core/shared/io.zig");
+const hold_marker = @import("../../core/shared/hold_marker.zig");
+const test_markers = @import("../../core/shared/test_markers.zig");
 const full_transcript_screen = @import("../full_transcript_screen.zig");
 const build_checkpoint = @import("../render_engine/build_checkpoint.zig");
 const transcript_blocks = @import("../render_engine/transcript_blocks.zig");
@@ -280,7 +282,30 @@ pub const Task = struct {
         return self.cancel_requested.load(.acquire);
     }
 
+    /// Test-only, from the environment: with `FX_TEST_FULL_TRANSCRIPT_PAGE_HELD`
+    /// and `FX_TEST_FULL_TRANSCRIPT_PAGE_RELEASE` set, each page build writes
+    /// the held marker and waits until the release file exists, until it is
+    /// cancelled, or for at most a minute. A test then shows an approval
+    /// prompt while a Ctrl+O open waits for its page ("a Ctrl-O open that
+    /// waits for its page ends when an approval prompt takes the screen" in
+    /// `tests/e2e/tui-full-transcript-brutal.test.ts`). The unit tests leave
+    /// it out, and a build without the controls reads one variable.
+    fn holdForTest(self: *Task) void {
+        if (comptime builtin.is_test) return;
+        const held = io_mod.getenvAbsolutePath("FX_TEST_FULL_TRANSCRIPT_PAGE_HELD") orelse return;
+        const release = io_mod.getenvAbsolutePath("FX_TEST_FULL_TRANSCRIPT_PAGE_RELEASE") orelse return;
+        // The first build writes the marker; a later one finds it there.
+        hold_marker.write(held, "full_transcript_page_held") catch |err| {
+            if (err != error.PathAlreadyExists) return;
+        };
+        const deadline = io_mod.milliTimestamp() + 60 * std.time.ms_per_s;
+        while (!test_markers.pathExists(release) and
+            !self.cancel_requested.load(.acquire) and
+            io_mod.milliTimestamp() < deadline) io_mod.sleep(std.time.ns_per_ms);
+    }
+
     fn run(self: *Task) void {
+        self.holdForTest();
         const alloc = std.heap.c_allocator;
         // One checkpoint for the whole build, from the projection on: a
         // close, a resize, or a newer page stops the build at its next

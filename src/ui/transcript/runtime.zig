@@ -2781,7 +2781,7 @@ test "a Ctrl+O open that waits for its page follows a resize and opens at the ne
     runtime.full_transcript_page_load.task = task;
     runtime.layout.cols = 6;
     _ = try runtime.pollFullTranscriptPageLoad();
-    try std.testing.expect(!runtime.takeReadyFullTranscriptOpen());
+    try std.testing.expect(!runtime.takeReadyFullTranscriptOpen(.free));
 
     // The next page is the screen's at its new width, and it opens Ctrl+O.
     try runtime.prewarmFullTranscriptPage(null, null);
@@ -2792,7 +2792,7 @@ test "a Ctrl+O open that waits for its page follows a resize and opens at the ne
         next.future = null;
     }
     _ = try runtime.pollFullTranscriptPageLoad();
-    try std.testing.expect(runtime.takeReadyFullTranscriptOpen());
+    try std.testing.expect(runtime.takeReadyFullTranscriptOpen(.free));
 }
 
 fn awaitFullTranscriptPageForTest(runtime: *TranscriptRuntime) !bool {
@@ -18457,8 +18457,22 @@ pub const TranscriptRuntime = struct {
         }
     }
 
-    pub fn takeReadyFullTranscriptOpen(self: *TranscriptRuntime) bool {
+    /// Whether the terminal can take the full transcript now. An approval
+    /// prompt or another alternate screen holds it.
+    const FullTranscriptScreen = enum { free, held };
+
+    /// Takes a waiting Ctrl+O open once its page is ready. While another
+    /// screen holds the terminal, the open ends instead: a Ctrl+O pressed then
+    /// does not open (`input_full_transcript_runtime.zig` `transitionScreen`),
+    /// and the key that answers that screen ends a waiting open anyway, so the
+    /// paused resumed fill goes on now (`endFullTranscriptOpenRequest`).
+    pub fn takeReadyFullTranscriptOpen(self: *TranscriptRuntime, screen: FullTranscriptScreen) bool {
         const requested = self.full_transcript_open_request orelse return false;
+        if (screen == .held) {
+            debug_trace.logf("full_transcript", "open_request ends reason=screen_held", .{});
+            _ = self.cancelPendingFullTranscriptOpen();
+            return false;
+        }
         if (!self.render_requests.pendingInvalidations().isEmpty()) return false;
         if (self.full_transcript_installed_page_retired) return false;
         const page = if (self.full_transcript_installed_page) |*value| value else return false;
@@ -18473,6 +18487,9 @@ pub const TranscriptRuntime = struct {
             (self.fullTranscriptActive() or self.full_transcript_open_request != null);
         if (!pending) return false;
         self.full_transcript_failure_pending = false;
+        // A restored open counts as opening, which would keep the paused
+        // fill from asking for its next frame.
+        self.full_transcript_restore_open_pending = false;
         self.endFullTranscriptOpenRequest();
         return true;
     }
