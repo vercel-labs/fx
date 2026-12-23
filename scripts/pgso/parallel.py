@@ -48,6 +48,8 @@ from scripts.pgso.model import (
     write_text_replacing,
 )
 from scripts.pgso.runner import (
+    PipelineCancelled,
+    await_future,
     cancellation_guard,
     emit_progress,
     entry_text,
@@ -55,6 +57,7 @@ from scripts.pgso.runner import (
     run_checked,
     show,
     show_result,
+    wait_futures,
 )
 from scripts.pgso.toolchain import Toolchain
 from scripts.zig_imports import display
@@ -577,9 +580,10 @@ def build_plans(
         raise PgsoError(f"unsupported target: {target}")
     weights = distributed.load_shard_weights(weights_path)
     corpus = distributed.load_corpus(corpus_path, repo_root=REPO_ROOT)
+    all_behavior = (*corpus.candidate_scenarios, *corpus.pr_ci_only_scenarios)
     distributed.require_exact_weights(
         weights.scenarios,
-        [scenario.name for scenario in corpus.candidate_scenarios],
+        [scenario.name for scenario in all_behavior],
         "scenario",
         weights_path,
     )
@@ -588,7 +592,7 @@ def build_plans(
 
     defaults = distributed.SHARD_COUNTS[target]
     training_shards = min(workers, len(corpus.scenarios)) if workers is not None else defaults["training"]
-    behavior_shards = min(workers, len(corpus.candidate_scenarios)) if workers is not None else defaults["behavior"]
+    behavior_shards = min(workers, len(all_behavior)) if workers is not None else defaults["behavior"]
 
     training_plan = distributed.matrix_payload(
         distributed.plan_shards(
@@ -602,7 +606,7 @@ def build_plans(
         split = {}
     # Keep each split file in its own logical row. Its part jobs share the
     # same pool as whole rows and are never standalone scenario evidence.
-    remaining = [(s.name, weights.scenarios[s.name]) for s in corpus.candidate_scenarios if s.name not in split]
+    remaining = [(s.name, weights.scenarios[s.name]) for s in all_behavior if s.name not in split]
     whole = distributed.plan_shards(remaining, maximum_shards=behavior_shards - len(split), prefix="behavior")
     behavior_plan = [
         {"scenarios": name, "parts": count} for name, count in sorted(split.items())
@@ -1079,7 +1083,7 @@ def _run_parallel_shards(
                 while tasks and not failures and len(jobs) < pool_size:
                     row, index, count = tasks.pop()
                     jobs[pool.submit(run_job, row, index, count)] = (row, count)
-                done, _ = concurrent.futures.wait(jobs, return_when=concurrent.futures.FIRST_COMPLETED)
+                done, _ = wait_futures(jobs, return_when=concurrent.futures.FIRST_COMPLETED)
                 for future in done:
                     row, count = jobs.pop(future)
                     shard_id = str(row["id"])
@@ -1542,7 +1546,7 @@ def _qualify(arguments: argparse.Namespace, output_dir: pathlib.Path) -> pathlib
             if driver is not None:
                 stage = "native-tests"
                 _set_stage(output_dir, stage)
-                driver_path, driver_seconds = driver.result()
+                driver_path, driver_seconds = await_future(driver)
         timings["driver_seconds"] = driver_seconds
 
         stage = "training"
@@ -1884,7 +1888,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             summary_path = run_parallel_qualification(arguments)
             show_result(f"{summary_path}\n")
             return 0
-    except (PgsoError, OSError) as error:
+    except (PgsoError, PipelineCancelled, OSError) as error:
         show(sys.stderr, f"Parallel PGSO failed: {entry_text(error_with_notes(error))}\n")
         return 1
 

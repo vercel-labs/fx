@@ -451,7 +451,7 @@ function frameTable(last: string): string {
 
 const c29: Case = {
   id: "C29",
-  title: "a streaming table keeps its frame while its last cell's link or entity is unfinished",
+  title: "a streaming table stays held while its last cell's link or entity is unfinished, then renders framed once closed",
   bugs: ["the frame of a streaming table dropped and came back while a row streamed"],
   covers: [...WRAP_FILES, "src/core/agent/presentation/inline_render.zig", "src/ui/render_engine/table_layout.zig"],
   splits: ["link-label", "entity"],
@@ -464,11 +464,11 @@ const c29: Case = {
     const { gateway, tui } = await startTui(ctx, 60, 30, [() => new Reply(parts).response()]);
     try {
       await tui.submit("q1");
-      await tui.waitForText("renderTableFor");
+      // The table stays held while its last cell is unfinished; footer shows live table progress.
+      await tui.waitForText("Writing table");
       await tui.settle();
-      // The reply waits right after the unfinished text.
       const waiting = texts(tui.screen());
-      expect(waiting.some((row) => row.startsWith("  ┌"))).toBe(true);
+      expect(waiting.some((row) => row.includes("renderTableFor"))).toBe(false);
       held.open();
       await firstTurnEnded(ctx, tui);
       const reply = rowTexts(replyRows(tui.screen(), "q1"));

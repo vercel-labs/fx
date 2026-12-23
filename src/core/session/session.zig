@@ -1887,9 +1887,6 @@ pub const SessionRuntime = struct {
         core_types.dropSavedExecution(alloc, &turn);
         if (isCurrentCompactionCheckpoint(turn)) {
             self.disarmCacheWarming("history_compacted");
-            // This compaction did what a pending `/compact` asked for, as in
-            // `commitCompactedHistory`, so the next turn does not compact again.
-            self.agent.requested_compaction = null;
             // The conversation goes on after compacting: it keeps its toolbox
             // menu (`tests/tla/toolbox/Toolbox.tla` MenuFixed).
             self.agent.dropHistory(alloc);
@@ -1906,9 +1903,6 @@ pub const SessionRuntime = struct {
     pub fn commitCompactedHistory(self: *SessionRuntime, alloc: Allocator, history: []HistoryTurn) void {
         const uncertain = self.unversioned_history_len != 0;
         self.disarmCacheWarming("history_compacted");
-        // This compaction did what a pending `/compact` asked for, so the
-        // next turn does not compact again.
-        self.agent.requested_compaction = null;
         self.agent.dropHistory(alloc);
         self.agent.history.deinit(alloc);
         self.agent.history = std.ArrayList(HistoryTurn).fromOwnedSlice(history);
@@ -2031,7 +2025,10 @@ pub fn prepareCompactedHistory(
 ) ![]HistoryTurn {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const retained = try history_range.contextHistoryRange(arena_state.allocator(), history, cut, null);
+    const kept = try history_range.contextHistoryRange(arena_state.allocator(), history, cut, null);
+    // The same turns the compaction kept, and without their reasoning when
+    // it says so, as every later request sends them.
+    const retained = if (summary.kept_without_reasoning) try compactor.withoutReasoning(arena_state.allocator(), kept) else kept;
     var next: std.ArrayList(HistoryTurn) = .empty;
     errdefer {
         for (next.items) |turn| freeHistoryTurn(alloc, turn);
@@ -2041,6 +2038,39 @@ pub fn prepareCompactedHistory(
     next.appendAssumeCapacity(try dupeHistoryTurn(alloc, .{ .compacted_summary = summary }));
     for (retained) |turn| next.appendAssumeCapacity(try dupeHistoryTurn(alloc, turn));
     return next.toOwnedSlice(alloc);
+}
+
+test "the session's history after fx's own summary drops the kept turns' reasoning only when the summary says so" {
+    const alloc = std.testing.allocator;
+    const replay = core_types.ProviderReplay{ .source = .{ .provider = .gateway, .model = "anthropic/claude-sonnet-5" }, .parts_json = "[{\"type\":\"reasoning\",\"text\":\"signed\"}]" };
+    var steps = [_]core_types.ToolExecutionStep{.{ .assistant = @constCast("reading"), .provider_replay = replay }};
+    const source = [_]HistoryTurn{
+        .{ .assistant = .{ .user = .{ .text = @constCast("older request") }, .assistant = @constCast("older reply"), .provider_replay = replay } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("recent request") }, .assistant = @constCast("recent reply"), .provider_replay = replay, .execution = .{ .tool_steps = &steps } } },
+    };
+    for ([_]bool{ true, false }) |drop| {
+        const prepared = try prepareCompactedHistory(alloc, &source, .{
+            .summary = @constCast("summary"),
+            .removed_turn_count = 1,
+            .compaction_count = 1,
+            .kept_turns = 1,
+            .kept_without_reasoning = drop,
+        }, .{ .turns = 1 });
+        defer freeHistoryTurnSlice(alloc, prepared);
+        try std.testing.expectEqual(@as(usize, 2), prepared.len);
+        const kept = prepared[1].assistant;
+        try std.testing.expectEqualStrings("recent reply", kept.assistant);
+        try std.testing.expectEqualStrings("reading", kept.execution.tool_steps[0].assistant.?);
+        try std.testing.expectEqual(drop, kept.provider_replay == null);
+        try std.testing.expectEqual(drop, kept.execution.tool_steps[0].provider_replay == null);
+    }
+    // The history it was built from keeps its reasoning.
+    try std.testing.expect(source[1].assistant.provider_replay != null);
+    // A copy of the summary keeps saying so, as the worker's copy of a
+    // compaction it hands the main thread does.
+    const copy = try core_types.dupeHistoryTurn(alloc, .{ .compacted_summary = .{ .summary = @constCast("summary"), .removed_turn_count = 1, .compaction_count = 1, .kept_turns = 1, .kept_without_reasoning = true } });
+    defer freeHistoryTurn(alloc, copy);
+    try std.testing.expect(copy.compacted_summary.kept_without_reasoning);
 }
 
 test "retained context history replacement is allocation-failure atomic" {
@@ -4591,30 +4621,6 @@ test "SessionRuntime context snapshot preserves the active history exactly" {
     try std.testing.expectEqualStrings("five", context[4].assistant.user.text);
 }
 
-test "a committed compaction checkpoint finishes a pending /compact, and another entry leaves it pending" {
-    const alloc = std.testing.allocator;
-    var runtime: SessionRuntime = .{ .max_history_turns = 8 };
-    defer runtime.deinit(alloc);
-
-    try runtime.appendAssistantHistoryTurn(alloc, "first exact prompt", "first exact reply");
-    runtime.agent.requestCompaction("fixture/model");
-    try runtime.appendHistoryEntry(alloc, .{ .assistant = .{
-        .user = .{ .text = @constCast("second exact prompt") },
-        .assistant = @constCast("second exact reply"),
-    } });
-    try std.testing.expect(runtime.agent.requested_compaction != null);
-
-    // The checkpoint does what the pending `/compact` asked for, as
-    // `commitCompactedHistory` does, so the next turn does not compact again.
-    try runtime.appendHistoryEntry(alloc, .{ .compacted_summary = .{
-        .summary = @constCast("<context_handoff>\n# Objective\nContinue exact work.\n</context_handoff>"),
-        .removed_turn_count = 2,
-        .compaction_count = 1,
-    } });
-    try std.testing.expectEqual(@as(usize, 1), runtime.historyLen());
-    try std.testing.expect(runtime.agent.requested_compaction == null);
-}
-
 test "accepted semantic checkpoint releases summarized model memory" {
     const alloc = std.testing.allocator;
     var runtime: SessionRuntime = .{ .max_history_turns = 8 };
@@ -5837,4 +5843,21 @@ test "a subagent report that opened a turn is summarized after a compaction, not
     }
     try std.testing.expect(std.mem.count(u8, text, output) == 0);
     try std.testing.expect(text.len < 4 * 2_048 + 4_096);
+}
+
+test "a compacted turn's image leaves a note naming its saved file" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // As the terminal sends one, with its placeholder, and saved as a blob.
+    var pasted = [_]core_types.ImageAttachment{.{ .id = 1, .path = @constCast("/Users/example/logo.png"), .media_type = @constCast("image/png"), .blob_path = @constCast("/Users/example/.fx/sessions/v2/s/blobs/ab") }};
+    // As `fx ask --image` sends one in a session that keeps no file of it.
+    var attached = [_]core_types.ImageAttachment{.{ .id = 2, .path = @constCast("/Users/example/chart.png"), .media_type = @constCast("image/png"), .inline_data = @constCast("iVBORw0K") }};
+    var history: [6]HistoryTurn = undefined;
+    history[0] = .{ .assistant = .{ .user = .{ .text = @constCast("What does [Image #1] say?"), .images = &pasted }, .assistant = @constCast("It says FX.") } };
+    history[1] = .{ .assistant = .{ .user = .{ .text = @constCast("Describe the chart."), .images = &attached }, .assistant = @constCast("It rises.") } };
+    for (history[2..]) |*turn| turn.* = .{ .assistant = .{ .user = .{ .text = @constCast("question") }, .assistant = @constCast("answer") } };
+    const text = try compactedTextForTest(arena, &history, "");
+    try std.testing.expect(std.mem.find(u8, text, "User 1:\n[There was an image here (Image #1), saved at \"/Users/example/.fx/sessions/v2/s/blobs/ab\"; read_file it to see it again.]\nWhat does [Image #1] say?\n") != null);
+    try std.testing.expect(std.mem.find(u8, text, "User 2:\n[There was an image here (Image #2), not saved.]\nDescribe the chart.\n") != null);
 }

@@ -298,6 +298,87 @@ tmuxTest("typing inside the ctrl+o full transcript never starts the native-clear
   }
 }, 30_000);
 
+tmuxTest("external clear mid typing burst still recovers on the next key", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-native-clear-midburst-"));
+  temp_dirs.push(dir);
+  const trace_path = join(dir, "trace.log");
+  const stderr_path = join(dir, "stderr.log");
+  const old_marker = "PRE_MIDBURST_CLEAR_MARKER_9102";
+
+  session = await TmuxSession.create({
+    cmd: `sh -c ${shellQuote(`printf '${old_marker}\\n'; exec ${shellQuote(FX_BIN)}`)}`,
+    width: 100,
+    height: 30,
+    stderrPath: stderr_path,
+    env: {
+      HOME: dir,
+      AI_GATEWAY_API_KEY: undefined,
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_THEME: undefined,
+      TMUX: undefined,
+      FX_TRACE_LOG: trace_path,
+      FX_TRACE_SCOPES: "native_clear",
+    },
+  });
+  await session.waitForComposer(10_000);
+
+  // Type first part of a burst and wait for its match.
+  await session.sendLiteral("ab");
+  await waitForTrace(trace_path, "native_clear_probe match");
+  await session.waitForPane((pane) => composerContains(pane, "ab"), 10_000);
+
+  // Immediately clear mid-burst (<2 s) and keep typing.
+  clearPaneTerminal(session);
+  await session.sendLiteral("cd");
+  await waitForTrace(trace_path, "native_clear_recovery_requested");
+  await session.waitForPane((pane) => composerContains(pane, "abcd") && pane.includes("𝒇x v"), 10_000);
+
+  const history = await session.captureFullScrollback();
+  expect(history).not.toContain(old_marker);
+  expect(history).toContain("𝒇x v");
+  expect(readFileSync(stderr_path, "utf8")).toBe("");
+}, 30_000);
+
+tmuxTest("external clear while slash menu is open still recovers on the next menu key", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-native-clear-menu-"));
+  temp_dirs.push(dir);
+  const trace_path = join(dir, "trace.log");
+  const stderr_path = join(dir, "stderr.log");
+  const old_marker = "PRE_MENU_CLEAR_MARKER_7341";
+
+  session = await TmuxSession.create({
+    cmd: `sh -c ${shellQuote(`printf '${old_marker}\\n'; exec ${shellQuote(FX_BIN)}`)}`,
+    width: 100,
+    height: 30,
+    stderrPath: stderr_path,
+    env: {
+      HOME: dir,
+      AI_GATEWAY_API_KEY: undefined,
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_THEME: undefined,
+      TMUX: undefined,
+      FX_TRACE_LOG: trace_path,
+      FX_TRACE_SCOPES: "native_clear",
+    },
+  });
+  await session.waitForComposer(10_000);
+
+  // Open `/` slash menu and wait for it to render.
+  await session.sendLiteral("/");
+  await session.waitForPane((pane) => composerContains(pane, "/"), 10_000);
+
+  // Clear externally while the `/` menu is open, then type inside the menu.
+  clearPaneTerminal(session);
+  await session.sendLiteral("he");
+  await waitForTrace(trace_path, "native_clear_recovery_requested");
+  await session.waitForPane((pane) => composerContains(pane, "/he") && pane.includes("𝒇x v"), 10_000);
+
+  const history = await session.captureFullScrollback();
+  expect(history).not.toContain(old_marker);
+  expect(history).toContain("𝒇x v");
+  expect(readFileSync(stderr_path, "utf8")).toBe("");
+}, 30_000);
+
 tmuxTest("bracketed paste comes back after the terminal turns it off under fx", async () => {
   const dir = mkdtempSync(join(tmpdir(), "fx-paste-rearm-"));
   temp_dirs.push(dir);

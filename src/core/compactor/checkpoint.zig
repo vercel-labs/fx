@@ -21,6 +21,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const json_decode = @import("../shared/json_decode.zig");
 const types = @import("../shared/types.zig");
 const agent_frame = @import("../shared/agent_frame.zig");
+const text_utils = @import("../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -177,6 +178,11 @@ pub const Payload = struct {
     /// changes (D94). Empty when the copy is kept elsewhere: in `provider`'s
     /// block, or with the turn that captured it.
     runtime_context: []const []const u8 = &.{},
+    /// "dropped" when the raw turns kept after this checkpoint go without
+    /// their reasoning, as another model's turns do, also after a resume
+    /// (D125). Null when they keep it, and in checkpoints written before the
+    /// field; an older fx ignores it and summarizes them again.
+    kept_reasoning: ?[]const u8 = null,
     /// The toolbox menu the conversation sent before this compaction, which
     /// every later request sends unchanged (D103,
     /// `tests/tla/toolbox/Toolbox.tla` MenuFixed). Null in checkpoints written
@@ -184,6 +190,10 @@ pub const Payload = struct {
     /// it.
     toolbox_menu: ?ToolboxMenu = null,
 };
+
+/// `Payload.kept_reasoning` of a checkpoint whose kept turns go without
+/// their reasoning.
+pub const kept_reasoning_dropped = "dropped";
 
 /// A conversation's toolbox menu as a checkpoint keeps it.
 pub const ToolboxMenu = struct {
@@ -242,6 +252,90 @@ pub const ProviderBlock = struct {
         try writer.endObject();
     }
 };
+
+/// How the note for an image a compacted user message carried begins
+/// (`writeImageNote`). A fold finds the notes by it.
+const image_note_open = "[There was an image here (Image #";
+
+/// Writes the note for image `id` that a compacted user message starts
+/// with, ending at a line break: where the session saved the image, or
+/// that it kept no file. The path is quoted as in the note each request
+/// gives while the image is sent (`image_attachments.noteAttachmentLocations`):
+/// a home folder can hold spaces or brackets.
+pub fn writeImageNote(writer: *std.Io.Writer, id: usize, saved_path: ?[]const u8) std.Io.Writer.Error!void {
+    try writer.print(image_note_open ++ "{d}), ", .{id});
+    const path = saved_path orelse return writer.writeAll("not saved.]\n");
+    try writer.writeAll("saved at ");
+    try text_utils.writeJsonCompact(path, writer);
+    try writer.writeAll("; read_file it to see it again.]\n");
+}
+
+/// The most image notes the summary of earlier compactions keeps in view.
+/// Older ones stay word for word in their saved turns.
+const max_image_notes = 20;
+
+/// Heads the image notes at the end of the summary of earlier compactions.
+const image_notes_heading = "Images in earlier turns:\n";
+const older_image_notes = " older image notes are in the saved turns; read_tool_result finds them by searching \"There was an image here\".";
+
+/// The image notes the summary of earlier compactions keeps, oldest first,
+/// each naming its turn, and how many older ones left the view.
+pub const ImageNotes = struct {
+    lines: []const []const u8 = &.{},
+    older: usize = 0,
+};
+
+/// The image notes the summary keeps once `previous` folds: those its own
+/// summary kept, then one for each image of its turns, the newest
+/// `max_image_notes`. A fold saves `previous` whole, so the turns those
+/// notes came from leave the view. `arena` owns the lines.
+pub fn foldedImageNotes(arena: Allocator, previous: Payload) Allocator.Error!ImageNotes {
+    const before = splitImageNotes(previous.earlier);
+    var lines: std.ArrayList([]const u8) = .empty;
+    var older: usize = 0;
+    var kept_lines = std.mem.splitScalar(u8, before.notes, '\n');
+    while (kept_lines.next()) |line| {
+        if (std.mem.find(u8, line, image_note_open) != null) {
+            try lines.append(arena, line);
+        } else if (std.mem.endsWith(u8, line, older_image_notes)) {
+            older += std.fmt.parseUnsigned(usize, line[0 .. line.len - older_image_notes.len], 10) catch 0;
+        }
+    }
+    for (previous.turns) |turn| for (turn.users) |user| {
+        var user_lines = std.mem.splitScalar(u8, user, '\n');
+        while (user_lines.next()) |line| {
+            if (!std.mem.startsWith(u8, line, image_note_open)) continue;
+            try lines.append(arena, if (turn.number > 0) try arena.print("M{d}: {s}", .{ turn.number, line }) else line);
+        }
+    };
+    const left = lines.items.len -| max_image_notes;
+    return .{ .lines = lines.items[left..], .older = older + left };
+}
+
+/// `summary` with `notes` at its end, in place of the notes it had.
+/// Allocated with `arena` when it changes.
+pub fn withImageNotes(arena: Allocator, summary: []const u8, notes: ImageNotes) Allocator.Error![]const u8 {
+    const text = splitImageNotes(summary).text;
+    if (notes.lines.len == 0 and notes.older == 0) return text;
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(arena, text);
+    if (text.len > 0) try out.appendSlice(arena, "\n\n");
+    try out.appendSlice(arena, image_notes_heading);
+    for (notes.lines, 0..) |line, index| {
+        if (index > 0) try out.append(arena, '\n');
+        try out.appendSlice(arena, line);
+    }
+    if (notes.older > 0) try out.print(arena, "{s}{d}" ++ older_image_notes, .{ if (notes.lines.len > 0) "\n" else "", notes.older });
+    return out.items;
+}
+
+/// A summary of earlier compactions split into its own text and the image
+/// notes block at its end, if it has one.
+fn splitImageNotes(summary: []const u8) struct { text: []const u8, notes: []const u8 } {
+    if (std.mem.startsWith(u8, summary, image_notes_heading)) return .{ .text = "", .notes = summary[image_notes_heading.len..] };
+    const at = std.mem.find(u8, summary, "\n\n" ++ image_notes_heading) orelse return .{ .text = summary, .notes = "" };
+    return .{ .text = summary[0..at], .notes = summary[at + 2 + image_notes_heading.len ..] };
+}
 
 /// The provider block a checkpoint holds, or null for fx's own summary.
 pub fn providerBlock(arena: Allocator, summary: []const u8) Allocator.Error!?ProviderBlock {
@@ -943,6 +1037,23 @@ test "the saved line names only what can be opened" {
     const one = try render(alloc, .{ .turn_count = 1 }, null);
     defer alloc.free(one);
     try testing.expect(std.mem.find(u8, one, "Saved word for word: turn M1. Search them by text, or open one by its ID (like M1)") != null);
+}
+
+test "a checkpoint says when its kept turns go without their reasoning, and one written before the field reads as keeping it (D125)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dropped: Payload = .{ .turn_count = 1 };
+    dropped.kept_reasoning = kept_reasoning_dropped;
+    try testing.expectEqualStrings("dropped", (try parse(arena, try encode(arena, dropped))).?.kept_reasoning.?);
+    // An fx from before the field wrote the same bytes without it.
+    const new_bytes = try encode(arena, .{ .turn_count = 1 });
+    const null_field = ",\"kept_reasoning\":null";
+    const at = std.mem.find(u8, new_bytes, null_field).?;
+    const older = try std.mem.concat(arena, u8, &.{ new_bytes[0..at], new_bytes[at + null_field.len ..] });
+    const read = (try parse(arena, older)).?;
+    try testing.expect(read.kept_reasoning == null);
+    try testing.expectEqualStrings(new_bytes, try encode(arena, read));
 }
 
 test "a checkpoint keeps the conversation's toolbox menu, and one written before it reads as before (D103)" {

@@ -5008,13 +5008,15 @@ fn runQuestionBridge(state: *QuestionBridgeThreadState) void {
     };
 }
 
+const test_worker_prompt_wait_ms: i64 = 5_000;
+
 fn waitForQuestionBridgeSnapshot(worker: *WorkerRuntime) !worker_runtime.PendingQuestionBatchSnapshot {
-    var attempts: usize = 0;
-    while (attempts < 100) : (attempts += 1) {
+    const deadline_ms = io_mod.milliTimestamp() + test_worker_prompt_wait_ms;
+    while (true) {
         if (try worker.snapshotPendingQuestionBatch(std.testing.allocator)) |snapshot| return snapshot;
+        if (io_mod.milliTimestamp() >= deadline_ms) return error.TestExpectedEqual;
         io_mod.sleep(std.time.ns_per_ms);
     }
-    return error.TestExpectedEqual;
 }
 
 test "ask_user_question worker bridge preserves allocator ownership" {
@@ -8308,17 +8310,17 @@ fn runPermissionRequest(state: *PermissionThreadState, req_ctx: Context, call: T
 }
 
 fn waitForPermissionPrompt(worker: *WorkerRuntime, expected: []const u8) !u64 {
-    var attempts: usize = 0;
-    while (attempts < 100) : (attempts += 1) {
+    const deadline_ms = io_mod.milliTimestamp() + test_worker_prompt_wait_ms;
+    while (true) {
         var snapshot = try worker.snapshotState(std.testing.allocator);
         defer snapshot.deinit(std.testing.allocator);
         if (snapshot.pending_permission_request) |request| {
             try expectContains(request.label, expected);
             return request.id;
         }
+        if (io_mod.milliTimestamp() >= deadline_ms) return error.TestExpectedEqual;
         io_mod.sleep(1 * std.time.ns_per_ms);
     }
-    return error.TestExpectedEqual;
 }
 
 test "configured ask rule prompts the worker" {
@@ -8331,6 +8333,7 @@ test "configured ask rule prompts the worker" {
         .permission_mode = .auto,
     };
     defer rt.deinit(std.testing.allocator);
+    rt.worker.worker_processing = true;
 
     var state = PermissionThreadState{};
     const thread = try std.Thread.spawn(.{}, runPermissionRequest, .{ &state, rt.context(), ToolCall{ .id = "1", .name = "glob_files", .arguments_json = "{\"pattern\":\"*\"}" }, PermissionMode.auto });
@@ -8340,7 +8343,6 @@ test "configured ask rule prompts the worker" {
         thread.join();
     };
 
-    rt.worker.worker_processing = true;
     const request_id = try waitForPermissionPrompt(&rt.worker, "glob_files");
     try std.testing.expectEqual(
         worker_runtime.PermissionSubmissionResult.accepted,

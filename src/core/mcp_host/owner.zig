@@ -2150,12 +2150,12 @@ test "cancelling a connection's reader ends it without closing the socket" {
 
     const Attempt = struct {
         err: ?anyerror = null,
-        in_read: std.atomic.Value(bool) = .init(false),
+        started: std.Io.Event = .unset,
 
         fn run(s: std.Io.net.Stream, attempt: *@This()) void {
             var buffer: [64]u8 = undefined;
             var data = [_][]u8{buffer[0..]};
-            attempt.in_read.store(true, .release);
+            attempt.started.set(testing.io);
             _ = s.readWithControl(testing.io, &data, &.{}) catch |err| {
                 attempt.err = err;
                 return;
@@ -2167,11 +2167,8 @@ test "cancelling a connection's reader ends it without closing the socket" {
     // The task borrows `attempt` and the stream: a test that fails before the
     // cancel below leaves nothing running against them.
     errdefer task.cancel(io);
-    const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 5_000;
-    while (!attempt.in_read.load(.acquire)) {
-        if (std.Io.Clock.awake.now(io).toMilliseconds() > deadline) return error.ReaderNeverStarted;
-        try io.sleep(.fromMilliseconds(5), .awake);
-    }
+    attempt.started.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } }) catch return error.ReaderNeverStarted;
+    // Kept sleep: no hook announces once the task enters the blocking `readWithControl` syscall.
     try io.sleep(.fromMilliseconds(100), .awake);
     const started = std.Io.Clock.awake.now(io).toMilliseconds();
     task.cancel(io);
@@ -2600,6 +2597,26 @@ fn testKey(n: usize) core.Key {
     return key;
 }
 
+/// Polls the owner loop's atomic `held_configs` counter until it equals `want`.
+/// Kept sleep: `owner_test_controls.held_configs` has no wake event.
+fn waitForHeld(held: *const std.atomic.Value(usize), want: usize, err: anyerror) !void {
+    const deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + 10_000;
+    while (held.load(.acquire) != want) {
+        if (std.Io.Clock.awake.now(testing.io).toMilliseconds() > deadline) return err;
+        testing.io.sleep(.fromMilliseconds(10), .awake) catch {};
+    }
+}
+
+/// Waits until the fake server process records at least `want` "slow" calls.
+/// Kept sleep: the fake server is a separate `sh` process that appends to a file.
+fn waitForSlowCalls(fixture: *const fake_server.Fixture, want: usize) !void {
+    const deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + 10_000;
+    while (fixture.slowCalls() < want) {
+        if (std.Io.Clock.awake.now(testing.io).toMilliseconds() > deadline) return error.CallNeverReachedServer;
+        testing.io.sleep(.fromMilliseconds(10), .awake) catch {};
+    }
+}
+
 test "every key a session leaves is free for the next one, past the slot limit" {
     const alloc = testing.allocator;
     const home = try shortHome(alloc);
@@ -2625,7 +2642,7 @@ test "every key a session leaves is free for the next one, past the slot limit" 
     var client = try TestClient.connect(path);
     defer client.close();
     try client.send(.{ .hello = .{ .pid = 1 } });
-    // One key past every slot the owner has: each is registered and then left,
+    // Past every slot the owner has (300 > 256): each is registered and then left,
     // so none is still held when the next arrives.
     const count = core.max_keys + 44;
     for (0..count - 1) |n| {
@@ -2636,12 +2653,7 @@ test "every key a session leaves is free for the next one, past the slot limit" 
     }
     // Every key this session left took its engine config with it, so the
     // owner's list holds nothing for them.
-    const drained = std.Io.Clock.awake.now(testing.io).toMilliseconds() + 10_000;
-    while (held.load(.acquire) != 0) {
-        if (std.Io.Clock.awake.now(testing.io).toMilliseconds() > drained) return error.ConfigsNeverLeft;
-        // Polls the owner loop's report, a bounded wait.
-        testing.io.sleep(.fromMilliseconds(10), .awake) catch {};
-    }
+    try waitForHeld(&held, 0, error.ConfigsNeverLeft);
     // The last key registers: asking for its server reaches the engine, which
     // starts it, so a phase frame about that key arrives. A refused
     // registration would answer `refused` for it instead.
@@ -2673,13 +2685,8 @@ test "every key a session leaves is free for the next one, past the slot limit" 
         break;
     }
     try testing.expect(seen);
-    // The list holds the one key in use, and nothing of the 300 before it.
-    const grew = std.Io.Clock.awake.now(testing.io).toMilliseconds() + 10_000;
-    while (held.load(.acquire) != 1) {
-        if (std.Io.Clock.awake.now(testing.io).toMilliseconds() > grew) return error.NewConfigNotHeld;
-        // Polls the owner loop's report, a bounded wait.
-        testing.io.sleep(.fromMilliseconds(10), .awake) catch {};
-    }
+    // The list holds the one key in use, and nothing of the earlier ones.
+    try waitForHeld(&held, 1, error.NewConfigNotHeld);
 }
 
 test "a key's config goes when its last client leaves, and its engine slot stays" {
@@ -2936,6 +2943,8 @@ test "a client that leaves during a slow call does not end the other client's ca
     var caller = try TestClient.connect(path);
     defer caller.close();
     var leaving = try TestClient.connect(path);
+    var leaving_closed = false;
+    defer if (!leaving_closed) leaving.close();
     try registerFor(&caller, fixture.server);
     try registerFor(&leaving, fixture.server);
     // Both registrations must reach the owner before a call goes out; a
@@ -2943,17 +2952,14 @@ test "a client that leaves during a slow call does not end the other client's ca
     testing.io.sleep(.fromMilliseconds(100), .awake) catch {};
     // The fake never answers a call that mentions "slow".
     try caller.send(.{ .call = .{ .key = test_key, .id = 1, .tool = "echo", .arguments = "{\"text\":\"slow\"}" } });
-    // The call must be in flight when the other client leaves, and the owner
-    // tells the session nothing when it takes the call.
-    testing.io.sleep(.fromMilliseconds(200), .awake) catch {};
+    // Wait until the call reaches the fake server before the other client leaves.
+    try waitForSlowCalls(&fixture, 1);
     leaving.close();
+    leaving_closed = true;
     var arena: std.heap.ArenaAllocator = .init(alloc);
     defer arena.deinit();
     // Nothing ended the caller's call.
-    _ = caller.called(arena.allocator(), 1, 400) catch |err| switch (err) {
-        error.Timeout => {},
-        else => return err,
-    };
+    try testing.expectError(error.Timeout, caller.called(arena.allocator(), 1, 400));
     // It ends when its own caller cancels it.
     try caller.send(.{ .cancel = .{ .id = 1 } });
     const ended = try caller.called(arena.allocator(), 1, 5_000);

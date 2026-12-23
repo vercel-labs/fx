@@ -962,6 +962,7 @@ test {
     _ = @import("ui/transcript/frozen_prefix.zig");
     _ = @import("ui/transcript/frozen_prefix_tests.zig");
     _ = @import("ui/transcript/full_transcript_worker.zig");
+    _ = @import("ui/transcript/history_fill_test_controls.zig");
     _ = @import("ui/transcript/io.zig");
     _ = @import("ui/transcript/painter.zig");
     _ = @import("ui/transcript/resume_projection.zig");
@@ -977,6 +978,7 @@ test {
     _ = @import("ui/transcript/transcript_window_runtime_tests.zig");
     _ = @import("ui/transcript/transcript_window_shell.zig");
     _ = @import("ui/transcript/viewport_runtime.zig");
+    _ = @import("ui/transcript/writer.zig");
     _ = @import("usage/accounts.zig");
     _ = @import("usage/cache.zig");
     _ = @import("usage/codex.zig");
