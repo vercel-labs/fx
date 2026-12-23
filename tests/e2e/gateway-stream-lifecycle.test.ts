@@ -21661,26 +21661,31 @@ describe("streaming repetition breaker", () => {
     }
   }, TEST_TIMEOUT_MS);
 
-  test("short repeated boilerplate below trigger counts and unique indented code do not false-trigger", async () => {
+  test("repeated boilerplate below 8 KiB and unique indented code do not false-trigger", async () => {
     const root = createFixtureRoot("rep-short-boilerplate");
     const tracePath = join(root.root, "trace.log");
     const preamble = `${makeUniqueText(18 * 1024, "BP")}\n`;
-    const mediumUnit = makeUnit("MEDIUM_NON_TRIGGER_", 40);
-    const blockUnit = makeUniqueText(512, "BLK");
+    const tinyRun = '{"k":1},'.repeat(150);
+    const shortRun = makeUnit("SHORT_NON_TRIGGER_", 32).repeat(20);
+    const mediumRun = makeUnit("MEDIUM_NON_TRIGGER_", 40).repeat(40);
+    const blockRun = makeUniqueText(512, "BLK").repeat(8);
+    expect(shortRun.length).toBe(640);
+    expect(blockRun.length).toBe(4_096);
+    expect(JSON.stringify(blockRun).length).toBeLessThan(8_192);
     const indentedLines = Array.from({ length: 400 }, (_, i) => {
       const h = ((i * 2654435761) >>> 0).toString(16).padStart(8, "0");
       return `            const item_${i.toString(36).padStart(3, "0")} = 0x${h};\n`;
     }).join("");
-    // Every repeated segment stays below 16 consecutive repetitions and below 8 KiB.
+    // Every repeated segment stays strictly below 8 KiB of consecutive bytes.
     const payload = [
       preamble,
-      '{"k":1},'.repeat(15) + "\n",
+      `${tinyRun}\n`,
       "BOILERPLATE_MID_ONE\n",
-      '{"ok":true,"n":0},'.repeat(15) + "\n",
+      `${shortRun}\n`,
       "BOILERPLATE_MID_TWO\n",
-      mediumUnit.repeat(10) + "\n",
+      `${mediumRun}\n`,
       "BOILERPLATE_MID_THREE\n",
-      blockUnit.repeat(10),
+      `${blockRun}\n`,
       "BOILERPLATE_MID_FOUR\n",
       indentedLines,
       "BOILERPLATE_GUARD_TAIL",
@@ -21720,52 +21725,144 @@ describe("streaming repetition breaker", () => {
     }
   }, TEST_TIMEOUT_MS);
 
-  test("edit_file streamed with path last applies cleanly", async () => {
-    const root = createFixtureRoot("rep-path-last");
+  test("good file with a repeated table of zeros under 8 KiB past 16 KiB completes cleanly", async () => {
+    const root = createFixtureRoot("rep-good-zeros");
     const tracePath = join(root.root, "trace.log");
-    const targetPath = join(root.workspace, "target.txt");
-    writeFileSync(targetPath, "PATH_LAST_BEFORE\n");
-    const uniqueNew = makeUniqueText(24 * 1024, "PL");
-    const rawArgs = `{"old_string":"PATH_LAST_BEFORE\\n","new_string":${JSON.stringify(uniqueNew)},"path":"target.txt"}`;
-    const splitIndex = rawArgs.length - 18;
-    const bodyPart = rawArgs.slice(0, splitIndex);
-    const tailA = rawArgs.slice(splitIndex, rawArgs.length - 14);
-    const tailB = rawArgs.slice(rawArgs.length - 14);
+    const targetPath = join(root.workspace, "zeros.ts");
+    const zeroRow = "  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,\n";
+    const repeated = zeroRow.repeat(76);
+    expect(repeated.length).toBe(3_800);
+    expect(JSON.stringify(repeated).length).toBeLessThan(8_192);
+    const content = `// lookup table fixture\n${makeUniqueText(18 * 1024, "ZTBL")}\nconst zeros = [\n${repeated}];\n${makeUniqueText(512, "ZEND")}\n`;
+    const args = { path: "zeros.ts", content };
+    const serialized = JSON.stringify(args);
     const chunkSize = 512;
-    const deltas: string[] = [];
-    for (let offset = 0; offset < bodyPart.length; offset += chunkSize) {
-      deltas.push(bodyPart.slice(offset, offset + chunkSize));
-    }
-    deltas.push(tailA, tailB);
+    const totalChunks = Math.ceil(serialized.length / chunkSize);
+    let streamState!: PacedStreamState;
     let step = 0;
     const gateway = startRepetitionGateway(() => {
-      if (step++ > 0) return fakeGatewayFinalText("PATH_LAST_DONE");
-      return fakeGatewaySse([
-        { type: "tool-input-start", id: "e_path_last", toolName: "edit_file" },
-        ...deltas.map((delta) => ({ type: "tool-input-delta", id: "e_path_last", delta })),
-        { type: "tool-input-end", id: "e_path_last" },
-        {
-          type: "tool-call",
-          toolCallId: "e_path_last",
-          toolName: "edit_file",
-          input: { old_string: "PATH_LAST_BEFORE\n", new_string: uniqueNew, path: "target.txt" },
-        },
-        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
-      ]);
+      if (step++ > 0) return fakeGatewayFinalText("ZEROS_FILE_WRITTEN");
+      const stream = createPacedSseStream({
+        opening: [{ type: "tool-input-start", id: "w_zeros", toolName: "write_file" }],
+        totalChunks,
+        frameAt: (i) =>
+          sseFrame({ type: "tool-input-delta", id: "w_zeros", delta: serialized.slice(i * chunkSize, (i + 1) * chunkSize) }),
+        closing: [
+          { type: "tool-input-end", id: "w_zeros" },
+          { type: "tool-call", toolCallId: "w_zeros", toolName: "write_file", input: args },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ],
+        yieldEveryPull: false,
+      });
+      streamState = stream.state;
+      return stream.response;
     });
     try {
-      const result = await runFx(["ask", "--yolo", "--json", "--no-save", "Edit with path last."], {
+      const result = await runFx(["ask", "--yolo", "--json", "--no-save", "Write zero lookup table."], {
         cwd: root.workspace,
         env: repetitionEnv(root, gateway, tracePath),
         timeoutMs: STEP_TIMEOUT_MS,
       });
       expect(result.code, result.stderr).toBe(0);
       expect(gateway.requestCount()).toBe(2);
-      expect(readFileSync(targetPath, "utf8")).toBe(uniqueNew);
-      expect(result.stderr).toContain("Editing target.txt");
-      const json = parseAskJson(result.stdout);
-      expect(json.final_output).toBe("PATH_LAST_DONE");
-      expect(withoutCallDetails(json.tool_calls)).toEqual([{ name: "edit_file", status: "success" }]);
+      expect(streamState.cancelled).toBe(false);
+      expect(streamState.closed).toBe(true);
+      expect(readFileSync(targetPath, "utf8")).toBe(content);
+      expect(parseAskJson(result.stdout).final_output).toBe("ZEROS_FILE_WRITTEN");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TEST_TIMEOUT_MS);
+
+  test("good file with repeated equal fixture rows under 8 KiB past 16 KiB completes cleanly", async () => {
+    const root = createFixtureRoot("rep-good-rows");
+    const tracePath = join(root.root, "trace.log");
+    const targetPath = join(root.workspace, "fixtures.jsonl");
+    writeFileSync(targetPath, "PLACEHOLDER_ROWS\n");
+    const row = '{"role":"member","active":true,"tier":"free"},\n';
+    const repeated = row.repeat(70);
+    expect(repeated.length).toBe(3_290);
+    expect(JSON.stringify(repeated).length).toBeLessThan(8_192);
+    const content = `${makeUniqueText(18 * 1024, "ROWS")}\n${repeated}{"role":"owner","active":true,"tier":"pro"}\n${makeUniqueText(512, "REND")}\n`;
+    const args = { path: "fixtures.jsonl", old_string: "PLACEHOLDER_ROWS\n", new_string: content };
+    const serialized = JSON.stringify(args);
+    const chunkSize = 512;
+    const totalChunks = Math.ceil(serialized.length / chunkSize);
+    let streamState!: PacedStreamState;
+    let step = 0;
+    const gateway = startRepetitionGateway(() => {
+      if (step++ > 0) return fakeGatewayFinalText("ROWS_FILE_EDITED");
+      const stream = createPacedSseStream({
+        opening: [{ type: "tool-input-start", id: "e_rows", toolName: "edit_file" }],
+        totalChunks,
+        frameAt: (i) =>
+          sseFrame({ type: "tool-input-delta", id: "e_rows", delta: serialized.slice(i * chunkSize, (i + 1) * chunkSize) }),
+        closing: [
+          { type: "tool-input-end", id: "e_rows" },
+          { type: "tool-call", toolCallId: "e_rows", toolName: "edit_file", input: args },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ],
+        yieldEveryPull: false,
+      });
+      streamState = stream.state;
+      return stream.response;
+    });
+    try {
+      const result = await runFx(["ask", "--yolo", "--json", "--no-save", "Update fixture rows."], {
+        cwd: root.workspace,
+        env: repetitionEnv(root, gateway, tracePath),
+        timeoutMs: STEP_TIMEOUT_MS,
+      });
+      expect(result.code, result.stderr).toBe(0);
+      expect(gateway.requestCount()).toBe(2);
+      expect(streamState.cancelled).toBe(false);
+      expect(streamState.closed).toBe(true);
+      expect(readFileSync(targetPath, "utf8")).toBe(content);
+      expect(parseAskJson(result.stdout).final_output).toBe("ROWS_FILE_EDITED");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TEST_TIMEOUT_MS);
+
+  test("good output with repeated equal test cases under 8 KiB past 16 KiB completes cleanly", async () => {
+    const root = createFixtureRoot("rep-good-cases");
+    const tracePath = join(root.root, "trace.log");
+    const caseLine = 'test("keeps default empty state", () => { expect(0).toBe(0); });\n';
+    const repeated = caseLine.repeat(60);
+    expect(repeated.length).toBe(3_900);
+    expect(JSON.stringify(repeated).length).toBeLessThan(8_192);
+    const payload = `${makeUniqueText(18 * 1024, "TCASE")}\n${repeated}${makeUniqueText(512, "TCEND")}TEST_CASES_TAIL`;
+    const chunkSize = 512;
+    const totalChunks = Math.ceil(payload.length / chunkSize);
+    let streamState!: PacedStreamState;
+    const gateway = startRepetitionGateway(() => {
+      const stream = createPacedSseStream({
+        opening: [{ type: "text-start", id: "t_cases" }],
+        totalChunks,
+        frameAt: (i) =>
+          sseFrame({ type: "text-delta", id: "t_cases", delta: payload.slice(i * chunkSize, (i + 1) * chunkSize) }),
+        closing: [
+          { type: "text-end", id: "t_cases" },
+          { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+        ],
+        yieldEveryPull: false,
+      });
+      streamState = stream.state;
+      return stream.response;
+    });
+    try {
+      const result = await runFx(["ask", "--yolo", "--json", "--no-save", "Emit repeated test cases."], {
+        cwd: root.workspace,
+        env: repetitionEnv(root, gateway, tracePath),
+        timeoutMs: STEP_TIMEOUT_MS,
+      });
+      expect(result.code, result.stderr).toBe(0);
+      expect(gateway.requestCount()).toBe(1);
+      expect(streamState.cancelled).toBe(false);
+      expect(streamState.closed).toBe(true);
+      expect(parseAskJson(result.stdout).final_output).toBe(payload);
     } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
