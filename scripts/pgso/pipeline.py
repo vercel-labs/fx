@@ -2472,6 +2472,7 @@ def _converge_cold_pre_minsize(
     candidate_bc = stage_dir / "candidate.bc"
     cold_mark = set(ctx.cold_mark)
     pinned_unmarked: set[str] = set()
+    hot_cone_pinned: set[str] = set()
     force_cold_warned: set[str] = set()
     hot_or_startup = ctx.base_hot | ctx.base_opt
     cand_info: dict[str, Any] | None = None
@@ -2516,7 +2517,7 @@ def _converge_cold_pre_minsize(
                     missing_hot,
                     extra_hot,
                     hot_or_startup=hot_or_startup,
-                    protected=ctx.protected | ctx.profiled_names,
+                    protected=ctx.k_roots | ctx.profiled_names,
                     cand_callers_of=invert_call_graph(cand_info["callees"]),
                     prep_callers_of=ctx.prep_callers_of,
                     prep_callees=ctx.prep_callees,
@@ -2550,6 +2551,7 @@ def _converge_cold_pre_minsize(
             k_roots=ctx.k_roots,
             prep_callees=ctx.prep_callees,
             prep_insns=ctx.prep_insns,
+            hot_cone_pinned=hot_cone_pinned,
         )
 
     _require_bitcode_header(candidate_bc)
@@ -2564,6 +2566,10 @@ def _converge_cold_pre_minsize(
     return candidate_bc, cand_info, cold_mark, attempts_used
 
 
+class _ColdPreMinsizeProtectedRootError(PgsoError):
+    """Raised when a protected k_root enters cold_mark; fails the build rather than falling back."""
+
+
 def _verify_and_finalize_cold_pre_minsize(
     toolchain: Toolchain,
     paths: PipelinePaths,
@@ -2575,6 +2581,12 @@ def _verify_and_finalize_cold_pre_minsize(
     attempts_used: int,
 ) -> tuple[str, ...]:
     """Enforce hot/startup/symbol invariants, mark cold-only survivors, and install bitcode."""
+    downgraded_roots = sorted(cold_mark & ctx.k_roots)
+    if downgraded_roots:
+        raise _ColdPreMinsizeProtectedRootError(
+            f"cold pre-minsize marked {len(downgraded_roots)} protected k_root function(s) cold: "
+            + ", ".join(downgraded_roots[:10])
+        )
     cand_hot = set(cand_info["hot"])
     cand_opt = set(cand_info["optsize"])
     raw_missing = ctx.base_hot - cand_hot
@@ -2609,7 +2621,7 @@ def _verify_and_finalize_cold_pre_minsize(
         hot_called_extra = [
             fn
             for fn in extra_hot
-            if fn in ctx.protected
+            if fn in ctx.k_roots
             or fn in ctx.profiled_names
             or (callers_of.get(fn, set()) & hot_or_startup)
         ]
@@ -2766,7 +2778,7 @@ def _refine_cold_pre_minsize(
         return _verify_and_finalize_cold_pre_minsize(
             toolchain, paths, stage_dir, ctx, candidate_bc, cand_info, cold_mark, attempts_used
         )
-    except PipelineCancelled:
+    except (PipelineCancelled, _ColdPreMinsizeProtectedRootError):
         raise
     except PgsoError as error:
         _record_cold_pre_minsize_fallback(paths, str(error), attempts=attempts_counter[0])
