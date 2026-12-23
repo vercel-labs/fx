@@ -3595,6 +3595,55 @@ test "session detail text shows saved control bytes as escapes and keeps lines a
     }
 }
 
+test "session detail text shows saved bidirectional controls as escapes and keeps emoji joiners" {
+    const alloc = std.testing.allocator;
+    var summary_text = "sum \u{202e}x".*;
+    var user_text = "ask \u{202e}txt \u{1f469}\u{200d}\u{1f4bb}".*;
+    var assistant_text = "reply \u{2066}iso\u{2069} \u{061c} \u{200f} \u{0645}\u{0631}\u{062d}\u{0628}\u{0627} \u{05e9}\u{05dc}\u{05d5}\u{05dd}".*;
+    var step_text = "step \u{202e}s".*;
+    var call_id = "call1".*;
+    var tool_name = "shell".*;
+    var output = "out \u{200e}x\u{202e}y".*;
+    var path = "dir/name".*;
+    var calls = [_]types.ToolCall{.{ .id = &call_id, .name = &tool_name, .arguments_json = "{\"x\":\"\u{202e}\"}" }};
+    var results = [_]types.PersistedToolResult{.{ .tool_call_id = &call_id, .tool_name = &tool_name, .status = .success, .output = &output, .output_bytes = output.len, .stored_output_bytes = output.len }};
+    var steps = [_]types.ToolExecutionStep{.{ .assistant = &step_text, .tool_calls = &calls, .tool_results = &results }};
+    var files = [_]types.FileEvidence{.{ .path = &path, .tool_call_id = &call_id, .tool_name = &tool_name }};
+    var history = [_]types.HistoryTurn{
+        .{ .compacted_summary = .{ .summary = &summary_text, .removed_turn_count = 1, .compaction_count = 1 } },
+        .{ .assistant = .{ .user = .{ .text = &user_text }, .assistant = &assistant_text, .execution = .{ .tool_steps = &steps, .files = &files } } },
+    };
+    var model = "m".*;
+    const snapshot: SessionDetailSnapshot = .{ .state = .{
+        .id = @constCast("s1"),
+        .origin_workspace_root = @constCast("/Users/example/w"),
+        .workspace_root = @constCast("/Users/example/w"),
+        .created_at_ms = 1,
+        .updated_at_ms = 2,
+        .conversation_language = types.ConversationLanguage.default(),
+        .preferences = .{ .model = &model, .effort = .auto, .fast_mode = false },
+        .history = &history,
+        .total_input_tokens = 0,
+        .total_output_tokens = 0,
+    } };
+    const text = try snapshot.renderText(alloc);
+    defer alloc.free(text);
+    try std.testing.expect(text_utils.isTerminalSafeText(text));
+    for ([_][]const u8{ "\u{202e}", "\u{2066}", "\u{2069}", "\u{061c}", "\u{200e}", "\u{200f}" }) |raw| {
+        try std.testing.expect(std.mem.find(u8, text, raw) == null);
+    }
+    for ([_][]const u8{
+        "sum \\u{202e}x\n",
+        "ask \\u{202e}txt \u{1f469}\u{200d}\u{1f4bb}\n",
+        "step \\u{202e}s\n",
+        "{\"x\":\"\\u{202e}\"}\n",
+        "out \\u{200e}x\\u{202e}y\n",
+        "reply \\u{2066}iso\\u{2069} \\u{061c} \\u{200f} \u{0645}\u{0631}\u{062d}\u{0628}\u{0627} \u{05e9}\u{05dc}\u{05d5}\u{05dd}\n",
+    }) |expected| {
+        try std.testing.expect(std.mem.find(u8, text, expected) != null);
+    }
+}
+
 /// `fx sessions --live`: each session an fx process has open now, with its
 /// subagents, nested under the subagent that started them.
 pub const LiveSessionListSnapshot = struct {
@@ -4930,8 +4979,8 @@ fn writeSessionUserTurnText(writer: *std.Io.Writer, alloc: Allocator, user: type
 }
 
 /// Saved text as a terminal can show it: lines and tabs stay, and every
-/// other control byte becomes a visible escape, so a model's or a tool's
-/// own sequences never reach the terminal.
+/// other control byte, C1 control, and bidirectional control becomes a visible
+/// escape, so a model's or a tool's own sequences never reach the terminal.
 fn writeTextBlock(writer: *std.Io.Writer, alloc: Allocator, text: []const u8) !void {
     if (text.len == 0) {
         try writer.writeAll("(empty)\n");
