@@ -1,5 +1,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
+
+/// Maximum interactive instances one fx process allows via `--instances`.
+const max_instances: usize = @import("../agents/agents.zig").max_instances;
 const experiment_build = @import("../config/experiment_build.zig");
 const io_mod = @import("../shared/io.zig");
 const mcp_call_client = @import("../mcp_host/mcp_call_client.zig");
@@ -199,6 +202,7 @@ pub const LaunchModifiers = struct {
 
     /// `--profile <name>`: the agent profile main runs in. Owned.
     profile_name: ?[]u8 = null,
+
     /// `--instances <n>`: how many fx instances the host opens at startup,
     /// each with its own session.
     instances: ?usize = null,
@@ -862,8 +866,9 @@ fn parseLaunchFlags(alloc: Allocator, args: []const [:0]const u8, mode: LaunchFl
                 modifiers.profile_name = owned;
             },
             .instances => {
+                if (std.mem.findScalar(u8, value, '_') != null) return error.InvalidInstancesValue;
                 const count = std.fmt.parseUnsigned(usize, value, 10) catch return error.InvalidInstancesValue;
-                if (count == 0) return error.InvalidInstancesValue;
+                if (count == 0 or count > max_instances) return error.InvalidInstancesValue;
                 modifiers.instances = count;
             },
             .control_dir => {
@@ -6488,7 +6493,7 @@ fn globalLaunchErrorMessage(err: anyerror) ?[]const u8 {
         error.MissingModelValue => "--model requires a model id",
         error.MissingProfileValue => "--profile requires a profile name",
         error.InvalidProfileName => "--profile names use lowercase letters, digits, '-', or '_'",
-        error.InvalidInstancesValue => "--instances takes a whole number of at least 1",
+        error.InvalidInstancesValue => "--instances takes a whole number from 1 to 64",
         error.MissingControlDirValue => "--control-dir requires a directory path",
         error.MissingControlKeyFd => "--control-dir requires --control-key-fd <n>, the fd fx reads its signing key from",
         error.MissingControlDirForKey => "--control-key-fd applies only with --control-dir",
@@ -8379,6 +8384,8 @@ test "--instances takes a whole number of at least 1" {
     const invalid = [_][]const [:0]const u8{
         &.{ @constCast("--instances"), @constCast("0") },
         &.{@constCast("--instances=0")},
+        &.{@constCast("--instances=65")},
+        &.{@constCast("--instances=1_0")},
         &.{ @constCast("--instances"), @constCast("two") },
         &.{@constCast("--instances=-1")},
         &.{@constCast("--instances=")},
@@ -8387,7 +8394,7 @@ test "--instances takes a whole number of at least 1" {
     // A bare `--instances` is the shared parser's missing value.
     try std.testing.expectError(error.InvalidFlag, parseGlobalLaunchArgs(std.testing.allocator, &.{@constCast("--instances")}));
     try std.testing.expectEqualStrings("--instances", launchFlagFailure(&.{@constCast("--instances")}).?.missing_value);
-    try std.testing.expectEqualStrings("--instances takes a whole number of at least 1", globalLaunchErrorMessage(error.InvalidInstancesValue).?);
+    try std.testing.expectEqualStrings("--instances takes a whole number from 1 to 64", globalLaunchErrorMessage(error.InvalidInstancesValue).?);
 
     var parsed = try parseGlobalLaunchArgs(std.testing.allocator, &.{ @constCast("--instances"), @constCast("3") });
     defer parsed.deinit(std.testing.allocator);

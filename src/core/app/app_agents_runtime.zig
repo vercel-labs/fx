@@ -5285,6 +5285,7 @@ pub fn Runtime(comptime App: type) type {
         /// Adds a new top-level instance, last among the hosted agents, with a
         /// placeholder id until its session names it.
         pub fn addInstance(app: *App) !*ChildAgent {
+            if (openInstanceCount(app) >= agents.max_instances) return error.TooManyInstances;
             const child = try app.alloc.create(ChildAgent);
             errdefer app.alloc.destroy(child);
             child.* = .{ .id = try app.alloc.dupe(u8, "instance"), .agent = .{ .app = @ptrCast(app), .role = .instance, .screen_id = takeScreenId(app) } };
@@ -5462,6 +5463,9 @@ pub fn Runtime(comptime App: type) type {
             // start before the close counts it (`dropPrompts`,
             // `tests/tla/submit_gate/SubmitGate.tla` NoSilentDrop,
             // `mutant-close-cancels-only`, `mutant-join-before-stop`).
+            if (comptime @hasDecl(App, "withdrawIntercomSession")) {
+                if (app_session_runtime.Runtime(App).activeSessionId(root)) |session_id| app.withdrawIntercomSession(session_id);
+            }
             root.worker.requestShutdown();
             stopSet(app, tree.items, root_host);
             debug_trace.eventf("host", "instance_closed", .{}, "agent={s} subagents={d}", .{ label, tree.items.len });

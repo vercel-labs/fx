@@ -2248,6 +2248,9 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasField(@TypeOf(agent.session_persistence), "switch_dropped_unconfirmed_prompts")) {
                 agent.session_persistence.switch_dropped_unconfirmed_prompts += stopped.dropped.subagent_unconfirmed;
             }
+            if (comptime @hasDecl(App, "withdrawIntercomSession")) {
+                if (activeSessionId(agent)) |session_id| app.withdrawIntercomSession(session_id);
+            }
             closeSessionForSwitch(app, agent);
             app.stopStream(agent);
             app.shell.clearTranscript(app.alloc);

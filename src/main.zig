@@ -1062,7 +1062,12 @@ const App = struct {
             // until the terminal answers the image query that bootstrap
             // sends, and from then on every close removes its folder.
             app.tool_image_display = try .init(std.heap.c_allocator);
-            closer.setRemoveFiles(tool_image_display.removeFolderForClose);
+        }
+        // Register composite close-file cleanup unconditionally (hoisted outside
+        // `inline_tool_images`) so intercom offers also unlink on signal/hang-up
+        // without changing `closer.zig` (`RULES.md` R2.5, R3.9).
+        if (comptime !host_target.is_wasm) {
+            closer.setRemoveFiles(removeFilesForClose);
         }
         errdefer if (comptime experiment_build.included) {
             if (app.tool_image_display) |*display| display.deinit();
@@ -1764,6 +1769,19 @@ const App = struct {
         return ui_render.formatResumeHandoff(buffer, session_id);
     }
 
+    fn removeFilesForClose() void {
+        if (comptime experiment_build.included) tool_image_display.removeFolderForClose();
+        if (comptime experiment_build.native and host_profile.durable_sessions and !host_target.is_wasm) {
+            app_intercom_runtime.removeFilesForClose();
+        }
+    }
+
+    pub fn withdrawIntercomSession(self: *App, session_id: []const u8) void {
+        if (comptime experiment_build.native and host_profile.durable_sessions and !host_target.is_wasm) {
+            IntercomAppRuntime.withdrawSession(self, session_id);
+        }
+    }
+
     /// Full teardown for hosts that keep running after the shell ends, such as
     /// the cooperative host. Native interactive exit uses
     /// `shutdownForProcessExit`.
@@ -1777,6 +1795,9 @@ const App = struct {
         self.trace_job.cancel();
         // First too, so an MCP reload changes no host from here on; the MCP stop awaits it.
         self.mcp.cancelReload();
+        if (comptime experiment_build.native and host_profile.durable_sessions and !host_target.is_wasm) {
+            IntercomAppRuntime.withdrawAll(self);
+        }
         // Only real interactive sessions earn a shutdown report; failed
         // startups (no TTY, too small) reach deinit through errdefer and must
         // not write to the profile directory.
@@ -1953,6 +1974,7 @@ const App = struct {
         InputAppRuntime.endLatePasteForExit(self);
         self.trace_job.cancel();
         self.mcp.cancelReload();
+        if (comptime experiment_build.native and host_profile.durable_sessions) IntercomAppRuntime.withdrawAll(self);
         app_lifecycle.closeOnHangup(AgentsAppRuntime.anyTurnProcessing(self));
     }
 
@@ -2178,6 +2200,7 @@ const App = struct {
         self.releaseTerminalTraced(&shutdown_trace, .clear_all);
         app_lifecycle.noteTerminalGivenBack();
         app_lifecycle.emitCloseSignalResumeLine(resume_line);
+        if (comptime experiment_build.native and host_profile.durable_sessions) IntercomAppRuntime.withdrawAll(self);
         closer.finishLoopSignalPresentation();
         closer.holdForCloseSignal();
     }
@@ -2932,7 +2955,7 @@ const App = struct {
         // choice.
         const child_run = agent.child_run;
         const titled_like_main = if (child_run) |current| current.credential == null else true;
-        if (recovery_checkpoint == null and titled_like_main) {
+        if (recovery_checkpoint == null and titled_like_main and author != .peer) {
             SessionAppRuntime.maybeStartSessionTitleGeneration(self, agent, prompt);
         }
         const source_images = if (recovery_checkpoint) |checkpoint|
@@ -29935,7 +29958,7 @@ test "wait card: the picker the subagent's own answer opened keeps the card back
     // "Switch to another model" queued the picker, and its event waits for
     // the main loop: the card is not lent in the pass before it opens, so it
     // never flashes under the picker.
-    try payer.agent.worker.pushEvent(alloc, .open_model_picker);
+    try payer.agent.worker.pushEvent(alloc, .{ .open_model_picker = .{} });
     defer freeTestQueuedEventsWith(alloc, &payer.agent);
     App.AgentsAppRuntime.lendPrompt(&app);
     try std.testing.expect(app.wait_card_lender == null);
@@ -30472,7 +30495,7 @@ test "a hidden agent's worker model picker, opened as its events run in its visi
 
         // The hidden agent's worker asks for the picker, and the tick runs its
         // events in its visit, which puts it in `screen_owner`.
-        try hidden.agent.worker.pushEvent(std.heap.c_allocator, .open_model_picker);
+        try hidden.agent.worker.pushEvent(std.heap.c_allocator, .{ .open_model_picker = .{} });
         try App.AgentsAppRuntime.tickChildren(&app, {}, App.tickAgentInContext);
 
         try std.testing.expect(app.screen_owner == null);

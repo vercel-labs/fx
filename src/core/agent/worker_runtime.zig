@@ -899,6 +899,12 @@ const RestartedPrompt = struct {
     author: MessageAuthor,
 };
 
+/// Whether a worker-requested picker originated from a peer-initiated turn,
+/// stamped under `worker_mutex` when queued so drain does not race turn end.
+const PickerOrigin = struct {
+    from_peer: bool = false,
+};
+
 /// Something a worker hands the screen. A payload over 56 bytes is boxed, so
 /// a queued event stays small whatever its kind. In an event passed to
 /// `pushEvent`, the boxes and slices are borrowed; in a queued event they are
@@ -925,11 +931,11 @@ pub const WorkerEvent = union(enum) {
     assistant_presentation: assistant_presentation.Event,
     notification: notification_contract.Notification,
     question_requested,
-    open_model_picker,
-    open_google_api_key_picker,
+    open_model_picker: PickerOrigin,
+    open_google_api_key_picker: PickerOrigin,
     /// The out-of-credits picker's "Switch provider": `/provider` opens while
     /// the request waits.
-    open_provider_picker,
+    open_provider_picker: PickerOrigin,
     semantic_notice: *const types.SemanticNotice,
     /// A turn checked the launch `--effort` against the model's levels: the
     /// screen shows the effort it runs at as the session's, and the launch
@@ -1322,6 +1328,8 @@ pub const WorkerRuntime = struct {
     /// Places held for other agents' messages on their way to this queue
     /// (`reserveAgentMessage`), which the cap counts as waiting.
     reserved_agent_messages: usize = 0,
+    /// Author of the currently executing turn (`.user` when idle). Guarded by `worker_mutex`.
+    active_turn_author: MessageAuthor = .user,
     /// The last turn a boundary ended so a waiting image or `$skill` could
     /// run as the next turn (`handedOff`).
     handed_off_turn_id: u64 = 0,
@@ -1720,6 +1728,17 @@ pub const WorkerRuntime = struct {
         return self.worker_stop_requested;
     }
 
+    /// True once shutdown has been requested or the exit decision closed the queue.
+    pub fn closedForAdmission(self: *WorkerRuntime) bool {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return self.closedForAdmissionLocked();
+    }
+
+    fn closedForAdmissionLocked(self: *const WorkerRuntime) bool {
+        return self.worker_stop_requested or self.exit_queue_closed;
+    }
+
     /// Set once fx exits (`requestShutdown`). A turn whose request waits to
     /// be sent again then leaves its turn open for the next launch rather
     /// than ending it as cancelled (`Config.exit_flag`,
@@ -1996,9 +2015,21 @@ pub const WorkerRuntime = struct {
         return self.worker_processing and self.active_turn_id == turn_id;
     }
 
+    fn activeTurnIsPeerLocked(self: *const WorkerRuntime) bool {
+        return self.worker_processing and self.active_turn_id != 0 and self.active_turn_author == .peer;
+    }
+
+    pub fn recoverySignInWaitingForUser(self: *WorkerRuntime) bool {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        if (!self.recovery_sign_in_waiting.load(.seq_cst)) return false;
+        return !self.activeTurnIsPeerLocked();
+    }
+
     /// Turn `turn_id` begins now. Caller holds `worker_mutex`.
-    fn beginActiveTurnLocked(self: *WorkerRuntime, turn_id: u64) void {
+    fn beginActiveTurnLocked(self: *WorkerRuntime, turn_id: u64, author: MessageAuthor) void {
         self.active_turn_id = turn_id;
+        self.active_turn_author = author;
         self.last_begun_turn_id = turn_id;
     }
 
@@ -2134,7 +2165,14 @@ pub const WorkerRuntime = struct {
         try self.worker_events.ensureUnusedCapacity(alloc, 1);
         var tool_transition = try self.prepareActiveToolTransitionLocked(alloc, event);
         errdefer tool_transition.deinit(alloc);
-        self.worker_events.appendAssumeCapacity(event);
+        var queued_event = event;
+        switch (queued_event) {
+            .open_model_picker => |*picker| picker.from_peer = picker.from_peer or self.activeTurnIsPeerLocked(),
+            .open_google_api_key_picker => |*picker| picker.from_peer = picker.from_peer or self.activeTurnIsPeerLocked(),
+            .open_provider_picker => |*picker| picker.from_peer = picker.from_peer or self.activeTurnIsPeerLocked(),
+            else => {},
+        }
+        self.worker_events.appendAssumeCapacity(queued_event);
         // A turn's phase is published from its first step's begin on
         // (`processQueuedPromptLoop` in runtime/orchestrator.zig), so the
         // turn no longer waits to start.
@@ -2245,7 +2283,7 @@ pub const WorkerRuntime = struct {
         if (self.finalization_failure) |failure| {
             return .{ .finalization_failed = failure };
         }
-        if (self.worker_stop_requested) return .stopped;
+        if (self.closedForAdmissionLocked()) return .stopped;
         return .open;
     }
 
@@ -2314,7 +2352,7 @@ pub const WorkerRuntime = struct {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         if (!self.worker_processing or self.active_turn_id == 0 or
-            self.direct_steering_closed or self.worker_stop_requested or
+            self.direct_steering_closed or self.closedForAdmissionLocked() or
             self.worker_cancel_requested.load(.seq_cst) or self.olderMailWaitsLocked()) return false;
         var queued = prompt;
         queued.delivery = .{ .active_turn = self.active_turn_id };
@@ -2356,7 +2394,7 @@ pub const WorkerRuntime = struct {
         defer self.worker_mutex.unlock(io_mod.getIo());
         if (reserved and self.reserved_agent_messages > 0) self.reserved_agent_messages -= 1;
         if (self.finalization_failure != null) return error.TurnFinalizationDeliveryFailed;
-        if (self.worker_stop_requested) return error.WorkerStopped;
+        if (self.closedForAdmissionLocked()) return error.WorkerStopped;
         if (!reserved and queued.mail == .message and self.agentMessageCountLocked() >= agent_frame.queue_cap) {
             return error.QueueFull;
         }
@@ -2422,6 +2460,7 @@ pub const WorkerRuntime = struct {
     pub fn reserveAgentMessage(self: *WorkerRuntime) bool {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
+        if (self.closedForAdmissionLocked()) return false;
         if (self.agentMessageCountLocked() >= agent_frame.queue_cap) return false;
         self.reserved_agent_messages += 1;
         return true;
@@ -2537,7 +2576,7 @@ pub const WorkerRuntime = struct {
         self.worker_processing = true;
         self.began_work = true;
         self.noteTurnBegins();
-        self.beginActiveTurnLocked(turn_id);
+        self.beginActiveTurnLocked(turn_id, prompt.author);
         self.tool_phase_step_id = null;
         self.clearToolYieldLocked();
         debug_trace.eventf("worker", "queued_prompt_taken", .{ .turn_id = turn_id }, "worker={x} mail={s} remaining={d} marked=true", .{ @intFromPtr(self), @tagName(prompt.mail), self.queued_prompts.items.len });
@@ -2785,7 +2824,7 @@ pub const WorkerRuntime = struct {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         if (self.finalization_failure != null) return error.TurnFinalizationDeliveryFailed;
-        if (self.worker_stop_requested) return error.WorkerStopped;
+        if (self.closedForAdmissionLocked()) return error.WorkerStopped;
         if (self.worker_processing or self.queued_prompts.items.len > 0 or
             self.queued_context_compaction != null)
         {
@@ -2873,7 +2912,7 @@ pub const WorkerRuntime = struct {
             self.worker_mutex.unlock(io_mod.getIo());
             return error.TurnFinalizationDeliveryFailed;
         }
-        if (self.worker_stop_requested) {
+        if (self.closedForAdmissionLocked()) {
             self.worker_mutex.unlock(io_mod.getIo());
             return error.WorkerStopped;
         }
@@ -2912,7 +2951,7 @@ pub const WorkerRuntime = struct {
             withdrawUnadmittedInput(accepted_hooks, recorded_here);
             return error.TurnFinalizationDeliveryFailed;
         }
-        if (self.worker_stop_requested) {
+        if (self.closedForAdmissionLocked()) {
             self.worker_mutex.unlock(io_mod.getIo());
             locked = false;
             withdrawUnadmittedInput(accepted_hooks, recorded_here);
@@ -4067,6 +4106,7 @@ pub const WorkerRuntime = struct {
                 !self.worker_stop_requested)) break;
             self.worker_processing = false;
             self.active_turn_id = 0;
+            self.active_turn_author = .user;
             self.tool_phase_step_id = null;
             if (gate_ms) |ms| {
                 if (!self.waitCommitGateLocked(ms)) break;
@@ -4091,6 +4131,7 @@ pub const WorkerRuntime = struct {
                 !self.worker_stop_requested)) break;
             self.worker_processing = false;
             self.active_turn_id = 0;
+            self.active_turn_author = .user;
             self.tool_phase_step_id = null;
             if (gate_ms) |ms| {
                 if (!self.waitCommitGateLocked(ms)) break;
@@ -4167,7 +4208,7 @@ pub const WorkerRuntime = struct {
     }
 
     fn takeNextWorkLocked(self: *WorkerRuntime, alloc: std.mem.Allocator) !?WorkItem {
-        if (self.worker_stop_requested) return null;
+        if (self.closedForAdmissionLocked()) return null;
         if (self.queued_context_compaction) |task| {
             self.queued_context_compaction = null;
             self.turn_cancel_requested.store(false, .seq_cst);
@@ -4175,7 +4216,7 @@ pub const WorkerRuntime = struct {
             self.worker_processing = true;
             self.began_work = true;
             self.noteTurnBegins();
-            self.beginActiveTurnLocked(task.turn_id);
+            self.beginActiveTurnLocked(task.turn_id, .user);
             self.tool_phase_step_id = null;
             self.clearToolYieldLocked();
             self.active_context_compaction = true;
@@ -4255,7 +4296,7 @@ pub const WorkerRuntime = struct {
         self.noteTurnBegins();
         // Before the main loop can take the begin event, under the lock it takes it with.
         self.turn_wait.begin(io_mod.milliTimestamp());
-        self.beginActiveTurnLocked(job.turn_id);
+        self.beginActiveTurnLocked(job.turn_id, job.author);
         self.tool_phase_step_id = null;
         self.clearToolYieldLocked();
         if (typedByUser(job)) self.noteTypedLocked(alloc, job.turn_id, job.prompt);
@@ -4306,6 +4347,7 @@ pub const WorkerRuntime = struct {
         self.worker_processing = false;
         self.turn_wait.end();
         self.active_turn_id = 0;
+        self.active_turn_author = .user;
         self.steering_cancel_turn_id = null;
         self.clearActiveToolCallsLocked();
         self.tool_phase_step_id = null;
@@ -4321,13 +4363,13 @@ pub const WorkerRuntime = struct {
     pub fn beginDirectProcessing(self: *WorkerRuntime, turn_id: u64) bool {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
-        if (self.worker_processing or self.worker_stop_requested) return false;
+        if (self.worker_processing or self.closedForAdmissionLocked()) return false;
         self.direct_steering_closed = false;
         self.beginPromptTurnCancelsLocked(turn_id);
         self.worker_processing = true;
         self.began_work = true;
         self.noteTurnBegins();
-        self.beginActiveTurnLocked(turn_id);
+        self.beginActiveTurnLocked(turn_id, .user);
         self.tool_phase_step_id = null;
         self.clearToolYieldLocked();
         debug_trace.eventf("worker", "processing_begun", .{ .turn_id = turn_id }, "worker={x} queued={d}", .{ @intFromPtr(self), self.queued_prompts.items.len });
@@ -8607,9 +8649,9 @@ pub fn dupeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) !WorkerEven
         },
         .notification => |notification| .{ .notification = notification },
         .question_requested => .question_requested,
-        .open_model_picker => .open_model_picker,
-        .open_google_api_key_picker => .open_google_api_key_picker,
-        .open_provider_picker => .open_provider_picker,
+        .open_model_picker => |picker| .{ .open_model_picker = picker },
+        .open_google_api_key_picker => |picker| .{ .open_google_api_key_picker = picker },
+        .open_provider_picker => |picker| .{ .open_provider_picker = picker },
         .semantic_notice => |notice| .{ .semantic_notice = try boxOrFree(alloc, try types.dupeSemanticNotice(alloc, notice.*), types.freeSemanticNotice) },
         .launch_effort_settled => |settled| .{ .launch_effort_settled = try boxOrFree(alloc, settled.*, freeNothing(model_capabilities.SettledLaunchEffort)) },
         .model_call => |record| .{ .model_call = try boxOrFree(alloc, try types.dupeModelCallRecord(alloc, record.*), types.freeModelCallRecordStrings) },
@@ -15890,6 +15932,76 @@ fn finishedTurn(answer: []const u8) types.HistoryTurn {
         .user = .{ .text = @constCast("the finished prompt") },
         .assistant = @constCast(answer),
     } };
+}
+
+test "postMailWith rejects new mail once exit_queue_closed is set" {
+    const alloc = std.testing.allocator;
+    var runtime: WorkerRuntime = .{};
+    defer runtime.deinit(alloc);
+    runtime.exit_queue_closed = true;
+    var prompt = try makePrompt(alloc, "hi", "model");
+    defer freeQueuedPrompt(alloc, prompt);
+    prompt.author = .peer;
+    prompt.mail = .message;
+    try std.testing.expectError(error.WorkerStopped, runtime.postMail(alloc, prompt));
+}
+
+test "exit_queue_closed rejects admission and take paths" {
+    const alloc = std.testing.allocator;
+    var runtime: WorkerRuntime = .{};
+    defer runtime.deinit(alloc);
+    try std.testing.expect(runtime.beginDirectProcessing(1));
+    runtime.exit_queue_closed = true;
+
+    try std.testing.expect(runtime.interactiveAdmissionSnapshot() == .stopped);
+    const steer = try makePrompt(alloc, "steer", "model");
+    defer freeQueuedPrompt(alloc, steer);
+    try std.testing.expect(!try runtime.admitActiveSteering(alloc, steer));
+
+    runtime.finishProcessing();
+    try std.testing.expect(!runtime.beginDirectProcessing(2));
+    const prompt = try makePrompt(alloc, "hi", "model");
+    defer freeQueuedPrompt(alloc, prompt);
+    try std.testing.expectError(error.WorkerStopped, runtime.admitInteractivePrompt(alloc, prompt));
+    try std.testing.expectError(error.WorkerStopped, enqueueTestCompaction(alloc, &runtime, 3));
+
+    var queued: WorkerRuntime = .{};
+    defer queued.deinit(alloc);
+    try enqueueTestCompaction(alloc, &queued, 4);
+    queued.exit_queue_closed = true;
+    queued.worker_mutex.lockUncancelable(io_mod.getIo());
+    defer queued.worker_mutex.unlock(io_mod.getIo());
+    try std.testing.expect((try queued.takeNextWorkLocked(alloc)) == null);
+}
+
+test "pushEvent stamps picker events with peer turn origin under worker_mutex" {
+    const alloc = std.testing.allocator;
+    var runtime: WorkerRuntime = .{};
+    defer runtime.deinit(alloc);
+
+    runtime.worker_mutex.lockUncancelable(io_mod.getIo());
+    runtime.worker_processing = true;
+    runtime.beginActiveTurnLocked(7, .peer);
+    runtime.worker_mutex.unlock(io_mod.getIo());
+    try runtime.pushEvent(alloc, .{ .open_model_picker = .{} });
+    try runtime.pushEvent(alloc, .{ .open_google_api_key_picker = .{} });
+    try runtime.pushEvent(alloc, .{ .open_provider_picker = .{} });
+    runtime.finishProcessing();
+
+    try std.testing.expect(runtime.beginDirectProcessing(8));
+    try runtime.pushEvent(alloc, .{ .open_model_picker = .{} });
+    runtime.finishProcessing();
+
+    var events = runtime.takeEvents();
+    defer {
+        for (events.items) |event| freeWorkerEvent(alloc, event);
+        events.deinit(alloc);
+    }
+    try std.testing.expectEqual(@as(usize, 4), events.items.len);
+    try std.testing.expect(events.items[0].open_model_picker.from_peer);
+    try std.testing.expect(events.items[1].open_google_api_key_picker.from_peer);
+    try std.testing.expect(events.items[2].open_provider_picker.from_peer);
+    try std.testing.expect(!events.items[3].open_model_picker.from_peer);
 }
 
 /// Mail posted after the worker finished a turn that the loop has not committed:
