@@ -6927,19 +6927,10 @@ test "timeout terminates foreground process group descendants" {
     var run: Run = .{ .command = command, .workspace = workspace, .ready_path = ready_path };
     _ = try testing_timeout.doubleUntilStarted(2000, marker_wait_ms, &run, Run.attempt);
     const pid = run.pid.?;
-
-    const started_ms = io_mod.milliTimestamp();
-    while (true) {
-        std.posix.kill(pid, @fromBackingInt(@intCast(0))) catch |err| switch (err) {
-            error.ProcessNotFound => break,
-            else => return err,
-        };
-        if (io_mod.milliTimestamp() - started_ms > 1000) {
-            std.posix.kill(pid, std.posix.SIG.KILL) catch {};
-            return error.TestUnexpectedResult;
-        }
-        io_mod.sleep(10 * std.time.ns_per_ms);
-    }
+    _ = testing_pid.check(pid) catch return error.TestUnexpectedResult;
+    // Best-effort test cleanup if the process survived past the wait.
+    errdefer std.posix.kill(pid, std.posix.SIG.KILL) catch {};
+    try expectProcessGoneWithinForTest(pid, 1000);
 }
 
 test "a command that stops a daemon it started sees the daemon gone" {
@@ -8955,15 +8946,6 @@ test "refreshForegroundTargetTree adopts macOS grandchild without witness fd whe
 
     // Forced stop must terminate the adopted grandchild.
     forceKillForegroundTargetDescendants(&descendants);
-    var killed = false;
-    for (0..100) |_| {
-        if (!try process_tree.processIsAlive(alloc, g_pid)) {
-            killed = true;
-            break;
-        }
-        // Polling interval until the kernel reaps or removes the SIGKILLed grandchild.
-        io.sleep(.{ .nanoseconds = 10 * std.time.ns_per_ms }, .awake) catch {};
-    }
-    try std.testing.expect(killed);
+    try expectProcessGone(g_pid);
     grandchild_pid = null;
 }

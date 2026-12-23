@@ -1028,7 +1028,7 @@ const boundary_tests = struct {
     }
 
     fn allowed(name: []const u8) bool {
-        const packages = [_][]const u8{ "std", "builtin", "build_options" };
+        const packages = [_][]const u8{ "std", "builtin", "build_options", "testing_permissions" };
         for (packages) |package| {
             if (std.mem.eql(u8, name, package)) return true;
         }
@@ -1043,6 +1043,7 @@ const boundary_tests = struct {
             \\const std = @import("std");
             \\const log = @import("log.zig");
             \\const options = @import("build_options");
+            \\const perms = @import("testing_permissions");
         ));
     }
 
@@ -1253,6 +1254,8 @@ const api_tests = struct {
     }
 
     test "a read-only session folder fails with AccessDenied, not Io (D29)" {
+        const testing_permissions = @import("testing_permissions");
+        try testing_permissions.skipIfWritePermissionsBypassed();
         var f: Fixture = undefined;
         try f.init();
         defer f.deinit();
@@ -3608,9 +3611,12 @@ const api_tests = struct {
             const path = try gpa.print("{s}/blobs/{s}", .{ id, &hash });
             defer gpa.free(path);
             if (overwrite) {
+                const testing_permissions = @import("testing_permissions");
                 // A blob is read-only (D49), so damage replaces the file, as
                 // an editor that renames over it would.
-                try testing.expectError(error.AccessDenied, root.writeFile(io, .{ .sub_path = path, .data = "x" }));
+                if (!testing_permissions.canBypassWritePermissions()) {
+                    try testing.expectError(error.AccessDenied, root.writeFile(io, .{ .sub_path = path, .data = "x" }));
+                }
                 try root.deleteFile(io, path);
                 try root.writeFile(io, .{ .sub_path = path, .data = "the body of a long ANSWER" });
             } else {
@@ -3799,6 +3805,8 @@ const api_tests = struct {
     }
 
     test "a blob is read-only and its path opens to its bytes, in the session and in a fork (D49)" {
+        const testing_permissions = @import("testing_permissions");
+        try testing_permissions.skipIfWritePermissionsBypassed();
         var f: Fixture = undefined;
         try f.init();
         defer f.deinit();

@@ -18,7 +18,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { binary, targetHelpers, testEnvironment } from "../lib/context";
+import { binary, parseToolResultJson, targetHelpers, testEnvironment } from "../lib/context";
 import { outDir } from "../lib/tlc";
 
 const MODEL = "openai/gpt-5.5";
@@ -34,22 +34,12 @@ function option(name: string, fallback: number): number {
 
 const options = { sessions: option("--sessions", 60), rounds: option("--rounds", 100), floodMb: option("--flood-mb", 200) };
 
-function contentText(content: unknown): string {
-  if (typeof content === "string") return content;
-  if (Array.isArray(content)) return content.map(contentText).join("");
-  if (content && typeof content === "object") {
-    const value = content as Record<string, unknown>;
-    return [contentText(value.text), contentText(value.value), contentText(value.content)].join("");
-  }
-  return "";
-}
-
 function shellResult(body: string, callId: string): Record<string, any> {
   const prompt = (JSON.parse(body) as { prompt: Array<{ content: unknown }> }).prompt;
   for (const message of prompt) {
     if (!Array.isArray(message.content)) continue;
     for (const part of message.content as Array<Record<string, unknown>>) {
-      if (part.type === "tool-result" && part.toolCallId === callId) return JSON.parse(contentText(part.output));
+      if (part.type === "tool-result" && part.toolCallId === callId) return parseToolResultJson(part.output);
     }
   }
   throw new Error(`missing tool result for ${callId}`);

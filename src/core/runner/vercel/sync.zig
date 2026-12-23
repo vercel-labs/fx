@@ -532,6 +532,7 @@ fn sentNames(alloc: Allocator, candidates: []const Candidate) Allocator.Error![]
 }
 
 fn metadataFor(ctx: *sandbox.Context, run_id: []const u8, deletions: []const []const u8, next: *const sandbox.FileMap, list_changed: bool, generation: ?[]const u8, excludes: ?[]const u8, roots: ?[]const u8) Allocator.Error!Metadata {
+    // check_alloc_literals: `ctx.alloc` is a caller-owned arena (`sandbox.Context.alloc`).
     return .{
         .delete_name = try fmt_rt.allocPrint(ctx.alloc, ".git/fx-delete-{s}", .{run_id}),
         .deletions = if (deletions.len > 0) try nulTerminated(ctx.alloc, deletions) else "",
