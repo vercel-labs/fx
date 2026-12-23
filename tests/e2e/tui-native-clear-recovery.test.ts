@@ -1,8 +1,10 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, fxChildEnv } from "../evals/eval-helpers";
+import { waitForCondition, withoutEscapes } from "./fixtures/shared-helpers";
+import { bunSpawnFx } from "./fx-spawn";
 import { composerContains, FAKE_GATEWAY_MODEL, fakeGatewayFinalText, fakeShellRun, shellQuote, startFakeGateway, TmuxSession, tmuxAvailable } from "./tmux-helpers";
 
 const tmuxTest = test.skipIf(!tmuxAvailable());
@@ -690,3 +692,1023 @@ tmuxTest("Ctrl+Z and fg during local streaming keeps native-clear detection acti
     gateway.stop();
   }
 }, 45_000);
+
+describe("api key entry stays responsive on resize", () => {
+  const TEST_TIMEOUT_MS = 25_000;
+  const READY_TIMEOUT_MS = 6_000;
+  const PAINT_TIMEOUT_MS = 2_500;
+  const FOLLOWUP_TIMEOUT_MS = 1_500;
+  const EXIT_TIMEOUT_MS = 5_000;
+  const FRAME_END = "\x1b[?2026l";
+  const THEME_NOTIFY_ON = "\x1b[?2031h";
+  const SCHEME_QUERY = "\x1b[?996n";
+  const OSC11_QUERY = "\x1b]11;?";
+  const TERMINAL_SEQ_RE =
+    /(\x1b\[\??6n|\x1b\[0?c|\x1b\[>0?c|\x1b\[>0?q|\x1b\[\?u|\x1b\[\?996n|\x1b\[\?(\d+)\$p|\x1b\[(\d+)\$p|\x1b\](10|11|12);\?(?:\x07|\x1b\\)|\x1b\[16t|\x1b\[18t|\x1b\[(\d+)G|\x1b\[(\d+);(\d+)H|\x1b\[H|\x1b7|\x1b8)/g;
+
+  type ApiKeyPty = {
+    home: string;
+    crashPath: string;
+    tracePath: string | null;
+    answerCursorProbes: boolean;
+    setColorScheme: (mode: "dark" | "light") => void;
+    osc11LightReplies: () => number;
+    osc11LightReplyMark: () => number;
+    cursorProbeCount: () => number;
+    lastProbeAt: () => number;
+    mark: () => number;
+    rawFrom: (offset?: number) => string;
+    visibleFrom: (offset?: number) => string;
+    write: (data: string) => void;
+    resize: (cols: number, rows: number) => void;
+    waitFor: (check: () => boolean, label: string, timeoutMs?: number) => Promise<void>;
+    waitForFlag: (check: () => boolean, timeoutMs: number) => Promise<boolean>;
+    quitAndAssertClean: () => Promise<{
+      exitCode: number | null;
+      signalCode: string | null;
+      crashExists: boolean;
+      usedFallbackCtrlC: boolean;
+      cpuMs: number | null;
+      wallMs: number;
+      voluntaryCtx: number | null;
+    }>;
+    dispose: () => Promise<void>;
+  };
+
+  function fakeGatewayEnv(gateway: { baseUrl: string; chatUrl: string }) {
+    return {
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GEMINI_BASE_URL: gateway.baseUrl,
+      FX_MODEL: FAKE_GATEWAY_MODEL,
+      FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0",
+      FX_DISABLE_KEYCHAIN: "1",
+    };
+  }
+
+  function hasFrame(raw: string, needle?: string): boolean {
+    const end = raw.lastIndexOf(FRAME_END);
+    if (end < 0) return false;
+    return needle === undefined ? true : withoutEscapes(raw.slice(0, end)).includes(needle);
+  }
+
+  function hasReflowedRule(pane: string, cols: number): boolean {
+    const lines = pane.split("\n");
+    const fullRule = "─".repeat(cols);
+    const hasFull = lines.some((line) => line.includes(fullRule));
+    const hasWrappedStub = lines.some((line) => /^─{1,40}$/.test(line.trim()));
+    return hasFull && !hasWrappedStub;
+  }
+
+  function cpuWithinBudget(cpuMs: number | null, wallMs: number): boolean {
+    if (cpuMs === null || wallMs <= 0) return false;
+    // Allow 300 ms multi-thread startup overhead plus 55% of wall time so slow/Debug CI runners do
+    // not flake on short (~300 ms) controls while a 100%-CPU busy-spin still fails (pin 8 ms idle
+    // wakeup budgets in Step 4 unit tests).
+    return cpuMs < wallMs * 0.55 + 300;
+  }
+
+  function wakeupsWithinBudget(voluntaryCtx: number | null, wallMs: number): boolean {
+    if (voluntaryCtx === null || wallMs <= 0) return false;
+    return voluntaryCtx < Math.max(5_000, (wallMs / 1_000) * 2_000);
+  }
+
+  function parseShTimesChildCpuMs(path: string): number | null {
+    if (!existsSync(path)) return null;
+    const lines = readFileSync(path, "utf8")
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+    // POSIX `times` prints shell user/sys on line 1 and waited-for child user/sys on line 2.
+    const childLine = lines[1];
+    if (!childLine) return null;
+    const matches = Array.from(childLine.matchAll(/(\d+)m([\d.]+)s/g));
+    if (matches.length < 2) return null;
+    const toMs = (m: RegExpMatchArray) => (Number.parseInt(m[1]!, 10) * 60 + Number.parseFloat(m[2]!)) * 1_000;
+    return toMs(matches[0]!) + toMs(matches[1]!);
+  }
+
+  function cpuDiag(cpuMs: number | null, wallMs: number, voluntaryCtx: number | null = null): string {
+    const ratio = cpuMs !== null && wallMs > 0 ? (cpuMs / wallMs).toFixed(3) : "null";
+    return `cpuMs=${cpuMs?.toFixed(1) ?? "null"} wallMs=${wallMs} ratio=${ratio} voluntaryCtx=${voluntaryCtx ?? "n/a"}`;
+  }
+
+  async function withApiKeyPty<T>(
+    opts: { withApiKey: boolean; traceScopes?: string; cols?: number; rows?: number },
+    run: (pty: ApiKeyPty) => Promise<T>,
+  ): Promise<T> {
+    const home = createIsolatedTestHome();
+    const fxHome = join(home, ".fx");
+    const workspace = join(home, "workspace");
+    mkdirSync(fxHome, { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    const tracePath = opts.traceScopes ? join(home, "trace.log") : null;
+    const crashPath = join(fxHome, "diagnostics", "last-crash.jsonl");
+    const gateway = startFakeGateway([]);
+
+    let cols = opts.cols ?? 120;
+    let rows = opts.rows ?? 36;
+    let output = "";
+    let scanTail = "";
+    let cursorRow = 1;
+    let cursorCol = 1;
+    let savedRow = 1;
+    let savedCol = 1;
+    let probeCount = 0;
+    let lastProbeAtMs = 0;
+    let answerCursorProbes = true;
+    let colorScheme: "dark" | "light" = "dark";
+    let osc11LightReplyCount = 0;
+    let osc11LightReplyAt = -1;
+    const decoder = new TextDecoder();
+    const startedAt = Date.now();
+    let waiters: Array<() => void> = [];
+    const wake = () => {
+      const ready = waiters;
+      waiters = [];
+      for (const fn of ready) fn();
+    };
+
+    const childEnv: Record<string, string | undefined> = {
+      HOME: home,
+      FX_HOME: fxHome,
+      TERM: "xterm-256color",
+      ...fakeGatewayEnv(gateway),
+      ...(opts.withApiKey ? { AI_GATEWAY_API_KEY: "test-api-key" } : {}),
+      ...(tracePath ? { FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: opts.traceScopes } : {}),
+    };
+
+    const proc = bunSpawnFx([], {
+      cwd: workspace,
+      env: fxChildEnv(childEnv),
+      terminal: {
+        cols,
+        rows,
+        data(terminal, chunk) {
+          const text = typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
+          output += text;
+          const scan = scanTail + text;
+          TERMINAL_SEQ_RE.lastIndex = 0;
+          let lastEnd = 0;
+          for (const match of scan.matchAll(TERMINAL_SEQ_RE)) {
+            const seq = match[1]!;
+            lastEnd = (match.index ?? 0) + seq.length;
+            if (seq === "\x1b7") {
+              savedRow = cursorRow;
+              savedCol = cursorCol;
+            } else if (seq === "\x1b8") {
+              cursorRow = savedRow;
+              cursorCol = savedCol;
+            } else if (seq === "\x1b[H") {
+              cursorRow = 1;
+              cursorCol = 1;
+            } else if (match[5] !== undefined) {
+              cursorCol = Math.max(1, Number.parseInt(match[5], 10));
+            } else if (match[6] !== undefined && match[7] !== undefined) {
+              cursorRow = Math.max(1, Number.parseInt(match[6], 10));
+              cursorCol = Math.max(1, Number.parseInt(match[7], 10));
+            } else if (seq === "\x1b[6n" || seq === "\x1b[?6n") {
+              probeCount += 1;
+              lastProbeAtMs = Date.now();
+              if (answerCursorProbes) {
+                terminal.write(seq === "\x1b[?6n" ? `\x1b[?${cursorRow};${cursorCol}R` : `\x1b[${cursorRow};${cursorCol}R`);
+              }
+            } else if (seq === "\x1b[c" || seq === "\x1b[0c") {
+              terminal.write("\x1b[?62;22c");
+            } else if (seq === "\x1b[>c" || seq === "\x1b[>0c") {
+              terminal.write("\x1b[>1;10;0c");
+            } else if (seq === "\x1b[>q" || seq === "\x1b[>0q") {
+              terminal.write("\x1bP>|xterm(390)\x1b\\");
+            } else if (seq === "\x1b[?u") {
+              terminal.write("\x1b[?0u");
+            } else if (seq === SCHEME_QUERY) {
+              terminal.write(colorScheme === "light" ? "\x1b[?997;2n" : "\x1b[?997;1n");
+            } else if (match[2] !== undefined) {
+              terminal.write(`\x1b[?${match[2]};2$y`);
+            } else if (match[3] !== undefined) {
+              terminal.write(`\x1b[${match[3]};0$y`);
+            } else if (match[4] !== undefined) {
+              if (match[4] === "11") {
+                if (colorScheme === "light") {
+                  osc11LightReplyAt = output.length;
+                  osc11LightReplyCount += 1;
+                  terminal.write("\x1b]11;rgb:ffff/ffff/ffff\x1b\\");
+                } else {
+                  terminal.write("\x1b]11;rgb:0000/0000/0000\x1b\\");
+                }
+              } else {
+                const rgb = colorScheme === "light" ? "rgb:0000/0000/0000" : "rgb:ffff/ffff/ffff";
+                terminal.write(`\x1b]${match[4]};${rgb}\x1b\\`);
+              }
+            } else if (seq === "\x1b[16t") {
+              terminal.write("\x1b[6;16;8t");
+            } else if (seq === "\x1b[18t") {
+              terminal.write(`\x1b[8;${rows};${cols}t`);
+            }
+          }
+          const rem = scan.slice(lastEnd);
+          const escAt = rem.lastIndexOf("\x1b");
+          scanTail = escAt >= 0 && rem.length - escAt < 32 ? rem.slice(escAt) : "";
+          wake();
+        },
+      },
+    });
+    void proc.exited.then(wake);
+
+    const waitForFlag = async (check: () => boolean, timeoutMs: number): Promise<boolean> => {
+      if (check()) return true;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const expired = new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), timeoutMs);
+      });
+      try {
+        while (!check()) {
+          if (proc.exitCode !== null || proc.signalCode !== null) return check();
+          const stillWaiting = await Promise.race([
+            new Promise<boolean>((resolve) => waiters.push(() => resolve(true))),
+            expired,
+          ]);
+          if (!stillWaiting) return check();
+        }
+        return true;
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+
+    const waitFor = async (check: () => boolean, label: string, timeoutMs = READY_TIMEOUT_MS): Promise<void> => {
+      const ok = await waitForFlag(check, timeoutMs);
+      if (!ok) {
+        throw new Error(
+          `Timed out after ${timeoutMs} ms waiting for ${label} (exit=${proc.exitCode} sig=${proc.signalCode} probes=${probeCount} tail=${JSON.stringify(withoutEscapes(output.slice(-600)))})`,
+        );
+      }
+    };
+
+    let disposed = false;
+    const dispose = async () => {
+      if (disposed) return;
+      disposed = true;
+      if (proc.exitCode === null && proc.signalCode === null) {
+        try {
+          proc.kill("SIGKILL");
+        } catch {
+          // Process already exited.
+        }
+        await proc.exited;
+      }
+      try {
+        proc.terminal?.close();
+      } catch {
+        // Terminal already closed.
+      }
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    };
+
+    const api: ApiKeyPty = {
+      home,
+      crashPath,
+      tracePath,
+      get answerCursorProbes() {
+        return answerCursorProbes;
+      },
+      set answerCursorProbes(value: boolean) {
+        answerCursorProbes = value;
+      },
+      setColorScheme: (mode: "dark" | "light") => {
+        colorScheme = mode;
+      },
+      osc11LightReplies: () => osc11LightReplyCount,
+      osc11LightReplyMark: () => osc11LightReplyAt,
+      cursorProbeCount: () => probeCount,
+      lastProbeAt: () => lastProbeAtMs,
+      mark: () => output.length,
+      rawFrom: (offset = 0) => output.slice(offset),
+      visibleFrom: (offset = 0) => withoutEscapes(output.slice(offset)),
+      write: (data: string) => {
+        proc.terminal!.write(data);
+      },
+      resize: (nextCols: number, nextRows: number) => {
+        cols = nextCols;
+        rows = nextRows;
+        proc.terminal!.resize(nextCols, nextRows);
+      },
+      waitFor,
+      waitForFlag,
+      quitAndAssertClean: async () => {
+        let usedFallbackCtrlC = false;
+        api.write("\x15/quit\r");
+        let exited = await waitForFlag(() => proc.exitCode !== null || proc.signalCode !== null, EXIT_TIMEOUT_MS);
+        if (!exited) {
+          usedFallbackCtrlC = true;
+          api.write("\x03");
+          await waitForFlag(() => proc.exitCode !== null || proc.signalCode !== null, 500);
+          if (proc.exitCode === null && proc.signalCode === null) {
+            api.write("\x03");
+            exited = await waitForFlag(() => proc.exitCode !== null || proc.signalCode !== null, EXIT_TIMEOUT_MS);
+          }
+        }
+        const usage = exited ? proc.resourceUsage() : null;
+        return {
+          exitCode: proc.exitCode,
+          signalCode: proc.signalCode,
+          crashExists: existsSync(crashPath),
+          usedFallbackCtrlC,
+          cpuMs: usage ? Number(usage.cpuTime.total) / 1_000 : null,
+          wallMs: Date.now() - startedAt,
+          voluntaryCtx: usage ? usage.contextSwitches.voluntary : null,
+        };
+      },
+      dispose,
+    };
+
+    try {
+      return await run(api);
+    } finally {
+      await dispose();
+    }
+  }
+
+  async function selectOnboardingGeminiKey(pty: ApiKeyPty): Promise<void> {
+    for (let i = 0; i < 2; i += 1) {
+      const before = pty.mark();
+      pty.write("\x1b[B");
+      await pty.waitFor(() => hasFrame(pty.rawFrom(before)), `onboarding Down #${i + 1}`, READY_TIMEOUT_MS);
+    }
+  }
+
+  async function waitForOnboardingPicker(pty: ApiKeyPty, mark = 0, label = "onboarding picker"): Promise<void> {
+    await pty.waitFor(
+      () => hasFrame(pty.rawFrom(mark), "Gemini API key") && pty.visibleFrom(mark).includes("esc to set up later"),
+      label,
+      READY_TIMEOUT_MS,
+    );
+  }
+
+  async function waitForApiKeyPrompt(pty: ApiKeyPty, mark: number, label = "api key prompt"): Promise<void> {
+    await pty.waitFor(
+      () => hasFrame(pty.rawFrom(mark), "Paste or type") && pty.visibleFrom(mark).includes("esc cancels"),
+      label,
+      READY_TIMEOUT_MS,
+    );
+  }
+
+  async function dismissOnboardingToComposer(pty: ApiKeyPty): Promise<void> {
+    const esc1 = pty.mark();
+    pty.write("\x1b");
+    await waitForOnboardingPicker(pty, esc1, "return to onboarding picker");
+    const esc2 = pty.mark();
+    pty.write("\x1b");
+    await pty.waitFor(() => hasFrame(pty.rawFrom(esc2), "run /login"), "dismiss onboarding picker", READY_TIMEOUT_MS);
+  }
+
+  async function checkMode2031Light(pty: ApiKeyPty, timeoutMs: number): Promise<boolean> {
+    const beforeMark = pty.mark();
+    const beforeReplies = pty.osc11LightReplies();
+    const darkSgr = new Set(pty.rawFrom(0).match(/\x1b\[[0-9;]*m/g) ?? []);
+    pty.setColorScheme("light");
+    pty.write("\x1b[?997;2n");
+    return pty.waitForFlag(() => {
+      if (!pty.rawFrom(beforeMark).includes(OSC11_QUERY)) return false;
+      if (pty.osc11LightReplies() <= beforeReplies) return false;
+      const replyMark = pty.osc11LightReplyMark();
+      if (replyMark < 0) return false;
+      const afterReply = pty.rawFrom(replyMark);
+      if (!hasFrame(afterReply)) return false;
+      const frameEnd = afterReply.lastIndexOf(FRAME_END);
+      const sgrs = afterReply.slice(0, frameEnd).match(/\x1b\[[0-9;]*m/g) ?? [];
+      return sgrs.some((sgr) => !darkSgr.has(sgr));
+    }, timeoutMs);
+  }
+
+  async function waitForResizePainted(pty: ApiKeyPty, cols: number, rows: number, timeoutMs: number): Promise<boolean> {
+    const mark = pty.mark();
+    const probesBefore = pty.cursorProbeCount();
+    pty.resize(cols, rows);
+    return pty.waitForFlag(
+      () => pty.cursorProbeCount() >= probesBefore + 2 && hasFrame(pty.rawFrom(mark)),
+      timeoutMs,
+    );
+  }
+
+  function assertExitClean(exit: Awaited<ReturnType<ApiKeyPty["quitAndAssertClean"]>>): void {
+    const diag = cpuDiag(exit.cpuMs, exit.wallMs, exit.voluntaryCtx);
+    expect(
+      {
+        crashExists: exit.crashExists,
+        signalCode: exit.signalCode,
+        exitCode: exit.exitCode,
+        usedFallbackCtrlC: exit.usedFallbackCtrlC,
+        cpuOk: cpuWithinBudget(exit.cpuMs, exit.wallMs),
+        wakeupsOk: wakeupsWithinBudget(exit.voluntaryCtx, exit.wallMs),
+      },
+      diag,
+    ).toEqual({
+      crashExists: false,
+      signalCode: null,
+      exitCode: 0,
+      usedFallbackCtrlC: false,
+      cpuOk: true,
+      wakeupsOk: true,
+    });
+  }
+
+  test(
+    "control: inline /login api key entry masks input, cancels, resizes, switches theme, and exits cleanly",
+    async () => {
+      await withApiKeyPty({ withApiKey: true }, async (pty) => {
+        await pty.waitFor(() => hasFrame(pty.rawFrom(), "Run /help for commands"), "initial composer");
+
+        const openMark = pty.mark();
+        pty.write("/login google api-key\r");
+        await waitForApiKeyPrompt(pty, openMark);
+
+        const typeMark = pty.mark();
+        pty.write("abc");
+        await pty.waitFor(() => hasFrame(pty.rawFrom(typeMark), "•••"), "masked api key dots");
+        expect(pty.visibleFrom(typeMark)).not.toContain("abc");
+
+        const escMark = pty.mark();
+        pty.write("\x1b");
+        await pty.waitFor(() => hasFrame(pty.rawFrom(escMark)), "Esc cancel frame");
+
+        expect(await waitForResizePainted(pty, 100, 30, READY_TIMEOUT_MS)).toBe(true);
+
+        const composerMark = pty.mark();
+        pty.write("ok");
+        await pty.waitFor(() => hasFrame(pty.rawFrom(composerMark), "ok"), "post-resize composer input");
+
+        expect(await checkMode2031Light(pty, READY_TIMEOUT_MS)).toBe(true);
+
+        const themeMark = pty.mark();
+        pty.write("\x15/theme geist\r");
+        await pty.waitFor(() => hasFrame(pty.rawFrom(themeMark), "theme: geist"), "theme switch notice");
+
+        assertExitClean(await pty.quitAndAssertClean());
+      });
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "control: onboarding api key entry after settled resize masks input, cancels, switches theme, and exits cleanly",
+    async () => {
+      await withApiKeyPty({ withApiKey: false }, async (pty) => {
+        await waitForOnboardingPicker(pty);
+        await selectOnboardingGeminiKey(pty);
+
+        expect(await waitForResizePainted(pty, 100, 30, READY_TIMEOUT_MS)).toBe(true);
+
+        const openMark = pty.mark();
+        pty.write("\r");
+        await waitForApiKeyPrompt(pty, openMark, "onboarding api key prompt");
+
+        const typeMark = pty.mark();
+        pty.write("abc");
+        await pty.waitFor(() => hasFrame(pty.rawFrom(typeMark), "•••"), "onboarding masked dots");
+        expect(pty.visibleFrom(typeMark)).not.toContain("abc");
+
+        await dismissOnboardingToComposer(pty);
+
+        expect(await waitForResizePainted(pty, 90, 28, READY_TIMEOUT_MS)).toBe(true);
+        expect(await checkMode2031Light(pty, READY_TIMEOUT_MS)).toBe(true);
+
+        const themeMark = pty.mark();
+        pty.write("/theme geist\r");
+        await pty.waitFor(() => hasFrame(pty.rawFrom(themeMark), "theme: geist"), "onboarding theme switch");
+
+        assertExitClean(await pty.quitAndAssertClean());
+      });
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "inline /login api key entry paints after resize, masks input, cancels, resizes, and switches theme",
+    async () => {
+      await withApiKeyPty({ withApiKey: true }, async (pty) => {
+        await pty.waitFor(() => hasFrame(pty.rawFrom(), "Run /help for commands"), "initial composer");
+
+        const openMark = pty.mark();
+        pty.write("/login google api-key\r");
+        await waitForApiKeyPrompt(pty, openMark);
+
+        const resizePainted = await waitForResizePainted(pty, 100, 30, PAINT_TIMEOUT_MS);
+
+        const typeMark = pty.mark();
+        pty.write("abc");
+        const maskedVisible = await pty.waitForFlag(() => hasFrame(pty.rawFrom(typeMark), "•••"), PAINT_TIMEOUT_MS);
+        const noPlaintextLeak = !pty.visibleFrom(typeMark).includes("abc");
+
+        const escMark = pty.mark();
+        pty.write("\x1b");
+        const escPainted = await pty.waitForFlag(() => hasFrame(pty.rawFrom(escMark)), PAINT_TIMEOUT_MS);
+
+        const postEscResizePainted = await waitForResizePainted(pty, 90, 28, PAINT_TIMEOUT_MS);
+        const mode2031Applied = await checkMode2031Light(pty, PAINT_TIMEOUT_MS);
+
+        const themeMark = pty.mark();
+        pty.write("\x15/theme geist\r");
+        const themeVisible = await pty.waitForFlag(
+          () => hasFrame(pty.rawFrom(themeMark), "theme: geist"),
+          PAINT_TIMEOUT_MS,
+        );
+
+        const exit = await pty.quitAndAssertClean();
+        expect(
+          {
+            crashExists: exit.crashExists,
+            signalCode: exit.signalCode,
+            exitCode: exit.exitCode,
+            usedFallbackCtrlC: exit.usedFallbackCtrlC,
+            cpuOk: cpuWithinBudget(exit.cpuMs, exit.wallMs),
+            wakeupsOk: wakeupsWithinBudget(exit.voluntaryCtx, exit.wallMs),
+            resizePainted,
+            maskedVisible,
+            noPlaintextLeak,
+            escPainted,
+            postEscResizePainted,
+            mode2031Applied,
+            themeVisible,
+          },
+          cpuDiag(exit.cpuMs, exit.wallMs, exit.voluntaryCtx),
+        ).toEqual({
+          crashExists: false,
+          signalCode: null,
+          exitCode: 0,
+          usedFallbackCtrlC: false,
+          cpuOk: true,
+          wakeupsOk: true,
+          resizePainted: true,
+          maskedVisible: true,
+          noPlaintextLeak: true,
+          escPainted: true,
+          postEscResizePainted: true,
+          mode2031Applied: true,
+          themeVisible: true,
+        });
+      });
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "onboarding api key entry paints after resize, masks input, cancels with Ctrl+C, resizes, and switches theme",
+    async () => {
+      await withApiKeyPty({ withApiKey: false }, async (pty) => {
+        await waitForOnboardingPicker(pty);
+        await selectOnboardingGeminiKey(pty);
+
+        const openMark = pty.mark();
+        pty.write("\r");
+        await waitForApiKeyPrompt(pty, openMark, "onboarding api key prompt");
+
+        const resizePainted = await waitForResizePainted(pty, 100, 30, PAINT_TIMEOUT_MS);
+
+        const typeMark = pty.mark();
+        pty.write("abc");
+        const maskedVisible = await pty.waitForFlag(() => hasFrame(pty.rawFrom(typeMark), "•••"), PAINT_TIMEOUT_MS);
+        const noPlaintextLeak = !pty.visibleFrom(typeMark).includes("abc");
+
+        const ctrlCMark = pty.mark();
+        pty.write("\x03");
+        const ctrlCReturnedToPicker = await pty.waitForFlag(
+          () => hasFrame(pty.rawFrom(ctrlCMark), "esc to set up later"),
+          PAINT_TIMEOUT_MS,
+        );
+
+        const escMark = pty.mark();
+        pty.write("\x1b");
+        const escDismissedPicker = await pty.waitForFlag(
+          () => hasFrame(pty.rawFrom(escMark), "run /login"),
+          PAINT_TIMEOUT_MS,
+        );
+
+        const postCloseResizePainted = await waitForResizePainted(pty, 90, 28, PAINT_TIMEOUT_MS);
+        const mode2031Applied = await checkMode2031Light(pty, PAINT_TIMEOUT_MS);
+
+        const themeMark = pty.mark();
+        pty.write("\x15/theme geist\r");
+        const themeVisible = await pty.waitForFlag(
+          () => hasFrame(pty.rawFrom(themeMark), "theme: geist"),
+          PAINT_TIMEOUT_MS,
+        );
+
+        const exit = await pty.quitAndAssertClean();
+        expect(
+          {
+            crashExists: exit.crashExists,
+            signalCode: exit.signalCode,
+            exitCode: exit.exitCode,
+            usedFallbackCtrlC: exit.usedFallbackCtrlC,
+            cpuOk: cpuWithinBudget(exit.cpuMs, exit.wallMs),
+            wakeupsOk: wakeupsWithinBudget(exit.voluntaryCtx, exit.wallMs),
+            resizePainted,
+            maskedVisible,
+            noPlaintextLeak,
+            ctrlCReturnedToPicker,
+            escDismissedPicker,
+            postCloseResizePainted,
+            mode2031Applied,
+            themeVisible,
+          },
+          cpuDiag(exit.cpuMs, exit.wallMs, exit.voluntaryCtx),
+        ).toEqual({
+          crashExists: false,
+          signalCode: null,
+          exitCode: 0,
+          usedFallbackCtrlC: false,
+          cpuOk: true,
+          wakeupsOk: true,
+          resizePainted: true,
+          maskedVisible: true,
+          noPlaintextLeak: true,
+          ctrlCReturnedToPicker: true,
+          escDismissedPicker: true,
+          postCloseResizePainted: true,
+          mode2031Applied: true,
+          themeVisible: true,
+        });
+      });
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  async function runTmuxWhileOpenResizeTest(mode: "inline" | "onboarding"): Promise<void> {
+    const home = createIsolatedTestHome();
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    const stderrPath = join(home, "stderr.log");
+    const timesPath = join(home, "times.log");
+    const crashPath = join(home, ".fx", "diagnostics", "last-crash.jsonl");
+    const gateway = startFakeGateway([]);
+    const wrapper = `${shellQuote(FX_BIN)}; rc=$?; times > ${shellQuote(timesPath)}; exit "$rc"`;
+    const startedAt = Date.now();
+    try {
+      session = await TmuxSession.create({
+        cmd: `/bin/sh -c ${shellQuote(wrapper)}`,
+        cwd: home,
+        width: 120,
+        height: 36,
+        remainOnExit: true,
+        stderrPath,
+        env: {
+          HOME: home,
+          FX_HOME: join(home, ".fx"),
+          FX_TEST_SKIP_ONBOARDING: undefined,
+          ...(mode === "inline" ? { AI_GATEWAY_API_KEY: "test-api-key" } : { AI_GATEWAY_API_KEY: undefined }),
+          VERCEL_OIDC_TOKEN: undefined,
+          ...fakeGatewayEnv(gateway),
+        },
+      });
+      if (mode === "inline") {
+        await session.waitForComposer(READY_TIMEOUT_MS);
+        await session.sendLiteral("/login google api-key");
+        await session.sendKeys("Enter");
+      } else {
+        await session.waitForText("esc to set up later", READY_TIMEOUT_MS);
+        await session.sendKeys("Down");
+        await session.waitForPane((pane) => pane.includes("› Sign in with Google"), READY_TIMEOUT_MS);
+        await session.sendKeys("Down");
+        await session.waitForPane((pane) => pane.includes("› Gemini API key"), READY_TIMEOUT_MS);
+        await session.sendKeys("Enter");
+      }
+      await session.waitForText("Paste or type", READY_TIMEOUT_MS);
+
+      session.run(["resize-window", "-t", session.name, "-x", "100", "-y", "30"], { stdio: "pipe" });
+      await session.waitForPane(() => {
+        const size = session!.paneSize();
+        return size.cols === 100 && size.rows === 30;
+      }, READY_TIMEOUT_MS);
+
+      // Verify the 120-column horizontal divider actually reflowed to 100 columns before typing.
+      const ruleReflowed = await session
+        .waitForPane((pane) => hasReflowedRule(pane, 100), PAINT_TIMEOUT_MS)
+        .then(() => true, () => false);
+
+      await session.sendLiteralText("abc");
+      const maskedVisible = await session
+        .waitForPane((pane) => pane.includes("•••"), PAINT_TIMEOUT_MS)
+        .then(() => true, () => false);
+      const frozenPane = await session.capturePane();
+      const noPlaintextLeak = !frozenPane.includes("abc");
+
+      let closedOnEsc: boolean;
+      if (mode === "inline") {
+        await session.sendKeys("Escape");
+        closedOnEsc = await session
+          .waitForPane((pane) => !pane.includes("Paste or type"), PAINT_TIMEOUT_MS)
+          .then(() => true, () => false);
+      } else {
+        await session.sendKeys("Escape");
+        const backToPicker = await session
+          .waitForPane((pane) => pane.includes("esc to set up later"), PAINT_TIMEOUT_MS)
+          .then(() => true, () => false);
+        await session.sendKeys("Escape");
+        const backToComposer = await session
+          .waitForPane((pane) => pane.includes("run /login"), PAINT_TIMEOUT_MS)
+          .then(() => true, () => false);
+        closedOnEsc = backToPicker && backToComposer;
+      }
+
+      session.run(["resize-window", "-t", session.name, "-x", "90", "-y", "28"], { stdio: "pipe" });
+      await session.waitForPane(() => {
+        const size = session!.paneSize();
+        return size.cols === 90 && size.rows === 28;
+      }, READY_TIMEOUT_MS);
+      await session.sendLiteralText("ok");
+      const postEscTypedVisible = await session
+        .waitForPane((pane) => composerContains(pane, "ok"), PAINT_TIMEOUT_MS)
+        .then(() => true, () => false);
+      await session.sendKeys("C-u");
+
+      await session.sendLiteral("/theme geist");
+      await session.sendKeys("Enter");
+      const themeVisible = await session
+        .waitForPane((pane) => pane.includes("theme: geist"), PAINT_TIMEOUT_MS)
+        .then(() => true, () => false);
+
+      await session.sendLiteral("/quit");
+      await session.sendKeys("Enter");
+      const exited = await waitForCondition(() => session!.paneStatus().dead, EXIT_TIMEOUT_MS);
+      const status = exited ? session.paneStatus() : { dead: false, status: null };
+      const wallMs = Date.now() - startedAt;
+      const cpuMs = parseShTimesChildCpuMs(timesPath);
+
+      expect(
+        {
+          crashExists: existsSync(crashPath),
+          stderr: readFileSync(stderrPath, "utf8"),
+          exited: status.dead,
+          exitStatus: status.status,
+          cpuOk: cpuWithinBudget(cpuMs, wallMs),
+          ruleReflowed,
+          maskedVisible,
+          noPlaintextLeak,
+          closedOnEsc,
+          postEscTypedVisible,
+          themeVisible,
+        },
+        `${cpuDiag(cpuMs, wallMs)}\npane after resize+abc:\n${frozenPane}`,
+      ).toEqual({
+        crashExists: false,
+        stderr: "",
+        exited: true,
+        exitStatus: 0,
+        cpuOk: true,
+        ruleReflowed: true,
+        maskedVisible: true,
+        noPlaintextLeak: true,
+        closedOnEsc: true,
+        postEscTypedVisible: true,
+        themeVisible: true,
+      });
+    } finally {
+      await session?.kill();
+      session = null;
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }
+
+  tmuxTest(
+    "tmux inline /login api key entry reflows, masks input, and switches theme after resize",
+    async () => {
+      await runTmuxWhileOpenResizeTest("inline");
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  tmuxTest(
+    "tmux onboarding api key entry reflows, masks input, and switches theme after resize",
+    async () => {
+      await runTmuxWhileOpenResizeTest("onboarding");
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "onboarding picker api key entry opened during resize cursor probe survives Esc, resize, and theme change",
+    async () => {
+      await withApiKeyPty({ withApiKey: false }, async (pty) => {
+        await waitForOnboardingPicker(pty);
+        await selectOnboardingGeminiKey(pty);
+
+        // Hold cursor-probe replies so Enter enters API-key entry while the resize probe is awaiting.
+        pty.answerCursorProbes = false;
+        const probesBefore = pty.cursorProbeCount();
+        pty.resize(100, 30);
+        await pty.waitFor(() => pty.cursorProbeCount() >= probesBefore + 2, "resize cursor probe query");
+        const probeSeenAt = pty.lastProbeAt();
+
+        const openMark = pty.mark();
+        pty.write("\r");
+        const enterDelayMs = Date.now() - probeSeenAt;
+        const promptVisible = await pty.waitForFlag(
+          () => hasFrame(pty.rawFrom(openMark), "Paste or type"),
+          PAINT_TIMEOUT_MS,
+        );
+
+        const typeMark = pty.mark();
+        pty.write("abc");
+        const maskedVisible = await pty.waitForFlag(() => hasFrame(pty.rawFrom(typeMark), "•••"), FOLLOWUP_TIMEOUT_MS);
+        const noPlaintextLeak = !pty.visibleFrom(typeMark).includes("abc");
+
+        const esc1Mark = pty.mark();
+        pty.write("\x1b");
+        const esc1Painted = await pty.waitForFlag(
+          () => hasFrame(pty.rawFrom(esc1Mark), "esc to set up later"),
+          FOLLOWUP_TIMEOUT_MS,
+        );
+        const esc2Mark = pty.mark();
+        pty.write("\x1b");
+        const esc2Painted = await pty.waitForFlag(
+          () => hasFrame(pty.rawFrom(esc2Mark), "run /login"),
+          FOLLOWUP_TIMEOUT_MS,
+        );
+
+        pty.answerCursorProbes = true;
+        const postEscResizePainted = await waitForResizePainted(pty, 90, 28, FOLLOWUP_TIMEOUT_MS);
+
+        const postTypeMark = pty.mark();
+        pty.write("xyz");
+        const postEscTypedVisible = await pty.waitForFlag(
+          () => hasFrame(pty.rawFrom(postTypeMark), "xyz"),
+          FOLLOWUP_TIMEOUT_MS,
+        );
+
+        const mode2031Applied = await checkMode2031Light(pty, FOLLOWUP_TIMEOUT_MS);
+
+        const themeMark = pty.mark();
+        pty.write("\x15/theme geist\r");
+        const themeVisible = await pty.waitForFlag(
+          () => hasFrame(pty.rawFrom(themeMark), "theme: geist"),
+          FOLLOWUP_TIMEOUT_MS,
+        );
+
+        const exit = await pty.quitAndAssertClean();
+        expect(
+          {
+            crashExists: exit.crashExists,
+            signalCode: exit.signalCode,
+            exitCode: exit.exitCode,
+            usedFallbackCtrlC: exit.usedFallbackCtrlC,
+            cpuOk: cpuWithinBudget(exit.cpuMs, exit.wallMs),
+            wakeupsOk: wakeupsWithinBudget(exit.voluntaryCtx, exit.wallMs),
+            promptVisible,
+            maskedVisible,
+            noPlaintextLeak,
+            esc1Painted,
+            esc2Painted,
+            postEscResizePainted,
+            postEscTypedVisible,
+            mode2031Applied,
+            themeVisible,
+          },
+          `enterDelayMs=${enterDelayMs} ${cpuDiag(exit.cpuMs, exit.wallMs, exit.voluntaryCtx)}`,
+        ).toEqual({
+          crashExists: false,
+          signalCode: null,
+          exitCode: 0,
+          usedFallbackCtrlC: false,
+          cpuOk: true,
+          wakeupsOk: true,
+          promptVisible: true,
+          maskedVisible: true,
+          noPlaintextLeak: true,
+          esc1Painted: true,
+          esc2Painted: true,
+          postEscResizePainted: true,
+          postEscTypedVisible: true,
+          mode2031Applied: true,
+          themeVisible: true,
+        });
+      });
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "onboarding picker api key entry opened during native-clear late window keeps resize and theme responsive",
+    async () => {
+      // Input is no longer held during native_clear_probe, so its timeout emits no PTY byte before
+      // opening the late window; synchronize on the native_clear trace line without using a sleep.
+      await withApiKeyPty({ withApiKey: false, traceScopes: "native_clear" }, async (pty) => {
+        await waitForOnboardingPicker(pty);
+
+        pty.answerCursorProbes = false;
+        const probesBefore = pty.cursorProbeCount();
+        pty.write("x");
+        await pty.waitFor(() => pty.cursorProbeCount() >= probesBefore + 2, "native-clear cursor probe query");
+        await waitForTrace(pty.tracePath!, "native_clear_probe_timeout", READY_TIMEOUT_MS);
+
+        const reopenMark = pty.mark();
+        pty.write("\r");
+        await waitForOnboardingPicker(pty, reopenMark, "reopened onboarding picker");
+        await selectOnboardingGeminiKey(pty);
+
+        const openMark = pty.mark();
+        pty.write("\r");
+        await waitForApiKeyPrompt(pty, openMark, "onboarding api key prompt");
+
+        // Fail loudly if CI stalled past the late window so this test cannot silently false-pass.
+        const traceAtOpen = readFileSync(pty.tracePath!, "utf8");
+        expect(traceAtOpen).not.toContain("native_clear_probe_late_window_expired");
+
+        // Start scanning strictly after API-key entry is open so a write on reopen cannot hide a
+        // later re-pin, and probe mode 2031 / OSC 11 directly after closing onboarding.
+        const afterOpenMark = pty.mark();
+
+        const typeMark = pty.mark();
+        pty.write("abc");
+        const maskedVisible = await pty.waitForFlag(() => hasFrame(pty.rawFrom(typeMark), "•••"), PAINT_TIMEOUT_MS);
+        const noPlaintextLeak = !pty.visibleFrom(typeMark).includes("abc");
+
+        await dismissOnboardingToComposer(pty);
+
+        pty.answerCursorProbes = true;
+        // Check held mode-2031 re-arm strictly after opening (and before injecting mode 2031 below),
+        // then inject mode 2031 light before resize to catch a pinned themeWritesHeld independently.
+        const themeWritesReleasedAfterOpen = await pty.waitForFlag(
+          () => pty.rawFrom(afterOpenMark).includes(THEME_NOTIFY_ON),
+          FOLLOWUP_TIMEOUT_MS,
+        );
+        const mode2031BeforeResizeApplied = await checkMode2031Light(pty, FOLLOWUP_TIMEOUT_MS);
+
+        const resizePainted = await waitForResizePainted(pty, 100, 30, PAINT_TIMEOUT_MS);
+
+        // Toggle Ctrl+O (full transcript) and verify it opens and closes cleanly (freeze stays stuck).
+        const ctrlOMark = pty.mark();
+        pty.write("\x0f");
+        const ctrlOOpened = await pty.waitForFlag(
+          () => hasFrame(pty.rawFrom(ctrlOMark), "esc close"),
+          FOLLOWUP_TIMEOUT_MS,
+        );
+        let ctrlOClosed = false;
+        if (ctrlOOpened) {
+          const ctrlOCloseMark = pty.mark();
+          pty.write("\x0f");
+          ctrlOClosed = await pty.waitForFlag(
+            () => hasFrame(pty.rawFrom(ctrlOCloseMark), "run /login"),
+            FOLLOWUP_TIMEOUT_MS,
+          );
+        }
+
+        const postTypeMark = pty.mark();
+        pty.write("def");
+        const postTypeVisible = await pty.waitForFlag(
+          () => hasFrame(pty.rawFrom(postTypeMark), "def"),
+          FOLLOWUP_TIMEOUT_MS,
+        );
+
+        const themeMark = pty.mark();
+        pty.write("\x15/theme geist\r");
+        const themeVisible = await pty.waitForFlag(
+          () => hasFrame(pty.rawFrom(themeMark), "theme: geist"),
+          FOLLOWUP_TIMEOUT_MS,
+        );
+
+        const exit = await pty.quitAndAssertClean();
+        expect(
+          {
+            crashExists: exit.crashExists,
+            signalCode: exit.signalCode,
+            exitCode: exit.exitCode,
+            usedFallbackCtrlC: exit.usedFallbackCtrlC,
+            cpuOk: cpuWithinBudget(exit.cpuMs, exit.wallMs),
+            wakeupsOk: wakeupsWithinBudget(exit.voluntaryCtx, exit.wallMs),
+            maskedVisible,
+            noPlaintextLeak,
+            themeWritesReleasedAfterOpen,
+            mode2031BeforeResizeApplied,
+            resizePainted,
+            ctrlOOpened,
+            ctrlOClosed,
+            postTypeVisible,
+            themeVisible,
+          },
+          cpuDiag(exit.cpuMs, exit.wallMs, exit.voluntaryCtx),
+        ).toEqual({
+          crashExists: false,
+          signalCode: null,
+          exitCode: 0,
+          usedFallbackCtrlC: false,
+          cpuOk: true,
+          wakeupsOk: true,
+          maskedVisible: true,
+          noPlaintextLeak: true,
+          themeWritesReleasedAfterOpen: true,
+          mode2031BeforeResizeApplied: true,
+          resizePainted: true,
+          ctrlOOpened: true,
+          ctrlOClosed: true,
+          postTypeVisible: true,
+          themeVisible: true,
+        });
+      });
+    },
+    TEST_TIMEOUT_MS,
+  );
+});
