@@ -12601,12 +12601,12 @@ fn compactWithProgress(
 }
 
 /// What the person reads when the provider writes no compaction block for
-/// this compaction: fx's own summary of every turn follows, which takes
-/// longer than the block. Null for a compaction with no request to hand the
-/// provider: only a typed `/compact` has none, and it asked the person first
+/// this compaction: fx's own summary follows, which takes longer than the
+/// block. Null for a compaction with no request to hand the provider: only a
+/// typed `/compact` has none, and it asked the person first
 /// (`compaction_note.local_compaction_question`).
 fn ownSummaryNotice(reason: compactor.OwnSummaryReason) ?[]const u8 {
-    const after = "so fx is writing its own summary of every turn. This can take a few minutes.";
+    const after = "so fx is writing its own summary. This can take a few minutes.";
     const too_long = "The conversation is too long for the provider to compact, " ++ after;
     return switch (reason) {
         .block_failed => |failure| switch (failure) {
@@ -14834,6 +14834,13 @@ fn processQueuedPromptLoop(
                             .steering = outcome.cut.steering,
                         } else .{};
                         compacted_suffix_len += try runtime_execution_memory.retainedMessageOffset(within_turn_suffix.items[compacted_suffix_len..], active_cut);
+                        // The steps of this turn that fx's own summary kept go
+                        // without their reasoning, as its kept turns do
+                        // (`compactor.withoutReasoning`); the turn's history
+                        // is built from these messages when it ends.
+                        if (outcome.checkpoint.kept_without_reasoning) {
+                            for (within_turn_suffix.items[compacted_suffix_len..]) |*message| message.provider_replay = null;
+                        }
                         explicit_note_index = try keepExplicitSkillNote(arena, &within_turn_suffix, skills.explicit, explicit_note_index, compacted_suffix_len);
                         const next_history = try arena.alloc(HistoryTurn, outcome.retained_history.len + 1);
                         next_history[0] = .{ .compacted_summary = outcome.checkpoint };

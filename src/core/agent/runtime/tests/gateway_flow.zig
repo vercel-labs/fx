@@ -4768,13 +4768,16 @@ test "a GPT-6 turn whose first request compacts decides its effort again against
     try runFakePrompt(&gateway, &hooks, config, job);
 
     try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
-    // fx's summary took both turns and starts a new prefix, so the turn's
-    // own effort is the anchor and it sends no update. Deciding before the
-    // compaction gave the anchor high and an update to medium.
+    // fx's summary took the older turn and starts a new prefix; the recent
+    // turn stays after it, without its reasoning (`compactor.withoutReasoning`).
+    // The anchor starts again from that kept turn, low, whose saved update goes
+    // as it was, so the turn sends an update to medium. Deciding before the
+    // compaction gave the anchor high.
     try expectBodyContains(&gateway, 1, "recent answer");
-    try expectBodyContains(&gateway, 1, "\"reasoning\":\"medium\"");
-    try expectBodyNotContains(&gateway, 1, "reasoningEffortUpdate");
-    try expectSavedEffort(&hooks, "medium", null);
+    try expectBodyContains(&gateway, 1, "\"reasoning\":\"low\"");
+    try expectBodyContains(&gateway, 1, "\"reasoningEffortUpdate\":\"low\"}}},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"recent request\"}]}");
+    try expectBodyContains(&gateway, 1, "\"reasoningEffortUpdate\":\"medium\"}}},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"user prompt\"}]}");
+    try expectSavedEffort(&hooks, "medium", "medium");
 }
 
 test "compaction writes the summary with the least reasoning each model accepts" {
@@ -7060,15 +7063,15 @@ test "a cancelled compaction keeps the reply text an attempt wrote before it was
     defer alloc.free(result_dir);
     // The resend is refused for its size, and the cancel stops the summary
     // of the compaction after it. Steering joins in the same step, whose
-    // next pass compacts again: the earlier turns, then the turn in
-    // progress, which now holds the cut text and the steering, before it
-    // sends the steered request.
+    // next pass compacts again: fx's summary of the earlier build turn,
+    // with the recent turn and the turn in progress, which now holds the
+    // cut text and the steering, kept after it without their reasoning
+    // (`compactor.withoutReasoning`), before it sends the steered request.
     const completions = [_]FakeCompletion{
         cut_attempt,
         size_refusal,
         .{ .cancel_before_output = true },
         .{ .content = "Turn 1\nIn between: Ran make.\nT1: make ran\n\nFacts:\nF1 (T1): the build ran" },
-        .{ .content = "Turn in progress\nIn between: Wrote part of a reply before its connection dropped." },
         steered_reply,
     };
     for ([_]bool{ false, true }) |steered| {
@@ -7080,7 +7083,7 @@ test "a cancelled compaction keeps the reply text an attempt wrote before it was
 
         try runCutAttemptCancel(result_dir, &hooks, &gateway, &fixture, steered);
 
-        try expectCutAttemptKept(&hooks, &gateway, steered, 3, 4, 6, .compaction);
+        try expectCutAttemptKept(&hooks, &gateway, steered, 3, 4, 5, .compaction);
     }
 }
 
