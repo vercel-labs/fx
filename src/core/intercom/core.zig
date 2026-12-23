@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const contact = @import("contact.zig");
+const sys = @import("sys.zig");
 
 /// Maximum bytes in a disambiguated handle (`7 + 1 + 7 + 1 + 4 = 20`, padded to 22).
 pub const max_handle_bytes = 22;
@@ -147,7 +148,7 @@ const ResolveResult = union(enum) {
 /// unreadable entries (before handle resolution). Handle matching strips an
 /// optional leading `@`, compares ASCII case-insensitively, and copies up to
 /// `out.len` matching contacts on `.ambiguous`.
-fn resolveTarget(
+pub fn resolveTarget(
     found: []const contact.Contact,
     truncated: bool,
     unreadable_len: usize,
@@ -647,9 +648,23 @@ pub const PeerGuardState = struct {
         self.max_seen_hop = @max(self.max_seen_hop, hop);
     }
 
-    fn nextOutboundHop(self: *const PeerGuardState, is_peer_turn: bool) u8 {
+    pub fn nextOutboundHop(self: *const PeerGuardState, is_peer_turn: bool) u8 {
         if (!is_peer_turn) return 0;
         return @min(self.max_seen_hop +| 1, max_hop + 1);
+    }
+
+    /// Whether another message to `peer_id` would exceed `max_pair_messages`
+    /// (or the fixed-size pair tracker is full with other peers).
+    pub fn pairAtLimit(self: *const PeerGuardState, peer_id: []const u8) bool {
+        return self.pairs.atLimit(peer_id);
+    }
+
+    /// Records a successfully queued outbound peer message in the symmetric
+    /// pair counter and latches `sent_peer_mail`. Returns `false` if full.
+    pub fn recordOutbound(self: *PeerGuardState, peer_id: []const u8) bool {
+        if (!self.pairs.record(peer_id)) return false;
+        self.sent_peer_mail = true;
+        return true;
     }
 
     /// Evaluates inbound guards in priority order without mutating rate or pair
@@ -880,6 +895,206 @@ test "PeerClass effectiveSender, modeUiLabel, and PeerGrantSet fail closed and r
     try std.testing.expect(!grants.contains("peer-a", 1_000, .full_access, .prompting));
     try std.testing.expect(grants.contains("p-68", 100, .full_access, .prompting));
 }
+
+/// Initial local status of a tracked outbound message before an `ack/` arrives.
+pub const ReceiptStatus = enum { queued, held };
+
+/// One tracked outbound `session_message` receipt for idempotency and `status`.
+pub const SentReceipt = struct {
+    msg_id_buf: [contact.max_id_bytes]u8 = undefined,
+    msg_id_len: u8 = 0,
+    spool_msg_id: [32]u8 = @splat('0'),
+    to_id_buf: [contact.max_id_bytes]u8 = undefined,
+    to_id_len: u8 = 0,
+    payload_hash: [32]u8 = @splat(0),
+    status: ReceiptStatus = .queued,
+    seq: u64 = 0,
+
+    pub fn init(
+        message_id: []const u8,
+        spool_msg_id: [32]u8,
+        to_id: []const u8,
+        payload_hash: [32]u8,
+        status: ReceiptStatus,
+    ) SentReceipt {
+        std.debug.assert(message_id.len <= contact.max_id_bytes);
+        std.debug.assert(to_id.len <= contact.max_id_bytes);
+        var receipt: SentReceipt = .{
+            .msg_id_len = @intCast(message_id.len),
+            .spool_msg_id = spool_msg_id,
+            .to_id_len = @intCast(to_id.len),
+            .payload_hash = payload_hash,
+            .status = status,
+        };
+        @memcpy(receipt.msg_id_buf[0..message_id.len], message_id);
+        @memcpy(receipt.to_id_buf[0..to_id.len], to_id);
+        return receipt;
+    }
+
+    pub fn messageId(self: *const SentReceipt) []const u8 {
+        return self.msg_id_buf[0..@min(@as(usize, self.msg_id_len), contact.max_id_bytes)];
+    }
+
+    pub fn toId(self: *const SentReceipt) []const u8 {
+        return self.to_id_buf[0..@min(@as(usize, self.to_id_len), contact.max_id_bytes)];
+    }
+};
+
+/// Fixed-capacity (`lru_capacity = 256`) LRU cache of recent outbound receipts.
+/// Allocate lazily on the heap per session so unused sessions pay zero RSS.
+pub const SentReceiptCache = struct {
+    entries: [lru_capacity]SentReceipt = undefined,
+    len: u16 = 0,
+    next_seq: u64 = 1,
+
+    fn findIndex(self: *const SentReceiptCache, message_id: []const u8) ?usize {
+        const count = @min(@as(usize, self.len), lru_capacity);
+        for (self.entries[0..count], 0..) |*entry, i| {
+            if (std.mem.eql(u8, entry.messageId(), message_id)) return i;
+        }
+        return null;
+    }
+
+    fn bumpSeq(self: *SentReceiptCache) u64 {
+        const seq = self.next_seq;
+        self.next_seq +|= 1;
+        return seq;
+    }
+
+    pub fn get(self: *SentReceiptCache, message_id: []const u8) ?SentReceipt {
+        const idx = self.findIndex(message_id) orelse return null;
+        self.entries[idx].seq = self.bumpSeq();
+        return self.entries[idx];
+    }
+
+    pub fn peek(self: *const SentReceiptCache, message_id: []const u8) ?SentReceipt {
+        const idx = self.findIndex(message_id) orelse return null;
+        return self.entries[idx];
+    }
+
+    pub fn put(self: *SentReceiptCache, receipt: SentReceipt) void {
+        var item = receipt;
+        item.seq = self.bumpSeq();
+        if (self.findIndex(item.messageId())) |idx| {
+            self.entries[idx] = item;
+            return;
+        }
+        const slot = if (self.len < lru_capacity) blk: {
+            const i: usize = self.len;
+            self.len += 1;
+            break :blk i;
+        } else self.lruVictimIndex();
+        self.entries[slot] = item;
+    }
+
+    /// Copies up to `out.len` most recently touched receipts, newest first.
+    pub fn recent(self: *const SentReceiptCache, out: []SentReceipt) usize {
+        const count = @min(@as(usize, self.len), lru_capacity);
+        const want = @min(count, out.len);
+        var chosen: [lru_capacity]bool = @splat(false);
+        var written: usize = 0;
+        while (written < want) : (written += 1) {
+            var best_idx: ?usize = null;
+            var best_seq: u64 = 0;
+            for (self.entries[0..count], 0..) |*entry, i| {
+                if (chosen[i]) continue;
+                if (best_idx == null or entry.seq > best_seq) {
+                    best_idx = i;
+                    best_seq = entry.seq;
+                }
+            }
+            const idx = best_idx orelse break;
+            chosen[idx] = true;
+            out[written] = self.entries[idx];
+        }
+        return written;
+    }
+
+    fn lruVictimIndex(self: *const SentReceiptCache) usize {
+        var victim: usize = 0;
+        var oldest_seq = self.entries[0].seq;
+        for (self.entries[1..lru_capacity], 1..) |entry, i| {
+            if (entry.seq < oldest_seq) {
+                oldest_seq = entry.seq;
+                victim = i;
+            }
+        }
+        return victim;
+    }
+};
+
+/// Result of the atomic sender-side preflight check before `spoolEnqueue`.
+pub const SendPreflight = union(enum) {
+    unavailable,
+    peer_muted,
+    hop_limit,
+    pair_cap,
+    duplicate: SentReceipt,
+    idempotency_conflict,
+    ready: u8,
+};
+
+/// Evaluates idempotency, mute, hop limit, and symmetric pair cap in order
+/// without mutating `guards`. Updates LRU recency in `receipts` on a hit.
+pub fn evalSendPreflight(
+    guards: ?*const PeerGuardState,
+    receipts: ?*SentReceiptCache,
+    to_id: []const u8,
+    message_id: []const u8,
+    payload_hash: [32]u8,
+    is_peer_turn: bool,
+) SendPreflight {
+    if (receipts) |cache| {
+        if (cache.get(message_id)) |existing| {
+            if (std.mem.eql(u8, existing.toId(), to_id) and
+                std.mem.eql(u8, &existing.payload_hash, &payload_hash))
+            {
+                return .{ .duplicate = existing };
+            }
+            return .idempotency_conflict;
+        }
+    }
+    if (guards) |g| {
+        if (g.muted) return .peer_muted;
+        const hop = g.nextOutboundHop(is_peer_turn);
+        if (hop > max_hop) return .hop_limit;
+        if (g.pairAtLimit(to_id)) return .pair_cap;
+        return .{ .ready = hop };
+    }
+    return .{ .ready = if (is_peer_turn) 1 else 0 };
+}
+
+/// Value-copied scope and host metadata returned under the host's leaf mutex.
+pub const ToolInfo = struct {
+    scope_buf: [sys.max_scope_bytes]u8 = undefined,
+    scope_len: usize = 0,
+    host_buf: [contact.max_host_bytes]u8 = undefined,
+    host_len: usize = 0,
+
+    pub fn init(scope_slice: []const u8, host_slice: []const u8) ToolInfo {
+        const sl = @min(scope_slice.len, sys.max_scope_bytes);
+        const hl = @min(host_slice.len, contact.max_host_bytes);
+        var info: ToolInfo = .{ .scope_len = sl, .host_len = hl };
+        @memcpy(info.scope_buf[0..sl], scope_slice[0..sl]);
+        @memcpy(info.host_buf[0..hl], host_slice[0..hl]);
+        return info;
+    }
+
+    pub fn scope(self: *const ToolInfo) []const u8 {
+        return self.scope_buf[0..self.scope_len];
+    }
+
+    pub fn host(self: *const ToolInfo) []const u8 {
+        return self.host_buf[0..self.host_len];
+    }
+};
+
+/// Result of opening an independent descriptor for the intercom scope folder.
+pub const OpenScopeResult = union(enum) {
+    dir: std.Io.Dir,
+    missing,
+    failed,
+};
 
 test "IdleDebounce enforces 500 ms quiet window, 2 s max cap, bump, clear, and clock edges" {
     var d: IdleDebounce = .{};

@@ -55,7 +55,7 @@ pub const max_message_bytes = 64 * 1024;
 const max_ack_bytes = 1024;
 const max_watches_bytes = 16_384;
 const max_name_bytes = 128;
-const max_reply_to_bytes = 128;
+pub const max_reply_to_bytes = 128;
 const max_reason_bytes = 32;
 pub const max_hop: u8 = core.max_hop;
 pub const msg_id_bytes = 32;
@@ -131,6 +131,13 @@ pub const ReadMessageResult = union(enum) {
     ok: SpoolMessage,
     invalid,
     hop_limit,
+    read_error,
+};
+
+const ReadAckResult = union(enum) {
+    found: AckRecord,
+    not_found,
+    invalid,
     read_error,
 };
 
@@ -231,7 +238,7 @@ const WireAckDecode = struct {
     at_ms: StrictInt(i64),
 };
 
-fn validMsgId(id: []const u8) bool {
+pub fn validMsgId(id: []const u8) bool {
     return id.len == msg_id_bytes and sys.validHexLower(id);
 }
 
@@ -671,6 +678,55 @@ fn ackExists(ack_dir: Io.Dir, msg_id: []const u8) bool {
     const name = formatAckName(&name_buf, msg_id) orelse return false;
     _ = sys.statAtNoFollow(ack_dir.handle, name) catch return false;
     return true;
+}
+
+/// Safely reads and decodes `<scope_dir>/inbox/<hash64>/ack/<msg_id32>.json`
+/// using `O_NOFOLLOW` and single-link UID ownership checks. Returned slices
+/// inside `.found` are owned by `arena`.
+pub fn readAck(
+    arena: Allocator,
+    io: Io,
+    scope_dir: Io.Dir,
+    session_id: []const u8,
+    msg_id: []const u8,
+) Allocator.Error!ReadAckResult {
+    if (comptime !sys.supported) return .read_error;
+    if (!validSessionId(session_id) or !validMsgId(msg_id)) return .invalid;
+    var hash_buf: [inbox_hash_bytes]u8 = undefined;
+    const hash_name = inboxDirHash(session_id, &hash_buf);
+    const inbox_root = sys.openPrivateDirAt(scope_dir, inbox_dir_name) catch |err| return switch (err) {
+        error.FileNotFound => .not_found,
+        else => .read_error,
+    };
+    defer inbox_root.close(io);
+    const inbox = sys.openPrivateDirAt(inbox_root, hash_name) catch |err| return switch (err) {
+        error.FileNotFound => .not_found,
+        else => .read_error,
+    };
+    defer inbox.close(io);
+    const ack_dir = sys.openPrivateDirAt(inbox, ack_dir_name) catch |err| return switch (err) {
+        error.FileNotFound => .not_found,
+        else => .read_error,
+    };
+    defer ack_dir.close(io);
+    var name_buf: [ack_file_name_bytes]u8 = undefined;
+    const ack_name = formatAckName(&name_buf, msg_id) orelse return .invalid;
+    const file = sys.openRegularAt(ack_dir, ack_name, false) catch |err| return switch (err) {
+        error.FileNotFound => .not_found,
+        else => .read_error,
+    };
+    defer file.close(io);
+    var raw_buf: [max_ack_bytes + 1]u8 = undefined;
+    const raw = sys.readFileLimited(file, &raw_buf, max_ack_bytes) catch |err| return switch (err) {
+        error.StreamTooLong => .invalid,
+        error.ReadFailed => .read_error,
+    };
+    const ack = decodeAck(arena, raw) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Invalid, error.Incompatible => .invalid,
+    };
+    if (!std.mem.eql(u8, ack.msg_id, msg_id)) return .invalid;
+    return .{ .found = ack };
 }
 
 fn writeAckOnce(io: Io, tmp_dir: Io.Dir, ack_dir: Io.Dir, ack: AckRecord) !AckWriteResult {

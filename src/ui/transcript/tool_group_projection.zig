@@ -1,5 +1,8 @@
 const file_links = @import("../../core/file_links/file_links.zig");
 const std = @import("std");
+const build_options = @import("build_options");
+const experiment_build = @import("../../core/config/experiment_build.zig");
+const host_target = @import("../../core/hosts/target.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const build_checkpoint = @import("../render_engine/build_checkpoint.zig");
 const transcript_blocks = @import("../render_engine/transcript_blocks.zig");
@@ -32,6 +35,7 @@ const vt_emulator = @import("../../core/terminal/engine.zig");
 
 const TranscriptEntry = transcript_blocks.TranscriptEntry;
 const ToolDetailRecord = transcript_blocks.ToolDetailRecord;
+const session_message_compiled = experiment_build.native and build_options.builtin_tools and !host_target.is_wasm;
 const cancellation_follow_up = " · What can fx do differently?";
 const cancelled_label = "Cancelled";
 
@@ -1863,6 +1867,9 @@ const StoryTally = struct {
     monitor_updates: usize = 0,
     /// Messages from peer fx sessions (`UpdateSource.peer`).
     peer_updates: usize = 0,
+    /// Outbound `session_message` tool calls (compiled only when native experimental).
+    peer_messages: usize = 0,
+    peer_messages_running: usize = 0,
     mcp_calls: usize = 0,
     opens: usize = 0,
     /// Calls that core counts as commands but that ran no shell command, such
@@ -2020,6 +2027,13 @@ const StoryTally = struct {
                         .peer => self.peer_updates += 1,
                     }
                     return;
+                }
+                if (comptime session_message_compiled) {
+                    if (std.mem.eql(u8, name, "session_message")) {
+                        self.peer_messages += 1;
+                        if (record.outcome == null) self.peer_messages_running += 1;
+                        return;
+                    }
                 }
                 // Old records keep no arguments, so they say nothing more.
                 if (!storyHasArgs(record)) return;
@@ -2774,6 +2788,12 @@ fn subagentWorkPhrase(tally: StoryTally, one: bool) []const u8 {
     if (rows.messages > 0) {
         if (rows.messaging) return if (rows.messages == 1) "messaging a subagent" else "messaging subagents";
         return if (rows.messages == 1) "messaged a subagent" else "messaged subagents";
+    }
+    if (comptime session_message_compiled) {
+        if (tally.peer_messages > 0) {
+            if (tally.peer_messages_running > 0) return if (tally.peer_messages == 1) "messaging a session" else "messaging sessions";
+            return if (tally.peer_messages == 1) "messaged a session" else "messaged sessions";
+        }
     }
     if (tally.updates() > 0) {
         // A group with mixed senders' updates names none alone.

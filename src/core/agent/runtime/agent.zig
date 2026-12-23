@@ -2,6 +2,7 @@ const std = @import("std");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
 const model_provider = @import("../../config/model_provider.zig");
 const agent_stream_provider = @import("../stream_provider.zig");
+const agent_frame = @import("../../shared/agent_frame.zig");
 const types = @import("../../shared/types.zig");
 const checkpoint_codec = @import("checkpoint.zig");
 const session_codec = @import("../../session/session_codec.zig");
@@ -133,6 +134,10 @@ pub const Agent = struct {
     /// requests keep and each turn checks for changes. Owned by the agent and
     /// freed with its allocator in `dropHistory` and `deinit`.
     sent_rules: sent_rules.SentRules = .{},
+    /// Monotonic latch set when this conversation sees a live peer session,
+    /// receives an inbound `.peer` frame, or resumes with a peer frame.
+    /// Reset only in `clearHistory` (preserved across compaction's `dropHistory`).
+    peer_seen: std.atomic.Value(bool) = .init(false),
 
     pub fn deinit(self: *Agent, alloc: Allocator) void {
         self.clearHistory(alloc);
@@ -183,6 +188,7 @@ pub const Agent = struct {
         previous.deinit(alloc);
         self.turn_usage = decoded.usage;
         self.fresh = false;
+        self.notePeerSeenInHistory(self.history.items);
         const meta = decoded.meta;
         decoded.meta = .{};
         return meta;
@@ -201,6 +207,7 @@ pub const Agent = struct {
         errdefer types.freeHistoryTurn(alloc, copy);
         try self.history.append(alloc, copy);
         self.fresh = false;
+        if (turnHasPeerFrame(copy)) self.peer_seen.store(true, .release);
     }
 
     pub fn clearHistory(self: *Agent, alloc: Allocator) void {
@@ -211,6 +218,17 @@ pub const Agent = struct {
         // first request measures its own fixed part.
         self.request_fixed_tokens = null;
         self.image_refusals = .{};
+        self.peer_seen.store(false, .release);
+    }
+
+    fn notePeerSeenInHistory(self: *Agent, history: []const types.HistoryTurn) void {
+        if (self.peer_seen.load(.acquire)) return;
+        for (history) |turn| {
+            if (turnHasPeerFrame(turn)) {
+                self.peer_seen.store(true, .release);
+                return;
+            }
+        }
     }
 
     /// Frees every saved turn so a compaction can put its checkpoint in their
@@ -657,6 +675,7 @@ pub const Agent = struct {
         // restores the one `history` saved, or renders one
         // (`tests/tla/toolbox/Toolbox.tla` Resume).
         self.toolbox_menu.clear(alloc);
+        self.notePeerSeenInHistory(self.history.items);
         self.fresh = false;
     }
 };
@@ -1718,6 +1737,72 @@ test "Agent checkpoint restores only into a fresh owner" {
     (try restored.restoreCheckpoint(alloc, bytes)).free(alloc);
     try std.testing.expectEqualStrings("before", restored.history.items[0].assistant.user.text);
     try std.testing.expectError(error.AgentNotFresh, restored.restoreCheckpoint(alloc, bytes));
+}
+
+fn turnHasPeerFrame(turn: types.HistoryTurn) bool {
+    return switch (turn) {
+        .compacted_summary => false,
+        .assistant => |entry| entry.user.author == .peer or
+            agent_frame.isPeerFrameNoAlloc(entry.user.text) or
+            executionHasPeerFrame(entry.execution) or
+            (if (entry.saved_execution) |saved| executionHasPeerFrame(saved) else false),
+        .interrupted => |entry| entry.user.author == .peer or
+            agent_frame.isPeerFrameNoAlloc(entry.user.text) or
+            executionHasPeerFrame(entry.execution) or
+            (if (entry.saved_execution) |saved| executionHasPeerFrame(saved) else false),
+    };
+}
+
+fn executionHasPeerFrame(execution: types.ExecutionMemory) bool {
+    for (execution.steering) |item| {
+        if (agent_frame.isPeerFrameNoAlloc(item.text)) return true;
+    }
+    return false;
+}
+
+test "Agent peer_seen latches on peer frame and resets only in clearHistory" {
+    const alloc = std.testing.allocator;
+    var agent: Agent = .{};
+    defer agent.deinit(alloc);
+    try std.testing.expect(!agent.peer_seen.load(.acquire));
+
+    const frame = try agent_frame.peerMessage(alloc, .{
+        .name = "alpha",
+        .peer_id = "peer-1",
+        .message_id = "m1",
+        .text = "hello",
+    });
+    defer alloc.free(frame);
+
+    try agent.appendHistoryEntry(alloc, .{ .assistant = .{
+        .user = .{ .text = frame, .author = .peer },
+        .assistant = @constCast("ack"),
+    } });
+    try std.testing.expect(agent.peer_seen.load(.acquire));
+
+    // Compaction's dropHistory keeps peer_seen latched.
+    agent.dropHistory(alloc);
+    try std.testing.expect(agent.peer_seen.load(.acquire));
+
+    // restoreHistory does not clear peer_seen.
+    const plain = [_]types.HistoryTurn{.{ .assistant = .{
+        .user = .{ .text = @constCast("hi") },
+        .assistant = @constCast("ok"),
+    } }};
+    try agent.restoreHistory(alloc, &plain);
+    try std.testing.expect(agent.peer_seen.load(.acquire));
+
+    // Only clearHistory resets peer_seen.
+    agent.clearHistory(alloc);
+    try std.testing.expect(!agent.peer_seen.load(.acquire));
+
+    // Restoring a history with a peer frame latches peer_seen again.
+    const with_peer = [_]types.HistoryTurn{.{ .assistant = .{
+        .user = .{ .text = frame },
+        .assistant = @constCast("done"),
+    } }};
+    try agent.restoreHistory(alloc, &with_peer);
+    try std.testing.expect(agent.peer_seen.load(.acquire));
 }
 
 test "Agent checkpoint restore consumes freshness for empty history" {

@@ -3430,6 +3430,22 @@ const App = struct {
         );
     }
 
+    /// Whether `agent` may see and call `session_message` behind `toolbox`: only
+    /// open top-level TUI instances when `experimental.walkie_talkie` is active
+    /// and this conversation has observed at least one live peer or peer frame.
+    pub fn offersSessionMessage(self: *App, agent: *const agents.Agent) bool {
+        if (comptime !experiment_build.native or !app_intercom_runtime.supported or !host_profile.durable_sessions or host_target.is_wasm) return false;
+        if (!experiments.on(.walkie_talkie)) return false;
+        if (!self.intercom.isEnabled()) return false;
+        if (!app_intercom_runtime.agentRunsSessionMessage(
+            true,
+            agent.role,
+            agent == &self.main_agent,
+            AgentsAppRuntime.firstOpen(self),
+        )) return false;
+        return agent.session.agent.peer_seen.load(.acquire);
+    }
+
     /// Noninteractive monitor permission readmission gate for monitor controls.
     pub fn monitorStartReadmissionOutcome(
         self: *App,
@@ -3457,16 +3473,28 @@ const App = struct {
             const roots = try profiles.Roots.init(profile_arena.allocator(), io_mod.homeDir(), workspace_root);
             break :listed try profiles.list(profile_arena.allocator(), roots);
         } else &.{};
+        const session_message_available = self.offersSessionMessage(agent);
+        const base_behind = self.toolbox_behind.slice();
+        var behind_buf: [config_runtime.tool_placement.tool_count + 1][]const u8 = undefined;
+        @memcpy(behind_buf[0..base_behind.len], base_behind);
+        var behind_len = base_behind.len;
+        if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) {
+            if (session_message_available) {
+                behind_buf[behind_len] = "session_message";
+                behind_len += 1;
+            }
+        }
         return shell_projection.buildModelToolProjectionForSet(alloc, self.toolAdvertisementSet(agent), .{
             .permission_mode = permission_mode,
             .permission_rules = permission_rules,
             .subagent_available = subagent_available,
             .monitor_available = self.runsMonitors(agent),
+            .session_message_available = session_message_available,
             // main asks the person in its question box, and a child asks its
             // parent (`tests/tla/subagent/QuestionRoute.tla`).
             .questions_answerable = true,
             .subagent_profiles = subagent_profiles,
-            .behind_toolbox = self.toolbox_behind.slice(),
+            .behind_toolbox = behind_buf[0..behind_len],
         }, .{ .runner = self.sandbox_policy != null });
     }
 

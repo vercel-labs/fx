@@ -248,6 +248,7 @@ pub const Context = struct {
     terminal_client: ?*terminal_client_runtime.Runtime = null,
     managed_executions: ?*managed_execution.Runtime = null,
     monitors: ?*monitor.Registry = null,
+    session_message: if (tool_dispatch.session_message_supported) ?tool_dispatch.SessionMessageHandle else void = if (tool_dispatch.session_message_supported) null else {},
     command_timeout_ms: ?usize = null,
     command_timeout_started_ms: ?i64 = null,
     command_replay_capture: ?*command_replay_store.Capture = null,
@@ -1500,6 +1501,11 @@ fn explainToolboxRunTexts(raw: *anyopaque, arena: Allocator, tool: []const u8) a
     const ctx = state.runtime;
     if (toolbox.isCall(tool)) return .{ .model = try arena.dupe(u8, "toolbox can't run toolbox.") };
     if (ctx.tool_registry.lookup(tool)) |spec| {
+        if (comptime tool_dispatch.session_message_supported) {
+            if (std.mem.eql(u8, spec.name, "session_message") and !containsName(ctx.toolbox_behind, spec.name)) {
+                return .{ .model = try arena.dupe(u8, tool_dispatch.session_message_unavailable_message) };
+            }
+        }
         if (!toolbox.runs(spec.*)) return model_context_encoding.formatModelAndDisplay(arena, "{f} is one of this host's tools; call it directly.", .{model_context_encoding.scalar(tool)});
         return model_context_encoding.formatModelAndDisplay(arena, "{f} didn't run: toolbox runs a tool only as part of the agent's turn.", .{model_context_encoding.scalar(tool)});
     }
@@ -2638,6 +2644,8 @@ fn typedDispatchContext(ctx: Context, arena: Allocator) tool_dispatch.DispatchCo
         .terminal_client = ctx.terminal_client,
         .managed_executions = ctx.managed_executions,
         .monitors = ctx.monitors,
+        .session_message = ctx.session_message,
+        .session_message_peer_turn = ctx.peer_tainted,
         .command_artifact_dir = ctx.command_artifact_dir,
         .terminal_owner_session_id = ctx.lifecycle_scope.session_id,
         .trace_chat = ctx.trace_chat,
