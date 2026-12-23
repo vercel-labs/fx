@@ -282,9 +282,9 @@ class CheckCliShapeTests(unittest.TestCase):
         self.assertEqual(("src/env.zig", 3), (problems[0].path, problems[0].number))
 
     def test_a_problem_is_on_its_line_as_zig_counts_lines(self) -> None:
-        # The deep review of #4221: str.splitlines() also broke at U+2028 and
-        # the others below, and read_text() made a lone carriage return a line
-        # feed, so every problem after one was reported a line too late.
+        # str.splitlines() also breaks at U+2028 and the others below, and
+        # read_text() makes a lone carriage return a line feed, so either
+        # would report every problem after one a line too late.
         env = self.files["src/env.zig"] + 'const extra = io_mod.getenv("FX_FAST_DIFF");\n'
         for odd in ("\u2028", "\u2029", "\u0085", "\x1c", "\x1d", "\x1e", "\x0b", "\x0c", "\r"):
             with self.subTest(odd=repr(odd)):
@@ -496,8 +496,8 @@ class CheckCliShapeTests(unittest.TestCase):
         self.assertIn("cannot find fn parseProfileOnlyFields", stderr.getvalue())
 
     def test_a_source_error_never_writes_a_control_byte(self) -> None:
-        # The deep review of #4360: main printed a caught error as it was,
-        # and its text can hold a path or a name from the repository.
+        # A caught error's text can hold a path or a name from the
+        # repository, so main never prints it as it is.
         stderr = io.StringIO()
         with (
             mock.patch.object(check_cli_shape, "Checker", **{"return_value.run.side_effect": check_cli_shape.ShapeSourceError("src/\x1b[31ma.zig: cannot find fn x")}),
@@ -591,9 +591,9 @@ class CheckCliShapeTests(unittest.TestCase):
         self.assertOnly(self.run_check(), "removal", "fx 0.0.18 drops the old spellings")
 
     def test_the_versions_are_read_from_the_bytes_of_their_files(self) -> None:
-        # The deep review of #4337: check_removal read main.zig and
-        # command_specs.zig with read_text(), which fails on a byte that is not
-        # UTF-8, where the check reads every other Zig file as its bytes.
+        # check_removal reads main.zig and command_specs.zig as bytes, as the
+        # check reads every other Zig file: read_text() fails on a byte that
+        # is not UTF-8.
         self.edit(check_cli_shape.VERSION_FILE, '"0.0.14"', '"0.0.17"')
         self.run_check()
         for path in (check_cli_shape.VERSION_FILE, check_cli_shape.COMMAND_SPECS):

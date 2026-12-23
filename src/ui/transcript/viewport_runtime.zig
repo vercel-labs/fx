@@ -163,7 +163,7 @@ pub fn rowForEntryId(self: anytype, entry_id: u32) ?u16 {
     ) catch null;
 }
 
-pub fn rowForEntryIdInSelection(
+fn rowForEntryIdInSelection(
     self: anytype,
     alloc: Allocator,
     entry_id: u32,

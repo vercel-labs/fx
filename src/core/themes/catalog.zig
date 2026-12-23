@@ -1,12 +1,11 @@
 //! Every theme fx can show, in the order `/theme` lists them: `off` and `fx`,
-//! the themes fx ships, the files in `~/.fx/themes`, then enabled mods'
-//! themes. A file that does not load is listed with why. A scan reads only
-//! the files that changed since the scan it starts from.
+//! the themes fx ships, then the files in `~/.fx/themes`. A file that does not
+//! load is listed with why. A scan reads only the files that changed since the
+//! scan it starts from.
 
 const std = @import("std");
 const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const fmt_rt = @import("../shared/fmt_rt.zig");
-const experiments = @import("../config/experiments.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -15,21 +14,18 @@ const profile_paths = @import("../shared/profile_paths.zig");
 const shared_theme = @import("../shared/theme.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
 const text_utils = @import("../shared/text_utils.zig");
-const mod_registry = @import("../mods/registry.zig");
+const command_specs = @import("../slash_commands/command_specs.zig");
 const source = @import("source.zig");
-const mods_mod = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const Kind = enum { reserved, shipped, file, mod };
+pub const Kind = enum { reserved, shipped, file };
 
 pub const Entry = struct {
     /// The name `/theme` takes. A file whose name it cannot take keeps its
     /// file name here, made safe to draw.
     name: []const u8,
     kind: Kind,
-    /// The mod that has the theme, for `.mod`.
-    mod: ?[]const u8 = null,
     /// What a shipped or reserved theme looks like.
     description: []const u8 = "",
     /// The mode a file's theme is for; null for a theme with both.
@@ -38,12 +34,6 @@ pub const Entry = struct {
     problem: ?source.Problem = null,
     /// The parser's first error, for a file that is not a theme fx can read.
     detail: ?[]const u8 = null,
-};
-
-/// A theme name that more than one enabled mod has, so neither mod's loads.
-pub const Clash = struct {
-    name: []const u8,
-    mods: []const []const u8,
 };
 
 /// What a file was when a scan read it, so the next scan reads it again
@@ -65,7 +55,6 @@ const Stamp = struct {
 pub const Snapshot = struct {
     arena: std.heap.ArenaAllocator,
     entries: []const Entry = &.{},
-    clashes: []const Clash = &.{},
     stamps: []const Stamp = &.{},
     /// A folder held more than `max_files_per_folder` theme files, so the
     /// list leaves some out.
@@ -82,15 +71,11 @@ pub const Snapshot = struct {
 
     /// Whether `other` lists the same themes the same way.
     fn sameList(self: *const Snapshot, other: *const Snapshot) bool {
-        if (self.entries.len != other.entries.len or self.clashes.len != other.clashes.len) return false;
+        if (self.entries.len != other.entries.len) return false;
         if (self.capped != other.capped) return false;
         for (self.entries, other.entries) |a, b| {
             if (!std.mem.eql(u8, a.name, b.name) or a.kind != b.kind or a.light != b.light or a.problem != b.problem) return false;
             if (!std.mem.eql(u8, a.detail orelse "", b.detail orelse "")) return false;
-            if (!std.mem.eql(u8, a.mod orelse "", b.mod orelse "")) return false;
-        }
-        for (self.clashes, other.clashes) |a, b| {
-            if (!std.mem.eql(u8, a.name, b.name) or a.mods.len != b.mods.len) return false;
         }
         return true;
     }
@@ -99,14 +84,12 @@ pub const Snapshot = struct {
 /// The folders a scan reads. Null skips one.
 pub const Dirs = struct {
     user: ?[]const u8 = null,
-    mods: ?[]const u8 = null,
 
-    /// The profile's theme and mods folders, in `alloc`.
+    /// The profile's theme folder, in `alloc`.
     pub fn ofProfile(alloc: Allocator) !Dirs {
         const home = io_mod.homeDir() orelse return .{};
         return .{
             .user = try profile_paths.rootPath(alloc, home, &.{"themes"}),
-            .mods = if (experiments.on(.mods)) try profile_paths.modsDir(alloc, home) else null,
         };
     }
 };
@@ -129,7 +112,7 @@ pub fn scan(gpa: Allocator, dirs: Dirs, previous: ?*const Snapshot, cancel: ?*co
 
     var scanner: FolderScanner = .{ .arena = arena, .gpa = gpa, .previous = previous, .stamps = &stamps, .cancel = cancel };
     var files: std.ArrayList(Entry) = .empty;
-    if (dirs.user) |dir| try scanner.scanFolder(&files, dir, null);
+    if (dirs.user) |dir| try scanner.scanFolder(&files, dir);
     for (shared_theme.named_themes) |named| {
         // A file of a shipped theme's name is the person's own version of it.
         if (findEntry(files.items, named.name) != null) continue;
@@ -137,13 +120,7 @@ pub fn scan(gpa: Allocator, dirs: Dirs, previous: ?*const Snapshot, cancel: ?*co
     }
     try entries.appendSlice(arena, files.items);
 
-    var clashes: std.ArrayList(Clash) = .empty;
-    if (comptime !build_options.libfx) {
-        if (dirs.mods) |mods_dir| try scanner.scanMods(&entries, &clashes, mods_dir);
-    }
-
     snapshot.entries = try entries.toOwnedSlice(arena);
-    snapshot.clashes = try clashes.toOwnedSlice(arena);
     snapshot.stamps = try stamps.toOwnedSlice(arena);
     snapshot.capped = scanner.capped;
     return snapshot;
@@ -163,7 +140,7 @@ const FolderScanner = struct {
     }
 
     /// Appends an entry for each `.json` file in `dir_path`, sorted by name.
-    fn scanFolder(self: *FolderScanner, out: *std.ArrayList(Entry), dir_path: []const u8, mod_name: ?[]const u8) !void {
+    fn scanFolder(self: *FolderScanner, out: *std.ArrayList(Entry), dir_path: []const u8) !void {
         const io = io_mod.getIo();
         var dir = std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true }) catch |err| {
             if (err != error.FileNotFound and err != error.NotDir) {
@@ -188,46 +165,42 @@ const FolderScanner = struct {
             }
             listed += 1;
             const stem = item.name[0 .. item.name.len - ".json".len];
-            try out.append(self.arena, try self.entryFor(dir, dir_path, stem, mod_name));
+            try out.append(self.arena, try self.entryFor(dir, dir_path, stem));
         }
         sort_utils.sort(Entry, out.items[start..], {}, entryLessThan);
     }
 
-    fn entryFor(self: *FolderScanner, dir: std.Io.Dir, dir_path: []const u8, stem: []const u8, mod_name: ?[]const u8) !Entry {
-        const kind: Kind = if (mod_name == null) .file else .mod;
-        const mod = if (mod_name) |name| try self.arena.dupe(u8, name) else null;
+    fn entryFor(self: *FolderScanner, dir: std.Io.Dir, dir_path: []const u8, stem: []const u8) !Entry {
         if (!source.validThemeName(stem)) {
             const shown = try self.arena.print("{f}", .{text_utils.terminalSafe(stem)});
-            return .{ .name = shown, .kind = kind, .mod = mod, .problem = .bad_name };
+            return .{ .name = shown, .kind = .file, .problem = .bad_name };
         }
         const name = try self.arena.dupe(u8, stem);
         for (@import("themes.zig").reserved_values) |word| {
-            if (std.ascii.eqlIgnoreCase(stem, word)) return .{ .name = name, .kind = kind, .mod = mod, .problem = .reserved_name };
+            if (std.ascii.eqlIgnoreCase(stem, word)) return .{ .name = name, .kind = .file, .problem = .reserved_name };
         }
-        // A mod's file is read only as itself, as the loader reads it.
-        const inspection = try self.inspect(dir, dir_path, stem, if (mod_name == null) .follow else .no_follow);
+        const inspection = try self.inspect(dir, dir_path, stem);
         return switch (inspection) {
-            .light => |light| .{ .name = name, .kind = kind, .mod = mod, .light = light },
+            .light => |light| .{ .name = name, .kind = .file, .light = light },
             .broken => |failure| .{
                 .name = name,
-                .kind = kind,
-                .mod = mod,
+                .kind = .file,
                 .problem = failure.problem,
                 .detail = if (failure.detail.text()) |text| try self.arena.dupe(u8, text) else null,
             },
             // Removed while the folder was read.
-            .absent => .{ .name = name, .kind = kind, .mod = mod, .problem = .unreadable },
+            .absent => .{ .name = name, .kind = .file, .problem = .unreadable },
         };
     }
 
     /// The file's inspection from the previous scan when its stamp still
     /// matches; otherwise reads it.
-    fn inspect(self: *FolderScanner, dir: std.Io.Dir, dir_path: []const u8, stem: []const u8, links: io_mod.FinalSymlinkPolicy) !source.Inspection {
+    fn inspect(self: *FolderScanner, dir: std.Io.Dir, dir_path: []const u8, stem: []const u8) !source.Inspection {
         const io = io_mod.getIo();
         const file_name = try fmt_rt.allocPrint(self.arena, "{s}.json", .{stem});
         const path = try std.Io.Dir.path.join(self.arena, &.{ dir_path, file_name });
         const stat = dir.statFile(io, file_name, .{ .follow_symlinks = true }) catch
-            return source.inspectFile(self.gpa, dir_path, stem, links);
+            return source.inspectFile(self.gpa, dir_path, stem);
         if (self.previous) |previous| {
             for (previous.stamps) |stamp| {
                 if (std.mem.eql(u8, stamp.path, path) and stamp.matches(stat)) {
@@ -236,66 +209,9 @@ const FolderScanner = struct {
                 }
             }
         }
-        const inspection = try source.inspectFile(self.gpa, dir_path, stem, links);
+        const inspection = try source.inspectFile(self.gpa, dir_path, stem);
         try self.stamps.append(self.arena, .{ .path = path, .inode = stat.inode, .size = stat.size, .mtime = stat.mtime.nanoseconds, .ctime = stat.ctime.nanoseconds, .inspection = inspection });
         return inspection;
-    }
-
-    /// Appends each enabled mod's themes that no earlier source has. A name
-    /// two mods have loads from neither: it is listed with why unless fx
-    /// ships a theme of that name, and recorded in `clashes` for `fx doctor`.
-    fn scanMods(self: *FolderScanner, entries: *std.ArrayList(Entry), clashes: *std.ArrayList(Clash), mods_dir: []const u8) !void {
-        const Ctx = struct { scanner: *FolderScanner, entries: *std.ArrayList(Entry), clashes: *std.ArrayList(Clash) };
-        const Body = struct {
-            fn run(ctx: Ctx, pinned: *const mods_mod.ModPins) anyerror!void {
-                const scanner = ctx.scanner;
-                for (pinned.problems) |problem| {
-                    debug_trace.logf("theme", "mod_pin_skipped op=theme_catalog problem={s}", .{problem});
-                }
-                var roots = try pinned.roots(scanner.gpa, .themes);
-                defer roots.deinit(scanner.gpa);
-                var found: std.ArrayList(Entry) = .empty;
-                for (roots.items) |root| {
-                    if (scanner.cancelled()) return;
-                    try scanner.scanFolder(&found, root.path, root.mod_name);
-                }
-                const before = ctx.entries.items.len;
-                for (found.items) |entry| {
-                    // The person's file wins, as the loader finds it first.
-                    if (hasFileEntry(ctx.entries.items[0..before], entry.name)) continue;
-                    var owners: std.ArrayList([]const u8) = .empty;
-                    for (found.items) |other| {
-                        if (std.mem.eql(u8, other.name, entry.name)) try owners.append(scanner.arena, other.mod.?);
-                    }
-                    // A name fx keeps for its own values, or one it cannot
-                    // take, never loads from a mod, so mods that have it do
-                    // not clash: it is listed once, at its first mod, with why.
-                    if (entry.problem == .reserved_name or entry.problem == .bad_name) {
-                        if (std.mem.eql(u8, owners.items[0], entry.mod.?)) try ctx.entries.append(scanner.arena, entry);
-                        continue;
-                    }
-                    const shipped_index = for (ctx.entries.items, 0..) |earlier, index| {
-                        if (earlier.kind == .shipped and std.mem.eql(u8, earlier.name, entry.name)) break index;
-                    } else null;
-                    if (owners.items.len == 1) {
-                        // One mod's theme stands in for the one fx ships.
-                        if (shipped_index) |index| ctx.entries.items[index] = entry else try ctx.entries.append(scanner.arena, entry);
-                        continue;
-                    }
-                    // A clash is listed once, at its first mod. The loader
-                    // falls back to the theme fx ships by that name.
-                    if (!std.mem.eql(u8, owners.items[0], entry.mod.?)) continue;
-                    try ctx.clashes.append(scanner.arena, .{ .name = entry.name, .mods = try owners.toOwnedSlice(scanner.arena) });
-                    if (shipped_index == null) {
-                        try ctx.entries.append(scanner.arena, .{ .name = entry.name, .kind = .mod, .problem = .in_two_mods });
-                    }
-                }
-            }
-        };
-        mods_mod.withPinnedMods(self.gpa, mods_dir, Ctx{ .scanner = self, .entries = entries, .clashes = clashes }, void, Body.run) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => debug_trace.logf("theme", "mod_pins_load_failed op=theme_catalog err={s}", .{@errorName(err)}),
-        };
     }
 };
 
@@ -306,33 +222,21 @@ fn findEntry(entries: []const Entry, name: []const u8) ?*const Entry {
     return null;
 }
 
-/// Whether one of `entries` is the person's own file named `name`. Fx's
-/// own `off` and `fx` come first in the list, so the first entry of a name
-/// need not be the file.
-fn hasFileEntry(entries: []const Entry, name: []const u8) bool {
-    for (entries) |entry| {
-        if (entry.kind == .file and std.mem.eql(u8, entry.name, name)) return true;
-    }
-    return false;
-}
-
 fn entryLessThan(_: void, a: Entry, b: Entry) bool {
     return std.ascii.lessThanIgnoreCase(a.name, b.name);
 }
 
 /// What the `/theme` menu says about a theme, in `alloc`.
 pub fn describe(alloc: Allocator, entry: *const Entry) ![]const u8 {
-    const owner: []const u8 = switch (entry.kind) {
+    switch (entry.kind) {
         .reserved, .shipped => return entry.description,
-        .file => "your file",
-        .mod => if (entry.mod) |mod| try alloc.print("mod {f}", .{text_utils.terminalSafe(mod)}) else "a mod",
-    };
+        .file => {},
+    }
     if (entry.problem) |problem| {
-        if (problem == .in_two_mods) return "more than one mod has it";
-        return fmt_rt.allocPrint(alloc, "{s}{s} {s}", .{ owner, if (entry.kind == .mod) "'s file" else "", problem.text() });
+        return fmt_rt.allocPrint(alloc, "your file {s}", .{problem.text()});
     }
     const mode = if (entry.light) |light| (if (light) ", light" else ", dark") else "";
-    return fmt_rt.allocPrint(alloc, "{s}{s}", .{ owner, mode });
+    return fmt_rt.allocPrint(alloc, "your file{s}", .{mode});
 }
 
 /// The catalog a running fx shows. It starts with the themes that need no
@@ -346,7 +250,7 @@ pub const Live = struct {
     /// A scan asked for while one ran, started when that one lands.
     rescan: bool = false,
     rows_arena: ?std.heap.ArenaAllocator = null,
-    rows: []const mod_registry.ArgumentCompletion = &.{},
+    rows: []const command_specs.ArgumentCompletion = &.{},
     /// The value the rows mark as current.
     rows_current_buf: [64]u8 = undefined,
     rows_current_len: usize = 0,
@@ -429,7 +333,7 @@ pub const Live = struct {
     }
 
     /// The `/theme` completion rows, one per entry.
-    pub fn completions(self: *const Live) []const mod_registry.ArgumentCompletion {
+    pub fn completions(self: *const Live) []const command_specs.ArgumentCompletion {
         return self.rows;
     }
 
@@ -480,9 +384,9 @@ pub fn isCurrent(entry: *const Entry, current: []const u8) bool {
 
 /// The rows the `/theme` menu draws, in `menuOrder`, with the current theme
 /// marked.
-fn buildRows(alloc: Allocator, entries: []const Entry, current: []const u8) ![]const mod_registry.ArgumentCompletion {
+fn buildRows(alloc: Allocator, entries: []const Entry, current: []const u8) ![]const command_specs.ArgumentCompletion {
     const ordered = try menuOrder(alloc, entries);
-    const rows = try alloc.alloc(mod_registry.ArgumentCompletion, entries.len);
+    const rows = try alloc.alloc(command_specs.ArgumentCompletion, entries.len);
     for (ordered, rows) |entry, *row| {
         const description = try describe(alloc, entry);
         // check_alloc_literals: every caller passes an arena (`next.allocator()` or `arena`).
@@ -553,7 +457,7 @@ const ScanTask = struct {
     }
 };
 
-test "the catalog lists off, fx, the shipped themes, the person's files, and mod themes, with why a file does not load" {
+test "the catalog lists off, fx, the shipped themes, and the person's files, with why a file does not load" {
     if (comptime build_options.libfx) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -710,99 +614,6 @@ test "the menu order puts broken files last and keeps scan order within each gro
     var names: [entries.len][]const u8 = undefined;
     for (ordered, &names) |entry, *name| name.* = entry.name;
     try std.testing.expectEqualDeep([_][]const u8{ "fx", "b", "d", "a", "c" }, names);
-}
-
-test "mod themes follow the person's files, and a name two mods have is listed with why" {
-    if (comptime build_options.libfx) return error.SkipZigTest;
-    const gpa = std.testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const io = io_mod.getIo();
-    const dark = "{\"type\":\"dark\"}";
-    try tmp.dir.createDirPath(io, "user");
-    try tmp.dir.createDirPath(io, "mods");
-    try tmp.dir.writeFile(io, .{ .sub_path = "user/shared.json", .data = dark });
-    for ([_][]const u8{ "alpha", "beta" }) |mod| {
-        const manifest = try arena.print("{{\"name\":\"{s}\",\"version\":\"1.0.0\"}}", .{mod});
-        try tmp.dir.createDirPath(io, try arena.print("src-{s}/themes", .{mod}));
-        try tmp.dir.writeFile(io, .{ .sub_path = try arena.print("src-{s}/mod.json", .{mod}), .data = manifest });
-        for ([_][]const u8{ "shared", "clash", "geist" }) |name| {
-            try tmp.dir.writeFile(io, .{ .sub_path = try arena.print("src-{s}/themes/{s}.json", .{ mod, name }), .data = dark });
-        }
-    }
-    try tmp.dir.writeFile(io, .{ .sub_path = "src-alpha/themes/ocean.json", .data = dark });
-    // One mod's dotmatrix stands in for the one fx ships, as the loader picks it.
-    try tmp.dir.writeFile(io, .{ .sub_path = "src-beta/themes/dotmatrix.json", .data = dark });
-    const mods_dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, "mods");
-    for ([_][]const u8{ "alpha", "beta" }) |mod| {
-        const src = try io_mod.dirRealpathAlloc(arena, tmp.dir, try arena.print("src-{s}", .{mod}));
-        try std.testing.expect((try mods_mod.add(arena, mods_dir, mod, src)) == .ok);
-    }
-    const user_dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, "user");
-
-    var snapshot = try scan(gpa, .{ .user = user_dir, .mods = mods_dir }, null, null);
-    defer snapshot.deinit();
-    try std.testing.expectEqual(Kind.file, snapshot.find("shared").?.kind);
-    try std.testing.expectEqualStrings("alpha", snapshot.find("ocean").?.mod.?);
-    try std.testing.expectEqual(source.Problem.in_two_mods, snapshot.find("clash").?.problem.?);
-    // fx ships geist, so the clash leaves the shipped one in the list.
-    try std.testing.expectEqual(Kind.shipped, snapshot.find("geist").?.kind);
-    try std.testing.expectEqualStrings("beta", snapshot.find("dotmatrix").?.mod.?);
-    try std.testing.expectEqual(@as(usize, 2), snapshot.clashes.len);
-    try std.testing.expectEqualStrings("clash", snapshot.clashes[0].name);
-    try std.testing.expectEqualStrings("geist", snapshot.clashes[1].name);
-    try std.testing.expectEqualStrings("beta", snapshot.clashes[0].mods[1]);
-    try std.testing.expectEqualStrings("mod alpha, dark", try describe(arena, snapshot.find("ocean").?));
-}
-
-test "a reserved name in two mods is no clash, and the person's file of that name wins" {
-    if (comptime build_options.libfx) return error.SkipZigTest;
-    const gpa = std.testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const io = io_mod.getIo();
-    const dark = "{\"type\":\"dark\"}";
-    try tmp.dir.createDirPath(io, "user");
-    try tmp.dir.createDirPath(io, "mods");
-    try tmp.dir.writeFile(io, .{ .sub_path = "user/off.json", .data = dark });
-    for ([_][]const u8{ "alpha", "beta" }) |mod| {
-        const manifest = try arena.print("{{\"name\":\"{s}\",\"version\":\"1.0.0\"}}", .{mod});
-        try tmp.dir.createDirPath(io, try arena.print("src-{s}/themes", .{mod}));
-        try tmp.dir.writeFile(io, .{ .sub_path = try arena.print("src-{s}/mod.json", .{mod}), .data = manifest });
-        for ([_][]const u8{ "off", "fx" }) |name| {
-            try tmp.dir.writeFile(io, .{ .sub_path = try arena.print("src-{s}/themes/{s}.json", .{ mod, name }), .data = dark });
-        }
-    }
-    const mods_dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, "mods");
-    for ([_][]const u8{ "alpha", "beta" }) |mod| {
-        const src = try io_mod.dirRealpathAlloc(arena, tmp.dir, try arena.print("src-{s}", .{mod}));
-        try std.testing.expect((try mods_mod.add(arena, mods_dir, mod, src)) == .ok);
-    }
-    const user_dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, "user");
-
-    var snapshot = try scan(gpa, .{ .user = user_dir, .mods = mods_dir }, null, null);
-    defer snapshot.deinit();
-    try std.testing.expectEqual(@as(usize, 0), snapshot.clashes.len);
-    var mod_off: usize = 0;
-    var mod_fx: usize = 0;
-    for (snapshot.entries) |entry| {
-        if (entry.kind != .mod) continue;
-        try std.testing.expect(entry.problem != .in_two_mods);
-        if (std.mem.eql(u8, entry.name, "off")) mod_off += 1;
-        if (std.mem.eql(u8, entry.name, "fx")) {
-            mod_fx += 1;
-            try std.testing.expectEqual(source.Problem.reserved_name, entry.problem.?);
-        }
-    }
-    // The person's off.json shadows both mods'; fx.json is listed once.
-    try std.testing.expectEqual(@as(usize, 0), mod_off);
-    try std.testing.expectEqual(@as(usize, 1), mod_fx);
 }
 
 test "the catalog scan is an Io task its owner awaits, not a thread of its own" {

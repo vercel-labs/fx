@@ -21,6 +21,7 @@ const collections = @import("../shared/collections.zig");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
+const name_fold = @import("../shared/name_fold.zig");
 const child_env = @import("../child_env/child_env.zig");
 const experiments = @import("../config/experiments.zig");
 const packed_words = @import("../shared/packed_words.zig");
@@ -115,6 +116,17 @@ const zsh_system_files_src = [_][]const u8{
 };
 const bash_user_files_src = [_][]const u8{ ".bash_profile", ".bash_login", ".profile", ".bashrc" };
 const bash_system_files_src = [_][]const u8{ "/etc/profile", "/etc/bash.bashrc", "/etc/bashrc" };
+
+/// Whether `name`, one path component, names a startup file that bash or zsh reads from a user's home folder or
+/// ZDOTDIR. Names compare as `name_fold.eql` compares them, because on macOS a name that differs in case, or in a
+/// letter APFS reads as an ASCII one, is the same file. File tools use it to keep changes to these files on the
+/// automatic review path (`tool_admission.zig`).
+pub fn isUserStartupFileName(name: []const u8) bool {
+    for (zsh_user_files_src ++ bash_user_files_src) |file| {
+        if (name_fold.eql(name, file)) return true;
+    }
+    return false;
+}
 
 const zsh_user_files = packed_words.pack(zsh_user_files_src);
 const zsh_system_files = packed_words.pack(zsh_system_files_src);
@@ -217,7 +229,7 @@ const traced_command_names_src = [_][]const u8{
 };
 const traced_command_names = packed_words.pack(traced_command_names_src);
 
-pub const max_alias_target_len: usize = 64;
+const max_alias_target_len: usize = 64;
 
 /// A common command the startup files redefine.
 pub const RedefinedCommand = struct {
@@ -942,9 +954,9 @@ fn captureWithShellChecked(request: CaptureRequest) !CaptureOutcome {
     var environment = if (request.environ) |given| try given.clone(scratch) else try io_mod.cloneEnvironMap(scratch);
     child_env.removeBridgeNames(&environment, .{ .identity = experiments.on(.child_cooperation) });
 
-    // The capture runs an interactive login shell. Without its own session
-    // it would share fx's controlling terminal, stop on job control, and its
-    // startup files could write over the fx interface.
+    // The capture runs a login shell (interactive for zsh, non-interactive for
+    // bash). Without its own session it would share fx's controlling terminal,
+    // stop on job control, and its startup files could write over the fx interface.
     var session = command_runner.spawnDetachedSession(
         scratch,
         invocation.argv(),
@@ -988,6 +1000,20 @@ fn captureWithShellChecked(request: CaptureRequest) !CaptureOutcome {
             return .{ .failed = .incomplete };
         },
     };
+    if (environment.get("PATH")) |inherited| {
+        if (generation.environ.get("PATH")) |captured| {
+            if (try shell_resolver.restoredPathForReset(scratch, inherited, captured)) |restored| {
+                defer scratch.free(restored);
+                const captured_bytes = captured.len;
+                try generation.environ.put("PATH", restored);
+                debug_trace.logf(
+                    "core",
+                    "shell snapshot path restored inherited_bytes={d} captured_bytes={d} restored_bytes={d}",
+                    .{ inherited.len, captured_bytes, restored.len },
+                );
+            }
+        }
+    }
     debug_trace.logf("core", "shell snapshot capture payload parsed env_entries={d} names={d} replay_bytes={d}", .{
         generation.environ.count(),
         generation.names.count(),
@@ -1075,6 +1101,7 @@ fn readPayload(
 }
 
 const testing = std.testing;
+const testing_event = @import("../shared/testing_event.zig");
 
 fn testPayload(alloc: Allocator, nonce: []const u8, chatter: []const u8) ![]u8 {
     return std.mem.concat(alloc, u8, &.{
@@ -1161,18 +1188,27 @@ test "snapshot payload parsing rejects truncated or malformed payloads" {
 
 const FakeCapture = struct {
     var calls: std.atomic.Value(u32) = .init(0);
-    var delay_ms: u64 = 0;
+    var hold: bool = false;
+    var entered: std.Io.Event = .unset;
+    var release: std.Io.Event = .unset;
     var fail: bool = false;
 
-    fn reset(delay: u64, should_fail: bool) void {
+    fn reset(should_hold: bool, should_fail: bool) void {
         calls.store(0, .seq_cst);
-        delay_ms = delay;
+        hold = should_hold;
+        entered = .unset;
+        release = .unset;
         fail = should_fail;
+    }
+
+    fn unblock() void {
+        release.set(io_mod.getIo());
     }
 
     fn capture(request: CaptureRequest) CaptureOutcome {
         _ = calls.fetchAdd(1, .seq_cst);
-        if (delay_ms != 0) io_mod.sleep(delay_ms * std.time.ns_per_ms);
+        entered.set(io_mod.getIo());
+        if (hold) _ = testing_event.setInTime(&release);
         if (fail) return .{ .failed = .timed_out };
         const generation = Generation.create() catch return .{ .failed = .out_of_memory };
         generation.shell_path = generation.arena.allocator().dupe(u8, request.shell_path) catch {
@@ -1186,7 +1222,7 @@ const FakeCapture = struct {
 };
 
 test "snapshot owner captures once for concurrent first commands" {
-    FakeCapture.reset(50, false);
+    FakeCapture.reset(true, false);
     var owner: Owner = .{ .capture_fn = FakeCapture.capture };
     defer owner.deinit();
 
@@ -1209,10 +1245,12 @@ test "snapshot owner captures once for concurrent first commands" {
         // owner and the ids they point at go away.
         var started: usize = 0;
         defer for (threads[0..started]) |thread| thread.join();
+        defer FakeCapture.unblock();
         for (&threads, &ids) |*thread, *id| {
             thread.* = try std.Thread.spawn(.{}, Worker.run, .{ &owner, id });
             started += 1;
         }
+        try testing.expect(testing_event.setInTime(&FakeCapture.entered));
     }
 
     try testing.expectEqual(@as(u32, 1), FakeCapture.calls.load(.seq_cst));
@@ -1220,7 +1258,7 @@ test "snapshot owner captures once for concurrent first commands" {
 }
 
 test "snapshot owner keeps a leased generation alive across a refresh" {
-    FakeCapture.reset(0, false);
+    FakeCapture.reset(false, false);
     var owner: Owner = .{ .capture_fn = FakeCapture.capture };
     defer owner.deinit();
 
@@ -1244,7 +1282,7 @@ test "snapshot owner keeps a leased generation alive across a refresh" {
 }
 
 test "snapshot owner moves the approval epoch on refresh, once per pending refresh" {
-    FakeCapture.reset(0, false);
+    FakeCapture.reset(false, false);
     var owner: Owner = .{ .capture_fn = FakeCapture.capture };
     defer owner.deinit();
 
@@ -1256,7 +1294,7 @@ test "snapshot owner moves the approval epoch on refresh, once per pending refre
 }
 
 test "a name check waits for the first capture, so the first command sees the startup files' names" {
-    FakeCapture.reset(20, false);
+    FakeCapture.reset(false, false);
     var owner: Owner = .{ .capture_fn = FakeCapture.capture };
     defer owner.deinit();
 
@@ -1273,7 +1311,7 @@ test "a name check waits for the first capture, so the first command sees the st
 }
 
 test "a name check reads a word as the shell does, with its quotes and backslashes removed" {
-    FakeCapture.reset(0, false);
+    FakeCapture.reset(false, false);
     var owner: Owner = .{ .capture_fn = FakeCapture.capture };
     defer owner.deinit();
 
@@ -1291,20 +1329,21 @@ test "a name check reads a word as the shell does, with its quotes and backslash
 }
 
 test "a name check cannot tell after a failed capture or a cancelled wait" {
-    FakeCapture.reset(0, true);
+    FakeCapture.reset(false, true);
     var failed: Owner = .{ .capture_fn = FakeCapture.capture };
     defer failed.deinit();
     try testing.expect(failed.checkNames("/bin/zsh", "/tmp", .{}, "ls -l") == .unknown);
 
-    FakeCapture.reset(200, false);
+    FakeCapture.reset(true, false);
     var slow: Owner = .{ .capture_fn = FakeCapture.capture };
     defer slow.deinit();
+    defer FakeCapture.unblock();
     var cancel: std.atomic.Value(bool) = .init(true);
     try testing.expect(slow.checkNames("/bin/zsh", "/tmp", .{ .cancel_flag = &cancel }, "ls -l") == .unknown);
 }
 
 test "a name check after a refresh checks the new snapshot's names under its new epoch" {
-    FakeCapture.reset(0, false);
+    FakeCapture.reset(false, false);
     var owner: Owner = .{ .capture_fn = FakeCapture.capture };
     defer owner.deinit();
 
@@ -1403,7 +1442,7 @@ test "the trace view keeps no part of a secret its alias target cut splits" {
 }
 
 test "snapshot trace view says why the capture failed" {
-    FakeCapture.reset(0, true);
+    FakeCapture.reset(false, true);
     var owner: Owner = .{ .capture_fn = FakeCapture.capture };
     defer owner.deinit();
 
@@ -1527,7 +1566,7 @@ fn fuzzNameWords(_: void, smith: *std.testing.Smith) !void {
 }
 
 test "snapshot owner falls back with one notice and recovers after reload" {
-    FakeCapture.reset(0, true);
+    FakeCapture.reset(false, true);
     var owner: Owner = .{ .capture_fn = FakeCapture.capture };
     defer owner.deinit();
 
@@ -1552,22 +1591,25 @@ test "snapshot owner falls back with one notice and recovers after reload" {
 }
 
 test "snapshot owner waiters stop on cancellation without cancelling the capture" {
-    FakeCapture.reset(150, false);
+    FakeCapture.reset(true, false);
     var owner: Owner = .{ .capture_fn = FakeCapture.capture };
     defer owner.deinit();
+    defer FakeCapture.unblock();
 
     var cancel = std.atomic.Value(bool).init(true);
     try testing.expectError(
         error.Cancelled,
         owner.acquire("/bin/zsh", "/tmp", .{ .cancel_flag = &cancel }),
     );
+    try testing.expect(testing_event.setInTime(&FakeCapture.entered));
+    FakeCapture.unblock();
     const lease = (try owner.acquire("/bin/zsh", "/tmp", .{})).snapshot;
     lease.release();
     try testing.expectEqual(@as(u32, 1), FakeCapture.calls.load(.seq_cst));
 }
 
 test "snapshot owner fails the active generation after a replay failure" {
-    FakeCapture.reset(0, false);
+    FakeCapture.reset(false, false);
     var owner: Owner = .{ .capture_fn = FakeCapture.capture };
     defer owner.deinit();
 
@@ -1666,6 +1708,10 @@ const TestFile = struct { path: []const u8, data: []const u8 };
 /// gets a `.bash_profile` that sources it. The caller destroys the returned
 /// generation.
 fn captureRealShell(shell_path: []const u8, files: []const TestFile) !*Generation {
+    return captureRealShellWithPath(shell_path, "/usr/bin:/bin", files);
+}
+
+fn captureRealShellWithPath(shell_path: []const u8, inherited_path: []const u8, files: []const TestFile) !*Generation {
     std.Io.Dir.accessAbsolute(io_mod.getIo(), shell_path, .{}) catch return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1684,7 +1730,7 @@ fn captureRealShell(shell_path: []const u8, files: []const TestFile) !*Generatio
     var environ = Environ.Map.init(scratch);
     try environ.put("HOME", home);
     try environ.put("ZDOTDIR", home);
-    try environ.put("PATH", "/usr/bin:/bin");
+    try environ.put("PATH", inherited_path);
     try environ.put("TERM", "dumb");
 
     const outcome = captureWithShell(.{ .shell_path = shell_path, .cwd = home, .environ = &environ });
@@ -1751,6 +1797,46 @@ test "snapshot capture reads a real bash login shell" {
             "alias fxll='echo alias-ok'\n" ++
             "fx_snapshot_function() { echo function-ok; }\n",
     );
+}
+
+test "snapshot capture restores inherited PATH only on exact system reset" {
+    if (comptime !isSupported()) return error.SkipZigTest;
+    const inherited = "/opt/fx-venv/bin:/go/bin:/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin";
+    const reset_script = "export PATH=\"" ++ shell_resolver.system_root_default_path ++ "\"\n";
+    for ([_][]const u8{ "/bin/bash", "/bin/zsh" }) |shell_path| {
+        const rc = if (std.mem.endsWith(u8, shell_path, "bash")) ".bash_profile" else ".zshrc";
+        const reset_gen = try captureRealShellWithPath(shell_path, inherited, &.{.{ .path = rc, .data = reset_script }});
+        defer reset_gen.destroy();
+        const restored = reset_gen.environ.get("PATH").?;
+        try testing.expect(std.mem.startsWith(u8, restored, "/opt/fx-venv/bin:/go/bin:/usr/local/go/bin:"));
+
+        const switched_gen = try captureRealShellWithPath(
+            shell_path,
+            inherited,
+            &.{.{ .path = rc, .data = "export PATH=\"/opt/fx-base/bin:/usr/bin:/bin\"\n" }},
+        );
+        defer switched_gen.destroy();
+        try testing.expectEqualStrings("/opt/fx-base/bin:/usr/bin:/bin", switched_gen.environ.get("PATH").?);
+
+        const unset_gen = try captureRealShellWithPath(shell_path, inherited, &.{.{ .path = rc, .data = "unset PATH\n" }});
+        defer unset_gen.destroy();
+        try testing.expectEqual(@as(?[]const u8, null), unset_gen.environ.get("PATH"));
+    }
+}
+
+test "snapshot capture restores inherited PATH on user default reset without re-injecting sbin" {
+    if (comptime !isSupported()) return error.SkipZigTest;
+    const inherited = "/opt/fx-venv/bin:/usr/local/sbin://sbin:/usr/bin/../sbin:/proc//self/cwd:/usr/local/bin:/usr/bin:/bin";
+    const reset_script = "export PATH=\"" ++ shell_resolver.system_user_default_path ++ "\"\n";
+    for ([_][]const u8{ "/bin/bash", "/bin/zsh" }) |shell_path| {
+        const rc = if (std.mem.endsWith(u8, shell_path, "bash")) ".bash_profile" else ".zshrc";
+        const reset_gen = try captureRealShellWithPath(shell_path, inherited, &.{.{ .path = rc, .data = reset_script }});
+        defer reset_gen.destroy();
+        try testing.expectEqualStrings(
+            "/opt/fx-venv/bin:/usr/local/bin:/usr/bin:/bin:/usr/local/games:/usr/games",
+            reset_gen.environ.get("PATH").?,
+        );
+    }
 }
 
 // A wrapper such as Socket Firewall's `pnpm` calls a helper whose name starts

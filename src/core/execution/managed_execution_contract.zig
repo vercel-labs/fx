@@ -5,8 +5,10 @@ pub const max_live_entries: usize = 64;
 pub const max_tombstones: usize = 32;
 pub const default_yield_time_ms: u32 = 30_000;
 pub const max_yield_time_ms: u32 = 30_000;
+pub const min_captured_run_yield_time_ms: u32 = 10_000;
 pub const default_wait_ceiling_ms: u32 = 5_000;
 pub const max_wait_ceiling_ms: u32 = 300_000;
+pub const min_captured_interact_yield_time_ms: u32 = 30_000;
 
 pub const Backend = enum {
     captured,
@@ -120,28 +122,28 @@ pub fn decideAdmission(live_count: usize) Admission {
     return if (live_count < max_live_entries) .admit else .capacity_exhausted;
 }
 
-pub const Presentation = enum {
+const Presentation = enum {
     observe_initially,
     return_running,
 };
 
-pub fn initialPresentation(yield_time_ms: u32) Presentation {
+fn initialPresentation(yield_time_ms: u32) Presentation {
     return if (yield_time_ms == 0) .return_running else .observe_initially;
 }
 
-pub const CancellationPoint = enum {
+const CancellationPoint = enum {
     before_spawn,
     after_spawn_before_publication,
     published_wait,
 };
 
-pub const CancellationDecision = enum {
+const CancellationDecision = enum {
     no_process_effect,
     stop_and_join_unpublished,
     detach_waiter,
 };
 
-pub fn cancellationDecision(point: CancellationPoint) CancellationDecision {
+fn cancellationDecision(point: CancellationPoint) CancellationDecision {
     return switch (point) {
         .before_spawn => .no_process_effect,
         .after_spawn_before_publication => .stop_and_join_unpublished,
@@ -149,7 +151,7 @@ pub fn cancellationDecision(point: CancellationPoint) CancellationDecision {
     };
 }
 
-pub const OutputRange = struct {
+const OutputRange = struct {
     start: u64,
     end: u64,
 };
@@ -197,13 +199,13 @@ pub const DeliveryState = struct {
     }
 };
 
-pub const Tombstone = struct {
+const Tombstone = struct {
     terminal_state: TerminalState,
     status: ?command_contract.CommandStatus,
     delivered_output_end: u64,
 };
 
-pub fn toTombstone(
+fn toTombstone(
     state: State,
     delivery: DeliveryState,
 ) error{ NotTerminal, DeliveryPending }!Tombstone {

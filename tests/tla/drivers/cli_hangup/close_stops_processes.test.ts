@@ -3,10 +3,10 @@
 //
 // TLC checks the model first: under headless-close-ask.cfg ToolsStopped,
 // StoppedToolUnsaved, StopsByKind, CancelScope, and ChildrenStopped hold,
-// close-skips-stop (fx before #4350, where the close stopped only the helper
+// close-skips-stop (a close that stops only the helper
 // groups fx lists) breaks ToolsStopped, stopped-tool-saves breaks
 // StoppedToolUnsaved, chain-skips-hold breaks NoStepAfterClose, and the
-// planted bugs of #4350's deep review break theirs: close-kills-launcher
+// other planted bugs break theirs: close-kills-launcher
 // StopsByKind, cancel-stops-process-entry CancelScope, reserve-then-check
 // NoStepAfterClose, and wait-skips-reserved ChildrenStopped. Each real run
 // then starts a process that writes
@@ -20,15 +20,13 @@
 //   while the closer holds;
 // - `fx acp` and the interactive app: a foreground shell command.
 //
-// A second hook of a chain whose first one runs at the save never starts
-// (#4263's deep review, bug 1).
+// A second hook of a chain whose first one runs at the save never starts.
 //
 // A tty command that ignores SIGHUP (`tty-hup`) ends only by its terminal's
 // own stop, or by its launcher's watchdog once fx is gone. It ends, and its
 // launcher never ends before it (StopsByKind), across `fx ask`'s close, its
 // Ctrl+C, which stops only what the turns own (CancelScope), and the
-// interactive app's hang-up while no turn runs (#4350's deep review, bugs 1
-// and 2).
+// interactive app's hang-up while no turn runs.
 //
 // A foreground command or an MCP call the close stopped saves no result: the
 // log keeps the call running, so the next launch tells the model it may have
@@ -142,9 +140,8 @@ test("the model's CloseStop verdicts", async () => {
   expect((await run("skip", "headless-close-mutation-close-skips-stop.cfg")).violated).toBe("ToolsStopped");
   expect((await run("saves", "headless-close-mutation-stopped-tool-saves.cfg")).violated).toBe("StoppedToolUnsaved");
   expect((await run("chain", "headless-close-mutation-chain-skips-hold.cfg")).violated).toBe("NoStepAfterClose");
-  // #4350's deep review: the stop by kind (bug 1), the cancel's scope (bug
-  // 2), and the start's one step with the stop check and the wait for it
-  // (bug 3).
+  // The stop by kind, the cancel's scope, and the start's one step with the
+  // stop check and the wait for it.
   expect((await run("launcher", "headless-close-mutation-close-kills-launcher.cfg")).violated).toBe("StopsByKind");
   expect((await run("cancel", "headless-close-mutation-cancel-stops-process-entry.cfg")).violated).toBe("CancelScope");
   expect((await run("reserve", "headless-close-mutation-reserve-then-check.cfg")).violated).toBe("NoStepAfterClose");
@@ -235,7 +232,7 @@ async function startRun(host: Host, kind: Kind, endTurn?: string): Promise<Run> 
       case "foreground":
         return helpers.fakeShellRun(CALL_ID, slowScript(run));
       case "background":
-        return helpers.fakeShellRun(CALL_ID, slowScript(run), { yield_time_ms: 250 });
+        return helpers.fakeShellRun(CALL_ID, slowScript(run), { yield_time_ms: 0 });
       case "tty":
       case "tty-hup":
       case "tty-job":
@@ -434,8 +431,8 @@ for (const kind of ["foreground", "background", "tty", "tty-hup", "hook", "mcp"]
   }, TIMEOUT * 3);
 }
 
-// #4263's deep review, bug 1 (HeadlessClose.tla NoStepAfterClose, mutant
-// chain_skips_hold): two PreModelRequest hooks match one step. The first
+// HeadlessClose.tla NoStepAfterClose (mutant chain_skips_hold): two
+// PreModelRequest hooks match one step. The first
 // starts before the close and is still running when the close saves; the
 // second must never start, whether the first ends or the close's stop ends it.
 test("fx ask starts no next hook of a chain once its close saved", async () => {
@@ -513,13 +510,13 @@ test.skipIf(!tmuxAvailable())("the interactive app's close stops a running foreg
   await closeAcross("tui", "foreground");
 }, TIMEOUT * 3);
 
-// #4350's deep review, bug 2 (HeadlessClose.tla CancelScope): in fx ask a
+// HeadlessClose.tla CancelScope: in fx ask a
 // SIGINT cancels the turn, and a cancel stops only what the cancelled turn
 // owns. A terminal belongs to fx, not to the turn, so the cancel leaves its
-// launcher alone, and fx's exit then ends the terminal by its own stop. On
-// #4350's head the SIGINT killed the launcher in the signal handler: the
-// terminal was then lost, nothing ended its command, and fx waited 3 s for it
-// (before #4350 fx ended in about 60 ms).
+// launcher alone, and fx's exit then ends the terminal by its own stop. A
+// SIGINT that kills the launcher in the signal handler loses the terminal:
+// nothing ends its command, and fx waits 3 s for it instead of ending in
+// about 60 ms.
 test("fx ask's SIGINT cancel ends a tty command that ignores SIGHUP, at once", async () => {
   const run = await startRun("ask", "tty-hup");
   // A SIGINT in fx ask is a cancel, not a close: no closer runs.
@@ -557,21 +554,20 @@ test("fx ask's SIGINT cancel ends a tty command that ignores SIGHUP, at once", a
 const BLOCK_SIGHUP =
   "python3 -c 'import os, signal, sys; signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGHUP}); os.execvp(sys.argv[1], sys.argv[1:])'";
 
-// #4350's deep review, bugs 1 and 2 (HeadlessClose.tla StopsByKind), and
-// #4464's deep review, bug 2 (ProcessGroup.tla HangupStop): the interactive
+// HeadlessClose.tla StopsByKind and ProcessGroup.tla HangupStop: the interactive
 // app's window closes while no turn runs and a tty command's job runs on in
 // its terminal, in a process group of its own and ignoring SIGHUP. In the
 // blocked form fx starts with SIGHUP blocked, so it sees the hang-up first
 // and stops its processes itself (closeOnHangup with no turn running). Each
 // stops by its own kind: the terminal by its own stop, which ends the
-// command. On #4350's head the hang-up SIGKILLed the terminal's launcher
-// first, the terminal was lost, and the command ran on after fx ended.
+// command. A hang-up that SIGKILLs the terminal's launcher first loses the
+// terminal, and the command runs on after fx ends.
 //
 // The plain form closes the window with SIGHUP free, as a person does: fx
 // may see the hang-up before the signal, and its stop then ends the
 // terminal before fx gives SIGHUP's default back, so the command ends in
-// that form too (#4464's deep review, bug 2: the idle hang-up left the
-// terminals to the shutdown, after the default came back). Both forms need a
+// that form too, and not at the shutdown after the default came back. Both
+// forms need a
 // clean stderr: on macOS the terminal's release once answered ENOENT, and fx
 // printed it as an unexpected errno.
 for (const form of ["blocked", "plain"] as const)

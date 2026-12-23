@@ -7,8 +7,7 @@
 \* (try N + 1), or needs the user, whose answer sends the next try; or fx
 \* sends again inside the same try without the module, as after a
 \* compaction. A compaction can also run after the wait and before the
-\* module's resend goes out, as a /compact typed in the wait does; its record
-\* is no turn call. Esc can end the request at any point, and fx can die at
+\* module's resend goes out; its record is no turn call. Esc can end the request at any point, and fx can die at
 \* any point.
 \*
 \* The rule: a failed call says "retrying (try N)" when the request's next
@@ -27,19 +26,19 @@
 \* Planted bugs, one constant each:
 \*   ShowAtFailure     the live row shows the module's plan when it decides,
 \*                     so Esc in the wait leaves "retrying" live and an
-\*                     error in a replay (fx before #3571)
+\*                     error in a replay
 \*   StaleStamp        a send fx makes inside a try keeps the try of the
-\*                     module's last own resend (fx before #3571)
-\*   UnstampedCancel   a send cancelled on the wire saves no try (fx before
-\*                     #3571); its config also leaves out the item, which
+\*                     module's last own resend
+\*   UnstampedCancel   a send cancelled on the wire saves no try; its
+\*                     config also leaves out the item, which
 \*                     covers it otherwise
 \*   NoSendItem        the write before the module's own resend keeps no
 \*                     try, so fx killed with it on the wire leaves an error
-\*                     after a resume (#3571)
+\*                     after a resume
 \*   ShowBeforeSave    the failed call shows before that write lands
 \*   PeekAtCompaction  a compaction's record shows the failed call first,
 \*                     with the module's plan, so Esc in the compaction
-\*                     leaves "retrying" live and an error in a replay (#3571)
+\*                     leaves "retrying" live and an error in a replay
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS MaxSends, MaxCompacts, ShowAtFailure, StaleStamp, UnstampedCancel,

@@ -10,7 +10,7 @@ const model_provider = @import("../core/config/model_provider.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const BuildFn = *const fn (Allocator, stream_provider.RequestData) anyerror![]u8;
+const BuildFn = *const fn (Allocator, stream_provider.RequestData) anyerror![]u8;
 pub const SendFn = *const fn (
     Allocator,
     stream_provider.ModelRequest,
@@ -326,7 +326,8 @@ fn sendReview(
         if (err == error.OutOfMemory) return error.OutOfMemory;
         // A proxy that rejects its credentials (407) is no network failure,
         // so the review is not sent again through the same refused tunnel.
-        const outcome = permission_auto_classifier.TransportOutcome.ofSendError(err, cancel_flag.load(.seq_cst), gateway_client.networkFailureCause(err));
+        const cause = if (gateway_client.networkFailureEvidence(err, delivery.load())) |network| network.cause else null;
+        const outcome = permission_auto_classifier.TransportOutcome.ofSendError(err, cancel_flag.load(.seq_cst), cause);
         const failure = switch (outcome) {
             .failed => |failure| failure,
             else => return outcome,
@@ -437,6 +438,13 @@ test "direct review maps every post-admission outcome" {
                 request.delivery.markPossiblySent();
                 return error.ProxyConnectFailed;
             }
+            if (std.mem.eql(u8, payload, "unsent_timeout")) {
+                return error.ConnectionTimedOut;
+            }
+            if (std.mem.eql(u8, payload, "post_send_timeout")) {
+                request.delivery.markPossiblySent();
+                return error.ConnectionTimedOut;
+            }
             if (std.mem.eql(u8, payload, "provider_failure")) {
                 return .{ .failed = .{ .kind = .unauthorized } };
             }
@@ -473,6 +481,8 @@ test "direct review maps every post-admission outcome" {
         .{ .payload = "proxy_canceled", .outcome = .cancelled },
         .{ .payload = "content_filter", .outcome = .failed, .kind = .content_filter },
         .{ .payload = "proxy_refused", .outcome = .failed, .kind = .dropped },
+        .{ .payload = "unsent_timeout", .outcome = .failed, .kind = .offline },
+        .{ .payload = "post_send_timeout", .outcome = .failed, .kind = .dropped },
         .{ .payload = "provider_failure", .outcome = .failed, .kind = .sign_in },
         .{ .payload = "malformed", .outcome = .completion },
         .{ .payload = "cancel_after_completion", .outcome = .cancelled },

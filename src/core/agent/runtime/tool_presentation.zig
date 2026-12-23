@@ -259,10 +259,16 @@ pub const ProvisionalToolStatuses = struct {
         var shown_tool_name = tool_name;
         var shown_arguments_json = arguments_json;
         var suppress_non_tui_toolbox = false;
+        // The facts the transcript places the call's row by, sent with the
+        // call before the label that names it: the target its arguments name,
+        // whole and masked, and whether a toolbox open names a skill.
+        var fact_target: ?[]const u8 = null;
+        var fact_entry: ?types.ToolboxEntryKind = null;
         const argument_label: ?[]const u8 = if (is_toolbox) resource: {
             const json = arguments_json orelse break :resource null;
             if (try toolboxBuiltinRunRow(scratch.allocator(), hooks.tool_registry, json, hooks.pending_tool_headers, &buf)) |row| {
                 observed_label = row.label_value;
+                fact_target = row.target;
                 observed_kind = row.activity_kind;
                 shown_tool_name = row.tool_name;
                 shown_arguments_json = row.arguments_json;
@@ -284,6 +290,12 @@ pub const ProvisionalToolStatuses = struct {
             }
             const shown = try tooling_presentation.shownAction(scratch.allocator(), hooks.tool_registry, spec, args, call);
             const presentation = shown.presentation;
+            // The skill or tool it opens or the tool it runs, as its arguments
+            // name it, not the words its label shows.
+            if (tool_dispatch.presentationLabelValue(presentation, args)) |raw| if (raw.len > 0) {
+                fact_target = try text_utils.maskSecrets(scratch.allocator(), raw);
+            };
+            if (presentation.label_arg_kind == .open) fact_entry = toolbox.openKind(args, call.toolbox_entry, hooks.tool_registry);
             const raw_value = shown.value orelse break :resource null;
             const masked_value = try text_utils.maskSecrets(scratch.allocator(), raw_value);
             const bounded_value = text_utils.utf8PrefixByBytes(masked_value, provisional_target_max_bytes);
@@ -375,6 +387,7 @@ pub const ProvisionalToolStatuses = struct {
                 text_utils.utf8PrefixByBytes(masked, max_target_bytes)
             else
                 null;
+            fact_target = masked_target;
         }
         const shown_label = if (masked_target) |masked|
             (try text_utils.encodeTerminalSafe(scratch.allocator(), masked, max_target_bytes)).bytes
@@ -424,6 +437,8 @@ pub const ProvisionalToolStatuses = struct {
                 .provider_executed = provider_executed,
                 .step_order = tracked.step_order,
                 .cancelled_summary = try trackedCancelledSummary(scratch.allocator(), hooks.tool_registry, tracked),
+                .target = fact_target,
+                .toolbox_entry = fact_entry,
             },
         }) catch |err| {
             if (recorded) self.forget(alloc, tool_id);
@@ -1017,7 +1032,7 @@ pub const ProvisionalToolStatuses = struct {
     }
 };
 
-pub const ToolPresentationGroupObservation = struct {
+const ToolPresentationGroupObservation = struct {
     has_visible_tool_calls: bool,
     has_visible_text: bool,
     saw_tool_start: bool,
@@ -1027,7 +1042,7 @@ pub const ToolPresentationGroupObservation = struct {
     asked_question: bool,
 };
 
-pub const ToolPresentationGroupTransition = struct {
+const ToolPresentationGroupTransition = struct {
     tool_group_id: ?types.ToolPresentationGroupId,
     active_group_id: ?types.ToolPresentationGroupId,
 };
@@ -1165,6 +1180,10 @@ const BuiltinRunRow = struct {
     /// What the row names, so it is not named again as more arguments
     /// arrive. Null while the row waits for the tool's target.
     label_value: ?[]const u8,
+    /// The tool's target whole and masked, which the transcript places the
+    /// row by (`ToolLifecycleEvent.provisional.target`). Null while the row
+    /// waits for it.
+    target: ?[]const u8 = null,
     /// Unwrapped arguments for `tool_name` once the toolbox call is whole.
     arguments_json: ?[]const u8 = null,
 };
@@ -1244,6 +1263,7 @@ fn toolboxBuiltinRunRow(
         .activity_kind = activity_kind,
         .label = try formatProvisionalProgressLabel(buf, action_label, encoded.bytes),
         .label_value = bounded,
+        .target = masked,
         .arguments_json = if (whole) shown.arguments_json else null,
     };
 }
@@ -1459,6 +1479,7 @@ test "read_tool_result rows name the earlier call whose output they read" {
         .{ .arguments_json = "{\"request\":{\"handle\":\"" ++ replay ++ "\",\"query\":\"error:\"}}", .expected = "zig build test output for \"error:\"" },
         // The model may drop the `.txt` that `validate` restores.
         .{ .arguments_json = "{\"request\":{\"handle\":\"result-read_file-1\"}}", .expected = "more output from src/main.zig" },
+        .{ .arguments_json = "{\"request\":{\"handle\":\"fx-command-replay-0123\"}}", .expected = "more output from zig build test" },
         .{ .arguments_json = "{\"request\":{\"handle\":\"fx-command-replay-ffff.bin\"}}", .expected = null },
         .{ .arguments_json = "{\"request\":{\"handle\":\"T5\"}}", .expected = "earlier tool output" },
     };
@@ -1554,7 +1575,7 @@ pub noinline fn startToolVisibleLifecycle(
     return true;
 }
 
-pub fn finishDeniedToolStatus(
+fn finishDeniedToolStatus(
     hooks: *const AgentRuntimeDeps,
     arena: Allocator,
     turn_id: u64,
@@ -1653,7 +1674,7 @@ fn finishDeniedToolStatusInternal(
     });
 }
 
-pub fn finishCancelledToolStatus(
+fn finishCancelledToolStatus(
     hooks: *const AgentRuntimeDeps,
     arena: Allocator,
     turn_id: u64,
@@ -2144,7 +2165,7 @@ test "a shell call's finish keeps in the turn only its delta and its row" {
     try std.testing.expect(turn.requested_bytes < 64_000 + 4096);
 }
 
-pub const ToolOutcomeDecision = struct {
+const ToolOutcomeDecision = struct {
     outcome: types.ToolOutcomeKind,
     label: []const u8,
     detail: ?[]const u8 = null,
@@ -3639,6 +3660,53 @@ test "a streaming subagent call's row names its subagent once the name arrives, 
     try statuses.observeArguments(&hooks, alloc, 7, "read_1", "{\"agent\":\"reviewer\"");
     try statuses.observeArguments(&hooks, alloc, 7, "missing", "{\"agent\":\"reviewer\"");
     try std.testing.expectEqual(before, capture.events.items.len);
+}
+
+test "a streaming call's target and toolbox entry come with the call, before the label that names it" {
+    // The transcript places a call's row by these facts alone, never by the
+    // label's words, so each comes in the provisional event ahead of the
+    // progress event (`tests/tla/tool_rows/ToolRows.tla` design b).
+    const Case = struct {
+        tool_name: []const u8,
+        arguments_json: []const u8,
+        target: ?[]const u8,
+        entry: ?types.ToolboxEntryKind = null,
+        /// The tool the row is for, when it differs from `tool_name`.
+        row_tool: ?[]const u8 = null,
+    };
+    const cases = [_]Case{
+        // A skill opened by its location is named as the skill.
+        .{ .tool_name = toolbox.tool_name, .arguments_json = "{\"open\":\"skill:0123456789abcdef:6/ste-english\",\"res", .target = "ste-english", .entry = .skill },
+        .{ .tool_name = toolbox.tool_name, .arguments_json = "{\"open\":\"glob_files\"}", .target = "glob_files", .entry = .tool },
+        // A run of an MCP tool names its alias, not the words its row shows.
+        .{ .tool_name = toolbox.tool_name, .arguments_json = "{\"run\":\"mcp_fixture_echo\",\"arguments\":{\"te", .target = "mcp_fixture_echo" },
+        .{ .tool_name = toolbox.tool_name, .arguments_json = "{\"run\":\"read_file\",\"arguments\":{\"path\":\"notes.txt\",\"off", .target = "notes.txt", .row_tool = "read_file" },
+        .{ .tool_name = toolbox.tool_name, .arguments_json = "{\"search\":\"list files\"", .target = null },
+        .{ .tool_name = "edit_file", .arguments_json = "{\"path\":\"src/a.zig\",\"old_str", .target = "src/a.zig" },
+        .{ .tool_name = "subagent", .arguments_json = "{\"action\":\"message\",\"agent\":\"reviewer\",\"mess", .target = "reviewer" },
+        // A command is never named before it runs.
+        .{ .tool_name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git status\"}", .target = null },
+    };
+    const alloc = std.testing.allocator;
+    for (cases) |case| {
+        var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+        defer capture.deinit();
+        const hooks = capture.hooks();
+        var statuses = ProvisionalToolStatuses{};
+        defer statuses.deinit(alloc);
+        errdefer std.debug.print("{s} {s}\n", .{ case.tool_name, case.arguments_json });
+        try statuses.publish(&hooks, alloc, 7, "call_1", case.tool_name, activityKind(hooks.tool_registry, case.tool_name), eligibleActionLabel(case.tool_name), null, case.arguments_json);
+        try std.testing.expectEqual(@as(usize, 2), capture.events.items.len);
+        const started = capture.events.items[0].provisional;
+        try std.testing.expectEqualStrings(case.row_tool orelse case.tool_name, started.tool_name.?);
+        if (case.target) |target| {
+            try std.testing.expectEqualStrings(target, started.target.?);
+        } else {
+            try std.testing.expect(started.target == null);
+        }
+        try std.testing.expectEqual(case.entry, started.toolbox_entry);
+        try std.testing.expect(capture.events.items[1] == .progress);
+    }
 }
 
 test "provisional toolbox labels decode escaped UTF-8 and encode terminal controls before copying" {

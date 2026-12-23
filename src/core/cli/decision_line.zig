@@ -3,8 +3,7 @@
 //! screen, outside every paste, decides: what waited before the prompt is
 //! dropped, bracketed paste mode marks every paste while the prompt waits,
 //! and a line that holds a paste marker, a line that its buffer cut, or
-//! bytes read past the line answer no (vercel-labs/fx#6281 review F1,
-//! vercel-labs/fx#5971 review F1). fx ask's prompts use `dropWaiting` and
+//! bytes read past the line answer no. fx ask's prompts use `dropWaiting` and
 //! `takeLine` with fx ask's own paste tracker; every other `[y/N]` prompt
 //! uses `OneShot`.
 
@@ -42,31 +41,31 @@ pub const Drop = struct {
     /// Dropped bytes that were no paste marker.
     text_bytes: usize = 0,
     /// The input may still hold a paste's rest: the drop stopped at its cap
-    /// with input still waiting, or it read a paste marker
-    /// (vercel-labs/fx/175, vercel-labs/fx/187). Then the decision takes no
+    /// with input still waiting, or it read a paste marker.
+    /// Then the decision takes no
     /// line from the terminal: it counts as the default, and the next prompt
     /// drops again.
     tainted: bool = false,
     /// The dropped bytes left a line open (`paste_marks.feedLineByte`): the
     /// last byte that was no marker ended no line, a paste's end marker came
     /// after the last line end, or the drop ended in a marker half read. Its
-    /// rest may still come, such as an unmarked paste's (vercel-labs/fx/206),
-    /// or a paste's behind a forged end marker (vercel-labs/fx/250).
+    /// rest may still come, such as an unmarked paste's,
+    /// or a paste's behind a forged end marker.
     ends_open_line: bool = false,
 };
 
 /// Drops the input that waits on terminal `fd` when a decision prompt shows,
 /// or after a line from a paste, reading it through the paste tracker
-/// `marks`. Input that waits came before the person saw the prompt
-/// (vercel-labs/fx/160), or it is the rest of a paste, which may leave the
+/// `marks`. Input that waits came before the person saw the prompt,
+/// or it is the rest of a paste, which may leave the
 /// paste open across prompts: then the tracker keeps it open, and its later
-/// lines decide nothing however long it pauses (vercel-labs/fx/166). It reads
+/// lines decide nothing however long it pauses. It reads
 /// with line editing off, so a line the input left unfinished is read too,
 /// and it never waits, so no timer decides anything: input that comes later
 /// is a delivery of its own. `read_cut`, when given, says whether the drop
 /// stopped at its cap with input left. A terminal that hung up ends it at
 /// once: a poll that reports a hang-up or an error with no input, a read of
-/// nothing, and a failed read all end it (vercel-labs/fx#5971 review B3).
+/// nothing, and a failed read all end it.
 /// The terminal's mode goes back on every path. Never its bytes in the trace.
 pub fn dropWaiting(fd: std.posix.fd_t, marks: *paste_marks.Tracker, read_cut: ?*std.atomic.Value(bool), reason: []const u8) Drop {
     if (comptime !has_terminal) return .{};
@@ -87,7 +86,7 @@ pub fn dropWaiting(fd: std.posix.fd_t, marks: *paste_marks.Tracker, read_cut: ?*
     while (true) {
         if (dropped >= drop_max_bytes) {
             // Input that never stops: it may be a paste whose rest is still
-            // in transit (vercel-labs/fx/175).
+            // in transit.
             if (inputWaits(fd)) {
                 result.tainted = true;
                 if (read_cut) |cut| cut.store(true, .release);
@@ -113,7 +112,7 @@ pub fn dropWaiting(fd: std.posix.fd_t, marks: *paste_marks.Tracker, read_cut: ?*
     // Any paste marker in what waited, an end marker that was the last byte
     // included, means a paste came before the prompt, and its rest may still
     // be in transit behind a forged end marker: the decision counts as the
-    // default (vercel-labs/fx/187). The tracker keeps its state for the next
+    // default. The tracker keeps its state for the next
     // read.
     if (marks.markers != markers_before) result.tainted = true;
     // A marker half read: its rest, or what the escape starts, may still come.
@@ -133,7 +132,7 @@ fn inputWaits(fd: std.posix.fd_t) bool {
 /// buffer cut, or bytes it read past the line, never answer anything: they
 /// go through the paste tracker `marks`, the rest of the line is dropped
 /// through it too, and the read reports `error.LineCut`, which counts as no
-/// answer (vercel-labs/fx#6281 review B1). Then a paste's start marker in
+/// answer. Then a paste's start marker in
 /// the cut part still opens the paste. A line it returns has not gone
 /// through `marks`: the caller feeds it with `feedTakenLine`. `line_open` says whether the bytes
 /// it read left a line open, whose rest may still come: false after a whole
@@ -193,18 +192,18 @@ pub fn pasteModeTerminal() ?std.posix.fd_t {
     return null;
 }
 
-/// One `[y/N]` decision outside fx ask, such as `fx mod add`'s install
+/// One `[y/N]` decision outside fx ask, such as `fx login google`'s retry
 /// question. Call `begin` before the prompt is written, `readYes` after,
 /// and `end` on every path. On a terminal, `begin` drops what waited and
 /// turns bracketed paste mode on, with Ctrl+Z and the close signals turning
 /// it off again (`ask_presentation.beginPasteMode`); on a pipe it does
 /// nothing, so a scripted answer still answers.
 ///
-/// A command that prepares before it asks, such as `fx mod add` with its
-/// fetch, calls `beginSpan` when it starts and `endSpan` on every path:
+/// A command that prepares before it asks, such as `fx login google` while
+/// waiting on sign-in, calls `beginSpan` when it starts and `endSpan` on every path:
 /// paste mode is on for the whole time input can come before the question,
 /// so a paste in that time has markers, and each question's `begin` only
-/// drops (vercel-labs/fx/206).
+/// drops.
 ///
 /// The rule: fx reads stdin only for a decision; whatever it reads, it
 /// finishes to a line or paste end before it gives the terminal back. The
@@ -214,7 +213,7 @@ pub const OneShot = struct {
     marks: paste_marks.Tracker = .{},
     /// Whether any byte waited before the prompt. Outside a span, paste mode
     /// was off then, so a paste came with no markers, and any byte may be
-    /// its start: the decision counts as no (vercel-labs/fx/201).
+    /// its start: the decision counts as no.
     tainted: bool = false,
     /// Whether that input left a line open, whose rest may still come.
     open_line: bool = false,
@@ -225,14 +224,11 @@ pub const OneShot = struct {
     /// Whether a read took part of a line whose rest no read took yet,
     /// wherever its bytes came from: a paste's end marker does not end its
     /// line, since a forged one can close the tracker while the paste's line
-    /// goes on (vercel-labs/fx/228). The question's read and `settle` read
+    /// goes on. The question's read and `settle` read
     /// it to its end, after the paste's end when one is open.
     line_open: bool = false,
     /// The terminal the prompt reads.
     fd: std.posix.fd_t = std.posix.STDIN_FILENO,
-    /// Whether `beginSpan` ran, so `endSpan` must run on every path; a test
-    /// fails when one does not (`test_open_spans`).
-    span_begun: bool = false,
     /// Whether `beginSpan` holds paste mode until `endSpan`.
     span: bool = false,
     /// Whether this prompt turned paste mode on, and so turns it off.
@@ -253,14 +249,9 @@ pub const OneShot = struct {
     /// prepares what it asks about. It reads nothing: what waits stays for
     /// the question's drop, which counts it as no, and a command that ends
     /// without a question leaves it whole for the shell, a paste with its
-    /// markers, as before (vercel-labs/fx/214). With no terminal, or one
+    /// markers, as before. With no terminal, or one
     /// that hung up, it does nothing, and each `begin` works alone.
     pub fn beginSpan(self: *OneShot) void {
-        if (builtin.is_test and !self.span_begun) {
-            test_open_spans += 1;
-            test_spans_begun += 1;
-        }
-        self.span_begun = true;
         if (comptime !has_terminal) return;
         if (!self.readsTerminal()) return;
         if (terminal_hangup.terminalHungUp(self.fd)) return;
@@ -322,8 +313,7 @@ pub const OneShot = struct {
             debug_trace.logf("decision", "[y/N] counts as no: input came before the prompt from_paste={} open_paste={} open_line={}", .{ self.from_paste, self.open_paste, self.open_line });
             // The answer stays no, but a paste or a line the input left
             // open is read and dropped to its end first, with no timer, so
-            // its rest never reaches the shell after fx (vercel-labs/fx/206,
-            // vercel-labs/fx/228). A Ctrl+C or a hang-up ends the wait.
+            // its rest never reaches the shell after fx. A Ctrl+C or a hang-up ends the wait.
             return self.finishRead(file.handle);
         }
         var read_buf: [256]u8 = undefined;
@@ -371,8 +361,8 @@ pub const OneShot = struct {
 
     /// Finishes what a drop read part of before the terminal goes back: a
     /// paste to its end marker, or a line to its end, with no timer, so the
-    /// shell never gets a paste's tail without its start marker
-    /// (vercel-labs/fx/214). The question's read does it first; this is the
+    /// shell never gets a paste's tail without its start marker.
+    /// The question's read does it first; this is the
     /// net for every other way out, such as an error after the drop. A
     /// Ctrl+C, a close signal, a hang-up, or the end of input ends it.
     fn settle(self: *OneShot) void {
@@ -391,8 +381,6 @@ pub const OneShot = struct {
 
     /// Ends the span `beginSpan` began, and turns paste mode off.
     pub fn endSpan(self: *OneShot) void {
-        if (builtin.is_test and self.span_begun) test_open_spans -= 1;
-        self.span_begun = false;
         self.span = false;
         self.settle();
         self.endPasteMode();
@@ -405,12 +393,6 @@ pub const OneShot = struct {
         close_signals.uninstall();
     }
 };
-
-/// Spans that began and have not ended, in a test: a way out of a command
-/// that skips `endSpan` leaves it above 0.
-pub var test_open_spans: usize = 0;
-/// Spans that began, in a test.
-pub var test_spans_begun: usize = 0;
 
 /// While a `OneShot` holds paste mode, a close signal or Ctrl+C turns it off
 /// before the signal does what it did before. One prompt at a time holds it.
@@ -488,8 +470,7 @@ test "a [y/N] line from a pipe: a yes word answers yes, a pasted or cut line ans
 
 test "a line longer than its read buffer answers nothing, and its cut part still goes through the paste tracker" {
     // The approval prompt's 256-byte read and an MCP answer's 64 KiB read
-    // share this step (vercel-labs/fx#6281 review B1, vercel-labs/fx#5971
-    // review B1); a 16-byte buffer stands for either.
+    // share this step; a 16-byte buffer stands for either.
     const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
     defer {
         _ = std.c.close(pipe[0]);
@@ -537,7 +518,7 @@ test "a paste marker in what waited before a decision taints it, also an end mar
     try std.testing.expect(!marks.inside);
 }
 
-test "a drop of a start marker and an end marker with no text leaves the line open, so the question reads it to its end (vercel-labs/fx/250)" {
+test "a drop of a start marker and an end marker with no text leaves the line open, so the question reads it to its end" {
     const test_pty = @import("../shared/test_pty.zig");
     if (comptime !test_pty.supports_test_pty) return error.SkipZigTest;
     const pty = try test_pty.TestPty.open();
@@ -582,7 +563,7 @@ test "in a command's paste mode, a paste still open at the question counts as no
     try std.testing.expectEqualStrings(tainted_notice, question.notice().?);
 }
 
-test "in a command's paste mode, a paste closed by a forged end marker with its line still open counts as no, and its line is read to its end (vercel-labs/fx/228)" {
+test "in a command's paste mode, a paste closed by a forged end marker with its line still open counts as no, and its line is read to its end" {
     var question: OneShot = .{ .span = true };
     _ = question.marks.feedAll("\x1b[200~nope\x1b[201~");
     question.takeDrop(.{ .text_bytes = 4, .tainted = true, .ends_open_line = true });
@@ -594,8 +575,7 @@ test "in a command's paste mode, a paste closed by a forged end marker with its 
 
 test "in a command's paste mode, a whole paste before the question counts as no, and the line after its end marker is read to its end" {
     var question: OneShot = .{ .span = true };
-    // Its end marker may be forged, so the line it leaves is open
-    // (vercel-labs/fx/250).
+    // Its end marker may be forged, so the line it leaves is open.
     try std.testing.expect(paste_marks.feedLine(&question.marks, "\x1b[200~y\n\x1b[201~", false));
     question.takeDrop(.{ .text_bytes = 2, .tainted = true, .ends_open_line = true });
     try std.testing.expect(question.tainted);
@@ -622,11 +602,11 @@ test "a span that ends while a paste a drop read is still open reads it to its e
     const pty = try test_pty.TestPty.open();
     defer pty.close();
     // The question's drop took the paste's start; an error ended the
-    // command before its read, and the rest comes after (vercel-labs/fx/214).
+    // command before its read, and the rest comes after.
     var question: OneShot = .{ .span = true, .on_terminal = true, .fd = pty.slave };
     _ = question.marks.feedAll("\x1b[200~echo A\n");
     // The end marker may be forged, so the line after it is read to its
-    // end too (vercel-labs/fx/250).
+    // end too.
     const rest = "echo PWNED\n\x1b[201~\r";
     try std.testing.expectEqual(@as(isize, rest.len), std.c.write(pty.master, rest, rest.len));
     question.endSpan();
@@ -653,7 +633,7 @@ test "bytes another reader in the span took count for its end: a paste start ope
     try std.testing.expect(span.marks.inside);
     try std.testing.expect(!span.line_open);
     // A forged end marker closes the tracker; the line it left open is
-    // still open (vercel-labs/fx/228).
+    // still open.
     var forged: OneShot = .{ .span = true };
     forged.noteRead("\x1b[200~nope\x1b[201~");
     try std.testing.expect(!forged.marks.inside);
@@ -664,15 +644,6 @@ test "bytes another reader in the span took count for its end: a paste start ope
     try std.testing.expect(span.line_open);
     span.noteRead("c\n");
     try std.testing.expect(!span.line_open);
-}
-
-test "a span counts as open from beginSpan to endSpan, also with no terminal" {
-    const before = test_open_spans;
-    var question: OneShot = .{};
-    question.beginSpan();
-    try std.testing.expectEqual(before + 1, test_open_spans);
-    question.endSpan();
-    try std.testing.expectEqual(before, test_open_spans);
 }
 
 test "inside a span, a question's end keeps paste mode, and only the span's end turns it off" {

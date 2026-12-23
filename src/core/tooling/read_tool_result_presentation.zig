@@ -26,7 +26,7 @@ const max_query_label_bytes = 60;
 pub const max_escaped_handle_bytes = 1024;
 
 /// A handle as `validate` resolves it: without surrounding whitespace, plus
-/// the `.txt` a stored result or image handle may omit.
+/// the `.txt` or `.bin` a stored result, image, or command replay handle may omit.
 const HandleNormalization = struct {
     trimmed: []const u8,
     suffix: []const u8,
@@ -37,6 +37,9 @@ pub fn classifyHandleNormalization(handle: []const u8) HandleNormalization {
     const suffix = if ((std.mem.startsWith(u8, trimmed, "result-") or result_store.isImageHandle(trimmed)) and
         std.mem.findScalar(u8, trimmed, '.') == null)
         ".txt"
+    else if (std.mem.startsWith(u8, trimmed, "fx-command-replay-") and
+        std.mem.findScalar(u8, trimmed, '.') == null)
+        ".bin"
     else
         "";
     return .{ .trimmed = trimmed, .suffix = suffix };
@@ -278,7 +281,10 @@ fn parseArguments(arguments_json: []const u8) Allocator.Error!?std.json.Parsed(s
 }
 
 fn outputNoun(handle: []const u8, command: []const u8, other: []const u8) []const u8 {
-    return if (command_replay_store.isReplayHandle(handle)) command else other;
+    const normalization = classifyHandleNormalization(handle);
+    const is_replay = command_replay_store.isReplayHandle(normalization.trimmed) or
+        std.mem.eql(u8, normalization.suffix, ".bin");
+    return if (is_replay) command else other;
 }
 
 /// The word a row puts before "output" for an output whose source no call
@@ -385,7 +391,7 @@ pub fn rangeReadHandle(alloc: Allocator, arguments_json: []const u8) Allocator.E
 /// A search of a saved output, as a row names it: the output's handle, with
 /// the suffix `validate` restores, and the text it looks for, as the row
 /// repeats it. Free it with `deinit`.
-pub const OutputSearch = struct {
+const OutputSearch = struct {
     handle: []u8,
     quoted_query: []u8,
 
@@ -608,6 +614,8 @@ test "read_tool_result rows name what each request reads" {
     try expectPresentation("{\"request\":{\"handle\":\"" ++ replay ++ "\"}}", "Reading", "Read", "more command output");
     try expectPresentation("{\"handle\":\"result-x.txt\",\"start_byte\":9}", "Reading", "Read", "more output");
     try expectPresentation("{\"request\":{\"handle\":\"" ++ replay ++ "\",\"query\":\"error:\"}}", "Searching", "Searched", "command output");
+    try expectPresentation("{\"request\":{\"handle\":\"fx-command-replay-0123\"}}", "Reading", "Read", "more command output");
+    try expectPresentation("{\"request\":{\"handle\":\"fx-command-replay-0123\",\"query\":\"error:\"}}", "Searching", "Searched", "command output");
     try expectPresentation("{\"handle\":\"result-x\",\"query\":\"error:\"}", "Searching", "Searched", "saved output");
     // An empty query reads a range, as `decode` treats it.
     try expectPresentation("{\"handle\":\"result-x\",\"query\":\"\"}", "Reading", "Read", "more output");
@@ -630,6 +638,8 @@ test "read_tool_result display targets name the source, query, and record" {
         "zig build test output for \"error:\"",
     );
     try expectDisplayTarget("{\"request\":{\"handle\":\"" ++ replay ++ "\",\"query\":\"error:\"}}", null, "command output for \"error:\"");
+    try expectDisplayTarget("{\"request\":{\"handle\":\"fx-command-replay-0123\",\"query\":\"error:\"}}", null, "command output for \"error:\"");
+    try expectDisplayTarget("{\"request\":{\"handle\":\"fx-command-replay-0123.txt\",\"query\":\"error:\"}}", null, "saved output for \"error:\"");
     try expectDisplayTarget("{\"handle\":\"result-x\",\"query\":\"needle\"}", null, "saved output for \"needle\"");
     try expectDisplayTarget("{\"request\":{\"handle\":\"t5\"}}", "ignored", "earlier tool output");
     try expectDisplayTarget("{\"request\":{\"handle\":\"M12\"}}", null, "earlier turn");
@@ -652,6 +662,8 @@ test "read_tool_result searches and record opens give the parts a short row name
     try std.testing.expect(try outputSearch(alloc, "{\"handle\":\"result-x\",\"start_byte\":9}") == null);
     try std.testing.expect(try outputSearch(alloc, "{\"handle\":\"T5\",\"query\":\"x\"}") == null);
     try std.testing.expectEqualStrings("command", savedOutputNoun("fx-command-replay-0123.bin"));
+    try std.testing.expectEqualStrings("command", savedOutputNoun("fx-command-replay-0123"));
+    try std.testing.expectEqualStrings("saved", savedOutputNoun("fx-command-replay-0123.txt"));
     try std.testing.expectEqualStrings("saved", savedOutputNoun("result-x.txt"));
 
     const Case = struct { arguments_json: []const u8, kind: OpenedRecordId.Kind, id: []const u8 };
@@ -961,6 +973,12 @@ test "read_tool_result requested handles match what validate opens" {
     const replay = (try requestedHandle(alloc, "{\"handle\":\"fx-command-replay-0123.bin\",\"query\":\"x\"}")).?;
     defer alloc.free(replay);
     try std.testing.expectEqualStrings("fx-command-replay-0123.bin", replay);
+    const replay_no_ext = (try requestedHandle(alloc, "{\"handle\":\" fx-command-replay-0123 \"}")).?;
+    defer alloc.free(replay_no_ext);
+    try std.testing.expectEqualStrings("fx-command-replay-0123.bin", replay_no_ext);
+    const replay_other_ext = (try requestedHandle(alloc, "{\"handle\":\"fx-command-replay-0123.txt\"}")).?;
+    defer alloc.free(replay_other_ext);
+    try std.testing.expectEqualStrings("fx-command-replay-0123.txt", replay_other_ext);
     try std.testing.expect(try requestedHandle(alloc, "{\"request\":{\"handle\":\"T5\"}}") == null);
     try std.testing.expect(try requestedHandle(alloc, "{\"request\":{\"search\":[\"x\"]}}") == null);
     try std.testing.expect(try requestedHandle(alloc, "[]") == null);

@@ -843,8 +843,6 @@ fn collectLogicalLinesWithFirstPrefix(
     }
 }
 
-// From #5639's deep review (FXC-4027): a line that starts with a combining
-// mark before a break drew the mark alone on a blank first row.
 test "a card line that starts with a zero-width character before a break draws no blank row" {
     const alloc = std.testing.allocator;
     defer resetCardStyles();
@@ -878,10 +876,9 @@ test "a card line that starts with a zero-width character before a break draws n
 }
 
 test "a card row takes its link back only when its first cell is in it, at every width" {
-    // From #5305's deep review (FXC-3693): a row after a wrap opened the
-    // link again before its text whatever that text's first cell was in,
-    // so a zero-width character before a close or another link held the
-    // link with no cell in it. A card's links come from its image badges.
+    // A row after a wrap opens the link again only when its text's first
+    // cell is in it, so a zero-width character before a close or another
+    // link never holds the link with no cell in it. A card's links come from its image badges.
     const alloc = std.testing.allocator;
     for (link_rows.test_texts ++ link_rows.test_cut_mark_texts) |case| {
         const text = case.text;
@@ -1276,10 +1273,10 @@ test "buildUserPromptCard wraps when badge + text overflows" {
 }
 
 test "a badge's link that crosses rows in a filled line with a tab opens again from its own bytes" {
-    // From #4732's ship gate (FXC-3440): the link a row carried to the next
-    // was a slice of the row's text, which in a filled line with a tab is the
-    // tab expansion's buffer. The next row's expansion wrote over it, so the
-    // card drew stale memory where the link should open again.
+    // The link a row carries to the next is not a slice of the row's text,
+    // which in a filled line with a tab is the tab expansion's buffer. The
+    // next row's expansion writes over that buffer, so the card would draw
+    // stale memory where the link should open again.
     const alloc = std.testing.allocator;
     useFill(false, dark_terminal, true);
     defer resetCardStyles();
@@ -1760,9 +1757,9 @@ test "a wrapped prompt row never ends in the spaces of its wrap point" {
 }
 
 test "a row cut inside a word leaves the sequences before the cut to the next row" {
-    // From #4663's deep review: a hard wrap kept the sequences right before
-    // the character that does not fit, so a skill token's color ended the row
-    // above its name, and a badge's link opened and closed with no text.
+    // A hard wrap leaves the sequences right before the character that does
+    // not fit to the next row, so a skill token's color never ends the row
+    // above its name, and a badge's link never opens and closes with no text.
     const accent = "\x1b[38;5;252m";
     try std.testing.expectEqual(WrapCut{ .keep_bytes = 4, .skip_bytes = 4 }, wrapCut("aaaa" ++ accent ++ "skill", 4));
     const opener = osc8_prefix ++ "file:///tmp/x.png" ++ osc8_terminator;
@@ -1771,8 +1768,7 @@ test "a row cut inside a word leaves the sequences before the cut to the next ro
     // opens no link only to close it.
     const linked = opener ++ "abcd" ++ osc8_close;
     try std.testing.expectEqual(WrapCut{ .keep_bytes = linked.len, .skip_bytes = linked.len }, wrapCut(linked ++ accent ++ "efgh", 4));
-    // From #5491's deep review (FXC-3834): so does a close that ends in BEL
-    // or has parameters, which the cut left to the next row.
+    // So does a close that ends in BEL or has parameters.
     inline for (.{ "\x1b]8;;\x07", "\x1b]8;id=k1;" ++ osc8_terminator }) |close| {
         const closed = opener ++ "abcd" ++ close;
         try std.testing.expectEqual(WrapCut{ .keep_bytes = closed.len, .skip_bytes = closed.len }, wrapCut(closed ++ accent ++ "efgh", 4));
@@ -1788,7 +1784,7 @@ test "a row cut inside a word leaves the sequences before the cut to the next ro
 }
 
 test "a skill token at a cut inside a word keeps its color on the row with its name" {
-    // From #4732's review: the drawn cells show the color, with the fill off
+    // The drawn cells show the color, with the fill off
     // and on.
     const alloc = std.testing.allocator;
     defer resetCardStyles();
@@ -1824,7 +1820,7 @@ test "a skill token at a cut inside a word keeps its color on the row with its n
 }
 
 test "an image badge at a cut inside a word opens its link on the row with its text" {
-    // From #4732's review: the badge's link opener goes to the next row with
+    // The badge's link opener goes to the next row with
     // the badge, so the row the cut ends opens no link with no text.
     const alloc = std.testing.allocator;
     defer resetCardStyles();
@@ -1882,9 +1878,6 @@ fn linkCountsForTest(row: []const u8) LinkCounts {
     return counts;
 }
 
-// From #5970's review (FXC-4269): the rows counted openers as the `ESC ]8;;`
-// sequences less the closes that end in `ESC \`, so an opener with
-// parameters did not count, and a close that ends in BEL counted as one.
 test "a card row's links count as the terminal reads them" {
     try std.testing.expectEqual(LinkCounts{ .openers = 1, .closes = 1 }, linkCountsForTest("\x1b]8;id=1;file:///x.png\x1b\\ab\x1b]8;;\x07"));
     try std.testing.expectEqual(LinkCounts{}, linkCountsForTest("\x1b]8;file:///x.png\x1b\\ab"));
@@ -1906,8 +1899,8 @@ fn tokenCellForTest(alloc: std.mem.Allocator, card: []const u8, cols: u16, first
 }
 
 test "a skill token or a badge after an indent wider than the row keeps its color and link" {
-    // From #4732's review: the indent's skip took the token's color and the
-    // badge's link opener with it, so the next row drew them plain.
+    // The indent's skip leaves the token's color and the badge's link opener
+    // to the next row, so that row never draws them plain.
     const alloc = std.testing.allocator;
     defer resetCardStyles();
     const image = types.ImageAttachment{ .id = 1, .path = @constCast("/tmp/x.png"), .media_type = @constCast("image/png") };
@@ -1940,8 +1933,8 @@ test "a skill token or a badge after an indent wider than the row keeps its colo
 }
 
 test "a skill token's character past the fill keeps the token's color with the guessed fill" {
-    // From #4732's review: the split at the fill's end took the token's
-    // color before the switch to the terminal's colors, which then reset it.
+    // The split at the fill's end keeps the token's color after the switch
+    // to the terminal's colors, which would reset it.
     const alloc = std.testing.allocator;
     defer resetCardStyles();
     useFill(false, null, false);
@@ -1957,10 +1950,10 @@ test "a skill token's character past the fill keeps the token's color with the g
 }
 
 test "a wide character past the fill right after a skill token takes the terminal's colors, and the token's own keeps its color" {
-    // From #4793's review: the reset and the fill that end a token moved past
-    // the switch to the terminal's colors with the sequences for the next
-    // character, so the fill came back on a wide character past the fill,
-    // into the last column, and with a guessed fill its text color too.
+    // The reset and the fill that end a token stay before the switch to the
+    // terminal's colors, so the fill never comes back on a wide character
+    // past the fill, into the last column, or with a guessed fill on its text
+    // color.
     const alloc = std.testing.allocator;
     defer resetCardStyles();
     const Token = visual_layout.SkillTokenSpan;
@@ -2018,8 +2011,7 @@ test "a wide character past the fill right after a skill token takes the termina
 }
 
 test "a skill token's wide character forced onto its own row leaves no blank row after it" {
-    // From #4732's review: the token's reset after the character drew a rail
-    // row of its own.
+    // The token's reset after the character draws no rail row of its own.
     const alloc = std.testing.allocator;
     defer resetCardStyles();
     const Case = struct { text: []const u8, cols: u16, rows: usize };
@@ -2743,9 +2735,9 @@ test "pending terminal card keeps only the visible tail rows" {
 }
 
 test "a card row breaks only at a space outside a sequence, and keeps the sequence whole" {
-    // From #4741's review: the break search and the trim before it read raw
-    // bytes, so a space in an OSC 8 URL was taken as a break, and the trim
-    // took the tab off `ESC` and a tab: either row ended inside a sequence.
+    // The break search and the trim before it skip sequences, so a space in
+    // an OSC 8 URL is no break, and the trim never takes the tab off `ESC`
+    // and a tab: neither row ends inside a sequence.
     const linked = "aaaa \x1b]8;;file:///x y\x1b\\bbbb\x1b]8;;\x1b\\";
     const link_cut = wrapCut(linked, 6);
     try std.testing.expectEqualStrings("aaaa", linked[0..link_cut.keep_bytes]);

@@ -18,6 +18,8 @@
 #                                  again                                         FinishedUpdatesStay
 #   mutation-ignores-block         a turn decides as if a block kept the effort
 #                                  its turns set                                 RunsAsAsked
+#   mutation-pick-keeps-decision   a model picked with another effort for a
+#                                  refused request keeps the old update          RunsAsAsked
 #   mutation-summary-keeps-bound   fx's summary on a model with no bound reasoning
 #                                  keeps another model's bound turns raw          NoDroppedReasoning
 #   mutation-resend-drops-more     a compaction request sent again without its
@@ -28,7 +30,9 @@
 # request compacts with none of its steps kept decides again. Update messages
 # bind no reasoning (measured live, round 12), so a compaction request that a
 # fallback refuses for its updates goes once more without them.
-# provider-compaction-effort-switch.cfg checks it across model switches.
+# provider-compaction-effort-switch.cfg checks it across model switches,
+# including a model picked with an effort for a refused request before any
+# step of its turn, which decides again (PickBeforeReply).
 #
 # provider-compaction-unbound.cfg adds such a model, u1, to the design: its
 # summaries keep the newest turns only when none holds m1's reasoning. It
@@ -105,6 +109,27 @@
 #   open-turn-parts-older-fork-marker an older fork, as built               -
 #   older-fork-no-marker              no marker in new-form lines    SavedTurnExactOrLabeled
 #
+# CompactionHold.tla is one turn's automatic compactions and what fx does
+# after one that made no progress (`window.Headway`): it holds automatic
+# compaction until the request grows, stops the turn after three such
+# compactions (progress is measured against the last request sent), and never holds an overflow recovery or a
+# refold. compaction-hold.cfg is the design and must pass.
+#
+#   compaction-hold-today                  fx before it: compacts whenever
+#                                          due                           NoCompactionLoop
+#   compaction-hold-mutation-holds-overflow
+#                                          holds an overflow recovery    ForcedRuns
+#   compaction-hold-mutation-holds-refold  holds a refold                ForcedRuns
+#   compaction-hold-mutation-no-cap        never stops the turn          BoundedNoProgress
+#   compaction-hold-mutation-counts-every  counts every compaction       StopOnlyAtCap
+#   compaction-hold-mutation-before-compacted
+#                                          measures progress against the
+#                                          request it compacted, not the
+#                                          last one sent                 NoCompactionLoop
+#   compaction-hold-witness-never-stops    the design stops a turn       WitnessNeverStops
+#   compaction-hold-witness-no-overflow-while-held
+#                                          an overflow comes while held  WitnessNoOverflowWhileHeld
+#
 # Usage: ./check.sh [config ...]
 set -eu
 CDPATH='' cd -- "$(dirname -- "$0")/."
@@ -122,6 +147,7 @@ ProviderCompaction provider-compaction-effort - -deadlock
 ProviderCompaction provider-compaction-effort-switch - -deadlock
 ProviderCompaction provider-compaction-mutation-kept-redecide FinishedUpdatesStay -deadlock
 ProviderCompaction provider-compaction-mutation-ignores-block RunsAsAsked -deadlock
+ProviderCompaction provider-compaction-mutation-pick-keeps-decision RunsAsAsked -deadlock
 ProviderCompaction provider-compaction-unbound - -deadlock
 ProviderCompaction provider-compaction-mutation-summary-keeps-bound NoDroppedReasoning -deadlock
 ProviderCompaction provider-compaction-mutation-resend-drops-more NoDroppedReasoning -deadlock
@@ -154,4 +180,13 @@ OpenTurnParts open-turn-parts-mutation-a-prewrite-names-none NewerSavedExact -de
 OpenTurnParts open-turn-parts-mutation-resume-keeps-raise OlderReads -deadlock
 OpenTurnParts open-turn-parts-older-fork-marker - -deadlock
 OpenTurnParts open-turn-parts-older-fork-no-marker SavedTurnExactOrLabeled -deadlock
+CompactionHold compaction-hold - -deadlock
+CompactionHold compaction-hold-today NoCompactionLoop -deadlock
+CompactionHold compaction-hold-mutation-holds-overflow ForcedRuns -deadlock
+CompactionHold compaction-hold-mutation-holds-refold ForcedRuns -deadlock
+CompactionHold compaction-hold-mutation-no-cap BoundedNoProgress -deadlock
+CompactionHold compaction-hold-mutation-counts-every StopOnlyAtCap -deadlock
+CompactionHold compaction-hold-witness-never-stops WitnessNeverStops -deadlock
+CompactionHold compaction-hold-witness-no-overflow-while-held WitnessNoOverflowWhileHeld -deadlock
+CompactionHold compaction-hold-mutation-before-compacted NoCompactionLoop -deadlock
 VERDICTS

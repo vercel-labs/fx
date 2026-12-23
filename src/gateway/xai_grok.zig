@@ -225,7 +225,7 @@ pub fn responsesEndpoint() error{InvalidE2EXaiGrokEndpoint}![]const u8 {
 
 pub const max_extra_headers = 8;
 
-pub const HeaderOptions = struct {
+const HeaderOptions = struct {
     /// Sends the subscription proxy's token-auth headers.
     subscription: bool,
     client_version: ?[]const u8 = null,
@@ -337,14 +337,13 @@ pub fn streamPrepared(
     http_request.transfer_encoding = .{ .content_length = payload.len };
     var send_buffer: [8192]u8 = undefined;
     if (!request.delivery.beginDelivery()) return error.Cancelled;
-    var body_writer = try http_request.sendBodyUnflushed(&send_buffer);
-    try body_writer.writer.writeAll(payload);
-    try body_writer.end();
-    if (http_request.connection) |connection| try connection.flush();
+    gateway_client.sendRequestBody(http_request, payload, &send_buffer) catch |err|
+        return gateway_client.resolveTransportFailure(&watch, http_request, null, err, "request_send_error", request.trace_ctx);
     if (request.cancel_flag.load(.seq_cst)) return error.Cancelled;
 
     if (watch.armHead()) |err| return err;
-    var response = http_request.receiveHead(&.{}) catch |err| return watch.failure(err);
+    var response = http_request.receiveHead(&.{}) catch |err|
+        return gateway_client.resolveTransportFailure(&watch, http_request, null, err, "receive_head_error", request.trace_ctx);
     request.delivery.confirmDelivery();
     if (watch.commitHead()) |err| return err;
     if (response.head.status != .ok) {
@@ -379,7 +378,8 @@ pub fn streamPrepared(
     // Its frames, an error event's too, can quote the token.
     var transfer_buffer: [transfer_buffer_bytes]u8 = undefined;
     defer std.crypto.secureZero(u8, &transfer_buffer);
-    var result = completeFromStream(alloc, request, response.reader(&transfer_buffer), watch.progress()) catch |err| return watch.failure(err);
+    var result = completeFromStream(alloc, request, response.reader(&transfer_buffer), watch.progress()) catch |err|
+        return gateway_client.resolveTransportFailure(&watch, http_request, &response, err, "sse_consume_error", request.trace_ctx);
     if (watch.finish()) |err| {
         result.deinit(alloc);
         return err;
@@ -766,6 +766,7 @@ const TestResponseFixture = struct {
     thread: ?std.Thread = null,
     server_open: bool = true,
     stopping: std.atomic.Value(bool) = .init(false),
+    stop_event: std.Io.Event = .unset,
     reached_stage: std.atomic.Value(bool) = .init(false),
     failure: ?anyerror = null,
 
@@ -786,6 +787,7 @@ const TestResponseFixture = struct {
     fn deinit(self: *@This()) void {
         if (!self.server_open) return;
         self.stopping.store(true, .seq_cst);
+        self.stop_event.set(io_mod.getIo());
         if (self.thread) |thread| {
             thread.join();
             self.thread = null;
@@ -840,10 +842,7 @@ const TestResponseFixture = struct {
             },
         }
         self.reached_stage.store(true, .seq_cst);
-        while (!self.stopping.load(.seq_cst)) {
-            var sleep_io: std.Io.Threaded = .init_single_threaded;
-            sleep_io.io().sleep(.fromMilliseconds(5), .real) catch {};
-        }
+        self.stop_event.waitUncancelable(io_mod.getIo());
     }
 };
 
@@ -958,6 +957,23 @@ fn runXaiTestStream(deadline: ?std.Io.Clock.Timestamp) !stream_provider.Result {
     request.content_capture_limit = 1024;
     request.deadline = deadline;
     return agent_stream_provider.stream(std.testing.allocator, request);
+}
+
+test "xAI Grok unwraps truncated chunked SSE to HttpChunkTruncated" {
+    const alloc = std.testing.allocator;
+    var server = try raw_answer_testing.AnswerServer.start(alloc, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n20\r\ndata: {\"a\":");
+    defer server.abandon();
+    const url = try server.url(alloc, "/responses");
+    defer alloc.free(url);
+    const environment = try raw_answer_testing.Env.install(alloc, &.{.{ e2e_endpoint_env, url }});
+    defer environment.deinit();
+
+    const result = runXaiTestStream(null);
+    if (result) |ok| {
+        var owned = ok;
+        owned.deinit(alloc);
+        return error.TestExpectedTruncatedChunk;
+    } else |err| try std.testing.expectEqual(error.HttpChunkTruncated, err);
 }
 
 test "xAI Grok request deadline closes slow headers and stalled SSE" {

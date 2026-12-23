@@ -326,13 +326,13 @@ pub fn letGoOnceAwaitedForTest(awaits_seen: u32) bool {
 const held_cap_ms: i64 = 10_000;
 
 /// Test-only: the scans the marker finished.
-pub fn scansDoneForTest() u64 {
+fn scansDoneForTest() u64 {
     if (comptime !builtin.is_test) @compileError("scansDoneForTest is test-only");
     return scans_done.load(.seq_cst);
 }
 
 /// Test-only: the marks the newest finished scan left missing.
-pub fn missingForTest() usize {
+fn missingForTest() usize {
     if (comptime !builtin.is_test) @compileError("missingForTest is test-only");
     return missing.load(.seq_cst);
 }

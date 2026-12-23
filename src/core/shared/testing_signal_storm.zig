@@ -7,7 +7,7 @@ const std = @import("std");
 const io_mod = @import("io.zig");
 
 pub const interval_ms = 50;
-pub const max_signals = 80;
+const max_signals = 80;
 
 pub const Storm = struct {
     old_action: std.posix.Sigaction = undefined,

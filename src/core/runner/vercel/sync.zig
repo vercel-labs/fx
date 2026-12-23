@@ -17,13 +17,13 @@ const Allocator = std.mem.Allocator;
 const flate = std.compress.flate;
 
 /// The most file bytes one push may send (N2).
-pub const max_push_bytes: u64 = 512 * 1024 * 1024;
+const max_push_bytes: u64 = 512 * 1024 * 1024;
 /// The file bytes one tar.gz body holds before the next body begins (V5: one per 32 MiB).
-pub const max_chunk_input_bytes: u64 = 32 * 1024 * 1024;
+const max_chunk_input_bytes: u64 = 32 * 1024 * 1024;
 /// The most entries one `include` walk visits (V5).
-pub const max_include_entries: usize = 10_000;
+const max_include_entries: usize = 10_000;
 /// The time one `include` walk may take, in milliseconds (V5).
-pub const include_budget_ms: i64 = 5_000;
+const include_budget_ms: i64 = 5_000;
 
 const io_buffer_bytes: usize = 64 * 1024;
 pub const lock_name = "lock";
@@ -532,6 +532,7 @@ fn sentNames(alloc: Allocator, candidates: []const Candidate) Allocator.Error![]
 }
 
 fn metadataFor(ctx: *sandbox.Context, run_id: []const u8, deletions: []const []const u8, next: *const sandbox.FileMap, list_changed: bool, generation: ?[]const u8, excludes: ?[]const u8, roots: ?[]const u8) Allocator.Error!Metadata {
+    // check_alloc_literals: `ctx.alloc` is a caller-owned arena (`sandbox.Context.alloc`).
     return .{
         .delete_name = try fmt_rt.allocPrint(ctx.alloc, ".git/fx-delete-{s}", .{run_id}),
         .deletions = if (deletions.len > 0) try nulTerminated(ctx.alloc, deletions) else "",
@@ -968,7 +969,7 @@ fn expectFailed(outcome: sandbox.Outcome(Result)) !sandbox.Failure {
     };
 }
 
-test "FXC-2597: hashFile hashes a repository file at each read chunk edge" {
+test "hashFile hashes a repository file at each read chunk edge" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

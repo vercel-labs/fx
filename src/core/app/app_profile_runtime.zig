@@ -12,13 +12,13 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const types = @import("../shared/types.zig");
 const agents = @import("../agents/agents.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
-const mod_registry = @import("../mods/registry.zig");
+const command_specs = @import("../slash_commands/command_specs.zig");
 const ui_render = @import("../../ui/render.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const row_text = @import("../../ui/footer/row_text.zig");
 
 /// Decides tool membership for `tool_set.narrow` from a profile.
-pub const ProfileTools = struct {
+const ProfileTools = struct {
     profile: *const profiles.Profile,
     role: profiles.Role,
     /// The built-in tools the run offers through toolbox.
@@ -57,7 +57,7 @@ pub fn failureReason(alloc: std.mem.Allocator, name: []const u8) !?[]u8 {
 /// A bounded snapshot of the profiles `/launch` can start. Loaded once on
 /// opening the selector and released when the composer leaves the command.
 pub const LaunchCompletion = struct {
-    entries: []const mod_registry.ArgumentCompletion = &.{},
+    entries: []const command_specs.ArgumentCompletion = &.{},
     arena: ?std.heap.ArenaAllocator = null,
     attempted: bool = false,
 
@@ -115,7 +115,7 @@ pub const LaunchCompletion = struct {
         return true;
     }
 
-    fn build(backing: std.mem.Allocator, arena: std.mem.Allocator, home: ?[]const u8, workspace_root: ?[]const u8, defaults: Defaults) ![]const mod_registry.ArgumentCompletion {
+    fn build(backing: std.mem.Allocator, arena: std.mem.Allocator, home: ?[]const u8, workspace_root: ?[]const u8, defaults: Defaults) ![]const command_specs.ArgumentCompletion {
         const roots = try profiles.Roots.init(arena, home, workspace_root);
         const listing = try profiles.listForCompletion(backing, roots);
         defer listing.deinit(backing);
@@ -133,7 +133,7 @@ pub const LaunchCompletion = struct {
             for (row.*, &widths) |cell, *width| width.* = @max(width.*, text_utils.terminalSafeVisibleWidth(cell));
         }
         const offset: usize = if (has_default) 0 else 1;
-        const out = try arena.alloc(mod_registry.ArgumentCompletion, listed.len + offset);
+        const out = try arena.alloc(command_specs.ArgumentCompletion, listed.len + offset);
         if (!has_default) out[0] = .{
             .full = try arena.print("/launch {s}", .{defaults.profile_name}),
             .description = if (listing.limited)
@@ -178,10 +178,6 @@ pub const LaunchCompletion = struct {
         const effort = try cellText(arena, effort_value.displayLabel(), 16);
         const source_text = switch (entry.source) {
             .project => "project",
-            .mod => if (entry.mod_name) |mod_name| blk: {
-                const raw = try arena.print("mod {s}", .{mod_name});
-                break :blk try cellText(arena, raw, 32);
-            } else "mod",
             .home, .builtin => "",
         };
         return .{
@@ -292,10 +288,6 @@ test "a launch row shows the overrides fx started with, and a profile's control 
     try std.testing.expectEqualStrings("gpt-5.4-mini", overridden[0]);
     try std.testing.expectEqualStrings("low", overridden[1]);
     try std.testing.expectEqualStrings("project", overridden[3]);
-
-    const mod_entry: profiles.Entry = .{ .name = "m", .description = "", .source = .mod, .mod_name = "alpha" };
-    const mod_row = try LaunchCompletion.rowOf(arena, mod_entry, .{ .model = "openai/gpt-5" });
-    try std.testing.expectEqualStrings("mod alpha", mod_row[3]);
 }
 
 test "launch completion lists profiles only while the composer holds /launch" {
@@ -458,11 +450,10 @@ pub fn Runtime(comptime App: type) type {
                     try names.appendSlice(app.alloc, tool.name);
                 }
             } else try names.append(app.alloc, '*');
-            debug_trace.eventf("profile", "profile_resolved", .{}, "agent={s} name={s} source={s} mod={s} prompt={s} tools={s}", .{
+            debug_trace.eventf("profile", "profile_resolved", .{}, "agent={s} name={s} source={s} prompt={s} tools={s}", .{
                 label,
                 held.profile.name,
                 @tagName(held.profile.source),
-                held.profile.mod_name orelse "",
                 if (held.system_prompt == null) "fx" else @tagName(held.profile.prompt_mode),
                 names.items,
             });

@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../config/experiment_build.zig");
 const toolbox = @import("../tooling/toolbox.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const std_builtin = @import("builtin");
@@ -53,7 +54,6 @@ const agent_run_flags = @import("agent_run_flags.zig");
 const flag_placement = @import("flag_placement.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const model_provider = @import("../config/model_provider.zig");
-const configured_provider = @import("../config/configured_provider.zig");
 const token_pass = @import("../gateway/token_pass.zig");
 const token_pass_team = @import("../gateway/token_pass_team.zig");
 const token_pass_check = @import("../gateway/token_pass_check.zig");
@@ -992,6 +992,10 @@ const AskContext = struct {
     response_restart_pending: bool = false,
     raw_trailing_newlines: u8 = 0,
     raw_has_output: bool = false,
+    /// Trailing blank lines buffered after the last emitted `\n` in `.raw`
+    /// mode so normal replies stream line-by-line byte-identically while a
+    /// restart drops excess blank rows before the notice.
+    raw_pending_blank_tail: std.ArrayList(u8) = .empty,
     /// The answer on stdout was written last and did not end its line. A
     /// pipe can merge stdout and stderr, so runtime text on stderr starts a
     /// line of its own then. Atomic: tool progress, command output, and the
@@ -1012,6 +1016,8 @@ const AskContext = struct {
     held_command_output: std.ArrayList(HeldCommandOutput) = .empty,
     assistant_output: std.ArrayList(u8) = .empty,
     final_output: std.ArrayList(u8) = .empty,
+    final_output_raw: std.ArrayList(u8) = .empty,
+    final_output_is_synthetic: bool = false,
     final_source: std.ArrayList(u8) = .empty,
     /// Copies of the notices the run showed, kept only in `--json` mode.
     notice_log: JsonNoticeLog = .{},
@@ -1110,8 +1116,10 @@ const AskContext = struct {
         self.workspace_access.deinit(self.alloc);
         self.worker.deinit(std.heap.c_allocator);
         // The subagents and the worker that could place a command have ended.
-        if (self.sandbox_policy) |loaded| loaded.destroy();
-        self.sandbox_policy = null;
+        if (comptime experiment_build.included) {
+            if (self.sandbox_policy) |loaded| loaded.destroy();
+            self.sandbox_policy = null;
+        }
         self.turn_capture.deinit();
         // `fx ask` is the whole process: retention's maintenance ends here.
         if (comptime turn_capture.supported) turn_capture.finishMaintenance();
@@ -1120,7 +1128,9 @@ const AskContext = struct {
         if (self.refreshed_credential) |*credential| credential.deinit(self.alloc);
         self.capability_resolver.deinit(self.alloc);
         self.lifecycle_runtime.deinit();
-        if (self.user_hooks) |*rt| rt.deinit();
+        if (comptime experiment_build.included) {
+            if (self.user_hooks) |*rt| rt.deinit();
+        }
         self.tool_identities.deinit(self.alloc);
         if (self.v2) |v2| v2.close();
         self.v2 = null;
@@ -1140,7 +1150,9 @@ const AskContext = struct {
             self.alloc.free(path);
         }
         self.assistant_output.deinit(self.alloc);
+        self.raw_pending_blank_tail.deinit(self.alloc);
         self.final_output.deinit(self.alloc);
+        self.final_output_raw.deinit(self.alloc);
         for (self.held_command_output.items) |*held| held.deinit(self.alloc);
         self.held_command_output.deinit(self.alloc);
         self.final_source.deinit(self.alloc);
@@ -1482,7 +1494,7 @@ const AskContext = struct {
             .output_chunk_ctx = @ptrCast(self),
             .on_output_chunk = onCommandOutputChunk,
             .mcp_progress = .{ .context = @ptrCast(self), .show_fn = onMcpProgress },
-            .command_status = .{ .context = @ptrCast(self), .show_fn = onCommandStatus },
+            .command_status = if (comptime experiment_build.included) .{ .context = @ptrCast(self), .show_fn = onCommandStatus } else null,
             .session_child_capability = self.sessionChildCapability(),
             .ephemeral_command_replay = self.managed_executions.replayStore(),
             .terminal_client = &self.terminal_client,
@@ -1852,6 +1864,14 @@ fn writeAskUsage(deps: RunDeps, usage: []const u8) !void {
     try deps.write_stderr(deps.stderr_ctx, "\n");
 }
 
+/// The `error` `fx ask --json` reports for `err`. An outage of the fx login's
+/// account check keeps the code of any temporary credential failure, which
+/// scripts already retry; only its text names the check.
+fn askErrorCode(err: anyerror) []const u8 {
+    if (err == error.FxLoginAccountCheckUnavailable) return @errorName(error.CredentialTemporarilyUnavailable);
+    return @errorName(err);
+}
+
 fn askErrorNotice(err: anyerror) ?[]const u8 {
     if (auth_runtime.preparationFailureNotice(err)) |notice| return notice;
     if (config_runtime.modelNotSelectedMessage(err)) |message| return message;
@@ -2122,7 +2142,7 @@ fn runWithParsedOptions(
             }
         }
         if (options.json_output or options.stream_events) {
-            try writeErrorResultOutput(alloc, deps, options.stream_events, @errorName(err), 1);
+            try writeErrorResultOutput(alloc, deps, options.stream_events, askErrorCode(err), 1);
         }
         return 1;
     };
@@ -2254,26 +2274,39 @@ fn missingCredentialResult(
     options: RunOptions,
     provider: model_provider.ProviderId,
     preferred: ?credentials.Source,
-    definitions: []const configured_provider.Definition,
     /// Why startup could not load the credential, when it knows, such as an
     /// older fx that changed the shared fx login.
     load_failure: ?credentials.LoadFailure,
 ) !PromptRunResult {
+    const failure = if (load_failure) |failed| auth_runtime.classifyCredentialFailure(failed.source, failed.err) else null;
     const status = auth_runtime.StatusSnapshot{
         .required_source = auth_runtime.requestedSource(provider, preferred),
         .google_saved_without_active = auth_runtime.googleSavedWithoutActive(alloc, provider),
-        .failure = if (load_failure) |failure| auth_runtime.classifyCredentialFailure(failure.source, failure.err) else null,
+        .failure = failure,
     };
-    const definition = if (provider == .configured) (configured_provider.Registry{ .definitions = definitions }).get(provider.label()) else null;
-    const message = (try status.missingHelpFor(alloc, .cli, definition)).?;
+    const message = (try status.missingHelpFor(alloc, .cli)).?;
     defer alloc.free(message);
     try options.deps.write_stderr(options.deps.stderr_ctx, "fx ask: ");
     try options.deps.write_stderr(options.deps.stderr_ctx, message);
     try options.deps.write_stderr(options.deps.stderr_ctx, "\n");
+    // A script that reads only `--json` can tell an older fx's change of the
+    // shared login from a missing one, and what to do about it.
+    const notices: []JsonNotice = if (failure != null and failure.?.older_fx_changed_login) blk: {
+        const text = try alloc.dupe(u8, message);
+        errdefer alloc.free(text);
+        const list = try alloc.alloc(JsonNotice, 1);
+        list[0] = .{ .topic = "auth", .tone = "error", .text = text };
+        break :blk list;
+    } else &.{};
+    errdefer {
+        freeJsonNoticeTexts(alloc, notices);
+        if (notices.len > 0) alloc.free(notices);
+    }
     return .{
         .exit_code = 1,
         .assistant_output = try alloc.dupe(u8, ""),
         .error_code = "MissingCredentials",
+        .notices = notices,
     };
 }
 
@@ -2474,7 +2507,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             }
             if (auth_runtime.preparationError(auth_runtime.classifyCredentialFailure(failure.source, failure.err))) |err| return err;
         }
-        return missingCredentialResult(alloc, options, startup.provider, startup.credential_source_preference, startup.configured_providers.definitions, startup.credential_load_failure);
+        return missingCredentialResult(alloc, options, startup.provider, startup.credential_source_preference, startup.credential_load_failure);
     }
 
     // The presenter outlives the context, so the context joins every subagent before the presenter is freed.
@@ -2511,17 +2544,19 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     ctx.mode_id = mode_id;
     ctx.permission_rules = try takeCorePermissionRules(alloc, &startup);
     ctx.context_enabled = startup.context_enabled;
-    ctx.workspace_capture = startup.workspace_capture;
-    ctx.user_hooks = hooks_host.Runtime.init(std.heap.c_allocator, .{
-        .enabled = startup.experimental_hooks,
-        .home = io_mod.homeDir(),
-        .workspace_root = ctx.workspace_root,
-    }) catch |err| blk: {
-        debug_trace.logf("hooks", "could not start hooks: {s}", .{@errorName(err)});
-        break :blk null;
-    };
-    if (comptime !host_target.is_wasm) {
-        if (startup.sandbox_execution) ctx.sandbox_policy = sandbox_policy.loadForProcess(alloc);
+    if (comptime experiment_build.included) {
+        ctx.workspace_capture = startup.workspace_capture;
+        ctx.user_hooks = hooks_host.Runtime.init(std.heap.c_allocator, .{
+            .enabled = startup.experimental_hooks,
+            .home = io_mod.homeDir(),
+            .workspace_root = ctx.workspace_root,
+        }) catch |err| blk: {
+            debug_trace.logf("hooks", "could not start hooks: {s}", .{@errorName(err)});
+            break :blk null;
+        };
+        if (comptime !host_target.is_wasm) {
+            if (startup.sandbox_execution) ctx.sandbox_policy = sandbox_policy.loadForProcess(alloc);
+        }
     }
     ctx.session.setConversationLanguageFromUserMessage(owned_prompt);
     if (options.save_session) {
@@ -2618,7 +2653,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     const run_paste_mode = beginRunPasteMode();
     defer if (run_paste_mode) ask_presentation.endPasteMode();
     // Before the mode goes off: the shell gets no rest of a paste fx read
-    // part of (vercel-labs/fx/188).
+    // part of.
     defer if (run_paste_mode) ask_presentation.settleOpenPasteAtExit();
     if (options.output_mode.isTerminal()) {
         presenter = ask_presentation.Runtime.init(alloc, .{
@@ -2696,7 +2731,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
                 break :prepared try auth_runtime.prepareCredentialRead(alloc, ctx.provider, preferred_source, resolved);
             };
             if (routed_credential == null) {
-                return missingCredentialResult(alloc, options, ctx.provider, preferred_source, startup.configured_providers.definitions, read_failure);
+                return missingCredentialResult(alloc, options, ctx.provider, preferred_source, read_failure);
             }
             break :routed &routed_credential.?;
         };
@@ -3015,6 +3050,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     // shows ends, and the rows the run pushed meanwhile are drawn below it.
     ctx.endMcpCalls();
     if (ctx.presenter) |value| try value.finish();
+    if (ctx.output_mode == .raw) try flushRawBlankTail(&ctx);
     if (ctx.output_mode.streamsEvents() and !ctx.processInterruptRequested()) {
         try flushUnclosedStreamToolEnds(&ctx, .failed, null);
     }
@@ -3087,7 +3123,7 @@ fn runAskTurn(
             if (!options.output_mode.capturesJson() and !ctx.turn_failure_told) return err;
             var failed_result = try takePromptRunResult(ctx, alloc);
             failed_result.exit_code = 1;
-            failed_result.error_code = @errorName(err);
+            failed_result.error_code = askErrorCode(err);
             return failed_result;
         },
     };
@@ -3638,14 +3674,13 @@ fn resolveModelOverride(raw_ctx: ?*anyopaque, alloc: Allocator, raw_model: []con
     return subagent_model_contract.matchCatalogModel(alloc, ids.items, raw_model);
 }
 
-fn finalizeTurn(raw_ctx: *anyopaque, turn_id: u64, outcome: types.TurnPresentationOutcome, disposition: ?types.ProviderCompletionDisposition) !void {
-    std.debug.assert(turn_id != 0);
-    _ = disposition;
+fn finalizeTurn(raw_ctx: *anyopaque, finished: types.TurnFinished) !void {
+    std.debug.assert(finished.turn_id != 0);
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
-    if (outcome == .failed or outcome == .paused) {
+    if (finished.outcome == .failed or finished.outcome == .paused) {
         ctx.failed = true;
     }
-    if (outcome == .completed) discard_restarted_json_preview(ctx);
+    if (finished.outcome == .completed) discard_restarted_json_preview(ctx);
 }
 
 /// Takes the subagent mail that joined the running turn at a model or final
@@ -4718,23 +4753,116 @@ fn pushEvent(raw_ctx: *anyopaque, event: WorkerEvent) !void {
                 };
             }
         },
-        .finish_prompt => |finished| {
-            ctx.final_output.clearRetainingCapacity();
-            ctx.final_source.clearRetainingCapacity();
-            if (finished.terminal_outcome == .completed) switch (finished.turn) {
-                .assistant => |turn| {
-                    const presentation = @import("../agent/runtime/assistant_stream.zig");
-                    const text = finished.presentation_text orelse turn.assistant;
-                    const normalized = try presentation.normalizeAssistantTextForDisplay(ctx.alloc, text);
-                    defer ctx.alloc.free(normalized);
-                    try ctx.final_output.appendSlice(ctx.alloc, presentation.textForCompletedPresentation(text, normalized));
-                    try ctx.final_source.appendSlice(ctx.alloc, turn.assistant);
-                },
-                .compacted_summary, .interrupted => {},
-            };
+        .turn_held_block_update => |held| {
+            if (ctx.presenter) |presenter| {
+                presenter.showHeldBlock(held.progress) catch |err| {
+                    debug_trace.logf("cli_ask", "ask held block activity row update failed err={s}", .{@errorName(err)});
+                };
+            }
         },
+        .finish_prompt => |finished| try updateFinalOutput(ctx, finished),
         else => {},
     }
+}
+
+fn traceFinalOutputUpdate(
+    ctx: *const AskContext,
+    finished: *const types.FinishedPrompt,
+    reason: []const u8,
+    prev_bytes: usize,
+    segment_bytes: usize,
+) void {
+    const outcome_name = if (finished.terminal_outcome) |outcome| @tagName(outcome) else "null";
+    debug_trace.eventf(
+        "cli_ask",
+        "final_output_update",
+        .{ .turn_id = ctx.active_turn_id },
+        "outcome={s} reason={s} prev_bytes={d} segment_bytes={d} next_bytes={d} synthetic={s} source_bytes={d}",
+        .{
+            outcome_name,
+            reason,
+            prev_bytes,
+            segment_bytes,
+            ctx.final_output.items.len,
+            @tagName(finished.synthetic_empty),
+            ctx.final_source.items.len,
+        },
+    );
+}
+
+fn updateFinalOutput(ctx: *AskContext, finished: *const types.FinishedPrompt) !void {
+    const prev_bytes = ctx.final_output.items.len;
+    if (finished.terminal_outcome != .completed) {
+        traceFinalOutputUpdate(ctx, finished, "skipped_non_completed", prev_bytes, 0);
+        return;
+    }
+    const turn = switch (finished.turn) {
+        .assistant => |assistant| assistant,
+        .compacted_summary, .interrupted => {
+            traceFinalOutputUpdate(ctx, finished, "skipped_non_assistant", prev_bytes, 0);
+            return;
+        },
+    };
+
+    const presentation = @import("../agent/runtime/assistant_stream.zig");
+    const text = finished.presentation_text orelse turn.assistant;
+    const normalized = try presentation.normalizeAssistantTextForDisplay(ctx.alloc, text);
+    defer ctx.alloc.free(normalized);
+    const rendered = presentation.textForCompletedPresentation(text, normalized);
+    if (!hasNonWhitespaceByte(rendered)) {
+        traceFinalOutputUpdate(ctx, finished, "skipped_empty", prev_bytes, 0);
+        return;
+    }
+
+    const is_synthetic_all = finished.synthetic_empty == .all;
+    if (is_synthetic_all and prev_bytes > 0) {
+        traceFinalOutputUpdate(ctx, finished, "skipped_synthetic", prev_bytes, rendered.len);
+        return;
+    }
+
+    const wants_source = finished.synthetic_empty == .none or
+        (is_synthetic_all and ctx.final_source.items.len == 0);
+    // When `presentation_text` is null, `turn.assistant` is `text`, already checked above.
+    const next_source: ?[]const u8 = if (wants_source and
+        (finished.presentation_text == null or try presentation.hasVisibleCompletedPresentation(ctx.alloc, turn.assistant)))
+        turn.assistant
+    else
+        null;
+
+    const replacing_synthetic = ctx.final_output_is_synthetic and !is_synthetic_all;
+    const reason: []const u8 = if (replacing_synthetic) "replaced_synthetic" else "appended";
+
+    if (replacing_synthetic or ctx.final_output_raw.items.len == 0) {
+        try ctx.final_output_raw.ensureTotalCapacity(ctx.alloc, text.len);
+        try ctx.final_output.ensureTotalCapacity(ctx.alloc, rendered.len);
+        if (next_source) |src| try ctx.final_source.ensureTotalCapacity(ctx.alloc, src.len);
+        ctx.final_output_raw.clearRetainingCapacity();
+        ctx.final_output_raw.appendSliceAssumeCapacity(text);
+        ctx.final_output.clearRetainingCapacity();
+        ctx.final_output.appendSliceAssumeCapacity(rendered);
+    } else {
+        var next_raw: std.ArrayList(u8) = .empty;
+        errdefer next_raw.deinit(ctx.alloc);
+        try next_raw.appendSlice(ctx.alloc, ctx.final_output_raw.items);
+        try presentation.appendParagraphSegment(ctx.alloc, &next_raw, text);
+        const combined_normalized = try presentation.normalizeAssistantTextForDisplay(ctx.alloc, next_raw.items);
+        defer ctx.alloc.free(combined_normalized);
+        const combined_rendered = presentation.textForCompletedPresentation(next_raw.items, combined_normalized);
+        try ctx.final_output.ensureTotalCapacity(ctx.alloc, combined_rendered.len);
+        if (next_source) |src| try ctx.final_source.ensureTotalCapacity(ctx.alloc, src.len);
+        ctx.final_output.clearRetainingCapacity();
+        ctx.final_output.appendSliceAssumeCapacity(combined_rendered);
+        ctx.final_output_raw.deinit(ctx.alloc);
+        ctx.final_output_raw = next_raw;
+    }
+    ctx.final_output_is_synthetic = is_synthetic_all;
+
+    if (next_source) |src| {
+        ctx.final_source.clearRetainingCapacity();
+        ctx.final_source.appendSliceAssumeCapacity(src);
+    }
+
+    traceFinalOutputUpdate(ctx, finished, reason, prev_bytes, rendered.len);
 }
 
 fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
@@ -4746,13 +4874,17 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
             ctx.response_has_model_output_start = ctx.has_model_output;
         },
         .assistant_restarted => |text| switch (ctx.output_mode) {
-            .raw => try writeRawAssistantBytes(ctx, text),
+            .raw => try writeRawRestartNotice(ctx, text),
             .json, .stream_events => {
                 ctx.response_restart_pending = true;
+                if (ctx.stderr_line_open.load(.acquire)) try ctx.writeStderr("\n");
                 try writeSeparateStderr(ctx, text);
             },
-            .quiet => try writeSeparateStderr(ctx, text),
-            .terminal, .terminal_no_color => try ctx.presenter.?.pushText(text),
+            .quiet => {
+                if (ctx.stderr_line_open.load(.acquire)) try ctx.writeStderr("\n");
+                try writeSeparateStderr(ctx, text);
+            },
+            .terminal, .terminal_no_color => try ctx.presenter.?.pushRestartNotice(text),
         },
         .assistant_source => |text| switch (ctx.output_mode) {
             .raw, .json, .stream_events => try pushRawAssistantText(ctx, text),
@@ -4823,9 +4955,52 @@ fn trailingLineBreaks(text: []const u8) struct { count: u8, only: bool } {
     };
 }
 
+fn flushRawBlankTail(ctx: *AskContext) !void {
+    if (ctx.raw_pending_blank_tail.items.len == 0) return;
+    const pending = try ctx.raw_pending_blank_tail.toOwnedSlice(ctx.alloc);
+    defer ctx.alloc.free(pending);
+    try writeRawAssistantBytes(ctx, pending);
+}
+
+fn writeRawRestartNotice(ctx: *AskContext, text: []const u8) !void {
+    ctx.raw_pending_blank_tail.clearRetainingCapacity();
+    const trimmed = std.mem.trim(u8, text, "\r\n");
+    if (trimmed.len == 0) return;
+    const leading = "\n\n"[@min(2, @as(usize, ctx.raw_trailing_newlines))..];
+    if (leading.len > 0) try writeRawAssistantBytes(ctx, leading);
+    try writeRawAssistantBytes(ctx, trimmed);
+    try writeRawAssistantBytes(ctx, "\n\n");
+}
+
+fn writeRawAssistantTextBuffered(ctx: *AskContext, text: []const u8) !void {
+    const trimmed_end = std.mem.trimEnd(u8, text, " \t\r\n");
+    if (trimmed_end.len == 0) {
+        if (ctx.raw_trailing_newlines > 0) {
+            try ctx.raw_pending_blank_tail.appendSlice(ctx.alloc, text);
+            return;
+        }
+        if (std.mem.findScalar(u8, text, '\n')) |nl| {
+            try writeRawAssistantBytes(ctx, text[0 .. nl + 1]);
+            try ctx.raw_pending_blank_tail.appendSlice(ctx.alloc, text[nl + 1 ..]);
+            return;
+        }
+        return writeRawAssistantBytes(ctx, text);
+    }
+    try flushRawBlankTail(ctx);
+    const tail = text[trimmed_end.len..];
+    if (std.mem.findScalar(u8, tail, '\n')) |nl| {
+        const split = trimmed_end.len + nl + 1;
+        try writeRawAssistantBytes(ctx, text[0..split]);
+        try ctx.raw_pending_blank_tail.appendSlice(ctx.alloc, text[split..]);
+        return;
+    }
+    try writeRawAssistantBytes(ctx, text);
+}
+
 fn pushRawAssistantText(ctx: *AskContext, text: []const u8) !void {
     if (text.len == 0) return;
     if (ctx.raw_boundary_pending and ctx.raw_has_output) {
+        if (ctx.output_mode == .raw) try flushRawBlankTail(ctx);
         // A blank line between the two answers, counting the line breaks the
         // last text ended with and the ones the new text starts with. Line
         // breaks alone go out as they are and count for the text after them.
@@ -4836,6 +5011,7 @@ fn pushRawAssistantText(ctx: *AskContext, text: []const u8) !void {
         try writeRawAssistantBytes(ctx, "\n\n"[breaks..]);
     }
     ctx.raw_boundary_pending = false;
+    if (ctx.output_mode == .raw) return writeRawAssistantTextBuffered(ctx, text);
     try writeRawAssistantBytes(ctx, text);
 }
 
@@ -4895,6 +5071,7 @@ fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void
         // The other modes show a status from `onCommandStatus`.
         .command_status => {},
         .turn_finished => {
+            if (ctx.output_mode == .raw) try flushRawBlankTail(ctx);
             if (ctx.output_mode.streamsEvents() and !ctx.processInterruptRequested()) {
                 try flushUnclosedStreamToolEnds(ctx, .cancelled, null);
             }
@@ -5370,11 +5547,13 @@ fn pushContextNotice(raw_ctx: *anyopaque, text: []const u8) !void {
     if (ctx.presenter) |presenter| {
         const body = try types.renderContextNoticeBody(ctx.alloc, text);
         defer ctx.alloc.free(body);
+        const inline_skill_warning = skill_runtime.isDiagnosticSummary(text) and
+            skill_runtime.hasUnreadableDiagnostic(ctx.loaded_skills.diagnostics);
         return presenter.pushNotice(.{
-            .topic = "context",
+            .topic = if (inline_skill_warning) "skills" else "context",
             .tone = .warning,
             .body = body,
-            .visibility = .full_only,
+            .visibility = if (inline_skill_warning) .compact_and_full else .full_only,
         });
     }
     try pushSystemNotice(raw_ctx, text);
@@ -5451,6 +5630,12 @@ fn pushHttpError(raw_ctx: *anyopaque, status: std.http.Status, detail: []const u
         try gateway_error_format.formatHttpErrorMessage(ctx.alloc, status, detail);
     defer ctx.alloc.free(message);
     var breaks_line = false;
+    if (ctx.output_mode == .raw) {
+        flushRawBlankTail(ctx) catch |err| {
+            debug_trace.logf("cli_ask", "flush raw blank tail before http error failed err={s}", .{@errorName(err)});
+            if (err == error.TerminalHungUp) ctx.output_terminal_hung_up.store(true, .release);
+        };
+    }
     if (ctx.presenter) |presenter| {
         breaks_line = !presenter.finished;
         presenter.finish() catch |err| {
@@ -5732,7 +5917,7 @@ fn askTerminalMcpQuestionAnswers(
     // The person answers one prompt at a time, and stdin has one reader: a
     // command's approval prompt lets the presentation go while it waits, so
     // only this lock keeps a question from reading an answer meant for it,
-    // also with no presentation (vercel-labs/fx#5971 review B2). Taken before
+    // also with no presentation. Taken before
     // the presentation's lock, as the approval prompt takes it, and given
     // back before the answers are freed.
     ctx.cli_prompt_mutex.lockUncancelable(io_mod.getIo());
@@ -6676,7 +6861,7 @@ fn promptRealPermissionApproval(
     if (stop) |ends| if (ends.isSet()) return error.Cancelled;
 
     // Only keys typed after the prompt showed approve: what waits now came
-    // before it (vercel-labs/fx/160).
+    // before it.
     const before = dropWaitingDecisionInput("before the approval prompt");
     try write_stderr(stderr_ctx, "fx wants to run:\n  ");
     try write_stderr(stderr_ctx, label);
@@ -6750,7 +6935,7 @@ fn dropWaitingDecisionInput(reason: []const u8) decision_line.Drop {
 
 /// `dropWaitingDecisionInput` from fx ask's input `fd`.
 /// Whether the drop left a line open goes to `fx_ask_line_open`, so fx ask's
-/// end reads its rest (vercel-labs/fx/228).
+/// end reads its rest.
 pub fn dropWaitingDecisionInputFrom(fd: std.posix.fd_t, reason: []const u8) decision_line.Drop {
     const marks = ask_presentation.paste_marks;
     const drop = decision_line.dropWaiting(fd, &marks.fx_ask_stdin, &marks.fx_ask_read_cut, reason);
@@ -7705,7 +7890,7 @@ test "fx ask deps validate malformed registered calls" {
     defer ctx.deinit();
 
     const deps = agentRuntimeDeps(&ctx);
-    try deps.finalize_turn(deps.ctx, 8, .completed, null);
+    try deps.finalize_turn(deps.ctx, .{ .turn_id = 8, .outcome = .completed, .disposition = null });
     try std.testing.expectEqual(@as(usize, 0), ctx.worker.worker_events.pending().len);
     const validate = deps.validate_tool_call_texts orelse return error.TestExpectedEqual;
     const texts = try validate(deps.ctx, alloc, .{
@@ -7942,6 +8127,7 @@ test "fx ask refuses a refreshed login on another team" {
 }
 
 test "fx ask never hands a safety review a sign-in the reviewer's provider does not take" {
+    const configured_provider = @import("../config/configured_provider.zig");
     const Reviewer = struct {
         var calls: usize = 0;
 
@@ -8067,7 +8253,7 @@ test "fx ask finalization fails every failed turn" {
         defer ctx.deinit();
         const deps = agentRuntimeDeps(&ctx);
 
-        try deps.finalize_turn(deps.ctx, 8, case.outcome, case.disposition);
+        try deps.finalize_turn(deps.ctx, .{ .turn_id = 8, .outcome = case.outcome, .disposition = case.disposition });
 
         try std.testing.expectEqual(case.expected_failed, ctx.failed);
         try std.testing.expectEqual(@as(usize, 0), ctx.worker.worker_events.pending().len);
@@ -8657,7 +8843,7 @@ fn promptFromPipeForTest(alloc: Allocator, bytes: []const u8, resource_byte_limi
     return readPromptFromFile(alloc, read_end, resource_byte_limit);
 }
 
-test "FXC-2444: readPromptFromFile reads a Linux /proc file that reports size 0" {
+test "readPromptFromFile reads a Linux /proc file that reports size 0" {
     if (comptime @import("builtin").target.os.tag != .linux) return error.SkipZigTest;
     var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/proc/self/status", .{});
     defer file.close(io_mod.getIo());
@@ -8666,7 +8852,7 @@ test "FXC-2444: readPromptFromFile reads a Linux /proc file that reports size 0"
     try std.testing.expect(std.mem.startsWith(u8, input, "Name:"));
 }
 
-test "FXC-2444: readPromptFromFile reads a piped prompt and keeps the exact resource limit" {
+test "readPromptFromFile reads a piped prompt and keeps the exact resource limit" {
     const alloc = std.testing.allocator;
     const piped = try promptFromPipeForTest(alloc, "piped prompt\n", 64);
     defer alloc.free(piped);
@@ -13102,11 +13288,14 @@ test "fx ask --json, --quiet and --stream-events start stderr text with no blank
         try deps.push_text(deps.ctx, .{ .saved_reply = "\n\n" });
         try deps.push_text(deps.ctx, .{ .saved_reply = "The reply reached the limit." });
         try deps.push_text(deps.ctx, .{ .saved_reply = "\n" });
-        // A restart after fx's own open line ends that line once.
+        // A restart after fx's own open line ends that line once, whether the
+        // restart payload brings leading line breaks or none.
         try deps.push_text(deps.ctx, .{ .operational = "[notice] Unreadable reply · retrying (try 2)" });
         try deps.push_text(deps.ctx, .{ .assistant_restarted = restarted });
+        try deps.push_text(deps.ctx, .{ .operational = "[notice] Unreadable reply · retrying (try 3)" });
+        try deps.push_text(deps.ctx, .{ .assistant_restarted = "↻ Restarted the answer\n\n" });
         // A restart after an ended line starts with its own text.
-        try deps.push_text(deps.ctx, .{ .operational = "[notice] Unreadable reply · retrying (try 3)\n" });
+        try deps.push_text(deps.ctx, .{ .operational = "[notice] Unreadable reply · retrying (try 4)\n" });
         try deps.push_text(deps.ctx, .{ .assistant_restarted = restarted });
 
         try std.testing.expectEqualStrings(
@@ -13114,6 +13303,8 @@ test "fx ask --json, --quiet and --stream-events start stderr text with no blank
                 "[notice] Unreadable reply · retrying (try 2)\n" ++
                 "↻ Restarted the answer\n" ++
                 "[notice] Unreadable reply · retrying (try 3)\n" ++
+                "↻ Restarted the answer\n" ++
+                "[notice] Unreadable reply · retrying (try 4)\n" ++
                 "↻ Restarted the answer\n",
             stderr_capture.bytes.items,
         );
@@ -13368,7 +13559,7 @@ test "CLI keeps an unreplaced preview on failure and discards it on completion" 
         try deps.push_text(deps.ctx, .{ .assistant_source = "Retained preview." });
         try deps.push_text(deps.ctx, .{ .assistant_restarted = "Restart\n" });
         try deps.push_text(deps.ctx, .{ .assistant_restarted = "Restart\n" });
-        try deps.finalize_turn(deps.ctx, 1, outcome, null);
+        try deps.finalize_turn(deps.ctx, .{ .turn_id = 1, .outcome = outcome, .disposition = null });
         try std.testing.expectEqualStrings(
             if (outcome == .completed) "Completed commentary.\n\n" else "Completed commentary.\n\nRetained preview.",
             ctx.assistant_output.items,
@@ -13439,6 +13630,178 @@ test "CLI final output admits only completed assistant finish prompts" {
     }
 }
 
+test "CLI final output joins completed turns and preserves prior answer on failure" {
+    const Helper = struct {
+        fn pushFinished(runtime_deps: agent_runtime.AgentRuntimeDeps, source: types.FinishedPrompt) !void {
+            const owned = try types.dupeFinishedPrompt(std.heap.c_allocator, source);
+            try runtime_deps.push_event(runtime_deps.ctx, .{ .finish_prompt = try worker_runtime.box(std.heap.c_allocator, owned) });
+        }
+
+        fn failWithoutFinishPrompt(
+            _: *agent_runtime.Agent,
+            runtime_deps: *const agent_runtime.AgentRuntimeDeps,
+            _: ?agent_runtime.SemanticPresentationSink,
+            _: agent_runtime.LifecycleContext,
+            _: agent_runtime.Config,
+            job: worker_runtime.QueuedPrompt,
+        ) anyerror!void {
+            try runtime_deps.finalize_turn(runtime_deps.ctx, .{
+                .turn_id = job.turn_id,
+                .outcome = .failed,
+                .disposition = null,
+            });
+        }
+
+        fn failWithErrorWithoutFinishPrompt(
+            agent: *agent_runtime.Agent,
+            runtime_deps: *const agent_runtime.AgentRuntimeDeps,
+            semantic_presentation: ?agent_runtime.SemanticPresentationSink,
+            lifecycle: agent_runtime.LifecycleContext,
+            config: agent_runtime.Config,
+            job: worker_runtime.QueuedPrompt,
+        ) anyerror!void {
+            try failWithoutFinishPrompt(agent, runtime_deps, semantic_presentation, lifecycle, config, job);
+            return error.ModelError;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(
+        alloc,
+        testConfig(),
+        testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+        "/tmp/workspace",
+    );
+    defer ctx.deinit();
+    ctx.output_mode = .json;
+    const deps = agentRuntimeDeps(&ctx);
+
+    ctx.user_turn_id = 1;
+    ctx.active_turn_id = 1;
+    try Helper.pushFinished(deps, .{
+        .turn = .{ .assistant = .{
+            .user = .{ .text = @constCast("prompt") },
+            .assistant = @constCast("Main **answer**."),
+        } },
+        .terminal_outcome = .completed,
+    });
+    try std.testing.expectEqualStrings("Main answer.", ctx.final_output.items);
+    try std.testing.expectEqualStrings("Main **answer**.", ctx.final_source.items);
+
+    const expected_output = "Main answer.\n\nLate addendum.";
+    const expected_source = "Late addendum.";
+    ctx.active_turn_id = 2;
+    try Helper.pushFinished(deps, .{
+        .turn = .{ .assistant = .{
+            .user = .{ .text = @constCast("report") },
+            .assistant = @constCast("Late addendum."),
+        } },
+        .terminal_outcome = .completed,
+    });
+    try std.testing.expectEqualStrings(expected_output, ctx.final_output.items);
+    try std.testing.expectEqualStrings(expected_source, ctx.final_source.items);
+
+    ctx.active_turn_id = 3;
+    for ([_][]const u8{ "", " \n\t" }) |blank| {
+        try Helper.pushFinished(deps, .{
+            .turn = .{ .assistant = .{
+                .user = .{ .text = @constCast("report") },
+                .assistant = @constCast(blank),
+            } },
+            .terminal_outcome = .completed,
+        });
+        try std.testing.expectEqualStrings(expected_output, ctx.final_output.items);
+        try std.testing.expectEqualStrings(expected_source, ctx.final_source.items);
+    }
+
+    ctx.active_turn_id = 4;
+    const non_completed = [_]types.FinishedPrompt{
+        .{
+            .turn = .{ .assistant = .{
+                .user = .{ .text = @constCast("report") },
+                .assistant = @constCast("failed partial"),
+            } },
+            .terminal_outcome = .failed,
+        },
+        .{
+            .turn = .{ .assistant = .{
+                .user = .{ .text = @constCast("report") },
+                .assistant = @constCast("paused partial"),
+            } },
+            .terminal_outcome = .paused,
+        },
+        .{
+            .turn = .{ .interrupted = .{
+                .user = .{ .text = @constCast("report") },
+                .assistant = @constCast("interrupted partial"),
+            } },
+            .terminal_outcome = .interrupted,
+        },
+        .{
+            .turn = .{ .compacted_summary = .{
+                .summary = @constCast("compacted partial"),
+                .removed_turn_count = 1,
+                .compaction_count = 1,
+            } },
+            .terminal_outcome = .completed,
+        },
+        .{
+            .turn = .{ .assistant = .{
+                .user = .{ .text = @constCast("report") },
+                .assistant = @constCast("unqualified partial"),
+            } },
+        },
+    };
+    for (non_completed) |source| {
+        try Helper.pushFinished(deps, source);
+        try std.testing.expectEqualStrings(expected_output, ctx.final_output.items);
+        try std.testing.expectEqualStrings(expected_source, ctx.final_source.items);
+    }
+
+    ctx.active_turn_id = 5;
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var turn_options: RunOptions = .{
+        .output_mode = .json,
+        .deps = testPromptRunDepsWithProcess(&stdout_capture, &stderr_capture, Helper.failWithoutFinishPrompt),
+    };
+    const turn_config: agent_runtime.Config = .{
+        .system_prompt = "",
+        .gateway_retry_count = 0,
+        .gateway_chat_url = "",
+        .agent_step_limit = 1,
+        .cancel_flag = &cancel_flag,
+    };
+    const follow_job: worker_runtime.QueuedPrompt = .{
+        .turn_id = 5,
+        .author = .child,
+        .prompt = @constCast("report"),
+        .images = &.{},
+        .model = @constCast(ctx.model),
+        .api_key = &.{},
+        .permission_mode = ctx.permission_mode,
+        .history = &.{},
+        .grants = &.{},
+    };
+    const clean_early = try runAskTurn(&ctx, alloc, turn_options, &deps, null, turn_config, follow_job, false);
+    try std.testing.expect(clean_early == null);
+    try std.testing.expect(ctx.failed);
+    try std.testing.expectEqualStrings(expected_output, ctx.final_output.items);
+    try std.testing.expectEqualStrings(expected_source, ctx.final_source.items);
+
+    turn_options.deps.process_queued_prompt = Helper.failWithErrorWithoutFinishPrompt;
+    const failed_result = (try runAskTurn(&ctx, alloc, turn_options, &deps, null, turn_config, follow_job, false)) orelse return error.TestExpectedEqual;
+    defer failed_result.deinit(alloc);
+    try std.testing.expectEqual(@as(u8, 1), failed_result.exit_code);
+    try std.testing.expectEqualStrings(expected_output, failed_result.final_output);
+    try std.testing.expectEqualStrings(expected_source, failed_result.final_source);
+    try std.testing.expectEqualStrings(expected_output, ctx.final_output.items);
+    try std.testing.expectEqualStrings(expected_source, ctx.final_source.items);
+}
+
 test "CLI final source keeps only the completed response with its Markdown" {
     const alloc = std.testing.allocator;
     var stdout_capture: TestCapture = .{};
@@ -13475,6 +13838,15 @@ test "CLI final source keeps only the completed response with its Markdown" {
     try std.testing.expectEqualStrings(draft, result.final_source);
     try std.testing.expectEqualStrings("Add note probe\n\n## Summary\n\n- Uses bold and inline code.", result.final_output);
 
+    var display_ctx = AskContext.init(
+        alloc,
+        testConfig(),
+        testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+        "/tmp/workspace",
+    );
+    defer display_ctx.deinit();
+    display_ctx.output_mode = .json;
+    const display_deps = agentRuntimeDeps(&display_ctx);
     const displayed = try types.dupeFinishedPrompt(std.heap.c_allocator, .{
         .turn = .{ .assistant = .{
             .user = .{ .text = @constCast("prompt") },
@@ -13483,9 +13855,180 @@ test "CLI final source keeps only the completed response with its Markdown" {
         .presentation_text = "Earlier candidate.\n\n" ++ draft,
         .terminal_outcome = .completed,
     });
-    try deps.push_event(deps.ctx, .{ .finish_prompt = try worker_runtime.box(std.heap.c_allocator, displayed) });
-    try std.testing.expectEqualStrings(draft, ctx.final_source.items);
-    try std.testing.expect(std.mem.startsWith(u8, ctx.final_output.items, "Earlier candidate."));
+    try display_deps.push_event(display_deps.ctx, .{ .finish_prompt = try worker_runtime.box(std.heap.c_allocator, displayed) });
+    try std.testing.expectEqualStrings(draft, display_ctx.final_source.items);
+    try std.testing.expect(std.mem.startsWith(u8, display_ctx.final_output.items, "Earlier candidate."));
+}
+
+test "CLI final output handles synthetic empty, backtick whitespace, fenced seams, stop allow, and permission error" {
+    const Helper = struct {
+        fn pushCompleted(
+            ctx: *AskContext,
+            assistant: []const u8,
+            presentation_text: ?[]const u8,
+            synthetic_empty: types.SyntheticEmpty,
+        ) !void {
+            const deps = agentRuntimeDeps(ctx);
+            const owned = try types.dupeFinishedPrompt(std.heap.c_allocator, .{
+                .turn = .{ .assistant = .{
+                    .user = .{ .text = @constCast("prompt") },
+                    .assistant = @constCast(assistant),
+                } },
+                .presentation_text = presentation_text,
+                .terminal_outcome = .completed,
+                .synthetic_empty = synthetic_empty,
+            });
+            try deps.push_event(deps.ctx, .{ .finish_prompt = try worker_runtime.box(std.heap.c_allocator, owned) });
+        }
+
+        fn initCtx(alloc: Allocator, stdout_capture: *TestCapture, stderr_capture: *TestCapture) AskContext {
+            var ctx = AskContext.init(
+                alloc,
+                testConfig(),
+                testPromptRunDeps(stdout_capture, stderr_capture, testPresentKeyStartup),
+                "/tmp/workspace",
+            );
+            ctx.output_mode = .json;
+            return ctx;
+        }
+
+        fn denyPermission(
+            _: *agent_runtime.Agent,
+            _: *const agent_runtime.AgentRuntimeDeps,
+            _: ?agent_runtime.SemanticPresentationSink,
+            _: agent_runtime.LifecycleContext,
+            _: agent_runtime.Config,
+            _: worker_runtime.QueuedPrompt,
+        ) anyerror!void {
+            return error.NonInteractivePermissionRequired;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+
+    // Synthetic .all on empty-only run keeps "Done."; a second synthetic .all is skipped;
+    // a later real reply replaces the placeholder instead of producing "Done.\n\nT2".
+    {
+        var ctx = Helper.initCtx(alloc, &stdout_capture, &stderr_capture);
+        defer ctx.deinit();
+        try Helper.pushCompleted(&ctx, "Done.", null, .all);
+        try std.testing.expectEqualStrings("Done.", ctx.final_output.items);
+        try std.testing.expectEqualStrings("Done.", ctx.final_source.items);
+        try std.testing.expect(ctx.final_output_is_synthetic);
+
+        try Helper.pushCompleted(&ctx, "Done.", null, .all);
+        try std.testing.expectEqualStrings("Done.", ctx.final_output.items);
+        try std.testing.expectEqualStrings("Done.", ctx.final_source.items);
+
+        try Helper.pushCompleted(&ctx, "T2", null, .none);
+        try std.testing.expectEqualStrings("T2", ctx.final_output.items);
+        try std.testing.expectEqualStrings("T2", ctx.final_source.items);
+        try std.testing.expect(!ctx.final_output_is_synthetic);
+    }
+
+    // Real "T1" skips synthetic .all, keeps literal .none "Done.", skips .history_only on final_source,
+    // skips post-normalization empty "` `", and preserves final_source on Stop-hook .allow.
+    {
+        var ctx = Helper.initCtx(alloc, &stdout_capture, &stderr_capture);
+        defer ctx.deinit();
+        try Helper.pushCompleted(&ctx, "T1", null, .none);
+        try Helper.pushCompleted(&ctx, "Done.", null, .all);
+        try std.testing.expectEqualStrings("T1", ctx.final_output.items);
+        try std.testing.expectEqualStrings("T1", ctx.final_source.items);
+
+        try Helper.pushCompleted(&ctx, "Done.", null, .none);
+        try std.testing.expectEqualStrings("T1\n\nDone.", ctx.final_output.items);
+        try std.testing.expectEqualStrings("Done.", ctx.final_source.items);
+
+        try Helper.pushCompleted(&ctx, "Draft v1", null, .none);
+        try Helper.pushCompleted(&ctx, "Done.", "Joined real", .history_only);
+        try std.testing.expectEqualStrings("T1\n\nDone.\n\nDraft v1\n\nJoined real", ctx.final_output.items);
+        try std.testing.expectEqualStrings("Draft v1", ctx.final_source.items);
+
+        try Helper.pushCompleted(&ctx, "` `", null, .none);
+        try std.testing.expectEqualStrings("T1\n\nDone.\n\nDraft v1\n\nJoined real", ctx.final_output.items);
+        try std.testing.expectEqualStrings("Draft v1", ctx.final_source.items);
+
+        try Helper.pushCompleted(&ctx, "", "revised", .none);
+        try std.testing.expectEqualStrings("T1\n\nDone.\n\nDraft v1\n\nJoined real\n\nrevised", ctx.final_output.items);
+        try std.testing.expectEqualStrings("Draft v1", ctx.final_source.items);
+
+        try Helper.pushCompleted(&ctx, "I'm fx\n` `", "KEEP", .none);
+        try std.testing.expectEqualStrings("T1\n\nDone.\n\nDraft v1\n\nJoined real\n\nrevised\n\nKEEP", ctx.final_output.items);
+        try std.testing.expectEqualStrings("Draft v1", ctx.final_source.items);
+    }
+
+    // Fenced-code seams: multi-segment re-normalization preserves raw Markdown once a fence appears,
+    // and trailing/leading blank lines collapse to a single blank line.
+    {
+        var ctx = Helper.initCtx(alloc, &stdout_capture, &stderr_capture);
+        defer ctx.deinit();
+        try Helper.pushCompleted(&ctx, "See **bold**.", null, .none);
+        try std.testing.expectEqualStrings("See bold.", ctx.final_output.items);
+        try Helper.pushCompleted(&ctx, "```\ncode\n```\n\n", null, .none);
+        try std.testing.expectEqualStrings("See **bold**.\n\n```\ncode\n```\n\n", ctx.final_output.items);
+    }
+    {
+        var ctx = Helper.initCtx(alloc, &stdout_capture, &stderr_capture);
+        defer ctx.deinit();
+        try Helper.pushCompleted(&ctx, "```\na\n```\n\n", null, .none);
+        try Helper.pushCompleted(&ctx, "\n\nNext.", null, .none);
+        try std.testing.expectEqualStrings("```\na\n```\n\nNext.", ctx.final_output.items);
+    }
+
+    // runAskTurn error.NonInteractivePermissionRequired keeps prior final_output (partial == false),
+    // while a failed run with only streamed output still reports partial == true.
+    {
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        const turn_options: RunOptions = .{
+            .output_mode = .json,
+            .deps = testPromptRunDepsWithProcess(&stdout_capture, &stderr_capture, Helper.denyPermission),
+        };
+        const turn_config: agent_runtime.Config = .{
+            .system_prompt = "",
+            .gateway_retry_count = 0,
+            .gateway_chat_url = "",
+            .agent_step_limit = 1,
+            .cancel_flag = &cancel_flag,
+        };
+
+        var ctx = Helper.initCtx(alloc, &stdout_capture, &stderr_capture);
+        defer ctx.deinit();
+        const deps = agentRuntimeDeps(&ctx);
+        try deps.push_text(deps.ctx, .{ .assistant_source = "Main answer." });
+        try Helper.pushCompleted(&ctx, "Main answer.", null, .none);
+        const job: worker_runtime.QueuedPrompt = .{
+            .turn_id = 2,
+            .author = .child,
+            .prompt = @constCast("report"),
+            .images = &.{},
+            .model = @constCast(ctx.model),
+            .api_key = &.{},
+            .permission_mode = ctx.permission_mode,
+            .history = &.{},
+            .grants = &.{},
+        };
+        const kept = (try runAskTurn(&ctx, alloc, turn_options, &deps, null, turn_config, job, false)) orelse return error.TestExpectedEqual;
+        defer kept.deinit(alloc);
+        try std.testing.expectEqual(@as(u8, 1), kept.exit_code);
+        try std.testing.expectEqualStrings("Main answer.", kept.final_output);
+        try std.testing.expectEqualStrings("Main answer.", kept.final_source);
+        try std.testing.expect(!kept.isPartial());
+
+        var partial_ctx = Helper.initCtx(alloc, &stdout_capture, &stderr_capture);
+        defer partial_ctx.deinit();
+        const partial_deps = agentRuntimeDeps(&partial_ctx);
+        try partial_deps.push_text(partial_deps.ctx, .{ .assistant_source = "Unfinished" });
+        const partial = (try runAskTurn(&partial_ctx, alloc, turn_options, &partial_deps, null, turn_config, job, false)) orelse return error.TestExpectedEqual;
+        defer partial.deinit(alloc);
+        try std.testing.expectEqual(@as(u8, 1), partial.exit_code);
+        try std.testing.expectEqual(@as(usize, 0), partial.final_output.len);
+        try std.testing.expect(partial.isPartial());
+    }
 }
 
 test "CLI command output completion terminates only an open display line" {
@@ -13836,7 +14379,7 @@ test "an answer write that finds the stdout terminal hung up sets the hang-up fl
     var stdout: TestCapture = .{};
     defer stdout.deinit(std.testing.allocator);
     var ctx: AskContext = undefined;
-    // An MCP question takes the prompt lock (vercel-labs/fx#5971 review B2).
+    // An MCP question takes the prompt lock.
     ctx.cli_prompt_mutex = .init;
     ctx.deps = testPromptRunDeps(&stdout, &stdout, testPresentKeyStartup);
     ctx.deps.write_stdout = HungUpStdout.write;
@@ -14115,7 +14658,7 @@ test "fx ask shows the turn's word for each phase update: Working, Thinking, and
     );
     defer presenter.deinit();
     var ctx: AskContext = undefined;
-    // An MCP question takes the prompt lock (vercel-labs/fx#5971 review B2).
+    // An MCP question takes the prompt lock.
     ctx.cli_prompt_mutex = .init;
     ctx.presenter = &presenter;
     const Expected = @TypeOf(presenter.activity_row);
@@ -14207,10 +14750,9 @@ const ScriptedStdin = struct {
 };
 
 test "an MCP question reads its answers only while it owns the terminal's prompt lock, so an open approval prompt never reads them" {
-    // From #5415's security review: a command's approval prompt lets the
-    // presentation go while it waits, so a question that took only the
-    // presentation could read stdin beside it, and a `y` meant for one could
-    // answer the other.
+    // A command's approval prompt lets the presentation go while it waits,
+    // so a question that took only the presentation could read stdin beside
+    // it, and a `y` meant for one could answer the other.
     const alloc = std.testing.allocator;
     var stdout_capture = TestCapture{};
     defer stdout_capture.deinit(alloc);
@@ -14274,8 +14816,8 @@ test "an MCP question that ends before its last answer returns null and frees th
 }
 
 test "an MCP question writes its text, labels, and descriptions terminal-safe, whatever the server's checks left" {
-    // From #5283's deep review: the prompt wrote them raw, safe only because
-    // the elicitation code cleans each field first.
+    // The prompt never counts on the elicitation code to clean each field
+    // first.
     const alloc = std.testing.allocator;
     var stdout_capture = TestCapture{};
     defer stdout_capture.deinit(alloc);
@@ -14699,7 +15241,7 @@ test "isPartial ignores whitespace-only model text, HTTP errors, and discarded p
             try deps.push_text(deps.ctx, .assistant_started);
             try deps.push_text(deps.ctx, .{ .assistant_source = "OBSOLETE_PREVIEW " });
             try deps.push_text(deps.ctx, .{ .assistant_restarted = "Restart\n" });
-            try deps.finalize_turn(deps.ctx, 1, .failed, null);
+            try deps.finalize_turn(deps.ctx, .{ .turn_id = 1, .outcome = .failed, .disposition = null });
         }
     }.f);
     defer alloc.free(kept_preview_json);
@@ -15551,7 +16093,7 @@ test "a cancel during an ask mid-turn Codex login refresh ends the refresh as a 
         .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) },
     });
     var ctx: AskContext = undefined;
-    // An MCP question takes the prompt lock (vercel-labs/fx#5971 review B2).
+    // An MCP question takes the prompt lock.
     ctx.cli_prompt_mutex = .init;
     ctx.alloc = alloc;
     ctx.cfg = testConfig();
@@ -15697,4 +16239,66 @@ test "fx ask reads the fx login from the store once, and every later read still 
     // The login store's index answers that no login is left, so the read
     // asks the Keychain nothing.
     try std.testing.expectEqual(reads_before_logout_read, keychain.load_calls);
+}
+
+test "restart notice: piped raw stdout collapses 3+ trailing newlines and whitespace lines to one blank row" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct {
+        name: []const u8,
+        chunks: []const []const u8,
+        notice: []const u8,
+    }{
+        .{ .name = "3 trailing newlines", .chunks = &.{"A040 line text\n\n\n"}, .notice = "↻ Restarted the answer\n\n" },
+        .{ .name = "4 trailing newlines", .chunks = &.{"A040 line text\n\n\n\n"}, .notice = "↻ Restarted the answer\n\n" },
+        .{ .name = "split 4 trailing newlines", .chunks = &.{ "A040 line text", "\n", "\n\n", "\n" }, .notice = "↻ Restarted the answer\n\n" },
+        .{ .name = "whitespace line + nl", .chunks = &.{"A040 line text\n   \n"}, .notice = "↻ Restarted the answer\n\n" },
+        .{ .name = "whitespace line no nl", .chunks = &.{"A040 line text\n   "}, .notice = "\n↻ Restarted the answer\n\n" },
+        .{ .name = "0 trailing newlines", .chunks = &.{"A040 line text"}, .notice = "\n\n↻ Restarted the answer\n\n" },
+        .{ .name = "1 trailing newline", .chunks = &.{"A040 line text\n"}, .notice = "\n↻ Restarted the answer\n\n" },
+        .{ .name = "2 trailing newlines", .chunks = &.{"A040 line text\n\n"}, .notice = "↻ Restarted the answer\n\n" },
+    };
+
+    for (cases) |case| {
+        errdefer std.debug.print("failed raw piped N2 case: {s}\n", .{case.name});
+        var stdout_capture = TestCapture{};
+        defer stdout_capture.deinit(alloc);
+        var stderr_capture = TestCapture{};
+        defer stderr_capture.deinit(alloc);
+
+        var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
+        defer ctx.deinit();
+        ctx.output_mode = .raw;
+
+        try pushText(&ctx, .assistant_started);
+        for (case.chunks) |chunk| try pushText(&ctx, .{ .assistant_source = chunk });
+        try pushText(&ctx, .{ .assistant_restarted = case.notice });
+        try pushText(&ctx, .assistant_started);
+        try pushText(&ctx, .{ .assistant_source = "Z001 line text\n" });
+        try pushToolLifecycle(&ctx, .{ .turn_finished = .{ .turn_id = 1, .outcome = .completed } });
+
+        try std.testing.expectEqualStrings(
+            "A040 line text\n\n↻ Restarted the answer\n\nZ001 line text\n",
+            stdout_capture.bytes.items,
+        );
+    }
+
+    // Normal non-restarted reply keeps interior and trailing blank lines byte-identical.
+    {
+        var stdout_capture = TestCapture{};
+        defer stdout_capture.deinit(alloc);
+        var stderr_capture = TestCapture{};
+        defer stderr_capture.deinit(alloc);
+
+        var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
+        defer ctx.deinit();
+        ctx.output_mode = .raw;
+
+        try pushText(&ctx, .assistant_started);
+        try pushText(&ctx, .{ .assistant_source = "A001\n\n\n\n" });
+        try pushText(&ctx, .{ .assistant_source = "   indented\n" });
+        try pushText(&ctx, .{ .assistant_source = "\n\n" });
+        try pushToolLifecycle(&ctx, .{ .turn_finished = .{ .turn_id = 1, .outcome = .completed } });
+
+        try std.testing.expectEqualStrings("A001\n\n\n\n   indented\n\n\n", stdout_capture.bytes.items);
+    }
 }

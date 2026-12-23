@@ -422,12 +422,16 @@ pub const Registry = struct {
         child_id: []const u8,
         active: ActiveWork,
     ) !void {
+        const owned_id = try alloc.dupe(u8, child_id);
+        errdefer alloc.free(owned_id);
+        var cloned_active = try active.clone(alloc);
+        errdefer cloned_active.deinit(alloc);
         try self.appendChild(alloc, .{
-            .id = try alloc.dupe(u8, child_id),
+            .id = owned_id,
             .kind = .one_off,
             .phase = .running,
             .work_generation = 1,
-            .active = try active.clone(alloc),
+            .active = cloned_active,
         });
     }
 
@@ -449,17 +453,20 @@ pub const Registry = struct {
         else
             try alloc.dupe(u8, instructions);
         errdefer if (owned_instructions.len > 0) alloc.free(owned_instructions);
-        var persistent = PersistentIdentity{
+        const persistent = PersistentIdentity{
             .agent = owned_agent,
             .instructions = owned_instructions,
         };
-        errdefer persistent.deinit(alloc);
+        const owned_id = try alloc.dupe(u8, child_id);
+        errdefer alloc.free(owned_id);
+        var cloned_active = try active.clone(alloc);
+        errdefer cloned_active.deinit(alloc);
         try self.appendChild(alloc, .{
-            .id = try alloc.dupe(u8, child_id),
+            .id = owned_id,
             .kind = .{ .persistent = persistent },
             .phase = .running,
             .work_generation = 1,
-            .active = try active.clone(alloc),
+            .active = cloned_active,
         });
     }
 
@@ -1070,7 +1077,7 @@ fn stringifyOmittingNulls(arena: Allocator, value: anytype) Allocator.Error![]co
 }
 
 /// The longest purpose a child keeps, its ellipsis included.
-pub const purpose_max_bytes: usize = 100;
+const purpose_max_bytes: usize = 100;
 const purpose_ellipsis = "…";
 
 const PurposeCut = struct {
@@ -1290,7 +1297,7 @@ pub fn finishOwesFlag(data: ?[]const u8) ?bool {
 /// a v1 session (`v1ImportLines`), which writes data only for a failure,
 /// leave it out there; the import's spawns name no report rule, so its
 /// finishes owe nothing.
-pub const FinishOwed = struct {
+const FinishOwed = struct {
     owed: bool,
     end: EndFacts,
 };
@@ -1378,7 +1385,7 @@ test "a folded child's name is its spawn's agent, when it is an agent name" {
     }
 }
 
-test "FXC-2206: foldedName returns OutOfMemory when its copy of the name runs out, and null on malformed JSON" {
+test "foldedName returns OutOfMemory when its copy of the name runs out, and null on malformed JSON" {
     const alloc = testing_allocator.no_resize;
     const entry: session_adapter.Child = .{
         .id = @constCast("c"),
@@ -1449,7 +1456,7 @@ fn endFactsOf(by: ?[]const u8, cause: ?[]const u8) EndFacts {
 
 /// Pure: who started the work a `child_finished` line's `data` ends, and
 /// why it was cancelled, or that the user closed a completed work.
-pub fn finishEndFacts(data: ?[]const u8) EndFacts {
+fn finishEndFacts(data: ?[]const u8) EndFacts {
     const bytes = data orelse return .{};
     var buf: ChildDataBuffer = undefined;
     const Wire = struct { by: ?[]const u8 = null, cause: ?[]const u8 = null, unrun: ?usize = null };
@@ -2474,7 +2481,10 @@ test "a work without the admission fields writes its spawn line as before" {
 
 /// What the profile of folded child `entry` set when it started, from its
 /// newest spawn line, in `alloc`. Null when the line has none, which is a
-/// child from before it was saved or one whose profile did not fit. A block fx
+/// child from before it was saved or one whose profile did not fit. A block
+/// from the retired `mod` source returns `error.InvalidState` so the child is
+/// left out instead of dropping its saved restrictions and reloading a
+/// same-named profile from another source (R4.2, R4.3). Any other block fx
 /// would not have written, or one with no profile named beside it, is not
 /// believed: the child has none, reads its profile by name again, and a trace
 /// line says so. `scratch` holds only the parse.
@@ -2482,6 +2492,10 @@ fn savedStartedWith(alloc: Allocator, scratch: Allocator, entry: session_adapter
     const spawn = entry.spawn_data orelse return null;
     switch (try started_with_mod.read(scratch, spawn)) {
         .none => return null,
+        .retired => {
+            debug_trace.logf("subagent", "saved profile retired child={s} profile={s} reason=retired_source", .{ entry.id, profile orelse "" });
+            return error.InvalidState;
+        },
         .invalid => {
             debug_trace.logf("subagent", "saved profile ignored child={s} profile={s} reason=unreadable", .{ entry.id, profile orelse "" });
             return null;
@@ -2511,7 +2525,7 @@ pub const Unread = struct {
     }
 };
 
-pub fn freeUnread(alloc: Allocator, unread: []const Unread) void {
+fn freeUnread(alloc: Allocator, unread: []const Unread) void {
     for (unread) |child| child.deinit(alloc);
     alloc.free(unread);
 }
@@ -2845,6 +2859,32 @@ pub fn isDiscoveredManagedChildSession(
     };
 }
 
+/// `isDiscoveredManagedChildSession` reusing an already-opened session dir.
+/// When `check_subagent_dir` is false, the caller already observed `subagent`
+/// is absent in this directory snapshot.
+pub fn isDiscoveredManagedChildSessionInDir(
+    sessions: session_store.Store,
+    alloc: Allocator,
+    session_dir: *io_mod.VerifiedDir,
+    session_id: []const u8,
+    subagent_child: ?bool,
+    check_subagent_dir: bool,
+) !bool {
+    if (subagent_child == true) return true;
+    if (check_subagent_dir) {
+        var capability = try sessions.openListedSubagentControlReadOnlyInDir(alloc, session_dir, session_id);
+        defer if (capability) |*value| value.deinit();
+        if (capability) |*value| {
+            if (try capabilityHasManagedChildMarker(alloc, value)) return true;
+        }
+    }
+    if (subagent_child) |identity| return identity;
+    return session_store.Store.loadListedLegacyChildIdentityInDir(session_dir, alloc) catch |err| switch (err) {
+        error.FileNotFound => false,
+        else => return err,
+    };
+}
+
 pub fn capabilityHasManagedChildMarker(
     alloc: Allocator,
     capability: *session_child_store.SessionChildCapability,
@@ -2948,21 +2988,28 @@ fn parseChild(alloc: Allocator, value: std.json.Value, version: u64) !Child {
     else
         return error.InvalidState;
     errdefer if (active) |*item| item.deinit(alloc);
+    const owned_id = try alloc.dupe(u8, id_value);
+    errdefer alloc.free(owned_id);
+    const work_generation = try unsigned(source, "work_generation");
+    const last_work_id = try optionalStringAlloc(alloc, source, "last_work_id");
+    errdefer if (last_work_id) |id| alloc.free(id);
+    const last_request_fingerprint = if (try optionalString(source, "last_request_fingerprint")) |raw|
+        try parseFingerprint(raw)
+    else
+        null;
+    const last_outcome = if (try optionalString(source, "last_outcome")) |raw|
+        std.meta.stringToEnum(Outcome, raw) orelse return error.InvalidState
+    else
+        null;
     return .{
-        .id = try alloc.dupe(u8, id_value),
+        .id = owned_id,
         .kind = kind,
         .phase = phase,
-        .work_generation = try unsigned(source, "work_generation"),
+        .work_generation = work_generation,
         .active = active,
-        .last_work_id = try optionalStringAlloc(alloc, source, "last_work_id"),
-        .last_request_fingerprint = if (try optionalString(source, "last_request_fingerprint")) |raw|
-            try parseFingerprint(raw)
-        else
-            null,
-        .last_outcome = if (try optionalString(source, "last_outcome")) |raw|
-            std.meta.stringToEnum(Outcome, raw) orelse return error.InvalidState
-        else
-            null,
+        .last_work_id = last_work_id,
+        .last_request_fingerprint = last_request_fingerprint,
+        .last_outcome = last_outcome,
         .last_failure = failure,
     };
 }
@@ -3006,17 +3053,25 @@ fn parseActive(alloc: Allocator, value: std.json.Value) !ActiveWork {
     if (evidence != .bool) return error.InvalidState;
     const created = source.get("created_at_ms") orelse return error.InvalidState;
     if (created != .integer) return error.InvalidState;
+    const id = try alloc.dupe(u8, try string(source, "id"));
+    errdefer alloc.free(id);
+    const request_fingerprint = try parseFingerprint(try string(source, "request_fingerprint"));
+    const message = try alloc.dupe(u8, try string(source, "message"));
+    errdefer alloc.free(message);
+    const root_user_intent_context = try alloc.dupe(u8, try string(source, "root_user_intent_context"));
+    errdefer alloc.free(root_user_intent_context);
+    const permission_mode = std.meta.stringToEnum(
+        types.PermissionMode,
+        try string(source, "permission_mode"),
+    ) orelse return error.InvalidState;
     return .{
-        .id = try alloc.dupe(u8, try string(source, "id")),
-        .request_fingerprint = try parseFingerprint(try string(source, "request_fingerprint")),
-        .message = try alloc.dupe(u8, try string(source, "message")),
-        .root_user_intent_context = try alloc.dupe(u8, try string(source, "root_user_intent_context")),
+        .id = id,
+        .request_fingerprint = request_fingerprint,
+        .message = message,
+        .root_user_intent_context = root_user_intent_context,
         .root_user_messages = messages,
         .root_user_evidence_complete = evidence.bool,
-        .permission_mode = std.meta.stringToEnum(
-            types.PermissionMode,
-            try string(source, "permission_mode"),
-        ) orelse return error.InvalidState,
+        .permission_mode = permission_mode,
         .created_at_ms = created.integer,
     };
 }
@@ -4025,7 +4080,7 @@ test "a closed v2 child is gone for good, and an older fx still reads its log" {
     try std.testing.expect(!older.last_report_owed);
 }
 
-test "FXC-4564: a work's finish names the report rule a message changed while it ran, and a reopen and a fork read it" {
+test "a work's finish names the report rule a message changed while it ran, and a reopen and a fork read it" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4109,7 +4164,7 @@ test "FXC-4564: a work's finish names the report rule a message changed while it
     }
 }
 
-test "FXC-4961: a fork's copy of open work keeps the rule its spawn names, not the rule the work before it ended under" {
+test "a fork's copy of open work keeps the rule its spawn names, not the rule the work before it ended under" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4496,6 +4551,40 @@ test "a spawn line saves what the profile set only when there is something to sa
     };
     try std.testing.expectError(error.InvalidState, childFromFolded(alloc, repeated));
 
+    // A block from the retired `mod` source fails closed so a resumed child
+    // never drops its saved restrictions and reloads a same-named workspace
+    // profile; sibling children stay in the registry and it goes to `unread`.
+    const retired_mod: session_adapter.Child = .{
+        .id = try arena.dupe(u8, "1786460757753-0003"),
+        .work_id = try arena.dupe(u8, "work"),
+        .open = false,
+        .outcome = .ok,
+        .spawn_data = try arena.dupe(u8, "{\"agent\":\"r\",\"fingerprint\":\"" ++ fingerprint ++ "\",\"profile\":\"r\",\"started_with\":{\"v\":1,\"from\":\"mod\",\"mod\":\"alpha\",\"tools\":[\"read_file\"]}}"),
+        .finish_data = null,
+        .seq = 1,
+    };
+    const sibling: session_adapter.Child = .{
+        .id = try arena.dupe(u8, "1786460757753-0004"),
+        .work_id = try arena.dupe(u8, "work"),
+        .open = false,
+        .outcome = .ok,
+        .spawn_data = try arena.dupe(u8, saved),
+        .finish_data = null,
+        .seq = 2,
+    };
+    try std.testing.expectError(error.InvalidState, childFromFolded(alloc, retired_mod));
+    var unread: std.ArrayList(Unread) = .empty;
+    defer {
+        for (unread.items) |child| child.deinit(alloc);
+        unread.deinit(alloc);
+    }
+    var reg = try registryFromChildren(alloc, "parent", &.{ retired_mod, sibling }, &unread);
+    defer reg.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), reg.children.len);
+    try std.testing.expectEqualStrings(sibling.id, reg.children[0].id);
+    try std.testing.expectEqual(@as(usize, 1), unread.items.len);
+    try std.testing.expectEqualStrings(retired_mod.id, unread.items[0].id);
+
     // A block over its budget is left out of the line, not cut.
     var long: [40][]const u8 = undefined;
     for (&long, 0..) |*slot, index| slot.* = try arena.print("{s}{d}", .{ text_utils.repeat("t", 90), index });
@@ -4670,7 +4759,7 @@ test "a v2 child keeps the profile it started in after a reopen" {
     try std.testing.expectEqualStrings("reviewer", registry.children[0].profile.?);
 }
 
-test "FXC-1882: child_state JSON writers return OutOfMemory instead of WriteFailed on writer OOM" {
+test "child_state JSON writers return OutOfMemory instead of WriteFailed on writer OOM" {
     const alloc = testing_allocator.no_resize;
     const folded: session_adapter.Child = .{
         .id = @constCast("01J00000000000000000000001"),
@@ -4708,7 +4797,7 @@ test "FXC-1882: child_state JSON writers return OutOfMemory instead of WriteFail
     }
 }
 
-test "FXC-2112: V2Children.closedName returns OutOfMemory on parse OOM and null on invalid spawn data" {
+test "V2Children.closedName returns OutOfMemory on parse OOM and null on invalid spawn data" {
     var tp: TestParent = undefined;
     try tp.init(std.testing.allocator);
     defer tp.deinit();
@@ -4762,7 +4851,7 @@ test "a closed child's name reads as the name it goes by, beside a field this fx
     }
 }
 
-test "FXC-2112: childFromFolded returns OutOfMemory on parse OOM and InvalidState on malformed JSON" {
+test "childFromFolded returns OutOfMemory on parse OOM and InvalidState on malformed JSON" {
     const alloc = testing_allocator.no_resize;
     const valid_spawn =
         "{\"agent\":\"reviewer\",\"fingerprint\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"purpose\":\"a\\nb\"}";

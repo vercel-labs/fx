@@ -16,7 +16,7 @@
 \* filter is typed, only Up or Down puts the selection on a choice: typing,
 \* tools that load late, a reload that changes the tools, and a login or an
 \* approval that changes the choices never do, so Enter never opens a removal
-\* question that only the search led to (FXC-4452).
+\* question that only the search led to.
 \*
 \* Design picks the rule the model follows:
 \*   "current"  fx before the fix: one index over the choices, then the

@@ -5,10 +5,9 @@
 // `fx replay`, and the highlight from the bytes fx wrote for it, so these
 // tests check what the terminal showed, not the live pane alone.
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { FX_BIN } from "../evals/eval-helpers";
+import { FX_BIN, makeSkillFixtureRoot } from "../evals/eval-helpers";
 import { keystrokeFrames, lastTranscriptRow, replayGrids } from "./info-panel";
 import { readTapeFrames } from "./render-lab/tape";
 import { createConfiguredProviderFixture as configuredProvider } from "./fixtures/chat-completions";
@@ -16,6 +15,7 @@ import { onlySessionId } from "./saved-sessions";
 import {
   composerContains,
   fakeGatewayFinalText,
+  fakeGatewayToolCall,
   heldFakeGatewayFinalText,
   isComposerLine,
   isEmptyComposerLine,
@@ -95,7 +95,7 @@ async function launch(options: {
   /// Changes to fx's environment, such as `FX_MODEL: undefined`.
   env?: Record<string, string | undefined>;
 } = {}): Promise<Shell> {
-  const root = options.reuse?.root ?? mkdtempSync(join(tmpdir(), "fx-effort-menu-"));
+  const root = options.reuse?.root ?? makeSkillFixtureRoot();
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   if (!options.reuse) {
@@ -778,7 +778,7 @@ test.skipIf(!tmuxAvailable())("a /model choice wins over the launch's --model an
   await current.session.waitForPane((pane) => pane.includes("· plain"), 10_000);
   // This launch saved no turn yet, so the picker lists the first session only.
   await current.session.sendText("/resume");
-  await current.session.waitForPane((pane) => pane.includes("enter resume"), 15_000);
+  await current.session.waitForPane((pane) => pane.includes("Sessions 1") && pane.includes("enter resume"), 15_000);
   await current.session.sendKeys("Enter");
   await current.session.waitForText("session resumed", 15_000);
   await current.session.waitForComposer(10_000);
@@ -884,7 +884,7 @@ test.skipIf(!tmuxAvailable())("a /fast off choice wins over the launch's --fast 
   await current.session.sendText("/fast off");
   await current.session.waitForText("fast: off", 10_000);
   await current.session.sendText("/resume");
-  await current.session.waitForPane((pane) => pane.includes("enter resume"), 15_000);
+  await current.session.waitForPane((pane) => pane.includes("Sessions 1") && pane.includes("enter resume"), 15_000);
   await current.session.sendKeys("Enter");
   await current.session.waitForText("session resumed", 15_000);
   await current.session.waitForComposer(10_000);
@@ -923,7 +923,7 @@ async function resumedSpeedAfter(saveArgs: string, args: string, command: string
   await current.session.waitForText(notice, 10_000);
   // This launch saved no turn yet, so the picker lists the first session only.
   await current.session.sendText("/resume");
-  await current.session.waitForPane((pane) => pane.includes("enter resume"), 15_000);
+  await current.session.waitForPane((pane) => pane.includes("Sessions 1") && pane.includes("enter resume"), 15_000);
   await current.session.sendKeys("Enter");
   await current.session.waitForText("session resumed", 15_000);
   await current.session.waitForComposer(10_000);
@@ -1140,7 +1140,7 @@ test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the ope
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
   await session.sendKeys("C-u");
   await quit(current);
-  expect(readFileSync(current.trace, "utf8")).toContain("effort menu closed and its query cleared reason=failed_prompt_restored query_bytes=1");
+  expect(readFileSync(current.trace, "utf8")).toContain("effort menu closed and its query cleared reason=prompt_given_back query_bytes=1");
 }, TIMEOUT);
 
 test.skipIf(!tmuxAvailable())("switching models from the out-of-credits card closes the open /effort menu, and the prompt, not its query, comes back as the draft", async () => {
@@ -1175,7 +1175,7 @@ test.skipIf(!tmuxAvailable())("switching models from the out-of-credits card clo
   await quit(current);
   // The card gives the prompt back before it opens the picker, and that
   // closes the menu first.
-  expect(readFileSync(current.trace, "utf8")).toContain("effort menu closed and its query cleared reason=failed_prompt_restored query_bytes=1");
+  expect(readFileSync(current.trace, "utf8")).toContain("effort menu closed and its query cleared reason=prompt_given_back query_bytes=1");
 }, TIMEOUT);
 
 const ONE_PIXEL_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
@@ -2007,7 +2007,7 @@ test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the ope
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
   await session.sendKeys("C-u");
   await quit(current);
-  expect(readFileSync(current.trace, "utf8")).toContain("menu closed and its query cleared reason=failed_prompt_restored menu=help query_bytes=0");
+  expect(readFileSync(current.trace, "utf8")).toContain("menu closed and its query cleared reason=prompt_given_back menu=help query_bytes=0");
 }, TIMEOUT);
 
 test.skipIf(!tmuxAvailable())("in the agent list, Space after a model name switches no model", async () => {
@@ -2163,14 +2163,22 @@ function showsDollarList(pane: string): boolean {
 test.skipIf(!tmuxAvailable())("a card's model picker closed over a $ draft gives the draft back with its $ list, unless Esc hid the list first", async () => {
   let gate = Promise.resolve();
   let asked = 0;
+  let reads = 0;
   const current = await launch({
     prepare: (workspace) => {
       const dir = join(workspace, ".agents", "skills", DOLLAR_SKILL);
       mkdirSync(dir, { recursive: true });
       writeFileSync(join(dir, "SKILL.md"), `---\nname: ${DOLLAR_SKILL}\ndescription: A skill for the menu test\n---\n\nbody\n`);
+      writeFileSync(join(workspace, "notes.txt"), "notes\n");
     },
     respond: (body) => {
       if (!body.includes("quota question")) return fakeGatewayFinalText("ANSWER");
+      // Each turn reads a file first, so it did work and keeps its prompt:
+      // only the person's draft comes back from the picker.
+      if (reads === asked) {
+        reads += 1;
+        return fakeGatewayToolCall(`quota_read_${reads}`, "read_file", { path: "notes.txt" });
+      }
       asked += 1;
       return gate.then(outOfCredits);
     },

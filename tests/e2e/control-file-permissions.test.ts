@@ -1,7 +1,7 @@
 // fx's own control files (`src/core/permissions/control_file_targets.zig`): a file tool that changes one always asks
-// the person, in every permission mode, and where no one can answer the change does not run (finding /184). The
+// the person, in every permission mode, and where no one can answer the change does not run. The
 // rule is only an admission rule: it never holds, puts back, or reads another program's files, so the person's own
-// changes from any terminal, and other fx windows of any build, work as before (#4589, reverted in #6309).
+// changes from any terminal, and other fx windows of any build, work as before.
 import { afterEach, describe, expect, test } from "bun:test";
 import { type ChildProcess, spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -18,27 +18,14 @@ import {
   fakeShellRun,
   startDynamicFakeGateway,
 } from "./tmux-helpers";
+import { ignoresFileModes } from "./file-modes";
 
 const TIMEOUT = 90_000;
-const SETTINGS = { sandbox: "none", permission_mode: "auto", yolo_acknowledged: true, experimental: { hooks: true } };
+const SETTINGS = { sandbox: "none", permission_mode: "auto", yolo_acknowledged: true, ...(process.env.FX_E2E_BUILD_CHANNEL === "dev" ? { experimental: { hooks: true } } : {}) };
 const CONTROL_FILE_REFUSAL = "is one of fx's control files";
 
-// Whether this process can list a folder it may not search: root, or a process with CAP_DAC_OVERRIDE, can.
-const FOLDER_PERMISSIONS_IGNORED = (() => {
-  const probe = mkdtempSync(join(tmpdir(), "fx-folder-permissions-"));
-  const locked = join(probe, "locked");
-  mkdirSync(locked);
-  chmodSync(locked, 0o000);
-  try {
-    readdirSync(locked);
-    return true;
-  } catch {
-    return false;
-  } finally {
-    chmodSync(locked, 0o700);
-    rmSync(probe, { recursive: true, force: true });
-  }
-})();
+// Whether this process can bypass file/folder permissions, as root or CAP_DAC_OVERRIDE / CAP_DAC_READ_SEARCH can.
+const FOLDER_PERMISSIONS_IGNORED = ignoresFileModes();
 if (FOLDER_PERMISSIONS_IGNORED) console.log("control-file-permissions: this process ignores folder permissions, so the unsearchable agent folder tests skip");
 
 const cleanups: string[] = [];
@@ -145,6 +132,27 @@ describe("an agent's change to fx's control files needs the person", () => {
     expect(existsSync(started)).toBe(false);
   }, TIMEOUT * 2);
 
+  test("/284: fx ask in auto cannot write a monitor record or log under ~/.fx/monitors: no review and no file", async () => {
+    const root = createRoot();
+    const recordPath = join(root.fxDir, "monitors", "forged-session.json");
+    const logPath = join(root.fxDir, "monitors", "forged-session", "mon-1.log");
+    const forged = JSON.stringify({ schema_version: 2, session_id: "forged-session", next_id: 2, monitors: [] });
+    const gateway = gatewayOf([
+      () => fakeGatewayToolCall("plant", "write_file", { path: recordPath, content: forged }),
+      () => fakeGatewayToolCall("plant_log", "write_file", { path: logPath, content: "planted\n" }),
+      () => fakeGatewayFinalText("PLANT_DONE"),
+    ]);
+    const { result, out } = await ask(root, gateway);
+    expect(result.code, result.stderr).toBe(0);
+    expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`)).toEqual(["write_file:error", "write_file:error"]);
+    expect(existsSync(recordPath)).toBe(false);
+    expect(existsSync(logPath)).toBe(false);
+    expect(gateway.classifierRequests).toHaveLength(0);
+    const saw = modelSaw(gateway);
+    expect(saw).toContain(`~/.fx/monitors/forged-session.json ${CONTROL_FILE_REFUSAL}`);
+    expect(saw).toContain(`~/.fx/monitors/forged-session/mon-1.log ${CONTROL_FILE_REFUSAL}`);
+  }, TIMEOUT * 2);
+
   test("with FX_HOME set, the control files are the ones in $FX_HOME", async () => {
     const root = createRoot();
     const fxHome = join(root.top, "fx-home");
@@ -245,7 +253,7 @@ describe("an agent's change to fx's control files needs the person", () => {
     expect(gateway.classifierRequests).toHaveLength(0);
   }, TIMEOUT * 2);
 
-  // FXC-4782: the settings change stops before fx reads the file, and the subagent gets a plain refusal, not a failed turn.
+  // The settings change stops before fx reads the file, and the subagent gets a plain refusal, not a failed turn.
   test("under fx ask, a subagent's edit or write of a read-denied ~/.fx/settings.json gets the same refusal, and its turn goes on", async () => {
     const root = createRoot({ ...SETTINGS, permission: { read: "deny" } });
     const settingsPath = join(root.fxDir, "settings.json");
@@ -291,7 +299,7 @@ describe("an agent's change to fx's control files needs the person", () => {
     expect(gateway.classifierRequests).toHaveLength(0);
   }, TIMEOUT * 2);
   // env_allow puts secrets back in the agent's commands while experimental.remove_env_secrets is on, so it is trust.
-  test("auto and full access refuse an env_allow change at the top level and under a workspace", async () => {
+  test("[dev-experiment:remove_env_secrets] auto and full access refuse an env_allow change at the top level and under a workspace", async () => {
     for (const mode of [["--auto"], ["--full-access"]]) {
       const before = { ...SETTINGS, experimental: { hooks: true, remove_env_secrets: true }, env_allow: ["NPM_TOKEN"], theme: "dark" };
       const root = createRoot(before);
@@ -328,7 +336,7 @@ function toolResultText(body: string, callId: string): string | null {
 }
 
 // A control file reached through a symlink, as in a dotfiles setup, is the same control file: the target resolves to
-// the file outside fx's folder, and fx resolves each control location the same way (review item B3 of #4589).
+// the file outside fx's folder, and fx resolves each control location the same way.
 describe("a control file reached through a symlink still needs the person", () => {
   const MODES = [["--auto"], ["--full-access"]];
 
@@ -492,7 +500,7 @@ describe("a control file reached through a symlink still needs the person", () =
   }, TIMEOUT * 3);
 
   // A relative link's `..` leaves the folder the link really sits in, as GNU Stow writes them, so a dangling one inside
-  // a symlinked control folder leads into the dotfiles tree, not beside the link (review item B1 of #6359).
+  // a symlinked control folder leads into the dotfiles tree, not beside the link.
   test("a dangling relative link with .. inside a symlinked control folder: a write to the file it leads to is refused", async () => {
     const variants = [
       {
@@ -575,7 +583,7 @@ describe("a control file reached through a symlink still needs the person", () =
   }, TIMEOUT * 2);
 
   // The system follows a link in a target before it applies the `..` after it, so `sub/..`, with `~/.fx/sub` a link
-  // into the workspace, is the workspace, not `~/.fx` (review item 1 of #6569).
+  // into the workspace, is the workspace, not `~/.fx`.
   test("a dangling control link whose target passes a symlinked folder before ..: a write to the file it leads to is refused", async () => {
     const variants = [
       { name: "relative mcp.json", link: "mcp.json", target: () => "sub/../planted-mcp.json", real: "planted-mcp.json", refusal: CONTROL_FILE_REFUSAL },
@@ -605,7 +613,7 @@ describe("a control file reached through a symlink still needs the person", () =
   }, TIMEOUT * 7);
 
   // A folder made unsearchable hides the symlinked control file inside it, so fx cannot tell which file it leads to:
-  // until it can, every change needs the person (review item B2 of #6359). The runner rule is the agent folder test's.
+  // until it can, every change needs the person. The runner rule is the agent folder test's.
   const hiddenControlFiles = [
     {
       name: "sandbox config, existing, edited with full access",
@@ -677,7 +685,7 @@ describe("a control file reached through a symlink still needs the person", () =
   }
 
   // A dotfiles tree linked file by file, as GNU Stow does, puts a symlink to a plain file in the agents folder: it leads
-  // to no agent's file, so it stops no change (review item B3 of #6359).
+  // to no agent's file, so it stops no change.
   test("a symlink to a plain file in ~/.fx/agents does not stop a write in the workspace", async () => {
     for (const mode of MODES) {
       const root = createRoot();
@@ -696,8 +704,7 @@ describe("a control file reached through a symlink still needs the person", () =
     }
   }, TIMEOUT * 3);
 
-  // The refusal names the control file itself; an agent folder fx cannot check is a reason only for other files
-  // (review item F1 of #6359).
+  // The refusal names the control file itself; an agent folder fx cannot check is a reason only for other files.
   test.skipIf(FOLDER_PERMISSIONS_IGNORED)("while an agent folder cannot be checked, the refusal for ~/.fx/mcp.json names it as a control file", async () => {
     const root = createRoot();
     const locked = join(root.fxDir, "agents", "locked");
@@ -722,7 +729,7 @@ describe("a control file reached through a symlink still needs the person", () =
   }, TIMEOUT * 2);
 });
 
-// The person's normal use while other fx windows run: the cases that broke under #4589.
+// The person's normal use while other fx windows run.
 describe("the person's own changes and other fx windows work as before", () => {
   // One `fx ask --json` whose agent runs `echo hi` once.
   async function sayHi(root: Root) {
@@ -765,7 +772,7 @@ describe("the person's own changes and other fx windows work as before", () => {
     };
   }
 
-  test("an older fx window that does not answer other windows is open: fx ask still runs the hook and the step", async () => {
+  test("[dev-experiment:hooks] an older fx window that does not answer other windows is open: fx ask still runs the hook and the step", async () => {
     const root = createRoot();
     const trust = await runFx(["hook", "trust"], { cwd: root.workspace, env: personEnv(root), timeoutMs: TIMEOUT });
     expect(trust.code, trust.stderr).toBe(0);
@@ -784,7 +791,7 @@ describe("the person's own changes and other fx windows work as before", () => {
     expect(run.tools).toEqual(["shell:success"]);
   }, TIMEOUT * 2);
 
-  test("fx config set in another terminal while a window's agent works sticks", async () => {
+  test("[dev-experiment:hooks] fx config set in another terminal while a window's agent works sticks", async () => {
     const root = createRoot({ ...SETTINGS, experimental: { hooks: false } });
     const window = await windowAtWork(root, root.workspace);
     const set = await runFx(["config", "set", "experimental.hooks", "true"], { cwd: root.workspace, env: personEnv(root), timeoutMs: TIMEOUT });
@@ -794,7 +801,7 @@ describe("the person's own changes and other fx windows work as before", () => {
     expect(otherNotices(out)).toEqual([]);
   }, TIMEOUT * 2);
 
-  test("fx hook trust in another terminal while a window's agent works reaches the next run", async () => {
+  test("[dev-experiment:hooks] fx hook trust in another terminal while a window's agent works reaches the next run", async () => {
     const root = createRoot();
     const otherFolder = join(root.top, "other");
     mkdirSync(otherFolder);

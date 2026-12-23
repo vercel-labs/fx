@@ -67,7 +67,7 @@ fn terminalColumns(fd: std.posix.fd_t) ?usize {
 /// The terminal's mode that `COLORFGBG` ("fg;bg", palette numbers) gives:
 /// true for a light background (8 or more), false for a dark one, and null
 /// when the value names no background.
-pub fn colorFgBgLight(value: []const u8) ?bool {
+fn colorFgBgLight(value: []const u8) ?bool {
     const last_semicolon = std.mem.findScalarLast(u8, value, ';') orelse return null;
     const background = std.fmt.parseUnsigned(u8, value[last_semicolon + 1 ..], 10) catch return null;
     return background >= 8;

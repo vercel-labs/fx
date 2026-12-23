@@ -12,14 +12,13 @@ name: Release dry run
 # Like every run but a release, it builds without fx's Google OAuth client
 # secret, so a nightly artifact never holds it.
 #
-# It never publishes and never waits for a person: no job names an
-# environment, so the apple-signing and release approvals never hold it, and
-# it leaves out signing, notarization, the tag, the GitHub release, and the
-# CDN. Its own concurrency group keeps it out of Release's stable-release
+# A manual external rehearsal uses an unpublished staging draft and the exact main
+# commit. Nightly jobs use only GitHub runners. Both paths omit signing,
+# notarization, the tag, the GitHub release, and the CDN. Its own concurrency group keeps it out of Release's stable-release
 # queue, and the PGSO workflows it calls take their groups from this
 # workflow's name, so it never cancels a release's PGSO run.
 #
-# A run on main opens or updates the issue "Nightly release dry run failed",
+# A GitHub-only run on main opens or updates the issue "Nightly release dry run failed",
 # naming the commit it built, when a job fails or does not finish in time,
 # and closes it when a later run passes.
 # scripts/release_dry_run.py does that work. A dispatch on a branch reports
@@ -32,6 +31,11 @@ on:
   schedule:
     - cron: "7 2 * * *"
   workflow_dispatch:
+    inputs:
+      external_builds:
+        description: Wait for verified external builds of this main commit
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -51,6 +55,7 @@ jobs:
       actions: read
       contents: read
     outputs:
+      external: ${{ github.event_name == 'workflow_dispatch' && inputs.external_builds }}
       sha: ${{ steps.pick.outputs.sha }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -64,8 +69,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REF: ${{ github.ref }}
           HEAD_SHA: ${{ github.sha }}
+          EXTERNAL_BUILDS: ${{ github.event_name == 'workflow_dispatch' && inputs.external_builds }}
         run: |
           set -euo pipefail
+          if [ "${EXTERNAL_BUILDS:-false}" = true ]; then
+            test "$REF" = refs/heads/main || { echo "External builds require main" >&2; exit 1; }
+            test "$GITHUB_RUN_ATTEMPT" = 1 || { echo "Start a fresh external rehearsal" >&2; exit 1; }
+            echo "sha=${HEAD_SHA}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [ "$REF" != refs/heads/main ]; then
             echo "A run on ${REF} builds its own commit ${HEAD_SHA}."
             echo "sha=${HEAD_SHA}" >> "$GITHUB_OUTPUT"
@@ -92,6 +104,7 @@ jobs:
       ref: ${{ needs.select.outputs.sha }}
 
   build-linux-x86_64:
+    if: needs.select.outputs.external != 'true'
     needs: select
     permissions:
       actions: read
@@ -101,6 +114,7 @@ jobs:
       ref: ${{ needs.select.outputs.sha }}
 
   build-macos-arm64:
+    if: needs.select.outputs.external != 'true'
     needs: select
     permissions:
       actions: read
@@ -109,10 +123,53 @@ jobs:
     with:
       ref: ${{ needs.select.outputs.sha }}
 
-  # The same job as Release's package-linux, without the version check.
+  stage-external:
+    name: Create the temporary upload draft
+    needs: select
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && needs.select.outputs.external == 'true'
+    environment: dry-run-inbox
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    outputs:
+      draft-id: ${{ steps.create.outputs.draft-id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Create an unpublished draft for this run
+        id: create
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -m scripts.release_inbox create
+
+  receive-linux-x86_64:
+    needs: [select, stage-external]
+    if: needs.select.outputs.external == 'true'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/receive-pgso.yml
+    with:
+      draft-id: ${{ needs.stage-external.outputs.draft-id }}
+      target: x86_64-linux
+
+  receive-macos-arm64:
+    needs: [select, stage-external]
+    if: needs.select.outputs.external == 'true'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/receive-pgso.yml
+    with:
+      draft-id: ${{ needs.stage-external.outputs.draft-id }}
+      target: aarch64-macos
+
+  # Keep the packaging steps in sync with Release after choosing the source.
   # scripts/tests/test_release_dry_run.py keeps the two the same.
   package-linux:
-    needs: [select, build-linux-aarch64, build-linux-x86_64]
+    needs: [select, build-linux-aarch64, build-linux-x86_64, receive-linux-x86_64]
+    if: ${{ !cancelled() && needs.select.result == 'success' && needs.build-linux-aarch64.result == 'success' && (needs.build-linux-x86_64.result == 'success' || needs.receive-linux-x86_64.result == 'success') }}
     name: Package ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
@@ -130,7 +187,7 @@ jobs:
           - name: linux-x86_64
             runner: ubuntu-24.04
             arch: x86_64
-            artifact-id: ${{ needs.build-linux-x86_64.outputs.artifact-id }}
+            artifact-id: ${{ needs.build-linux-x86_64.outputs.artifact-id || needs.receive-linux-x86_64.outputs.artifact-id }}
     env:
       ARCH: ${{ matrix.arch }}
       ARCHIVE: fx-${{ matrix.name }}.tar.gz
@@ -141,6 +198,16 @@ jobs:
 
       - name: Require native host
         run: test "$(uname -m)" = "$ARCH"
+
+      - name: Require one evidence artifact
+        env:
+          ARTIFACT_ID: ${{ matrix.artifact-id }}
+          EXTERNAL: ${{ needs.select.outputs.external }}
+        run: |
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]] || exit 1
+          if [ "$EXTERNAL" = true ]; then
+            test "$GITHUB_RUN_ATTEMPT" = 1
+          fi
 
       - name: Download eligible candidate
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -166,6 +233,18 @@ jobs:
           if actual != expected:
               sys.exit(f"candidate SHA-256 {actual} is not the qualified {expected}")
           EOF
+
+      - name: Guard qualified PGSO candidate
+        run: |
+          python3 -m scripts.release_guard check-candidate \
+            --manifest "$RUNNER_TEMP/fx-pgso/manifest.json" \
+            --binary "$RUNNER_TEMP/fx-pgso/candidate/fx" \
+            --target "${ARCH}-linux" \
+            --commit "$(git rev-parse HEAD)" \
+            --version-file src/version.zig
+
+      - name: Check stable feature set
+        run: python3 -m scripts.check_stable --run "$RUNNER_TEMP/fx-pgso/candidate/fx"
 
       - name: Smoke-test the candidate
         run: |
@@ -195,7 +274,8 @@ jobs:
   # job runs those checks and stops before signing, which needs the
   # apple-signing approval.
   check-macos-arm64:
-    needs: [select, build-macos-arm64]
+    needs: [select, build-macos-arm64, receive-macos-arm64]
+    if: ${{ !cancelled() && needs.select.result == 'success' && (needs.build-macos-arm64.result == 'success' || needs.receive-macos-arm64.result == 'success') }}
     name: Check macos-arm64 eligibility
     runs-on: macos-15
     timeout-minutes: 20
@@ -210,18 +290,47 @@ jobs:
       - name: Require native arm64 host
         run: test "$(uname -m)" = arm64
 
+      - name: Require one evidence artifact
+        env:
+          ARTIFACT_ID: ${{ needs.build-macos-arm64.outputs.artifact-id || needs.receive-macos-arm64.outputs.artifact-id }}
+          EXTERNAL: ${{ needs.select.outputs.external }}
+        run: |
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]] || exit 1
+          if [ "$EXTERNAL" = true ]; then
+            test "$GITHUB_RUN_ATTEMPT" = 1
+          fi
+
       - name: Download eligible candidate
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          artifact-ids: ${{ needs.build-macos-arm64.outputs.artifact-id }}
+          artifact-ids: ${{ needs.build-macos-arm64.outputs.artifact-id || needs.receive-macos-arm64.outputs.artifact-id }}
           merge-multiple: true
           path: ${{ runner.temp }}/fx-pgso-aggregate
+
+      - name: Verify the arm64 candidate
+        run: |
+          root="$RUNNER_TEMP/fx-pgso-aggregate"
+          expected=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["evidence"]["artifacts"]["candidate"]["sha256"])' < "$root/manifest.json")
+          test "$(shasum -a 256 "$root/candidate/fx" | cut -d' ' -f1)" = "$expected"
+          test "$(xcrun lipo -archs "$root/candidate/fx")" = arm64
 
       - name: Restore executable mode
         run: chmod +x "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"
 
+      - name: Check stable feature set
+        run: python3 -m scripts.check_stable "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"
+
       - name: Confirm release eligibility
         run: python3 -m scripts.pgso report --output-dir "$RUNNER_TEMP/fx-pgso-aggregate" >/dev/null
+
+      - name: Guard qualified PGSO candidate
+        run: |
+          python3 -m scripts.release_guard check-candidate \
+            --manifest "$RUNNER_TEMP/fx-pgso-aggregate/manifest.json" \
+            --binary "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx" \
+            --target aarch64-macos \
+            --commit "$(git rev-parse HEAD)" \
+            --version-file src/version.zig
 
       - name: Smoke-test the unsigned candidate
         run: |
@@ -256,6 +365,7 @@ jobs:
 
       - name: Check the unsigned Intel binary
         run: |
+          python3 -m scripts.check_stable zig-out/bin/fx
           file zig-out/bin/fx | tee "$RUNNER_TEMP/fx-file.txt"
           grep -q 'Mach-O 64-bit x86_64 executable' "$RUNNER_TEMP/fx-file.txt"
 
@@ -294,6 +404,57 @@ jobs:
           ./zig-out/bin/fx help >/dev/null
           python3 -c 'import pathlib; n = pathlib.Path("zig-out/bin/fx").stat().st_size; print(f"macOS Intel unsigned executable: {n:,} bytes ({n / 1048576:.6f} MiB)")' >> "$GITHUB_STEP_SUMMARY"
 
+  confirm-external:
+    name: Confirm all four dry-run results
+    if: always() && inputs.external_builds
+    needs:
+      - select
+      - build-linux-aarch64
+      - build-linux-x86_64
+      - build-macos-arm64
+      - stage-external
+      - receive-linux-x86_64
+      - receive-macos-arm64
+      - package-linux
+      - check-macos-arm64
+      - build-macos-x86_64
+      - smoke-macos-x86_64
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require both receipts and all native checks in this attempt
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          python3 - <<'PYTHON'
+          import json, os, sys
+          for name, job in json.loads(os.environ["NEEDS"]).items():
+              expected = "skipped" if name in ("build-linux-x86_64", "build-macos-arm64") else "success"
+              if job["result"] != expected:
+                  sys.exit(f"{name}: expected {expected}, got {job['result']}")
+          PYTHON
+
+  discard-staging:
+    name: Remove the temporary upload draft
+    needs: [stage-external, confirm-external]
+    if: always() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.external_builds && needs.confirm-external.result == 'success'
+    environment: dry-run-inbox
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check the draft identity again before removal
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRAFT_ID: ${{ needs.stage-external.outputs.draft-id }}
+        run: python3 -m scripts.release_inbox discard
+
   report:
     needs:
       - select
@@ -305,9 +466,8 @@ jobs:
       - build-macos-x86_64
       - smoke-macos-x86_64
     name: Report the result
-    # Only a run on main reports, so a dispatch on a branch cannot open or
-    # close the issue.
-    if: always() && github.ref == 'refs/heads/main'
+    # A manual external rehearsal does not describe the nightly builders.
+    if: always() && github.ref == 'refs/heads/main' && !inputs.external_builds
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

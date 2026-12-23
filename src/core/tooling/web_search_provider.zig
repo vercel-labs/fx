@@ -14,7 +14,7 @@ pub const Inputs = struct {
     gateway_chat_url: []const u8,
 };
 
-pub const PreferredBackendsFn = *const fn (?*anyopaque) anyerror!?[]const web_search_contract.SearchBackendId;
+const PreferredBackendsFn = *const fn (?*anyopaque) anyerror!?[]const web_search_contract.SearchBackendId;
 
 pub const ExecuteFn = *const fn (
     ?*anyopaque,

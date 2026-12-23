@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
-  appendFileSync,
   chmodSync,
   copyFileSync,
   existsSync,
@@ -16,12 +15,14 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { FX_BIN } from "../evals/eval-helpers";
+import { FX_BIN, makeSkillFixtureRoot } from "../evals/eval-helpers";
 import {
+  expectedBuild,
+  HELP_COMMAND_COUNT,
   composerContains,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
-  fakeGatewaySse,
+  fakeGatewayRoutedFinalText,
   fakeGatewayToolCall,
   fakeShellRun,
   hasEmptyComposer,
@@ -32,6 +33,8 @@ import {
   TmuxSession,
   tmuxAvailable,
   tmuxRawPasteFlags,
+  tokenPassServedRouting,
+  tokenPassUsedUpRouting,
   turnSettled,
   shellQuote,
 } from "./tmux-helpers";
@@ -92,15 +95,8 @@ function capturePaneHistory(session: TmuxSession, start = -120): string {
   });
 }
 
-function captureViewportEscapes(session: TmuxSession): string {
-  return session.run(["capture-pane", "-t", session.name, "-e", "-p"], {
-    stdio: "pipe",
-    encoding: "utf-8",
-  });
-}
-
 function runningBinaryTitle(workspace: string): string {
-  const version = execFxSync(["--version"], { encoding: "utf8" }).trim();
+  const { version } = expectedBuild();
   expect(version).toMatch(/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/);
   return `fx v${version} | ${basename(workspace)}`;
 }
@@ -446,7 +442,7 @@ function fileMarkerCount(path: string, marker: string): number {
 }
 
 function createSkillsMenuFixture() {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-skills-menu-")));
+  const root = makeSkillFixtureRoot();
   workDirs.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -476,7 +472,7 @@ function createSkillsMenuFixture() {
 }
 
 function createSkillRankingFixture() {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-skill-rank-")));
+  const root = makeSkillFixtureRoot();
   workDirs.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -497,7 +493,7 @@ function createSkillRankingFixture() {
 }
 
 function createLinkedSkillsMenuFixture() {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-linked-skills-menu-")));
+  const root = makeSkillFixtureRoot();
   workDirs.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -522,7 +518,7 @@ function createLinkedSkillsMenuFixture() {
 }
 
 function createLinkedMetadataSkillsMenuFixture() {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-linked-skill-metadata-menu-")));
+  const root = makeSkillFixtureRoot();
   workDirs.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -547,7 +543,7 @@ function createLinkedMetadataSkillsMenuFixture() {
 }
 
 function createUnavailableLinkedSkillFixture() {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-unavailable-linked-skill-")));
+  const root = makeSkillFixtureRoot();
   workDirs.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -700,7 +696,7 @@ function savedTokenPassAnswers(home: string): string[] {
 // not contain the substring "home": a "home" path segment would make the
 // query HOME match every installed skill.
 function createMentionGuardFixture() {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-mention-guard-")));
+  const root = makeSkillFixtureRoot();
   workDirs.push(root);
   const home = join(root, "hq");
   const workspace = join(root, "workspace");
@@ -717,7 +713,7 @@ function createMentionGuardFixture() {
 }
 
 function createExactSkillsMenuFixture() {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-exact-skills-menu-")));
+  const root = makeSkillFixtureRoot();
   workDirs.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -756,7 +752,7 @@ function createExactSkillsMenuFixture() {
 }
 
 function createManySkillsMenuFixture(count: number) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-skills-menu-many-")));
+  const root = makeSkillFixtureRoot();
   workDirs.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -810,8 +806,6 @@ function gridFromAnsiCapture(capture: string): string[] {
   return capture.replace(/\n$/, "").split("\n").map(stripAnsi);
 }
 
-// FXC-4324: this reader left all but the ESC of an escape it did not read
-// whole, such as ESC 7, ESC ( B, or a CSI with an intermediate byte.
 test("gridFromAnsiCapture leaves no byte of ESC 7, ESC ( B, or a CSI with an intermediate byte", () => {
   expect(gridFromAnsiCapture(`pa01\x1b7pa02\x1b(Bpa03\x1b[2 qpa04\n`)).toEqual(["pa01pa02pa03pa04"]);
 });
@@ -869,7 +863,7 @@ const RENAME_MENU_SKILLS: Record<string, string> = {
 /// Starts fx in a workspace whose skills share names with likely session
 /// titles, with a trace log, so /rename can be driven from the slash menu.
 async function startRenameMenuSession(): Promise<{ tracePath: string; stderrPath: string }> {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-rename-menu-")));
+  const root = makeSkillFixtureRoot();
   workDirs.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -1108,15 +1102,25 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       // before "qqqqqqqqqq". Either way the row ends at its last word.
       await s.sendText("/theme aaaa  bbbb");
       await s.waitForPane((pane) => pane.includes("bbbb;"), 5_000);
+      // At 22 columns, the rendered screen ends the notice row right after
+      // "aaaa" with no styled trailing spaces and no stale cells.
+      const aaaaEscapes = await s.capturePaneEscapes();
+      expect(aaaaEscapes.match(/no theme named aaaa *(?:\x1b\[(?:39|0)m)?$/m)?.[0]).toMatch(/^no theme named aaaa(?:\x1b\[(?:39|0)m)?$/);
       await s.resizeWindow(24, 30);
       await s.sendText("/theme zz  qqqqqqqqqq");
       await s.waitForPane((pane) => pane.includes("qqqqqqqqqq;"), 5_000);
+      const zzEscapes = await s.capturePaneEscapes();
+      expect(zzEscapes.match(/no theme named zz *(?:\x1b\[(?:39|0)m)?$/m)?.[0]).toMatch(/^no theme named zz(?:\x1b\[(?:39|0)m)?$/);
       // The tape is complete once fx has ended.
       await s.sendText("/quit");
       await s.waitForSessionEnd(10_000);
       const drawn = Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload)).toString();
-      expect(drawn.match(/no theme named aaaa *\x1b\[0m/)?.[0]).toBe("no theme named aaaa\x1b[0m");
-      expect(drawn.match(/no theme named zz *\x1b\[0m/)?.[0]).toBe("no theme named zz\x1b[0m");
+      // fx drew each notice, and no frame ever wrote a space after its last
+      // word, whatever bytes follow it.
+      expect(drawn).toContain("no theme named aaaa");
+      expect(drawn).toContain("no theme named zz");
+      expect(drawn).not.toMatch(/no theme named aaaa /);
+      expect(drawn).not.toMatch(/no theme named zz /);
     },
     TIMEOUT,
   );
@@ -2375,7 +2379,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
-    "sandbox setup names the installed fx after an update replaced the running fx on disk",
+    "[dev-experiment:sandbox_execution] sandbox setup names the installed fx after an update replaced the running fx on disk",
     async () => {
       const installDir = realpathSync(mkdtempSync(join(tmpdir(), "fx-sandbox-setup-install-")));
       workDirs.push(installDir);
@@ -2409,7 +2413,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
-    "sandbox setup sends the setup prompt with running fx path, settings, and last destination",
+    "[dev-experiment:sandbox_execution] sandbox setup sends the setup prompt with running fx path, settings, and last destination",
     async () => {
       const fxBin = realpathSync(FX_BIN);
       gateway = startFakeGateway([fakeGatewayFinalText("SANDBOX_SETUP_SENT")]);
@@ -2456,7 +2460,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
-    "sandbox setup still runs when workspace .fx.json is malformed",
+    "[dev-experiment:sandbox_execution] sandbox setup still runs when workspace .fx.json is malformed",
     async () => {
       const fxBin = realpathSync(FX_BIN);
       gateway = startFakeGateway([fakeGatewayFinalText("SANDBOX_SETUP_MALFORMED_FX_OK")]);
@@ -2482,7 +2486,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
-    "sandbox setup keeps 256-byte team_slug and 256-byte project_name in Last destination used",
+    "[dev-experiment:sandbox_execution] sandbox setup keeps 256-byte team_slug and 256-byte project_name in Last destination used",
     async () => {
       const fxBin = realpathSync(FX_BIN);
       const longTeam = "t".repeat(256);
@@ -2514,7 +2518,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
-    "sandbox setup with remote commands off names the setting and sends no turn",
+    "[dev-experiment:sandbox_execution] sandbox setup with remote commands off names the setting and sends no turn",
     async () => {
       gateway = startFakeGateway([]);
       await launchSandboxSession(false);
@@ -2529,7 +2533,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
-    "sandbox without a known word shows its usage and sends no turn",
+    "[dev-experiment:sandbox_execution] sandbox without a known word shows its usage and sends no turn",
     async () => {
       gateway = startFakeGateway([]);
       await launchSandboxSession(true);
@@ -2908,7 +2912,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         (pane) => !pane.includes("esc interrupt") && turnSettled(pane),
         5_000,
       );
-      await Bun.sleep(300);
+      await session.waitForComposer(5_000);
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(10_000)).toBe(true);
       await session.kill();
@@ -3541,7 +3545,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   test(
     "slash query lifecycle keeps eligibility projection and submission aligned",
     async () => {
-      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-slash-lifecycle-")));
+      const root = makeSkillFixtureRoot();
       workDirs.push(root);
       const home = join(root, "home");
       const workspace = join(root, "workspace");
@@ -3703,7 +3707,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForComposer(10_000);
 
       await session.sendText("/help");
-      let grid = await waitForHelpMenu(session, 44);
+      let grid = await waitForHelpMenu(session, HELP_COMMAND_COUNT);
       let pane = grid.join("\n");
       expect(pane).toContain("𝒇x");
       expect(pane).toContain("Run /help for commands");
@@ -3719,7 +3723,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       grid = await waitForHelpMenu(session, 5);
       expect(grid.join("\n")).toContain("[General]");
       await session.sendKeys("BTab");
-      grid = await waitForHelpMenu(session, 44);
+      grid = await waitForHelpMenu(session, HELP_COMMAND_COUNT);
       expect(grid.join("\n")).toContain("[All]");
 
       await session.sendLiteralText("clipboard");
@@ -3730,11 +3734,11 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(pane).not.toContain("/clear");
 
       await session.sendKeys("C-u");
-      await waitForHelpMenu(session, 44);
+      await waitForHelpMenu(session, HELP_COMMAND_COUNT);
       await session.sendKeys("Down");
       await session.sendKeys("Enter");
       pane = await session.waitForPane(
-        (current) => hasEmptyComposer(current) && !current.includes("Commands 44"),
+        (current) => hasEmptyComposer(current) && !current.includes(`Commands ${HELP_COMMAND_COUNT}`),
         5_000,
       );
       expect(composerContains(pane, "/clear")).toBe(false);
@@ -3743,7 +3747,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
 
       await session.sendKeys("C-u");
       await session.sendText("/help");
-      await waitForHelpMenu(session, 44);
+      await waitForHelpMenu(session, HELP_COMMAND_COUNT);
       await session.sendLiteralText("additional directories");
       await waitForHelpMenu(session, 1);
       await session.sendKeys("Enter");
@@ -3760,7 +3764,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
 
       await session.sendKeys("C-u");
       await session.sendText("/help");
-      await waitForHelpMenu(session, 44);
+      await waitForHelpMenu(session, HELP_COMMAND_COUNT);
       await session.sendLiteralText("no command can match this query");
       await session.waitForText("No commands found.", 5_000);
       await session.sendKeys("Escape");
@@ -4075,6 +4079,21 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
+    "skill fixture roots use digit-only names so temp folder names never match skill queries",
+    () => {
+      const first = makeSkillFixtureRoot();
+      workDirs.push(first);
+      const second = makeSkillFixtureRoot();
+      workDirs.push(second);
+      expect(first).not.toBe(second);
+      for (const dir of [first, second]) {
+        expect(basename(dir)).toMatch(/^[0-9-]+$/);
+      }
+      expect(() => makeSkillFixtureRoot("fx-skills-menu-many-")).toThrow(/digits and hyphens/);
+    },
+  );
+
+  test(
     "command and completion menus stay inline with the composer",
     async () => {
       const fixture = createSkillsMenuFixture();
@@ -4310,10 +4329,13 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendLiteralText("workspace");
       await waitForSkillsMenu(session, 1);
       await session.sendKeys("Enter");
-      grid = await session.capturePaneGrid();
-      expect(composerContains(grid.join("\n"), "workspace-menu")).toBe(true);
-      expect(grid.join("\n")).toContain("𝒇x");
-      expect(grid.join("\n")).not.toContain("↑↓ navigate");
+      const selectedSkillPane = await session.waitForPane(
+        (current) => composerContains(current, "workspace-menu") && !current.includes("↑↓ navigate"),
+        5_000,
+      );
+      expect(composerContains(selectedSkillPane, "workspace-menu")).toBe(true);
+      expect(selectedSkillPane).toContain("𝒇x");
+      expect(selectedSkillPane).not.toContain("↑↓ navigate");
       expect(capturePaneHistory(session, -1000)).not.toContain("Unknown command");
       expect(session.isAlive()).toBe(true);
 
@@ -4337,7 +4359,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(await alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
 
       await session.sendText("/help");
-      grid = await waitForHelpMenu(session, 44);
+      grid = await waitForHelpMenu(session, HELP_COMMAND_COUNT);
       expect(grid.join("\n")).toContain("Run /help for commands");
       expect(await alternateCount("\x1b[?1049h")).toBe(entersBeforeSkills);
       expect(await alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
@@ -4729,8 +4751,12 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         5_000,
       );
       await session.sendKeys("Enter");
-      await session.waitForText(`» Switched to ${selectedModel}`, 5_000);
-      pane = await session.capturePane();
+      pane = await session.waitForPane(
+        (current) =>
+          current.includes(`» Switched to ${selectedModel}`) &&
+          composerContains(current, "hello drXaft"),
+        5_000,
+      );
       expect(composerContains(pane, "hello drXaft")).toBe(true);
       expect(composerContains(pane, "/model")).toBe(false);
 
@@ -5534,6 +5560,61 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
+    "a Token Pass reply that AI Gateway credit paid for, because the pass is used up, says so once per session and points at /usage",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      const apiKey = "fake-token-pass-used-up-key";
+      const tracePath = join(fixture.home, "trace.log");
+      const notice = "Token Pass is used up for now, so AI Gateway credit paid for this reply. See when it resets in /usage.";
+      gateway = startFakeGateway([
+        fakeGatewayRoutedFinalText("PASS_PAID_REPLY", tokenPassServedRouting),
+        fakeGatewayRoutedFinalText("CREDIT_FIRST_LINE\nCREDIT_PAID_REPLY", tokenPassUsedUpRouting),
+        fakeGatewayRoutedFinalText("CREDIT_PAID_AGAIN", tokenPassUsedUpRouting),
+      ], {
+        models: markedPickerModels(),
+        usage: tokenPassCredits(() => true),
+        titleResponses: [fakeGatewayFinalText("Token Pass title")],
+      });
+      session = await TmuxSession.create({
+        cwd: fixture.workspace,
+        stderrPath: fixture.stderrPath,
+        env: tokenPassEnv(fixture, gateway, apiKey, tracePath),
+        width: 160,
+        height: 40,
+        startupWaitMs: 0,
+      });
+      await session.waitForComposer(10_000);
+
+      // The pass paid for the first reply, so nothing is said about credit.
+      await session.sendText("First.");
+      await session.waitForReplyAndTurnEnd("PASS_PAID_REPLY", 10_000);
+      expect(await session.captureFullScrollback()).not.toContain("Token Pass is used up");
+
+      // AI Gateway skipped the used-up pass and billed AI Gateway credit.
+      await session.sendText("Second.");
+      await session.waitForReplyAndTurnEnd("CREDIT_PAID_REPLY", 10_000);
+      await session.waitForText(notice, 10_000);
+
+      // A later reply on credit does not repeat it.
+      await session.sendText("Third.");
+      await session.waitForReplyAndTurnEnd("CREDIT_PAID_AGAIN", 10_000);
+      const scrollback = await session.captureFullScrollback();
+      expect(scrollback.split(notice).length - 1).toBe(1);
+      // The notice is about the reply, so it follows the reply's last line.
+      expect(scrollback.indexOf("CREDIT_FIRST_LINE")).toBeLessThan(scrollback.indexOf("CREDIT_PAID_REPLY"));
+      expect(scrollback.indexOf("CREDIT_PAID_REPLY")).toBeLessThan(scrollback.indexOf(notice));
+      expect(scrollback.indexOf(notice)).toBeLessThan(scrollback.indexOf("Third."));
+      // The team still has its pass, so the start model stays the Token Pass default.
+      expect(gateway.requests.map(chatModelOf)).toEqual(Array(3).fill("deepseek/deepseek-v4.1-flash"));
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
     "a profile warning that quotes AI Gateway's Token Pass denial leaves the team's answer alone; only the real 403 records it",
     async () => {
       const fixture = createModelsMenuFixture();
@@ -5991,6 +6072,111 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForReplyAndTurnEnd("CONFIRMED_PASS_REPLY", 10_000);
       expect(gateway.requests.map(chatModelOf)).toEqual(["deepseek/deepseek-v4.1-flash"]);
       expect((await session.captureFullScrollback()).split(notice).length - 1).toBe(1);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "a team whose Token Pass credit is used up hears that AI Gateway credit pays until the reset, not that Token Pass is active",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      const apiKey = "fake-used-up-token-pass-key";
+      const tracePath = join(fixture.home, "trace.log");
+      writeFileSync(
+        join(fixture.home, ".fx", "token-pass.json"),
+        JSON.stringify({ teams: { [tokenPassIdentity(apiKey)]: "has_pass" } }),
+      );
+      const creditsHeld = creditsGate();
+      gateway = startFakeGateway([fakeGatewayFinalText("USED_UP_PASS_REPLY")], {
+        models: tokenPassPickerModels,
+        usage: (url) => {
+          if (url.pathname !== "/coding-agent/v1/credits") return null;
+          return creditsHeld.wait.then(() => Response.json({
+            balance: "4.00",
+            token_pass: { granted: "18.87", remaining: "0", resets_at: "2027-01-14T08:00:00.000Z", window: null },
+          }));
+        },
+      });
+      session = await TmuxSession.create({
+        cwd: fixture.workspace,
+        stderrPath: fixture.stderrPath,
+        env: tokenPassEnv(fixture, gateway, apiKey, tracePath),
+        width: 160,
+        height: 40,
+        startupWaitMs: 0,
+      });
+      await session.waitForComposer(10_000);
+      creditsHeld.open();
+
+      // The team still has its pass, so the session stays on the Token Pass
+      // default, which AI Gateway credit pays for until the pass resets.
+      const notice = "Token Pass credit is used up until 2027-01-14, so AI Gateway credit pays for deepseek/deepseek-v4.1-flash. Change it with /model.";
+      await waitForTokenPassAnswer(tracePath, "has_pass");
+      await session.waitForText(notice, 10_000);
+      await session.sendText("Use the Token Pass default.");
+      await session.waitForReplyAndTurnEnd("USED_UP_PASS_REPLY", 10_000);
+      expect(gateway.requests.map(chatModelOf)).toEqual(["deepseek/deepseek-v4.1-flash"]);
+      const scrollback = await session.captureFullScrollback();
+      expect(scrollback.split(notice).length - 1).toBe(1);
+      expect(scrollback).not.toContain("Token Pass is active");
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "a session whose start line said the Token Pass credit is used up does not say it again after replies AI Gateway credit paid for",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      const apiKey = "fake-used-up-start-then-reply-key";
+      const tracePath = join(fixture.home, "trace.log");
+      writeFileSync(
+        join(fixture.home, ".fx", "token-pass.json"),
+        JSON.stringify({ teams: { [tokenPassIdentity(apiKey)]: "has_pass" } }),
+      );
+      gateway = startFakeGateway([
+        fakeGatewayRoutedFinalText("USED_UP_CREDIT_REPLY", tokenPassUsedUpRouting),
+        fakeGatewayRoutedFinalText("USED_UP_CREDIT_AGAIN", tokenPassUsedUpRouting),
+      ], {
+        models: tokenPassPickerModels,
+        usage: (url) => url.pathname === "/coding-agent/v1/credits"
+          ? Response.json({
+            balance: "4.00",
+            token_pass: { granted: "18.87", remaining: "0", resets_at: "2027-01-14T08:00:00.000Z", window: null },
+          })
+          : null,
+      });
+      session = await TmuxSession.create({
+        cwd: fixture.workspace,
+        stderrPath: fixture.stderrPath,
+        env: tokenPassEnv(fixture, gateway, apiKey, tracePath),
+        width: 160,
+        height: 40,
+        startupWaitMs: 0,
+      });
+      await session.waitForComposer(10_000);
+
+      const startLine = "Token Pass credit is used up until 2027-01-14, so AI Gateway credit pays for deepseek/deepseek-v4.1-flash. Change it with /model.";
+      await waitForTokenPassAnswer(tracePath, "has_pass");
+      await session.waitForText(startLine, 10_000);
+      await session.sendText("First.");
+      await session.waitForReplyAndTurnEnd("USED_UP_CREDIT_REPLY", 10_000);
+      await session.sendText("Second.");
+      await session.waitForReplyAndTurnEnd("USED_UP_CREDIT_AGAIN", 10_000);
+
+      // The start line already said AI Gateway credit pays, so the line
+      // after a reply on credit stays out of this session.
+      const scrollback = await session.captureFullScrollback();
+      expect(scrollback.split(startLine).length - 1).toBe(1);
+      expect(scrollback).not.toContain("Token Pass is used up for now");
+      expect(gateway.requests.map(chatModelOf)).toEqual(Array(2).fill("deepseek/deepseek-v4.1-flash"));
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
@@ -6989,8 +7175,11 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await waitForSkillsMenu(session, 4);
 
       releaseApproval();
-      await session.waitForText("catalog-approval.txt", 10_000);
-      expect(await session.capturePane()).not.toContain("↑↓ navigate");
+      const approvalPane = await session.waitForPane(
+        (pane) => pane.includes("Apply this change?") && pane.includes("catalog-approval.txt"),
+        10_000,
+      );
+      expect(approvalPane).not.toContain("↑↓ navigate");
 
       await session.sendKeys("3");
       let grid = await waitForSkillsMenu(session, 4);
@@ -7170,7 +7359,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   test(
     "Up on a finished dollar mention moves the cursor when only a skill description matches it",
     async () => {
-      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-hidden-mention-")));
+      const root = makeSkillFixtureRoot();
       workDirs.push(root);
       const home = join(root, "hq");
       const workspace = join(root, "workspace");
@@ -7227,7 +7416,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   ] as const) test(
     `a pasted skill ${label} opens its menu and is used`,
     async () => {
-      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-pasted-mention-")));
+      const root = makeSkillFixtureRoot();
       workDirs.push(root);
       const home = join(root, "hq");
       const workspace = join(root, "workspace");
@@ -8992,7 +9181,8 @@ describe.skipIf(SKIP)("tui: every menu search is the composer text", () => {
     async () => {
       const { fixture, open } = await start();
       await open.sendText("/skills");
-      await open.waitForPane((pane) => pane.includes("long-notes"), 5_000);
+      const opened = await waitForSkillsMenu(open, 3);
+      expect(opened.join("\n")).toContain("long-notes");
       await open.pasteText(longSearch.slice(0, 256));
       await waitForSkillsMenu(open, 1);
       await open.sendLiteralText("zz");

@@ -170,9 +170,9 @@ class ShellPathTests(unittest.TestCase):
         (spool / "job-1.cmd").write_text("pwd > ../spool/job-1.out\n")
         errors = self.root / "daemon.err"
         with errors.open("w") as stderr:
-            # The daemon stops on SIGTERM. Under `trap '' TERM` it ignored
-            # the signal, the wait below timed out, and the daemon ran on
-            # (FXC-4267).
+            # The daemon stops on SIGTERM. Under an inherited `trap '' TERM`
+            # it would ignore the signal, the wait below would time out, and
+            # the daemon would run on.
             daemon = subprocess.Popen(
                 ["sh", str(TLA / "drivers" / "sandbox" / "sandbox-daemon.sh"), str(spool)],
                 cwd=self.root, env={**self.env, "OLDPWD": str(self.root / "elsewhere")},

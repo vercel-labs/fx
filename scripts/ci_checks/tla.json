@@ -1,0 +1,696 @@
+{
+  "version": 1,
+  "groups": {
+    "tla-acp": {
+      "covers": [
+        "src/acp/",
+        "src/protocol/jsonrpc_codec.zig"
+      ],
+      "own": [
+        "tests/tla/acp/",
+        "tests/tla/drivers/acp/",
+        "tests/tla/drivers/lib/",
+        "tests/tla/lib/",
+        "scripts/download-tla2tools.sh",
+        "scripts/download-verified.sh",
+        "tests/e2e/tmux-helpers.ts",
+        "tests/e2e/fixtures/held-replies.ts",
+        "tests/evals/eval-helpers.ts",
+        "tests/e2e/saved-sessions.ts"
+      ],
+      "jobs": [
+        "tla-acp-models",
+        "tla-acp-drivers"
+      ],
+      "measure": {
+        "commands": [
+          "for d in tests/tla/drivers/acp/*/driver.ts; do bun \"$d\"; done"
+        ]
+      },
+      "seconds": 300,
+      "why": "ACP models and fx acp drivers in tests/tla/acp/ and tests/tla/drivers/acp/."
+    },
+    "tla-acp-eof": {
+      "covers": [
+        "src/acp/server.zig",
+        "src/acp/prompt.zig",
+        "src/acp/input_watch.zig",
+        "src/acp/catalog_update.zig"
+      ],
+      "own": [
+        "tests/tla/acp_eof/",
+        "tests/tla/drivers/acp_eof/",
+        "tests/tla/drivers/lib/",
+        "tests/tla/lib/",
+        "scripts/download-tla2tools.sh",
+        "scripts/download-verified.sh",
+        "tests/e2e/tmux-helpers.ts",
+        "tests/e2e/saved-sessions.ts",
+        "tests/evals/eval-helpers.ts"
+      ],
+      "jobs": [
+        "tla-acp-eof"
+      ],
+      "measure": {
+        "commands": [
+          "bun test ./tests/tla/drivers/acp_eof/"
+        ]
+      },
+      "seconds": 15,
+      "why": "ACP EOF outbound requests and cancel mark model and drivers."
+    },
+    "tla-agent-runtime": {
+      "covers": [
+        "src/core/agent/runtime/orchestrator.zig",
+        "src/core/agent/runtime/output_limit.zig",
+        "src/core/agent/runtime/resend_strategy.zig",
+        "src/core/agent/runtime/response_language.zig"
+      ],
+      "own": [
+        "tests/tla/agent_runtime/",
+        "tests/tla/drivers/agent_runtime/",
+        "tests/tla/drivers/lib/",
+        "tests/tla/lib/",
+        "tests/fixtures/response-language/",
+        "scripts/download-tla2tools.sh",
+        "scripts/download-verified.sh",
+        "tests/e2e/tmux-helpers.ts",
+        "tests/evals/eval-helpers.ts"
+      ],
+      "jobs": [
+        "tla-agent-runtime-model",
+        "tla-agent-runtime-driver"
+      ],
+      "measure": {
+        "commands": [
+          "bun tests/tla/drivers/agent_runtime/driver.ts --self-check",
+          "bun tests/tla/drivers/agent_runtime/malformed.ts --self-check",
+          "bun tests/tla/drivers/agent_runtime/response_language.ts --self-check",
+          "bun tests/tla/drivers/agent_runtime/output_limit.ts --self-check"
+        ]
+      },
+      "seconds": 131,
+      "why": "Empty-reply, malformed tool call, response language, and output limit models and fx ask drivers."
+    },
+    "tla-agents": {
+      "covers": [
+        "src/core/agents/",
+        "src/core/app/app_process_runtime.zig"
+      ],
+      "own": [
+        "tests/tla/agents/",
+        "tests/tla/drivers/agents/",
+        "tests/tla/drivers/lib/",
+        "tests/tla/lib/",
+        "scripts/download-tla2tools.sh",
+        "scripts/download-verified.sh",
+        "tests/e2e/tmux-helpers.ts",
+        "tests/evals/eval-helpers.ts"
+      ],
+      "jobs": [
+        "tla-agents"
+      ],
+      "measure": {
+        "commands": [
+          "bun test ./tests/tla/drivers/agents/"
+        ]
+      },
+      "seconds": 36,
+      "why": "WorkerStart model and tmux worker-thread driver."
+    },
+    "tla-assistant-stream": {
+      "covers": [
+        "src/ui/assistant/pacer.zig",
+        "src/core/agent/presentation/",
+        "src/ui/transcript/runtime.zig"
+      ],
+      "own": [
+        "tests/tla/assistant_stream/",
+        "tests/tla/drivers/assistant_stream/",
+        "tests/tla/drivers/lib/",
+        "tests/tla/lib/",
+        "scripts/download-tla2tools.sh",
+        "scripts/download-verified.sh",
+        "tests/e2e/tmux-helpers.ts",
+        "tests/e2e/render-lab/tape.ts",
+        "tests/evals/eval-helpers.ts"
+      ],
+      "jobs": [
+        "tla-assistant-stream"
+      ],
+      "measure": {
+        "commands": [
+          "bun test ./tests/tla/drivers/assistant_stream/paced-trace.test.ts"
+        ]
+      },
+      "seconds": 11,
+      "why": "TUI paced reveal trace driver against StreamTailTrace.tla."
+    },
+    "tla-cli-hangup": {
+      "covers": [
+        "src/core/shared/terminal_hangup.zig",
+        "src/ui/ask_presentation.zig",
+        "src/core/cli/",
+        "src/core/app/app_entry_runtime.zig"
+      ],
+      "own": [
+        "tests/tla/cli_hangup/",
+        "tests/tla/drivers/cli_hangup/",
+        "tests/tla/drivers/lib/",
+        "tests/tla/lib/",
+        "scripts/download-tla2tools.sh",
+        "scripts/download-verified.sh",
+        "tests/e2e/tmux-helpers.ts",
+        "tests/e2e/saved-sessions.ts",
+        "tests/e2e/fx-login-fakes.ts",
+        "tests/e2e/fx-login-store.ts",
+        "tests/evals/eval-helpers.ts"
+      ],
+      "jobs": [
+        "tla-cli-hangup"
+      ],
+      "measure": {
+        "commands": [
+          "bun test ./tests/tla/drivers/cli_hangup/"
+        ]
+      },
+      "seconds": 93,
+      "why": "CLI hang-up models and fx drivers."
+    },
+    "tla-compaction-progress": {
+      "covers": [
+        "src/core/output/compaction_progress.zig",
+        "src/core/output/compaction_activity.zig"
+      ],
+      "own": [
+        "tests/tla/compaction_progress/",
+        "tests/tla/drivers/compaction_progress/",
+        "tests/tla/drivers/lib/",
+        "tests/tla/drivers/graph.mjs",
+        "tests/tla/lib/",
+        "scripts/download-tla2tools.sh",
+        "scripts/download-verified.sh"
+      ],
+      "jobs": [
+        "tla-compaction-progress"
+      ],
+      "why": "Compaction progress model and Zig lab driver."
+    },
+    "tla-configured-provider": {
+      "covers": [
+        "src/core/config/configured_provider.zig",
+        "src/core/auth/command_token.zig",
+        "src/core/auth/command_auth.zig",
+        "src/core/auth/command_helper.zig",
+        "src/gateway/configured_transport.zig",
+        "src/gateway/request_deadlines.zig"
+      ],
+      "own": [
+        "tests/tla/configured_provider/",
+        "tests/tla/drivers/configured_provider/",
+        "tests/tla/drivers/lib/",
+        "tests/tla/drivers/graph.mjs",
+        "tests/tla/lib/",
+        "scripts/download-tla2tools.sh",
+        "scripts/download-verified.sh",
+        "tests/e2e/tmux-helpers.ts",
+        "tests/e2e/fixtures/chat-completions.ts",
+        "tests/evals/eval-helpers.ts"
+      ],
+      "labels": [
+        "ci:tla-configured-provider"
+      ],
+      "jobs": [
+        "tla-configured-provider-models",
+        "tla-configured-provider-labs",
+        "tla-configured-provider-driver"
+      ],
+      "measure": {
+        "commands": [
+          "bun tests/tla/drivers/configured_provider/driver.ts request catalog resume auth --self-check"
+        ]
+      },
+      "seconds": 300,
+      "why": "Custom model connection models, Zig labs, and fx drivers (also runnable via ci:tla-configured-provider)."
+    },
+    "tla-gateway-charge": {
+      "covers": [
+        "src/gateway/gateway_charge.zig"
+      ],
+      "own": [
+        "tests/tla/gateway_charge/",
+        "tests/tla/drivers/gateway_charge/",
+        "tests/tla/drivers/lib/",
+        "tests/tla/drivers/graph.mjs",
+        "tests/tla/lib/",
+        "scripts/download-tla2tools.sh",
+        "scripts/download-verified.sh"
+      ],
+      "jobs": [
+        "tla-gateway-charge"
+      ],
+      "why": "Confirmed Gateway charge model and Zig lab driver."
+    },
+    "tla-gateway-open": {
+      "covers": [
+        "src/core/shared/open_job.zig",
+        "src/gateway/client.zig"
+      ],
+      "own": [
+        "tests/tla/gateway_open/",
+        "tests/tla/drivers/gateway_open/",
+        "tests/tla/drivers/lib/",
+        "tests/tla/drivers/graph.mjs",
+        "tests/tla/lib/",
+        "scripts/download-tla2tools.sh",
+        "scripts/download-verified.sh"
+      ],
+      "jobs": [
+        "tla-gateway-open"
+      ],
+      "why": "Connection open hand-off model and Zig lab driver."
+    },
+    "tla-hooks": {
+      "covers": [
+        "src/hooks/",
+        "src/core/hooks/",
+        "src/core/hooks_host/"
+      ],
+      "own": [
+        "tests/tla/hooks/",
+        "tests/tla/lib/",
+        "scripts/download-tla2tools.sh",
+        "scripts/download-verified.sh"
+      ],
+      "jobs": [
+        "tla-hooks"
+      ],
+      "why": "User hooks and folder trust model."
+    },
+    "tla-live-steering": {
+      "covers": [
+        "src/core/live_steering/"
+      ],
+      "own": [
+        "tests/tla/live_steering/",
+        "tests/tla/drivers/live_steering/",
+        "tests/tla/drivers/lib/",
+        "tests/tla/drivers/graph.mjs",
+        "tests/tla/lib/",
+        "scripts/download-tla2tools.sh",
+        "scripts/download-verified.sh"
+      ],
+      "jobs": [
+        "tla-live-steering"
+      ],
+      "why": "Live steering model and Zig lab driver."
+    },
+    "tla-login-per-team": {
+      "covers": [
+        "src/core/auth/",
+        "src/core/hosts/native_keychain.zig"
+      ],
+      "own": [
+        "tests/tla/auth/",
+        "tests/tla/lib/",
+        "scripts/download-tla2tools.sh",
+        "scripts/download-verified.sh"
+      ],
+      "jobs": [
+        "tla-login-per-team"
+      ],
+      "why": "LoginPerTeam auth store models in tests/tla/auth/."
+    },
+    "tla-managed-execution": {
+      "covers": [
+        "src/core/execution/quiet_notice.zig",
+        "src/core/execution/managed_execution.zig",
+        "src/tools/shell/"
+      ],
+      "own": [
+        "tests/tla/managed_execution/",
+        "tests/tla/drivers/managed_execution/",
+        "tests/tla/drivers/lib/",
+        "tests/tla/drivers/graph.mjs",
+        "tests/tla/lib/",
+        "scripts/download-tla2tools.sh",
+        "scripts/download-verified.sh",
+        "tests/e2e/tmux-helpers.ts",
+        "tests/e2e/fixtures/held-replies.ts",
+        "tests/evals/eval-helpers.ts"
+      ],
+      "jobs": [
+        "tla-managed-execution"
+      ],
+      "measure": {
+        "commands": [
+          "bun tests/tla/drivers/managed_execution/binary.ts"
+        ]
+      },
+      "seconds": 120,
+      "why": "Shell quiet notice model, Zig lab walk, and fx binary driver."
+    },
+    "tla-mcp": {
+      "covers": [
+        "src/mcp/",
+        "src/core/mcp_host/",
+        "src/core/mcp/",
+        "src/core/tool_bridge/",
+        "src/core/shared/net_connect.zig",
+        "src/core/app/app_mcp_runtime.zig",
+        "src/builtins/mcp.zig",
+        "src/core/hosts/native_keychain.zig"
+      ],
+      "own": [
+        "tests/tla/mcp/",
+        "tests/tla/mcp_host/",
+        "tests/tla/drivers/mcp/",
+        "tests/tla/drivers/mcp_host/",
+        "tests/tla/drivers/lib/",
+        "tests/tla/drivers/graph.mjs",
+        "tests/tla/lib/",
+        "scripts/download-tla2tools.sh",
+        "scripts/download-verified.sh",
+        "tests/e2e/tmux-helpers.ts",
+        "tests/e2e/fixtures/held-replies.ts",
+        "tests/evals/eval-helpers.ts",
+        "tests/e2e/render-lab/tape.ts",
+        "tests/e2e/mcp-rules-paths.ts",
+        "tests/e2e/fx-spawn.ts",
+        "tests/e2e/conditional-guidance-oracle.ts",
+        "tests/e2e/fixtures/mcp-content-length-http.ts",
+        "tests/e2e/fixtures/mcp-deep-elicit-stdio.mjs",
+        "tests/e2e/fixtures/mcp-elicit-2025-stdio.mjs",
+        "tests/e2e/fixtures/mcp-legacy-remote.ts",
+        "tests/e2e/fixtures/mcp-legacy-stdio.mjs",
+        "tests/e2e/fixtures/mcp-listed-tools-stdio.mjs",
+        "tests/e2e/fixtures/mcp-many.ts",
+        "tests/e2e/fixtures/mcp-modern-http.ts",
+        "tests/e2e/fixtures/mcp-modern-stdio.mjs"
+      ],
+      "jobs": [
+        "tla-mcp-engine-models",
+        "tla-mcp-engine-driver",
+        "tla-mcp-host-models",
+        "tla-mcp-host-drivers"
+      ],
+      "measure": {
+        "commands": [
+          "mapfile -t f < <(find ./tests/tla/drivers/mcp_host -maxdepth 1 -type f \\( -name '*.test.*' -o -name '*_test.*' -o -name '*.spec.*' -o -name '*_spec.*' \\) ! -name models.test.ts | sort); bun test \"${f[@]}\""
+        ]
+      },
+      "seconds": 577,
+      "why": "MCP engine and MCP host TLA+ models and drivers."
+    },
+    "tla-mcp-call": {
+      "covers": [
+        "src/core/tool_bridge/core.zig"
+      ],
+      "own": [
+        "tests/tla/mcp_call/",
+        "tests/tla/drivers/mcp_call/",
+        "tests/tla/drivers/lib/",
+        "tests/tla/lib/",
+        "scripts/download-tla2tools.sh",
+        "scripts/download-verified.sh"
+      ],
+      "labels": [
+        "ci:tla-mcp-call"
+      ],
+      "jobs": [
+        "tla-mcp-call-models",
+        "tla-mcp-call-core",
+        "tla-mcp-call-spec-mutations",
+        "tla-mcp-call-spec-to-code",
+        "tla-mcp-call-code-mutations"
+      ],
+      "why": "fx mcp call bridge model, bidirectional core driver, and planted mutations (also runnable via ci:tla-mcp-call)."
+    },
+    "tla-recovery": {
+      "covers": [
+        "src/core/recovery/",
+        "src/core/quiesce/"
+      ],
+      "own": [
+        "tests/tla/recovery/",
+        "tests/tla/drivers/recovery/",
+        "tests/tla/drivers/lib/",
+        "tests/tla/drivers/graph.mjs",
+        "tests/tla/lib/",
+        "scripts/download-tla2tools.sh",
+        "scripts/download-verified.sh"
+      ],
+      "jobs": [
+        "tla-recovery-model",
+        "tla-recovery-driver"
+      ],
+      "why": "Request recovery, resume, restart-wait, headless-close, session-hold, and model-recovery TLA+ models and recovery.zig driver."
+    },
+    "tla-session-title": {
+      "covers": [
+        "src/core/session/session_title_generation.zig",
+        "src/core/app/model_cache_runtime.zig"
+      ],
+      "own": [
+        "tests/tla/session_title/",
+        "tests/tla/lib/",
+        "scripts/download-tla2tools.sh",
+        "scripts/download-verified.sh"
+      ],
+      "jobs": [
+        "tla-session-title"
+      ],
+      "why": "Session title generation and shared sign-in model list TLA+ model."
+    },
+    "tla-session-usage": {
+      "covers": [
+        "src/core/session_usage/"
+      ],
+      "own": [
+        "tests/tla/session_usage/",
+        "tests/tla/drivers/session_usage/",
+        "tests/tla/drivers/lib/",
+        "tests/tla/drivers/graph.mjs",
+        "tests/tla/lib/",
+        "scripts/download-tla2tools.sh",
+        "scripts/download-verified.sh"
+      ],
+      "jobs": [
+        "tla-session-usage"
+      ],
+      "why": "Session usage attribution model and Zig lab driver."
+    },
+    "tla-subagent": {
+      "covers": [
+        "src/core/subagent/",
+        "src/core/session/",
+        "src/core/agent/worker_runtime.zig",
+        "src/core/agent/runtime/parallel_execution.zig",
+        "src/core/app/app_session_runtime.zig",
+        "src/core/app/input_submit_runtime.zig",
+        "src/core/app/app_agents_runtime.zig",
+        "src/core/session_manager/log.zig",
+        "src/core/session_manager/storage.zig",
+        "src/core/session_manager/session.zig"
+      ],
+      "own": [
+        "tests/tla/subagent/",
+        "tests/tla/turn_cancel/",
+        "tests/tla/session/",
+        "tests/tla/submit_gate/",
+        "tests/tla/drivers/subagent/",
+        "tests/tla/drivers/session/write.test.ts",
+        "tests/tla/drivers/session/live.test.ts",
+        "tests/tla/drivers/session/accepted-input.test.ts",
+        "tests/tla/drivers/turn_cancel/",
+        "tests/tla/drivers/lib/",
+        "tests/tla/lib/",
+        "scripts/download-tla2tools.sh",
+        "scripts/download-verified.sh",
+        "tests/e2e/tmux-helpers.ts",
+        "tests/e2e/fixtures/held-replies.ts",
+        "tests/e2e/saved-sessions.ts",
+        "tests/evals/eval-helpers.ts",
+        "tests/e2e/fixtures/mcp-modern-http.ts",
+        "tests/e2e/fixtures/shared-helpers.ts",
+        "tests/e2e/preloaded-libraries.ts",
+        "tests/e2e/fixtures/session-write-fault.c"
+      ],
+      "jobs": [
+        "tla-subagent-models",
+        "tla-subagent-drivers"
+      ],
+      "measure": {
+        "commands": [
+          "bun tests/tla/drivers/subagent/driver.ts",
+          "bun test ./tests/tla/drivers/subagent/stop-message.test.ts ./tests/tla/drivers/subagent/main-mail.test.ts ./tests/tla/drivers/subagent/quiet-relay.test.ts ./tests/tla/drivers/subagent/view-waits.test.ts ./tests/tla/drivers/subagent/question-route.test.ts",
+          "bun test ./tests/tla/drivers/session/write.test.ts ./tests/tla/drivers/session/live.test.ts ./tests/tla/drivers/session/accepted-input.test.ts ./tests/tla/drivers/turn_cancel/full_disk.test.ts"
+        ]
+      },
+      "seconds": 328,
+      "why": "Subagent, turn cancel, session-write, live sessions, accepted-input, and submit gate TLA+ models and fx drivers."
+    },
+    "tla-talker": {
+      "covers": [
+        "src/core/talker/",
+        "src/core/live_steering/",
+        "src/core/config/fast_talker.zig",
+        "src/gateway/chat_completions.zig",
+        "src/gateway/configured_transport.zig",
+        "src/gateway/google_gemini.zig"
+      ],
+      "own": [
+        "tests/tla/talker/",
+        "tests/tla/drivers/talker/",
+        "tests/tla/drivers/lib/",
+        "tests/tla/drivers/graph.mjs",
+        "tests/tla/lib/",
+        "scripts/download-tla2tools.sh",
+        "scripts/download-verified.sh"
+      ],
+      "jobs": [
+        "tla-talker-model",
+        "tla-talker-driver"
+      ],
+      "why": "Fast Talker attempt and route models and Zig lab drivers."
+    },
+    "tla-task-snapshot": {
+      "covers": [
+        "src/core/task_snapshot/"
+      ],
+      "own": [
+        "tests/tla/task_snapshot/",
+        "tests/tla/drivers/task_snapshot/",
+        "tests/tla/drivers/lib/",
+        "tests/tla/drivers/graph.mjs",
+        "tests/tla/lib/",
+        "scripts/download-tla2tools.sh",
+        "scripts/download-verified.sh"
+      ],
+      "jobs": [
+        "tla-task-snapshot-model",
+        "tla-task-snapshot-driver"
+      ],
+      "why": "Task snapshot board model and Zig lab driver."
+    },
+    "tla-terminal": {
+      "covers": [
+        "src/core/terminal/"
+      ],
+      "own": [
+        "tests/tla/terminal/",
+        "tests/tla/lib/",
+        "scripts/download-tla2tools.sh",
+        "scripts/download-verified.sh"
+      ],
+      "jobs": [
+        "tla-terminal"
+      ],
+      "why": "TerminalLifecycle design model."
+    },
+    "tla-terminal-hangup": {
+      "covers": [
+        "src/core/shared/terminal_hangup.zig",
+        "src/ui/transcript/io.zig"
+      ],
+      "own": [
+        "tests/tla/terminal_hangup/",
+        "tests/tla/drivers/terminal_hangup/",
+        "tests/tla/drivers/lib/",
+        "tests/tla/lib/",
+        "scripts/download-tla2tools.sh",
+        "scripts/download-verified.sh",
+        "tests/e2e/tmux-helpers.ts",
+        "tests/e2e/saved-sessions.ts",
+        "tests/evals/eval-helpers.ts"
+      ],
+      "jobs": [
+        "tla-terminal-hangup"
+      ],
+      "measure": {
+        "commands": [
+          "bun test ./tests/tla/drivers/terminal_hangup/"
+        ]
+      },
+      "seconds": 9,
+      "why": "Terminal hang-up model and fx driver."
+    },
+    "tla-transcript-window": {
+      "covers": [
+        "src/ui/transcript/transcript_window.zig",
+        "src/ui/transcript/transcript_window_fuzz.zig",
+        "src/ui/transcript/transcript_window_runtime_tests.zig",
+        "src/ui/transcript/transcript_window_shell.zig"
+      ],
+      "own": [
+        "tests/tla/transcript_window/",
+        "tests/tla/drivers/transcript_window/",
+        "tests/tla/drivers/lib/",
+        "tests/tla/drivers/graph.mjs",
+        "tests/tla/lib/",
+        "scripts/download-tla2tools.sh",
+        "scripts/download-verified.sh",
+        "tests/e2e/tmux-helpers.ts",
+        "tests/e2e/fixtures/held-replies.ts",
+        "tests/e2e/saved-sessions.ts",
+        "tests/evals/eval-helpers.ts"
+      ],
+      "jobs": [
+        "tla-transcript-window"
+      ],
+      "why": "Transcript window model and core driver."
+    },
+    "tla-tui-close": {
+      "covers": [
+        "src/core/app/app_lifecycle.zig"
+      ],
+      "own": [
+        "tests/tla/tui_close/",
+        "tests/tla/drivers/tui_close/",
+        "tests/tla/drivers/lib/",
+        "tests/tla/lib/",
+        "scripts/download-tla2tools.sh",
+        "scripts/download-verified.sh",
+        "tests/e2e/tmux-helpers.ts",
+        "tests/e2e/saved-sessions.ts",
+        "tests/evals/eval-helpers.ts"
+      ],
+      "jobs": [
+        "tla-tui-close"
+      ],
+      "measure": {
+        "commands": [
+          "bun test ./tests/tla/drivers/tui_close/"
+        ]
+      },
+      "seconds": 83,
+      "why": "TUI close and outside-signal models and tmux drivers."
+    },
+    "tla-web-fetch-dns": {
+      "covers": [
+        "src/tools/web/http_fetch.zig",
+        "src/core/shared/open_job.zig"
+      ],
+      "own": [
+        "tests/tla/web_fetch_dns/",
+        "tests/tla/drivers/web_fetch_dns/",
+        "tests/tla/drivers/lib/",
+        "tests/tla/lib/",
+        "scripts/download-tla2tools.sh",
+        "scripts/download-verified.sh",
+        "tests/e2e/tmux-helpers.ts",
+        "tests/evals/eval-helpers.ts"
+      ],
+      "jobs": [
+        "tla-web-fetch-dns"
+      ],
+      "measure": {
+        "commands": [
+          "bun test ./tests/tla/drivers/web_fetch_dns/"
+        ]
+      },
+      "seconds": 2,
+      "why": "web_fetch DNS cancellation model and fx driver."
+    }
+  }
+}

@@ -30,7 +30,7 @@ const whitespace = " \t\r\n";
 pub const Input = struct {
     path: []u8,
     start_line: usize = 1,
-    line_count: usize = tool_dispatch.default_max_read_file_lines,
+    line_count: usize = tool_dispatch.default_read_file_lines,
     requested_start_line: ?usize = null,
     requested_line_count: ?usize = null,
     for_edit: bool = false,
@@ -680,7 +680,7 @@ test "read_file decode parses its arguments in the scratch allocator and leaves 
     try std.testing.expect(turn.requested_bytes < 4096);
 }
 
-test "FXC-4866: read_file names a field it does not take and a wrong path in one refusal" {
+test "read_file names a field it does not take and a wrong path in one refusal" {
     const alloc = std.testing.allocator;
     const fields_note = "; its fields are path, start_line, line_count, for_edit";
     for ([_][2][]const u8{
@@ -1477,7 +1477,7 @@ test "read_file records capped default reads as truncated model view" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const content = try longLineText(alloc, tool_dispatch.default_max_read_file_lines + 1);
+    const content = try longLineText(alloc, tool_dispatch.default_read_file_lines + 1);
     defer alloc.free(content);
     {
         var file = try tmp.dir.createFile(std.testing.io, "long.txt", .{});
@@ -1506,7 +1506,7 @@ test "read_file records exact default cap as full" {
     var content_buf: std.ArrayList(u8) = .empty;
     defer content_buf.deinit(alloc);
     var i: usize = 0;
-    while (i < tool_dispatch.default_max_read_file_lines) : (i += 1) {
+    while (i < tool_dispatch.default_read_file_lines) : (i += 1) {
         if (i != 0) try content_buf.append(alloc, '\n');
         try content_buf.append(alloc, 'x');
     }
@@ -1535,7 +1535,7 @@ test "read_file preserves complete snapshot for truncated model view" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const content = try longLineText(alloc, tool_dispatch.default_max_read_file_lines + 1);
+    const content = try longLineText(alloc, tool_dispatch.default_read_file_lines + 1);
     defer alloc.free(content);
     {
         var file = try tmp.dir.createFile(std.testing.io, "long.txt", .{});
@@ -1694,4 +1694,50 @@ test "read_file for_edit emits a verified edit_range only for fully shown reques
         try std.testing.expectEqual(.success, res.status);
         try std.testing.expect(std.mem.find(u8, res.body, "<edit_range>") == null);
     }
+}
+
+test "read_file keeps default 400-line read while allowing explicit line_count up to 1000" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const content = try longLineText(alloc, 1050);
+    defer alloc.free(content);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "many.txt", .data = content });
+    const workspace = try workspaceRoot(alloc, tmp);
+    defer alloc.free(workspace);
+
+    const registry = tool_dispatch.Registry{ .tools = &.{read_file_dispatch_tool} };
+    const Case = struct {
+        args: []const u8,
+        max_lines: usize = tool_dispatch.default_max_read_file_lines,
+        expected_footer: []const u8,
+    };
+    for ([_]Case{
+        .{ .args = "{\"path\":\"many.txt\"}", .expected_footer = "... [showing 400 of 1050 lines; use start_line/line_count to read more.]\n</content>" },
+        .{ .args = "{\"path\":\"many.txt\",\"line_count\":0}", .expected_footer = "... [showing 400 of 1050 lines; use start_line/line_count to read more.]\n</content>" },
+        .{ .args = "{\"path\":\"many.txt\",\"line_count\":1000}", .expected_footer = "... [showing 1000 of 1050 lines; use start_line/line_count to read more.]\n</content>" },
+        .{ .args = "{\"path\":\"many.txt\",\"line_count\":1500}", .expected_footer = "... [showing 1000 of 1050 lines; use start_line/line_count to read more.]\n</content>" },
+        .{ .args = "{\"path\":\"many.txt\",\"line_count\":750}", .max_lines = 500, .expected_footer = "... [showing 500 of 1050 lines; use start_line/line_count to read more.]\n</content>" },
+        .{ .args = "{\"path\":\"many.txt\",\"line_count\":10}", .max_lines = 0, .expected_footer = "... [showing 0 of 1050 lines; use start_line/line_count to read more.]\n</content>" },
+    }) |case| {
+        const res = try tool_dispatch.dispatchToolCall(.{
+            .allocator = alloc,
+            .permission_mode = .auto,
+            .workspace_root = workspace,
+            .max_read_file_lines = case.max_lines,
+        }, registry, .{
+            .id = "c_lines",
+            .name = "read_file",
+            .arguments_json = case.args,
+        });
+        defer res.deinit(alloc);
+        try std.testing.expectEqual(.success, res.status);
+        const start = std.mem.find(u8, res.body, "... [") orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(case.expected_footer, res.body[start..]);
+    }
+
+    const edit_res = try dispatchReadFileInWorkspace(alloc, workspace, "{\"path\":\"many.txt\",\"start_line\":1,\"line_count\":1000,\"for_edit\":true}");
+    defer edit_res.deinit(alloc);
+    try std.testing.expectEqual(.success, edit_res.status);
+    try std.testing.expect(std.mem.find(u8, edit_res.body, "\n<edit_range>") != null);
 }

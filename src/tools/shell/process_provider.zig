@@ -345,7 +345,7 @@ test "a macOS capture of a process that cannot be read says so, not that it is g
     );
 }
 
-test "FXC-2431: a macOS capture with a negative read length reads its errno" {
+test "a macOS capture with a negative read length reads its errno" {
     ScriptedMacOS.reset();
     ScriptedMacOS.bsd = .{ .negative = .SRCH };
     try std.testing.expectError(

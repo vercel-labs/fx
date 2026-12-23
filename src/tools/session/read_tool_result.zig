@@ -472,7 +472,7 @@ test "read_tool_result refuses a field beside its request wrapper, even one it t
         "{\"request\":\"{\\\"handle\\\":\\\"T1\\\"}\",\"a\\u001b[2J\":1}",
         "read_tool_result has no field \"a\\u001b[2J\" beside \"request\"; " ++ fields_text,
     );
-    // FXC-4866: every field beside the wrapper is named in one refusal.
+    // Every field beside the wrapper is named in one refusal.
     try expectDecodeFailure(
         "{\"request\":{\"handle\":\"T1\"},\"byte_cout\":10,\"skip\":null,\"query\":\"x\"}",
         "read_tool_result has no fields \"byte_cout\", \"query\" beside \"request\"; " ++ fields_text,
@@ -700,6 +700,26 @@ test "read_tool_result admission restores only omitted stored-result suffixes" {
             .expected_handle = "fx-command-replay-canonical.bin",
         },
         .{
+            .arguments_json = "{\"handle\":\"fx-command-replay-canonical\"}",
+            .expected_handle = "fx-command-replay-canonical.bin",
+        },
+        .{
+            .arguments_json = "{\"handle\":\" fx-command-replay-canonical \"}",
+            .expected_handle = "fx-command-replay-canonical.bin",
+        },
+        .{
+            .arguments_json = "{\"handle\":\"fx-command-replay-canonical.txt\"}",
+            .expected_handle = "fx-command-replay-canonical.txt",
+        },
+        .{
+            .arguments_json = "{\"handle\":\"fx-command-replay-../escape\"}",
+            .expected_handle = "fx-command-replay-../escape",
+        },
+        .{
+            .arguments_json = "{\"handle\":\"artifact-0123\"}",
+            .expected_handle = "artifact-0123",
+        },
+        .{
             .arguments_json = "{\"handle\":\"unknown-dogfood-handle\"}",
             .expected_handle = "unknown-dogfood-handle",
         },
@@ -871,6 +891,59 @@ test "read_tool_result pages and searches saved command replay handles" {
     try std.testing.expect(std.mem.find(u8, query, "needle tail") != null);
 }
 
+test "read_tool_result reads v2 blob and ephemeral command replays without .bin suffix" {
+    const alloc = std.testing.allocator;
+    var capture_arena = std.heap.ArenaAllocator.init(alloc);
+    defer capture_arena.deinit();
+    const capture_alloc = capture_arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const blob_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(blob_dir);
+
+    var memory = session_child_store.MemoryBlobsForTesting.initWithFiles(alloc, blob_dir);
+    defer memory.deinit();
+    var capability = try session_child_store.SessionChildCapability.initBlobs(alloc, memory.blobs(), "", .writable);
+    defer capability.deinit();
+    const capture = try command_replay_store.Capture.create(capture_alloc, 64 * 1024, &capability);
+    try capture.appendAcceptedRequired(capture_alloc, .stdout, "needle without suffix\n");
+    const descriptor = (try capture.retainRequired(capture_alloc)) orelse return error.TestExpectedReplay;
+    defer capture.releaseRetained(capture_alloc);
+    const stem = descriptor.handle[0 .. descriptor.handle.len - ".bin".len];
+    const args_json = try alloc.print("{{\"handle\":\"{s}\",\"query\":\"needle\"}}", .{stem});
+    defer alloc.free(args_json);
+    const ctx: tool_dispatch.DispatchContext = .{ .allocator = alloc, .session_child_capability = &capability };
+    const opened = try runForTest(ctx, args_json);
+    defer alloc.free(opened.text);
+    try std.testing.expect(std.mem.find(u8, opened.text, descriptor.handle) != null);
+    try std.testing.expect(std.mem.find(u8, opened.text, "needle without suffix") != null);
+
+    var ephemeral = command_replay_store.EphemeralStore.initForTesting(alloc, blob_dir);
+    defer ephemeral.deinit();
+    const eph_capture = try command_replay_store.Capture.createEphemeral(capture_alloc, 64 * 1024, &ephemeral);
+    try eph_capture.appendAcceptedRequired(capture_alloc, .stdout, "ephemeral needle\n");
+    const eph_desc = (try eph_capture.retainRequired(capture_alloc)) orelse return error.TestExpectedReplay;
+    defer eph_capture.releaseRetained(capture_alloc);
+    const eph_args = try alloc.print("{{\"handle\":\"{s}\",\"query\":\"ephemeral\"}}", .{eph_desc.handle[0 .. eph_desc.handle.len - ".bin".len]});
+    defer alloc.free(eph_args);
+    const eph_opened = try runForTest(.{ .allocator = alloc, .ephemeral_command_replay = &ephemeral }, eph_args);
+    defer alloc.free(eph_opened.text);
+    try std.testing.expect(std.mem.find(u8, eph_opened.text, "ephemeral needle") != null);
+
+    for ([_]struct { args: []const u8, expected: []const u8 }{
+        .{ .args = "{\"handle\":\"fx-command-replay-/etc/passwd\"}", .expected = "InvalidHandle" },
+        .{ .args = "{\"handle\":\"fx-command-replay-../etc/passwd\"}", .expected = "InvalidHandle" },
+        .{ .args = "{\"handle\":\"fx-command-replay-" ++ text_utils.repeat("0", 64) ++ "\"}", .expected = "ResultHandleNotFound" },
+    }) |bad| {
+        const input = (try decode(ctx, bad.args)).input;
+        defer input.deinit(alloc);
+        try std.testing.expect((try validate(ctx, input)) == null);
+        const res = try call(ctx, input);
+        defer res.deinit(alloc);
+        try std.testing.expect(std.mem.find(u8, res.failure, bad.expected) != null);
+    }
+}
+
 test "large web_search result is previewed and available through read_tool_result" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -980,7 +1053,7 @@ test "read_tool_result opens and searches turns and tool calls saved by compacti
         }
     }
     for ([_][]const u8{
-        "{\"request\":{\"search\":[\"a\",\"b\",\"c\",\"d\"]}}",
+        "{\"request\":{\"search\":[\"a\",\"b\",\"c\",\"d\",\"e\",\"f\",\"g\"]}}",
         "{\"request\":{\"search\":[]}}",
         "{\"request\":{\"search\":[\" \"]}}",
     }) |args| switch (try decode(ctx, args)) {
@@ -990,6 +1063,69 @@ test "read_tool_result opens and searches turns and tool calls saved by compacti
             return error.TestExpectedDecodeFailure;
         },
     };
+}
+
+test "read_tool_result search takes six phrases and finds each, and refuses a seventh" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    var capability = try session_child_store.SessionChildCapability.initLegacyRoute(alloc, dir, .tool_results, .writable);
+    defer capability.deinit();
+    // One record per phrase, so each phrase is found in its own record.
+    const saved = [_]struct { []const u8, []const u8 }{
+        .{ "M1", "M1 turn: deploy code\nUser 1:\nthe deploy code is ZEBRA-4471\n" },
+        .{ "M2", "M2 turn: customer\nUser 2:\nthe customer is Acme Fjord\n" },
+        .{ "T3", "T3 read_file: notes/plan.md\nCall ID: c3\n\nResult:\nplan token TULIP-903\n" },
+        .{ "M4", "M4 turn: release manager\nUser 4:\nthe release manager is Ilse Varga\n" },
+        .{ "T5", "T5 read_file: data/part-01.txt\nCall ID: c5\n\nResult:\nfirst checksum 1A2B3\n" },
+        .{ "M6", "M6 turn: pending task\nUser 6:\nremind me to rotate the staging key\n" },
+    };
+    for (saved) |record| {
+        const id, const content = record;
+        var name: compactor.RecordFileBuffer = undefined;
+        var entry = try capability.atomicReplace(alloc, .tool_results, compactor.recordFile(&name, id).?, content);
+        entry.deinit(alloc);
+    }
+    const ctx: tool_dispatch.DispatchContext = .{ .allocator = alloc, .session_child_capability = &capability };
+
+    const six = "{\"search\":[\"deploy code\",\"Acme Fjord\",\"plan token\",\"release manager\",\"first checksum\",\"staging key\"]}";
+    switch (try decode(ctx, six)) {
+        .input => |value| value.deinit(alloc),
+        .failure => |text| {
+            defer alloc.free(text);
+            std.debug.print("six phrases refused: {s}\n", .{text});
+            return error.TestUnexpectedDecodeFailure;
+        },
+    }
+    const found = try runForTest(ctx, six);
+    defer alloc.free(found.text);
+    for ([_][]const u8{
+        "Every word of \"deploy code\" is in 1 turn (M1).",
+        "Every word of \"Acme Fjord\" is in 1 turn (M2).",
+        "Every word of \"plan token\" is in 1 tool call (T3).",
+        "Every word of \"release manager\" is in 1 turn (M4).",
+        "Every word of \"first checksum\" is in 1 tool call (T5).",
+        "Every word of \"staging key\" is in 1 turn (M6).",
+    }) |line| {
+        if (std.mem.find(u8, found.text, line) == null) {
+            std.debug.print("missing {s} in:\n{s}\n", .{ line, found.text });
+            return error.TestExpectedEqual;
+        }
+    }
+
+    const seven = "{\"search\":[\"deploy code\",\"Acme Fjord\",\"plan token\",\"release manager\",\"first checksum\",\"staging key\",\"codename\"]}";
+    switch (try decode(ctx, seven)) {
+        .input => |value| {
+            value.deinit(alloc);
+            return error.TestExpectedDecodeFailure;
+        },
+        .failure => |text| {
+            defer alloc.free(text);
+            try std.testing.expectEqualStrings("read_tool_result field \"search\" must be 1 to 6 non-empty strings", text);
+        },
+    }
 }
 
 /// Runs one `read_tool_result` call through decode, validate, and call, and

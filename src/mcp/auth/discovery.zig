@@ -173,7 +173,7 @@ pub fn sameOrigin(x: Url, y: Url) bool {
 
 /// The server's canonical URI, for `resource`: scheme and
 /// host lowercased, no fragment, no trailing slash on the path.
-pub fn canonicalResource(a: Allocator, url: []const u8) (Allocator.Error || error{InvalidUrl})![]const u8 {
+fn canonicalResource(a: Allocator, url: []const u8) (Allocator.Error || error{InvalidUrl})![]const u8 {
     const u = parseUrl(url) orelse return error.InvalidUrl;
     const out = try a.alloc(u8, u.origin.len + u.rest.len);
     _ = std.ascii.lowerString(out[0..u.origin.len], u.origin);
@@ -192,7 +192,7 @@ pub fn canonicalResource(a: Allocator, url: []const u8) (Allocator.Error || erro
 
 /// RFC 9728 §3.3: the resource metadata's `resource` names this server:
 /// the same origin, and its path the server's or a whole-segment prefix of it.
-pub fn resourceAllowed(server_url: []const u8, resource: []const u8) bool {
+fn resourceAllowed(server_url: []const u8, resource: []const u8) bool {
     const s = parseUrl(server_url) orelse return false;
     const r = parseUrl(resource) orelse return false;
     if (!sameOrigin(s, r)) return false;
@@ -309,7 +309,7 @@ pub const ResourceMetadata = struct {
     scopes: ?[]const u8,
 };
 
-pub const DocumentError = Allocator.Error || error{ Malformed, NoAuthorizationServer, ResourceMismatch, IssuerMismatch, NoPkce, InsecureEndpoint, InternalEndpoint };
+const DocumentError = Allocator.Error || error{ Malformed, NoAuthorizationServer, ResourceMismatch, IssuerMismatch, NoPkce, InsecureEndpoint, InternalEndpoint };
 
 /// Reads protected resource metadata for `server_url`.
 pub fn parseResourceMetadata(a: Allocator, raw: []const u8, server_url: []const u8) DocumentError!ResourceMetadata {

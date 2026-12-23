@@ -563,6 +563,22 @@ pub const RequestRecovery = struct {
     /// send's effort updates do. Any other kind makes the module wait or ask
     /// the user; the caller then calls `waitForSend`.
     pub fn failed(self: *RequestRecovery, failure: Failure) !?Send {
+        return self.reportFailure(failure, .answers_nothing);
+    }
+
+    /// `failed` for a failure whose wait for a model pick the host opened
+    /// before this report, so the person could pick as soon as the error
+    /// showed: a pick the host claimed for that wait answers it, also when
+    /// it came before this report (`tests/tla/recovery/ModelRecovery.tla`
+    /// NoStrandedPick).
+    pub fn failedWithPickWait(self: *RequestRecovery, failure: Failure) !?Send {
+        return self.reportFailure(failure, .answers_the_wait);
+    }
+
+    /// What a model pick made before a failure report does.
+    const EarlyPick = enum { answers_nothing, answers_the_wait };
+
+    fn reportFailure(self: *RequestRecovery, failure: Failure, early_pick: EarlyPick) !?Send {
         // An answer given before this failure answers nothing, except a
         // sign-in that finished, or a model the person picked, while a resend
         // for a sign-in was on the wire: the module keeps that one for the
@@ -575,10 +591,16 @@ pub const RequestRecovery = struct {
         if (self.sign_in_closed_flag) |flag| if (flag.swap(false, .seq_cst)) {
             debug_trace.eventf("recovery", "answer_dropped", self.trace_ctx, "event=sign_in_closed origin=failed_send reason=the_failed_send_tried_the_saved_login", .{});
         };
-        if (self.model_pick_flag) |flag| if (flag.swap(false, .seq_cst)) {
+        // A pick for the wait this failure opens stays in its flag, and
+        // `waitForSend` delivers it once the module waits for the person.
+        if (early_pick == .answers_nothing) if (self.model_pick_flag) |flag| if (flag.swap(false, .seq_cst)) {
             _ = try self.deliverAnswer(.model_picked, "failed_send");
         };
         const send = try self.event(.{ .failed = failure });
+        // The module sent again on its own, so no wait opened for the pick.
+        if (send != null and early_pick == .answers_the_wait) if (self.model_pick_flag) |flag| if (flag.swap(false, .seq_cst)) {
+            debug_trace.eventf("recovery", "answer_dropped", self.trace_ctx, "event=model_picked origin=failed_send reason=no_wait_opened", .{});
+        };
         // fx compacts a request before it reports it too long, so the turn
         // loop reports a compacted send's failure again at once
         // (`orchestrator.zig` waitForUser), and the hook hears that answer.
@@ -1188,6 +1210,7 @@ pub const RequestRecovery = struct {
                 debug_trace.logf("recovery", "wait pulse failed err={s}", .{@errorName(err)});
             };
         }
+        // An early wakeup (such as task cancellation) simply returns to the loop, which rechecks cancellation and the clock.
         io_mod.getIo().sleep(.fromNanoseconds(@as(i96, ms) * std.time.ns_per_ms), .awake) catch {};
     }
 };
@@ -1611,6 +1634,79 @@ test "a continue or a closed sign-in before an ordinary failure answers nothing"
     // The request still waits, then resends.
     _ = (try request.waitForSend()).?;
     try std.testing.expectEqual(@as(u16, 2), request.attempt());
+}
+
+test "a model pick claimed for the wait a failure opens answers it, also when it came before the report" {
+    const worker_runtime = @import("../worker_runtime.zig");
+    var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake.deinit();
+    const deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var worker: worker_runtime.WorkerRuntime = .{};
+    worker.active_turn_id = 7;
+    var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    request.continue_flag = &worker.recovery_continue_requested;
+    request.model_pick_flag = &worker.recovery_model_picked;
+    defer request.deinit();
+
+    _ = try request.start(false, null);
+    const wait_gen = worker.beginMissingModelWait(.{
+        .turn_id = 7,
+        .provider = .gateway,
+        .credential_source = .ai_gateway_api_key,
+        .model = "alpha",
+        .account_id = null,
+        .gateway_team = null,
+    });
+    // The person picks as soon as the error shows, before fx reports it.
+    try std.testing.expect(worker.tryContinueMissingModelWait(.{
+        .expected_generation = wait_gen,
+        .provider = .gateway,
+        .credential_source = .ai_gateway_api_key,
+        .account_id = null,
+        .gateway_team = null,
+        .model = "beta",
+    }));
+    try std.testing.expect(try request.failedWithPickWait(.{ .kind = .rejected }) == null);
+    try std.testing.expect(request.waitsForUser());
+
+    // The wait takes the pick at once and sends on the picked model.
+    _ = (try request.waitForSend()).?;
+    try std.testing.expect(request.takePickedModel());
+    const selection = worker.takeContinueSelectionForGeneration(wait_gen) orelse return error.TestExpectedSelection;
+    try std.testing.expectEqualStrings("beta", selection.modelText());
+}
+
+test "a model pick before an ordinary failure answers nothing, and one before a resend of fx's own is dropped" {
+    var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake.deinit();
+    const deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var continue_flag = std.atomic.Value(bool).init(false);
+    var pick_flag = std.atomic.Value(bool).init(false);
+    var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    request.continue_flag = &continue_flag;
+    request.model_pick_flag = &pick_flag;
+    defer request.deinit();
+
+    _ = try request.start(false, null);
+    pick_flag.store(true, .seq_cst);
+    try std.testing.expect(try request.failed(.{ .kind = .rejected }) == null);
+    try std.testing.expect(!pick_flag.load(.seq_cst));
+    try std.testing.expect(request.waitsForUser());
+    try std.testing.expect(!request.takePickedModel());
+
+    // A wait the module never opens, as for a refusal of effort updates it
+    // resends without, takes no pick.
+    var second = RequestRecovery.init(&deps, &cancel_flag, .{});
+    second.continue_flag = &continue_flag;
+    second.model_pick_flag = &pick_flag;
+    defer second.deinit();
+    _ = try second.start(false, null);
+    pick_flag.store(true, .seq_cst);
+    try std.testing.expect(try second.failedWithPickWait(.{ .kind = .rejected, .updates_refused = true }) != null);
+    try std.testing.expect(!pick_flag.load(.seq_cst));
+    try std.testing.expect(!second.takePickedModel());
 }
 
 test "Esc during a wait stops waiting and cancel clears the status" {

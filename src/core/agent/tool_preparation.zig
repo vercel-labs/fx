@@ -21,19 +21,19 @@ pub const CallbackTerminal = struct {
     status: ToolStatus = .success,
 };
 
-pub const ClassifierFn = *const fn (
+const ClassifierFn = *const fn (
     ctx: ?*anyopaque,
     alloc: Allocator,
     call: ToolCall,
 ) anyerror!?CallbackTerminal;
 
-pub const CandidateClassifierFn = *const fn (
+const CandidateClassifierFn = *const fn (
     ctx: ?*anyopaque,
     alloc: Allocator,
     call: ToolCall,
 ) anyerror!bool;
 
-pub const Classifiers = struct {
+const Classifiers = struct {
     ctx: ?*anyopaque = null,
     idempotent: ClassifierFn,
     validation: ClassifierFn,
@@ -160,7 +160,7 @@ pub const ReadyCallBatch = struct {
 
 /// Classifies one effective `.ready` lifecycle call without permission,
 /// presentation, execution, or product-state mutation.
-pub fn prepareReadyCall(alloc: Allocator, call: ToolCall, config: Config) !Result {
+fn prepareReadyCall(alloc: Allocator, call: ToolCall, config: Config) !Result {
     if (call.provenance == .provider_executed or call.argument_integrity != .valid) {
         return error.NotLifecycleReady;
     }
@@ -395,7 +395,7 @@ fn isCapturedCommandCall(
 /// Reprojects a prepared registered ordinary candidate immediately before its
 /// permission boundary. A mismatch means the scope used for project context is
 /// no longer the scope the raw permission/dispatch path would observe.
-pub fn ordinaryApplicableTargetsFresh(
+fn ordinaryApplicableTargetsFresh(
     alloc: Allocator,
     call: ToolCall,
     tool_registry: tool_dispatch.Registry,
@@ -412,7 +412,7 @@ pub fn ordinaryApplicableTargetsFresh(
     );
 }
 
-pub const OrdinaryTargetFreshness = enum {
+const OrdinaryTargetFreshness = enum {
     fresh,
     target_changed,
     target_unavailable,
@@ -463,7 +463,7 @@ pub fn ordinaryApplicableTargetFreshnessInScope(
         .target_changed;
 }
 
-pub fn ordinaryApplicableTargetsFreshInScope(
+fn ordinaryApplicableTargetsFreshInScope(
     alloc: Allocator,
     call: ToolCall,
     tool_registry: tool_dispatch.Registry,

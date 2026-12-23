@@ -7,7 +7,6 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
-  readdirSync,
   realpathSync,
   rmSync,
   writeFileSync,
@@ -24,11 +23,9 @@ import {
   serializedToolNames,
   toolByName,
   toolShapesWithoutDescriptions,
-  VERIFY_SERIALIZED_TOOL_NAMES,
   WEB_SEARCH_GUIDANCE,
   contentText,
 } from "./conditional-guidance-oracle";
-import { expectPermissionModeContext } from "./permission-mode-context";
 import { fakeGatewayTitleDefault, TITLE_GENERATION_MARKER } from "./tmux-helpers";
 import { logLines, onlySessionId, savedText, sessionDir } from "./saved-sessions";
 import { bunSpawnFx, spawnFx } from "./fx-spawn";
@@ -86,29 +83,6 @@ function outerToolCalls(calls: Array<{ id: string; name: string; input: object }
       toolName: call.name,
       input: call.input,
     })),
-    {
-      type: "finish",
-      finishReason: { unified: "tool-calls", raw: "tool-calls" },
-    },
-  ]);
-}
-
-function outerSerializedToolCall(
-  id: string,
-  name: string,
-  input: string,
-  assistantText?: string,
-) {
-  return sse([
-    ...(assistantText
-      ? [{ type: "text-delta", id: "answer_1", delta: assistantText }]
-      : []),
-    {
-      type: "tool-call",
-      toolCallId: id,
-      toolName: name,
-      input,
-    },
     {
       type: "finish",
       finishReason: { unified: "tool-calls", raw: "tool-calls" },
@@ -572,9 +546,9 @@ describe("web_search Gateway fixture", () => {
   test(
     "fx ask names a web_search call with a wide query on whole characters with an ellipsis",
     async () => {
-      // FXC-4463: the label clips the query into 160 bytes, which hold fewer
-      // than its 117 columns of wide characters, and it was cut inside a
-      // character, shown as `\xe7`, with no "...".
+      // The label clips the query into 160 bytes, which hold fewer than its
+      // 117 columns of wide characters; a cut inside a character would show
+      // as `\xe7`, with no "...".
       const root = createIsolatedRoot();
       const gateway = startFakeGateway([
         outerSearchCall({ query: "\u754c".repeat(61) }),
@@ -1337,6 +1311,48 @@ describe("web_search Gateway fixture", () => {
             ),
           );
           expect(findUnavailableCapabilityReferences(request)).toEqual([]);
+          expect(customProviderGuidanceState(request)).toEqual({
+            providerToolIndices: [],
+            guidanceMessageIndices: [],
+          });
+        } finally {
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "FX_WEB_SEARCH_BACKEND=none omits direct provider search in full-access mode",
+    async () => {
+      for (const value of ["none", " none "] as const) {
+        const root = createIsolatedRoot();
+        const gateway = startFakeGateway([outerText("answered without search")]);
+        try {
+          const result = await runFx(
+            ["ask", "--full-access", "--json", "--no-save", "Answer from local knowledge only."],
+            {
+              cwd: root.workspace,
+              env: fakeGatewayEnv(root, gateway, {
+                FX_WEB_SEARCH_BACKEND: value,
+              }),
+              timeoutMs: TIMEOUT,
+            },
+          );
+
+          const json = parseFxJson(result);
+          expect(json.output).toContain("answered without search");
+          expect(json.tool_calls).toHaveLength(0);
+          expect(gateway.requests).toHaveLength(1);
+          const body = gateway.requests[0]!.body;
+          expect(body).not.toContain("gateway.exa_search");
+          expect(body).not.toContain("gateway.perplexity_search");
+          expect(body).not.toContain("gateway.parallel_search");
+          expect(body).not.toContain('"name":"web_search"');
+          const request = parseGatewayRequest(body);
+          expect(serializedToolNames(request)).not.toContain("exa_search");
           expect(customProviderGuidanceState(request)).toEqual({
             providerToolIndices: [],
             guidanceMessageIndices: [],

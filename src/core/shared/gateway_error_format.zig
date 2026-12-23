@@ -4,6 +4,7 @@ const text_utils = @import("text_utils.zig");
 const url_reader = @import("url_reader.zig");
 const types = @import("types.zig");
 const token_pass = @import("../gateway/token_pass.zig");
+const token_pass_team = @import("../gateway/token_pass_team.zig");
 
 const Allocator = std.mem.Allocator;
 const max_published_error_bytes: usize = 1024;
@@ -73,7 +74,7 @@ pub fn formatHttpErrorMessage(alloc: Allocator, status: std.http.Status, detail:
     return formatHttpDiagnostic(alloc, status, detail, httpErrorTitle(status_code), max_published_error_bytes);
 }
 
-pub const HttpErrorNotice = struct {
+const HttpErrorNotice = struct {
     body: []u8,
     codes: []u8,
     /// The Token Pass cause a 403's JSON error message names, read from the
@@ -103,14 +104,12 @@ pub fn formatHttpErrorNotice(alloc: Allocator, status: std.http.Status, detail: 
     var body = try sanitizeExternalText(alloc, body_source, max_published_error_bytes);
     errdefer alloc.free(body);
     var denied: ?token_pass.DeniedCause = null;
-    if (status_code == 403) {
-        if (message) |text| {
-            if (token_pass.deniedCause(text)) |cause| {
-                denied = cause;
-                const with_rows = try fmt_rt.allocPrint(alloc, "{s}\n{s}", .{ body, token_pass.deniedActionRows(cause) });
-                alloc.free(body);
-                body = with_rows;
-            }
+    if (message) |text| {
+        if (refusalCause(status_code, text)) |cause| {
+            denied = cause;
+            const with_rows = try fmt_rt.allocPrint(alloc, "{s}\n{s}", .{ body, token_pass.deniedActionRows(cause) });
+            alloc.free(body);
+            body = with_rows;
         }
     }
 
@@ -179,6 +178,28 @@ pub fn namesOutOfCredits(alloc: Allocator, detail: []const u8) bool {
 /// or an HTTP 404 with no conflicting code whose message names `rejected_model`
 /// directly as missing or unavailable.
 pub fn namesModelNotFound(alloc: Allocator, status: std.http.Status, detail: []const u8, rejected_model: []const u8) bool {
+    return modelNotFound(alloc, status, detail, rejected_model, .any);
+}
+
+/// Whether a refusal surely names `rejected_model` as missing: a structured
+/// `model_not_found` code or type, or a message that ends with "not found" or
+/// "does not exist". Any other wording, such as `Model '<id>' is not available
+/// for image input`, can mean the model is there and refuses something the
+/// request carries.
+pub fn namesModelSurelyMissing(alloc: Allocator, status: std.http.Status, detail: []const u8, rejected_model: []const u8) bool {
+    return modelNotFound(alloc, status, detail, rejected_model, .surely_missing);
+}
+
+/// Which message endings name the model as missing.
+const MessageTail = enum {
+    /// Every ending in `isExactModelMissingMessage`, with any text after it.
+    any,
+    /// "not found", "was not found", or "does not exist", with nothing after
+    /// it but punctuation.
+    surely_missing,
+};
+
+fn modelNotFound(alloc: Allocator, status: std.http.Status, detail: []const u8, rejected_model: []const u8, tail: MessageTail) bool {
     switch (status) {
         .not_found, .bad_request, .unprocessable_entity => {},
         else => return false,
@@ -201,11 +222,11 @@ pub fn namesModelNotFound(alloc: Allocator, status: std.http.Status, detail: []c
             }
             if (status != .not_found) return false;
             const message = fields.message orelse return false;
-            return isExactModelMissingMessage(message, rejected_model);
+            return isExactModelMissingMessage(message, rejected_model, tail);
         }
     }
     if (status != .not_found) return false;
-    return isExactModelMissingMessage(detail, rejected_model);
+    return isExactModelMissingMessage(detail, rejected_model, tail);
 }
 
 fn isGenericNotFoundCode(code: []const u8) bool {
@@ -223,7 +244,7 @@ fn isGenericNotFoundType(kind: []const u8) bool {
 /// (e.g. `Model '<id>' not found` or `The model <id> does not exist`), never
 /// unrelated sentences such as `Model configuration file not found` or
 /// `Model pricing is not available`.
-fn isExactModelMissingMessage(raw: []const u8, rejected_model: []const u8) bool {
+fn isExactModelMissingMessage(raw: []const u8, rejected_model: []const u8, tail: MessageTail) bool {
     if (rejected_model.len == 0) return false;
     var rest = std.mem.trim(u8, raw, " \t\r\n");
     if (std.ascii.startsWithIgnoreCase(rest, "the ")) {
@@ -259,7 +280,10 @@ fn isExactModelMissingMessage(raw: []const u8, rejected_model: []const u8) bool 
         if (std.ascii.startsWithIgnoreCase(rest, suffix)) {
             const after = rest[suffix.len..];
             if (after.len == 0 or after[0] == '.' or after[0] == ' ' or after[0] == ',' or after[0] == ';' or after[0] == ':') {
-                return true;
+                return switch (tail) {
+                    .any => true,
+                    .surely_missing => saysMissing(suffix) and std.mem.trim(u8, after, " \t\r\n.!,;:").len == 0,
+                };
             }
         }
     }
@@ -326,6 +350,48 @@ test "namesModelNotFound matches definitive model_not_found rejections only" {
     try std.testing.expect(!namesModelNotFound(alloc, .not_found, "", alpha));
 }
 
+fn saysMissing(ending: []const u8) bool {
+    return std.mem.eql(u8, ending, "not found") or std.mem.eql(u8, ending, "was not found") or std.mem.eql(u8, ending, "does not exist");
+}
+
+test "only a structured code or a message that ends in not found surely names a missing model" {
+    const alloc = std.testing.allocator;
+    const alpha = "alpha-provider/model-alpha";
+    const missing = [_][]const u8{
+        \\{"error":{"message":"Model 'alpha-provider/model-alpha' not found","type":"model_not_found","param":{"modelId":"alpha-provider/model-alpha"}}}
+        ,
+        \\{"error":{"code":"model_not_found","message":"Model 'alpha-provider/model-alpha' is not available for image input"}}
+        ,
+        \\{"error":{"type":"not_found_error","message":"The model alpha-provider/model-alpha does not exist."}}
+        ,
+        "Model 'alpha-provider/model-alpha' not found.",
+        "Model 'alpha-provider/model-alpha' was not found",
+        "The model alpha-provider/model-alpha does not exist",
+    };
+    for (missing) |detail| try std.testing.expect(namesModelSurelyMissing(alloc, .not_found, detail, alpha));
+    // A model id that names an input kind is still a missing model.
+    try std.testing.expect(namesModelSurelyMissing(alloc, .not_found, "Model 'x/vision-file-1' not found", "x/vision-file-1"));
+    // Any other wording may be about something the request carries.
+    const maybe_input = [_][]const u8{
+        "Model 'alpha-provider/model-alpha' is not available for image input",
+        \\{"error":{"type":"not_found_error","message":"Model 'alpha-provider/model-alpha' is not available for image input"}}
+        ,
+        \\{"error":{"message":"Model 'alpha-provider/model-alpha' is unavailable with PDF files."}}
+        ,
+        "Model 'alpha-provider/model-alpha' not found for vision requests",
+        "Model 'alpha-provider/model-alpha' is not available for multimodal requests",
+        "Model 'alpha-provider/model-alpha' is not available with this content type",
+        "Model 'alpha-provider/model-alpha' is not available for photos",
+        "Model 'alpha-provider/model-alpha' is not available in this region",
+        "Model 'alpha-provider/model-alpha' no longer available",
+    };
+    for (maybe_input) |detail| {
+        try std.testing.expect(!namesModelSurelyMissing(alloc, .not_found, detail, alpha));
+        // The model-pick wait reads them as before.
+        try std.testing.expect(namesModelNotFound(alloc, .not_found, detail, alpha));
+    }
+}
+
 test "namesOutOfCredits reads the credits and quota codes only" {
     const alloc = std.testing.allocator;
     try std.testing.expect(namesOutOfCredits(alloc,
@@ -342,6 +408,33 @@ test "namesOutOfCredits reads the credits and quota codes only" {
     ));
     try std.testing.expect(!namesOutOfCredits(alloc, "credit_card_required"));
     try std.testing.expect(!namesOutOfCredits(alloc, ""));
+}
+
+/// Whether an HTTP error is AI Gateway's 429 for a used-up Token Pass 5-hour
+/// limit, read from the message its body shows. Such a refusal lasts until
+/// the window's reset, as a daily limit does until its own.
+pub fn namesTokenPassWindowLimit(alloc: Allocator, status: std.http.Status, detail: []const u8) bool {
+    if (status != .too_many_requests) return false;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, detail, .{}) catch return false;
+    defer parsed.deinit();
+    const error_object = errorObjectOf(parsed.value) orelse return false;
+    const message = errorCodeAndMessage(error_object).message orelse return false;
+    return token_pass.namesWindowLimit(message);
+}
+
+test "namesTokenPassWindowLimit reads only AI Gateway's 429 for a used-up 5-hour limit" {
+    const alloc = std.testing.allocator;
+    const window_body =
+        \\{"error":{"message":"Your Vercel Token Pass 5-hour limit is used up. It resets in 3h 13m (2026-12-14T23:12:30Z). Upgrade to Token Pass Plus to remove the 5-hour limit: https://vercel.com/acme/~/ai-gateway/token-pass.","type":"rate_limit_exceeded","param":{"name":"RateLimitExceededError","statusCode":429}}}
+    ;
+    try std.testing.expect(namesTokenPassWindowLimit(alloc, .too_many_requests, window_body));
+    // Every other rate limit shares the window's type.
+    try std.testing.expect(!namesTokenPassWindowLimit(alloc, .too_many_requests,
+        \\{"error":{"message":"Rate limit exceeded","type":"rate_limit_exceeded"}}
+    ));
+    try std.testing.expect(!namesTokenPassWindowLimit(alloc, .forbidden, window_body));
+    try std.testing.expect(!namesTokenPassWindowLimit(alloc, .too_many_requests, "Your Vercel Token Pass 5-hour limit is used up."));
+    try std.testing.expect(!namesTokenPassWindowLimit(alloc, .too_many_requests, ""));
 }
 
 /// What an error body's message says when it gives no reason: nothing, or
@@ -811,23 +904,31 @@ fn formatParsedHttpMessage(
     } else if (message) |message_text| {
         try out.writer.print(" · {s}", .{message_text});
     }
-    if (status_code == 403) {
-        if (message) |message_text| {
-            if (token_pass.deniedCause(message_text)) |cause| {
-                try out.writer.print(" · {s}", .{token_pass.deniedHint(cause)});
-            }
+    if (message) |message_text| {
+        if (refusalCause(status_code, message_text)) |cause| {
+            try out.writer.print(" · {s}", .{token_pass.deniedHint(cause)});
         }
     }
     return out.toOwnedSlice();
 }
 
+/// The Token Pass cause of a refusal, for the team of the process's AI
+/// Gateway credential (`token_pass.refusalCause`). Only AI Gateway sends the
+/// words the causes match.
+fn refusalCause(status_code: u16, message: []const u8) ?token_pass.DeniedCause {
+    if (status_code != 402 and status_code != 403) return null;
+    return token_pass.refusalCause(status_code, message, status_code == 402 and token_pass_team.hasPass());
+}
+
 test "a Token Pass 403 names what to do next" {
     const alloc = std.testing.allocator;
+    // AI Gateway's words for a used-up pass on a request that cannot fall back.
     const used_up = try formatHttpErrorMessage(alloc, .forbidden,
-        \\{"error":{"message":"Your Vercel Token Pass credits are used up until your next billing cycle.","type":"no_providers_available"}}
+        \\{"error":{"message":"Your Vercel Token Pass credits are used up until your next billing cycle. Token Pass requests fail rather than falling back to AI Gateway credits.","type":"no_providers_available"}}
     );
     defer alloc.free(used_up);
-    try std.testing.expect(std.mem.startsWith(u8, used_up, "API access denied · HTTP 403 · no_providers_available: Your Vercel Token Pass credits are used up until your next billing cycle. · This API key spends only Token Pass credit"));
+    try std.testing.expectEqualStrings("API access denied · HTTP 403 · no_providers_available: Your Vercel Token Pass credits are used up until your next billing cycle. " ++
+        "Token Pass requests fail rather than falling back to AI Gateway credits. · See when Token Pass credit resets in the Token Pass tab at " ++ token_pass.dashboard_url ++ ".", used_up);
 
     const no_pass = try formatHttpErrorMessage(alloc, .forbidden,
         \\{"error":{"message":"This model requires an active Vercel Token Pass.","type":"no_providers_available"}}
@@ -841,7 +942,31 @@ test "a Token Pass 403 names what to do next" {
         \\{"error":{"message":"Your Vercel Token Pass credits are used up until your next billing cycle.","type":"no_providers_available"}}
     );
     defer alloc.free(other_status);
-    try std.testing.expect(std.mem.find(u8, other_status, "spends only Token Pass") == null);
+    try std.testing.expect(std.mem.find(u8, other_status, "See when Token Pass credit resets") == null);
+}
+
+test "AI Gateway's balance 402 tells a team with Token Pass that its pass credit is used up" {
+    const alloc = std.testing.allocator;
+    defer token_pass_team.clear();
+    const balance =
+        \\{"error":{"message":"AI Gateway requires a positive credit balance for all requests (including BYOK requests). Buy AI Gateway Credit at https://vercel.com/acme/~/ai-gateway?modal=top-up.","type":"insufficient_funds"}}
+    ;
+    const hint = " · See when Token Pass credit resets in the Token Pass tab at " ++ token_pass.dashboard_url ++ ".";
+
+    // A team without Token Pass gets AI Gateway's words alone.
+    token_pass_team.clear();
+    const plain = try formatHttpErrorMessage(alloc, .payment_required, balance);
+    defer alloc.free(plain);
+    try std.testing.expect(std.mem.find(u8, plain, "Token Pass") == null);
+
+    token_pass_team.publishAnswer(.has_pass, true);
+    const used_up = try formatHttpErrorMessage(alloc, .payment_required, balance);
+    defer alloc.free(used_up);
+    try std.testing.expect(std.mem.endsWith(u8, used_up, hint));
+    const notice = try formatHttpErrorNotice(alloc, .payment_required, balance);
+    defer notice.deinit(alloc);
+    try std.testing.expectEqual(token_pass.DeniedCause.credit_used_up, notice.denied.?);
+    try std.testing.expect(std.mem.find(u8, notice.body, "See when Token Pass credit resets") != null);
 }
 
 test "formatHttpErrorNotice falls back to the param when the message is empty" {

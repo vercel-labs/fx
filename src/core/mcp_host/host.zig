@@ -2,7 +2,6 @@
 //! engine, and the catalog the model sees.
 
 const std = @import("std");
-const build_options = @import("build_options");
 const builtin = @import("builtin");
 const mcp_contract = @import("../mcp/mcp_contract.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
@@ -51,7 +50,7 @@ pub const Extras = struct {
     read_stamp: ?*?u64 = null,
 };
 
-pub const BeforeChange = struct {
+const BeforeChange = struct {
     context: *anyopaque,
     wait: *const fn (context: *anyopaque) error{Canceled}!void,
 };
@@ -120,8 +119,7 @@ pub const Host = struct {
         return h;
     }
 
-    /// Stops every server and frees the host. A retired host's servers count as gone once they stop, so other hosts
-    /// start theirs while its store cleanups still run; the host counts as gone only once it is freed, so a caller that
+    /// Stops every server and frees the host. A retired host counts as gone only once it is freed, so a caller that
     /// waits for the retired hosts (`waitRetired`) never sees one whose memory is still allocated.
     pub fn destroy(h: *Host) void {
         const gpa = h.gpa;
@@ -134,7 +132,7 @@ pub const Host = struct {
             d.release.waitUncancelable(d.io);
         }
         gpa.destroy(h);
-        if (was_retired) runtime_mod.retiredHostFreed();
+        if (was_retired) runtime_mod.retireEnded();
         if (hold) |d| d.done.set(d.io);
     }
 
@@ -148,23 +146,12 @@ pub const Host = struct {
         inherited: *const std.process.Environ.Map,
         notes: []const []const u8,
     ) !void {
-        return h.reloadWithPins(configs, inherited, notes, if (build_options.libfx) .{} else null, if (build_options.libfx) .{} else null);
-    }
-
-    pub fn reloadWithPins(
-        h: *Host,
-        configs: []const mcp_contract.McpServerConfig,
-        inherited: *const std.process.Environ.Map,
-        notes: []const []const u8,
-        mod_pins: runtime_mod.ModPinsArg,
-        mods_root: runtime_mod.ModsRootArg,
-    ) !void {
         h.notes_mutex.lockUncancelable(h.runtime.io);
         const old = h.notes;
         h.notes = notes;
         h.notes_mutex.unlock(h.runtime.io);
         freeNotes(h.gpa, old);
-        try h.catalog.reload(try h.runtime.reloadWithPins(configs, inherited, mod_pins, mods_root));
+        try h.catalog.reload(try h.runtime.reload(configs, inherited));
     }
 
     /// How many notes the host has now. Any thread may call it while a reload replaces them.

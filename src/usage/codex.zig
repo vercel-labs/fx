@@ -106,19 +106,19 @@ pub const Profile = struct {
 };
 
 /// One model at one speed (`standard`, `fast`) on one day.
-pub const ModelValue = struct {
+const ModelValue = struct {
     model: []const u8,
     speed: []const u8,
     value: f64,
 };
 
 /// Usage from one surface (the CLI, the desktop app, ...) on one day.
-pub const SurfaceValue = struct {
+const SurfaceValue = struct {
     surface: []const u8,
     value: f64,
 };
 
-pub const BreakdownDay = struct {
+const BreakdownDay = struct {
     /// Days since the Unix epoch.
     day: i64,
     models: []const ModelValue = &.{},
@@ -166,7 +166,10 @@ pub const Breakdown = struct {
         const days = try alloc.alloc(BreakdownDay, self.days.len);
         for (days, self.days) |*to, from| {
             const models = try alloc.alloc(ModelValue, from.models.len);
-            for (models, from.models) |*m, f| m.* = .{ .model = try alloc.dupe(u8, f.model), .speed = try alloc.dupe(u8, f.speed), .value = f.value };
+            for (models, from.models) |*m, f| {
+                // check_alloc_literals: every caller passes an arena, directly or through `Usage.clone`.
+                m.* = .{ .model = try alloc.dupe(u8, f.model), .speed = try alloc.dupe(u8, f.speed), .value = f.value };
+            }
             const surfaces = try alloc.alloc(SurfaceValue, from.surfaces.len);
             for (surfaces, from.surfaces) |*s, f| s.* = .{ .surface = try alloc.dupe(u8, f.surface), .value = f.value };
             to.* = .{ .day = from.day, .models = models, .surfaces = surfaces };
@@ -240,7 +243,7 @@ pub fn formatShare(buf: *[8]u8, percent: f64) []const u8 {
 
 /// A readable name for one of ChatGPT's surface keys; work and personal
 /// variants share one name, so their usage adds up.
-pub fn surfaceLabel(key: []const u8) []const u8 {
+fn surfaceLabel(key: []const u8) []const u8 {
     const names = [_]struct { []const u8, []const u8 }{
         .{ "desktop_app", "desktop app" },
         .{ "work_desktop", "desktop app" },
@@ -293,6 +296,7 @@ pub const Usage = struct {
             to.* = from;
             to.name = try alloc.dupe(u8, from.name);
         }
+        // check_alloc_literals: every caller passes an arena.
         return .{
             .plan = try alloc.dupe(u8, self.plan),
             .limits = limits,

@@ -30,7 +30,7 @@ import { checkTrace, type TraceRecord, type Verdict } from "./trace";
 
 const SERVICE = "FX_MCP_OAUTH_CREDENTIALS_V3";
 const ACCOUNT_PREFIX = "fx-tla-mcp-lock-";
-/** credentials.zig hold_budget_ms and hold_slack_ms. */
+/** credentials.zig call_budget_ms and hold_slack_ms. */
 const BUDGET = 10_000;
 const SLACK = 2_000;
 /** Scheduling noise allowed around every deadline. */
@@ -67,7 +67,7 @@ function executable(pid: number): string | null {
  * a stopped process cannot exit, so each pid there is still that call.
  * `halts` stops the scene's slowReads loops.
  */
-interface Scene { f: Fixture; account: string; lock: string; t0: number; records: TraceRecord[]; procs: Proc[]; paused: Set<number>; timers: ReturnType<typeof setTimeout>[]; halts: Array<() => void>; seeded?: boolean; cleaned?: boolean }
+interface Scene { f: Fixture; account: string; lock: string; t0: number; records: TraceRecord[]; procs: Proc[]; paused: Set<number>; holders?: ReturnType<typeof Bun.spawn>[]; timers: ReturnType<typeof setTimeout>[]; halts: Array<() => void>; seeded?: boolean; cleaned?: boolean }
 interface Proc { label: string; child: ReturnType<typeof Bun.spawn>; started: number; trace: string; done: Promise<{ code: number; out: string; err: string; ended: number }> }
 
 function scene(name: string): Scene {
@@ -76,7 +76,7 @@ function scene(name: string): Scene {
   mkdirSync(join(f.home, "Library"), { recursive: true });
   symlinkSync(join(homedir(), "Library", "Keychains"), join(f.home, "Library", "Keychains"), "dir");
   const account = `${ACCOUNT_PREFIX}${process.pid}-${randomUUID()}`;
-  const s: Scene = { f, account, lock: join(f.home, ".fx", "mcp-credentials", "credentials-v3.lock"), t0: awakeMs(), records: [], procs: [], paused: new Set(), timers: [], halts: [] };
+  const s: Scene = { f, account, lock: join(f.home, ".fx", "mcp-credentials", "credentials-v3.lock"), t0: awakeMs(), records: [], procs: [], paused: new Set(), holders: [], timers: [], halts: [] };
   openScenes.add(s);
   return s;
 }
@@ -408,6 +408,7 @@ const webSaved = (s: Scene) => keychainItem(s, "load").includes('"name":"web"');
 async function holdWithoutStamp(s: Scene, seconds: number) {
   mkdirSync(join(s.f.home, ".fx", "mcp-credentials"), { recursive: true, mode: 0o700 });
   const holder = Bun.spawn(["perl", "-e", 'use Fcntl qw(:flock); open(my $f, ">>", $ARGV[0]) or die; flock($f, LOCK_EX) or die; $| = 1; print "held\\n"; sleep $ARGV[1];', s.lock, String(seconds)], { stdout: "pipe" });
+  (s.holders ??= []).push(holder);
   const { value } = await holder.stdout.getReader().read();
   expect(new TextDecoder().decode(value)).toBe("held\n");
   return holder;
@@ -478,9 +479,10 @@ function cleanup(s: Scene) {
   // catch: a call that SIGKILL cannot reach (ESRCH) has ended already.
   for (const pid of s.paused) try { process.kill(pid, "SIGKILL"); } catch {}
   s.paused.clear();
-  // The empty catch: an fx that has exited already gives ESRCH, and there is
-  // nothing left to continue or end.
+  // The empty catches: an fx or foreign holder that has exited already gives
+  // ESRCH, and there is nothing left to continue or end.
   for (const p of s.procs) try { process.kill(p.child.pid, "SIGCONT"); p.child.kill("SIGKILL"); } catch {}
+  for (const h of s.holders ?? []) try { h.kill("SIGKILL"); } catch {}
   // The empty catch: a scene whose Keychains link was not made, or is gone
   // already, gives ENOENT, and there is nothing to remove.
   try { unlinkSync(join(s.f.home, "Library", "Keychains")); } catch {}
@@ -760,9 +762,9 @@ test.skipIf(!darwin)("a store write to an osascript that doesn't read its stdin 
   } finally { cleanup(s); }
 }, 120_000);
 
-// The deep review of #5042, FOLLOW-UP 5: a ps that failed right after the
-// SIGSTOP left the Keychain call stopped, out of `paused`, and the loop's
-// error was an unhandled rejection. Real processes stand in for fx and its
+// A ps that fails right after the SIGSTOP must not leave the Keychain call
+// stopped and out of `paused`, or make the loop's error an unhandled
+// rejection. Real processes stand in for fx and its
 // osascript child, and the ps probe throws.
 test("a Keychain call stopped before its ps fails is reported, and the cleanup ends it", async () => {
   const fxStandIn = Bun.spawn(["sleep", "30"]);
@@ -780,7 +782,7 @@ test("a Keychain call stopped before its ps fails is reported, and the cleanup e
     expect(() => slow.stop()).toThrow(failed);
     expect(s.paused.has(call.pid)).toBe(true);
     // The SIGSTOP lands a moment after the kill, and under load ps can still
-    // read "R" first (the #5181 gate), so wait for it as holdStopped does.
+    // read "R" first, so wait for it as holdStopped does.
     waitForStop(call.pid);
     expect(processState(call.pid)).toStartWith("T");
   } finally {
@@ -826,8 +828,8 @@ test("a Keychain call that the loop lets go at once leaves paused, and the loop 
 });
 
 test("a Keychain call that ended before its SIGSTOP is not held for the cleanup", async () => {
-  // The deep review of #5132: stopInKeychainCall held a call in s.paused also
-  // when its SIGSTOP failed, so cleanup would SIGKILL a pid that was gone.
+  // A call whose SIGSTOP fails stays out of s.paused, so cleanup never
+  // SIGKILLs a pid that is gone.
   const s = { procs: [], paused: new Set<number>(), timers: [], halts: [] } as unknown as Scene;
   openScenes.add(s);
   const gone = Bun.spawn(["true"]);
@@ -847,8 +849,8 @@ test("a Keychain call that ended before its SIGSTOP is not held for the cleanup"
 });
 
 test("a Keychain call that has ended but is not reaped yet is not held for the cleanup", async () => {
-  // The #5181 gate: a zombie takes a SIGSTOP, so it was held, and cleanup
-  // would SIGKILL its pid after its parent reaped it. The parent forks a
+  // A zombie takes a SIGSTOP, but holding it would let cleanup SIGKILL its pid
+  // after its parent reaped it. The parent forks a
   // child that ends at once, prints its pid, and never reaps it. (An sh that
   // does `true &` and then `exec sleep` can reap the child before the exec,
   // and a macOS runner's python3 can be a stub that prints nothing; perl is
@@ -893,7 +895,7 @@ test("a Keychain call that has ended but is not reaped yet is not held for the c
 });
 
 test("a Keychain call that runs on and is not stopped yet is still held", async () => {
-  // The #5181 gate: only a call that ended is let go. A live call whose stop
+  // Only a call that ended is let go. A live call whose stop
   // has not landed, as a traced one shows "t", is still ours, so it is held
   // and the cleanup ends it.
   const s = { procs: [], paused: new Set<number>(), timers: [], halts: [] } as unknown as Scene;
@@ -915,9 +917,9 @@ test("a Keychain call that runs on and is not stopped yet is still held", async 
 });
 
 test("a Keychain call whose state cannot be read after its stop stays held, and the cleanup ends it", async () => {
-  // The deep review of #5181, BLOCKING 1: holdStopped added the pid to
-  // s.paused only after it read the state, so a ps that did not answer left
-  // the call stopped and out of reach of the cleanup.
+  // holdStopped adds the pid to s.paused before it reads the state, so a ps
+  // that does not answer never leaves the call stopped and out of reach of
+  // the cleanup.
   const s = { procs: [], paused: new Set<number>(), timers: [], halts: [] } as unknown as Scene;
   openScenes.add(s);
   const call = Bun.spawn(["sleep", "30"]);
@@ -939,14 +941,12 @@ test("a Keychain call whose state cannot be read after its stop stays held, and 
 });
 
 test("a Keychain call that slowReads stops after it ended is not held for the cleanup", async () => {
-  // The deep review of #5181, FOLLOW-UP 2: slowReads' own stop held every
-  // call whose SIGSTOP went through, also a zombie, whose pid its parent can
-  // reap and the system reuse before the cleanup's SIGKILL. It now holds by
-  // holdStopped's rule. The probe reads `call` as a zombie.
-  // The deep review of #5319, BLOCKING 1: with no `only`, a call was counted
-  // before its stop, so a stop that missed took number 0, the live call
-  // after it got pauseFor(1) and was not slowed as the first, and `first`
-  // never resolved. A live call is listed after the zombie here, from the
+  // slowReads' own stop holds by holdStopped's rule, so it never holds a
+  // zombie, whose pid its parent can reap and the system reuse before the
+  // cleanup's SIGKILL. The probe reads `call` as a zombie.
+  // With no `only`, a call counted before its stop lets a stop that misses
+  // take number 0, so the live call after it gets pauseFor(1), is not slowed
+  // as the first, and `first` never resolves. A live call is listed after the zombie here, from the
   // sixth look on: it is the first one counted, gets pauseFor(0), is held,
   // and is let go after its pause.
   for (const only of [undefined, "load"] as const) {
@@ -1014,9 +1014,8 @@ test("a Keychain call that slowReads stops after it ended is not held for the cl
 });
 
 test("stopInKeychainCall reads the call's state once, and fx's only when it freezes fx", async () => {
-  // The deep review of #5319, FOLLOW-UP 3: without `freeze`, the call's
-  // state was read once in holdStopped and once more after it, a second ps
-  // poll for an answer it already had.
+  // Without `freeze`, the call's state is read once, in holdStopped, and not
+  // again after it: a second ps poll would ask for an answer it has.
   for (const freeze of [false, true]) {
     const fxStandIn = Bun.spawn(["sleep", "30"]);
     const call = Bun.spawn(["sleep", "30"]);
@@ -1043,10 +1042,9 @@ test("stopInKeychainCall reads the call's state once, and fx's only when it free
 });
 
 test("stopInKeychainCall fails, and does not freeze fx, when the call ended before its stop", async () => {
-  // The deep review of #5181, FOLLOW-UP 1: stopInKeychainCall did not look
-  // at what holdStopped returned, so with `freeze` it stopped fx after a
-  // call that had already ended, and fx's listing of the zombie made the run
-  // look stopped inside its call. The probes read the call as a zombie.
+  // stopInKeychainCall reads what holdStopped returns: with `freeze`, a stop
+  // of fx after a call that already ended would make the run look stopped
+  // inside its call, through fx's listing of the zombie. The probes read the call as a zombie.
   const fxStandIn = Bun.spawn(["sleep", "30"]);
   const call = Bun.spawn(["sleep", "30"]);
   const s = { procs: [], paused: new Set<number>(), timers: [], halts: [] } as unknown as Scene;
@@ -1071,9 +1069,8 @@ test("stopInKeychainCall fails, and does not freeze fx, when the call ended befo
 });
 
 test("a loop failure seen only through stop() is not also an unhandled rejection", async () => {
-  // The deep review of #5132: a test that only calls stop() left `first`
-  // rejected with no handler, so the same failure was also an unhandled
-  // rejection.
+  // A test that only calls stop() must not leave `first` rejected with no
+  // handler.
   const fxStandIn = Bun.spawn(["sleep", "30"]);
   const call = Bun.spawn(["sleep", "30"]);
   const s = { procs: [{ child: fxStandIn }], paused: new Set<number>(), timers: [], halts: [] } as unknown as Scene;

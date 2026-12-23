@@ -112,7 +112,7 @@ pub const Outcome = enum {
 };
 
 /// Part of a text: its start or its end, cut at a UTF-8 boundary.
-pub fn Excerpt(comptime cap: usize) type {
+fn Excerpt(comptime cap: usize) type {
     return struct {
         const Self = @This();
 

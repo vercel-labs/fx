@@ -3,6 +3,7 @@
 //! filters by name still compiles each file's tests (scripts/unit_test_shards.py).
 
 test {
+    _ = @import("acp/acp_decode_fuzz.zig");
     _ = @import("acp/catalog_update.zig");
     _ = @import("acp/client_instructions.zig");
     _ = @import("acp/command_output_text.zig");
@@ -123,7 +124,6 @@ test {
     _ = @import("core/app/app_mcp_reload_job.zig");
     _ = @import("core/app/app_mcp_runtime.zig");
     _ = @import("core/app/app_mcp_sign_in_job.zig");
-    _ = @import("core/app/app_mods_runtime.zig");
     _ = @import("core/app/app_monitor_actions.zig");
     _ = @import("core/app/app_monitor_runtime.zig");
     _ = @import("core/app/app_notification_runtime.zig");
@@ -264,6 +264,7 @@ test {
     _ = @import("core/execution/router.zig");
     _ = @import("core/execution/yield_test_controls.zig");
     _ = @import("core/feedback/runtime.zig");
+    _ = @import("core/file_links/file_links.zig");
     _ = @import("core/flight_recorder/flight_recorder.zig");
     _ = @import("core/flight_recorder/format.zig");
     _ = @import("core/flight_recorder/gaps.zig");
@@ -427,15 +428,6 @@ test {
     _ = @import("core/mcp_host/wire_tests.zig");
     _ = @import("core/model_catalog_cache/model_catalog_cache.zig");
     _ = @import("core/modes/mode_registry.zig");
-    _ = @import("core/mods/manifest.zig");
-    _ = @import("core/mods/mcp_config.zig");
-    _ = @import("core/mods/mod_pins.zig");
-    _ = @import("core/mods/mods.zig");
-    _ = @import("core/mods/pins.zig");
-    _ = @import("core/mods/registry.zig");
-    _ = @import("core/mods/source.zig");
-    _ = @import("core/mods/store.zig");
-    _ = @import("core/mods/verbs.zig");
     _ = @import("core/monitor/event.zig");
     _ = @import("core/monitor/line_match.zig");
     _ = @import("core/monitor/menu.zig");
@@ -600,8 +592,8 @@ test {
     _ = @import("core/shared/loop_trace.zig");
     _ = @import("core/shared/mem_utils.zig");
     _ = @import("core/shared/message.zig");
-    _ = @import("core/shared/mod_program.zig");
     _ = @import("core/shared/model_context_encoding.zig");
+    _ = @import("core/shared/name_fold.zig");
     _ = @import("core/shared/net_connect.zig");
     _ = @import("core/shared/net_proxy.zig");
     _ = @import("core/shared/open_job.zig");
@@ -765,6 +757,7 @@ test {
     _ = @import("core/workspace/render_metrics.zig");
     _ = @import("core/workspace/repo_root.zig");
     _ = @import("core/workspace/statusline_identity.zig");
+    _ = @import("core/workspace/stop_key_metrics.zig");
     _ = @import("core/workspace/subagent_turn_metrics.zig");
     _ = @import("core/workspace/tool_call_metrics.zig");
     _ = @import("core/workspace/tool_files.zig");
@@ -781,6 +774,7 @@ test {
     _ = @import("gateway/client.zig");
     _ = @import("gateway/configured_responses.zig");
     _ = @import("gateway/configured_transport.zig");
+    _ = @import("gateway/error_codes.zig");
     _ = @import("gateway/function_tools.zig");
     _ = @import("gateway/gateway_charge.zig");
     _ = @import("gateway/gemini_errors.zig");
@@ -983,6 +977,7 @@ test {
     _ = @import("ui/transcript/transcript_window_runtime_tests.zig");
     _ = @import("ui/transcript/transcript_window_shell.zig");
     _ = @import("ui/transcript/viewport_runtime.zig");
+    _ = @import("ui/transcript/writer.zig");
     _ = @import("usage/accounts.zig");
     _ = @import("usage/cache.zig");
     _ = @import("usage/codex.zig");
@@ -990,6 +985,7 @@ test {
     _ = @import("usage/grok.zig");
     _ = @import("usage/policy.zig");
     _ = @import("usage/report.zig");
+    _ = @import("usage/token_pass.zig");
     _ = @import("usage/usage.zig");
     _ = @import("usage/view.zig");
 }

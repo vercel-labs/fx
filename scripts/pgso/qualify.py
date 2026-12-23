@@ -40,7 +40,7 @@ from scripts.pgso.profile_supplement import (
     merge_profile_supplement,
     verify_supplement_functions,
 )
-from scripts.pgso.runner import display_line, emit_progress, error_with_notes, hermetic_environment, run_checked
+from scripts.pgso.runner import display_line, emit_progress, error_with_notes, hermetic_environment, run_build_steps, run_checked
 from scripts.pgso.toolchain import Toolchain
 
 
@@ -118,7 +118,7 @@ BENCHMARK_PLANS = (
         workloads=(Workload("file-index-100k", ("100000", "500")),),
         # The v0.0.19 release measured this workload 11% slower than its
         # control on Linux x86_64, while other builds passed 10%. Until the
-        # cause is found (FXC-3171), it has 15%.
+        # cause is found, it has 15%.
         maximum_regression=0.15,
     ),
     BenchmarkPlan(
@@ -856,6 +856,74 @@ def build_benchmark_pair(
     )
 
 
+def _create_and_merge_supplements(
+    toolchain: Toolchain,
+    production_paths: PipelinePaths,
+    pairs: Mapping[str, BenchmarkPair],
+) -> dict[str, ProfileLinkedBenchmark]:
+    expected = tuple(plan.selector for plan in BENCHMARK_PLANS)
+    if set(pairs) != set(expected):
+        raise PgsoError("profile-linked benchmark set is incomplete")
+    supplement_dir = production_paths.profiles / "supplements"
+    make_folder(supplement_dir, "supplement folder", parents=False, exist_ok=False)
+
+    def make_supplement(plan: BenchmarkPlan) -> ProfileLinkedBenchmark:
+        pair = pairs[plan.selector]
+        if pair.merged_profile is None or pair.profile_use_ir is None:
+            raise PgsoError(
+                f"benchmark profile evidence is incomplete: {plan.selector}"
+            )
+        supplement_path = supplement_dir / f"{plan.selector}.proftext"
+        supplement = create_profile_supplement(
+            toolchain,
+            production_profile=production_paths.merged_profile,
+            benchmark_profile=pair.merged_profile,
+            benchmark_ir=pair.profile_use_ir,
+            output_text=supplement_path,
+            source_module=plan.profile_module,
+            destination_module="fx",
+            allowed_prefixes=plan.function_prefixes,
+            log_dir=(
+                production_paths.logs / "supplements" / plan.selector
+            ),
+        )
+        return ProfileLinkedBenchmark(
+            pair=pair,
+            supplement_path=supplement_path,
+            supplement=supplement,
+        )
+
+    prepared = run_build_steps(
+        tuple(lambda plan=plan: make_supplement(plan) for plan in BENCHMARK_PLANS)
+    )
+    linked = {
+        plan.selector: item
+        for plan, item in zip(BENCHMARK_PLANS, prepared, strict=True)
+    }
+    for plan in BENCHMARK_PLANS:
+        merge_profile_supplement(
+            toolchain,
+            production_profile=production_paths.merged_profile,
+            supplement_text=linked[plan.selector].supplement_path,
+            log_path=(
+                production_paths.logs
+                / "supplements"
+                / plan.selector
+                / "merge.json"
+            ),
+        )
+    return linked
+
+
+def link_prebuilt_benchmarks(
+    toolchain: Toolchain,
+    production_paths: PipelinePaths,
+    prebuilt_pairs: Mapping[str, BenchmarkPair],
+) -> dict[str, ProfileLinkedBenchmark]:
+    """Create and merge supplements in plan order from prebuilt benchmark seeds."""
+    return _create_and_merge_supplements(toolchain, production_paths, prebuilt_pairs)
+
+
 def build_profile_linked_benchmarks(
     toolchain: Toolchain,
     repo_root: pathlib.Path,
@@ -863,8 +931,8 @@ def build_profile_linked_benchmarks(
 ) -> dict[str, ProfileLinkedBenchmark]:
     supplement_dir = production_paths.profiles / "supplements"
     make_folder(supplement_dir, "supplement folder", parents=False, exist_ok=False)
-    linked: dict[str, ProfileLinkedBenchmark] = {}
-    for plan in BENCHMARK_PLANS:
+
+    def prepare_plan(plan: BenchmarkPlan) -> ProfileLinkedBenchmark:
         pair = build_benchmark_pair(
             toolchain,
             repo_root,
@@ -889,11 +957,19 @@ def build_profile_linked_benchmarks(
                 production_paths.logs / "supplements" / plan.selector
             ),
         )
-        linked[plan.selector] = ProfileLinkedBenchmark(
+        return ProfileLinkedBenchmark(
             pair=pair,
             supplement_path=supplement_path,
             supplement=supplement,
         )
+
+    prepared = run_build_steps(
+        tuple(lambda plan=plan: prepare_plan(plan) for plan in BENCHMARK_PLANS)
+    )
+    linked = {
+        plan.selector: item
+        for plan, item in zip(BENCHMARK_PLANS, prepared, strict=True)
+    }
     for plan in BENCHMARK_PLANS:
         merge_profile_supplement(
             toolchain,
@@ -909,6 +985,91 @@ def build_profile_linked_benchmarks(
     return linked
 
 
+def relink_profile_linked_benchmark(
+    toolchain: Toolchain,
+    production_paths: PipelinePaths,
+    plan: BenchmarkPlan,
+    linked: ProfileLinkedBenchmark,
+    *,
+    pair_root: pathlib.Path | None = None,
+) -> ProfileLinkedBenchmark:
+    """Relink one profile-linked benchmark using the finalized production profile."""
+    pair = linked.pair
+    if pair.merged_profile is None:
+        raise PgsoError(
+            f"benchmark training profile is incomplete: {plan.selector}"
+        )
+    pair_paths = PipelinePaths.open(
+        pair_root if pair_root is not None else production_paths.root / "heavy" / plan.selector,
+        selector=plan.selector,
+    )
+    mapped_text = pair_paths.profiles / "production.proftext"
+    mapped_profile_path = pair_paths.profiles / "production.profdata"
+    mapped = create_mapped_benchmark_profile(
+        toolchain,
+        production_profile=production_paths.merged_profile,
+        benchmark_profile=pair.merged_profile,
+        output_text=mapped_text,
+        output_profile=mapped_profile_path,
+        source_module="fx",
+        destination_module=plan.profile_module,
+        log_dir=pair_paths.logs / "production-profile-map",
+    )
+    supplemented_functions = {
+        name.removeprefix("fx;")
+        for name in linked.supplement.function_names
+    }
+    if not supplemented_functions.issubset(
+        set(mapped.compatible_function_names)
+    ):
+        raise PgsoError(
+            f"mapped benchmark omitted supplemented functions: "
+            f"{plan.selector}"
+        )
+    benchmark_profile_names = tuple(
+        f"{plan.profile_module};{name.removeprefix('fx;')}"
+        for name in linked.supplement.function_names
+    )
+
+    def build_benchmark(enable_cold_pre_minsize: bool) -> pathlib.Path:
+        extra_kwargs: dict[str, object] = (
+            {} if enable_cold_pre_minsize else {"enable_cold_pre_minsize": False}
+        )
+        apply_profile(
+            toolchain,
+            pair_paths,
+            pair.bitcode_sha256,
+            profile_path=mapped_profile_path,
+            production_flags=True,
+            **extra_kwargs,
+        )
+        built_candidate = link_candidate(
+            toolchain,
+            pair_paths,
+            require_release_safe_evidence=False,
+            production_flags=True,
+        )
+        verify_supplement_functions(
+            read_text(pair_paths.profile_use_ir, "benchmark profile-use IR", errors="replace"),
+            benchmark_profile_names,
+            production_module=plan.profile_module,
+        )
+        return built_candidate
+
+    candidate = run_with_cold_pre_minsize_fallback(pair_paths, build_benchmark)
+    return dataclasses.replace(
+        linked,
+        pair=dataclasses.replace(
+            pair,
+            candidate_binary=candidate,
+            profile_use_ir=pair_paths.profile_use_ir,
+            candidate_profile=mapped_profile_path,
+        ),
+        mapped_profile_text=mapped_text,
+        mapped_profile=mapped,
+    )
+
+
 def relink_profile_linked_benchmarks(
     toolchain: Toolchain,
     production_paths: PipelinePaths,
@@ -917,84 +1078,57 @@ def relink_profile_linked_benchmarks(
     expected = tuple(plan.selector for plan in BENCHMARK_PLANS)
     if set(linked_benchmarks) != set(expected):
         raise PgsoError("profile-linked benchmark set is incomplete")
-    relinked: dict[str, ProfileLinkedBenchmark] = {}
+
+    relinked_items = run_build_steps(
+        tuple(
+            lambda plan=plan: relink_profile_linked_benchmark(
+                toolchain,
+                production_paths,
+                plan,
+                linked_benchmarks[plan.selector],
+            )
+            for plan in BENCHMARK_PLANS
+        )
+    )
+    return {
+        plan.selector: item
+        for plan, item in zip(BENCHMARK_PLANS, relinked_items, strict=True)
+    }
+
+
+def profile_linked_benchmark_fx_evidence(
+    linked_benchmarks: Mapping[str, ProfileLinkedBenchmark],
+    production_ir: str,
+) -> dict[str, object]:
+    """Record fx-side supplement evidence when benchmarks relink in separate jobs."""
+    expected = tuple(plan.selector for plan in BENCHMARK_PLANS)
+    if set(linked_benchmarks) != set(expected):
+        raise PgsoError("profile-linked benchmark evidence is incomplete")
+    evidence: dict[str, object] = {}
     for plan in BENCHMARK_PLANS:
         linked = linked_benchmarks[plan.selector]
         pair = linked.pair
         if pair.merged_profile is None:
             raise PgsoError(
-                f"benchmark training profile is incomplete: {plan.selector}"
+                f"benchmark profile evidence is incomplete: {plan.selector}"
             )
-        pair_paths = PipelinePaths.open(
-            production_paths.root / "heavy" / plan.selector,
-            selector=plan.selector,
+        function_modes = verify_supplement_functions(
+            production_ir,
+            linked.supplement.function_names,
+            production_module="fx",
         )
-        mapped_text = pair_paths.profiles / "production.proftext"
-        mapped_profile_path = pair_paths.profiles / "production.profdata"
-        mapped = create_mapped_benchmark_profile(
-            toolchain,
-            production_profile=production_paths.merged_profile,
-            benchmark_profile=pair.merged_profile,
-            output_text=mapped_text,
-            output_profile=mapped_profile_path,
-            source_module="fx",
-            destination_module=plan.profile_module,
-            log_dir=pair_paths.logs / "production-profile-map",
-        )
-        supplemented_functions = {
-            name.removeprefix("fx;")
-            for name in linked.supplement.function_names
+        evidence[plan.selector] = {
+            "profile_module": plan.profile_module,
+            "bitcode_sha256": pair.bitcode_sha256,
+            "merged_raw_profiles": pair.merged_raw_profiles,
+            "benchmark_profile_sha256": read_sha256(pair.merged_profile, "benchmark profile"),
+            "control_sha256": read_sha256(pair.control_binary, "benchmark control binary"),
+            "supplement_sha256": read_sha256(linked.supplement_path, "profile supplement"),
+            "normalized_counter_total": linked.supplement.total_counter_value,
+            "functions": function_modes,
+            "supplement_function_names": list(linked.supplement.function_names),
         }
-        if not supplemented_functions.issubset(
-            set(mapped.compatible_function_names)
-        ):
-            raise PgsoError(
-                f"mapped benchmark omitted supplemented functions: "
-                f"{plan.selector}"
-            )
-        benchmark_profile_names = tuple(
-            f"{plan.profile_module};{name.removeprefix('fx;')}"
-            for name in linked.supplement.function_names
-        )
-
-        def build_benchmark(enable_cold_pre_minsize: bool) -> pathlib.Path:
-            extra_kwargs: dict[str, object] = (
-                {} if enable_cold_pre_minsize else {"enable_cold_pre_minsize": False}
-            )
-            apply_profile(
-                toolchain,
-                pair_paths,
-                pair.bitcode_sha256,
-                profile_path=mapped_profile_path,
-                production_flags=True,
-                **extra_kwargs,
-            )
-            built_candidate = link_candidate(
-                toolchain,
-                pair_paths,
-                require_release_safe_evidence=False,
-                production_flags=True,
-            )
-            verify_supplement_functions(
-                read_text(pair_paths.profile_use_ir, "benchmark profile-use IR", errors="replace"),
-                benchmark_profile_names,
-                production_module=plan.profile_module,
-            )
-            return built_candidate
-
-        candidate = run_with_cold_pre_minsize_fallback(pair_paths, build_benchmark)
-        relinked[plan.selector] = dataclasses.replace(
-            linked,
-            pair=dataclasses.replace(
-                pair,
-                candidate_binary=candidate,
-                profile_use_ir=pair_paths.profile_use_ir,
-                candidate_profile=mapped_profile_path,
-            ),
-            mapped_profile_text=mapped_text,
-            mapped_profile=mapped,
-        )
-    return relinked
+    return evidence
 
 
 def profile_linked_benchmark_evidence(

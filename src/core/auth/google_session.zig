@@ -40,7 +40,7 @@ pub const auth_file_name = profile_paths.google_auth_file_name;
 pub const lock_file_name = "google-auth.lock";
 pub const schema_version: i64 = 1;
 pub const max_record_bytes: usize = 256 * 1024;
-pub const max_accounts: usize = 16;
+const max_accounts: usize = 16;
 const max_field_bytes: usize = 8 * 1024;
 const max_scopes_per_account: usize = 32;
 
@@ -466,10 +466,15 @@ pub const Mutation = struct {
 /// Caller owns the returned `Record` and frees it with `deinit`.
 pub fn load(alloc: Allocator) !?Record {
     if (comptime host_target.is_wasm) return null;
-    return switch (storageBackend()) {
-        .macos_keychain => loadKeychain(alloc, keychainBackend()),
-        .profile_file => loadProfileFile(alloc),
-    };
+    switch (storageBackend()) {
+        .macos_keychain => {
+            // Skip only a definitive `.missing` so absent Keychain items do not
+            // spawn `osascript`; `.unavailable` still falls through to surface errors.
+            if ((keychainPresence() catch .unavailable) == .missing) return null;
+            return loadKeychain(alloc, keychainBackend());
+        },
+        .profile_file => return loadProfileFile(alloc),
+    }
 }
 
 fn loadProfileFile(alloc: Allocator) !?Record {
@@ -549,11 +554,15 @@ fn tryLockUnlessCancelled(ctx: ?*anyopaque, file: std.Io.File) anyerror!bool {
     return file.tryLock(io_mod.getIo(), .exclusive);
 }
 
-/// Like `beginMutation`, except on profile-file storage it returns null without
-/// creating `~/.fx` when the profile folder does not exist yet.
+/// Like `beginMutation`, except it returns null without creating the profile
+/// folder when `~/.fx` does not exist yet on profile-file storage, or when the
+/// macOS Keychain item is absent.
 pub fn beginExistingMutation(alloc: Allocator) !?Mutation {
     if (comptime host_target.is_wasm) return null;
     const backend = storageBackend();
+    // Skip only a definitive `.missing` so absent Keychain items do not create
+    // `~/.fx`, take the lock, or spawn `osascript`; `.unavailable` falls through.
+    if (backend == .macos_keychain and (keychainPresence() catch .unavailable) == .missing) return null;
     const fx_dir = (try openPrivateFxDir(backend == .macos_keychain)) orelse return null;
     return try lockAndReadMutation(alloc, fx_dir, mutation_lock_wait_ms, .{}, backend, keychainBackend());
 }
@@ -1494,6 +1503,81 @@ test "Google session backend selection uses Keychain on macOS only when enabled"
     try testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.linux, "1"));
 }
 
+fn expectDirMissing(dir: std.Io.Dir, sub_path: []const u8) !void {
+    if (dir.openDir(testing.io, sub_path, .{})) |opened| {
+        var mutable = opened;
+        mutable.close(testing.io);
+        return error.TestExpectedError;
+    } else |err| {
+        try testing.expectEqual(error.FileNotFound, err);
+    }
+}
+
+test "Google session load and beginExistingMutation skip missing Keychain item without touching disk" {
+    const alloc = testing.allocator;
+    const env = try TestEnv.create(alloc);
+    defer env.deinit();
+
+    // Profile-file mode returns null when absent and leaves `.fx` uncreated.
+    try testing.expectEqual(StorageBackend.profile_file, storageBackend());
+    try testing.expectEqual(host.SecretStorePresence.missing, presence());
+    try testing.expect((try load(alloc)) == null);
+    try testing.expect((try beginExistingMutation(alloc)) == null);
+    try expectDirMissing(env.tmp.dir, ".fx");
+
+    var fake: FakeGoogleKeychain = .{ .alloc = alloc };
+    defer fake.deinit();
+    fake.install();
+    defer FakeGoogleKeychain.uninstall();
+
+    // Missing Keychain item with absent `.fx`: skip load and do not create `.fx`.
+    try testing.expectEqual(host.SecretStorePresence.missing, presence());
+    try testing.expect((try beginExistingMutation(alloc)) == null);
+    try testing.expectEqual(@as(usize, 0), fake.load_calls);
+    try expectDirMissing(env.tmp.dir, ".fx");
+
+    // Missing Keychain item with existing `.fx`: skip load and do not create `google-auth.lock`.
+    try env.tmp.dir.createDirPath(testing.io, ".fx");
+    try testing.expect((try load(alloc)) == null);
+    try testing.expect((try loadActiveAccount(alloc)) == null);
+    try testing.expect((try beginExistingMutation(alloc)) == null);
+    try testing.expectEqual(@as(usize, 0), fake.load_calls);
+    try testing.expectError(error.FileNotFound, env.tmp.dir.statFile(testing.io, ".fx/" ++ lock_file_name, .{}));
+
+    // Unavailable presence with `value == null` still falls through and surfaces the error.
+    fake.load_err = error.KeychainReadFailed;
+    try testing.expectEqual(host.SecretStorePresence.unavailable, presence());
+    try testing.expectError(error.KeychainReadFailed, load(alloc));
+    try testing.expectEqual(@as(usize, 1), fake.load_calls);
+    try testing.expectError(error.KeychainReadFailed, beginExistingMutation(alloc));
+    try testing.expectEqual(@as(usize, 2), fake.load_calls);
+
+    // Present Keychain item invokes load in both `load` and `beginExistingMutation`.
+    fake.load_err = null;
+    fake.value = try testKeychainLoginJsonAlloc(alloc, "ya29.present-session");
+    try testing.expectEqual(host.SecretStorePresence.present, presence());
+    {
+        var loaded = (try load(alloc)) orelse return error.TestExpectedSavedRecord;
+        defer loaded.deinit(alloc);
+        try testing.expectEqualStrings("sub-test-kc", loaded.active_account_sub.?);
+    }
+    try testing.expectEqual(@as(usize, 3), fake.load_calls);
+    {
+        var mutation = (try beginExistingMutation(alloc)) orelse return error.TestExpectedSavedMutation;
+        defer mutation.deinit(alloc);
+        try testing.expect(mutation.record != null);
+    }
+    try testing.expectEqual(@as(usize, 4), fake.load_calls);
+
+    // Unavailable presence with `value != null` still falls through and surfaces the error.
+    fake.load_err = error.KeychainReadFailed;
+    try testing.expectEqual(host.SecretStorePresence.unavailable, presence());
+    try testing.expectError(error.KeychainReadFailed, load(alloc));
+    try testing.expectEqual(@as(usize, 5), fake.load_calls);
+    try testing.expectError(error.KeychainReadFailed, beginExistingMutation(alloc));
+    try testing.expectEqual(@as(usize, 6), fake.load_calls);
+}
+
 test "Google session reads each text only from a JSON string" {
     const sample =
         \\{"schema_version":1,"active_account_sub":"1076915035","accounts":{"1076915035":{"subject":"1076915035","email":"developer@example.com","client_id":"client-1","refresh_token":"1//r1","refresh_token_expires_at_s":1764115200,"access_token":"ya29.a1","access_token_expires_at_s":1763514000,"dpop_private_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE","dpop_nonce":"n1","granted_scopes":["openid"]}}}
@@ -1623,16 +1707,18 @@ const google_session_parse_buffer_bytes = 8192;
 fn fuzzRecord(_: void, smith: *testing.Smith) !void {
     var buffer: [google_session_parse_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
-    const alloc = testing.allocator;
+    try checkRecordRoundTrip(testing.allocator, buffer[0..len]);
+}
 
-    var record = parse(alloc, buffer[0..len]) catch |err| switch (err) {
+fn checkRecordRoundTrip(alloc: Allocator, bytes: []const u8) !void {
+    var record = parse(alloc, bytes) catch |err| switch (err) {
         error.OutOfMemory => return err,
         error.InvalidGoogleSession, error.GoogleSessionTooLarge, error.GoogleSessionTooManyAccounts => return,
     };
     defer record.deinit(alloc);
 
     try testing.expect(record.accounts.items.len >= 1 and record.accounts.items.len <= max_accounts);
-    try testing.expect(record.activeAccount() != null);
+    try testing.expectEqual(record.active_account_sub != null, record.activeAccount() != null);
 
     const text = try stringify(alloc, record);
     defer secret.zeroAndFree(alloc, text);
@@ -1641,7 +1727,10 @@ fn fuzzRecord(_: void, smith: *testing.Smith) !void {
     var again = try parse(alloc, text);
     defer again.deinit(alloc);
     try testing.expectEqual(record.schema_version, again.schema_version);
-    try testing.expectEqualStrings(record.active_account_sub.?, again.active_account_sub.?);
+    try testing.expectEqual(record.active_account_sub != null, again.active_account_sub != null);
+    if (record.active_account_sub) |want_active| {
+        try testing.expectEqualStrings(want_active, again.active_account_sub.?);
+    }
     try testing.expectEqual(record.accounts.items.len, again.accounts.items.len);
     for (record.accounts.items, again.accounts.items) |want, got| {
         try testing.expectEqualStrings(want.subject, got.subject);
@@ -1658,6 +1747,20 @@ fn fuzzRecord(_: void, smith: *testing.Smith) !void {
         for (want.granted_scopes, got.granted_scopes) |ws, gs| {
             try testing.expectEqualStrings(ws, gs);
         }
+    }
+}
+
+test "a Google session record with no active account round-trips through the fuzz check" {
+    const cases = [_][]const u8{
+        // Omitted active_account_sub (same shape as google_session_parse-b761cce9ef59).
+        "{\"schema_version\":1,\"accounts\":{\"1\":{\"subject\":\"1\",\"email\":\"u@example.com\",\"client_id\":\"c\",\"refresh_token\":\"r\",\"refresh_token_expires_at_s\":10,\"access_token\":\"a\",\"access_token_expires_at_s\":5,\"dpop_private_key\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE\",\"granted_scopes\":[]}}}",
+        // Explicit null active_account_sub.
+        "{\"schema_version\":1,\"active_account_sub\":null,\"accounts\":{\"1\":{\"subject\":\"1\",\"email\":\"u@example.com\",\"client_id\":\"c\",\"refresh_token\":\"r\",\"refresh_token_expires_at_s\":10,\"access_token\":\"a\",\"access_token_expires_at_s\":5,\"dpop_private_key\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE\",\"granted_scopes\":[]}}}",
+        // Named fallback account with active_account_picked=false.
+        "{\"schema_version\":1,\"active_account_sub\":\"1\",\"active_account_picked\":false,\"accounts\":{\"1\":{\"subject\":\"1\",\"email\":\"u@example.com\",\"client_id\":\"c\",\"refresh_token\":\"r\",\"refresh_token_expires_at_s\":10,\"access_token\":\"a\",\"access_token_expires_at_s\":5,\"dpop_private_key\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE\",\"granted_scopes\":[]}}}",
+    };
+    for (cases) |bytes| {
+        try checkRecordRoundTrip(testing.allocator, bytes);
     }
 }
 

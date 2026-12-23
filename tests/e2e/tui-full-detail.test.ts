@@ -1,6 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { onlySessionId } from "./saved-sessions";
 import { processAlive } from "./process-alive";
@@ -14,7 +13,7 @@ const { FAKE_GATEWAY_MODEL, TmuxSession, shellQuote, fakeGatewaySse, startFakeGa
   hasEmptyComposer,
 } = await import("./tmux-helpers");
 
-const { FX_BIN } = await import("../evals/eval-helpers");
+const { FX_BIN, makeSkillFixtureRoot } = await import("../evals/eval-helpers");
 const TIMEOUT = 30_000;
 // The hint row Ctrl+O shows at the bottom; it also says Ctrl+O is open.
 const HINT = "esc close · pgup/pgdn scroll";
@@ -141,7 +140,7 @@ function setup(
   responses: (Response | ((body: string) => Response | Promise<Response>))[],
   options: Parameters<typeof startFakeGateway>[1] = {},
 ) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-full-detail-")));
+  const root = makeSkillFixtureRoot();
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   mkdirSync(home);
@@ -369,7 +368,7 @@ describe("Ctrl+O full detail", () => {
         ["┃ Try the blocked route"],
         ["Blocked by the content filter · retrying (try 2)"],
         [`    gateway · ${MODEL} · content filter`],
-        ["Connection lost · retrying (try 3)"],
+        ["Response ended early · retrying (try 3)"],
         [`    gateway · ${MODEL} · interrupted`],
         ["Recovered answer."],
         [MODEL, "in 90", "out 4", "recovered on try 3", genId(9)],
@@ -1021,7 +1020,7 @@ describe("Ctrl+O full detail", () => {
   test.skipIf(!tmuxAvailable())("a toolbox run of web_fetch shows no credential of its URL in Ctrl+O, carried or refused, live and after a resume", async () => {
     // A field toolbox does not take, a URL outside `arguments`, spaces around
     // the run's name, which toolbox keeps, and a run of toolbox that carries
-    // the fetch (FXC-4706). None of them runs, so nothing reaches the network.
+    // the fetch. None of them runs, so nothing reaches the network.
     const httpUrl = "http://alice:hunter2@example.com/a";
     const httpsUrl = "https://alice:hunter2@example.com/p?token=tok_secret_99";
     const runs = [
@@ -1052,6 +1051,61 @@ describe("Ctrl+O full detail", () => {
       await session.kill();
       session = await start(`${shellQuote(FX_BIN)} --resume ${onlySessionId(env.home)}`, env.workspace, env.env);
       expectHidden(await fullDetail(session));
+    } finally {
+      await session?.kill();
+      env.cleanup();
+    }
+  }, 120_000);
+
+  test.skipIf(!tmuxAvailable())("Ctrl+O draws an unknown tool call in call order beside valid and malformed calls, live and after a resume", async () => {
+    const tcEvents = (id: string, name: string, input: object) => {
+      const json = JSON.stringify(input);
+      return [
+        { type: "tool-input-start", id, toolName: name },
+        { type: "tool-input-delta", id, delta: json },
+        { type: "tool-input-end", id },
+        { type: "tool-call", toolCallId: id, toolName: name, input: json },
+      ];
+    };
+    const step = fakeGatewaySse([
+      ...tcEvents("u1", "shell", { action: "run" }),
+      ...tcEvents("u2", "no_such_tool", { x: 1 }),
+      ...tcEvents("u3", "shell", { action: "run", command: "echo VALID-1; exit 1", yield_time_ms: 15_000 }),
+      ...tcEvents("u4", "edit_file", { path: "a.txt" }),
+      ...tcEvents("u5", "edit_file", { path: "a.txt", old_string: "hello", new_string: "hi" }),
+      ...tcEvents("u6", "shell", { action: "run", command: "echo VALID-2; exit 3", yield_time_ms: 15_000 }),
+      finish("tool-calls", 40, 12, genId(70)),
+    ]);
+    const env = setup([step, textReply("UNKNOWN_ORDER_DONE", 60, 4, genId(71))]);
+    writeFileSync(join(env.workspace, "a.txt"), "hello world\n");
+    const assertOrder = (rows: string[]) => {
+      expectInOrder(rows, [
+        ["● Failed command"],
+        ["● Couldn't run no_such_tool"],
+        ["Unsupported tool: no_such_tool"],
+        ["● Exited 1 echo VALID-1; exit 1"],
+        ["VALID-1"],
+        ["exit code 1"],
+        ["● Couldn't edit a.txt"],
+        ["● Edited a.txt +1 / -1"],
+        ["● Exited 3 echo VALID-2; exit 3"],
+        ["VALID-2"],
+        ["exit code 3"],
+        ["UNKNOWN_ORDER_DONE"],
+      ]);
+    };
+    let session: Session | undefined;
+    try {
+      session = await start(shellQuote(FX_BIN), env.workspace, { ...env.env, FX_PERMISSION_MODE: "yolo" });
+      await ask(session, "Run mixed tools", "UNKNOWN_ORDER_DONE");
+      const compact = await session.captureFullScrollback();
+      expect(compact.indexOf("Couldn't run shell")).toBeLessThan(compact.indexOf("Couldn't run no_such_tool"));
+      expect(compact.indexOf("Couldn't run no_such_tool")).toBeLessThan(compact.indexOf("Exited 1 echo"));
+      assertOrder(await fullDetail(session));
+      await session.kill();
+      session = await start(`${shellQuote(FX_BIN)} --resume ${onlySessionId(env.home)}`, env.workspace, { ...env.env, FX_PERMISSION_MODE: "yolo" });
+      await session.waitForText("UNKNOWN_ORDER_DONE", TIMEOUT);
+      assertOrder(await fullDetail(session));
     } finally {
       await session?.kill();
       env.cleanup();

@@ -20,7 +20,7 @@ const status_note = @import("../output/status_note.zig");
 const InsertImageResult = enum { inserted, rejected, input_full };
 const ImageSourceLifetime = enum { retained, temporary };
 
-pub const no_clipboard_image_notice = "no image found on clipboard";
+const no_clipboard_image_notice = "no image found on clipboard";
 pub const terminal_clipboard_busy_notice = "terminal clipboard is busy; paste again";
 pub const terminal_clipboard_denied_notice = "clipboard access denied; allow it in the terminal and paste again";
 
@@ -29,7 +29,7 @@ pub const terminal_clipboard_denied_notice = "clipboard access denied; allow it 
 /// once. `handled` means the terminal answers later, fx's own read started
 /// off the input loop (it pastes the text itself when it finds no image), or
 /// a notice said why neither could start.
-pub const ClipboardImageResult = enum { handled, no_image };
+const ClipboardImageResult = enum { handled, no_image };
 
 fn writeInputFullNotice(app: anytype) !void {
     try status_note.showOn(app, .{
@@ -43,7 +43,7 @@ fn writeInputFullNotice(app: anytype) !void {
 /// clipboard here. Local macOS reads it itself. Over SSH the terminal must
 /// send it. Elsewhere fx asks only after the terminal has shown paste-event
 /// support, so a terminal without it gets the text paste at once.
-pub fn ctrlVAsksTerminalForImage(on_macos: bool, ssh_session: bool, paste_events_proven: bool) bool {
+fn ctrlVAsksTerminalForImage(on_macos: bool, ssh_session: bool, paste_events_proven: bool) bool {
     const reads_locally = on_macos and !ssh_session;
     return !reads_locally and (ssh_session or paste_events_proven);
 }
@@ -414,11 +414,6 @@ const FakeApp = struct {
 
     pub fn requestTerminalClipboardImage(self: *FakeApp) !void {
         self.terminal_clipboard_requests += 1;
-    }
-
-    pub fn readClipboardText(self: *FakeApp, _: std.mem.Allocator) !?[]u8 {
-        self.clipboard_text_reads += 1;
-        return null;
     }
 
     fn deinit(self: *FakeApp) void {
@@ -1448,7 +1443,7 @@ test "a terminal clipboard reply that is not an image is reported" {
 /// Stands in for osascript in the clipboard tests: blocks until released,
 /// then hands back a PNG in a temp folder. No test reads the real clipboard.
 const HeldClipboard = struct {
-    release: std.atomic.Value(bool) = .init(false),
+    release: std.Io.Event = .unset,
     calls: std.atomic.Value(u32) = .init(0),
 
     fn loader(self: *HeldClipboard) clipboard_read.Loader {
@@ -1458,12 +1453,8 @@ const HeldClipboard = struct {
     fn load(ctx: ?*anyopaque, alloc: std.mem.Allocator, budget: image_attachments.CaptureBudget) anyerror!image_attachments.ClipboardImageAttachment {
         const self: *HeldClipboard = @ptrCast(@alignCast(ctx.?));
         _ = self.calls.fetchAdd(1, .seq_cst);
-        var waited_ms: usize = 0;
-        while (!self.release.load(.seq_cst)) : (waited_ms += 1) {
-            try budget.check();
-            if (waited_ms > 10_000) return error.TestClipboardNotReleased;
-            @import("../shared/io.zig").sleep(std.time.ns_per_ms);
-        }
+        self.release.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } }) catch return error.TestClipboardNotReleased;
+        try budget.check();
         const dir = try image_attachments.createTempSnapshotDir(alloc);
         errdefer {
             image_attachments.cleanupSnapshotDir(dir);
@@ -1480,12 +1471,8 @@ const HeldClipboard = struct {
 };
 
 fn takeClipboardRead(app: *FakeApp) !clipboard_read.Finished {
-    var waited_ms: usize = 0;
-    while (true) : (waited_ms += 1) {
-        if (app.clipboard_read.take()) |finished| return finished;
-        if (waited_ms > 10_000) return error.TestTimedOut;
-        @import("../shared/io.zig").sleep(std.time.ns_per_ms);
-    }
+    app.clipboard_read.waitFinished(.{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } }) catch return error.TestTimedOut;
+    return app.clipboard_read.take() orelse error.TestTimedOut;
 }
 
 test "attachClipboard returns while the clipboard export blocks and refuses a second read with a notice" {
@@ -1500,6 +1487,7 @@ test "attachClipboard returns while the clipboard export blocks and refuses a se
     var held: HeldClipboard = .{};
     var app = FakeApp{ .alloc = alloc, .snapshot_dir = snapshot_dir, .clipboard_read = .{ .loader = held.loader() } };
     defer app.deinit();
+    defer held.release.set(io_mod.getIo());
     try app.input_runtime.edit_state.input.appendSlice(alloc, "typed ");
     app.input_runtime.edit_state.cursor = "typed ".len;
 
@@ -1511,7 +1499,7 @@ test "attachClipboard returns while the clipboard export blocks and refuses a se
     try Commands(FakeApp).attachClipboard(&app);
     try std.testing.expectEqualStrings("reading clipboard\nalready reading clipboard\n", app.text());
 
-    held.release.store(true, .seq_cst);
+    held.release.set(io_mod.getIo());
     var finished = try takeClipboardRead(&app);
     defer finished.outcome.deinit(alloc);
     try std.testing.expectEqual(@as(?*const anyopaque, app.agent()), finished.requester);
@@ -1529,6 +1517,7 @@ test "attachClipboardImage starts the read without a notice and still refuses a 
     var held: HeldClipboard = .{};
     var app = FakeApp{ .alloc = alloc, .clipboard_read = .{ .loader = held.loader() } };
     defer app.deinit();
+    defer held.release.set(io_mod.getIo());
 
     try std.testing.expectEqual(ClipboardImageResult.handled, try Commands(FakeApp).attachClipboardImage(&app));
     try std.testing.expectEqual(@as(usize, 0), app.notice_count);
@@ -1537,7 +1526,7 @@ test "attachClipboardImage starts the read without a notice and still refuses a 
     try std.testing.expectEqual(ClipboardImageResult.handled, try Commands(FakeApp).attachClipboardImage(&app));
     try std.testing.expectEqualStrings("already reading clipboard\n", app.text());
 
-    held.release.store(true, .seq_cst);
+    held.release.set(io_mod.getIo());
     var finished = try takeClipboardRead(&app);
     defer finished.outcome.deinit(alloc);
     try std.testing.expectEqual(clipboard_read.NoImage.paste_text, finished.on_no_image);

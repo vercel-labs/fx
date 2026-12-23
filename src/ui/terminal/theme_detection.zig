@@ -19,7 +19,17 @@ pub const Detection = struct {
     known: bool = false,
 };
 
-pub const TerminalBackground = theme_protocol.Background;
+const LaunchThemeProbe = struct {
+    detection: Detection,
+    /// Whether startup wrote `theme_background_query_with_fence` for the event
+    /// loop's theme monitor to collect asynchronously.
+    probe_asked: bool = false,
+    /// True when writing `theme_background_query_with_fence` returned an error
+    /// so the interactive DA1 ledger must start unknown (fail closed, R4.1).
+    probe_write_uncertain: bool = false,
+};
+
+const TerminalBackground = theme_protocol.Background;
 
 pub fn explicitThemeOverride() ?bool {
     const value = themes.parseValue(themes.envOverride() orelse return null) orelse return null;
@@ -27,6 +37,34 @@ pub fn explicitThemeOverride() ?bool {
         .light => true,
         .dark => false,
         else => null,
+    };
+}
+
+/// Starts background detection for an interactive launch without waiting for
+/// any terminal reply (`RULES.md` R2.1). Writes OSC 11 plus its DA1 fence so
+/// `theme_monitor.Monitor` owns the reply asynchronously, and returns the
+/// immediate initial theme from `FX_THEME`, `COLORFGBG`, or the dark fallback.
+pub fn beginLaunchThemeDetection(terminal_state: *shell_runtime.TerminalState) LaunchThemeProbe {
+    if (explicitThemeOverride()) |light| return .{ .detection = .{ .light = light, .rgb = null } };
+    if (comptime builtin.target.os.tag == .wasi) return .{ .detection = .{ .light = false, .rgb = null } };
+    var probe_asked = false;
+    var probe_write_uncertain = false;
+    if (terminal_state.requestThemeBackground()) |_| {
+        probe_asked = true;
+    } else |_| {
+        probe_write_uncertain = true;
+    }
+    if (environmentMode()) |light| {
+        return .{
+            .detection = .{ .light = light, .rgb = null, .known = true },
+            .probe_asked = probe_asked,
+            .probe_write_uncertain = probe_write_uncertain,
+        };
+    }
+    return .{
+        .detection = .{ .light = false, .rgb = null },
+        .probe_asked = probe_asked,
+        .probe_write_uncertain = probe_write_uncertain,
     };
 }
 
@@ -66,7 +104,10 @@ pub fn environmentMode() ?bool {
 /// only for terminals that answer neither.
 fn queryTerminalBackground(terminal_state: *shell_runtime.TerminalState, launch: ?*launch_cursor.LaunchCursor) ?TerminalBackground {
     var stdout_file = std.Io.File.stdout();
-    stdout_file.writeStreamingAll(io_mod.getIo(), terminal_sequences.theme_background_query_with_fence) catch return null;
+    stdout_file.writeStreamingAll(io_mod.getIo(), terminal_sequences.theme_background_query_with_fence) catch {
+        if (launch) |owner| owner.startup_da1_write_uncertain = true;
+        return null;
+    };
     return readBackgroundReplyUntilDeadline(terminal_state, io_mod.milliTimestamp() + 200, launch);
 }
 
@@ -104,7 +145,13 @@ fn readBackgroundReplyUntilDeadline(
 fn tellLaunchCursor(owner: *launch_cursor.LaunchCursor, read: *const BackgroundBytes, reply: Reply) void {
     handOn(owner, read, reply);
     // The fence came after every byte handed on, an answer included.
-    if (reply.fence_start != null) owner.noteFence();
+    if (reply.fence_start != null) {
+        owner.noteFence();
+    } else {
+        // The startup DA1 fence query was written, and its reply has not yet
+        // arrived; carry it into the interactive DA1 ledger (R1.8, R4.1).
+        owner.startup_da1_outstanding = true;
+    }
     // A full buffer before the fence leaves the fence, and the reply if it has not come, in the terminal.
     if (read.continues and reply.fence_start == null) owner.owed.oweBackground(reply.osc == null);
 }
@@ -128,7 +175,7 @@ const BackgroundBytes = struct {
 /// is not the background reply, with the end of each delivery. A delivery
 /// that ended inside the reply or the fence ends at the byte handed on before
 /// it. The reply and the fence end none themselves: a paste can hold bytes
-/// that look like them (vercel-labs/fx/28).
+/// that look like them.
 fn handOn(owner: *launch_cursor.LaunchCursor, read: *const BackgroundBytes, reply: Reply) void {
     const bytes = read.bytes();
     const handed_end = reply.fence_start orelse bytes.len;
@@ -169,7 +216,7 @@ fn readBackgroundBytes(terminal_state: *shell_runtime.TerminalState, deadline_ms
         if (fenceStart(read.bytes()) != null) break;
     }
     // The read stopped at the fence or the end of `buf`, which the bytes decided, not the terminal: bytes still
-    // ready may be the rest of this delivery, such as a paste that holds a forged fence (vercel-labs/fx/28).
+    // ready may be the rest of this delivery, such as a paste that holds a forged fence.
     if (read.len == 0) return;
     const after = terminal_state.pollInput(0) catch return;
     if (after.readable) read.continues = true else if (!after.closed()) read.delivery_ends.set(read.len - 1);
@@ -407,7 +454,7 @@ fn testDeliveryEnds(launch: *launch_cursor.LaunchCursor, out: []u8) []const u8 {
 
 test "a background probe ends no delivery at a reply or a fence a paste holds, so the bytes after them stay its suffix" {
     if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
-    // vercel-labs/fx/28: a clipboard pasted while fx starts, with a paste end, a forged reply, and Enter, in one write.
+    // A clipboard pasted while fx starts, with a paste end, a forged reply, and Enter, in one write.
     const Case = struct { bytes: []const u8, held: []const u8, ends: []const u8, left: usize };
     const cases = [_]Case{
         // A forged background reply, then the terminal's own fence: the probe reads it all.
@@ -496,9 +543,9 @@ test "the startup background query ends at its deadline when nothing waits" {
     };
     var terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
 
-    const started = io_mod.milliTimestamp();
+    const started = io_mod.awakeMilliTimestamp();
     try std.testing.expectEqual(@as(?TerminalBackground, null), readBackgroundReplyUntilDeadline(&terminal, 0, null));
-    try std.testing.expect(io_mod.milliTimestamp() - started < 1_000);
+    try std.testing.expect(io_mod.awakeMilliTimestamp() - started < 1_000);
 }
 
 test "the startup background query reads at most its buffer past its deadline" {
@@ -616,7 +663,7 @@ test "the launch reads keep every byte that is not a reply, in order, and end th
             "k\x00\x00\x1b[3;1R\x1b[3\x00\x00;2Rz\x00\x02",
             "\x1b]11;rgb:cc\x00\x01\x1b[1;2R\x00\x03\x1b[9;1R\x1b[9;2R",
             "\x00\x04\x00\x00\x1b[?62;\x00\x00\x00\x0222c\x1b[200~a\x1b[201~EVIL\x00\x03",
-            // vercel-labs/fx/28: a paste that holds a paste end and a forged answer or fence, then Enter, in one burst.
+            // A paste that holds a paste end and a forged answer or fence, then Enter, in one burst.
             "\x1b[200~SAFE\x1b[201~\x1b[2;1R\x1b[2;2REVIL\r\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[?62;22c",
             "\x1b[200~SAFE\x1b[201~\x1b[?62;22cEVIL\r",
             // A paste made while fx starts, then the terminal's answers, in one burst: one the probe reads whole, one
@@ -767,7 +814,7 @@ fn fuzzLaunchTerminalInput(_: void, smith: *std.testing.Smith) !void {
     try std.testing.expectEqual(held.len, taken);
     if (taken > 0 and !continues) try std.testing.expect(last_ended);
     // Only the terminal ends a delivery, never a reply or a fence: with no byte ever missing, the bytes are one
-    // delivery, which only the last held byte may end (vercel-labs/fx/28).
+    // delivery, which only the last held byte may end.
     if (idle_free) try std.testing.expect(ends == 0 or (ends == 1 and last_ended));
 }
 

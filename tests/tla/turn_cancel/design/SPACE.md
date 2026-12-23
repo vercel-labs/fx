@@ -2,7 +2,7 @@
 
 It closes the D40 gap that `TECHNICAL.md` names in "The model and the code's bounds": on a disk that refuses every new write after the turn's first write, the cancel's mark never lands, the turn resumes after a crash, and the screen stays "Cancelling…".
 
-Status: option A is built for Linux as D117 (`tests/tla/session_manager/system-design.md`). macOS waits for the tests in "What needs a Mac"; `apfs_reserve_proven` in `src/core/session_manager/storage.zig` is the one switch that turns it on. Pranit's answers: Q1 yes, Q2 yes, Q3 run the Mac tests, and if APFS fails, keep the gap on macOS and ship A for Linux only.
+Status: option A is built for Linux as D117 (`tests/tla/session_manager/system-design.md`). macOS waits for the tests in "What needs a Mac"; `apfs_reserve_proven` in `src/core/session_manager/storage.zig` is the one switch that turns it on. The answers: Q1 yes, Q2 yes, Q3 run the Mac tests, and if APFS fails, keep the gap on macOS and ship A for Linux only.
 
 ## What the build found
 
@@ -78,7 +78,7 @@ fx writes the cancel into a POSIX shared memory object, and the next launch read
 
 ## Pick
 
-A, if the Mac proof passes. It keeps one record of the truth, needs no new format, and lets an older fx read every log. B is the fallback if APFS refuses the write into a reserve but a separate slot file passes, or if Pranit wants a cancel kept after a torn write too.
+A, if the Mac proof passes. It keeps one record of the truth, needs no new format, and lets an older fx read every log. B is the fallback if APFS refuses the write into a reserve but a separate slot file passes, or if a cancel must be kept after a torn write too.
 
 ## What the model shows
 
@@ -103,7 +103,7 @@ The model does not show the filesystem's own behavior. It assumes that a write i
 
 On Linux, the same steps run on a small ext4 or XFS loop image, or on tmpfs with a `size=` limit, which supports `fallocate`. They need a mount, so a CI job needs `sudo`. Step 3 on Linux checks that a truncate frees the reserve, which item 5 of option A takes for granted.
 
-## Questions Pranit answered
+## Answered questions
 
 - Q1: May this change touch `src/core/session_manager/` and add an exception to D40, the clean refusal that lets the mark through? Yes.
 - Q2: Is 64 KiB per open session log fine as the reserve step? Yes.

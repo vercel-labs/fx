@@ -850,6 +850,7 @@ pub const Session = struct {
         var file_open = true;
         defer if (file_open) s.closeFile(file);
         var renamed = false;
+        // Best-effort cleanup of the pending temp file on failure.
         defer if (!renamed) s.deleteFile(dir, name) catch {};
         const hash = switch (source) {
             .bytes => |bytes| blk: {
@@ -1512,8 +1513,8 @@ fn needsSync(bodies: []const schema.Body) bool {
     for (bodies) |body| switch (body) {
         // A cancel mark is synced before fx says the turn is cancelled (D108).
         .turn_committed, .turn_interrupted, .turn_cancelling, .child_spawned, .child_finished => return true,
-        // Usage is durable before fx clears its usage-recovery marker
-        // (`tests/tla/session_manager/Wiring.tla` UsageNeverSilent).
+        // Usage stays a durability point ("Durable State And Schema"; the
+        // usage-recovery marker and `Wiring.tla` `UsageNeverSilent` left in D85).
         // fx removes the side folder only once the move is durable (D47).
         // Compactor records need no sync of their own: the compaction line
         // that cites them comes later in the log, which keeps a prefix (D50).
@@ -2552,6 +2553,7 @@ pub fn openForkWithChildren(env: *const Env, options: ForkOptions, children: []c
         const published = if (s.stat(env.root, session.identity.id)) |_| true else |_| false;
         for (copies[0..made]) |copy| {
             if (published) {
+                // Best-effort close on error unwind; the published fork keeps the copy.
                 copy.close() catch {};
                 copy.destroy();
             } else discardCopy(env, copy);
@@ -2654,9 +2656,11 @@ fn discardCopy(env: *const Env, copy: *Session) void {
     var id_buffer: [schema.new_id_len]u8 = undefined;
     const id_ = id_buffer[0..copy.identity.id.len];
     @memcpy(id_, copy.identity.id);
+    // Best-effort close and cleanup; the unreferenced copy is being discarded.
     copy.close() catch {};
     copy.destroy();
     trashSession(env, id_) catch return;
+    // Best-effort purge; an entry left in trash is cleaned up later.
     purgeTrashed(env, id_) catch {};
 }
 
@@ -4957,7 +4961,7 @@ const session_tests = struct {
         try closeAndDestroy(fr);
     }
 
-    test "a kept place for the report lines in a shape this fx can't read is dropped and reported, and the open goes on (D115, FXC-3593)" {
+    test "a kept place for the report lines in a shape this fx can't read is dropped and reported, and the open goes on (D115)" {
         for ([_][]const u8{ "[1,0]", "[2]", "[-1,0]", "[18446744073709551616,0]", "\"bad\"", "null", "{}" }) |shape| {
             var t: TestEnv = undefined;
             t.init(.{ .snapshot_every_bytes = 1 << 30 });

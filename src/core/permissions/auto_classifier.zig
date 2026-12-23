@@ -137,7 +137,7 @@ pub fn hostDisposition(outcome: ParseOutcome) HostDisposition {
     };
 }
 
-pub const CommandAction = struct {
+const CommandAction = struct {
     command: []const u8,
     resolved_cwd: []const u8,
     background: bool,
@@ -152,7 +152,7 @@ pub const CommandAction = struct {
     monitor_until: ?[]const u8 = null,
 };
 
-pub const FileMutationAction = struct {
+const FileMutationAction = struct {
     tool_name: []const u8,
     display_path: []const u8,
     preimage: enum { absent, present },
@@ -161,7 +161,7 @@ pub const FileMutationAction = struct {
     review: diff_mod.FileReview,
 };
 
-pub const ToolAction = struct {
+const ToolAction = struct {
     tool_name: []const u8,
     arguments_json: []const u8,
     schema_json: ?[]const u8 = null,
@@ -175,7 +175,7 @@ pub const ShellInputReceiver = struct {
     screen: []const u8,
 };
 
-pub const ShellInputAction = struct {
+const ShellInputAction = struct {
     arguments_json: []const u8,
     receiver: ?ShellInputReceiver = null,
 };
@@ -193,13 +193,13 @@ const max_prior_tool_result_content_bytes: usize = 1024;
 const max_prior_tool_result_evidence_bytes: usize = 8 * 1024;
 /// Cumulative bytes of `ask_user_question` answers rendered verbatim inline in
 /// one review (`tests/tla/auto_classifier/ResultViewsTrust.tla` NoUnreadTrustedClear).
-pub const max_inline_review_answer_bytes: usize = 16 * 1024;
+const max_inline_review_answer_bytes: usize = 16 * 1024;
 
-pub const AnswerDelivery = enum { inline_whole, stored_read_required };
+const AnswerDelivery = enum { inline_whole, stored_read_required };
 
 /// Pure delivery decision: an answer batch stays inline only when both its raw
 /// JSON and its terminal-safe rendered lists fit within `remaining_inline_budget`.
-pub fn planAnswerDelivery(
+fn planAnswerDelivery(
     raw_bytes: usize,
     rendered_bytes: usize,
     remaining_inline_budget: usize,
@@ -229,7 +229,7 @@ pub const PriorToolResultEntry = struct {
 /// A question's answers that the reviewer reads through `read_prior_result`:
 /// the real handle (or call ID when unsaved), the short handle (`answers-N`),
 /// exact byte length, and optional in-memory text for live or `--no-save` turns.
-pub const StoredAnswers = struct {
+const StoredAnswers = struct {
     handle: []const u8,
     read_handle: []const u8,
     bytes: usize,
@@ -268,7 +268,7 @@ fn renderedAnswerListsBytes(arena: std.mem.Allocator, answered: []const types.Qu
     return total;
 }
 
-pub const PriorToolResults = struct {
+const PriorToolResults = struct {
     entries: []const PriorToolResultEntry = &.{},
     older_entries_omitted: bool = false,
 };
@@ -428,6 +428,27 @@ pub const PermissionRequestVerdict = union(enum) {
     cancelled,
 };
 
+/// Refreshed credential borrowed from the turn's owner for one replayed review.
+pub const RefreshedCredential = struct {
+    token: []const u8,
+    /// When non-null, replaces `ProviderInput.tenant` for the replayed review.
+    tenant: ?[]const u8 = null,
+};
+
+/// Renews a rejected OAuth/refreshable credential once on the turn thread,
+/// strictly before prompting a person or parent on an unavailable review.
+pub const CredentialRefresher = struct {
+    context: *anyopaque,
+    /// Returns the newly adopted credential when a different token is ready,
+    /// or `null` when renewal is inapplicable, unchanged, cancelled, or fails.
+    renew_fn: *const fn (
+        context: *anyopaque,
+        source: ?types.CredentialSource,
+        account_id: ?[]const u8,
+        rejected_token: []const u8,
+    ) error{OutOfMemory}!?RefreshedCredential,
+};
+
 /// Asks the user's hooks about one permission prompt before a person sees it.
 pub const PermissionRequestHook = struct {
     context: *anyopaque,
@@ -455,6 +476,9 @@ pub const ReviewTurnContext = struct {
     /// Where the review shows that it waits to try again, or null when no
     /// one sees it.
     wait_status: ?WaitStatus = null,
+    /// Optional one-shot renewal callback used on a refreshable 401 before
+    /// reporting the review unavailable or prompting a person/parent.
+    credential_refresher: ?CredentialRefresher = null,
     credential: types.CredentialLease = .{ .direct = .{} },
     /// Canonical root-user context for contextual security review. Assistant,
     /// tool, repository, attachment, and permission-feedback text never become
@@ -520,6 +544,8 @@ pub const AttemptLog = struct {
         http_status: u16 = 0,
         /// AI Gateway's reason for a refused send, or empty.
         gateway_reason: review_retry.GatewayReason = .{},
+        /// Mirrors `TransportFailure.authentication_rejected`.
+        authentication_rejected: bool = false,
     };
 
     items: [capacity]Attempt = undefined,
@@ -581,6 +607,7 @@ const SendReport = struct {
             .error_name = if (failure) |value| value.error_name else "",
             .http_status = if (failure) |value| value.http_status else 0,
             .gateway_reason = if (failure) |value| value.gateway_reason else .{},
+            .authentication_rejected = if (failure) |value| value.authentication_rejected else false,
         });
         if (!recording) return;
         review_record.append(.{
@@ -604,7 +631,7 @@ fn answerText(completion: types.ModelCompletion) []const u8 {
     return completion.content orelse "";
 }
 
-pub const OwnedCompletion = struct {
+const OwnedCompletion = struct {
     completion: types.ModelCompletion,
     context: ?*anyopaque = null,
     deinit_fn: ?*const fn (*anyopaque, std.mem.Allocator) void = null,
@@ -628,8 +655,8 @@ pub const TransportOutcome = union(enum) {
     /// fx's own paths spell a cancel `Cancelled` and the proxy tunnel spells
     /// it `Canceled`; either, or a cancel flag set by then, is a cancel and
     /// never a failure that the person is asked about
-    /// (`tests/tla/auto_classifier/ReviewWait.tla` Esc). `network` is
-    /// `gateway_client.networkFailureCause(err)`.
+    /// (`tests/tla/auto_classifier/ReviewWait.tla` Esc). `network` comes from
+    /// `gateway_client.networkFailureEvidence(err, delivery)`.
     pub fn ofSendError(err: anyerror, cancelled: bool, network: ?stream_provider.NetworkFailureCause) TransportOutcome {
         if (cancelled or err == error.Cancelled or err == error.Canceled) return .cancelled;
         return .{ .failed = TransportFailure.ofError(err, network) };
@@ -699,7 +726,7 @@ const Retries = struct {
     /// Waits until the plan sends its next try, and shows that it waits
     /// with its countdown, then that it sends again. Esc, through
     /// `cancel_flag`, ends the wait and the review
-    /// (`tests/tla/auto_classifier/ReviewWait.tla` EscEnds).
+    /// (`tests/tla/auto_classifier/ReviewWait.tla` Esc).
     fn wait(self: *Retries, cancel_flag: *std.atomic.Value(bool)) error{Cancelled}!void {
         self.showPlanned();
         var next_tick_ms = retryNowMs() +| retry_tick_ms;
@@ -774,7 +801,7 @@ pub const Transport = struct {
     }
 };
 
-pub const OverrideFn = *const fn (
+const OverrideFn = *const fn (
     *anyopaque,
     std.mem.Allocator,
     ReviewRequest,
@@ -798,7 +825,7 @@ pub const ProviderInput = struct {
     cancel_flag: ?*std.atomic.Value(bool) = null,
 };
 
-pub const ProviderFn = *const fn (
+const ProviderFn = *const fn (
     ?*anyopaque,
     std.mem.Allocator,
     ProviderInput,
@@ -1353,7 +1380,7 @@ const max_query_matches: usize = 20;
 const query_match_too_large_text = "(a match was found, but it does not fit in this read: read the stored answers by range)\n";
 
 /// The tool a review offers to read stored answers by handle.
-pub const read_tool_name = "read_prior_result";
+const read_tool_name = "read_prior_result";
 
 fn hasStoredAnswers(request: ReviewRequest) bool {
     for (request.prior_tool_results.entries) |entry| {
@@ -1398,7 +1425,7 @@ fn readsStillOffered(reads: *const StoredReads, remaining_ms: i64) bool {
 /// its input, and fx's own copy of each. The answers count as the user's
 /// words only once the reviewer was sent every byte (`answers`); a clear
 /// before that holds (`holdUnlessRead`).
-pub const StoredReads = struct {
+const StoredReads = struct {
     entries: []Entry = &.{},
     reader: ?StoredResults = null,
     offered: bool = false,
@@ -2743,7 +2770,7 @@ const read_schema_properties = [_]model_tool_schema.Property{
 
 const read_schema_required = [_][]const u8{"handle"};
 
-pub const read_function_schema: model_tool_schema.FunctionSchema = .{
+const read_function_schema: model_tool_schema.FunctionSchema = .{
     .name = read_tool_name,
     .description = std.fmt.comptimePrint(
         "Read a question's stored answers by the stored_answers_handle in the review data: start_byte 1, then the byte after the last range, up to {d} bytes a read, until stored_answers_bytes. They count as the user's words only after you read every byte. At most {d} reads and {d} bytes in all.",

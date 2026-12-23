@@ -11,14 +11,14 @@ pub const OperationKind = enum {
     edit,
 };
 
-pub const FileOperation = struct {
+const FileOperation = struct {
     kind: OperationKind,
     path: []u8,
     previous_content: ?[]u8,
     timestamp_ms: i64,
 };
 
-pub const UndoResult = union(enum) {
+const UndoResult = union(enum) {
     restored: []const u8,
     deleted: []const u8,
     /// The operation was consumed but could not be reversed, either because its
@@ -529,6 +529,8 @@ test "undoLast reports unavailable when a new file cannot be deleted" {
     defer alloc.free(dir_path);
     const dir_path_z = try alloc.dupeSentinel(u8, dir_path, 0);
     defer alloc.free(dir_path_z);
+    const testing_permissions = @import("testing_permissions");
+    try testing_permissions.skipIfWritePermissionsBypassed();
     if (std.c.chmod(dir_path_z.ptr, 0o500) != 0) return error.SkipZigTest;
     defer _ = std.c.chmod(dir_path_z.ptr, 0o700);
 
@@ -634,6 +636,8 @@ test "undo refuses a file whose directory denies writes and leaves it intact" {
     defer alloc.free(dir_path);
     const dir_path_z = try alloc.dupeSentinel(u8, dir_path, 0);
     defer alloc.free(dir_path_z);
+    const testing_permissions = @import("testing_permissions");
+    try testing_permissions.skipIfWritePermissionsBypassed();
     if (std.c.chmod(dir_path_z.ptr, 0o500) != 0) return error.SkipZigTest;
     defer _ = std.c.chmod(dir_path_z.ptr, 0o700);
 
@@ -697,6 +701,8 @@ test "undo restore cannot be redirected by a symlink introduced after capture" {
 
 test "a locked directory plus a failing write never leaves a half-replaced file" {
     if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const testing_permissions = @import("testing_permissions");
+    try testing_permissions.skipIfWritePermissionsBypassed();
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

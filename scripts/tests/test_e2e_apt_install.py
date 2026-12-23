@@ -1,4 +1,4 @@
-"""Checks the mirror fallback of the `Install E2E system dependencies` step in ci.yml.
+"""Checks the mirror fallback of the `Install E2E system dependencies` step in pr.yml.
 
 The step's run script is cut out of the workflow text and run with bash. Fake
 sudo, timeout, apt-get, sleep, tmux, zsh and fish stand on PATH, and the mirror
@@ -19,9 +19,9 @@ import tempfile
 import unittest
 from typing import NamedTuple
 
-from scripts.tests.workflow_text import WORKFLOWS, step_start, workflow_step
+from scripts.tests.workflow_text import WORKFLOWS, step_start, workflow_job, workflow_step
 
-CI = WORKFLOWS / "ci.yml"
+CI = WORKFLOWS / "pr.yml"
 STEP = "      - name: Install E2E system dependencies\n"
 RUN_LINE = "        run: |"
 INDENT = "          "
@@ -99,11 +99,12 @@ class Run(NamedTuple):
 
 
 def step_script(workflow: str) -> str:
-    """The run script of the step, with its 10-space indent removed."""
-    start = step_start(workflow, STEP)
-    if start == -1 or step_start(workflow[start + len(STEP) :], STEP) != -1:
-        raise AssertionError("ci.yml must have exactly one Install E2E system dependencies step")
-    lines = workflow_step(workflow, STEP).splitlines()
+    """The run script of the e2e job's step, with its 10-space indent removed."""
+    job = workflow_job(workflow, "e2e")
+    start = step_start(job, STEP)
+    if start == -1 or step_start(job[start + len(STEP) :], STEP) != -1:
+        raise AssertionError("pr.yml's e2e job must have exactly one Install E2E system dependencies step")
+    lines = workflow_step(job, STEP).splitlines()
     start = lines.index(RUN_LINE)
     body = []
     for line in lines[start + 1 :]:
@@ -196,8 +197,8 @@ INSTALL_AZURE = ("install", True)
 
 
 class StepScriptTests(unittest.TestCase):
-    # The deep review of #6054: a deeper copy of the step's name line, as in a
-    # block scalar, counted as a second step.
+    # A deeper copy of the step's name line, as in a block scalar, is no
+    # second step.
     DOC_STEP = "      - name: Doc\n        run: |\n" + "    " + STEP
 
     def setUp(self) -> None:
@@ -215,7 +216,8 @@ class StepScriptTests(unittest.TestCase):
             step_script(renamed)
 
     def test_two_whole_steps_fail(self) -> None:
-        step = STEP + workflow_step(self.workflow, STEP)
+        e2e = workflow_job(self.workflow, "e2e")
+        step = STEP + workflow_step(e2e, STEP)
         twice = self.workflow.replace(step, step + step, 1)
         with self.assertRaisesRegex(AssertionError, "exactly one Install E2E system dependencies step"):
             step_script(twice)

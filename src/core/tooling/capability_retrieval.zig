@@ -34,7 +34,7 @@ pub const Domain = enum {
     mcp,
 };
 
-pub const RelevancePolicy = enum {
+const RelevancePolicy = enum {
     compatible,
     intent,
 };
@@ -143,7 +143,7 @@ pub const Page = struct {
     }
 };
 
-pub const RetrieveError = Allocator.Error || error{
+const RetrieveError = Allocator.Error || error{
     InvalidCursor,
     StaleCursor,
 };

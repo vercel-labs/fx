@@ -3,10 +3,11 @@
 //! what it prints. The tick takes the finished job and shows its lines as the verbs always did. One job
 //! runs at a time. Only `/hook test` can be stopped: it runs hooks, and Esc sets the flag its hooks poll,
 //! so they stop within one poll (R2.1, R2.4). The App owns the job: it starts it, takes its output, and
-//! cancels and awaits it on shutdown (R3.9, PR #57 lesson 2).
+//! cancels and awaits it on shutdown (R3.9).
 
 const std = @import("std");
 const builtin = @import("builtin");
+const experiment_build = @import("../config/experiment_build.zig");
 const hook_verbs = @import("../cli/hook_verbs.zig");
 const io_mod = @import("../shared/io.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
@@ -152,6 +153,7 @@ pub const State = struct {
     /// must be thread-safe. `words` is copied. Returns error.HookJobBusy while another job runs; the caller shows a
     /// notice and starts nothing.
     pub fn start(self: *State, alloc: std.mem.Allocator, home: ?[]const u8, workspace_root: []const u8, hooks_enabled: bool, words: []const [:0]const u8) !void {
+        if (comptime !experiment_build.included) return;
         if (comptime builtin.single_threaded) return error.ThreadsUnsupported;
         if (self.job != null) return error.HookJobBusy;
         // Read here, on the UI thread, so the job carries the answer the process gives: AI_AGENT=fx means fx's own agent.
@@ -176,12 +178,14 @@ pub const State = struct {
 
     /// Whether a job runs, whatever its verb.
     pub fn running(self: *const State) bool {
+        if (comptime !experiment_build.included) return false;
         return self.job != null;
     }
 
     /// Whether a running job is one Esc can stop. Only such a job counts as an active operation, so Esc and Ctrl-C keep
     /// their normal meaning during `/hook list` and `/hook trust`. A job that has finished is not, as for `cancel`.
     pub fn cancelable(self: *const State) bool {
+        if (comptime !experiment_build.included) return false;
         const job = self.job orelse return false;
         if (job.done.load(.acquire)) return false;
         return job.cancelable;
@@ -190,6 +194,7 @@ pub const State = struct {
     /// Esc or Ctrl-C: sets the cancel flag of a running `test`. Returns false, and sets nothing, when no cancelable job
     /// runs or the job has already finished: its result then keeps its meaning, and the key does what it does otherwise.
     pub fn cancel(self: *State) bool {
+        if (comptime !experiment_build.included) return false;
         const job = self.job orelse return false;
         if (!job.cancelable) return false;
         if (job.done.load(.acquire)) return false;
@@ -199,12 +204,14 @@ pub const State = struct {
 
     /// The working line, or "" when no job runs.
     pub fn statusText(self: *const State) []const u8 {
+        if (comptime !experiment_build.included) return "";
         return self.status_buf[0..self.status_len];
     }
 
     /// The finished job's output, or null while it runs. The output is valid until `finish`. `cancelled` is whether Esc
     /// set the flag before the tick took the job.
     pub fn finished(self: *const State) ?Output {
+        if (comptime !experiment_build.included) return null;
         const job = self.job orelse return null;
         if (!job.done.load(.acquire)) return null;
         return .{
@@ -216,6 +223,7 @@ pub const State = struct {
 
     /// Awaits the job, frees it, and clears the working line. Call it after the output has been shown.
     pub fn finish(self: *State) void {
+        if (comptime !experiment_build.included) return;
         const job = self.job orelse return;
         if (job.future) |*future| future.await(io_mod.getIo());
         self.job = null;
@@ -226,6 +234,7 @@ pub const State = struct {
     /// Shutdown: cancels a running job and awaits it. Cancel stops the hooks within one poll, so exit waits on them only briefly.
     /// `trust` cannot be cancelled and may wait up to its lock deadline.
     pub fn deinit(self: *State) void {
+        if (comptime !experiment_build.included) return;
         const job = self.job orelse return;
         job.cancel.store(true, .seq_cst);
         self.finish();

@@ -13,6 +13,7 @@ const domain = @import("domain.zig");
 const live_metrics = @import("live_metrics.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
+const testing_event = @import("../shared/testing_event.zig");
 const session = @import("../session/session.zig");
 const session_adapter = @import("../session/session_adapter.zig");
 const turn_capture = @import("../workspace/turn_capture.zig");
@@ -24,6 +25,9 @@ const types = @import("../shared/types.zig");
 const history_range = @import("../shared/history_range.zig");
 
 const Allocator = std.mem.Allocator;
+
+/// Test builds: set right after `markNoted` runs for an approval request.
+var test_approval_noted = std.atomic.Value(?*std.Io.Event).init(null);
 
 /// What a child reads when its approval request could not be announced.
 const unannounced_approval_feedback = "fx could not tell your parent about this request, so it was refused.";
@@ -162,8 +166,9 @@ pub const TurnPreferences = struct {
     provider: @import("../config/model_provider.zig").ProviderId = .gateway,
     model: []const u8,
     effort: types.ReasoningEffort,
-    /// The durable child preference wins when work resumes. Parent defaults are
+    /// The durable child preferences win when work resumes. Parent defaults are
     /// used only while creating a new child session.
+    fast_mode: bool = false,
     ultrafast_mode: bool = false,
 };
 
@@ -235,7 +240,7 @@ pub const Services = struct {
     }
 };
 
-pub const CommitError = error{
+const CommitError = error{
     OutOfMemory,
     InvalidWorkId,
     TurnAlreadyCommitted,
@@ -533,10 +538,6 @@ pub const TurnContext = struct {
         return self.hosted_worker orelse &self.worker;
     }
 
-    pub fn managedExecutionRuntime(self: *TurnContext) *managed_execution.Runtime {
-        return &self.managed_executions;
-    }
-
     pub fn appendLiveText(_: *TurnContext, _: []const u8) void {}
 
     pub fn appendLiveEvent(
@@ -666,7 +667,12 @@ pub const TurnContext = struct {
                     if (self.turn.approval_registry) |registry| registry.withdraw(&self.stable_id);
                     return error.PermissionRegistrationFailed;
                 }
-                if (self.turn.approval_registry) |registry| registry.markNoted(&self.stable_id);
+                if (self.turn.approval_registry) |registry| {
+                    registry.markNoted(&self.stable_id);
+                    if (comptime builtin.is_test) {
+                        if (test_approval_noted.load(.acquire)) |event| event.set(io_mod.getIo());
+                    }
+                }
             }
         }
     };
@@ -929,7 +935,7 @@ test "a subagent's tool calls are decided against its admission, whichever engin
     );
 }
 
-test "FXC-2119: resolveLiveToolActionFor distinguishes subagent shell run from interact and stop" {
+test "resolveLiveToolActionFor distinguishes subagent shell run from interact and stop" {
     const alloc = std.testing.allocator;
     const Host = struct {
         var current_rules: []types.PermissionRule = &.{};
@@ -1342,20 +1348,15 @@ test "a request is not counted as noted while its note is being posted" {
     // An answer is accepted only while the worker runs a turn.
     _ = turn.worker.beginDirectProcessing(1);
     defer turn.worker.finishProcessing();
+    var noted: std.Io.Event = .unset;
+    test_approval_noted.store(&noted, .release);
+    defer test_approval_noted.store(null, .release);
     var response: ?permission_request.OwnedPermissionResponse = null;
     var done: std.Io.Event = .unset;
     const thread = try std.Thread.spawn(.{}, Runner.run, .{ turn.permissionPrompter(), &response, &done });
 
     // Once the note returned, its mark is visible to the fallback.
-    var marked_seen = false;
-    var attempts: usize = 0;
-    while (attempts < 500) : (attempts += 1) {
-        if (approvals.allPendingNoted(parent.parent.id())) {
-            marked_seen = true;
-            break;
-        }
-        io_mod.sleep(10 * std.time.ns_per_ms);
-    }
+    const marked_seen = testing_event.setInTime(&noted) and approvals.allPendingNoted(parent.parent.id());
     var pending = (try approvals.firstPendingForChild(alloc, "child-1")) orelse {
         thread.join();
         return error.TestUnexpectedResult;

@@ -36,10 +36,13 @@ const model_provider = @import("../config/model_provider.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const types = @import("../shared/types.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const agent_frame = @import("../shared/agent_frame.zig");
 
 const Allocator = std.mem.Allocator;
 
 pub const Size = window.Size;
+/// What a turn's automatic compactions achieved, and what to do at the next request.
+pub const Headway = window.Headway;
 
 // Reaching the model; the caller hands in a `ModelCaller`.
 pub const ModelCaller = model.ModelCaller;
@@ -199,6 +202,11 @@ pub const Request = struct {
     /// without it, where a host's own tool may have the name: its calls are
     /// that tool's, and open or run nothing.
     toolbox_name: ?[]const u8,
+    /// What an open of that tool opened, read from its result, such as an
+    /// MCP server rather than a skill (`toolbox.resultKind`), or null where
+    /// it can't tell: the list of skills and MCP tools used then counts an
+    /// open as a skill unless the call named its kind.
+    toolbox_opened: ?*const fn (result: []const u8) ?types.ToolboxEntryKind,
     /// The effort the conversation's requests named, for a model that takes
     /// effort changes as messages. A provider block keeps it (D106).
     reasoning_anchor: ?[]const u8 = null,
@@ -232,6 +240,21 @@ pub const Result = struct {
         self.* = undefined;
     }
 };
+
+/// Whether `compact` finds turns to compact in `history` with these
+/// arguments, as its first step decides, before it reports anything or
+/// sends a request. A typed `/compact` that asks the person first checks
+/// this, so it never asks when there is nothing to compact.
+pub fn findsTurns(alloc: Allocator, history: []const types.HistoryTurn, size: Size, route: model_provider.ProviderSelection, fold_every_turn: bool, trace_ctx: debug_trace.TraceContext) !bool {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const chosen = if (fold_every_turn)
+        try window.chooseEverything(arena, history, null, size, route)
+    else
+        try window.choose(arena, history, null, size, route, trace_ctx);
+    return chosen != null;
+}
 
 /// Compacts the conversation. Null when nothing needs compacting. Blocks while
 /// the model writes the summary. `alloc` owns the result, which the caller
@@ -331,6 +354,7 @@ pub fn compact(alloc: Allocator, work: Allocator, request: Request) !?Result {
         .max_text_tokens = request.size.compactedTokens(chosen_fx.kept_used),
         .counter = if (counts) &counter else null,
         .toolbox_name = request.toolbox_name,
+        .toolbox_opened = request.toolbox_opened,
         .instructions = request.instructions,
     }, summarizer.model(), request.records) catch |err| {
         if (err == error.Cancelled) trace.log(false, "compaction cancelled; dropping its summary work requests_sent={d}", .{summarizer.summaries});
@@ -460,6 +484,7 @@ fn compactWithProvider(
         .max_text_tokens = request.size.compactedTokens(chosen.kept_used),
         .notes = false,
         .toolbox_name = request.toolbox_name,
+        .toolbox_opened = request.toolbox_opened,
     }, summarizer.model(), request.records);
     defer exact.deinit();
     const older: ?[]const types.ChatMessage = if (chosen.splitsLastTurn()) null else older: {
@@ -525,9 +550,9 @@ fn earlierFrom(arena: Allocator, store: ?Store, earlier: ?[]const u8) !?summariz
     return .{ .earlier = saved, .turn_count = highest.turns, .tool_count = highest.tools, .ledger_count = highest.ledgers };
 }
 
-/// The first user message starts each turn; later ones are messages the user
-/// added while it ran. Notes that fx itself added stay notes, so they never
-/// count as user messages.
+/// The first user message starts each turn, with who wrote it; later ones
+/// are messages the user added while it ran. Notes that fx itself added stay
+/// notes, so they never count as user messages.
 fn turnsFrom(arena: Allocator, history: []const types.HistoryTurn, append_messages: AppendMessages) ![]const summarize.Turn {
     var turns: std.ArrayList(summarize.Turn) = .empty;
     var messages: std.ArrayList(types.ChatMessage) = .empty;
@@ -537,13 +562,15 @@ fn turnsFrom(arena: Allocator, history: []const types.HistoryTurn, append_messag
         try append_messages(arena, &messages, history[index .. index + 1]);
         var projected = messages.items;
         var user: []const u8 = "";
+        var author: types.MessageAuthor = .user;
         if (projected.len > 0 and projected[0].role == .user and projected[0].context_origin == .user_turn and !projected[0].restored_steering) {
-            user = projected[0].content orelse "";
+            user = try userText(arena, projected[0]);
+            author = projected[0].author;
             projected = projected[1..];
         }
         var items: std.ArrayList(summarize.Item) = .empty;
         for (projected) |message| try appendItems(arena, &items, message);
-        try turns.append(arena, .{ .user = user, .items = items.items });
+        try turns.append(arena, .{ .user = user, .author = author, .items = items.items });
     }
     return turns.items;
 }
@@ -565,7 +592,7 @@ fn appendItems(arena: Allocator, items: *std.ArrayList(summarize.Item), message:
         // summarizer's messages (D93).
         .system => {},
         .user => if (message.context_origin == .user_turn) {
-            try items.append(arena, .{ .user = content });
+            try items.append(arena, .{ .user = try userText(arena, message) });
         } else if (content.len > 0) {
             try items.append(arena, .{ .note = if (message.permission_feedback)
                 try arena.print("Permission feedback: {s}", .{content})
@@ -589,6 +616,21 @@ fn appendItems(arena: Allocator, items: *std.ArrayList(summarize.Item), message:
     }
 }
 
+/// A user message as the compaction keeps it: its text, with a note for
+/// each image it carried. The images leave the conversation with the turn,
+/// so the note tells the model one was there and where the session saved
+/// it. Another agent's message keeps its frame first, so it is never shown
+/// as the user's (`checkpoint.agentOpener`).
+fn userText(arena: Allocator, message: types.ChatMessage) Allocator.Error![]const u8 {
+    const content = message.content orelse "";
+    if (message.images.len == 0) return content;
+    var notes: std.Io.Writer.Allocating = .init(arena);
+    for (message.images) |image| checkpoint.writeImageNote(&notes.writer, image.id, image.savedPath()) catch return error.OutOfMemory;
+    const written = notes.written();
+    if (agent_frame.isFrame(content)) return std.mem.concat(arena, u8, &.{ content, "\n", written[0 .. written.len - 1] });
+    return std.mem.concat(arena, u8, &.{ written, content });
+}
+
 /// The user's answers in a question tool's result. None when the result does
 /// not list answers, as when the question was not answered.
 fn questionAnswers(arena: Allocator, output: []const u8) Allocator.Error![]const []const u8 {
@@ -604,6 +646,18 @@ const AnthropicBinds = struct {
     const vtable: ModelCaller.VTable = .{ .capabilities = undefined, .send = undefined, .binds_reasoning = bindsReasoning };
     const no_policy: ModelCaller.VTable = .{ .capabilities = undefined, .send = undefined };
 };
+
+test "findsTurns says what compact's first step decides: one turn stays, two leave the older one, and a fold takes every turn" {
+    var history: [6]types.HistoryTurn = undefined;
+    for (&history) |*turn| turn.* = .{ .assistant = .{ .user = .{ .text = @constCast("question") }, .assistant = @constCast("answer") } };
+    const size: Size = .{ .compact_at_tokens = 100_000, .usable_tokens = 120_000 };
+    const route: model_provider.ProviderSelection = .{ .provider = .gateway, .model = "anthropic/claude-fable-5.2" };
+    try std.testing.expect(!try findsTurns(std.testing.allocator, history[0..1], size, route, false, .{}));
+    try std.testing.expect(try findsTurns(std.testing.allocator, history[0..2], size, route, false, .{}));
+    try std.testing.expect(try findsTurns(std.testing.allocator, &history, size, route, false, .{}));
+    try std.testing.expect(try findsTurns(std.testing.allocator, history[0..1], size, route, true, .{}));
+    try std.testing.expect(!try findsTurns(std.testing.allocator, history[0..0], size, route, true, .{}));
+}
 
 test "a kept turn's reasoning counts as bound only when its model's provider binds it" {
     var unused: u8 = 0;
@@ -764,6 +818,7 @@ test "a compaction after an open that cut a cycle builds on the earlier checkpoi
         .history = &history,
         .append_messages = Fake.appendSummaries,
         .toolbox_name = null,
+        .toolbox_opened = null,
         .size = .{ .compact_at_tokens = 100_000, .usable_tokens = 120_000 },
         .caller = .{
             .context = &fake,
@@ -787,6 +842,7 @@ test "a compaction after an open that cut a cycle builds on the earlier checkpoi
         .history = &history,
         .append_messages = Fake.appendSummaries,
         .toolbox_name = null,
+        .toolbox_opened = null,
         .size = .{ .compact_at_tokens = 100_000, .usable_tokens = 120_000 },
         .caller = .{
             .context = &fake,
@@ -828,6 +884,7 @@ test "fx's own summary counts the raw turns it keeps, as a resumed session count
         .history = &history,
         .append_messages = Refusing.appendNothing,
         .toolbox_name = null,
+        .toolbox_opened = null,
         .size = .{ .compact_at_tokens = 100_000, .usable_tokens = 120_000 },
         .caller = .{
             .context = &unused,
@@ -849,6 +906,7 @@ test "fx's own summary counts the raw turns it keeps, as a resumed session count
         .history = &history,
         .append_messages = Refusing.appendNothing,
         .toolbox_name = null,
+        .toolbox_opened = null,
         .size = .{ .compact_at_tokens = 100_000, .usable_tokens = 120_000 },
         .caller = .{
             .context = &unused,
@@ -894,6 +952,7 @@ test "a provider's block counts the raw turns it keeps, as fx's own summary does
         .history = &history,
         .append_messages = Provider.appendNothing,
         .toolbox_name = null,
+        .toolbox_opened = null,
         .size = .{ .compact_at_tokens = 100_000, .usable_tokens = 120_000 },
         .caller = .{
             .context = &unused,
@@ -914,6 +973,92 @@ test "a provider's block counts the raw turns it keeps, as fx's own summary does
     // A session that stays open after the compaction reads the same kept
     // turns as a resume of it (`Agent.restoreRequestTokenCalibration`).
     try std.testing.expectEqual(result.retained_history.len, result.checkpoint.kept_turns);
+}
+
+test "a provider's block over a text past its room folds fx's text into its ledger, keeps the block and kept turns, and sends no summary request" {
+    const Provider = struct {
+        var sends: usize = 0;
+        var blocks: usize = 0;
+
+        fn capabilities(_: *anyopaque, _: []const u8) @import("../config/model_capabilities.zig").Capabilities {
+            return .{};
+        }
+
+        fn send(_: *anyopaque, alloc: Allocator, _: Call) CallError!Reply {
+            sends += 1;
+            return .{ .failed = .{ .reason = .provider, .detail = try alloc.dupe(u8, "kind=bad_request") } };
+        }
+
+        fn writeBlock(_: *anyopaque, alloc: Allocator, _: ProviderCall) CallError!ProviderReply {
+            blocks += 1;
+            return .{ .block = .{ .provider = try alloc.dupe(u8, "gateway"), .text = try alloc.print("provider summary {d}", .{blocks}), .parts_json = try alloc.dupe(u8, "[]") } };
+        }
+
+        // Each turn as the model saw it: its user message, then its reply.
+        fn appendTurns(alloc: Allocator, messages: *std.ArrayList(types.ChatMessage), turns: []const types.HistoryTurn) AppendMessagesError!void {
+            for (turns) |turn| switch (turn) {
+                .assistant => |entry| {
+                    try messages.append(alloc, .{ .role = .user, .content = entry.user.text, .context_origin = .user_turn });
+                    try messages.append(alloc, .{ .role = .assistant, .content = entry.assistant });
+                },
+                else => {},
+            };
+        }
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var store = records.MemoryStore{ .alloc = std.testing.allocator };
+    defer store.deinit();
+    var unused: u8 = 0;
+    var cancel = std.atomic.Value(bool).init(false);
+    const caller: ModelCaller = .{
+        .context = &unused,
+        .vtable = &.{ .capabilities = Provider.capabilities, .send = Provider.send, .compact_with_provider = Provider.writeBlock },
+        .model = "openai/gpt-6.1-sol",
+        .provider = .gateway,
+        .credential_source = .ai_gateway_api_key,
+        .sends_after_conversation = true,
+        .provider_compaction = .openai,
+    };
+    const token_estimate = @import("../shared/token_estimate.zig");
+    // Turns of about 600 tokens: the newest two stay after the block, and
+    // fx's text has room for about five.
+    const size: Size = .{ .compact_at_tokens = 12_000, .usable_tokens = 120_000 };
+    const turn_text = text_utils.repeat("words ", 200);
+    var history: std.ArrayList(types.HistoryTurn) = .empty;
+    for (0..8) |n| try history.append(arena, .{ .assistant = .{ .user = .{ .text = try arena.print("ASK_{d} {s}", .{ n, turn_text }) }, .assistant = try arena.print("REPLY_{d} {s}", .{ n, turn_text }) } });
+    var first = (try compact(std.testing.allocator, std.testing.allocator, .{ .history = history.items, .append_messages = Provider.appendTurns, .toolbox_name = null, .toolbox_opened = null, .size = size, .caller = caller, .records = store.store(), .cancel_flag = &cancel, .trace_ctx = .{} })).?;
+    defer first.deinit();
+    const first_payload = (try checkpoint.parse(arena, first.checkpoint.summary)).?;
+    try std.testing.expectEqual(@as(usize, 0), first_payload.ledger_count);
+
+    // The next turns go after the first checkpoint and the turns it kept.
+    var next_history: std.ArrayList(types.HistoryTurn) = .empty;
+    try next_history.append(arena, .{ .compacted_summary = first.checkpoint });
+    try next_history.appendSlice(arena, first.retained_history);
+    for (8..16) |n| try next_history.append(arena, .{ .assistant = .{ .user = .{ .text = try arena.print("ASK_{d} {s}", .{ n, turn_text }) }, .assistant = try arena.print("REPLY_{d} {s}", .{ n, turn_text }) } });
+    var second = (try compact(std.testing.allocator, std.testing.allocator, .{ .history = next_history.items, .append_messages = Provider.appendTurns, .toolbox_name = null, .toolbox_opened = null, .size = size, .caller = caller, .records = store.store(), .cancel_flag = &cancel, .trace_ctx = .{} })).?;
+    defer second.deinit();
+
+    const payload = (try checkpoint.parse(arena, second.checkpoint.summary)).?;
+    // The block and the turns it keeps are the provider's, as before.
+    const block = (try checkpoint.providerBlock(arena, second.checkpoint.summary)).?;
+    try std.testing.expectEqualStrings("provider summary 2", block.text);
+    try std.testing.expect(second.retained_history.len > 0);
+    try std.testing.expectEqual(second.retained_history.len, second.checkpoint.kept_turns);
+    // fx's text of the turns stays within its room: the first compaction's
+    // turns left it, saved whole as L1, which the text names.
+    try std.testing.expectEqual(@as(usize, 1), payload.ledger_count);
+    const ledger_text = (try store.store().read(arena, "compacted-L1.txt", 1 << 20));
+    try std.testing.expect(std.mem.find(u8, ledger_text, "ASK_0 ") != null);
+    try std.testing.expect(std.mem.find(u8, second.model_text, "ASK_0 ") == null);
+    try std.testing.expect(std.mem.find(u8, second.model_text, "Earlier compactions are saved whole as L1") != null);
+    for (payload.turns) |turn| try std.testing.expect(turn.number > first_payload.turn_count);
+    try std.testing.expect(token_estimate.textTokens(second.model_text) <= size.compactedTokens(0));
+    // No model wrote any of it.
+    try std.testing.expectEqual(@as(usize, 0), Provider.sends);
+    try std.testing.expectEqual(@as(usize, 2), Provider.blocks);
 }
 
 test "a compaction that gets no provider block says why before fx writes its own summary" {
@@ -963,6 +1108,7 @@ test "a compaction that gets no provider block says why before fx writes its own
             .history = &history,
             .append_messages = Provider.appendNothing,
             .toolbox_name = null,
+            .toolbox_opened = null,
             .size = .{ .compact_at_tokens = 100_000, .usable_tokens = 120_000, .overflow = case.overflow, .request_tokens = if (case.overflow) 130_000 else null },
             .caller = .{
                 .context = &unused,
@@ -1031,6 +1177,21 @@ test "a message fx sent the model on its own is a note for the summary, never th
     try std.testing.expectEqualStrings("None of the requested images were read by Vision.", items.items[0].note);
     try std.testing.expectEqualStrings("Continue the turn. fx hook context:\nverify", items.items[1].note);
     try std.testing.expectEqualStrings("use the staging key", items.items[2].user);
+}
+
+test "an image's note goes after another agent's frame, so its message is never the user's" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var images = [_]types.ImageAttachment{.{ .id = 3, .path = @constCast("/Users/example/a.png"), .media_type = @constCast("image/png"), .snapshot_path = @constCast("/Users/example/snap ]x.png") }};
+    const note = "[There was an image here (Image #3), saved at \"/Users/example/snap ]x.png\"; read_file it to see it again.]";
+    try std.testing.expectEqualStrings(note ++ "\nlook", try userText(arena, .{ .role = .user, .content = "look", .images = &images }));
+    const report = agent_frame.report_header ++ "{}";
+    const framed = try userText(arena, .{ .role = .user, .content = report, .images = &images });
+    try std.testing.expectEqualStrings(report ++ "\n" ++ note, framed);
+    try std.testing.expectEqualStrings("Subagent report", checkpoint.agentOpener(framed).?);
+    // A message without images is its text, unchanged.
+    try std.testing.expectEqualStrings("look", try userText(arena, .{ .role = .user, .content = "look" }));
 }
 
 /// The handle of a tool's whole output that fx saved separately, when the
@@ -1187,7 +1348,7 @@ fn fuzzProviderBlock(_: void, smith: *std.testing.Smith) anyerror!void {
     try std.testing.expectEqual(block.kept_turns, kept.kept_turns);
     try std.testing.expectEqual(block.runtime_context.len, kept.runtime_context.len);
     for (block.runtime_context, kept.runtime_context) |a, b| try std.testing.expectEqualStrings(a, b);
-    try std.testing.expect((try checkpoint.modelText(arena, encoded)) != null);
+    try std.testing.expect((try checkpoint.modelText(arena, encoded, null)) != null);
 }
 
 test {

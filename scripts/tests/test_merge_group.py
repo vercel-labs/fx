@@ -14,11 +14,7 @@ WORKFLOWS = pathlib.Path(__file__).resolve().parents[2] / ".github" / "workflows
 # The checks branch protection requires on main, and the workflow that reports
 # each one.
 REQUIRED_CHECKS = {
-    "Shellcheck": "ci.yml",
-    "Build & Test": "ci.yml",
-    "E2E (deterministic)": "ci.yml",
-    "Startup Latency": "bench.yml",
-    "macOS arm64": "macos.yml",
+    "CI": "pr.yml",
 }
 
 
@@ -176,21 +172,25 @@ class MergeGroupTests(unittest.TestCase):
 
     def test_no_required_check_skips_by_event(self) -> None:
         # GitHub counts a skipped required check as passed, so a required job
-        # whose `if:` depends on the event would pass a queue run unchecked.
-        # The aggregate jobs fail on their own when a job they need is skipped.
+        # whose `if:` skips merge_group would pass a queue run unchecked.
+        # The pr.yml gate only skips closed pull requests (so merge_group and
+        # push always run it).
         for check, file in REQUIRED_CHECKS.items():
             with self.subTest(check):
                 workflow = (WORKFLOWS / file).read_text(encoding="utf-8")
-                self.assertNotIn("event_name", job_condition(workflow, check))
+                cond = job_condition(workflow, check)
+                self.assertNotIn("merge_group", cond)
+                if "event_name" in cond:
+                    self.assertIn("github.event_name != 'pull_request'", cond)
 
     def test_the_condition_reader_sees_an_event_condition(self) -> None:
         workflow = "on:\n  merge_group:\njobs:\n  lint:\n    name: Shellcheck\n    if: github.event_name != 'merge_group'\n    runs-on: x\n"
         self.assertIn("event_name", job_condition(workflow, "Shellcheck"))
 
     def test_a_job_header_with_a_comment_is_its_own_job(self) -> None:
-        # The deep review of #6161: the jobs were split only at a header with
-        # nothing after its colon, so a commented header joined the job above,
-        # and that job's `if:` stood in for the check's own.
+        # A header with a comment after its colon starts its own job, so it
+        # does not join the job above, whose `if:` would stand in for the
+        # check's own.
         jobs = (
             "  setup:\n    if: always()\n    runs-on: x\n"
             "  lint: # the required check\n    name: Shellcheck\n    if: github.event_name != 'merge_group'\n    runs-on: x\n"
@@ -200,8 +200,8 @@ class MergeGroupTests(unittest.TestCase):
                 self.assertIn("event_name", job_condition(f"on:\n  merge_group:\n{header}{jobs}", "Shellcheck"))
 
     def test_the_condition_reader_reads_the_value_without_its_comment(self) -> None:
-        # The deep review of #6760: `^    if: (.+)$` read a comment as part
-        # of the condition and missed a condition after a tab.
+        # A comment is no part of the condition, and a condition after a tab
+        # still reads.
         def workflow(line: str) -> str:
             return f"on:\n  merge_group:\njobs:\n  lint:\n    name: Shellcheck\n{line}\n    runs-on: x\n"
 
@@ -214,8 +214,8 @@ class MergeGroupTests(unittest.TestCase):
 
 
     def test_the_trigger_reader_reads_only_whole_header_lines(self) -> None:
-        # The deep review of #6193: `  merge_group:#note` read as merge_group,
-        # though YAML reads no such key, and `on: # note` read as no on: block.
+        # `  merge_group:#note` is no merge_group key, as YAML reads it, and
+        # `on: # note` still opens the on: block.
         with self.assertRaisesRegex(AssertionError, "no trigger header"):
             triggers("on:\n  merge_group:#note\njobs:\n")
         self.assertEqual({"merge_group", "push"}, triggers("on: # note\n  merge_group: # queue\n  push:\njobs:\n"))
@@ -231,17 +231,15 @@ class MergeGroupTests(unittest.TestCase):
                 self.assertTrue(cancels_in_progress(workflow, "merge_group"))
 
     def test_a_push_to_main_still_waits_for_the_running_ci(self) -> None:
-        workflow = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+        workflow = (WORKFLOWS / "pr.yml").read_text(encoding="utf-8")
         self.assertFalse(cancels_in_progress(workflow, "push"))
         self.assertTrue(cancels_in_progress(workflow, "pull_request"))
-        self.assertFalse(cancels_in_progress(workflow, "merge_group", dev_gate=True))
+        self.assertTrue(cancels_in_progress(workflow, "merge_group"))
 
     def test_a_newer_push_to_main_never_cancels_a_running_run(self) -> None:
-        # Merges land faster than these runs finish. From Dec 7 to Dec 10,
-        # 2026, while tla-mcp-call.yml, tla-mods.yml, and bench.yml cancelled
-        # on push, 656, 550, and 515 of about 690 push runs each ended
-        # cancelled, so main almost never got their result. A newer push
-        # waits instead, and GitHub keeps only the newest waiting run.
+        # Merges land faster than these runs finish. A newer push or scheduled
+        # run waits instead of cancelling a running run, and GitHub keeps only
+        # the newest waiting run.
         checked = set()
         for path in sorted(WORKFLOWS.glob("*.yml")):
             workflow = path.read_text(encoding="utf-8")
@@ -255,20 +253,18 @@ class MergeGroupTests(unittest.TestCase):
                 with self.subTest(workflow=path.name, event=event):
                     self.assertFalse(cancels_in_progress(workflow, event))
             checked.add(path.name)
-        self.assertLessEqual({"ci.yml", "bench.yml", "tla-mcp-call.yml", "tla-mods.yml"}, checked)
+        self.assertLessEqual({"pr.yml", "nightly.yml", "maintenance.yml"}, checked)
 
     def test_a_pull_request_still_cancels_its_running_run(self) -> None:
-        for file in ("ci.yml", "bench.yml", "tla-mcp-call.yml", "tla-mods.yml"):
-            with self.subTest(file):
-                workflow = (WORKFLOWS / file).read_text(encoding="utf-8")
-                self.assertTrue(cancels_in_progress(workflow, "pull_request"))
-                self.assertFalse(cancels_in_progress(workflow, "workflow_dispatch"))
+        workflow = (WORKFLOWS / "pr.yml").read_text(encoding="utf-8")
+        self.assertTrue(cancels_in_progress(workflow, "pull_request"))
+        self.assertFalse(cancels_in_progress(workflow, "push"))
 
     def test_the_concurrency_readers_read_only_the_whole_top_level_header(self) -> None:
-        # The deep review of #6384: `^concurrency:\n` missed a header with a
-        # comment after it, so cancels_in_progress failed a workflow GitHub
-        # reads well, and the check over every workflow skipped it unseen. A
-        # `#` glued to the colon is no such key, as YAML reads it.
+        # A header with a comment after it is still the concurrency header,
+        # so cancels_in_progress passes a workflow GitHub reads well, and the
+        # check over every workflow never skips it unseen. A `#` glued to the
+        # colon is no such key, as YAML reads it.
         commented = "on:\n  push:\nconcurrency: # wait\n  group: g\n  cancel-in-progress: true\n\njobs:\n"
         self.assertEqual("g", concurrency_group(commented))
         self.assertTrue(cancels_in_progress(commented, "push"))
@@ -280,8 +276,8 @@ class MergeGroupTests(unittest.TestCase):
             cancels_in_progress(glued, "push")
 
     def test_the_concurrency_readers_read_no_comment_as_part_of_a_value(self) -> None:
-        # The deep review of #6524: a comment that named github.sha read as
-        # part of the group, so the cancel check skipped the workflow.
+        # A comment that names github.sha is no part of the group, so the
+        # cancel check does not skip the workflow.
         workflow = "on:\n  push:\nconcurrency:\n  # group: decoy\n  group: real # not github.sha\n  cancel-in-progress: false # wait\njobs:\n"
         self.assertEqual("real", concurrency_group(workflow))
         self.assertFalse(cancels_in_progress(workflow, "push"))
@@ -290,8 +286,8 @@ class MergeGroupTests(unittest.TestCase):
             cancels_in_progress("concurrency:\n  group: g\n  cancel-in-progress: # none\njobs:\n", "push")
 
     def test_the_job_name_reader_reads_only_each_jobs_own_name(self) -> None:
-        # The deep review of #6524: `^    name: (.+)$` anywhere in the file
-        # read a name inside a comment, and a comment after a name failed it.
+        # Only each job's own name line counts: a name inside a comment does
+        # not, and a comment after a name does not fail it.
         workflow = (
             "on:\n  merge_group:\n  workflow_call:\n    inputs:\n      x:\n        description: d\n"
             "jobs:\n"
@@ -347,7 +343,7 @@ class MergeGroupTests(unittest.TestCase):
             with self.subTest(name):
                 with self.assertRaises(AssertionError):
                     cancels_in_progress(workflow(value), "merge_group")
-        # The forms ci.yml uses still read the same.
+        # The forms pr.yml uses still read the same.
         self.assertTrue(cancels_in_progress(workflow("${{ !(inputs.dev_gate) && !(github.event_name != 'merge_group') }}"), "merge_group"))
         self.assertTrue(cancels_in_progress(workflow("${{ inputs.dev_gate == false }}"), "merge_group"))
         self.assertTrue(cancels_in_progress(workflow("${{ (github.event_name == 'push') == false }}"), "merge_group"))

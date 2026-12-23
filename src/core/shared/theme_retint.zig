@@ -462,8 +462,8 @@ test "switching between two themes of the same variant maps their colors" {
 }
 
 test "a live switch between shipped themes maps each slot a theme sets to its own new escape, in 256 colors too" {
-    // From FXC-3660: in 256 colors a shipped theme drew several slots in one
-    // escape, so the first of them decided the new color of all.
+    // In 256 colors no shipped theme draws several slots in one escape,
+    // where the first of them would decide the new color of all.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -490,7 +490,7 @@ test "a live switch between shipped themes maps each slot a theme sets to its ow
                     const new = mapped(old, map) orelse old;
                     // Slots a file leaves to the builtin share its bytes, so
                     // the first of them that changes decides their new
-                    // escape (FXC-3677).
+                    // escape.
                     if (!from.palette_only and std.mem.eql(u8, old, shared_theme.styleSlot(shared_theme.builtin(from.light), index))) {
                         try std.testing.expectEqualStrings(firstChangedSlot(from, to, old), new);
                         continue;
@@ -520,9 +520,9 @@ fn firstChangedSlot(from: Theme, to: Theme, old: []const u8) []const u8 {
 }
 
 test "the close after a rewritten span is the new open's, so bold and italic end with the span" {
-    // From #5311's gate: in 256 colors beige-dark's comment color became
-    // breadbin's bold one, and the old close after it, ESC[39m, left the
-    // rest of the row bold.
+    // In 256 colors beige-dark's comment color becomes breadbin's bold one,
+    // and the old close after it, ESC[39m, would leave the rest of the row
+    // bold.
     const alloc = std.testing.allocator;
     const map = [_]Token{
         .{ .from = "\x1b[38;5;1m", .to = "\x1b[1;38;5;2m" },
@@ -545,7 +545,7 @@ test "the close after a rewritten span is the new open's, so bold and italic end
         },
         .{ .name = "a line break ends the spans", .text = "\x1b[38;5;1mspan\ntail\x1b[39m", .want = "\x1b[1;38;5;2mspan\ntail\x1b[39m" },
         .{ .name = "a full reset ends the spans", .text = "\x1b[38;5;1ma\x1b[0m b\x1b[39m", .want = "\x1b[1;38;5;2ma\x1b[0m b\x1b[39m" },
-        // From #5311's deep review: an attribute fx opens on its own, as a
+        // An attribute fx opens on its own, as a
         // link's underline, ends with its own off code.
         .{
             .name = "an underline inside a span ends with ESC[24m, and the span's close is still rewritten",
@@ -578,9 +578,9 @@ test "the close after a rewritten span is the new open's, so bold and italic end
 }
 
 test "an outer style drawn again after each inner span is one span, so a long line keeps rewriting closes" {
-    // From #5311's deep review: a heading drawn again after each of its
-    // inline code spans pushed a span each time, and the sixteenth turned
-    // close rewriting off for the rest of the line.
+    // A heading drawn again after each of its inline code spans would push a
+    // span each time, and the sixteenth would turn close rewriting off for
+    // the rest of the line.
     const alloc = std.testing.allocator;
     const map = [_]Token{
         .{ .from = "\x1b[38;5;1m", .to = "\x1b[1;38;5;2m" },
@@ -604,8 +604,6 @@ test "an outer style drawn again after each inner span is one span, so a long li
 }
 
 test "a line with more open spans than the stack holds drops the oldest, says so once in the trace, and keeps rewriting" {
-    // From #5311's deep review: past sixteen open spans, close rewriting
-    // stopped for the rest of the line with no trace.
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -636,8 +634,8 @@ test "a line with more open spans than the stack holds drops the oldest, says so
 }
 
 test "a reset in any parameter of an SGR is a reset, and an extended color's zero operand is not" {
-    // From #5311's deep review: only the first parameter counted, and
-    // `ESC[00m` reset the spans and then opened one.
+    // Every parameter counts, not only the first, and `ESC[00m` resets the
+    // spans without opening one.
     for ([_][]const u8{ "\x1b[m", "\x1b[0m", "\x1b[00m", "\x1b[1;0m", "\x1b[22;0m", "\x1b[38;5;1;0m" }) |escape| {
         errdefer std.debug.print("{f}\n", .{std.ascii.hexEscape(escape, .lower)});
         try std.testing.expectEqual(Reset.reset_only, resetOf(escape));
@@ -653,10 +651,9 @@ test "a reset in any parameter of an SGR is a reset, and an extended color's zer
 }
 
 test "an SGR resets as the pacer's SGR tracker reads it: by value, with a color's operands only when they all follow, and never in a colon form" {
-    // From #5375's deep review: the mode `05` of `ESC[38;05;0m` missed the
-    // `5` of an indexed color, so its 0 operand read as a reset; a color cut
-    // short swallowed the 0 after it; and an empty part before a colon read
-    // as a reset. `SgrState` in src/ui/assistant/pacer.zig and the terminal
+    // The mode `05` of `ESC[38;05;0m` is the `5` of an indexed color, so its
+    // 0 operand is no reset; a color cut short takes no 0 after it; and an
+    // empty part before a colon is no reset. `SgrState` in src/ui/assistant/pacer.zig and the terminal
     // engine read these as the cases below say; the pacer's tests hold them
     // to the engine.
     for ([_][]const u8{ "\x1b[38;0m", "\x1b[48;0m", "\x1b[38;2;0m", "\x1b[38;5:1;0m", "\x1b[38;2;1:2;0;0m", "\x1b[1;38;0m" }) |escape| {
@@ -681,8 +678,8 @@ test "resetOf reads only a whole SGR, and anything else as no reset" {
 }
 
 test "an SGR the terminal reads as a reset ends the spans, and one it reads as none leaves them open" {
-    // From #5375's deep review: the retint read these as the terminal does
-    // not, so the close after them ended the wrong span or none.
+    // The retint reads these as the terminal does, so the close after them
+    // ends the right span.
     const alloc = std.testing.allocator;
     const map = [_]Token{.{ .from = "\x1b[38;5;1m", .to = "\x1b[1;38;5;2m" }};
     const Case = struct { name: []const u8, text: []const u8, want: []const u8 };
@@ -711,10 +708,9 @@ test "an SGR the terminal reads as a reset ends the spans, and one it reads as n
 }
 
 test "a colon color form without its mode or all its parts opens no span and is no style after a reset" {
-    // From #5444's deep review (FXC-3798, B2): any 38, 48, or 58 colon form
-    // read as a color, so it opened a span that the close of the span
-    // around it ended, and that close stayed the old one, leaving the new
-    // open's bold on. tmux 3.6 and the pacer's SGR tracker read these as
+    // Read as a color, such a 38, 48, or 58 colon form would open a span
+    // that the close of the span around it ends, and that close would stay
+    // the old one, leaving the new open's bold on. tmux 3.6 and the pacer's SGR tracker read these as
     // nothing (`shared_theme.colonParameter`).
     const alloc = std.testing.allocator;
     const map = [_]Token{.{ .from = "\x1b[38;5;1m", .to = "\x1b[1;38;5;2m" }};
@@ -739,15 +735,13 @@ test "a colon color form without its mode or all its parts opens no span and is 
 }
 
 test "rewrite says it ran out of memory, not that its writer failed" {
-    // From #5444's deep review (FXC-3798, follow-up 2): an allocating
-    // writer that cannot grow fails with `error.WriteFailed`, which reached
-    // the caller in place of `error.OutOfMemory`.
+    // An allocating writer that cannot grow fails with `error.WriteFailed`,
+    // which reaches the caller as `error.OutOfMemory`.
     const map = [_]Token{.{ .from = "\x1b[38;5;1m", .to = "\x1b[1;38;5;2m" }};
     try std.testing.expectError(error.OutOfMemory, rewrite(std.testing.failing_allocator, "\x1b[38;5;1mword\x1b[39m", &map));
 }
 
 test "every span a live switch between shipped themes rewrites closes as a render in the new theme does" {
-    // From #5311's gate: the close after a span stayed the old theme's.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -929,9 +923,8 @@ fn appendWithoutSgrs(alloc: Allocator, list: *std.ArrayList(u8), bytes: []const 
 }
 
 test "a flip between any two themes gives every slot its own new style" {
-    // From FXC-3824: fx-dark drew 28 of its slots in escapes that other slots
-    // also drew, and fx-light 24, so a flip from a builtin gave such a slot
-    // the new style of the first slot that shared its escape.
+    // A slot that shares its escape with other slots would take the new
+    // style of the first slot that shares it, so no two slots share one.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();

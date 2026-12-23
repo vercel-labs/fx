@@ -20,7 +20,7 @@ pub const Draft = struct {
     }
 };
 
-pub const PublishResult = struct {
+const PublishResult = struct {
     ok: bool,
     text: []u8,
 

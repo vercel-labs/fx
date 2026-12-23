@@ -19,7 +19,7 @@ const std = @import("std");
 pub const State = enum(u8) { running, handed, abandoned };
 
 /// What the job does once its open returned.
-pub const JobAfterOpen = enum {
+const JobAfterOpen = enum {
     /// The request takes the result; the job must not touch it again.
     hand_over,
     /// The request walked away; the job closes what it opened.
@@ -27,7 +27,7 @@ pub const JobAfterOpen = enum {
 };
 
 /// What the request does on each check while it still wants the open.
-pub const WaitMove = enum {
+const WaitMove = enum {
     /// The open is still running.
     wait,
     /// The open was handed over.
@@ -36,7 +36,7 @@ pub const WaitMove = enum {
 
 /// What the request does when it stops waiting, on Esc or at the setup
 /// deadline.
-pub const StopMove = enum {
+const StopMove = enum {
     /// The request stopped first: it returns at once and never touches the
     /// job again, which then closes its own late connection.
     walk_away,

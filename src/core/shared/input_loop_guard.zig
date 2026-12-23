@@ -57,7 +57,7 @@ const WaitKinds = std.EnumSet(WaitKind);
 /// panic in the terminal tests, so a fix removes its entry and its
 /// `beginKnownWait`. The list only shrinks: a new wait gets its fix, never an
 /// entry.
-pub const KnownWait = enum {
+const KnownWait = enum {
     /// N906: closing agents joins their worker threads (`stopSet`).
     close_agent_workers,
     /// N906: closing an instance joins its worker thread (`closeInContext`).
@@ -65,7 +65,7 @@ pub const KnownWait = enum {
     /// N906: turning the subagent host off joins its slot threads.
     subagent_slots_join,
     /// N906: a close stops the commands, awaits their stops, and joins their
-    /// threads (`stopAllAndJoin`). Bounded since #5433.
+    /// threads (`stopAllAndJoin`). Bounded.
     command_threads_stop,
     /// N963, macOS only: a sound cue starts `afplay`.
     sound_cue_spawn,
@@ -138,7 +138,7 @@ pub fn beginFinishedWait(done: bool) FinishedWait {
     return .{ .counted = true };
 }
 
-pub const FinishedWait = struct {
+const FinishedWait = struct {
     counted: bool,
 
     pub fn end(self: FinishedWait) void {

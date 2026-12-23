@@ -39,9 +39,9 @@ const packet_prefix = "\x1b]5522;";
 const mode_report_prefix = "\x1b[?5522;";
 
 /// Maximum decoded password bytes accepted on a paste-event listing.
-pub const max_paste_password_bytes: usize = 128;
+const max_paste_password_bytes: usize = 128;
 /// Maximum decoded MIME-list bytes accepted on a paste-event listing.
-pub const max_paste_mime_list_bytes: usize = 4096;
+const max_paste_mime_list_bytes: usize = 4096;
 
 /// The bytes fx writes to ask the terminal for the clipboard image.
 pub const image_read_request = mode_query ++ packet_prefix ++ "type=read;" ++ png_mime_base64 ++ "\x1b\\";
@@ -49,12 +49,12 @@ pub const image_read_request = mode_query ++ packet_prefix ++ "type=read;" ++ pn
 /// How long fx waits for the answer to its mode query: one round trip, which
 /// over SSH can take a while. A terminal that ignores DECRQM, such as tmux,
 /// is reported unsupported when it ends.
-pub const mode_report_timeout_ms: i64 = 2_000;
+const mode_report_timeout_ms: i64 = 2_000;
 /// How long fx waits for the reply once the terminal reports the protocol.
 /// The terminal may first ask the user to allow the read.
-pub const reply_timeout_ms: i64 = 60_000;
+const reply_timeout_ms: i64 = 60_000;
 /// The longest pause between two packets of one transfer.
-pub const transfer_idle_timeout_ms: i64 = 5_000;
+const transfer_idle_timeout_ms: i64 = 5_000;
 /// The longest pause inside one packet. The reader owns all input until the
 /// packet ends, so this bounds how long a broken reply can hold the keyboard.
 pub const packet_idle_timeout_ms: i64 = 1_000;
@@ -74,6 +74,37 @@ const ReplyStart = union(enum) {
     /// The terminal answered the mode query.
     mode: ModeSupport,
 };
+
+/// Exact DECRPM (`CSI ? 5522 ; Ps $ y`) status value for mode 5522.
+const ModeReport = enum {
+    unrecognized, // Ps = 0
+    set, // Ps = 1
+    reset, // Ps = 2
+    permanently_set, // Ps = 3
+    permanently_reset, // Ps = 4
+
+    /// True when the report proves DEC mode 5522 is not active (`Ps = 2` reset
+    /// or `Ps = 0` not recognized) so unsolicited OSC 5522 paste events cannot
+    /// be generated after this point (R4.1).
+    pub fn confirmsDisabled(self: ModeReport) bool {
+        return self == .reset or self == .unrecognized;
+    }
+};
+
+/// Parses the exact `Ps` status of a complete `CSI ? 5522 ; Ps $ y` DECRPM.
+pub fn classifyModeReport(candidate: []const u8) ?ModeReport {
+    if (!std.mem.startsWith(u8, candidate, mode_report_prefix)) return null;
+    const rest = candidate[mode_report_prefix.len..];
+    if (rest.len != 3 or rest[1] != '$' or rest[2] != 'y') return null;
+    return switch (rest[0]) {
+        '0' => .unrecognized,
+        '1' => .set,
+        '2' => .reset,
+        '3' => .permanently_set,
+        '4' => .permanently_reset,
+        else => null,
+    };
+}
 
 /// Classifies terminal input that starts with ESC, as it grows one byte at a
 /// time.
@@ -127,12 +158,12 @@ pub fn holdsReplyStart(candidate: []const u8, request_open: bool) bool {
     return request_open and candidate.len >= 2 and !std.mem.eql(u8, candidate, "\x1b[");
 }
 
-pub const PasteLocation = enum {
+const PasteLocation = enum {
     clipboard,
     primary,
 };
 
-pub const PasteMime = enum {
+const PasteMime = enum {
     png,
     text_utf8,
     text,
@@ -251,7 +282,7 @@ pub const PasteEvent = struct {
     }
 };
 
-pub const PasteEventOutcome = union(enum) {
+const PasteEventOutcome = union(enum) {
     paste_event: PasteEvent,
     busy,
     timed_out,
@@ -266,7 +297,7 @@ pub const PasteEventOutcome = union(enum) {
     }
 };
 
-pub const TextOutcome = union(enum) {
+const TextOutcome = union(enum) {
     /// The decoded text bytes the terminal sent.
     text: std.ArrayList(u8),
     /// The clipboard holds no text for the requested MIME type.
@@ -438,6 +469,10 @@ pub const Reader = struct {
     owner_deadline_ms: i64 = 0,
     packet_escape: bool = false,
     packet_invalid: bool = false,
+    /// Set when an open OSC 5522 packet is aborted mid-body by an unexpected
+    /// ESC byte (`escape_inside_packet`) so a focused decision/auth surface can
+    /// enter orphan OSC discard for any remaining tail bytes (R4.1).
+    abandoned_osc: bool = false,
     resync_dropped_bytes: usize = 0,
     outcome: ?Outcome = null,
     text_outcome: ?TextOutcome = null,
@@ -689,6 +724,12 @@ pub const Reader = struct {
         return null;
     }
 
+    pub fn takeAbandonedOsc(self: *Reader) bool {
+        const abandoned = self.abandoned_osc;
+        self.abandoned_osc = false;
+        return abandoned;
+    }
+
     /// Takes one byte of the current packet. BEL or `ESC \` ends it.
     fn feedPacketByte(self: *Reader, alloc: Allocator, byte: u8, now_ms: i64) void {
         self.owner_deadline_ms = io_mod.addMillis(now_ms, packet_idle_timeout_ms);
@@ -701,6 +742,7 @@ pub const Reader = struct {
                     .{byte},
                 );
                 self.packet_invalid = true;
+                self.abandoned_osc = true;
             }
             return self.endPacket(alloc, now_ms);
         }

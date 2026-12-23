@@ -1295,6 +1295,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     timestamp: Date.now(), contentCaptured: false, contentTruncated: false, data,
   });
   let activeTurn = null;
+  let activeTurnJournalEnded = false;
   let closing = false;
   let coreExitError = null;
   const isCurrentTurn = (turn) => turn && activeTurn === turn && !turn.cancelled && !closing;
@@ -1458,6 +1459,9 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       // call waiting for one fails, now or once it starts to wait.
       settleInputs(events, handedOffError());
       return;
+    }
+    if (activeTurn && events.some((event) => event?.type === "turn_committed" || event?.type === "turn_progress_cleared")) {
+      activeTurnJournalEnded = true;
     }
     journalQueue.push(...events);
     // A caller waits for its steer or withdrawal to be stored, and a turn's
@@ -1863,7 +1867,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
   runtime.setLineHandler((message, size) => {
     if (message.method === "libfx/hook") {
       if (message.params?.rootSessionId === sessionId && message.params?.version === 1) {
-        if (message.params.type === "turn.end" && handedOff) message.params.data.handoff = true;
+        if (message.params.type === "turn.end" && handedOff && !activeTurnJournalEnded) message.params.data.handoff = true;
         hook(message.params);
       }
       return;
@@ -2599,6 +2603,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       return turn;
     }
     activeTurn = turn;
+    activeTurnJournalEnded = false;
     runtime.openSteering?.();
     const abort = () => turn.cancel();
     signal?.addEventListener("abort", abort, { once: true });
@@ -2629,9 +2634,10 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       try { response = sendPrompt(prompt, resuming, followUp, turn.id, promptOptions[rerunCallIds] ?? [], yieldAt, promptOptions[resumeOutputShown] === true, promptOptions[resumeAfterCutoff] === true, promptOptions[resumeCancelled] === true); } catch (error) { response = Promise.reject(error); }
     }
     // A turn that ended is skipped when a retried prompt names it; a
-    // handed-off turn stays open for the next agent.
+    // handed-off turn stays open for the next agent unless its end already
+    // reached the journal before the handoff arrived.
     const noteTurnEnded = () => {
-      if (handedOff) return;
+      if (handedOff && !activeTurnJournalEnded) return;
       if (turn.id) lastTurnId = turn.id;
       openTurnId = null;
     };
@@ -2643,7 +2649,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       .then(async (value) => {
         if (journal) await journalSettled().catch(() => {});
         if (journalFailure) throw reportJournalFailure();
-        let saysCancelled = cancelled;
+        let saysCancelled = cancelled && !(handedOff && activeTurnJournalEnded);
         if (value.stopReason === "yielded" && cancelled && journal && !handedOff) {
           // The turn stopped at its yield before the core took the person's
           // cancel, so the journal keeps it open. End it as a cancelled resume

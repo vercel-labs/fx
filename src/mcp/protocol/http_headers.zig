@@ -34,14 +34,14 @@ pub fn sendable(headers: []const Header) bool {
 /// Whether a header value must be sent base64-wrapped: any byte
 /// outside 0x20..0x7E, tab included, a leading or trailing space, or a
 /// value that already looks wrapped.
-pub fn needsEncoding(value: []const u8) bool {
+fn needsEncoding(value: []const u8) bool {
     if (!printable(value)) return true;
     if (value.len > 0 and (value[0] == ' ' or value[value.len - 1] == ' ')) return true;
     return std.mem.startsWith(u8, value, "=?base64?") and std.mem.endsWith(u8, value, "?=");
 }
 
 /// `value`, or its `=?base64?...?=` form when it can't be sent as is.
-pub fn encodeValue(gpa: std.mem.Allocator, value: []const u8) std.mem.Allocator.Error![]const u8 {
+fn encodeValue(gpa: std.mem.Allocator, value: []const u8) std.mem.Allocator.Error![]const u8 {
     if (!needsEncoding(value)) return value;
     const encoder = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=');
     const out = try gpa.alloc(u8, "=?base64?".len + encoder.calcSize(value.len) + "?=".len);

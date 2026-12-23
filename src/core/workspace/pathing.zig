@@ -77,7 +77,7 @@ const FileTargetResolveError = error{
 const path_entry_whitespace = " \t\r\n";
 const max_symbolic_link_expansions: usize = 40;
 
-pub const FileIdentityError = error{
+const FileIdentityError = error{
     Unexpected,
     SystemResources,
     ProcessFdQuotaExceeded,
@@ -1008,7 +1008,7 @@ fn mapReadLinkError(err: std.Io.Dir.ReadLinkError) FileTargetResolveError {
     };
 }
 
-pub fn resolveWorkspacePathEntry(
+fn resolveWorkspacePathEntry(
     arena: std.mem.Allocator,
     workspace_root: []const u8,
     input_path: []const u8,
@@ -1018,7 +1018,7 @@ pub fn resolveWorkspacePathEntry(
     return std.Io.Dir.path.join(arena, &.{ resolved_parent, parts.basename });
 }
 
-pub fn resolveWorkspacePathEntryExisting(
+fn resolveWorkspacePathEntryExisting(
     arena: std.mem.Allocator,
     workspace_root: []const u8,
     input_path: []const u8,
@@ -1028,7 +1028,7 @@ pub fn resolveWorkspacePathEntryExisting(
     return target;
 }
 
-pub fn resolveWorkspacePathEntryCreate(
+fn resolveWorkspacePathEntryCreate(
     arena: std.mem.Allocator,
     workspace_root: []const u8,
     input_path: []const u8,
@@ -1038,7 +1038,7 @@ pub fn resolveWorkspacePathEntryCreate(
     return std.Io.Dir.path.join(arena, &.{ resolved_parent, parts.basename });
 }
 
-pub fn resolveCreateTargetPath(
+fn resolveCreateTargetPath(
     arena: std.mem.Allocator,
     workspace_root: []const u8,
     absolute: []const u8,
@@ -1459,7 +1459,7 @@ fn hasDotPart(parts: []const []const u8) bool {
     return false;
 }
 
-pub fn ensurePathInsideWorkspace(workspace_root: []const u8, absolute: []const u8) !void {
+fn ensurePathInsideWorkspace(workspace_root: []const u8, absolute: []const u8) !void {
     if (workspace_root.len == 0) return error.WorkspaceUnavailable;
     if (!pathInside(workspace_root, absolute)) return error.PathOutsideWorkspace;
 }
@@ -1475,7 +1475,7 @@ pub fn workspaceRelativePath(
     return std.Io.Dir.path.relativeAlloc(arena, "/", null, workspace_root, absolute);
 }
 
-pub fn ensureParentDirectories(path_abs: []const u8) !void {
+fn ensureParentDirectories(path_abs: []const u8) !void {
     const parent = std.Io.Dir.path.dirname(path_abs) orelse return;
 
     var root = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), "/", .{});
@@ -2798,7 +2798,7 @@ test "ensureParentDirectories creates missing absolute parent directories" {
     parent.close(io_mod.getIo());
 }
 
-test "FXC-2428: device helpers read /dev and /dev/zero without panicking on a negative Darwin dev_t" {
+test "device helpers read /dev and /dev/zero without panicking on a negative Darwin dev_t" {
     if (builtin_mod.target.os.tag != .macos) return error.SkipZigTest;
     const zio = io_mod.getIo();
     var root = try std.Io.Dir.openDirAbsolute(zio, "/", .{});
