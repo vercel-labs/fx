@@ -1135,6 +1135,7 @@ pub fn Runtime(comptime App: type) type {
                 .cancel_pending = interrupt_rt.hasActiveOperation(app, agent),
                 .question_freeform_selected = agent.question_prompt.isFreeformSelected(),
                 .orphan_control_string = strictControlStringWindowActive(app, agent),
+                .paste_marker_no_idle_timeout = pasteMarkerNoIdleTimeoutActive(app, agent),
             };
         }
 
@@ -1363,6 +1364,9 @@ pub fn Runtime(comptime App: type) type {
                 // orphan discard so normal composer typing resumes cleanly (R4.1, R3.8).
                 rt.terminal_theme_monitor.clearDecisionFence();
                 _ = rt.clearOrphanControlString("surface_closed");
+                if (!pasteMarkerNoIdleTimeoutActive(app, agent)) {
+                    rt.clearPasteMarkerNoIdleTimeout();
+                }
             }
             syncOrphanDiscardHint(app);
 
@@ -1406,14 +1410,16 @@ pub fn Runtime(comptime App: type) type {
             max_prompt_history: usize,
         ) !void {
             const timeout_ms = terminalActionTimeoutMs(app, escape_timeout_ms);
-            if (!app.terminal_input_runtime.terminalActionFlushDue(now, timeout_ms)) return;
-            if (terminalInputWaiting(app)) return;
             const screen_agent = agents.screenAgentOf(app);
+            const no_idle_paste_marker = pasteMarkerNoIdleTimeoutActive(app, screen_agent);
+            if (!app.terminal_input_runtime.terminalActionFlushDue(now, timeout_ms, no_idle_paste_marker)) return;
+            if (terminalInputWaiting(app)) return;
             const ingress = app.terminal_input_runtime.flushTerminalAction(
                 now,
                 timeout_ms,
                 terminalPasteActive(app),
                 strictControlStringWindowActive(app, screen_agent),
+                no_idle_paste_marker,
             );
             if (ingress.event != null or ingress.replay_byte_after_routing != null) {
                 app.terminal_input_runtime.noteQuietInputFlushed();
@@ -2572,6 +2578,29 @@ pub fn Runtime(comptime App: type) type {
             if (forkMenuAsking(agent)) return true;
             if (pickerRowAsks(agent)) return true;
             if (activeCompactCommandMenu(app) != null) return true;
+            return false;
+        }
+
+        /// Whether any surface where raw Enter or single-key input commits or
+        /// mutates state currently owns input, so a split bracketed-paste
+        /// start marker never quiet-expires into raw typing (R4.1).
+        /// Covers decision/auth surfaces, inline `/provider` and `/model`
+        /// column pickers, `/settings` (including its Model row / inline model
+        /// list), `/model`, `/effort`, `/help`, `/resume` (`/sessions`),
+        /// `/fork`, `/mcp`, `/monitors` detail, and the agents menu (`Ctrl+X`).
+        pub fn pasteMarkerNoIdleTimeoutActive(app: *App, agent: *AppAgent) bool {
+            if (orphanControlStringSurfaceActive(app, agent) or decisionSurfaceActiveForReplayGuard(app, agent)) return true;
+            if (agentsMenuActive(app) or composer_menus.isOpen(app, agent, .agents)) return true;
+            if (provider_picker_runtime.Runtime(App).hasQuery(app)) return true;
+            if (completion_rt.hasModelQuery(app)) return true;
+            if (modelMenuActive(app) or settingsMenuActive(app)) return true;
+            if (app.input_runtime.effort_menu.active or app.input_runtime.help_menu.active) return true;
+            if (comptime agents.hasAgentField(App, "session_persistence")) {
+                if (agent.session_persistence.session_picker.active) return true;
+            }
+            if (forkMenuActive(agent)) return true;
+            if (mcpHostMenuActive(app)) return true;
+            if (monitorMenuBlocksTyping(app, agent)) return true;
             return false;
         }
 
@@ -30227,6 +30256,137 @@ test "a bracketed paste that starts while a legacy mouse report waits for its by
         try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
         try std.testing.expect(app.agent().approval_prompt.isActive());
     }
+}
+
+test "a split paste start marker paused past paste_stall_ms neither approves an approval card nor submits in the composer" {
+    const alloc = std.testing.allocator;
+    const marker = "\x1b[200~";
+    for (1..marker.len) |split| {
+        errdefer std.log.err("split={d}", .{split});
+
+        // 1. Approval card (decision surface): 5 s pause never approves.
+        {
+            var app = try RoutingFakeApp.init(alloc);
+            defer app.deinit();
+            try installRoutingCommandApproval(&app);
+            showRoutingApproval(&app);
+            try std.testing.expect(Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+
+            for (marker[0..split]) |byte| try Runtime(RoutingFakeApp).handleByte(&app, byte, RoutingFakeApp.input_byte_limit, 100);
+            // Simulate a 5 s quiet pause (past paste_stall_ms).
+            app.terminal_input_runtime.terminal_action_decoder.started_ms -= 5_000;
+            try Runtime(RoutingFakeApp).flushPendingEscape(&app, app.agent(), 30);
+            // On split == 1 (bare Esc), Esc itself dismisses the approval in the safe (deny) direction;
+            // on splits 2..5 (ESC[, ESC[2, ESC[20, ESC[200), the approval stays active and never quiet-expires.
+            if (split >= 2) {
+                try std.testing.expect(app.agent().approval_prompt.isActive());
+                try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+            }
+            try feedRoutingBytes(&app, marker[split..]);
+            try feedRoutingBytes(&app, "1\r\x1b[201~");
+            if (split >= 2) {
+                try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+                try std.testing.expect(app.agent().approval_prompt.isActive());
+            } else {
+                // Split after bare Esc: Esc already denied/closed in the safe direction, and the late paste still never approved or submitted.
+                try std.testing.expect(app.agent().worker.submitted_permission != .once and app.agent().worker.submitted_permission != .always);
+                try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
+            }
+        }
+
+        // 2. Composer (other surface): 5 s pause moves stage-3 markers to LateMarker, so the late suffix pastes without sending.
+        {
+            var app = try RoutingFakeApp.init(alloc);
+            defer app.deinit();
+            try std.testing.expect(!Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+
+            for (marker[0..split]) |byte| try Runtime(RoutingFakeApp).handleByte(&app, byte, RoutingFakeApp.input_byte_limit, 100);
+            app.terminal_input_runtime.terminal_action_decoder.started_ms -= 5_000;
+            try Runtime(RoutingFakeApp).flushPendingEscape(&app, app.agent(), 30);
+            try feedRoutingBytes(&app, marker[split..]);
+            try feedRoutingBytes(&app, "hello\rworld\x1b[201~");
+
+            try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
+            try std.testing.expect(!app.input_runtime.paste.active());
+            try std.testing.expectEqualStrings("hello\nworld", app.input_runtime.edit_state.input.items);
+        }
+    }
+}
+
+test "pasteMarkerNoIdleTimeoutActive covers all raw-Enter commit surfaces and excludes plain composer" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+
+    // Plain composer: false.
+    try std.testing.expect(!Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+
+    // Inline /provider column picker (.provider, .method, .team stages): true.
+    for ([_][]const u8{ "/provider ", "/provider vercel ", "/provider vercel oauth " }) |line| {
+        app.input_runtime.inputResetState().clearCurrent(alloc);
+        try app.input_runtime.edit_state.setText(alloc, line);
+        try std.testing.expect(provider_picker_runtime.Runtime(RoutingFakeApp).hasQuery(&app));
+        try std.testing.expect(Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+    }
+    app.input_runtime.inputResetState().clearCurrent(alloc);
+
+    // Inline /model picker: true.
+    app.setGatewayControls("test/model", &routing_cycle_efforts, false);
+    try app.input_runtime.textReplacementState().replace(alloc, "/model test");
+    try std.testing.expect(input_completion_runtime.CompletionRuntime(RoutingFakeApp).hasModelQuery(&app));
+    try std.testing.expect(Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+    app.input_runtime.inputResetState().clearCurrent(alloc);
+
+    // /settings menu and /settings Model list (/model menu): true.
+    app.input_runtime.settings_menu.open();
+    try std.testing.expect(Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+    app.input_runtime.settings_menu.close();
+    app.model_cache.menu.active = true;
+    try std.testing.expect(Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+    app.model_cache.menu.active = false;
+
+    // /effort and /help menus: true.
+    app.input_runtime.effort_menu.active = true;
+    try std.testing.expect(Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+    app.input_runtime.effort_menu.active = false;
+    app.input_runtime.help_menu.active = true;
+    try std.testing.expect(Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+    app.input_runtime.help_menu.active = false;
+
+    // /resume session picker: true.
+    app.agent().session_persistence.session_picker.active = true;
+    try std.testing.expect(Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+    app.agent().session_persistence.session_picker.active = false;
+
+    // /fork list: true.
+    {
+        const points = try alloc.alloc(session_adapter.Session.ForkPoint, 1);
+        points[0] = .{ .turn = 1, .prompt = try alloc.dupe(u8, "first") };
+        app.agent().session_persistence.fork_menu = .{ .points = points, .selected = 0 };
+        defer app.agent().session_persistence.fork_menu.close(alloc);
+        try std.testing.expect(Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+    }
+
+    // /mcp list: true.
+    app.mcp.host_menu_active = true;
+    try std.testing.expect(Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+    app.mcp.host_menu_active = false;
+
+    // Agents menu (Ctrl+X): true.
+    app.instances.agents_menu.open = true;
+    try std.testing.expect(Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+    app.instances.agents_menu.open = false;
+
+    // /monitors detail screen: true (list screen stays false).
+    app.monitor_menu.active = true;
+    app.monitor_menu.screen = .list;
+    try std.testing.expect(!Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+    app.monitor_menu.screen = .detail;
+    try std.testing.expect(Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+    app.monitor_menu.active = false;
+
+    // Back to plain composer: false.
+    try std.testing.expect(!Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
 }
 
 test "a legacy mouse report at column or row 251, whose byte wraps to Esc, leaves the draft as it was and keeps the next key" {

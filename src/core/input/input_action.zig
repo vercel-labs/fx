@@ -147,6 +147,11 @@ pub const TerminalDecodeContext = struct {
     /// orphan-control-string discard instead of flushing as an Alt key and
     /// exposing stalled protocol tails as raw input (R4.1).
     orphan_control_string: bool = false,
+    /// When true (decision or auth surface focused), a partial bracketed-paste
+    /// start marker (`ESC [`, `ESC [ 2`, `ESC [ 20`, `ESC [ 200`, or a `LateMarker`
+    /// after `ESC`) never quiet-expires into raw typing; it ends only on a
+    /// non-matching byte, Esc, or Ctrl+C (R4.1).
+    paste_marker_no_idle_timeout: bool = false,
 };
 
 /// One terminal byte produces at most one event. When a decoded action must be
