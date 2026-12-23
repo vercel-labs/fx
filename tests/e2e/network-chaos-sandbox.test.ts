@@ -14,11 +14,14 @@ import {
   listProfiles,
   listScenarios,
   loadScenarioFile,
+  parseSandboxMode,
   resolveProfile,
   resolveScenario,
+  runInteractive,
   runScenario,
   SeededRng,
   startControlServer,
+  type SandboxMode,
   type Scenario,
 } from "./net-sandbox";
 import { tmuxAvailable } from "./tmux-helpers";
@@ -164,6 +167,48 @@ describe("net-sandbox engine unit checks", () => {
       });
       expect(bad.status).toBe(400);
 
+      // Cross-origin, null-Origin, Fetch Metadata, and mismatched Host requests are rejected.
+      const crossOrigin = await fetch(`${ctrl.url}/blackhole`, {
+        method: "POST",
+        headers: { Origin: "https://attacker.example" },
+      });
+      expect(crossOrigin.status).toBe(403);
+      const nullOrigin = await fetch(`${ctrl.url}/blackhole`, {
+        method: "POST",
+        headers: { Origin: "null" },
+      });
+      expect(nullOrigin.status).toBe(403);
+      const crossSite = await fetch(`${ctrl.url}/drop`, {
+        method: "POST",
+        headers: { "Sec-Fetch-Site": "cross-site" },
+      });
+      expect(crossSite.status).toBe(403);
+      const noCors = await fetch(`${ctrl.url}/drop`, {
+        method: "POST",
+        headers: { "Sec-Fetch-Mode": "no-cors" },
+      });
+      expect(noCors.status).toBe(403);
+      const badHost = await fetch(`${ctrl.url}/status`, {
+        headers: { Host: "evil.example" },
+      });
+      expect(badHost.status).toBe(403);
+
+      // Malformed non-empty POST bodies fail with 400 instead of triggering actions.
+      const badJson = await fetch(`${ctrl.url}/blackhole`, {
+        method: "POST",
+        body: "not-json=1",
+      });
+      expect(badJson.status).toBe(400);
+      expect(proxy.snapshotStats().blackholes).toBe(0);
+
+      // Same-origin header and empty-body POST (curl-style) still succeed.
+      const sameOrigin = await fetch(`${ctrl.url}/status`, {
+        headers: { Origin: ctrl.url, "Sec-Fetch-Site": "same-origin" },
+      });
+      expect(sameOrigin.status).toBe(200);
+      const emptyDrop = await fetch(`${ctrl.url}/drop`, { method: "POST" });
+      expect(emptyDrop.status).toBe(200);
+
       const evs = (await (await fetch(`${ctrl.url}/events?since=0`)).json()) as { events: { type: string }[] };
       expect(evs.events.some((e) => e.type === "profile_switch")).toBe(true);
     } finally {
@@ -186,6 +231,30 @@ describe("net-sandbox engine unit checks", () => {
     expect(refused.stderr.toString("utf8")).toContain("--confirm-live");
 
     await expect(runScenario(resolveScenario("live-smoke-handoff"), { mode: "live" })).rejects.toThrow("confirmLive");
+    await expect(runInteractive({ mode: "live" })).rejects.toThrow("--confirm-live");
+
+    // Unknown modes are rejected everywhere instead of falling through to live credentials.
+    expect(() => parseSandboxMode("LIVE")).toThrow("Invalid mode");
+    expect(() => parseSandboxMode("prod")).toThrow("Invalid mode");
+    expect(() => parseSandboxMode(null)).toThrow("Invalid mode");
+    const bogusScenario = { ...resolveScenario("wifi-baseline"), defaultMode: "prod" as unknown as SandboxMode };
+    await expect(runScenario(bogusScenario, {})).rejects.toThrow("Invalid mode");
+    await expect(runScenario(resolveScenario("wifi-baseline"), { mode: "prod" as unknown as SandboxMode })).rejects.toThrow(
+      "Invalid mode",
+    );
+    await expect(runInteractive({ mode: "prod" as unknown as SandboxMode })).rejects.toThrow("Invalid mode");
+
+    const dir = mkdtempSync(join(tmpdir(), "fx-sb-badmode-"));
+    try {
+      const badPath = join(dir, "bad-mode.json");
+      writeFileSync(badPath, JSON.stringify(bogusScenario));
+      expect(() => loadScenarioFile(badPath)).toThrow("Invalid defaultMode");
+      const badCli = runCli(["--scenario-file", badPath]);
+      expect(badCli.exitCode).toBe(2);
+      expect(badCli.stderr.toString("utf8")).toContain("Invalid defaultMode");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

@@ -6,5 +6,5 @@ export { ChaosProxy } from "./proxy";
 export { makeSandboxCa } from "./tls-ca";
 export { startFakeUpstream, DEFAULT_SANDBOX_MODEL } from "./upstream";
 export { startControlServer } from "./control";
-export { SCENARIOS, listScenarios, resolveScenario, loadScenarioFile } from "./scenarios";
+export { SCENARIOS, listScenarios, resolveScenario, loadScenarioFile, parseSandboxMode } from "./scenarios";
 export { runScenario, runInteractive, evaluateExpectations } from "./runner";

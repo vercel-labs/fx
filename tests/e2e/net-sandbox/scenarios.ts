@@ -1,7 +1,17 @@
 // Built-in deterministic and live-ready network chaos scenarios.
 // Every scenario is plain JSON-compatible data matching `Scenario` in types.ts.
 import { readFileSync } from "node:fs";
-import type { Scenario } from "./types";
+import type { SandboxMode, Scenario } from "./types";
+
+const VALID_SANDBOX_MODES = new Set<string>(["fake-tls", "fake-http", "live"]);
+
+/** Validate a runtime sandbox mode string against the exact allowlist. */
+export function parseSandboxMode(value: unknown, label = "mode"): SandboxMode {
+  if (typeof value === "string" && VALID_SANDBOX_MODES.has(value)) {
+    return value as SandboxMode;
+  }
+  throw new Error(`Invalid ${label} ${JSON.stringify(value)} (expected fake-tls, fake-http, or live).`);
+}
 
 export const SCENARIOS: Record<string, Scenario> = {
   "wifi-baseline": {
@@ -469,7 +479,10 @@ export function loadScenarioFile(filePath: string): Scenario {
     name: parsed.name,
     description: parsed.description ?? `Custom scenario from ${filePath}`,
     tags: Array.isArray(parsed.tags) ? parsed.tags : ["custom"],
-    defaultMode: parsed.defaultMode ?? "fake-http",
+    defaultMode:
+      parsed.defaultMode === undefined
+        ? "fake-http"
+        : parseSandboxMode(parsed.defaultMode, `defaultMode in ${filePath}`),
     initialProfile: parsed.initialProfile,
     seed: parsed.seed ?? 42,
     timeScale: parsed.timeScale ?? 1,

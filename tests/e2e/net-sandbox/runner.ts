@@ -24,6 +24,7 @@ import { startControlServer, type ControlServer } from "./control";
 import { scaleMs } from "./prng";
 import { resolveProfile } from "./profiles";
 import { ChaosProxy } from "./proxy";
+import { parseSandboxMode } from "./scenarios";
 import { makeSandboxCa } from "./tls-ca";
 import type {
   CheckResult,
@@ -222,10 +223,11 @@ export function evaluateExpectations(
 }
 
 export async function runScenario(scenario: Scenario, opts: RunScenarioOptions = {}): Promise<ScenarioReport> {
-  const mode: SandboxMode = opts.mode ?? scenario.defaultMode;
-  if (mode === "live" && !opts.confirmLive) {
+  const mode = parseSandboxMode(opts.mode ?? scenario.defaultMode, "mode");
+  if (mode === "live" && opts.confirmLive !== true) {
     throw new Error("Refusing to run in live mode without explicit confirmLive (--confirm-live).");
   }
+  const isLive = mode === "live" && opts.confirmLive === true;
   const bin = resolve(opts.bin ?? FX_BIN);
   if (!existsSync(bin)) {
     throw new Error(`fx binary not found at ${bin}. Build it first with \`zig build\`.`);
@@ -358,7 +360,7 @@ export async function runScenario(scenario: Scenario, opts: RunScenarioOptions =
         },
         onEvent: opts.onEvent,
       });
-    } else {
+    } else if (isLive) {
       proxy = new ChaosProxy({
         initialProfile: scenario.initialProfile,
         seed,
@@ -370,6 +372,8 @@ export async function runScenario(scenario: Scenario, opts: RunScenarioOptions =
         },
         onEvent: opts.onEvent,
       });
+    } else {
+      throw new Error(`Refusing unconfirmed or unsupported sandbox mode ${JSON.stringify(mode)}.`);
     }
 
     await proxy.start();
@@ -399,8 +403,14 @@ export async function runScenario(scenario: Scenario, opts: RunScenarioOptions =
       baseEnvOverrides.AI_GATEWAY_API_KEY = FAKE_GATEWAY_KEY;
       baseEnvOverrides.HTTPS_PROXY = proxy.url;
       baseEnvOverrides.https_proxy = proxy.url;
+      baseEnvOverrides.HTTP_PROXY = undefined;
+      baseEnvOverrides.http_proxy = undefined;
       baseEnvOverrides.NO_PROXY = "";
       baseEnvOverrides.no_proxy = "";
+      baseEnvOverrides.FX_GATEWAY_BASE_URL = undefined;
+      baseEnvOverrides.FX_GATEWAY_CHAT_URL = undefined;
+      baseEnvOverrides.FX_TEST_GATEWAY_CHAT_URL = undefined;
+      baseEnvOverrides.FX_TEST_GATEWAY_MODELS_URL = undefined;
       baseEnvOverrides.SSL_CERT_FILE = caPath!;
     } else if (mode === "fake-http") {
       const directUrl = `http://127.0.0.1:${upstream!.port}`;
@@ -410,7 +420,7 @@ export async function runScenario(scenario: Scenario, opts: RunScenarioOptions =
       baseEnvOverrides.FX_TEST_GATEWAY_MODELS_URL = `${directUrl}/coding-agent/v1/models`;
       baseEnvOverrides.FX_GATEWAY_CHAT_URL = `${proxy.url}/v4/ai/language-model`;
       baseEnvOverrides.FX_TEST_GATEWAY_CHAT_URL = `${proxy.url}/v4/ai/language-model`;
-    } else {
+    } else if (isLive) {
       if (opts.modelOverride || scenario.upstream?.model) {
         baseEnvOverrides.FX_MODEL = model;
       }
@@ -422,6 +432,8 @@ export async function runScenario(scenario: Scenario, opts: RunScenarioOptions =
       baseEnvOverrides.no_proxy = "127.0.0.1,localhost";
       if (process.env.AI_GATEWAY_API_KEY) baseEnvOverrides.AI_GATEWAY_API_KEY = process.env.AI_GATEWAY_API_KEY;
       if (process.env.VERCEL_OIDC_TOKEN) baseEnvOverrides.VERCEL_OIDC_TOKEN = process.env.VERCEL_OIDC_TOKEN;
+    } else {
+      throw new Error(`Refusing unconfirmed or unsupported sandbox mode ${JSON.stringify(mode)}.`);
     }
 
     const scheduleTimeline = () => {
@@ -525,18 +537,25 @@ export async function runScenario(scenario: Scenario, opts: RunScenarioOptions =
       if (scenario.client.kind === "ask-stream") args.push("--stream-events");
       if (scenario.client.yolo) args.push("--yolo");
       args.push(...(scenario.client.args ?? []));
-      args.push(prompt);
+      // Pass large prompts via stdin so Linux MAX_ARG_STRLEN (128 KiB) is never exceeded.
+      const promptViaStdin = Buffer.byteLength(prompt, "utf8") > 32 * 1024;
+      const loggedArgs = args.join(" ");
+      if (!promptViaStdin) args.push(prompt);
 
-      const childEnv = fxChildEnv(baseEnvOverrides, { keepCredentials: mode === "live" });
+      const childEnv = fxChildEnv(baseEnvOverrides, { keepCredentials: isLive });
       const child = spawnFx(args, {
         bin,
         cwd: ws,
         env: childEnv,
-        keepCredentials: mode === "live",
-        stdio: ["ignore", "pipe", "pipe"],
+        keepCredentials: isLive,
+        stdio: [promptViaStdin ? "pipe" : "ignore", "pipe", "pipe"],
       });
+      if (promptViaStdin) {
+        child.stdin?.on("error", () => {});
+        child.stdin?.end(prompt);
+      }
       activePid = child.pid ?? null;
-      proxy.record({ type: "fx_spawn", detail: `pid=${activePid} args=${args.slice(0, -1).join(" ")}` });
+      proxy.record({ type: "fx_spawn", detail: `pid=${activePid} args=${loggedArgs}` });
       if (activePid) startSampling(activePid);
       scheduleTimeline();
 
@@ -603,8 +622,8 @@ export async function runScenario(scenario: Scenario, opts: RunScenarioOptions =
     }
 
     const forbidLeaks = [...(scenario.expect?.forbidLeaks ?? [])];
-    if (mode !== "live") forbidLeaks.push(FAKE_GATEWAY_KEY);
-    if (mode === "live") {
+    if (!isLive) forbidLeaks.push(FAKE_GATEWAY_KEY);
+    if (isLive) {
       if (process.env.AI_GATEWAY_API_KEY) forbidLeaks.push(process.env.AI_GATEWAY_API_KEY);
       if (process.env.VERCEL_OIDC_TOKEN) forbidLeaks.push(process.env.VERCEL_OIDC_TOKEN);
     }
@@ -689,10 +708,11 @@ export async function runScenario(scenario: Scenario, opts: RunScenarioOptions =
 }
 
 export async function runInteractive(opts: RunInteractiveOptions = {}): Promise<number> {
-  const mode: SandboxMode = opts.mode ?? opts.scenario?.defaultMode ?? "live";
-  if (mode === "live" && !opts.confirmLive) {
+  const mode = parseSandboxMode(opts.mode ?? opts.scenario?.defaultMode ?? "live", "mode");
+  if (mode === "live" && opts.confirmLive !== true) {
     throw new Error("Refusing interactive live mode without --confirm-live.");
   }
+  const isLive = mode === "live" && opts.confirmLive === true;
   const bin = resolve(opts.bin ?? FX_BIN);
   if (!existsSync(bin)) {
     throw new Error(`fx binary not found at ${bin}. Build it first with \`zig build\`.`);
@@ -762,7 +782,7 @@ export async function runInteractive(opts: RunInteractiveOptions = {}): Promise<
         faults: opts.scenario?.faults,
         onSleepFx: (ms) => void sleepFx(ms),
       });
-    } else {
+    } else if (isLive) {
       proxy = new ChaosProxy({
         initialProfile,
         seed,
@@ -771,6 +791,8 @@ export async function runInteractive(opts: RunInteractiveOptions = {}): Promise<
         faults: opts.scenario?.faults,
         onSleepFx: (ms) => void sleepFx(ms),
       });
+    } else {
+      throw new Error(`Refusing unconfirmed or unsupported sandbox mode ${JSON.stringify(mode)}.`);
     }
     await proxy.start();
     control = startControlServer(proxy, { port: opts.controlPort ?? 0, onSleepFx: sleepFx });
@@ -786,7 +808,7 @@ export async function runInteractive(opts: RunInteractiveOptions = {}): Promise<
       FX_AUTO_UPGRADE: "0",
       FX_SOUND: "0",
     };
-    if (!opts.useCurrentHome || mode !== "live") {
+    if (!opts.useCurrentHome || !isLive) {
       envOverrides.HOME = homeDir;
       envOverrides.FX_HOME = join(homeDir, ".fx");
       envOverrides.FX_DISABLE_KEYCHAIN = "1";
@@ -806,19 +828,21 @@ export async function runInteractive(opts: RunInteractiveOptions = {}): Promise<
       envOverrides.FX_GATEWAY_CHAT_URL = `${proxy.url}/v4/ai/language-model`;
       envOverrides.FX_TEST_GATEWAY_CHAT_URL = `${proxy.url}/v4/ai/language-model`;
       envOverrides.FX_TEST_GATEWAY_MODELS_URL = `${proxy.url}/coding-agent/v1/models`;
-    } else {
+    } else if (isLive) {
       envOverrides.HTTPS_PROXY = proxy.url;
       envOverrides.HTTP_PROXY = proxy.url;
       envOverrides.NO_PROXY = "127.0.0.1,localhost";
       if (process.env.AI_GATEWAY_API_KEY) envOverrides.AI_GATEWAY_API_KEY = process.env.AI_GATEWAY_API_KEY;
       if (process.env.VERCEL_OIDC_TOKEN) envOverrides.VERCEL_OIDC_TOKEN = process.env.VERCEL_OIDC_TOKEN;
+    } else {
+      throw new Error(`Refusing unconfirmed or unsupported sandbox mode ${JSON.stringify(mode)}.`);
     }
 
-    const childEnv = fxChildEnv(envOverrides, { keepCredentials: mode === "live" });
+    const childEnv = fxChildEnv(envOverrides, { keepCredentials: isLive });
     const child = spawnFx(opts.fxArgs ?? [], {
       bin,
       env: childEnv,
-      keepCredentials: mode === "live",
+      keepCredentials: isLive,
       stdio: "inherit",
     });
     childPid = child.pid ?? null;

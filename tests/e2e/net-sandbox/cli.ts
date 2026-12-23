@@ -2,7 +2,7 @@
 // CLI entrypoint for the fx black-box network chaos sandbox.
 import { listProfiles } from "./profiles";
 import { runInteractive, runScenario } from "./runner";
-import { listScenarios, loadScenarioFile, resolveScenario } from "./scenarios";
+import { listScenarios, loadScenarioFile, parseSandboxMode, resolveScenario } from "./scenarios";
 import type { SandboxMode, ScenarioReport } from "./types";
 
 const USAGE = `Usage:
@@ -96,11 +96,7 @@ async function main(): Promise<void> {
     else if (a === "--scenario") scenarioName = take(i++, a);
     else if (a === "--scenario-file") scenarioFile = take(i++, a);
     else if (a === "--mode") {
-      const m = take(i++, a);
-      if (m !== "fake-tls" && m !== "fake-http" && m !== "live") {
-        throw new Error(`Invalid --mode "${m}" (expected fake-tls, fake-http, or live)`);
-      }
-      mode = m;
+      mode = parseSandboxMode(take(i++, a), "--mode");
     } else if (a === "--profile") profile = take(i++, a);
     else if (a === "--seed") seed = Number.parseInt(take(i++, a), 10);
     else if (a === "--time-scale") timeScale = Number.parseFloat(take(i++, a));
