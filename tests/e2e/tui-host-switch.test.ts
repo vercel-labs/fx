@@ -7862,7 +7862,7 @@ function cardDigit(pane: string, label: string): string {
   return digit[1]!;
 }
 
-describe("a subagent's wait shows in the view the person is on", () => {
+describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the person is on", () => {
   test(
     "S1: a refused request shows a card named for the subagent, and its cancel ends only that wait",
     async () => {

@@ -113,7 +113,7 @@ def zig_cache_problems(workflows: dict[str, str]) -> list[str]:
     return found
 
 
-# macos.yml runs only for pull requests, so macos-zig-cache.yml saves main's
+# pr.yml runs macOS jobs only for pull requests, so maintenance.yml saves main's
 # entries for its jobs, and must build what they build for the entry to help.
 MACOS = "pr.yml"
 MACOS_JOBS = frozenset({"macos-unit", "macos-build"})
@@ -197,7 +197,6 @@ RELEASE_BUILDS = (
     ".github/workflows/pgso-linux-x86_64.yml",
     ".github/workflows/pgso-macos-arm64.yml",
     ".github/workflows/receive-pgso.yml",
-    ".github/workflows/receive-release-pgso.yml",
 )
 NO_CACHE = "use-cache: false"
 # The one Zig setup action these files may use: mlugg/setup-zig at the commit
@@ -219,8 +218,6 @@ RELEASE_CALLS = frozenset({
     "uses: ./.github/workflows/pgso-linux-x86_64.yml",
     "uses: ./.github/workflows/pgso-macos-arm64.yml",
 })
-RELEASE_RECEIVER = "uses: ./.github/workflows/receive-release-pgso.yml"
-CHECK_RELEASE_CALLER = 'test "$CALLER" = "$GITHUB_REPOSITORY/.github/workflows/release.yml@refs/heads/main"'
 DRY_RUN_RECEIVER = "uses: ./.github/workflows/receive-pgso.yml"
 CHECK_DRY_RUN_CALLER = 'test "$CALLER" = "$GITHUB_REPOSITORY/.github/workflows/release-dry-run.yml@refs/heads/main"'
 # Each Zig install there is a mlugg/setup-zig uses: line followed by these
@@ -262,10 +259,6 @@ def release_cache_problems(files: dict[str, str]) -> list[str]:
                 found.append(f"{name}:{number} names a cache: {line}")
             if "setup-zig" in line.lower() and ".github/actions/setup-zig" not in line.lower() and line != ZIG_USES:
                 found.append(f"{name}:{number} uses a setup-zig action other than the pinned mlugg/setup-zig: {line}")
-            if name == ".github/workflows/release.yml" and line == RELEASE_RECEIVER:
-                continue
-            if name == ".github/workflows/receive-release-pgso.yml" and line == CHECK_RELEASE_CALLER:
-                continue
             if name == ".github/workflows/release-dry-run.yml" and line == DRY_RUN_RECEIVER:
                 continue
             if name == ".github/workflows/receive-pgso.yml" and line == CHECK_DRY_RUN_CALLER:

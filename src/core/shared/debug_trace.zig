@@ -57,6 +57,7 @@ pub fn configureFromEnv(alloc: Allocator, workspace_root: []const u8) void {
     const options = loadOptionsFromEnv(alloc, workspace_root) catch return;
     defer if (options.file_path) |path| alloc.free(path);
     if (options.file_path == null and !options.stderr_enabled) return;
+    // Env tracing is optional; keep running if the trace sink cannot open.
     configure(options) catch {};
 }
 

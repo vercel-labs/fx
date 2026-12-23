@@ -822,7 +822,7 @@ fn append_pending_steering_after_assistant(
     // A reply with no text and nothing to replay adds no assistant message, as
     // after a cancel (append_immediate_steering_after_cancel). The text is
     // copied: a caller may pass the step's streamed text, which the step frees
-    // before the next request reads the message (`tests/gateway_flow.zig`
+    // before the next request reads the message (`src/core/agent/runtime/tests/gateway_flow.zig`
     // "steering after a reply that follows a provider-run tool keeps the
     // reply's text").
     if (assistant_text.len > 0 or provider_replay != null) {

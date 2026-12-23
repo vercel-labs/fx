@@ -5,14 +5,17 @@
 //! context, and exact pending action as the default reviewer; the typed answer
 //! is mapped into one `permission_decision` tool call so parsing and every
 //! downstream consumer behave unchanged. Jev probabilities and confidence are
-//! recorded in the rationale and trace, never gated on. Requires
-//! TYPESAFE_API_KEY; TYPESAFE_BASE_URL overrides the endpoint for tests.
+//! recorded in the rationale and trace, never gated on. Uses TypeSafe direct
+//! when TYPESAFE_API_KEY is set (TYPESAFE_BASE_URL overrides the endpoint for
+//! tests), and otherwise routes through the gateway evaluation-model endpoint
+//! with the gateway credential.
 
 const std = @import("std");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const permission_auto_classifier = @import("../../core/permissions/auto_classifier.zig");
 const types = @import("../../core/shared/types.zig");
 const io_mod = @import("../../core/shared/io.zig");
+const testing_event = @import("../../core/shared/testing_event.zig");
 const testing_listener = @import("../../core/shared/testing_listener.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const secret = @import("../../core/auth/secret.zig");
@@ -938,7 +941,7 @@ test "the fake jev server stops when no client connects" {
     defer server.deinit();
     try server.start();
     // Stop it once its thread is waiting for the client that never comes.
-    io_mod.sleep(50 * std.time.ns_per_ms);
+    try std.testing.expect(testing_event.setInTime(&server.accepting));
     try server.stop(5_000);
     try std.testing.expectEqual(@as(usize, 0), server.captured_len);
 }
@@ -981,6 +984,8 @@ const FakeJevServer = struct {
     failure: ?anyerror = null,
     captured_head: [4096]u8 = undefined,
     captured_len: usize = 0,
+    /// Set by the test thread once it enters `accept`.
+    accepting: std.Io.Event = .unset,
     /// Set by the test's end; a `stalled` server closes the connection then.
     release: std.Io.Event = .unset,
     /// Set when a `stalled` server held the request for `stalled_hold_ms`.
@@ -1056,6 +1061,7 @@ const FakeJevServer = struct {
 
     fn serveOneFallible(self: *FakeJevServer) !void {
         const zio = self.io_backend.io();
+        self.accepting.set(io_mod.getIo());
         var stream = (try self.serving.accept(&self.server, zio)) orelse return;
         defer self.serving.close(zio, stream);
         if (self.serving.stopping.load(.seq_cst)) return;

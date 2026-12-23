@@ -913,7 +913,7 @@ const App = struct {
     hook_gate: app_hook_gate_runtime.State = .{},
     theme_source: @import("core/themes/themes.zig").Source = .{},
     /// Every theme `/theme` and live mode flips applied, kept until exit
-    /// (app_render_runtime.zig `redrawInTheme`).
+    /// (app_render_runtime.zig `redrawInThemeFromWithOrigin`).
     applied_themes: @import("core/shared/theme.zig").AppliedThemes = .{},
     /// The profiles `/launch` completes.
     launch_completion: app_profile_runtime.LaunchCompletion = .{},
@@ -2226,6 +2226,7 @@ const App = struct {
 
     fn historyCatchupReadyForPoll(self: *App) bool {
         if (!self.shell.render_requests.hasPending()) return false;
+        if (self.shell.historyFillHoldActive()) return false;
         if (self.shell.fullTranscriptActive() or self.shell.full_transcript_open_request != null) return false;
         if (self.shell.render_requests.attempt_active or self.input_runtime.picker.draft.file_completion.active) return false;
         if (self.terminal_input_runtime.native_clear_probe.active() or self.shell.sessionScrollbackHandoffPending()) return false;
@@ -2272,7 +2273,7 @@ const App = struct {
                 InputAppRuntime.terminalPasteActive(self),
             .gesture_armed = self.anyInputGestureArmed(),
             .resize_pending = resize_interlock.resizePending() or !shell_runtime.resizeLifecycleIdle(&self.shell),
-            .open_ui_waiting = self.openUiWaitingForBackground(),
+            .open_ui_waiting = self.openUiWaitingForBackground() or self.shell.historyFillHoldActive(),
             .wait_row_wake_ms = self.shell.render_requests.waitRowWakeMs(io_mod.milliTimestamp()),
             .status_note_wake_ms = self.status_note.wakeMs(io_mod.milliTimestamp()),
             .draft_wake_ms = if (comptime host_profile.durable_sessions)
@@ -4692,6 +4693,7 @@ const App = struct {
             _ = self.terminal_input_runtime.terminal_theme_monitor.takeSettledUpdate();
             return;
         }
+        self.terminal_input_runtime.terminal_theme_monitor.pollSystemAppearance();
 
         if (self.sessionPickerOpenHoldsTheme()) {
             self.terminal_input_runtime.terminal_theme_monitor.holdSettledUpdate("session_picker_open");
@@ -4795,6 +4797,7 @@ const App = struct {
         if (!try WorkerAppRuntime.authorizeInteractiveAdmission(self, self.screenAgent())) return;
 
         if (comptime !host_target.is_wasm) {
+            self.shell.pollHistoryFillHoldRelease();
             if (self.file_index.joinThreadIfDone(std.heap.c_allocator)) {
                 self.shell.render_requests.request(.footer);
             }
@@ -26506,6 +26509,11 @@ fn expectGiveBackKeepsSkillHighlight(menu: DraftAsideMenu, exit: DraftAsideExit)
     defer sink.close(io_mod.getIo());
     var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.deinit();
+    // A catalog fetched just now for this access, so opening a model picker
+    // starts no live fetch: a unit test has no network (R7.3).
+    app.model_cache.state = .ready;
+    app.model_cache.requested_access = model_catalog.AccessMetadata.init(app.auth.modelCatalogAccess());
+    app.model_cache.last_attempt_ms = model_catalog.clockMs();
     const child = try addTestChildAgent(&app, "child-id");
     child.name = try alloc.dupe(u8, "child");
     app.skills.items = @constCast(&sk_skills);
@@ -26516,6 +26524,8 @@ fn expectGiveBackKeepsSkillHighlight(menu: DraftAsideMenu, exit: DraftAsideExit)
     try sendTerminalBytes(&app, "use $sk\x1b[B\x1b[B");
     try expectTextNamed(label, "moved to", "sk-gamma", shownSkillHighlight(&app));
     try openDraftAsideMenu(&app, child, menu, label);
+    try std.testing.expect(!app.model_cache.fetch_in_flight);
+    try std.testing.expect(app.model_cache.fetch == null);
     try closeDraftAsideMenu(&app, exit);
     try expectTextNamed(label, "composer", "use $sk", app.input_runtime.edit_state.input.items);
     try expectTextNamed(label, "given back", "sk-gamma", shownSkillHighlight(&app));
@@ -26532,6 +26542,11 @@ test "every menu that sets a $ draft aside gives it back with the $ list the typ
             defer sink.close(io_mod.getIo());
             var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
             defer app.deinit();
+            // A catalog fetched just now for this access, so Ctrl+P and model
+            // pickers start no live fetch whose open job outlives `App` (R7.3).
+            app.model_cache.state = .ready;
+            app.model_cache.requested_access = model_catalog.AccessMetadata.init(app.auth.modelCatalogAccess());
+            app.model_cache.last_attempt_ms = model_catalog.clockMs();
             const child = try addTestChildAgent(&app, "child-id");
             child.name = try alloc.dupe(u8, "child");
             app.skills.items = @constCast(&demo_skills);
@@ -26547,6 +26562,8 @@ test "every menu that sets a $ draft aside gives it back with the $ list the typ
             }
 
             try openDraftAsideMenu(&app, child, case.menu, label);
+            try std.testing.expect(!app.model_cache.fetch_in_flight);
+            try std.testing.expect(app.model_cache.fetch == null);
             try closeDraftAsideMenu(&app, case.exit);
 
             const want_composer = try alloc.print("{s}: composer \"use $de\", draft set aside false", .{label});

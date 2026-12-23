@@ -11,7 +11,6 @@ import {
   chmodSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readFileSync,
   readdirSync,
   realpathSync,
@@ -30,7 +29,6 @@ import { LineQueue } from "./line-queue";
 import { commandReplays, onlySessionId, parseCompleteJsonlLines, savedSessionIds, savedText, storeRoot } from "./saved-sessions";
 import { latestTraceReportPath, readTraceReport, runFailingTrace, runTrace, traceReportNames, type TraceReport, waitForNewTraceReport } from "./trace-report";
 import {
-  canonicalSubagentIdForStore,
   confirmationReplay,
   fakeGatewayHeldDecision,
   fakeGatewayPermissionDecision,
@@ -1401,8 +1399,18 @@ describe("effect-aware command permissions", () => {
       await activeSession.waitForText("TST110_FAILED_STDERR", TIMEOUT);
       let resumedFull = await activeSession.capturePane();
       await activeSession.sendHexBytes(["1b", "5b", "35", "7e"]);
-      await Bun.sleep(100);
-      resumedFull += `\n${await activeSession.capturePane()}`;
+      const scrolledPane = await activeSession.waitForPane(
+        (pane) => {
+          const combined = `${resumedFull}\n${pane}`;
+          return (
+            combined.includes("TST110_FAST_STDOUT") &&
+            combined.includes("TST110_STREAM_STDOUT") &&
+            combined.includes("TST110_STREAM_STDERR")
+          );
+        },
+        TIMEOUT,
+      );
+      resumedFull += `\n${scrolledPane}`;
       expect(resumedFull).toContain("TST110_FAST_STDOUT");
       expect(resumedFull).toContain("TST110_STREAM_STDOUT");
       expect(resumedFull).toContain("TST110_STREAM_STDERR");

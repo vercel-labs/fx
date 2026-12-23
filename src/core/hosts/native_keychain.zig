@@ -1610,6 +1610,8 @@ test "cancellable MCP Keychain runner interrupts and reaps a stalled child" {
     var cancel = std.atomic.Value(bool).init(false);
     var canceller = Canceller{ .flag = &cancel };
     const thread = try std.Thread.spawn(.{}, Canceller.run, .{&canceller});
+    // The canceller writes `cancel` on this stack, so join it on every exit.
+    defer thread.join();
     const started_ms = io_mod.milliTimestamp();
     try std.testing.expectError(
         error.Cancelled,
@@ -1620,7 +1622,6 @@ test "cancellable MCP Keychain runner interrupts and reaps a stalled child" {
             .limited(16),
         ),
     );
-    thread.join();
     try std.testing.expect(io_mod.milliTimestamp() - started_ms < 1_000);
 }
 
@@ -1640,6 +1641,8 @@ test "default Keychain availability probe is cancellable" {
     var cancel = std.atomic.Value(bool).init(false);
     var canceller = Canceller{ .flag = &cancel };
     const thread = try std.Thread.spawn(.{}, Canceller.run, .{&canceller});
+    // The canceller writes `cancel` on this stack, so join it on every exit.
+    defer thread.join();
     const started_ms = io_mod.milliTimestamp();
     try std.testing.expectError(
         error.Cancelled,
@@ -1649,7 +1652,6 @@ test "default Keychain availability probe is cancellable" {
             &cancel,
         ),
     );
-    thread.join();
     try std.testing.expect(io_mod.milliTimestamp() - started_ms < 1_000);
 }
 
@@ -1677,12 +1679,13 @@ test "cancellable MCP Keychain store wait interrupts a stalled child" {
     var cancel = std.atomic.Value(bool).init(false);
     var canceller = Canceller{ .flag = &cancel };
     const thread = try std.Thread.spawn(.{}, Canceller.run, .{&canceller});
+    // The canceller writes `cancel` on this stack, so join it on every exit.
+    defer thread.join();
     const started_ms = io_mod.milliTimestamp();
     try std.testing.expectError(
         error.Cancelled,
         waitForMcpStore(&child, &cancel, std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), keychain_process_timeout.duration)),
     );
-    thread.join();
     try std.testing.expect(io_mod.milliTimestamp() - started_ms < 1_000);
     // The cancelled wait clears child.id, so the deferred kill does nothing.
     // The store must have killed and reaped the child itself.

@@ -22,10 +22,13 @@ on:
   push:
     branches: [main]
   merge_group:
-  # labeled/unlabeled rerun the plan for label-chosen groups (such as macos or
-  # ci:tla-mcp-call); edited reruns arch-v2's PR text check.
+  # Run on code changes and reopen into main only. Title/body edits, label
+  # changes, and base-branch retargets never cancel an active run or post a
+  # skipped required CI check; pr-retrigger-hint.yml posts a re-run hint when
+  # a change affects the check plan, architecture PR text, or base branch.
   pull_request:
-    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
+    branches: [main]
+    types: [opened, synchronize, reopened]
 
 concurrency:
   group: pr-${{ github.ref }}
@@ -46,6 +49,10 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
     outputs:
       e2e: ${{ steps.plan.outputs.e2e }}
       e2e_count: ${{ steps.plan.outputs.e2e_count }}
@@ -105,21 +112,29 @@ jobs:
       - name: Choose the checks
         id: plan
         env:
+          GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
         run: |
           if [ "$EVENT_NAME" = "push" ]; then
-            python3 -m scripts.select_checks --all > "$RUNNER_TEMP/plan.json"
+            python3 -m scripts.select_checks --all --exclude-group macos-e2e > "$RUNNER_TEMP/plan.json"
           else
             base="$BASE_SHA"
             head="$HEAD_SHA"
-            if [ "$EVENT_NAME" = "merge_group" ]; then
+            labels="$PR_LABELS"
+            if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_NUMBER" ]; then
+              # Read labels live so a manual re-run sees labels added or removed
+              # after the original event payload was recorded.
+              raw_labels="$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/labels" --jq '.[].name')"
+              labels="$(printf '%s\n' "$raw_labels" | sed '/^$/d' | paste -sd, -)"
+            elif [ "$EVENT_NAME" = "merge_group" ]; then
               base="$(scripts/ci-diff-base.sh)"
               head="HEAD"
             fi
-            python3 -m scripts.select_checks "$base" "$head" --map "$RUNNER_TEMP/map/coverage-map.json" --labels "$PR_LABELS" > "$RUNNER_TEMP/plan.json"
+            python3 -m scripts.select_checks "$base" "$head" --map "$RUNNER_TEMP/map/coverage-map.json" --labels "$labels" > "$RUNNER_TEMP/plan.json"
           fi
           python3 - "$RUNNER_TEMP/plan.json" <<'EOF' >> "$GITHUB_OUTPUT"
           import json, sys
@@ -247,6 +262,10 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@v4
 
@@ -387,12 +406,22 @@ jobs:
       # needs this job, so such a pull request cannot merge. The check and
       # the scripts it imports come from the base commit, the merge commit's
       # first parent, checked out beside this one, so a pull request cannot
-      # pass by editing them. The labels come from the event, so adding or
-      # removing the label takes a new push. Task 11 of the fx-architect v2
+      # pass by editing them. Labels are read live so a manual re-run sees an
+      # added or removed `architecture` label. Task 11 of the fx-architect v2
       # plan removes this step with ci/arch-v2.
       - name: Check the architecture lane
-        if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'architecture')
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
+          if [ -n "${PR_NUMBER:-}" ]; then
+            labels="$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/labels" --jq '.[].name')"
+            if grep -qxF architecture <<< "$labels"; then
+              echo "Skipping architecture lane check: pull request has the architecture label."
+              exit 0
+            fi
+          fi
           git fetch --quiet --no-tags --depth=2 origin "$GITHUB_SHA"
           base="$(git rev-parse --verify 'HEAD^1^{commit}')"
           head="$(git rev-parse --verify 'HEAD^{commit}')"
@@ -3825,6 +3854,10 @@ jobs:
     # An architecture pull request waits for the Binary Size run, which takes
     # up to 45 minutes; the runner stops waiting after 60.
     timeout-minutes: 75
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
     steps:
       - name: Skip on pushes to main and closed pull requests
         if: github.event_name != 'pull_request' || github.event.pull_request.state != 'open'
@@ -3855,6 +3888,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         # The base is main as the merge commit has it, its first parent: the
         # base the pull request recorded lags behind once main moves.
         # The runner, the lane check and the ratchet, with the scripts they
@@ -3871,11 +3905,29 @@ jobs:
             echo "::notice::the base commit's runner has no --tree; running this pull request's runner once"
             runner="$GITHUB_WORKSPACE"
           fi
+          event_path="$GITHUB_EVENT_PATH"
+          if [ -n "${PR_NUMBER:-}" ]; then
+            # Refresh pull_request body and labels from the live PR so a manual
+            # re-run picks up edited PR text and added or removed labels.
+            live_pr="$RUNNER_TEMP/arch-v2-live-pr.json"
+            gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" > "$live_pr"
+            event_path="$RUNNER_TEMP/arch-v2-event.json"
+            python3 - "$GITHUB_EVENT_PATH" "$live_pr" "$event_path" <<'EOF'
+          import json, pathlib, sys
+          event = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+          live = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+          pull = dict(event.get("pull_request") or {})
+          pull["body"] = live.get("body")
+          pull["labels"] = live.get("labels", [])
+          event["pull_request"] = pull
+          pathlib.Path(sys.argv[3]).write_text(json.dumps(event), encoding="utf-8")
+          EOF
+          fi
           python3 "$runner/ci/arch-v2/run.py" ci \
             --tree "$GITHUB_WORKSPACE" \
             --base "$base" \
             --head "$HEAD_SHA" \
-            --event "$GITHUB_EVENT_PATH" \
+            --event "$event_path" \
             --repo "$GITHUB_REPOSITORY"
   # ---- area: product ---- end
 
@@ -4148,7 +4200,7 @@ jobs:
   macos-e2e:
     name: macOS arm64 platform E2E (shard ${{ matrix.shard.label }})
     needs: [plan, macos-build]
-    if: contains(fromJSON(needs.plan.outputs.groups), 'macos')
+    if: contains(fromJSON(needs.plan.outputs.groups), 'macos-e2e')
     runs-on: macos-15
     timeout-minutes: 60
     strategy:

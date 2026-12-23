@@ -8036,7 +8036,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
         const root = bridgeRoot(`bridge-tty-set-v-${shellPath.split("/").pop()}`);
         for (const file of [".bash_profile", ".bashrc", ".zshrc"]) writeFileSync(join(root.home, file), "set -v\n");
         // Ubuntu's global zshrc runs compinit, which on the CI runner asks about its folders in a terminal and
-        // waits, as the "Install zsh" step of ci.yml says.
+        // waits, as the "Install zsh" step of .github/workflows/pr.yml says.
         writeFileSync(join(root.home, ".zshenv"), "skip_global_compinit=1\nset -v\n");
         const [seen] = await runShellCalls(root, [{
           action: "run",

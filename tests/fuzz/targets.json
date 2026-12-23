@@ -179,6 +179,7 @@
     {"name": "login_entry", "module": "fx", "test": "a login store entry parses or is refused on fuzzed bytes, and what parses writes back the same", "iterations": 1000000},
     {"name": "login_credential", "module": "fx", "test": "a login store credential parses or is refused on fuzzed bytes, and what parses writes back the same", "iterations": 400000},
     {"name": "teams_page", "module": "fx", "test": "a teams page gives teams with valid names and a positive cursor, or an error, on fuzzed bytes", "iterations": 300000},
+    {"name": "login_picker_keys", "module": "fx", "test": "TeamPickerKeyDecoder keeps bracketed paste isolated and CSI state bounded on fuzzed bytes", "iterations": 1000000},
     {"name": "trace_cuts", "module": "fx", "test": "trace cuts stay bounded and keep UTF-8 whole on fuzzed bytes", "iterations": 120000},
     {"name": "snapshot_alias_lines", "module": "fx", "test": "alias line reading stays bounded on fuzzed bytes", "iterations": 3000000},
     {"name": "snapshot_name_words", "module": "fx", "test": "the startup name check flags a defined name however its letters are quoted, on fuzzed commands", "iterations": 300000},

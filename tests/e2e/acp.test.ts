@@ -24,7 +24,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join } from "node:path";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { FX_BIN, fxChildEnv, HAS_API_KEY, makeSkillFixtureRoot, pinnedClientVersions, REPO_ROOT, runFx, runTeardownSync } from "../evals/eval-helpers";
 import { waitForPath } from "./fixtures/shared-helpers";
@@ -34,21 +34,17 @@ import {
   findUnavailableCapabilityReferences,
   parseGatewayRequest,
   serializedToolNames,
-  toolShapesWithoutDescriptions,
 } from "./conditional-guidance-oracle";
 import { LineQueue } from "./line-queue";
 import { RAW_ANSWER, RAW_KEYS, RAW_STATE, expectRawRetry, rawLinesAt, rawRequests } from "./mcp-raw-rounds";
-import { expectPermissionModeContext } from "./permission-mode-context";
-import { jpegPixelSize, paddedPng, pngPixelSize, solidPng } from "./fixtures/image-encoding";
+import { jpegPixelSize, paddedPng, solidPng } from "./fixtures/image-encoding";
 import { childLines, childWork, copyV1Fixture, endedLogLines, logLines, logLinesWithCopies, parseCompleteJsonlLines, rebuildLog, savedSessionIds, savedText, sessionDir } from "./saved-sessions";
 import { bearer, rotateFxLogin, startFakeIssuer, storedFxLoginToken, unauthorized, writeFxLogin } from "./fx-login-fakes";
 import { ignoresFileModes } from "./file-modes";
-import { processAlive } from "./process-alive";
 import { PROVIDER_KEY_ERROR_SHOWN, PROVIDER_KEY_MARK, providerKeyErrorResponse, providerKeyTooLargeResponse } from "./provider-key-error";
 import {
   expectedBuild,
   buildChannel,
-  canonicalSubagentIdForStore,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText as finalText,
   fakeGatewayRoutedFinalText,
@@ -304,12 +300,6 @@ function acpSkillOpenKeys(body: string, name: string): string[] {
   return acpTaggedBlock(body, "toolbox").split("\n")
     .filter((line) => line.startsWith(`- ${name}: `) || line.startsWith(`- ${name} (open as `) || line === `- ${name}`)
     .map((line) => /^- [^ ]+ \(open as ([^)]+)\)/.exec(line)?.[1] ?? name);
-}
-
-function acpTurnContextWorkspaceRoot(body: string): string {
-  const match = /^workspace_root: (.+)$/m.exec(acpPromptText(body));
-  if (!match) throw new Error("Missing workspace_root in the turn context");
-  return match[1]!;
 }
 
 /** Whether the request's latest user message is a subagent's report (`src/core/subagent/reports.zig`). */
@@ -28289,9 +28279,13 @@ describe("acp: model-independent", () => {
           env: fakeGatewayEnv(root, gateway),
         });
         await startAutoSession(client);
+        client.setHoldPermissionRequests(true);
         sendPrompt(client, 296, "Request permission and wait.");
-        await waitForCondition("the permission fixture request", () => gateway.requests.length === 1);
-        await Bun.sleep(50);
+        await waitForCondition(
+          "the pending permission request",
+          () => client!.rawLines.some((line) => JSON.parse(line).method === "session/request_permission"),
+          TIMEOUT,
+        );
         client.endStdin();
         expect(await client.waitForExit()).toBe(0);
         expect(existsSync(target)).toBe(false);
@@ -29632,29 +29626,6 @@ function processAlive(pid: number): boolean {
   } catch {
     return false;
   }
-}
-
-function acpSkillLocations(body: string, name: string): string[] {
-  return acpTaggedBlock(body, "available_skills").split("\n")
-    .filter((line) => line.startsWith(`- ${name}: `))
-    .map((line) => {
-      const start = line.lastIndexOf(" (location: ");
-      if (start < 0 || !line.endsWith(")")) throw new Error("Malformed skill location");
-      return line.slice(start + " (location: ".length, -1);
-    });
-}
-
-function acpSkillPath(body: string, location: string): string {
-  const match = /^skill:[0-9a-f]{16}:(\d+)\/(.+)$/.exec(location);
-  if (!match) throw new Error(`Invalid scoped skill location: ${location}`);
-  const prefix = `Root ${match[1]}: `;
-  const root = acpTaggedBlock(body, "available_skills").split("\n")
-    .find((line) => line.startsWith(prefix));
-  if (!root) throw new Error(`Missing root for ${location}`);
-  // A root inside the workspace is shown relative to the turn context's workspace_root.
-  const shown = root.slice(prefix.length);
-  const base = isAbsolute(shown) ? shown : join(acpTurnContextWorkspaceRoot(body), shown);
-  return join(base, decodeURIComponent(match[2]!));
 }
 
 /// Named pipes that hold a shell command between writes. A step waits on
