@@ -334,22 +334,37 @@ pub const Catalog = struct {
                 if (std.mem.eql(u8, s.name, name) and c.allowsServer(access, s.name)) break;
             } else return .{ .model_output = try tool_search.renderServerNotFound(alloc) };
         }
-        // Every server starts at once, then each list is waited for.
-        for (servers) |s| if (c.searched(request, access, s)) c.runtime.prepare(s.name) catch {};
-        for (servers) |s| if (c.searched(request, access, s)) try c.refresh(s.name, cancel);
-        if (try c.renderUnavailable(alloc, request, access)) |output| return .{ .model_output = output };
-
         var scratch: std.heap.ArenaAllocator = .init(c.gpa);
         defer scratch.deinit();
+        if (request.refresh) {
+            var target_servers: collections.List([]const u8) = .empty;
+            for (servers) |s| if (c.searched(request, access, s)) try target_servers.append(scratch.allocator(), s.name);
+            try c.refreshMany(target_servers.items, cancel);
+            _ = scratch.reset(.retain_capacity);
+        } else if (request.cursor == null) if (request.server) |name| {
+            // A concurrent reload can reset a server back to `.unknown` between
+            // `smallServerTools` and `lookupBridge(.list_cached)` page 0; load
+            // it so we never silently return an empty tool list.
+            const needs_load = blk: {
+                c.mutex.lockUncancelable(c.io);
+                defer c.mutex.unlock(c.io);
+                const i = c.indexLocked(name) orelse break :blk false;
+                break :blk c.lists[i].state == .unknown;
+            };
+            if (needs_load) try c.refresh(name, cancel);
+        };
+        if (try c.renderUnavailable(alloc, request, access)) |output| return .{ .model_output = output };
+
         var candidates: collections.List(tool_search.Candidate) = .empty;
         c.mutex.lockUncancelable(c.io);
         defer c.mutex.unlock(c.io);
         for (c.servers, c.lists, 0..) |s, l, i| {
             if (!c.searched(request, access, s) or l.state != .loaded) continue;
+            const instructions = if (l.tools.len > 0) try c.runtime.instructions(scratch.allocator(), s.name) else null;
             for (l.tools) |*tool| {
                 if (!c.allowsLocked(access, i, tool.prefixed_name)) continue;
                 if (!try tool_search.searchable(scratch.allocator(), permission_rules, s.name, tool)) continue;
-                try candidates.append(scratch.allocator(), .{ .server_name = s.name, .instructions = try c.runtime.instructions(scratch.allocator(), s.name), .tool = tool, .binding = c.bindingLocked(i, tool.*) });
+                try candidates.append(scratch.allocator(), .{ .server_name = s.name, .instructions = instructions, .tool = tool, .binding = c.bindingLocked(i, tool.*) });
             }
         }
         // An open search that matches nothing says which servers it couldn't
@@ -959,6 +974,43 @@ pub const Catalog = struct {
         };
     }
 
+    /// Replaces server `server_name`'s catalog copy with `result`, unless a
+    /// reload replaced that list meanwhile.
+    fn applyToolsResult(c: *Catalog, server_name: []const u8, token: u64, epoch: u64, result: runtime_mod.ToolsResult) Allocator.Error!void {
+        switch (result) {
+            .tools => |listed| {
+                var arena: std.heap.ArenaAllocator = .init(c.gpa);
+                errdefer arena.deinit();
+                const tools = try c.build(arena.allocator(), server_name, listed);
+                const digest = catalog_state.digestTools(tools);
+                c.mutex.lockUncancelable(c.io);
+                defer c.mutex.unlock(c.io);
+                const l = c.listLocked(server_name, token) orelse {
+                    arena.deinit();
+                    return;
+                };
+                if (l.digest == null or !std.mem.eql(u8, &l.digest.?, &digest)) l.generation = c.serial();
+                if (l.arena) |*old| old.deinit();
+                l.arena = arena;
+                l.tools = tools;
+                l.digest = digest;
+                l.epoch = epoch;
+                c.setStateLocked(l, .loaded, null);
+            },
+            .needs_login => {
+                c.mutex.lockUncancelable(c.io);
+                defer c.mutex.unlock(c.io);
+                c.setStateLocked(c.listLocked(server_name, token) orelse return, .needs_login, null);
+            },
+            .failed => |why| {
+                c.mutex.lockUncancelable(c.io);
+                defer c.mutex.unlock(c.io);
+                c.setStateLocked(c.listLocked(server_name, token) orelse return, .failed, why);
+            },
+            .unknown_server => {},
+        }
+    }
+
     /// Gets server `name`'s list from the runtime and replaces the catalog's
     /// copy, unless a reload replaced that list meanwhile.
     fn refresh(c: *Catalog, name: []const u8, cancel: Cancel) !void {
@@ -975,37 +1027,41 @@ pub const Catalog = struct {
         // leaves this list out of date.
         const epoch = c.runtime.toolsEpoch(server.name);
         const result = try c.runtime.tools(scratch.allocator(), server.name, cancel);
-        switch (result) {
-            .tools => |listed| {
-                var arena: std.heap.ArenaAllocator = .init(c.gpa);
-                errdefer arena.deinit();
-                const tools = try c.build(arena.allocator(), server.name, listed);
-                const digest = catalog_state.digestTools(tools);
-                c.mutex.lockUncancelable(c.io);
-                defer c.mutex.unlock(c.io);
-                const l = c.listLocked(server.name, token) orelse {
-                    arena.deinit();
-                    return;
-                };
-                if (l.digest == null or !std.mem.eql(u8, &l.digest.?, &digest)) l.generation = c.serial();
-                if (l.arena) |*old| old.deinit();
-                l.arena = arena;
-                l.tools = tools;
-                l.digest = digest;
-                l.epoch = epoch;
-                c.setStateLocked(l, .loaded, null);
-            },
-            .needs_login => {
-                c.mutex.lockUncancelable(c.io);
-                defer c.mutex.unlock(c.io);
-                c.setStateLocked(c.listLocked(server.name, token) orelse return, .needs_login, null);
-            },
-            .failed => |why| {
-                c.mutex.lockUncancelable(c.io);
-                defer c.mutex.unlock(c.io);
-                c.setStateLocked(c.listLocked(server.name, token) orelse return, .failed, why);
-            },
-            .unknown_server => {},
+        try c.applyToolsResult(server.name, token, epoch, result);
+    }
+
+    /// Gets every named non-held server's list concurrently and replaces the
+    /// catalog's copy for each server whose token still matches after the call.
+    fn refreshMany(c: *Catalog, names: []const []const u8, cancel: Cancel) !void {
+        if (names.len == 0) return;
+        var scratch: std.heap.ArenaAllocator = .init(c.gpa);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        const target_names = try a.alloc([]const u8, names.len);
+        const tokens = try a.alloc(u64, names.len);
+        const epochs = try a.alloc(u64, names.len);
+        var count: usize = 0;
+        {
+            c.mutex.lockUncancelable(c.io);
+            defer c.mutex.unlock(c.io);
+            for (names) |name| {
+                const i = c.indexLocked(name) orelse continue;
+                const server = c.servers[i];
+                if (server.held != null) continue;
+                target_names[count] = server.name;
+                tokens[count] = c.lists[i].token;
+                count += 1;
+            }
+        }
+        if (count == 0) return;
+        // Read first: a change that comes while the list is on its way
+        // leaves that list out of date.
+        for (target_names[0..count], epochs[0..count]) |server_name, *epoch| {
+            epoch.* = c.runtime.toolsEpoch(server_name);
+        }
+        const results = try c.runtime.toolsBatch(a, target_names[0..count], cancel);
+        for (target_names[0..count], tokens[0..count], epochs[0..count], results) |server_name, token, epoch, result| {
+            try c.applyToolsResult(server_name, token, epoch, result);
         }
     }
 
@@ -3223,4 +3279,95 @@ test "the model hears why a server needs a login for a refused renewal and for m
         "MCP server 'linear' needs a login: linear asks for more access. Ask the user to run fx mcp login linear in a terminal, then try again.",
         try needsLoginText(a, "linear", .terminal, scopes),
     );
+}
+
+test "searchTools with refresh = false loads an unknown named server on page 0" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+    var c: Catalog = undefined;
+    try c.init(testing.allocator, testing.io, &r, .{});
+    defer c.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Server starts `.unknown` (same state as after a concurrent reload between
+    // `smallServerTools` and `lookupBridge(.list_cached)` page 0).
+    const query = try lexical_relevance.prepare("");
+    const result = try c.searchTools(a, .{ .query = &query, .kind = .mcp, .server = "fake", .refresh = false }, .{}, .{}, .unrestricted, null);
+    try testing.expect(std.mem.find(u8, result.model_output, "mcp_fake_echo") != null);
+}
+
+test "searchTools lists each modern zero-TTL server once per search and skips refresh when refresh is false" {
+    const script =
+        \\#!/bin/sh
+        \\count="$1"
+        \\wait_a="$2"
+        \\wait_b="$3"
+        \\while IFS= read -r line; do
+        \\  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+        \\  case "$line" in
+        \\    *'"method":"server/discover"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"supportedVersions":["2026-07-28"]}}\n' "$id" ;;
+        \\    *'"method":"tools/list"'*)
+        \\      if [ -n "$wait_a" ]; then
+        \\        i=0
+        \\        while [ "$i" -lt 200 ] && { [ ! -e "$wait_a" ] || [ ! -e "$wait_b" ]; }; do
+        \\          sleep 0.01
+        \\          i=$((i + 1))
+        \\        done
+        \\      fi
+        \\      printf x >> "$count"
+        \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"echo","description":"Echoes","inputSchema":{"type":"object"}}],"ttlMs":0}}\n' "$id" ;;
+        \\  esac
+        \\done
+        \\
+    ;
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "modern", .data = script, .flags = .{ .permissions = .executable_file } });
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const server = try std.Io.Dir.path.join(a, &.{ f.home, "modern" });
+    const c1 = try std.Io.Dir.path.join(a, &.{ f.home, "s1.count" });
+    const c2 = try std.Io.Dir.path.join(a, &.{ f.home, "s2.count" });
+    const c3 = try std.Io.Dir.path.join(a, &.{ f.home, "s3.count" });
+    const configs = [_]mcp_contract.McpServerConfig{
+        .{ .name = "s1", .command = server, .args = &.{ c1, c2, c3 } },
+        .{ .name = "s2", .command = server, .args = &.{c2} },
+        .{ .name = "s3", .command = server, .args = &.{c3} },
+    };
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+    var c: Catalog = undefined;
+    try c.init(testing.allocator, testing.io, &r, .{});
+    defer c.deinit();
+
+    const query = try lexical_relevance.prepare("echo");
+    _ = try c.searchTools(a, .{ .query = &query, .kind = .mcp }, .{}, .{}, .unrestricted, null);
+    for ([_][]const u8{ "s1.count", "s2.count", "s3.count" }) |name| {
+        const bytes = try f.tmp.dir.readFileAlloc(testing.io, name, a, .limited(64));
+        try testing.expectEqual(@as(usize, 1), bytes.len);
+    }
+
+    // Continuation page with `refresh = false` performs zero additional listings.
+    _ = try c.searchTools(a, .{ .query = &query, .kind = .mcp, .refresh = false }, .{}, .{}, .unrestricted, null);
+    for ([_][]const u8{ "s1.count", "s2.count", "s3.count" }) |name| {
+        const bytes = try f.tmp.dir.readFileAlloc(testing.io, name, a, .limited(64));
+        try testing.expectEqual(@as(usize, 1), bytes.len);
+    }
+
+    // A separate operation with default `refresh = true` still honors `ZeroTtlNotCached`.
+    _ = try c.searchTools(a, .{ .query = &query, .kind = .mcp }, .{}, .{}, .unrestricted, null);
+    for ([_][]const u8{ "s1.count", "s2.count", "s3.count" }) |name| {
+        const bytes = try f.tmp.dir.readFileAlloc(testing.io, name, a, .limited(64));
+        try testing.expectEqual(@as(usize, 2), bytes.len);
+    }
 }

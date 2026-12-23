@@ -220,6 +220,7 @@ const loop_timeout = @import("ui/loop_timeout.zig");
 const loop_wake = @import("core/agent/loop_wake.zig");
 const footer_runtime = @import("ui/footer/runtime.zig");
 const ui_input = @import("ui/input/runtime.zig");
+const input_action = @import("core/input/input_action.zig");
 const paste_framing = @import("core/input/paste_framing.zig");
 const registered_entities = @import("core/input/registered_entities.zig");
 const ui_render = @import("ui/render.zig");
@@ -275,7 +276,7 @@ const max_read_file_bytes: usize = 50 * 1024;
 const max_read_file_lines: usize = tool_dispatch.default_max_read_file_lines;
 const max_read_file_line_len: usize = 2000;
 const max_command_output_bytes: usize = 64 * 1024;
-const input_escape_timeout_ms: i64 = 30;
+const input_escape_timeout_ms: i64 = input_action.escape_timeout_ms;
 
 const max_prompt_history: usize = 100;
 
@@ -1111,7 +1112,7 @@ const App = struct {
             app.provider_selection.ensureGatewayHttpPool();
             if (app.provider_selection.selection().provider == .gateway) {
                 if (app.provider_selection.gateway_http_pool) |pool| {
-                    if (gateway_client.resolveChatUrlForWarmup(builtin_gateway.agentChatUrl())) |url| pool.warmAsync(url);
+                    if (gateway_client.resolveChatUrlForWarmup(builtin_gateway.agentChatUrl())) |url| pool.warmForegroundAsync(url);
                 }
             }
         }
@@ -2367,6 +2368,7 @@ const App = struct {
     /// passes at the active rate, which drew its request, costs one more pass.
     fn anyAgentHasNewWork(self: *App) bool {
         var found = self.main_agent.worker.takePermissionRequestPosted();
+        if (self.child_handoffs.takeDeliveryPosted()) found = true;
         if (self.main_agent.worker.hasPendingEvents()) found = true;
         for (self.child_agents.items) |child| {
             if (child.agent.worker.takePermissionRequestPosted()) found = true;
@@ -3618,7 +3620,7 @@ const App = struct {
         }
         var providers = builtin_providers.native;
         providers.definitions = self.provider_selection.definitions.definitions;
-        if (self.provider_selection.gateway_http_pool) |pool| providers.useGatewayHttpPool(pool);
+        if (self.provider_selection.gateway_http_pool) |pool| providers.useGatewayHttpPools(pool);
         if (comptime !host_profile.tools) {
             providers.gateway.permission_reviewer = null;
             providers.codex.permission_reviewer = null;
@@ -4650,9 +4652,14 @@ const App = struct {
     }
 
     fn handleTerminalInputByte(self: *App, byte: u8) !void {
-        try InputAppRuntime.handleTerminalByteAcrossSessionTransition(
+        try self.handleTerminalInputByteAt(byte, null);
+    }
+
+    fn handleTerminalInputByteAt(self: *App, byte: u8, arrival_ms: ?i64) !void {
+        try InputAppRuntime.handleTerminalByteAcrossSessionTransitionAt(
             self,
             byte,
+            arrival_ms,
             input_limits,
             max_prompt_history,
         );
@@ -5635,6 +5642,10 @@ const App = struct {
     }
 
     fn handleAfterThemeMonitorByte(self: *App, byte: u8) !void {
+        try self.handleAfterThemeMonitorByteAt(byte, null);
+    }
+
+    fn handleAfterThemeMonitorByteAt(self: *App, byte: u8, arrival_ms: ?i64) !void {
         if (comptime !host_target.is_wasm) {
             const launch = &self.terminal_input_runtime.terminal_launch_cursor;
             if (launch.waiting()) {
@@ -5673,7 +5684,7 @@ const App = struct {
                 }
             }
         }
-        try self.handleAfterLaunchCursorByte(byte);
+        try self.handleAfterLaunchCursorByteAt(byte, arrival_ms);
     }
 
     fn handleAfterLaunchCursorByteWithReplay(self: *App, byte: u8, from_reply_hold: bool) !void {
@@ -5689,6 +5700,10 @@ const App = struct {
     }
 
     fn handleAfterLaunchCursorByte(self: *App, byte: u8) !void {
+        try self.handleAfterLaunchCursorByteAt(byte, null);
+    }
+
+    fn handleAfterLaunchCursorByteAt(self: *App, byte: u8, arrival_ms: ?i64) !void {
         if (self.nativeClearProbeExpectsReply()) {
             if (self.terminal_input_runtime.native_clear_probe.active()) {
                 try self.handleNativeClearProbeInput(byte);
@@ -5712,7 +5727,7 @@ const App = struct {
         if (!self.terminal_input_runtime.terminal_cursor_probe.interceptsInput()) {
             const focus_in = self.terminal_input_runtime.native_clear_probe.observeFocusInByte(byte);
             if (!focus_in) self.beginNativeClearProbe(byte);
-            try self.handleTerminalInputByte(byte);
+            try self.handleTerminalInputByteAt(byte, arrival_ms);
             if (focus_in) self.issueFocusInNativeClearProbe();
             return;
         }
@@ -5826,7 +5841,10 @@ const App = struct {
                         self.terminal_input_runtime.terminal_cursor_probe.noteDeliveryEnd();
                         self.terminal_input_runtime.terminal_action_decoder.noteDeliveryEnd();
                     }
-                    try self.handleAfterThemeMonitorByte(forwarded_byte);
+                    try self.handleAfterThemeMonitorByteAt(
+                        forwarded_byte,
+                        forwarded.arrivalMsAt(index, now_ms),
+                    );
                     if (self.should_exit) {
                         traceForwardedDropAfterExit("theme monitor", batch.len - index - 1);
                         return;
@@ -5867,7 +5885,8 @@ const App = struct {
                     }
                 },
                 .theme_monitor => {
-                    try self.handleAfterThemeMonitorByte(byte);
+                    const deferred_arrival_ms = self.terminal_input_runtime.terminal_theme_monitor.deferredArrivalMs();
+                    try self.handleAfterThemeMonitorByteAt(byte, deferred_arrival_ms);
                     if (!self.terminal_input_runtime.terminal_theme_monitor.hasPendingInput()) {
                         self.terminal_input_runtime.terminal_launch_cursor.noteDeliveryEnd();
                         self.terminal_input_runtime.terminal_cursor_probe.noteDeliveryEnd();
@@ -6769,8 +6788,136 @@ test "poll timeout stays active 8 ms while theme monitor buffers an escape byte"
     app.terminal_input_runtime.terminal_theme_monitor.start();
     try std.testing.expectEqual(@as(i32, 250), App.loopPollTimeoutMs(&app, 8));
 
-    try std.testing.expectEqual(.pending, app.terminal_input_runtime.terminal_theme_monitor.feed(0x1b, 1_000));
+    const now_ms = io_mod.milliTimestamp();
+    try std.testing.expectEqual(.pending, app.terminal_input_runtime.terminal_theme_monitor.feed(0x1b, now_ms));
     try std.testing.expectEqual(@as(i32, 8), App.loopPollTimeoutMs(&app, 8));
+
+    // Once the buffered Escape is past its 75 ms hold, poll wakes immediately
+    // instead of overshooting by an 8 ms active tick.
+    app.terminal_input_runtime.terminal_theme_monitor.candidate_deadline_ms = now_ms - 1;
+    try std.testing.expectEqual(@as(i32, 0), App.loopPollTimeoutMs(&app, 8));
+}
+
+test "bare Escape held in theme monitor for 35ms executes /quit instead of Meta-/" {
+    // 1. Direct forward path: 0x1b is still held in theme_monitor when "/quit\r" arrives 35 ms later.
+    {
+        var app = App{ .alloc = std.testing.allocator };
+        defer app.deinit();
+        app.terminal_input_runtime.terminal_theme_monitor.start();
+
+        const now_ms = io_mod.milliTimestamp();
+        try std.testing.expectEqual(.pending, app.terminal_input_runtime.terminal_theme_monitor.feed(0x1b, now_ms - 35));
+        for ("/quit\r") |byte| try app.handleThemeMonitorByte(byte);
+        try std.testing.expect(app.should_exit);
+    }
+
+    // 2. Deferred handoff path: theme_monitor.poll hands off 0x1b at 75 ms, then "/quit\r" arrives at 80 ms.
+    {
+        var app = App{ .alloc = std.testing.allocator };
+        defer app.deinit();
+        app.terminal_input_runtime.terminal_theme_monitor.start();
+
+        const now_ms = io_mod.milliTimestamp();
+        try std.testing.expectEqual(.pending, app.terminal_input_runtime.terminal_theme_monitor.feed(0x1b, now_ms - 80));
+        app.terminal_input_runtime.terminal_theme_monitor.poll(now_ms - 5);
+        while (App.loopNextCollectedByte(&app)) |deferred| {
+            try App.loopHandleByte(&app, deferred);
+        }
+        for ("/quit\r") |byte| try app.handleThemeMonitorByte(byte);
+        try std.testing.expect(app.should_exit);
+    }
+}
+
+test "split arrow, SS3, mouse, and DA1 after lone Escape stay intact at 40ms, 60ms, and 100ms" {
+    const InputAppRuntime = App.InputAppRuntime;
+    const input_limits = App.input_limits;
+    // 1. Composer split Left arrow (`\x1b` | `[D`) at 40 ms, 60 ms, and 100 ms:
+    //    never emits spurious .escape or leaks `[D`.
+    for ([_]i64{ 40, 60, 100 }) |gap_ms| {
+        var app = App{ .alloc = std.testing.allocator };
+        defer app.deinit();
+        app.terminal_input_runtime.terminal_theme_monitor.start();
+
+        for ("hello") |byte| try app.handleThemeMonitorByte(byte);
+        const now_ms = io_mod.milliTimestamp();
+        const t0 = now_ms - gap_ms;
+        try std.testing.expectEqual(.pending, app.terminal_input_runtime.terminal_theme_monitor.feed(0x1b, t0));
+
+        // Advance through the gap via theme_monitor.poll, deferred drain, and
+        // routeQuietTerminalAction just as the real event loop does.
+        var tick = t0 + 10;
+        while (tick <= now_ms) : (tick += 10) {
+            app.terminal_input_runtime.terminal_theme_monitor.poll(tick);
+            while (App.loopNextCollectedByte(&app)) |deferred| {
+                try App.loopHandleByte(&app, deferred);
+            }
+            try InputAppRuntime.routeQuietTerminalAction(
+                &app,
+                tick,
+                input_escape_timeout_ms,
+                input_limits,
+                max_prompt_history,
+            );
+        }
+
+        for ("[DX") |byte| try app.handleThemeMonitorByte(byte);
+        try std.testing.expectEqualStrings("hellXo", app.input_runtime.edit_state.input.items);
+    }
+
+    // 2. Composer split SS3 F1 (`\x1b` | `OP`) and split DA1 (`\x1b` | `[?62;22c`) at 40 ms:
+    //    neither leaks its tail into the composer.
+    for ([_][]const u8{ "OP", "[?62;22c" }) |tail| {
+        var app = App{ .alloc = std.testing.allocator };
+        defer app.deinit();
+        app.terminal_input_runtime.terminal_theme_monitor.start();
+
+        const now_ms = io_mod.milliTimestamp();
+        const t0 = now_ms - 40;
+        try std.testing.expectEqual(.pending, app.terminal_input_runtime.terminal_theme_monitor.feed(0x1b, t0));
+        app.terminal_input_runtime.terminal_theme_monitor.poll(now_ms);
+        while (App.loopNextCollectedByte(&app)) |deferred| {
+            try App.loopHandleByte(&app, deferred);
+        }
+        try InputAppRuntime.routeQuietTerminalAction(
+            &app,
+            now_ms,
+            input_escape_timeout_ms,
+            input_limits,
+            max_prompt_history,
+        );
+        for (tail) |byte| try app.handleThemeMonitorByte(byte);
+        try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    }
+
+    // 3. Active approval card: split SGR mouse wheel (`\x1b` | `[<65;79;12M`),
+    //    split Down arrow (`\x1b` | `[B`), and split DA1 (`\x1b` | `[?62;1;2c`)
+    //    at 40 ms keep the approval card open and leak nothing.
+    for ([_][]const u8{ "[<65;79;12M", "[B", "[?62;1;2c" }) |tail| {
+        var app = App{ .alloc = std.testing.allocator };
+        defer app.deinit();
+        app.terminal_input_runtime.terminal_theme_monitor.start();
+        try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(std.testing.allocator, .{
+            .label = "shell.run echo hi",
+        }));
+
+        const now_ms = io_mod.milliTimestamp();
+        const t0 = now_ms - 40;
+        try std.testing.expectEqual(.pending, app.terminal_input_runtime.terminal_theme_monitor.feed(0x1b, t0));
+        app.terminal_input_runtime.terminal_theme_monitor.poll(now_ms);
+        while (App.loopNextCollectedByte(&app)) |deferred| {
+            try App.loopHandleByte(&app, deferred);
+        }
+        try InputAppRuntime.routeQuietTerminalAction(
+            &app,
+            now_ms,
+            input_escape_timeout_ms,
+            input_limits,
+            max_prompt_history,
+        );
+        for (tail) |byte| try app.handleThemeMonitorByte(byte);
+        try std.testing.expect(app.main_agent.approval_prompt.isActive());
+        try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    }
 }
 
 test "inside tmux, a report read right after a frame set fx's background is dropped as fx's own echo" {
@@ -7979,11 +8126,11 @@ fn runAcpServer(_: ?*anyopaque, alloc: Allocator, cfg: acp_runner.Config) anyerr
     // `fx acp` lives as long as its client, as the TUI does, so its gateway chat requests share one pool of
     // keep-alive connections across turns and sessions. The server returns only after its prompts,
     // subagents, title calls, and cache pings have stopped, so nothing uses the pool once it is freed.
-    const pool = try alloc.create(http_pool.HttpPool);
+    const pool = try alloc.create(http_pool.PoolPair);
     pool.init(alloc);
     defer if (pool.deinit() == .destroyed) alloc.destroy(pool);
     var pooled = cfg;
-    pooled.provider_set.useGatewayHttpPool(pool);
+    pooled.provider_set.useGatewayHttpPools(pool);
     return acp_server.run(alloc, pooled);
 }
 

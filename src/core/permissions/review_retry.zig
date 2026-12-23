@@ -23,6 +23,12 @@ const types = @import("../shared/types.zig");
 const default_budget_ms: u64 = 2 * 60 * 1_000;
 /// The shortest budget `FX_TEST_REVIEW_RETRY_BUDGET_MS` may set.
 const min_test_budget_ms: u64 = 100;
+/// Per-attempt whole-request deadlines for retryable safety-review failures,
+/// indexed by transport retry count (0, 1, 2+).
+const attempt_timeout_schedule_ms = [_]u32{ 10_000, 20_000, 30_000 };
+/// Floor when clamping an attempt deadline to the remaining retry budget,
+/// unless the caller's own `max_timeout_ms` is smaller.
+pub const min_attempt_timeout_ms: u32 = 1_000;
 
 /// Returns `default_budget_ms`, or `value` when it is a whole number of
 /// milliseconds from `min_test_budget_ms` to the default.
@@ -31,6 +37,17 @@ pub fn budgetFromValue(value: ?[]const u8) u64 {
     const parsed = std.fmt.parseInt(u64, text, 10) catch return default_budget_ms;
     if (parsed < min_test_budget_ms or parsed > default_budget_ms) return default_budget_ms;
     return parsed;
+}
+
+/// Whole-request deadline for transport retry `retry_index`, bounded by
+/// `max_timeout_ms` and clamped to `@max(min_attempt_timeout_ms, remaining)`
+/// once the review's retry budget has started.
+pub fn attemptTimeoutMs(retry_index: usize, remaining_budget_ms: ?u64, max_timeout_ms: u32) u32 {
+    const scheduled = attempt_timeout_schedule_ms[@min(retry_index, attempt_timeout_schedule_ms.len - 1)];
+    const capped = @min(scheduled, max_timeout_ms);
+    const remaining = remaining_budget_ms orelse return capped;
+    const floor = @min(@as(u64, min_attempt_timeout_ms), @as(u64, max_timeout_ms));
+    return @intCast(@min(@as(u64, capped), @max(floor, remaining)));
 }
 
 /// Bytes kept of AI Gateway's reason for a refused send.
@@ -231,6 +248,7 @@ pub const Retry = struct {
     budget_ms: u64 = default_budget_ms,
     state: recovery.State = .{},
     started: bool = false,
+    first_failure_ms: u64 = 0,
     /// The module's newest status that no one has taken yet.
     pending: ?Planned = null,
 
@@ -258,6 +276,7 @@ pub const Retry = struct {
     pub fn failed(self: *Retry, failure: Failure, now_ms: u64) Next {
         const kind = recoveryKind(failure.kind) orelse return .stop;
         if (!self.started) {
+            self.first_failure_ms = now_ms;
             _ = recovery.step(&self.state, .{ .start = .{ .retry_budget_ms = self.budget_ms } }, now_ms);
             self.started = true;
         }
@@ -296,6 +315,13 @@ pub const Retry = struct {
     /// it, or null when it sends none.
     pub fn nextTry(self: *const Retry) ?u16 {
         return recovery.nextAutomaticTry(&self.state);
+    }
+
+    /// Milliseconds remaining in the retry budget at `now_ms`, or null before
+    /// the first retryable failure starts the budget.
+    pub fn remainingBudgetMs(self: *const Retry, now_ms: u64) ?u64 {
+        if (!self.started) return null;
+        return self.budget_ms -| (now_ms -| self.first_failure_ms);
     }
 
     fn note(self: *Retry, plan: recovery.Plan) void {
@@ -530,4 +556,22 @@ test "authentication_rejected distinguishes 401 unauthorized from 403, 400, and 
         .kind = .quota_exhausted,
         .http_status = .unauthorized,
     }).authentication_rejected);
+}
+
+test "attemptTimeoutMs escalates 10s, 20s, 30s and clamps to remaining budget" {
+    try testing.expectEqual(@as(u32, 10_000), attemptTimeoutMs(0, null, 30_000));
+    try testing.expectEqual(@as(u32, 20_000), attemptTimeoutMs(1, null, 30_000));
+    try testing.expectEqual(@as(u32, 30_000), attemptTimeoutMs(2, null, 30_000));
+    try testing.expectEqual(@as(u32, 30_000), attemptTimeoutMs(5, null, 30_000));
+    try testing.expectEqual(@as(u32, 12_000), attemptTimeoutMs(2, 12_000, 30_000));
+    try testing.expectEqual(@as(u32, 1_000), attemptTimeoutMs(2, 400, 30_000));
+    try testing.expectEqual(@as(u32, 50), attemptTimeoutMs(0, 0, 50));
+    try testing.expectEqual(@as(u32, 0), attemptTimeoutMs(0, null, 0));
+
+    var retry: Retry = .{ .budget_ms = 120_000 };
+    try testing.expectEqual(@as(?u64, null), retry.remainingBudgetMs(5_000));
+    try testing.expectEqual(Retry.Next.wait, retry.failed(Failure.ofHttpStatus(503, null), 10_000));
+    try testing.expectEqual(@as(?u64, 120_000), retry.remainingBudgetMs(10_000));
+    try testing.expectEqual(@as(?u64, 15_000), retry.remainingBudgetMs(115_000));
+    try testing.expectEqual(@as(?u64, 0), retry.remainingBudgetMs(200_000));
 }

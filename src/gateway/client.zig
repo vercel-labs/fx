@@ -668,7 +668,10 @@ const gateway_retry_base_delay_ns: u64 = 150 * std.time.ns_per_ms;
 /// Max time the post-stream body drain may take before the pooled connection
 /// is abandoned instead of reused. The response is already complete at this
 /// point; only connection reuse is at stake.
-const pool_drain_budget_ms: i64 = 2_000;
+pub const default_pool_drain_budget_ms: i64 = 2_000;
+/// Shorter post-stream drain budget for side calls (safety reviews, session
+/// titles) so a slow-closing response does not stall them.
+pub const side_call_pool_drain_budget_ms: i64 = 200;
 const gateway_connection_setup_timeout_ms: i64 = 30_000;
 const gateway_retry_after_max_ns: u64 = 5 * std.time.ns_per_s;
 const gateway_transfer_buffer_bytes: usize = 256 * 1024;
@@ -1124,7 +1127,11 @@ fn fetchGatewayJsonAtUrlCore(
         null;
     defer {
         cancel_watch_done.set(io_mod.getIo());
-        if (cancel_watcher) |*watcher| watcher.await(io_mod.getIo());
+        if (cancel_watcher) |*watcher| {
+            if (watcher.await(io_mod.getIo())) {
+                if (req.connection) |conn| conn.closing = true;
+            }
+        }
     }
     if (cancel_flag.load(.seq_cst)) return error.Cancelled;
 
@@ -1507,17 +1514,15 @@ pub fn sendRequestBody(req: *std.http.Client.Request, payload: []const u8, send_
     if (req.connection) |conn| try conn.flush();
 }
 
-/// Closes the origin's other idle connections, which the server may have
-/// closed the same way, so the next attempt dials a fresh one.
+/// Traces a stale-connection retry. Only the failed socket is marked closing
+/// (`markPooledConnectionClosing`); healthy sibling idle sockets remain pooled,
+/// and the retry opens fresh (`force_fresh`).
 fn prepareFreshConnectionRetry(
-    request: StreamRequest,
-    request_url: []const u8,
     trace_ctx: debug_trace.TraceContext,
     attempt: usize,
     evidence: StaleConnectionEvidence,
 ) void {
-    const closed = if (request.shared_pool) |pool| pool.closeIdleConnections(request_url) else 0;
-    traceReusedConnectionFailure("stale_connection_retry", trace_ctx, attempt, evidence, closed);
+    traceReusedConnectionFailure("stale_connection_retry", trace_ctx, attempt, evidence, 0);
 }
 
 fn errorNameOrNone(err: ?anyerror) []const u8 {
@@ -1927,6 +1932,7 @@ const RequestOpenOperation = struct {
     uri: std.Uri,
     options: std.http.Client.RequestOptions,
     request_open_override: ?RequestOpenOverride,
+    force_fresh: bool = false,
     /// Set by `run` when the request reuses an idle pooled connection.
     reused: bool = false,
     /// Static `EAI_*` name captured on the lookup thread when `open` fails with DNS error.
@@ -1962,7 +1968,10 @@ const RequestOpenOperation = struct {
             );
         }
         if (self.pool) |pool| {
-            const opened = try pool.openRequest(self.method, self.uri, self.options);
+            const opened = if (self.force_fresh)
+                try pool.openRequestFresh(self.method, self.uri, self.options)
+            else
+                try pool.openRequest(self.method, self.uri, self.options);
             self.reused = opened.reused;
             return opened.request;
         }
@@ -2002,6 +2011,7 @@ const OpenJob = struct {
         uri: std.Uri,
         options: std.http.Client.RequestOptions,
         request_open_override: ?RequestOpenOverride,
+        force_fresh: bool,
     ) !*OpenJob {
         // OpenJob clears headers before net_proxy.open and reattaches them on take,
         // so validate here before allocating or spawning the connect thread.
@@ -2033,6 +2043,7 @@ const OpenJob = struct {
             .uri = try dupeUri(job.arena.allocator(), uri),
             .options = job_options,
             .request_open_override = request_open_override,
+            .force_fresh = force_fresh,
         };
         beginOpenJob(effective_pool);
         errdefer endOpenJob(effective_pool);
@@ -2057,11 +2068,10 @@ const OpenJob = struct {
             .hand_over => {},
             .close_late => {
                 if (self.result) |request| {
-                    // Nothing was sent on it, so std returns it to the pool
-                    // it came from; an own client closes it below.
+                    // Nothing was sent on it; stamp idle time when returning to
+                    // the pool, or wipe and close on an own client below.
                     var late = request;
-                    late.deinit();
-                    if (pool) |shared| shared.stampIdleNow();
+                    http_pool.endPooledRequest(pool, &late);
                     debug_trace.logf("gateway", "open_job late connection {s}", .{if (pool == null) "closed" else "released"});
                 } else |err| {
                     debug_trace.logf("gateway", "open_job late open failed err={s}", .{@errorName(err)});
@@ -2181,8 +2191,8 @@ const OpenJob = struct {
         options: std.http.Client.RequestOptions,
         reused: *bool,
     ) anyerror!OpenedRequest {
-        const pool = self.pool;
-        const own_client: ?*std.http.Client = if (pool == null) self.operation.client else null;
+        const own_client: ?*std.http.Client = if (self.pool == null) self.operation.client else null;
+        const shared_pool = self.pool;
         defer self.destroy();
         var request = self.result catch |err| {
             if (own_client) |client| destroyOwnClient(client);
@@ -2193,7 +2203,7 @@ const OpenJob = struct {
         request.extra_headers = options.extra_headers;
         request.privileged_headers = options.privileged_headers;
         reused.* = self.operation.reused;
-        return .{ .request = request, .own_client = own_client, .pool = pool };
+        return .{ .request = request, .own_client = own_client, .shared_pool = shared_pool };
     }
 
     fn destroy(self: *OpenJob) void {
@@ -2309,20 +2319,16 @@ fn destroyOwnClient(client: *std.http.Client) void {
 }
 
 /// A request an open job handed over, with the client it runs on when that
-/// client is the job's own. `deinit` ends the request, and wipes what its
-/// connection holds of it when the pool keeps that connection
-/// (`http_pool.endRequest`), then frees the client.
+/// client is the job's own. `deinit` ends the request, wiping spent buffers and
+/// stamping monotonic idle time before release (`http_pool.endPooledRequest`),
+/// then frees the client.
 pub const OpenedRequest = struct {
     request: std.http.Client.Request,
     own_client: ?*std.http.Client = null,
-    pool: ?*http_pool.HttpPool = null,
+    shared_pool: ?*http_pool.HttpPool = null,
 
     pub fn deinit(self: *OpenedRequest) void {
-        if (self.pool) |pool| {
-            pool.finishRequest(&self.request);
-        } else {
-            http_pool.endRequest(&self.request);
-        }
+        http_pool.endPooledRequest(self.shared_pool, &self.request);
         if (self.own_client) |client| destroyOwnClient(client);
         self.* = undefined;
     }
@@ -2393,12 +2399,13 @@ const OpenRace = struct {
         uri: std.Uri,
         options: std.http.Client.RequestOptions,
         request_open_override: ?RequestOpenOverride,
+        force_fresh: bool,
     ) !void {
         const attempt = self.launched;
         // Counted before the start, so a start that fails is not tried again
         // in every poll.
         self.launched += 1;
-        self.jobs[attempt] = try OpenJob.start(pool, .POST, uri, options, request_open_override);
+        self.jobs[attempt] = try OpenJob.start(pool, .POST, uri, options, request_open_override, force_fresh);
         if (attempt > 0) debug_trace.logf("gateway", "open_race attempt={d} started", .{attempt + 1});
     }
 
@@ -2486,6 +2493,7 @@ fn raceOpens(
     uri: std.Uri,
     options: std.http.Client.RequestOptions,
     request_open_override: ?RequestOpenOverride,
+    force_fresh: bool,
     started: std.Io.Clock.Timestamp,
     deadline: std.Io.Clock.Timestamp,
     cancel_flag: *std.atomic.Value(bool),
@@ -2494,7 +2502,7 @@ fn raceOpens(
 ) anyerror!OpenedRequest {
     const zio = io_mod.getIo();
     var race: OpenRace = .{};
-    try race.launch(pool, uri, options, request_open_override);
+    try race.launch(pool, uri, options, request_open_override, force_fresh);
     var task_cancelled = false;
     while (true) {
         const now = std.Io.Clock.Timestamp.now(zio, deadline.clock);
@@ -2530,7 +2538,7 @@ fn raceOpens(
             else
                 std.Io.Clock.Timestamp.now(zio, started.clock);
             if (started.raw.durationTo(elapsed_now.raw).toMilliseconds() >= start_ms) {
-                race.launch(pool, uri, options, request_open_override) catch |err| {
+                race.launch(pool, uri, options, request_open_override, force_fresh) catch |err| {
                     debug_trace.logf("gateway", "open_race attempt={d} not started err={s}", .{ race.launched, @errorName(err) });
                 };
                 continue;
@@ -2553,6 +2561,20 @@ fn openGatewayRequestBounded(
     /// Set when the returned request reuses an idle pooled connection.
     reused: *bool,
 ) anyerror!OpenedRequest {
+    return openGatewayRequestBoundedWithFresh(pool, uri, options, request_open_override, epoch, cancel_flag, reused, false);
+}
+
+fn openGatewayRequestBoundedWithFresh(
+    pool: ?*http_pool.HttpPool,
+    uri: std.Uri,
+    options: std.http.Client.RequestOptions,
+    request_open_override: ?RequestOpenOverride,
+    epoch: *ConnectionSetupEpoch,
+    cancel_flag: *std.atomic.Value(bool),
+    /// Set when the returned request reuses an idle pooled connection.
+    reused: *bool,
+    force_fresh: bool,
+) anyerror!OpenedRequest {
     reused.* = false;
     epoch.last_dns_error = null;
     if (cancel_flag.load(.seq_cst)) return error.Cancelled;
@@ -2563,7 +2585,7 @@ fn openGatewayRequestBounded(
     }
 
     if (comptime !builtin.single_threaded) {
-        var opened = try raceOpens(pool, uri, options, request_open_override, now, epoch.deadline, cancel_flag, reused, &epoch.last_dns_error);
+        var opened = try raceOpens(pool, uri, options, request_open_override, force_fresh, now, epoch.deadline, cancel_flag, reused, &epoch.last_dns_error);
         if (cancel_flag.load(.seq_cst)) {
             opened.deinit();
             return error.Cancelled;
@@ -2721,6 +2743,9 @@ pub const StreamRequest = struct {
     /// requests reuse pooled keep-alive connections instead of dialing per
     /// attempt. Borrowed; must outlive every in-flight stream.
     shared_pool: ?*http_pool.HttpPool = null,
+    /// Max time to drain an already-finished pooled SSE body before closing the
+    /// socket instead of returning it to the pool.
+    pool_drain_budget_ms: i64 = default_pool_drain_budget_ms,
     /// Where a stop that comes after the reply's finish leaves the request's
     /// confirmed price, which the stop's `error.Cancelled` would otherwise
     /// drop with the reply (`tests/tla/gateway_charge/GatewayCharge.tla`
@@ -3157,12 +3182,12 @@ fn streamGatewayCompletionCoreWithOptions(
         }
         if (request.stage) |sink| sink.emit(.connecting);
         var reused_connection = false;
-        var opened = openGatewayRequestBounded(request.shared_pool, uri, .{
+        var opened = openGatewayRequestBoundedWithFresh(request.shared_pool, uri, .{
             .headers = request_headers,
             .extra_headers = extra_headers,
             .keep_alive = request.shared_pool != null,
             .redirect_behavior = .unhandled,
-        }, core_options.request_open_override, epoch, cancel_flag, &reused_connection) catch |err| {
+        }, core_options.request_open_override, epoch, cancel_flag, &reused_connection, stale_retry_used) catch |err| {
             debug_trace.eventf("gateway", "http_open_connect_error", trace_ctx, "attempt={d} err={s}", .{ attempt + 1, @errorName(err) });
             if (request.attempt_evidence) |ev| {
                 if (epoch.last_dns_error) |dns_name| ev.setDnsError(dns_name);
@@ -3239,7 +3264,11 @@ fn streamGatewayCompletionCoreWithOptions(
             null;
         defer {
             cancel_watch_done.set(io_mod.getIo());
-            if (cancel_watcher) |*watcher| watcher.await(io_mod.getIo());
+            if (cancel_watcher) |*watcher| {
+                if (watcher.await(io_mod.getIo())) {
+                    if (req.connection) |conn| conn.closing = true;
+                }
+            }
         }
         if (cancel_flag.load(.seq_cst)) return error.Cancelled;
 
@@ -3282,7 +3311,7 @@ fn streamGatewayCompletionCoreWithOptions(
                 attempt_limit += 1;
                 delivery_ambiguous = true;
                 if (request.delivery) |delivery| delivery.withdrawDelivery();
-                prepareFreshConnectionRetry(request, request_url, trace_ctx, attempt, evidence);
+                prepareFreshConnectionRetry(trace_ctx, attempt, evidence);
                 continue;
             }
             if (isConnectivityFailure(unwrapped) or unwrapped == error.LocalAddressGone) {
@@ -3311,6 +3340,11 @@ fn streamGatewayCompletionCoreWithOptions(
         }
         debug_trace.eventf("gateway", "before_receive_head", trace_ctx, "attempt={d}", .{attempt + 1});
         var response = req.receiveHead(&.{}) catch |err| {
+            // Zig's `receiveHead` leaves `reader.state == .received_head` with
+            // `closing == false` and unset framing on post-head errors (such as
+            // `HttpHeadersInvalid` or `HttpContentEncodingUnsupported`), which
+            // would otherwise make `endPooledRequest` discard an unbounded stream.
+            if (req.connection) |conn| conn.closing = true;
             const socket_error = transportErrorDetail(req, null, err);
             debug_trace.eventf("gateway", "receive_head_error", trace_ctx, "attempt={d} err={s} socket_err={s}", .{
                 attempt + 1,
@@ -3349,7 +3383,7 @@ fn streamGatewayCompletionCoreWithOptions(
                 attempt_limit += 1;
                 delivery_ambiguous = true;
                 if (request.delivery) |delivery| delivery.withdrawDelivery();
-                prepareFreshConnectionRetry(request, request_url, trace_ctx, attempt, evidence);
+                prepareFreshConnectionRetry(trace_ctx, attempt, evidence);
                 continue;
             }
             if (isConnectivityFailure(unwrapped) or unwrapped == error.LocalAddressGone) {
@@ -3402,12 +3436,15 @@ fn streamGatewayCompletionCoreWithOptions(
             const err_reader = response.reader(&err_buf);
             // The status alone reports the failure, so a read that fails keeps
             // what came before it, and a notice out of memory leaves no body.
-            err_reader.appendRemaining(err_alloc, &err_body, .limited(max_gateway_error_body_bytes + 1)) catch |err| switch (err) {
-                error.StreamTooLong => {
-                    err_body.clearAndFree(err_alloc);
-                    err_body.appendSlice(err_alloc, oversized_gateway_error_body) catch {};
-                },
-                error.ReadFailed, error.OutOfMemory => {},
+            err_reader.appendRemaining(err_alloc, &err_body, .limited(max_gateway_error_body_bytes + 1)) catch |err| {
+                if (req.reader.state == .received_head) markPooledConnectionClosing(req, request);
+                switch (err) {
+                    error.StreamTooLong => {
+                        err_body.clearAndFree(err_alloc);
+                        err_body.appendSlice(err_alloc, oversized_gateway_error_body) catch {};
+                    },
+                    error.ReadFailed, error.OutOfMemory => {},
+                }
             };
             if (cancel_flag.load(.seq_cst)) return error.Cancelled;
             if (retry_delay_ns) |delay_ns| {
@@ -3456,6 +3493,7 @@ fn streamGatewayCompletionCoreWithOptions(
             model,
         ) catch |err| {
             const body_error = transportErrorDetail(req, &response, err);
+            if (req.reader.state == .received_head) markPooledConnectionClosing(req, request);
             debug_trace.eventf("gateway", "sse_consume_error", trace_ctx, "attempt={d} err={s} socket_err={s}", .{
                 attempt + 1,
                 @errorName(err),
@@ -3473,6 +3511,9 @@ fn streamGatewayCompletionCoreWithOptions(
             }
             return @as(anyerror!StreamResult, unwrapped);
         };
+        if (builtin.is_test and opened.shared_pool != null) {
+            if (test_before_pool_drain) |hook| hook();
+        }
         if (active_connected_watch) |watch| {
             if (watch.finish()) |err| {
                 // The watch saw the stop first, yet the stop still came after the finish.
@@ -3483,10 +3524,12 @@ fn streamGatewayCompletionCoreWithOptions(
         }
         cancel_watch_done.set(io_mod.getIo());
         if (cancel_watcher) |*watcher| {
-            watcher.await(io_mod.getIo());
+            if (watcher.await(io_mod.getIo())) {
+                if (req.connection) |conn| conn.closing = true;
+            }
             cancel_watcher = null;
         }
-        if (opened.pool) |shared_pool| {
+        if (opened.shared_pool != null) {
             // SSE consumption stops at the terminal event, which can leave
             // the HTTP body unread; std's Request.deinit marks body-ful
             // requests closing unless the body drains to the end. Drain so a
@@ -3494,17 +3537,15 @@ fn streamGatewayCompletionCoreWithOptions(
             // A network error or timeout during the bounded drain forfeits only
             // reuse and still returns `completion`; an explicit cancel returns
             // `error.Cancelled` while keeping the confirmed receipt below.
-            if (builtin.is_test) {
-                if (test_before_pool_drain) |hook| hook();
-            }
             var drain_ok = false;
+            var drain_shut_down = false;
             if (!cancel_flag.load(.seq_cst)) {
                 const drain_started = io_mod.milliTimestamp();
                 var drain_watch_done: std.Io.Event = .unset;
                 var drain_watch = ConnectedRequestWatch.init(.{});
                 const drain_deadline = std.Io.Clock.Timestamp{
                     .clock = .awake,
-                    .raw = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake).raw.addDuration(.fromMilliseconds(pool_drain_budget_ms)),
+                    .raw = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake).raw.addDuration(.fromMilliseconds(request.pool_drain_budget_ms)),
                 };
                 var drain_watcher = if (req.connection) |conn|
                     spawn_gateway_cancel_watcher(&drain_watch_done, cancel_flag, drain_deadline, &drain_watch, conn.stream_writer.stream) catch null
@@ -3519,16 +3560,16 @@ fn streamGatewayCompletionCoreWithOptions(
                         break :blk false;
                     };
                     drain_watch_done.set(io_mod.getIo());
-                    drain_watcher.?.await(io_mod.getIo());
+                    drain_shut_down = drain_watcher.?.await(io_mod.getIo());
                     if (drain_watch.finish() != null or cancel_flag.load(.seq_cst)) drain_ok = false;
                 }
             }
-            if (drain_ok) {
-                // The connection returns to the pool when `opened.deinit()` runs;
-                // stamp only on a clean return.
-                shared_pool.noteActivity();
-            } else {
-                markPooledConnectionClosing(req, request);
+            // `endPooledRequest` stamps the monotonic idle time right before
+            // releasing a clean connection. Mark an incomplete drain or any
+            // socket the watcher shut down closing so `endPooledRequest`
+            // destroys the socket instead of reusing a `SHUT_RDWR` one.
+            if (!drain_ok or drain_shut_down) {
+                if (req.connection) |conn| conn.closing = true;
             }
         }
         if (cancel_flag.load(.seq_cst)) {
@@ -4081,13 +4122,15 @@ const LocalAddressWatch = struct {
 const cancel_watcher_poll_ms: i64 = 10;
 
 const GatewayCancelWatcher = struct {
+    /// Returns true when the watcher shut down `stream` so its owner can mark
+    /// `conn.closing = true` after `await` without racing on the non-atomic bool.
     fn run(
         done: *std.Io.Event,
         cancel_flag: *std.atomic.Value(bool),
         deadline: ?std.Io.Clock.Timestamp,
         connected_watch: ?*ConnectedRequestWatch,
         stream: std.Io.net.Stream,
-    ) void {
+    ) bool {
         var poll_ms: i64 = cancel_watcher_poll_ms;
         if (builtin.is_test) {
             if (test_cancel_watcher_poll_ms) |ms| poll_ms = ms;
@@ -4103,8 +4146,9 @@ const GatewayCancelWatcher = struct {
             if (cancel_flag.load(.seq_cst)) {
                 if (connected_watch == null or connected_watch.?.win(.cancelled)) {
                     stream.shutdown(zio, .both) catch {};
+                    return true;
                 }
-                return;
+                return false;
             }
             const now_awake = std.Io.Clock.Timestamp.now(zio, .awake);
             if (network_watch.changed(seen_net)) |next_net| {
@@ -4113,8 +4157,9 @@ const GatewayCancelWatcher = struct {
                     if (connected_watch == null or connected_watch.?.win(.address_gone)) {
                         debug_trace.logf("gateway", "event=local_address_gone reason=route_or_wake_change", .{});
                         stream.shutdown(zio, .both) catch {};
+                        return true;
                     }
-                    return;
+                    return false;
                 }
                 if (!probes_tightened) {
                     const now_boot_ms = bootMilliTimestamp(zio);
@@ -4133,29 +4178,31 @@ const GatewayCancelWatcher = struct {
                 if (connected_watch == null or connected_watch.?.win(.address_gone)) {
                     debug_trace.logf("gateway", "event=local_address_gone dropped=connection reason=the network changed under it", .{});
                     stream.shutdown(zio, .both) catch {};
+                    return true;
                 }
-                return;
+                return false;
             }
             if (deadline) |limit| {
                 const now = if (limit.clock == .awake) now_awake else std.Io.Clock.Timestamp.now(zio, limit.clock);
                 if (!std.Io.Clock.Timestamp.compare(now, .lt, limit)) {
                     if (connected_watch == null or connected_watch.?.win(.timed_out)) {
                         stream.shutdown(zio, .both) catch {};
+                        return true;
                     }
-                    return;
+                    return false;
                 }
             }
             if (connected_watch) |watch| {
                 if (watch.response_head_expired(now_awake) and watch.win_response_head_timeout()) {
                     stream.shutdown(zio, .both) catch {};
-                    return;
+                    return true;
                 }
                 if (watch.stream_stall_expired(now_awake) and watch.win_stall_timeout()) {
                     stream.shutdown(zio, .both) catch {};
-                    return;
+                    return true;
                 }
                 const phase = watch.phase.load(.seq_cst);
-                if (phase == .completed) return;
+                if (phase == .completed) return false;
                 if (probes_tightened and watch.activityBootMs() != tightened_at_activity_ms) {
                     _ = enableDeadPeerProbes(stream.socket.handle);
                     probes_tightened = false;
@@ -4177,6 +4224,7 @@ const GatewayCancelWatcher = struct {
                 error.Canceled => {},
             };
         }
+        return false;
     }
 };
 
@@ -4224,7 +4272,7 @@ fn openBoundedPostWith(
         .redirect_behavior = .unhandled,
     };
     if (comptime builtin.single_threaded) return error.ConcurrencyUnavailable;
-    const job = try OpenJob.start(null, .POST, target.uri, options, request_open_override);
+    const job = try OpenJob.start(null, .POST, target.uri, options, request_open_override, false);
     var reused = false;
     var opened = job.waitForOpen(target.uri, options, deadline, cancel_flag, &reused) catch |err| return switch (err) {
         // The bound error callers of a bounded operation already handle.
@@ -4251,7 +4299,7 @@ pub fn openRequestOnJob(
     options: std.http.Client.RequestOptions,
 ) !OpenedRequest {
     if (comptime builtin.single_threaded) return error.ConcurrencyUnavailable;
-    const job = try OpenJob.start(null, method, uri, options, null);
+    const job = try OpenJob.start(null, method, uri, options, null, false);
     // The bounded operation's watch owns the cancel flag and deadline; it
     // ends this wait by cancelling the task.
     var never_cancelled = std.atomic.Value(bool).init(false);
@@ -4487,7 +4535,10 @@ fn decompressError(content_encoding: std.http.ContentEncoding, decompress: *cons
 /// to `failure`, and call `finish` after a complete response.
 pub const ConnectionWatch = struct {
     done: std.Io.Event = .unset,
-    watcher: ?std.Io.Future(void) = null,
+    watcher: ?std.Io.Future(bool) = null,
+    /// Borrowed on the owning thread only (never touched by the watcher task);
+    /// marked closing in `stop()` when the watcher shut down its socket.
+    http_connection: ?*std.http.Client.Connection = null,
     state: ConnectedRequestWatch,
 
     pub fn init(timing: ResponseHeadTiming) ConnectionWatch {
@@ -4508,6 +4559,14 @@ pub const ConnectionWatch = struct {
     pub fn start(self: *ConnectionWatch, cancel: *std.atomic.Value(bool), deadline: ?std.Io.Clock.Timestamp, connection: std.Io.net.Stream) !void {
         self.done.reset();
         self.watcher = try spawn_gateway_cancel_watcher(&self.done, cancel, deadline, &self.state, connection);
+    }
+
+    /// Watches `connection`'s socket and marks `connection.closing = true` in
+    /// `stop()` if the watcher shut it down.
+    pub fn startConnection(self: *ConnectionWatch, cancel: *std.atomic.Value(bool), deadline: ?std.Io.Clock.Timestamp, connection: *std.http.Client.Connection) !void {
+        self.http_connection = connection;
+        errdefer self.http_connection = null;
+        try self.start(cancel, deadline, connection.stream_writer.stream);
     }
 
     /// Starts the response-head wait. An error names the cause that already
@@ -4546,8 +4605,12 @@ pub const ConnectionWatch = struct {
 
     pub fn stop(self: *ConnectionWatch) void {
         self.done.set(io_mod.getIo());
-        if (self.watcher) |*watcher| watcher.await(io_mod.getIo());
+        const shut_down = if (self.watcher) |*watcher| watcher.await(io_mod.getIo()) else false;
         self.watcher = null;
+        if (shut_down) {
+            if (self.http_connection) |conn| conn.closing = true;
+        }
+        self.http_connection = null;
     }
 };
 
@@ -4685,7 +4748,7 @@ test "gateway cancel watcher wakes when done is set without finishing its poll" 
     watcher_waiting.waitTimeout(zio, test_open_wait_limit) catch {};
     const started_ms = io_mod.milliTimestamp();
     done.set(zio);
-    watcher.await(zio);
+    try std.testing.expect(!watcher.await(zio));
     try std.testing.expect(watcher_waiting.isSet());
     try std.testing.expect(io_mod.milliTimestamp() - started_ms < 1000);
 }
@@ -4970,7 +5033,7 @@ fn spawn_gateway_cancel_watcher(
     deadline: ?std.Io.Clock.Timestamp,
     connected_watch: ?*ConnectedRequestWatch,
     stream: std.Io.net.Stream,
-) !std.Io.Future(void) {
+) !std.Io.Future(bool) {
     // `zig build check-single-threaded-watcher` checks this refusal.
     if (comptime builtin.single_threaded) {
         @compileError("a gateway request's watcher runs beside the request, so a single-threaded build cannot send one");
@@ -6013,6 +6076,25 @@ fn replaceProviderFailureMessage(
     try replaceProviderFailureDetail(alloc, current, combined);
 }
 
+/// The words of a `stream-start` warning that the provider removed a
+/// compaction part of the request, or null. The AI SDK names the part's kind,
+/// such as `openai.compaction` (vercel/ai#26605):
+/// `{"type":"unsupported","feature":"custom content part 'openai.compaction'","details":"..."}`.
+fn removedCompactionWarning(root: std.json.Value) ?[]const u8 {
+    const warnings = root.object.get("warnings") orelse return null;
+    if (warnings != .array) return null;
+    for (warnings.array.items) |warning| {
+        if (warning != .object) continue;
+        const kind = jsonValueString(warning.object.get("type") orelse continue) orelse continue;
+        const feature = jsonValueString(warning.object.get("feature") orelse continue) orelse continue;
+        if (!std.mem.eql(u8, kind, "unsupported")) continue;
+        if (!std.mem.startsWith(u8, feature, "custom content part '") or !std.mem.endsWith(u8, feature, ".compaction'")) continue;
+        if (warning.object.get("details")) |details| if (jsonValueString(details)) |text| return text;
+        return feature;
+    }
+    return null;
+}
+
 fn jsonValueString(value: std.json.Value) ?[]const u8 {
     return if (value == .string and value.string.len > 0) value.string else null;
 }
@@ -7044,6 +7126,8 @@ fn consumeSseStreamTracedWithEarly(
     // The finish named a gateway stream timeout.
     var finish_timeout = false;
     var error_event_class: ?ErrorEventClass = null;
+    // The provider removed the request's compaction block (`removedCompactionWarning`).
+    var removed_compaction_block = false;
     var data_event_count: usize = 0;
 
     scope.event_reader = .{ .max_event_bytes = max_sse_event_line_bytes };
@@ -7121,6 +7205,20 @@ fn consumeSseStreamTracedWithEarly(
             on_content_chunk(callback_ctx, separator);
         }
         if (content_capture_limit == null) try scope.replay.observe(root, scope.content_buf.items.len, separated);
+
+        // A provider that cannot send the request's compaction block, such as
+        // AI Gateway's Bedrock fallback with an `openai.compaction` part,
+        // removes it and answers anyway, saying so only in this warning. That
+        // reply was written without what the block stood for, so fx stops
+        // before any of it and the turn drops the block as for a refusal
+        // (`compactor.Request.drop_block`).
+        if (std.mem.eql(u8, event_type, "stream-start")) if (removedCompactionWarning(root)) |warning| {
+            try replaceProviderFailureMessage(wiping_alloc, &scope.provider_failure_detail, warning);
+            removed_compaction_block = true;
+            finish_reason_holder = .provider_error;
+            traceSseTermination(resolved_model_trace, "removed_compaction_block", finish_reason_holder);
+            break;
+        };
 
         if (std.mem.eql(u8, event_type, "response-metadata")) {
             if (root.object.get("modelId")) |model_val| {
@@ -7562,7 +7660,10 @@ fn consumeSseStreamTracedWithEarly(
         finish_reason_holder = finish;
     }
     completion.provider_result_identity_failure = provider_result_identity_failure;
-    completion.provider_failure_cause = streamFailureCause(error_event_class, finish_reason_holder, finish_timeout);
+    completion.provider_failure_cause = if (removed_compaction_block)
+        .removed_compaction_block
+    else
+        streamFailureCause(error_event_class, finish_reason_holder, finish_timeout);
     completion.provider_failure_detail = scope.provider_failure_detail.text;
     scope.provider_failure_detail.text = null;
     completion.generation_id = scope.generation_id;
@@ -9097,6 +9198,34 @@ fn testStreamOutcome(payload: []const u8) !types.ModelCompletion {
         fn chunk(_: *anyopaque, _: []const u8) void {}
     };
     return consumeSseStream(std.testing.allocator, &reader, undefined, Noop.chunk, null, &cancel_flag);
+}
+
+test "a stream that starts by saying the provider removed the compaction block stops before any of its reply" {
+    const reply = "data: {\"type\":\"text-delta\",\"id\":\"t\",\"delta\":\"REPLY WITHOUT ITS BLOCK\"}\n\n" ++
+        "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"stop\",\"raw\":\"end_turn\"}}\n\n";
+    // The warning the AI SDK's Bedrock provider gives (vercel/ai#26605).
+    const removed = "data: {\"type\":\"stream-start\",\"warnings\":[{\"type\":\"unsupported\",\"feature\":\"custom content part 'openai.compaction'\",\"details\":\"Amazon Bedrock cannot replay custom content of kind 'openai.compaction'. It was removed from the assistant message.\"}]}\n\n";
+    var stopped = try testStreamOutcome(removed ++ reply);
+    defer deinitGatewayCompletion(std.testing.allocator, &stopped);
+    try std.testing.expectEqual(types.ProviderFailureCause.removed_compaction_block, stopped.provider_failure_cause.?);
+    try std.testing.expectEqual(types.ProviderFinishReason.provider_error, stopped.finish_reason.?);
+    try std.testing.expect(stopped.content == null);
+    try std.testing.expect(std.mem.find(u8, stopped.provider_failure_detail.?, "cannot replay custom content of kind 'openai.compaction'") != null);
+
+    // Other warnings, and a custom part that is no compaction block, leave
+    // the reply as it was.
+    inline for ([_][]const u8{
+        "data: {\"type\":\"stream-start\",\"warnings\":[]}\n\n",
+        "data: {\"type\":\"stream-start\",\"warnings\":[{\"type\":\"unsupported\",\"feature\":\"temperature\"}]}\n\n",
+        "data: {\"type\":\"stream-start\",\"warnings\":[{\"type\":\"unsupported\",\"feature\":\"custom content part 'openai.reasoning'\"}]}\n\n",
+        "data: {\"type\":\"stream-start\",\"warnings\":[{\"type\":\"other\",\"message\":\"custom content part 'openai.compaction'\"}]}\n\n",
+    }) |start| {
+        errdefer std.debug.print("failed case: {s}\n", .{start});
+        var served = try testStreamOutcome(start ++ reply);
+        defer deinitGatewayCompletion(std.testing.allocator, &served);
+        try std.testing.expectEqualStrings("REPLY WITHOUT ITS BLOCK", served.content.?);
+        try std.testing.expect(served.provider_failure_cause == null);
+    }
 }
 
 test "consumeSseStream names the error a provider's wrapper nests in the notice detail" {
@@ -13942,10 +14071,154 @@ test "never-terminating body completes within the drain budget instead of hangin
     const elapsed = io_mod.milliTimestamp() - started;
     try std.testing.expectEqualStrings("ok", result.completion.content.?);
     // The drain budget rescues the completed request; it must not hang.
-    try std.testing.expect(elapsed >= pool_drain_budget_ms - 500);
+    try std.testing.expect(elapsed >= default_pool_drain_budget_ms - 500);
     try std.testing.expect(elapsed < 15_000);
     // The connection that never finished its body is destroyed, not pooled.
     try std.testing.expectEqual(@as(usize, 0), pool.freeConnectionCount());
+}
+
+test "side-call drain budget completes a never-terminating body and destroys the socket" {
+    try std.testing.expectEqual(@as(i64, 200), side_call_pool_drain_budget_ms);
+    try std.testing.expectEqual(@as(i64, 2_000), default_pool_drain_budget_ms);
+
+    var harness = try ConnectionSetupHarness.init(.never_terminating_body, false);
+    defer harness.deinit();
+    try harness.start();
+
+    var pool: http_pool.HttpPool = undefined;
+    pool.init(std.testing.allocator);
+    defer _ = pool.deinit();
+
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var callback_ctx: u8 = 0;
+    const started = io_mod.awakeMilliTimestamp();
+    var result = try streamGatewayCompletionCoreWithOptions(
+        std.testing.allocator,
+        .{
+            .api_key = "test-key",
+            .model = "test/model",
+            .retry_count = 1,
+            .chat_url = harness.url,
+            .payload = "{}",
+            .shared_pool = &pool,
+            .pool_drain_budget_ms = side_call_pool_drain_budget_ms,
+        },
+        @ptrCast(&callback_ctx),
+        discardConnectionSetupTestChunk,
+        null,
+        &cancel_flag,
+        null,
+        false,
+        .{},
+    );
+    defer result.deinit(std.testing.allocator);
+    const elapsed = io_mod.awakeMilliTimestamp() - started;
+    try std.testing.expectEqualStrings("ok", result.completion.content.?);
+    try std.testing.expect(elapsed >= side_call_pool_drain_budget_ms - 50);
+    try std.testing.expect(elapsed < 15_000);
+    try std.testing.expectEqual(@as(usize, 0), pool.freeConnectionCount());
+}
+
+test "stale retry dials fresh without closing a healthy sibling idle socket" {
+    const listener_helper = @import("../core/shared/testing_listener.zig");
+    const response_bytes = std.fmt.comptimePrint(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\n\r\n",
+        .{keep_alive_sse_payload.len},
+    ) ++ keep_alive_sse_payload;
+    const Server = struct {
+        io_backend: std.Io.Threaded = .init_single_threaded,
+        server: std.Io.net.Server,
+        stopping: std.atomic.Value(bool) = .init(false),
+        accepted: std.atomic.Value(usize) = .init(0),
+        stale_closed: std.atomic.Value(bool) = .init(false),
+        failure: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            self.serve() catch |err| {
+                self.failure = err;
+            };
+        }
+
+        fn serve(self: *@This()) !void {
+            const zio = self.io_backend.io();
+            // 1. Healthy sibling socket: stays open until the test closes the pool.
+            var sibling = (try listener_helper.acceptUnlessStopping(&self.server, zio, &self.stopping)) orelse return;
+            defer sibling.close(zio);
+            _ = self.accepted.fetchAdd(1, .seq_cst);
+
+            // 2. Socket the server drops while idle so the first attempt fails.
+            var stale = (try listener_helper.acceptUnlessStopping(&self.server, zio, &self.stopping)) orelse return;
+            _ = self.accepted.fetchAdd(1, .seq_cst);
+            stale.shutdown(zio, .both) catch {}; // Peer socket is about to be closed to simulate an idle drop.
+            stale.close(zio);
+            self.stale_closed.store(true, .seq_cst);
+
+            // 3. Fresh socket opened by the stale-connection retry.
+            var fresh = (try listener_helper.acceptUnlessStopping(&self.server, zio, &self.stopping)) orelse return;
+            defer fresh.close(zio);
+            _ = self.accepted.fetchAdd(1, .seq_cst);
+            var read_buf: [4096]u8 = undefined;
+            var reader = fresh.reader(zio, &read_buf);
+            try readKeepAliveRequest(&reader.interface);
+            try writeLoopbackGatewayBytes(zio, fresh, response_bytes);
+            // Hold both `fresh` and `sibling` open until `pool.deinit()` closes them.
+            _ = reader.interface.discardRemaining() catch {}; // Ends when the pool closes `fresh`.
+            var sibling_buf: [64]u8 = undefined;
+            var sibling_reader = sibling.reader(zio, &sibling_buf);
+            _ = sibling_reader.interface.discardRemaining() catch {}; // Ends when the pool closes `sibling`.
+        }
+    };
+
+    var server: Server = .{ .server = undefined };
+    var address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    server.server = try address.listen(server.io_backend.io(), .{ .reuse_address = true });
+    defer server.server.deinit(server.io_backend.io());
+    const thread = try std.Thread.spawn(.{}, Server.run, .{&server});
+    var thread_joined = false;
+    defer if (!thread_joined) {
+        server.stopping.store(true, .seq_cst);
+        thread.join();
+    };
+    const url = try std.testing.allocator.print("http://127.0.0.1:{d}/chat", .{server.server.socket.address.getPort()});
+    defer std.testing.allocator.free(url);
+    const uri = try std.Uri.parse(url);
+
+    var pool: http_pool.HttpPool = undefined;
+    pool.init(std.testing.allocator);
+    defer _ = pool.deinit();
+    // Skip proactive poll eviction so this test deterministically exercises the
+    // in-flight FIN stale-retry path instead of discarding `stale` before take.
+    pool.skip_idle_probe_for_test = true;
+
+    var sibling_req = try pool.openRequest(.POST, uri, .{});
+    const wait_sibling = io_mod.awakeMilliTimestamp() + 3_000;
+    while (server.accepted.load(.seq_cst) < 1 and io_mod.awakeMilliTimestamp() < wait_sibling) {
+        std.Thread.yield() catch {}; // A failed yield only rechecks `accepted`.
+    }
+    var stale_req = try pool.openRequest(.POST, uri, .{});
+    const wait_stale = io_mod.awakeMilliTimestamp() + 3_000;
+    while (!server.stale_closed.load(.seq_cst) and io_mod.awakeMilliTimestamp() < wait_stale) {
+        std.Thread.yield() catch {}; // A failed yield only rechecks `stale_closed`.
+    }
+    try std.testing.expect(server.stale_closed.load(.seq_cst));
+
+    // Release sibling first and stale second so LIFO `findConnection` hands out stale first.
+    http_pool.endPooledRequest(&pool, &sibling_req.request);
+    http_pool.endPooledRequest(&pool, &stale_req.request);
+    try std.testing.expectEqual(@as(usize, 2), pool.freeConnectionCount());
+
+    var result = try pooledLoopbackCall(&pool, url);
+    defer result.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("ok", result.completion.content.?);
+    try std.testing.expect(result.completion.delivery_ambiguous);
+    try std.testing.expectEqual(@as(usize, 3), server.accepted.load(.seq_cst));
+    // Both the untouched healthy sibling and the fresh retry socket stay pooled.
+    try std.testing.expectEqual(@as(usize, 2), pool.freeConnectionCount());
+    _ = pool.deinit();
+    server.stopping.store(true, .seq_cst);
+    thread.join();
+    thread_joined = true;
+    if (server.failure) |err| return err;
 }
 
 test "transport-owned retry does not resend a receiveHead reset unwrapped from ReadFailed" {
@@ -17739,10 +18012,192 @@ test "OpenJob.start rejects CRLF in authorization and extra headers before spawn
     const uri = try std.Uri.parse("http://127.0.0.1:1/");
     try std.testing.expectError(error.InvalidHttpHeader, OpenJob.start(null, .POST, uri, .{
         .headers = .{ .authorization = .{ .override = "Bearer tok\r\nEvil: 1" } },
-    }, null));
+    }, null, false));
     try std.testing.expectError(error.InvalidHttpHeader, OpenJob.start(null, .POST, uri, .{
         .extra_headers = &.{.{ .name = "x-goog-api-key", .value = "k\nEvil: 1" }},
-    }, null));
+    }, null, false));
+}
+
+test "receiveHead error marks pooled connection closing without blocking in endPooledRequest" {
+    const listener_helper = @import("../core/shared/testing_listener.zig");
+    const Server = struct {
+        io_backend: std.Io.Threaded = .init_single_threaded,
+        server: std.Io.net.Server,
+        stopping: std.atomic.Value(bool) = .init(false),
+        failure: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            self.serve() catch |err| {
+                self.failure = err;
+            };
+        }
+
+        fn serve(self: *@This()) !void {
+            const zio = self.io_backend.io();
+            var stream = (try listener_helper.acceptUnlessStopping(&self.server, zio, &self.stopping)) orelse return;
+            defer stream.close(zio);
+            var read_buf: [4096]u8 = undefined;
+            var reader = stream.reader(zio, &read_buf);
+            try readKeepAliveRequest(&reader.interface);
+            try writeLoopbackGatewayBytes(zio, stream, "NOT-HTTP\r\n\r\n");
+            // Keep the socket open until `endPooledRequest` closes it.
+            _ = reader.interface.discardRemaining() catch {};
+        }
+    };
+
+    var server: Server = .{ .server = undefined };
+    var address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    server.server = try address.listen(server.io_backend.io(), .{ .reuse_address = true });
+    defer server.server.deinit(server.io_backend.io());
+    const thread = try std.Thread.spawn(.{}, Server.run, .{&server});
+    var joined = false;
+    defer if (!joined) {
+        server.stopping.store(true, .seq_cst);
+        thread.join();
+    };
+    const url = try std.testing.allocator.print("http://127.0.0.1:{d}/chat", .{server.server.socket.address.getPort()});
+    defer std.testing.allocator.free(url);
+
+    var pool: http_pool.HttpPool = undefined;
+    pool.init(std.testing.allocator);
+    defer _ = pool.deinit();
+
+    try std.testing.expectError(error.HttpHeadersInvalid, pooledLoopbackCall(&pool, url));
+    try std.testing.expectEqual(@as(usize, 0), pool.freeConnectionCount());
+    thread.join();
+    joined = true;
+    if (server.failure) |err| return err;
+}
+
+test "gateway cancel watcher shutdown marks pooled connection closing instead of returning it to pool.free" {
+    const zio = io_mod.getIo();
+    {
+        var listen_address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        var listener = try listen_address.listen(zio, .{ .reuse_address = true });
+        defer listener.deinit(zio);
+        const connect_address = std.Io.net.IpAddress{ .ip4 = .loopback(listener.socket.address.getPort()) };
+        const stream = try connect_address.connect(zio, .{ .mode = .stream });
+        defer stream.close(zio);
+        var done: std.Io.Event = .unset;
+        var cancel = std.atomic.Value(bool).init(true);
+        var watcher = try spawn_gateway_cancel_watcher(&done, &cancel, null, null, stream);
+        try std.testing.expect(watcher.await(zio));
+
+        const stream2 = try connect_address.connect(zio, .{ .mode = .stream });
+        defer stream2.close(zio);
+        var done2: std.Io.Event = .unset;
+        var cancel2 = std.atomic.Value(bool).init(false);
+        const expired = std.Io.Clock.Timestamp.fromNow(zio, .{ .clock = .awake, .raw = .fromMilliseconds(0) });
+        var watcher2 = try spawn_gateway_cancel_watcher(&done2, &cancel2, expired, null, stream2);
+        try std.testing.expect(watcher2.await(zio));
+
+        var listen_address3 = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        var listener3 = try listen_address3.listen(zio, .{ .reuse_address = true });
+        defer listener3.deinit(zio);
+        const connect_address3 = std.Io.net.IpAddress{ .ip4 = .loopback(listener3.socket.address.getPort()) };
+        const stream3 = try connect_address3.connect(zio, .{ .mode = .stream });
+        defer stream3.close(zio);
+        var peer3 = try listener3.accept(zio);
+        defer peer3.close(zio);
+        var conn3: std.http.Client.Connection = undefined;
+        conn3.stream_writer = stream3.writer(zio, &.{});
+        conn3.closing = false;
+        var watch3: ConnectionWatch = .init(.{});
+        try watch3.startConnection(&cancel, null, &conn3);
+        var peer3_buf: [16]u8 = undefined;
+        var peer3_reader = peer3.reader(zio, &peer3_buf);
+        _ = peer3_reader.interface.discardRemaining() catch {};
+        watch3.stop();
+        try std.testing.expect(conn3.closing);
+    }
+
+    const listener_helper = @import("../core/shared/testing_listener.zig");
+    const response_bytes = std.fmt.comptimePrint(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\n\r\n",
+        .{keep_alive_sse_payload.len},
+    ) ++ keep_alive_sse_payload;
+    const ShutdownHook = struct {
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        var server_saw_shutdown: std.Io.Event = .unset;
+
+        fn onBeforeDrain() void {
+            test_cancel_watcher_spawn_error = error.TestDrainWatcherNotStarted;
+            cancel_flag.store(true, .seq_cst);
+            server_saw_shutdown.waitTimeout(io_mod.getIo(), .{ .duration = .{ .raw = .fromMilliseconds(5_000), .clock = .awake } }) catch {};
+        }
+    };
+    const Server = struct {
+        io_backend: std.Io.Threaded = .init_single_threaded,
+        server: std.Io.net.Server,
+        stopping: std.atomic.Value(bool) = .init(false),
+        failure: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            self.serve() catch |err| {
+                self.failure = err;
+            };
+        }
+
+        fn serve(self: *@This()) !void {
+            const server_io = self.io_backend.io();
+            var stream = (try listener_helper.acceptUnlessStopping(&self.server, server_io, &self.stopping)) orelse return;
+            defer stream.close(server_io);
+            var read_buf: [4096]u8 = undefined;
+            var reader = stream.reader(server_io, &read_buf);
+            try readKeepAliveRequest(&reader.interface);
+            try writeLoopbackGatewayBytes(server_io, stream, response_bytes);
+            // `GatewayCancelWatcher` calls `stream.shutdown(.both)` once `cancel_flag` flips.
+            _ = reader.interface.discardRemaining() catch {};
+            ShutdownHook.server_saw_shutdown.set(io_mod.getIo());
+        }
+    };
+
+    var server: Server = .{ .server = undefined };
+    var address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    server.server = try address.listen(server.io_backend.io(), .{ .reuse_address = true });
+    defer server.server.deinit(server.io_backend.io());
+    ShutdownHook.cancel_flag.store(false, .seq_cst);
+    ShutdownHook.server_saw_shutdown = .unset;
+    const thread = try std.Thread.spawn(.{}, Server.run, .{&server});
+    defer {
+        server.stopping.store(true, .seq_cst);
+        thread.join();
+    }
+    const url = try std.testing.allocator.print("http://127.0.0.1:{d}/chat", .{server.server.socket.address.getPort()});
+    defer std.testing.allocator.free(url);
+
+    var pool: http_pool.HttpPool = undefined;
+    pool.init(std.testing.allocator);
+    defer _ = pool.deinit();
+
+    test_cancel_watcher_poll_ms = 5;
+    test_before_pool_drain = ShutdownHook.onBeforeDrain;
+    defer test_cancel_watcher_poll_ms = null;
+    defer test_before_pool_drain = null;
+    defer test_cancel_watcher_spawn_error = null;
+
+    var callback_ctx: u8 = 0;
+    const result = streamGatewayCompletionCore(
+        std.testing.allocator,
+        .{
+            .api_key = "test-key",
+            .model = "test/model",
+            .retry_count = 1,
+            .chat_url = url,
+            .payload = "{}",
+            .shared_pool = &pool,
+        },
+        @ptrCast(&callback_ctx),
+        discardConnectionSetupTestChunk,
+        null,
+        &ShutdownHook.cancel_flag,
+        null,
+        true,
+    );
+    try std.testing.expectError(error.Cancelled, result);
+    try std.testing.expect(ShutdownHook.server_saw_shutdown.isSet());
+    try std.testing.expectEqual(@as(usize, 0), pool.freeConnectionCount());
+    if (server.failure) |err| return err;
 }
 
 test "OpenJob.start enforces the concurrent job cap and releases the slot on completion" {
@@ -17773,7 +18228,7 @@ test "OpenJob.start enforces the concurrent job cap and releases the slot on com
     const uri = try std.Uri.parse("http://127.0.0.1:1/");
     var gate: Gate = .{};
     const override: RequestOpenOverride = .{ .ctx = &gate, .run = Gate.run };
-    const first = try OpenJob.start(null, .POST, uri, .{}, override);
+    const first = try OpenJob.start(null, .POST, uri, .{}, override, false);
     var first_waited = false;
     defer {
         gate.release.set(io_mod.getIo());
@@ -17794,7 +18249,7 @@ test "OpenJob.start enforces the concurrent job cap and releases the slot on com
     }
 
     try gate.entered.waitTimeout(io_mod.getIo(), test_open_wait_limit);
-    try std.testing.expectError(error.OpenJobLimitReached, OpenJob.start(null, .POST, uri, .{}, override));
+    try std.testing.expectError(error.OpenJobLimitReached, OpenJob.start(null, .POST, uri, .{}, override, false));
 
     gate.release.set(io_mod.getIo());
     var cancel_flag = std.atomic.Value(bool).init(false);
@@ -17813,7 +18268,7 @@ test "OpenJob.start enforces the concurrent job cap and releases the slot on com
     }
     try std.testing.expectEqual(@as(u32, 0), active_open_jobs.load(.acquire));
 
-    const second = try OpenJob.start(null, .POST, uri, .{}, override);
+    const second = try OpenJob.start(null, .POST, uri, .{}, override, false);
     try std.testing.expectError(error.ConnectionRefused, second.waitForOpen(uri, .{}, deadline, &cancel_flag, &reused));
     const started_second = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
     while (active_open_jobs.load(.acquire) != 0) {

@@ -67,6 +67,7 @@
         "src/core/mcp_host/mcp_call_client.zig",
         "src/core/mcp_host/owner.zig",
         "src/core/mcp_host/owner_client.zig",
+        "src/core/mcp_host/saved_tool_names.zig",
         "src/core/mcp_host/verbs.zig",
         "src/core/net_steps/net_steps.zig",
         "src/core/network_watch/network_watch.zig",

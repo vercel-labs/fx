@@ -264,7 +264,7 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequ
         return err;
     };
     signalConsumed(transport, opened.handle, request, completed.completed.completion);
-    return completed;
+    return completed.removedBlockAsRefusal(alloc);
 }
 
 pub const OpenedPost = struct {
