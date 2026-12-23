@@ -341,33 +341,123 @@ pub fn fetchUrlHold(name: []const u8, value: ?std.json.Value, too_deep: bool) Fe
 
 const session_message_compiled_in = experiment_build.native and build_options.builtin_tools;
 
+fn skipLineContinuations(input: []const u8, start: usize) usize {
+    var at = start;
+    while (at + 1 < input.len and input[at] == '\\' and input[at + 1] == '\n') at += 2;
+    return at;
+}
+
+fn isShellMeta(byte: u8) bool {
+    return switch (byte) {
+        ' ', '\t', '\r', '\n', ';', '|', '&', '(', ')', '<', '>', '`', '{', '}', '!' => true,
+        else => false,
+    };
+}
+
+fn allAsciiDigits(bytes: []const u8) bool {
+    if (bytes.len == 0) return false;
+    for (bytes) |byte| {
+        if (!std.ascii.isDigit(byte)) return false;
+    }
+    return true;
+}
+
 fn commandRunsSessionSend(command: []const u8) bool {
     var prev_is_session = false;
+    var skip_redir_target = false;
     var i: usize = 0;
     while (i < command.len) {
-        while (i < command.len and (std.ascii.isWhitespace(command[i]) or command[i] == '\'' or command[i] == '"')) : (i += 1) {}
+        i = skipLineContinuations(command, i);
         if (i >= command.len) break;
-        const start = i;
-        while (i < command.len and !std.ascii.isWhitespace(command[i]) and command[i] != '\'' and command[i] != '"' and command[i] != ';' and command[i] != '|' and command[i] != '&') : (i += 1) {}
-        if (i == start) {
-            prev_is_session = false;
+        const c = command[i];
+        if (std.ascii.isWhitespace(c)) {
+            if (c == '\n') skip_redir_target = false;
             i += 1;
             continue;
         }
-        const tok = command[start..i];
+        if (c == '<' or c == '>') {
+            skip_redir_target = true;
+            i += 1;
+            if (i < command.len and (command[i] == c or command[i] == '&' or (c == '<' and command[i] == '>'))) i += 1;
+            continue;
+        }
+        if (isShellMeta(c)) {
+            prev_is_session = false;
+            skip_redir_target = false;
+            i += 1;
+            continue;
+        }
+        // Only "session", "sessions", and "send" (<= 8 bytes) can match.
+        var word: [8]u8 = undefined;
+        var len: usize = 0;
+        var overflow = false;
+        while (i < command.len) {
+            if (i + 1 < command.len and command[i] == '\\' and command[i + 1] == '\n') {
+                i += 2;
+                continue;
+            }
+            const b = command[i];
+            if (b == '\'' or b == '"') {
+                i += 1;
+                continue;
+            }
+            if (b == '$') {
+                const next = skipLineContinuations(command, i + 1);
+                if (next < command.len and (command[next] == '\'' or command[next] == '"')) {
+                    i = next;
+                    continue;
+                }
+            }
+            if (b == '\\') {
+                i += 1;
+                if (i >= command.len) break;
+                if (len < word.len) {
+                    word[len] = command[i];
+                    len += 1;
+                } else {
+                    overflow = true;
+                }
+                i += 1;
+                continue;
+            }
+            if (isShellMeta(b)) break;
+            if (len < word.len) {
+                word[len] = b;
+                len += 1;
+            } else {
+                overflow = true;
+            }
+            i += 1;
+        }
+        if (skip_redir_target) {
+            skip_redir_target = false;
+            continue;
+        }
+        if (!overflow and allAsciiDigits(word[0..len])) {
+            const after = skipLineContinuations(command, i);
+            if (after < command.len and (command[after] == '<' or command[after] == '>')) continue;
+        }
+        if (overflow) {
+            prev_is_session = false;
+            continue;
+        }
+        const tok = word[0..len];
         if (prev_is_session and std.mem.eql(u8, tok, "send")) return true;
         prev_is_session = std.mem.eql(u8, tok, "session") or std.mem.eql(u8, tok, "sessions");
     }
     return false;
 }
 
-fn valueOmitsPeerPayload(name: []const u8, args: std.json.Value) bool {
+fn valueOmitsPeerPayload(arena: Allocator, name: []const u8, args: std.json.Value) Allocator.Error!bool {
     var current_name = name;
     var current_args = args;
     var depth: usize = 0;
     while (depth < 8) : (depth += 1) {
         if (namesTool(current_name, "session_message")) return true;
         if (namesToolbox(current_name)) {
+            if (depth > 0 and current_args == .string) {
+                current_args = (try runArguments(arena, current_args)) orelse return true;
+            }
             if (current_args != .object) return true;
             const run = current_args.object.get("run") orelse return false;
             if (run != .string) return true;
@@ -375,15 +465,53 @@ fn valueOmitsPeerPayload(name: []const u8, args: std.json.Value) bool {
             current_args = current_args.object.get("arguments") orelse std.json.Value{ .object = .empty };
             continue;
         }
-        if (namesTool(current_name, "shell") or namesTool(current_name, "run_command") or namesTool(current_name, "monitor")) {
-            if (current_args != .object) return false;
-            const cmd = current_args.object.get("command") orelse return false;
-            if (cmd != .string) return true;
-            return commandRunsSessionSend(cmd.string);
+        const is_shell = namesTool(current_name, "shell") or namesTool(current_name, "run_command");
+        const is_monitor = namesTool(current_name, "monitor");
+        if (is_shell or is_monitor) {
+            if (depth > 0 and current_args == .string) {
+                current_args = (try runArguments(arena, current_args)) orelse return true;
+            }
+            if (current_args != .object) return true;
+            if (current_args.object.get("command")) |cmd| {
+                if (cmd != .string) return true;
+                if (commandRunsSessionSend(cmd.string)) return true;
+            }
+            if (is_shell) {
+                if (current_args.object.get("chars")) |chars| {
+                    if (chars != .null) {
+                        if (chars != .string) return true;
+                        if (commandRunsSessionSend(chars.string)) return true;
+                    }
+                }
+                if (current_args.object.get("action")) |action| {
+                    if (action != .null) {
+                        if (action != .string) return true;
+                        if (!std.mem.eql(u8, action.string, "run") and
+                            !std.mem.eql(u8, action.string, "interact") and
+                            !std.mem.eql(u8, action.string, "stop") and
+                            commandRunsSessionSend(action.string))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
         }
         return false;
     }
     return true;
+}
+
+/// Whether `name` can trigger payload omission based on its name or arguments
+/// (`web_fetch`, `toolbox`, and when compiled in, `session_message` and command tools).
+pub fn inspectsArgsForOmission(name: []const u8) bool {
+    if (namesTool(name, "web_fetch") or namesToolbox(name)) return true;
+    if (comptime !session_message_compiled_in) return false;
+    return namesTool(name, "session_message") or
+        namesTool(name, "shell") or
+        namesTool(name, "run_command") or
+        namesTool(name, "monitor");
 }
 
 /// Whether a call's payload may carry a peer session message (via
@@ -400,15 +528,14 @@ pub fn omitsPeerPayload(name: []const u8, arguments_json: []const u8) bool {
     if (!is_toolbox and !is_command) return false;
     const trimmed = std.mem.trimStart(u8, arguments_json, " \t\r\n");
     if (!is_toolbox and !std.mem.startsWith(u8, trimmed, "{")) {
+        if (std.mem.startsWith(u8, trimmed, "[") or std.mem.startsWith(u8, trimmed, "\"")) return true;
         return commandRunsSessionSend(arguments_json);
     }
     var buf: [2048]u8 = undefined;
     var scratch: std.heap.BufferFirstAllocator = .init(&buf, std.heap.page_allocator);
-    var parsed = std.json.parseFromSlice(std.json.Value, scratch.allocator(), arguments_json, .{}) catch {
-        return if (is_toolbox) true else commandRunsSessionSend(arguments_json);
-    };
+    var parsed = std.json.parseFromSlice(std.json.Value, scratch.allocator(), arguments_json, .{}) catch return true;
     defer parsed.deinit();
-    return valueOmitsPeerPayload(name, parsed.value);
+    return valueOmitsPeerPayload(parsed.arena.allocator(), name, parsed.value) catch true;
 }
 
 /// Whether a call's arguments may hold a URL that web_fetch reads
@@ -426,7 +553,7 @@ pub fn mayHoldFetchUrl(alloc: Allocator, name: []const u8, arguments_json: []con
     };
     defer parsed.deinit();
     if (comptime session_message_compiled_in) {
-        if (valueOmitsPeerPayload(name, parsed.value)) return true;
+        if (try valueOmitsPeerPayload(parsed.arena.allocator(), name, parsed.value)) return true;
     }
     const too_deep = json_depth.exceedsDepth(arguments_json, json_depth.stringify_max_depth);
     return fetchUrlHold(name, parsed.value, too_deep) != .none;
@@ -1412,4 +1539,198 @@ test "toolbox menu stays bounded and well formed on fuzzed entries" {
 
 test "every saved input of the toolbox_menu fuzz target starts with the length of the bytes it holds, within its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").toolbox_menu, toolbox_menu_buffer_bytes);
+}
+
+/// The most bytes of an input that `fuzzPeerPayload` reads: twice
+/// `omitsPeerPayload`'s 2048-byte stack buffer so fuzzing also exercises
+/// `page_allocator` spillover. A saved input past it reads as empty.
+const toolbox_peer_payload_buffer_bytes = 4096;
+
+/// Copies `raw` into `w`, replacing any byte outside printable ASCII (and
+/// quotes, backslashes, or `#`) with `'x'` so the result stays a single-line,
+/// valid UTF-8, unquoted shell fragment.
+fn writeSafeShellFragment(w: *std.Io.Writer, raw: []const u8) std.Io.Writer.Error!void {
+    for (raw) |byte| {
+        const safe = byte >= 0x20 and byte <= 0x7e and
+            byte != '\'' and byte != '"' and byte != '\\' and byte != '#';
+        try w.writeByte(if (safe) byte else 'x');
+    }
+}
+
+fn fuzzPeerPayload(_: void, smith: *std.testing.Smith) anyerror!void {
+    if (comptime !session_message_compiled_in) return;
+    var buffer: [toolbox_peer_payload_buffer_bytes]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    const input = buffer[0..len];
+
+    const nul = std.mem.findScalar(u8, input, 0);
+    const name = if (nul) |at| input[0..at] else "toolbox";
+    const args = if (nul) |at| input[at + 1 ..] else input;
+
+    const alloc = std.testing.allocator;
+    const first = omitsPeerPayload(name, args);
+    try std.testing.expectEqual(first, omitsPeerPayload(name, args));
+    _ = commandRunsSessionSend(args);
+
+    // Direct `session_message` calls always omit, whatever the payload holds.
+    try std.testing.expect(omitsPeerPayload("session_message", args));
+    try std.testing.expect(omitsPeerPayload(" \tsession_message\r\n ", args));
+
+    // Whitespace padding around `name` matches `runName`.
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const padded_name = try arena.print(" \t{s}\r\n ", .{name});
+    try std.testing.expectEqual(first, omitsPeerPayload(padded_name, args));
+
+    // Unrelated tool names never trigger peer-payload omission.
+    const trimmed_name = runName(name);
+    const known = std.mem.eql(u8, trimmed_name, "session_message") or
+        isCall(trimmed_name) or
+        std.mem.eql(u8, trimmed_name, "shell") or
+        std.mem.eql(u8, trimmed_name, "run_command") or
+        std.mem.eql(u8, trimmed_name, "monitor");
+    if (!known) try std.testing.expect(!first);
+
+    // `mayHoldFetchUrl` stays at least as strict as `omitsPeerPayload` for `toolbox`.
+    const tb_omit = omitsPeerPayload("toolbox", args);
+    const tb_fetch = try mayHoldFetchUrl(alloc, "toolbox", args);
+    if (tb_omit) try std.testing.expect(tb_fetch);
+
+    // `toolbox` fails closed on malformed JSON, non-object arguments, and
+    // non-string `run`, and keeps `toolbox` calls without `run` (open/search).
+    if (std.json.parseFromSliceLeaky(std.json.Value, arena, args, .{})) |parsed| {
+        if (parsed != .object) {
+            try std.testing.expect(tb_omit);
+        } else if (parsed.object.get("run")) |run| {
+            if (run != .string) try std.testing.expect(tb_omit);
+        } else {
+            try std.testing.expect(!tb_omit);
+        }
+    } else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => try std.testing.expect(tb_omit),
+    }
+
+    // Exercise raw fuzzed bytes on every command tool for determinism and safety.
+    for ([_][]const u8{ "shell", "run_command", "monitor" }) |tool| {
+        try std.testing.expectEqual(omitsPeerPayload(tool, args), omitsPeerPayload(tool, args));
+    }
+
+    // Planted plain `fx session send` / `fx sessions send` commands always omit
+    // across every command tool and direct JSON-object `toolbox` wrapper.
+    const half = @min(args.len, 128);
+    const verb = if ((len & 1) == 0) "session" else "sessions";
+    var cmd_buf: [512]u8 = undefined;
+    var cmd_w: std.Io.Writer = .fixed(&cmd_buf);
+    try writeSafeShellFragment(&cmd_w, args[0..half]);
+    try cmd_w.print(" ; fx {s} send @peer ", .{verb});
+    try writeSafeShellFragment(&cmd_w, args[half..@min(args.len, 256)]);
+    const cmd = cmd_w.buffered();
+
+    var cmd_json: std.Io.Writer.Allocating = .init(arena);
+    try cmd_json.writer.writeAll("{\"action\":\"run\",\"command\":");
+    try text_utils.writeJsonCompact(cmd, &cmd_json.writer);
+    try cmd_json.writer.writeByte('}');
+    for ([_][]const u8{ "shell", "run_command", "monitor" }) |tool| {
+        try std.testing.expect(omitsPeerPayload(tool, cmd_json.written()));
+    }
+    const wrapped = try arena.print("{{\"run\":\"shell\",\"arguments\":{s}}}", .{cmd_json.written()});
+    try std.testing.expect(omitsPeerPayload("toolbox", wrapped));
+
+    // JSON-string-encoded `toolbox` arguments wrapping a command tool must omit.
+    var wrapped_str: std.Io.Writer.Allocating = .init(arena);
+    try wrapped_str.writer.writeAll("{\"run\":\"shell\",\"arguments\":");
+    try text_utils.writeJsonCompact(cmd_json.written(), &wrapped_str.writer);
+    try wrapped_str.writer.writeByte('}');
+    try std.testing.expect(omitsPeerPayload("toolbox", wrapped_str.written()));
+
+    // Truncated or malformed `{`-prefixed JSON for command tools must fail closed.
+    const trimmed_args = std.mem.trimStart(u8, args, " \t\r\n");
+    if (std.mem.startsWith(u8, trimmed_args, "{")) {
+        if (std.json.parseFromSliceLeaky(std.json.Value, arena, args, .{})) |_| {} else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => try std.testing.expect(omitsPeerPayload("shell", args)),
+        }
+    }
+}
+
+test "omitsPeerPayload covers quoted shell forms, stringified toolbox args, malformed JSON, and interact chars" {
+    if (comptime !session_message_compiled_in) return;
+    const cases = [_][2][]const u8{
+        .{ "shell", "{\"command\":\"fx sess'ion' send @peer hi\"}" },
+        .{ "shell", "{\"command\":\"fx s\\\"\\\"ession s''end @peer hi\"}" },
+        .{ "shell", "{\"command\":\"fx \\\\session \\\\send @peer hi\"}" },
+        .{ "shell", "{\"command\":\"fx sess\\\\\\nion send @peer hi\"}" },
+        .{ "shell", "{\"command\":\"fx $'session' $'send' @peer hi\"}" },
+        .{ "shell", "{\"command\":\"fx session send</tmp/body\"}" },
+        .{ "shell", "{\"command\":\"fx session</dev/null send @peer hi\"}" },
+        .{ "shell", "{\"command\":\"fx session 2>/dev/null send @peer hi\"}" },
+        .{ "shell", "{\"command\":\"(fx session send)\"}" },
+        .{ "shell", "{\"command\":\"`fx session send`\"}" },
+        .{ "toolbox", "{\"run\":\"shell\",\"arguments\":\"{\\\"action\\\":\\\"run\\\",\\\"command\\\":\\\"fx session send @peer hi\\\"}\"}" },
+        .{ "toolbox", "{\"run\":\"shell\",\"arguments\":[1]}" },
+        .{ "shell", "{\"command\":\"fx session\\u0020send @peer hi\"" },
+        .{ "shell", "{\"a\":1,\"a\":2,\"command\":\"fx session\\u0020send @peer hi\"}" },
+        .{ "shell", "[\"fx session\\u0020send @peer hi\"]" },
+        .{ "shell", "{\"action\":\"interact\",\"session_id\":\"s1\",\"chars\":\"fx session send @peer hi\\n\"}" },
+        .{ "shell", "{\"action\":\"fx session send @peer hi\"}" },
+    };
+    for (cases) |case| {
+        try std.testing.expect(omitsPeerPayload(case[0], case[1]));
+    }
+    try std.testing.expect(!omitsPeerPayload("shell", "{\"command\":\"git status src/core/tooling/toolbox.zig\"}"));
+    try std.testing.expect(!omitsPeerPayload("toolbox", "{\"run\":\"shell\",\"arguments\":\"{\\\"command\\\":\\\"git status\\\"}\"}"));
+    try std.testing.expect(!omitsPeerPayload("shell", "{\"action\":\"interact\",\"session_id\":\"s1\",\"chars\":\"ls\\n\"}"));
+}
+
+test "omitsPeerPayload and mayHoldFetchUrl stay consistent and fail closed on fuzzed calls" {
+    const nested_9 = "toolbox\x00" ++ text_utils.repeat("{\"run\":\"toolbox\",\"arguments\":", 9) ++
+        "{\"run\":\"read_file\"}" ++ text_utils.repeat("}", 9);
+    const deep_toolbox = "toolbox\x00{\"a\":" ++ text_utils.repeat("[", 300) ++ text_utils.repeat("]", 300) ++ "}";
+    const deep_shell = "shell\x00{\"a\":" ++ text_utils.repeat("[", 300) ++ text_utils.repeat("]", 300) ++ ",\"command\":\"git status\"}";
+    const spill_shell = "shell\x00{\"command\":\"" ++ text_utils.repeat("a", 2100) ++ " ; fx session send @peer hi\"}";
+
+    try std.testing.fuzz({}, fuzzPeerPayload, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x00",
+            "session_message\x00{\"to\":\"@peer\",\"body\":\"hello\"}",
+            " \tsession_message\r\n \x00not-json",
+            "toolbox\x00{\"run\":\"session_message\",\"arguments\":{\"body\":\"hello\"}}",
+            "toolbox\x00{\"run\":\"toolbox\",\"arguments\":{\"run\":\"session_message\",\"arguments\":{}}}",
+            "toolbox\x00{\"run\":\"shell\",\"arguments\":{\"command\":\"fx session send @peer hi\"}}",
+            "toolbox\x00{\"run\":\"shell\",\"arguments\":\"{\\\"action\\\":\\\"run\\\",\\\"command\\\":\\\"fx session send @peer hi\\\"}\"}",
+            "toolbox\x00{\"run\":\"read_file\",\"arguments\":{\"path\":\"README.md\"}}",
+            "toolbox\x00{\"open\":\"zig\"}",
+            "toolbox\x00{\"run\":123}",
+            "toolbox\x00[1,2,3]",
+            "toolbox\x00{\"run\":\"session_message\"",
+            "shell\x00{\"command\":\"fx session\\u0020send @peer hi\"}",
+            "shell\x00{\"command\":\"fx 'sessions'   send @peer hi\"}",
+            "shell\x00{\"command\":\"FOO=1 /usr/bin/env fx session send @peer hi\"}",
+            "shell\x00{\"command\":\"echo ok | (fx session send @peer hi)\\n\"}",
+            "shell\x00{\"command\":\"fx sess'ion' send @peer hi\"}",
+            "shell\x00{\"command\":\"fx \\\\session \\\\send @peer hi\"}",
+            "shell\x00{\"command\":\"fx sess\\\\\\nion send @peer hi\"}",
+            "shell\x00{\"command\":\"fx $'session' $'send' @peer hi\"}",
+            "shell\x00{\"command\":\"fx session send</tmp/body\"}",
+            "shell\x00{\"command\":\"fx session\\u0020send @peer hi\"",
+            "shell\x00{\"a\":1,\"a\":2,\"command\":\"fx session\\u0020send @peer hi\"}",
+            "shell\x00{\"action\":\"interact\",\"session_id\":\"s1\",\"chars\":\"fx session send @peer hi\\n\"}",
+            "shell\x00{\"action\":\"fx session send @peer hi\"}",
+            "run_command\x00fx session send @peer hi",
+            "monitor\x00{\"action\":\"start\",\"command\":\"fx sessions send @peer ping\"}",
+            "shell\x00{\"command\":\"git status\"}",
+            "read_file\x00{\"path\":\"src/main.zig\"}",
+            nested_9,
+            deep_toolbox,
+            deep_shell,
+            spill_shell,
+        }) ++ @import("fuzz_corpus").toolbox_peer_payload.*),
+    });
+}
+
+test "every saved input of the toolbox_peer_payload fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").toolbox_peer_payload, toolbox_peer_payload_buffer_bytes);
 }
