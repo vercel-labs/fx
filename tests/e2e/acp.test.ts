@@ -29582,6 +29582,187 @@ test("ACP keeps an idle Claude session's cache warm until the next session repla
   }
 }, 45000);
 
+test("ACP session/set_config_option stops stale Claude cache warming on model, effort, fast, and provider changes", async () => {
+  const warmModel = "anthropic/claude-opus-5.5";
+  const altModel = "openai/gpt-6.3-astra";
+  const ttlMs = 2_500;
+  const ctrlKey = "fake-acp-warm-ctrl-key";
+  const subjKey = "fake-acp-warm-subj-key";
+  type AcpRec = { isControl: boolean; isPing: boolean; model: string; reasoning: unknown; speed: unknown; body: string };
+  const records: AcpRec[] = [];
+  const gateway = startDynamicFakeGateway((body) => {
+    const headers = gateway.requests.at(-1)!.headers;
+    const parsed = JSON.parse(body) as {
+      maxOutputTokens?: number;
+      reasoning?: unknown;
+      providerOptions?: { gateway?: { speed?: unknown } };
+    };
+    const isControl = bearer(headers) === ctrlKey;
+    const isPing = parsed.maxOutputTokens === 1;
+    records.push({
+      isControl,
+      isPing,
+      model: headers.get("ai-language-model-id") ?? "",
+      reasoning: parsed.reasoning,
+      speed: parsed.providerOptions?.gateway?.speed,
+      body,
+    });
+    return fakeGatewaySse([
+      ...(isPing ? [] : [{ type: "text-delta", id: "answer_1", delta: isControl ? "CTRL_DONE" : "SUBJ_DONE" }]),
+      {
+        type: "finish",
+        finishReason: isPing ? { unified: "length", raw: "max_tokens" } : { unified: "stop", raw: "stop" },
+        usage: {
+          inputTokens: { total: 9_000, noCache: 0, cacheRead: isPing ? 4_242 : 1_000, cacheWrite: isPing ? 0 : 8_000 },
+          outputTokens: { total: 1 },
+        },
+      },
+    ]);
+  }, {
+    models: [
+      {
+        id: warmModel,
+        type: "language",
+        owned_by: "anthropic",
+        tags: ["explicit-caching", "reasoning", "tool-use"],
+        context_window: 1_000_000,
+        max_tokens: 64_000,
+        reasoning_options: [{ type: "effort", values: ["low", "medium", "high"] }],
+        fast_options: [{ type: "toggle" }],
+        pricing: { input: "0.003", output: "0.015", fast: { input: "0.006", output: "0.03" } },
+      },
+      {
+        id: altModel,
+        type: "language",
+        owned_by: "openai",
+        tags: ["tool-use"],
+        context_window: 1_000_000,
+        max_tokens: 64_000,
+        pricing: { input: "0.003", output: "0.015" },
+      },
+    ],
+    usage: (url) => (
+      url.pathname === "/coding-agent/v1/credits"
+        ? Response.json({ balance: "100.00", total_used: "0.00" })
+        : null
+    ),
+  });
+  const local = createConfiguredProviderFixture(
+    (body) => configuredCompletion(body.model, "LOCAL_REPLY"),
+    { "/v1/models": () => Response.json({ data: [{ id: "local-model" }] }) },
+  );
+  const ctrlRoot = createIsolatedRoot("fx-acp-warm-ctrl-");
+  const acpEnv = (home: string, apiKey: string) => ({
+    HOME: home,
+    AI_GATEWAY_API_KEY: apiKey,
+    VERCEL_OIDC_TOKEN: undefined,
+    FX_PROVIDER: undefined,
+    FX_MODEL: undefined,
+    FX_DISABLE_KEYCHAIN: "1",
+    FX_AUTO_UPGRADE: "0",
+    FX_SOUND: "0",
+    FX_E2E_DISABLE_DOTENV: "1",
+    FX_GATEWAY_BASE_URL: gateway.baseUrl,
+    FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+    FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+    FX_TEST_GEMINI_BASE_URL: gateway.baseUrl,
+    FX_TEST_CACHE_WARMING_TTL_MS: String(ttlMs),
+  });
+  const ctrlPings = () => records.filter((r) => r.isControl && r.isPing);
+  const subjPings = () => records.filter((r) => !r.isControl && r.isPing);
+  let ctrl: AcpClient | undefined;
+  let ctrlReqId = 10;
+  try {
+    writeFileSync(
+      join(ctrlRoot.home, ".fx", "settings.json"),
+      JSON.stringify({ provider: "gateway", models: { gateway: warmModel }, session_titles: false }),
+    );
+    ctrl = await AcpClient.create({ cwd: ctrlRoot.workspace, args: ["acp", "--yolo"], env: acpEnv(ctrlRoot.home, ctrlKey) });
+    await ctrl.request("initialize", { protocolVersion: 1 }, 1);
+    const ctrlCreated = await ctrl.request("session/new", { cwd: ctrlRoot.workspace, mcpServers: [] }, 2) as any;
+    expect(ctrlCreated.error).toBeUndefined();
+
+    const waitForControlPings = async (count = 2) => {
+      const id = ctrlReqId++;
+      const marker = `ctrl tick ${id}`;
+      sendPrompt(ctrl!, id, marker);
+      await readUntilResponses(ctrl!, [id], TIMEOUT);
+      await waitForCondition(
+        `${count} ACP control pings for ${marker}`,
+        () => ctrlPings().filter((r) => r.body.includes(marker)).length >= count,
+        ttlMs * (count + 5),
+      );
+    };
+
+    const cases: Array<{ configId: "model" | "effort" | "fast" | "provider"; value: string }> = [
+      { configId: "model", value: altModel },
+      { configId: "effort", value: "low" },
+      { configId: "fast", value: "true" },
+      { configId: "provider", value: "local" },
+    ];
+    const stale: Record<string, Array<{ model: string; reasoning: unknown; speed: unknown }>> = {};
+    for (const item of cases) {
+      const useLocal = item.configId === "provider";
+      const root = useLocal ? null : createIsolatedRoot(`fx-acp-warm-${item.configId}-`);
+      const home = useLocal ? local.home : root!.home;
+      const workspace = useLocal ? local.workspace : root!.workspace;
+      const settings = useLocal
+        ? { ...local.settings, provider: "gateway", session_titles: false, models: { ...local.settings.models, gateway: warmModel } }
+        : { provider: "gateway", session_titles: false, models: { gateway: warmModel }, effort: "high" };
+      writeFileSync(join(home, ".fx", "settings.json"), `${JSON.stringify(settings)}\n`, { mode: 0o600 });
+      let subject: AcpClient | undefined;
+      try {
+        subject = await AcpClient.create({ cwd: workspace, args: ["acp", "--yolo"], env: acpEnv(home, subjKey) });
+        await subject.request("initialize", { protocolVersion: 1 }, 1);
+        const created = await subject.request("session/new", { cwd: workspace, mcpServers: [] }, 2) as any;
+        expect(created.error).toBeUndefined();
+        const sessionId = created.result.sessionId as string;
+        await settledConfigOptions(subject, sessionId, created.result.configOptions ?? [], (opts) => (
+          (optionValues(opts, "model")?.includes(altModel) ?? false) &&
+          (item.configId !== "fast" || optionValues(opts, "fast") !== undefined)
+        ), TIMEOUT);
+
+        const startPings = subjPings().length;
+        sendPrompt(subject, 3, `warm before ${item.configId}`);
+        await readUntilResponses(subject, [3], TIMEOUT);
+        await waitForCondition(`${item.configId} initial ACP ping`, () => subjPings().length > startPings, ttlMs * 6);
+        if (item.configId === "effort") {
+          expect(subjPings().at(-1)!.reasoning).toBe("high");
+        }
+
+        const changed = await subject.request("session/set_config_option", {
+          sessionId,
+          configId: item.configId,
+          value: item.value,
+        }, 4) as any;
+        expect(changed.error, JSON.stringify(changed)).toBeUndefined();
+        expect(changed.result.configOptions.find((o: any) => o.id === item.configId)?.currentValue).toBe(item.value);
+
+        const before = subjPings().length;
+        expect(before - startPings, `${item.configId} pings before change`).toBeLessThanOrEqual(3);
+        await waitForControlPings(2);
+        stale[item.configId] = subjPings().slice(before).map((r) => ({ model: r.model, reasoning: r.reasoning, speed: r.speed }));
+        expect(subject.stderr).toBe("");
+      } finally {
+        await subject?.close();
+        if (root) rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+    expect(local.requests).toHaveLength(0);
+    expect(ctrl.stderr).toBe("");
+    expect(stale).toEqual({ model: [], effort: [], fast: [], provider: [] });
+  } finally {
+    await ctrl?.close();
+    runTeardownSync([
+      ["gateway.stop", () => gateway.stop()],
+      ["local.close", () => local.close()],
+      ["cleanup ctrlRoot", () => rmSync(ctrlRoot.root, { recursive: true, force: true })],
+    ]);
+  }
+}, 120_000);
+
 test(
   "ACP names the model in turn context and carries model switches via session/set_config_option in <fx-context-update>",
   async () => {

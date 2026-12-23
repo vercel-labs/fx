@@ -1767,6 +1767,7 @@ pub fn Runtime(comptime App: type) type {
             var deps = app_callbacks.Bindings(App).agentRuntimeDeps(app, agent);
             if (comptime @hasDecl(App, "providerSet")) deps.agent_stream_provider = app.providerSet().select(job.provider).agent_stream_or_unavailable();
             deps.cache_warmer = cacheWarmerFor(app, agent);
+            deps.cache_warmer_epoch = job.warming_epoch;
             deps.compaction_failure = failure_provenance;
             watchPersonCancel(agent, &deps, job.turn_id);
             // Hiding a tool does not stop a call to it: a subagent's calls are
@@ -1832,7 +1833,7 @@ pub fn Runtime(comptime App: type) type {
         /// Unit tests share the real provider bundles and never ping.
         fn cacheWarmerFor(app: *App, agent: *AppAgent) ?*@import("../agent/runtime/cache_warmer.zig").Warmer {
             if (comptime @import("builtin").is_test or !@hasField(App, "cache_warming")) return null;
-            if (!app.cache_warming) return null;
+            if (!app.cache_warming.load(.acquire)) return null;
             return agent.session.cacheWarmer();
         }
 
