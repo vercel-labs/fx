@@ -17830,6 +17830,12 @@ pub const TranscriptRuntime = struct {
         return transcript_io.terminalHasRoom(self);
     }
 
+    /// Non-mutating readiness check for optional terminal probes
+    /// (`transcript_io.terminalOutputReadyForProbe`).
+    pub fn terminalOutputReadyForProbe(self: *const TranscriptRuntime) bool {
+        return transcript_io.terminalOutputReadyForProbe(self);
+    }
+
     pub fn hasOwedFrameBytes(self: *const TranscriptRuntime) bool {
         return transcript_io.hasOwedFrameBytes(self);
     }

@@ -636,6 +636,23 @@ pub fn terminalHasRoom(shell: anytype) bool {
     return false;
 }
 
+/// Non-mutating readiness check for optional terminal probes (`RULES.md` R2.1):
+/// returns false when bytes are already owed, output is blocked, or a
+/// non-blocking stdout fd would block right now, without mutating
+/// `terminal_owed.would_block` so the frame write path itself observes and
+/// traces `WouldBlock`.
+pub fn terminalOutputReadyForProbe(shell: anytype) bool {
+    if (hasOwedBytes(shell) or owedOutputHandle(shell) != null) return false;
+    if (comptime builtin.target.os.tag == .wasi) return true;
+    var fds = [_]std.posix.pollfd{.{
+        .fd = shell.stdout_file.handle,
+        .events = std.posix.POLL.OUT,
+        .revents = 0,
+    }};
+    const ready = std.posix.poll(&fds, 0) catch return true;
+    return ready > 0 and (fds[0].revents & std.posix.POLL.OUT) != 0;
+}
+
 /// The terminal to watch for room while a busy one holds back owed bytes or a
 /// blocked frame, so the loop wakes on POLLOUT; null otherwise, so an idle
 /// loop never polls a terminal that is always writable.
