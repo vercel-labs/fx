@@ -465,7 +465,12 @@ class DifferentialTests(unittest.TestCase):
                 seed_job = workflow_job(text, "seed")
                 self.assertNotIn("plan --phase behavior", seed_job)
                 agg_job = workflow_job(text, "aggregate")
-                self.assertIn("needs: [unit-tests, candidate, differential, measure]", agg_job)
+                expected_needs = (
+                    "needs: [driver-tests, unit-tests, candidate, benchmark-relink, differential, measure]"
+                    if wf_name == "pgso-macos-arm64.yml"
+                    else "needs: [unit-tests, candidate, benchmark-relink, differential, measure]"
+                )
+                self.assertIn(expected_needs, agg_job)
                 self.assertIn("--differential-dir", agg_job)
                 self.assertIn("--unit-tests-dir", agg_job)
                 self.assertNotIn("--behavior-dir", agg_job)
@@ -489,10 +494,12 @@ class DifferentialTests(unittest.TestCase):
                 seed_job = workflow_job(draft, f"{prefix}-seed")
                 self.assertNotIn("plan --phase behavior", seed_job)
                 agg_job = workflow_job(draft, f"{prefix}-aggregate")
-                self.assertIn(
-                    f"needs: [{prefix}-unit-tests, {prefix}-candidate, {prefix}-differential, {prefix}-measure]",
-                    agg_job,
+                expected_draft_needs = (
+                    f"needs: [{prefix}-driver-tests, {prefix}-unit-tests, {prefix}-candidate, {prefix}-benchmark-relink, {prefix}-differential, {prefix}-measure]"
+                    if prefix == "pgso-macos-arm64"
+                    else f"needs: [{prefix}-unit-tests, {prefix}-candidate, {prefix}-benchmark-relink, {prefix}-differential, {prefix}-measure]"
                 )
+                self.assertIn(expected_draft_needs, agg_job)
                 self.assertIn("--differential-dir", agg_job)
                 self.assertIn("--unit-tests-dir", agg_job)
                 self.assertNotIn("--behavior-dir", agg_job)

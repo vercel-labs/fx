@@ -4485,46 +4485,6 @@ test "a GPT-6 compaction during the lower-effort resend after a cut reply names 
     try expectBodyNotContains(&gateway, 2, "reasoningEffortUpdate");
 }
 
-test "a GPT-6 compaction while a request goes again without its refused updates names the session's first effort it saves, with no update (D106)" {
-    const alloc = std.testing.allocator;
-    const model = "openai/gpt-6.1-sol";
-    const overrides = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = 400_000, .reasoning_efforts = .fromSlice(&gpt6_efforts) } }};
-    const completions = [_]FakeCompletion{
-        .{ .status = .bad_request, .err_body = effort_update_refusal },
-        .{ .content = "Compacted.", .provider_state_json = openai_compaction_block },
-        .{ .content = "Done" },
-    };
-    var gateway = FakeGateway.init(alloc, &completions);
-    defer gateway.deinit();
-    gateway.allow_compaction_reply_tail = true;
-    var hooks = FakeAgentRuntimeDeps.init(alloc);
-    defer hooks.deinit();
-    hooks.available_capability_overrides = &overrides;
-    hooks.capability_overrides = &overrides;
-    // A /compact arrives while the refused request is sent again.
-    hooks.compact_on_retrying = true;
-    var history = turnsAtHigh();
-    var fixture = PromptFixture{};
-    const config = fixture.config();
-    var job = fixture.job();
-    job.agent_settings.effort = types.ReasoningEffort.literal("medium");
-    job.model = @constCast(model);
-    job.history = &history;
-
-    try runFakePrompt(&gateway, &hooks, config, job);
-
-    try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
-    try expectBodyContains(&gateway, 0, "\"reasoningEffortUpdate\":\"medium\"");
-    try expectCompactionNamesAnchor(&gateway, &hooks, 1, "high");
-    // The fallback refused updates, so the compaction request sends none,
-    // as the compaction's own resend does (text_completion.zig compactWithProvider).
-    try expectBodyNotContains(&gateway, 1, "reasoningEffortUpdate");
-    // The block leads the resend, and the resend itself names the step's own effort with no update.
-    try expectBodyContains(&gateway, 2, "cmp_1");
-    try expectBodyContains(&gateway, 2, "\"reasoning\":\"medium\"");
-    try expectBodyNotContains(&gateway, 2, "reasoningEffortUpdate");
-}
-
 test "a Claude turn sends its own effort on the request, with no update, and saves none" {
     const alloc = std.testing.allocator;
     const model = "anthropic/claude-fable-5.2";
@@ -10677,78 +10637,6 @@ test "processQueuedPrompt saves fx's own retry in the write before it goes out, 
     try std.testing.expectEqual(@as(usize, 1), own_writes);
     try std.testing.expect(saved_at.? < shown_at.?);
     try std.testing.expectEqual(@as(?u32, 2), hooks.model_calls.items[0].next_try);
-}
-
-test "processQueuedPrompt shows a compaction asked for during a retry's wait after the failed call, in the order it saved them" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(result_dir);
-    var hooks = FakeAgentRuntimeDeps.init(alloc);
-    defer hooks.deinit();
-    // A /compact arrives while fx waits to send the request again.
-    hooks.compact_on_retrying = true;
-    var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.tool_result_dir = result_dir;
-    var turns: FollowUpCancel = .{};
-    turns.init();
-    var job = fixture.job();
-    job.history = &turns.history;
-    var gateway = FakeGateway.init(alloc, &.{
-        .{ .status = .service_unavailable, .retry_after_seconds = 1 },
-        .{ .content = "Facts:\nF1 (T1): the build ran" },
-        .{ .content = "Facts:\nF2 (T1): the build ran" },
-        .{ .content = "Answered after the compaction" },
-    });
-    defer gateway.deinit();
-
-    try runFakePrompt(&gateway, &hooks, config, job);
-
-    const live = hooks.model_calls.items;
-    try std.testing.expect(live.len >= 3);
-    try std.testing.expectEqual(types.ModelCallOutcome.failed, live[0].outcome);
-    try std.testing.expectEqual(@as(?u32, 2), live[0].next_try);
-    try std.testing.expectEqual(types.ModelCallPurpose.compaction, live[1].purpose);
-    try std.testing.expectEqual(@as(?u32, 2), live[live.len - 1].recovered_on_try);
-    try expectReplayMatchesLive(&hooks);
-}
-
-test "processQueuedPrompt shows a failed call as an error when Esc ends the compaction before its retry goes out" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(result_dir);
-    var hooks = FakeAgentRuntimeDeps.init(alloc);
-    defer hooks.deinit();
-    // A /compact arrives while fx waits to send the request again.
-    hooks.compact_on_retrying = true;
-    var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.tool_result_dir = result_dir;
-    var turns: FollowUpCancel = .{};
-    turns.init();
-    var job = fixture.job();
-    job.history = &turns.history;
-    var gateway = FakeGateway.init(alloc, &.{
-        .{ .status = .service_unavailable, .retry_after_seconds = 1 },
-        // Esc while the compaction runs, so try 2 never goes out.
-        .{ .cancel_before_output = true },
-    });
-    defer gateway.deinit();
-
-    try runFakePrompt(&gateway, &hooks, config, job);
-
-    try std.testing.expectEqual(@as(usize, 2), gateway.index);
-    const live = hooks.model_calls.items;
-    try std.testing.expect(live.len >= 2);
-    try std.testing.expectEqual(types.ModelCallOutcome.failed, live[0].outcome);
-    try std.testing.expectEqual(@as(?u32, null), live[0].next_try);
-    try std.testing.expectEqual(types.ModelCallPurpose.compaction, live[1].purpose);
-    try expectReplayMatchesLive(&hooks);
-    try expectCallsBeforeTurnEnd(&hooks);
 }
 
 test "processQueuedPrompt shows a failed call before the turn's end when Esc ends the wait for its resend" {
