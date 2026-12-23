@@ -416,15 +416,12 @@ def map_temporal_symbols(
             line.strip() for line in startup_order_text.splitlines()
             if line.strip() and not line.startswith("#")
         ]
-        if not startup_names:
+        if not startup_names or len(set(startup_names)) != len(startup_names):
             raise PgsoError("invalid temporal function order")
-        seen_names: set[str] = set()
-        merged_names: list[str] = []
-        for name in (*startup_names, *profile_names):
-            if name not in seen_names:
-                seen_names.add(name)
-                merged_names.append(name)
-        names = tuple(merged_names)
+        seen_names: set[str] = set(startup_names)
+        names = tuple(startup_names) + tuple(
+            name for name in profile_names if name not in seen_names
+        )
     else:
         names = profile_names
     symbols = _candidate_text_symbols(symbol_text)

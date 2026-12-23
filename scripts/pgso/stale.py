@@ -627,7 +627,9 @@ def load_night_profile(directory: pathlib.Path, target: str) -> NightProfile:
         expected_lists = NIGHT_LISTS
     lists = {name: directory / "logs" / name for name in expected_lists}
     for name, path in lists.items():
-        read_text(path, f"night's {name}")
+        content = read_text(path, f"night's {name}")
+        if name == "startup-order.txt" and not content.strip():
+            raise PgsoError("night's startup-order.txt is empty")
     source_sha = identity.get("source_sha")
     update_channel = identity.get("update_channel")
     if not isinstance(source_sha, str) or not isinstance(update_channel, str):

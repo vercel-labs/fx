@@ -258,6 +258,7 @@ class PgsoPipelineTests(unittest.TestCase):
             ("# Ordered 1 functions\nbeta\ngamma\n", "startup_first\n"),
             ("# Ordered 10 functions\nbeta\ngamma\n", ""),
             ("# Ordered 10 functions\nbeta\ngamma\n", "# comment only\n\n"),
+            ("# Ordered 10 functions\nbeta\ngamma\n", "startup_first\nstartup_first\n"),
             ("# Ordered 100 functions\n", "startup_first\n"),
         ):
             with self.subTest(order_text=order_text, startup_text=startup_text), self.assertRaises(PgsoError):
