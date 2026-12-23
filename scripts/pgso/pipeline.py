@@ -2625,7 +2625,13 @@ def _run_cold_pre_minsize_warning_probe(
         env=os.environ.copy(),
         timeout_s=900,
         log_path=paths.logs / f"cold-pre-minsize-probe-{attempt}.json",
+        max_capture_chars=LARGE_OUTPUT_CHARS,
     )
+    if getattr(probe_result, "stderr_truncated", False):
+        raise PgsoError(
+            f"cold pre-minsize warning probe stderr exceeded the {LARGE_OUTPUT_CHARS} character capture limit "
+            f"({probe_result.stderr_total_chars} characters)"
+        )
     return probe_result.stderr
 
 

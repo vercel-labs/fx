@@ -473,10 +473,11 @@ if "-o" in sys.argv:
                 fake_opt = self._write_fake_opt(paths.root, warnings_file)
                 bitcode_sha = hashlib.sha256(paths.bitcode.read_bytes()).hexdigest()
                 with (
+                    mock.patch.object(pipeline, "_ensure_profile_prep_bitcode", return_value=paths.bitcode),
                     mock.patch.object(
                         pipeline,
                         "profile_use_argv",
-                        lambda toolchain, paths, profile, production_flags=False: (
+                        lambda toolchain, paths, profile, **_kw: (
                             str(fake_opt),
                             "-o",
                             str(paths.profile_use_base_bitcode),
@@ -531,10 +532,11 @@ if "-o" in sys.argv:
         bitcode_sha = hashlib.sha256(paths.bitcode.read_bytes()).hexdigest()
         with (
             mock.patch.object(pipeline, "LARGE_OUTPUT_CHARS", 128),
+            mock.patch.object(pipeline, "_ensure_profile_prep_bitcode", return_value=paths.bitcode),
             mock.patch.object(
                 pipeline,
                 "profile_use_argv",
-                lambda toolchain, paths, profile, production_flags=False: (
+                lambda toolchain, paths, profile, **_kw: (
                     str(fake_opt),
                     "-o",
                     str(paths.profile_use_base_bitcode),
@@ -592,14 +594,33 @@ if "-o" in sys.argv:
             contextlib.redirect_stdout(io.StringIO()),
             contextlib.redirect_stderr(io.StringIO()),
         ):
-            captured = pipeline._run_cold_pre_minsize_round(tc, paths, stage_dir, ctx, set(), 1, candidate_bc)
-        self.assertGreater(len(captured), runner.MAX_CAPTURED_OUTPUT_CHARS)
-        self.assertNotIn("[pgso truncated", captured)
+            renamed_profdata, marked_input = pipeline._prepare_cold_pre_minsize_round_inputs(
+                tc, paths, stage_dir, ctx, set(), 1
+            )
+            probe_captured = pipeline._run_cold_pre_minsize_warning_probe(
+                tc, paths, renamed_profdata, marked_input, 1
+            )
+            full_captured = pipeline._run_cold_pre_minsize_full_use(
+                tc, paths, renamed_profdata, marked_input, 1, candidate_bc
+            )
+        self.assertGreater(len(probe_captured), runner.MAX_CAPTURED_OUTPUT_CHARS)
+        self.assertNotIn("[pgso truncated", probe_captured)
+        self.assertGreater(len(full_captured), runner.MAX_CAPTURED_OUTPUT_CHARS)
+        self.assertNotIn("[pgso truncated", full_captured)
 
         with (
             mock.patch.object(pipeline, "LARGE_OUTPUT_CHARS", 128),
-            mock.patch.object(pipeline, "cold_pre_minsize_argv", side_effect=lambda _tc, *a, **_kw: ("fake-cpm", *a)),
-            mock.patch.object(pipeline, "_profile_summary_text", return_value="summary-ok"),
+            mock.patch.object(pipeline, "run_checked", side_effect=dispatch_run),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+            self.assertRaisesRegex(
+                PgsoError, "cold pre-minsize warning probe stderr exceeded the 128 character capture limit"
+            ),
+        ):
+            pipeline._run_cold_pre_minsize_warning_probe(tc, paths, renamed_profdata, marked_input, 2)
+
+        with (
+            mock.patch.object(pipeline, "LARGE_OUTPUT_CHARS", 128),
             mock.patch.object(pipeline, "run_checked", side_effect=dispatch_run),
             contextlib.redirect_stdout(io.StringIO()),
             contextlib.redirect_stderr(io.StringIO()),
@@ -607,7 +628,7 @@ if "-o" in sys.argv:
                 PgsoError, "cold pre-minsize profile use stderr exceeded the 128 character capture limit"
             ),
         ):
-            pipeline._run_cold_pre_minsize_round(tc, paths, stage_dir, ctx, set(), 2, candidate_bc)
+            pipeline._run_cold_pre_minsize_full_use(tc, paths, renamed_profdata, marked_input, 2, candidate_bc)
 
     def test_startup_exempt_profile_uses_large_cap_and_fails_closed_on_truncation(self) -> None:
         paths = self.paths()
@@ -633,10 +654,11 @@ if "-o" in sys.argv:
         with (
             mock.patch.object(pipeline, "LARGE_OUTPUT_CHARS", 128),
             mock.patch.object(pipeline, "_merge_profiles"),
+            mock.patch.object(pipeline, "_ensure_profile_prep_bitcode", return_value=paths.bitcode),
             mock.patch.object(
                 pipeline,
                 "profile_use_argv",
-                lambda _tc, _p, _prof, output=None: (str(fake_opt), "-o", str(output)),
+                lambda _tc, _p, _prof, output=None, **_kw: (str(fake_opt), "-o", str(output)),
             ),
             mock.patch.object(pipeline, "run_checked", side_effect=dispatch_run),
             mock.patch.object(pipeline, "executed_functions", return_value={"foo"}),
