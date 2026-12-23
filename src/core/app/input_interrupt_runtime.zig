@@ -68,6 +68,10 @@ pub fn InterruptRuntime(comptime App: type) type {
             if (comptime @hasField(App, "skills_install_job")) {
                 if (app.skills_install_job.cancelable()) return true;
             }
+            // Pending unmuted peer mail lets idle Ctrl+C and Esc Esc engage the kill switch.
+            if (comptime @hasDecl(App, "hasPendingPeerActivity")) {
+                if (app.hasPendingPeerActivity(agent)) return true;
+            }
             return activeCancellationTarget(agent) != .none;
         }
 
@@ -144,7 +148,10 @@ pub fn InterruptRuntime(comptime App: type) type {
                 app.shell.render_requests.request(.footer);
                 return;
             }
-            if (!agent.stream.active) return;
+            if (!agent.stream.active) {
+                if (comptime @hasDecl(App, "noteIntercomUserStop")) _ = app.noteIntercomUserStop(agent);
+                return;
+            }
             // Pending approval keeps the stream active until resolution.
             // Avoid duplicate cancellation notices once the worker is cancelled.
             if (turnCancelled(agent)) return;

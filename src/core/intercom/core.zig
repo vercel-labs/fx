@@ -235,6 +235,484 @@ pub const RecordState = struct {
     }
 };
 
+/// Maximum symmetric (`sent + recv`) messages per `peer_id` between local user turns.
+pub const max_pair_messages: u16 = 12;
+pub const max_hop: u8 = 16;
+pub const max_peer_steps: usize = 16;
+/// Refill interval per message token (`6/min`).
+pub const rate_refill_ms: u32 = 10_000;
+/// Token bucket burst capacity (4 messages).
+pub const rate_burst_ms: u32 = 40_000;
+pub const dedup_capacity: usize = 256;
+pub const lru_capacity: usize = 256;
+
+const peer_key_domain = "fx-intercom-peer-key-v1\x00";
+
+/// Permission trust class of a peer. Unknown mode strings fail closed (`null`).
+pub const PeerClass = enum {
+    prompting,
+    full_access,
+
+    pub fn classifyMode(raw: []const u8) ?PeerClass {
+        if (std.mem.eql(u8, raw, "ask") or std.mem.eql(u8, raw, "auto")) return .prompting;
+        if (std.mem.eql(u8, raw, "full-access")) return .full_access;
+        return null;
+    }
+};
+
+/// Canonical rejection reason for an inbound peer message.
+pub const RejectReason = enum {
+    peer_muted,
+    invalid,
+    hop_limit,
+    cross_class,
+    untrusted_folder,
+    pair_cap,
+    rate_limited,
+    queue_full,
+
+    /// Snake-case wire label (`<= 32` bytes, `[a-z0-9_]`), matching `AckRecord.reason`.
+    pub fn label(self: RejectReason) []const u8 {
+        return @tagName(self);
+    }
+
+    pub fn ackStatus(self: RejectReason) enum { denied, rejected } {
+        return switch (self) {
+            .cross_class, .untrusted_folder => .denied,
+            else => .rejected,
+        };
+    }
+};
+
+/// Fixed-capacity ring buffer of recently observed 128-bit message IDs.
+pub const DedupRing = struct {
+    entries: [dedup_capacity][16]u8 = undefined,
+    len: u16 = 0,
+    cursor: u8 = 0,
+
+    comptime {
+        if (dedup_capacity != 256) @compileError("DedupRing.cursor wraps modulo 256");
+    }
+
+    /// Parses exactly 32 lowercase hexadecimal characters into 16 raw bytes.
+    pub fn parseHex16(hex32: []const u8) ?[16]u8 {
+        if (hex32.len != 32) return null;
+        for (hex32) |c| if (!isLowerHex(c)) return null;
+        var out: [16]u8 = undefined;
+        _ = std.fmt.hexToBytes(&out, hex32) catch return null;
+        return out;
+    }
+
+    pub fn contains(self: *const DedupRing, id: [16]u8) bool {
+        const count = @min(@as(usize, self.len), dedup_capacity);
+        for (self.entries[0..count]) |entry| {
+            if (std.mem.eql(u8, &entry, &id)) return true;
+        }
+        return false;
+    }
+
+    /// Inserts `id`, wrapping modulo `dedup_capacity`. No-op if already present.
+    pub fn insert(self: *DedupRing, id: [16]u8) void {
+        if (self.contains(id)) return;
+        self.entries[self.cursor] = id;
+        self.cursor +%= 1;
+        if (self.len < dedup_capacity) self.len += 1;
+    }
+};
+
+fn hashPeerKey(peer_id: []const u8) [16]u8 {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    hasher.update(peer_key_domain);
+    hasher.update(peer_id);
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
+    return digest[0..16].*;
+}
+
+const RateDecision = union(enum) {
+    allowed,
+    limited: u32,
+};
+
+const RateEntry = struct {
+    key: [16]u8,
+    last_ms: i64,
+    seq: u64,
+    tokens_ms: u32,
+};
+
+const RateLimiter = struct {
+    entries: [lru_capacity]RateEntry = undefined,
+    len: u16 = 0,
+    next_seq: u64 = 1,
+
+    fn findIndex(self: *const RateLimiter, key: [16]u8) ?usize {
+        const count = @min(@as(usize, self.len), lru_capacity);
+        for (self.entries[0..count], 0..) |entry, i| {
+            if (std.mem.eql(u8, &entry.key, &key)) return i;
+        }
+        return null;
+    }
+
+    fn refilledTokens(entry: RateEntry, now_ms: i64) u32 {
+        const elapsed: i64 = @max(now_ms -| entry.last_ms, 0);
+        const delta: u32 = @intCast(@min(elapsed, @as(i64, rate_burst_ms)));
+        return @min(rate_burst_ms, entry.tokens_ms +| delta);
+    }
+
+    fn check(self: *const RateLimiter, sender_id: []const u8, now_ms: i64) RateDecision {
+        const idx = self.findIndex(hashPeerKey(sender_id)) orelse return .allowed;
+        const tokens = refilledTokens(self.entries[idx], now_ms);
+        if (tokens >= rate_refill_ms) return .allowed;
+        return .{ .limited = rate_refill_ms - tokens };
+    }
+
+    fn consume(self: *RateLimiter, sender_id: []const u8, now_ms: i64) RateDecision {
+        const key = hashPeerKey(sender_id);
+        const seq = self.next_seq;
+        self.next_seq +|= 1;
+        if (self.findIndex(key)) |idx| {
+            const entry = &self.entries[idx];
+            const tokens = refilledTokens(entry.*, now_ms);
+            entry.seq = seq;
+            if (now_ms > entry.last_ms) {
+                entry.tokens_ms = tokens;
+                entry.last_ms = now_ms;
+            }
+            if (tokens < rate_refill_ms) return .{ .limited = rate_refill_ms - tokens };
+            entry.tokens_ms = tokens - rate_refill_ms;
+            return .allowed;
+        }
+        const slot = if (self.len < lru_capacity) blk: {
+            const i: usize = self.len;
+            self.len += 1;
+            break :blk i;
+        } else self.lruVictimIndex();
+        self.entries[slot] = .{
+            .key = key,
+            .last_ms = now_ms,
+            .seq = seq,
+            .tokens_ms = rate_burst_ms - rate_refill_ms,
+        };
+        return .allowed;
+    }
+
+    fn lruVictimIndex(self: *const RateLimiter) usize {
+        var victim: usize = 0;
+        var oldest_seq = self.entries[0].seq;
+        for (self.entries[1..lru_capacity], 1..) |entry, i| {
+            if (entry.seq < oldest_seq) {
+                oldest_seq = entry.seq;
+                victim = i;
+            }
+        }
+        return victim;
+    }
+};
+
+const PairEntry = struct {
+    key: [16]u8,
+    count: u16,
+};
+
+const PairCounts = struct {
+    entries: [lru_capacity]PairEntry = undefined,
+    len: u16 = 0,
+
+    fn findIndex(self: *const PairCounts, key: [16]u8) ?usize {
+        const count = @min(@as(usize, self.len), lru_capacity);
+        for (self.entries[0..count], 0..) |entry, i| {
+            if (std.mem.eql(u8, &entry.key, &key)) return i;
+        }
+        return null;
+    }
+
+    fn atLimit(self: *const PairCounts, peer_id: []const u8) bool {
+        if (self.findIndex(hashPeerKey(peer_id))) |idx| return self.entries[idx].count >= max_pair_messages;
+        return self.len >= lru_capacity;
+    }
+
+    fn record(self: *PairCounts, peer_id: []const u8) bool {
+        const key = hashPeerKey(peer_id);
+        if (self.findIndex(key)) |idx| {
+            if (self.entries[idx].count >= max_pair_messages) return false;
+            self.entries[idx].count +|= 1;
+            return true;
+        }
+        if (self.len >= lru_capacity) return false;
+        self.entries[self.len] = .{ .key = key, .count = 1 };
+        self.len += 1;
+        return true;
+    }
+
+    fn reset(self: *PairCounts) void {
+        self.len = 0;
+    }
+};
+
+/// Inputs to `PeerGuardState.checkInboundGuards` (all flags explicit so checks fail closed).
+pub const InboundGuardInput = struct {
+    valid_envelope: bool,
+    hop: u8,
+    cross_class: bool,
+    untrusted_folder: bool,
+    sender_id: []const u8,
+    now_ms: i64,
+    queue_full: bool,
+};
+
+/// Guard rejection returned by `PeerGuardState.checkInboundGuards`.
+pub const InboundRejection = struct {
+    reason: RejectReason,
+    retry_after_ms: ?u32 = null,
+};
+
+/// Per-session inbound guard state (dedup ring, rate limiter, symmetric pair
+/// cap, mute flag, and hop watermark). Allocate lazily on the heap per session.
+pub const PeerGuardState = struct {
+    dedup: DedupRing = .{},
+    dedup_seeded: bool = false,
+    rate: RateLimiter = .{},
+    pairs: PairCounts = .{},
+    muted: bool = false,
+    sent_peer_mail: bool = false,
+    max_seen_hop: u8 = 0,
+    last_sweep_ms: i64 = 0,
+
+    /// Clears mute, peer-mail, hop watermark, and pair counts for a local user
+    /// turn. Returns `true` if the session was muted.
+    pub fn resetForLocalUserTurn(self: *PeerGuardState) bool {
+        const was_muted = self.muted;
+        self.muted = false;
+        self.sent_peer_mail = false;
+        self.max_seen_hop = 0;
+        self.pairs.reset();
+        return was_muted;
+    }
+
+    /// Records a delivered inbound message in dedup, pair cap, rate limiter,
+    /// and hop watermark state.
+    pub fn noteDelivered(self: *PeerGuardState, id16: [16]u8, sender_id: []const u8, hop: u8, now_ms: i64) void {
+        self.dedup.insert(id16);
+        _ = self.pairs.record(sender_id);
+        _ = self.rate.consume(sender_id, now_ms);
+        self.max_seen_hop = @max(self.max_seen_hop, hop);
+    }
+
+    fn nextOutboundHop(self: *const PeerGuardState, is_peer_turn: bool) u8 {
+        if (!is_peer_turn) return 0;
+        return @min(self.max_seen_hop +| 1, max_hop + 1);
+    }
+
+    /// Evaluates inbound guards in priority order without mutating rate or pair
+    /// counters. Callers check `dedup` first and call `noteDelivered` only on delivery.
+    pub fn checkInboundGuards(self: *const PeerGuardState, input: InboundGuardInput) ?InboundRejection {
+        if (self.muted) return .{ .reason = .peer_muted };
+        if (!input.valid_envelope) return .{ .reason = .invalid };
+        if (input.hop > max_hop) return .{ .reason = .hop_limit };
+        if (input.cross_class) return .{ .reason = .cross_class };
+        if (input.untrusted_folder) return .{ .reason = .untrusted_folder };
+        if (self.pairs.atLimit(input.sender_id)) return .{ .reason = .pair_cap };
+        switch (self.rate.check(input.sender_id, input.now_ms)) {
+            .allowed => {},
+            .limited => |retry_after_ms| return .{ .reason = .rate_limited, .retry_after_ms = retry_after_ms },
+        }
+        if (input.queue_full) return .{ .reason = .queue_full };
+        return null;
+    }
+};
+
+test "DedupRing parses lowercase hex, ignores duplicates, and wraps at 256" {
+    const parsed = DedupRing.parseHex16("0123456789abcdef0011223344556677").?;
+    try std.testing.expectEqualSlices(u8, &.{
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+    }, &parsed);
+    try std.testing.expect(DedupRing.parseHex16("") == null);
+    try std.testing.expect(DedupRing.parseHex16("0123456789abcdef001122334455667") == null);
+    try std.testing.expect(DedupRing.parseHex16("0123456789abcdef00112233445566778") == null);
+    try std.testing.expect(DedupRing.parseHex16("0123456789ABCDEF0011223344556677") == null);
+    try std.testing.expect(DedupRing.parseHex16("0123456789abcdef001122334455667g") == null);
+
+    var ring: DedupRing = .{};
+    var hex_buf: [32]u8 = undefined;
+    for (0..dedup_capacity) |i| {
+        const hex = std.mem.print(&hex_buf, "{x:0>32}", .{i}) catch unreachable;
+        const id = DedupRing.parseHex16(hex).?;
+        try std.testing.expect(!ring.contains(id));
+        ring.insert(id);
+        try std.testing.expect(ring.contains(id));
+    }
+    try std.testing.expectEqual(@as(u16, dedup_capacity), ring.len);
+    try std.testing.expectEqual(@as(u8, 0), ring.cursor);
+
+    const id0 = DedupRing.parseHex16("00000000000000000000000000000000").?;
+    const id5 = DedupRing.parseHex16("00000000000000000000000000000005").?;
+    ring.insert(id5);
+    try std.testing.expectEqual(@as(u8, 0), ring.cursor);
+    try std.testing.expect(ring.contains(id0));
+
+    const id256 = DedupRing.parseHex16("00000000000000000000000000000100").?;
+    ring.insert(id256);
+    try std.testing.expectEqual(@as(u16, dedup_capacity), ring.len);
+    try std.testing.expectEqual(@as(u8, 1), ring.cursor);
+    try std.testing.expect(!ring.contains(id0));
+    try std.testing.expect(ring.contains(id5));
+    try std.testing.expect(ring.contains(id256));
+}
+
+test "RateLimiter enforces burst 4, partial refill, backward clocks, fan-in, and LRU" {
+    var rl: RateLimiter = .{};
+    for (0..4) |_| {
+        try std.testing.expectEqual(RateDecision.allowed, rl.check("alice", 1_000));
+        try std.testing.expectEqual(RateDecision.allowed, rl.consume("alice", 1_000));
+    }
+    try std.testing.expectEqual(RateDecision{ .limited = rate_refill_ms }, rl.check("alice", 1_000));
+    try std.testing.expectEqual(RateDecision{ .limited = rate_refill_ms }, rl.consume("alice", 1_000));
+
+    // Partial refill is non-mutating on check and exact on consume.
+    try std.testing.expectEqual(RateDecision{ .limited = 6_500 }, rl.check("alice", 4_500));
+    try std.testing.expectEqual(RateDecision{ .limited = 6_500 }, rl.check("alice", 4_500));
+    try std.testing.expectEqual(RateDecision{ .limited = 6_500 }, rl.consume("alice", 4_500));
+
+    // Backward clock grants zero refill and does not rewind last_ms.
+    try std.testing.expectEqual(RateDecision{ .limited = 6_500 }, rl.check("alice", 2_000));
+    try std.testing.expectEqual(RateDecision{ .limited = 6_500 }, rl.consume("alice", 2_000));
+    try std.testing.expectEqual(RateDecision{ .limited = 6_500 }, rl.check("alice", 4_500));
+    try std.testing.expectEqual(RateDecision{ .limited = 1 }, rl.check("alice", 10_999));
+    try std.testing.expectEqual(RateDecision.allowed, rl.consume("alice", 11_000));
+    try std.testing.expectEqual(RateDecision{ .limited = rate_refill_ms }, rl.check("alice", 11_000));
+
+    // Long idle caps at burst 4.
+    for (0..4) |_| try std.testing.expectEqual(RateDecision.allowed, rl.consume("alice", 500_000));
+    try std.testing.expectEqual(RateDecision{ .limited = rate_refill_ms }, rl.check("alice", 500_000));
+
+    // N=20 fan-in: 20 distinct senders each get a full burst with zero starvation.
+    var fan: RateLimiter = .{};
+    var name_buf: [16]u8 = undefined;
+    for (0..20) |i| {
+        const sender = std.mem.print(&name_buf, "sender-{d}", .{i}) catch unreachable;
+        for (0..4) |_| try std.testing.expectEqual(RateDecision.allowed, fan.consume(sender, 0));
+        try std.testing.expectEqual(RateDecision{ .limited = rate_refill_ms }, fan.check(sender, 0));
+    }
+
+    // LRU eviction evicts the least-recently-used sender (p1 after touching p0).
+    var full: RateLimiter = .{};
+    for (0..lru_capacity) |i| {
+        const sender = std.mem.print(&name_buf, "p-{d}", .{i}) catch unreachable;
+        for (0..4) |_| try std.testing.expectEqual(RateDecision.allowed, full.consume(sender, 0));
+    }
+    try std.testing.expectEqual(RateDecision{ .limited = rate_refill_ms }, full.consume("p-0", 0));
+    try std.testing.expectEqual(RateDecision.allowed, full.consume("p-256", 0));
+    try std.testing.expectEqual(RateDecision{ .limited = rate_refill_ms }, full.check("p-0", 0));
+    try std.testing.expectEqual(RateDecision.allowed, full.check("p-1", 0));
+}
+
+test "PairCounts enforces cap 12, resets on user turn, and fails closed at 256 peers" {
+    var pairs: PairCounts = .{};
+    for (0..max_pair_messages) |_| {
+        try std.testing.expect(!pairs.atLimit("peer-a"));
+        try std.testing.expect(pairs.record("peer-a"));
+    }
+    try std.testing.expect(pairs.atLimit("peer-a"));
+    try std.testing.expect(!pairs.record("peer-a"));
+    try std.testing.expect(!pairs.atLimit("cli"));
+
+    pairs.reset();
+    try std.testing.expect(!pairs.atLimit("peer-a"));
+
+    var name_buf: [16]u8 = undefined;
+    for (0..lru_capacity) |i| {
+        const peer = std.mem.print(&name_buf, "peer-{d}", .{i}) catch unreachable;
+        try std.testing.expect(pairs.record(peer));
+    }
+    try std.testing.expect(!pairs.atLimit("peer-0"));
+    try std.testing.expect(pairs.record("peer-0"));
+    try std.testing.expect(pairs.atLimit("peer-256"));
+    try std.testing.expect(!pairs.record("peer-256"));
+}
+
+test "PeerGuardState enforces guard order, non-mutation, hop cap, reset, and mode classification" {
+    var guard: PeerGuardState = .{};
+    guard.muted = true;
+    guard.sent_peer_mail = true;
+    for (0..max_pair_messages) |_| try std.testing.expect(guard.pairs.record("alice"));
+    for (0..4) |_| try std.testing.expectEqual(RateDecision.allowed, guard.rate.consume("alice", 10_000));
+
+    var input: InboundGuardInput = .{
+        .valid_envelope = false,
+        .hop = max_hop + 1,
+        .cross_class = true,
+        .untrusted_folder = true,
+        .sender_id = "alice",
+        .now_ms = 12_500,
+        .queue_full = true,
+    };
+    try std.testing.expectEqual(RejectReason.peer_muted, guard.checkInboundGuards(input).?.reason);
+    guard.muted = false;
+    try std.testing.expectEqual(RejectReason.invalid, guard.checkInboundGuards(input).?.reason);
+    input.valid_envelope = true;
+    try std.testing.expectEqual(RejectReason.hop_limit, guard.checkInboundGuards(input).?.reason);
+    input.hop = max_hop;
+    try std.testing.expectEqual(RejectReason.cross_class, guard.checkInboundGuards(input).?.reason);
+    input.cross_class = false;
+    try std.testing.expectEqual(RejectReason.untrusted_folder, guard.checkInboundGuards(input).?.reason);
+    input.untrusted_folder = false;
+    try std.testing.expectEqual(RejectReason.pair_cap, guard.checkInboundGuards(input).?.reason);
+    guard.pairs.reset();
+    const rate_rej = guard.checkInboundGuards(input).?;
+    try std.testing.expectEqual(RejectReason.rate_limited, rate_rej.reason);
+    try std.testing.expectEqual(@as(?u32, 7_500), rate_rej.retry_after_ms);
+    input.now_ms = 20_000;
+    try std.testing.expectEqual(RejectReason.queue_full, guard.checkInboundGuards(input).?.reason);
+    input.queue_full = false;
+    // Repeated checks do not consume rate tokens or pair cap.
+    for (0..10) |_| try std.testing.expect(guard.checkInboundGuards(input) == null);
+
+    const id1 = DedupRing.parseHex16("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").?;
+    guard.noteDelivered(id1, "alice", 5, 20_000);
+    try std.testing.expect(guard.dedup.contains(id1));
+    try std.testing.expectEqual(@as(?u32, rate_refill_ms), guard.checkInboundGuards(input).?.retry_after_ms);
+    try std.testing.expectEqual(@as(u8, 0), guard.nextOutboundHop(false));
+    try std.testing.expectEqual(@as(u8, 6), guard.nextOutboundHop(true));
+    const id2 = DedupRing.parseHex16("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").?;
+    guard.noteDelivered(id2, "bob", 2, 20_000);
+    try std.testing.expectEqual(@as(u8, 6), guard.nextOutboundHop(true));
+    guard.max_seen_hop = max_hop;
+    try std.testing.expectEqual(@as(u8, 17), guard.nextOutboundHop(true));
+    guard.max_seen_hop = 17;
+    try std.testing.expectEqual(@as(u8, 17), guard.nextOutboundHop(true));
+    guard.max_seen_hop = 255;
+    try std.testing.expectEqual(@as(u8, 17), guard.nextOutboundHop(true));
+
+    guard.muted = true;
+    try std.testing.expect(guard.resetForLocalUserTurn());
+    try std.testing.expect(!guard.resetForLocalUserTurn());
+    try std.testing.expect(!guard.muted);
+    try std.testing.expect(!guard.sent_peer_mail);
+    try std.testing.expectEqual(@as(u8, 0), guard.max_seen_hop);
+    try std.testing.expectEqual(@as(u8, 1), guard.nextOutboundHop(true));
+
+    try std.testing.expectEqualStrings("peer_muted", RejectReason.peer_muted.label());
+    try std.testing.expectEqualStrings("queue_full", RejectReason.queue_full.label());
+    try std.testing.expectEqual(.denied, RejectReason.cross_class.ackStatus());
+    try std.testing.expectEqual(.denied, RejectReason.untrusted_folder.ackStatus());
+    try std.testing.expectEqual(.rejected, RejectReason.peer_muted.ackStatus());
+    try std.testing.expectEqual(.rejected, RejectReason.invalid.ackStatus());
+    try std.testing.expectEqual(.rejected, RejectReason.hop_limit.ackStatus());
+    try std.testing.expectEqual(.rejected, RejectReason.pair_cap.ackStatus());
+    try std.testing.expectEqual(.rejected, RejectReason.rate_limited.ackStatus());
+    try std.testing.expectEqual(.rejected, RejectReason.queue_full.ackStatus());
+
+    try std.testing.expectEqual(@as(?PeerClass, .prompting), PeerClass.classifyMode("ask"));
+    try std.testing.expectEqual(@as(?PeerClass, .prompting), PeerClass.classifyMode("auto"));
+    try std.testing.expectEqual(@as(?PeerClass, .full_access), PeerClass.classifyMode("full-access"));
+    try std.testing.expect(PeerClass.classifyMode("") == null);
+    try std.testing.expect(PeerClass.classifyMode("Auto") == null);
+    try std.testing.expect(PeerClass.classifyMode("full_access") == null);
+    try std.testing.expect(PeerClass.classifyMode("yolo") == null);
+}
+
 test "RecordState marks dirty only on observed field changes" {
     var rs: RecordState = .{};
     rs.update("api", "auto", .idle, null, 100);

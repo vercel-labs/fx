@@ -3437,6 +3437,10 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
 
+            if (comptime @hasDecl(App, "noteIntercomUserStop")) {
+                _ = app.noteIntercomUserStop(agent);
+            }
+
             if (comptime @hasDecl(App, "cancelPendingSubmission")) {
                 if (App.cancelPendingSubmission(app, agent)) return;
             }

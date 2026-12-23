@@ -23,6 +23,19 @@ pub const RecordState = core.RecordState;
 pub const max_handle_bytes = core.max_handle_bytes;
 pub const formatHandle = core.formatHandle;
 pub const sameBaseHandle = core.sameBaseHandle;
+pub const max_pair_messages = core.max_pair_messages;
+pub const max_hop = core.max_hop;
+pub const max_peer_steps = core.max_peer_steps;
+pub const rate_refill_ms = core.rate_refill_ms;
+pub const rate_burst_ms = core.rate_burst_ms;
+pub const dedup_capacity = core.dedup_capacity;
+pub const lru_capacity = core.lru_capacity;
+pub const PeerClass = core.PeerClass;
+pub const RejectReason = core.RejectReason;
+pub const DedupRing = core.DedupRing;
+pub const InboundGuardInput = core.InboundGuardInput;
+pub const InboundRejection = core.InboundRejection;
+pub const PeerGuardState = core.PeerGuardState;
 
 pub const Contact = contact.Contact;
 pub const State = contact.State;
@@ -40,7 +53,27 @@ pub const unlinkOfferStem = contacts.unlinkOfferStem;
 pub const hostName = contacts.hostName;
 pub const Offer = contacts.Offer;
 pub const scan = contacts.scan;
+
 pub const pollInboxStamp = spool.pollInboxStamp;
+pub const Source = spool.Source;
+pub const SenderMode = spool.SenderMode;
+pub const SpoolMessage = spool.SpoolMessage;
+pub const AckStatus = spool.AckStatus;
+pub const AckRecord = spool.AckRecord;
+pub const max_total_pending = spool.max_total_pending;
+pub const max_sender_pending = spool.max_sender_pending;
+pub const max_scan_entries = spool.max_scan_entries;
+pub const max_message_bytes = spool.max_message_bytes;
+pub const msg_id_bytes = spool.msg_id_bytes;
+pub const file_name_bytes = spool.file_name_bytes;
+pub const ParsedFileName = spool.ParsedFileName;
+pub const EnqueueResult = spool.EnqueueResult;
+pub const AckWriteResult = spool.AckWriteResult;
+pub const ReadMessageResult = spool.ReadMessageResult;
+pub const PendingEntry = spool.PendingEntry;
+pub const DrainSession = spool.DrainSession;
+pub const hasPendingMail = spool.hasPendingMail;
+pub const spoolEnqueue = spool.enqueue;
 
 test {
     _ = contact;
