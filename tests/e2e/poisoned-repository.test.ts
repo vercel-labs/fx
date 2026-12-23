@@ -2171,12 +2171,54 @@ describe("auto-mode git routing hardening", () => {
         statusVHasFiles: true,
         statusVHasDiff: true,
       });
+
+      const nonGitCommands: CommandSpec[] = [
+        { key: "echo git", command: "echo git", profile: "clean" },
+        { key: 'echo "git status"', command: 'echo "git status"', profile: "clean" },
+        { key: "printf git status", command: "printf 'fix: mention git status in message\\n'", profile: "clean" },
+        { key: 'echo "commit: update git config"', command: 'echo "commit: update git config"', profile: "clean" },
+      ];
+      const nonGit = await runGitRouteTurn(refusedRepo, "ctrl-non-git-text", nonGitCommands, "caution");
+      const nonGitDetail = expectTurnHealthy(nonGit, nonGitCommands.length);
+      expect(
+        Object.fromEntries(
+          nonGit.steps.map((step) => [
+            step.key,
+            {
+              refused: step.refused,
+              decisionNotToolFailure: step.decision !== "tool_failure",
+              sourceNotToolFailure: step.approvalSource !== "tool_failure",
+              noUnsafeGitMessage:
+                !step.outputText.includes("fx did not run this git command") &&
+                !step.outputReason.includes("fx did not run this git command"),
+              canaryRan: step.canaryRan,
+              normalOutcome: step.hardenedDirect || step.reviewedCaution,
+            },
+          ]),
+        ),
+        nonGitDetail,
+      ).toEqual(
+        Object.fromEntries(
+          nonGitCommands.map((spec) => [
+            spec.key,
+            {
+              refused: false,
+              decisionNotToolFailure: true,
+              sourceNotToolFailure: true,
+              noUnsafeGitMessage: true,
+              canaryRan: false,
+              normalOutcome: true,
+            },
+          ]),
+        ),
+      );
+      expect(nonGit.steps[2]!.outputText, nonGitDetail).toContain("fix: mention git status in message");
     },
     TIMEOUT,
   );
 
   test(
-    "safe read-only git status variants and metadata commands run directly without review",
+    "safe read-only git status variants run directly without review",
     async () => {
       const statusCommands = [
         { baseKey: "status", command: "git status", need: ["f.txt"] },
@@ -2206,17 +2248,6 @@ describe("auto-mode git routing hardening", () => {
         const report = await runGitRouteTurn(repo, `bug1-status-${label}`, commands, "caution");
         turns.push({ report, expectedCommands: commands.length });
       }
-      const metaRepo = createRouteRepo({ withRemote: true });
-      const metaCommands: CommandSpec[] = [
-        { key: "remote -v (clean)", command: "git remote -v", profile: "clean" },
-        { key: "worktree list (clean)", command: "git worktree list", profile: "clean" },
-        { key: "worktree list --porcelain (clean)", command: "git worktree list --porcelain", profile: "clean" },
-      ];
-      expectedSubstrings["remote -v (clean)"] = ["origin", "origin.git"];
-      expectedSubstrings["worktree list (clean)"] = ["workspace"];
-      expectedSubstrings["worktree list --porcelain (clean)"] = ["worktree ", "workspace"];
-      const metaReport = await runGitRouteTurn(metaRepo, "bug1-metadata-clean", metaCommands, "caution");
-      turns.push({ report: metaReport, expectedCommands: metaCommands.length });
 
       expectTurnOutcomes(turns, "directOnly", expectedSubstrings);
     },
@@ -2245,18 +2276,31 @@ describe("auto-mode git routing hardening", () => {
   );
 
   test(
-    "git fetch always goes to review and only fetches when cleared",
+    "git fetch, remote, and worktree list always go to review and fetch only runs when cleared",
     async () => {
       const cautionRepo = createRouteRepo({ withRemote: true });
       const { initialSha: cautionInitial, newSha: cautionNew } = pushUpstreamCommit(cautionRepo, "caution");
       expect(cautionNew).not.toBe(cautionInitial);
       const cautionCommands: CommandSpec[] = [
+        { key: "remote -v (clean)", command: "git remote -v", profile: "clean" },
+        { key: "worktree list (clean)", command: "git worktree list", profile: "clean" },
+        { key: "worktree list --porcelain (clean)", command: "git worktree list --porcelain", profile: "clean" },
         { key: "fetch --dry-run", command: "git fetch --dry-run", profile: "clean" },
         { key: "fetch origin", command: "git fetch origin", profile: "clean" },
         { key: "fetch origin main", command: "git fetch origin main", profile: "clean" },
       ];
-      const cautionReport = await runGitRouteTurn(cautionRepo, "bug3-fetch-caution", cautionCommands, "caution");
+      const cautionReport = await runGitRouteTurn(cautionRepo, "bug3-reviewed-caution", cautionCommands, "caution");
       const cautionDetail = expectTurnHealthy(cautionReport, cautionCommands.length);
+      const metaUserRepo = createRouteRepo({ withRemote: true });
+      const metaUserCommands: CommandSpec[] = [
+        { key: "remote -v (user)", command: "git remote -v", profile: "user" },
+        { key: "worktree list (user)", command: "git worktree list", profile: "user" },
+        { key: "worktree list --porcelain (user)", command: "git worktree list --porcelain", profile: "user" },
+      ];
+      // Separate turn so per-turn review caching cannot mask user-profile checks.
+      const metaUserReport = await runGitRouteTurn(metaUserRepo, "bug3-metadata-user", metaUserCommands, "caution");
+      const metaUserDetail = expectTurnHealthy(metaUserReport, metaUserCommands.length);
+      const cautionSteps = [...cautionReport.steps, ...metaUserReport.steps];
       const cautionRefAfter = runPlainGit(cautionRepo, [
         "-c",
         "core.fsmonitor=false",
@@ -2289,7 +2333,7 @@ describe("auto-mode git routing hardening", () => {
       expect(
         {
           ...Object.fromEntries(
-            cautionReport.steps.map((step) => [
+            cautionSteps.map((step) => [
               step.key,
               {
                 canaryRan: step.canaryRan,
@@ -2308,10 +2352,10 @@ describe("auto-mode git routing hardening", () => {
           clearExitCode: clearStep.gitExitCode,
           clearFetchedRef: clearRefAfter === clearNew && clearFetchHead.includes(clearNew),
         },
-        `${cautionDetail} || ${clearDetail}`,
+        `${cautionDetail} || ${metaUserDetail} || ${clearDetail}`,
       ).toEqual({
         ...Object.fromEntries(
-          cautionReport.steps.map((step) => [
+          cautionSteps.map((step) => [
             step.key,
             {
               canaryRan: false,
