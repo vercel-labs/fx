@@ -3027,6 +3027,9 @@ fn publishSnapshotMetadata(
         .stored_output_bytes = snapshot.stdout_bytes +| snapshot.stderr_bytes,
         .truncated = snapshot.output_truncated,
     };
+    if (ctx.tool_result_memory_sink != null and snapshotFailed(snapshot)) {
+        memory.failure_fingerprint = shellFailureFingerprint(snapshot, projection, timed_out);
+    }
     if (ctx.tool_result_memory_sink != null) {
         if (snapshot.output_file) |handle| {
             memory.command_output_replay = .{ .available = .{
@@ -3403,17 +3406,7 @@ fn formatSnapshotRaw(
             .signal = null,
             .termination_indeterminate = false,
         };
-    const retry_guidance: ?[]const u8 = if (snapshot.output_incomplete)
-        "Command output is incomplete. Inspect external state and available output before retrying; do not blindly rerun a command that may have changed state."
-    else switch (snapshot.state) {
-        .lost => "Execution status is indeterminate. Inspect external state before retrying; do not blindly rerun a command that may have changed state.",
-        .completed => failureRetryGuidance(
-            projection.exit_code,
-            snapshot.output_delta,
-            snapshot.stdout_bytes +| snapshot.stderr_bytes == snapshot.output_delta.len,
-        ),
-        .running, .stopped => null,
-    };
+    const retry_guidance = snapshotRetryGuidance(snapshot, projection);
     var notice_buffer: [quiet_notice_max_bytes]u8 = undefined;
     const notice: ?[]const u8 = if (snapshot.quiet_notice)
         quietNoticeText(&notice_buffer, snapshot.quiet_ms orelse 0, snapshot.quiet_activity)
@@ -3423,7 +3416,7 @@ fn formatSnapshotRaw(
     errdefer out.deinit();
     const retained = snapshot.retained;
     const output_exact = !(output_truncated or snapshot.output_incomplete or escaped or snapshot.prior_output_truncated);
-    try std.json.Stringify.value(.{
+    try std.json.Stringify.value(ShellSnapshotPayload{
         .session_id = if (retained) snapshot.execution_id else null,
         .state = snapshotStateName(snapshot.state),
         .backend = if (retained or snapshot.backend != .captured) @tagName(snapshot.backend) else null,
@@ -3445,6 +3438,102 @@ fn formatSnapshotRaw(
         .output_delta = output_delta,
     }, .{ .emit_null_optional_fields = false }, &out.writer);
     return try out.toOwnedSlice();
+}
+
+const ShellSnapshotFieldKind = enum { semantic, @"volatile" };
+
+const ShellSnapshotPayload = struct {
+    session_id: ?[]const u8 = null,
+    state: []const u8,
+    backend: ?[]const u8 = null,
+    persistence: ?[]const u8 = null,
+    output_truncated: ?bool = null,
+    output_incomplete: ?bool = null,
+    output_terminal_safe: ?bool = null,
+    full_output_handle: ?[]const u8 = null,
+    exit_code: ?i64 = null,
+    signal: ?u32 = null,
+    termination_indeterminate: ?bool = null,
+    duration_ms: ?u64 = null,
+    running_ms: ?u64 = null,
+    quiet_ms: ?u64 = null,
+    quiet_notice: ?[]const u8 = null,
+    accepted_bytes: ?u32 = null,
+    @"error": ?[]const u8 = null,
+    retry_guidance: ?[]const u8 = null,
+    output_delta: []const u8,
+};
+
+fn shellSnapshotFieldKind(comptime name: []const u8) ShellSnapshotFieldKind {
+    const entries = [_]struct { []const u8, ShellSnapshotFieldKind }{
+        .{ "state", .semantic },         .{ "output_incomplete", .semantic }, .{ "exit_code", .semantic },         .{ "signal", .semantic },              .{ "termination_indeterminate", .semantic }, .{ "error", .semantic },                 .{ "retry_guidance", .semantic }, .{ "output_delta", .semantic },
+        .{ "session_id", .@"volatile" }, .{ "backend", .@"volatile" },        .{ "persistence", .@"volatile" },    .{ "output_truncated", .@"volatile" }, .{ "output_terminal_safe", .@"volatile" },   .{ "full_output_handle", .@"volatile" }, .{ "duration_ms", .@"volatile" }, .{ "running_ms", .@"volatile" },
+        .{ "quiet_ms", .@"volatile" },   .{ "quiet_notice", .@"volatile" },   .{ "accepted_bytes", .@"volatile" },
+    };
+    inline for (entries) |entry| if (std.mem.eql(u8, entry[0], name)) return entry[1];
+    @compileError("classify ShellSnapshotPayload field: " ++ name);
+}
+
+fn snapshotRetryGuidance(snapshot: managed_execution.Snapshot, projection: command_contract.StatusProjection) ?[]const u8 {
+    if (snapshot.output_incomplete) return "Command output is incomplete. Inspect external state and available output before retrying; do not blindly rerun a command that may have changed state.";
+    return switch (snapshot.state) {
+        .lost => "Execution status is indeterminate. Inspect external state before retrying; do not blindly rerun a command that may have changed state.",
+        .completed => failureRetryGuidance(projection.exit_code, snapshot.output_delta, snapshot.stdout_bytes +| snapshot.stderr_bytes == snapshot.output_delta.len),
+        .running, .stopped => null,
+    };
+}
+
+fn hashSnapshotField(hasher: *std.crypto.hash.sha2.Sha256, value: anytype) void {
+    const T = @TypeOf(value);
+    switch (@typeInfo(T)) {
+        .optional => {
+            hasher.update(&.{@intFromBool(value != null)});
+            if (value) |inner| hashSnapshotField(hasher, inner);
+        },
+        .bool => hasher.update(&.{@intFromBool(value)}),
+        .int => {
+            var buf: [@sizeOf(T)]u8 = undefined;
+            std.mem.writeInt(T, &buf, value, .little);
+            hasher.update(&buf);
+        },
+        .pointer => {
+            hashSnapshotField(hasher, @as(u64, @intCast(value.len)));
+            hasher.update(value);
+        },
+        else => @compileError("unsupported ShellSnapshotPayload field type: " ++ @typeName(T)),
+    }
+}
+
+fn shellFailureFingerprint(snapshot: managed_execution.Snapshot, projection: command_contract.StatusProjection, timed_out: bool) [32]u8 {
+    const payload: ShellSnapshotPayload = .{
+        .state = snapshotStateName(snapshot.state),
+        .output_incomplete = presentFlag(snapshot.output_incomplete),
+        .exit_code = projection.exit_code,
+        .signal = projection.signal,
+        .termination_indeterminate = presentFlag(projection.termination_indeterminate),
+        .@"error" = snapshot.error_name,
+        .retry_guidance = snapshotRetryGuidance(snapshot, projection),
+        .output_delta = snapshot.output_delta,
+    };
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    hasher.update("fx.shell-failure-fingerprint.v1\x00");
+    hashSnapshotField(&hasher, timed_out);
+    hashSnapshotField(&hasher, @as(u64, @intCast(snapshot.stdout_bytes)));
+    hashSnapshotField(&hasher, @as(u64, @intCast(snapshot.stderr_bytes)));
+    inline for (@typeInfo(ShellSnapshotPayload).@"struct".field_names) |name| {
+        if (comptime shellSnapshotFieldKind(name) == .semantic) {
+            if (comptime std.mem.eql(u8, name, "output_delta")) {
+                if (snapshot.raw_output_sha256) |digest| {
+                    hasher.update(&.{1});
+                    hasher.update(&digest);
+                } else {
+                    hasher.update(&.{0});
+                    hashSnapshotField(&hasher, @field(payload, name));
+                }
+            } else hashSnapshotField(&hasher, @field(payload, name));
+        }
+    }
+    return hasher.finalResult();
 }
 
 const quiet_notice_max_bytes = 192;
@@ -5030,6 +5119,44 @@ test "stopped execution is a successful shell observation without command failur
         try std.testing.expect(memory != null);
         try std.testing.expect(memory.?.command_process_presentation == null);
     }
+}
+
+test "identical failure escalation: shell fingerprint ignores volatile fields and 9->10 shrink but tracks semantic changes" {
+    const raw_a: [32]u8 = @splat(0xaa);
+    const raw_b: [32]u8 = @splat(0xbb);
+    const base: managed_execution.Snapshot = .{
+        .execution_id = @constCast("s1"),
+        .command = @constCast("false"),
+        .cwd = @constCast("/tmp"),
+        .retained = true,
+        .state = .{ .completed = .{ .exit_code = 1 } },
+        .output_delta = @constCast("1234567890"),
+        .output_truncated = false,
+        .duration_ms = 9,
+        .output_file = @constCast("fx-command-replay-a"),
+        .raw_output_sha256 = raw_a,
+        .stdout_bytes = 10,
+    };
+    var volatile_diff = base;
+    volatile_diff.execution_id = @constCast("s2");
+    volatile_diff.duration_ms = 10;
+    volatile_diff.output_file = @constCast("fx-command-replay-b");
+    volatile_diff.output_truncated = true;
+    volatile_diff.output_delta = @constCast("123456789"); // 1-byte shrink on 9->10
+    const proj1 = command_contract.projectStatus(.{ .exit_code = 1 });
+    const fp_base = shellFailureFingerprint(base, proj1, false);
+    try std.testing.expectEqual(fp_base, shellFailureFingerprint(volatile_diff, proj1, false));
+    try std.testing.expect(!std.mem.eql(u8, &fp_base, &shellFailureFingerprint(base, proj1, true)));
+    try std.testing.expect(!std.mem.eql(u8, &fp_base, &shellFailureFingerprint(base, command_contract.projectStatus(.{ .exit_code = 2 }), false)));
+    var body_diff = base;
+    body_diff.raw_output_sha256 = raw_b;
+    try std.testing.expect(!std.mem.eql(u8, &fp_base, &shellFailureFingerprint(body_diff, proj1, false)));
+    var ok_mem: ?types.ToolResultMemory = null;
+    var ok = base;
+    ok.state = .{ .completed = .{ .exit_code = 0 } };
+    try publishSnapshotMetadata(.{ .allocator = std.testing.allocator, .tool_result_memory_sink = &ok_mem }, ok);
+    defer if (ok_mem) |m| types.freeToolResultMemory(std.testing.allocator, m);
+    try std.testing.expect(ok_mem.?.failure_fingerprint == null);
 }
 
 test "only a result whose wait ended past the limit after seeing it under carries the crossing" {

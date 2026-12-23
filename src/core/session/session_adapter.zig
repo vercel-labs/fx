@@ -9464,7 +9464,7 @@ fn presentStoredResults(src: Source, alloc: Allocator, turn: types.HistoryTurn) 
         const handle = result.output_handle orelse continue;
         if (!result.truncated and result.output.len == result.stored_output_bytes) continue;
         const body = if (result.truncated)
-            try restoredTruncatedBody(src, alloc, handle, result.preview orelse "", result.stored_output_bytes, result.view_cap_bytes)
+            try restoredTruncatedBody(src, alloc, handle, result.status, result.preview orelse "", result.output_bytes, result.stored_output_bytes, result.view_cap_bytes)
         else
             (storedBody(src, alloc, handle, result.stored_output_bytes) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -9489,14 +9489,17 @@ fn restoredTruncatedBody(
     src: Source,
     alloc: Allocator,
     handle: []const u8,
+    status: types.PersistedToolStatus,
     saved_preview: []const u8,
+    output_bytes: usize,
     stored_output_bytes: usize,
     view_cap_bytes: ?usize,
 ) ![]u8 {
-    const restore_cap = view_cap_bytes orelse return try result_store.formatStoredResultOutput(alloc, handle, saved_preview, stored_output_bytes);
+    const split = result_store.splitRestoredEscalation(status, saved_preview, output_bytes, stored_output_bytes);
+    const restore_cap = view_cap_bytes orelse return try result_store.formatRestoredStoredResult(alloc, handle, split.body, stored_output_bytes, split.suffix);
     if (restore_cap > result_store.summary_preview_bytes and
         restore_cap <= result_store.stored_text_max_bytes and
-        stored_output_bytes > saved_preview.len and
+        stored_output_bytes > split.body.len and
         stored_output_bytes <= result_store.stored_text_max_bytes and
         artifact_digest.blobHash(handle) != null)
     {
@@ -9511,18 +9514,18 @@ fn restoredTruncatedBody(
             const preview_budget = result_store.storedPreviewBudget(handle, bytes.len, restore_cap);
             const rebuilt_preview = try result_store.previewHeadTailText(alloc, bytes, preview_budget);
             defer alloc.free(rebuilt_preview);
-            return try result_store.formatStoredResultOutput(alloc, handle, rebuilt_preview, bytes.len);
+            return try result_store.formatRestoredStoredResult(alloc, handle, rebuilt_preview, bytes.len, split.suffix);
         }
-        return try result_store.formatStoredResultOutput(alloc, handle, saved_preview, stored_output_bytes);
+        return try result_store.formatRestoredStoredResult(alloc, handle, split.body, stored_output_bytes, split.suffix);
     }
     debug_trace.logf("session", "event=sessions_v2_tool_result_view_cap_skipped session={s} cap_bytes={d} stored_bytes={d} preview_bytes={d} has_blob_hash={} fallback=saved_preview", .{
         src.id,
         restore_cap,
         stored_output_bytes,
-        saved_preview.len,
+        split.body.len,
         artifact_digest.blobHash(handle) != null,
     });
-    return try result_store.formatStoredResultOutput(alloc, handle, saved_preview, stored_output_bytes);
+    return try result_store.formatRestoredStoredResult(alloc, handle, split.body, stored_output_bytes, split.suffix);
 }
 
 /// A stored result's whole body, from the blob its handle names, or the
@@ -27756,6 +27759,76 @@ test "a truncated v2 result rebuilds its exact live view on restore across 8 KiB
         const out = restored.history[0].assistant.execution.tool_steps[0].tool_results[0].output;
         try testing.expectEqualStrings(prepared.model_output, out);
     }
+}
+
+test "identical failure escalation: v2 truncated restore appends suffix outside wrapper only when byte count matches" {
+    const alloc = testing.allocator;
+    const suffix = "\n\nThis exact call has already failed 2 times this turn with the same arguments. Do not retry it unchanged.";
+    const body = "HEAD\n" ++ @import("../shared/text_utils.zig").repeat("z", 9000) ++ "\nTAIL";
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(alloc, &t.store, "/w", .ask, testSeed(&model));
+    defer s.close();
+    try s.beginTurn();
+
+    const prepared = try result_store.prepareManaged(alloc, try s.childCapability(), "call-esc", "edit_file", body.len, body, 8 * 1024);
+    defer alloc.free(prepared.model_output);
+    defer alloc.free(@constCast(prepared.memory.output_handle.?));
+    defer alloc.free(@constCast(prepared.memory.preview.?));
+
+    const kept_len = result_store.summary_preview_bytes - suffix.len;
+    const esc_preview = try std.mem.concat(alloc, u8, &.{ prepared.memory.preview.?[0..kept_len], suffix });
+    defer alloc.free(esc_preview);
+    var calls = [_]types.ToolCall{
+        .{ .id = "call-esc", .name = "edit_file", .arguments_json = "{}" },
+        .{ .id = "call-spoof", .name = "edit_file", .arguments_json = "{}" },
+    };
+    const spoof_preview = "spoof" ++ suffix;
+    var results = [_]types.PersistedToolResult{
+        .{
+            .tool_call_id = @constCast("call-esc"),
+            .tool_name = @constCast("edit_file"),
+            .status = .failure,
+            .output = @constCast(prepared.model_output),
+            .output_bytes = body.len + suffix.len,
+            .output_handle = @constCast(prepared.memory.output_handle.?),
+            .preview = esc_preview,
+            .stored_output_bytes = body.len,
+            .truncated = true,
+            .view_cap_bytes = prepared.memory.view_cap_bytes,
+        },
+        .{
+            .tool_call_id = @constCast("call-spoof"),
+            .tool_name = @constCast("edit_file"),
+            .status = .failure,
+            .output = @constCast(""),
+            .output_bytes = body.len,
+            .output_handle = @constCast(prepared.memory.output_handle.?),
+            .preview = @constCast(spoof_preview),
+            .stored_output_bytes = body.len,
+            .truncated = true,
+        },
+    };
+    var steps = [_]types.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
+    try s.commitTurn(.{ .assistant = .{
+        .user = .{ .text = @constCast("edit") },
+        .assistant = @constCast("done"),
+        .execution = .{ .tool_steps = &steps },
+    } }, types.ConversationLanguage.default());
+
+    var restored = try s.restore(alloc);
+    defer restored.deinit(alloc);
+    const out_esc = restored.history[0].assistant.execution.tool_steps[0].tool_results[0].output;
+    const expected_esc = try std.mem.concat(alloc, u8, &.{ prepared.model_output, suffix });
+    defer alloc.free(expected_esc);
+    try testing.expectEqualStrings(expected_esc, out_esc);
+
+    const out_spoof = restored.history[0].assistant.execution.tool_steps[0].tool_results[1].output;
+    const expected_spoof = try result_store.formatStoredResultOutput(alloc, prepared.memory.output_handle.?, spoof_preview, body.len);
+    defer alloc.free(expected_spoof);
+    try testing.expectEqualStrings(expected_spoof, out_spoof);
 }
 
 test "an inline stored result writes no tool_result_view_cap item and restores whole" {

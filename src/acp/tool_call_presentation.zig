@@ -206,11 +206,14 @@ pub fn shellUpdateContentText(
     tool_name: []const u8,
     output: []const u8,
 ) Allocator.Error!?[]u8 {
+    if (comptime !@import("build_options").builtin_tools) return null;
     if (!std.mem.eql(u8, tool_name, "shell")) return null;
+    const split = tool_result_errors.splitIdenticalFailureEscalation(output);
+    const json_body = if (split) |s| s.body else output;
     const parsed = json_decode.parseFromSlice(
         ShellResultView,
         alloc,
-        output,
+        json_body,
         .{ .ignore_unknown_fields = true },
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -237,6 +240,7 @@ pub fn shellUpdateContentText(
         text,
         marker_break,
         if (cut) shell_output_cut_marker else "",
+        if (split) |s| s.suffix else "",
     });
 }
 
@@ -251,16 +255,25 @@ const preview_bytes = 200;
 /// toward the 200 bytes (`prompt_handler.stripAnsiPrefixAlloc`). Caller owns
 /// the returned text.
 pub fn toolUpdateContentText(alloc: Allocator, is_failure: bool, output: []const u8) Allocator.Error![]const u8 {
-    if (!text_utils.isModelSafeText(output)) return alloc.dupe(u8, omittedOutputNotice(output));
+    const split = if (is_failure) tool_result_errors.splitIdenticalFailureEscalation(output) else null;
+    const body = if (split) |s| s.body else output;
+    if (!text_utils.isModelSafeText(body)) {
+        const notice = omittedOutputNotice(body);
+        return if (split) |s| std.mem.concat(alloc, u8, &.{ notice, s.suffix }) else alloc.dupe(u8, notice);
+    }
     const keeps_full_text = is_failure and
-        (tool_result_errors.isToolPermissionDeniedOutput(output) or
-            tool_result_errors.isToolReviewHeldOutput(output));
+        (tool_result_errors.isToolPermissionDeniedOutput(body) or
+            tool_result_errors.isToolReviewHeldOutput(body));
     const plain = if (keeps_full_text)
-        try prompt_handler.stripAnsiAlloc(alloc, output)
+        try prompt_handler.stripAnsiAlloc(alloc, body)
     else
-        (try prompt_handler.stripAnsiPrefixAlloc(alloc, output, preview_bytes)).text;
-    // Both return a slice of `output` when it holds no escape.
-    if (plain.ptr == output.ptr) return alloc.dupe(u8, plain);
+        (try prompt_handler.stripAnsiPrefixAlloc(alloc, body, preview_bytes)).text;
+    if (split) |s| {
+        defer if (plain.ptr != body.ptr) alloc.free(plain);
+        return std.mem.concat(alloc, u8, &.{ plain, s.suffix });
+    }
+    // Both return a slice of `body` when it holds no escape.
+    if (plain.ptr == body.ptr) return alloc.dupe(u8, plain);
     return plain;
 }
 
@@ -577,4 +590,22 @@ test "shell update content leaves other results to the generic preview" {
     );
     try expectShellUpdateContent(null, "shell", "{\"state\":\"completed\",\"output_delta\":\"cut mid-str");
     try expectShellUpdateContent(null, "shell", "shell result is unavailable");
+}
+
+test "identical failure escalation: ACP tool update preserves suffix outside 200-byte cap" {
+    const alloc = std.testing.allocator;
+    const suffix = "\n\nThis exact call has already failed 2 times this turn with the same arguments. Do not retry it unchanged.";
+    const shell_out = "{\"state\":\"completed\",\"exit_code\":1,\"output_delta\":\"ACP_ERR\\n\"}" ++ suffix;
+    const shell_shown = (try shellUpdateContentText(alloc, "shell", shell_out)) orelse return error.TestUnexpectedResult;
+    defer alloc.free(shell_shown);
+    try std.testing.expectEqualStrings("ACP_ERR\n" ++ suffix, shell_shown);
+
+    const long_body = text_utils.repeat("x", 260);
+    const generic_shown = try toolUpdateContentText(alloc, true, long_body ++ suffix);
+    defer alloc.free(generic_shown);
+    try std.testing.expectEqualStrings(text_utils.repeat("x", preview_bytes) ++ suffix, generic_shown);
+
+    const ok_shown = try toolUpdateContentText(alloc, false, long_body ++ suffix);
+    defer alloc.free(ok_shown);
+    try std.testing.expectEqualStrings(text_utils.repeat("x", preview_bytes), ok_shown);
 }

@@ -1201,3 +1201,96 @@ test "malformed tool arguments JSON reports the diagnosis without source bytes" 
     try std.testing.expectEqualStrings("rejected_value", rejected_details.get("failure").?.string);
     try std.testing.expect(rejected_details.get("error_offset") == null);
 }
+
+const identical_failure_escalation_prefix = "\n\nThis exact call has already failed ";
+const identical_failure_escalation_suffix = " times this turn with the same arguments. Do not retry it unchanged.";
+pub const identical_failure_escalation_max_bytes: usize =
+    identical_failure_escalation_prefix.len + 10 + identical_failure_escalation_suffix.len;
+
+pub const IdenticalFailureEscalationSplit = struct {
+    body: []const u8,
+    suffix: []const u8,
+    count: u32,
+};
+
+pub fn formatIdenticalFailureEscalation(
+    buf: *[identical_failure_escalation_max_bytes]u8,
+    failure_count: u32,
+) []const u8 {
+    @memcpy(buf[0..identical_failure_escalation_prefix.len], identical_failure_escalation_prefix);
+    const digits = std.mem.print(buf[identical_failure_escalation_prefix.len..], "{d}", .{failure_count}) catch unreachable;
+    const tail_start = identical_failure_escalation_prefix.len + digits.len;
+    @memcpy(buf[tail_start..][0..identical_failure_escalation_suffix.len], identical_failure_escalation_suffix);
+    return buf[0 .. tail_start + identical_failure_escalation_suffix.len];
+}
+
+/// Splits a canonical trailing identical-failure escalation suffix (`count >= 2`,
+/// no leading zeros) from `text` in O(1) time without allocating.
+pub fn splitIdenticalFailureEscalation(text: []const u8) ?IdenticalFailureEscalationSplit {
+    if (!std.mem.endsWith(u8, text, identical_failure_escalation_suffix)) return null;
+    const before_suffix = text[0 .. text.len - identical_failure_escalation_suffix.len];
+    var digit_start = before_suffix.len;
+    var digits: usize = 0;
+    while (digit_start > 0 and digits < 10 and std.ascii.isDigit(before_suffix[digit_start - 1])) {
+        digit_start -= 1;
+        digits += 1;
+    }
+    if (digits == 0) return null;
+    const count_slice = before_suffix[digit_start..];
+    if (count_slice[0] == '0') return null;
+    const before_digits = before_suffix[0..digit_start];
+    if (!std.mem.endsWith(u8, before_digits, identical_failure_escalation_prefix)) return null;
+    const count = std.fmt.parseInt(u32, count_slice, 10) catch return null;
+    if (count < 2) return null;
+    const split_at = before_digits.len - identical_failure_escalation_prefix.len;
+    return .{ .body = text[0..split_at], .suffix = text[split_at..], .count = count };
+}
+
+test "identical failure escalation: format and split round-trip and reject non-canonical counts" {
+    var buf: [identical_failure_escalation_max_bytes]u8 = undefined;
+    const s2 = formatIdenticalFailureEscalation(&buf, 2);
+    try std.testing.expectEqual(@as(usize, 106), s2.len);
+    const full = try std.mem.concat(std.testing.allocator, u8, &.{ "boom", s2 });
+    defer std.testing.allocator.free(full);
+    const split = splitIdenticalFailureEscalation(full) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("boom", split.body);
+    try std.testing.expectEqualStrings(s2, split.suffix);
+    try std.testing.expectEqual(@as(u32, 2), split.count);
+    for ([_][]const u8{
+        identical_failure_escalation_prefix ++ "1" ++ identical_failure_escalation_suffix,
+        identical_failure_escalation_prefix ++ "02" ++ identical_failure_escalation_suffix,
+        identical_failure_escalation_prefix ++ "4294967296" ++ identical_failure_escalation_suffix,
+        identical_failure_escalation_prefix ++ "12345678901" ++ identical_failure_escalation_suffix,
+    }) |bad| try std.testing.expect(splitIdenticalFailureEscalation(bad) == null);
+}
+
+const escalation_split_fuzz_buffer_bytes = 512;
+
+fn fuzzSplitIdenticalFailureEscalation(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [escalation_split_fuzz_buffer_bytes]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    const input = buffer[0..len];
+    if (splitIdenticalFailureEscalation(input)) |split| {
+        try std.testing.expect(split.count >= 2);
+        try std.testing.expectEqual(input.len, split.body.len + split.suffix.len);
+        var formatted: [identical_failure_escalation_max_bytes]u8 = undefined;
+        try std.testing.expectEqualStrings(formatIdenticalFailureEscalation(&formatted, split.count), split.suffix);
+    }
+}
+
+test "identical failure escalation: splitIdenticalFailureEscalation parses only canonical suffixes on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzSplitIdenticalFailureEscalation, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "boom" ++ identical_failure_escalation_prefix ++ "2" ++ identical_failure_escalation_suffix,
+            identical_failure_escalation_prefix ++ "4294967295" ++ identical_failure_escalation_suffix,
+            identical_failure_escalation_prefix ++ "4294967296" ++ identical_failure_escalation_suffix,
+            identical_failure_escalation_prefix ++ "02" ++ identical_failure_escalation_suffix,
+            identical_failure_escalation_prefix ++ "1" ++ identical_failure_escalation_suffix,
+        }) ++ @import("fuzz_corpus").identical_failure_escalation_split.*),
+    });
+}
+
+test "every saved input of the identical_failure_escalation_split fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").identical_failure_escalation_split, escalation_split_fuzz_buffer_bytes);
+}

@@ -617,10 +617,12 @@ const FinalToolResult = struct {
     call_id: []u8,
     hook_replaced: bool,
     preview: ?ask_tool_call_json.ResultPreview,
+    escalation_suffix: ?[]u8 = null,
 
     fn deinit(self: FinalToolResult, alloc: Allocator) void {
         alloc.free(self.call_id);
         if (self.preview) |preview| preview.deinit(alloc);
+        if (self.escalation_suffix) |suffix| alloc.free(suffix);
     }
 };
 
@@ -3353,9 +3355,19 @@ fn attachFinalResultsLocked(ctx: *AskContext) void {
             if (final.hook_replaced) {
                 record.result_preview = final.preview;
                 final.preview = null;
-            } else {
-                record.result_preview = own;
-                own_shown = true;
+            } else if (own) |preview| {
+                if (final.escalation_suffix) |suffix| {
+                    if (ask_tool_call_json.appendEscalationSuffix(ctx.alloc, preview, suffix)) |updated| {
+                        record.result_preview = updated;
+                    } else |_| {
+                        // On OOM, keep the already-masked unescalated preview instead of dropping it.
+                        record.result_preview = preview;
+                        own_shown = true;
+                    }
+                } else {
+                    record.result_preview = preview;
+                    own_shown = true;
+                }
             }
             break;
         }
@@ -3383,7 +3395,7 @@ fn observeToolResult(raw_ctx: *anyopaque, _: usize, event: observation.Event) vo
         .tool_result => |value| value,
         else => return,
     };
-    appendFinalToolResult(ctx, result.call.id, result.output, result.hook_replaced) catch |err| {
+    appendFinalToolResult(ctx, result.call.id, result.output, result.hook_replaced, result.escalated) catch |err| {
         // The record then has no `result`, never the tool's own output.
         debug_trace.logf("cli_ask", "tool-call final result dropped name={s} err={s}", .{ result.call.name, @errorName(err) });
     };
@@ -3392,14 +3404,27 @@ fn observeToolResult(raw_ctx: *anyopaque, _: usize, event: observation.Event) vo
 /// Notes that the runtime settled `call_id`. A hook's replacement is masked
 /// here, on its own; the tool's own output was masked whole when its record
 /// was made, before the runtime's budget could cut a secret from its key.
-fn appendFinalToolResult(ctx: *AskContext, call_id: []const u8, output: []const u8, hook_replaced: bool) Allocator.Error!void {
+fn appendFinalToolResult(ctx: *AskContext, call_id: []const u8, output: []const u8, hook_replaced: bool, escalated: bool) Allocator.Error!void {
     const preview = if (hook_replaced) try ask_tool_call_json.previewResult(ctx.alloc, output) else null;
     errdefer if (preview) |value| value.deinit(ctx.alloc);
+    const escalation_suffix = if (!hook_replaced and escalated)
+        if (tool_result_errors.splitIdenticalFailureEscalation(output)) |split|
+            try ctx.alloc.dupe(u8, split.suffix)
+        else
+            null
+    else
+        null;
+    errdefer if (escalation_suffix) |suffix| ctx.alloc.free(suffix);
     const owned_id = try ctx.alloc.dupe(u8, call_id);
     errdefer ctx.alloc.free(owned_id);
     ctx.tool_call_records_mutex.lockUncancelable(io_mod.getIo());
     defer ctx.tool_call_records_mutex.unlock(io_mod.getIo());
-    try ctx.final_tool_results.append(ctx.alloc, .{ .call_id = owned_id, .hook_replaced = hook_replaced, .preview = preview });
+    try ctx.final_tool_results.append(ctx.alloc, .{
+        .call_id = owned_id,
+        .hook_replaced = hook_replaced,
+        .preview = preview,
+        .escalation_suffix = escalation_suffix,
+    });
 }
 
 fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
@@ -12454,6 +12479,45 @@ test "fx ask json masks a tool's whole output before the runtime's budget can cu
     try std.testing.expect(std.mem.find(u8, shown.text, "opaque") == null);
     try std.testing.expect(std.mem.find(u8, shown.text, "name: demo") != null);
     try std.testing.expectEqual(own_output.len, shown.bytes);
+}
+
+test "identical failure escalation: fx ask json appends suffix once while preserving whole-output secret masking and >4096 cap" {
+    const alloc = std.testing.allocator;
+    var ctx = AskContext.init(alloc, testConfig(), .{
+        .context_registry = test_no_context_registry,
+        .tool_set = builtin_tools.advertisement_set,
+    }, "/tmp/workspace");
+    defer ctx.deinit();
+    ctx.output_mode = .json;
+    const observer = agentRuntimeDeps(&ctx).observer orelse return error.MissingObserver;
+    const suffix = "\n\nThis exact call has already failed 2 times this turn with the same arguments. Do not retry it unchanged.";
+
+    const own_secret = "ok\ndeploy_token: hidden-secret\n";
+    try appendToolCallRecord(&ctx, .{ .id = "sec", .name = "shell", .arguments_json = "{}" }, "error", .{ .status = .failure, .model_output = own_secret }, null, null);
+    observer.emit(.{ .tool_result = .{ .call = .{ .id = "sec", .name = "shell", .arguments_json = "{}" }, .output = "cut" ++ suffix, .status = .failure, .hook_replaced = false, .escalated = true } });
+
+    const big = text_utils.repeat("x", 5000);
+    try recordToolCallFailed(@ptrCast(&ctx), alloc, .{ .id = "bigf", .name = "edit_file", .arguments_json = "{}" }, big, null, null, .{});
+    observer.emit(.{ .tool_result = .{ .call = .{ .id = "bigf", .name = "edit_file", .arguments_json = "{}" }, .output = big ++ suffix, .status = .failure, .hook_replaced = false, .escalated = true } });
+
+    try appendToolCallRecord(&ctx, .{ .id = "hook", .name = "shell", .arguments_json = "{}" }, "error", .{ .status = .failure, .model_output = "raw" }, null, null);
+    observer.emit(.{ .tool_result = .{ .call = .{ .id = "hook", .name = "shell", .arguments_json = "{}" }, .output = "replaced" ++ suffix, .status = .failure, .hook_replaced = true, .escalated = true } });
+
+    const result = try takePromptRunResult(&ctx, alloc);
+    defer result.deinit(alloc);
+    const sec_shown = result.tool_calls[0].result_preview.?;
+    try std.testing.expect(std.mem.find(u8, sec_shown.text, "hidden-secret") == null);
+    try std.testing.expect(std.mem.endsWith(u8, sec_shown.text, suffix));
+    try std.testing.expectEqual(own_secret.len + suffix.len, sec_shown.bytes);
+
+    const big_shown = result.tool_calls[1].result_preview.?;
+    try std.testing.expectEqual(@as(usize, 4096), big_shown.text.len);
+    try std.testing.expect(std.mem.endsWith(u8, big_shown.text, suffix));
+    try std.testing.expectEqual(5000 + suffix.len, big_shown.bytes);
+    try std.testing.expect(big_shown.truncated);
+
+    const hook_shown = result.tool_calls[2].result_preview.?;
+    try std.testing.expectEqualStrings("replaced" ++ suffix, hook_shown.text);
 }
 
 test "fx ask --stream-events tool_start shows null arguments for a call whose arguments fx could not read" {

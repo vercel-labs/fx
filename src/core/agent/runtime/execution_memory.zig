@@ -1187,6 +1187,13 @@ fn prepareExecutionOutputIn(
             arena.free(clean_answer);
         }
     }
+    if (comptime @import("build_options").builtin_tools) {
+        if (execution.status == .failure and !std.mem.eql(u8, tool_call.name, "shell")) {
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(execution.model_output, &digest, .{});
+            prepared.memory.failure_fingerprint = digest;
+        }
+    }
     if (execution.status == .failure and !prepared.memory.truncated) {
         if (execution.display_output) |display| {
             const clean = try tool_result_limits.prepareSanitizedOutput(arena, display);
@@ -1266,7 +1273,9 @@ fn prepareCapturedOutputIn(
         };
     }
     const effective_cap = tool_result_limits.effectiveInlineCapForTool(tool_call.name, max_tool_result_bytes);
-    const required_command_replay = if (capture) |candidate|
+    const required_command_replay = if (comptime !@import("build_options").builtin_tools)
+        false
+    else if (capture) |candidate|
         candidate.policy() == .required
     else
         false;
@@ -1699,6 +1708,11 @@ pub fn applyToolResultMemory(
     if (source_memory.user_answer_text) |answer_text| {
         if (prepared.user_answer_text == null) prepared.user_answer_text = answer_text;
     }
+    if (comptime @import("build_options").builtin_tools) {
+        if (source_memory.failure_fingerprint) |fingerprint| {
+            prepared.failure_fingerprint = fingerprint;
+        }
+    }
     const source_covers_full_file =
         source_memory.model_view_covers_full_file orelse return;
     prepared.model_view_covers_full_file =
@@ -1718,6 +1732,7 @@ pub fn finalizeCommandReplay(
     session_child_capability: ?*session_child_store.SessionChildCapability,
     capture: ?*command_replay_store.Capture,
 ) !void {
+    if (comptime !@import("build_options").builtin_tools) return;
     const candidate = capture orelse return;
     if (!candidate.hasOutput()) {
         candidate.discard(arena);

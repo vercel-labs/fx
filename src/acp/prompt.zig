@@ -578,6 +578,59 @@ fn nextPromptTurnId() u64 {
     return prompt_turn_ids.fetchAdd(1, .seq_cst) + 1;
 }
 
+const PendingFailureCompletion = struct {
+    arena: std.heap.ArenaAllocator,
+    call_id: []u8,
+    provisional_id: ?[]u8,
+    tool_name: []u8,
+    acp_id: []u8,
+    model_output: []u8,
+    display_output: ?[]u8,
+    command_result_json: ?[]u8,
+    tool_images: []types.ToolImage,
+    keep_journal: bool,
+    is_shell: bool,
+
+    fn deinit(self: *PendingFailureCompletion) void {
+        self.arena.deinit();
+    }
+};
+
+const PendingEscalation = struct {
+    call_id: []u8,
+    suffix: ?[]u8,
+    fn deinit(self: PendingEscalation, alloc: Allocator) void {
+        alloc.free(self.call_id);
+        if (self.suffix) |s| alloc.free(s);
+    }
+};
+
+fn observeToolResult(raw_ctx: *anyopaque, step: usize, event: observation.Event) void {
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    if (ctx.wrapped_observer_sink) |sink| sink.emit_fn(sink.context, step, event);
+    if (event == .tool_result) ctx.handleObservedToolResult(event.tool_result);
+}
+
+fn emitFailureCompletion(ctx: *AcpContext, c: PendingFailureCompletion, suffix: []const u8) void {
+    const model = if (suffix.len > 0) std.mem.concat(ctx.alloc, u8, &.{ c.model_output, suffix }) catch c.model_output else c.model_output;
+    defer if (model.ptr != c.model_output.ptr) ctx.alloc.free(model);
+    const display: ?[]const u8 = if (c.display_output) |d| if (suffix.len > 0) std.mem.concat(ctx.alloc, u8, &.{ d, suffix }) catch d else d else null;
+    defer if (display) |v| if (v.ptr != c.display_output.?.ptr) ctx.alloc.free(v);
+    if (c.keep_journal) keepToolResultParts(ctx, c.call_id, c.tool_name, true, model, c.tool_images);
+    if (ctx.finalUpdateSent(c.call_id) or (if (c.provisional_id) |p| ctx.finalUpdateSent(p) else false)) return;
+    const visible = display orelse model;
+    if (c.is_shell) {
+        if (tool_call_presentation.shellUpdateContentText(ctx.alloc, c.tool_name, visible) catch null) |text| {
+            defer ctx.alloc.free(text);
+            // A card whose final update fails to send is closed at turn end (`AcpContext.finishOpenToolCalls`).
+            ctx.sendToolCallFinal(c.acp_id, .failed, text, c.command_result_json) catch {};
+            return;
+        }
+    }
+    // A card whose final update fails to send is closed at turn end (`AcpContext.finishOpenToolCalls`).
+    ctx.sendToolCallOutcome(c.acp_id, true, visible, c.command_result_json) catch {};
+}
+
 const AcpContext = struct {
     alloc: Allocator,
     state: *server.ServerState,
@@ -634,6 +687,14 @@ const AcpContext = struct {
     captured_permission_mode: ?PermissionMode = null,
     current_prompt_input: ?*ParsedPromptInput = null,
     observer: ?*observation.Observer = null,
+    tool_result_observer: observation.Observer = undefined,
+    tool_result_observer_installed: bool = false,
+    wrapped_observer_sink: ?observation.Sink = null,
+    /// Leaf lock guarding queued failed tool completions awaiting `.tool_result`
+    /// so each card emits one final update and one journal write after escalation.
+    pending_failures_mutex: std.Io.Mutex = .init,
+    pending_failure_completions: std.ArrayList(PendingFailureCompletion) = .empty,
+    pending_escalations: std.ArrayList(PendingEscalation) = .empty,
     /// The web host's steering as this turn saw it: open at least once, and
     /// closed by the turn itself at its finalizing boundary. Steering that
     /// was open and that the host closed is the user's cancel; a host that
@@ -727,6 +788,18 @@ const AcpContext = struct {
         }
         self.command_output_tails.deinit(self.alloc);
         self.reply_text.end(self.alloc, "a reply");
+        if (self.observer) |inner| {
+            if (self.wrapped_observer_sink) |saved| {
+                if (inner.sink.emit_fn == observeToolResult) inner.sink = saved;
+                self.wrapped_observer_sink = null;
+            }
+        }
+        self.pending_failures_mutex.lockUncancelable(io);
+        defer self.pending_failures_mutex.unlock(io);
+        for (self.pending_failure_completions.items) |*item| item.deinit();
+        self.pending_failure_completions.deinit(self.alloc);
+        for (self.pending_escalations.items) |item| item.deinit(self.alloc);
+        self.pending_escalations.deinit(self.alloc);
     }
 
     fn hasPublishedToolCall(self: *AcpContext, tool_call_id: []const u8) bool {
@@ -1070,6 +1143,7 @@ const AcpContext = struct {
     /// failed or paused turn can end with a provider search still announced,
     /// so the turn's end is the last point where the client can learn that.
     fn finishOpenToolCalls(self: *AcpContext, text: []const u8) void {
+        self.flushPendingFailureCompletions();
         var open_ids: std.ArrayList([]const u8) = .empty;
         defer open_ids.deinit(self.alloc);
         {
@@ -1089,6 +1163,68 @@ const AcpContext = struct {
                 debug_trace.logf("acp", "tool call card left open call_id={s} err={s}", .{ call_id, @errorName(err) });
             };
         }
+    }
+
+    fn flushPendingFailureCompletions(self: *AcpContext) void {
+        self.pending_failures_mutex.lockUncancelable(io_mod.getIo());
+        var pending = self.pending_failure_completions;
+        self.pending_failure_completions = .empty;
+        for (self.pending_escalations.items) |*entry| entry.deinit(self.alloc);
+        self.pending_escalations.clearRetainingCapacity();
+        self.pending_failures_mutex.unlock(io_mod.getIo());
+        defer pending.deinit(self.alloc);
+        for (pending.items) |*completion| {
+            defer completion.deinit();
+            emitFailureCompletion(self, completion.*, "");
+        }
+    }
+
+    fn queuePendingFailure(self: *AcpContext, call: ToolCall, acp_id: []const u8, model_output: []const u8, display_output: ?[]const u8, cmd_json: ?[]const u8, images: []const types.ToolImage, keep_journal: bool, is_shell: bool) Allocator.Error!void {
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+        const call_id = try a.dupe(u8, call.id);
+        const provisional_id = if (call.provisional_id) |id| try a.dupe(u8, id) else null;
+        const tool_name = try a.dupe(u8, call.name);
+        const owned_acp_id = try a.dupe(u8, acp_id);
+        const owned_model = try a.dupe(u8, model_output);
+        const owned_display = if (display_output) |v| try a.dupe(u8, v) else null;
+        const owned_cmd = if (cmd_json) |v| try a.dupe(u8, v) else null;
+        const owned_images = try types.dupeToolImages(a, images);
+        const entry: PendingFailureCompletion = .{ .arena = arena, .call_id = call_id, .provisional_id = provisional_id, .tool_name = tool_name, .acp_id = owned_acp_id, .model_output = owned_model, .display_output = owned_display, .command_result_json = owned_cmd, .tool_images = owned_images, .keep_journal = keep_journal, .is_shell = is_shell };
+        self.pending_failures_mutex.lockUncancelable(io_mod.getIo());
+        defer self.pending_failures_mutex.unlock(io_mod.getIo());
+        try self.pending_failure_completions.append(self.alloc, entry);
+    }
+
+    fn takeByCallId(self: *AcpContext, comptime T: type, list: *std.ArrayList(T), call_id: []const u8) ?T {
+        self.pending_failures_mutex.lockUncancelable(io_mod.getIo());
+        defer self.pending_failures_mutex.unlock(io_mod.getIo());
+        for (list.items, 0..) |item, i| if (std.mem.eql(u8, item.call_id, call_id)) return list.orderedRemove(i);
+        return null;
+    }
+
+    fn handleObservedToolResult(self: *AcpContext, observed: @FieldType(observation.Event, "tool_result")) void {
+        const suffix: []const u8 = if (observed.escalated) if (tool_result_errors.splitIdenticalFailureEscalation(observed.output)) |s| s.suffix else "" else "";
+        if (self.takeByCallId(PendingFailureCompletion, &self.pending_failure_completions, observed.call.id)) |found| {
+            var completion = found;
+            defer completion.deinit();
+            emitFailureCompletion(self, completion, suffix);
+            return;
+        }
+        if (observed.status != .failure or self.finalUpdateSent(observed.call.id)) return;
+        const owned_call_id = self.alloc.dupe(u8, observed.call.id) catch return;
+        const suf = if (suffix.len > 0) self.alloc.dupe(u8, suffix) catch {
+            self.alloc.free(owned_call_id);
+            return;
+        } else null;
+        self.pending_failures_mutex.lockUncancelable(io_mod.getIo());
+        defer self.pending_failures_mutex.unlock(io_mod.getIo());
+        if (self.pending_escalations.items.len >= 256) self.pending_escalations.orderedRemove(0).deinit(self.alloc);
+        self.pending_escalations.append(self.alloc, .{ .call_id = owned_call_id, .suffix = suf }) catch {
+            self.alloc.free(owned_call_id);
+            if (suf) |s| self.alloc.free(s);
+        };
     }
 
     /// Shows a subagent's report on the call that sent its work, after that
@@ -4281,9 +4417,20 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         store.home
     else
         null;
+    ctx.tool_result_observer_installed = true;
+    const runtime_observer: *observation.Observer = if (ctx.observer) |inner| blk: {
+        if (inner.sink.emit_fn != observeToolResult) {
+            ctx.wrapped_observer_sink = inner.sink;
+            inner.sink = .{ .context = @ptrCast(ctx), .emit_fn = observeToolResult };
+        }
+        break :blk inner;
+    } else blk: {
+        ctx.tool_result_observer = .{ .sink = .{ .context = @ptrCast(ctx), .emit_fn = observeToolResult } };
+        break :blk &ctx.tool_result_observer;
+    };
     var deps: agent_runtime.AgentRuntimeDeps = .{
         .ctx = @ptrCast(ctx),
-        .observer = ctx.observer,
+        .observer = runtime_observer,
         .agent_stream_provider = webModelStream(ctx, server.streamProviderFor(ctx.state, ctx.state.active_session.?.provider)),
         .report_usage = reportUsage,
         .flush_assistant_stream_per_content_chunk = host_target.is_wasm,
@@ -5401,17 +5548,22 @@ fn completeAuthorizedToolCallTransport(
 /// unanswered.
 fn keepToolResult(ctx: *AcpContext, call: ToolCall, result: ToolExecutionResult) void {
     if (result.cancelled) return;
+    const images = if (result.tool_result_memory) |memory| memory.tool_images else &.{};
+    keepToolResultParts(ctx, call.id, call.name, result.status == .failure, result.model_output, images);
+}
+
+fn keepToolResultParts(ctx: *AcpContext, call_id: []const u8, tool_name: []const u8, failed: bool, output: []const u8, images: []const types.ToolImage) void {
     const session = if (ctx.state.active_session) |*value| value else return;
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
     session.sink.toolResult(.{
-        .id = call.id,
-        .name = call.name,
-        .failed = result.status == .failure,
-        .output = result.model_output,
-        .images = if (result.tool_result_memory) |memory| memory.tool_images else &.{},
+        .id = call_id,
+        .name = tool_name,
+        .failed = failed,
+        .output = output,
+        .images = images,
     }) catch |err| {
-        debug_trace.logf("session", "event=libfx_journal_tool_result_dropped call={s} err={s} answered_by=next_progress", .{ call.id, @errorName(err) });
+        debug_trace.logf("session", "event=libfx_journal_tool_result_dropped call={s} err={s} answered_by=next_progress", .{ call_id, @errorName(err) });
     };
 }
 
@@ -5421,6 +5573,14 @@ fn completeToolCallTransport(
     acp_id: []const u8,
     result: ToolExecutionResult,
 ) ToolExecutionResult {
+    if (result.status == .failure and !result.cancelled and
+        ctx.tool_result_observer_installed and
+        !std.mem.eql(u8, call.name, types.user_question_tool_name))
+    {
+        const images = if (result.tool_result_memory) |memory| memory.tool_images else &.{};
+        // On OOM queuing, fall through and emit the unescalated update synchronously so the card never stalls.
+        if (ctx.queuePendingFailure(call, acp_id, result.model_output, result.display_output, result.command_result_json, images, true, true)) return result else |_| {}
+    }
     keepToolResult(ctx, call, result);
     if (result.status != .failure and file_mutation_contract.isToolName(call.name) and
         result.committed_file_handoff != null)
@@ -5559,9 +5719,7 @@ fn recordToolCallRejected(
         if (ctx.finalUpdateSent(provisional_id)) return;
     }
     const acp_id = try pendingToolCallId(ctx, arena, call);
-    // A card whose final update was not sent is closed when the turn ends
-    // (`AcpContext.finishOpenToolCalls`).
-    ctx.sendToolCallOutcome(acp_id, true, display_output orelse model_output, command_result_json) catch {};
+    emitOrQueueRecordedFailure(ctx, call, acp_id, model_output, display_output, command_result_json);
 }
 
 fn recordToolCallFailed(
@@ -5575,9 +5733,26 @@ fn recordToolCallFailed(
 ) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     const acp_id = try pendingToolCallId(ctx, arena, call);
+    emitOrQueueRecordedFailure(ctx, call, acp_id, model_output, display_output, command_result_json);
+}
+
+fn emitOrQueueRecordedFailure(ctx: *AcpContext, call: ToolCall, acp_id: []const u8, model_output: []const u8, display_output: ?[]const u8, cmd_json: ?[]const u8) void {
+    const raw = display_output orelse model_output;
+    if (ctx.tool_result_observer_installed) {
+        if (ctx.takeByCallId(PendingEscalation, &ctx.pending_escalations, call.id)) |entry| {
+            defer entry.deinit(ctx.alloc);
+            const shown = if (entry.suffix) |suffix| std.mem.concat(ctx.alloc, u8, &.{ raw, suffix }) catch raw else raw;
+            defer if (shown.ptr != raw.ptr) ctx.alloc.free(shown);
+            // A card whose final update fails to send is closed at turn end (`AcpContext.finishOpenToolCalls`).
+            ctx.sendToolCallOutcome(acp_id, true, shown, cmd_json) catch {};
+            return;
+        }
+        // On OOM queuing, fall through and emit the unescalated update synchronously so the card never stalls.
+        if (ctx.queuePendingFailure(call, acp_id, model_output, display_output, cmd_json, &.{}, false, false)) return else |_| {}
+    }
     // A card whose final update was not sent is closed when the turn ends
     // (`AcpContext.finishOpenToolCalls`).
-    ctx.sendToolCallOutcome(acp_id, true, display_output orelse model_output, command_result_json) catch {};
+    ctx.sendToolCallOutcome(acp_id, true, raw, cmd_json) catch {};
 }
 
 /// The output whose preview a finished call's tool_call_update shows: a
@@ -13237,4 +13412,67 @@ test "ACP manual /compact records a stopped confirmed price only with provider_u
             try std.testing.expect(v2.usage == null);
         }
     }
+}
+
+test "identical failure escalation: ACP observer queue emits one final update per call, handles reverse order, flushes, and frees on deinit" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-esc-queue.jsonl", .{});
+    defer capture.close(io_mod.getIo());
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .auto);
+    defer state.deinit();
+    state.writer = .{ .stdout = capture };
+    var forwarded: usize = 0;
+    const Sink = struct {
+        fn emit(raw: *anyopaque, _: usize, _: observation.Event) void {
+            @as(*usize, @ptrCast(@alignCast(raw))).* += 1;
+        }
+    };
+    var inner_obs = observation.Observer{ .sink = .{ .context = @ptrCast(&forwarded), .emit_fn = Sink.emit } };
+    const suffix = "\n\nThis exact call has already failed 2 times this turn with the same arguments. Do not retry it unchanged.";
+    var call_arena = std.heap.ArenaAllocator.init(alloc);
+    defer call_arena.deinit();
+    const arena = call_arena.allocator();
+    {
+        var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1", .observer = &inner_obs };
+        defer ctx.deinitPublishedToolCalls();
+        const deps = agentRuntimeDeps(&ctx);
+        const obs = deps.observer orelse return error.TestUnexpectedResult;
+        const id_a = try ctx.sendToolCallPending(arena, .{ .id = "ca", .name = "shell", .arguments_json = "{}" });
+        const id_b = try ctx.sendToolCallPending(arena, .{ .id = "cb", .name = "shell", .arguments_json = "{}" });
+        const id_flush = try ctx.sendToolCallPending(arena, .{ .id = "cf", .name = "read_file", .arguments_json = "{}" });
+        // Queued B then A; settled A (escalated) then B (plain).
+        _ = completeToolCallTransport(&ctx, .{ .id = "cb", .name = "shell", .arguments_json = "{}" }, id_b, .{ .status = .failure, .model_output = "{\"state\":\"completed\",\"exit_code\":1,\"output_delta\":\"B\"}" });
+        _ = completeToolCallTransport(&ctx, .{ .id = "ca", .name = "shell", .arguments_json = "{}" }, id_a, .{ .status = .failure, .model_output = "{\"state\":\"completed\",\"exit_code\":1,\"output_delta\":\"A\"}", .command_result_json = "{\"exit_code\":1}" });
+        _ = completeToolCallTransport(&ctx, .{ .id = "cf", .name = "read_file", .arguments_json = "{}" }, id_flush, .{ .status = .failure, .model_output = "FLUSHED" });
+        obs.emit(.{ .tool_result = .{ .call = .{ .id = "ca", .name = "shell", .arguments_json = "{}" }, .output = "x" ++ suffix, .status = .failure, .hook_replaced = false, .escalated = true } });
+        obs.emit(.{ .tool_result = .{ .call = .{ .id = "cb", .name = "shell", .arguments_json = "{}" }, .output = "x", .status = .failure, .hook_replaced = false, .escalated = false } });
+        // Reverse order (:18726/:19425): tool_result arrives before recordToolCallFailed.
+        obs.emit(.{ .tool_result = .{ .call = .{ .id = "cr", .name = "edit_file", .arguments_json = "{}" }, .output = "x" ++ suffix, .status = .failure, .hook_replaced = false, .escalated = true } });
+        try recordToolCallFailed(@ptrCast(&ctx), arena, .{ .id = "cr", .name = "edit_file", .arguments_json = "{}" }, "PREFAIL", null, null, .{});
+        ctx.finishOpenToolCalls("Cancelled");
+        // Leave an un-flushed entry to verify deinit frees without leaking.
+        _ = completeToolCallTransport(&ctx, .{ .id = "cl", .name = "read_file", .arguments_json = "{}" }, "cl", .{ .status = .failure, .model_output = "LEAK_CHECK" });
+    }
+    try std.testing.expectEqual(@as(usize, 3), forwarded);
+    try std.testing.expect(inner_obs.sink.emit_fn == Sink.emit);
+    try capture.sync(io_mod.getIo());
+    var f = try tmp.dir.openFile(io_mod.getIo(), "acp-esc-queue.jsonl", .{});
+    defer f.close(io_mod.getIo());
+    const out = try io_mod.readFileToEnd(alloc, &f, 64 * 1024);
+    defer alloc.free(out);
+    try std.testing.expect(std.mem.find(u8, out, "already failed 2 times") != null);
+    try std.testing.expect(std.mem.find(u8, out, "FLUSHED") != null);
+    try std.testing.expect(std.mem.find(u8, out, "PREFAIL") != null);
+    try std.testing.expect(std.mem.find(u8, out, "LEAK_CHECK") == null);
+    var failed_a: usize = 0;
+    var failed_f: usize = 0;
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.find(u8, line, "\"toolCallId\":\"ca\"") != null and std.mem.find(u8, line, "\"status\":\"failed\"") != null) failed_a += 1;
+        if (std.mem.find(u8, line, "\"toolCallId\":\"cf\"") != null and std.mem.find(u8, line, "\"status\":\"failed\"") != null) failed_f += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), failed_a);
+    try std.testing.expectEqual(@as(usize, 1), failed_f);
 }

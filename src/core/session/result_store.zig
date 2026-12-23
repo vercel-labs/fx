@@ -10,6 +10,7 @@ const session_child_store = @import("session_child_store.zig");
 const session_codec = @import("session_codec.zig");
 const compactor = @import("../compactor/compactor.zig");
 const json_decode = @import("../shared/json_decode.zig");
+const tool_result_errors = @import("../tooling/tool_result_errors.zig");
 const tool_result_limits = @import("../tooling/tool_result_limits.zig");
 
 const Allocator = std.mem.Allocator;
@@ -509,6 +510,22 @@ pub fn formatStoredResultOutput(alloc: Allocator, handle: []const u8, preview: [
             "{s}" ++ preview_end ++ "{s}" ++ preview_footer,
         .{ handle, stored_bytes, preview, handle },
     );
+}
+
+/// Splits an escalation suffix from `saved_preview` only when `status == .failure`
+/// and `output_bytes` accounts for the suffix beyond `stored_output_bytes` (R3.5).
+pub fn splitRestoredEscalation(status: types.PersistedToolStatus, saved_preview: []const u8, output_bytes: usize, stored_output_bytes: usize) tool_result_errors.IdenticalFailureEscalationSplit {
+    if (status == .failure) if (tool_result_errors.splitIdenticalFailureEscalation(saved_preview)) |split| {
+        if (output_bytes >= stored_output_bytes and output_bytes - stored_output_bytes >= split.suffix.len) return split;
+    };
+    return .{ .body = saved_preview, .suffix = "", .count = 0 };
+}
+
+pub fn formatRestoredStoredResult(alloc: Allocator, handle: []const u8, preview: []const u8, stored_bytes: usize, escalation_suffix: []const u8) ![]u8 {
+    const base = try formatStoredResultOutput(alloc, handle, preview, stored_bytes);
+    if (escalation_suffix.len == 0) return base;
+    defer alloc.free(base);
+    return std.mem.concat(alloc, u8, &.{ base, escalation_suffix });
 }
 
 /// The preview that `formatStoredResultOutput` put in `output`. Null when
@@ -1942,4 +1959,13 @@ test "readByRangeManaged returns empty valid UTF-8 range inside a multibyte code
     );
     defer alloc.free(expected_cont);
     try std.testing.expectEqualStrings(expected_cont, cont_page);
+}
+
+test "identical failure escalation: splitRestoredEscalation guards status and usize overflow" {
+    const suffix = "\n\nThis exact call has already failed 2 times this turn with the same arguments. Do not retry it unchanged.";
+    const prev = "body" ++ suffix;
+    try std.testing.expectEqualStrings(suffix, splitRestoredEscalation(.failure, prev, 100 + suffix.len, 100).suffix);
+    try std.testing.expectEqualStrings("", splitRestoredEscalation(.success, prev, 100 + suffix.len, 100).suffix);
+    try std.testing.expectEqualStrings("", splitRestoredEscalation(.failure, prev, 100, 100).suffix);
+    try std.testing.expectEqualStrings("", splitRestoredEscalation(.failure, prev, std.math.maxInt(usize), std.math.maxInt(usize)).suffix);
 }

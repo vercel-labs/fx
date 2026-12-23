@@ -223,6 +223,7 @@ pub const Snapshot = struct {
     duration_ms: ?u64 = null,
     output_file: ?[]u8 = null,
     output_framed_bytes: usize = 0,
+    raw_output_sha256: ?[32]u8 = null,
     stdout_bytes: usize = 0,
     stderr_bytes: usize = 0,
     error_name: ?[]u8 = null,
@@ -498,6 +499,7 @@ const Entry = struct {
     extra_environment: []const command_runner.EnvironmentVariable = &.{},
     output_handle: ?[]const u8 = null,
     output_framed_bytes: usize = 0,
+    raw_output_sha256: ?[32]u8 = null,
     stdout_bytes: usize = 0,
     stderr_bytes: usize = 0,
     output_truncated: bool = false,
@@ -995,6 +997,9 @@ const Entry = struct {
     fn finalizeReplayLocked(self: *Entry) void {
         if (self.output_handle != null) return;
         const capture = self.replay_capture orelse return;
+        if (self.raw_output_sha256 == null) {
+            self.raw_output_sha256 = capture.rawOutputDigest();
+        }
         const replay = capture.retain(self.arena.allocator()) orelse return;
         switch (replay) {
             .available => |descriptor| {
@@ -2221,6 +2226,7 @@ pub const Runtime = struct {
                 .duration_ms = if (metadata) |value| value.duration_ms else null,
                 .output_file = output_file,
                 .output_framed_bytes = entry.output_framed_bytes,
+                .raw_output_sha256 = entry.raw_output_sha256,
                 .stdout_bytes = if (metadata) |value|
                     value.stdout_bytes
                 else

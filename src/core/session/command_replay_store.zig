@@ -11,6 +11,7 @@ const session_child_store = @import("session_child_store.zig");
 
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
+const track_raw_output_digest = @import("build_options").builtin_tools;
 const Stream = command_output_content.Stream;
 const replay_magic = "FXRPLY01";
 const frame_header_bytes: usize = 9;
@@ -316,6 +317,8 @@ pub const Capture = struct {
     sealed: bool = false,
     content_hasher: Sha256 = Sha256.init(.{}),
     digest_started: bool = false,
+    stdout_hasher: if (track_raw_output_digest) Sha256 else void = if (track_raw_output_digest) Sha256.init(.{}) else {},
+    stderr_hasher: if (track_raw_output_digest) Sha256 else void = if (track_raw_output_digest) Sha256.init(.{}) else {},
 
     pub fn create(
         alloc: Allocator,
@@ -364,6 +367,7 @@ pub const Capture = struct {
     ) void {
         if (bytes.len == 0 or self.sealed) return;
         self.had_output = true;
+        self.updateRawDigest(stream, bytes);
         self.appendAcceptedFallible(alloc, stream, bytes) catch |err| {
             self.makeUnavailable(alloc, err);
             return;
@@ -382,11 +386,38 @@ pub const Capture = struct {
         if (bytes.len == 0 or self.sealed) return;
         if (self.state == .unavailable) return error.CommandOutputCaptureFailed;
         self.had_output = true;
+        self.updateRawDigest(stream, bytes);
         self.appendAcceptedFallible(alloc, stream, bytes) catch |err| {
             self.makeUnavailable(alloc, err);
             return error.CommandOutputCaptureFailed;
         };
         self.updateDigest(stream, bytes);
+    }
+
+    fn updateRawDigest(self: *Capture, stream: Stream, bytes: []const u8) void {
+        if (comptime !track_raw_output_digest) return;
+        switch (stream) {
+            .stdout => self.stdout_hasher.update(bytes),
+            .stderr => self.stderr_hasher.update(bytes),
+        }
+    }
+
+    /// Returns an unframed, chunk- and interleaving-invariant digest of accepted
+    /// stdout and stderr bytes, or null when capture is unavailable or consumed.
+    pub fn rawOutputDigest(self: *const Capture) ?[Sha256.digest_length]u8 {
+        if (comptime !track_raw_output_digest) return null;
+        if (self.state == .unavailable or self.state == .consumed) return null;
+        var stdout_hasher = self.stdout_hasher;
+        var stderr_hasher = self.stderr_hasher;
+        var stdout_digest: [Sha256.digest_length]u8 = undefined;
+        var stderr_digest: [Sha256.digest_length]u8 = undefined;
+        stdout_hasher.final(&stdout_digest);
+        stderr_hasher.final(&stderr_digest);
+        var combined = Sha256.init(.{});
+        combined.update("fx.command-raw-output.v1\x00");
+        combined.update(&stdout_digest);
+        combined.update(&stderr_digest);
+        return combined.finalResult();
     }
 
     fn updateDigest(self: *Capture, stream: Stream, bytes: []const u8) void {
@@ -2530,4 +2561,36 @@ test "command replay cleanup removes tentative and retained spools exactly once"
     var discarded = try capability.iterate(alloc, .command_artifacts);
     defer discarded.deinit();
     try std.testing.expectEqual(@as(usize, 0), discarded.names.len);
+}
+
+test "identical failure escalation: Capture rawOutputDigest ignores framing and interleaving, catches >64 KiB diff, and returns null when unavailable" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const c1 = try Capture.create(alloc, 1024, null);
+    c1.appendAccepted(alloc, .stdout, "hello ");
+    c1.appendAccepted(alloc, .stdout, "world");
+    c1.appendAccepted(alloc, .stderr, "err1err2");
+
+    const c2 = try Capture.create(alloc, 1024, null);
+    c2.appendAccepted(alloc, .stdout, "hel");
+    c2.appendAccepted(alloc, .stderr, "err1");
+    c2.appendAccepted(alloc, .stdout, "lo world");
+    c2.appendAccepted(alloc, .stderr, "err2");
+    try std.testing.expectEqual(c1.rawOutputDigest().?, c2.rawOutputDigest().?);
+
+    const big_a = try Capture.create(alloc, 128 * 1024, null);
+    const big_b = try Capture.create(alloc, 128 * 1024, null);
+    const pad = try alloc.alloc(u8, 40 * 1024);
+    @memset(pad, 'A');
+    for ([_]*Capture{ big_a, big_b }, [_][]const u8{ "X", "Y" }) |cap, mid| {
+        cap.appendAccepted(alloc, .stdout, pad);
+        cap.appendAccepted(alloc, .stdout, mid);
+        cap.appendAccepted(alloc, .stdout, pad);
+    }
+    try std.testing.expect(!std.mem.eql(u8, &big_a.rawOutputDigest().?, &big_b.rawOutputDigest().?));
+
+    const unavail = try Capture.create(alloc, 4, null);
+    unavail.appendAccepted(alloc, .stdout, "too-large-without-backing");
+    try std.testing.expect(unavail.rawOutputDigest() == null);
 }

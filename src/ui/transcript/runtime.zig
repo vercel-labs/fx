@@ -5080,6 +5080,26 @@ test "a resumed shell check keeps whether it found its command ended" {
     }
 }
 
+test "identical failure escalation: historical shell detail preserves suffix around modelOutputDelta" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{};
+    defer runtime.deinit(alloc);
+    var metrics: Metrics = .{};
+    const suffix = "\n\nThis exact call has already failed 2 times this turn with the same arguments. Do not retry it unchanged.";
+    const output = "{\"state\":\"completed\",\"exit_code\":1,\"output_delta\":\"fail line\\n\"}" ++ suffix;
+    const call: types.ToolCall = .{ .id = "s-esc", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"false\"}" };
+    const entry_id = try runtime.writeCompletedToolStatusReturningEntryId(alloc, &metrics, .completed, "Ran false", true);
+    try runtime.attachHistoricalToolDetail(alloc, entry_id, call, .command, .{
+        .tool_call_id = @constCast("s-esc"),
+        .tool_name = @constCast("shell"),
+        .status = .failure,
+        .output = @constCast(output),
+        .output_bytes = output.len,
+        .stored_output_bytes = output.len,
+    });
+    try std.testing.expectEqualStrings("fail line\n" ++ suffix, runtime.toolDetailForEntry(entry_id).?.result.?);
+}
+
 test "a subagent message's start mark reaches its detail live and on resume" {
     const alloc = std.testing.allocator;
     var runtime = TranscriptRuntime{};
@@ -9907,14 +9927,23 @@ pub const TranscriptRuntime = struct {
             !permission_denied and
             activity_kind == .command and
             std.mem.eql(u8, call.name, "shell");
-        const projected_shell_result = if (shell_command)
-            try managed_execution.modelOutputDelta(alloc, result.output)
+        const escalation_split = if (shell_command and result.status == .failure)
+            tool_result_errors.splitIdenticalFailureEscalation(result.output)
         else
             null;
+        const shell_json_output = if (escalation_split) |s| s.body else result.output;
+        const projected_shell_result = if (shell_command) blk: {
+            const delta = try managed_execution.modelOutputDelta(alloc, shell_json_output) orelse break :blk null;
+            if (escalation_split) |s| {
+                defer alloc.free(delta);
+                break :blk try std.mem.concat(alloc, u8, &.{ delta, s.suffix });
+            }
+            break :blk delta;
+        } else null;
         defer if (projected_shell_result) |value| alloc.free(value);
         const presentation_result = projected_shell_result orelse (result.display_output orelse result.output);
         const check_found_command_ended = shell_command and
-            try agent_tool_presentation.checkFoundCommandEnded(call, result.output);
+            try agent_tool_presentation.checkFoundCommandEnded(call, shell_json_output);
         const command_artifact_handle = if (!deferred and
             !permission_denied and
             activity_kind == .command and

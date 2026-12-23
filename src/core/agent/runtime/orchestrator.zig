@@ -13392,7 +13392,10 @@ const ToolCallScope = struct {
     command_replay_capture: @FieldType(ToolExecutionResult, "command_replay_capture") = null,
 
     noinline fn release(self: *ToolCallScope) void {
-        if (self.command_replay_capture) |capture| capture.discard(self.arena);
+        // Only built-in command execution populates `command_replay_capture`.
+        if (comptime build_options.builtin_tools) {
+            if (self.command_replay_capture) |capture| capture.discard(self.arena);
+        }
         if (self.result_commit) |commit| commit.cancel();
         if (self.one_time_execution_grants_live) {
             mem_utils.deinitList(self.arena, &self.one_time_execution_grants);
@@ -17830,6 +17833,7 @@ fn processQueuedPromptLoop(
         var step_batch = runtime_tool_batch.StepBatchState{
             .observer = deps.observer,
             .identical_failure_escalation = &identical_failure_escalation,
+            .max_tool_result_bytes = job.agent_settings.max_tool_result_bytes,
             .user_hooks = &user_hooks,
         };
         step_batch.stop_reason = hook_stop_reason;
@@ -18134,6 +18138,7 @@ fn processQueuedPromptLoop(
                         precomputed_results[group_index] = .{
                             .status = .failure,
                             .model_output = denied_output,
+                            .failure_kind = .denied,
                             .tool_result_memory = reviewFeedbackMemory(reason),
                         };
                         if (hook_retry) try runtime_tool_batch.appendToolNotice(
@@ -19494,6 +19499,7 @@ fn processQueuedPromptLoop(
                 const prepared_denial = try runtime_tool_batch.prepareParallelResult(arena, config, job.agent_settings.max_tool_result_bytes, tool_call, .{
                     .status = .failure,
                     .model_output = denied_output,
+                    .failure_kind = .denied,
                     .tool_result_memory = reviewFeedbackMemory(reason),
                 });
                 try runtime_tool_batch.appendToolResultContent(
@@ -19504,10 +19510,7 @@ fn processQueuedPromptLoop(
                     tool_call,
                     prepared_denial.model_output,
                     prepared_denial.memory,
-                    .{
-                        .increment_total = false,
-                        .status = .failure,
-                    },
+                    runtime_tool_batch.denied_accounting,
                 );
                 if (permission_outcome.feedback) |feedback| {
                     try appendPermissionFeedbackAfterToolResult(
@@ -19983,7 +19986,7 @@ fn processQueuedPromptLoop(
                 execution.tool_result_memory,
             );
             try runtime_execution_memory.retainToolImages(arena, config, job.agent_settings.max_tool_result_bytes, tool_call, &prepared);
-            runtime_execution_memory.finalizeCommandReplay(
+            if (comptime build_options.builtin_tools) runtime_execution_memory.finalizeCommandReplay(
                 arena,
                 tool_call,
                 &prepared,
@@ -19996,6 +19999,7 @@ fn processQueuedPromptLoop(
                     execution.model_output = capture_failure.model_output;
                     prepared.model_output = capture_failure.model_output;
                     prepared.memory.command_output_replay = .unavailable;
+                    prepared.memory.clearFailureFingerprint();
                     if (execution.command_replay_capture) |capture| {
                         capture.discard(arena);
                         execution.command_replay_capture = null;
