@@ -1443,7 +1443,7 @@ pub const SlashMenuFrame = struct {
 
     pub fn spec(self: *const SlashMenuFrame, layout: SlashMenuLayout) menu_frame.Spec {
         return .{
-            .title = if (layout.command_count == layout.result_count) "commands" else "results",
+            .header = .{ .title = if (layout.command_count == layout.result_count) "commands" else "results" },
             .ctx = self,
             .item_count = layout.result_count,
             .column_count = if (self.include_metadata) 3 else 2,

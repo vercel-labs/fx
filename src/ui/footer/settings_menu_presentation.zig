@@ -4,6 +4,7 @@ const model_cache_runtime = @import("../../core/app/model_cache_runtime.zig");
 const settings_catalog = @import("../../core/config/settings_catalog.zig");
 const model_menu_presentation = @import("model_menu_presentation.zig");
 const picker_presentation = @import("picker_presentation.zig");
+const menu_header = @import("menu_header.zig");
 const render_input = @import("render_input.zig");
 const row_text = @import("row_text.zig");
 const ui_render = @import("../render.zig");
@@ -100,7 +101,6 @@ const PreparedSettingsMenu = struct {
     model_window_start: usize = 0,
     visible_model_indices: [max_inline_model_rows]usize = undefined,
     visible_model_len: usize = 0,
-    active_provider_label: []const u8 = "All",
 
     fn visibleModelAt(self: *const PreparedSettingsMenu, visible_offset: usize) ?*const model_cache_runtime.ModelMenuItem {
         if (visible_offset >= self.visible_model_len) return null;
@@ -121,7 +121,6 @@ pub fn prepareSettingsMenu(
     if (width == 0 or row_count == 0) return prepared;
 
     if (projection.models.active) {
-        prepared.active_provider_label = model_menu_presentation.activeProviderLabel(projection.models);
         if (projection.models.load_state == .ready) {
             const filter = projection.models.providerFilter();
             const scan = model_cache_runtime.modelMenuScanTop(
@@ -177,7 +176,7 @@ pub fn composeSettingsMenuRow(
     const projection = prepared.projection;
     const layout = prepared.layout;
     if (row_index < layout.body_start_row) {
-        if (row_index == 0) return composeBrowseHeader(alloc, projection, width, prepared.active_provider_label);
+        if (row_index == 0) return composeBrowseHeader(alloc, projection, width);
         return empty;
     }
     if (layout.match_count == 0) return composeEmptyRow(alloc, width);
@@ -277,73 +276,17 @@ fn browseBodyRowAt(projection: SettingsMenuProjection, layout: Layout, target: u
     return .none;
 }
 
-fn composeBrowseHeader(alloc: Allocator, projection: SettingsMenuProjection, width: u16, provider_label: []const u8) !std.ArrayList(u8) {
-    if (projection.models.active) return composeModelListHeader(alloc, projection, width, provider_label);
-    var wide: std.ArrayList(u8) = .empty;
-    defer wide.deinit(alloc);
-    try appendHeaderTitle(alloc, &wide, projection.filteredItemCount());
-    inline for (@typeInfo(settings_catalog.Category).@"enum".field_values) |field_value| {
-        const category: settings_catalog.Category = @fromBackingInt(@intCast(field_value));
-        try wide.appendSlice(alloc, "  ");
-        try appendCategoryTab(alloc, &wide, category, category == projection.category);
-    }
-    if (display_width.visibleWidthIgnoringAnsi(wide.items) <= width) {
-        return cloneClipped(alloc, wide.items, width);
-    }
-
-    var compact: std.ArrayList(u8) = .empty;
-    defer compact.deinit(alloc);
-    try appendHeaderTitle(alloc, &compact, projection.filteredItemCount());
-    try compact.appendSlice(alloc, "  ");
-    try appendCategoryTab(alloc, &compact, projection.category, true);
-    if (display_width.visibleWidthIgnoringAnsi(compact.items) <= width) {
-        return cloneClipped(alloc, compact.items, width);
-    }
-
-    compact.clearRetainingCapacity();
-    try appendCategoryTab(alloc, &compact, projection.category, true);
-    return cloneClipped(alloc, compact.items, width);
-}
-
-/// While the model list is open, Tab changes its provider tab, so the
-/// header names that tab where the categories were.
-fn composeModelListHeader(alloc: Allocator, projection: SettingsMenuProjection, width: u16, provider_label: []const u8) !std.ArrayList(u8) {
-    var row: std.ArrayList(u8) = .empty;
-    defer row.deinit(alloc);
-    try appendHeaderTitle(alloc, &row, projection.filteredItemCount());
-    try row.appendSlice(alloc, "  ");
-    try appendCategoryTab(alloc, &row, projection.category, true);
-    try row.appendSlice(alloc, "  ");
-    try row.appendSlice(alloc, ui_render.dim_style);
-    try row.appendSlice(alloc, "models  ");
-    try row.appendSlice(alloc, ui_render.reset_style);
-    try row.appendSlice(alloc, ui_render.selected_completion_style);
-    try row.appendSlice(alloc, "< ");
-    try row.appendSlice(alloc, provider_label);
-    try row.appendSlice(alloc, " >");
-    try row.appendSlice(alloc, ui_render.reset_style);
-    return cloneClipped(alloc, row.items, width);
-}
-
-fn appendHeaderTitle(alloc: Allocator, row: *std.ArrayList(u8), count: usize) !void {
-    try row.appendSlice(alloc, ui_render.selected_completion_style);
-    var buf: [48]u8 = undefined;
-    const title = std.mem.print(&buf, "Settings {d}", .{count}) catch "Settings";
-    try row.appendSlice(alloc, title);
-    try row.appendSlice(alloc, ui_render.reset_style);
-}
-
-fn appendCategoryTab(
-    alloc: Allocator,
-    row: *std.ArrayList(u8),
-    category: settings_catalog.Category,
-    active: bool,
-) !void {
-    try row.appendSlice(alloc, if (active) ui_render.selected_completion_style else ui_render.dim_style);
-    if (active) try row.append(alloc, '[');
-    try row.appendSlice(alloc, category.label());
-    if (active) try row.append(alloc, ']');
-    try row.appendSlice(alloc, ui_render.reset_style);
+fn composeBrowseHeader(alloc: Allocator, projection: SettingsMenuProjection, width: u16) !std.ArrayList(u8) {
+    // While the model list is open, Tab changes its provider tab.
+    if (projection.models.active) return model_menu_presentation.composeHeader(alloc, "settings · models", projection.models, width);
+    const categories = comptime std.enums.values(settings_catalog.Category);
+    var tabs: [categories.len][]const u8 = undefined;
+    for (categories, &tabs) |category, *tab| tab.* = category.label();
+    return menu_header.compose(alloc, .{
+        .title = "settings",
+        .tabs = &tabs,
+        .active_tab = std.mem.findScalar(settings_catalog.Category, categories, projection.category).?,
+    }, width);
 }
 
 fn composeItemRow(
@@ -445,15 +388,6 @@ fn composeStyledText(alloc: Allocator, text: []const u8, width: u16, style: []co
     while (spaces > 0 and row.items.len < width) : (spaces -= 1) try row.append(alloc, ' ');
     try row.appendSlice(alloc, style);
     try row_text.appendSingleLineEllipsized(alloc, &row, text, @as(usize, width) -| indent);
-    try row.appendSlice(alloc, ui_render.reset_style);
-    return row;
-}
-
-fn cloneClipped(alloc: Allocator, text: []const u8, width: u16) !std.ArrayList(u8) {
-    var row: std.ArrayList(u8) = .empty;
-    errdefer row.deinit(alloc);
-    try row_text.appendClipped(alloc, &row, text, width);
-    // A cut can leave a tab's style open; the next row must not draw in it.
     try row.appendSlice(alloc, ui_render.reset_style);
     return row;
 }

@@ -5,6 +5,7 @@ const picker_presentation = @import("picker_presentation.zig");
 const session_catalog = @import("../../core/session/session_catalog.zig");
 const session_store = @import("../../core/session/session_store.zig");
 const ui_render = @import("../render.zig");
+const menu_header = @import("menu_header.zig");
 const render_input = @import("render_input.zig");
 const row_text = @import("row_text.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
@@ -323,43 +324,17 @@ fn sessionWindowStart(projection: SessionMenuProjection, layout: SessionMenuLayo
 }
 
 fn composeHeaderRow(alloc: Allocator, projection: SessionMenuProjection, width: u16) !std.ArrayList(u8) {
-    var wide: std.ArrayList(u8) = .empty;
-    defer wide.deinit(alloc);
-    try appendHeaderTitle(alloc, &wide, projection.filteredItemCount());
-    inline for (@typeInfo(session_catalog.Scope).@"enum".field_values) |field_value| {
-        const scope: session_catalog.Scope = @fromBackingInt(@intCast(field_value));
-        try wide.appendSlice(alloc, "  ");
-        try appendScopeTab(alloc, &wide, scope, scope == projection.scope);
-    }
-    if (display_width.visibleWidthIgnoringAnsi(wide.items) <= width) {
-        return cloneClippedRow(alloc, wide.items, width);
-    }
-
-    var compact: std.ArrayList(u8) = .empty;
-    defer compact.deinit(alloc);
-    try appendHeaderTitle(alloc, &compact, projection.filteredItemCount());
-    try compact.appendSlice(alloc, "  ");
-    try appendScopeTab(alloc, &compact, projection.scope, true);
-    return cloneClippedRow(alloc, compact.items, width);
-}
-
-fn appendHeaderTitle(alloc: Allocator, row: *std.ArrayList(u8), count: usize) !void {
-    try row.appendSlice(alloc, ui_render.selected_completion_style);
-    var buf: [48]u8 = undefined;
-    const title = std.mem.print(&buf, "Sessions {d}", .{count}) catch "Sessions";
-    try row.appendSlice(alloc, title);
-    try row.appendSlice(alloc, ui_render.reset_style);
-}
-
-fn appendScopeTab(alloc: Allocator, row: *std.ArrayList(u8), scope: session_catalog.Scope, active: bool) !void {
-    try row.appendSlice(alloc, if (active) ui_render.selected_completion_style else ui_render.dim_style);
-    if (active) try row.append(alloc, '[');
-    try row.appendSlice(alloc, switch (scope) {
-        .current_workspace => "Current workspace",
-        .all_workspaces => "All workspaces",
-    });
-    if (active) try row.append(alloc, ']');
-    try row.appendSlice(alloc, ui_render.reset_style);
+    const scopes = comptime std.enums.values(session_catalog.Scope);
+    var tabs: [scopes.len][]const u8 = undefined;
+    for (scopes, &tabs) |scope, *tab| tab.* = switch (scope) {
+        .current_workspace => "current workspace",
+        .all_workspaces => "all workspaces",
+    };
+    return menu_header.compose(alloc, .{
+        .title = "sessions",
+        .tabs = &tabs,
+        .active_tab = std.mem.findScalar(session_catalog.Scope, scopes, projection.scope).?,
+    }, width);
 }
 
 // Measure every matching row so navigation never shifts a column.
@@ -609,15 +584,6 @@ fn composeCompactFailureTitleRow(
     errdefer row.deinit(alloc);
     try row.appendSlice(alloc, ui_render.red_style);
     try row_text.appendClipped(alloc, &row, retry_text, suffix_width);
-    try row.appendSlice(alloc, ui_render.reset_style);
-    return row;
-}
-
-fn cloneClippedRow(alloc: Allocator, bytes: []const u8, width: u16) !std.ArrayList(u8) {
-    var row: std.ArrayList(u8) = .empty;
-    errdefer row.deinit(alloc);
-    try row_text.appendClipped(alloc, &row, bytes, width);
-    // A cut can leave a tab's style open; the next row must not draw in it.
     try row.appendSlice(alloc, ui_render.reset_style);
     return row;
 }

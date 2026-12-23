@@ -10,6 +10,7 @@ const usage_menu = @import("../../core/session/usage_menu.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const list_window = @import("../../core/shared/list_window.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
+const menu_header = @import("menu_header.zig");
 const row_text = @import("row_text.zig");
 const ui_render = @import("../render.zig");
 const token_pass_offer = @import("../../core/gateway/token_pass.zig");
@@ -495,16 +496,11 @@ fn appendStyled(alloc: Allocator, row: *std.ArrayList(u8), style: []const u8, te
 }
 
 fn appendHeadingTabs(alloc: Allocator, row: *std.ArrayList(u8), active_period: Period, compact_only: bool) !void {
+    try row.appendSlice(alloc, menu_header.title_separator);
     for (Period.all) |period| {
         const active = period == active_period;
         if (compact_only and !active) continue;
-        const style = if (active) ui_render.selected_completion_style else ui_render.dim_style;
-        try row.appendSlice(alloc, "  ");
-        try row.appendSlice(alloc, style);
-        if (active) try row.append(alloc, '[');
-        try row.appendSlice(alloc, period.label());
-        if (active) try row.append(alloc, ']');
-        try row.appendSlice(alloc, ui_render.reset_style);
+        try menu_header.appendTab(alloc, row, period.label(), active);
     }
 }
 
@@ -546,24 +542,25 @@ fn tryFitHeadingRight(left_width: usize, account_width: usize, status_width: usi
 }
 
 fn appendHeadingLeft(alloc: Allocator, out: *std.ArrayList(u8), title: []const u8, show_tabs: bool, period: Period, compact_only: bool) !void {
-    try appendStyled(alloc, out, ui_render.selected_completion_style, title);
+    try appendStyled(alloc, out, menu_header.title_style, title);
     if (show_tabs) try appendHeadingTabs(alloc, out, period, compact_only);
 }
 
 fn headingLeftWidth(title: []const u8, show_tabs: bool, active_period: Period, compact_only: bool) usize {
     var width = title.len;
     if (!show_tabs) return width;
+    width += menu_header.title_separator.len;
     for (Period.all) |period| {
         const active = period == active_period;
         if (compact_only and !active) continue;
-        width += 2 + period.label().len + if (active) @as(usize, 2) else 0;
+        width += menu_header.tabWidth(period.label());
     }
     return width;
 }
 
-/// `Usage <count>` with period tabs on the left and `<account> · <status>`
+/// `usage` with period tabs on the left and `<account> · <status>`
 /// right-aligned, matching `/model` and `/resume` headers. Unavailable, detail,
-/// and non-list plan views keep `Usage: <who>`.
+/// and non-list plan views keep `usage: <who>`.
 fn composeHeading(alloc: Allocator, p: Projection, limit: usize) !std.ArrayList(u8) {
     var row: std.ArrayList(u8) = .empty;
     errdefer row.deinit(alloc);
@@ -571,14 +568,13 @@ fn composeHeading(alloc: Allocator, p: Projection, limit: usize) !std.ArrayList(
     const status = headingStatus(&status_buf, p);
     const status_width = display_width.visibleWidth(status);
 
-    if (headingListCount(p)) |count| {
+    if (headingListCount(p) != null) {
         const show_tabs = headingShowsCatalogTabs(p);
         var account_buf: [256]u8 = undefined;
         const account = headingSourceText(&account_buf, p);
         const account_width = display_width.visibleWidth(account);
 
-        var title_buf: [32]u8 = undefined;
-        const title = std.mem.print(&title_buf, "Usage {d}", .{count}) catch "Usage";
+        const title = "usage";
 
         var chosen_compact = false;
         var left_width: usize = 0;
@@ -616,17 +612,17 @@ fn composeHeading(alloc: Allocator, p: Projection, limit: usize) !std.ArrayList(
             }
             return row;
         }
-        return row_text.composeTextRow(alloc, title, @intCast(@min(limit, std.math.maxInt(u16))), ui_render.selected_completion_style, 0);
+        return row_text.composeTextRow(alloc, title, @intCast(@min(limit, std.math.maxInt(u16))), menu_header.title_style, 0);
     }
 
     var left_buf: [320]u8 = undefined;
     const left = headingLeft(&left_buf, p);
-    const prefix_width: usize = "Usage: ".len;
+    const prefix_width: usize = "usage: ".len;
     const min_left: usize = 12;
     const show_status = status_width > 0 and prefix_width + min_left + 2 + status_width <= limit;
     const left_room = if (show_status) limit - prefix_width - 2 - status_width else limit -| prefix_width;
 
-    try appendStyled(alloc, &row, ui_render.selected_completion_style, "Usage:");
+    try appendStyled(alloc, &row, menu_header.title_style, "usage:");
     try row.append(alloc, ' ');
     const left_start = row.items.len;
     if (p.detail) {

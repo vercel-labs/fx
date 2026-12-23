@@ -4,6 +4,7 @@ const display_width = @import("../../core/shared/display_width.zig");
 const skill_runtime = @import("../../core/skills/skill_runtime.zig");
 const ui_render = @import("../render.zig");
 const menu_frame = @import("menu_frame.zig");
+const menu_header = @import("menu_header.zig");
 const render_input = @import("render_input.zig");
 
 const Allocator = std.mem.Allocator;
@@ -43,12 +44,12 @@ pub fn prepareInlineSkillsMenu(
     projection: SkillsMenuProjection,
     row_budget: u16,
 ) !PreparedSkillsMenu {
-    var empty_buf: [96]u8 = undefined;
+    var text: FrameText = undefined;
     return .{
         .projection = projection,
         .row_budget = row_budget,
         .layout = frameLayout(projection, row_budget),
-        .columns = menu_frame.measureColumns(frameSpec(&projection, row_budget, &empty_buf)),
+        .columns = menu_frame.measureColumns(frameSpec(&projection, row_budget, &text)),
     };
 }
 
@@ -72,8 +73,8 @@ pub fn composeSkillsMenuRow(
     row_index: u16,
     width: u16,
 ) !std.ArrayList(u8) {
-    var empty_buf: [96]u8 = undefined;
-    const spec = frameSpec(&prepared.projection, prepared.row_budget, &empty_buf);
+    var text: FrameText = undefined;
+    const spec = frameSpec(&prepared.projection, prepared.row_budget, &text);
     const frame = menu_frame.prepareMeasured(spec, prepared.columns, width, prepared.row_budget);
     return menu_frame.composePreparedRow(alloc, spec, frame, row_index);
 }
@@ -91,15 +92,37 @@ fn frameLayout(projection: SkillsMenuProjection, row_budget: u16) menu_frame.Lay
     return menu_frame.listLayout(count, selectedIndex(projection, count), projection.window_start, listCap(row_budget), row_budget);
 }
 
-fn frameSpec(projection: *const SkillsMenuProjection, row_budget: u16, empty_buf: []u8) menu_frame.Spec {
-    const count = projection.itemCount();
-    const empty = emptyText(projection.*, empty_buf);
+/// What a frame's spec points into, which lasts as long as the spec.
+const FrameText = struct {
+    empty: [96]u8,
+    tabs: [skill_runtime.skill_menu_source_filters.len][]const u8,
+};
+
+fn header(projection: SkillsMenuProjection, tabs: *[skill_runtime.skill_menu_source_filters.len][]const u8) menu_header.Header {
+    var len: usize = 0;
+    var active: usize = 0;
+    for (skill_runtime.skill_menu_source_filters) |filter| {
+        const selected = filter == projection.source_filter;
+        if (!selected and !skill_runtime.skillMenuSourceFilterAvailable(projection.items, filter)) continue;
+        if (selected) active = len;
+        tabs[len] = skill_runtime.skillMenuFilterLabel(filter);
+        len += 1;
+    }
     return .{
         .title = "skills",
-        .active_tab = skill_runtime.skillMenuFilterLabel(projection.source_filter),
+        .tabs = tabs[0..len],
+        .active_tab = active,
+    };
+}
+
+fn frameSpec(projection: *const SkillsMenuProjection, row_budget: u16, text: *FrameText) menu_frame.Spec {
+    const count = projection.itemCount();
+    const empty = emptyText(projection.*, &text.empty);
+    return .{
+        .header = header(projection.*, &text.tabs),
         .ctx = projection,
         .item_count = count,
-        .column_count = 2,
+        .column_count = 3,
         .cell = cell,
         .selected = selectedIndex(projection.*, count),
         .window_start = projection.window_start,
@@ -112,7 +135,11 @@ fn frameSpec(projection: *const SkillsMenuProjection, row_budget: u16, empty_buf
 fn cell(ctx: *const anyopaque, item: usize, column: usize, _: []u8) []const u8 {
     const projection: *const SkillsMenuProjection = @ptrCast(@alignCast(ctx));
     const skill = projection.itemAt(item) orelse return "";
-    return if (column == 0) skill.name else skillSourceScopeLabel(skill.source);
+    return switch (column) {
+        0 => skill.name,
+        1 => skillOwnerLabel(skill.source),
+        else => skillScopeLabel(skill.source),
+    };
 }
 
 const EmptyText = struct {
@@ -130,12 +157,17 @@ fn emptyText(projection: SkillsMenuProjection, buf: []u8) EmptyText {
     return .{ .message = message, .hint = "press tab to change the source." };
 }
 
-fn skillSourceScopeLabel(source: skill_runtime.SkillSource) []const u8 {
+fn skillOwnerLabel(source: skill_runtime.SkillSource) []const u8 {
     return switch (source) {
-        .global_fx => "fx · Global",
-        .workspace_fx => "fx · Workspace",
-        .workspace_agents => "Agents · Workspace",
-        .global_agents => "Agents · Global",
+        .global_fx, .workspace_fx => "fx",
+        .workspace_agents, .global_agents => "Agents",
+    };
+}
+
+fn skillScopeLabel(source: skill_runtime.SkillSource) []const u8 {
+    return switch (source) {
+        .global_fx, .global_agents => "Global",
+        .workspace_fx, .workspace_agents => "Workspace",
     };
 }
 
@@ -144,10 +176,11 @@ fn testSkill(name: []const u8, source: skill_runtime.SkillSource) skill_runtime.
 }
 
 test "skills menu labels native workspace skills with lowercase product name" {
-    try std.testing.expectEqualStrings("fx · Workspace", skillSourceScopeLabel(.workspace_fx));
+    try std.testing.expectEqualStrings("fx", skillOwnerLabel(.workspace_fx));
+    try std.testing.expectEqualStrings("Workspace", skillScopeLabel(.workspace_fx));
 }
 
-test "skills menu shows a plain title, only the active source, and single-line rows" {
+test "skills menu shows its title, every source with skills, and single-line rows" {
     const alloc = std.testing.allocator;
     const skills = [_]skill_runtime.Skill{
         testSkill("managed", .global_fx),
@@ -162,10 +195,7 @@ test "skills menu shows a plain title, only the active source, and single-line r
     var title = try composeSkillsMenuRow(alloc, prepared, 0, 120);
     defer title.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, title.items, "skills") != null);
-    try std.testing.expect(std.mem.find(u8, title.items, "< All >") != null);
-    try std.testing.expect(std.mem.find(u8, title.items, "skills 2") == null);
-    try std.testing.expect(std.mem.find(u8, title.items, "Skills") == null);
-    try std.testing.expect(std.mem.find(u8, title.items, "Agents") == null);
+    for ([_][]const u8{ "all", "fx", "agents" }) |tab| try std.testing.expect(std.mem.find(u8, title.items, tab) != null);
 
     var gap = try composeSkillsMenuRow(alloc, prepared, 1, 120);
     defer gap.deinit(alloc);
@@ -175,7 +205,7 @@ test "skills menu shows a plain title, only the active source, and single-line r
     defer selected.deinit(alloc);
     try std.testing.expect(std.mem.startsWith(u8, selected.items, ui_render.selected_completion_style));
     try std.testing.expect(std.mem.find(u8, selected.items, "workspace") != null);
-    try std.testing.expect(std.mem.find(u8, selected.items, "Agents · Workspace") != null);
+    try std.testing.expect(std.mem.find(u8, selected.items, "Agents      Workspace") != null);
     try std.testing.expect(std.mem.find(u8, selected.items, "description") == null);
     try std.testing.expect(std.mem.find(u8, selected.items, "›") == null);
 
@@ -304,8 +334,8 @@ test "skills menu source column stays fixed across scroll windows" {
     var second_row = try composeSkillsMenuRow(alloc, second_window, 2, 80);
     defer second_row.deinit(alloc);
 
-    const first_scope = std.mem.find(u8, first_row.items, "Agents · Global") orelse return error.MissingFirstScope;
-    const second_scope = std.mem.find(u8, second_row.items, "Agents · Global") orelse return error.MissingSecondScope;
+    const first_scope = std.mem.find(u8, first_row.items, "Agents") orelse return error.MissingFirstScope;
+    const second_scope = std.mem.find(u8, second_row.items, "Agents") orelse return error.MissingSecondScope;
     // Two-cell indent, the widest name, and the six-cell gap.
     try std.testing.expectEqual(@as(usize, 26), display_width.visibleWidthIgnoringAnsi(first_row.items[0..first_scope]));
     try std.testing.expectEqual(@as(usize, 26), display_width.visibleWidthIgnoringAnsi(second_row.items[0..second_scope]));

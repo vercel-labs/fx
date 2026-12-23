@@ -888,6 +888,7 @@ test {
     _ = @import("ui/footer/interaction_state.zig");
     _ = @import("ui/footer/mcp_host_menu_presentation.zig");
     _ = @import("ui/footer/menu_frame.zig");
+    _ = @import("ui/footer/menu_header.zig");
     _ = @import("ui/footer/model_menu_presentation.zig");
     _ = @import("ui/footer/monitor_menu_presentation.zig");
     _ = @import("ui/footer/paint_plan.zig");

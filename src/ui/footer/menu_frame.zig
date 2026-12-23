@@ -1,7 +1,7 @@
 //! Shared layout for inline catalog menus.
 //!
-//! A frame is a gray title row (with an optional active tab), a blank row,
-//! and a fixed-height list. Every item is gray except the selected one, which
+//! A frame is the shared title row (`menu_header.zig`), a blank row, and a
+//! fixed-height list. Every item is gray except the selected one, which
 //! is bright and bold; there is no marker glyph. Columns are sized to their
 //! content with a gap that shrinks on narrow terminals, and then a chosen
 //! flex column gives up width. Hidden items below the window show as a
@@ -13,6 +13,7 @@
 const std = @import("std");
 const display_width = @import("../../core/shared/display_width.zig");
 const list_window = @import("../../core/shared/list_window.zig");
+const menu_header = @import("menu_header.zig");
 const row_text = @import("row_text.zig");
 const ui_render = @import("../render.zig");
 
@@ -27,7 +28,6 @@ const narrowest_column_gap: usize = 2;
 const min_flex_width: usize = 16;
 /// The title row and the blank row under it.
 const header_rows: u16 = 2;
-const tab_gap = "   ";
 
 /// Returns the text of one cell. The result may point into `buf`, into the
 /// caller's data, or at static text, and must stay valid until the next call
@@ -35,9 +35,7 @@ const tab_gap = "   ";
 const CellFn = *const fn (ctx: *const anyopaque, item: usize, column: usize, buf: []u8) []const u8;
 
 pub const Spec = struct {
-    title: []const u8,
-    /// The active tab, drawn as `< name >` after the title.
-    active_tab: ?[]const u8 = null,
+    header: menu_header.Header,
     ctx: *const anyopaque,
     item_count: usize,
     /// Between 1 and `max_columns`.
@@ -149,8 +147,7 @@ pub fn composePreparedRow(alloc: Allocator, spec: Spec, prepared: Prepared, inde
     var list_index = index;
     if (frame.show_header) {
         if (index == 0) {
-            try appendTitle(alloc, &row, spec, width);
-            return row;
+            return menu_header.compose(alloc, spec.header, width);
         }
         if (index == 1) return row;
         list_index = index - header_rows;
@@ -189,19 +186,6 @@ fn rowIndent(budget: usize, indent: usize) usize {
     return if (budget > indent) indent else 0;
 }
 
-fn appendTitle(alloc: Allocator, row: *std.ArrayList(u8), spec: Spec, width: u16) !void {
-    try appendTitleText(alloc, row, spec.title, spec.active_tab, width);
-}
-
-/// A menu title row on its own, for menus that lay out their list
-/// themselves. The caller owns the returned list.
-pub fn composeTitleRow(alloc: Allocator, title: []const u8, active_tab: ?[]const u8, width: u16) !std.ArrayList(u8) {
-    var row: std.ArrayList(u8) = .empty;
-    errdefer row.deinit(alloc);
-    if (width > 0) try appendTitleText(alloc, &row, title, active_tab, width);
-    return row;
-}
-
 /// A gray, indented message row, the frame's empty-state style, for menus
 /// that lay out their list themselves. The caller owns the returned list.
 pub fn composeMessageRow(alloc: Allocator, text: []const u8, width: u16) !std.ArrayList(u8) {
@@ -215,25 +199,6 @@ pub fn composeMessageRowAt(alloc: Allocator, text: []const u8, width: u16, inden
     errdefer row.deinit(alloc);
     if (width > 0) try appendDimLine(alloc, &row, text, width, indent);
     return row;
-}
-
-fn appendTitleText(alloc: Allocator, row: *std.ArrayList(u8), title: []const u8, active_tab: ?[]const u8, width: u16) !void {
-    const budget = contentWidth(width);
-    try row.appendSlice(alloc, ui_render.dim_style);
-    try row_text.appendTerminalSafeSingleLine(alloc, row, title, budget);
-    try row.appendSlice(alloc, ui_render.reset_style);
-
-    const tab = active_tab orelse return;
-    const used = display_width.visibleWidthIgnoringAnsi(row.items);
-    // `< ` and ` >` around the tab name.
-    const decoration = tab_gap.len + 4;
-    if (used + decoration >= budget) return;
-    try row.appendSlice(alloc, tab_gap);
-    try row.appendSlice(alloc, ui_render.selected_completion_style);
-    try row.appendSlice(alloc, "< ");
-    try row_text.appendTerminalSafeSingleLine(alloc, row, tab, budget - used - decoration);
-    try row.appendSlice(alloc, " >");
-    try row.appendSlice(alloc, ui_render.reset_style);
 }
 
 fn appendDimLine(alloc: Allocator, row: *std.ArrayList(u8), text: []const u8, width: u16, indent: usize) !void {
@@ -348,7 +313,7 @@ const TestMenu = struct {
 
     fn spec(menu: *const TestMenu, columns: usize, list_cap: u16) Spec {
         return .{
-            .title = "commands",
+            .header = .{ .title = "commands" },
             .ctx = menu,
             .item_count = menu.rows.len,
             .column_count = columns,
@@ -388,7 +353,7 @@ const command_rows = [_][]const []const u8{
     &.{ "/resume", "resume a saved session", "session" },
 };
 
-test "menu frame draws a gray title, a blank row, and content-sized columns" {
+test "menu frame draws its title, a blank row, and content-sized columns" {
     const menu: TestMenu = .{ .rows = &command_rows };
     const spec = menu.spec(3, 5);
     const frame = layout(spec, 20);
@@ -447,15 +412,14 @@ test "menu frame shows hidden items below as a more row" {
     try expectPlainRow(scrolled, 5, 40, end.row_count, "");
 }
 
-test "menu frame shows the active tab and an empty list message" {
+test "menu frame shows its tabs and an empty list message" {
     const none = [_][]const []const u8{};
     const menu: TestMenu = .{ .rows = &none };
     var spec = menu.spec(2, 4);
-    spec.title = "skills";
-    spec.active_tab = "codex";
+    spec.header = .{ .title = "skills", .tabs = &.{ "All", "codex" }, .active_tab = 1 };
     spec.empty_message = "no skills.";
     spec.empty_hint = "add one to ~/.fx/skills or press tab.";
-    try expectPlainRow(spec, 0, 80, 6, "skills   < codex >");
+    try expectPlainRow(spec, 0, 80, 6, "skills · all  codex");
     try expectPlainRow(spec, 2, 80, 6, "  no skills.");
     try expectPlainRow(spec, 3, 80, 6, "  add one to ~/.fx/skills or press tab.");
     try expectPlainRow(spec, 4, 80, 6, "");

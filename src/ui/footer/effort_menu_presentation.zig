@@ -8,6 +8,7 @@ const std = @import("std");
 const display_width = @import("../../core/shared/display_width.zig");
 const effort_menu = @import("../../core/input/effort_menu.zig");
 const list_window = @import("../../core/shared/list_window.zig");
+const menu_header = @import("menu_header.zig");
 const render_input = @import("render_input.zig");
 const row_text = @import("row_text.zig");
 const ui_render = @import("../render.zig");
@@ -102,21 +103,7 @@ pub fn composeEffortMenuRow(
 }
 
 fn composeHeaderRow(alloc: Allocator, projection: Projection, width: u16) !std.ArrayList(u8) {
-    var row: std.ArrayList(u8) = .empty;
-    errdefer row.deinit(alloc);
-    var title_buf: [32]u8 = undefined;
-    const title = std.mem.print(&title_buf, "Effort {d}", .{projection.levels.len}) catch "Effort";
-    try row.appendSlice(alloc, ui_render.selected_completion_style);
-    try row_text.appendClipped(alloc, &row, title, width);
-    try row.appendSlice(alloc, ui_render.reset_style);
-    const title_width = display_width.visibleWidth(title);
-    if (projection.model.len > 0 and title_width + 2 < width) {
-        try row.appendSlice(alloc, "  ");
-        try row.appendSlice(alloc, ui_render.dim_style);
-        try row_text.appendTerminalSafeSingleLineMiddleEllipsized(alloc, &row, projection.model, width - title_width - 2);
-        try row.appendSlice(alloc, ui_render.reset_style);
-    }
-    return row;
+    return menu_header.compose(alloc, .{ .title = "effort", .detail = projection.model }, width);
 }
 
 fn labelColumnWidth(projection: Projection) usize {

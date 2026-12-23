@@ -15,6 +15,7 @@ const std = @import("std");
 const monitor_supported = @import("../../core/monitor/monitor.zig").supported;
 const display_width = @import("../../core/shared/display_width.zig");
 const picker_presentation = @import("picker_presentation.zig");
+const menu_header = @import("menu_header.zig");
 const render_input = @import("render_input.zig");
 const row_text = @import("row_text.zig");
 const shared_theme = @import("../../core/shared/theme.zig");
@@ -249,14 +250,13 @@ fn composeHeadingRow(alloc: Allocator, projection: AgentsMenuProjection, width: 
             .monitor => monitor_count += 1,
         }
     }
-    var buf: [48]u8 = undefined;
-    const text = if (!monitor_supported or monitor_count == 0)
-        std.mem.print(&buf, "Agents {d}", .{projection.rows.len}) catch "Agents"
+    const title = if (!monitor_supported or monitor_count == 0)
+        "agents"
     else if (agent_count == 0)
-        std.mem.print(&buf, "Monitors {d}", .{monitor_count}) catch "Monitors"
+        "monitors"
     else
-        std.mem.print(&buf, "Agents {d} · Monitors {d}", .{ agent_count, monitor_count }) catch "Agents · Monitors";
-    return row_text.composeTextRow(alloc, text, width, ui_render.selected_completion_style, indentWidth(width));
+        "agents · monitors";
+    return menu_header.compose(alloc, .{ .title = title }, width);
 }
 
 fn composeAgentRow(alloc: Allocator, projection: AgentsMenuProjection, index: usize, width: u16) !std.ArrayList(u8) {

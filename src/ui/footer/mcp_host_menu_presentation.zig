@@ -10,6 +10,7 @@ const menu = @import("../../core/mcp_host/menu.zig");
 const verbs = @import("../../core/mcp_host/verbs.zig");
 const status_words = @import("../../core/mcp_host/status_words.zig");
 const menu_frame = @import("menu_frame.zig");
+const menu_header = @import("menu_header.zig");
 const row_text = @import("row_text.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
@@ -411,7 +412,7 @@ pub fn composeRows(alloc: Allocator, p: Projection, width: u16, row_count: u16) 
 }
 
 fn title(alloc: Allocator, text: []const u8, width: u16) !Row {
-    return menu_frame.composeTitleRow(alloc, text, null, width);
+    return menu_header.compose(alloc, .{ .title = text }, width);
 }
 
 /// A heading inside the list: bold and bright at the rows' indent.
@@ -428,7 +429,7 @@ fn listHeading(alloc: Allocator, name: []const u8, width: u16) !Row {
 fn listRow(alloc: Allocator, arena: Allocator, p: Projection, list: ListFrame, index: u16, width: u16, row_count: u16) !Row {
     const view = list.view;
     const rows = view.rows;
-    if (index == 0) return title(alloc, "MCP servers", width);
+    if (index == 0) return title(alloc, "mcp servers", width);
     const has_note = p.notes > 0;
     if (has_note and index == row_count - 1) {
         const note = try arena.print("{d} config note{s}: /mcp list shows {s}", .{ p.notes, if (p.notes == 1) "" else "s", if (p.notes == 1) "it" else "them" });

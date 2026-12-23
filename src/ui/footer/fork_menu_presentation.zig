@@ -1,6 +1,7 @@
 const std = @import("std");
 const display_width = @import("../../core/shared/display_width.zig");
 const input_presentation = @import("input_presentation.zig");
+const menu_header = @import("menu_header.zig");
 const render_input = @import("render_input.zig");
 const row_text = @import("row_text.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
@@ -274,31 +275,8 @@ fn questionText(buf: *[64]u8, count: usize) []const u8 {
     return buf[0 .. prefix.len + num.len + suffix.len];
 }
 
-fn composeHeaderRow(alloc: Allocator, point_count: ?usize, width: u16) !std.ArrayList(u8) {
-    var row: std.ArrayList(u8) = .empty;
-    errdefer row.deinit(alloc);
-    var title_buf: [32]u8 = undefined;
-    const title: []const u8 = if (point_count) |count| blk: {
-        var num_buf: [24]u8 = undefined;
-        const num = formatDecimal(&num_buf, count);
-        const prefix = "Fork ";
-        @memcpy(title_buf[0..prefix.len], prefix);
-        @memcpy(title_buf[prefix.len..][0..num.len], num);
-        break :blk title_buf[0 .. prefix.len + num.len];
-    } else "Fork";
-    try row.appendSlice(alloc, ui_render.selected_completion_style);
-    try row_text.appendClipped(alloc, &row, title, width);
-    try row.appendSlice(alloc, ui_render.reset_style);
-    if (point_count != null) {
-        const title_width = display_width.visibleWidth(title);
-        if (title_width + 2 + header_subtitle.len <= width) {
-            try row.appendSlice(alloc, "  ");
-            try row.appendSlice(alloc, ui_render.dim_style);
-            try row.appendSlice(alloc, header_subtitle);
-            try row.appendSlice(alloc, ui_render.reset_style);
-        }
-    }
-    return row;
+fn composeHeaderRow(alloc: Allocator, detail: []const u8, width: u16) !std.ArrayList(u8) {
+    return menu_header.compose(alloc, .{ .title = "fork", .detail = detail }, width);
 }
 
 fn composeStyledLayoutRow(
@@ -333,7 +311,7 @@ fn composeQuestionRow(
 ) !std.ArrayList(u8) {
     const layout = QuestionLayout.build(projection, count, width, row_budget);
     if (row_index >= layout.row_count) return .empty;
-    if (layout.show_header and row_index == 0) return composeHeaderRow(alloc, null, width);
+    if (layout.show_header and row_index == 0) return composeHeaderRow(alloc, "", width);
 
     if (layout.prompt_rows > 0 and row_index >= layout.prompt_start and row_index < layout.prompt_start + layout.prompt_rows) {
         const prompt_wrapped = promptLayout(
@@ -413,7 +391,7 @@ pub fn composeForkMenuRow(
     }
     const list = ListLayout.build(projection, width, row_budget);
     if (row_index >= list.row_count) return .empty;
-    if (list.show_header and row_index == 0) return composeHeaderRow(alloc, projection.points.len, width);
+    if (list.show_header and row_index == 0) return composeHeaderRow(alloc, header_subtitle, width);
     if (row_index < list.first_item_row) return .empty;
 
     // One walk over the prompts both applies `listWindowStart`'s gap rule and
