@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { processAlive } from "./process-alive";
+import { parseToolResultJson } from "./tool-result-json";
 import { spawn, type SpawnOptions } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -7642,7 +7643,7 @@ function shellOutput(bodies: string[], call: string): string | undefined {
     for (const message of JSON.parse(body).prompt ?? []) {
       if (message.role !== "tool" || !Array.isArray(message.content)) continue;
       for (const part of message.content) {
-        if (part.toolCallId === call) return JSON.parse(part.output.value).output_delta;
+        if (part.toolCallId === call) return parseToolResultJson(part.output).output_delta;
       }
     }
   }

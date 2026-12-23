@@ -116,7 +116,7 @@ def zig_cache_problems(workflows: dict[str, str]) -> list[str]:
 # pr.yml runs macOS jobs only for pull requests, so maintenance.yml saves main's
 # entries for its jobs, and must build what they build for the entry to help.
 MACOS = "pr.yml"
-MACOS_JOBS = frozenset({"macos-unit", "macos-build"})
+MACOS_JOBS = frozenset({"macos-build"})
 MACOS_FILL = "maintenance.yml"
 RUN_BLOCK = re.compile(r"(?m)^        run: \|\n((?:(?:          .*)?\n)*)")
 RUN_LINE = re.compile(r"(?m)^(?:        )?run:[ \t]+(?!\|)(.+?)[ \t]*$")
@@ -196,7 +196,6 @@ RELEASE_BUILDS = (
     ".github/workflows/pgso-linux-arm64.yml",
     ".github/workflows/pgso-linux-x86_64.yml",
     ".github/workflows/pgso-macos-arm64.yml",
-    ".github/workflows/receive-pgso.yml",
 )
 NO_CACHE = "use-cache: false"
 # The one Zig setup action these files may use: mlugg/setup-zig at the commit
@@ -218,8 +217,6 @@ RELEASE_CALLS = frozenset({
     "uses: ./.github/workflows/pgso-linux-x86_64.yml",
     "uses: ./.github/workflows/pgso-macos-arm64.yml",
 })
-DRY_RUN_RECEIVER = "uses: ./.github/workflows/receive-pgso.yml"
-CHECK_DRY_RUN_CALLER = 'test "$CALLER" = "$GITHUB_REPOSITORY/.github/workflows/release-dry-run.yml@refs/heads/main"'
 # Each Zig install there is a mlugg/setup-zig uses: line followed by these
 # lines, with nothing between them.
 ZIG_INSTALL_TAIL = ("with:", 'version: "0.17.1"', NO_CACHE)
@@ -259,10 +256,6 @@ def release_cache_problems(files: dict[str, str]) -> list[str]:
                 found.append(f"{name}:{number} names a cache: {line}")
             if "setup-zig" in line.lower() and ".github/actions/setup-zig" not in line.lower() and line != ZIG_USES:
                 found.append(f"{name}:{number} uses a setup-zig action other than the pinned mlugg/setup-zig: {line}")
-            if name == ".github/workflows/release-dry-run.yml" and line == DRY_RUN_RECEIVER:
-                continue
-            if name == ".github/workflows/receive-pgso.yml" and line == CHECK_DRY_RUN_CALLER:
-                continue
             if ".github/workflows/" in line.lower() and line not in RELEASE_CALLS:
                 found.append(f"{name}:{number} calls a workflow other than the PGSO workflows: {line}")
             lowered = line.lower()
@@ -410,21 +403,14 @@ class ZigCacheTests(unittest.TestCase):
     def test_the_macos_cache_jobs_build_what_macos_yml_builds(self) -> None:
         workflows = {path.name: path.read_text(encoding="utf-8") for path in workflow_files()}
         self.assertEqual([], macos_cache_problems(workflows))
-        # The check reads both jobs that restore a cache, so it cannot pass on none.
-        self.assertIn("cache-key: macos-unit-ReleaseSafe-${{ matrix.shard }}\n", workflows[MACOS])
+        # The check reads macos-build's cache so it cannot pass on none.
         self.assertIn("cache-key: macos-build-ReleaseSafe-baseline\n", workflows[MACOS])
-        self.assertEqual(4, len(SHARDS.findall(workflow_jobs(workflows[MACOS_FILL])["macos-unit"])))
+        self.assertNotIn("cache-key: macos-unit-ReleaseSafe-", workflows[MACOS])
 
     def test_a_macos_cache_job_that_builds_something_else_fails(self) -> None:
         workflows = {path.name: path.read_text(encoding="utf-8") for path in workflow_files()}
-        unit = "macos-unit-ReleaseSafe-${{ matrix.shard }}"
         for old, new, key, job_name in (
             ("zig build -Doptimize=ReleaseSafe -Dcpu=baseline", "zig build -Doptimize=ReleaseSafe", "macos-build-ReleaseSafe-baseline", "macos-build"),
-            ('-Doptimize=ReleaseSafe "${filters[@]}"', '-Doptimize=Debug "${filters[@]}"', unit, "macos-unit"),
-            ('filters "$UNIT_SHARD" "$UNIT_SHARD_COUNT"', 'filters "$UNIT_SHARD" 4', unit, "macos-unit"),
-            ('step="test"\n', 'step="test-fx"\n', unit, "macos-unit"),
-            ('          - shard: 3\n            label: "4/4"\n', "", unit, "macos-unit"),
-            ("      UNIT_SHARD_COUNT: ${{ strategy.job-total }}\n", "      UNIT_SHARD_COUNT: 4\n", unit, "macos-unit"),
         ):
             with self.subTest(new=new or f"no {old.strip()}"):
                 self.assertIn(old, workflows[MACOS_FILL])
@@ -440,7 +426,7 @@ class ZigCacheTests(unittest.TestCase):
     def test_the_macos_cache_workflow_runs_only_on_main(self) -> None:
         workflow = {path.name: path.read_text(encoding="utf-8") for path in workflow_files()}[MACOS_FILL]
         self.assertEqual([], macos_fill_problems(workflow))
-        self.assertEqual(3, workflow.count(MAIN_REF))
+        self.assertEqual(2, workflow.count(MAIN_REF))
         for trigger in ("  push:\n    branches: [main]\n", "  pull_request:\n", "  merge_group:\n"):
             with self.subTest(trigger=trigger):
                 changed = workflow.replace("  workflow_dispatch:\n", "  workflow_dispatch:\n" + trigger, 1)
@@ -490,8 +476,8 @@ class ZigCacheTests(unittest.TestCase):
 
     def test_a_macos_cache_no_job_saves_fails(self) -> None:
         workflows = {path.name: path.read_text(encoding="utf-8") for path in workflow_files()}
-        changed = {**workflows, MACOS: workflows[MACOS].replace("cache-key: macos-unit-ReleaseSafe-${{ matrix.shard }}\n", "cache-key: macos-unit-Debug-${{ matrix.shard }}\n")}
-        self.assertEqual([f"{MACOS_FILL} saves no Zig cache macos-unit-Debug-${{{{ matrix.shard }}}}"], macos_cache_problems(changed))
+        changed = {**workflows, MACOS: workflows[MACOS].replace("cache-key: macos-build-ReleaseSafe-baseline\n", "cache-key: macos-build-Debug-baseline\n")}
+        self.assertEqual([f"{MACOS_FILL} saves no Zig cache macos-build-Debug-baseline"], macos_cache_problems(changed))
 
     def test_no_zig_cache_reaches_a_release_binary(self) -> None:
         files = release_files()

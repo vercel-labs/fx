@@ -242,7 +242,7 @@ class CiJobLimitTests(unittest.TestCase):
         imports = "python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig"
         self.assertTrue(has_line(job, imports))
         self.assertTrue(has_line(job, 'zig build test-compile -Dtarget="$TARGET" -Doptimize=ReleaseSafe --summary all'))
-        unit = workflow_jobs(MACOS.read_text(encoding="utf-8"))["macos-unit"]
+        unit = workflow_jobs(MACOS.read_text(encoding="utf-8"))["macos-unit-build"]
         self.assertTrue(has_line(unit, imports))
         self.assertIn("-Doptimize=ReleaseSafe", unit)
         # The step compiles a twin of every binary that `zig build test` runs.

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import { processAlive } from "./process-alive";
+import { parseToolResultJson } from "./tool-result-json";
 import {
   execFileSync,
   spawnSync,
@@ -244,7 +245,7 @@ function expectOrdinaryToolResults(body: string, callIds: string[]) {
   for (const result of results) {
     const output = result.output as Record<string, unknown> | undefined;
     expect(output?.type).toBe("text");
-    const snapshot = JSON.parse(output?.value as string);
+    const snapshot = parseToolResultJson(output);
     expect(snapshot).toMatchObject({ state: "completed", exit_code: 0 });
     expect(snapshot).not.toHaveProperty("error");
   }
@@ -1472,7 +1473,7 @@ describe("effect-aware command permissions", () => {
       await activeSession.sendText("Run the long build.");
       await activeSession.waitForText("LONG_BUILD_REPORTED", TIMEOUT);
 
-      const result = JSON.parse(shellResult) as {
+      const result = parseToolResultJson(shellResult) as {
         exit_code?: number;
         output_truncated?: boolean;
         output_delta: string;
@@ -1684,8 +1685,8 @@ describe("effect-aware command permissions", () => {
       expect(lossyModelResult).not.toContain("command_output_replay");
       // Both results hold their exact output, so neither repeats the replay
       // handle that Ctrl-O reads.
-      expect(JSON.parse(losslessModelResult)).not.toHaveProperty("full_output_handle");
-      expect(JSON.parse(lossyModelResult)).not.toHaveProperty("full_output_handle");
+      expect(parseToolResultJson(losslessModelResult)).not.toHaveProperty("full_output_handle");
+      expect(parseToolResultJson(lossyModelResult)).not.toHaveProperty("full_output_handle");
       expectUserProfileTrace(tracePath);
       expect(existsSync(root.profileMarker)).toBe(true);
       expectNoHostileExecutables(root);
@@ -4885,7 +4886,7 @@ describe("effect-aware command permissions", () => {
           gateway.requests[1]!.body,
           "terminal_session_command",
         );
-        const commandSnapshot = JSON.parse(commandResult);
+        const commandSnapshot = parseToolResultJson(commandResult);
         expect(commandSnapshot).toMatchObject({ state: "completed", exit_code: 0 });
         // A finished command that was not kept as a session reports no
         // backend: it ran captured, without the terminal.
@@ -4905,7 +4906,7 @@ describe("effect-aware command permissions", () => {
           gateway.requests[3]!.body,
           "terminal_session_pwd",
         );
-        expect(JSON.parse(pwdResult).output_delta).toContain(root.workspace);
+        expect(parseToolResultJson(pwdResult).output_delta).toContain(root.workspace);
 
         const scrollback = await activeSession.captureFullScrollback();
         const completedIndex = scrollback.indexOf("Ran python3 terminal-session-fixture.py");
@@ -5680,7 +5681,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         // task on the child's own screen.
         if (currentUserText(body).includes(readyToken)) return finalText("HELPER_CHILD_READY");
         if (body.includes(createId)) {
-          const created = JSON.parse(toolResultText(body, createId)) as {
+          const created = parseToolResultJson(toolResultText(body, createId)) as {
             ok: boolean;
             result?: string;
           };
@@ -5779,7 +5780,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
           return finalText("CHILD_PERMISSION_DENIED");
         }
         if (body.includes(createId)) {
-          const created = JSON.parse(toolResultText(body, createId)) as {
+          const created = parseToolResultJson(toolResultText(body, createId)) as {
             ok: boolean;
             result?: string;
           };
@@ -6121,7 +6122,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         expect(result.code).toBe(0);
         expect(result.stderr.toLowerCase()).not.toContain("error");
         JSON.parse(result.stdout.trim());
-        const toolResult = JSON.parse(toolResultText(gateway.requests[1].body, "command_1"));
+        const toolResult = parseToolResultJson(toolResultText(gateway.requests[1].body, "command_1"));
         expect(toolResult).toMatchObject({ state: "completed", exit_code: 0 });
         expect(toolResult.output_delta).toContain("agent=fx");
         if (options.profile === "user") {
@@ -6154,7 +6155,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(result.code).toBe(0);
       expect(result.stderr).toContain("Running pwd");
       expect(result.stderr.toLowerCase()).not.toContain("error");
-      expect(JSON.parse(toolResultText(gateway.requests[1].body, "command_1"))).toMatchObject({
+      expect(parseToolResultJson(toolResultText(gateway.requests[1].body, "command_1"))).toMatchObject({
         state: "completed",
         output_delta: `${root.workspace}\n`,
         exit_code: 0,
@@ -6790,7 +6791,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(result.code).toBe(0);
       expect(result.stderr).toContain("Running printf '%s' '<'");
       expect(gateway.requests).toHaveLength(2);
-      expect(JSON.parse(toolResultText(gateway.requests[1].body, "command_1"))).toMatchObject({
+      expect(parseToolResultJson(toolResultText(gateway.requests[1].body, "command_1"))).toMatchObject({
         state: "completed",
         output_delta: "<",
         exit_code: 0,

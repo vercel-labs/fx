@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { pidWrittenTo, processAlive as isProcessAlive, signalProcess } from "./process-alive";
+import { parseToolResultJson } from "./tool-result-json";
 import {
   existsSync,
   linkSync,
@@ -7390,7 +7391,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       }
       if (body.includes('"toolCallId":"create_bridge_child"')) return fakeGatewayFinalText("BRIDGE_PARENT_WAIT");
       if (body.includes('"toolCallId":"child_run"')) {
-        childSessionId = String(JSON.parse(toolResultText(body, "child_run")).session_id);
+        childSessionId = String(parseToolResultJson(toolResultText(body, "child_run")).session_id);
         return fakeGatewayFinalText("BRIDGE_CHILD_DONE");
       }
       if (body.includes("BRIDGE_CHILD_TASK")) {
@@ -7420,7 +7421,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
   }, 90_000);
 
   // What the command printed, from the shell tool's result.
-  const shellOutput = (result: string): string => JSON.parse(result).output_delta;
+  const shellOutput = (result: string): string => parseToolResultJson(result).output_delta;
 
   // A shell loop that follows each page's cursor, as a script paging through
   // a long list would.
@@ -7458,7 +7459,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     const activeGateway = startFakeGateway([
       fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 1000 }),
       async (body: string) => {
-        runResult = JSON.parse(toolResultText(body, "run_call"));
+        runResult = parseToolResultJson(toolResultText(body, "run_call"));
         writeFileSync(join(root.workspace, "go"), "");
         secondCode = await waitForFileValue(join(root.workspace, "second.code"), 15_000);
         callsInTurn = toolCalls(root).length;
@@ -7515,7 +7516,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       fakeGatewayToolCall("keep_call", "shell", { action: "run", command: keepCommand, yield_time_ms: 0 }),
       () => fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 30_000 }),
       async (body: string) => {
-        runResult = JSON.parse(toolResultText(body, "run_call"));
+        runResult = parseToolResultJson(toolResultText(body, "run_call"));
         writeFileSync(join(root.workspace, "go"), "");
         lateCode = await waitForFileValue(join(root.workspace, "late.code"), 15_000);
         writeFileSync(join(root.workspace, "done_keep"), "");
@@ -8097,7 +8098,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     gateway = startFakeGateway([
       fakeGatewayToolCall("run_0", "shell", { action: "run", tty: true, yield_time_ms: 0, command: heldCallCommand("while true; do sleep 0.2; done") }),
       async (body: string) => {
-        const sessionId = JSON.parse(toolResultText(body, "run_0")).session_id;
+        const sessionId = parseToolResultJson(toolResultText(body, "run_0")).session_id;
         await review.start;
         terminalPid = await pidWrittenTo(join(root.workspace, "term.pid"), { timeoutMs: 10_000 });
         stopSentAt = Date.now();
@@ -8973,7 +8974,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
         fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 0 }),
         (body: string) => {
           runResultText = toolResultText(body, "run_call");
-          const runResult = JSON.parse(runResultText);
+          const runResult = parseToolResultJson(runResultText);
           void waitForFileText(root.traceLogPath, "a shell call follows command", 30_000).then((follows) => {
             if (!follows) return;
             writeFileSync(join(root.workspace, "go"), "");
@@ -9002,7 +9003,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       await tui.waitForComposer(10_000);
       // The run left the command waiting, and the interact that followed it
       // waited for its end, after its call.
-      expect(JSON.parse(runResultText).session_id).toBeTruthy();
+      expect(parseToolResultJson(runResultText).session_id).toBeTruthy();
       expect(goWritten).toBe(true);
       expect(interactResultText).toContain("call_exit=0");
       expect(interactResultText).not.toContain("invalid_shell_request");

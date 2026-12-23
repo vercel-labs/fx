@@ -102,6 +102,16 @@ const Posted = union(enum) {
     ended: struct { key: u64, status: u16, how: Ending, challenge: ?[]u8 = null, bytes: u32 = 0 },
     fetched: struct { key: u64, status: u16 = 0, body: ?[]u8 = null, location: ?[]u8 = null, media: ?[]u8 = null, challenge: ?[]u8 = null },
 
+    fn key(p: Posted) u64 {
+        return switch (p) {
+            .event => |e| e.key,
+            .session => |s| s.key,
+            .opened => |k| k,
+            .ended => |e| e.key,
+            .fetched => |f| f.key,
+        };
+    }
+
     fn free(p: Posted, gpa: std.mem.Allocator) void {
         switch (p) {
             .event => |e| {
@@ -128,6 +138,58 @@ const Posted = union(enum) {
             },
             .opened => {},
         }
+    }
+};
+
+/// Bounded FIFO of `Posted` items from request tasks to the host. Producers
+/// wait when full (cancelably); the host pops without waiting and can compact
+/// out a cancelled key's items in place without reordering other keys.
+const PostedQueue = struct {
+    const capacity = 64;
+
+    mutex: Io.Mutex = .init,
+    not_full: Io.Condition = .init,
+    buf: [capacity]Posted = undefined,
+    head: usize = 0,
+    len: usize = 0,
+
+    fn put(q: *PostedQueue, io: Io, item: Posted) Io.Cancelable!void {
+        try q.mutex.lock(io);
+        defer q.mutex.unlock(io);
+        while (q.len == capacity) try q.not_full.wait(io, &q.mutex);
+        q.buf[(q.head + q.len) % capacity] = item;
+        q.len += 1;
+    }
+
+    fn pop(q: *PostedQueue, io: Io) ?Posted {
+        q.mutex.lockUncancelable(io);
+        defer q.mutex.unlock(io);
+        if (q.len == 0) return null;
+        const item = q.buf[q.head];
+        q.head = (q.head + 1) % capacity;
+        q.len -= 1;
+        q.not_full.signal(io);
+        return item;
+    }
+
+    fn dropKey(q: *PostedQueue, io: Io, target_key: u64, out: *[capacity]Posted) []Posted {
+        q.mutex.lockUncancelable(io);
+        defer q.mutex.unlock(io);
+        var kept: usize = 0;
+        var dropped: usize = 0;
+        for (0..q.len) |i| {
+            const item = q.buf[(q.head + i) % capacity];
+            if (item.key() == target_key) {
+                out[dropped] = item;
+                dropped += 1;
+            } else {
+                q.buf[(q.head + kept) % capacity] = item;
+                kept += 1;
+            }
+        }
+        q.len = kept;
+        if (dropped > 0) q.not_full.broadcast(io);
+        return out[0..dropped];
     }
 };
 
@@ -160,8 +222,7 @@ pub const Client = struct {
     options: Options,
     uri: std.Uri,
     http: std.http.Client,
-    queue: Io.Queue(Posted),
-    queue_buffer: [64]Posted = undefined,
+    queue: PostedQueue = .{},
     slots: []Slot,
     running: usize = 0,
     sent: u64 = 0,
@@ -195,13 +256,11 @@ pub const Client = struct {
                 return error.InvalidUrl;
             },
             .http = .{ .allocator = undefined, .io = io, .http_proxy = options.proxy.http, .https_proxy = options.proxy.https },
-            .queue = undefined,
             .slots = slots,
             .budget = .{ .max = options.max_message },
         };
         c.http.allocator = c.wiping.allocator();
         for (slots) |*s| s.* = .{ .arena = .init(c.wiping.allocator()) };
-        c.queue = .init(&c.queue_buffer);
         c.own.init(io);
     }
 
@@ -218,8 +277,7 @@ pub const Client = struct {
         }
         c.release();
         // What nobody read.
-        var leftover: [1]Posted = undefined;
-        while ((c.queue.get(c.io, &leftover, 0) catch 0) == 1) leftover[0].free(c.gpa);
+        while (c.queue.pop(c.io)) |leftover| leftover.free(c.gpa);
         c.http.deinit();
         c.gpa.free(c.slots);
         c.budget.deinit(c.gpa);
@@ -294,8 +352,16 @@ pub const Client = struct {
         if (oldest) |s| c.start(s) catch {};
     }
 
-    /// Closes request `key`'s stream, if it is still open. Nothing more comes for it.
+    const Dropped = struct { ended: bool = false, fetched: bool = false };
+
+    /// Closes request `key`'s stream, if it is still open, and wipes any
+    /// queued items it already posted (`RULES.md` R4.8). Nothing more comes
+    /// for it.
     pub fn cancel(c: *Client, key: u64) void {
+        _ = c.cancelTracked(key);
+    }
+
+    fn cancelTracked(c: *Client, key: u64) Dropped {
         for (c.slots) |*s| if (s.state != .free and s.key == key) {
             // One still waiting never went out.
             if (s.state == .running) {
@@ -304,7 +370,19 @@ pub const Client = struct {
             }
             freeSlot(s);
         };
+        var dropped_buf: [PostedQueue.capacity]Posted = undefined;
+        var seen: Dropped = .{};
+        for (c.queue.dropKey(c.io, key, &dropped_buf)) |posted| {
+            switch (posted) {
+                .ended => seen.ended = true,
+                .fetched => seen.fetched = true,
+                else => {},
+            }
+            c.giveBack(posted);
+            posted.free(c.gpa);
+        }
         c.startWaiting();
+        return seen;
     }
 
     /// The next message, mark, or ending, waiting at most `timeout_ms` (forever when null).
@@ -321,10 +399,9 @@ pub const Client = struct {
     /// What is already queued, without waiting; null when nothing is.
     pub fn poll(c: *Client) ?Incoming {
         c.release();
-        var one: [1]Posted = undefined;
-        while ((c.queue.get(c.io, &one, 0) catch 0) == 1) {
-            c.giveBack(one[0]);
-            if (c.take(one[0])) |incoming| return incoming;
+        while (c.queue.pop(c.io)) |posted| {
+            c.giveBack(posted);
+            if (c.take(posted)) |incoming| return incoming;
         }
         return null;
     }
@@ -442,13 +519,10 @@ pub const Client = struct {
     }
 
     fn put(c: *Client, posted: Posted) Io.Cancelable!void {
-        c.queue.putOne(c.io, posted) catch |err| {
+        c.queue.put(c.io, posted) catch |err| {
             c.giveBack(posted);
             posted.free(c.gpa);
-            return switch (err) {
-                error.Canceled => error.Canceled,
-                error.Closed => unreachable, // the queue is never closed
-            };
+            return err;
         };
         c.own.ring();
         if (c.options.bell) |b| b.ring();
@@ -1302,6 +1376,7 @@ pub const HeldScan = struct {
     needle: []const u8,
     lock: std.atomic.Value(bool) = .init(false),
     blocks: [max_blocks][]u8 = undefined,
+    owners: [max_blocks]std.Thread.Id = undefined,
     len: usize = 0,
 
     const max_blocks = 256;
@@ -1329,6 +1404,7 @@ pub const HeldScan = struct {
             return null;
         }
         s.blocks[s.len] = p[0..len];
+        s.owners[s.len] = std.Thread.getCurrentId();
         s.len += 1;
         return p;
     }
@@ -1338,6 +1414,7 @@ pub const HeldScan = struct {
         s.take();
         for (s.blocks[0..s.len], 0..) |b, i| if (b.ptr == memory.ptr) {
             s.blocks[i] = s.blocks[s.len - 1];
+            s.owners[i] = s.owners[s.len - 1];
             s.len -= 1;
             break;
         };
@@ -1345,7 +1422,24 @@ pub const HeldScan = struct {
         testing.allocator.rawFree(memory, a, ra);
     }
 
-    /// How many blocks still held hold `needle`.
+    /// How many blocks allocated on the calling thread and still held hold
+    /// `needle`. Safe while worker tasks mutate their own HTTP connection
+    /// buffers, because main-thread allocations (slot arenas and client-level
+    /// buffers) are not written by workers.
+    pub fn holdingFromCurrentThread(s: *HeldScan) usize {
+        const me = std.Thread.getCurrentId();
+        s.take();
+        defer s.give();
+        var count: usize = 0;
+        for (s.blocks[0..s.len], s.owners[0..s.len]) |b, owner| {
+            if (owner == me and std.mem.find(u8, b, s.needle) != null) count += 1;
+        }
+        return count;
+    }
+
+    /// How many blocks still held hold `needle`. Callers must only invoke this
+    /// when no background task is mutating allocated blocks (otherwise scanning
+    /// every live block's bytes races with active writes).
     pub fn holding(s: *HeldScan) usize {
         s.take();
         defer s.give();
@@ -1406,9 +1500,34 @@ test "a request's copies of its credential go once it ends, not kept for its slo
     try testing.expectEqual(@as(usize, 0), scan.holding());
 }
 
+/// Sends one running request carrying `token` to a server that never answers
+/// and cancels it with no peer in flight: `cancel` joins the sole worker task,
+/// so full `scan.holding()` scans every live block across all threads (slot
+/// arenas, client buffers, and worker-allocated HTTP buffers) immediately.
+fn expectSingleRunningCancelGivesBack() !void {
+    const token = "SECRET_MARK-mcp-token";
+    var silent: Silent = undefined;
+    try silent.start();
+    defer silent.stop();
+    var scan: HeldScan = .{ .needle = token };
+    var c: Client = undefined;
+    try c.init(testing.io, scan.allocator(), .{ .url = silent.url, .max_in_flight = 1 });
+    defer c.deinit();
+    const with_token: []const std.http.Header = &.{.{ .name = "authorization", .value = "Bearer " ++ token }};
+    const body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}";
+    try c.send(1, .post, body, with_token);
+    try silent.reading.wait(testing.io);
+    try testing.expect(scan.holdingFromCurrentThread() > 0);
+    c.cancel(1);
+    try testing.expectEqual(@as(usize, 0), scan.holding());
+}
+
 /// Sends two requests, one slot apart, to a server that never answers, and
 /// cancels the one `which` names, the only one whose header holds the
-/// credential: no block still held may hold it once `cancel` returns.
+/// credential: every main-thread block (target and peer slot arenas plus
+/// client-level buffers) is scanned immediately after `cancel(target_key)`
+/// while the peer is still live, and all live blocks are scanned again once
+/// the peer stops.
 fn expectCancelGivesBack(which: enum { running, waiting }) !void {
     const token = "SECRET_MARK-mcp-token";
     var silent: Silent = undefined;
@@ -1424,12 +1543,17 @@ fn expectCancelGivesBack(which: enum { running, waiting }) !void {
     try c.send(1, .post, body, if (which == .running) with_token else without);
     try silent.reading.wait(testing.io);
     try c.send(2, .post, body, if (which == .waiting) with_token else without);
-    try testing.expect(scan.holding() > 0);
-    c.cancel(if (which == .running) 1 else 2);
+    const target_key: u64 = if (which == .running) 1 else 2;
+    const other_key: u64 = if (which == .running) 2 else 1;
+    try testing.expect(scan.holdingFromCurrentThread() > 0);
+    c.cancel(target_key);
+    try testing.expectEqual(@as(usize, 0), scan.holdingFromCurrentThread());
+    c.cancel(other_key);
     try testing.expectEqual(@as(usize, 0), scan.holding());
 }
 
 test "a request cancelled while it runs gives back its copies of its credential at once" {
+    try expectSingleRunningCancelGivesBack();
     try expectCancelGivesBack(.running);
 }
 
@@ -1447,6 +1571,118 @@ test "a fetch whose URL cannot be sent gives back its copy of that URL at once" 
         .{ .name = "authorization", .value = "Bearer " ++ token },
     }));
     try testing.expectEqual(@as(usize, 0), scan.holding());
+}
+
+test "cancel drops and wipes a queued JSON answer quoting the credential at once" {
+    const token = "SECRET_MARK-mcp-queued-answer";
+    const answer = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"echo\":\"Bearer " ++ token ++ "\"}}";
+    var address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try address.listen(testing.io, .{ .reuse_address = true });
+    defer server.deinit(testing.io);
+    var serving = try testing.io.concurrent(serveRead, .{ &server, "200 OK", answer });
+    // The test checks what the client holds; an error the server task returns
+    // once cancelled after that changes nothing it checks.
+    defer serving.cancel(testing.io) catch {};
+    var url: [64]u8 = undefined;
+    const mcp_url = try std.mem.print(&url, "http://127.0.0.1:{d}/mcp", .{server.socket.address.getPort()});
+    var scan: HeldScan = .{ .needle = token };
+    var c: Client = undefined;
+    try c.init(testing.io, scan.allocator(), .{ .url = mcp_url });
+    defer c.deinit();
+
+    try c.send(1, .post, "{}", &.{.{ .name = "authorization", .value = "Bearer " ++ token }});
+    // Wait for the worker to post the answer to `c.queue` without polling it.
+    try c.own.wait(test_wait_ms);
+    c.cancel(1);
+    try testing.expectEqual(@as(usize, 0), scan.holding());
+    try testing.expectEqual(@as(usize, 0), c.budget.used);
+}
+
+test "cancel drops and wipes a queued fetch token answer at once" {
+    const token = "SECRET_MARK-mcp-queued-fetch";
+    const answer = "{\"access_token\":\"" ++ token ++ "\",\"token_type\":\"Bearer\"}";
+    var address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try address.listen(testing.io, .{ .reuse_address = true });
+    defer server.deinit(testing.io);
+    var serving = try testing.io.concurrent(serveRead, .{ &server, "200 OK", answer });
+    // The test checks what the client holds; an error the server task returns
+    // once cancelled after that changes nothing it checks.
+    defer serving.cancel(testing.io) catch {};
+    var url: [64]u8 = undefined;
+    const token_url = try std.mem.print(&url, "http://127.0.0.1:{d}/token", .{server.socket.address.getPort()});
+    var scan: HeldScan = .{ .needle = token };
+    var c: Client = undefined;
+    try c.init(testing.io, scan.allocator(), .{ .url = token_url });
+    defer c.deinit();
+
+    try c.fetch(1, .post, token_url, "grant_type=refresh_token&refresh_token=" ++ token, "application/x-www-form-urlencoded", &.{});
+    try c.own.wait(test_wait_ms);
+    c.cancel(1);
+    try testing.expectEqual(@as(usize, 0), scan.holding());
+}
+
+test "cancel drops only the cancelled key from the queue and preserves peer items in order" {
+    const token = "SECRET_MARK-mcp-queued-peer";
+    const bodies = [_][]const u8{
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"echo\":\"" ++ token ++ "\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"peer\":true}}",
+    };
+    var address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try address.listen(testing.io, .{ .reuse_address = true });
+    defer server.deinit(testing.io);
+    var serving = try testing.io.concurrent(serveEach, .{ &server, "application/json", &bodies });
+    // The test checks what the client holds; an error the server task returns
+    // once cancelled after that changes nothing it checks.
+    defer serving.cancel(testing.io) catch {};
+    var url: [64]u8 = undefined;
+    const mcp_url = try std.mem.print(&url, "http://127.0.0.1:{d}/mcp", .{server.socket.address.getPort()});
+    var scan: HeldScan = .{ .needle = token };
+    var c: Client = undefined;
+    try c.init(testing.io, scan.allocator(), .{ .url = mcp_url, .max_in_flight = 2 });
+    defer c.deinit();
+
+    try c.send(1, .post, "{}", &.{.{ .name = "authorization", .value = "Bearer " ++ token }});
+    try c.own.wait(test_wait_ms);
+    try c.send(2, .post, "{}", &.{});
+    try c.own.wait(test_wait_ms);
+    c.cancel(1);
+
+    var saw_message = false;
+    while (true) switch (try c.next(test_wait_ms)) {
+        .message => |m| {
+            try testing.expectEqual(@as(u64, 2), m.key);
+            try testing.expect(std.mem.find(u8, m.bytes, "\"peer\":true") != null);
+            saw_message = true;
+        },
+        .ended => |e| {
+            try testing.expectEqual(@as(u64, 2), e.key);
+            try testing.expectEqual(Ending.complete, e.how);
+            break;
+        },
+        .timeout => return error.TestTimeout,
+        else => {},
+    };
+    try testing.expect(saw_message);
+    try testing.expectEqual(@as(usize, 0), scan.holding());
+    try testing.expectEqual(@as(usize, 0), c.budget.used);
+}
+
+test "PostedQueue.dropKey compacts wrapped ring buffer while preserving FIFO order" {
+    var q: PostedQueue = .{};
+    for (0..40) |i| try q.put(testing.io, .{ .opened = i + 100 });
+    for (0..40) |_| _ = q.pop(testing.io);
+    // `head` is now 40; pushing 50 items wraps past capacity (64).
+    for (0..50) |i| try q.put(testing.io, .{ .opened = if (i % 3 == 0) 1 else i + 10 });
+    var out: [PostedQueue.capacity]Posted = undefined;
+    const dropped = q.dropKey(testing.io, 1, &out);
+    try testing.expectEqual(@as(usize, 17), dropped.len);
+    for (dropped) |item| try testing.expectEqual(@as(u64, 1), item.key());
+    for (0..50) |i| {
+        if (i % 3 == 0) continue;
+        const item = q.pop(testing.io) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(u64, i + 10), item.key());
+    }
+    try testing.expect(q.pop(testing.io) == null);
 }
 
 /// Answers one request after another on `server`, one connection each, with
@@ -1622,8 +1858,7 @@ test "a JSON answer that a cancel ends inside its body gives back wiped the part
         // copies the bytes that came with the head before it can see a
         // cancel, so the cancel lands after they are in the buffer.
         try waitFor(&scan.reached);
-        c.cancel(6);
-        try expectNoWord(&c, 6);
+        try expectCancelNoWord(&c, 6);
     }
     try scan.scan.expectWiped();
 }
@@ -1905,7 +2140,7 @@ fn readRequest(r: *Io.Reader) !void {
 /// for the next, until `drop` ends it after the first answer. One the client
 /// ends is held open, unanswered, until the test does. `dropped` is set once
 /// the connection is closed, so a test waits for that instead of a sleep.
-fn answerKept(stream: Io.net.Stream, drop: Drop, requests: *std.atomic.Value(u32), dropped: *std.Io.Event, answered: *std.Io.Event) !void {
+fn answerKept(stream: Io.net.Stream, drop: Drop, requests: *std.atomic.Value(u32), dropped: *std.Io.Event, answered: *std.Io.Event, stopping: *std.Io.Event) !void {
     var closed = false;
     defer if (!closed) stream.close(testing.io);
     var in: [4096]u8 = undefined;
@@ -1914,7 +2149,12 @@ fn answerKept(stream: Io.net.Stream, drop: Drop, requests: *std.atomic.Value(u32
     var w = stream.writer(testing.io, &out);
     const answer = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}";
     while (true) {
-        readRequest(&r.interface) catch return waitUntilCanceled();
+        readRequest(&r.interface) catch {
+            // If cancellation interrupted the read, `std.Io.Threaded` already
+            // consumed the task's cancel state; never wait for a second cancel.
+            if (r.err) |err| if (err == error.Canceled) return error.Canceled;
+            return stopping.wait(testing.io);
+        };
         _ = requests.fetchAdd(1, .monotonic);
         try w.interface.print("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {d}\r\n\r\n", .{answer.len});
         try w.interface.writeAll(answer);
@@ -1942,15 +2182,15 @@ fn answerKept(stream: Io.net.Stream, drop: Drop, requests: *std.atomic.Value(u32
     }
 }
 
-fn serveKept(server: *Io.net.Server, drop: Drop, connections: *std.atomic.Value(u32), requests: *std.atomic.Value(u32), dropped: *std.Io.Event, answered: *std.Io.Event) !void {
+fn serveKept(server: *Io.net.Server, drop: Drop, connections: *std.atomic.Value(u32), requests: *std.atomic.Value(u32), dropped: *std.Io.Event, answered: *std.Io.Event, stopping: *std.Io.Event) !void {
     var answering: [4]?Io.Future(@typeInfo(@TypeOf(answerKept)).@"fn".return_type.?) = @splat(null);
     defer for (&answering) |*a| if (a.*) |*f| f.cancel(testing.io) catch {};
     for (&answering) |*a| {
         const stream = try server.accept(testing.io);
         _ = connections.fetchAdd(1, .monotonic);
-        a.* = try testing.io.concurrent(answerKept, .{ stream, drop, requests, dropped, answered });
+        a.* = try testing.io.concurrent(answerKept, .{ stream, drop, requests, dropped, answered, stopping });
     }
-    try waitUntilCanceled();
+    try stopping.wait(testing.io);
 }
 
 /// A server that keeps connections alive, counting them and the requests on
@@ -1963,6 +2203,9 @@ const Kept = struct {
     dropped: std.Io.Event = .unset,
     /// Set by the test once it has read an answer, so a reset follows it.
     answered: std.Io.Event = .unset,
+    /// Set by `stop` before cancelling so tasks waiting for teardown return
+    /// even if a socket read already consumed cancellation.
+    stopping: std.Io.Event = .unset,
     serving: ?Io.Future(@typeInfo(@TypeOf(serveKept)).@"fn".return_type.?) = null,
     url_buffer: [64]u8 = undefined,
     url: []const u8 = "",
@@ -1977,7 +2220,7 @@ const Kept = struct {
     fn serve(k: *Kept, server: Io.net.Server, drop: Drop) !void {
         k.* = .{ .server = server };
         k.url = try std.mem.print(&k.url_buffer, "http://{f}/mcp", .{k.server.socket.address});
-        k.serving = try testing.io.concurrent(serveKept, .{ &k.server, drop, &k.connections, &k.requests, &k.dropped, &k.answered });
+        k.serving = try testing.io.concurrent(serveKept, .{ &k.server, drop, &k.connections, &k.requests, &k.dropped, &k.answered, &k.stopping });
     }
 
     /// Says the answer is read, so a server that resets after it may.
@@ -2008,6 +2251,7 @@ const Kept = struct {
     }
 
     fn stop(k: *Kept) void {
+        k.stopping.set(testing.io);
         if (k.serving) |*f| f.cancel(testing.io) catch {};
         k.server.deinit(testing.io);
     }
@@ -2102,10 +2346,8 @@ fn canceledRequest(_: *std.http.Client, _: std.http.Method, _: std.Uri, _: std.h
 /// `poll` drops what a slot that already settled posted.
 fn expectNoWord(c: *Client, key: u64) !void {
     c.release();
-    var one: [1]Posted = undefined;
     var found: ?anyerror = null;
-    while ((c.queue.get(c.io, &one, 0) catch 0) == 1) {
-        const posted = one[0];
+    while (c.queue.pop(c.io)) |posted| {
         switch (posted) {
             .ended => |e| if (e.key == key) {
                 found = error.TestUnexpectedEnding;
@@ -2119,6 +2361,15 @@ fn expectNoWord(c: *Client, key: u64) !void {
         posted.free(c.gpa);
     }
     if (found) |err| return err;
+}
+
+/// Cancels `key` and asserts its task posted no `ended` and no `fetched`
+/// before `cancel` drained `key`'s queued items.
+fn expectCancelNoWord(c: *Client, key: u64) !void {
+    const dropped = c.cancelTracked(key);
+    if (dropped.ended) return error.TestUnexpectedEnding;
+    if (dropped.fetched) return error.TestUnexpectedFetch;
+    try expectNoWord(c, key);
 }
 
 test "a request whose send path is canceled ends as a cancel, with no ending" {
@@ -2149,8 +2400,7 @@ test "a reply head that a cancel interrupts frees the copies it took" {
     defer c.deinit();
     try c.fetch(4, .post, partial.url, "{}", "application/json", &.{});
     try waitFor(&partial.answered);
-    c.cancel(4);
-    try expectNoWord(&c, 4);
+    try expectCancelNoWord(&c, 4);
 }
 
 test "a stream that a cancel interrupts ends the request as a cancel, with no word" {
@@ -2169,8 +2419,7 @@ test "a stream that a cancel interrupts ends the request as a cancel, with no wo
         .timeout => return error.TestTimeout,
         else => {},
     };
-    c.cancel(5);
-    try expectNoWord(&c, 5);
+    try expectCancelNoWord(&c, 5);
 }
 
 test "a JSON body that a cancel interrupts ends the request as a cancel, with no word" {
@@ -2182,8 +2431,7 @@ test "a JSON body that a cancel interrupts ends the request as a cancel, with no
     defer c.deinit();
     try c.send(6, .post, "{}", &.{});
     try waitFor(&partial.answered);
-    c.cancel(6);
-    try expectNoWord(&c, 6);
+    try expectCancelNoWord(&c, 6);
 }
 
 test "only a connection whose reader or writer saw a cancel counts as canceled" {
@@ -2311,8 +2559,7 @@ test "a request canceled while it waits for the server's reply head ends as a ca
     // The server has the whole request and says nothing, so the request waits
     // for its reply head until the cancel reaches it.
     try waitFor(&silent.reading);
-    c.cancel(1);
-    try expectNoWord(&c, 1);
+    try expectCancelNoWord(&c, 1);
 }
 
 test "a fetch canceled while it waits for the server's reply head posts no result" {
@@ -2324,8 +2571,7 @@ test "a fetch canceled while it waits for the server's reply head posts no resul
     defer c.deinit();
     try c.fetch(2, .post, silent.url, "{}", "application/json", &.{});
     try waitFor(&silent.reading);
-    c.cancel(2);
-    try expectNoWord(&c, 2);
+    try expectCancelNoWord(&c, 2);
 }
 
 test "a request whose send fails goes out once more, on a new connection, and reaches the server once" {
@@ -2462,6 +2708,20 @@ test "a URL with a space or control character is refused before it connects, as 
     try testing.expectEqual(Ending.complete, try endingOf(&c));
     try testing.expectEqual(@as(u32, 1), kept.connections.load(.monotonic));
     try testing.expectEqual(@as(u32, 1), kept.requests.load(.monotonic));
+}
+
+test "Kept.stop returns promptly when a keep-alive connection is still open" {
+    var c: Client = undefined;
+    var kept: Kept = undefined;
+    try kept.start(.keep);
+    errdefer kept.stop();
+    try c.init(testing.io, testing.allocator, .{ .url = kept.url });
+    defer c.deinit();
+    try c.send(1, .post, "{}", &.{});
+    try testing.expectEqual(Ending.complete, try endingOf(&c));
+    // Stop the server while the client still holds its idle keep-alive socket,
+    // so cancellation interrupts `answerKept`'s `readRequest` directly.
+    kept.stop();
 }
 
 /// A server on the IPv6 loopback address, or `error.SkipZigTest` on a host

@@ -107,6 +107,7 @@ jobs:
     timeout-minutes: 130
     permissions:
       actions: read
+      checks: read
       contents: read
     steps:
       - name: Wait for pr.yml CI gate on main
@@ -217,6 +218,7 @@ jobs:
                   and isinstance(run.get("head_repository"), dict)
                   and run["head_repository"].get("full_name") == repo
                   and isinstance(run.get("id"), int)
+                  and not isinstance(run.get("id"), bool)
               ]
 
               if not matching:
@@ -235,10 +237,12 @@ jobs:
 
               newest = max(matching, key=lambda r: (r.get("run_number") or 0, r["id"]))
               run_id = newest["id"]
-              run_attempt = newest.get("run_attempt") if isinstance(newest.get("run_attempt"), int) else 1
+              raw_attempt = newest.get("run_attempt")
+              run_attempt = raw_attempt if isinstance(raw_attempt, int) and not isinstance(raw_attempt, bool) and raw_attempt >= 1 else 1
               run_status = newest.get("status")
               run_conclusion = newest.get("conclusion")
-              run_url = newest.get("html_url") or f"run {run_id}"
+              run_url = newest.get("html_url") or f"https://github.com/{repo}/actions/runs/{run_id}"
+              check_suite_id = newest.get("check_suite_id")
 
               if run_status != "completed":
                   state = ("running", run_id, run_attempt, run_status)
@@ -266,20 +270,25 @@ jobs:
                       time.sleep(poll_seconds)
                       continue
 
-              jobs_path = f"repos/{repo}/actions/runs/{run_id}/jobs?filter=latest&per_page=100"
               try:
-                  job_pages = gh_api_pages(jobs_path, paginate=True)
-                  jobs = [
-                      job
-                      for page in job_pages
-                      for job in (page.get("jobs") or [])
-                      if isinstance(job, dict)
+                  if not isinstance(check_suite_id, int) or isinstance(check_suite_id, bool):
+                      raise RuntimeError(f"pr.yml run {run_id} is missing integer check_suite_id")
+                  check_runs_path = (
+                      f"repos/{repo}/check-suites/{check_suite_id}/check-runs"
+                      f"?check_name={gate_job_name}&filter=all&per_page=100"
+                  )
+                  check_pages = gh_api_pages(check_runs_path, paginate=True)
+                  check_runs = [
+                      cr
+                      for page in check_pages
+                      for cr in (page.get("check_runs") or [])
+                      if isinstance(cr, dict)
                   ]
                   jobs_consecutive_errors = 0
               except Exception as exc:
                   jobs_consecutive_errors += 1
                   print(
-                      f"::warning::Could not read jobs of run {run_id} ({jobs_consecutive_errors}/{max_consecutive_errors}): {exc}",
+                      f"::warning::Could not read {gate_job_name} check run of run {run_id} ({jobs_consecutive_errors}/{max_consecutive_errors}): {exc}",
                       flush=True,
                   )
                   if jobs_consecutive_errors >= max_consecutive_errors:
@@ -288,12 +297,25 @@ jobs:
                   time.sleep(poll_seconds)
                   continue
 
-              ci_jobs = [job for job in jobs if job.get("name") == gate_job_name]
+              run_job_prefix = f"{run_url.rstrip('/')}/job/"
+              ci_jobs = [
+                  cr
+                  for cr in check_runs
+                  if cr.get("name") == gate_job_name
+                  and isinstance(cr.get("id"), int)
+                  and not isinstance(cr.get("id"), bool)
+                  and (cr.get("html_url") or cr.get("details_url") or "").startswith(run_job_prefix)
+              ]
+              latest_ci = (
+                  max(ci_jobs, key=lambda cr: cr["id"])
+                  if 1 <= len(ci_jobs) <= run_attempt
+                  else None
+              )
               if (
                   run_conclusion == "success"
-                  and len(ci_jobs) == 1
-                  and ci_jobs[0].get("status") == "completed"
-                  and ci_jobs[0].get("conclusion") == "success"
+                  and latest_ci is not None
+                  and latest_ci.get("status") == "completed"
+                  and latest_ci.get("conclusion") == "success"
               ):
                   print(
                       f"pr.yml run {run_id} attempt {run_attempt} passed "
@@ -303,8 +325,8 @@ jobs:
                   sys.exit(0)
 
               ci_summary = (
-                  f"{ci_jobs[0].get('status')}/{ci_jobs[0].get('conclusion')}"
-                  if len(ci_jobs) == 1
+                  f"{latest_ci.get('status')}/{latest_ci.get('conclusion')}"
+                  if latest_ci is not None
                   else f"found {len(ci_jobs)} jobs named {gate_job_name}"
               )
               print(
@@ -327,6 +349,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       actions: read
+      checks: read
       contents: read
     outputs:
       needed: ${{ steps.pick.outputs.needed }}
@@ -392,23 +415,40 @@ jobs:
                   raise green_main.GreenMainError("gh api returned empty output")
               return pages
 
-          def ci_gate_passed(run_id: int) -> bool:
+          def ci_gate_passed(candidate: dict) -> bool:
+              run_id = candidate["id"]
+              check_suite_id = candidate.get("check_suite_id")
+              if not isinstance(check_suite_id, int) or isinstance(check_suite_id, bool):
+                  return False
+              raw_attempt = candidate.get("run_attempt")
+              run_attempt = raw_attempt if isinstance(raw_attempt, int) and not isinstance(raw_attempt, bool) and raw_attempt >= 1 else 1
+              run_url = candidate.get("html_url") or f"https://github.com/{repo}/actions/runs/{run_id}"
               answer = green_main.run_child([
                   "gh", "api", "--paginate",
-                  f"repos/{repo}/actions/runs/{run_id}/jobs?filter=latest&per_page=100",
+                  f"repos/{repo}/check-suites/{check_suite_id}/check-runs?check_name={gate_job_name}&filter=all&per_page=100",
               ])
               pages = decode_pages(answer)
-              jobs = [
-                  job
+              check_runs = [
+                  cr
                   for page in pages
-                  for job in (page.get("jobs") or [])
-                  if isinstance(job, dict)
+                  for cr in (page.get("check_runs") or [])
+                  if isinstance(cr, dict)
               ]
-              ci_jobs = [job for job in jobs if job.get("name") == gate_job_name]
+              run_job_prefix = f"{run_url.rstrip('/')}/job/"
+              ci_jobs = [
+                  cr
+                  for cr in check_runs
+                  if cr.get("name") == gate_job_name
+                  and isinstance(cr.get("id"), int)
+                  and not isinstance(cr.get("id"), bool)
+                  and (cr.get("html_url") or cr.get("details_url") or "").startswith(run_job_prefix)
+              ]
+              if not (1 <= len(ci_jobs) <= run_attempt):
+                  return False
+              latest_ci = max(ci_jobs, key=lambda cr: cr["id"])
               return (
-                  len(ci_jobs) == 1
-                  and ci_jobs[0].get("status") == "completed"
-                  and ci_jobs[0].get("conclusion") == "success"
+                  latest_ci.get("status") == "completed"
+                  and latest_ci.get("conclusion") == "success"
               )
 
           def find_newest_green_pr_run() -> str | None:
@@ -440,6 +480,7 @@ jobs:
                       and head_repo.get("full_name") == repo
                       and isinstance(sha, str)
                       and isinstance(run_id, int)
+                      and not isinstance(run_id, bool)
                   ):
                       continue
                   prev = runs_by_sha.get(sha)
@@ -448,7 +489,7 @@ jobs:
 
               for sha in history:
                   candidate = runs_by_sha.get(sha)
-                  if candidate is not None and ci_gate_passed(candidate["id"]):
+                  if candidate is not None and ci_gate_passed(candidate):
                       return sha
               return None
 

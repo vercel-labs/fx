@@ -24,6 +24,7 @@ from scripts.pgso.corpus import (
     run_behavior_corpus,
     run_corpus,
 )
+from scripts.pgso.differential import run_differential_corpus
 from scripts.pgso.model import (
     BuildIdentity,
     PgsoError,
@@ -329,7 +330,7 @@ def select_corpus(
     if phase == "training":
         available = corpus.scenarios
     elif phase == "behavior":
-        available = corpus.candidate_scenarios
+        available = (*corpus.candidate_scenarios, *corpus.pr_ci_only_scenarios)
     else:
         raise PgsoError(f"unsupported corpus phase: {phase}")
     if not scenario_names:
@@ -1128,6 +1129,7 @@ def _load_benchmark_seeds(
             merged_raw_profiles=merged_raw_profiles,
             merged_profile=pair_paths.merged_profile,
             profile_use_ir=pair_paths.profile_use_ir,
+            bitcode=pair_paths.bitcode,
         )
     missing = [plan.selector for plan in BENCHMARK_PLANS if plan.selector not in pairs]
     if missing:
@@ -1194,6 +1196,7 @@ def _load_single_benchmark_seed(
         merged_raw_profiles=merged_raw_profiles,
         merged_profile=pair_paths.merged_profile,
         profile_use_ir=pair_paths.profile_use_ir,
+        bitcode=pair_paths.bitcode,
     )
     return pair, pair_paths
 
@@ -1218,6 +1221,28 @@ def _load_relinked_benchmark_documents(
     if missing:
         raise PgsoError(f"missing benchmark relink manifest(s): {', '.join(missing)}")
     return loaded
+
+
+def _expected_benchmark_function_names(
+    evidence: Mapping[str, object],
+    plan: BenchmarkPlan,
+    function_modes: Mapping[str, object],
+) -> set[str]:
+    """Return the expected benchmark-side function names for `plan`."""
+    raw_source_names = evidence.get("supplement_source_function_names")
+    if raw_source_names is not None:
+        if not isinstance(raw_source_names, list):
+            raise PgsoError(f"benchmark candidate functions are invalid: {plan.selector}")
+        if raw_source_names:
+            if len(raw_source_names) != len(function_modes) or not all(
+                isinstance(n, str) and n for n in raw_source_names
+            ):
+                raise PgsoError(f"benchmark candidate functions are invalid: {plan.selector}")
+            prefix = f"{plan.profile_module};"
+            if any(not n.startswith(prefix) for n in raw_source_names):
+                raise PgsoError(f"benchmark candidate functions are invalid: {plan.selector}")
+            return {n[len(prefix) :] for n in raw_source_names}
+    return set(function_modes)
 
 
 def _merge_relinked_benchmark_supplements(
@@ -1266,7 +1291,12 @@ def _merge_relinked_benchmark_supplements(
             mode not in ("speed", "optimized_away") for mode in function_modes.values()
         ):
             raise PgsoError(f"benchmark profile functions are invalid: {plan.selector}")
-        if set(benchmark_modes) != set(function_modes) or any(
+        expected_benchmark_names = _expected_benchmark_function_names(
+            cand_entry,
+            plan,
+            function_modes,
+        )
+        if set(benchmark_modes) != expected_benchmark_names or any(
             mode not in ("speed", "optimized_away") for mode in benchmark_modes.values()
         ):
             raise PgsoError(f"benchmark candidate functions are invalid: {plan.selector}")
@@ -1286,6 +1316,10 @@ def _merge_relinked_benchmark_supplements(
             "functions": dict(function_modes),
             "benchmark_functions": dict(benchmark_modes),
         }
+        for names_key in ("supplement_function_names", "supplement_source_function_names"):
+            raw_list = cand_entry.get(names_key)
+            if isinstance(raw_list, list):
+                entry[names_key] = list(raw_list)
         for hash_key in ("candidate_profile_sha256", "mapped_profile_sha256", "candidate_sha256"):
             val = entry[hash_key]
             if not isinstance(val, str) or not val:
@@ -1356,7 +1390,12 @@ def _load_prebuilt_benchmark_pairs(
             evidence.get("benchmark_functions"),
             f"{plan.selector} benchmark function modes",
         )
-        if set(benchmark_modes) != set(function_modes) or any(
+        expected_benchmark_names = _expected_benchmark_function_names(
+            evidence,
+            plan,
+            function_modes,
+        )
+        if set(benchmark_modes) != expected_benchmark_names or any(
             mode not in ("speed", "optimized_away")
             for mode in benchmark_modes.values()
         ):
@@ -1558,7 +1597,7 @@ def run_plan(
     corpus = load_corpus(corpus_path, repo_root=REPO_ROOT)
     require_exact_weights(
         weights.scenarios,
-        [scenario.name for scenario in corpus.candidate_scenarios],
+        [scenario.name for scenario in (*corpus.candidate_scenarios, *corpus.pr_ci_only_scenarios)],
         "scenario",
         weights_path,
     )
@@ -1738,6 +1777,17 @@ def run_benchmark_relink(arguments: argparse.Namespace) -> pathlib.Path:
     raw_names = cand_entry.get("supplement_function_names")
     if not isinstance(raw_names, list) or not raw_names or not all(isinstance(n, str) for n in raw_names):
         raise PgsoError(f"{plan.selector} candidate manifest is missing supplement_function_names")
+    raw_source_names = cand_entry.get("supplement_source_function_names")
+    if raw_source_names is not None:
+        if (
+            not isinstance(raw_source_names, list)
+            or len(raw_source_names) != len(raw_names)
+            or not all(isinstance(n, str) for n in raw_source_names)
+        ):
+            raise PgsoError(f"{plan.selector} candidate manifest has invalid supplement_source_function_names")
+        source_function_names = tuple(raw_source_names)
+    else:
+        source_function_names = ()
     raw_total = cand_entry.get("normalized_counter_total")
     if isinstance(raw_total, bool) or not isinstance(raw_total, int) or raw_total <= 0:
         raise PgsoError(f"{plan.selector} candidate manifest has invalid normalized_counter_total")
@@ -1759,12 +1809,14 @@ def run_benchmark_relink(arguments: argparse.Namespace) -> pathlib.Path:
             merged_raw_profiles=seed_pair.merged_raw_profiles,
             merged_profile=pair_paths.merged_profile,
             profile_use_ir=pair_paths.profile_use_ir,
+            bitcode=pair_paths.bitcode,
         ),
         supplement_path=supplement_path,
         supplement=ProfileSupplement(
             text=read_text(supplement_path, "profile supplement"),
             function_names=tuple(raw_names),
             total_counter_value=raw_total,
+            source_function_names=source_function_names,
         ),
     )
     relinked = relink_profile_linked_benchmark(
@@ -1773,6 +1825,7 @@ def run_benchmark_relink(arguments: argparse.Namespace) -> pathlib.Path:
         plan,
         linked_in,
         pair_root=pair_paths.root,
+        require_production_bitcode=False,
     )
     relinked_pair = relinked.pair
     if (
@@ -1783,7 +1836,7 @@ def run_benchmark_relink(arguments: argparse.Namespace) -> pathlib.Path:
     ):
         raise PgsoError(f"benchmark relink evidence is incomplete: {plan.selector}")
 
-    benchmark_profile_names = tuple(
+    benchmark_profile_names = relinked.supplement.source_function_names or tuple(
         f"{plan.profile_module};{name.removeprefix('fx;')}"
         for name in relinked.supplement.function_names
     )
@@ -1880,6 +1933,12 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
 
     _copy_seed_control_link(seed_paths.logs, paths.logs)
 
+    # Zig 0.17 can number anonymous symbols differently on another runner, so
+    # rebuilding the same commit is not byte-identical. Profile the seed's
+    # verified bitcode, which the training profiles were collected from.
+    copy_file(seed_paths.bitcode, paths.bitcode, "seed bitcode", "candidate bitcode")
+    _require_hash(paths.bitcode, identity.bitcode_sha256, "candidate bitcode")
+
     benchmarks_dir = getattr(arguments, "benchmarks_dir", None)
     if benchmarks_dir is not None:
         prebuilt_pairs = _load_benchmark_seeds(benchmarks_dir, identity)
@@ -1894,12 +1953,6 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
             REPO_ROOT,
             paths,
         )
-
-    # Zig 0.17 can number anonymous symbols differently on another runner, so
-    # rebuilding the same commit is not byte-identical. Profile the seed's
-    # verified bitcode, which the training profiles were collected from.
-    copy_file(seed_paths.bitcode, paths.bitcode, "seed bitcode", "candidate bitcode")
-    _require_hash(paths.bitcode, identity.bitcode_sha256, "candidate bitcode")
     startup_exemption = None
     benchmark_profiles = [linked.pair.merged_profile for linked in linked_benchmarks.values()]
     if not benchmark_profiles or any(profile is None for profile in benchmark_profiles):
@@ -2107,6 +2160,200 @@ def run_behavior_shard(arguments: argparse.Namespace) -> pathlib.Path:
     return manifest_path
 
 
+def run_differential_shard(arguments: argparse.Namespace) -> pathlib.Path:
+    """Run all corpus training scenarios differentially on control vs candidate."""
+    output = _fresh_directory(arguments.output_dir)
+    log_dir = output / "driver-logs"
+    corpus = load_corpus(arguments.corpus, repo_root=REPO_ROOT)
+    candidate_paths, candidate_evidence, identity, candidate_hash = _load_candidate(
+        arguments.candidate_dir,
+        corpus,
+        log_dir,
+    )
+    control_hash = read_sha256(candidate_paths.control_binary, "control binary")
+    bun = _require_version(
+        arguments.bun,
+        REQUIRED_BUN_VERSION,
+        "Bun",
+        log_dir / "bun-version.json",
+    )
+    _require_version("tmux", "", "tmux", log_dir / "tmux-version.json")
+    manifest_path = output / "manifest.json"
+    scenarios = _optional_names(arguments.scenarios) if getattr(arguments, "scenarios", "") else None
+    try:
+        result = run_differential_corpus(
+            corpus,
+            candidate_paths.control_binary,
+            candidate_paths.candidate_binary,
+            output / "differential",
+            bun=bun,
+            scenario_names=scenarios,
+        )
+        payload: dict[str, object] = {
+            "schema_version": 1,
+            "status": "passed",
+            "phase": "differential",
+            "identity": dataclasses.asdict(identity),
+            "control_sha256": control_hash,
+            "artifact_sha256": candidate_hash,
+            "passed": result.passed,
+            "failed": result.failed,
+            "results": [
+                {
+                    "name": item.name,
+                    "status": item.status,
+                    "control_elapsed_seconds": item.control_elapsed_seconds,
+                    "candidate_elapsed_seconds": item.candidate_elapsed_seconds,
+                    "mismatches": len(item.mismatches),
+                    "error": item.error,
+                }
+                for item in result.results
+            ],
+        }
+    except PgsoError as error:
+        payload = {
+            "schema_version": 1,
+            "status": "failed",
+            "phase": "differential",
+            "identity": dataclasses.asdict(identity),
+            "control_sha256": control_hash,
+            "artifact_sha256": candidate_hash,
+            "error": error_with_notes(error),
+        }
+        _write_json(manifest_path, payload)
+        raise
+    _write_json(manifest_path, payload)
+    return manifest_path
+
+
+def aggregate_differential_manifest(
+    documents: Sequence[Mapping[str, object]],
+    *,
+    expected_names: Sequence[str],
+    expected_identity: BuildIdentity,
+    expected_control_sha256: str,
+    expected_artifact_sha256: str,
+) -> dict[str, object]:
+    if len(documents) != 1:
+        raise PgsoError(f"expected 1 differential manifest, found {len(documents)}")
+    doc = documents[0]
+    if doc.get("schema_version") != 1 or doc.get("phase") != "differential":
+        raise PgsoError("invalid differential manifest header")
+    if doc.get("status") != "passed" or doc.get("failed") != 0:
+        raise PgsoError(f"differential check did not pass: {doc.get('error') or doc.get('status')}")
+    verify_identity(expected_identity, identity_from_mapping(doc.get("identity")))
+    if doc.get("control_sha256") != expected_control_sha256:
+        raise PgsoError("differential manifest control SHA-256 mismatch")
+    if doc.get("artifact_sha256") != expected_artifact_sha256:
+        raise PgsoError("differential manifest candidate SHA-256 mismatch")
+    results = doc.get("results")
+    if not isinstance(results, list):
+        raise PgsoError("differential manifest results missing")
+    seen: list[str] = []
+    for item in results:
+        if not isinstance(item, Mapping):
+            raise PgsoError("invalid differential scenario entry")
+        name = item.get("name")
+        if not isinstance(name, str):
+            raise PgsoError("differential scenario entry missing name")
+        if item.get("status") != "passed" or item.get("mismatches") != 0:
+            raise PgsoError(f"differential scenario {name} did not pass cleanly")
+        seen.append(name)
+    if set(seen) != set(expected_names) or len(seen) != len(expected_names):
+        raise PgsoError(
+            f"differential scenarios {sorted(seen)} != expected {sorted(expected_names)}"
+        )
+    return {
+        "status": "passed",
+        "passed": len(seen),
+        "failed": 0,
+        "control_sha256": expected_control_sha256,
+        "candidate_sha256": expected_artifact_sha256,
+        "results": list(results),
+    }
+
+
+DEFAULT_UNIT_TEST_SHARD_COUNT = 7
+
+
+def aggregate_unit_test_shards(
+    documents: Sequence[Mapping[str, object]],
+    *,
+    expected_target: str,
+    expected_identity: BuildIdentity | None = None,
+    expected_shard_count: int = DEFAULT_UNIT_TEST_SHARD_COUNT,
+) -> dict[str, object]:
+    if not documents:
+        raise PgsoError("unit-tests directory contains no shard manifests")
+    total_passed = 0
+    total_skipped = 0
+    seen_indices: set[int] = set()
+    shards: list[dict[str, object]] = []
+    for doc in documents:
+        if doc.get("schema_version") != 1 or doc.get("phase") != "unit_tests":
+            raise PgsoError("invalid unit-tests shard manifest header")
+        if doc.get("target") != expected_target:
+            raise PgsoError(f"unit-tests manifest target {doc.get('target')!r} != {expected_target!r}")
+        mismatches = doc.get("mismatches")
+        if type(mismatches) is not int or mismatches != 0:
+            raise PgsoError(
+                f"unit-tests shard {doc.get('shard')!r} missing or nonzero integer mismatches: {mismatches!r}"
+            )
+        if doc.get("status") != "passed" or doc.get("failed") != 0:
+            raise PgsoError(f"unit-tests shard {doc.get('shard')!r} failed: {doc.get('error') or doc.get('status')}")
+        if expected_identity is not None:
+            raw_id = doc.get("identity")
+            if not isinstance(raw_id, Mapping):
+                raise PgsoError(f"unit-tests shard {doc.get('shard')!r} missing identity")
+            for field, expected_val in (
+                ("source_sha", expected_identity.source_sha),
+                ("target", expected_identity.target),
+                ("host_arch", expected_identity.host_arch),
+                ("zig_version", expected_identity.zig_version),
+                ("llvm_version", expected_identity.llvm_version),
+                ("update_channel", expected_identity.update_channel),
+            ):
+                if raw_id.get(field) != expected_val:
+                    raise PgsoError(
+                        f"unit-tests shard {doc.get('shard')!r} identity.{field} "
+                        f"{raw_id.get(field)!r} != {expected_val!r}"
+                    )
+        raw_shard = doc.get("shard")
+        if not isinstance(raw_shard, str) or "/" not in raw_shard:
+            raise PgsoError(f"unit-tests manifest missing shard spec: {raw_shard!r}")
+        parts = raw_shard.split("/")
+        if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+            raise PgsoError(f"unit-tests manifest invalid shard spec: {raw_shard!r}")
+        idx, count = int(parts[0]), int(parts[1])
+        if count != expected_shard_count:
+            raise PgsoError(
+                f"unit-tests shard {raw_shard!r} count {count} != expected {expected_shard_count}"
+            )
+        if idx in seen_indices:
+            raise PgsoError(f"duplicate unit-tests shard {raw_shard}")
+        seen_indices.add(idx)
+        passed = doc.get("passed")
+        skipped = doc.get("skipped", 0)
+        if type(passed) is not int or passed <= 0 or type(skipped) is not int or skipped < 0:
+            raise PgsoError(f"invalid unit-tests counts in shard {raw_shard}")
+        total_passed += passed
+        total_skipped += skipped
+        shards.append({"shard": raw_shard, "passed": passed, "skipped": skipped, "status": "passed"})
+    expected_indices = set(range(1, expected_shard_count + 1))
+    if seen_indices != expected_indices:
+        raise PgsoError(f"missing unit-tests shards: expected {sorted(expected_indices)}, got {sorted(seen_indices)}")
+    return {
+        "status": "passed",
+        "target": expected_target,
+        "shard_count": expected_shard_count,
+        "passed": total_passed,
+        "skipped": total_skipped,
+        "failed": 0,
+        "mismatches": 0,
+        "shards": sorted(shards, key=lambda item: str(item["shard"])),
+    }
+
+
 def _write_step_summary(text: str) -> None:
     """Appends `text` to the GitHub Actions job summary, when there is one.
     The summary only explains; a summary that cannot be written is said on
@@ -2291,13 +2538,52 @@ def run_aggregate(arguments: argparse.Namespace) -> pathlib.Path:
         output / "logs",
         require_relinked_benchmarks=(benchmarks_dir is None),
     )
-    behavior = aggregate_scenario_shards(
-        _load_documents(arguments.behavior_dir),
-        phase="behavior",
-        expected_names=tuple(item.name for item in corpus.candidate_scenarios),
-        expected_identity=identity,
-        expected_artifact_sha256=candidate_hash,
-    )
+    differential_evidence = None
+    diff_dir = getattr(arguments, "differential_dir", None)
+    behavior_dir = getattr(arguments, "behavior_dir", None)
+    if behavior_dir is None and diff_dir is None:
+        raise PgsoError("aggregate requires --differential-dir or --behavior-dir")
+    if diff_dir is not None:
+        control_hash = read_sha256(candidate_paths.control_binary, "control binary")
+        expected_diff_names = tuple(
+            item.name
+            for item in (corpus.candidate_scenarios if behavior_dir is None else corpus.scenarios)
+        )
+        differential_evidence = aggregate_differential_manifest(
+            _load_documents(diff_dir),
+            expected_names=expected_diff_names,
+            expected_identity=identity,
+            expected_control_sha256=control_hash,
+            expected_artifact_sha256=candidate_hash,
+        )
+    if behavior_dir is not None:
+        behavior = aggregate_scenario_shards(
+            _load_documents(behavior_dir),
+            phase="behavior",
+            expected_names=tuple(item.name for item in corpus.candidate_scenarios),
+            expected_identity=identity,
+            expected_artifact_sha256=candidate_hash,
+        )
+    else:
+        assert differential_evidence is not None
+        diff_results = differential_evidence["results"]
+        assert isinstance(diff_results, list)
+        behavior = {
+            "passed": len(diff_results),
+            "skipped": 0,
+            "failed": 0,
+            "merged_raw_profiles": 0,
+            "results": [
+                {
+                    "name": item["name"],
+                    "status": "passed",
+                    "elapsed_seconds": item.get("candidate_elapsed_seconds", 0.0),
+                    "raw_profiles": 0,
+                    "error": None,
+                }
+                for item in diff_results
+            ],
+        }
     startup_names = tuple(f"startup-{name}" for name, _argv in STARTUP_COMMANDS)
     startup_documents = _load_documents(arguments.startup_dir)
     startup = aggregate_measurement_shards(
@@ -2383,6 +2669,15 @@ def run_aggregate(arguments: argparse.Namespace) -> pathlib.Path:
         expected_artifact_sha256=candidate_hash,
         expected_profile_linkage=heavy_profile_linkage,
     )
+    unit_tests_evidence = None
+    unit_dir = getattr(arguments, "unit_tests_dir", None)
+    if unit_dir is not None:
+        unit_tests_evidence = aggregate_unit_test_shards(
+            _load_documents(unit_dir),
+            expected_target=identity.target,
+            expected_identity=identity,
+            expected_shard_count=getattr(arguments, "unit_test_shards", DEFAULT_UNIT_TEST_SHARD_COUNT),
+        )
     training = candidate_evidence.get("training")
     if not isinstance(training, dict):
         raise PgsoError("candidate manifest is missing aggregated training evidence")
@@ -2391,6 +2686,25 @@ def run_aggregate(arguments: argparse.Namespace) -> pathlib.Path:
     copy_executable(candidate_paths.candidate_binary, destination, "candidate binary", "aggregated candidate binary")
     if read_sha256(destination, "aggregated candidate binary") != candidate_hash:
         raise PgsoError("aggregated candidate hash changed during copy")
+    evidence: dict[str, object] = {
+        "identity": dataclasses.asdict(identity),
+        "runtime": candidate_evidence.get("runtime"),
+        "artifacts": cand_artifacts,
+        "profile": profile,
+        "corpus": {
+            "manifest_path": str(corpus.manifest_path),
+            "manifest_sha256": corpus.manifest_sha256,
+            "intentional_exclusions": corpus.intentional_exclusions,
+            "training": training,
+            "candidate": behavior,
+        },
+        "startup": startup,
+        "heavy_workloads": heavy,
+    }
+    if differential_evidence is not None:
+        evidence["differential"] = differential_evidence
+    if unit_tests_evidence is not None:
+        evidence["unit_tests"] = unit_tests_evidence
     payload = {
         "schema_version": 1,
         "command": "distributed",
@@ -2398,21 +2712,7 @@ def run_aggregate(arguments: argparse.Namespace) -> pathlib.Path:
         "stage": "complete",
         "eligible": measurements_eligible(startup_documents) and measurements_eligible(heavy_documents),
         "error": None,
-        "evidence": {
-            "identity": dataclasses.asdict(identity),
-            "runtime": candidate_evidence.get("runtime"),
-            "artifacts": cand_artifacts,
-            "profile": profile,
-            "corpus": {
-                "manifest_path": str(corpus.manifest_path),
-                "manifest_sha256": corpus.manifest_sha256,
-                "intentional_exclusions": corpus.intentional_exclusions,
-                "training": training,
-                "candidate": behavior,
-            },
-            "startup": startup,
-            "heavy_workloads": heavy,
-        },
+        "evidence": evidence,
     }
     manifest_path = output / "manifest.json"
     _write_json(manifest_path, payload)
@@ -2511,13 +2811,23 @@ def _parser() -> argparse.ArgumentParser:
     measurement.add_argument("--samples", type=int, default=50)
     measurement.add_argument("--timeout-seconds", type=child_process.time_limit_option, default=1800)
 
+    differential = subparsers.add_parser("differential")
+    _add_common(differential)
+    differential.add_argument("--candidate-dir", required=True, type=pathlib.Path)
+    differential.add_argument("--output-dir", required=True, type=pathlib.Path)
+    differential.add_argument("--bun", default="bun")
+    differential.add_argument("--scenarios", default="")
+
     aggregate = subparsers.add_parser("aggregate")
     _add_common(aggregate)
     aggregate.add_argument("--candidate-dir", required=True, type=pathlib.Path)
     aggregate.add_argument("--benchmarks-dir", default=None, type=pathlib.Path)
-    aggregate.add_argument("--behavior-dir", required=True, type=pathlib.Path)
+    aggregate.add_argument("--behavior-dir", type=pathlib.Path, default=None)
     aggregate.add_argument("--startup-dir", required=True, type=pathlib.Path)
     aggregate.add_argument("--heavy-dir", required=True, type=pathlib.Path)
+    aggregate.add_argument("--differential-dir", type=pathlib.Path, default=None)
+    aggregate.add_argument("--unit-tests-dir", type=pathlib.Path, default=None)
+    aggregate.add_argument("--unit-test-shards", type=int, default=DEFAULT_UNIT_TEST_SHARD_COUNT)
     aggregate.add_argument("--output-dir", required=True, type=pathlib.Path)
     return parser
 
@@ -2549,6 +2859,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if arguments.samples < 50:
                     raise PgsoError("measurement requires at least 50 samples")
                 manifest = run_measurement_shard(arguments)
+            elif arguments.command == "differential":
+                manifest = run_differential_shard(arguments)
             else:
                 manifest = run_aggregate(arguments)
             show_result(f"{manifest}\n")

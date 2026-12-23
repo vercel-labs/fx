@@ -10083,7 +10083,13 @@ tmuxTest(
       TIMEOUT,
     );
     await session.sendKeys("Enter");
-    const loginCompleted = await session.waitForText("Signed in to Vercel", TIMEOUT);
+    const loginCompleted = await session.waitForPane(
+      (pane) =>
+        pane.includes("Signed in to Vercel") &&
+        pane.includes("Vercel team · Search:") &&
+        !pane.includes("Preparing sign-in…"),
+      TIMEOUT,
+    );
     expect(loginCompleted).not.toContain("Connections");
     expect(loginCompleted).toContain("Vercel team · Search:");
     await session.sendKeys("Enter");
