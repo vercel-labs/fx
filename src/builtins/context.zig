@@ -199,20 +199,28 @@ fn appendRepositoryRule(
 const rule_reminder_text = "The rules fx added earlier for this folder still apply.";
 
 /// Body of a `<scoped-rules ... same-as="AGENTS.md">` short reference when a
-/// nested folder's `AGENTS.md` is byte-identical to the active workspace root
-/// `AGENTS.md` already in context.
+/// nested folder's `AGENTS.md` is byte-identical (after ASCII whitespace trim)
+/// to the active workspace root `AGENTS.md` already in context.
 const reused_root_rules_text =
     "Same rules as the active root AGENTS.md already in context; they also apply to this scope.";
 
-fn appendReusedRootRule(
+const reused_scoped_rules_text =
+    "Same rules as the referenced AGENTS.md already in context; they also apply to this scope.";
+
+fn appendReusedRule(
     out: *std.Io.Writer.Allocating,
     root: []const u8,
     source: []const u8,
     scope: []const u8,
+    reused_from: ?[]const u8,
 ) !void {
     if (out.written().len > 0) try out.writer.writeAll("\n\n");
-    try context_contract.writeReusedRootHeader(&out.writer, root, source, scope);
-    try out.writer.writeAll("\n" ++ reused_root_rules_text ++ "\n</" ++ scoped_rules_tag ++ ">");
+    const target_rel = if (reused_from) |ref_path| pathing.workspaceRelative(root, ref_path) else "AGENTS.md";
+    const body = if (reused_from != null) reused_scoped_rules_text else reused_root_rules_text;
+    try context_contract.writeReusedRuleHeader(&out.writer, root, source, scope, target_rel);
+    try out.writer.writeAll("\n");
+    try out.writer.writeAll(body);
+    try out.writer.writeAll("\n</" ++ scoped_rules_tag ++ ">");
 }
 
 const CandidateClass = enum {
@@ -236,6 +244,7 @@ const RuleCandidate = struct {
     observed_bytes: usize = 0,
     content_sha256: ?context_contract.ContentSha256 = null,
     reused_root_digest: ?context_contract.ContentSha256 = null,
+    reused_from: ?[]const u8 = null,
     distance: usize = std.math.maxInt(usize),
 };
 
@@ -294,6 +303,7 @@ const SelectionOptions = struct {
     /// loads none of them.
     outside_read_policy: ?context_contract.InstructionReadPolicy = null,
     active_root: ?context_contract.ActiveRootRule = null,
+    reusable_rules: []const context_contract.ActiveRootRule = &.{},
     replaced_sources: []const []const u8 = &.{},
     context_limits: context_limits.Values = .{},
 };
@@ -442,6 +452,7 @@ fn selectApplicableProjectContextWithHome(
         .instruction_filter = input.instruction_filter,
         .outside_read_policy = input.outside_read_policy,
         .active_root = input.active_root,
+        .reusable_rules = input.reusable_rules,
         .replaced_sources = input.replaced_sources,
         .context_limits = input.context_limits,
     });
@@ -565,17 +576,45 @@ fn selectProjectContext(alloc: Allocator, options: SelectionOptions) context_con
     const selected = usable.items[0..selected_count];
     sort_utils.sort(*RuleCandidate, selected, {}, renderCandidateLessThan);
 
-    if (selected.len > 0) if (rule_files) |files| if (options.active_root) |raw_root| {
+    if (!options.initial and selected.len > 0) if (rule_files) |files| {
         var root_verified: ?bool = null;
+        const reusable_verified: []?bool = if (options.reusable_rules.len > 0)
+            try arena.alloc(?bool, options.reusable_rules.len)
+        else
+            &.{};
+        @memset(reusable_verified, null);
         for (selected) |candidate| {
-            if (!try canReuseActiveRoot(arena, options, &scratch, raw_root, candidate)) continue;
-            const verified = root_verified orelse blk: {
-                const ok = (try activeRootForReuse(arena, options, files)) != null;
-                root_verified = ok;
-                break :blk ok;
-            };
-            if (!verified) break;
-            candidate.reused_root_digest = raw_root.content_sha256;
+            if (options.active_root) |raw_root| {
+                if (root_verified != false and try canReuseRule(arena, options, &scratch, raw_root, candidate, options.workspace_root)) {
+                    const verified = root_verified orelse blk: {
+                        const ok = (try activeRootForReuse(arena, options, files)) != null;
+                        root_verified = ok;
+                        break :blk ok;
+                    };
+                    if (verified) {
+                        candidate.reused_root_digest = raw_root.content_sha256;
+                        continue;
+                    }
+                }
+            }
+            for (options.reusable_rules, 0..) |ref, ref_index| {
+                if (reusable_verified[ref_index] == false) continue;
+                const ref_scope = std.Io.Dir.path.dirname(ref.path) orelse continue;
+                if (!pathing.pathInside(options.workspace_root, ref.path)) continue;
+                if (!containsString(options.delivered_sources, ref.path)) continue;
+                if (containsString(options.replaced_sources, ref.path)) continue;
+                const stop_dir = if (pathing.pathInside(ref_scope, candidate.scope)) ref_scope else options.workspace_root;
+                if (!try canReuseRule(arena, options, &scratch, ref, candidate, stop_dir)) continue;
+                const verified = reusable_verified[ref_index] orelse blk: {
+                    const ok = try reusableRuleStillCurrent(arena, options, files, ref);
+                    reusable_verified[ref_index] = ok;
+                    break :blk ok;
+                };
+                if (!verified) continue;
+                candidate.reused_root_digest = ref.content_sha256;
+                candidate.reused_from = ref.path;
+                break;
+            }
         }
     };
 
@@ -617,7 +656,7 @@ fn selectProjectContext(alloc: Allocator, options: SelectionOptions) context_con
         if (candidate.class == .target) {
             const start = out.written().len;
             const cut_notice = if (candidate.reused_root_digest != null) blk: {
-                try appendReusedRootRule(&out, root, candidate.source, candidate.scope);
+                try appendReusedRule(&out, root, candidate.source, candidate.scope, candidate.reused_from);
                 break :blk null;
             } else try appendRepositoryRule(&out, scratch.arena, options, candidate.source, candidate.scope, candidate.body.?, candidate.observed_bytes);
             try rendered_rules.append(arena, .{ .source = candidate.source, .start = start, .end = out.written().len, .cut_notice = cut_notice });
@@ -675,7 +714,18 @@ fn selectProjectContext(alloc: Allocator, options: SelectionOptions) context_con
             }
         }
     } else {
-        result.delivered_rules = try deliveredRuleCopies(alloc, try candidatesWithoutDropped(arena, selected, dropped.items), scratch.read_stamps.items);
+        const kept_selected = try candidatesWithoutDropped(arena, selected, dropped.items);
+        result.delivered_rules = try deliveredRuleCopies(alloc, kept_selected, scratch.read_stamps.items);
+        if (result.content != null and
+            kept_selected.len > 0 and
+            dropped.items.len == 0 and
+            scratch.omissions.items.len == 0 and
+            scratch.omission_summary.omitted_count == 0)
+        {
+            result.reused_only = for (kept_selected) |candidate| {
+                if (candidate.reused_root_digest == null) break false;
+            } else true;
+        }
     }
     result.delivered_sources = try dupeOwnedStringSlice(alloc, kept_sources);
     result.evaluated_endpoints = try dupeOwnedStringSlice(alloc, scratch.evaluated_endpoints.items);
@@ -779,6 +829,7 @@ fn deliveredRuleCopies(
         for (result[0..initialized]) |entry| {
             alloc.free(entry.path);
             if (entry.text) |text| alloc.free(text);
+            if (entry.reused_from) |reused_from| alloc.free(reused_from);
         }
         alloc.free(result);
     }
@@ -786,6 +837,9 @@ fn deliveredRuleCopies(
         const path = try alloc.dupe(u8, candidate.source);
         errdefer alloc.free(path);
         const text: ?[]u8 = if (candidate.reused_root_digest != null) null else try alloc.dupe(u8, candidate.body.?);
+        errdefer if (text) |value| alloc.free(value);
+        const reused_from: ?[]u8 = if (candidate.reused_from) |ref_path| try alloc.dupe(u8, ref_path) else null;
+        errdefer if (reused_from) |ref_path| alloc.free(ref_path);
         const root_ref: context_contract.RootReference = if (candidate.reused_root_digest) |digest|
             .{ .active = digest }
         else
@@ -796,10 +850,33 @@ fn deliveredRuleCopies(
             .text = text,
             .content_sha256 = candidate.content_sha256,
             .root_ref = root_ref,
+            .reused_from = reused_from,
         };
         initialized += 1;
     }
     return result;
+}
+
+fn reusableRuleStillCurrent(
+    arena: Allocator,
+    options: SelectionOptions,
+    files: RuleFiles,
+    ref: context_contract.ActiveRootRule,
+) Allocator.Error!bool {
+    if (options.initial) return false;
+    if (!std.Io.Dir.path.isAbsolute(options.workspace_root)) return false;
+    if (!pathing.pathInside(options.workspace_root, ref.path)) return false;
+    if (!containsString(options.delivered_sources, ref.path)) return false;
+    if (containsString(options.replaced_sources, ref.path)) return false;
+    if (files == .filesystem) {
+        if (!try context_contract.folderStillCanonical(arena, ref.path)) return false;
+        const current_stamp = options.instruction_files.sourceStampChecked(arena, ref.path) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Unreadable => return false,
+        };
+        if (current_stamp == 0 or ref.stamp == 0 or current_stamp != ref.stamp) return false;
+    }
+    return true;
 }
 
 /// Returns the active root rule when it is unambiguously active in context and
@@ -814,51 +891,43 @@ fn activeRootForReuse(
     if (!std.Io.Dir.path.isAbsolute(options.workspace_root)) return null;
     const expected_root = try std.Io.Dir.path.join(arena, &.{ options.workspace_root, "AGENTS.md" });
     if (!std.mem.eql(u8, root.path, expected_root)) return null;
-    if (!containsString(options.delivered_sources, root.path)) return null;
-    if (containsString(options.replaced_sources, root.path)) return null;
-    if (files == .filesystem) {
-        if (!try context_contract.folderStillCanonical(arena, root.path)) return null;
-        const current_stamp = options.instruction_files.sourceStampChecked(arena, root.path) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Unreadable => return null,
-        };
-        if (current_stamp == 0) return null;
-        if (root.stamp == 0 or current_stamp != root.stamp) return null;
-    }
+    if (!try reusableRuleStillCurrent(arena, options, files, root)) return null;
     return root;
 }
 
-fn canReuseActiveRoot(
+fn canReuseRule(
     arena: Allocator,
     options: SelectionOptions,
     scratch: *const SelectionScratch,
-    active_root: context_contract.ActiveRootRule,
+    ref: context_contract.ActiveRootRule,
     candidate: *const RuleCandidate,
+    stop_dir: []const u8,
 ) Allocator.Error!bool {
     if (candidate.class != .target) return false;
     if (!pathing.pathInside(options.workspace_root, candidate.source)) return false;
     if (std.mem.eql(u8, candidate.scope, options.workspace_root)) return false;
-    if (std.mem.eql(u8, candidate.source, active_root.path)) return false;
+    if (std.mem.eql(u8, candidate.source, ref.path)) return false;
     if (containsString(options.replaced_sources, candidate.source)) return false;
     const candidate_digest = candidate.content_sha256 orelse return false;
-    if (!std.mem.eql(u8, &candidate_digest, &active_root.content_sha256)) return false;
-    if (try hasInterveningRule(arena, options, scratch, candidate.scope)) return false;
+    if (!std.mem.eql(u8, &candidate_digest, &ref.content_sha256)) return false;
+    if (try hasInterveningRule(arena, options, scratch, candidate.scope, stop_dir)) return false;
     return true;
 }
 
-/// Whether any directory strictly between `workspace_root` and `scope` has a
+/// Whether any directory strictly between `stop_dir` and `scope` has a
 /// delivered, usable, omitted, or uncertain `AGENTS.md` that could override
-/// the root rules.
+/// the referenced rules.
 fn hasInterveningRule(
     arena: Allocator,
     options: SelectionOptions,
     scratch: *const SelectionScratch,
     scope: []const u8,
+    stop_dir: []const u8,
 ) Allocator.Error!bool {
     var current = std.Io.Dir.path.dirname(scope);
     while (current) |ancestor| : (current = std.Io.Dir.path.dirname(ancestor)) {
-        if (std.mem.eql(u8, ancestor, options.workspace_root)) break;
-        if (!pathing.pathInside(options.workspace_root, ancestor)) return true;
+        if (std.mem.eql(u8, ancestor, stop_dir)) break;
+        if (!pathing.pathInside(stop_dir, ancestor)) return true;
         const ancestor_source = try std.Io.Dir.path.join(arena, &.{ ancestor, "AGENTS.md" });
         if (containsString(options.delivered_sources, ancestor_source)) return true;
         if (containsString(scratch.delivered_sources.items, ancestor_source)) return true;
@@ -965,6 +1034,11 @@ fn selectRuleUpdatesWithHome(
         .total = input.context_limits.project_instructions_total_bytes,
     };
     defer batch.out.deinit();
+    const HeldDigest = struct {
+        path: []const u8,
+        digest: context_contract.ContentSha256,
+    };
+    var non_reused_digests: std.ArrayList(HeldDigest) = .empty;
     var current_root_digest = input.active_root_digest;
     inline for (.{ false, true }) |reused_pass| {
         for (input.held) |held| {
@@ -993,10 +1067,20 @@ fn selectRuleUpdatesWithHome(
                     continue;
                 },
             };
+            const target_digest: ?context_contract.ContentSha256 = if (held.reused_from) |ref_path| blk: {
+                break :blk for (non_reused_digests.items) |entry| {
+                    if (std.mem.eql(u8, entry.path, ref_path)) break entry.digest;
+                } else null;
+            } else current_root_digest;
             const view: rule_updates.Held = .{ .stamp = held.stamp, .text = held.text };
             switch (held.root_ref) {
                 .none => switch (rule_updates.check(view, current)) {
-                    .keep => continue,
+                    .keep => {
+                        if (held.text) |text| if (text.len > 0) if (held.content_sha256) |digest| {
+                            try non_reused_digests.append(arena, .{ .path = held.path, .digest = digest });
+                        };
+                        continue;
+                    },
                     .deleted => {
                         if (try batch.addDeleted(held.path, kind, shown) and kind == .project) {
                             current_root_digest = null;
@@ -1010,8 +1094,8 @@ fn selectRuleUpdatesWithHome(
                         _ = try batch.addDeleted(held.path, kind, shown);
                         continue;
                     }
-                    const matches_root = current_root_digest != null and std.mem.eql(u8, &ref_digest, &current_root_digest.?);
-                    if (current == held.stamp and matches_root) continue;
+                    const matches_target = target_digest != null and std.mem.eql(u8, &ref_digest, &target_digest.?);
+                    if (current == held.stamp and matches_target) continue;
                 },
                 .unverified, .stale => {
                     if (current == 0) {
@@ -1044,8 +1128,8 @@ fn selectRuleUpdatesWithHome(
             var block: std.Io.Writer.Allocating = .init(arena);
             switch (held.root_ref) {
                 .active => |ref_digest| {
-                    const still_active = current_root_digest != null and
-                        std.mem.eql(u8, &ref_digest, &current_root_digest.?) and
+                    const still_active = target_digest != null and
+                        std.mem.eql(u8, &ref_digest, &target_digest.?) and
                         body.content_sha256 != null and
                         std.mem.eql(u8, &body.content_sha256.?, &ref_digest);
                     if (still_active) {
@@ -1055,23 +1139,25 @@ fn selectRuleUpdatesWithHome(
                             .text = null,
                             .content_sha256 = ref_digest,
                             .root_ref = .{ .active = ref_digest },
+                            .reused_from = held.reused_from,
                         });
                         continue;
                     }
                     try appendRuleWhole(&block, kind, shown, pathing.workspaceRelative(input.workspace_root, std.Io.Dir.path.dirname(held.path) orelse held.path), body.text, true);
                 },
                 .unverified => {
-                    const matches_current_root = current_root_digest != null and
+                    const matches_target = target_digest != null and
                         body.content_sha256 != null and
-                        std.mem.eql(u8, &body.content_sha256.?, &current_root_digest.?);
-                    if (matches_current_root) {
-                        const digest = current_root_digest.?;
+                        std.mem.eql(u8, &body.content_sha256.?, &target_digest.?);
+                    if (matches_target) {
+                        const digest = target_digest.?;
                         try batch.copies.append(arena, .{
                             .path = held.path,
                             .stamp = current,
                             .text = null,
                             .content_sha256 = digest,
                             .root_ref = .{ .active = digest },
+                            .reused_from = held.reused_from,
                         });
                         continue;
                     }
@@ -1083,6 +1169,9 @@ fn selectRuleUpdatesWithHome(
                 .none => switch (try rule_updates.planAfterRead(arena, view, current, body.text)) {
                     .none => {
                         if (kind == .project) current_root_digest = if (body.text.len > 0) body.content_sha256 else null;
+                        if (body.text.len > 0) if (body.content_sha256) |digest| {
+                            try non_reused_digests.append(arena, .{ .path = held.path, .digest = digest });
+                        };
                         try batch.copies.append(arena, .{
                             .path = held.path,
                             .stamp = current,
@@ -1106,6 +1195,9 @@ fn selectRuleUpdatesWithHome(
             if (!try batch.add(block.written())) continue;
             if (cut_notice) |notice| try scratch.addNotice(notice);
             if (kind == .project) current_root_digest = if (body.text.len > 0) body.content_sha256 else null;
+            if (held.root_ref == .none and body.text.len > 0) if (body.content_sha256) |digest| {
+                try non_reused_digests.append(arena, .{ .path = held.path, .digest = digest });
+            };
             try batch.copies.append(arena, .{
                 .path = held.path,
                 .stamp = current,
@@ -1241,6 +1333,7 @@ fn ownedRuleCopies(alloc: Allocator, entries: []const context_contract.HeldRule)
         for (result[0..initialized]) |entry| {
             alloc.free(entry.path);
             if (entry.text) |text| alloc.free(text);
+            if (entry.reused_from) |reused_from| alloc.free(reused_from);
         }
         alloc.free(result);
     }
@@ -1248,12 +1341,16 @@ fn ownedRuleCopies(alloc: Allocator, entries: []const context_contract.HeldRule)
         const path = try alloc.dupe(u8, entry.path);
         errdefer alloc.free(path);
         const text: ?[]u8 = if (entry.text) |value| try alloc.dupe(u8, value) else null;
+        errdefer if (text) |value| alloc.free(value);
+        const reused_from: ?[]u8 = if (entry.reused_from) |value| try alloc.dupe(u8, value) else null;
+        errdefer if (reused_from) |value| alloc.free(value);
         owned.* = .{
             .path = path,
             .stamp = entry.stamp,
             .text = text,
             .content_sha256 = entry.content_sha256,
             .root_ref = entry.root_ref,
+            .reused_from = reused_from,
         };
         initialized += 1;
     }
@@ -1528,9 +1625,9 @@ fn classifyHostRule(file: context_contract.InstructionFile, limit: context_limit
     if (complete and std.mem.trim(u8, file.bytes, trim_chars).len == 0) return .blank;
     var content_sha256: ?context_contract.ContentSha256 = null;
     if (complete) {
-        var digest: context_contract.ContentSha256 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(file.bytes, &digest, .{});
-        content_sha256 = digest;
+        var trimmed_hasher: TrimmedSha256 = .{};
+        trimmed_hasher.updateSlice(file.bytes);
+        content_sha256 = trimmed_hasher.finalResult();
     }
     return ruleBody(file.bytes, observed_bytes, limit, content_sha256);
 }
@@ -1600,11 +1697,96 @@ const ValidatedRuleFile = struct {
     content_sha256: context_contract.ContentSha256,
 };
 
+/// O(1)-heap SHA-256 over a rule file after trimming leading and trailing ASCII
+/// whitespace (`trim_chars`). Keeps up to `inline_ws_bytes` of pending interior
+/// whitespace on the stack and replays longer interior runs via
+/// `file.readPositionalAll` only when another non-whitespace byte arrives,
+/// covering the full 64 MiB emergency ceiling without heap growth (R3.7).
+const TrimmedSha256 = struct {
+    const inline_ws_bytes: usize = 4096;
+
+    hasher: std.crypto.hash.sha2.Sha256 = std.crypto.hash.sha2.Sha256.init(.{}),
+    has_content: bool = false,
+    pending_ws: [inline_ws_bytes]u8 = undefined,
+    pending_len: usize = 0,
+    pending_start: usize = 0,
+    pending_overflow: bool = false,
+
+    fn updateSlice(self: *TrimmedSha256, bytes: []const u8) void {
+        const trimmed = std.mem.trim(u8, bytes, trim_chars);
+        if (trimmed.len == 0) return;
+        self.has_content = true;
+        self.hasher.update(trimmed);
+    }
+
+    fn updateChunk(self: *TrimmedSha256, chunk: []const u8, chunk_offset: usize, file: *std.Io.File) !void {
+        const leading_trim = std.mem.trimStart(u8, chunk, trim_chars);
+        const leading_ws_len = chunk.len - leading_trim.len;
+        if (leading_trim.len == 0) {
+            if (self.has_content and chunk.len > 0) self.appendPending(chunk, chunk_offset);
+            return;
+        }
+        if (self.has_content) {
+            if (leading_ws_len > 0) self.appendPending(chunk[0..leading_ws_len], chunk_offset);
+            try self.flushPending(file);
+        } else {
+            self.has_content = true;
+        }
+        const core = std.mem.trimEnd(u8, leading_trim, trim_chars);
+        self.hasher.update(core);
+        const trailing_ws = leading_trim[core.len..];
+        if (trailing_ws.len > 0) {
+            self.appendPending(trailing_ws, chunk_offset + leading_ws_len + core.len);
+        }
+    }
+
+    fn appendPending(self: *TrimmedSha256, ws: []const u8, offset: usize) void {
+        if (self.pending_len == 0) {
+            self.pending_start = offset;
+            self.pending_overflow = false;
+        }
+        if (!self.pending_overflow and self.pending_len + ws.len <= inline_ws_bytes) {
+            @memcpy(self.pending_ws[self.pending_len..][0..ws.len], ws);
+        } else {
+            self.pending_overflow = true;
+        }
+        self.pending_len += ws.len;
+    }
+
+    fn flushPending(self: *TrimmedSha256, file: *std.Io.File) !void {
+        if (self.pending_len == 0) return;
+        defer {
+            self.pending_len = 0;
+            self.pending_overflow = false;
+        }
+        if (!self.pending_overflow) {
+            self.hasher.update(self.pending_ws[0..self.pending_len]);
+            return;
+        }
+        var offset = self.pending_start;
+        var remaining = self.pending_len;
+        var buf: [inline_ws_bytes]u8 = undefined;
+        while (remaining > 0) {
+            const wanted = @min(buf.len, remaining);
+            const got = try file.readPositionalAll(io_mod.getIo(), buf[0..wanted], offset);
+            if (got != wanted or std.mem.trim(u8, buf[0..got], trim_chars).len != 0) {
+                return error.UnexpectedEndOfFile;
+            }
+            self.hasher.update(buf[0..got]);
+            offset += got;
+            remaining -= got;
+        }
+    }
+
+    fn finalResult(self: *TrimmedSha256) context_contract.ContentSha256 {
+        return self.hasher.finalResult();
+    }
+};
+
 fn validateRuleUtf8(file: *std.Io.File, byte_count: usize, prefix_out: []u8) !ValidatedRuleFile {
     var read_offset: usize = 0;
-    var has_content = false;
     var validator: text_utils.IncrementalUtf8Validator = .{};
-    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    var hasher: TrimmedSha256 = .{};
     var chunk: [16 * 1024]u8 = undefined;
 
     while (read_offset < byte_count) {
@@ -1612,9 +1794,8 @@ fn validateRuleUtf8(file: *std.Io.File, byte_count: usize, prefix_out: []u8) !Va
         const bytes_read = try file.readPositionalAll(io_mod.getIo(), chunk[0..wanted], read_offset);
         if (bytes_read != wanted) return error.UnexpectedEndOfFile;
         const slice = chunk[0..bytes_read];
-        if (std.mem.trim(u8, slice, trim_chars).len != 0) has_content = true;
         try validator.append(slice);
-        hasher.update(slice);
+        try hasher.updateChunk(slice, read_offset, file);
         if (read_offset < prefix_out.len) {
             const copy_len = @min(bytes_read, prefix_out.len - read_offset);
             @memcpy(prefix_out[read_offset..][0..copy_len], slice[0..copy_len]);
@@ -1626,7 +1807,7 @@ fn validateRuleUtf8(file: *std.Io.File, byte_count: usize, prefix_out: []u8) !Va
     if (extra_read != 0) return error.UnexpectedEndOfFile;
     try validator.finish();
     return .{
-        .has_content = has_content,
+        .has_content = hasher.has_content,
         .content_sha256 = hasher.finalResult(),
     };
 }
@@ -6613,7 +6794,7 @@ test "rule updates handle nested edits/deletions and materialize reused rules wh
     try writeTestFile(fixture.tmp.dir, "home/work/wt/AGENTS.md", v1);
 
     var digest_v1: context_contract.ContentSha256 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(v1, &digest_v1, .{});
+    std.crypto.hash.sha2.Sha256.hash(std.mem.trim(u8, v1, trim_chars), &digest_v1, .{});
     const root_stamp_v1 = RuleUpdateFixture.stamp(root_path);
     const wt_stamp_v1 = RuleUpdateFixture.stamp(wt_path);
     const held_base = [_]context_contract.HeldRule{
@@ -6708,4 +6889,178 @@ test "rule updates handle nested edits/deletions and materialize reused rules wh
     try std.testing.expect(std.mem.find(u8, root_deleted.content.?, "SHARED_RULES_V1") != null);
     try std.testing.expectEqual(@as(usize, 1), root_deleted.removed.len);
     try std.testing.expectEqualStrings(root_path, root_deleted.removed[0]);
+}
+
+test "scoped rules gate: trimmed whitespace matches root rules" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/work/trail");
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/work/both");
+    const home = try io_mod.dirRealpathAlloc(arena, tmp.dir, "home");
+    const workspace = try io_mod.dirRealpathAlloc(arena, tmp.dir, "home/work");
+    const rule = "TRIM_MATCH_ROOT_RULE";
+    try writeTestFile(tmp.dir, "home/work/AGENTS.md", rule ++ "\n");
+    try writeTestFile(tmp.dir, "home/work/trail/AGENTS.md", rule ++ "\n\n");
+    try writeTestFile(tmp.dir, "home/work/trail/a.txt", "a\n");
+    try writeTestFile(tmp.dir, "home/work/both/AGENTS.md", " \t\n" ++ rule ++ " \r\n\t");
+    try writeTestFile(tmp.dir, "home/work/both/b.txt", "b\n");
+
+    var initial = try gatherProjectContextWithHome(alloc, .{ .workspace_root = workspace }, home);
+    defer initial.deinit(alloc);
+
+    const trail_file = try std.Io.Dir.path.join(arena, &.{ workspace, "trail", "a.txt" });
+    var trail = try selectApplicableProjectContextWithHome(alloc, .{
+        .workspace_root = workspace,
+        .targets = &.{.{ .path = trail_file, .kind = .file }},
+        .delivered_sources = initial.delivered_sources,
+        .evaluated_endpoints = initial.evaluated_endpoints,
+        .active_root = initial.active_root.?.view(),
+    }, home);
+    defer trail.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, trail.modelVisibleBytes(), "same-as=\"AGENTS.md\"") != null);
+    try std.testing.expect(std.mem.find(u8, trail.modelVisibleBytes(), rule) == null);
+
+    const both_file = try std.Io.Dir.path.join(arena, &.{ workspace, "both", "b.txt" });
+    var both = try selectApplicableProjectContextWithHome(alloc, .{
+        .workspace_root = workspace,
+        .targets = &.{.{ .path = both_file, .kind = .file }},
+        .delivered_sources = initial.delivered_sources,
+        .evaluated_endpoints = initial.evaluated_endpoints,
+        .active_root = initial.active_root.?.view(),
+    }, home);
+    defer both.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, both.modelVisibleBytes(), "same-as=\"AGENTS.md\"") != null);
+    try std.testing.expect(std.mem.find(u8, both.modelVisibleBytes(), rule) == null);
+    try std.testing.expect(trail.reused_only);
+    try std.testing.expect(both.reused_only);
+}
+
+test "scoped rules gate: TrimmedSha256 handles leading, trailing, and >4KiB interior whitespace" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const lead = text_utils.repeat(" \t\r\n", 16);
+    const mid = text_utils.repeat(" \t\n", 2000);
+    const pad = text_utils.repeat("BODY_LINE_", 2000);
+    const tail = text_utils.repeat("\r\n \t", 2000);
+    const full = try std.mem.concat(alloc, u8, &.{ lead, "HEAD", mid, pad, "TAIL", tail });
+    defer alloc.free(full);
+    try writeTestFile(tmp.dir, "AGENTS.md", full);
+    var file = try tmp.dir.openFile(io_mod.getIo(), "AGENTS.md", .{});
+    defer file.close(io_mod.getIo());
+    var prefix: [64]u8 = undefined;
+    const validated = try validateRuleUtf8(&file, full.len, &prefix);
+    try std.testing.expect(validated.has_content);
+    var expected: context_contract.ContentSha256 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(std.mem.trim(u8, full, trim_chars), &expected, .{});
+    try std.testing.expectEqual(expected, validated.content_sha256);
+
+    const host_res = classifyHostRule(.{ .bytes = full, .total_bytes = full.len }, (context_limits.Values{}).project_instruction_file_bytes, full.len);
+    try std.testing.expectEqual(expected, host_res.body.content_sha256.?);
+
+    try writeTestFile(tmp.dir, "blank.md", text_utils.repeat(" \t\r\n", 5000));
+    var blank_file = try tmp.dir.openFile(io_mod.getIo(), "blank.md", .{});
+    defer blank_file.close(io_mod.getIo());
+    try std.testing.expect(!(try validateRuleUtf8(&blank_file, 20_000, &.{})).has_content);
+}
+
+test "scoped rules gate: sibling and nested reuse, intervening override, reused_only, and live target edits" {
+    const alloc = std.testing.allocator;
+    var fixture = try RuleUpdateFixture.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    for ([_][]const u8{ "home/work/pkg/deep", "home/work/pkg/over/leaf", "home/work/pkg2", "home/work/other" }) |dir| {
+        try fixture.tmp.dir.createDirPath(io_mod.getIo(), dir);
+    }
+    const pkg_rule = "SIBLING_SHARED_RULE\n";
+    try writeTestFile(fixture.tmp.dir, "home/work/AGENTS.md", "ROOT_DISTINCT\n");
+    try writeTestFile(fixture.tmp.dir, "home/work/pkg/AGENTS.md", pkg_rule);
+    try writeTestFile(fixture.tmp.dir, "home/work/pkg/a.txt", "a\n");
+    try writeTestFile(fixture.tmp.dir, "home/work/pkg2/AGENTS.md", "  " ++ pkg_rule ++ "\n");
+    try writeTestFile(fixture.tmp.dir, "home/work/pkg2/b.txt", "b\n");
+    try writeTestFile(fixture.tmp.dir, "home/work/pkg/deep/AGENTS.md", pkg_rule);
+    try writeTestFile(fixture.tmp.dir, "home/work/pkg/deep/c.txt", "c\n");
+    try writeTestFile(fixture.tmp.dir, "home/work/pkg/over/AGENTS.md", "OVERRIDE_RULE\n");
+    try writeTestFile(fixture.tmp.dir, "home/work/pkg/over/leaf/AGENTS.md", pkg_rule);
+    try writeTestFile(fixture.tmp.dir, "home/work/pkg/over/leaf/d.txt", "d\n");
+    try writeTestFile(fixture.tmp.dir, "home/work/other/AGENTS.md", "OTHER_RULE\n");
+    try writeTestFile(fixture.tmp.dir, "home/work/other/e.txt", "e\n");
+
+    var initial = try gatherProjectContextWithHome(alloc, .{ .workspace_root = fixture.workspace }, fixture.home);
+    defer initial.deinit(alloc);
+    var first = try selectApplicableProjectContextWithHome(alloc, .{
+        .workspace_root = fixture.workspace,
+        .targets = &.{.{ .path = try fixture.path(arena, "pkg/a.txt"), .kind = .file }},
+        .delivered_sources = initial.delivered_sources,
+        .evaluated_endpoints = initial.evaluated_endpoints,
+        .active_root = initial.active_root.?.view(),
+    }, fixture.home);
+    defer first.deinit(alloc);
+    try std.testing.expect(!first.reused_only);
+    const pkg_copy = first.delivered_rules[0];
+    const reusable = [_]context_contract.ActiveRootRule{.{ .path = pkg_copy.path, .content_sha256 = pkg_copy.content_sha256.?, .stamp = pkg_copy.stamp }};
+    var delivered: std.ArrayList([]const u8) = .empty;
+    try delivered.appendSlice(arena, initial.delivered_sources);
+    try delivered.appendSlice(arena, first.delivered_sources);
+
+    var sib = try selectApplicableProjectContextWithHome(alloc, .{
+        .workspace_root = fixture.workspace,
+        .targets = &.{ .{ .path = try fixture.path(arena, "pkg2/b.txt"), .kind = .file }, .{ .path = try fixture.path(arena, "pkg/deep/c.txt"), .kind = .file } },
+        .delivered_sources = delivered.items,
+        .evaluated_endpoints = initial.evaluated_endpoints,
+        .active_root = initial.active_root.?.view(),
+        .reusable_rules = &reusable,
+    }, fixture.home);
+    defer sib.deinit(alloc);
+    try std.testing.expect(sib.reused_only);
+    try std.testing.expect(std.mem.find(u8, sib.modelVisibleBytes(), "same-as=\"pkg/AGENTS.md\"") != null);
+    try std.testing.expect(std.mem.find(u8, sib.modelVisibleBytes(), "SIBLING_SHARED_RULE") == null);
+    try std.testing.expectEqualStrings(pkg_copy.path, sib.delivered_rules[0].reused_from.?);
+
+    var over = try selectApplicableProjectContextWithHome(alloc, .{
+        .workspace_root = fixture.workspace,
+        .targets = &.{.{ .path = try fixture.path(arena, "pkg/over/leaf/d.txt"), .kind = .file }},
+        .delivered_sources = delivered.items,
+        .evaluated_endpoints = initial.evaluated_endpoints,
+        .active_root = initial.active_root.?.view(),
+        .reusable_rules = &reusable,
+    }, fixture.home);
+    defer over.deinit(alloc);
+    try std.testing.expect(!over.reused_only);
+    try std.testing.expect(std.mem.find(u8, over.modelVisibleBytes(), "same-as=") == null);
+
+    var omitted = try selectApplicableProjectContextWithHome(alloc, .{
+        .workspace_root = fixture.workspace,
+        .targets = &.{.{ .path = try fixture.path(arena, "pkg2/b.txt"), .kind = .file }},
+        .delivered_sources = delivered.items,
+        .evaluated_endpoints = initial.evaluated_endpoints,
+        .active_root = initial.active_root.?.view(),
+        .reusable_rules = &reusable,
+        .omissions = &.{.{ .source = try fixture.path(arena, "x/AGENTS.md"), .reason = .unreadable }},
+    }, fixture.home);
+    defer omitted.deinit(alloc);
+    try std.testing.expect(!omitted.reused_only);
+
+    const pkg2_copy = sib.delivered_rules[0];
+    const held = [_]context_contract.HeldRule{
+        .{ .path = pkg_copy.path, .stamp = pkg_copy.stamp, .text = pkg_copy.text, .content_sha256 = pkg_copy.content_sha256 },
+        .{ .path = pkg2_copy.path, .stamp = pkg2_copy.stamp, .text = null, .content_sha256 = pkg2_copy.content_sha256, .root_ref = pkg2_copy.root_ref, .reused_from = pkg2_copy.reused_from },
+    };
+    var clean_upd = try selectRuleUpdatesWithHome(alloc, .{ .workspace_root = fixture.workspace, .held = &held }, fixture.home);
+    defer clean_upd.deinit(alloc);
+    try std.testing.expectEqual(@as(?[]u8, null), clean_upd.content);
+
+    try writeTestFile(fixture.tmp.dir, "home/work/pkg/AGENTS.md", "PKG_EDITED_V2\n");
+    var edit_upd = try selectRuleUpdatesWithHome(alloc, .{ .workspace_root = fixture.workspace, .held = &held }, fixture.home);
+    defer edit_upd.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, edit_upd.content.?, "PKG_EDITED_V2") != null);
+    try std.testing.expect(std.mem.find(u8, edit_upd.content.?, "SIBLING_SHARED_RULE") != null);
 }

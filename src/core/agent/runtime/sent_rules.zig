@@ -11,14 +11,17 @@ const types = @import("../../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// The copy of one rule file. Owns `path` and `text`.
+/// The copy of one rule file. Owns `path`, `text`, and `reused_from`.
 const Copy = struct {
     path: []u8,
     stamp: u64,
-    /// Null when fx knows only the file's stamp or a root reference.
+    /// Null when fx knows only the file's stamp or a reused-rule reference.
     text: ?[]u8,
     content_sha256: ?context_contract.ContentSha256 = null,
     root_ref: context_contract.RootReference = .none,
+    /// Canonical path of the non-root scoped rule file this `same-as=` copy
+    /// references. In-memory only; `SavedRuleCopy` stays unchanged (R3.5).
+    reused_from: ?[]u8 = null,
     /// The copy came from the gather that the instructions hold, and no turn
     /// has checked it yet.
     seeded: bool = false,
@@ -26,6 +29,7 @@ const Copy = struct {
     fn deinit(self: Copy, alloc: Allocator) void {
         alloc.free(self.path);
         if (self.text) |text| alloc.free(text);
+        if (self.reused_from) |reused_from| alloc.free(reused_from);
     }
 };
 
@@ -75,7 +79,7 @@ pub const SentRules = struct {
                 (if (std.mem.eql(u8, entry.path, root.path)) root.content_sha256 else null)
             else
                 null;
-            try self.putFull(alloc, entry.path, entry.stamp, entry.text, root_digest, .none);
+            try self.putFull(alloc, entry.path, entry.stamp, entry.text, root_digest, .none, null);
             self.copies.items[self.index(entry.path).?].seeded = true;
         }
         self.unsaved = true;
@@ -140,6 +144,11 @@ pub const SentRules = struct {
         return self.index(path) != null;
     }
 
+    pub fn holdsActiveReference(self: *const SentRules, path: []const u8) bool {
+        const at = self.index(path) orelse return false;
+        return self.copies.items[at].root_ref != .none;
+    }
+
     pub fn isSeed(self: *const SentRules, path: []const u8) bool {
         const at = self.index(path) orelse return false;
         return self.copies.items[at].seeded;
@@ -147,11 +156,11 @@ pub const SentRules = struct {
 
     /// Sets the copy of `path`, replacing any earlier one. Copies its inputs.
     pub fn put(self: *SentRules, alloc: Allocator, path: []const u8, stamp: u64, text: ?[]const u8) Allocator.Error!void {
-        try self.putFull(alloc, path, stamp, text, null, .none);
+        try self.putFull(alloc, path, stamp, text, null, .none, null);
     }
 
     pub fn putCopy(self: *SentRules, alloc: Allocator, copy: context_contract.RuleCopy) Allocator.Error!void {
-        try self.putFull(alloc, copy.path, copy.stamp, copy.text, copy.content_sha256, copy.root_ref);
+        try self.putFull(alloc, copy.path, copy.stamp, copy.text, copy.content_sha256, copy.root_ref, copy.reused_from);
         if (self.active_root) |*root| {
             if (std.mem.eql(u8, root.path, copy.path)) {
                 if (copy.text) |text| {
@@ -177,16 +186,21 @@ pub const SentRules = struct {
         text: ?[]const u8,
         content_sha256: ?context_contract.ContentSha256,
         root_ref: context_contract.RootReference,
+        reused_from: ?[]const u8,
     ) Allocator.Error!void {
         const owned_text: ?[]u8 = if (text) |value| try alloc.dupe(u8, value) else null;
         errdefer if (owned_text) |value| alloc.free(value);
+        const owned_reused_from: ?[]u8 = if (reused_from) |value| try alloc.dupe(u8, value) else null;
+        errdefer if (owned_reused_from) |value| alloc.free(value);
         if (self.index(path)) |at| {
             const copy = &self.copies.items[at];
             if (copy.text) |old| alloc.free(old);
+            if (copy.reused_from) |old| alloc.free(old);
             copy.stamp = stamp;
             copy.text = owned_text;
             copy.content_sha256 = content_sha256;
             copy.root_ref = root_ref;
+            copy.reused_from = owned_reused_from;
             copy.seeded = false;
             return;
         }
@@ -198,6 +212,7 @@ pub const SentRules = struct {
             .text = owned_text,
             .content_sha256 = content_sha256,
             .root_ref = root_ref,
+            .reused_from = owned_reused_from,
         });
     }
 
@@ -223,6 +238,7 @@ pub const SentRules = struct {
                 .text = copy.text,
                 .content_sha256 = copy.content_sha256,
                 .root_ref = copy.root_ref,
+                .reused_from = copy.reused_from,
             };
         }
         return result;
@@ -301,4 +317,28 @@ test "take frees what it held on every allocation failure" {
             try rules.take(alloc, "rules", entries, active_root);
         }
     }.run, .{ &stamps, root });
+}
+
+test "scoped rules gate: putCopy preserves reused_from in memory without altering saved format" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var rules: SentRules = .{};
+    defer rules.clear(alloc);
+    const digest: context_contract.ContentSha256 = @splat(0x5a);
+    var p = "/w/pkg2/AGENTS.md".*;
+    var ref = "/w/pkg/AGENTS.md".*;
+    try rules.putCopy(alloc, .{ .path = &p, .stamp = 7, .content_sha256 = digest, .root_ref = .{ .active = digest }, .reused_from = &ref });
+    try std.testing.expect(rules.holdsActiveReference("/w/pkg2/AGENTS.md"));
+    const held_items = try rules.held(arena_state.allocator());
+    try std.testing.expectEqualStrings("/w/pkg/AGENTS.md", held_items[0].reused_from.?);
+    const kept = try rules.saved(arena_state.allocator(), "/w", 0);
+    var restored: SentRules = .{};
+    defer restored.clear(alloc);
+    try restored.restore(alloc, kept);
+    try std.testing.expect(!restored.holdsActiveReference("/w/pkg2/AGENTS.md"));
+    try std.testing.expectEqual(@as(?[]const u8, null), (try restored.held(arena_state.allocator()))[0].reused_from);
+    try rules.put(alloc, "/w/pkg2/AGENTS.md", 8, "replaced");
+    try std.testing.expect(!rules.holdsActiveReference("/w/pkg2/AGENTS.md"));
+    try std.testing.expectEqual(@as(?[]const u8, null), (try rules.held(arena_state.allocator()))[0].reused_from);
 }

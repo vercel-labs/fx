@@ -226,6 +226,41 @@ pub fn callUsesCommandAuthority(
     return true;
 }
 
+fn argIsAbsentOrFalse(args: std.json.ObjectMap, key: []const u8) bool {
+    const value = args.get(key) orelse return true;
+    return value == .null or (value == .bool and !value.bool);
+}
+
+/// True only when `call` is a non-TTY, foreground `shell` `run` command whose
+/// `command_effect.plan()` is strictly `.direct_read_only`. Never widens to
+/// `knownReversibleAutoCommand`, and callers still enforce `permissions.zig`
+/// (RULES.md R4.1, R4.5).
+pub fn isDirectReadOnlyShellRun(
+    registry: tool_dispatch.Registry,
+    arena: Allocator,
+    call: ToolCall,
+    resolved_cwd: []const u8,
+) Allocator.Error!bool {
+    if (!builtin_tools_built) return false;
+    const tool = registry.lookup(call.name) orelse return false;
+    if (tool.executor_kind != .terminal) return false;
+    const expected_action = tool.captured_command_action orelse return false;
+    if (!std.mem.eql(u8, expected_action, "run")) return false;
+    if (std.mem.eql(u8, call.name, "monitor")) return false;
+    const args = tool_args.parseToolArgsObject(arena, call.arguments_json) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => false,
+    };
+    const action = tool_args.optionalStringArg(args, "action") orelse return false;
+    if (!std.mem.eql(u8, action, "run")) return false;
+    if (!argIsAbsentOrFalse(args, "tty") or !argIsAbsentOrFalse(args, "background")) return false;
+    const command = tool_args.optionalStringArg(args, "command") orelse return false;
+    if (std.mem.trim(u8, command, " \t\r\n").len == 0) return false;
+    var admission = try command_effect.plan(arena, command, resolved_cwd, false, builtin.target.os.tag);
+    defer admission.deinit(arena);
+    return admission == .direct_read_only;
+}
+
 fn isRunCommandCall(input: Input, arena: Allocator, call: ToolCall) !bool {
     return callUsesCommandAuthority(input.tool_registry, arena, call);
 }
@@ -17909,4 +17944,55 @@ test "revalidation reprompts when control-file ancestor inode or prepared kind c
         shell_init.human_approval,
     );
     try std.testing.expectEqual(@as(usize, 2), shell_prompter.calls);
+}
+
+test "scoped rules gate: isDirectReadOnlyShellRun classifies strictly direct read-only shell runs" {
+    if (!builtin_tools_built) return;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const tools = [_]tool_dispatch.Tool{ test_builtin_tools.shell, test_builtin_tools.read_file };
+    const registry: tool_dispatch.Registry = .{ .tools = &tools };
+
+    const allowed = [_][]const u8{
+        "{\"action\":\"run\",\"command\":\"pwd\"}",
+        "{\"action\":\"run\",\"command\":\"ls\"}",
+        "{\"action\":\"run\",\"command\":\"ls | wc -l\"}",
+        "{\"action\":\"run\",\"command\":\"printf ok | cat\"}",
+        "{\"action\":\"run\",\"command\":\"pwd\",\"tty\":false,\"background\":false}",
+    };
+    for (allowed) |args| {
+        try std.testing.expect(try isDirectReadOnlyShellRun(registry, arena, .{ .id = "ok", .name = "shell", .arguments_json = args }, cwd));
+    }
+
+    const rejected = [_]ToolCall{
+        .{ .id = "m1", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"touch x\"}" },
+        .{ .id = "m2", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"npm install\"}" },
+        .{ .id = "m3", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"zig build\"}" },
+        .{ .id = "m4", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git fetch\"}" },
+        .{ .id = "m5", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"pwd\",\"tty\":true}" },
+        .{ .id = "m6", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"pwd\",\"background\":true}" },
+        .{ .id = "m7", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"s1\"}" },
+        .{ .id = "m8", .name = "shell", .arguments_json = "{\"action\":\"stop\",\"session_id\":\"s1\"}" },
+        .{ .id = "m9", .name = "shell", .arguments_json = "{\"command\":\"pwd\"}" },
+        .{ .id = "m10", .name = "shell", .arguments_json = "{\"action\":\"run\"}" },
+        .{ .id = "m11", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"   \"}" },
+        .{ .id = "m12", .name = "shell", .arguments_json = "not-json" },
+        .{ .id = "m13", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" },
+        .{ .id = "m14", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"command\":\"pwd\"}" },
+    };
+    for (rejected) |call| {
+        try std.testing.expect(!try isDirectReadOnlyShellRun(registry, arena, call, cwd));
+    }
+    var custom = test_builtin_tools.shell;
+    custom.captured_command_action = "exec";
+    const custom_tools = [_]tool_dispatch.Tool{custom};
+    try std.testing.expect(!try isDirectReadOnlyShellRun(.{ .tools = &custom_tools }, arena, .{
+        .id = "m15",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"exec\",\"command\":\"pwd\"}",
+    }, cwd));
 }

@@ -4868,7 +4868,6 @@ describe("gateway stream lifecycle", () => {
     const readAgentsCallId = "wt_read_agents";
     const readDiffCallId = "wt_read_diff";
     const writeFirstCallId = "wt_write_first";
-    const writeSecondCallId = "wt_write_second";
     const wt2ExistsAtRequest: boolean[] = [];
     let responseIndex = 0;
     const gateway = startGateway(() => {
@@ -4883,8 +4882,6 @@ describe("gateway stream lifecycle", () => {
         case 3:
           return fakeGatewayToolCall(writeFirstCallId, "write_file", { path: "tmp/wt-2/out.txt", content: "written in wt-2\n" });
         case 4:
-          return fakeGatewayToolCall(writeSecondCallId, "write_file", { path: "tmp/wt-2/out.txt", content: "written in wt-2\n" });
-        case 5:
           return fakeGatewayFinalText("nested worktree reuse complete");
         default:
           return new Response("unexpected request", { status: 500 });
@@ -4899,8 +4896,8 @@ describe("gateway stream lifecycle", () => {
 
       expect(result.code).toBe(0);
       expect(JSON.parse(result.stdout).output).toBe("nested worktree reuse complete");
-      expect(gateway.requests).toHaveLength(6);
-      expect(wt2ExistsAtRequest).toEqual([false, false, false, false, false, true]);
+      expect(gateway.requests).toHaveLength(5);
+      expect(wt2ExistsAtRequest).toEqual([false, false, false, false, true]);
 
       // Request 0: root rules and its truncation notice appear once.
       const req0 = gateway.requests[0]!.body;
@@ -4929,17 +4926,15 @@ describe("gateway stream lifecycle", () => {
       expect(readDiffResult).toContain(rootSentinel);
       expect(readDiffResult).toContain('<context_limit name="project_instruction_file_bytes" action="truncated" source_file="tmp/wt-diff/AGENTS.md"');
 
-      // Request 4: first write into byte-identical tmp/wt-2 is still deferred with a short reference.
-      const deferredWriteResult = toolResultOutput(gateway.requests[4]!.body, writeFirstCallId);
-      expect(deferredWriteResult.startsWith(
-        "Scoped project instructions were added before execution. Review them and reissue this tool call if it is still appropriate.\n\n",
-      )).toBe(true);
-      expect(deferredWriteResult).toContain('<scoped-rules from="tmp/wt-2/AGENTS.md" scope="tmp/wt-2" same-as="AGENTS.md">');
-      expect(deferredWriteResult).not.toContain(rootSentinel);
-      expect(deferredWriteResult).not.toContain('source_file="tmp/wt-2/AGENTS.md"');
-
-      // Request 5: reissued write executes cleanly.
-      expect(toolResultOutput(gateway.requests[5]!.body, writeSecondCallId)).not.toContain("Not executed");
+      // Request 4: first write into byte-identical tmp/wt-2 executes with a short reference.
+      const writeResult = toolResultOutput(gateway.requests[4]!.body, writeFirstCallId);
+      expect(writeResult).not.toContain(
+        "Scoped project instructions were added before execution. Review them and reissue this tool call if it is still appropriate.",
+      );
+      expect(writeResult).not.toContain("Not executed");
+      expect(writeResult).toContain('<scoped-rules from="tmp/wt-2/AGENTS.md" scope="tmp/wt-2" same-as="AGENTS.md">');
+      expect(writeResult).not.toContain(rootSentinel);
+      expect(writeResult).not.toContain('source_file="tmp/wt-2/AGENTS.md"');
       expect(readFileSync(wt2OutPath, "utf8")).toBe("written in wt-2\n");
       expect(result.stderr).toContain('/workspace/AGENTS.md" were cut:');
       expect(result.stderr).toContain('/workspace/tmp/wt-diff/AGENTS.md" were cut:');
@@ -5029,7 +5024,7 @@ describe("gateway stream lifecycle", () => {
     }
   });
 
-  test("late scoped instructions defer a same-batch read until it is reissued", async () => {
+  test("late scoped instructions attach to a same-batch read without deferring it", async () => {
     const root = createFixtureRoot("late-scoped-read");
     const tracePath = join(root.root, "trace.log");
     // The shell joins each marker from two parts, so a marker in a request
@@ -5064,7 +5059,6 @@ describe("gateway stream lifecycle", () => {
           finishReason: { unified: "tool-calls", raw: "tool-calls" },
         },
       ]),
-      fakeGatewayToolCall("late_scope_reissue", "read_file", { path: "pkg/nested/data.txt" }),
       fakeGatewayFinalText("late scoped read complete"),
     ];
     const gateway = startGateway(() =>
@@ -5082,19 +5076,15 @@ describe("gateway stream lifecycle", () => {
       );
 
       expect(result.code).toBe(0);
-      expect(gateway.requests).toHaveLength(3);
+      expect(gateway.requests).toHaveLength(2);
       expect(readFileSync(creationsPath, "utf8")).toBe("once\n");
 
-      const skippedBody = gateway.requests[1]!.body;
-      expect(toolResultOutput(skippedBody, "late_scope_read")).toBe(pendingReason);
-      expect(skippedBody).not.toContain(nestedRule);
-      expect(skippedBody).not.toContain("were added before execution");
-      expect(skippedBody).not.toContain(payload);
-
-      const reissuedBody = gateway.requests[2]!.body;
-      expect(toolResultOutput(reissuedBody, "late_scope_read")).toBe(pendingReason);
-      expect(reissuedBody).toContain(nestedRule);
-      expect(toolResultOutput(reissuedBody, "late_scope_reissue")).toContain(payload);
+      const body = gateway.requests[1]!.body;
+      const readOutput = toolResultOutput(body, "late_scope_read");
+      expect(readOutput).not.toContain(pendingReason);
+      expect(readOutput).not.toContain("were added before execution");
+      expect(readOutput).toContain(payload);
+      expect(readOutput).toContain(nestedRule);
       for (const request of gateway.classifierRequests) {
         expect(request.body).not.toContain("late_scope_read");
       }
@@ -21237,6 +21227,7 @@ describe("scoped rules execution gate", () => {
       FX_TEST_GEMINI_BASE_URL: gateway.baseUrl,
       FX_TEST_GATEWAY_CREDITS_URL: CREDITS_DISCARD_URL,
       FX_TRACE_SCOPES: TRACE_SCOPES,
+      LC_ALL: "C",
     };
   }
 

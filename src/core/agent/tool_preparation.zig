@@ -481,6 +481,46 @@ fn ordinaryApplicableTargetsFreshInScope(
     )) == .fresh;
 }
 
+fn currentApplicableTargetsForTool(
+    alloc: Allocator,
+    workspace_root: []const u8,
+    access_scope: ?workspace_access.AccessScope,
+    call: ToolCall,
+    tool: tool_dispatch.Tool,
+) Allocator.Error!?[]context_contract.ApplicableTarget {
+    const current = switch (try prepareRegisteredApplicableTargets(
+        alloc,
+        workspace_root,
+        access_scope,
+        call,
+        tool,
+    )) {
+        .legacy_candidate => return null,
+        .prepared => |targets| targets,
+    };
+    if (current.len == 0) {
+        freeApplicableTargets(alloc, current);
+        return null;
+    }
+    return current;
+}
+
+/// Re-prepares the targets of a registered candidate against the current
+/// filesystem state (for example, after a symlink swap). Caller owns the
+/// returned targets, allocated with `alloc`.
+pub fn currentRegisteredApplicableTargets(
+    alloc: Allocator,
+    call: ToolCall,
+    tool_registry: tool_dispatch.Registry,
+    workspace_root: []const u8,
+    access_scope: ?workspace_access.AccessScope,
+    candidate: *const Candidate,
+) Allocator.Error!?[]context_contract.ApplicableTarget {
+    if (candidate.kind != .registered) return null;
+    const tool = tool_registry.lookup(call.name) orelse return null;
+    return currentApplicableTargetsForTool(alloc, workspace_root, access_scope, call, tool.*);
+}
+
 /// Re-prepares the targets of a call whose preparation could not resolve them
 /// (`.legacy_target_resolution`). Returns the targets that resolve now, owned
 /// by the caller and allocated with `alloc`, or null when the candidate was
@@ -495,21 +535,7 @@ pub fn lateResolvedApplicableTargets(
 ) Allocator.Error!?[]context_contract.ApplicableTarget {
     if (candidate.kind != .legacy_target_resolution) return null;
     const tool = tool_registry.lookup(call.name) orelse return null;
-    const current = switch (try prepareRegisteredApplicableTargets(
-        alloc,
-        workspace_root,
-        access_scope,
-        call,
-        tool.*,
-    )) {
-        .legacy_candidate => return null,
-        .prepared => |targets| targets,
-    };
-    if (current.len == 0) {
-        freeApplicableTargets(alloc, current);
-        return null;
-    }
-    return current;
+    return currentApplicableTargetsForTool(alloc, workspace_root, access_scope, call, tool.*);
 }
 
 fn applicableTargetsEqual(
@@ -1207,4 +1233,33 @@ test "preparation cancellation and allocation failures clean owned state" {
         checkPreparationAllocationFailures,
         .{workspace},
     );
+}
+
+test "scoped rules gate: currentRegisteredApplicableTargets reflects swapped symlink target" {
+    const builtin_tools = @import("../../builtins/tools.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace/old");
+    try tmp.dir.createDirPath(std.testing.io, "workspace/new");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/old/a.txt", .data = "old" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/new/a.txt", .data = "new" });
+    try tmp.dir.symLink(std.testing.io, "old", "workspace/link", .{ .is_directory = true });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const new_file = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace/new/a.txt");
+    defer alloc.free(new_file);
+    const tools = [_]tool_dispatch.Tool{builtin_tools.read_file};
+    const registry: tool_dispatch.Registry = .{ .tools = &tools };
+    const call: ToolCall = .{ .id = "r1", .name = "read_file", .arguments_json = "{\"path\":\"link/a.txt\"}" };
+    var prep = try prepareReadyCall(alloc, call, .{ .tool_registry = registry, .workspace_root = workspace, .classifiers = test_classifiers });
+    defer prep.deinit(alloc);
+    try tmp.dir.deleteFile(std.testing.io, "workspace/link");
+    try tmp.dir.symLink(std.testing.io, "new", "workspace/link", .{ .is_directory = true });
+    const current = (try currentRegisteredApplicableTargets(alloc, call, registry, workspace, null, &prep.candidate)).?;
+    defer freeApplicableTargets(alloc, current);
+    try std.testing.expectEqual(@as(usize, 1), current.len);
+    try std.testing.expectEqualStrings(new_file, current[0].path);
+    const legacy: Candidate = .{ .kind = .legacy_target_resolution };
+    try std.testing.expectEqual(@as(?[]context_contract.ApplicableTarget, null), try currentRegisteredApplicableTargets(alloc, call, registry, workspace, null, &legacy));
 }
