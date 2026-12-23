@@ -165,6 +165,21 @@ pub const Monitor = struct {
     /// without blocking non-OSC11 user keys (`z`, arrows, etc.).
     osc11_tail_discard_until_ms: i64 = 0,
     osc11_tail_saw_esc: bool = false,
+    /// Latched while an expected OSC 11 reply (`\x1b]1...`) is actively holding
+    /// bytes so a focused decision/auth surface blocks affirmative submits
+    /// until the reply completes cleanly (uncorrupted equal-channel RGB) or
+    /// the user navigates with an arrow key (`RULES.md` R3.8, R4.1).
+    osc11_filter_held_byte: bool = false,
+    /// Latched when a sticky drop occurs in `theme_monitor` (post-cap tail
+    /// filter, synthetic rejoin hold, or malformed/aborted OSC 11) so the host
+    /// permanently latches `decision_dropped_input_guard` until trusted arrow
+    /// navigation or surface closure.
+    osc11_filter_sticky_drop: bool = false,
+    /// Latched when a complete, uncorrupted equal-channel OSC 11 reply
+    /// (`rgb:R/G/B` with `r.len == g.len == b.len`) finished without dropping
+    /// user input, allowing the transient `osc11_active_decision_guard` to
+    /// clear cleanly while keeping any sticky `decision_dropped_input_guard`.
+    osc11_clean_reply_completed: bool = false,
     /// True after forwarding `ESC [` out of an active OSC 11 dribble so the
     /// remaining CSI bytes (e.g. `B` of Down arrow `ESC [ B`, which is also
     /// hex) pass straight through until the CSI final byte `0x40..0x7E`.
@@ -744,16 +759,14 @@ pub const Monitor = struct {
         // 15 s hard cap (up to BEL/ST/window) without blocking non-OSC11 user keys.
         if (self.osc11_tail_discard_until_ms > 0) {
             if (now_ms >= self.osc11_tail_discard_until_ms) {
-                self.osc11_tail_discard_until_ms = 0;
-                self.osc11_tail_saw_esc = false;
-                self.osc11_unanswered = false;
-                self.osc11_introducer_seen = false;
+                self.expireOsc11TailDiscard();
             } else if (self.osc11_tail_saw_esc) {
                 self.osc11_tail_saw_esc = false;
                 if (byte == '\\') {
                     self.osc11_tail_discard_until_ms = 0;
                     self.osc11_unanswered = false;
                     self.osc11_introducer_seen = false;
+                    self.osc11_filter_sticky_drop = true;
                     return .consumed;
                 }
                 // User sent `ESC + byte` (e.g. Down arrow `ESC [ B`) while tail
@@ -768,11 +781,14 @@ pub const Monitor = struct {
                 self.osc11_tail_discard_until_ms = 0;
                 self.osc11_unanswered = false;
                 self.osc11_introducer_seen = false;
+                self.osc11_filter_sticky_drop = true;
                 return .consumed;
             } else if (byte == 0x1b) {
                 self.osc11_tail_saw_esc = true;
+                self.osc11_filter_sticky_drop = true;
                 return .pending;
             } else if (isOsc11BodyByte(byte)) {
+                self.osc11_filter_sticky_drop = true;
                 return .consumed;
             } else {
                 return forwardByte(byte);
@@ -793,6 +809,7 @@ pub const Monitor = struct {
                     self.candidate_synthetic_prefix_len = 1;
                     self.candidate_held_for_expected_reply = true;
                     self.candidate_holds_clipboard = false;
+                    self.osc11_filter_held_byte = true;
                     self.candidate_deadline_ms = @min(
                         self.expected_osc11_cap_ms,
                         io_mod.addMillis(now_ms, osc11_synthetic_header_hold_ms),
@@ -816,6 +833,7 @@ pub const Monitor = struct {
             self.candidate_synthetic_prefix_len = 2;
             self.candidate_held_for_expected_reply = true;
             self.candidate_holds_clipboard = false;
+            self.osc11_filter_sticky_drop = true;
             self.candidate_deadline_ms = @min(
                 self.expected_osc11_cap_ms,
                 io_mod.addMillis(now_ms, osc11_synthetic_header_hold_ms),
@@ -831,26 +849,46 @@ pub const Monitor = struct {
             self.candidate_deadline_ms = self.loneEscapeCandidateDeadlineMs(now_ms);
             return forwardByte(byte);
         }
-        // While an expected/late OSC 11 reply (`\x1b]11;...`) is dribbling in
-        // slowly, pass non-OSC11 user keys (such as `x`, `z`, or `ESC [ B`
-        // arrow keys) straight through without dropping or leaking the reply.
-        if (self.osc11_unanswered and now_ms < self.expected_osc11_cap_ms and
-            self.candidate_len >= osc11_confirmed_prefix.len and
-            std.mem.startsWith(u8, self.candidate[0..self.candidate_len], osc11_confirmed_prefix))
-        {
-            if (self.candidate[self.candidate_len - 1] == 0x1b) {
-                if (byte != '\\') {
-                    self.candidate_len -= 1;
-                    if (byte == '[') self.osc11_passthrough_csi = true;
-                    var fwd = ForwardBytes{};
-                    fwd.storage[0] = 0x1b;
-                    fwd.storage[1] = byte;
-                    fwd.len = 2;
-                    return .{ .forward = fwd };
+        // While an expected/late OSC 11 reply (`\x1b]1...` through `\x1b]11;rgb:...`)
+        // is split across reads, pass non-matching user keys straight through
+        // without flushing the buffered OSC 11 prefix into the composer or
+        // losing ST ownership.
+        if (self.osc11_unanswered and now_ms < self.expected_osc11_cap_ms and self.candidate_len >= 3) {
+            const cur = self.candidate[0..self.candidate_len];
+            if (cur.len < osc11_prefix.len and std.mem.startsWith(u8, osc11_prefix, cur)) {
+                if (byte != osc11_prefix[cur.len]) {
+                    return forwardByte(byte);
                 }
-            } else if (byte != 0x07 and byte != 0x1b and !isOsc11BodyByte(byte)) {
-                return forwardByte(byte);
+            } else if (cur.len >= osc11_confirmed_prefix.len and std.mem.startsWith(u8, cur, osc11_confirmed_prefix)) {
+                if (cur[cur.len - 1] == 0x1b) {
+                    if (byte == '[') {
+                        self.candidate_len -= 1;
+                        self.osc11_passthrough_csi = true;
+                        var fwd = ForwardBytes{};
+                        fwd.storage[0] = 0x1b;
+                        fwd.storage[1] = byte;
+                        fwd.len = 2;
+                        return .{ .forward = fwd };
+                    } else if (byte != '\\') {
+                        // Keep the terminal's ST `ESC` on `candidate` while
+                        // forwarding concurrent non-ST user keys (`x`, `z`).
+                        return forwardByte(byte);
+                    }
+                } else if (byte != 0x07 and byte != 0x1b and !isOsc11BodyByte(byte)) {
+                    return forwardByte(byte);
+                }
             }
+        }
+        // While an expected private CSI reply (`\x1b[?...` such as DA1, DECRPM,
+        // or mode 2031) is split across reads, pass non-CSI user keys (such as
+        // `x` or `\r`) through without destroying the buffered CSI reply prefix
+        // and leaking trailing bytes (`62;22c`) or losing the DA1 fence.
+        if ((self.expectsDa1Reply(now_ms) or self.decisionFencePending()) and
+            self.candidate_len >= 3 and
+            std.mem.startsWith(u8, self.candidate[0..self.candidate_len], "\x1b[?") and
+            byte != 0x1b and byte != 0x03 and !isPrivateCsiReplyByte(byte))
+        {
+            return forwardByte(byte);
         }
         if (self.holdsDecisionFenceCsiCandidate() and (byte == 0x1b or byte == 0x03)) {
             debug_trace.logf(
@@ -887,9 +925,16 @@ pub const Monitor = struct {
             self.candidate_synthetic_prefix_len = 0;
             self.candidate_deadline_ms = self.loneEscapeCandidateDeadlineMs(now_ms);
         } else if (self.expectedCandidateDeadlineMs(candidate, now_ms)) |expected_deadline| {
-            self.candidate_held_for_expected_reply = true;
+            // Only mark a candidate as held-for-expected-reply when it is a
+            // reply-specific prefix (`\x1b]`, `\x1b[?`, etc.) — never bare
+            // 2-byte `\x1b[` so instantaneous user arrow keys (`\x1b[A/B/C/D`)
+            // while a DA1 query is in flight stay trusted.
+            if (candidate.len >= 3 or (candidate.len == 2 and candidate[1] == ']')) {
+                self.candidate_held_for_expected_reply = true;
+            }
             if (self.osc11_unanswered and candidate.len >= 2 and candidate[0] == 0x1b and candidate[1] == ']') {
                 self.osc11_introducer_seen = true;
+                self.osc11_filter_held_byte = true;
             }
             self.noteReplyStreamProgress(now_ms);
             self.candidate_deadline_ms = expected_deadline;
@@ -1031,12 +1076,19 @@ pub const Monitor = struct {
                 return .pending;
             }
             if (theme_protocol.parseOsc11Response(candidate)) |background| {
+                const clean_channels = osc11ReplyHasCleanEqualChannels(candidate);
                 self.clearCandidate();
                 self.osc11_unanswered = false;
                 self.osc11_lone_esc_at_ms = null;
                 self.osc11_introducer_seen = false;
                 self.osc11_tail_discard_until_ms = 0;
                 self.osc11_tail_saw_esc = false;
+                if (clean_channels) {
+                    self.osc11_filter_held_byte = false;
+                    self.osc11_clean_reply_completed = true;
+                } else {
+                    self.osc11_filter_sticky_drop = true;
+                }
                 self.noteReplyStreamProgress(now_ms);
                 self.decision_fence_decrpm_confirmed = false;
                 switch (self.query_state) {
@@ -1072,6 +1124,12 @@ pub const Monitor = struct {
                 }
                 return .consumed;
             }
+            // Terminated OSC 11 that failed `parseOsc11Response` (e.g. a stray
+            // user digit corrupted a channel) must latch the sticky guard and
+            // drop cleanly rather than forwarding malformed bytes.
+            if (self.osc11_unanswered) self.osc11_filter_sticky_drop = true;
+            self.clearCandidate();
+            return .consumed;
         }
         self.decision_fence_decrpm_confirmed = false;
         if (self.candidate_len >= 2 and byte == 0x1b) {
@@ -1083,6 +1141,7 @@ pub const Monitor = struct {
     /// Whether `poll` acts at `now_ms`: a held reply start or a query has
     /// reached its deadline.
     pub fn due(self: *const Monitor, now_ms: i64) bool {
+        if (self.osc11_tail_discard_until_ms > 0 and now_ms >= self.osc11_tail_discard_until_ms) return true;
         if (self.candidate_len > 0 and !self.holdsDecisionFenceCsiCandidate() and now_ms >= self.candidate_deadline_ms) return true;
         return switch (self.query_state) {
             .awaiting_response_fence, .awaiting_report => |deadline_ms| now_ms >= deadline_ms,
@@ -1091,8 +1150,45 @@ pub const Monitor = struct {
         };
     }
 
+    pub fn takeOsc11FilterHeldByte(self: *Monitor) bool {
+        const held = self.osc11_filter_held_byte;
+        self.osc11_filter_held_byte = false;
+        return held;
+    }
+
+    pub fn takeOsc11FilterStickyDrop(self: *Monitor) bool {
+        const dropped = self.osc11_filter_sticky_drop;
+        self.osc11_filter_sticky_drop = false;
+        return dropped;
+    }
+
+    pub fn takeOsc11CleanReplyCompleted(self: *Monitor) bool {
+        const completed = self.osc11_clean_reply_completed;
+        self.osc11_clean_reply_completed = false;
+        return completed;
+    }
+
+    fn expireOsc11TailDiscard(self: *Monitor) void {
+        debug_trace.logf(
+            "theme",
+            "theme osc11 tail discard expired reason=tail_window_timeout",
+            .{},
+        );
+        self.osc11_tail_discard_until_ms = 0;
+        self.osc11_tail_saw_esc = false;
+        self.osc11_unanswered = false;
+        self.osc11_introducer_seen = false;
+        // Transfer the unterminated OSC 11 introducer to fail-closed orphan
+        // control-string discard so late RGB digits cannot reach a focused
+        // decision or auth surface (`RULES.md` R4.1).
+        self.noteAbandonedControlString(osc11_confirmed_prefix);
+    }
+
     pub fn poll(self: *Monitor, now_ms: i64) void {
         if (!self.due(now_ms)) return;
+        if (self.osc11_tail_discard_until_ms > 0 and now_ms >= self.osc11_tail_discard_until_ms) {
+            self.expireOsc11TailDiscard();
+        }
         if (self.candidate_len > 0 and !self.holdsDecisionFenceCsiCandidate() and now_ms >= self.candidate_deadline_ms) {
             const candidate = self.candidate[0..self.candidate_len];
             if (std.mem.startsWith(u8, candidate, osc11_confirmed_prefix)) {
@@ -1451,9 +1547,11 @@ pub const Monitor = struct {
             @memcpy(self.deferred[0..len], self.candidate[begin..self.candidate_len]);
             self.deferred_start = 0;
             self.deferred_len = len;
-            // A synthetic post-lone-ESC `]` or post-introducer `'1'` that timed
-            // out without confirming `11;` was real user typing.
-            self.deferred_from_reply_hold = self.candidate_held_for_expected_reply and self.candidate_synthetic_prefix_len == 0;
+            // A post-lone-ESC `]` (`synthetic_prefix_len == 1`) that timed out
+            // without `'1'` was user typing; a post-introducer `'1'`/`'11'`
+            // (`synthetic_prefix_len == 2`) stays untrusted so it cannot
+            // auto-approve a decision surface.
+            self.deferred_from_reply_hold = self.candidate_held_for_expected_reply and self.candidate_synthetic_prefix_len != 1;
         }
         self.clearCandidate();
     }
@@ -1522,6 +1620,39 @@ fn isOsc11BodyByte(byte: u8) bool {
         '0'...'9', 'a'...'f', 'A'...'F', 'r', 'g', ':', '/', ';', ' ', '#' => true,
         else => false,
     };
+}
+
+fn isPrivateCsiReplyByte(byte: u8) bool {
+    return switch (byte) {
+        '0'...'9', ';', '$', 'c', 'y', 'n' => true,
+        else => false,
+    };
+}
+
+/// Returns true only when `candidate` is a well-formed `\x1b]11;rgb:R/G/B`
+/// reply with equal hex channel widths (`1..4` hex digits each, e.g. `RR/GG/BB`
+/// or `RRRR/GGGG/BBBB`), proving no stray user digit corrupted the payload.
+fn osc11ReplyHasCleanEqualChannels(candidate: []const u8) bool {
+    if (!std.mem.startsWith(u8, candidate, osc11_prefix)) return false;
+    const term_len: usize = if (std.mem.endsWith(u8, candidate, "\x1b\\"))
+        2
+    else if (std.mem.endsWith(u8, candidate, "\x07"))
+        1
+    else
+        return false;
+    const body = candidate[osc11_prefix.len .. candidate.len - term_len];
+    var it = std.mem.splitScalar(u8, body, '/');
+    const r = it.next() orelse return false;
+    const g = it.next() orelse return false;
+    const b = it.next() orelse return false;
+    if (it.next() != null) return false;
+    if (r.len == 0 or r.len > 4 or r.len != g.len or g.len != b.len) return false;
+    for ([_][]const u8{ r, g, b }) |chan| {
+        for (chan) |ch| {
+            if (!std.ascii.isHex(ch)) return false;
+        }
+    }
+    return true;
 }
 
 fn shouldWatchMacosAppearance(

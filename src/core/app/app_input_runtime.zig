@@ -1342,6 +1342,7 @@ pub fn Runtime(comptime App: type) type {
                                 .cursor_up, .cursor_down, .cursor_left, .cursor_right => {
                                     app.terminal_input_runtime.cpr_fence_hint_active = false;
                                     app.terminal_input_runtime.decision_dropped_input_guard = false;
+                                    app.terminal_input_runtime.osc11_active_decision_guard = false;
                                 },
                                 else => {},
                             }
@@ -1450,6 +1451,38 @@ pub fn Runtime(comptime App: type) type {
             if (!decisionOrAuthSurfaceVisible(app)) return;
             const allow_bel = if (monitor_abandoned) |kind| kind == .osc else true;
             app.terminal_input_runtime.enterOrphanForIntroducer(allow_bel, now);
+            syncOrphanDiscardHint(app);
+        }
+
+        /// Reports any byte held or consumed by `theme_monitor`'s expected
+        /// OSC 11 hold, dribble rejoin, or post-cap tail filter while a
+        /// decision or auth surface is focused, latching the sticky
+        /// `decision_dropped_input_guard` and showing the recovery hint so a
+        /// following Enter cannot affirm an unchanged default selection
+        /// (`RULES.md` R3.8, R4.1).
+        pub fn noteThemeMonitorHeldDecisionInput(app: *App) void {
+            const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+            const clean_completed = monitor.takeOsc11CleanReplyCompleted();
+            const sticky_drop = monitor.takeOsc11FilterStickyDrop();
+            const held_byte = monitor.takeOsc11FilterHeldByte();
+            if (!clean_completed and !sticky_drop and !held_byte) return;
+            const screen_agent = agents.screenAgentOf(app);
+            const auth_visible = comptime runtime_profile.allows(App, .native_auth);
+            const decision_focused = decisionSurfaceActiveForReplayGuard(app, screen_agent) or
+                (auth_visible and authPickerShows(app, screen_agent));
+            if (clean_completed) {
+                app.terminal_input_runtime.osc11_active_decision_guard = false;
+            }
+            if (decision_focused) {
+                if (sticky_drop) {
+                    app.terminal_input_runtime.decision_dropped_input_guard = true;
+                    debug_trace.logf("input", "latched decision_dropped_input_guard source=theme_monitor_osc11", .{});
+                } else if (held_byte) {
+                    app.terminal_input_runtime.osc11_active_decision_guard = true;
+                    debug_trace.logf("input", "latched decision_dropped_input_guard source=theme_monitor_osc11", .{});
+                }
+            }
+            syncOrphanDiscardHint(app);
         }
 
         pub fn pollThemeMonitor(app: *App, now: i64) void {
@@ -1488,6 +1521,7 @@ pub fn Runtime(comptime App: type) type {
                 rt.decision_cpr_fence_committed = false;
                 rt.cpr_fence_hint_active = false;
                 rt.decision_dropped_input_guard = false;
+                rt.osc11_active_decision_guard = false;
                 _ = rt.clearOrphanControlString("surface_closed");
                 if (!pasteMarkerNoIdleTimeoutActive(app, agent)) {
                     rt.clearPasteMarkerNoIdleTimeout();
@@ -31287,4 +31321,214 @@ test "composer drops untrusted reply-hold bytes with trace while keeping normal 
     const trace = try io_mod.readFileToEnd(alloc, &file, 64 * 1024);
     defer alloc.free(trace);
     try std.testing.expect(std.mem.find(u8, trace, "dropped untrusted reply-hold byte surface=composer") != null);
+}
+
+fn feedThroughThemeMonitorAt(app: *RoutingFakeApp, bytes: []const u8, now_ms: i64) !void {
+    const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+    for (bytes) |byte| {
+        switch (monitor.feed(byte, now_ms)) {
+            .pending, .consumed => {
+                Runtime(RoutingFakeApp).noteThemeMonitorHeldDecisionInput(app);
+            },
+            .forward => |forwarded| {
+                Runtime(RoutingFakeApp).noteThemeMonitorHeldDecisionInput(app);
+                const batch = forwarded.slice();
+                if (batch.len > 0 and batch[0] != 0x1b) {
+                    Runtime(RoutingFakeApp).adoptAbandonedControlString(app, now_ms);
+                }
+                for (batch, 0..) |fwd_byte, index| {
+                    const prev = app.terminal_input_runtime.reply_hold_replay_active;
+                    if (index < forwarded.held_prefix_len) {
+                        app.terminal_input_runtime.reply_hold_replay_active = true;
+                    }
+                    defer app.terminal_input_runtime.reply_hold_replay_active = prev;
+                    try Runtime(RoutingFakeApp).handleByte(app, fwd_byte, RoutingFakeApp.input_byte_limit, 100);
+                }
+            },
+            else => {},
+        }
+        Runtime(RoutingFakeApp).noteThemeMonitorHeldDecisionInput(app);
+        Runtime(RoutingFakeApp).adoptAbandonedControlString(app, now_ms);
+    }
+}
+
+test "stalled expected OSC 11 reply and post-cap tail latch decision_dropped_input_guard so Deny plus Enter never approves" {
+    const alloc = std.testing.allocator;
+
+    // 1. In-flight expected OSC 11 reply on a rendered approval at default Once:
+    //    user presses '3' (Deny) then Enter ('\r'). '3' is absorbed as RGB hex,
+    //    so decision_dropped_input_guard MUST latch and block Enter from approving Once.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        monitor.noteLaunchBackgroundQuerySent(false, 0);
+
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+
+        try feedThroughThemeMonitorAt(&app, "\x1b]11;rgb:1234", 100);
+        try feedThroughThemeMonitorAt(&app, "3\r", 200);
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.agent().approval_prompt.isActive());
+        try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+        try std.testing.expect(app.terminal_input_runtime.orphan_discard_hint_shown);
+
+        // Trusted arrow navigation clears the guard and allows explicit denial.
+        try feedThroughThemeMonitorAt(&app, "\x1b\\", 250);
+        try feedThroughThemeMonitorAt(&app, "\x1b[B\x1b[B\r", 300);
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, .deny), app.agent().worker.submitted_permission);
+    }
+
+    // 2. Post-15 s cap tail filter on a rendered approval at default Once:
+    //    user presses '3' (Deny) then Enter ('\r'). Must also block Enter.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        monitor.noteLaunchBackgroundQuerySent(false, 0);
+
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+
+        try feedThroughThemeMonitorAt(&app, "\x1b]11;rgb:1234", 100);
+        monitor.poll(15_000);
+        Runtime(RoutingFakeApp).adoptAbandonedControlString(&app, 15_000);
+        try feedThroughThemeMonitorAt(&app, "3\r", 15_500);
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.agent().approval_prompt.isActive());
+        try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+        try std.testing.expect(app.terminal_input_runtime.orphan_discard_hint_shown);
+    }
+
+    // 3. Post-introducer `'1'` rejoin hold on a rendered approval also latches the guard
+    //    and keeps timed-out synthetic `'1'` untrusted so it never auto-approves.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        monitor.noteLaunchBackgroundQuerySent(false, 0);
+
+        // `ESC ]` arrives and is disproved by concurrent typing before approval opens.
+        try feedThroughThemeMonitorAt(&app, "\x1b]a", 100);
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+
+        try feedThroughThemeMonitorAt(&app, "1", 500);
+        try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+        monitor.poll(500 + 1_700);
+        while (monitor.takeDeferredByte()) |b| {
+            const from_hold = monitor.deferredInputFromReplyHold();
+            _ = monitor.consumeDeferredInputDispatch();
+            try std.testing.expect(from_hold);
+            const prev = app.terminal_input_runtime.reply_hold_replay_active;
+            app.terminal_input_runtime.reply_hold_replay_active = true;
+            defer app.terminal_input_runtime.reply_hold_replay_active = prev;
+            try Runtime(RoutingFakeApp).handleByte(&app, b, RoutingFakeApp.input_byte_limit, 100);
+        }
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.agent().approval_prompt.isActive());
+    }
+}
+
+test "expired OSC 11 post-cap tail hands abandoned introducer to orphan discard so late RGB digits cannot approve" {
+    const alloc = std.testing.allocator;
+
+    // 1. Tail expires via poll() at 25 s, then late RGB digit '2' arrives at 25.01 s.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        monitor.noteLaunchBackgroundQuerySent(false, 0);
+
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+
+        try feedThroughThemeMonitorAt(&app, "\x1b]11;rgb:1234", 100);
+        monitor.poll(15_000);
+        Runtime(RoutingFakeApp).adoptAbandonedControlString(&app, 15_000);
+        monitor.poll(25_000);
+        Runtime(RoutingFakeApp).adoptAbandonedControlString(&app, 25_000);
+
+        try feedThroughThemeMonitorAt(&app, "2", 25_010);
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.agent().approval_prompt.isActive());
+        try std.testing.expect(app.terminal_input_runtime.orphanDiscardHintActive());
+    }
+
+    // 2. Late RGB digit '2' arrives directly in feed() at 25.01 s before poll() runs.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        monitor.noteLaunchBackgroundQuerySent(false, 0);
+
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+
+        try feedThroughThemeMonitorAt(&app, "\x1b]11;rgb:1234", 100);
+        monitor.poll(15_000);
+        Runtime(RoutingFakeApp).adoptAbandonedControlString(&app, 15_000);
+
+        try feedThroughThemeMonitorAt(&app, "2", 25_010);
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.agent().approval_prompt.isActive());
+        try std.testing.expect(app.terminal_input_runtime.orphanDiscardHintActive());
+    }
+}
+
+test "runtime OSC 11 and DA1 split across prompt submit and approval open preserves typing, stays open, and allows first-try approval" {
+    const alloc = std.testing.allocator;
+    const full_reply = "\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?62;22c";
+
+    for ([_]struct { chunk: usize, gap_ms: i64 }{
+        .{ .chunk = 4, .gap_ms = 120 },
+        .{ .chunk = 3, .gap_ms = 100 },
+    }) |cfg| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+
+        // Trigger a runtime `?997;2n` light notification -> response fence -> background query.
+        try feedThroughThemeMonitorAt(&app, "\x1b[?997;2n", 100);
+        try std.testing.expectEqual(@as(@TypeOf(monitor.takeQueryRequest(100)), .response_fence), monitor.takeQueryRequest(100));
+        try feedThroughThemeMonitorAt(&app, "\x1b[?62;22c", 110);
+        try std.testing.expectEqual(@as(@TypeOf(monitor.takeQueryRequest(120)), .background), monitor.takeQueryRequest(120));
+
+        // Chunk 1 arrives (`\x1b]11` for k=4 or `\x1b]1` for k=3), then user types "edit file" on the composer.
+        var now_ms: i64 = 130;
+        try feedThroughThemeMonitorAt(&app, full_reply[0..cfg.chunk], now_ms);
+        try feedThroughThemeMonitorAt(&app, "edit file", now_ms + 20);
+        try std.testing.expectEqualStrings("edit file", app.input_runtime.edit_state.input.items);
+
+        // Approval opens mid-split while the remaining OSC 11 and DA1 chunks continue arriving.
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+
+        var pos: usize = cfg.chunk;
+        while (pos < full_reply.len) : (pos += cfg.chunk) {
+            now_ms += cfg.gap_ms;
+            const end = @min(pos + cfg.chunk, full_reply.len);
+            try feedThroughThemeMonitorAt(&app, full_reply[pos..end], now_ms);
+            monitor.poll(now_ms);
+            Runtime(RoutingFakeApp).adoptAbandonedControlString(&app, now_ms);
+        }
+
+        // Approval must stay open (no ESC cancellation), theme settled light, no stuck hint.
+        try std.testing.expect(app.agent().approval_prompt.isActive());
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(!app.terminal_input_runtime.orphanDiscardHintActive());
+        const update = monitor.takeSettledUpdate() orelse return error.TestUnexpectedResult;
+        try std.testing.expect(update.light);
+
+        // Explicit choice works first try once the reply completes.
+        try feedThroughThemeMonitorAt(&app, "1", now_ms + 50);
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, .once), app.agent().worker.submitted_permission);
+    }
 }

@@ -5593,6 +5593,7 @@ const App = struct {
         self.noteOwnBackground();
         switch (monitor.feed(byte, now_ms)) {
             .pending, .consumed => {
+                InputAppRuntime.noteThemeMonitorHeldDecisionInput(self);
                 if (monitor.takeResponseFence()) {
                     try self.noteLaunchCursorFence();
                     self.terminal_input_runtime.syncAfterResponseFence();
@@ -5611,6 +5612,7 @@ const App = struct {
                 if (self.tool_image_display) |*display| display.noteTerminalDraws(draws);
             },
             .forward => |forwarded| {
+                InputAppRuntime.noteThemeMonitorHeldDecisionInput(self);
                 const batch = forwarded.slice();
                 if (batch.len > 0 and batch[0] != 0x1b) {
                     InputAppRuntime.adoptAbandonedControlString(self, now_ms);
@@ -5627,6 +5629,7 @@ const App = struct {
                 }
             },
         }
+        InputAppRuntime.noteThemeMonitorHeldDecisionInput(self);
         InputAppRuntime.adoptAbandonedControlString(self, now_ms);
     }
 
