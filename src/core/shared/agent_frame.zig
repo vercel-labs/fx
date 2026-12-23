@@ -129,9 +129,43 @@ pub fn isPeerFrame(alloc: Allocator, text: []const u8) error{OutOfMemory}!bool {
     return true;
 }
 
+/// Reads the next JSON string token (including escape/partial chunks) into
+/// `out`, setting `overflow.* = true` if the decoded bytes exceed `out.len`
+/// and recording the total decoded length in `total_len.*`. Returns `false` if
+/// the next token is not a JSON string or is malformed.
+fn scanJsonString(scanner: *std.json.Scanner, out: []u8, out_len: *usize, total_len: *usize, overflow: *bool) bool {
+    out_len.* = 0;
+    total_len.* = 0;
+    overflow.* = false;
+    while (true) {
+        const tok = scanner.next() catch return false;
+        const chunk: []const u8 = switch (tok) {
+            .string => |s| s,
+            .partial_string => |s| s,
+            .partial_string_escaped_1 => |*a| a[0..],
+            .partial_string_escaped_2 => |*a| a[0..],
+            .partial_string_escaped_3 => |*a| a[0..],
+            .partial_string_escaped_4 => |*a| a[0..],
+            else => return false,
+        };
+        total_len.* += chunk.len;
+        if (!overflow.*) {
+            if (out_len.* + chunk.len <= out.len) {
+                @memcpy(out[out_len.*..][0..chunk.len], chunk);
+                out_len.* += chunk.len;
+            } else {
+                overflow.* = true;
+            }
+        }
+        if (tok == .string) return true;
+    }
+}
+
 /// Zero-heap-allocation equivalent of `isPeerFrame` for callers without an
-/// allocator (such as `checkpoint.agentOpener`). Scans only top-level string
-/// keys using a bounded stack buffer and skips `"message"` without allocating.
+/// allocator (such as `checkpoint.agentOpener`). Scans top-level keys and
+/// values (including JSON escape chunks) using a bounded stack buffer and
+/// rejects duplicate `PeerSender` keys or non-string field values without
+/// allocating.
 pub fn isPeerFrameNoAlloc(text: []const u8) bool {
     if (!std.mem.startsWith(u8, text, message_header)) return false;
     const json_line = std.mem.trimEnd(u8, text[message_header.len..], "\n");
@@ -141,38 +175,55 @@ pub fn isPeerFrameNoAlloc(text: []const u8) bool {
     defer scanner.deinit();
     const first = scanner.next() catch return false;
     if (first != .object_begin) return false;
-    var has_source = false;
-    var has_agent = false;
-    var has_peer_id = false;
-    var has_message_id = false;
+    const Field = enum(u3) { source = 0, agent = 1, peer_id = 2, message_id = 3, message = 4 };
+    var seen: u5 = 0;
+    var source_ok = false;
+    var agent_ok = false;
+    var peer_id_ok = false;
+    var message_id_ok = false;
     while (true) {
-        const key_tok = scanner.next() catch return false;
-        switch (key_tok) {
-            .object_end => break,
-            .string => |key| {
-                const want_source = std.mem.eql(u8, key, "source");
-                const want_nonempty = std.mem.eql(u8, key, "agent") or std.mem.eql(u8, key, "peer_id") or std.mem.eql(u8, key, "message_id");
-                if (want_source or want_nonempty) {
-                    const val = scanner.next() catch return false;
-                    switch (val) {
-                        .string => |s| {
-                            if (want_source) {
-                                has_source = std.mem.eql(u8, s, peer_source);
-                            } else if (s.len > 0) {
-                                if (std.mem.eql(u8, key, "agent")) has_agent = true else if (std.mem.eql(u8, key, "peer_id")) has_peer_id = true else has_message_id = true;
-                            }
-                        },
-                        else => return false,
-                    }
-                } else {
-                    scanner.skipValue() catch return false;
-                }
-            },
-            else => return false,
+        const peek = scanner.peekNextTokenType() catch return false;
+        if (peek == .object_end) {
+            _ = scanner.next() catch return false;
+            break;
+        }
+        if (peek != .string) return false;
+        var key_buf: [16]u8 = undefined;
+        var key_len: usize = 0;
+        var key_total: usize = 0;
+        var key_overflow = false;
+        if (!scanJsonString(&scanner, &key_buf, &key_len, &key_total, &key_overflow)) return false;
+        const field: ?Field = if (key_overflow) null else blk: {
+            const key = key_buf[0..key_len];
+            if (std.mem.eql(u8, key, "source")) break :blk .source;
+            if (std.mem.eql(u8, key, "agent")) break :blk .agent;
+            if (std.mem.eql(u8, key, "peer_id")) break :blk .peer_id;
+            if (std.mem.eql(u8, key, "message_id")) break :blk .message_id;
+            if (std.mem.eql(u8, key, "message")) break :blk .message;
+            break :blk null;
+        };
+        if (field) |f| {
+            const bit: u5 = @as(u5, 1) << @backingInt(f);
+            if ((seen & bit) != 0) return false;
+            seen |= bit;
+            var val_buf: [16]u8 = undefined;
+            var val_len: usize = 0;
+            var val_total: usize = 0;
+            var val_overflow = false;
+            if (!scanJsonString(&scanner, &val_buf, &val_len, &val_total, &val_overflow)) return false;
+            switch (f) {
+                .source => source_ok = !val_overflow and std.mem.eql(u8, val_buf[0..val_len], peer_source),
+                .agent => agent_ok = val_total > 0,
+                .peer_id => peer_id_ok = val_total > 0,
+                .message_id => message_id_ok = val_total > 0,
+                .message => {},
+            }
+        } else {
+            scanner.skipValue() catch return false;
         }
     }
     const eof = scanner.next() catch return false;
-    return eof == .end_of_document and has_source and has_agent and has_peer_id and has_message_id;
+    return eof == .end_of_document and source_ok and agent_ok and peer_id_ok and message_id_ok;
 }
 
 /// The subagent and work a report came from.
@@ -302,4 +353,33 @@ test "a linked session's message that no reader could name a sender from is refu
     // A subagent message containing a spoofed source field inside its body is not a peer frame.
     const spoofed = message_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"message\":\"{\\\"source\\\":\\\"intercom\\\",\\\"peer_id\\\":\\\"p\\\",\\\"message_id\\\":\\\"m\\\"}\"}\n";
     try std.testing.expect(!isPeerFrameNoAlloc(spoofed));
+}
+
+test "isPeerFrameNoAlloc matches isPeerFrame across escapes, duplicates, and non-string message" {
+    const alloc = std.testing.allocator;
+    const escaped_name = try peerMessage(alloc, .{
+        .name = "front\x1b]2;x\x07end",
+        .peer_id = "peer_\"1\"_long_identifier_value",
+        .message_id = "msg\\1\\n",
+        .text = "hello\nworld",
+    });
+    defer alloc.free(escaped_name);
+    const cases = [_][]const u8{
+        escaped_name,
+        message_header ++ "{\"\\u0073ource\":\"inter\\u0063om\",\"agent\":\"@f\",\"peer_id\":\"p\",\"message_id\":\"m\",\"message\":\"\"}\n",
+        message_header ++ "{\"agent\":\"@very-long-agent-name-over-16-bytes\",\"source\":\"intercom\",\"peer_id\":\"p\",\"message_id\":\"m\"}\n",
+        message_header ++ "{\"agent\":\"@f\",\"agent\":\"\",\"source\":\"intercom\",\"peer_id\":\"p\",\"message_id\":\"m\"}\n",
+        message_header ++ "{\"agent\":\"@f\",\"source\":\"intercom\",\"source\":\"intercom\",\"peer_id\":\"p\",\"message_id\":\"m\"}\n",
+        message_header ++ "{\"agent\":\"@f\",\"source\":\"intercom\",\"peer_id\":\"p\",\"message_id\":\"m\",\"message\":123}\n",
+        message_header ++ "{\"agent\":\"@f\",\"source\":\"intercom\",\"peer_id\":\"p\",\"message_id\":\"m\",\"message\":[104,105]}\n",
+        message_header ++ "{\"agent\":\"@f\",\"source\":\"intercom\",\"peer_id\":\"p\",\"message_id\":\"m\",\"message\":\"a\",\"message\":\"b\"}\n",
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(try isPeerFrame(alloc, case), isPeerFrameNoAlloc(case));
+    }
+    try std.testing.expect(isPeerFrameNoAlloc(escaped_name));
+    try std.testing.expect(isPeerFrameNoAlloc(cases[1]));
+    try std.testing.expect(!isPeerFrameNoAlloc(cases[3]));
+    try std.testing.expect(!isPeerFrameNoAlloc(cases[5]));
+    try std.testing.expect(!isPeerFrameNoAlloc(cases[6]));
 }

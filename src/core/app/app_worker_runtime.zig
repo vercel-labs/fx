@@ -25,7 +25,6 @@ const io_mod = @import("../shared/io.zig");
 const permission_request = @import("../permissions/permission_request.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const shared_theme = @import("../shared/theme.zig");
-const agent_frame = @import("../shared/agent_frame.zig");
 const types = @import("../shared/types.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const full_transcript_metadata = @import("../output/full_transcript_metadata.zig");
@@ -2133,7 +2132,19 @@ pub fn Runtime(comptime App: type) type {
                         else
                             session_notices.resumed_request_notice);
                     },
-                    .append_user_feedback, .append_agent_message => |text| {
+                    .append_user_feedback => |text| {
+                        if (!try requireAssistantTextDrain(handlers)) {
+                            try retainClaimedEventAndSuffix(agent, &batch, "assistant_text_drain_blocked");
+                            drain_owns_current = false;
+                            break :events;
+                        }
+                        try handlers.write_user_prompt(handlers.ctx, .{ .text = text, .author = .user });
+                        if (agent.stream.active and agent.stream.phase != .working) {
+                            agent.stream.phase = .working;
+                            app.shell.render_requests.request(.footer);
+                        }
+                    },
+                    .append_agent_message => |msg| {
                         if (!try requireAssistantTextDrain(handlers)) {
                             try retainClaimedEventAndSuffix(agent, &batch, "assistant_text_drain_blocked");
                             drain_owns_current = false;
@@ -2141,13 +2152,7 @@ pub fn Runtime(comptime App: type) type {
                         }
                         // A subagent's message draws as its card, and a
                         // linked session's as the peer's.
-                        const author: types.MessageAuthor = if (event == .append_user_feedback)
-                            .user
-                        else if (try agent_frame.isPeerFrame(app.alloc, text))
-                            .peer
-                        else
-                            .child;
-                        try handlers.write_user_prompt(handlers.ctx, .{ .text = text, .author = author });
+                        try handlers.write_user_prompt(handlers.ctx, .{ .text = msg.text, .author = msg.author });
                         // The model has not read the message yet, so the
                         // row says Working until it thinks or writes
                         // (`tests/tla/activity_row/ActivityRow.tla` ThinkingNeedsReason).

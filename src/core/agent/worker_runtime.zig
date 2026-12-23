@@ -918,7 +918,10 @@ pub const WorkerEvent = union(enum) {
     /// A subagent's report or message, or a linked session's message, a
     /// boundary took into the running turn. The screen shows it as that
     /// agent's card, never as the user's.
-    append_agent_message: []u8,
+    append_agent_message: struct {
+        text: []u8,
+        author: types.MessageAuthor = .child,
+    },
     assistant_presentation: assistant_presentation.Event,
     notification: notification_contract.Notification,
     question_requested,
@@ -3397,7 +3400,7 @@ pub const WorkerRuntime = struct {
             // Every steer the turn takes gets its card, a parent's too, so the screen shows what the model read.
             const text = try alloc.dupe(u8, prompt.prompt);
             events[event_count] = if (prompt.author.framedBySender())
-                .{ .append_agent_message = text }
+                .{ .append_agent_message = .{ .text = text, .author = prompt.author } }
             else
                 .{ .append_user_feedback = text };
             event_count += 1;
@@ -8598,7 +8601,7 @@ pub fn dupeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) !WorkerEven
         .begin_resumed_prompt => |started| .{ .begin_resumed_prompt = started },
         .begin_continued_prompt => |started| .{ .begin_continued_prompt = started },
         .append_user_feedback => |text| .{ .append_user_feedback = try alloc.dupe(u8, text) },
-        .append_agent_message => |text| .{ .append_agent_message = try alloc.dupe(u8, text) },
+        .append_agent_message => |msg| .{ .append_agent_message = .{ .text = try alloc.dupe(u8, msg.text), .author = msg.author } },
         .assistant_presentation => |presentation| .{
             .assistant_presentation = try presentation.clone(alloc),
         },
@@ -8675,7 +8678,8 @@ pub fn freeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) void {
         .begin_prompt => |prompt| freeBox(alloc, prompt, types.freeUserTurn),
         .begin_prompt_with_skill_bindings => |begin| freeBox(alloc, begin, freeBeginPromptWithSkillBindings),
         .begin_presented_prompt, .begin_resumed_prompt, .begin_continued_prompt => {},
-        .append_user_feedback, .append_agent_message => |text| alloc.free(text),
+        .append_user_feedback => |text| alloc.free(text),
+        .append_agent_message => |msg| alloc.free(msg.text),
         .assistant_presentation => |presentation| {
             var owned = presentation;
             owned.deinit(alloc);
@@ -11408,7 +11412,8 @@ test "a subagent's message a boundary takes shows as the subagent's, not as the 
     const guidance = try expectContinuedSteering(try runtime.takeSteeringBoundary(alloc, 9, .model));
     defer freeSteeringMessages(alloc, guidance);
     try std.testing.expectEqual(types.MessageAuthor.child, guidance[0].author);
-    try std.testing.expectEqualStrings("a report", runtime.worker_events.pending()[0].append_agent_message);
+    try std.testing.expectEqualStrings("a report", runtime.worker_events.pending()[0].append_agent_message.text);
+    try std.testing.expectEqual(types.MessageAuthor.child, runtime.worker_events.pending()[0].append_agent_message.author);
     try std.testing.expectEqualStrings("a steer", runtime.worker_events.pending()[1].append_user_feedback);
 }
 
@@ -11428,7 +11433,8 @@ test "a linked session's message a boundary takes shows as the peer's card, and 
     const guidance = try expectContinuedSteering(try runtime.takeSteeringBoundary(alloc, 9, .model));
     defer freeSteeringMessages(alloc, guidance);
     try std.testing.expectEqual(types.MessageAuthor.peer, guidance[0].author);
-    try std.testing.expectEqualStrings("a peer's message", runtime.worker_events.pending()[0].append_agent_message);
+    try std.testing.expectEqualStrings("a peer's message", runtime.worker_events.pending()[0].append_agent_message.text);
+    try std.testing.expectEqual(types.MessageAuthor.peer, runtime.worker_events.pending()[0].append_agent_message.author);
     try std.testing.expectEqualStrings("a steer", runtime.worker_events.pending()[1].append_user_feedback);
 }
 

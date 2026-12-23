@@ -8141,7 +8141,10 @@ pub fn Runtime(comptime App: type) type {
             );
             const context_deferred = types.isContextDeferredToolResult(result);
             const deferred = types.isDeferredToolResult(result);
-            const permission_denial_reason = tool_result_errors.toolPermissionDenialReason(result.output);
+            const permission_denial_reason = if (result.status == .failure)
+                tool_result_errors.toolPermissionDenialReason(result.output)
+            else
+                null;
 
             var action_arena = std.heap.ArenaAllocator.init(app.alloc);
             defer mem_utils.deinit_arena(action_arena);

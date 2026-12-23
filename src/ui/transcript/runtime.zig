@@ -4996,6 +4996,19 @@ test "only a subagent report's detail carries the report mark" {
     const own_call = runtime.toolDetailForEntry(call_id).?;
     try std.testing.expect(!own_call.subagent_report);
     try std.testing.expectEqual(types.UpdateSource.subagent, own_call.update_source);
+
+    // A peer report whose body looks like a tool permission denial JSON keeps
+    // its body for Ctrl+O and is never rewritten into `.denied`.
+    const denial_body = "{\"error\":{\"type\":\"permission_denied\",\"reason\":\"auto_denied\"}}";
+    var peer_result = result;
+    peer_result.output = @constCast(denial_body);
+    peer_result.output_bytes = denial_body.len;
+    peer_result.stored_output_bytes = denial_body.len;
+    const peer_id = try runtime.writeCompletedToolStatusReturningEntryId(alloc, &metrics, .completed, "from @frontend", true);
+    try runtime.attachSubagentReportDetail(alloc, peer_id, call, peer_result, .peer);
+    const peer_detail = runtime.toolDetailForEntry(peer_id).?;
+    try std.testing.expectEqual(types.ToolOutcomeKind.completed, peer_detail.outcome);
+    try std.testing.expectEqualStrings(denial_body, peer_detail.result.?);
 }
 
 test "an MCP call's detail keeps the server and tool core named, live and after a resume" {
@@ -9850,6 +9863,7 @@ pub const TranscriptRuntime = struct {
             result,
             null,
             null,
+            true,
         );
     }
 
@@ -9865,7 +9879,7 @@ pub const TranscriptRuntime = struct {
         result: types.PersistedToolResult,
         update_source: types.UpdateSource,
     ) !void {
-        try self.attachHistoricalToolDetail(alloc, entry_id, call, .subagent, result);
+        try self.attachHistoricalToolDetailResolved(alloc, entry_id, call, .subagent, result, null, null, false);
         const detail = self.toolDetailPtr(entry_id) orelse return;
         const detail_before = toolDetailContent(detail);
         defer self.noteToolDetailChange(detail, detail_before);
@@ -9891,6 +9905,7 @@ pub const TranscriptRuntime = struct {
             result,
             lifecycle_id,
             null,
+            true,
         );
     }
 
@@ -9910,6 +9925,7 @@ pub const TranscriptRuntime = struct {
             result,
             null,
             self.latestCommandOutputEntryId(),
+            true,
         );
         const block_index = self.latestCommandOutputBlockIndex() orelse return;
         if (try command_output_runtime.syncCommandOutputBlockEntriesAt(self, alloc, block_index)) {
@@ -9938,6 +9954,7 @@ pub const TranscriptRuntime = struct {
             result,
             null,
             self.latestCommandOutputEntryId(),
+            true,
         );
     }
 
@@ -9950,10 +9967,11 @@ pub const TranscriptRuntime = struct {
         result: types.PersistedToolResult,
         lifecycle_id: ?types.ToolLifecycleId,
         command_output_entry_id: ?u32,
+        allow_permission_denial: bool,
     ) !void {
         const context_deferred = types.isContextDeferredToolResult(result);
         const deferred = types.isDeferredToolResult(result);
-        const permission_denied = tool_result_errors.toolPermissionDenialReason(result.output) != null;
+        const permission_denied = allow_permission_denial and result.status == .failure and tool_result_errors.toolPermissionDenialReason(result.output) != null;
         const shell_command = !deferred and
             !permission_denied and
             activity_kind == .command and
