@@ -12,6 +12,12 @@ const min_paint_probe_gap_ms: i64 = 200;
 /// >=200 ms gap probes active (`RULES.md` R1.8, R2.1).
 const local_streaming_rtt_cap_ms: i64 = 25;
 
+/// Exponential backoff bounds (ms) for autonomous probes after a probe timeout.
+/// A transient or stop-spanning timeout backs off instead of disabling probing
+/// permanently (`RULES.md` R1.8, R2.1).
+const timeout_backoff_base_ms: i64 = 2_000;
+const timeout_backoff_cap_ms: i64 = 30_000;
+
 pub const ProbeTarget = enum {
     primary,
     alt_full_transcript,
@@ -46,6 +52,8 @@ pub const Runtime = struct {
     last_frame_commit_ms: ?i64 = null,
     last_probe_sent_ms: ?i64 = null,
     last_rtt_ms: ?i64 = null,
+    backoff_until_ms: ?i64 = null,
+    consecutive_timeouts: u8 = 0,
     focus_in_stage: u8 = 0,
     is_disabled: bool = false,
     late_response_pending: bool = false,
@@ -69,10 +77,14 @@ pub const Runtime = struct {
     }
 
     /// FIFO 0 (no probe queue): at most one probe may be in flight at a time,
-    /// disabled terminals stop asking, and multiple triggers before one frame
-    /// coalesce into one pre-frame probe.
+    /// no new probe overlaps a late-response discard window, disabled terminals
+    /// stop asking, and multiple triggers before one frame coalesce into one
+    /// pre-frame probe.
     pub fn canQueue(self: Runtime) bool {
-        return !self.is_disabled and self.pending == null and !self.probed_before_frame;
+        return !self.is_disabled and
+            !self.late_response_pending and
+            self.pending == null and
+            !self.probed_before_frame;
     }
 
     /// Variant 3 trigger policy:
@@ -81,6 +93,10 @@ pub const Runtime = struct {
     /// - Paint frames probe when an event probe is owed, when the output gap is
     ///   >= `min_paint_probe_gap_ms` (200 ms), or during streaming on local
     ///   terminals (`last_rtt_ms == null or last_rtt_ms < 25 ms`).
+    /// - After a probe timeout, autonomous `.paint` probes back off
+    ///   exponentially instead of permanently disabling detection; explicit
+    ///   events (`focus`, `resize`, `alt_exit`) and the first post-timeout
+    ///   `input` re-arm probing as soon as the late-response window closes.
     pub fn shouldProbe(
         self: Runtime,
         trigger: ProbeTrigger,
@@ -88,9 +104,12 @@ pub const Runtime = struct {
         now_ms: i64,
     ) bool {
         if (!self.canQueue()) return false;
+        const backed_off = if (self.backoff_until_ms) |until| now_ms < until else false;
         return switch (trigger) {
-            .input, .focus, .resize, .alt_exit => true,
+            .focus, .resize, .alt_exit => true,
+            .input => !backed_off or self.consecutive_timeouts <= 1,
             .paint => blk: {
+                if (backed_off) break :blk false;
                 if (self.event_probe_owed) break :blk true;
                 if (self.last_frame_commit_ms) |last_ms| {
                     if (now_ms - last_ms >= min_paint_probe_gap_ms) break :blk true;
@@ -122,6 +141,8 @@ pub const Runtime = struct {
         self.pending = null;
         self.probed_before_frame = false;
         self.last_rtt_ms = @max(@as(i64, 0), now_ms - p.sent_at_ms);
+        self.backoff_until_ms = null;
+        self.consecutive_timeouts = 0;
         return p;
     }
 
@@ -175,6 +196,47 @@ pub const Runtime = struct {
         self.probed_before_frame = false;
         self.event_probe_owed = false;
         self.focus_in_stage = 0;
+    }
+
+    /// Settles any in-flight probe before job-control suspend (`SIGTSTP`)
+    /// without counting a failure or timeout, while preserving the late-reply
+    /// discard guard so any unread pre-suspend CPR bytes never leak into input.
+    pub fn suspendForJobControl(self: *Runtime) bool {
+        const had_pending = self.pending != null;
+        self.pending = null;
+        self.probed_before_frame = false;
+        self.event_probe_owed = false;
+        self.focus_in_stage = 0;
+        if (had_pending) self.late_response_pending = true;
+        return had_pending;
+    }
+
+    /// Re-arms probing after job-control resume (`SIGCONT` / `fg`) by clearing
+    /// any prior timeout backoff and marking a post-resume check owed once any
+    /// late-response discard window settles.
+    pub fn resumeAfterJobControl(self: *Runtime) void {
+        self.pending = null;
+        self.probed_before_frame = false;
+        self.focus_in_stage = 0;
+        self.backoff_until_ms = null;
+        self.consecutive_timeouts = 0;
+        self.noteEventOwed();
+    }
+
+    /// Records a probe timeout by entering the late-response discard window and
+    /// backing off autonomous probes exponentially instead of permanently
+    /// disabling native-clear detection (`RULES.md` R1.8, R2.1).
+    pub fn noteTimeout(self: *Runtime, now_ms: i64) void {
+        self.pending = null;
+        self.probed_before_frame = false;
+        self.event_probe_owed = false;
+        self.cleared_while_on_alt = false;
+        self.focus_in_stage = 0;
+        self.late_response_pending = true;
+        const shift: u6 = @intCast(@min(self.consecutive_timeouts, 4));
+        const delay_ms = @min(timeout_backoff_cap_ms, timeout_backoff_base_ms << shift);
+        self.consecutive_timeouts +|= 1;
+        self.backoff_until_ms = now_ms + delay_ms;
     }
 
     pub fn disable(self: *Runtime, await_late_response: bool) void {
@@ -281,4 +343,58 @@ test "native clear probe records disabled late-response window" {
 
     runtime.finishLateResponse();
     try std.testing.expect(!runtime.awaitingLateResponse());
+}
+
+test "native clear probe backs off exponentially on timeouts and settles across job control" {
+    var runtime = Runtime{};
+    defer runtime.deinit(std.testing.allocator);
+
+    // 1. Job-control suspend settles an in-flight probe without counting a timeout or backoff.
+    runtime.begin(.{ .expected_row = 19, .sent_at_ms = 1000 });
+    try std.testing.expect(runtime.suspendForJobControl());
+    try std.testing.expect(!runtime.active());
+    try std.testing.expect(!runtime.disabled());
+    try std.testing.expect(runtime.awaitingLateResponse());
+    try std.testing.expect(!runtime.canQueue());
+
+    runtime.resumeAfterJobControl();
+    try std.testing.expect(!runtime.disabled());
+    // Still holds off new probes while awaiting any late pre-suspend reply.
+    try std.testing.expect(!runtime.canQueue());
+    runtime.finishLateResponse();
+    // Immediately re-armed after the late-reply window closes (including paint via owed event).
+    try std.testing.expect(runtime.shouldProbe(.paint, true, 1700));
+    try std.testing.expect(runtime.shouldProbe(.focus, false, 1700));
+    try std.testing.expect(runtime.shouldProbe(.input, false, 1700));
+
+    // 2. First timeout (e.g. external SIGSTOP/SIGCONT): backs off paint probes (2 s),
+    //    never permanently disables, and re-arms on focus/input once the late window closes.
+    runtime.begin(.{ .expected_row = 19, .sent_at_ms = 2000 });
+    runtime.noteTimeout(2400);
+    try std.testing.expect(!runtime.active());
+    try std.testing.expect(!runtime.disabled());
+    try std.testing.expect(runtime.awaitingLateResponse());
+    try std.testing.expect(!runtime.canQueue());
+
+    runtime.finishLateResponse();
+    try std.testing.expect(!runtime.shouldProbe(.paint, true, 2800));
+    try std.testing.expect(runtime.shouldProbe(.focus, false, 2800));
+    try std.testing.expect(runtime.shouldProbe(.input, false, 2800));
+    try std.testing.expect(runtime.shouldProbe(.paint, false, 4400));
+
+    // 3. Second consecutive timeout (silent terminal): backs off both paint and input (4 s),
+    //    while explicit focus/resize still allow re-probe once late window closes.
+    runtime.begin(.{ .expected_row = 19, .sent_at_ms = 2800 });
+    runtime.noteTimeout(3200);
+    runtime.finishLateResponse();
+    try std.testing.expect(!runtime.shouldProbe(.paint, true, 3600));
+    try std.testing.expect(!runtime.shouldProbe(.input, false, 3600));
+    try std.testing.expect(runtime.shouldProbe(.focus, false, 3600));
+    try std.testing.expect(runtime.shouldProbe(.input, false, 7200));
+
+    // 4. A successful reply clears backoff immediately.
+    runtime.begin(.{ .expected_row = 19, .sent_at_ms = 3600 });
+    _ = runtime.takePending(3603);
+    try std.testing.expect(runtime.shouldProbe(.paint, true, 3605));
+    try std.testing.expect(runtime.shouldProbe(.input, false, 3605));
 }

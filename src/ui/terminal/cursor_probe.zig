@@ -279,6 +279,14 @@ pub const Parser = struct {
         return true;
     }
 
+    /// Refreshes the late-response discard window after a job-control resume so
+    /// an unread pre-suspend CPR reply waiting in the PTY buffer is discarded
+    /// safely instead of leaking bytes into user input (`RULES.md` R2.1).
+    pub fn refreshLateWindow(self: *Parser, now_ms: i64) void {
+        if (self.mode != .discarding_late) return;
+        self.deadline_ms = addMillis(now_ms, self.idle_timeout_ms);
+    }
+
     fn isCprTailByte(byte: u8) bool {
         return byte == '[' or byte == '?' or byte == ';' or byte == 'R' or (byte >= '0' and byte <= '9');
     }

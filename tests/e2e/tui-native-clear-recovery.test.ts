@@ -605,3 +605,88 @@ tmuxTest("external clear while ctrl+o is open recovers the alternate screen and 
     gateway.stop();
   }
 }, 30_000);
+
+tmuxTest("Ctrl+Z and fg during local streaming keeps native-clear detection active", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-native-clear-ctrlz-"));
+  temp_dirs.push(dir);
+  const trace_path = join(dir, "trace.log");
+  const stderr_path = join(dir, "stderr.log");
+  mkdirSync(join(dir, ".fx"), { recursive: true });
+  writeFileSync(join(dir, ".fx", "settings.json"), JSON.stringify({ sandbox: "none" }));
+  const stream_lines = Array.from({ length: 40 }, (_, i) => `CZ_STREAM_${String(i + 1).padStart(2, "0")}\n`);
+  const paced_stream_response = () => {
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream({
+      async start(controller) {
+        for (const line of stream_lines) {
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "text-delta", id: "stream_cz", delta: line })}\n\n`));
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+        controller.enqueue(
+          encoder.encode(
+            `data: ${JSON.stringify({ type: "finish", finishReason: { unified: "stop", raw: "stop" } })}\n\ndata: [DONE]\n\n`,
+          ),
+        );
+        controller.close();
+      },
+    });
+    return new Response(stream, {
+      status: 200,
+      headers: { "content-type": "text/event-stream; charset=utf-8" },
+    });
+  };
+  const gateway = startFakeGateway([paced_stream_response]);
+
+  session = await TmuxSession.create({
+    cmd: "/bin/bash --norc --noprofile -i",
+    cwd: dir,
+    isolated: true,
+    width: 100,
+    height: 30,
+    env: {
+      HOME: dir,
+      PS1: "CZ_SHELL> ",
+      AI_GATEWAY_API_KEY: "fake-native-clear-ctrlz-key",
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_THEME: undefined,
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_MODEL: FAKE_GATEWAY_MODEL,
+      FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0",
+      TMUX: undefined,
+      FX_TRACE_LOG: trace_path,
+      FX_TRACE_SCOPES: "native_clear",
+    },
+  });
+  try {
+    await session.waitForText("CZ_SHELL>", 10_000);
+    await session.sendText(`env -u TMUX ${shellQuote(FX_BIN)} 2>${shellQuote(stderr_path)}`);
+    await session.waitForComposer(10_000);
+
+    await session.sendLiteral("stream ctrlz");
+    await session.sendKeys("Enter");
+    await session.waitForText("CZ_STREAM_02", 10_000);
+    await waitForTrace(trace_path, "trigger=paint");
+
+    // Stop fx mid-stream while paint probes are active, stay stopped past the
+    // 400 ms probe timeout, then resume with `fg`.
+    await session.sendKeys("C-z");
+    await session.waitForPane((pane) => /stopped|suspended/i.test(pane), 10_000);
+    await session.sendText("sleep 0.6 && echo STOPPED_PAST_PROBE_TIMEOUT");
+    await session.waitForText("STOPPED_PAST_PROBE_TIMEOUT", 10_000);
+
+    await session.sendText("fg");
+    await session.waitForReplyAndTurnEnd("CZ_STREAM_40", 15_000);
+    await session.waitForStableComposer(10_000);
+
+    // After resume, external clear + key must still probe and recover cleanly.
+    clearPaneTerminal(session);
+    await session.sendLiteral("z");
+    await waitForTrace(trace_path, "native_clear_recovery_requested");
+    await session.waitForPane((pane) => pane.includes("𝒇x v") && composerContains(pane, "z"), 10_000);
+    expect(readFileSync(stderr_path, "utf8")).toBe("");
+  } finally {
+    gateway.stop();
+  }
+}, 45_000);

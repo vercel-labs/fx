@@ -2032,6 +2032,8 @@ const App = struct {
 
     pub fn suspendToJobControl(self: *App) !void {
         try self.flushBeforeBlockingExternalWork();
+        self.suspendNativeClearProbeForJobControl();
+        defer self.resumeNativeClearProbeAfterJobControl();
         // Suspending clears fx's terminal title and status records; report
         // them again on resume.
         self.terminalTitle().clear();
@@ -2043,6 +2045,23 @@ const App = struct {
         // The suspend restore turned theme notifications off, and the theme
         // may have changed while fx was stopped.
         self.terminal_input_runtime.terminal_theme_monitor.requestRearm();
+    }
+
+    fn suspendNativeClearProbeForJobControl(self: *App) void {
+        if (self.terminal_input_runtime.native_clear_probe.suspendForJobControl()) {
+            _ = self.terminal_input_runtime.terminal_cursor_probe.expire(io_mod.milliTimestamp());
+        }
+    }
+
+    fn resumeNativeClearProbeAfterJobControl(self: *App) void {
+        const now_ms = io_mod.milliTimestamp();
+        if (self.terminal_input_runtime.native_clear_probe.awaitingLateResponse()) {
+            self.terminal_input_runtime.terminal_cursor_probe.refreshLateWindow(now_ms);
+            if (!self.terminal_input_runtime.terminal_cursor_probe.interceptsInput()) {
+                self.terminal_input_runtime.native_clear_probe.finishLateResponse();
+            }
+        }
+        self.terminal_input_runtime.native_clear_probe.resumeAfterJobControl();
     }
 
     pub fn ensurePromptCredential(self: *App, agent: *agents.Agent) !bool {
@@ -4735,6 +4754,9 @@ const App = struct {
                 }
             },
             .late_response => {
+                if (!self.terminal_input_runtime.terminal_cursor_probe.interceptsInput()) {
+                    self.terminal_input_runtime.native_clear_probe.finishLateResponse();
+                }
                 debug_trace.logf("native_clear", "native_clear_probe_late_response_discarded", .{});
             },
             .forward => |forwarded| {
@@ -4752,10 +4774,11 @@ const App = struct {
     }
 
     fn collectNativeClearProbeFacts(self: *App) !void {
-        switch (InputAppRuntime.pollCursorProbe(self, io_mod.milliTimestamp())) {
+        const now_ms = io_mod.milliTimestamp();
+        switch (InputAppRuntime.pollCursorProbe(self, now_ms)) {
             .none => {},
             .probe_timed_out => {
-                self.terminal_input_runtime.native_clear_probe.disable(true);
+                self.terminal_input_runtime.native_clear_probe.noteTimeout(now_ms);
                 debug_trace.logf("native_clear", "native_clear_probe_timeout", .{});
             },
             .late_window_expired => {
@@ -8958,6 +8981,87 @@ test "native clear probes stay off when terminal output is blocked without mutat
     try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.active());
     try std.testing.expect(!app.shell.hasOwedBytes());
     try std.testing.expect(!app.shell.terminal_owed.would_block);
+}
+
+test "native clear probe timeout backs off instead of disabling forever after stop and resume" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var written_file = try tmp.dir.createFile(io, "written-timeout-rearm", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var app = nativeClearProbeExitTestApp(alloc, written_file);
+    defer app.deinit();
+    app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+    try app.shell.initBacking(alloc);
+    app.shell.has_committed_frame = true;
+    app.shell.footer_viewport.has_frame = true;
+    app.shell.footer_viewport.cursor = .{ .row = 19, .col = 3 };
+    app.terminal_input_runtime.native_clear_probe.last_rtt_ms = 2;
+
+    // 1. Start a streaming paint probe, then simulate a stop-spanning timeout
+    //    (e.g. external SIGSTOP/SIGCONT lasting > 500 ms) followed by the
+    //    late-response window expiring.
+    app.maybeProbeNativeClearBeforeFrame(false, false, true);
+    try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
+
+    // Push the probe deadline into the past so `collectNativeClearProbeFacts`
+    // observes `.probe_timed_out`, then expires `.discarding_late`.
+    app.terminal_input_runtime.terminal_cursor_probe.deadline_ms = io_mod.milliTimestamp() - 1;
+    try app.collectNativeClearProbeFacts();
+    try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.active());
+    try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.disabled());
+    try std.testing.expect(app.terminal_input_runtime.native_clear_probe.awaitingLateResponse());
+
+    // A late CPR reply arriving during `.discarding_late` must be discarded safely
+    // without leaking bytes into the composer, and must re-arm probing cleanly.
+    for ("\x1b[19;1R\x1b[19;2R") |byte| try app.handleAfterLaunchCursorByte(byte);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.awaitingLateResponse());
+
+    // Focus-in after resume must issue a new probe and recover from a native clear.
+    for ("\x1b[I") |byte| try app.handleAfterLaunchCursorByte(byte);
+    try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
+    for ("\x1b[1;1R\x1b[1;2R") |byte| try app.handleAfterLaunchCursorByte(byte);
+    try std.testing.expect(app.shell.terminal_reset_pending);
+
+    // 2. Also verify job-control suspend/resume (`Ctrl+Z` / `fg`) settles an
+    //    in-flight streaming probe without recording a timeout, discards any
+    //    late pre-suspend reply safely, and keeps clear+key recovery active.
+    app.shell.terminal_reset_pending = false;
+    app.shell.has_committed_frame = true;
+    app.shell.footer_viewport.has_frame = true;
+    app.shell.footer_viewport.cursor = .{ .row = 19, .col = 3 };
+    app.terminal_input_runtime.native_clear_probe.noteFrameCommitted(io_mod.milliTimestamp());
+    app.maybeProbeNativeClearBeforeFrame(false, false, true);
+    try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
+
+    app.suspendNativeClearProbeForJobControl();
+    try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.active());
+    try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.disabled());
+    // Simulate a stop longer than the 400 ms cursor probe deadline before `fg`.
+    app.terminal_input_runtime.terminal_cursor_probe.deadline_ms = io_mod.milliTimestamp() - 600;
+    app.resumeNativeClearProbeAfterJobControl();
+    try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.disabled());
+    // Late window was refreshed on resume so `collectNativeClearProbeFacts` does
+    // not expire before an unread pre-suspend CPR reply is discarded safely.
+    try app.collectNativeClearProbeFacts();
+    try std.testing.expect(app.terminal_input_runtime.native_clear_probe.awaitingLateResponse());
+    for ("\x1b[19;1R\x1b[19;2R") |byte| try app.handleAfterLaunchCursorByte(byte);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.awaitingLateResponse());
+
+    // After `fg`, clear + printable key `'z'` immediately probes and recovers.
+    try app.handleAfterLaunchCursorByte('z');
+    try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
+    for ("\x1b[1;1R\x1b[1;2R") |byte| try app.handleAfterLaunchCursorByte(byte);
+    try std.testing.expect(app.shell.terminal_reset_pending);
 }
 
 test "approval surface visible with split CPR reply consumes CPR without approving, sticking hint, or touching DA1 ledger" {
