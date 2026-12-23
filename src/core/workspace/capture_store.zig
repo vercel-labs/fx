@@ -3295,7 +3295,8 @@ test "capture store: the object copy stops at the deadline, and a failed copy le
     try testing.expect(try repos.storeAloneHas(repo, try repos.arena.print("{s}:late.txt", .{tree})));
 
     // A copy that fails moves no ref, and the capture claims no tree.
-    if (std.c.getuid() == 0) return;
+    const testing_permissions = @import("testing_permissions");
+    try testing_permissions.skipIfWritePermissionsBypassed();
     const pack_dir = try std.Io.Dir.path.join(repos.arena, &.{ store.git_dir, "objects", "pack" });
     try std.Io.Dir.cwd().setFilePermissions(testing.io, pack_dir, .fromMode(0o500), .{});
     defer std.Io.Dir.cwd().setFilePermissions(testing.io, pack_dir, .fromMode(0o700), .{}) catch {};
@@ -4335,7 +4336,8 @@ test "capture store: repository-local filters or attributes make a capture not c
 }
 
 test "capture store: a folder that cannot be read fails the capture instead of dropping its files" {
-    if (std.c.getuid() == 0) return error.SkipZigTest;
+    const testing_permissions = @import("testing_permissions");
+    try testing_permissions.skipIfReadPermissionsBypassed();
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var tmp = testing.tmpDir(.{});
@@ -4346,13 +4348,6 @@ test "capture store: a folder that cannot be read fails the capture instead of d
     const repo = try repos.repository("repo");
     try repos.chmod("repo/dir", 0o000);
     defer repos.chmod("repo/dir", 0o755) catch {};
-    // A process that ignores permissions, root or one holding
-    // CAP_DAC_READ_SEARCH as in some containers, can still read the folder.
-    if (std.Io.Dir.openDirAbsolute(testing.io, try repos.path("repo/dir"), .{ .iterate = true })) |opened| {
-        var readable = opened;
-        readable.close(testing.io);
-        return error.SkipZigTest;
-    } else |_| {}
     const outcome = try repos.captureRepo(repo, "u");
     try expectNotStored(outcome);
     try testing.expectEqual(Status.failed, outcome.status);
@@ -5928,15 +5923,11 @@ fn setObjectTimes(objects: []const u8, ns: i96, only_later: bool) !void {
 /// fails; null when this user opens it anyway, such as root. The caller
 /// gives it back its permissions with `unblock`.
 fn blockedFolder(repos: TestRepos, store_dir: []const u8) !?[]const u8 {
+    const testing_permissions = @import("testing_permissions");
+    if (testing_permissions.canBypassReadPermissions()) return null;
     const path = try std.Io.Dir.path.join(repos.arena, &.{ store_dir, "blocked" });
     try std.Io.Dir.cwd().createDirPath(testing.io, path);
     try setFolderMode(path, 0o000);
-    if (std.Io.Dir.openDirAbsolute(testing.io, path, .{ .iterate = true })) |opened| {
-        var dir = opened;
-        dir.close(testing.io);
-        unblock(path);
-        return null;
-    } else |_| {}
     return path;
 }
 
@@ -6204,17 +6195,13 @@ test "capture retention: a store that cannot be pruned stops eviction after the 
     _ = try captureAt(repos, repo, "current", test_unix_seconds);
 
     // git cannot write a pack, so every prune of the store fails.
+    const testing_permissions = @import("testing_permissions");
+    try testing_permissions.skipIfWritePermissionsBypassed();
     const pack = try std.Io.Dir.path.join(repos.arena, &.{ try repos.store(repo), "objects", "pack" });
     var pack_dir = try std.Io.Dir.openDirAbsolute(testing.io, pack, .{ .iterate = true });
     defer pack_dir.close(testing.io);
     try pack_dir.setPermissions(testing.io, .fromMode(0o500));
     defer pack_dir.setPermissions(testing.io, .fromMode(0o700)) catch {};
-    const probe = try std.Io.Dir.path.join(repos.arena, &.{ pack, "probe" });
-    if (std.Io.Dir.createFileAbsolute(testing.io, probe, .{})) |file| {
-        // A user that ignores permissions, such as root, can still write.
-        file.close(testing.io);
-        return error.SkipZigTest;
-    } else |_| {}
 
     var sessions: TestSessions = .{ .arena = repos.arena };
     const admission = try retention.admit(repos.arena, try retentionConfig(repos, "current", &sessions, 1, 1));
