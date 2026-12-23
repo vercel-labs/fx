@@ -4813,3 +4813,67 @@ test("terminalModeWithoutPendin clears only Darwin PENDIN (0x20000000) and keeps
   expect(terminalModeWithoutPendin(linux)).toBe(linux);
   expect(terminalModeWithoutPendin("4500:5:bf:200005cf:3")).toBe("4500:5:bf:200005cf:3");
 });
+
+test("sendInterruptEscapePair does not send a third Escape when the confirm repaint takes 350ms", async () => {
+  const sent: string[] = [];
+  let secondSentAt = 0;
+  const fake = {
+    async sendKeys(keys: string) {
+      sent.push(keys);
+      if (sent.length === 2) secondSentAt = Date.now();
+    },
+    async waitForText() {
+      return "esc again to interrupt";
+    },
+    async waitForPane(predicate: (pane: string) => boolean, timeoutMs = 5_000) {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        const pane = await this.capturePane();
+        if (predicate(pane)) return pane;
+        await Bun.sleep(20);
+      }
+      throw new Error("timed out waiting for pane");
+    },
+    async capturePane() {
+      return secondSentAt > 0 && Date.now() - secondSentAt >= 350
+        ? "Cancelled"
+        : "esc again to interrupt";
+    },
+  };
+  await TmuxSession.prototype.sendInterruptEscapePair.call(fake as unknown as TmuxSession, 2_000);
+  expect(sent).toEqual(["Escape", "Escape"]);
+});
+
+test("sendInterruptEscapePair retries once when the second Escape re-arms and waits for the hint to clear", async () => {
+  const sent: string[] = [];
+  let thirdSentAt = 0;
+  let cleared = false;
+  const fake = {
+    async sendKeys(keys: string) {
+      sent.push(keys);
+      if (sent.length === 3) thirdSentAt = Date.now();
+    },
+    async waitForText() {
+      return "esc again to interrupt";
+    },
+    async waitForPane(predicate: (pane: string) => boolean, timeoutMs = 5_000) {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        const pane = await this.capturePane();
+        if (predicate(pane)) return pane;
+        await Bun.sleep(20);
+      }
+      throw new Error("timed out waiting for pane");
+    },
+    async capturePane() {
+      if (thirdSentAt > 0 && Date.now() - thirdSentAt >= 120) {
+        cleared = true;
+        return "Cancelled";
+      }
+      return "esc again to interrupt";
+    },
+  };
+  await TmuxSession.prototype.sendInterruptEscapePair.call(fake as unknown as TmuxSession, 2_000);
+  expect(sent).toEqual(["Escape", "Escape", "Escape"]);
+  expect(cleared).toBe(true);
+});
