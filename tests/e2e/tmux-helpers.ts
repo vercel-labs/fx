@@ -952,7 +952,7 @@ function serveFakeGateway(
         });
       return typeof evaluationResponse === "function"
         ? await evaluationResponse(evaluationRequests[evaluationRequests.length - 1].body)
-        : evaluationResponse;
+        : evaluationResponse.clone();
     }
     if (req.method !== "POST") return new Response("not found", { status: 404 });
     const body = await req.text();

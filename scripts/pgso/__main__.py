@@ -66,7 +66,7 @@ from scripts.zig_imports import display
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 DEFAULT_CORPUS = REPO_ROOT / "scripts" / "pgso" / "corpus.json"
 MUTATING_COMMANDS = ("build", "train", "all")
-REQUIRED_BUN_VERSION = "1.3.14"
+REQUIRED_BUN_VERSION = "1.4.2"
 REQUIRED_HYPERFINE_VERSION = "1.20.0"
 
 
