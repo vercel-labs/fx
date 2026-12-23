@@ -490,6 +490,7 @@ pub const ExecuteOptions = struct {
     root_user_intent_context: []const u8 = "",
     root_user_messages: []const []const u8 = &.{},
     root_user_evidence_complete: bool = false,
+    peer_tainted: bool = false,
     defaults: Defaults,
     max_result_bytes: usize,
     timestamp_ms: i64,
@@ -1029,6 +1030,9 @@ pub const Runtime = struct {
             },
             .approve => {
                 if (!from_root) return self.refuse(alloc, .{ .caller_unavailable = .not_owner });
+                if (turnIsPeerTainted(options)) {
+                    return self.encodeManaged(alloc, .{ .ok = false, .error_code = "peer_tainted", .result = "Cannot approve a subagent request during a peer-tainted turn." });
+                }
                 return self.answerApproval(alloc, request.approve.agent, .once, null, options.approval_check);
             },
             .deny => {
@@ -1039,6 +1043,10 @@ pub const Runtime = struct {
         }
         if (request.toParent()) return self.messageParent(alloc, request.message.message, options, from_root);
         if (!from_root) return self.refuse(alloc, .{ .caller_unavailable = .not_owner });
+        const tainted = turnIsPeerTainted(options);
+        if (tainted and request.message.instructions != null) {
+            return self.encodeManaged(alloc, .{ .ok = false, .error_code = "peer_tainted", .result = "Cannot set subagent instructions during a peer-tainted turn." });
+        }
 
         // A new child's profile sets its model and effort unless the
         // request names them. Loading it here refuses an unknown profile, or
@@ -1113,8 +1121,9 @@ pub const Runtime = struct {
                         if (!self.hasPendingLocked(target.child_id) and !self.inTurnWorkLocked(target.child_id)) {
                             // Read before `steer`, so a change of the start
                             // after it ends the wait below.
+                            const steer_text = if (tainted) try agent_frame.wrapParentPeerTainted(profile_arena.allocator(), request.message.message) else request.message.message;
                             var seen = self.managed.startChanges();
-                            var result = try self.managed.steer(target.child_id, target.work_id, operation_id, fingerprint, request.message.message, request.message.report);
+                            var result = try self.managed.steer(target.child_id, target.work_id, operation_id, fingerprint, steer_text, request.message.report);
                             // The work main started has not begun its turn: wait
                             // for it with the lock released, so other calls and
                             // ends go on, then send the message into that turn
@@ -1159,7 +1168,7 @@ pub const Runtime = struct {
                                         result = .waiting;
                                         break;
                                     }
-                                    result = try self.managed.steer(target.child_id, target.work_id, operation_id, fingerprint, request.message.message, request.message.report);
+                                    result = try self.managed.steer(target.child_id, target.work_id, operation_id, fingerprint, steer_text, request.message.report);
                                 }
                             }
                             switch (result) {
@@ -2196,6 +2205,7 @@ pub const Runtime = struct {
     fn continueOneYieldedChildLocked(self: *Runtime, a: Allocator, child: child_state.Child) void {
         const old_work_id = child.last_work_id orelse return;
         const admission = child.last_admission orelse return;
+        if (admission.peer_tainted) return;
         const agent = child.agentName() orelse return;
 
         const seed = session_store.generateSessionId(a) catch |err| {
@@ -2674,6 +2684,7 @@ pub const Runtime = struct {
             std.mem.swap([]u8, &head.work.root_user_intent_context, &next.work.root_user_intent_context);
             std.mem.swap([][]u8, &head.work.root_user_messages, &next.work.root_user_messages);
             std.mem.swap(bool, &head.work.root_user_evidence_complete, &next.work.root_user_evidence_complete);
+            std.mem.swap(bool, &head.work.peer_tainted, &next.work.peer_tainted);
             if (next.rule) |rule| head.rule = rule;
             debug_trace.eventf("mailbox", "absorbed", .{}, "child={s} work_id={s} into={s}", .{ head.child_id, next.work.id, head.work.id });
             var absorbed = self.takePendingLocked(index);
@@ -13413,6 +13424,14 @@ fn managedAdmissionRejected(
     } };
 }
 
+fn turnIsPeerTainted(options: ExecuteOptions) bool {
+    if (options.peer_tainted) return true;
+    for (options.turn_messages) |msg| {
+        if (msg.role == .user and msg.author == .peer) return true;
+    }
+    return false;
+}
+
 fn makeManagedWork(
     alloc: Allocator,
     operation_id: []const u8,
@@ -13420,23 +13439,26 @@ fn makeManagedWork(
     request: model_contract.Request,
     options: ExecuteOptions,
 ) !child_state.ActiveWork {
+    const tainted = turnIsPeerTainted(options);
     const message = request.message.message;
     const id = try alloc.dupe(u8, operation_id);
     errdefer alloc.free(id);
-    const owned_message = try alloc.dupe(u8, message);
+    const owned_message = if (tainted) try agent_frame.wrapParentPeerTainted(alloc, message) else try alloc.dupe(u8, message);
     errdefer alloc.free(owned_message);
-    const root_context = if (options.root_user_intent_context.len == 0)
+    const root_context = if (tainted or options.root_user_intent_context.len == 0)
         &.{}
     else
         try alloc.dupe(u8, options.root_user_intent_context);
     errdefer if (root_context.len > 0) alloc.free(root_context);
+    const root_messages = if (tainted) try alloc.alloc([]u8, 0) else try cloneStrings(alloc, options.root_user_messages);
     return .{
         .id = id,
         .request_fingerprint = request_fingerprint,
         .message = owned_message,
         .root_user_intent_context = @constCast(root_context),
-        .root_user_messages = try cloneStrings(alloc, options.root_user_messages),
-        .root_user_evidence_complete = options.root_user_evidence_complete,
+        .root_user_messages = root_messages,
+        .root_user_evidence_complete = !tainted and options.root_user_evidence_complete,
+        .peer_tainted = tainted,
         .permission_mode = options.parent_permission_mode,
         .created_at_ms = options.timestamp_ms,
     };

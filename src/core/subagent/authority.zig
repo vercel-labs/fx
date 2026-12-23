@@ -472,9 +472,10 @@ pub const Resolver = struct {
         // Without its parent's mode it keeps the one its work was sent
         // under, or ask with no work.
         const sent: types.PermissionMode = user_mode orelse if (child.active) |work| work.permission_mode else .ask;
+        const peer_tainted = user_mode == null and if (child.active) |work| work.peer_tainted else false;
         // A read for the screen and the tool checks: it traces nothing (`RULES.md` R1.8), so a frame that asks for
         // the mode writes no line; the resolve that works the mode out does (`resolveWith`).
-        return self.modeFor(child_id, try self.profileOf(child_id, child.*), parent_mode orelse sent).mode;
+        return self.modeFor(child_id, try self.profileOf(child_id, child.*), parent_mode orelse sent, peer_tainted).mode;
     }
 
     /// The profile child `child` runs in, from what it saved or else loaded by
@@ -510,8 +511,12 @@ pub const Resolver = struct {
         child_id: []const u8,
         profile: ?*const profiles.Profile,
         inherited: types.PermissionMode,
+        peer_tainted: bool,
     ) ModeDecision {
-        if (self.host.childPermissionMode(child_id)) |own| return .{ .mode = own };
+        // Keep `capped_from = null` here because `resolveWith` unwraps `current.profile.?.name`.
+        if (self.host.childPermissionMode(child_id)) |own| {
+            return .{ .mode = if (peer_tainted) capChildMode(inherited, own) else own };
+        }
         const value = profile orelse return .{ .mode = inherited };
         const requested = profiles.permissionMode(value, inherited);
         const mode = capChildMode(inherited, requested);
@@ -568,10 +573,11 @@ pub const Resolver = struct {
             // It follows its parent's current mode, and keeps the one its
             // work was sent under only where the host can't say it.
             const inherited = parent_mode orelse sent;
+            const peer_tainted = basis == .work and if (child.active) |work| work.peer_tainted else false;
             break :blk .{
                 .generation = registry.generation,
                 .inherited = inherited,
-                .decision = self.modeFor(child_id, profile, inherited),
+                .decision = self.modeFor(child_id, profile, inherited, peer_tainted),
                 .profile = profile,
             };
         };
@@ -835,6 +841,7 @@ fn cloneKeptTools(
     var kept: std.ArrayList([]const u8) = .empty;
     defer kept.deinit(alloc);
     for (values) |name| {
+        if (std.mem.eql(u8, name, "session_message")) continue;
         if (!nests and std.mem.eql(u8, name, "subagent")) continue;
         if (profile) |value| if (!profiles.allowsTool(value, name, behind)) continue;
         try kept.append(alloc, name);

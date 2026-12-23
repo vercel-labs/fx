@@ -1,6 +1,7 @@
 const std = @import("std");
 const experiment_build = @import("../../config/experiment_build.zig");
 const sort_utils = @import("../../shared/sort_utils.zig");
+const agent_frame = @import("../../shared/agent_frame.zig");
 const toolbox = @import("../../tooling/toolbox.zig");
 const mcp_tool_words = @import("../../mcp/tool_words.zig");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
@@ -841,7 +842,7 @@ fn append_pending_steering_after_assistant(
 fn framedMessage(arena: Allocator, author: worker_runtime.MessageAuthor, text: []const u8) ![]u8 {
     return switch (author) {
         .user => runtime_execution_memory.steeringMessage(arena, text),
-        .parent => runtime_execution_memory.parentSteeringMessage(arena, text),
+        .parent => if (agent_frame.isFrame(text)) arena.dupe(u8, text) else runtime_execution_memory.parentSteeringMessage(arena, text),
         // Framed by the sender, as an untrusted report or a linked
         // session's message (`agent_frame.peerMessage`).
         .child, .peer => arena.dupe(u8, text),
@@ -13207,6 +13208,7 @@ const LoopResultScope = struct {
 /// down: the parent's context, or the user's verified requests. Returns
 /// `config` memory or memory in `arena`.
 fn turnRootUserContext(arena: Allocator, config: Config, job: QueuedPrompt) ![]const u8 {
+    if (config.peer_tainted) return "";
     return switch (config.origin) {
         .subagent => if (config.root_user_intent_context.len > 0)
             config.root_user_intent_context

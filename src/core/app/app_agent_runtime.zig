@@ -2325,6 +2325,7 @@ pub fn Runtime(comptime App: type) type {
                 .root_user_intent_context = intent,
                 .root_user_messages = messages,
                 .root_user_evidence_complete = message.root_user_evidence_complete,
+                .peer_tainted = message.peer_tainted,
                 .work_id = owned_work_id,
                 .turn = turn,
             };
@@ -2444,6 +2445,7 @@ pub fn Runtime(comptime App: type) type {
                 .root_user_intent_context = if (parent_run) |run| run.root_user_intent_context else "",
                 .root_user_messages = if (parent_run) |run| run.root_user_messages else &.{},
                 .root_user_evidence_complete = if (parent_run) |run| run.root_user_evidence_complete else false,
+                .peer_tainted = if (parent_run) |run| run.peer_tainted else false,
                 .subagent_id = if (parent_run) |run| run.subagent_id else 0,
                 .trace_chat = traceChat(app, agent),
             };

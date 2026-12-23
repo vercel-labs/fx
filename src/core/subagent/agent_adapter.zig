@@ -641,6 +641,7 @@ pub const Shown = union(enum) {
 };
 
 fn childSees(registry: tool_dispatch.Registry, shown: Shown, name: []const u8) bool {
+    if (std.mem.eql(u8, name, "session_message")) return false;
     const subagent = std.mem.eql(u8, name, "subagent");
     switch (shown) {
         .profile => |profile| {

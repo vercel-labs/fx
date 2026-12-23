@@ -81,6 +81,9 @@ pub const ActiveWork = struct {
     root_user_intent_context: []u8 = &.{},
     root_user_messages: [][]u8 = &.{},
     root_user_evidence_complete: bool = false,
+    /// True when started from a peer-tainted parent turn; prevents child mode
+    /// escalation past `inherited` and auto-continuation on restart.
+    peer_tainted: bool = false,
     permission_mode: types.PermissionMode = .yolo,
     created_at_ms: i64,
     /// Who started the work: its parent's message, or a turn the user typed
@@ -118,6 +121,7 @@ pub const ActiveWork = struct {
             .root_user_intent_context = context,
             .root_user_messages = try cloneStrings(alloc, self.root_user_messages),
             .root_user_evidence_complete = self.root_user_evidence_complete,
+            .peer_tainted = self.peer_tainted,
             .permission_mode = self.permission_mode,
             .created_at_ms = self.created_at_ms,
             .started_by = self.started_by,
@@ -152,6 +156,7 @@ pub const ActiveWork = struct {
             .root_user_intent_context = root_context,
             .root_user_messages = try cloneStrings(alloc, self.root_user_messages),
             .root_user_evidence_complete = self.root_user_evidence_complete,
+            .peer_tainted = self.peer_tainted,
             .created_at_ms = self.created_at_ms,
         };
     }
@@ -166,6 +171,7 @@ pub const Admission = struct {
     root_user_intent_context: []u8 = &.{},
     root_user_messages: [][]u8 = &.{},
     root_user_evidence_complete: bool = false,
+    peer_tainted: bool = false,
 
     fn deinit(self: *Admission, alloc: Allocator) void {
         if (self.root_user_intent_context.len > 0) alloc.free(self.root_user_intent_context);
@@ -182,6 +188,7 @@ pub const Admission = struct {
             .root_user_intent_context = context,
             .root_user_messages = try cloneStrings(alloc, self.root_user_messages),
             .root_user_evidence_complete = self.root_user_evidence_complete,
+            .peer_tainted = self.peer_tainted,
         };
     }
 };
@@ -981,6 +988,7 @@ const SpawnData = struct {
     root_user_intent_context: ?[]const u8 = null,
     root_user_messages: ?[]const []const u8 = null,
     root_user_evidence_complete: ?bool = null,
+    peer_tainted: ?bool = null,
 };
 
 /// A spawn line's data. `rule` is null only for a converted v1 session,
@@ -1032,7 +1040,8 @@ const AdmissionPart = enum { whole, without_root_requests, replaces_only };
 fn workMembers(arena: Allocator, work: ?ActiveWork, part: AdmissionPart) ![]const u8 {
     const saved = work orelse return "{}";
     const replaces = nonEmptyText(saved.replaces);
-    if (part == .replaces_only) return stringifyOmittingNulls(arena, .{ .replaces = replaces });
+    const peer_tainted: ?bool = if (saved.peer_tainted) true else null;
+    if (part == .replaces_only) return stringifyOmittingNulls(arena, .{ .replaces = replaces, .peer_tainted = peer_tainted });
     const whole = part == .whole;
     return stringifyOmittingNulls(arena, .{
         .replaces = replaces,
@@ -1042,6 +1051,7 @@ fn workMembers(arena: Allocator, work: ?ActiveWork, part: AdmissionPart) ![]cons
         // Requests left out leave the evidence incomplete, as a compacted
         // conversation's is.
         .root_user_evidence_complete = saved.root_user_evidence_complete and (whole or saved.root_user_messages.len == 0),
+        .peer_tainted = peer_tainted,
     });
 }
 
@@ -2701,6 +2711,7 @@ fn savedAdmission(alloc: Allocator, child_id: []const u8, spawn: SpawnData) !?Ad
         .root_user_intent_context = context,
         .root_user_messages = copies,
         .root_user_evidence_complete = spawn.root_user_evidence_complete orelse false,
+        .peer_tainted = spawn.peer_tainted orelse false,
     };
 }
 
