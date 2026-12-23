@@ -2117,8 +2117,11 @@ var own_client_wiping: secret.Wiping = .init(if (builtin.is_test) std.testing.al
 const own_client_gpa = own_client_wiping.allocator();
 
 /// Tests only: swaps the child that own clients free through, and returns the
-/// one it had, so a test restores it with `defer`.
+/// one it had, so a test restores it with `defer`. Callers must drain
+/// `waitForOwnClientOpenJobs` before swapping so no detached open job frees
+/// through a changed or stack-local child allocator.
 pub fn swapOwnClientChildForTest(child: std.mem.Allocator) std.mem.Allocator {
+    std.debug.assert(own_client_open_jobs.load(.acquire) == 0);
     const previous = own_client_wiping.child;
     own_client_wiping.child = child;
     return previous;
