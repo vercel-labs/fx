@@ -712,7 +712,7 @@ pub fn prepareCredential(
     return prepareCredentialWith(alloc, transport, secret_store, provider, preferred, null);
 }
 
-fn prepareCredentialWith(
+pub fn prepareCredentialWith(
     alloc: Allocator,
     transport: oauth_transport.Provider,
     secret_store: host.SecretStore,

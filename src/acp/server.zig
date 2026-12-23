@@ -1027,15 +1027,14 @@ fn prepareBoundCredential(
     provider: model_provider.ProviderId,
     preferred: ?credentials.Source,
 ) auth_runtime.CredentialPreparationError!?credentials.Credential {
-    return auth_runtime.prepareCredentialRead(alloc, provider, preferred, credentials.resolveForProviderWith(
+    return auth_runtime.prepareCredentialWith(
         alloc,
         transport,
         state.cfg.secret_store,
-        .refresh_if_needed,
         provider,
         preferred,
         &state.route_binding,
-    ));
+    );
 }
 
 /// A new credential for `provider`'s route: the host's Gateway key, or a
@@ -4657,7 +4656,7 @@ test "ACP session/new wakes on the Token Pass answer with the real clock" {
     try std.testing.expectEqualStrings(token_pass.default_model, state.selected_model);
 }
 
-fn loadConfiguredStartupState(state: *const ServerState, alloc: Allocator) !startup_state.StartupState {
+fn loadConfiguredStartupState(state: *ServerState, alloc: Allocator) !startup_state.StartupState {
     if (state.cfg.minimalKernel()) {
         var startup = try startup_state.loadLibfxStartupState(
             alloc,
@@ -4689,7 +4688,7 @@ fn loadConfiguredStartupState(state: *const ServerState, alloc: Allocator) !star
     }
     // A credential the Keychain holds is read beside the request loop
     // (`settleStartupCredential`).
-    return startup_state.loadStartupStateLeavingKeychainRead(
+    return startup_state.loadStartupStateLeavingKeychainReadWithBinding(
         alloc,
         state.cfg.gateway_provider.oauth_transport,
         state.cfg.secret_store,
@@ -4699,6 +4698,7 @@ fn loadConfiguredStartupState(state: *const ServerState, alloc: Allocator) !star
         state.cfg.provider_override,
         state.cfg.model_override,
         &.{},
+        &state.route_binding,
     );
 }
 
@@ -5260,7 +5260,7 @@ fn takeStartupRead(state: *ServerState) void {
     const read = pending.read orelse return;
     if (!read.isFinished()) return;
     pending.read = null;
-    var credential = (auth_runtime.prepareCredentialRead(state.alloc, state.provider, pending.preferred, read.finish()) catch |err| {
+    var credential = (auth_runtime.prepareCredentialRead(state.alloc, state.provider, pending.preferred, read.finishInto(&state.route_binding)) catch |err| {
         debug_trace.logf("auth", "acp launch credential read failed err={s}; the first use answers with it", .{@errorName(err)});
         pending.failure = err;
         return;

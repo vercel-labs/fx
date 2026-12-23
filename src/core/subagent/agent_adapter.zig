@@ -89,6 +89,10 @@ pub const Config = struct {
     /// When the parent's credential in `tool_context` is due for a refresh;
     /// null when never. Only `route_credential` reads it.
     credential_refresh_after_ms: ?i64 = null,
+    /// The owning runtime's Gateway login binding, keeping cross-provider child
+    /// credential resolution pinned to the parent's team when `route_credential`
+    /// is absent.
+    route_binding: ?*oauth_session.RouteBinding = null,
 };
 
 pub const RouteCredentialError = auth_runtime.CredentialPreparationError || error{ProviderCredentialUnavailable};
@@ -322,12 +326,13 @@ pub fn run(
         admission.provider,
         config.tool_context.credential_source,
     )) {
-        routed_credential = auth_runtime.prepareCredential(
+        routed_credential = auth_runtime.prepareCredentialWith(
             turn.alloc,
             transport.provider(),
             config.tool_context.secret_store,
             admission.provider,
             config.tool_context.credential_source,
+            config.route_binding,
         ) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             if (err == error.Cancelled) return error.Cancelled;

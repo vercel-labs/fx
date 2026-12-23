@@ -387,6 +387,7 @@ fn runAskChild(
         .mcp_tool_names = if (ctx.mcp_host) |h| h.catalog.toolNamesReader() else null,
         .host = ctx.subagent_host orelse return error.ProviderFailed,
         .tool_context = tool_context,
+        .route_binding = ctx.routeBinding(),
         .provider_set = ctx.cfg.provider_set,
         .system_prompt = ctx.cfg.prompt_policy.system_prompt,
         .model_prompt_overlay = ctx.cfg.prompt_policy.modelPromptOverlay(admission.model),
@@ -2866,7 +2867,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
                 read_failure = read.failure;
                 break :prepared try auth_runtime.prepareReadCredential(alloc, ctx.provider, read);
             } else if (takeStartupRead(&scope, ctx.provider, preferred_source)) |read| prepared: {
-                const finished = read.finish();
+                const finished = read.finishInto(ctx.routeBinding());
                 if (finished) |resolution| {
                     read_failure = resolution.failure;
                     env_preempted_notice = resolution.env_preempted_notice;

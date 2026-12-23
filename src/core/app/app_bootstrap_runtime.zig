@@ -374,13 +374,18 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasDecl(@TypeOf(app.auth), "beginStartupCredentialLoad")) {
                 if (app.requested_resume == null and app.auth.beginStartupCredentialLoad(request)) return true;
             }
-            const resolution = try credentials.resolveForProvider(
+            const route_binding = if (comptime @hasDecl(@TypeOf(app.auth), "routeBinding"))
+                app.auth.routeBinding()
+            else
+                null;
+            const resolution = try credentials.resolveForProviderWith(
                 app.alloc,
                 oauth_transport.unavailable_provider,
                 if (comptime @hasDecl(App, "secretStore")) app.secretStore() else host.unavailable_secret_store,
                 .stored,
                 request.provider,
                 request.preferred,
+                route_binding,
             );
             startup.credential = resolution.credential;
             startup.credential_load_failure = resolution.failure;
@@ -485,6 +490,10 @@ pub fn Runtime(comptime App: type) type {
                     app.auth.authMode()
                 else
                     .local,
+                .route_binding = if (comptime @hasDecl(@TypeOf(app.auth), "routeBinding"))
+                    app.auth.routeBinding()
+                else
+                    null,
                 .resize_handler = resize_handler,
                 .fx_version = App.app_version,
                 .provider_override = launch_overrides.provider,

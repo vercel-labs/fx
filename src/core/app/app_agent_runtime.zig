@@ -2215,12 +2215,17 @@ pub fn Runtime(comptime App: type) type {
                     refresh_transport = .{ .inner = base_context.oauth_transport, .cancel_flag = flag, .cancel_until_sent = true };
                     break :blk refresh_transport.provider();
                 } else base_context.oauth_transport;
-                credential = auth_runtime.prepareCredential(
+                const route_binding = if (comptime @hasField(App, "auth") and @hasDecl(@TypeOf(app.auth), "routeBinding"))
+                    app.auth.routeBinding()
+                else
+                    null;
+                credential = auth_runtime.prepareCredentialWith(
                     alloc,
                     transport,
                     base_context.secret_store,
                     admission.provider,
                     base_context.credential_source,
+                    route_binding,
                 ) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
                     if (err == error.Cancelled) return error.Cancelled;

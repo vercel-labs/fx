@@ -8,6 +8,7 @@ const std = @import("std");
 const auth_runtime = @import("auth_runtime.zig");
 const credentials = @import("credentials.zig");
 const host = @import("../hosts/host.zig");
+const oauth_session = @import("oauth_session.zig");
 const oauth_transport = @import("oauth_transport.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
@@ -29,6 +30,9 @@ pub const Read = struct {
     done: std.Io.Event = .unset,
     /// Only the read writes it, before `finished`.
     result: anyerror!credentials.Resolution = .{},
+    /// Owned binding populated by `run` and adopted into the caller's binding
+    /// in `finishInto`, avoiding any cross-thread pointer to caller memory.
+    route_binding: oauth_session.RouteBinding = .init(),
 
     /// Starts the read beside the caller, or reads now when no task can run
     /// beside it. `alloc` must be safe to use from another thread; the
@@ -52,13 +56,14 @@ pub const Read = struct {
     }
 
     fn run(self: *Read) void {
-        self.result = credentials.resolveForProvider(
+        self.result = credentials.resolveForProviderWith(
             self.alloc,
             self.transport,
             self.secret_store,
             self.request.mode,
             self.request.provider,
             self.request.preferred,
+            &self.route_binding,
         );
         self.finished.store(true, .release);
         self.done.set(io_mod.getIo());
@@ -83,7 +88,14 @@ pub const Read = struct {
     /// Waits for the read, frees it, and gives what it found. The caller
     /// owns the credential.
     pub fn finish(self: *Read) anyerror!credentials.Resolution {
+        return self.finishInto(null);
+    }
+
+    /// Waits for the read, adopts its resolved login binding into `dest` when
+    /// `dest` is still unbound, frees the read, and returns what it found.
+    pub fn finishInto(self: *Read, dest: ?*oauth_session.RouteBinding) anyerror!credentials.Resolution {
         if (self.task) |*task| task.await(io_mod.getIo());
+        if (dest) |target| target.adoptIfUnbound(&self.route_binding);
         const result = self.result;
         self.alloc.destroy(self);
         return result;
@@ -99,7 +111,6 @@ pub const Read = struct {
 
 test "a launch credential read runs beside its caller, which takes the login it found from that one read" {
     if (@import("builtin").single_threaded) return error.SkipZigTest;
-    const oauth_session = @import("oauth_session.zig");
     const alloc = std.testing.allocator;
     var home: @import("stored_login_testing.zig").StoredLoginHome = undefined;
     try home.install(alloc);
@@ -127,7 +138,6 @@ test "a launch credential read runs beside its caller, which takes the login it 
 
 test "a launch credential read that no step takes frees its login" {
     if (@import("builtin").single_threaded) return error.SkipZigTest;
-    const oauth_session = @import("oauth_session.zig");
     const alloc = std.testing.allocator;
     var home: @import("stored_login_testing.zig").StoredLoginHome = undefined;
     try home.install(alloc);
@@ -157,4 +167,42 @@ test "a launch credential lookup answers only the read it stands for" {
     // The Gateway reads a ChatGPT preference as none.
     const automatic: auth_runtime.StartupCredentialRequest = .{ .provider = .gateway, .preferred = null, .mode = .refresh_if_needed };
     try std.testing.expect(automatic.answers(.gateway, .chatgpt_subscription, .refresh_if_needed));
+}
+
+test "finishInto adopts the resolved login binding so prepareCredentialWith stays pinned after another team becomes last" {
+    const alloc = std.testing.allocator;
+    const stored_login_testing = @import("stored_login_testing.zig");
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+
+    try home.store("tok-team-a", "team_a", stored_login_testing.far_future_ms);
+    var binding: oauth_session.RouteBinding = .init();
+    {
+        const read = try Read.start(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, .{
+            .provider = .gateway,
+            .preferred = null,
+            .mode = .stored,
+        }, null);
+        var resolution = try read.finishInto(&binding);
+        defer if (resolution.credential) |*credential| credential.deinit(alloc);
+        try std.testing.expectEqualStrings("team_a", resolution.credential.?.gatewayTeam().?);
+    }
+    try std.testing.expect(binding.isBound());
+
+    // Another fx switches the profile's last team to team_b.
+    try home.store("tok-team-b", "team_b", stored_login_testing.far_future_ms);
+
+    // Bound preparation (as used by ACP and cross-provider subagents) stays on team_a.
+    var prepared = (try auth_runtime.prepareCredentialWith(
+        alloc,
+        oauth_transport.unavailable_provider,
+        host.unavailable_secret_store,
+        .gateway,
+        null,
+        &binding,
+    )).?;
+    defer prepared.deinit(alloc);
+    try std.testing.expectEqualStrings("team_a", prepared.gatewayTeam().?);
+    try std.testing.expectEqualStrings("tok-team-a", prepared.token);
 }

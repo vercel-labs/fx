@@ -4,6 +4,7 @@ const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
+const oauth_session = @import("../auth/oauth_session.zig");
 const host = @import("../hosts/host.zig");
 const model_provider = @import("../config/model_provider.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -716,6 +717,9 @@ pub const BootstrapConfig = struct {
     provider_override: ?model_provider.ProviderId = null,
     /// Interactive launch `--model`; stands in for a provider without a saved model.
     model_override: ?[]const u8 = null,
+    /// Owning runtime's Gateway login binding, populated when startup resolves a
+    /// saved `fx_login` so later refreshes stay pinned to that team.
+    route_binding: ?*oauth_session.RouteBinding = null,
 };
 
 pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState {
@@ -730,7 +734,7 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
     // one writer, after the bytes a busy terminal is still owed.
     cfg.terminal.tty_writer = .{ .shell = cfg.shell, .metrics = cfg.metrics };
 
-    var state = try startup_state.loadInteractiveStartupState(
+    var state = try startup_state.loadInteractiveStartupStateWithBinding(
         cfg.alloc,
         cfg.secret_store,
         cfg.default_model,
@@ -738,6 +742,7 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
         cfg.auth_mode,
         cfg.provider_override,
         cfg.model_override,
+        cfg.route_binding,
     );
     errdefer state.deinit(cfg.alloc);
 

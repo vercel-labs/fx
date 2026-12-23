@@ -622,22 +622,9 @@ pub fn loadCatalogStartupStateWithAuthMode(
 
 /// The interactive launch counterpart of `loadCatalogStartupStateWithAuthMode`:
 /// a credential that would be read from the macOS Keychain is left in
-/// `deferred_credential` so the caller can resolve it after the first frame.
-pub fn loadInteractiveStartupState(
-    alloc: Allocator,
-    secret_store: host.SecretStore,
-    default_model: []const u8,
-    default_agent_step_limit: usize,
-    auth_mode: credentials.AuthMode,
-    provider_override: ?model_provider.ProviderId,
-    model_override: ?[]const u8,
-) !StartupState {
-    return loadInteractiveStartupStateWithBinding(alloc, secret_store, default_model, default_agent_step_limit, auth_mode, provider_override, model_override, null);
-}
-
-/// `loadInteractiveStartupState` bound to the caller's owned
-/// `oauth_session.RouteBinding`.
-fn loadInteractiveStartupStateWithBinding(
+/// `deferred_credential` so the caller can resolve it after the first frame,
+/// bound to the caller's owned `oauth_session.RouteBinding`.
+pub fn loadInteractiveStartupStateWithBinding(
     alloc: Allocator,
     secret_store: host.SecretStore,
     default_model: []const u8,
