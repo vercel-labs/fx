@@ -4689,10 +4689,16 @@ fn prepareAvailabilityTerminal(
 /// when the call isn't a valid toolbox run, or names toolbox itself, a host's
 /// own tool, or nothing fx can find now; that call stays a toolbox run, whose
 /// result says why.
+fn toolboxBehindContains(behind: []const []const u8, name: []const u8) bool {
+    for (behind) |entry| if (std.mem.eql(u8, entry, name)) return true;
+    return false;
+}
+
 fn toolboxRunSubject(
     deps: *const AgentRuntimeDeps,
     arena: Allocator,
     call: ToolCall,
+    toolbox_behind: []const []const u8,
     advertised_tools: *[]const agent_stream_provider.DynamicFunctionTool,
     advertised_names: *[][]const u8,
 ) !?ToolCall {
@@ -4703,7 +4709,12 @@ fn toolboxRunSubject(
     subject.name = run.name;
     subject.arguments_json = run.arguments_json;
     subject.carried_by = call.name;
-    if (deps.tool_registry.lookup(run.name)) |spec| return if (toolbox.runs(spec.*)) subject else null;
+    if (deps.tool_registry.lookup(run.name)) |spec| {
+        if (comptime tool_dispatch.session_message_supported) {
+            if (std.mem.eql(u8, spec.name, "session_message") and !toolboxBehindContains(toolbox_behind, spec.name)) return null;
+        }
+        return if (toolbox.runs(spec.*)) subject else null;
+    }
     for (advertised_tools.*) |tool| {
         if (std.mem.eql(u8, tool.name, run.name)) return if (tool.mcp_binding != null) subject else null;
     }
@@ -4741,11 +4752,12 @@ fn toolboxSubject(
     call: ToolCall,
     locations: ?*const skill_contract.Locations,
     servers: []const []const u8,
+    toolbox_behind: []const []const u8,
     advertised_tools: *[]const agent_stream_provider.DynamicFunctionTool,
     advertised_names: *[][]const u8,
 ) !?ToolCall {
     if (!toolbox.isCall(call.name) or call.argument_integrity != .valid) return null;
-    if (try toolboxRunSubject(deps, arena, call, advertised_tools, advertised_names)) |subject| return subject;
+    if (try toolboxRunSubject(deps, arena, call, toolbox_behind, advertised_tools, advertised_names)) |subject| return subject;
     const lookup = (try toolbox.lookupOf(arena, call, locations, servers, deps.tool_registry)) orelse return null;
     var marked = call;
     marked.toolbox_lookup = lookup;
@@ -17683,7 +17695,7 @@ fn processQueuedPromptLoop(
         // record, and PostToolBatch name it as its hooks did.
         const toolbox_subjects = try arena.alloc(?ToolCall, prepared_tool_calls.len);
         for (prepared_tool_calls, toolbox_subjects) |prepared_call, *subject| subject.* = switch (prepared_call) {
-            .ready => try toolboxSubject(deps, arena, prepared_call.call(), if (skills.catalog) |catalog| &catalog.locations else null, config.toolbox_mcp_servers, &advertised_dynamic_tools, &advertised_dynamic_tool_names),
+            .ready => try toolboxSubject(deps, arena, prepared_call.call(), if (skills.catalog) |catalog| &catalog.locations else null, config.toolbox_mcp_servers, config.toolbox_behind, &advertised_dynamic_tools, &advertised_dynamic_tool_names),
             .blocked, .provider_executed => null,
         };
         var hook_stop_reason: ?[]const u8 = null;

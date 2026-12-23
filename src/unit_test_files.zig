@@ -863,6 +863,7 @@ test {
     _ = @import("tools/filesystem/write_file.zig");
     _ = @import("tools/monitor/monitor.zig");
     _ = @import("tools/session/read_tool_result.zig");
+    _ = @import("tools/session/session_message.zig");
     _ = @import("tools/shell/browser_shell.zig");
     _ = @import("tools/shell/process_provider.zig");
     _ = @import("tools/shell/shell.zig");

@@ -46,6 +46,7 @@ const session_child_store = @import("../session/session_child_store.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
 const subagent_agent_adapter = @import("../subagent/agent_adapter.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
+const app_intercom_runtime = @import("app_intercom_runtime.zig");
 const subagent_domain = @import("../subagent/domain.zig");
 const subagent_execution = @import("../subagent/execution.zig");
 const subagent_authority = @import("../subagent/authority.zig");
@@ -602,6 +603,15 @@ pub fn Runtime(comptime App: type) type {
                     (if (app.runsMonitors(agent)) &agent.monitors else null)
                 else
                     null,
+                .session_message = if (comptime tool_dispatch.session_message_supported)
+                    (if (comptime app_intercom_runtime.supported and @hasField(App, "intercom") and @FieldType(App, "intercom") != void and @hasDecl(App, "offersSessionMessage"))
+                        (if (childRun(agent) == null and app.offersSessionMessage(agent))
+                            app_intercom_runtime.Runtime(App).sessionMessageHandle(app, agent)
+                        else
+                            null)
+                    else
+                        null)
+                else {},
                 .session = &agent.session,
                 .session_allocator = app.alloc,
                 .skills_dir = app.skills.dir,
@@ -1795,6 +1805,17 @@ pub fn Runtime(comptime App: type) type {
             config.toolbox_mcp_servers = menu.servers;
             config.toolbox_mcp_tools = menu.tools;
             if (comptime @hasField(App, "toolbox_behind")) config.toolbox_behind = tool_projection.toolbox_builtins;
+            if (comptime tool_dispatch.session_message_supported and @hasField(App, "toolbox_behind")) {
+                const allow_sm = childRun(agent) == null and
+                    if (comptime @hasDecl(App, "offersSessionMessage")) app.offersSessionMessage(agent) else false;
+                if (!allow_sm) {
+                    var filtered: std.ArrayList([]const u8) = .empty;
+                    for (config.toolbox_behind) |name| {
+                        if (!std.mem.eql(u8, name, "session_message")) try filtered.append(toolbox_arena_state.allocator(), name);
+                    }
+                    config.toolbox_behind = filtered.items;
+                }
+            }
             // A subagent is shown only the built-in tools its run was admitted
             // with, the ones its live authority lets it call.
             var child_tools = std.heap.ArenaAllocator.init(std.heap.c_allocator);
