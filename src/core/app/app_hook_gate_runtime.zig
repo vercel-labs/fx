@@ -84,35 +84,35 @@ pub const Change = union(enum) {
         };
     }
 
-    /// A copy of this change whose strings `alloc` owns. The pending change dupes into its own arena.
-    fn dupe(self: Change, alloc: std.mem.Allocator) !Change {
+    /// A copy of this change allocated from `arena`, which is owned by `Pending` / `Taken`.
+    fn dupe(self: Change, arena: std.mem.Allocator) !Change {
         return switch (self) {
             .permission_mode => |mode| .{ .permission_mode = mode },
-            .setting => |setting| .{ .setting = try dupeSetting(alloc, setting) },
+            .setting => |setting| .{ .setting = try dupeSetting(arena, setting) },
             .model => |change| .{ .model = .{
-                .from = try alloc.dupe(u8, change.from),
-                .to = try alloc.dupe(u8, change.to),
+                .from = try arena.dupe(u8, change.from),
+                .to = try arena.dupe(u8, change.to),
                 .announce = change.announce,
                 .picker = change.picker,
                 .expected_missing_model_wait_gen = change.expected_missing_model_wait_gen,
             } },
             .model_switched => |switched| .{ .model_switched = .{
-                .from = try alloc.dupe(u8, switched.from),
-                .to = try alloc.dupe(u8, switched.to),
+                .from = try arena.dupe(u8, switched.from),
+                .to = try arena.dupe(u8, switched.to),
             } },
         };
     }
 };
 
-fn dupeSetting(alloc: std.mem.Allocator, setting: setting_change.SettingChange) !setting_change.SettingChange {
+fn dupeSetting(arena: std.mem.Allocator, setting: setting_change.SettingChange) !setting_change.SettingChange {
     var copy = setting;
-    copy.source = try alloc.dupe(u8, setting.source);
-    copy.old_value = try alloc.dupe(u8, setting.old_value);
-    copy.new_value = try alloc.dupe(u8, setting.new_value);
-    copy.value = try alloc.dupe(u8, setting.value);
+    copy.source = try arena.dupe(u8, setting.source);
+    copy.old_value = try arena.dupe(u8, setting.old_value);
+    copy.new_value = try arena.dupe(u8, setting.new_value);
+    copy.value = try arena.dupe(u8, setting.value);
     if (setting.picked) |picked| {
         copy.picked = .{
-            .model = try alloc.dupe(u8, picked.model),
+            .model = try arena.dupe(u8, picked.model),
             .fast_mode = picked.fast_mode,
             .ultrafast_mode = picked.ultrafast_mode,
             .effort_stands = picked.effort_stands,

@@ -1505,13 +1505,18 @@ pub fn Runtime(comptime App: type) type {
             }
             if (shell_runtime.resizeBlocksFrameCommit(&app.shell)) return;
             if (app.shell.sessionScrollbackHandoffPending()) return;
+            var froze_held_block = false;
+            if (app.shell.hasHeldBlock()) {
+                app.shell.freezeAssistantTail(app.alloc, "exit") catch {};
+                froze_held_block = true;
+            }
 
             if (app.terminal.fullTranscriptScreenActive() or app.shell.fullTranscriptActive()) {
                 // Composable exit release for response-language-held assistant text:
                 // run before the owed-rows guard so Ctrl+O closes and replays if
-                // held prose is the only owed primary work.
+                // held prose or a frozen held block is the only owed primary work.
                 const released_held_language = releaseHeldLanguageTextForExit(app);
-                if (!released_held_language and !app.shell.fullTranscriptOwesPrimaryRows()) return;
+                if (!froze_held_block and !released_held_language and !app.shell.fullTranscriptOwesPrimaryRows()) return;
                 // Best effort: if closing the alternate screen fails on exit,
                 // `shutdownInteractiveShellForProcessExit` still restores modes.
                 app_lifecycle.closeFullTranscript(
@@ -1529,7 +1534,7 @@ pub fn Runtime(comptime App: type) type {
                 // rejected wrong-language text is dropped).
                 const released_held_language = releaseHeldLanguageTextForExit(app);
                 if (app.shell.terminal_reset_pending or
-                    (!released_held_language and !app.shell.flow_unwritten and !app.shell.historyCatchupPending()))
+                    (!froze_held_block and !released_held_language and !app.shell.flow_unwritten and !app.shell.historyCatchupPending()))
                 {
                     return;
                 }
@@ -1669,6 +1674,7 @@ pub fn Runtime(comptime App: type) type {
                 noteApprovalOnTerminal(app, null);
                 attempt.restore();
                 if (comptime @hasField(App, "terminal")) {
+                    // Best-effort cleanup while recovering from the failed frame attempt; the original error is returned.
                     _ = app_lifecycle.closeFullTranscriptIfActive(
                         app.alloc,
                         &app.terminal,
@@ -11582,8 +11588,17 @@ test "flushOwedTranscriptForExit finishes owed history rows after a scheduling s
     try std.testing.expect(!app.shell.historyCatchupPending());
     const all_wire = try readApprovalTestWire(alloc, file);
     defer alloc.free(all_wire);
+    const pre_exit_wire = all_wire[0..before_exit_wire_len];
     const exit_wire = all_wire[before_exit_wire_len..];
-    for (1..41) |n| {
+    // `CTRLD_LINE_01` was already committed on the primary screen before the
+    // job-control reanchor and stays there without being duplicated on exit,
+    // while `CTRLD_LINE_02..40` streamed under Ctrl+O and must all flush in
+    // `exit_wire` (`RULES.md` R1.8; pinned by `ui/resize_tests.zig` "job-control
+    // suspend and resume in a short session keeps rows readable without
+    // duplicating them").
+    try std.testing.expect(std.mem.find(u8, pre_exit_wire, "CTRLD_LINE_01") != null);
+    try std.testing.expect(std.mem.find(u8, exit_wire, "CTRLD_LINE_01") == null);
+    for (2..41) |n| {
         var needle_buf: [32]u8 = undefined;
         const needle = try std.mem.print(&needle_buf, "CTRLD_LINE_{d:0>2}", .{n});
         try std.testing.expect(std.mem.find(u8, exit_wire, needle) != null);

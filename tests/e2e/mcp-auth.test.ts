@@ -342,6 +342,7 @@ function startAuthFixtureOnce(
   const codeExchanges: Array<{ clientId: string | null; clientSecret: string | null; authorization: string | null }> = [];
   const refreshClientIds: Array<string | null> = [];
   let protectedToolCalls = 0;
+  let firstRefreshStartedAt = 0;
   let expectedChallenge = "";
   let expectedScope = "tools.read offline_access";
   let requestedScope: string | null = null;
@@ -371,7 +372,10 @@ function startAuthFixtureOnce(
 
   const server = Bun.serve({
     port: 0,
-    idleTimeout: 30,
+    // Keep stalled responses (such as `stallRefresh`) open until fx's own 30 s
+    // renewal deadline cancels them; `idleTimeout: 30` sweeps in 4 s ticks and
+    // closes quiet streams around 28 s. `stop()` calls `server.stop(true)`.
+    idleTimeout: 0,
     async fetch(request) {
       const url = new URL(request.url);
       const body = request.method === "GET" ? "" : await request.text();
@@ -532,6 +536,7 @@ function startAuthFixtureOnce(
         expect(form.get("resource")).toBe(new URL(resource).href);
         if (form.get("grant_type") === "refresh_token") {
           refreshes += 1;
+          if (refreshes === 1) firstRefreshStartedAt = Date.now();
           refreshClientIds.push(form.get("client_id"));
           if (refreshHold) {
             const hold = refreshHold;
@@ -709,6 +714,9 @@ function startAuthFixtureOnce(
     },
     get refreshes() {
       return refreshes;
+    },
+    get firstRefreshStartedAt() {
+      return firstRefreshStartedAt;
     },
     /** Refreshes with a retired refresh token, past its grace. */
     get replays() {
@@ -6103,8 +6111,7 @@ describe("MCP login", () => {
     const refreshDeadline = Date.now() + 40_000;
     while (auth.refreshes === 0 && Date.now() < refreshDeadline) await Bun.sleep(25);
     expect(auth.refreshes).toBe(1);
-
-    const renewalStarted = Date.now();
+    expect(auth.firstRefreshStartedAt).toBeGreaterThan(0);
 
     await tui.sendInterruptEscapePair(10_000);
     await tui.waitForText(`Cancelled using ${TOOL_ROW}`, 10_000);
@@ -6119,8 +6126,8 @@ describe("MCP login", () => {
     // The retry waits for that renewal, which fx drops after its 30 s.
     await tui.sendText("Retry the protected MCP fixture.");
     await tui.waitForReplyAndTurnEnd("Retry ended.", 45_000);
-    const waited = Date.now() - renewalStarted;
-    expect(waited).toBeGreaterThan(28_000);
+    const waited = Date.now() - auth.firstRefreshStartedAt;
+    expect(waited).toBeGreaterThan(29_000);
     expect(waited).toBeLessThan(40_000);
     expect(auth.refreshes).toBe(1);
     expect(auth.refreshCancellations).toBe(1);

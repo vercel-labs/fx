@@ -277,45 +277,48 @@ def main():
     env.pop("TMUX", None)
     # fx updates its own executable in place; a measured binary must not change.
     env.setdefault("FX_AUTO_UPGRADE", "0")
+    env.setdefault("FX_SOUND", "0")
     env.setdefault("TERM_PROGRAM", "ghostty")
     env["TERM"] = "xterm-256color"
     temp_home = None
-    if args.isolated_home:
-        temp_home = tempfile.TemporaryDirectory(prefix="fx-first-frame-home-")
-        env["HOME"] = temp_home.name
-    for pair in args.env:
-        key, sep, value = pair.partition("=")
-        if not sep:
-            sys.exit(f"error: --env expects KEY=VALUE, got {pair!r}")
-        env[key] = value
+    try:
+        if args.isolated_home:
+            temp_home = tempfile.TemporaryDirectory(prefix="fx-first-frame-home-")
+            env["HOME"] = temp_home.name
+        for pair in args.env:
+            key, sep, value = pair.partition("=")
+            if not sep:
+                sys.exit(f"error: --env expects KEY=VALUE, got {pair!r}")
+            env[key] = value
 
-    hashes = {binary: file_sha256(binary) for binary in binaries}
-    for _ in range(args.warmup):
-        for binary in binaries:
-            run_once(binary, args.cwd, env, args.window, args.marker, args.rows, args.cols, background_reply)
+        hashes = {binary: file_sha256(binary) for binary in binaries}
+        for _ in range(args.warmup):
+            for binary in binaries:
+                run_once(binary, args.cwd, env, args.window, args.marker, args.rows, args.cols, background_reply)
 
-    samples = {binary: [] for binary in binaries}
-    for round_index in range(args.runs):
-        for binary in binaries:
-            sample = run_once(binary, args.cwd, env, args.window, args.marker, args.rows, args.cols,
-                              background_reply)
-            sample["round"] = round_index
-            samples[binary].append(sample)
-        print(f"\rround {round_index + 1}/{args.runs}", end="", file=sys.stderr, flush=True)
-    print(file=sys.stderr)
-    changed = [binary for binary in binaries if file_sha256(binary) != hashes[binary]]
-    if changed:
-        sys.exit(f"error: binary changed during the run, results discarded: {', '.join(changed)}")
+        samples = {binary: [] for binary in binaries}
+        for round_index in range(args.runs):
+            for binary in binaries:
+                sample = run_once(binary, args.cwd, env, args.window, args.marker, args.rows, args.cols,
+                                  background_reply)
+                sample["round"] = round_index
+                samples[binary].append(sample)
+            print(f"\rround {round_index + 1}/{args.runs}", end="", file=sys.stderr, flush=True)
+        print(file=sys.stderr)
+        changed = [binary for binary in binaries if file_sha256(binary) != hashes[binary]]
+        if changed:
+            sys.exit(f"error: binary changed during the run, results discarded: {', '.join(changed)}")
 
-    summaries = {binary: summarize(samples[binary]) for binary in binaries}
-    print_table(binaries, summaries)
-    if args.json:
-        with open(args.json, "w") as out:
-            json.dump({"binaries": binaries, "sha256": hashes, "cwd": args.cwd, "isolated_home": args.isolated_home,
-                       "background_reply": background_reply,
-                       "window_s": args.window, "samples": samples, "summaries": summaries}, out, indent=2)
-    if temp_home:
-        temp_home.cleanup()
+        summaries = {binary: summarize(samples[binary]) for binary in binaries}
+        print_table(binaries, summaries)
+        if args.json:
+            with open(args.json, "w") as out:
+                json.dump({"binaries": binaries, "sha256": hashes, "cwd": args.cwd, "isolated_home": args.isolated_home,
+                           "background_reply": background_reply,
+                           "window_s": args.window, "samples": samples, "summaries": summaries}, out, indent=2)
+    finally:
+        if temp_home:
+            temp_home.cleanup()
     if any(s["failed"] or s["missing_frame"] for s in summaries.values()):
         sys.exit(1)
 
