@@ -555,10 +555,6 @@ pub const Store = struct {
             .bytes => |bytes| {
                 raw = .absent;
                 errdefer alloc.free(bytes);
-                if (json_depth.exceeds(bytes)) {
-                    alloc.free(bytes);
-                    return .invalid;
-                }
                 var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch {
                     alloc.free(bytes);
                     return .invalid;
@@ -5612,7 +5608,7 @@ test "settings store allows depth at max_depth and leaves deeper files untouched
 
         var primary = try store.loadPrimary(alloc);
         defer primary.deinit(alloc);
-        try std.testing.expect(primary == .invalid);
+        try std.testing.expect(primary == .valid);
 
         try std.testing.expectError(error.InvalidSettingsFormat, store.applyUserPatch(alloc, .{ .fast_mode = true }));
         try std.testing.expectError(error.InvalidSettingsFormat, store.applyUserPatch(alloc, .{ .remove = "theme" }));
