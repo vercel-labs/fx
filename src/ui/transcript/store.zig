@@ -1898,6 +1898,102 @@ pub fn settlePinnedLineAtomic(
     return true;
 }
 
+/// Inserts committed assistant text directly before the pinned line `before_entry_id`
+/// (coalescing into an immediately preceding `.assistant_turn` if present), keeping
+/// `before_entry_id` pinned. Returns false when `before_entry_id` is absent or no
+/// longer pinned.
+pub fn insertAssistantTextBeforePinnedLineAtomic(
+    self: anytype,
+    alloc: Allocator,
+    before_entry_id: u32,
+    text: []const u8,
+) !bool {
+    if (text.len == 0) return true;
+    try self.assertCanMutateTranscript();
+    const index = rawEntryIndex(self, before_entry_id) orelse return false;
+    if (self.notebook.entries.items[index].raw_bytes.class != .turn_cancellation) return false;
+
+    var shadow = try cloneMutationState(self, alloc);
+    defer shadow.deinit(alloc);
+    const shadow_index = rawEntryIndex(&shadow, before_entry_id) orelse
+        return error.MissingLifecycleTranscriptEntry;
+    const first_changed_id: u32 = blk: {
+        if (shadow_index > 0 and shadow.notebook.entries.items[shadow_index - 1] == .assistant_turn) {
+            const prev = &shadow.notebook.entries.items[shadow_index - 1].assistant_turn;
+            try prev.segments.text.appendSlice(alloc, text);
+            derived.noteMoved(&shadow.notebook, shadow_index - 1);
+            break :blk prev.id;
+        }
+        var segments: AssistantTurnSegments = .{};
+        errdefer segments.deinit(alloc);
+        try segments.text.appendSlice(alloc, text);
+        const new_id = shadow.notebook.next_entry_id;
+        try shadow.notebook.entries.insert(alloc, shadow_index, .{ .assistant_turn = .{
+            .id = new_id,
+            .created_at_ms = io_mod.milliTimestamp(),
+            .segments = segments,
+        } });
+        shadow.notebook.next_entry_id +%= 1;
+        derived.noteMoved(&shadow.notebook, shadow_index);
+        break :blk new_id;
+    };
+    try rebuildTranscriptCacheFromEntries(&shadow, alloc, "cancelled held assistant text insert");
+    shadow.recomputeCursorFromTranscript();
+    requestTranscriptPaint(&shadow);
+    try commitAuthoritativeRecordedMutationStateFromEntry(
+        self,
+        &shadow,
+        alloc,
+        "cancelled_held_assistant_insert",
+        .preserve_same_epoch,
+        first_changed_id,
+        .preserve,
+    );
+    return true;
+}
+
+/// Inserts a committed assistant block (`assistant_table`, `assistant_code_block`,
+/// or `assistant_thematic_rule`) directly before the pinned line `before_entry_id`.
+/// Takes ownership of `entry` only when returning `true`.
+pub fn insertAssistantBlockBeforePinnedLineAtomic(
+    self: anytype,
+    alloc: Allocator,
+    before_entry_id: u32,
+    entry: TranscriptEntry,
+) !bool {
+    try self.assertCanMutateTranscript();
+    const index = rawEntryIndex(self, before_entry_id) orelse return false;
+    if (self.notebook.entries.items[index].raw_bytes.class != .turn_cancellation) return false;
+
+    var shadow = try cloneMutationState(self, alloc);
+    defer shadow.deinit(alloc);
+    const shadow_index = rawEntryIndex(&shadow, before_entry_id) orelse
+        return error.MissingLifecycleTranscriptEntry;
+    const new_id = shadow.notebook.next_entry_id;
+    var inserted = entry;
+    setEntryId(&inserted, new_id);
+    try shadow.notebook.entries.insert(alloc, shadow_index, inserted);
+    errdefer {
+        // Caller retains ownership of `entry` on error.
+        _ = shadow.notebook.entries.orderedRemove(shadow_index);
+    }
+    shadow.notebook.next_entry_id +%= 1;
+    derived.noteMoved(&shadow.notebook, shadow_index);
+    try rebuildTranscriptCacheFromEntries(&shadow, alloc, "cancelled held assistant block insert");
+    shadow.recomputeCursorFromTranscript();
+    requestTranscriptPaint(&shadow);
+    try commitAuthoritativeRecordedMutationStateFromEntry(
+        self,
+        &shadow,
+        alloc,
+        "cancelled_held_assistant_block_insert",
+        .preserve_same_epoch,
+        new_id,
+        .preserve,
+    );
+    return true;
+}
+
 /// Releases the pin of line `entry_id` and leaves its text as it is. False
 /// when the line is gone or no longer pinned.
 pub fn releasePinnedLineAtomic(self: anytype, alloc: Allocator, entry_id: u32) !bool {
@@ -3748,7 +3844,7 @@ pub fn tailEntriesFromEvents(alloc: Allocator, events: []const assistant_present
             try entries.append(alloc, .{ .assistant_code_block = .{ .id = tail_entry_id, .block = owned } });
         },
         .thematic_rule => try entries.append(alloc, .{ .assistant_thematic_rule = .{ .id = tail_entry_id } }),
-        .attempt_start, .operational_text_shown, .attempt_restart, .assistant_tail, .staged_assistant_tail => {},
+        .attempt_start, .operational_text_shown, .cancelled_held_begin, .cancelled_held_end, .attempt_restart, .assistant_tail, .staged_assistant_tail => {},
     };
     return entries.toOwnedSlice(alloc);
 }
