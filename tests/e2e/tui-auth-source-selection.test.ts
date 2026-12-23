@@ -5641,8 +5641,8 @@ tmuxTest(
     );
     const cancelStarted = Date.now();
     await session.sendKeys("C-c");
-    const cancelledPane = await session.waitForText(
-      "What can fx do differently?",
+    const cancelledPane = await session.waitForAllText(
+      ["What can fx do differently?", "▪ Cancelled"],
       TIMEOUT,
     );
     await session.waitForComposer(TIMEOUT);
