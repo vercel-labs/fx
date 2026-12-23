@@ -18635,7 +18635,7 @@ fn processQueuedPromptLoop(
                     return;
                 }
 
-                if (parallel_group.kind != .read_only) {
+                if (parallel_group.kind != .read_only and deps.context_enabled and deps.context_registry != null) {
                     if (parallel_run.*) |run| if (run.attempts.len > 0) {
                         step_may_have_mutated_fs = true;
                         context_delivery_state.clearEvaluatedEndpoints(arena);
@@ -20179,7 +20179,7 @@ fn processQueuedPromptLoop(
                         &.{feedback},
                     );
                 }
-                if (is_file_mutation and execution.status == .success) {
+                if (is_file_mutation and execution.status == .success and deps.context_enabled and deps.context_registry != null) {
                     step_may_have_mutated_fs = true;
                     context_delivery_state.clearEvaluatedEndpoints(arena);
                 }
@@ -20415,7 +20415,7 @@ fn processQueuedPromptLoop(
                     &.{feedback},
                 );
             }
-            if (try executedCallMayHaveMutatedFs(arena, deps.tool_registry, tool_call, is_file_mutation, execution.status, preparation_batch.preparations[tool_call_index], late_resolved_targets[tool_call_index])) {
+            if (deps.context_enabled and deps.context_registry != null and try executedCallMayHaveMutatedFs(arena, deps.tool_registry, tool_call, is_file_mutation, execution.status, preparation_batch.preparations[tool_call_index], late_resolved_targets[tool_call_index])) {
                 step_may_have_mutated_fs = true;
                 context_delivery_state.clearEvaluatedEndpoints(arena);
             }
