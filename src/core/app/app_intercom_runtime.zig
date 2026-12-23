@@ -34,10 +34,11 @@ pub const supported = intercom.supported;
 /// Retry interval (awake clock) after a busy lock, write error, or failed open.
 const retry_after_ms = 1000;
 const max_folder_backoff_ms = 30_000;
-const inbox_poll_interval_ms = 250;
+const inbox_poll_interval_ms = 2_000;
 const inbox_sweep_interval_ms = 60_000;
 const max_write_backoff_ms = 60_000;
 const max_chats = agents.max_instances;
+const invalid_fd: std.posix.fd_t = if (@typeInfo(std.posix.fd_t) == .int) -1 else @ptrFromInt(std.math.maxInt(usize));
 
 /// One live peer chat captured by an asynchronous read-only Intercom scan.
 /// Every slice borrows `State.peer_snapshot`'s arena until the next snapshot
@@ -138,6 +139,14 @@ pub const State = struct {
     /// `experimental.walkie_talkie`, read once at startup.
     enabled: bool = false,
     dirs: ?intercom.ScopeDirs = null,
+    doorbell: ?intercom.Doorbell = null,
+    doorbell_attempted: bool = false,
+    /// Forces the next `sync` pass to scan every active inbox regardless of
+    /// poll interval or cached stamp (set at startup and on `Ctrl+Z` resume).
+    force_drain_all: bool = true,
+    scope_path_buf: [intercom.max_doorbell_bytes + 1]u8 = undefined,
+    scope_path_len: u8 = 0,
+    scope_path_overflow: bool = false,
     folder_retry_at_ms: i64 = 0,
     folder_backoff_ms: i64 = retry_after_ms,
     /// Last workspace root rejected by `intercom.validFolder`, so invalid paths
@@ -283,6 +292,15 @@ pub fn Runtime(comptime App: type) type {
             const dirs = openFolderIfReady(app, awake_now) orelse return;
             tryStartPendingPeerScan(app);
             const dir = dirs.scope;
+            ensureDoorbell(app, io, dir);
+            if (isCloseLatched()) {
+                detachDoorbell(app);
+                return;
+            }
+            // Drain the doorbell before scanning `new/` so any ring arriving
+            // while we scan stays queued for the next poll.
+            const doorbell_rang = if (state.doorbell) |*db| db.drain() else false;
+            const force_all = doorbell_rang or state.force_drain_all;
             const now = io_mod.milliTimestamp();
 
             var chats_buf: [max_chats]Chat = undefined;
@@ -311,6 +329,8 @@ pub fn Runtime(comptime App: type) type {
                     if (snapshot_dirty) _ = publishCloseSnapshot(dir, state.slots);
                     return;
                 };
+                state.force_drain_all = false;
+                const doorbell_path: ?[]const u8 = if (state.doorbell) |*db| db.path() else null;
                 for (chats) |chat| {
                     if (isCloseLatched()) break;
                     var created = false;
@@ -329,7 +349,7 @@ pub fn Runtime(comptime App: type) type {
 
                     var title_buf: [intercom.max_title_bytes]u8 = undefined;
                     const clean_title = intercom.recordTitle(chat.title, &title_buf);
-                    slot.record.update(clean_title, chat.mode, chat.state, null, now);
+                    slot.record.update(clean_title, chat.mode, chat.state, null, doorbell_path, now);
                     if (slot.record.dirty and awake_now >= slot.retry_at_ms) {
                         if (isCloseLatched()) break;
                         slot.offer.write(io, dir, .{
@@ -342,6 +362,7 @@ pub fn Runtime(comptime App: type) type {
                             .pid = intercom.processId(),
                             .started_ms = state.started_ms,
                             .host = state.host(),
+                            .doorbell = doorbell_path,
                         }) catch |err| {
                             debug_trace.logf("intercom", "event=offer_failed session={s} err={s}", .{ chat.id, @errorName(err) });
                             if (isCloseLatched()) {
@@ -380,9 +401,11 @@ pub fn Runtime(comptime App: type) type {
                     }
 
                     slot.last_mode = intercom.SenderMode.parse(chat.mode) orelse .ask;
-                    pollAndDrainSlot(app, slot, chat, dir, awake_now, now);
+                    pollAndDrainSlot(app, slot, chat, dir, awake_now, now, force_all or created);
                     syncWatches(app, slot, chat, dir, awake_now, now);
                 }
+            } else {
+                state.force_drain_all = false;
             }
 
             if (snapshot_dirty) _ = publishCloseSnapshot(dir, state.slots);
@@ -539,12 +562,43 @@ pub fn Runtime(comptime App: type) type {
                 app.alloc.destroy(slots);
                 state.slots = null;
             }
+            detachDoorbell(app);
             _ = publishCloseSnapshot(null, null);
             if (dirs_opt) |dirs| {
                 dirs.close(io);
                 state.dirs = null;
             }
+            state.scope_path_len = 0;
+            state.scope_path_overflow = false;
+            state.doorbell_attempted = false;
+            state.force_drain_all = true;
             state.enabled = false;
+        }
+
+        /// Returns the process-wide doorbell socket descriptor, or `-1` when
+        /// Intercom is disabled or no doorbell is bound.
+        pub fn doorbellFd(app: *const App) std.posix.fd_t {
+            const state = &app.intercom;
+            if (!state.enabled) return invalid_fd;
+            return if (state.doorbell) |*db| db.fd() else invalid_fd;
+        }
+
+        /// Closes and unlinks the process-wide doorbell socket (before a Ctrl+G
+        /// restart/exec and during `withdrawAll`).
+        pub fn detachDoorbell(app: *App) void {
+            const state = &app.intercom;
+            state.doorbell_attempted = true;
+            if (state.doorbell) |*db| {
+                db.close(io_mod.getIo());
+                state.doorbell = null;
+            }
+        }
+
+        /// Forces the next `sync` pass to scan every active inbox regardless of
+        /// poll interval or cached stamp (called after `Ctrl+Z` / `SIGCONT`).
+        pub fn noteResume(app: *App) void {
+            if (!app.intercom.enabled) return;
+            app.intercom.force_drain_all = true;
         }
 
         /// Engages the per-session peer kill switch when the user stops work on
@@ -767,14 +821,20 @@ pub fn Runtime(comptime App: type) type {
             return .idle;
         }
 
-        fn pollAndDrainSlot(app: *App, slot: *OfferSlot, chat: Chat, scope_dir: std.Io.Dir, awake_now: i64, now: i64) void {
+        fn pollAndDrainSlot(app: *App, slot: *OfferSlot, chat: Chat, scope_dir: std.Io.Dir, awake_now: i64, now: i64, force_scan: bool) void {
             if (!slot.active or isCloseLatched()) return;
             const debounce_due = slot.debounce.ready(awake_now);
-            if (awake_now < slot.inbox_next_poll_ms and !debounce_due) return;
+            if (awake_now < slot.inbox_next_poll_ms and !debounce_due and !force_scan) return;
             const io = io_mod.getIo();
             slot.inbox_next_poll_ms = awake_now +| inbox_poll_interval_ms;
+            const prev_stamp = slot.inbox_stamp;
             const stamp = intercom.pollInboxStamp(io, scope_dir, chat.id);
-            const stamp_changed = if (stamp) |cur| (if (slot.inbox_stamp) |prev| !prev.eql(cur) else true) else slot.inbox_stamp != null;
+            const stamp_changed = if (stamp) |cur| (if (prev_stamp) |prev| !prev.eql(cur) else true) else prev_stamp != null;
+            const same_second_change = if (stamp_changed) blk: {
+                const cur = stamp orelse break :blk false;
+                const prev = prev_stamp orelse break :blk false;
+                break :blk @divTrunc(cur.mtime_ns, std.time.ns_per_s) == @divTrunc(prev.mtime_ns, std.time.ns_per_s);
+            } else false;
             if (stamp_changed) {
                 slot.inbox_stamp = stamp;
                 debug_trace.logf("intercom", "event=inbox_changed session={s}", .{chat.id});
@@ -784,24 +844,28 @@ pub fn Runtime(comptime App: type) type {
                 slot.debounce.clear();
                 return;
             }
+            const should_check = stamp_changed or force_scan;
             if (isChatBusyOrWaiting(app, chat.agent) or slot.drain_retry_needed) {
-                if (stamp_changed or slot.drain_retry_needed or slot.debounce.active()) {
+                if (should_check or slot.drain_retry_needed or slot.debounce.active()) {
                     slot.debounce.clear();
                     drainSlot(app, slot, chat, scope_dir, awake_now, now);
                 }
+                if (same_second_change) slot.drain_retry_needed = true;
                 return;
             }
-            if (stamp_changed) {
+            if (should_check) {
                 if (intercom.hasPendingMail(io, scope_dir, chat.id)) {
                     slot.debounce.armOrBump(awake_now);
                 } else {
                     slot.debounce.clear();
+                    if (same_second_change) slot.drain_retry_needed = true;
                     return;
                 }
             }
             if (slot.debounce.ready(awake_now)) {
                 slot.debounce.clear();
                 drainSlot(app, slot, chat, scope_dir, awake_now, now);
+                if (same_second_change) slot.drain_retry_needed = true;
             }
         }
 
@@ -850,13 +914,30 @@ pub fn Runtime(comptime App: type) type {
             fireWatches(app.alloc, &app.intercom, slot, io, scope_dir, chat.id, from_mode, watch_state, now);
         }
 
-        fn drainDeferred(app: *App, agent: *AppAgent) bool {
+        fn isRestartingOrExiting(app: *const App) bool {
             if (comptime @hasField(App, "should_exit")) {
                 if (app.should_exit) return true;
             }
             if (comptime @hasDecl(App, "restartReleasing")) {
                 if (app.restartReleasing()) return true;
             }
+            return false;
+        }
+
+        fn ensureDoorbell(app: *App, io: std.Io, scope_dir: std.Io.Dir) void {
+            const state = &app.intercom;
+            if (state.doorbell != null or state.doorbell_attempted) return;
+            if (isRestartingOrExiting(app)) return;
+            state.doorbell_attempted = true;
+            const scope_path = resolveScopePath(app.alloc, state, scope_dir);
+            state.doorbell = intercom.Doorbell.bind(io, scope_dir, scope_path, io_mod.getenv("TMPDIR")) catch |err| {
+                debug_trace.logf("intercom", "event=doorbell_failed err={s}", .{@errorName(err)});
+                return;
+            };
+        }
+
+        fn drainDeferred(app: *App, agent: *AppAgent) bool {
+            if (isRestartingOrExiting(app)) return true;
             if (comptime agents.hasAgentField(App, "submission")) {
                 if (agent.submission.pending != null) return true;
             }
@@ -1163,6 +1244,7 @@ pub fn Runtime(comptime App: type) type {
             state.host_len = host_slice.len;
             state.started_ms = io_mod.milliTimestamp();
             state.dirs = dirs;
+            _ = resolveScopePath(app.alloc, state, dirs.scope);
             state.folder_backoff_ms = retry_after_ms;
             return dirs;
         }
@@ -1215,6 +1297,20 @@ fn buildPeerSnapshot(alloc: Allocator, found: []const intercom.Contact, self_id:
     }
     snap.entries = list.items;
     return snap;
+}
+
+fn resolveScopePath(alloc: Allocator, state: *State, scope_dir: std.Io.Dir) []const u8 {
+    if (state.scope_path_len > 0) return state.scope_path_buf[0..state.scope_path_len];
+    if (state.scope_path_overflow) return "";
+    const resolved = io_mod.dirRealpathAlloc(alloc, scope_dir, ".") catch return "";
+    defer alloc.free(resolved);
+    if (resolved.len <= state.scope_path_buf.len) {
+        @memcpy(state.scope_path_buf[0..resolved.len], resolved);
+        state.scope_path_len = @intCast(resolved.len);
+        return state.scope_path_buf[0..state.scope_path_len];
+    }
+    state.scope_path_overflow = true;
+    return "";
 }
 
 fn resetSlot(alloc: Allocator, slot: *OfferSlot) void {
@@ -1315,7 +1411,7 @@ fn fireWatches(
         };
         var msg_id_buf: [intercom.msg_id_bytes]u8 = undefined;
         intercom.randomHex32(io, &msg_id_buf);
-        _ = intercom.spoolEnqueue(io, scope_dir, .{
+        const enq = intercom.spoolEnqueue(io, scope_dir, .{
             .msg_id = &msg_id_buf,
             .source = .intercom,
             .from_id = session_id,
@@ -1329,8 +1425,34 @@ fn fireWatches(
             .notify_when_idle = false,
         }, sent_ms) catch {
             // Best-effort one-shot watch notice: ignore Busy, queue_full, or I/O errors so callers never block or loop.
+            debug_trace.logf("intercom", "event=watch_fired session={s} state={s}", .{ session_id, @tagName(event.state) });
+            continue;
         };
+        if (enq == .queued) {
+            ringWatcherDoorbell(alloc, io, scope_dir, session_id, host, event.watcher_id);
+        }
         debug_trace.logf("intercom", "event=watch_fired session={s} state={s}", .{ session_id, @tagName(event.state) });
+    }
+}
+
+fn ringWatcherDoorbell(
+    alloc: Allocator,
+    io: std.Io,
+    scope_dir: std.Io.Dir,
+    self_id: []const u8,
+    host: []const u8,
+    watcher_id: []const u8,
+) void {
+    var scanned = intercom.scan(alloc, io, scope_dir, .{
+        .self_id = self_id,
+        .host = host,
+        .prune_stale = false,
+    }) catch return;
+    defer scanned.deinit();
+    for (scanned.found) |entry| {
+        if (!std.mem.eql(u8, entry.id, watcher_id)) continue;
+        if (entry.doorbell) |db_path| intercom.ringDoorbell(db_path);
+        return;
     }
 }
 
@@ -2324,7 +2446,7 @@ test "drainSlot enforces hop_limit, rate_limited, pair_cap, queue_full, and defe
 
     // Clearing deferral lets pollAndDrainSlot retry and deliver.
     app.main_agent.worker.reserve_override = null;
-    FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 1_300, 1_300);
+    FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 1_300, 1_300, false);
     try std.testing.expect(!slot.drain_retry_needed);
     try std.testing.expectEqual(@as(usize, 1), app.posted.items.len);
 
@@ -2597,32 +2719,32 @@ test "pollAndDrainSlot debounces idle mail 500 ms quiet / 2 s max and drains bus
 
     // Arrival at 1_000 arms 500 ms quiet window and leaves mail in new/.
     try enqueueTestPeerMsg(io, scope, 0x301, "sender-1", "recv-deb", "first", 1_000, false);
-    FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 1_000, 1_000);
+    FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 1_000, 1_000, false);
     try std.testing.expectEqual(@as(usize, 0), app.posted.items.len);
     try std.testing.expect(intercom.hasPendingMail(io, scope, "recv-deb"));
     try std.testing.expectEqual(@as(?i64, 1_000 + intercom.debounce_quiet_ms), FakeDrainRuntime.nextWakeMs(&app));
 
     // Still deferred before deadline; another arrival bumps deadline to 2_000.
-    FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 1_250, 1_250);
+    FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 1_250, 1_250, false);
     try std.testing.expectEqual(@as(usize, 0), app.posted.items.len);
     try enqueueTestPeerMsg(io, scope, 0x302, "sender-1", "recv-deb", "second", 1_400, false);
     slot.inbox_stamp.?.mtime_ns -|= 1;
-    FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 1_500, 1_500);
+    FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 1_500, 1_500, false);
     try std.testing.expectEqual(@as(usize, 0), app.posted.items.len);
     try std.testing.expectEqual(@as(?i64, 1_500 + intercom.debounce_quiet_ms), FakeDrainRuntime.nextWakeMs(&app));
 
     // At 2_000 quiet deadline, both drain together in a single batch even before inbox_next_poll_ms.
     slot.inbox_next_poll_ms = 2_200;
-    FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 2_000, 2_000);
+    FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 2_000, 2_000, false);
     try std.testing.expectEqual(@as(usize, 2), app.posted.items.len);
     try std.testing.expectEqual(@as(usize, 1), app.main_agent.worker.batch_count);
     try std.testing.expectEqual(@as(usize, 0), app.main_agent.worker.batch_depth);
     try std.testing.expectEqual(@as(?i64, null), FakeDrainRuntime.nextWakeMs(&app));
 
-    // Continuous burst is capped at 2 s from first arrival.
+    // Continuous burst (woken by doorbell before the 2 s fallback sweep) is capped at 2 s from first arrival.
     try enqueueTestPeerMsg(io, scope, 0x310, "sender-2", "recv-deb", "b0", 5_000, false);
     slot.inbox_stamp.?.mtime_ns -|= 1;
-    FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 5_000, 5_000);
+    FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 5_000, 5_000, true);
     try std.testing.expectEqual(@as(?i64, 5_500), FakeDrainRuntime.nextWakeMs(&app));
     var t: i64 = 5_400;
     var seq: usize = 0x311;
@@ -2632,12 +2754,12 @@ test "pollAndDrainSlot debounces idle mail 500 ms quiet / 2 s max and drains bus
     }) {
         try enqueueTestPeerMsg(io, scope, seq, "sender-2", "recv-deb", "burst", t, false);
         slot.inbox_stamp.?.mtime_ns -|= 1;
-        FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, t, t);
+        FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, t, t, true);
         try std.testing.expectEqual(@as(usize, 2), app.posted.items.len);
     }
     try std.testing.expectEqual(@as(?i64, 5_000 + intercom.debounce_max_ms), FakeDrainRuntime.nextWakeMs(&app));
     slot.inbox_stamp.?.mtime_ns -|= 1;
-    FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 7_000, 7_000);
+    FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 7_000, 7_000, false);
     try std.testing.expect(app.posted.items.len > 2);
     try std.testing.expectEqual(@as(?i64, null), FakeDrainRuntime.nextWakeMs(&app));
 
@@ -2646,7 +2768,7 @@ test "pollAndDrainSlot debounces idle mail 500 ms quiet / 2 s max and drains bus
     app.main_agent.worker.processing = true;
     try enqueueTestPeerMsg(io, scope, 0x320, "sender-1", "recv-deb", "urgent", 10_000, false);
     slot.inbox_stamp.?.mtime_ns -|= 1;
-    FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 10_000, 10_000);
+    FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 10_000, 10_000, false);
     try std.testing.expectEqual(before_busy + 1, app.posted.items.len);
     try std.testing.expect(!slot.debounce.active());
     try std.testing.expectEqual(@as(?i64, null), FakeDrainRuntime.nextWakeMs(&app));
@@ -2972,4 +3094,157 @@ test "async peer scan runs once per at_offset, keeps stale files, filters self a
     app.intercom.peer_scan_generation +%= 1;
     FakeDrainRuntime.collectPeerScan(&app);
     try std.testing.expectEqual(@as(usize, 1), app.shell.render_requests.footer_count);
+}
+
+test "doorbell wake drains before 2_000 ms sweep, detachDoorbell resets fd, and noteResume arms force scan" {
+    if (comptime !supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    defer resetCloseSnapshotForTest(io);
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var v2: FakeV2 = .{ .session_id = "recv-db" };
+    var app: FakeDrainApp = undefined;
+    const slot = try initFakeDrainApp(alloc, io, &tmp, &v2, &app);
+    defer FakeDrainRuntime.withdrawAll(&app);
+    defer app.deinit();
+    const scope = app.intercom.dirs.?.scope;
+
+    try std.testing.expectEqual(@as(i64, 2_000), inbox_poll_interval_ms);
+    try std.testing.expectEqual(invalid_fd, FakeDrainRuntime.doorbellFd(&app));
+
+    var sender = try publishTestContact(io, scope, "sender-db", "auto", "/Users/example/repo", "studio");
+    defer sender.withdraw(io, scope);
+
+    app.main_agent.worker.processing = true;
+    const chat: FakeDrainRuntime.Chat = .{
+        .id = "recv-db",
+        .title = "recv",
+        .mode = "auto",
+        .state = .working,
+        .agent = &app.main_agent,
+    };
+
+    // Initial poll schedules the next fallback sweep at +2_000 ms.
+    try enqueueTestPeerMsg(io, scope, 0x601, "sender-db", "recv-db", "m1", 1_000, false);
+    FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 1_000, 1_000, false);
+    try std.testing.expectEqual(@as(usize, 1), app.posted.items.len);
+    try std.testing.expectEqual(@as(i64, 3_000), slot.inbox_next_poll_ms);
+
+    // Without a doorbell wake, a message at 1_500 waits for the 2_000 ms sweep.
+    try enqueueTestPeerMsg(io, scope, 0x602, "sender-db", "recv-db", "m2", 1_500, false);
+    FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 1_500, 1_500, false);
+    try std.testing.expectEqual(@as(usize, 1), app.posted.items.len);
+
+    // At 3_000 ms the fallback sweep delivers it (shift cached mtime by 1 s for coarse-mtime FS determinism).
+    slot.inbox_stamp.?.mtime_ns -|= std.time.ns_per_s;
+    FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 3_000, 3_000, false);
+    try std.testing.expectEqual(@as(usize, 2), app.posted.items.len);
+    try std.testing.expectEqual(@as(i64, 5_000), slot.inbox_next_poll_ms);
+
+    // Bind a doorbell via `/tmp` fallback so path length is independent of checkout location.
+    var long_scope: [90]u8 = @splat('s');
+    long_scope[0] = '/';
+    app.intercom.doorbell = try intercom.Doorbell.bind(io, scope, &long_scope, null);
+    const db_fd = FakeDrainRuntime.doorbellFd(&app);
+    try std.testing.expect(db_fd >= 0);
+
+    // Ringing the doorbell wakes a busy slot immediately at 3_200 ms (< 5_000 ms),
+    // even when the cached stamp matches the current directory stamp.
+    try enqueueTestPeerMsg(io, scope, 0x603, "sender-db", "recv-db", "m3", 3_200, false);
+    slot.inbox_stamp = intercom.pollInboxStamp(io, scope, "recv-db");
+    intercom.ringDoorbell(app.intercom.doorbell.?.path());
+    try std.testing.expect(app.intercom.doorbell.?.drain());
+    try std.testing.expect(!app.intercom.doorbell.?.drain());
+    FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 3_200, 3_200, true);
+    try std.testing.expectEqual(@as(usize, 3), app.posted.items.len);
+
+    // Disabled state hides doorbellFd; detachDoorbell closes it and resets fd to -1.
+    app.intercom.enabled = false;
+    try std.testing.expectEqual(invalid_fd, FakeDrainRuntime.doorbellFd(&app));
+    app.intercom.force_drain_all = false;
+    FakeDrainRuntime.noteResume(&app);
+    try std.testing.expect(!app.intercom.force_drain_all);
+
+    app.intercom.enabled = true;
+    try std.testing.expectEqual(db_fd, FakeDrainRuntime.doorbellFd(&app));
+    FakeDrainRuntime.noteResume(&app);
+    try std.testing.expect(app.intercom.force_drain_all);
+
+    FakeDrainRuntime.detachDoorbell(&app);
+    try std.testing.expectEqual(invalid_fd, FakeDrainRuntime.doorbellFd(&app));
+    try std.testing.expect(app.intercom.doorbell == null);
+}
+
+test "pollAndDrainSlot retries once on same-second mtime change and fireWatches rings watcher doorbell" {
+    if (comptime !supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    defer resetCloseSnapshotForTest(io);
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var v2: FakeV2 = .{ .session_id = "recv-sec" };
+    var app: FakeDrainApp = undefined;
+    const slot = try initFakeDrainApp(alloc, io, &tmp, &v2, &app);
+    defer FakeDrainRuntime.withdrawAll(&app);
+    defer app.deinit();
+    const scope = app.intercom.dirs.?.scope;
+
+    var long_scope: [90]u8 = @splat('s');
+    long_scope[0] = '/';
+    var watcher_db = try intercom.Doorbell.bind(io, scope, &long_scope, null);
+    defer watcher_db.close(io);
+
+    var watcher = try intercom.Offer.take(io, scope, "watcher-db");
+    defer watcher.withdraw(io, scope);
+    try watcher.write(io, scope, .{
+        .id = "watcher-db",
+        .title = "watcher-db",
+        .folder = "/Users/example/repo",
+        .mode = "auto",
+        .state = .idle,
+        .activity_ms = 1_000,
+        .pid = intercom.processId(),
+        .started_ms = 1_000,
+        .host = "studio",
+        .doorbell = watcher_db.path(),
+    });
+
+    app.main_agent.worker.processing = true;
+    const chat: FakeDrainRuntime.Chat = .{
+        .id = "recv-sec",
+        .title = "recv",
+        .mode = "auto",
+        .state = .working,
+        .agent = &app.main_agent,
+    };
+
+    try enqueueTestPeerMsg(io, scope, 0x701, "watcher-db", "recv-sec", "s1", 1_000, false);
+    FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 1_000, 1_000, false);
+    try std.testing.expectEqual(@as(usize, 1), app.posted.items.len);
+    try std.testing.expect(!slot.drain_retry_needed);
+
+    // Same-second mtime change sets drain_retry_needed once.
+    try enqueueTestPeerMsg(io, scope, 0x702, "watcher-db", "recv-sec", "s2", 3_000, false);
+    const cur_stamp = intercom.pollInboxStamp(io, scope, "recv-sec") orelse return error.TestUnexpectedResult;
+    var same_sec_prev = cur_stamp;
+    same_sec_prev.mtime_ns = if (@rem(cur_stamp.mtime_ns, std.time.ns_per_s) > 0) cur_stamp.mtime_ns - 1 else cur_stamp.mtime_ns + 1;
+    slot.inbox_stamp = same_sec_prev;
+    FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 3_000, 3_000, false);
+    try std.testing.expectEqual(@as(usize, 2), app.posted.items.len);
+    try std.testing.expect(slot.drain_retry_needed);
+
+    // Next poll drains even with an unchanged stamp (coarse-mtime update) and clears retry.
+    try enqueueTestPeerMsg(io, scope, 0x703, "watcher-db", "recv-sec", "s3", 5_000, true);
+    slot.inbox_stamp = intercom.pollInboxStamp(io, scope, "recv-sec");
+    FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 5_000, 5_000, false);
+    try std.testing.expectEqual(@as(usize, 3), app.posted.items.len);
+    try std.testing.expect(!slot.drain_retry_needed);
+
+    // Transitioning to idle fires the watch notice and rings watcher-db's doorbell.
+    app.main_agent.worker.processing = false;
+    FakeDrainRuntime.syncWatches(&app, slot, chat, scope, 5_100, 5_100);
+    try std.testing.expect(watcher_db.drain());
 }

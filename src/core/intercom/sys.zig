@@ -153,7 +153,7 @@ pub fn isSymlinkOwned(info: FileInfo) bool {
 
 /// Whether `info` describes a directory owned by the effective UID with no
 /// group or world permission bits (`mode & 0o077 == 0`).
-fn isDirPrivate(info: FileInfo) bool {
+pub fn isDirPrivate(info: FileInfo) bool {
     return isDirOwned(info) and (info.mode & 0o077) == 0;
 }
 
@@ -586,6 +586,76 @@ pub fn tryUnlinkAt(dir: Io.Dir, name: []const u8) bool {
 /// Best-effort unlink of `name` inside `dir`.
 pub fn unlinkAt(dir: Io.Dir, name: []const u8) void {
     _ = tryUnlinkAt(dir, name);
+}
+
+/// Removes an empty single-component directory `name` inside `parent`.
+pub fn removeDirAt(parent: Io.Dir, name: []const u8) bool {
+    if (comptime !supported) return false;
+    var z_buf: [max_name_bytes + 1]u8 = undefined;
+    const z = toSingleComponentName(&z_buf, name) orelse return false;
+    while (true) {
+        const err = if (comptime builtin.target.os.tag == .linux)
+            linux.errno(linux.unlinkat(parent.handle, z, linux.AT.REMOVEDIR))
+        else
+            posix.errno(system.unlinkat(parent.handle, z, posix.AT.REMOVEDIR));
+        switch (err) {
+            .SUCCESS => return true,
+            .INTR => continue,
+            // Best-effort cleanup: concurrent removal, non-empty dir, or permission error returns false.
+            else => return false,
+        }
+    }
+}
+
+/// Creates a brand-new `0o700` single-component directory inside `parent`
+/// (failing with `error.PathAlreadyExists` if it already exists) and opens it
+/// with `openPrivateDirAt`.
+pub fn createExclusivePrivateDirAt(parent: Io.Dir, name: []const u8) PrivateDirError!Io.Dir {
+    if (comptime !supported) return error.Unsupported;
+    var z_buf: [max_name_bytes + 1]u8 = undefined;
+    const z = toSingleComponentName(&z_buf, name) orelse return error.InvalidName;
+    while (true) {
+        const err = if (comptime builtin.target.os.tag == .linux)
+            linux.errno(linux.mkdirat(parent.handle, z, 0o700))
+        else
+            posix.errno(system.mkdirat(parent.handle, z, 0o700));
+        switch (err) {
+            .SUCCESS => break,
+            .INTR => continue,
+            .EXIST => return error.PathAlreadyExists,
+            .NOENT => return error.FileNotFound,
+            .ACCES, .PERM, .ROFS => return error.AccessDenied,
+            .LOOP => return error.SymLinkLoop,
+            .NOTDIR => return error.NotDir,
+            .NAMETOOLONG => return error.NameTooLong,
+            else => return error.Unexpected,
+        }
+    }
+    errdefer _ = removeDirAt(parent, name);
+    return openPrivateDirAt(parent, name);
+}
+
+/// Sets the mode bits of a single-component entry `name` inside `dir`.
+pub fn chmodAt(dir: Io.Dir, name: []const u8, mode: u32) OpenError!void {
+    if (comptime !supported) return error.Unsupported;
+    var z_buf: [max_name_bytes + 1]u8 = undefined;
+    const z = toSingleComponentName(&z_buf, name) orelse return error.NameTooLong;
+    while (true) {
+        const err = if (comptime builtin.target.os.tag == .linux)
+            linux.errno(linux.fchmodat(dir.handle, z, mode))
+        else
+            posix.errno(system.fchmodat(dir.handle, z, @intCast(mode), posix.AT.SYMLINK_NOFOLLOW));
+        switch (err) {
+            .SUCCESS => return,
+            .INTR => continue,
+            .NOENT => return error.FileNotFound,
+            .ACCES, .PERM, .ROFS => return error.AccessDenied,
+            .LOOP => return error.SymLinkLoop,
+            .NOTDIR => return error.NotDir,
+            .NAMETOOLONG => return error.NameTooLong,
+            else => return error.Unexpected,
+        }
+    }
 }
 
 /// Computes the boot-and-namespace-scoped discovery directory name into `buf`.

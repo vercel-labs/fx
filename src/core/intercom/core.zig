@@ -197,39 +197,54 @@ pub const RecordState = struct {
     title_hash: [32]u8 = @splat(0),
     title_len: u16 = 0,
     mode_hash: u64 = 0,
+    doorbell_hash: u64 = 0,
+    doorbell_len: u8 = 0,
+    has_doorbell: bool = false,
     state: contact.State = .idle,
     blocked: ?contact.Blocked = null,
     activity_ms: i64 = 0,
     initialized: bool = false,
     dirty: bool = true,
 
-    /// Updates `self` from the current chat snapshot. Marks `dirty = true` and
-    /// refreshes `activity_ms` whenever title, mode, state, or blocked changes.
+    /// Updates `self` from the current chat snapshot. Marks `dirty = true`
+    /// whenever any field changes, refreshing `activity_ms` on title, mode,
+    /// state, or blocked changes (not doorbell-only updates).
     pub fn update(
         self: *RecordState,
         title: []const u8,
         mode: []const u8,
         state: contact.State,
         blocked: ?contact.Blocked,
+        doorbell: ?[]const u8,
         now_ms: i64,
     ) void {
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(title, &digest, .{});
         const mode_hash = std.hash.Wyhash.hash(0, mode);
         const len: u16 = @intCast(@min(title.len, contact.max_title_bytes));
-        const changed = !self.initialized or
+        const has_db = doorbell != null;
+        const db_slice = doorbell orelse "";
+        const db_len: u8 = @intCast(@min(db_slice.len, contact.max_doorbell_bytes));
+        const db_hash = if (has_db) std.hash.Wyhash.hash(0, db_slice[0..db_len]) else 0;
+        const content_changed = !self.initialized or
             self.title_len != len or
             self.mode_hash != mode_hash or
             self.state != state or
             self.blocked != blocked or
             !std.mem.eql(u8, &self.title_hash, &digest);
-        if (!changed) return;
+        const doorbell_changed = self.has_doorbell != has_db or
+            self.doorbell_len != db_len or
+            self.doorbell_hash != db_hash;
+        if (!content_changed and !doorbell_changed) return;
         self.title_hash = digest;
         self.title_len = len;
         self.mode_hash = mode_hash;
+        self.doorbell_hash = db_hash;
+        self.doorbell_len = db_len;
+        self.has_doorbell = has_db;
         self.state = state;
         self.blocked = blocked;
-        self.activity_ms = now_ms;
+        if (content_changed) self.activity_ms = now_ms;
         self.initialized = true;
         self.dirty = true;
     }
@@ -973,14 +988,20 @@ test "PeerGuardState enforces guard order, non-mutation, hop cap, reset, and mod
 
 test "RecordState marks dirty only on observed field changes" {
     var rs: RecordState = .{};
-    rs.update("api", "auto", .idle, null, 100);
+    rs.update("api", "auto", .idle, null, null, 100);
     try std.testing.expect(rs.dirty);
     try std.testing.expectEqual(@as(i64, 100), rs.activity_ms);
     rs.dirty = false;
-    rs.update("api", "auto", .idle, null, 200);
+    rs.update("api", "auto", .idle, null, null, 200);
     try std.testing.expect(!rs.dirty);
     try std.testing.expectEqual(@as(i64, 100), rs.activity_ms);
-    rs.update("api", "auto", .working, null, 300);
+    rs.update("api", "auto", .idle, null, "/tmp/fx-ic-0123456789abcdef/d", 250);
+    try std.testing.expect(rs.dirty);
+    try std.testing.expectEqual(@as(i64, 100), rs.activity_ms);
+    rs.dirty = false;
+    rs.update("api", "auto", .idle, null, "/tmp/fx-ic-0123456789abcdef/d", 260);
+    try std.testing.expect(!rs.dirty);
+    rs.update("api", "auto", .working, null, "/tmp/fx-ic-0123456789abcdef/d", 300);
     try std.testing.expect(rs.dirty);
     try std.testing.expectEqual(@as(i64, 300), rs.activity_ms);
 }

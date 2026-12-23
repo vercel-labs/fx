@@ -9,6 +9,7 @@
 const contact = @import("contact.zig");
 const contacts = @import("contacts.zig");
 const core = @import("core.zig");
+const doorbell = @import("doorbell.zig");
 const spool = @import("spool.zig");
 const sys = @import("sys.zig");
 
@@ -71,6 +72,9 @@ pub const scan = contacts.scan;
 pub const DoctorReport = contacts.DoctorReport;
 pub const auditOrRepair = contacts.auditOrRepair;
 
+pub const Doorbell = doorbell.Doorbell;
+pub const ringDoorbell = doorbell.ring;
+
 pub const pollInboxStamp = spool.pollInboxStamp;
 pub const Source = spool.Source;
 pub const SenderMode = spool.SenderMode;
@@ -99,6 +103,7 @@ test {
     _ = contact;
     _ = contacts;
     _ = core;
+    _ = doorbell;
     _ = spool;
     _ = sys;
 }

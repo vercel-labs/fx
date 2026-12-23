@@ -23,22 +23,26 @@ pub const EventLoopCallbacks = struct {
     /// loop wakes to drain them (`transcript_io.owedOutputHandle`); null
     /// while nothing is owed.
     owed_output_handle: ?*const fn (*anyopaque) ?std.posix.fd_t = null,
+    /// Optional extra descriptor to watch for readability (such as the
+    /// intercom doorbell socket); returns `-1` when inactive.
+    extra_read_handle: ?*const fn (*anyopaque) std.posix.fd_t = null,
     /// Returns true once a close signal (`SIGTERM`, `SIGHUP`, outside `SIGINT`)
     /// has claimed the end of fx so the loop exits immediately to run normal
     /// exit presentation before the closer re-raises the signal (R1.8).
     close_signal_pending: ?*const fn () bool = null,
 };
 
-/// Waits for input, and for room on the terminal while it is owed bytes.
+/// Waits for input, room on the terminal while it is owed bytes, and any
+/// active extra wake descriptor.
 fn pollLoop(terminal: anytype, callbacks: EventLoopCallbacks, timeout_ms: i32) !shell_runtime.PollResult {
     const Terminal = switch (@typeInfo(@TypeOf(terminal))) {
         .pointer => |pointer| pointer.child,
         else => @TypeOf(terminal),
     };
     if (comptime @hasDecl(Terminal, "pollInputOrWritable")) {
-        if (callbacks.owed_output_handle) |handle| {
-            if (handle(callbacks.ctx)) |output| return terminal.pollInputOrWritable(timeout_ms, output);
-        }
+        const output: std.posix.fd_t = if (callbacks.owed_output_handle) |handle| handle(callbacks.ctx) orelse -1 else -1;
+        const extra_read: std.posix.fd_t = if (callbacks.extra_read_handle) |handle| handle(callbacks.ctx) else -1;
+        if (output >= 0 or extra_read >= 0) return terminal.pollInputOrWritable(timeout_ms, output, extra_read);
     }
     return terminal.pollInput(timeout_ms);
 }
