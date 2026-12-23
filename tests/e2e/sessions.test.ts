@@ -4084,7 +4084,7 @@ async function forkMenuSelected(session: TmuxSession) {
   const composer = plain.findLastIndex(isComposerLine);
   for (let index = composer + 1; index < lines.length; index += 1) {
     const trimmed = plain[index]!.trim();
-    if (!lines[index]!.includes("\x1b[1m") || /^Fork(\s|$)/.test(trimmed)) continue;
+    if (!lines[index]!.includes("\x1b[1m") || /^fork(\s|$)/.test(trimmed)) continue;
     return trimmed.replace(/^\d+\s+/, "");
   }
   return "";
