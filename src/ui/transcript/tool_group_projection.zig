@@ -11398,6 +11398,7 @@ fn buildProjection(
 ) !Projection {
     var projection: Projection = .{};
     errdefer projection.deinit(alloc);
+    try projection.entry_actions.ensureTotalCapacity(alloc, entries.len);
     var detail_indices: std.AutoHashMapUnmanaged(u32, usize) = .empty;
     defer detail_indices.deinit(alloc);
     const presentation_group_indices = try alloc.alloc(?usize, entries.len);

@@ -402,6 +402,28 @@ Commit ==
   /\ last' = "Commit"
   /\ UNCHANGED <<effortOf, model, bound, nextTurn, nextStep, open, steps>>
 
+\* A request of the running turn carries the block its model wrote, and the
+\* provider refuses it: a route that cannot read the block, such as an AI
+\* Gateway fallback without on-demand compaction. fx drops the block for its
+\* own exact text of the same turns, which it keeps beside the block, so no
+\* model is asked and nothing can fail. Every item after it stays, each step
+\* whose reasoning a provider binds sent as text, as after fx's own summary
+\* (AsText). fx saves that like any compaction and the request goes again
+\* (`src/core/compactor/compactor.zig`, Request.drop_block). Planted defect
+\* drop_keeps_kept: fx swaps only the block for its text and keeps the items
+\* after it with their reasoning.
+DropBlock ==
+  /\ Idle /\ open # 0 /\ compactions < MaxCompactions
+  /\ Len(ctx) > 0 /\ ctx[1].k = "block" /\ ctx[1].m = model
+  /\ LET dropped == << FxSummary(compactions + 1) >> \o
+                    (IF Bug = "drop_keeps_kept" THEN Tail(ctx) ELSE AsText(Tail(ctx)))
+     IN /\ ctx' = dropped
+        /\ updateOf' = UpdatesAfter(dropped, updateOf)
+        /\ stale' = StaleAfter(dropped)
+  /\ compactions' = compactions + 1
+  /\ last' = "DropBlock"
+  /\ UNCHANGED <<effortOf, model, bound, nextTurn, nextStep, open, steps, pending>>
+
 \* fx exits before the commit: nothing was saved.
 Crash ==
   /\ pending.state # "none"
@@ -412,6 +434,7 @@ Crash ==
 Next ==
   \/ NewTurn \/ AddStep \/ EndTurn \/ Abort \/ SwitchModel \/ PickBeforeReply
   \/ KeepCompaction \/ WholeCompaction \/ Reply \/ Resend \/ Commit \/ Crash
+  \/ DropBlock
 
 Spec == Init /\ [][Next]_vars /\ WF_vars(Reply) /\ WF_vars(Resend) /\ WF_vars(Commit)
 
