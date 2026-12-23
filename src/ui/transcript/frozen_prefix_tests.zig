@@ -1268,17 +1268,17 @@ test "queued calls in two groups and a call outside the last group rebuild from 
         .arguments_json = "{\"command\":\"make\"}",
     } });
     const first_id = runtime.notebook.entries.items[runtime.notebook.entries.items.len - 1].id();
-    const second = types.ToolLifecycleId{ .turn_id = 501, .call_id = "second" };
+    const third = types.ToolLifecycleId{ .turn_id = 502, .call_id = "third" };
     _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
-        .id = second,
-        .presentation_group_id = .{ .turn_id = 501, .anchor_step_id = 1 },
+        .id = third,
         .tool_name = "run_command",
         .activity_kind = .command,
         .arguments_json = "{\"command\":\"make\"}",
     } });
-    const third = types.ToolLifecycleId{ .turn_id = 502, .call_id = "third" };
+    const second = types.ToolLifecycleId{ .turn_id = 501, .call_id = "second" };
     _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
-        .id = third,
+        .id = second,
+        .presentation_group_id = .{ .turn_id = 501, .anchor_step_id = 1 },
         .tool_name = "run_command",
         .activity_kind = .command,
         .arguments_json = "{\"command\":\"make\"}",
@@ -1289,14 +1289,27 @@ test "queued calls in two groups and a call outside the last group rebuild from 
     for (runtime.notebook.entries.items, 0..) |entry, index| {
         if (entry.id() == first_id) first_index = index;
     }
-    try std.testing.expectEqual(first_index, runtime.notebook.derived.memo.queued.?.first);
+    const queued = runtime.notebook.derived.memo.queued orelse return error.MissingQueuedCalls;
+    try std.testing.expectEqual(first_index, queued.first);
     runtime.tail_preview_max_rows = 8;
     const total = runtime.notebook.entries.items.len;
     const builds = Builds.start();
     try prepare(alloc, &runtime);
-    try std.testing.expectEqual(first_index, runtime.notebook.derived.memo.queued.?.first);
+    const queued_again = runtime.notebook.derived.memo.queued orelse return error.MissingQueuedCalls;
+    try std.testing.expectEqual(first_index, queued_again.first);
     try shellExpectAtLeast(builds.entriesRead(), 1, "two groups built something");
     try shellExpectAtMost(builds.entriesRead(), total - turn_start + 4, "two groups entriesRead");
+    _ = try expectSameAsFull(alloc, &runtime);
+    const fourth = types.ToolLifecycleId{ .turn_id = 503, .call_id = "fourth" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+        .id = fourth,
+        .tool_name = "run_command",
+        .activity_kind = .command,
+        .arguments_json = "{\"command\":\"make\"}",
+    } });
+    runtime.tail_preview_max_rows = 8;
+    try prepare(alloc, &runtime);
+    if (runtime.notebook.derived.memo.queued != null) return error.ExpectedNoQueuedBudget;
     _ = try expectSameAsFull(alloc, &runtime);
 }
 
@@ -1336,10 +1349,12 @@ test "a queued row moved to the end keeps the lowest entry index" {
     try std.testing.expect(first_index > second_index);
     runtime.tail_preview_max_rows = 20;
     try prepare(alloc, &runtime);
-    try std.testing.expectEqual(second_index, runtime.notebook.derived.memo.queued.?.first);
+    const queued = runtime.notebook.derived.memo.queued orelse return error.MissingQueuedCalls;
+    try std.testing.expectEqual(second_index, queued.first);
     runtime.tail_preview_max_rows = 8;
     try prepare(alloc, &runtime);
-    try std.testing.expectEqual(second_index, runtime.notebook.derived.memo.queued.?.first);
+    const queued_after = runtime.notebook.derived.memo.queued orelse return error.MissingQueuedCalls;
+    try std.testing.expectEqual(second_index, queued_after.first);
     _ = try expectSameAsFull(alloc, &runtime);
 }
 
