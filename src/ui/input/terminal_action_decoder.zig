@@ -36,26 +36,80 @@ pub const Decoder = struct {
     param: u16 = 0,
     param2: u16 = 0,
     started_ms: i64 = 0,
+    /// Original wire arrival timestamp (ms) of the currently held bare Escape
+    /// (`stage == 1`). Used for the 30 ms arrival-triggered non-introducer
+    /// pairing cutoff independently of `started_ms` (which governs quiet-flush
+    /// deadlines after an upstream reader handoff).
+    escape_arrival_ms: i64 = 0,
     /// Absolute timestamp when the current control-string introducer arrived;
     /// never refreshed by payload bytes so continuous typing cannot extend a
     /// hold past `timeout_ms`.
     control_string_started_ms: i64 = 0,
     cancel_pending: bool = false,
+    /// True if any byte accumulated in the currently pending escape/CSI/SS3/
+    /// Kitty/mouse sequence carried untrusted replay provenance (`RULES.md` R4.1).
+    pending_untrusted: bool = false,
+    /// Provenance bit of the second `0x1b` while in double bare Escape (`\x1b\x1b`).
+    second_escape_untrusted: bool = false,
+    /// Provenance bit of the trailing `0x1b` in `control_string_escape_stage`.
+    control_string_escape_untrusted: bool = false,
     /// Latched while the pending sequence began or advanced on a decision/auth
     /// surface so a partial bracketed-paste start marker never quiet-expires.
     paste_marker_no_idle_timeout: bool = false,
+    /// Set when an incomplete CSI (`ESC [` + optional params) was aborted by a
+    /// fresh `0x1b` on a focused decision/auth surface (`RULES.md` R4.1): if
+    /// the interrupting escape sequence resolves to `.ignore` or quiet-expires,
+    /// transitions into timing-independent `orphan_csi` so following CPR tail
+    /// bytes (`21;1R`) cannot act as trusted keys.
+    aborted_csi_pending: bool = false,
+    /// True once an incomplete CSI sequence has remained pending across a read
+    /// delivery boundary or >= 30 ms quiet gap (`RULES.md` R3.8, R4.1). If it
+    /// later completes on a decision/auth surface into an unrecognized `.ignore`
+    /// sequence (such as user `'n'` completing a stalled `ESC[?`), the decoder
+    /// marks the discard so the sticky `decision_dropped_input_guard` latches.
+    csi_held_across_gap: bool = false,
+    /// Previous byte fed into the currently pending CSI sequence, used to
+    /// distinguish DECRPM (`$y`) from a non-reply `'y'` completing a held CSI.
+    csi_prev_byte: u8 = 0,
     late_marker: LateMarker = .{},
     alt_string_replay: AltStringReplay = .{},
     /// A legacy mouse report whose column or row byte was an Esc, which the
     /// next byte decides (`feedAfterX10Escape`).
     x10_escape: X10Escape = .none,
+    x10_escape_untrusted: bool = false,
     /// Set when flushing a double bare Escape (`\x1b\x1b`) so the replayed
     /// second `0x1b` emits `.escape` immediately without waiting another timeout.
     pending_double_escape: bool = false,
+    pending_double_escape_untrusted: bool = false,
+    /// Optional byte to replay after the second `.escape` of a flushed double
+    /// bare Escape (for example when a non-introducer byte arrives after expiry).
+    pending_double_escape_then: ?u8 = null,
+    pending_double_escape_then_untrusted: bool = false,
     /// Retains protocol ownership when a control-string introducer (`ESC ]`,
     /// `ESC P`, `ESC _`, `ESC ^`, `ESC X`) stalls on a decision/auth surface so
     /// fragmented tails cannot arrive as raw approval/answer keys (R4.1).
     orphan_control_string: OrphanControlString = .{},
+    /// Retains protocol ownership when an incomplete CSI (`ESC [` + optional
+    /// parameter/intermediate bytes) expires on quiet timeout while a decision
+    /// or auth surface is focused (`RULES.md` R4.1). Timing-independent: no
+    /// idle timeout while the decision/auth surface remains focused.
+    orphan_csi: OrphanCsi = .{},
+    /// Remaining UTF-8 continuation bytes expected for an in-progress
+    /// multi-byte character so valid UTF-8 continuations in `0x80..0x9F`
+    /// (`国` = `E5 9B BD`, `😀` = `F0 9F 98 80`, `ě` = `C4 9B`) stay trusted
+    /// while bare 8-bit C1 controls outside UTF-8 (`0x9B` CSI, `0x9D` OSC,
+    /// etc.) are treated as untrusted terminal output (`RULES.md` R4.1, R3.8).
+    utf8_continuations_remaining: u8 = 0,
+
+    const OrphanCsi = struct {
+        active: bool = false,
+        /// When entered from bare `ESC [` (stage 2), tracks exact match against
+        /// `LateMarker.rest[1..]` (`"200~"`) so a split bracketed-paste start
+        /// still emits `.paste_start`; null once any byte diverges or when
+        /// entered after parameters already arrived.
+        paste_next: ?u8 = null,
+        dropped_bytes: u32 = 0,
+    };
 
     const OrphanControlString = struct {
         active: bool = false,
@@ -83,10 +137,15 @@ pub const Decoder = struct {
         /// One extra slot beyond `capacity` holds a trailing `0x1b` when a
         /// control string is interrupted in `control_string_escape_stage`.
         buf: [capacity + 1]u8 = undefined,
+        /// Per-byte provenance for `buf`; every byte buffered in an unclosed
+        /// control string replays as untrusted (`RULES.md` R4.1).
+        buf_untrusted: [capacity + 1]bool = @splat(false),
+        introducer_untrusted: bool = false,
         len: u16 = 0,
         active: bool = false,
         give_back: ?u16 = null,
         then: ?u8 = null,
+        then_untrusted: bool = false,
     };
 
     /// The rest of a bracketed paste's start marker that comes after its
@@ -112,9 +171,16 @@ pub const Decoder = struct {
         /// 4 after `ESC [ 200`.
         held_from: u8 = 0,
         until_ms: i64 = 0,
+        /// Per-byte provenance for each held byte in `rest[held_from..next]`.
+        held_untrusted: [rest.len]bool = @splat(false),
         /// When true (decision/auth surface), held suffix bytes never quiet-expire
         /// and `Esc` or `Ctrl+C` discards them instead of replaying raw digits.
         no_idle_timeout: bool = false,
+        /// True when opened from an untrusted bare `ESC` on a decision/auth
+        /// surface (`RULES.md` R4.1): if `'['` matches and a non-paste CSI byte
+        /// arrives (`[21;1R`), transitions into timing-independent `orphan_csi`
+        /// so neither held digits nor trailing `;1R` bytes can become keys.
+        origin_untrusted: bool = false,
         /// Set when a decision/auth surface closes while an unheld `LateMarker(0)`
         /// opened on that surface (e.g. bare `Esc` denied an approval card) so a
         /// late `split=1` `[200~` burst still enters paste without submitting,
@@ -125,6 +191,7 @@ pub const Decoder = struct {
         give_back_end: u8 = 0,
         /// The byte that broke the match, decoded after the held bytes.
         then: ?u8 = null,
+        then_untrusted: bool = false,
 
         fn open(at: u8, now_ms: i64, no_idle_timeout: bool) LateMarker {
             return .{
@@ -143,6 +210,14 @@ pub const Decoder = struct {
 
     pub fn reset(self: *Decoder) void {
         self.* = .{};
+    }
+
+    /// Marks any incomplete CSI still open at the end of a terminal read
+    /// delivery as held across a read boundary (`RULES.md` R3.8, R4.1).
+    pub fn noteDeliveryEnd(self: *Decoder) void {
+        if (escape_parser.isCsiStage(self.stage)) {
+            self.csi_held_across_gap = true;
+        }
     }
 
     /// Clears decision/auth no-idle-timeout protection once the surface closes,
@@ -199,6 +274,7 @@ pub const Decoder = struct {
         context: input_action.TerminalDecodeContext,
         names_chord: bool,
     ) input_action.TerminalInputIngress {
+        const untrusted = context.from_reply_hold;
         var ingress = input_action.TerminalInputIngress{
             .interrupts_pending_text = byte < 0x80 and !context.paste_active,
         };
@@ -214,7 +290,7 @@ pub const Decoder = struct {
                     debug_trace.logf("input", "orphan control string ended bytes={d} reason=st", .{total});
                     self.reset();
                     ingress.discarded = .all;
-                    appendAction(&ingress, .ignore, false, null);
+                    appendAction(&ingress, .ignore, false, null, false);
                     return ingress;
                 }
                 // VT500 model: ESC ended the orphan control string; clear
@@ -242,9 +318,13 @@ pub const Decoder = struct {
                 );
                 self.orphan_control_string = .{};
             } else {
-                self.consumeOrphanControlStringByte(byte, context.now_ms, context.cancel_pending, &ingress);
+                self.consumeOrphanControlStringByte(byte, context.now_ms, context.cancel_pending, untrusted, &ingress);
                 return ingress;
             }
+        }
+
+        if (self.orphan_csi.active) {
+            if (self.consumeOrphanCsiByte(byte, &ingress)) return ingress;
         }
 
         if (self.late_marker.give_back) |at| {
@@ -255,9 +335,17 @@ pub const Decoder = struct {
             self.late_marker = .{};
         }
         if (self.pending_double_escape) {
+            const double_untrusted = self.pending_double_escape_untrusted or untrusted;
             self.pending_double_escape = false;
+            self.pending_double_escape_untrusted = false;
+            const then = self.pending_double_escape_then;
+            const then_untrusted = self.pending_double_escape_then_untrusted;
+            self.pending_double_escape_then = null;
+            self.pending_double_escape_then_untrusted = false;
             if (byte == 0x1b) {
-                appendAction(&ingress, .escape, false, null);
+                appendAction(&ingress, .escape, false, null, double_untrusted);
+                ingress.replay_byte_after_routing = then;
+                ingress.replay_byte_untrusted = then_untrusted;
                 return ingress;
             }
         }
@@ -269,16 +357,58 @@ pub const Decoder = struct {
             self.alt_string_replay = .{};
         }
         if (self.stage == 0 and self.late_marker.next != null) {
-            if (self.feedLateMarker(byte, context.now_ms, context.paste_marker_no_idle_timeout, &ingress)) return ingress;
+            const late_untrusted = untrusted or (context.cpr_fence_active and isCprPlainByte(byte));
+            if (self.feedLateMarker(byte, context.now_ms, late_untrusted, context.paste_marker_no_idle_timeout, &ingress)) return ingress;
         }
         if (self.x10_escape != .none) {
-            if (self.feedAfterX10Escape(byte, context, &ingress)) return ingress;
+            if (self.feedAfterX10Escape(byte, context, untrusted, &ingress)) return ingress;
         }
 
         if (byte == 0x1b and self.stage == 0) {
-            self.beginEscape(context.now_ms, context.cancel_pending);
+            self.utf8_continuations_remaining = 0;
+            self.beginEscape(context.now_ms, context.cancel_pending, untrusted);
+            if (context.escape_arrival_ms) |arrived_ms| self.escape_arrival_ms = arrived_ms;
             self.paste_marker_no_idle_timeout = context.paste_marker_no_idle_timeout;
             return ingress;
+        }
+
+        if (self.stage == 0) {
+            if (self.utf8_continuations_remaining > 0) {
+                if (byte >= 0x80 and byte <= 0xBF) {
+                    self.utf8_continuations_remaining -= 1;
+                } else {
+                    self.utf8_continuations_remaining = 0;
+                }
+            } else if (byte >= 0x80 and byte <= 0x9F) {
+                // fx never enables 8-bit S8C1T controls, so a bare `0x80..0x9F`
+                // outside a UTF-8 lead byte is an 8-bit C1 terminal control.
+                // On decision/auth surfaces, `0x9B` starts timing-independent
+                // `orphan_csi`, C1 control-string introducers start
+                // `orphan_control_string`, and any other bare C1 is dropped
+                // (`RULES.md` R4.1).
+                if (context.decision_surface_focused) {
+                    if (byte == 0x9B) {
+                        self.orphan_csi = .{ .active = true, .paste_next = null };
+                        debug_trace.logf("input", "orphan csi entered c1=true", .{});
+                    } else if (byte == 0x9D or byte == 0x90 or byte == 0x98 or byte == 0x9E or byte == 0x9F) {
+                        self.enterOrphanForIntroducer(byte == 0x9D, context.now_ms);
+                    } else {
+                        debug_trace.logf("input", "dropped bare c1 control byte code=0x{x:0>2}", .{byte});
+                    }
+                    ingress.discarded = .all;
+                    appendAction(&ingress, .ignore, false, null, true);
+                    return ingress;
+                }
+                appendRaw(&ingress, byte, null, true);
+                return ingress;
+            }
+            if (byte >= 0xC2 and byte <= 0xDF) {
+                self.utf8_continuations_remaining = 1;
+            } else if (byte >= 0xE0 and byte <= 0xEF) {
+                self.utf8_continuations_remaining = 2;
+            } else if (byte >= 0xF0 and byte <= 0xF4) {
+                self.utf8_continuations_remaining = 3;
+            }
         }
 
         if (escape_parser.isMouseReportDiscardStage(self.stage)) {
@@ -290,7 +420,10 @@ pub const Decoder = struct {
                 byte,
             );
             switch (discard) {
-                .pending => self.started_ms = context.now_ms,
+                .pending => {
+                    self.started_ms = context.now_ms;
+                    self.pending_untrusted = self.pending_untrusted or untrusted;
+                },
                 .report_end => {
                     debug_trace.logf("input", "discard pending mouse report reason=report_end", .{});
                     self.finishEscape();
@@ -305,6 +438,8 @@ pub const Decoder = struct {
                     debug_trace.logf("input", "discard pending mouse report reason=restart", .{});
                     self.started_ms = context.now_ms;
                     self.cancel_pending = context.cancel_pending;
+                    self.pending_untrusted = untrusted;
+                    self.second_escape_untrusted = false;
                     ingress.discarded = .before_byte;
                 },
             }
@@ -318,7 +453,7 @@ pub const Decoder = struct {
         if (byte == 0x1b and escape_parser.isLegacyX10PayloadStage(self.stage)) {
             if (escape_parser.isLegacyX10ButtonStage(self.stage)) {
                 debug_trace.logf("input", "discard pending mouse report reason=escape", .{});
-                self.beginEscape(context.now_ms, context.cancel_pending);
+                self.beginEscape(context.now_ms, context.cancel_pending, untrusted);
                 ingress.discarded = .before_byte;
                 return ingress;
             }
@@ -329,11 +464,31 @@ pub const Decoder = struct {
                 _ = escape_parser.consumeKeyReport(&self.stage, &self.param, &self.param2, &self.mouse, byte, &no_chord);
                 self.x10_escape = .column;
             }
+            self.x10_escape_untrusted = untrusted;
             self.started_ms = context.now_ms;
             return ingress;
         }
 
         if (self.stage != 0) {
+            if (escape_parser.isBareEscapeStage(self.stage)) {
+                if (context.escape_timeout_ms) |timeout_ms| {
+                    if (context.now_ms - self.escape_arrival_ms >= timeout_ms and
+                        !escape_parser.isEscapeSequenceIntroducerByte(byte))
+                    {
+                        self.expireBareEscape(
+                            context.now_ms,
+                            context.decision_surface_focused,
+                            context.cpr_fence_active,
+                            context.paste_marker_no_idle_timeout,
+                            byte,
+                            untrusted,
+                            context.escape_arrival_ms,
+                            &ingress,
+                        );
+                        return ingress;
+                    }
+                }
+            }
             if (byte == 0x03 and escape_parser.isCsiStage(self.stage)) {
                 if (escape_parser.startsPasteStartMarker(self.stage, self.param, self.param2)) {
                     debug_trace.logf("input", "discard pending paste start marker reason=ctrl_c", .{});
@@ -342,8 +497,8 @@ pub const Decoder = struct {
                 }
                 self.reset();
                 ingress.discarded = .before_byte;
-                const control_chord = if (names_chord) shortcut_rules.fromControlByte(byte) else null;
-                appendRaw(&ingress, byte, control_chord);
+                const control_chord = if (names_chord and !untrusted) shortcut_rules.fromControlByte(byte) else null;
+                appendRaw(&ingress, byte, control_chord, untrusted);
                 return ingress;
             }
             if (context.paste_marker_no_idle_timeout) self.paste_marker_no_idle_timeout = true;
@@ -359,18 +514,20 @@ pub const Decoder = struct {
                         // VT500 model on decision/auth surfaces: discard the
                         // incomplete control string and decode `ESC + byte`
                         // normally (so `ESC [ 200 ~` or arrow/Kitty keys work).
+                        const esc_untrusted = self.control_string_escape_untrusted;
                         debug_trace.logf(
                             "input",
                             "orphan control string ended bytes={d} reason=escape_interrupt",
                             .{self.alt_string_replay.len},
                         );
                         self.reset();
-                        self.beginEscape(context.now_ms, context.cancel_pending);
+                        self.beginEscape(context.now_ms, context.cancel_pending, esc_untrusted);
                     } else {
                         // Non-ST `ESC` + `byte`: replay the Alt chord, buffered bytes, `ESC`, and `byte`.
                         self.alt_string_replay.buf[self.alt_string_replay.len] = 0x1b;
+                        self.alt_string_replay.buf_untrusted[self.alt_string_replay.len] = true;
                         self.alt_string_replay.len += 1;
-                        self.beginAltStringGiveBack(&ingress, byte);
+                        self.beginAltStringGiveBack(&ingress, byte, untrusted);
                         return ingress;
                     }
                 } else if (escape_parser.isOscStringStage(self.stage) and byte == 0x07) {
@@ -385,10 +542,10 @@ pub const Decoder = struct {
                         );
                         self.reset();
                         ingress.discarded = .all;
-                        appendAction(&ingress, .ignore, false, null);
+                        appendAction(&ingress, .ignore, false, null, false);
                         return ingress;
                     } else {
-                        self.beginAltStringGiveBack(&ingress, byte);
+                        self.beginAltStringGiveBack(&ingress, byte, untrusted);
                         return ingress;
                     }
                 } else if ((byte == 0x18 or byte == 0x1a) and context.orphan_control_string) {
@@ -399,21 +556,28 @@ pub const Decoder = struct {
                     );
                     self.reset();
                     ingress.discarded = .all;
-                    appendAction(&ingress, .ignore, false, null);
+                    appendAction(&ingress, .ignore, false, null, false);
                     return ingress;
-                } else if (byte != 0x1b) {
+                } else if (byte == 0x1b) {
+                    self.control_string_escape_untrusted = untrusted;
+                } else {
                     if (self.alt_string_replay.len == AltStringReplay.capacity) {
                         if (context.orphan_control_string) {
                             self.enterOrphanControlString(context.now_ms, &ingress);
-                            self.consumeOrphanControlStringByte(byte, context.now_ms, context.cancel_pending, &ingress);
+                            self.consumeOrphanControlStringByte(byte, context.now_ms, context.cancel_pending, untrusted, &ingress);
                             return ingress;
                         }
-                        self.beginAltStringGiveBack(&ingress, byte);
+                        self.beginAltStringGiveBack(&ingress, byte, untrusted);
                         return ingress;
                     }
                     self.alt_string_replay.buf[self.alt_string_replay.len] = byte;
+                    self.alt_string_replay.buf_untrusted[self.alt_string_replay.len] = true;
                     self.alt_string_replay.len += 1;
                 }
+            }
+            const prev_csi_byte = self.csi_prev_byte;
+            if (escape_parser.isCsiStage(self.stage) and context.now_ms - self.started_ms >= 30) {
+                self.csi_held_across_gap = true;
             }
             var report_chord: ?shortcut_rules.Chord = null;
             const action = escape_parser.consumeKeyReport(
@@ -428,8 +592,10 @@ pub const Decoder = struct {
 
             if (!escape_parser.isControlStringStage(prior_stage) and escape_parser.isControlStringStage(self.stage)) {
                 self.control_string_started_ms = context.now_ms;
+                self.control_string_escape_untrusted = false;
                 self.alt_string_replay = .{
                     .alt_chord = if (names_chord) escape_parser.controlStringAltChord(self.stage, byte) else null,
+                    .introducer_untrusted = self.pending_untrusted or self.second_escape_untrusted or untrusted,
                     .active = true,
                 };
             }
@@ -441,21 +607,46 @@ pub const Decoder = struct {
                     debug_trace.logf("input", "discard pending control sequence reason=escape", .{});
                 }
                 self.started_ms = context.now_ms;
+                self.escape_arrival_ms = context.escape_arrival_ms orelse context.now_ms;
                 if (escape_parser.isDoubleBareEscapeStage(prior_stage)) {
                     // Third (or later) consecutive raw ESC: emit the oldest ESC
                     // immediately while keeping `\x1b\x1b` pending for Option+arrow
                     // or double-Esc flush (F-T7224-01, R3.8).
                     const was_cancel_pending = self.cancel_pending;
+                    const oldest_untrusted = self.pending_untrusted;
                     self.cancel_pending = context.cancel_pending;
-                    appendAction(&ingress, .escape, was_cancel_pending, null);
+                    self.pending_untrusted = self.second_escape_untrusted;
+                    self.second_escape_untrusted = untrusted;
+                    appendAction(&ingress, .escape, was_cancel_pending, null, oldest_untrusted);
+                    return ingress;
+                }
+                if (escape_parser.isDoubleBareEscapeStage(self.stage)) {
+                    // Second consecutive raw ESC (`stage 1 -> double_bare_escape`):
+                    // keep each ESC's provenance bit independently.
+                    self.second_escape_untrusted = untrusted;
+                    self.cancel_pending = context.cancel_pending;
+                    ingress.discarded = .before_byte;
                     return ingress;
                 }
                 self.cancel_pending = context.cancel_pending;
+                self.pending_untrusted = untrusted;
+                self.second_escape_untrusted = false;
+                self.csi_held_across_gap = false;
+                self.csi_prev_byte = 0;
+                if (context.decision_surface_focused and escape_parser.isIncompleteCsiStage(prior_stage)) {
+                    self.aborted_csi_pending = true;
+                }
                 ingress.discarded = .before_byte;
                 return ingress;
             }
 
-            if (self.stage != 0) self.started_ms = context.now_ms;
+            const seq_untrusted = self.pending_untrusted or self.second_escape_untrusted or untrusted;
+            if (self.stage != 0) {
+                self.started_ms = context.now_ms;
+                self.pending_untrusted = seq_untrusted;
+                self.second_escape_untrusted = false;
+                self.csi_prev_byte = byte;
+            }
 
             if (prior_stage == 1 and
                 self.stage == 0 and
@@ -463,33 +654,79 @@ pub const Decoder = struct {
                 shouldReplayControlAfterBareEscape(byte))
             {
                 const was_cancel_pending = self.takeCancelPending();
-                appendAction(&ingress, .escape, was_cancel_pending, null);
+                const esc_untrusted = self.pending_untrusted;
+                self.finishEscape();
+                appendAction(&ingress, .escape, was_cancel_pending, null, esc_untrusted);
                 ingress.replay_byte_after_routing = byte;
+                ingress.replay_byte_untrusted = untrusted;
                 return ingress;
             }
 
             if (action) |resolved| {
                 const was_cancel_pending = self.takeCancelPending();
-                appendAction(&ingress, resolved, was_cancel_pending, chord);
+                const was_aborted_csi = self.aborted_csi_pending;
+                const was_held_csi_gap = self.csi_held_across_gap;
+                if (self.stage == 0) self.finishEscape();
+                if (was_aborted_csi and self.stage == 0 and context.decision_surface_focused and resolved == .ignore) {
+                    self.orphan_csi = .{ .active = true, .paste_next = null };
+                    debug_trace.logf("input", "orphan csi entered aborted_csi=true", .{});
+                }
+                const held_csi_non_reply = was_held_csi_gap and
+                    self.stage == 0 and
+                    context.decision_surface_focused and
+                    resolved == .ignore and
+                    escape_parser.isCsiStage(prior_stage) and
+                    !isRecognizedTerminalCsiReplyFinal(byte, prev_csi_byte);
+                if (held_csi_non_reply) {
+                    debug_trace.logf("input", "held csi completed by non-reply byte", .{});
+                    ingress.discarded = .all;
+                }
+                appendAction(
+                    &ingress,
+                    resolved,
+                    was_cancel_pending,
+                    if (seq_untrusted) null else chord,
+                    seq_untrusted or held_csi_non_reply,
+                );
                 return ingress;
             }
 
             if (self.stage != 0 or prior_stage != 0) {
                 if (self.stage == 0) {
                     _ = self.takeCancelPending();
-                    appendAction(&ingress, .ignore, false, null);
+                    const was_aborted_csi = self.aborted_csi_pending;
+                    const was_held_csi_gap = self.csi_held_across_gap;
+                    self.finishEscape();
+                    if (was_aborted_csi and context.decision_surface_focused) {
+                        self.orphan_csi = .{ .active = true, .paste_next = null };
+                        debug_trace.logf("input", "orphan csi entered aborted_csi=true", .{});
+                    }
+                    const held_csi_non_reply = was_held_csi_gap and
+                        context.decision_surface_focused and
+                        escape_parser.isCsiStage(prior_stage) and
+                        !isRecognizedTerminalCsiReplyFinal(byte, prev_csi_byte);
+                    if (held_csi_non_reply) {
+                        debug_trace.logf("input", "held csi completed by non-reply byte", .{});
+                        ingress.discarded = .all;
+                    }
+                    appendAction(&ingress, .ignore, false, null, seq_untrusted or held_csi_non_reply);
                 }
                 return ingress;
             }
         }
 
-        const control_chord = if (names_chord) shortcut_rules.fromControlByte(byte) else null;
+        const cpr_fence_untrusted = untrusted or (context.cpr_fence_active and isCprPlainByte(byte));
+        const control_chord = if (names_chord and !cpr_fence_untrusted) shortcut_rules.fromControlByte(byte) else null;
         if (escape_parser.controlByteFeatureAction(byte)) |resolved| {
-            appendAction(&ingress, resolved, false, control_chord);
+            appendAction(&ingress, resolved, false, control_chord, cpr_fence_untrusted);
         } else {
-            appendRaw(&ingress, byte, control_chord);
+            appendRaw(&ingress, byte, control_chord, cpr_fence_untrusted);
         }
         return ingress;
+    }
+
+    fn isCprPlainByte(byte: u8) bool {
+        return byte == '[' or byte == ';' or byte == '?' or byte == 'R' or (byte >= '0' and byte <= '9');
     }
 
     /// Whether the pending sequence is a lone bare Escape byte (`stage == 1`).
@@ -593,23 +830,93 @@ pub const Decoder = struct {
         return ingress;
     }
 
-    /// Ends orphan control-string discard immediately (for example, when the
-    /// decision/auth surface closes). Returns true if orphan state was active.
+    /// Ends orphan control-string and orphan CSI discard immediately (for
+    /// example, when the decision/auth surface closes). Returns true if either
+    /// orphan state was active.
     pub fn clearOrphanControlString(self: *Decoder, reason: []const u8) bool {
-        if (!self.orphan_control_string.active) return false;
-        debug_trace.logf(
-            "input",
-            "orphan control string ended reason={s} dropped_bytes={d}",
-            .{ reason, self.orphan_control_string.dropped_bytes },
-        );
-        self.orphan_control_string = .{};
-        return true;
+        var cleared = false;
+        if (self.orphan_control_string.active) {
+            debug_trace.logf(
+                "input",
+                "orphan control string ended reason={s} dropped_bytes={d}",
+                .{ reason, self.orphan_control_string.dropped_bytes },
+            );
+            self.orphan_control_string = .{};
+            cleared = true;
+        }
+        if (self.orphan_csi.active) {
+            debug_trace.logf(
+                "input",
+                "orphan csi ended reason={s} dropped_bytes={d}",
+                .{ reason, self.orphan_csi.dropped_bytes },
+            );
+            self.orphan_csi = .{};
+            cleared = true;
+        }
+        return cleared;
     }
 
-    /// True while orphan control-string discard has dropped at least one byte
-    /// and is still active, so the UI shows a non-silent recovery hint (R3.8).
+    fn consumeOrphanCsiByte(
+        self: *Decoder,
+        byte: u8,
+        ingress: *input_action.TerminalInputIngress,
+    ) bool {
+        if (byte == 0x1b) {
+            debug_trace.logf(
+                "input",
+                "orphan csi ended bytes={d} reason=escape_interrupt",
+                .{self.orphan_csi.dropped_bytes},
+            );
+            self.orphan_csi = .{};
+            return false;
+        }
+        // CSI parameter bytes (`0x30..0x3F`: `0-9:;<=>?`) and intermediate
+        // bytes (`0x20..0x2F`) belong to the abandoned CSI tail.
+        if ((byte >= 0x30 and byte <= 0x3F) or (byte >= 0x20 and byte <= 0x2F)) {
+            if (self.orphan_csi.paste_next) |next| {
+                if (next < LateMarker.rest.len and byte == LateMarker.rest[next]) {
+                    self.orphan_csi.paste_next = next + 1;
+                } else {
+                    self.orphan_csi.paste_next = null;
+                }
+            }
+            self.orphan_csi.dropped_bytes = self.orphan_csi.dropped_bytes +| 1;
+            debug_trace.logf("input", "orphan csi dropped byte total_bytes={d}", .{self.orphan_csi.dropped_bytes});
+            ingress.discarded = .all;
+            appendAction(ingress, .ignore, false, null, true);
+            return true;
+        }
+        // One CSI final byte (`0x40..0x7E`, e.g. `R`, `c`, `y`, `~`) terminates
+        // the abandoned CSI sequence.
+        if (byte >= 0x40 and byte <= 0x7E) {
+            if (self.orphan_csi.paste_next) |next| {
+                if (next + 1 == LateMarker.rest.len and byte == LateMarker.rest[next]) {
+                    debug_trace.logf("input", "paste start marker finished after orphan csi", .{});
+                    self.orphan_csi = .{};
+                    appendAction(ingress, .paste_start, false, null, false);
+                    return true;
+                }
+            }
+            self.orphan_csi.dropped_bytes = self.orphan_csi.dropped_bytes +| 1;
+            debug_trace.logf("input", "orphan csi ended bytes={d} reason=final_byte", .{self.orphan_csi.dropped_bytes});
+            self.orphan_csi = .{};
+            ingress.discarded = .all;
+            appendAction(ingress, .ignore, false, null, true);
+            return true;
+        }
+        // Any byte outside CSI grammar (such as Enter or Ctrl-C) ends orphan
+        // CSI immediately and decodes normally.
+        debug_trace.logf("input", "orphan csi ended bytes={d} reason=non_csi_byte", .{self.orphan_csi.dropped_bytes});
+        self.orphan_csi = .{};
+        return false;
+    }
+
+    /// True while orphan control-string or orphan-CSI discard has dropped at
+    /// least one byte and is still active, so the UI shows a non-silent
+    /// recovery hint (R3.8, R4.1).
     pub fn orphanDiscardHintActive(self: *const Decoder) bool {
-        return self.orphan_control_string.active and self.orphan_control_string.dropped_bytes > 0;
+        return (self.orphan_control_string.active and self.orphan_control_string.dropped_bytes > 0) or
+            (self.orphan_csi.active and self.orphan_csi.dropped_bytes > 0);
     }
 
     /// Enters orphan control-string discard directly after an upstream monitor
@@ -643,6 +950,7 @@ pub const Decoder = struct {
     ) void {
         const allow_bel = escape_parser.isOscStringStage(self.stage) or self.param == ']';
         const saw_escape = escape_parser.isControlStringEscapeStage(self.stage);
+        const esc_untrusted = self.control_string_escape_untrusted;
         const was_cancel_pending = self.cancel_pending;
         const buffered: u32 = self.alt_string_replay.len;
         self.reset();
@@ -657,7 +965,7 @@ pub const Decoder = struct {
         if (saw_escape) {
             // Preserve the trailing ESC across reads so `\` completes ST,
             // `[200~` starts paste, and a quiet timeout emits bare Esc.
-            self.beginEscape(now_ms, was_cancel_pending);
+            self.beginEscape(now_ms, was_cancel_pending, esc_untrusted);
         }
         debug_trace.logf(
             "input",
@@ -665,7 +973,7 @@ pub const Decoder = struct {
             .{ allow_bel, buffered },
         );
         ingress.discarded = .all;
-        if (!saw_escape) appendAction(ingress, .ignore, false, null);
+        if (!saw_escape) appendAction(ingress, .ignore, false, null, false);
     }
 
     fn consumeOrphanControlStringByte(
@@ -673,6 +981,7 @@ pub const Decoder = struct {
         byte: u8,
         now_ms: i64,
         cancel_pending: bool,
+        untrusted: bool,
         ingress: *input_action.TerminalInputIngress,
     ) void {
         var orphan = &self.orphan_control_string;
@@ -682,7 +991,7 @@ pub const Decoder = struct {
             // body; the next byte decides ST (`\`) vs a normal escape sequence
             // (`[200~`, arrows, Kitty CSI-u), or timeout emits bare Esc.
             orphan.saw_escape = true;
-            self.beginEscape(now_ms, cancel_pending);
+            self.beginEscape(now_ms, cancel_pending, untrusted);
             return;
         }
         ingress.discarded = .all;
@@ -690,34 +999,42 @@ pub const Decoder = struct {
             orphan.dropped_bytes = orphan.dropped_bytes +| 1;
             debug_trace.logf("input", "orphan control string ended bytes={d} reason=cancel", .{orphan.dropped_bytes});
             self.orphan_control_string = .{};
-            if (ingress.event == null) appendAction(ingress, .ignore, false, null);
+            if (ingress.event == null) appendAction(ingress, .ignore, false, null, true);
             return;
         }
         if (orphan.allow_bel and byte == 0x07) {
             orphan.dropped_bytes = orphan.dropped_bytes +| 1;
             debug_trace.logf("input", "orphan control string ended bytes={d} reason=bel", .{orphan.dropped_bytes});
             self.orphan_control_string = .{};
-            if (ingress.event == null) appendAction(ingress, .ignore, false, null);
+            if (ingress.event == null) appendAction(ingress, .ignore, false, null, true);
             return;
         }
         orphan.dropped_bytes = orphan.dropped_bytes +| 1;
         debug_trace.logf("input", "orphan control string dropped byte total_bytes={d}", .{orphan.dropped_bytes});
-        if (ingress.event == null) appendAction(ingress, .ignore, false, null);
+        // While `orphan_control_string` stays active, `orphanDiscardHintActive()`
+        // already shows the hint and blocks affirmative decisions (and `Enter`
+        // itself is swallowed inside the string). Passing `from_replay = false`
+        // here lets a clean terminal `ST` (`ESC \`) close a real OSC/DCS string
+        // without stranding a subsequent explicit key, while abrupt `BEL`/`CAN`/
+        // `SUB` exits above keep the persistent dropped-input guard latched.
+        if (ingress.event == null) appendAction(ingress, .ignore, false, null, false);
     }
 
     fn flushControlString(self: *Decoder, ingress: *input_action.TerminalInputIngress) void {
         if (escape_parser.isControlStringEscapeStage(self.stage)) {
             self.alt_string_replay.buf[self.alt_string_replay.len] = 0x1b;
+            self.alt_string_replay.buf_untrusted[self.alt_string_replay.len] = true;
             self.alt_string_replay.len += 1;
         }
         if (self.alt_string_replay.len > 0) {
-            self.beginAltStringGiveBack(ingress, null);
+            self.beginAltStringGiveBack(ingress, null, false);
             return;
         }
         const was_cancel_pending = self.cancel_pending;
-        const alt_chord = self.alt_string_replay.alt_chord;
+        const introducer_untrusted = self.alt_string_replay.introducer_untrusted;
+        const alt_chord = if (introducer_untrusted) null else self.alt_string_replay.alt_chord;
         self.reset();
-        appendAction(ingress, .ignore, was_cancel_pending, alt_chord);
+        appendAction(ingress, .ignore, was_cancel_pending, alt_chord, introducer_untrusted);
     }
 
     pub fn flush(
@@ -736,7 +1053,7 @@ pub const Decoder = struct {
         paste_active: bool,
         enter_orphan: bool,
     ) input_action.TerminalInputIngress {
-        return self.flushWithPolicy(now_ms, timeout_ms, paste_active, enter_orphan, false);
+        return self.flushWithOrphans(now_ms, timeout_ms, paste_active, enter_orphan, enter_orphan, false, false);
     }
 
     pub fn flushWithPolicy(
@@ -745,6 +1062,27 @@ pub const Decoder = struct {
         timeout_ms: i64,
         paste_active: bool,
         enter_orphan: bool,
+        paste_marker_no_idle_timeout: bool,
+    ) input_action.TerminalInputIngress {
+        return self.flushWithOrphans(
+            now_ms,
+            timeout_ms,
+            paste_active,
+            enter_orphan,
+            enter_orphan,
+            false,
+            paste_marker_no_idle_timeout,
+        );
+    }
+
+    pub fn flushWithOrphans(
+        self: *Decoder,
+        now_ms: i64,
+        timeout_ms: i64,
+        paste_active: bool,
+        enter_orphan_control_string: bool,
+        enter_orphan_csi: bool,
+        cpr_fence_active: bool,
         paste_marker_no_idle_timeout: bool,
     ) input_action.TerminalInputIngress {
         var ingress = input_action.TerminalInputIngress{};
@@ -761,6 +1099,7 @@ pub const Decoder = struct {
             lm.give_back = lm.held_from;
             lm.give_back_end = lm.next.?;
             lm.then = null;
+            lm.then_untrusted = false;
             lm.next = null;
             self.giveBackHeld(&ingress);
             return ingress;
@@ -769,12 +1108,16 @@ pub const Decoder = struct {
         if (escape_parser.isControlSequenceDiscardStage(self.stage)) {
             debug_trace.logf("input", "discard pending control sequence reason=quiet_expiry", .{});
             self.reset();
+            if (enter_orphan_csi) {
+                self.orphan_csi = .{ .active = true, .paste_next = null };
+                debug_trace.logf("input", "orphan csi entered introducer=false", .{});
+            }
             ingress.discarded = .all;
             return ingress;
         }
 
         if (escape_parser.isControlStringStage(self.stage)) {
-            if (enter_orphan) {
+            if (enter_orphan_control_string) {
                 self.enterOrphanControlString(now_ms, &ingress);
             } else {
                 self.flushControlString(&ingress);
@@ -816,15 +1159,56 @@ pub const Decoder = struct {
         if (!escape_parser.isBareEscapeStage(self.stage)) {
             debug_trace.logf("input", "discard pending control sequence reason=quiet_expiry", .{});
             const late_at = escape_parser.pasteStartMarkerNextIndex(self.stage, self.param, self.param2);
+            const introducer = late_at != null and late_at.? == 1;
+            const incomplete_csi = escape_parser.isIncompleteCsiStage(self.stage);
             const no_idle = self.paste_marker_no_idle_timeout or paste_marker_no_idle_timeout;
             self.reset();
-            if (late_at) |at| self.late_marker = LateMarker.open(at, now_ms, no_idle);
+            if (enter_orphan_csi and incomplete_csi) {
+                self.orphan_csi = .{
+                    .active = true,
+                    .paste_next = if (introducer) 1 else null,
+                };
+                debug_trace.logf("input", "orphan csi entered introducer={}", .{introducer});
+            } else if (late_at) |at| {
+                self.late_marker = LateMarker.open(at, now_ms, no_idle);
+            }
             ingress.discarded = .all;
             return ingress;
         }
 
+        self.expireBareEscape(
+            now_ms,
+            enter_orphan_csi,
+            cpr_fence_active,
+            paste_marker_no_idle_timeout,
+            null,
+            false,
+            null,
+            &ingress,
+        );
+        return ingress;
+    }
+
+    fn expireBareEscape(
+        self: *Decoder,
+        now_ms: i64,
+        enter_orphan_csi: bool,
+        cpr_fence_active: bool,
+        paste_marker_no_idle_timeout: bool,
+        replay_after: ?u8,
+        replay_after_untrusted: bool,
+        replay_after_arrival_ms: ?i64,
+        ingress: *input_action.TerminalInputIngress,
+    ) void {
         const was_cancel_pending = self.cancel_pending;
         const was_double = escape_parser.isDoubleBareEscapeStage(self.stage);
+        const was_aborted_csi = self.aborted_csi_pending;
+        // Keep a trusted user bare `Esc` after an aborted partial CSI (such as
+        // `ESC [ 2` + `Esc` on an approval card) trusted so it cancels/denies
+        // the surface cleanly; only an untrusted `Esc` enters `orphan_csi`
+        // (`RULES.md` R4.1).
+        const first_untrusted = self.pending_untrusted or cpr_fence_active;
+        const second_untrusted = self.second_escape_untrusted or cpr_fence_active;
         const no_idle = self.paste_marker_no_idle_timeout or paste_marker_no_idle_timeout;
         if (self.orphan_control_string.active and self.orphan_control_string.saw_escape) {
             debug_trace.logf(
@@ -834,13 +1218,25 @@ pub const Decoder = struct {
             );
         }
         self.reset();
+        if (was_aborted_csi and enter_orphan_csi and first_untrusted) {
+            self.orphan_csi = .{ .active = true, .paste_next = null };
+            debug_trace.logf("input", "orphan csi entered aborted_csi=true", .{});
+        }
         self.late_marker = LateMarker.open(0, now_ms, no_idle);
-        appendAction(&ingress, .escape, was_cancel_pending, null);
+        self.late_marker.origin_untrusted = first_untrusted and no_idle;
+        appendAction(ingress, .escape, was_cancel_pending, null, first_untrusted);
         if (was_double) {
             self.pending_double_escape = true;
+            self.pending_double_escape_untrusted = second_untrusted;
+            self.pending_double_escape_then = replay_after;
+            self.pending_double_escape_then_untrusted = replay_after_untrusted;
             ingress.replay_byte_after_routing = 0x1b;
+            ingress.replay_byte_untrusted = second_untrusted;
+        } else if (replay_after) |next_byte| {
+            ingress.replay_byte_after_routing = next_byte;
+            ingress.replay_byte_untrusted = replay_after_untrusted;
+            ingress.replay_byte_arrival_ms = replay_after_arrival_ms;
         }
-        return ingress;
     }
 
     /// Decides the Esc a legacy mouse report took as its column or row byte.
@@ -849,32 +1245,47 @@ pub const Decoder = struct {
     /// a column or row of 251: an Esc column takes `byte` as the row, and an
     /// Esc row ends the report and `byte` decodes as the next key. Returns
     /// whether it decoded `byte`; otherwise `byte` decodes as usual.
-    fn feedAfterX10Escape(self: *Decoder, byte: u8, context: input_action.TerminalDecodeContext, ingress: *input_action.TerminalInputIngress) bool {
+    fn feedAfterX10Escape(
+        self: *Decoder,
+        byte: u8,
+        context: input_action.TerminalDecodeContext,
+        untrusted: bool,
+        ingress: *input_action.TerminalInputIngress,
+    ) bool {
         const which = self.x10_escape;
+        const esc_untrusted = self.x10_escape_untrusted;
         self.x10_escape = .none;
+        self.x10_escape_untrusted = false;
         if (byte == '[') {
             debug_trace.logf("input", "discard pending mouse report reason=escape", .{});
-            self.beginEscape(context.now_ms, context.cancel_pending);
+            self.beginEscape(context.now_ms, context.cancel_pending, esc_untrusted);
             ingress.discarded = .before_byte;
             return false;
         }
         switch (which) {
             .none => unreachable,
-            .column => return false,
+            .column => {
+                self.pending_untrusted = self.pending_untrusted or esc_untrusted;
+                return false;
+            },
             .row => {
+                self.pending_untrusted = self.pending_untrusted or esc_untrusted;
                 self.finishX10ReportWithEscapeRow(ingress);
                 ingress.replay_byte_after_routing = byte;
+                ingress.replay_byte_untrusted = untrusted;
                 return true;
             },
         }
     }
 
     fn finishX10ReportWithEscapeRow(self: *Decoder, ingress: *input_action.TerminalInputIngress) void {
+        const seq_untrusted = self.pending_untrusted or self.x10_escape_untrusted;
         self.x10_escape = .none;
+        self.x10_escape_untrusted = false;
         var no_chord: ?shortcut_rules.Chord = null;
         const action = escape_parser.consumeKeyReport(&self.stage, &self.param, &self.param2, &self.mouse, 0x1b, &no_chord) orelse .ignore;
         self.finishEscape();
-        appendAction(ingress, action, false, null);
+        appendAction(ingress, action, false, null, seq_untrusted);
     }
 
     /// Feeds `byte` to an open `LateMarker` window. Returns whether the
@@ -884,6 +1295,7 @@ pub const Decoder = struct {
         self: *Decoder,
         byte: u8,
         now_ms: i64,
+        untrusted: bool,
         no_idle_timeout: bool,
         ingress: *input_action.TerminalInputIngress,
     ) bool {
@@ -897,9 +1309,13 @@ pub const Decoder = struct {
         }
         if (byte == LateMarker.rest[next]) {
             if (next + 1 == LateMarker.rest.len) {
+                var any_untrusted = untrusted;
+                for (lm.held_from..next) |idx| {
+                    if (lm.held_untrusted[idx]) any_untrusted = true;
+                }
                 debug_trace.logf("input", "paste start marker finished after its start ended", .{});
                 self.late_marker = .{};
-                appendAction(ingress, .paste_start, false, null);
+                appendAction(ingress, .paste_start, false, null, any_untrusted);
                 return true;
             }
             if (!lm.holds()) {
@@ -909,6 +1325,7 @@ pub const Decoder = struct {
                     paste_framing.paste_stall_ms;
                 lm.until_ms = now_ms + hold_ms;
             }
+            lm.held_untrusted[next] = untrusted;
             lm.next = next + 1;
             return true;
         }
@@ -926,25 +1343,41 @@ pub const Decoder = struct {
             ingress.discarded = .before_byte;
             return false;
         }
+        if (lm.origin_untrusted and keep_open and lm.held_from == 0 and byte >= 0x20 and byte <= 0x7E) {
+            // An untrusted `ESC` flushed on a decision/auth surface, followed
+            // by `'['` (and optional `'2'`/`'0'`) and now a non-paste CSI byte
+            // (e.g., `[21;1R`): absorb the rest of the orphaned CSI without
+            // releasing held digits or trailing `;1R` as trusted keys (R4.1).
+            self.late_marker = .{};
+            self.orphan_csi = .{ .active = true, .paste_next = null };
+            debug_trace.logf("input", "orphan csi entered late_marker_origin_untrusted=true", .{});
+            if (self.consumeOrphanCsiByte(byte, ingress)) return true;
+            ingress.discarded = .before_byte;
+            return false;
+        }
         lm.give_back = lm.held_from;
         lm.give_back_end = next;
         lm.then = byte;
+        lm.then_untrusted = untrusted;
         lm.next = null;
         self.giveBackHeld(ingress);
         return true;
     }
 
     /// Gives back the next held byte as the key it was. The routing replays
-    /// the byte after it, the next held byte or the one that broke the match.
+    /// the byte after it, the next held byte or the one that broke the match,
+    /// carrying each byte's own untrusted provenance bit (`RULES.md` R4.1).
     fn giveBackHeld(self: *Decoder, ingress: *input_action.TerminalInputIngress) void {
         const lm = &self.late_marker;
         const at = lm.give_back.?;
-        appendRaw(ingress, LateMarker.rest[at], null);
+        appendRaw(ingress, LateMarker.rest[at], null, lm.held_untrusted[at]);
         if (at + 1 < lm.give_back_end) {
             lm.give_back = at + 1;
             ingress.replay_byte_after_routing = LateMarker.rest[at + 1];
+            ingress.replay_byte_untrusted = lm.held_untrusted[at + 1];
         } else {
             ingress.replay_byte_after_routing = lm.then;
+            ingress.replay_byte_untrusted = lm.then_untrusted;
             self.late_marker = .{};
         }
     }
@@ -953,54 +1386,79 @@ pub const Decoder = struct {
         self: *Decoder,
         ingress: *input_action.TerminalInputIngress,
         trigger_byte: ?u8,
+        trigger_untrusted: bool,
     ) void {
         const replay = self.alt_string_replay;
         const was_cancel_pending = self.cancel_pending;
         self.reset();
         self.alt_string_replay = .{
-            .alt_chord = replay.alt_chord,
+            .alt_chord = if (replay.introducer_untrusted) null else replay.alt_chord,
             .buf = replay.buf,
+            .buf_untrusted = replay.buf_untrusted,
+            .introducer_untrusted = replay.introducer_untrusted,
             .len = replay.len,
             .give_back = 0,
             .then = trigger_byte,
+            .then_untrusted = trigger_untrusted,
         };
-        appendAction(ingress, .ignore, was_cancel_pending, replay.alt_chord);
+        appendAction(
+            ingress,
+            .ignore,
+            was_cancel_pending,
+            self.alt_string_replay.alt_chord,
+            replay.introducer_untrusted,
+        );
         ingress.replay_byte_after_routing = self.alt_string_replay.buf[0];
+        ingress.replay_byte_untrusted = true;
     }
 
     fn giveBackAltString(self: *Decoder, ingress: *input_action.TerminalInputIngress, now_ms: i64) void {
         const replay = &self.alt_string_replay;
         const at = replay.give_back.?;
         const byte = replay.buf[at];
+        const byte_untrusted = true;
         if (byte == 0x1b) {
-            self.beginEscape(now_ms, false);
+            self.beginEscape(now_ms, false, byte_untrusted);
         } else if (escape_parser.controlByteFeatureAction(byte)) |resolved| {
-            appendAction(ingress, resolved, false, null);
+            appendAction(ingress, resolved, false, null, byte_untrusted);
         } else {
-            appendReplayedControlStringRaw(ingress, byte);
+            appendRaw(ingress, byte, null, byte_untrusted);
         }
         if (at + 1 < replay.len) {
             replay.give_back = at + 1;
             ingress.replay_byte_after_routing = replay.buf[at + 1];
+            ingress.replay_byte_untrusted = true;
         } else {
             ingress.replay_byte_after_routing = replay.then;
+            ingress.replay_byte_untrusted = replay.then_untrusted;
             self.alt_string_replay = .{};
         }
     }
 
-    fn beginEscape(self: *Decoder, now_ms: i64, cancel_pending: bool) void {
+    fn beginEscape(self: *Decoder, now_ms: i64, cancel_pending: bool, untrusted: bool) void {
         self.stage = 1;
         self.param = 0;
         self.param2 = 0;
         self.mouse.reset();
         self.started_ms = now_ms;
+        self.escape_arrival_ms = now_ms;
         self.cancel_pending = cancel_pending;
+        self.pending_untrusted = untrusted;
+        self.second_escape_untrusted = false;
+        self.control_string_escape_untrusted = false;
     }
 
     fn finishEscape(self: *Decoder) void {
         self.started_ms = 0;
+        self.escape_arrival_ms = 0;
         self.cancel_pending = false;
+        self.pending_untrusted = false;
+        self.second_escape_untrusted = false;
+        self.control_string_escape_untrusted = false;
         self.paste_marker_no_idle_timeout = false;
+        self.aborted_csi_pending = false;
+        self.csi_held_across_gap = false;
+        self.csi_prev_byte = 0;
     }
 
     fn takeCancelPending(self: *Decoder) bool {
@@ -1011,27 +1469,26 @@ pub const Decoder = struct {
     }
 };
 
+fn isRecognizedTerminalCsiReplyFinal(byte: u8, prev_byte: u8) bool {
+    return switch (byte) {
+        'R', 'c', 'u', 't', 'm', 'M', 'I', 'O' => true,
+        'y' => prev_byte == '$',
+        else => false,
+    };
+}
+
 fn appendRaw(
     ingress: *input_action.TerminalInputIngress,
     byte: u8,
     chord: ?shortcut_rules.Chord,
+    from_replay: bool,
 ) void {
     ingress.setEvent(.{ .raw = .{
         .byte = byte,
         .composer_shortcut = shortcuts.fromControlByte(byte),
+        .from_control_string_replay = from_replay,
     } });
-    ingress.chord = chord;
-}
-
-fn appendReplayedControlStringRaw(
-    ingress: *input_action.TerminalInputIngress,
-    byte: u8,
-) void {
-    ingress.setEvent(.{ .raw = .{
-        .byte = byte,
-        .composer_shortcut = shortcuts.fromControlByte(byte),
-        .from_control_string_replay = true,
-    } });
+    ingress.chord = if (from_replay) null else chord;
 }
 
 fn appendAction(
@@ -1039,13 +1496,15 @@ fn appendAction(
     action: input_action.Action,
     cancel_pending: bool,
     chord: ?shortcut_rules.Chord,
+    from_replay: bool,
 ) void {
     ingress.setEvent(.{ .action = .{
         .action = action,
         .composer_shortcut = shortcuts.fromEscapeAction(action),
         .cancel_pending = cancel_pending,
+        .from_control_string_replay = from_replay,
     } });
-    ingress.chord = chord;
+    ingress.chord = if (from_replay) null else chord;
 }
 
 fn hasOscNumericPrefix(bytes: []const u8) bool {
@@ -2845,4 +3304,149 @@ test "dropping held LateMarker or partial paste start marker bytes on Esc or Ctr
     try std.testing.expect(std.mem.find(u8, trace, "late paste marker held bytes dropped bytes=2 reason=ctrl_c") != null);
     try std.testing.expect(std.mem.find(u8, trace, "discard pending paste start marker reason=ctrl_c") != null);
     try std.testing.expect(std.mem.find(u8, trace, "discard pending paste start marker reason=escape") != null);
+}
+
+test "bare Escape expires by timestamp on non-introducer bytes while keeping split protocol introducers intact" {
+    // 1. Within timeout (29 ms): ESC + '/' pairs as Meta-/ (.ignore).
+    {
+        var decoder = Decoder{};
+        _ = decoder.feed(0x1b, .{ .now_ms = 1_000, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = 30 });
+        const meta = decoder.feed('/', .{ .now_ms = 1_029, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = 30 });
+        try std.testing.expectEqual(input_action.Action.ignore, meta.event.?.action.action);
+        try std.testing.expect(meta.replay_byte_after_routing == null);
+    }
+
+    // 2. At or past timeout (30 ms and 500 ms stall): ESC expires as .escape and replays '/'.
+    for ([_]i64{ 30, 35, 500 }) |gap_ms| {
+        var decoder = Decoder{};
+        _ = decoder.feed(0x1b, .{ .now_ms = 1_000, .paste_active = false, .cancel_pending = true, .escape_timeout_ms = 30 });
+        const expired = decoder.feed('/', .{ .now_ms = 1_000 + gap_ms, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = 30 });
+        try std.testing.expectEqual(input_action.Action.escape, expired.event.?.action.action);
+        try std.testing.expect(expired.event.?.action.cancel_pending);
+        try std.testing.expectEqual(@as(?u8, '/'), expired.replay_byte_after_routing);
+        const replayed = decoder.feedReplay('/', .{ .now_ms = 1_000 + gap_ms, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = 30 });
+        try std.testing.expectEqual(@as(u8, '/'), replayed.event.?.raw.byte);
+    }
+
+    // 3. Double bare Escape (`\x1b\x1b`) followed by '/' after a stall emits two Escapes then '/'.
+    {
+        var decoder = Decoder{};
+        _ = decoder.feed(0x1b, .{ .now_ms = 2_000, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = 30 });
+        _ = decoder.feed(0x1b, .{ .now_ms = 2_005, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = 30 });
+        const first = decoder.feed('/', .{ .now_ms = 2_505, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = 30 });
+        try std.testing.expectEqual(input_action.Action.escape, first.event.?.action.action);
+        try std.testing.expectEqual(@as(?u8, 0x1b), first.replay_byte_after_routing);
+        const second = decoder.feedReplay(0x1b, .{ .now_ms = 2_505, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = 30 });
+        try std.testing.expectEqual(input_action.Action.escape, second.event.?.action.action);
+        try std.testing.expectEqual(@as(?u8, '/'), second.replay_byte_after_routing);
+        const slash = decoder.feedReplay('/', .{ .now_ms = 2_505, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = 30 });
+        try std.testing.expectEqual(@as(u8, '/'), slash.event.?.raw.byte);
+    }
+
+    // 4. Split bracketed-paste start (`\x1b` + 500 ms stall + `[200~`) still enters paste without spurious .escape.
+    {
+        var decoder = Decoder{};
+        _ = decoder.feed(0x1b, .{ .now_ms = 3_000, .paste_active = false, .cancel_pending = false, .paste_marker_no_idle_timeout = true, .escape_timeout_ms = 30 });
+        var paste_started = false;
+        for ("[200~") |byte| {
+            const ing = decoder.feed(byte, .{ .now_ms = 3_500, .paste_active = false, .cancel_pending = false, .paste_marker_no_idle_timeout = true, .escape_timeout_ms = 30 });
+            if (ing.event) |ev| {
+                try std.testing.expect(ev == .action);
+                try std.testing.expect(ev.action.action != .escape);
+                if (ev.action.action == .paste_start) paste_started = true;
+            }
+        }
+        try std.testing.expect(paste_started);
+    }
+
+    // 5. Split arrow key (`\x1b` + 500 ms + `[A`) and split DECRPM (`\x1b` + 500 ms + `[?5522;2$y`) stay CSI.
+    {
+        var decoder = Decoder{};
+        _ = decoder.feed(0x1b, .{ .now_ms = 4_000, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = 30 });
+        try std.testing.expect(decoder.feed('[', .{ .now_ms = 4_500, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = 30 }).event == null);
+        const up = decoder.feed('A', .{ .now_ms = 4_500, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = 30 });
+        try std.testing.expectEqual(input_action.Action.cursor_up, up.event.?.action.action);
+    }
+    {
+        var decoder = Decoder{};
+        _ = decoder.feed(0x1b, .{ .now_ms = 5_000, .paste_active = false, .cancel_pending = false, .paste_marker_no_idle_timeout = true, .escape_timeout_ms = 30 });
+        for ("[?5522;2$y") |byte| {
+            const ing = decoder.feed(byte, .{ .now_ms = 5_500, .paste_active = false, .cancel_pending = false, .paste_marker_no_idle_timeout = true, .escape_timeout_ms = 30 });
+            if (ing.event) |ev| try std.testing.expectEqual(input_action.Action.ignore, ev.action.action);
+        }
+    }
+
+    // 6. Split OSC on a decision surface (`\x1b` + 500 ms + `]5522;...`) enters control string, never raw keys.
+    {
+        var decoder = Decoder{};
+        const decision_ctx = input_action.TerminalDecodeContext{
+            .now_ms = 6_500,
+            .paste_active = false,
+            .cancel_pending = false,
+            .orphan_control_string = true,
+            .paste_marker_no_idle_timeout = true,
+            .escape_timeout_ms = 30,
+        };
+        _ = decoder.feed(0x1b, .{
+            .now_ms = 6_000,
+            .paste_active = false,
+            .cancel_pending = false,
+            .orphan_control_string = true,
+            .paste_marker_no_idle_timeout = true,
+            .escape_timeout_ms = 30,
+        });
+        for ("]5522;a") |byte| {
+            const ing = decoder.feed(byte, decision_ctx);
+            try std.testing.expect(ing.event == null);
+        }
+    }
+
+    // 7. Deferred handoff from theme_monitor after 75 ms (`now_ms = 7_075`,
+    //    `escape_arrival_ms = 7_000`): quiet flush keeps the full 30 ms decoder
+    //    window (until 7_105) so a 100 ms split arrow still pairs, while a
+    //    non-introducer `/` at 7_080 expires immediately by `escape_arrival_ms`.
+    {
+        var decoder = Decoder{};
+        _ = decoder.feed(0x1b, .{
+            .now_ms = 7_075,
+            .escape_arrival_ms = 7_000,
+            .paste_active = false,
+            .cancel_pending = false,
+            .escape_timeout_ms = 30,
+        });
+        try std.testing.expect(!decoder.flushDue(7_075, 30));
+        try std.testing.expect(!decoder.flushDue(7_100, 30));
+        try std.testing.expect(decoder.flushDue(7_105, 30));
+        try std.testing.expect(decoder.feed('[', .{
+            .now_ms = 7_100,
+            .paste_active = false,
+            .cancel_pending = false,
+            .escape_timeout_ms = 30,
+        }).event == null);
+        const left = decoder.feed('D', .{
+            .now_ms = 7_100,
+            .paste_active = false,
+            .cancel_pending = false,
+            .escape_timeout_ms = 30,
+        });
+        try std.testing.expectEqual(input_action.Action.cursor_left, left.event.?.action.action);
+    }
+    {
+        var decoder = Decoder{};
+        _ = decoder.feed(0x1b, .{
+            .now_ms = 7_075,
+            .escape_arrival_ms = 7_000,
+            .paste_active = false,
+            .cancel_pending = false,
+            .escape_timeout_ms = 30,
+        });
+        const expired = decoder.feed('/', .{
+            .now_ms = 7_080,
+            .paste_active = false,
+            .cancel_pending = false,
+            .escape_timeout_ms = 30,
+        });
+        try std.testing.expectEqual(input_action.Action.escape, expired.event.?.action.action);
+        try std.testing.expectEqual(@as(?u8, '/'), expired.replay_byte_after_routing);
+    }
 }

@@ -144,8 +144,11 @@ async function fixture(trigger: Trigger, outcome: Outcome = "success", longResum
   }));
   // Failure attempts need an older exchange outside the retained suffix, but
   // must leave the next ordinary request below the automatic pressure threshold.
+  // A manual compaction of the one seed turn, a read and a reply, needs that
+  // turn past the room the kept turns get (about half the point where
+  // compaction is due), or it stays whole and there is nothing to compact.
   const seedTurns = trigger === "manual" && outcome !== "success" ? 3 : 1;
-  const lines = seedTurns > 1 ? 400 : trigger === "ordinary" ? 2 : trigger === "auto" || longResume ? 18_000 : 1600;
+  const lines = seedTurns > 1 ? 400 : trigger === "ordinary" ? 2 : trigger === "auto" || longResume ? 18_000 : trigger === "manual" ? 4_800 : 1600;
   const seedLine = "history alpha beta gamma delta sample line\n";
   const seedReply = (turn: number) => `${turn === 1 ? HEAD : `HISTORY_MIDDLE_${turn}`}\n${nonRepeatingText(seedLine.length * lines, turn * 1000, seedLine)}SEED_DONE_${turn}${turn === seedTurns ? `\n${TAIL}` : ""}`;
   const summaryHold = heldFakeGatewayFinalText();

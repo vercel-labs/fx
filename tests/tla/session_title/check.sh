@@ -25,6 +25,7 @@
 #   history-gate         the gate reads only the history            AtMostOneTitleRequest
 #   catalog-no-reload    the model list sends the in-memory token   CatalogFirstSendUsesStore
 #   catalog-no-replay    the model list falls back after one 401    CatalogFallsBackOnlyWhenUnrecoverable
+#   install-after-cancel a cancelled turn installs a finished title NoInstallAfterCancel
 #
 # SessionTitleTrace.tla checks runs of the built fx binary against the model;
 # tests/tla/drivers/session_title/driver.ts runs it.
@@ -57,4 +58,5 @@ SessionTitle session-title-mutation-replay-static-key StaticKeyNeverReplays
 SessionTitle session-title-mutation-history-gate AtMostOneTitleRequest
 SessionTitle session-title-mutation-catalog-no-reload CatalogFirstSendUsesStore
 SessionTitle session-title-mutation-catalog-no-replay CatalogFallsBackOnlyWhenUnrecoverable
+SessionTitle session-title-mutation-install-after-cancel NoInstallAfterCancel
 VERDICTS

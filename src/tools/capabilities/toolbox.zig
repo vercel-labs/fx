@@ -323,8 +323,12 @@ const SmallServerPage = union(enum) {
     failure: tool_dispatch.ToolResult,
     /// Server is absent or did not match the requested name; skip `lookup`.
     not_found,
-    /// Fall back to `capability.lookup(.{ .list = ... })`.
+    /// Fall back to `capability.lookup(.{ .list = ... })` when `search_tools`
+    /// did not run or did not return a tool page.
     list_instead,
+    /// Fall back to `capability.lookup(.{ .list_cached = ... })` after
+    /// `search_tools` already succeeded and returned tools that did not fit.
+    list_cached,
 };
 
 /// An MCP server's tools, or null when no server has `name`. A small server
@@ -336,7 +340,7 @@ fn openServer(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_disp
     var cancel = std.atomic.Value(bool).init(false);
     const flag = ctx.cancel_flag orelse &cancel;
     if (flag.load(.acquire)) return error.Cancelled;
-    switch (try smallServerTools(ctx, input.target)) {
+    const use_cached = switch (try smallServerTools(ctx, input.target)) {
         .whole => |page| {
             defer ctx.allocator.free(page);
             return .{ .success = try fmt_rt.allocPrint(
@@ -348,13 +352,15 @@ fn openServer(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_disp
         },
         .failure => |result| return result,
         .not_found => return null,
-        .list_instead => {},
-    }
+        .list_instead => false,
+        .list_cached => true,
+    };
     if (flag.load(.acquire)) return error.Cancelled;
     var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const listed = capability.lookup(arena, .{ .list = input.target }, flag) catch |err| return try lookupError(ctx, input.target, err);
+    const question: mcp_call_capability.Lookup = if (use_cached) .{ .list_cached = input.target } else .{ .list = input.target };
+    const listed = capability.lookup(arena, question, flag) catch |err| return try lookupError(ctx, input.target, err);
     if (listed.status != .ok) {
         if (flag.load(.acquire)) return error.Cancelled;
         return null;
@@ -416,7 +422,7 @@ fn unavailableServerPage(
     page: std.json.ObjectMap,
     server: []const u8,
 ) Allocator.Error!SmallServerPage {
-    if (page.get("tools")) |tools| if (tools == .array and tools.array.items.len > 0) return .list_instead;
+    if (page.get("tools")) |tools| if (tools == .array and tools.array.items.len > 0) return .list_cached;
     if (tool_args.optionalStringArg(page, "state")) |state| {
         if (std.mem.eql(u8, state, "servers_changed")) {
             return .{ .failure = try serverChangedFailure(ctx, server) };
@@ -1319,7 +1325,9 @@ test "opening a listed MCP server surfaces auth and startup failures without a s
         search_calls: usize = 0,
         saw_login_sentence: bool = false,
         lookup_calls: usize = 0,
+        last_lookup_tag: ?std.meta.Tag(mcp_call_capability.Lookup) = null,
         lookup_outcome: mcp_call_capability.CallOutcome = .{ .status = .failed, .bytes = "stale bridge failure" },
+        search_error: ?anyerror = null,
         cancel_on_lookup: bool = false,
 
         fn search(
@@ -1334,17 +1342,19 @@ test "opening a listed MCP server surfaces auth and startup failures without a s
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.search_calls += 1;
             self.saw_login_sentence = request.login_sentence;
+            if (self.search_error) |err| return err;
             return .{ .model_output = try alloc.dupe(u8, self.page) };
         }
 
         fn lookup(
             raw: *anyopaque,
             _: Allocator,
-            _: mcp_call_capability.Lookup,
+            question: mcp_call_capability.Lookup,
             cancel: *std.atomic.Value(bool),
         ) anyerror!mcp_call_capability.CallOutcome {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.lookup_calls += 1;
+            self.last_lookup_tag = std.meta.activeTag(question);
             if (self.cancel_on_lookup) {
                 cancel.store(true, .release);
                 return .{ .status = .failed, .bytes = "The lookup was cancelled." };
@@ -1578,7 +1588,21 @@ test "opening a listed MCP server surfaces auth and startup failures without a s
         defer res.deinit(alloc);
         try std.testing.expect(res.ok);
         try std.testing.expectEqual(@as(usize, 1), fake.lookup_calls);
+        try std.testing.expectEqual(@as(?std.meta.Tag(mcp_call_capability.Lookup), .list_cached), fake.last_lookup_tag);
         try std.testing.expect(std.mem.find(u8, res.text, "mcp_big_a\tDoes A") != null);
+    }
+    // 10b. When smallServerTools fails with a non-cancel error, fallback stays `.list` (fresh).
+    {
+        var fake: FakeMcp = .{
+            .search_error = error.TransientFailure,
+            .lookup_outcome = .{ .status = .ok, .bytes = "mcp_big_a\tDoes A\n" },
+        };
+        var cancel = std.atomic.Value(bool).init(false);
+        const res = try openCase(alloc, &fake, &.{"big"}, "{\"open\":\"big\"}", null, &cancel);
+        defer res.deinit(alloc);
+        try std.testing.expect(res.ok);
+        try std.testing.expectEqual(@as(usize, 1), fake.lookup_calls);
+        try std.testing.expectEqual(@as(?std.meta.Tag(mcp_call_capability.Lookup), .list), fake.last_lookup_tag);
     }
 
     // 11. Missing server in authentication_required and blank error in server_failed fall through without lookup.

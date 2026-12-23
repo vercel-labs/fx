@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHeldSseStream, sseData } from "./fixtures/tool-stream-parity";
 import { processAlive as isProcessAlive } from "./process-alive";
+import { parseToolResultJson } from "./tool-result-json";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -106,7 +107,7 @@ for (const variant of ["joined", "stopped", "late"] as const) test.skipIf(!tmuxA
     const last = request.prompt.at(-1);
     if (last?.role !== "tool") return null;
     const part = (Array.isArray(last.content) ? last.content : []).find((p: any) => p.type === "tool-result");
-    return part ? { id: part.toolCallId as string, output: JSON.parse(part.output.value) } : null;
+    return part ? { id: part.toolCallId as string, output: parseToolResultJson(part.output) } : null;
   };
   const host = startDynamicFakeGateway(raw => {
     try {
@@ -294,7 +295,7 @@ test.skipIf(!tmuxAvailable())("a parent's stop of a subagent turn stops the comm
     const last = request.prompt.at(-1);
     if (last?.role !== "tool") return null;
     const part = (Array.isArray(last.content) ? last.content : []).find((p: any) => p.type === "tool-result");
-    return part ? { id: part.toolCallId as string, output: JSON.parse(part.output.value) } : null;
+    return part ? { id: part.toolCallId as string, output: parseToolResultJson(part.output) } : null;
   };
   const host = startDynamicFakeGateway(raw => {
     try {
@@ -386,7 +387,7 @@ test.skipIf(!tmuxAvailable())("closing a subagent while its steered tty command 
     const last = request.prompt.at(-1);
     if (last?.role !== "tool") return null;
     const part = (Array.isArray(last.content) ? last.content : []).find((p: any) => p.type === "tool-result");
-    return part ? { id: part.toolCallId as string, output: JSON.parse(part.output.value) } : null;
+    return part ? { id: part.toolCallId as string, output: parseToolResultJson(part.output) } : null;
   };
   const host = startDynamicFakeGateway(raw => {
     try {
@@ -1877,6 +1878,7 @@ async function launchRouteRecoveryTui(
     traceScopes?: string;
     width?: number;
     height?: number;
+    remainOnExit?: boolean;
   } = {},
 ) {
   root = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
@@ -1900,6 +1902,7 @@ async function launchRouteRecoveryTui(
     cwd: workspace,
     width: options.width ?? 72,
     height: options.height ?? 24,
+    remainOnExit: options.remainOnExit,
     minimumHistoryLines: 200,
     stderrPath,
     env: {
@@ -2161,11 +2164,13 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     await session!.waitForStableComposer(TIMEOUT);
     expect(queuedGateway.requests).toHaveLength(2);
     expect(JSON.parse(queuedGateway.requests[0]!.body).reasoning).toBeUndefined();
-    expect(JSON.parse(queuedGateway.requests[1]!.body).reasoning).toBe("low");
+    expect(JSON.parse(queuedGateway.requests[1]!.body).reasoning).toBeUndefined();
     expect(existsSync(join(root!, "workspace", sentinel))).toBe(false);
     const scrollback = await session!.captureFullScrollback();
     // The notice wraps at the pane's width.
-    expect(scrollback.replace(/\s+/g, " ")).toContain("Asking the model to do it in smaller steps, at low effort.");
+    const normalizedScrollback = scrollback.replace(/\s+/g, " ");
+    expect(normalizedScrollback).toContain("Asking the model to do it in smaller steps.");
+    expect(normalizedScrollback).not.toContain("low effort");
     expect(scrollback).not.toContain("did not run them");
     expect(scrollback).not.toContain("The response hit the provider's length limit and may be incomplete.");
     expect(scrollback).not.toContain("UnknownToolLifecycleIdentity");
@@ -2173,7 +2178,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     await session!.sendText("Confirm a later prompt is still usable.");
     await session!.waitForReplyAndTurnEnd("LATER_PROMPT_OK", TIMEOUT);
     await session!.waitForStableComposer(TIMEOUT);
-    // The later prompt goes back to the selected effort.
+    // The later prompt keeps the selected effort.
     expect(queuedGateway.requests).toHaveLength(3);
     expect(JSON.parse(queuedGateway.requests[2]!.body).reasoning).toBeUndefined();
     await session!.sendText("/quit");
@@ -2181,15 +2186,16 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   }, TIMEOUT * 2);
 
-  // The text before a cut tool start keeps a row of its own, and the
-  // output-limit notice starts the next row with text.
-  for (const { name, prompt, text, row, toolName } of [
+  // The text before a cut tool start keeps a row of its own ahead of any cut
+  // tool row, and the output-limit notice starts its own row after them.
+  for (const { name, prompt, text, row, toolName, hasToolRow } of [
     {
       name: "a short preamble that waited for the language check",
       prompt: "Please write a short note about the weather today in plain English.",
       text: "OK.",
       row: "OK.",
       toolName: "write_file",
+      hasToolRow: true,
     },
     {
       name: "a short line that waited for the language check and could start a heading",
@@ -2197,6 +2203,15 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       text: "Plan:\n",
       row: "Plan:",
       toolName: "write_file",
+      hasToolRow: true,
+    },
+    {
+      name: "a short preamble that waited for the language check before an unknown tool",
+      prompt: "Please write a short note about the weather today in plain English.",
+      text: "OK.",
+      row: "OK.",
+      toolName: "echo_from_server",
+      hasToolRow: false,
     },
     {
       name: "text before the start of a tool fx does not know",
@@ -2204,6 +2219,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       text: "Calling the echo tool now.",
       row: "Calling the echo tool now.",
       toolName: "echo_from_server",
+      hasToolRow: false,
     },
   ]) {
     test(`${name} shows on its own row before the notice of a cut tool start`, async () => {
@@ -2226,8 +2242,13 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const rows = (await session!.captureFullScrollback()).split("\n").map((row) => row.trim());
       const textRow = rows.indexOf(row);
       expect(textRow).toBeGreaterThanOrEqual(0);
-      const nextRow = rows.slice(textRow + 1).find((row) => row.length > 0);
-      expect(nextRow?.startsWith("The reply reached")).toBe(true);
+      const afterText = rows.slice(textRow + 1).filter((r) => r.length > 0);
+      if (hasToolRow) {
+        expect(afterText[0]?.startsWith("● Cut off at the output limit")).toBe(true);
+        expect(afterText[1]?.startsWith("The reply reached")).toBe(true);
+      } else {
+        expect(afterText[0]?.startsWith("The reply reached")).toBe(true);
+      }
       await session!.sendText("/quit");
       expect(await session!.waitForSessionEnd(TIMEOUT)).toBe(true);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -3629,7 +3650,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
   );
 
   test(
-    "staged language preview past 4 KiB shows held eligible chunk before finish and commits full reply once",
+    "held language gate past 4 KiB withholds undecided code block while Generating and commits full reply once",
     async () => {
       const held = heldFakeGatewayFinalText();
       try {
@@ -3660,7 +3681,15 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         expect(sentBytes).toBeGreaterThan(4096);
         send("HELD_AFTER_4K_READY ");
 
-        await session!.waitForText("HELD_AFTER_4K_READY", TIMEOUT);
+        // While held past 4 KiB, wait deterministically until fx has processed
+        // >4 KiB of chunks (↓1.xk token progress) and verify zero unaccepted
+        // lines were painted on screen (UI-3.6).
+        const heldPane = await session!.waitForPane(
+          (pane) => pane.includes("Generating") && /↓[1-9]\.\dk/.test(pane),
+          TIMEOUT,
+        );
+        expect(heldPane).not.toContain("row-001");
+        expect(heldPane).not.toContain("HELD_AFTER_4K_READY");
 
         held.release("DONE_AFTER_4K.");
         await session!.waitForReplyAndTurnEnd("DONE_AFTER_4K.", TIMEOUT);
@@ -3687,7 +3716,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
   );
 
   test(
-    "staged language preview at 155x79 keeps all 45x105 visible lines past 4 KiB together and retains partial rows once on cancel",
+    "held language gate at 155x79 withholds undecided 45x105 lines past 4 KiB while streaming and retains partial rows once on cancel",
     async () => {
       const held = heldFakeGatewayFinalText();
       const nextReply = "NEXT_TURN_CLEAN_45X105.";
@@ -3723,10 +3752,13 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         expect(sentBytes).toBeGreaterThan(4096);
         send("EXTRA_VISIBLE_45X105");
 
-        const pane = await session!.waitForText("EXTRA_VISIBLE_45X105", TIMEOUT);
-        for (let i = 1; i <= 45; i++) {
-          expect(pane).toContain(`vis-${String(i).padStart(3, "0")}`);
-        }
+        const heldPane = await session!.waitForPane(
+          (pane) => pane.includes("Generating") && /↓[1-9]\.\dk/.test(pane),
+          TIMEOUT,
+        );
+        expect(heldPane).not.toContain("vis-001");
+        expect(heldPane).not.toContain("vis-045");
+        expect(heldPane).not.toContain("EXTRA_VISIBLE_45X105");
 
         await session!.sendInterruptEscapePair(TIMEOUT);
         await session!.waitForText("Cancelled", TIMEOUT);
@@ -3738,9 +3770,11 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         await session!.waitForComposer(TIMEOUT);
 
         const scrollback = await session!.captureFullScrollback();
-        expect(scrollback.split("vis-001").length - 1).toBe(1);
-        expect(scrollback.split("vis-045").length - 1).toBe(1);
+        for (let i = 1; i <= 45; i++) {
+          expect(scrollback.split(`vis-${String(i).padStart(3, "0")}`).length - 1).toBe(1);
+        }
         expect(scrollback.split("EXTRA_VISIBLE_45X105").length - 1).toBe(1);
+        expect(scrollback.indexOf("EXTRA_VISIBLE_45X105")).toBeLessThan(scrollback.indexOf("Cancelled"));
         expect(scrollback.split(nextReply).length - 1).toBe(1);
         expect(session!.isAlive()).toBe(true);
         expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -3757,7 +3791,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
   );
 
   test(
-    "staged language preview past 4 KiB shows held chunk before rejection retry and never commits rejected text",
+    "held language gate past 4 KiB never draws rejected CJK text before retry and commits only the English retry",
     async () => {
       const held = heldFakeGatewayFinalText();
       const accepted = "RETRY_ENGLISH_ACCEPTED_4K.";
@@ -3786,7 +3820,15 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         expect(sentBytes).toBeGreaterThan(4096);
         held.send("末尾待检行继续检查锁文件。\n");
 
-        await session!.waitForText("末尾待检行继续检查锁文件", TIMEOUT);
+        // Live Generating + token progress proves fx received >4 KiB of chunks
+        // while ZERO CJK text is ever painted on screen (UI-3.6).
+        const heldPane = await session!.waitForPane(
+          (pane) => pane.includes("Generating") && /↓[1-9]\.\dk/.test(pane),
+          TIMEOUT,
+        );
+        expect(heldPane).not.toContain("末尾待检行继续检查锁文件");
+        expect(heldPane).not.toContain("第001行");
+        expect(heldPane).not.toContain("第085行");
 
         held.release("");
         await session!.waitForReplyAndTurnEnd(accepted, TIMEOUT);
@@ -3821,6 +3863,230 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     },
     TIMEOUT * 2,
   );
+
+  test(
+    "cancelling held wrong-language CJK text past 4 KiB drops it without ever drawing or saving it",
+    async () => {
+      const held = heldFakeGatewayFinalText();
+      const nextReply = "CLEAN_NEXT_TURN_AFTER_CJK_CANCEL.";
+      try {
+        const { queuedGateway, stderrPath } = await launchRouteRecoveryTui(
+          "fx-tui-staged-4k-cjk-cancel-",
+          [() => held.response, fakeGatewayFinalText(nextReply)],
+        );
+        const home = join(root!, "home");
+
+        await session!.sendText(
+          "The lockfile is broken again. Say what you will inspect next.",
+        );
+        await waitForCondition(
+          () => queuedGateway.requests.length === 1,
+          "staged CJK cancel request",
+        );
+
+        let sentBytes = 0;
+        for (let i = 1; i <= 85; i++) {
+          const id = String(i).padStart(3, "0");
+          const line = `第${id}行：我会先检查锁文件和依赖清单配置。\n`;
+          sentBytes += Buffer.byteLength(line);
+          held.send(line);
+        }
+        expect(sentBytes).toBeGreaterThan(4096);
+
+        const heldPane = await session!.waitForPane(
+          (pane) => pane.includes("Generating") && /↓[1-9]\.\dk/.test(pane),
+          TIMEOUT,
+        );
+        expect(heldPane).not.toContain("第001行");
+        expect(heldPane).not.toContain("第085行");
+
+        await session!.sendInterruptEscapePair(TIMEOUT);
+        await session!.waitForText("Cancelled", TIMEOUT);
+        held.dispose();
+        await session!.waitForComposer(TIMEOUT);
+
+        await session!.sendText("Say hello in one word.");
+        await session!.waitForReplyAndTurnEnd(nextReply, TIMEOUT);
+        await session!.waitForComposer(TIMEOUT);
+
+        const scrollback = await session!.captureFullScrollback();
+        expect(scrollback).not.toContain("第001行");
+        expect(scrollback).not.toContain("第085行");
+        expect(scrollback.split(nextReply).length - 1).toBe(1);
+
+        const sessions = rootSessionIds(home);
+        expect(sessions).toHaveLength(1);
+        const stored = savedText(home, sessions[0]!);
+        expect(stored).not.toContain("第001行");
+        expect(stored).not.toContain("第085行");
+        expect(stored).toContain(nextReply);
+        expect(session!.isAlive()).toBe(true);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+        await session!.sendText("/quit");
+        expect(await session!.waitForSessionEnd(TIMEOUT)).toBe(true);
+        await session!.kill();
+        session = null;
+      } finally {
+        held.dispose();
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  for (const mode of ["SIGTERM", "SIGHUP", "/exit"] as const) {
+    test(
+      `held English code block past 4 KiB prints once before exit hint on ${mode}, while held CJK is dropped`,
+      async () => {
+        // 1. Eligible/undecidable held English code block (64 rows, includes control chars).
+        {
+          const held = heldFakeGatewayFinalText();
+          try {
+            const { queuedGateway, stderrPath } = await launchRouteRecoveryTui(
+              `fx-tui-exit-en-${mode.replace("/", "")}-`,
+              [() => held.response],
+              { width: 140, height: 40, remainOnExit: true },
+            );
+            const home = join(root!, "home");
+
+            await session!.sendText(
+              "The lockfile is broken again. Say what you will inspect next.",
+            );
+            await waitForCondition(
+              () => queuedGateway.requests.length === 1,
+              `exit ${mode} English request`,
+            );
+
+            let sentBytes = 0;
+            const send = (chunk: string) => {
+              sentBytes += Buffer.byteLength(chunk);
+              held.send(chunk);
+            };
+            send("```txt\n");
+            for (let i = 1; i <= 64; i++) {
+              const id = String(i).padStart(3, "0");
+              if (i === 32) {
+                send(`exrow-${id} CTRL \x1b]52;c;SGVsbG8=\x07 \x1b[31;31H ENDCTRL 1234567890 1234567890\n`);
+              } else {
+                send(`exrow-${id} 1234567890 1234567890 1234567890 1234567890 1234567890\n`);
+              }
+            }
+            expect(sentBytes).toBeGreaterThan(4096);
+
+            const heldPane = await session!.waitForPane(
+              (pane) => pane.includes("Generating") && /↓[1-9]\.\dk/.test(pane),
+              TIMEOUT,
+            );
+            expect(heldPane).not.toContain("exrow-001");
+            expect(heldPane).not.toContain("exrow-064");
+
+            if (mode === "/exit") {
+              await session!.sendText("/exit");
+            } else {
+              const pid = session!.processPid();
+              expect(pid).toBeGreaterThan(0);
+              process.kill(pid, mode);
+            }
+            await waitForCondition(
+              () => !session!.isPaneAlive(),
+              `exit ${mode} English pane dead`,
+              TIMEOUT,
+            );
+            held.dispose();
+
+            const scrollback = await session!.captureFullScrollback();
+            const hintIdx = scrollback.indexOf("fx --resume");
+            for (let i = 1; i <= 64; i++) {
+              const marker = `exrow-${String(i).padStart(3, "0")}`;
+              expect(scrollback.split(marker).length - 1).toBe(1);
+              if (hintIdx >= 0) expect(scrollback.indexOf(marker)).toBeLessThan(hintIdx);
+            }
+            expect(hintIdx).toBeGreaterThanOrEqual(0);
+            expect(scrollback).toContain("\\x1b]52;c;SGVsbG8=\\x07");
+            if (mode === "/exit") {
+              const sessions = rootSessionIds(home);
+              expect(sessions).toHaveLength(1);
+              const stored = savedText(home, sessions[0]!);
+              expect(stored).toContain("exrow-001");
+              expect(stored).toContain("exrow-064");
+            }
+            expect(readFileSync(stderrPath, "utf8")).toBe("");
+            await session!.kill();
+            session = null;
+          } finally {
+            held.dispose();
+          }
+        }
+
+        // 2. Wrong-language held CJK text (>4 KiB) is dropped on exit (never printed or saved).
+        {
+          const held = heldFakeGatewayFinalText();
+          try {
+            const { queuedGateway, stderrPath } = await launchRouteRecoveryTui(
+              `fx-tui-exit-cjk-${mode.replace("/", "")}-`,
+              [() => held.response],
+              { width: 120, height: 36, remainOnExit: true },
+            );
+            const home = join(root!, "home");
+
+            await session!.sendText(
+              "The lockfile is broken again. Say what you will inspect next.",
+            );
+            await waitForCondition(
+              () => queuedGateway.requests.length === 1,
+              `exit ${mode} CJK request`,
+            );
+
+            let sentBytes = 0;
+            for (let i = 1; i <= 64; i++) {
+              const id = String(i).padStart(3, "0");
+              const line = `第${id}行：我会先检查锁文件和依赖清单配置，并输出诊断信息。\n`;
+              sentBytes += Buffer.byteLength(line);
+              held.send(line);
+            }
+            expect(sentBytes).toBeGreaterThan(4096);
+
+            const heldPane = await session!.waitForPane(
+              (pane) => pane.includes("Generating") && /↓[1-9]\.\dk/.test(pane),
+              TIMEOUT,
+            );
+            expect(heldPane).not.toContain("第001行");
+            expect(heldPane).not.toContain("第064行");
+
+            if (mode === "/exit") {
+              await session!.sendText("/exit");
+            } else {
+              const pid = session!.processPid();
+              expect(pid).toBeGreaterThan(0);
+              process.kill(pid, mode);
+            }
+            await waitForCondition(
+              () => !session!.isPaneAlive(),
+              `exit ${mode} CJK pane dead`,
+              TIMEOUT,
+            );
+            held.dispose();
+
+            const scrollback = await session!.captureFullScrollback();
+            expect(scrollback).not.toContain("第001行");
+            expect(scrollback).not.toContain("第064行");
+            const sessions = rootSessionIds(home);
+            if (sessions.length > 0) {
+              const stored = savedText(home, sessions[0]!);
+              expect(stored).not.toContain("第001行");
+              expect(stored).not.toContain("第064行");
+            }
+            expect(readFileSync(stderrPath, "utf8")).toBe("");
+            await session!.kill();
+            session = null;
+          } finally {
+            held.dispose();
+          }
+        }
+      },
+      TIMEOUT * 3,
+    );
+  }
 
   test(
     "full-window output limit is bounded in the agent request",
@@ -10622,7 +10888,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
             request: { action: "run", command: "cat source.txt", profile: "clean", yield_time_ms: 30000 },
           });
         }
-        const handle = (JSON.parse(source) as { full_output_handle: string | null }).full_output_handle;
+        const handle = parseToolResultJson<{ full_output_handle: string | null }>(source).full_output_handle;
         if (!handle) return new Response("missing saved output handle", { status: 500 });
         return fakeGatewaySse([
           {
