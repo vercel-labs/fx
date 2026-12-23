@@ -19,7 +19,7 @@ import { latestTraceReportPath, readTraceReport } from "./trace-report";
 import { NONBLOCKING_TTY, owesTerminal, requireTerminalScope, stopBusyReader } from "./busy-terminal";
 import { FX_BIN, makeSkillFixtureRoot, runFx } from "../evals/eval-helpers";
 import { EVAL_ERROR_PREFIX } from "./shell-eval-error";
-import { waitForCondition, waitForFileState } from "./fixtures/shared-helpers";
+import { waitForCondition, waitForFileState, withoutEscapes } from "./fixtures/shared-helpers";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -38,6 +38,7 @@ import {
 } from "./tmux-helpers";
 import { SECRET_CUT_MARKER, expectShownFreeText, namesSecret, withoutCallDetails } from "./ask-tool-calls";
 import { PtySession } from "./pty-session";
+import { bunSpawnFx } from "./fx-spawn";
 import { PROVIDER_KEY_ERROR_SHOWN, PROVIDER_KEY_MARK, providerKeyErrorResponse, providerKeyTooLargeResponse } from "./provider-key-error";
 import { terminalModeWithoutPendin } from "./terminal-mode";
 
@@ -6007,4 +6008,457 @@ describe("fx ask's late probe answers and pasted text", () => {
     expect(pasteModeOn(ask.pty.output())).toBe(false);
     expect(existsSync(ask.files.approved)).toBe(false);
   }, TIMEOUT * 3);
+});
+
+describe("markdown table rendering stays bounded", () => {
+  const MAX_TABLE_INPUT_BYTES = 32 * 1024;
+  const OUTPUT_MULTIPLIER = 10;
+  const OUTPUT_OVERHEAD_BYTES = 64 * 1024;
+  const MAX_RSS_DELTA_KIB = 32 * 1024;
+  const RSS_KILL_GUARD_KIB = 512 * 1024;
+  const RSS_POLL_INTERVAL_MS = 5;
+  const WATCHDOG_TIMEOUT_MS = 15_000;
+  const PS_TIMEOUT_MS = 5_000;
+  const HEAD_CAPTURE_BYTES = 32 * 1024;
+  const TAIL_CAPTURE_BYTES = 16 * 1024;
+  const MAX_PROBE_TAIL_CHARS = 64;
+  const MAX_TRACKED_LINE_CHARS = 4 * 1024;
+  const REPLY_END_MARKER = "TABLE_DONE";
+
+  const NORMAL_TABLE = "| Name | Age |\n| --- | --- |\n| Sam | 9 |\n";
+  const SMALL_MISMATCHED_WIDE_HEADER = `| A | B | C |\n|-|\n| 1 | 2 | 3 |\n\n${REPLY_END_MARKER}\n`;
+  const SMALL_MISMATCHED_WIDE_DIVIDER = `| A |\n|---|---|\n| 1 |\n\n${REPLY_END_MARKER}\n`;
+  const MISMATCHED_SPARSE_TABLE = `${"|".repeat(300)}\n|-|\n${"|\n".repeat(300)}`;
+  const MATCHED_WIDE_SPARSE_TABLE = `${"|x".repeat(299)}|\n${"|---".repeat(299)}|\n${"|y|\n".repeat(300)}\n${REPLY_END_MARKER}\n`;
+  const MATCHED_TALL_SPARSE_TABLE = `${"|x".repeat(16)}|\n${"|---".repeat(16)}|\n${"|\n".repeat(4_000)}\n${REPLY_END_MARKER}\n`;
+  const ENGLISH_TABLE_PROMPT = "Please explain the result in this table";
+  const BR_BASELINE_TABLE = `|${"1".repeat(15_900)}|${"<br>".repeat(10)}|\n|---|---|\n\n${REPLY_END_MARKER}\n`;
+  const BR_WIDE_TABLE = `|${"1".repeat(15_900)}|${"<br>".repeat(4_000)}|\n|---|---|\n\n${REPLY_END_MARKER}\n`;
+
+  type RssSample = { kind: "ok"; kib: number } | { kind: "gone" } | { kind: "eperm" };
+  type PtyTableRun = {
+    inputBytes: number;
+    ptyBytes: number;
+    newlineCount: number;
+    colonLineCount: number;
+    headStripped: string;
+    tailStripped: string;
+    peakRssKib: number;
+    rssSamples: number;
+    rssBlockedBySandbox: boolean;
+    stagedTailMaxBytes: number;
+    elapsedMs: number;
+    exit: { code: number | null; signal: string | null };
+    killReason: string | null;
+    stderr: string;
+    crash: boolean;
+    gatewayRequests: number;
+  };
+
+  function outputByteLimit(input: string): number {
+    return OUTPUT_MULTIPLIER * Buffer.byteLength(input) + OUTPUT_OVERHEAD_BYTES;
+  }
+
+  function tableAskEnv(
+    home: string,
+    fxHome: string,
+    gateway: ReturnType<typeof startFakeGateway>,
+    tracePath?: string,
+  ): Record<string, string> {
+    // Keep extra loopback overrides and FX_SOUND=0 opt-in for these tests rather than widening gatewayEnv.
+    const env: Record<string, string> = {
+      PATH: "/usr/bin:/bin",
+      TERM: "xterm-256color",
+      FX_HOME: fxHome,
+      FX_SOUND: "0",
+      FX_AUTO_UPGRADE: "0",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GEMINI_BASE_URL: gateway.baseUrl,
+    };
+    for (const [name, value] of Object.entries(gatewayEnv(home, gateway))) {
+      if (value !== undefined) env[name] = value;
+    }
+    if (tracePath !== undefined) {
+      env.FX_TRACE_LOG = tracePath;
+      env.FX_TRACE_SCOPES = "transcript";
+    }
+    return env;
+  }
+
+  function sampleRssKib(pid: number): RssSample {
+    try {
+      const raw = execFileSync("ps", ["-o", "rss=", "-p", String(pid)], {
+        encoding: "utf8",
+        timeout: PS_TIMEOUT_MS,
+      }).trim();
+      if (raw === "") return { kind: "gone" };
+      const kib = Number.parseInt(raw, 10);
+      if (!Number.isSafeInteger(kib) || kib < 0) {
+        throw new Error(`unexpected ps rss output for pid ${pid}: ${JSON.stringify(raw)}`);
+      }
+      if (kib === 0) return { kind: "gone" };
+      return { kind: "ok", kib };
+    } catch (error) {
+      const { status, code, signal } = (error ?? {}) as { status?: number | null; code?: string; signal?: string | null };
+      // macOS sandbox profiles block posix_spawn on setuid /bin/ps with EPERM.
+      if (code === "EPERM") return { kind: "eperm" };
+      if (status === 1 && code === undefined && !signal) return { kind: "gone" };
+      throw new Error(`ps -o rss= -p ${pid} failed`, { cause: error });
+    }
+  }
+
+  function maxStagedTailBytes(tracePath: string): number {
+    if (!existsSync(tracePath)) return 0;
+    let max = 0;
+    for (const match of readFileSync(tracePath, "utf8").matchAll(/kind=staged_tail_prefix\b[^\n]*\bsize=(\d+)/g)) {
+      const size = Number.parseInt(match[1]!, 10);
+      if (size > max) max = size;
+    }
+    return max;
+  }
+
+  function formatRun(label: string, run: PtyTableRun): string {
+    return `${label}(in=${run.inputBytes}B pty=${run.ptyBytes}B nl=${run.newlineCount} colon=${run.colonLineCount} ` +
+      `rss=${run.peakRssKib}KiB samples=${run.rssSamples} rssEperm=${run.rssBlockedBySandbox} ` +
+      `staged=${run.stagedTailMaxBytes}B ms=${run.elapsedMs} exit=${run.exit.code}/${run.exit.signal} ` +
+      `kill=${run.killReason} crash=${run.crash} reqs=${run.gatewayRequests} stderr=${JSON.stringify(run.stderr.slice(0, 200))})`;
+  }
+
+  async function runAskTableInPty(options: {
+    prompt: string;
+    reply: string;
+    cols?: number;
+    rows?: number;
+    trace?: boolean;
+  }): Promise<PtyTableRun> {
+    const { root, home, workspace } = createShortRoot();
+    const fxHome = join(root, "fx");
+    mkdirSync(fxHome, { recursive: true });
+    const stderrPath = join(root, "stderr.log");
+    const tracePath = options.trace ? join(root, "trace.log") : undefined;
+    const gateway = startFakeGateway([fakeGatewayFinalText(options.reply)]);
+    gateways.push(gateway);
+
+    let ptyBytes = 0;
+    let newlineCount = 0;
+    let colonLineCount = 0;
+    let headRaw = "";
+    let tailRaw = "";
+    let lineBuf = "";
+    let lineOverflow = false;
+    let probeBuf = "";
+    let sawOsc11 = false;
+    let sawDa1 = false;
+    let probed = false;
+    const decoder = new TextDecoder();
+
+    const recordLine = (line: string, overflowed: boolean) => {
+      if (overflowed) return;
+      const clean = withoutEscapes(line).trim();
+      if (clean === ":" || clean.endsWith(":")) colonLineCount += 1;
+    };
+
+    const appendTail = (text: string) => {
+      tailRaw = tailRaw.length + text.length <= TAIL_CAPTURE_BYTES
+        ? tailRaw + text
+        : (tailRaw + text).slice(-TAIL_CAPTURE_BYTES);
+    };
+
+    const terminal = new Bun.Terminal({
+      cols: options.cols ?? 80,
+      rows: options.rows ?? 24,
+      data(term, chunk) {
+        ptyBytes += typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.byteLength;
+        const text = typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
+        if (headRaw.length < HEAD_CAPTURE_BYTES) {
+          headRaw += text.slice(0, HEAD_CAPTURE_BYTES - headRaw.length);
+        }
+        appendTail(text);
+        let start = 0;
+        while (start < text.length) {
+          const nl = text.indexOf("\n", start);
+          if (nl < 0) {
+            if (!lineOverflow) {
+              if (lineBuf.length + (text.length - start) > MAX_TRACKED_LINE_CHARS) {
+                lineBuf = "";
+                lineOverflow = true;
+              } else {
+                lineBuf += text.slice(start);
+              }
+            }
+            break;
+          }
+          newlineCount += 1;
+          if (!lineOverflow && lineBuf.length + (nl - start) <= MAX_TRACKED_LINE_CHARS) {
+            recordLine(lineBuf + text.slice(start, nl), false);
+          } else {
+            recordLine("", true);
+          }
+          lineBuf = "";
+          lineOverflow = false;
+          start = nl + 1;
+        }
+        if (!probed) {
+          const window = probeBuf + text;
+          if (window.includes("\x1b]11;?")) sawOsc11 = true;
+          if (window.includes("\x1b[c")) sawDa1 = true;
+          if (window.includes("\x1b[6n")) {
+            probed = true;
+            let answer = "";
+            if (sawOsc11) answer += "\x1b]11;rgb:0000/0000/0000\x1b\\";
+            if (sawDa1) answer += "\x1b[?62;22c";
+            probeBuf = "";
+            try {
+              term.write(`${answer}\x1b[1;1R`);
+            } catch {
+              // The PTY master may already be closing if fx exited right after probing.
+            }
+          } else {
+            probeBuf = window.slice(-MAX_PROBE_TAIL_CHARS);
+          }
+        }
+      },
+    });
+
+    const startedAt = performance.now();
+    const proc = bunSpawnFx(["ask", "--no-save", "--", options.prompt], {
+      cwd: workspace,
+      env: tableAskEnv(home, fxHome, gateway, tracePath),
+      terminal,
+      stderr: Bun.file(stderrPath),
+    });
+
+    let exited = false;
+    const exitedPromise = proc.exited.then(() => {
+      exited = true;
+    });
+    let peakRssKib = 0;
+    let rssSamples = 0;
+    let rssBlockedBySandbox = false;
+    let killReason: string | null = null;
+    const deadline = startedAt + WATCHDOG_TIMEOUT_MS;
+
+    try {
+      while (!exited) {
+        if (!rssBlockedBySandbox) {
+          const sample = sampleRssKib(proc.pid);
+          if (sample.kind === "ok") {
+            rssSamples += 1;
+            if (sample.kib > peakRssKib) peakRssKib = sample.kib;
+            if (sample.kib > RSS_KILL_GUARD_KIB) {
+              killReason = `rss=${sample.kib}KiB>${RSS_KILL_GUARD_KIB}KiB`;
+              proc.kill("SIGKILL");
+              break;
+            }
+          } else if (sample.kind === "eperm") {
+            rssBlockedBySandbox = true;
+          }
+        }
+        const remainingMs = deadline - performance.now();
+        if (remainingMs <= 0) {
+          killReason = `timeout>${WATCHDOG_TIMEOUT_MS}ms`;
+          proc.kill("SIGKILL");
+          break;
+        }
+        await Promise.race([
+          exitedPromise,
+          Bun.sleep(Math.min(rssBlockedBySandbox ? 50 : RSS_POLL_INTERVAL_MS, remainingMs)),
+        ]);
+      }
+      await exitedPromise;
+      // Flush any trailing PTY data callback queued right before process exit.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    } finally {
+      if (!exited) {
+        try {
+          proc.kill("SIGKILL");
+        } catch {
+          // Process already exited before teardown signaled it.
+        }
+        await proc.exited;
+      }
+      try {
+        terminal.close();
+      } catch {
+        // Terminal master was already closed.
+      }
+      gateway.stop();
+    }
+
+    const tail = decoder.decode();
+    if (tail && headRaw.length < HEAD_CAPTURE_BYTES) {
+      headRaw += tail.slice(0, HEAD_CAPTURE_BYTES - headRaw.length);
+    }
+    if (tail) appendTail(tail);
+    if (lineBuf || tail) recordLine(lineBuf + tail, lineOverflow);
+
+    return {
+      inputBytes: Buffer.byteLength(options.reply),
+      ptyBytes,
+      newlineCount,
+      colonLineCount,
+      headStripped: withoutEscapes(headRaw),
+      tailStripped: withoutEscapes(tailRaw),
+      peakRssKib,
+      rssSamples,
+      rssBlockedBySandbox,
+      stagedTailMaxBytes: tracePath ? maxStagedTailBytes(tracePath) : 0,
+      elapsedMs: Math.round(performance.now() - startedAt),
+      exit: { code: proc.exitCode, signal: proc.signalCode ?? null },
+      killReason,
+      stderr: existsSync(stderrPath) ? readFileSync(stderrPath, "utf8") : "",
+      crash: existsSync(join(fxHome, "diagnostics", "last-crash.jsonl")),
+      gatewayRequests: gateway.requests.length,
+    };
+  }
+
+  function expectCleanPtyExit(run: PtyTableRun, detail: string) {
+    expect(run.exit, detail).toEqual({ code: 0, signal: null });
+    expect(run.killReason, detail).toBeNull();
+    expect(run.crash, detail).toBe(false);
+    expect(run.stderr, detail).toBe("");
+    expect(run.gatewayRequests, detail).toBe(1);
+  }
+
+  test("normal matched table renders cleanly in a PTY and piped output keeps raw mismatched bytes", async () => {
+    const run = await runAskTableInPty({ prompt: "Show the table.", reply: NORMAL_TABLE });
+    const limit = outputByteLimit(NORMAL_TABLE);
+    const detail = `${formatRun("ctrl", run)} limit=${limit}B`;
+    expectCleanPtyExit(run, detail);
+    expect(run.headStripped, detail).toMatch(/[┌├└│]/);
+    expect(run.headStripped, detail).not.toContain("| --- |");
+    expect(run.headStripped, detail).toContain("Name");
+    expect(run.headStripped, detail).toContain("Age");
+    expect(run.headStripped, detail).toContain("Sam");
+    expect(run.headStripped, detail).toContain("9");
+    expect(run.ptyBytes, detail).toBeLessThanOrEqual(limit);
+
+    const { root, home, workspace } = createShortRoot();
+    const fxHome = join(root, "fx");
+    mkdirSync(fxHome, { recursive: true });
+    const gateway = startFakeGateway([fakeGatewayFinalText(MISMATCHED_SPARSE_TABLE)]);
+    gateways.push(gateway);
+    const piped = await runFx(["ask", "--no-save", "--", "Show the raw block."], {
+      cwd: workspace,
+      env: tableAskEnv(home, fxHome, gateway),
+      timeoutMs: WATCHDOG_TIMEOUT_MS,
+    });
+    expect(piped.code, piped.stderr).toBe(0);
+    expect(piped.stderr).toBe("");
+    expect(gateway.requests).toHaveLength(1);
+    expect(piped.stdout).toBe(MISMATCHED_SPARSE_TABLE);
+  }, TIMEOUT);
+
+  test("mismatched pipe tables render as plain text for both small and sparse inputs", async () => {
+    const inputBytes = Buffer.byteLength(MISMATCHED_SPARSE_TABLE);
+    expect(inputBytes).toBeLessThanOrEqual(MAX_TABLE_INPUT_BYTES);
+    const limit = outputByteLimit(MISMATCHED_SPARSE_TABLE);
+    const small3v1 = await runAskTableInPty({ prompt: "Show the table.", reply: SMALL_MISMATCHED_WIDE_HEADER });
+    const small1v2 = await runAskTableInPty({ prompt: "Show the table.", reply: SMALL_MISMATCHED_WIDE_DIVIDER });
+    const sparse = await runAskTableInPty({ prompt: "Show the table.", reply: MISMATCHED_SPARSE_TABLE });
+    const detail = `${formatRun("small3v1", small3v1)} ${formatRun("small1v2", small1v2)} ` +
+      `${formatRun("sparse300", sparse)} limit=${limit}B ` +
+      `small3v1Out=${JSON.stringify(small3v1.headStripped.slice(0, 200))} ` +
+      `small1v2Out=${JSON.stringify(small1v2.headStripped.slice(0, 200))}`;
+    for (const run of [small3v1, small1v2, sparse]) expectCleanPtyExit(run, detail);
+    expect(
+      {
+        small3v1Plain:
+          small3v1.headStripped.includes("| A | B | C |") &&
+          small3v1.headStripped.includes("|-|") &&
+          small3v1.headStripped.includes("| 1 | 2 | 3 |") &&
+          small3v1.tailStripped.includes(REPLY_END_MARKER) &&
+          !/[┌├└│]/.test(small3v1.headStripped),
+        small1v2Plain:
+          small1v2.headStripped.includes("| A |") &&
+          small1v2.headStripped.includes("|---|---|") &&
+          small1v2.headStripped.includes("| 1 |") &&
+          small1v2.tailStripped.includes(REPLY_END_MARKER) &&
+          !/[┌├└│]/.test(small1v2.headStripped),
+        sparseBoundedAndPlain:
+          sparse.ptyBytes <= limit &&
+          sparse.colonLineCount < 10 &&
+          sparse.newlineCount < 2_000 &&
+          sparse.headStripped.includes("|-|") &&
+          sparse.headStripped.includes("|".repeat(20)) &&
+          !/[┌├└│]/.test(sparse.headStripped),
+      },
+      detail,
+    ).toEqual({ small3v1Plain: true, small1v2Plain: true, sparseBoundedAndPlain: true });
+  }, TIMEOUT * 2);
+
+  test("matched wide and tall sparse tables stay bounded across layouts", async () => {
+    expect(Buffer.byteLength(MATCHED_WIDE_SPARSE_TABLE)).toBeLessThanOrEqual(MAX_TABLE_INPUT_BYTES);
+    expect(Buffer.byteLength(MATCHED_TALL_SPARSE_TABLE)).toBeLessThanOrEqual(MAX_TABLE_INPUT_BYTES);
+    const wideLimit = outputByteLimit(MATCHED_WIDE_SPARSE_TABLE);
+    const tallLimit = outputByteLimit(MATCHED_TALL_SPARSE_TABLE);
+    const wide80 = await runAskTableInPty({ prompt: "Show the table.", reply: MATCHED_WIDE_SPARSE_TABLE, cols: 80 });
+    const narrow2 = await runAskTableInPty({ prompt: "Show the table.", reply: MATCHED_WIDE_SPARSE_TABLE, cols: 2 });
+    const tall16 = await runAskTableInPty({ prompt: "Show the table.", reply: MATCHED_TALL_SPARSE_TABLE, cols: 80 });
+    const detail = `${formatRun("wide80", wide80)} ${formatRun("narrow2", narrow2)} wideLimit=${wideLimit}B ` +
+      `${formatRun("tall16", tall16)} tallLimit=${tallLimit}B`;
+    for (const run of [wide80, narrow2, tall16]) {
+      expectCleanPtyExit(run, detail);
+      expect(withoutWhitespace(run.tailStripped), detail).toContain(REPLY_END_MARKER);
+    }
+    expect(
+      {
+        wide80WithinLimit: wide80.ptyBytes <= wideLimit,
+        narrow2WithinLimit: narrow2.ptyBytes <= wideLimit,
+        tall16WithinLimit: tall16.ptyBytes <= tallLimit,
+      },
+      detail,
+    ).toEqual({ wide80WithinLimit: true, narrow2WithinLimit: true, tall16WithinLimit: true });
+  }, TIMEOUT * 2);
+
+  test("matched two-column br-padded table stays bounded during response-language staging", async () => {
+    const inputBytes = Buffer.byteLength(BR_WIDE_TABLE);
+    expect(inputBytes).toBeLessThanOrEqual(MAX_TABLE_INPUT_BYTES);
+    const baseLimit = outputByteLimit(BR_BASELINE_TABLE);
+    const limit = outputByteLimit(BR_WIDE_TABLE);
+    const baseline = await runAskTableInPty({
+      prompt: ENGLISH_TABLE_PROMPT,
+      reply: BR_BASELINE_TABLE,
+      cols: 80,
+      rows: 24,
+      trace: true,
+    });
+    const run = await runAskTableInPty({
+      prompt: ENGLISH_TABLE_PROMPT,
+      reply: BR_WIDE_TABLE,
+      cols: 80,
+      rows: 24,
+      trace: true,
+    });
+    const rssDeltaKib = run.peakRssKib - baseline.peakRssKib;
+    const rssChecked = !run.rssBlockedBySandbox && !baseline.rssBlockedBySandbox;
+    const detail = `${formatRun("br-base", baseline)} ${formatRun("br-wide", run)} ` +
+      `rssDelta=${rssDeltaKib}KiB rssLimit=${MAX_RSS_DELTA_KIB}KiB limit=${limit}B`;
+    expectCleanPtyExit(baseline, detail);
+    expect(withoutWhitespace(baseline.tailStripped), detail).toContain(REPLY_END_MARKER);
+    expect(baseline.ptyBytes, detail).toBeLessThanOrEqual(baseLimit);
+    expect(baseline.stagedTailMaxBytes, detail).toBeLessThanOrEqual(baseLimit);
+
+    expectCleanPtyExit(run, detail);
+    expect(withoutWhitespace(run.tailStripped), detail).toContain(REPLY_END_MARKER);
+    if (rssChecked) {
+      expect(baseline.rssSamples, detail).toBeGreaterThan(0);
+      expect(run.rssSamples, detail).toBeGreaterThan(0);
+      expect(baseline.peakRssKib, detail).toBeGreaterThan(0);
+      expect(run.peakRssKib, detail).toBeGreaterThan(0);
+    }
+    expect(
+      {
+        stagedTailWithinLimit: run.stagedTailMaxBytes <= limit,
+        ptyBytesWithinLimit: run.ptyBytes <= limit,
+        ...(rssChecked ? { rssDeltaWithinLimit: rssDeltaKib <= MAX_RSS_DELTA_KIB } : {}),
+      },
+      detail,
+    ).toEqual({
+      stagedTailWithinLimit: true,
+      ptyBytesWithinLimit: true,
+      ...(rssChecked ? { rssDeltaWithinLimit: true } : {}),
+    });
+  }, TIMEOUT * 2);
 });
