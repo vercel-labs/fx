@@ -150,7 +150,7 @@ Without those options, the sanitizer aborts a test binary once it has reported a
 
 ### Check startup performance
 
-The `Startup Latency` check fails a pull request when any benchmarked command takes longer than 2 ms on the Linux CI runner. To measure before you push, run:
+The `Startup Latency` check holds every benchmarked command to a 2 ms mean on the Linux CI runner; a command over 2 ms is re-measured once, and the check fails when the second measurement is also over 2 ms. To measure before you push, run:
 
 ```bash
 ./benchmarks/startup.sh --quick
@@ -306,9 +306,9 @@ Other runs start only on request:
 
 | Run | Command |
 | --- | --- |
-| macOS checks on a PR | Add the `macos` or `ci:macos` label |
+| macOS checks on a PR | Add the `macos` or `ci:macos` label, then re-run `PR` (`gh run rerun <run-id>`) or close and reopen the PR |
 | Full macOS E2E | `gh workflow run nightly.yml --ref your-branch -f suite=macos-e2e` |
-| libfx durable-session and TLA+ model checks | Add the `ci:sdk` / `ci:tla-*` label, or `gh workflow run nightly.yml --ref your-branch -f suite=tla` / `-f suite=sdk-model` |
+| libfx durable-session and TLA+ model checks | Add the `ci:sdk` / `ci:tla-*` label and re-run `PR`, or run `gh workflow run nightly.yml --ref your-branch -f suite=tla` / `-f suite=sdk-model` |
 | PGSO qualification | `gh workflow run pgso-macos-arm64.yml --ref your-branch` |
 | Linux PGSO qualification | `gh workflow run pgso-linux-arm64.yml --ref your-branch` or `pgso-linux-x86_64.yml` |
 | Live ACP suite | `gh workflow run nightly.yml --ref your-branch -f suite=acp-live` |
@@ -316,9 +316,9 @@ Other runs start only on request:
 | Agent capacity benchmark | `gh workflow run nightly.yml --ref your-branch -f suite=agent-capacity` |
 | libfx runtime benchmark | `gh workflow run nightly.yml --ref your-branch -f suite=libfx-ttft` |
 | Fuzzing of one target | `gh workflow run nightly.yml --ref your-branch -f suite=fuzz -f target=<target>` |
-| Unit tests with ThreadSanitizer | Add the `ci:tsan` label, or `gh workflow run nightly.yml --ref your-branch -f suite=tsan` |
+| Unit tests with ThreadSanitizer | Add the `ci:tsan` label and re-run `PR`, or run `gh workflow run nightly.yml --ref your-branch -f suite=tsan` |
 
-Only maintainers can start these runs or add the `ci:macos` label, and `gh workflow run --ref` takes only branches in `vercel-labs/fx`. For a fork pull request, ask a maintainer to add `ci:macos`, and then a push or a close and reopen starts the macOS run. If CI doesn't start at all on your first pull request, a maintainer may need to approve the workflow run.
+Only maintainers can start these runs or add the `ci:macos` label, and `gh workflow run --ref` takes only branches in `vercel-labs/fx`. Adding a label never cancels or restarts a running `PR` check; re-run `PR` (`gh run rerun <run-id>`), push, or close and reopen so `Plan` reads the updated labels. Pull requests targeting a non-`main` branch run no `PR` check until retargeted to `main` and reopened or pushed. If CI doesn't start at all on your first pull request, a maintainer may need to approve the workflow run.
 
 ## Mark it ready for review
 
@@ -363,11 +363,7 @@ For example:
 
 Maintainers prepare each release in a pull request that bumps `pub const version` in `src/version.zig` and adds the new entry to `CHANGELOG.md`. When that pull request merges, the release workflow finds no tag for the new version, builds the binaries for every platform, creates the tag, and publishes the GitHub Release along with the binaries that the install script and `fx upgrade` download. Later pushes to `main` under the same version don't start a release. If a release fails and needs a fix, merge the fix, then run **Actions > Release** on `main` with `validate_only` off. Never create a version tag by hand. The [Releasing](AGENTS.md#releasing) section of AGENTS.md describes the changelog format and release markers.
 
-By default GitHub builds all four release targets. To use dedicated builders for version pushes, first restrict the `release-inbox` environment to `main`. Set its `FX_RELEASE_INBOX_SIGNERS` variable to the production principals and Ed25519 public keys in OpenSSH allowed signers format. Use different keys and principals from the dry run. Each dedicated builder needs the approved release build inputs. Check both builders and the coordinator before setting the repository variable `FX_EXTERNAL_BUILDS` to `true`. Manual runs, including validation, still use GitHub builders.
-
-For an external release, join the **Release** run that the version push started. Do not dispatch another run. GitHub builds Linux arm64 and macOS Intel. The coordinator uploads the qualified Linux x86_64 and macOS arm64 binaries and their evidence to the unpublished `fx-staging-release-<run-id>-1` draft. GitHub waits up to five hours for each signed receipt. The signature binds the release mode, run, attempt, commit, target, and file digests. Neither a rehearsal receipt nor an artifact from a previous attempt can replace it.
-
-GitHub packages the verified Linux binary and checks the macOS binary again before signing. The Apple and publication approvals still apply. The publish job removes the complete staging draft before creating the version tag. If a transfer fails, inspect the original run and its draft. Never publish the staging draft. Reconnect to the original coordinator job if it is still active. Rerunning failed jobs cannot recover an external upload. A manual release rebuilds on GitHub.
+Releases always build all four targets on GitHub-hosted runners.
 
 For v0.0.21 only, use **Actions > Recover v0.0.21** on `main` after the original Release run ends without publishing. This workflow requires both Mac jobs to have succeeded. It checks the original binaries against pinned hashes and builds only Linux arm64 and x86_64 with `ReleaseSafe`. It runs no new PGSO builds. The Apple and release approvals still apply. It tags the original version commit, not the workflow commit. After publication, run **Publish libfx** with channel `stable` and tag `v0.0.21`.
 

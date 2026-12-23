@@ -366,7 +366,7 @@ fn hashEntry(start: u64, entry: TranscriptEntry) u64 {
         .assistant_turn => |value| {
             h = mix(h, value.id);
             h = mix(h, @bitCast(value.created_at_ms));
-            h = mix(h, flags(value.inline_hidden, false));
+            h = mix(h, flags(value.inline_hidden, value.sealed));
             h = mix(h, bytesHash(value.segments.text.items));
         },
         // An image's decoded bytes can be large and do not change how the
