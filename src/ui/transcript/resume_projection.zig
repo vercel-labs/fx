@@ -454,6 +454,7 @@ pub const ResumeProjection = struct {
         std.debug.assert(self.finalized);
         std.debug.assert(!self.consumed);
 
+        target.discardFullTranscriptForScreenChange();
         transcript_store.swapNotebookLists(target, &self.runtime);
         std.mem.swap(
             @TypeOf(target.notebook.folded_command_blocks),

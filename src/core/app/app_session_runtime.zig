@@ -2249,6 +2249,12 @@ pub fn Runtime(comptime App: type) type {
                 agent.session_persistence.switch_dropped_unconfirmed_prompts += stopped.dropped.subagent_unconfirmed;
             }
             closeSessionForSwitch(app, agent);
+            if (!preserve_scrollback) {
+                if (comptime @hasField(App, "terminal")) {
+                    // The session transition already committed; `clearTranscript` clears screen state next (R3.1).
+                    _ = app_lifecycle.closeFullTranscriptIfActive(app.alloc, &app.terminal, &app.shell, &app.metrics) catch {};
+                }
+            }
             app.stopStream(agent);
             app.shell.clearTranscript(app.alloc);
             clearDiffEntries(agent);
@@ -7396,6 +7402,7 @@ pub fn Runtime(comptime App: type) type {
             try app.installResumeProjectionInto(agent, &projection, &scratch, visit.holds_previous_cycle);
             var slot: transcript_runtime.TranscriptSlot = .{};
             scratch.swapSlot(&slot);
+            app.shell.discardFullTranscriptForScreenChange();
             app.shell.swapSlot(&slot);
             transcript_runtime.TranscriptRuntime.deinitSlot(&slot, app.alloc);
             setResumedArchiveBoundary(agent, visit);

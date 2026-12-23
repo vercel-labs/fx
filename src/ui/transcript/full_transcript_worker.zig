@@ -716,9 +716,10 @@ pub const WindowLoad = struct {
         task.cancel_requested.store(true, .release);
     }
 
-    pub fn hasTarget(self: *const WindowLoad, target_offset: u32) bool {
+    pub fn hasTarget(self: *const WindowLoad, target_offset: u32, screen_epoch: u64) bool {
         const task = self.task orelse return false;
-        return task.request.target_offset == target_offset and
+        return task.request.page_request.screen_epoch == screen_epoch and
+            task.request.target_offset == target_offset and
             !task.cancel_requested.load(.acquire);
     }
 

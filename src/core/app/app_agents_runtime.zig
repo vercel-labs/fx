@@ -4268,6 +4268,10 @@ pub fn Runtime(comptime App: type) type {
             // the agent leaving and never shows over the next one's (R3.8),
             // and so do `/status`, `/permissions`, `/statusline`, and
             // `/workspace`, which showed the screen that leaves.
+            if (comptime @hasField(App, "terminal")) {
+                // The switch leaves the old agent's alternate screen; `attach` clears screen state below (R3.1).
+                _ = app_lifecycle.closeFullTranscriptIfActive(app.alloc, &app.terminal, &app.shell, &app.metrics) catch {};
+            }
             if (comptime @hasDecl(App, "closeFooterMenusForSwitch")) app.closeFooterMenusForSwitch(if (from) |child| &child.agent else &app.main_agent);
             // The sign-in picker and its key field take every key on screen,
             // so they close before another agent's draft shows.
@@ -4369,6 +4373,7 @@ pub fn Runtime(comptime App: type) type {
             var search: composer_stash.State = if (searching) composer_stash.State.capture(app.input_runtime.composerStashView()) else .{};
             if (searching) putDraftBack(app);
             leaving.draft = composer_stash.State.capture(app.input_runtime.composerStashView());
+            app.shell.discardFullTranscriptForScreenChange();
             app.shell.swapSlot(&leaving.transcript);
             std.mem.swap(AssistantPacer, &app.pacer, &leaving.pacer);
             std.mem.swap(bool, &app.fast_mode, &leaving.fast_mode);
@@ -6935,4 +6940,125 @@ test "agentWaitsForSignIn sees a hidden worker's sign-in wait before its status 
     try std.testing.expect(Runtime(FakeApp).agentWaitsForSignIn(&app, &app.main_agent));
     app.main_agent.worker.requestRecoveryContinue();
     try std.testing.expect(!Runtime(FakeApp).agentWaitsForSignIn(&app, &app.main_agent));
+}
+
+test "full transcript screen isolation: attach clears while visitScreen preserves without guard reports" {
+    const alloc = std.testing.allocator;
+    const View = composer_stash.State.ComposerView;
+    const WindowTask = std.meta.Child(std.meta.Child(@FieldType(@FieldType(TranscriptRuntime, "full_transcript_window_load"), "task")));
+    const FakeInput = struct {
+        edit: std.meta.Child(@FieldType(View, "edit")) = .{},
+        entities: std.meta.Child(@FieldType(View, "entities")) = .{},
+        edit_history: std.meta.Child(@FieldType(View, "edit_history")) = .{},
+        vertical_navigation: std.meta.Child(@FieldType(View, "vertical_navigation")) = .{},
+        composer_history: std.meta.Child(@FieldType(View, "composer_history")) = .{},
+        picker: std.meta.Child(@FieldType(View, "picker")) = .{},
+        edit_state: struct { input: struct { items: []const u8 = "" } = .{} } = .{},
+        fn composerStashView(self: *@This()) View {
+            return .{
+                .edit = &self.edit,
+                .entities = &self.entities,
+                .edit_history = &self.edit_history,
+                .vertical_navigation = &self.vertical_navigation,
+                .composer_history = &self.composer_history,
+                .picker = &self.picker,
+            };
+        }
+        fn inputResetState(_: *@This()) struct {
+            fn clearCurrent(_: @This(), _: Allocator) void {}
+        } {
+            return .{};
+        }
+    };
+    const FakeApp = struct {
+        alloc: Allocator,
+        main_agent: agents.Agent = .{},
+        main_screen: ScreenSlot = .{},
+        child_agents: std.ArrayList(*ChildAgent) = .empty,
+        agent_on_screen: ?*ChildAgent = null,
+        screen_owner: ?*agents.Agent = null,
+        question_lender: ?*ChildAgent = null,
+        approval_lender: ?*ChildAgent = null,
+        wait_card_lender: ?*ChildAgent = null,
+        instances: struct {
+            agents_menu: struct { open: bool = false, draft: ?composer_stash.State = null } = .{},
+            first_open: bool = true,
+        } = .{},
+        shell: TranscriptRuntime,
+        pacer: AssistantPacer = .{},
+        fast_mode: bool = false,
+        input_runtime: FakeInput = .{},
+    };
+    const Agents = Runtime(FakeApp);
+    const Noop = struct {
+        fn run(_: void, _: *FakeApp, _: *agents.Agent) anyerror!void {}
+    };
+
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var child_id = "inst-2".*;
+    var child: ChildAgent = .{
+        .id = &child_id,
+        .agent = .{ .role = .instance },
+        .view_built = true,
+        .session_attached = true,
+    };
+    defer child.screen.deinit(alloc);
+    defer child.agent.worker.deinit(alloc);
+
+    var app: FakeApp = .{
+        .alloc = alloc,
+        .shell = .{
+            .stdout_file = sink,
+            .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 },
+        },
+    };
+    defer app.main_screen.deinit(alloc);
+    defer app.main_agent.worker.deinit(alloc);
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.child_agents.deinit(alloc);
+    try app.child_agents.append(alloc, &child);
+
+    app.shell.full_transcript.depth = .full;
+    app.shell.full_transcript_installed_page = .{
+        .source = .{ .request = .{ .content_revision = 0, .cols = 80, .anchor = .tail }, .range = .{ .start = 0, .end = 0 } },
+        .projection = .{ .styles = .{} },
+    };
+
+    try Agents.visitScreen(&app, &child.agent, &child.screen, {}, Noop.run);
+    try std.testing.expect(app.shell.full_transcript_installed_page != null);
+    try std.testing.expectEqual(@TypeOf(app.shell.full_transcript.depth).full, app.shell.full_transcript.depth);
+
+    const reports_before = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    defer input_loop_guard.leave();
+
+    Agents.attach(&app, &child);
+    try std.testing.expect(app.shell.full_transcript_installed_page == null);
+    try std.testing.expectEqual(@TypeOf(app.shell.full_transcript.depth).inline_mode, app.shell.full_transcript.depth);
+    try std.testing.expectEqual(reports_before, input_loop_guard.reportCountForTest());
+
+    app.shell.full_transcript_installed_page = .{
+        .source = .{ .request = .{ .content_revision = 0, .cols = 80, .anchor = .tail }, .range = .{ .start = 0, .end = 0 } },
+        .projection = .{ .styles = .{} },
+    };
+    const task = try std.heap.c_allocator.create(WindowTask);
+    task.* = .{
+        .request = .{
+            .page_request = app.shell.full_transcript_installed_page.?.source.request,
+            .target_offset = 0,
+            .start_row = 0,
+            .row_count = 4,
+        },
+        .projection = &app.shell.full_transcript_installed_page.?.projection,
+        .capability = null,
+    };
+    app.shell.full_transcript_window_load.task = task;
+
+    Agents.attach(&app, null);
+    try std.testing.expect(app.shell.full_transcript_installed_page != null);
+    try std.testing.expect(app.shell.full_transcript_installed_page_retired);
+    try std.testing.expect(task.cancel_requested.load(.acquire));
+    try std.testing.expectEqual(reports_before, input_loop_guard.reportCountForTest());
 }
