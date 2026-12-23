@@ -11,7 +11,10 @@
 //! unlinks only this launch's files on signal/hang-up without allocating.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const agents = @import("../agents/agents.zig");
+const loop_wake = @import("../agent/loop_wake.zig");
+const experiments = @import("../config/experiments.zig");
 const intercom = @import("../intercom/intercom.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const app_mcp_runtime = @import("app_mcp_runtime.zig");
@@ -36,6 +39,99 @@ const inbox_sweep_interval_ms = 60_000;
 const max_write_backoff_ms = 60_000;
 const max_chats = agents.max_instances;
 
+/// One live peer chat captured by an asynchronous read-only Intercom scan.
+/// Every slice borrows `State.peer_snapshot`'s arena until the next snapshot
+/// replaces it or `withdrawAll` runs on the main loop.
+const PeerEntry = struct {
+    id: []const u8,
+    handle: []const u8,
+    folder: []const u8,
+    host: []const u8,
+    mode: []const u8,
+    state_label: []const u8,
+    title: []const u8,
+    activity_ms: i64,
+};
+
+const PeerSnapshot = struct {
+    arena: std.heap.ArenaAllocator,
+    entries: []const PeerEntry = &.{},
+
+    fn deinit(self: *PeerSnapshot) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
+const PeerScanJob = struct {
+    alloc: Allocator,
+    scope_dir: std.Io.Dir,
+    host_buf: [intercom.max_host_bytes]u8 = undefined,
+    host_len: usize = 0,
+    self_id_buf: [intercom.max_id_bytes]u8 = undefined,
+    self_id_len: usize = 0,
+    generation: u64,
+    snapshot: ?PeerSnapshot = null,
+    done: std.atomic.Value(bool) = .init(false),
+    future: ?std.Io.Future(void) = null,
+
+    fn create(alloc: Allocator, scope_dir: std.Io.Dir, host: []const u8, self_id: ?[]const u8, generation: u64) Allocator.Error!*PeerScanJob {
+        const job = try alloc.create(PeerScanJob);
+        job.* = .{
+            .alloc = alloc,
+            .scope_dir = scope_dir,
+            .generation = generation,
+        };
+        const h_len = @min(host.len, job.host_buf.len);
+        @memcpy(job.host_buf[0..h_len], host[0..h_len]);
+        job.host_len = h_len;
+        if (self_id) |own| {
+            if (own.len <= job.self_id_buf.len) {
+                @memcpy(job.self_id_buf[0..own.len], own);
+                job.self_id_len = own.len;
+            }
+        }
+        return job;
+    }
+
+    fn run(self: *PeerScanJob) void {
+        defer {
+            self.done.store(true, .seq_cst);
+            loop_wake.notify();
+        }
+        if (isCloseLatched()) return;
+        const io = io_mod.getIo();
+        // Open an independent directory descriptor so this scan never shares
+        // `State.dirs.scope`'s iteration offset with main-loop inbox scans.
+        var scan_dir = self.scope_dir.openDir(io, ".", .{ .iterate = true }) catch |err| {
+            debug_trace.logf("intercom", "event=peer_scan_open_failed gen={d} err={s}", .{ self.generation, @errorName(err) });
+            return;
+        };
+        defer scan_dir.close(io);
+        const self_id: ?[]const u8 = if (self.self_id_len > 0) self.self_id_buf[0..self.self_id_len] else null;
+        const host = self.host_buf[0..self.host_len];
+        var scanned = intercom.scan(self.alloc, io, scan_dir, .{
+            .self_id = self_id,
+            .host = host,
+            .prune_stale = false,
+        }) catch |err| {
+            debug_trace.logf("intercom", "event=peer_scan_failed gen={d} err={s}", .{ self.generation, @errorName(err) });
+            return;
+        };
+        defer scanned.deinit();
+        self.snapshot = buildPeerSnapshot(self.alloc, scanned.found, self_id) catch |err| {
+            debug_trace.logf("intercom", "event=peer_scan_copy_failed gen={d} err={s}", .{ self.generation, @errorName(err) });
+            return;
+        };
+    }
+
+    fn destroy(self: *PeerScanJob) void {
+        const alloc = self.alloc;
+        if (self.snapshot) |*snap| snap.deinit();
+        alloc.destroy(self);
+    }
+};
+
 /// Owned by this runtime; `App.intercom` holds it (compiled to `void` when
 /// `!experiment_build.native or !supported`).
 pub const State = struct {
@@ -55,9 +151,60 @@ pub const State = struct {
     started_ms: i64 = 0,
     /// Lazily allocated on the first offered chat; freed in `withdrawAll`.
     slots: ?*[max_chats]OfferSlot = null,
+    /// Generation-tagged async read-only peer scan for the `@` mention picker.
+    peer_scan_generation: u64 = 0,
+    peer_scan_started_count: usize = 0,
+    peer_scan_at_offset: ?usize = null,
+    peer_scan_pending: bool = false,
+    peer_scan_pending_self_id_buf: [intercom.max_id_bytes]u8 = undefined,
+    peer_scan_pending_self_id_len: u8 = 0,
+    peer_scan_job: ?*PeerScanJob = null,
+    peer_snapshot: ?PeerSnapshot = null,
+    peer_snapshot_generation: u64 = 0,
 
     fn host(self: *const State) []const u8 {
         return self.host_buf[0..self.host_len];
+    }
+
+    /// Whether an in-flight async peer scan finished and awaits collection.
+    /// Read after `loop_wake.arm` so a completion right before arming never
+    /// waits for an idle poll timeout.
+    pub fn peerScanReady(self: *const State) bool {
+        const job = self.peer_scan_job orelse return false;
+        return job.done.load(.seq_cst);
+    }
+
+    fn pendingSelfId(self: *const State) ?[]const u8 {
+        return if (self.peer_scan_pending_self_id_len > 0)
+            self.peer_scan_pending_self_id_buf[0..self.peer_scan_pending_self_id_len]
+        else
+            null;
+    }
+
+    fn setPendingSelfId(self: *State, self_id: ?[]const u8) void {
+        if (self_id) |own| {
+            if (own.len > 0 and own.len <= self.peer_scan_pending_self_id_buf.len) {
+                @memcpy(self.peer_scan_pending_self_id_buf[0..own.len], own);
+                self.peer_scan_pending_self_id_len = @intCast(own.len);
+                return;
+            }
+        }
+        self.peer_scan_pending_self_id_len = 0;
+    }
+
+    fn deinitPeerScan(self: *State) void {
+        self.peer_scan_at_offset = null;
+        self.peer_scan_pending = false;
+        self.peer_scan_generation +%= 1;
+        if (self.peer_scan_job) |job| {
+            if (job.future) |*future| future.await(io_mod.getIo());
+            job.destroy();
+            self.peer_scan_job = null;
+        }
+        if (self.peer_snapshot) |*snap| {
+            snap.deinit();
+            self.peer_snapshot = null;
+        }
     }
 };
 
@@ -120,6 +267,7 @@ pub fn Runtime(comptime App: type) type {
         pub fn sync(app: *App) void {
             const state = &app.intercom;
             if (!state.enabled) return;
+            collectPeerScan(app);
             if (isCloseLatched()) return;
             if (app.shell.render_requests.hasReason(.first_frame)) return;
             const io = io_mod.getIo();
@@ -133,6 +281,7 @@ pub fn Runtime(comptime App: type) type {
             }
             const awake_now = io_mod.awakeMilliTimestamp();
             const dirs = openFolderIfReady(app, awake_now) orelse return;
+            tryStartPendingPeerScan(app);
             const dir = dirs.scope;
             const now = io_mod.milliTimestamp();
 
@@ -239,6 +388,102 @@ pub fn Runtime(comptime App: type) type {
             if (snapshot_dirty) _ = publishCloseSnapshot(dir, state.slots);
         }
 
+        /// Starts at most one generation-tagged async read-only peer scan
+        /// (`prune_stale = false`) whenever `at_offset` changes while Intercom
+        /// is enabled. Closing the picker (`at_offset == null`) advances the
+        /// generation so any late completion is discarded without repainting.
+        pub fn requestPeerScan(app: *App, at_offset: ?usize, self_id: ?[]const u8) void {
+            collectPeerScan(app);
+            const state = &app.intercom;
+            if (!state.enabled or !experiments.on(.walkie_talkie)) return;
+            const offset = at_offset orelse {
+                if (state.peer_scan_at_offset != null) {
+                    state.peer_scan_at_offset = null;
+                    state.peer_scan_pending = false;
+                    state.peer_scan_generation +%= 1;
+                }
+                return;
+            };
+            if (state.peer_scan_at_offset != null and state.peer_scan_at_offset.? == offset) return;
+            state.peer_scan_at_offset = offset;
+            state.peer_scan_generation +%= 1;
+            state.setPendingSelfId(self_id);
+            state.peer_scan_pending = true;
+            tryStartPendingPeerScan(app);
+        }
+
+        /// Reaps a completed async peer scan on the main loop, installing its
+        /// snapshot and requesting `.footer` repaint only when its generation
+        /// still matches the latest request, then launches any queued rescan.
+        pub fn collectPeerScan(app: *App) void {
+            const state = &app.intercom;
+            if (state.peer_scan_job) |job| {
+                if (!job.done.load(.acquire)) return;
+                if (job.future) |*future| future.await(io_mod.getIo());
+                state.peer_scan_job = null;
+                defer job.destroy();
+                if (state.enabled and job.generation == state.peer_scan_generation) {
+                    if (job.snapshot) |snap| {
+                        if (state.peer_snapshot) |*old| old.deinit();
+                        state.peer_snapshot = snap;
+                        job.snapshot = null;
+                        state.peer_snapshot_generation = job.generation;
+                        if (comptime @hasField(App, "shell")) {
+                            app.shell.render_requests.request(.footer);
+                        }
+                        debug_trace.logf("intercom", "event=peer_scan_applied gen={d} count={d}", .{ job.generation, state.peer_snapshot.?.entries.len });
+                    }
+                } else {
+                    debug_trace.logf("intercom", "event=peer_scan_discarded gen={d} current={d}", .{ job.generation, state.peer_scan_generation });
+                }
+            }
+            tryStartPendingPeerScan(app);
+        }
+
+        /// Returns the latest collected live peers (empty when disabled or
+        /// before the first scan finishes). Slices borrow `State.peer_snapshot`.
+        pub fn cachedPeers(app: *const App) []const PeerEntry {
+            if (!app.intercom.enabled) return &.{};
+            const snap = app.intercom.peer_snapshot orelse return &.{};
+            return snap.entries;
+        }
+
+        /// Returns this process's sanitized hostname, or empty before `dirs` opens.
+        pub fn currentHost(app: *const App) []const u8 {
+            return app.intercom.host();
+        }
+
+        fn tryStartPendingPeerScan(app: *App) void {
+            const state = &app.intercom;
+            if (!state.peer_scan_pending or !state.enabled or !experiments.on(.walkie_talkie) or isCloseLatched()) return;
+            if (state.peer_scan_job != null) return;
+            const dirs = state.dirs orelse return;
+            if (comptime builtin.single_threaded) {
+                state.peer_scan_pending = false;
+                return;
+            }
+            if (state.host_len == 0) {
+                const host_slice = intercom.hostName(&state.host_buf);
+                std.debug.assert(host_slice.ptr == &state.host_buf);
+                state.host_len = host_slice.len;
+            }
+            const job = PeerScanJob.create(app.alloc, dirs.scope, state.host(), state.pendingSelfId(), state.peer_scan_generation) catch |err| {
+                state.peer_scan_pending = false;
+                debug_trace.logf("intercom", "event=peer_scan_alloc_failed err={s}", .{@errorName(err)});
+                return;
+            };
+            job.future = io_mod.getIo().concurrent(PeerScanJob.run, .{job}) catch |err| {
+                state.peer_scan_pending = false;
+                job.destroy();
+                debug_trace.logf("intercom", "event=peer_scan_spawn_failed err={s}", .{@errorName(err)});
+                return;
+            };
+            state.peer_scan_job = job;
+            state.peer_scan_pending = false;
+            state.peer_scan_started_count += 1;
+            debug_trace.logf("intercom", "event=peer_scan_started gen={d}", .{job.generation});
+        }
+
         /// Withdraws a single offered session synchronously before a session
         /// switch or instance tree close (`RULES.md` R3.9).
         pub fn withdrawSession(app: *App, session_id: []const u8) void {
@@ -266,11 +511,14 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// Removes every record this process wrote and releases the slab and
-        /// directory descriptors. Called before sessions close on exit.
+        /// Removes every record this process wrote and releases the slab,
+        /// peer-scan task/snapshot, and directory descriptors. Called before
+        /// sessions close on exit.
         pub fn withdrawAll(app: *App) void {
             const state = &app.intercom;
             const io = io_mod.getIo();
+            // Await any in-flight scan before closing `dirs.scope` (R3.9).
+            state.deinitPeerScan();
             const dirs_opt = state.dirs;
             // Unlink active offers while `close_snapshot` still points at the
             // open `dir` (so `removeFilesForClose` can still clean up if a close
@@ -919,6 +1167,54 @@ pub fn Runtime(comptime App: type) type {
             return dirs;
         }
     };
+}
+
+fn peerStateLabel(entry: intercom.Contact) []const u8 {
+    if (entry.blocked) |reason| return switch (reason) {
+        .permission => "needs approval",
+        .question => "has a question",
+        .hold => "waiting",
+    };
+    return switch (entry.state) {
+        .working => "working",
+        .idle => "idle",
+    };
+}
+
+fn buildPeerSnapshot(alloc: Allocator, found: []const intercom.Contact, self_id: ?[]const u8) Allocator.Error!PeerSnapshot {
+    var snap: PeerSnapshot = .{ .arena = .init(alloc) };
+    errdefer snap.arena.deinit();
+    const arena = snap.arena.allocator();
+    if (found.len == 0) return snap;
+    var list: std.ArrayList(PeerEntry) = .empty;
+    try list.ensureTotalCapacity(arena, found.len);
+    var handle_buf: [intercom.max_handle_bytes]u8 = undefined;
+    for (found, 0..) |entry, idx| {
+        var collides = if (self_id) |own| intercom.sameBaseHandle(entry.id, own) else false;
+        if (!collides) {
+            for (found, 0..) |other, other_idx| {
+                if (idx == other_idx) continue;
+                if (!std.mem.eql(u8, entry.id, other.id) and intercom.sameBaseHandle(entry.id, other.id)) {
+                    collides = true;
+                    break;
+                }
+            }
+        }
+        const formatted = intercom.formatHandle(entry.id, collides, &handle_buf) orelse continue;
+        // check_alloc_literals: all duplicated slices live in `snap.arena`, freed on `errdefer` or `PeerSnapshot.deinit`.
+        list.appendAssumeCapacity(.{
+            .id = try arena.dupe(u8, entry.id),
+            .handle = try arena.dupe(u8, formatted),
+            .folder = try arena.dupe(u8, entry.folder),
+            .host = try arena.dupe(u8, entry.host),
+            .mode = try arena.dupe(u8, entry.mode),
+            .state_label = peerStateLabel(entry),
+            .title = try arena.dupe(u8, entry.title),
+            .activity_ms = entry.activity_ms,
+        });
+    }
+    snap.entries = list.items;
+    return snap;
 }
 
 fn resetSlot(alloc: Allocator, slot: *OfferSlot) void {
@@ -2560,4 +2856,120 @@ test "notify_when_idle arms only on delivery, fires once on blocked/idle/closed,
     try popAllInboxBodies(alloc, io, scope, "watcher-a", &notices);
     try std.testing.expectEqual(@as(usize, 5), notices.items.len);
     try std.testing.expectEqualStrings("Session is now closed.", notices.items[4]);
+}
+
+var peer_scan_test_wake_event: std.Io.Event = .unset;
+var peer_scan_test_wake_count: std.atomic.Value(usize) = .init(0);
+
+fn onPeerScanTestWake() void {
+    _ = peer_scan_test_wake_count.fetchAdd(1, .acq_rel);
+    peer_scan_test_wake_event.set(io_mod.getIo());
+}
+
+fn waitForPeerScanForTest(state: *const State) !void {
+    const testing_event = @import("../shared/testing_event.zig");
+    if (state.peer_scan_job == null) {
+        loop_wake.disarm();
+        return;
+    }
+    try std.testing.expect(testing_event.setInTime(&peer_scan_test_wake_event));
+    loop_wake.disarm();
+}
+
+test "async peer scan runs once per at_offset, keeps stale files, filters self and foreign host, disambiguates handles, and wakes loop_wake" {
+    if (comptime !supported or builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const base_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(base_path);
+    const dirs = try openScopeFolderIn(base_path, "fx-home", "scope-scan");
+
+    var app: FakeDrainApp = .{ .alloc = alloc };
+    defer app.deinit();
+    defer FakeDrainRuntime.withdrawAll(&app);
+    defer loop_wake.disarm();
+    peer_scan_test_wake_count.store(0, .release);
+
+    app.intercom.enabled = true;
+    app.intercom.dirs = dirs;
+    const local_host = "local-host";
+    @memcpy(app.intercom.host_buf[0..local_host.len], local_host);
+    app.intercom.host_len = local_host.len;
+
+    // Live self, two colliding local peers, one foreign-host peer, and one stale unlocked pair.
+    var offer_self = try intercom.Offer.take(io, dirs.scope, "self-sess");
+    defer offer_self.withdraw(io, dirs.scope);
+    try offer_self.write(io, dirs.scope, .{ .id = "self-sess", .title = "me", .folder = "/Users/example/repo", .mode = "auto", .state = .idle, .activity_ms = 100, .pid = 1, .started_ms = 1, .host = local_host });
+
+    var offer_a = try intercom.Offer.take(io, dirs.scope, "sess-example-1");
+    defer offer_a.withdraw(io, dirs.scope);
+    try offer_a.write(io, dirs.scope, .{ .id = "sess-example-1", .title = "api", .folder = "/Users/example/repo", .mode = "full-access", .state = .working, .activity_ms = 300, .pid = 2, .started_ms = 1, .host = local_host, .blocked = .permission });
+
+    var offer_b = try intercom.Offer.take(io, dirs.scope, "cand-251046");
+    defer offer_b.withdraw(io, dirs.scope);
+    try offer_b.write(io, dirs.scope, .{ .id = "cand-251046", .title = "web", .folder = "/Users/example/other", .mode = "ask", .state = .idle, .activity_ms = 200, .pid = 3, .started_ms = 1, .host = local_host });
+
+    var offer_foreign = try intercom.Offer.take(io, dirs.scope, "foreign-sess");
+    defer offer_foreign.withdraw(io, dirs.scope);
+    try offer_foreign.write(io, dirs.scope, .{ .id = "foreign-sess", .title = "remote", .folder = "/Users/example/repo", .mode = "auto", .state = .idle, .activity_ms = 400, .pid = 4, .started_ms = 1, .host = "other-host" });
+
+    const stale_json = "stale-sess.0123456789abcdef.json";
+    const stale_lock = "stale-sess.0123456789abcdef.lock";
+    const orphan_lock = "orphan-sess.fedcba9876543210.lock";
+    try dirs.scope.writeFile(io, .{ .sub_path = stale_json, .data = "{\"version\":1,\"id\":\"stale-sess\",\"title\":\"\",\"folder\":\"/Users/example/repo\",\"mode\":\"ask\",\"state\":\"idle\",\"activity_ms\":1,\"pid\":9,\"started_ms\":1,\"host\":\"local-host\"}" });
+    try dirs.scope.writeFile(io, .{ .sub_path = stale_lock, .data = "" });
+    try dirs.scope.writeFile(io, .{ .sub_path = orphan_lock, .data = "" });
+
+    peer_scan_test_wake_event = .unset;
+    loop_wake.arm(onPeerScanTestWake);
+    FakeDrainRuntime.requestPeerScan(&app, 5, "self-sess");
+    FakeDrainRuntime.requestPeerScan(&app, 5, "self-sess");
+    try std.testing.expectEqual(@as(usize, 1), app.intercom.peer_scan_started_count);
+
+    try waitForPeerScanForTest(&app.intercom);
+    FakeDrainRuntime.collectPeerScan(&app);
+    try std.testing.expect(peer_scan_test_wake_count.load(.acquire) >= 1);
+    try std.testing.expectEqual(@as(usize, 1), app.shell.render_requests.footer_count);
+
+    // Same `at_offset` does not launch a second scan even after completion.
+    FakeDrainRuntime.requestPeerScan(&app, 5, "self-sess");
+    try std.testing.expectEqual(@as(usize, 1), app.intercom.peer_scan_started_count);
+
+    // Stale files and orphan lock remain untouched (`prune_stale = false`).
+    _ = try dirs.scope.statFile(io, stale_json, .{});
+    _ = try dirs.scope.statFile(io, stale_lock, .{});
+    _ = try dirs.scope.statFile(io, orphan_lock, .{});
+
+    const peers = FakeDrainRuntime.cachedPeers(&app);
+    try std.testing.expectEqual(@as(usize, 2), peers.len);
+    var saw_a = false;
+    var saw_b = false;
+    for (peers) |peer| {
+        try std.testing.expect(!std.mem.eql(u8, peer.id, "self-sess"));
+        try std.testing.expect(!std.mem.eql(u8, peer.id, "foreign-sess"));
+        if (std.mem.eql(u8, peer.id, "sess-example-1")) {
+            saw_a = true;
+            try std.testing.expectEqualStrings("round-yak.22f7", peer.handle);
+            try std.testing.expectEqualStrings("needs approval", peer.state_label);
+        } else if (std.mem.eql(u8, peer.id, "cand-251046")) {
+            saw_b = true;
+            try std.testing.expect(std.mem.startsWith(u8, peer.handle, "round-yak."));
+        }
+    }
+    try std.testing.expect(saw_a and saw_b);
+
+    // Changing `at_offset` launches a second generation-tagged scan.
+    const gen_before = app.intercom.peer_scan_generation;
+    peer_scan_test_wake_event = .unset;
+    loop_wake.arm(onPeerScanTestWake);
+    FakeDrainRuntime.requestPeerScan(&app, 12, "self-sess");
+    try std.testing.expectEqual(@as(usize, 2), app.intercom.peer_scan_started_count);
+    try std.testing.expectEqual(gen_before + 1, app.intercom.peer_scan_generation);
+    // Closing before collection advances generation so the stale scan does not repaint `.footer`.
+    try waitForPeerScanForTest(&app.intercom);
+    app.intercom.peer_scan_generation +%= 1;
+    FakeDrainRuntime.collectPeerScan(&app);
+    try std.testing.expectEqual(@as(usize, 1), app.shell.render_requests.footer_count);
 }

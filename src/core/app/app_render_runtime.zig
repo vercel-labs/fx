@@ -1,4 +1,6 @@
 const std = @import("std");
+const experiment_build = @import("../config/experiment_build.zig");
+const host_target = @import("../hosts/target.zig");
 const monitor_supported = @import("../monitor/monitor.zig").supported;
 const agents = @import("../agents/agents.zig");
 const question_prompt = @import("../agent/question_prompt.zig");
@@ -1102,6 +1104,10 @@ pub fn Runtime(comptime App: type) type {
             const file_view = completion_rt.filePickerView(app);
             const file_anchor = if (file_query) |fq| fq.at_offset else 0;
             const file_selection = if (file_view.receipt) |receipt| receipt.selected else null;
+            const mentions_compiled = comptime experiment_build.native and !host_target.is_wasm;
+            const mention_rows: if (mentions_compiled) picker_presentation.MentionRows else void = if (mentions_compiled)
+                (if (file_query != null) completion_rt.mentionFooterRows(app, agent) else .{})
+            else {};
             const file_status: ?[]const u8 = switch (file_view.status) {
                 .unavailable => app.input_runtime.picker.draft.file_completion.unavailableNotice(),
                 .stale => "Selection unavailable. navigate to choose; tab to retry.",
@@ -1252,7 +1258,8 @@ pub fn Runtime(comptime App: type) type {
                 .file_query_active = file_query != null,
                 .file_completions = file_view.items,
                 .file_completion_index = file_selection orelse 0,
-                .file_completion_has_selection = file_selection != null,
+                .file_completion_has_selection = file_selection != null and (if (mentions_compiled) mention_rows.agent_selected == null else true),
+                .mention = mention_rows,
                 .file_completion_status = file_status,
                 .file_completion_window_start = app.input_runtime.picker.draft.file_completion_window_start,
                 .file_completion_anchor = file_anchor,
@@ -2740,7 +2747,7 @@ pub fn Runtime(comptime App: type) type {
                 .file_picker_receipt = if (result.is_committed() and presentation_commits_transcript and
                     footer_measurement != null and footer_measurement.?.show_picker and
                     footer_measurement.?.picker_kind == .file and footer_measurement.?.picker_rows > 0)
-                    paintedFilePickerReceipt(file_picker_receipt, footer_measurement.?.picker_rows, footer_ctx.file_completion_status != null)
+                    paintedFilePickerReceipt(file_picker_receipt, footer_measurement.?.picker_rows, footer_ctx.file_completion_status != null, footer_ctx.mention)
                 else
                     null,
             };
@@ -3497,9 +3504,12 @@ fn promptTurnReservation(
 
 /// Records how many file rows the frame painted, so keyboard navigation
 /// scrolls the same window the user sees.
-fn paintedFilePickerReceipt(receipt: ?input_completion_runtime.FilePickerReceipt, picker_rows: u16, has_status: bool) ?input_completion_runtime.FilePickerReceipt {
+fn paintedFilePickerReceipt(receipt: ?input_completion_runtime.FilePickerReceipt, picker_rows: u16, has_status: bool, mention: anytype) ?input_completion_runtime.FilePickerReceipt {
     var painted = receipt orelse return null;
-    painted.visible_rows = picker_presentation.filePickerItemRows(picker_rows, has_status);
+    painted.visible_rows = if (comptime @TypeOf(mention) != void)
+        picker_presentation.mentionFileRows(picker_rows, has_status, mention)
+    else
+        picker_presentation.filePickerItemRows(picker_rows, has_status);
     return painted;
 }
 

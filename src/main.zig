@@ -2357,7 +2357,8 @@ const App = struct {
         // (`tests/tla/loop_wake/LoopWake.tla` PageNeverWaits).
         if (timeout_ms <= loop_timeout.active_ms and !picker_load.firstPagePending()) return timeout_ms;
         loop_wake.arm(shell_runtime.wakeLoop);
-        if (self.anyAgentHasNewWork() or picker_load.firstPageReady()) {
+        const peer_scan_ready = (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) and self.intercom.peerScanReady();
+        if (self.anyAgentHasNewWork() or picker_load.firstPageReady() or peer_scan_ready) {
             loop_wake.disarm();
             return 0;
         }
