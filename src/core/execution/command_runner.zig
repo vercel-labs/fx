@@ -2392,11 +2392,41 @@ fn artifactPath(alloc: Allocator, dir: []const u8, stem: []const u8, suffix: []c
     return std.Io.Dir.path.join(alloc, &.{ dir, name });
 }
 
+/// The folder for a command's output when no session keeps it:
+/// `<temp>/fx-command-output-<uid>/<pid>`, both private to this user and
+/// never reached through a link. One folder that every user shared let the
+/// first user's fx own it, so every other user's output failed to save, and
+/// let another user read or redirect it. Returns an owned path.
 fn fallbackCommandArtifactDir(alloc: Allocator) ![]u8 {
-    const temp_root = io_mod.getenv("TMPDIR") orelse "/tmp";
-    const pid_text = try fmt_rt.allocPrint(alloc, "{d}", .{currentProcessId()});
-    defer alloc.free(pid_text);
-    return std.Io.Dir.path.join(alloc, &.{ temp_root, command_artifact_fallback_dir_name, pid_text });
+    const temp_root = io_mod.getenvAbsolutePath("TMPDIR") orelse "/tmp";
+    var user_name_buf: [command_artifact_fallback_dir_name.len + 16]u8 = undefined;
+    const user_dir_name = try fallbackCommandArtifactUserDirName(&user_name_buf);
+    var pid_buf: [20]u8 = undefined;
+    const pid_text = try std.mem.print(&pid_buf, "{d}", .{currentProcessId()});
+
+    const zio = io_mod.getIo();
+    // Iterable, so Linux opens a real descriptor that the parent sync takes
+    // when the user's folder is new (`io_mod.syncVerifiedDir`).
+    var root = try std.Io.Dir.openDirAbsolute(zio, temp_root, .{ .iterate = true });
+    defer root.close(zio);
+    var user_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(root, user_dir_name);
+    defer user_dir.close();
+    var process_dir = try io_mod.openOrCreateVerifiedPrivateDir(&user_dir, pid_text);
+    process_dir.close();
+    return std.Io.Dir.path.join(alloc, &.{ temp_root, user_dir_name, pid_text });
+}
+
+/// The name of this user's own command output folder under the temporary
+/// folder: `fx-command-output-<uid>`.
+fn fallbackCommandArtifactUserDirName(buf: []u8) ![]const u8 {
+    const uid = currentUserId() orelse return error.OperationUnsupported;
+    return std.mem.print(buf, command_artifact_fallback_dir_name ++ "-{d}", .{uid});
+}
+
+fn currentUserId() ?u32 {
+    if (comptime builtin.target.os.tag == .linux) return std.os.linux.geteuid();
+    if (comptime builtin.target.os.tag.isDarwin()) return std.c.geteuid();
+    return null;
 }
 
 fn currentProcessId() u64 {
@@ -5501,6 +5531,111 @@ test "large stderr writes command artifact and returns bounded preview" {
     const artifact = try readAbsoluteFile(alloc, stderr_path, 128);
     defer alloc.free(artifact);
     try std.testing.expectEqualStrings(output_text, artifact);
+}
+
+/// Points `TMPDIR` at `temp_root` in a copy of the test runner's environment,
+/// until `io_mod.resetEnvironForTest`.
+fn useTempRootForTest(env: *std.process.Environ.Map, temp_root: []const u8) !void {
+    env.* = try io_mod.cloneEnvironMap(std.testing.allocator);
+    errdefer env.deinit();
+    try env.put("TMPDIR", temp_root);
+    io_mod.setEnvironMap(env);
+}
+
+fn expectPrivateFolder(path: []const u8) !void {
+    var dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), path, .{});
+    defer dir.close(io_mod.getIo());
+    const stat = try dir.stat(io_mod.getIo());
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o700), stat.permissions.toMode() & 0o777);
+}
+
+test "sessionless command output is private and unblocked by another user's shared temp folder" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
+    // Root writes through any folder's mode, so it cannot stand in for
+    // another user.
+    if (currentUserId() == 0) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    const zio = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(zio, "workspace");
+    try tmp.dir.createDirPath(zio, "temp");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const temp_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "temp");
+    defer alloc.free(temp_root);
+    // The folder every user once shared, as another user left it: this user
+    // may not write in it.
+    try tmp.dir.createDir(zio, "temp/" ++ command_artifact_fallback_dir_name, .fromMode(0o555));
+
+    var env: std.process.Environ.Map = undefined;
+    try useTempRootForTest(&env, temp_root);
+    defer env.deinit();
+    defer io_mod.resetEnvironForTest();
+
+    const output_text = "HEAD-1234567890-TAIL";
+    const result = try executeCommand(.{
+        .max_command_output_bytes = 16,
+    }, alloc, "printf 'HEAD-1234567890-TAIL'", workspace);
+    defer alloc.free(result.output);
+
+    const output_path = metadataField(result.output, "output_file=") orelse return error.TestExpectedEqual;
+    try std.testing.expect(std.mem.startsWith(u8, output_path, temp_root));
+    const artifact = try readAbsoluteFile(alloc, output_path, 128);
+    defer alloc.free(artifact);
+    try std.testing.expectEqualStrings(output_text, artifact);
+    // Only this user may list the folders that hold the output.
+    const process_dir = std.Io.Dir.path.dirname(output_path).?;
+    try expectPrivateFolder(process_dir);
+    try expectPrivateFolder(std.Io.Dir.path.dirname(process_dir).?);
+    // The other user's folder is left as it was.
+    var shared = try tmp.dir.openDir(zio, "temp/" ++ command_artifact_fallback_dir_name, .{});
+    defer shared.close(zio);
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o555), (try shared.stat(zio)).permissions.toMode() & 0o777);
+}
+
+test "sessionless command output never follows a link planted at its folder name" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
+
+    const alloc = std.testing.allocator;
+    const zio = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(zio, "workspace");
+    try tmp.dir.createDirPath(zio, "temp");
+    try tmp.dir.createDirPath(zio, "planted");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const temp_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "temp");
+    defer alloc.free(temp_root);
+    const planted = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "planted");
+    defer alloc.free(planted);
+    // Another user's links, at the shared name and at this user's own.
+    var name_buf: [64]u8 = undefined;
+    const own_name = try fallbackCommandArtifactUserDirName(&name_buf);
+    const own_link = try std.Io.Dir.path.join(alloc, &.{ "temp", own_name });
+    defer alloc.free(own_link);
+    try tmp.dir.symLink(zio, planted, "temp/" ++ command_artifact_fallback_dir_name, .{ .is_directory = true });
+    try tmp.dir.symLink(zio, planted, own_link, .{ .is_directory = true });
+
+    var env: std.process.Environ.Map = undefined;
+    try useTempRootForTest(&env, temp_root);
+    defer env.deinit();
+    defer io_mod.resetEnvironForTest();
+
+    // The output may fail to keep its file; it must never land in the link's
+    // target.
+    if (executeCommand(.{
+        .max_command_output_bytes = 16,
+    }, alloc, "printf 'HEAD-1234567890-TAIL'", workspace)) |result| {
+        alloc.free(result.output);
+    } else |_| {}
+
+    var planted_dir = try tmp.dir.openDir(zio, "planted", .{ .iterate = true });
+    defer planted_dir.close(zio);
+    var entries = planted_dir.iterate();
+    try std.testing.expect((try entries.next(zio)) == null);
 }
 
 const FailFirstCommandArtifactSync = struct {
