@@ -14098,8 +14098,15 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     const resumedPrompts: string[] = [];
     let mainHeld = false;
     let killed = false;
-    const gateway = startDynamicFakeGateway((body) => {
+    let releaseKeeper!: () => void;
+    const keeperHeld = new Promise<void>((resolve) => {
+      releaseKeeper = resolve;
+    });
+    const gateway = startDynamicFakeGateway(async (body) => {
       if (!body.includes('"name":"subagent"')) {
+        // Hold the keeper's reply until main's post-tool request is held so
+        // the keeper cannot finish and join main's first turn before the kill.
+        await keeperHeld;
         return body.includes(task) ? fakeGatewayFinalText("IDLE_KEEPER_DONE") : fakeGatewayFinalText("UNEXPECTED_CHILD_REQUEST");
       }
       if (killed) resumedPrompts.push(promptText(body));
@@ -14112,6 +14119,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       // Main's turn never ends before the kill, so the report stays owed.
       if (hasCurrentToolResult(body, "idle_keeper")) {
         mainHeld = true;
+        releaseKeeper();
         return new Promise<Response>(() => {});
       }
       return fakeGatewayToolCall("idle_keeper", "subagent", { request: { action: "message", agent: "keeper", message: task } });
@@ -14162,6 +14170,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(resumedPrompts.some((text) => text.includes(`- keeper: idle, last work completed. For: ${task}`))).toBe(true);
       expect(resumed.stderr).not.toMatch(/panic:|unreachable/);
     } finally {
+      releaseKeeper();
       first.kill(9);
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
