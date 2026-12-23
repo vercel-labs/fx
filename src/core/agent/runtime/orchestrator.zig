@@ -11839,6 +11839,13 @@ fn containsImageId(image_ids: []const usize, candidate: usize) bool {
     return false;
 }
 
+fn hasPeerMessage(messages: []const ChatMessage) bool {
+    for (messages) |message| {
+        if (message.role == .user and message.author == .peer) return true;
+    }
+    return false;
+}
+
 fn buildReviewTurnContext(
     config: Config,
     model: []const u8,
@@ -11849,18 +11856,10 @@ fn buildReviewTurnContext(
     target_call_id: []const u8,
     review_attempt_available: bool,
 ) permission_auto_classifier.ReviewTurnContext {
-    const trusted_root_context = auto_classifier_context.rootUserRequestContext(
+    const peer_tainted = config.peer_tainted or hasPeerMessage(current_turn_messages);
+    const trusted_root_context = if (peer_tainted) "" else auto_classifier_context.rootUserRequestContext(
         root_user_intent_context,
     ) orelse "";
-    var peer_tainted = config.peer_tainted;
-    if (!peer_tainted) {
-        for (current_turn_messages) |message| {
-            if (message.role == .user and message.author == .peer) {
-                peer_tainted = true;
-                break;
-            }
-        }
-    }
     return .{
         .model = model,
         .pending_assistant = pending_assistant,
@@ -13227,6 +13226,7 @@ const LoopResultScope = struct {
 /// down: the parent's context, or the user's verified requests. Returns
 /// `config` memory or memory in `arena`.
 fn turnRootUserContext(arena: Allocator, config: Config, job: QueuedPrompt) ![]const u8 {
+    if (config.peer_tainted or job.author == .peer) return "";
     return switch (config.origin) {
         .subagent => if (config.root_user_intent_context.len > 0)
             config.root_user_intent_context
@@ -18081,7 +18081,10 @@ fn processQueuedPromptLoop(
                         parallel_call.id,
                         parallel_review_attempt_available,
                     );
-                    parallel_review_context.peer_tainted = parallel_review_context.peer_tainted or job.author == .peer;
+                    if (job.author == .peer) {
+                        parallel_review_context.peer_tainted = true;
+                        parallel_review_context.opening_peer_message = job.prompt;
+                    }
                     parallel_review_context.hook_permission = hook_permissions[tool_call_index + group_index];
                     parallel_review_context.permission_request_hook = user_hooks.permissionRequestHook();
                     parallel_review_context.wait_status = review_wait_line.status();
@@ -18298,7 +18301,7 @@ fn processQueuedPromptLoop(
                         .root_user_evidence_complete = true,
                         .authorized_image_catalog = job.authorized_image_catalog,
                         .current_turn_messages = within_turn_suffix.items,
-                        .peer_tainted = config.peer_tainted or job.author == .peer,
+                        .peer_tainted = config.peer_tainted or job.author == .peer or hasPeerMessage(within_turn_suffix.items),
                         .session_grants = local_grants.items,
                         .permission_mode = root_action_permission_mode,
                         .advertised_dynamic_tool_names = advertised_dynamic_tool_names,
@@ -19187,7 +19190,10 @@ fn processQueuedPromptLoop(
                 execution_call.id,
                 review_attempt_available,
             );
-            review_context.peer_tainted = review_context.peer_tainted or job.author == .peer;
+            if (job.author == .peer) {
+                review_context.peer_tainted = true;
+                review_context.opening_peer_message = job.prompt;
+            }
             review_context.hook_permission = hook_permissions[tool_call_index];
             review_context.permission_request_hook = user_hooks.permissionRequestHook();
             review_context.wait_status = review_wait_line.status();
@@ -19775,7 +19781,7 @@ fn processQueuedPromptLoop(
                 .root_user_evidence_complete = true,
                 .authorized_image_catalog = job.authorized_image_catalog,
                 .current_turn_messages = within_turn_suffix.items,
-                .peer_tainted = config.peer_tainted or job.author == .peer,
+                .peer_tainted = config.peer_tainted or job.author == .peer or hasPeerMessage(within_turn_suffix.items),
                 .session_grants = execution_grants,
                 .live_authority = if (live_authority) |resolved| resolved.authority else null,
                 .advertised_dynamic_tool_names = advertised_dynamic_tool_names,

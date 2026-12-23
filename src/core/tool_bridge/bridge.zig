@@ -116,6 +116,8 @@ pub const Facts = struct {
     /// Whether the session has MCP tools, so `call`, `list`, `search`, and
     /// `help` can find one.
     mcp_tools: bool = false,
+    /// Whether the turn that started the command observed a peer session message.
+    peer_tainted: bool = false,
 };
 
 /// One running command, registered as an owner. It ends when the command
@@ -1306,6 +1308,7 @@ fn showStatus(io: std.Io, arena: Allocator, stream: std.Io.net.Stream, registrat
         .agent_id = registration.agent.id,
         .row = row,
         .root_user_intent_context = registration.root_user_intent_context,
+        .peer_tainted = registration.facts.peer_tainted,
     }) catch |err| {
         debug_trace.logf("mcp-call", "status of owner={d} not shown: its agent opened no capability err={s} dropped=status bytes={d}", .{ owner, @errorName(err), text.len });
         _ = writeReply(stream, .failed, null, if (err == error.AgentEnded)
@@ -1629,6 +1632,7 @@ const Check = struct {
             .agent_id = registration.agent.id,
             .row = row,
             .root_user_intent_context = registration.root_user_intent_context,
+            .peer_tainted = registration.facts.peer_tainted,
             .cancel = cancel,
         }) catch |err| return .{
             .capability = null,
