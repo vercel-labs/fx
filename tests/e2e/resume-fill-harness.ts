@@ -351,10 +351,48 @@ function cpuSeconds(pid: number): number {
 }
 
 /// Frames a busy terminal could not take in one write, from fx's trace.
+/// Every refused whole frame (`accepted_bytes=0 ... err=WouldBlock`) must enter
+/// `state=recovering` instead of committing `state=stable` (`dropped_refused_whole_frames === 0`)
+/// and must later reach a `state=stable` commit once POLLOUT clears `would_block`
+/// (`retried_refused_whole_frames === refused_whole_frames`).
 export function partialFrames(trace: string) {
+  let refusedWholeFrames = 0;
+  let droppedRefusedWholeFrames = 0;
+  let retriedRefusedWholeFrames = 0;
+  let awaitingRecoverCommit = false;
+  let recoveringRefusals = 0;
+  for (const line of trace.split("\n")) {
+    if (/wire_frame bytes=\d+ accepted_bytes=0 .*err=WouldBlock/.test(line)) {
+      if (awaitingRecoverCommit) droppedRefusedWholeFrames++;
+      refusedWholeFrames++;
+      awaitingRecoverCommit = true;
+    } else if (line.includes("wire_frame bytes=")) {
+      if (awaitingRecoverCommit) {
+        droppedRefusedWholeFrames++;
+        awaitingRecoverCommit = false;
+      }
+    } else if (line.includes("transcript_transition_commit state=recovering")) {
+      if (awaitingRecoverCommit) {
+        awaitingRecoverCommit = false;
+        recoveringRefusals++;
+      }
+    } else if (line.includes("transcript_transition_commit state=")) {
+      if (awaitingRecoverCommit) {
+        droppedRefusedWholeFrames++;
+        awaitingRecoverCommit = false;
+      } else if (recoveringRefusals > 0) {
+        retriedRefusedWholeFrames += recoveringRefusals;
+        recoveringRefusals = 0;
+      }
+    }
+  }
+  if (awaitingRecoverCommit) droppedRefusedWholeFrames++;
   return {
     would_block: (trace.match(/wire_frame bytes=\d+ accepted_bytes=\d+ .*err=WouldBlock/g) ?? []).length,
     owed_frames: trace.split("[terminal] frame owed bytes=").length - 1,
+    refused_whole_frames: refusedWholeFrames,
+    dropped_refused_whole_frames: droppedRefusedWholeFrames,
+    retried_refused_whole_frames: retriedRefusedWholeFrames,
     owed_bytes_sent: trace.split("[terminal] owed bytes sent ").length - 1,
     owed_drained: trace.split("[terminal] owed bytes drained").length - 1,
     recovering_commits: trace.split("transcript_transition_commit state=recovering").length - 1,

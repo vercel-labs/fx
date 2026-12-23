@@ -4,10 +4,10 @@
 //! Each executable or shared library writes the link-time address of each edge
 //! it ran into `<folder>/<pid>.cov` (or `<folder>/<pid>-<slide>.cov` for a
 //! relocated shared library such as `libfx.node`), a file mapped into memory,
-//! so a crash or an `_exit` keeps everything recorded so far. The folder is
-//! built in, not read from the environment, because tests start fx with an
-//! environment of their own. When the file cannot be made, every edge is
-//! switched off and costs one load.
+//! so a crash or an `_exit` keeps everything recorded so far. The default folder
+//! is built in because tests start fx with an environment of their own; a
+//! non-empty `FX_COVERAGE_DIR` overrides it. When the file cannot be made, every
+//! edge is switched off and costs one load.
 //!
 //! This file is compiled without the instrumentation and linked into the
 //! instrumented binary: the compiler declares the hooks itself, so they cannot

@@ -30,7 +30,7 @@
 # - This workflow runs beside the old workflows until the switch.
 # - The 02:07 UTC schedule runs every suite once a day during the shadow weeks
 #   and after the switch.
-# - The extra sub-daily schedules (`17 1,4,19 * * *` for macOS E2E,
+# - The extra sub-daily schedules (`17 1,4,9 * * *` for macOS E2E,
 #   `47 */6 * * *` for macOS arm64 stale PGSO, and
 #   `17 0,4,6,8,10,12,14,16,18,20,22 * * *` for Linux arm64 stale PGSO, skipping
 #   02:xx because `7 2 * * *` already runs it) run only when
@@ -49,8 +49,8 @@ on:
     # Full nightly run (all suites, 02:07 UTC: fewest merges and shortest macOS queue).
     - cron: "7 2 * * *"
     # Extra sub-daily schedules (active only when vars.FX_NEW_CI == 'true'):
-    # macOS full E2E (3x/day, macOS quiet hours 00:00-05:59, 18:00-20:59 UTC)
-    - cron: "17 1,4,19 * * *"
+    # macOS full E2E (3x/day, macOS quiet hours outside US workday: 01:17, 04:17, 09:17 UTC)
+    - cron: "17 1,4,9 * * *"
     # Stale-profile PGSO macOS arm64 (4x/day)
     - cron: "47 */6 * * *"
     # Stale-profile PGSO Linux arm64 (11 sub-daily runs; skips 02:xx since 02:07 runs it)
@@ -790,7 +790,7 @@ jobs:
   macos-e2e-gate:
     name: Decide whether main changed (macOS E2E)
     if: >-
-      (github.event_name == 'schedule' && (github.event.schedule == '7 2 * * *' || (github.event.schedule == '17 1,4,19 * * *' && vars.FX_NEW_CI == 'true'))) ||
+      (github.event_name == 'schedule' && (github.event.schedule == '7 2 * * *' || (github.event.schedule == '17 1,4,9 * * *' && vars.FX_NEW_CI == 'true'))) ||
       (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'macos-e2e'))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -973,7 +973,7 @@ jobs:
     needs: [macos-e2e-gate, macos-e2e-build, macos-e2e]
     if: >-
       always() && (
-        (github.event_name == 'schedule' && (github.event.schedule == '7 2 * * *' || (github.event.schedule == '17 1,4,19 * * *' && vars.FX_NEW_CI == 'true'))) ||
+        (github.event_name == 'schedule' && (github.event.schedule == '7 2 * * *' || (github.event.schedule == '17 1,4,9 * * *' && vars.FX_NEW_CI == 'true'))) ||
         (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'macos-e2e'))
       )
     runs-on: ubuntu-24.04
@@ -1425,7 +1425,7 @@ jobs:
           ARTIFACT_ID: ${{ matrix.artifact-id }}
           EXTERNAL: ${{ needs.dry-run-select.outputs.external }}
         run: |
-          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]] || exit 1
           if [ "$EXTERNAL" = true ]; then
             test "$GITHUB_RUN_ATTEMPT" = 1
           fi
@@ -1507,7 +1507,7 @@ jobs:
           ARTIFACT_ID: ${{ needs.dry-run-build-macos-arm64.outputs.artifact-id || needs.dry-run-receive-macos-arm64.outputs.artifact-id }}
           EXTERNAL: ${{ needs.dry-run-select.outputs.external }}
         run: |
-          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]] || exit 1
           if [ "$EXTERNAL" = true ]; then
             test "$GITHUB_RUN_ATTEMPT" = 1
           fi
@@ -2633,7 +2633,7 @@ jobs:
           set -euo pipefail
           evidence_dir="$RUNNER_TEMP/fx-binary-size-evidence"
           base="$(cat "$evidence_dir/base-sha.txt")"
-          [[ "$base" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$base" =~ ^[0-9a-f]{40}$ ]] || exit 1
           echo "BASE_SHA=$base" >> "$GITHUB_ENV"
           chmod +x "$evidence_dir/head-fx"
           if [ -f "$evidence_dir/base-fx" ]; then
@@ -2798,7 +2798,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SIGNED_RUN: ${{ inputs.signed_run }}
         run: |
-          [[ "$SIGNED_RUN" =~ ^[1-9][0-9]*$ ]]
+          [[ "$SIGNED_RUN" =~ ^[1-9][0-9]*$ ]] || exit 1
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SIGNED_RUN" > "$RUNNER_TEMP/signed-source.json"
           jq -e --arg repo "$GITHUB_REPOSITORY" '
             .conclusion == "success" and .head_branch == "main" and
@@ -2880,8 +2880,8 @@ jobs:
           SIGNED_RUN: ${{ inputs.signed_run }}
         run: |
           test -z "$SIGNED_RUN"
-          [[ "$CONTROL_ARTIFACT" =~ ^[1-9][0-9]*$ ]]
-          [[ "$CANDIDATE_ARTIFACT" =~ ^[1-9][0-9]*$ ]]
+          [[ "$CONTROL_ARTIFACT" =~ ^[1-9][0-9]*$ ]] || exit 1
+          [[ "$CANDIDATE_ARTIFACT" =~ ^[1-9][0-9]*$ ]] || exit 1
           test "$CONTROL_ARTIFACT" != "$CANDIDATE_ARTIFACT"
           mkdir -p "$FX_PGSO_COMPARE_INPUT"
           for lane in control candidate; do
@@ -2894,7 +2894,7 @@ jobs:
               (.name | test("^pgso-evidence-macos-arm64-[a-f0-9]{40}(-attempt-[1-9][0-9]*)?$"))
             ' "$FX_PGSO_COMPARE_INPUT/$lane-artifact.json"
             run_id=$(jq -er .workflow_run.id "$FX_PGSO_COMPARE_INPUT/$lane-artifact.json")
-            [[ "$run_id" =~ ^[1-9][0-9]*$ ]]
+            [[ "$run_id" =~ ^[1-9][0-9]*$ ]] || exit 1
             gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" > "$FX_PGSO_COMPARE_INPUT/$lane-run.json"
             jq -e --arg repo "$GITHUB_REPOSITORY" --arg lane "$lane" '
               .status == "completed" and .conclusion == "success" and
@@ -2932,7 +2932,7 @@ jobs:
         run: |
           for lane in control candidate; do
             source_sha=$(jq -er .evidence.identity.source_sha "$FX_PGSO_COMPARE_INPUT/$lane/manifest.json")
-            [[ "$source_sha" =~ ^[a-f0-9]{40}$ ]]
+            [[ "$source_sha" =~ ^[a-f0-9]{40}$ ]] || exit 1
             gh api "repos/$GITHUB_REPOSITORY/git/commits/$source_sha" > "$FX_PGSO_COMPARE_INPUT/$lane-source.json"
           done
           if jq -e '.event == "workflow_dispatch"' "$FX_PGSO_COMPARE_INPUT/candidate-run.json" > /dev/null; then

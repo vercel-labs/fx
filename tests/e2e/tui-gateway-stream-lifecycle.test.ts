@@ -29,20 +29,13 @@ import { signInKeyedFxLogin } from "./fx-login-store";
 import { FX_BIN, fxChildEnv, makeSkillFixtureRoot, REPO_ROOT } from "../evals/eval-helpers";
 import { closePanel, waitForPanel } from "./info-panel";
 import {
-  AUTO_EXA_SERIALIZED_TOOL_NAMES,
-  customProviderGuidanceState,
-  findUnavailableCapabilityReferences,
   parseGatewayRequest,
-  serializedToolNames,
-  toolShapesWithoutDescriptions,
-  WEB_SEARCH_GUIDANCE,
   contentText,
 } from "./conditional-guidance-oracle";
 import {
   HELP_COMMAND_COUNT,
   composerContains,
   fakeGatewayFinalText,
-  fakeGatewayPermissionDecision,
   fakeGatewaySerializedToolCall,
   fakeGatewaySse,
   fakeGatewayToolCall,
@@ -67,9 +60,8 @@ import {
   toolRowLines,
 } from "./tmux-helpers";
 import { childLines, childWork, parseCompleteJsonlLines, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot } from "./saved-sessions";
-import { expectPermissionModeContext } from "./permission-mode-context";
 import { FRAME_END, firstPaintAfter, joinStdout, tapeBytes } from "./render-lab/joined-stdout";
-import { readTapeFrames, readWholeStdoutFrames, readWholeTape, stdoutFrames, type TapeFrame } from "./render-lab/tape";
+import { readTapeFrames, readWholeStdoutFrames, readWholeTape, stdoutFrames } from "./render-lab/tape";
 import { bunSpawnFxSync, execFxSync, spawnFxSync } from "./fx-spawn";
 import { writtenBytesHolding } from "./tape-writes";
 import { terminalModeWithoutPendin } from "./terminal-mode";
@@ -7334,7 +7326,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         "held idle submitted prompt stream",
       );
       await session.waitForText("Working", TIMEOUT);
-      await Bun.sleep(250);
+      await session.waitForPane((pane) => composerContains(pane, newerDraft), TIMEOUT);
       const thinkingGrid = await session.capturePaneGrid();
       const rowContaining = (grid: string[], needle: string) => {
         const row = grid.findIndex((line) => line.includes(needle));
@@ -7346,7 +7338,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       );
       expect(composerContains(thinkingGrid.join("\n"), newerDraft)).toBe(true);
       await session.sendKeys("C-c");
-      expect(composerContains((await session.capturePaneGrid()).join("\n"), newerDraft)).toBe(false);
+      await session.waitForPane((pane) => !composerContains(pane, newerDraft), TIMEOUT);
       expect(hold.cancelled).toBe(false);
       await session.sendKeys("C-c");
       const cancelledPane = await session.waitForText(
@@ -8249,8 +8241,10 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.waitForText("Generating", TIMEOUT);
 
       await session.sendText(steering);
-      await Bun.sleep(150);
-      const pendingPane = await session.capturePane();
+      const pendingPane = await session.waitForSteadyPane(
+        (pane) => pane.includes(`┋ ${steering}`),
+        TIMEOUT,
+      );
       expect(toolHandoff.cancelled).toBe(false);
       expect(pendingPane).toContain(`┋ ${steering}`);
       expect(pendingPane).not.toContain("Esc to steer now");
@@ -8342,8 +8336,15 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.sendKeys("Enter");
       await session.sendText(secondSteering);
       await session.sendText(thirdSteering);
-      await Bun.sleep(150);
-      const pendingPane = await session.capturePane();
+      const pendingPane = await session.waitForAllText(
+        [
+          "┋ FIRST_BEGIN what is this",
+          "┋ Lockfile failed policy check…",
+          `┋ ${secondSteering}`,
+          `┋ ${thirdSteering}`,
+        ],
+        TIMEOUT,
+      );
       expect(pendingPane).toContain("┋ FIRST_BEGIN what is this");
       expect(pendingPane).toContain("┋ Lockfile failed policy check…");
       expect(pendingPane).not.toContain("HIDDEN_STEERING_TAIL");
@@ -11322,8 +11323,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Say hello.");
-      await session.waitForText(answer, TIMEOUT);
-      await Bun.sleep(250);
+      await session.waitForReplyAndTurnEnd(answer, TIMEOUT);
       const scrollback = await session.captureFullScrollback();
       const lines = scrollback.split("\n").map((line) => line.trim());
       const commentary_index = lines.indexOf(commentary);
@@ -11435,9 +11435,8 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Render the launch-history table.");
-      await session.waitForText(tail, TIMEOUT);
-      await session.waitForPane(hasEmptyComposer, TIMEOUT);
-      await Bun.sleep(100);
+      await session.waitForReplyAndTurnEnd(tail, TIMEOUT);
+      await session.waitForStableComposer(TIMEOUT);
 
       const scrollback = await session.captureFullScrollback();
       const escapedScrollback = await session.captureFullScrollbackEscapes();
@@ -13313,10 +13312,13 @@ async function startDelegatingSession() {
 // exact last request, as the child's, linked to main.
 test.skipIf(!tmuxAvailable())("a subagent turn main started warms the subagent's cache with its trace headers", async () => {
   const { host, mainId } = await startDelegatingSession();
-  const childTurn = host.requests.find((request) =>
+  const findChildTurn = () => host.requests.find((request) =>
     request.body.includes("You are the subagent") && JSON.parse(request.body).maxOutputTokens !== 1);
-  expect(childTurn).toBeDefined();
-  const childId = childTurn!.headers.get("x-session-id");
+  // `subagent` message returns as soon as the child is queued; wait for the
+  // child's own turn request to reach the fake gateway before inspecting it.
+  await waitForCondition(() => findChildTurn() !== undefined, "the subagent's first request", TIMEOUT);
+  const childTurn = findChildTurn()!;
+  const childId = childTurn.headers.get("x-session-id");
   expect(childId).toBeTruthy();
   expect(childId).not.toBe(mainId);
 
@@ -13324,7 +13326,7 @@ test.skipIf(!tmuxAvailable())("a subagent turn main started warms the subagent's
     JSON.parse(request.body).maxOutputTokens === 1 && request.headers.get("x-session-id") === childId);
   await waitForCondition(() => childPing() !== undefined, "the subagent's first ping", WARM_TTL_MS * 3);
   expect(traceOf(childPing()!.headers)).toEqual({ session: childId, trace: childId, kind: "subagent", parent: mainId });
-  expect(JSON.parse(childPing()!.body)).toEqual({ ...JSON.parse(childTurn!.body), maxOutputTokens: 1 });
+  expect(JSON.parse(childPing()!.body)).toEqual({ ...JSON.parse(childTurn.body), maxOutputTokens: 1 });
 }, 60_000);
 
 // A person can type on a subagent's own screen. That turn keeps the child's

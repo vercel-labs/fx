@@ -3,8 +3,7 @@
 // happened on disk, or in the gateway's log of requests.
 import { afterEach, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { closeSync, constants, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { closeSync, constants, cpSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, makeSkillFixtureRoot, runFx, runTeardown, runTeardownSync } from "../evals/eval-helpers";
 import { processAlive, processGroupAlive } from "./process-alive";
@@ -265,7 +264,7 @@ test.skipIf(!tmuxAvailable())(
 
     await session.sendText("Create the marker.");
     await session.waitForText(WAITING_NOTICE, TIMEOUT);
-    await session.waitForText("FIRST_ANSWER", TIMEOUT);
+    await session.waitForReplyAndTurnEnd("FIRST_ANSWER", TIMEOUT);
     await session.waitForComposer(TIMEOUT);
 
     // The shell call ran, and the waiting hook did not.
@@ -1789,8 +1788,12 @@ test.skipIf(!tmuxAvailable())(
   async () => {
     const fixture = makeFixture();
     const pidFile = join(fixture.workspace, "session-end-quit.pid");
+    const gateFile = join(fixture.workspace, "session-end-quit.gate");
     const tracePath = join(fixture.root, "exit-trace.log");
-    writeProjectHooks(fixture, eventHooks("SessionEnd", "end-holder", `echo $$ > '${pidFile}'; exec sleep 30`));
+    writeProjectHooks(
+      fixture,
+      eventHooks("SessionEnd", "end-holder", `echo $$ > '${pidFile}'; while [ ! -f '${gateFile}' ]; do sleep 0.02; done`),
+    );
     await trust(fixture, "end-holder");
     shell = await launchGateway(
       fixture,
@@ -1801,12 +1804,21 @@ test.skipIf(!tmuxAvailable())(
     await session.waitForText("full access ·", TIMEOUT);
     // SessionEnd covers a session that had a turn in this process, so the test sends one first.
     await session.sendText("first turn");
-    await session.waitForText("first answer", TIMEOUT);
+    await session.waitForReplyAndTurnEnd("first answer", TIMEOUT);
 
     await session.sendText("/quit");
-    expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
-    const pid = Number(readFileSync(pidFile, "utf8").trim());
     try {
+      // Wait while the hook is still held so the trace proves `session_close`
+      // starts before the hook finishes, then release the gate well before
+      // closer's exit cut so the normal exit stages run to `exit_ready`.
+      expect(await waitForCondition(
+        () => existsSync(pidFile) && existsSync(tracePath) && exitTraceLines(tracePath).some((line) => line.includes("stage_begin name=session_close")),
+        TIMEOUT,
+        10,
+      )).toBe(true);
+      expect(exitTraceLines(tracePath).some((line) => line.includes("stage name=session_close "))).toBe(false);
+      writeFileSync(gateFile, "go\n");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
       const lines = exitTraceLines(tracePath);
       const stepBegins = lines.filter((line) => line.includes("stage_begin name="));
       expect(stepBegins[0]).toContain("stage_begin name=exit_records_clear");
@@ -1830,7 +1842,63 @@ test.skipIf(!tmuxAvailable())(
       expect(lines.findIndex((line) => line.includes("stage name=shutdown_report_write "))).toBeGreaterThan(reportBegin);
       expect(lines.at(-1)).toContain("exit_ready");
     } finally {
-      if (processGroupAlive(pid)) process.kill(-pid, "SIGKILL");
+      if (!existsSync(gateFile)) writeFileSync(gateFile, "cleanup\n");
+      if (existsSync(pidFile)) {
+        const pid = Number(readFileSync(pidFile, "utf8").trim());
+        if (pid > 0 && processGroupAlive(pid)) process.kill(-pid, "SIGKILL");
+      }
+    }
+  },
+  TEST_TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "/quit with a hanging SessionEnd hook: the hook times out before the exit cut and the trace finishes cleanly",
+  async () => {
+    const fixture = makeFixture();
+    const pidFile = join(fixture.workspace, "session-end-hung.pid");
+    const tracePath = join(fixture.root, "exit-hung-trace.log");
+    writeProjectHooks(fixture, eventHooks("SessionEnd", "end-hung", `echo $$ > '${pidFile}'; exec sleep 30`));
+    await trust(fixture, "end-hung");
+    shell = await launchGateway(
+      fixture,
+      startFakeGateway([fakeGatewayFinalText("first answer")], { models: () => catalog }),
+      { FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "shutdown,hooks" },
+    );
+    const { session } = shell;
+    await session.waitForText("full access ·", TIMEOUT);
+    // SessionEnd covers a session that had a turn in this process, so the test sends one first.
+    await session.sendText("first turn");
+    await session.waitForReplyAndTurnEnd("first answer", TIMEOUT);
+
+    await session.sendText("/quit");
+    try {
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      const lines = exitTraceLines(tracePath);
+      const begin = lines.findIndex((line) => line.includes("stage_begin name=session_close"));
+      const hookEnd = lines.findIndex(
+        (line) => line.includes("[hooks]") && line.includes("end-hung") && line.includes("failed (timed_out)"),
+      );
+      const closed = lines.findIndex((line) => line.includes("stage name=session_close "));
+      expect(begin).toBeGreaterThanOrEqual(0);
+      expect(hookEnd).toBeGreaterThan(begin);
+      expect(closed).toBeGreaterThan(hookEnd);
+      const saveAndStop = lines.findIndex((line) => line.includes("stage_begin name=save_and_stop"));
+      expect(saveAndStop).toBeGreaterThan(closed);
+      const reportBegin = lines.findIndex((line) => line.includes("stage_begin name=shutdown_report_write"));
+      expect(lines.findIndex((line) => line.includes("stage name=save_and_stop "))).toBeGreaterThan(saveAndStop);
+      expect(lines.findIndex((line) => line.includes("stage name=save_and_stop "))).toBeLessThan(reportBegin);
+      expect(lines.findIndex((line) => line.includes("stage name=shutdown_report_write "))).toBeGreaterThan(reportBegin);
+      expect(lines.at(-1)).toContain("exit_ready");
+      expect(lines.at(-1)).not.toContain("cause=cut");
+      const pid = Number(readFileSync(pidFile, "utf8").trim());
+      expect(pid).toBeGreaterThan(0);
+      expect(processGroupAlive(pid)).toBe(false);
+    } finally {
+      if (existsSync(pidFile)) {
+        const pid = Number(readFileSync(pidFile, "utf8").trim());
+        if (pid > 0 && processGroupAlive(pid)) process.kill(-pid, "SIGKILL");
+      }
     }
   },
   TEST_TIMEOUT,

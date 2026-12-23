@@ -1,6 +1,6 @@
-"""Tests for the lane check step in .github/workflows/ci.yml (FXC-4772).
+"""Tests for the lane check step in .github/workflows/pr.yml (FXC-4772).
 
-The step runs in a job that the required Build & Test check needs, so a pull
+The step runs in a job that the required CI check needs, so a pull
 request without the `architecture` label that creates src/host/ cannot merge.
 These tests read the step from the CI inventory and run its script the way
 GitHub does: in a shallow checkout of a planted pull request's merge commit,
@@ -11,23 +11,25 @@ from __future__ import annotations
 import os
 import pathlib
 import shutil
+import stat
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 from scripts import ci_check_inventory
 
 HERE = pathlib.Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
 STEP = "Check the architecture lane"
-CONDITION = "github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'architecture')"
+CONDITION = "github.event_name == 'pull_request'"
 ALWAYS_PASSES = "import sys\nsys.exit(0)\n"
 
 
 def lane_step() -> dict:
     steps = [step for step in ci_check_inventory.inventory(ci_check_inventory.CI.read_text(encoding="utf-8"))["steps"] if step["step"] == STEP]
     if len(steps) != 1:
-        raise AssertionError(f"ci.yml has {len(steps)} steps named {STEP!r}, not 1")
+        raise AssertionError(f"pr.yml has {len(steps)} steps named {STEP!r}, not 1")
     return steps[0]
 
 
@@ -96,6 +98,7 @@ class PlantedPullRequestTests(unittest.TestCase):
         runner_temp = self.folder / "runner-temp"
         runner_temp.mkdir()
         env = {**os.environ, "GITHUB_SHA": self.merge, "RUNNER_TEMP": str(runner_temp)}
+        env.pop("PR_NUMBER", None)
         script = lane_step()["run"]
         return subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script], cwd=workspace, env=env, capture_output=True, text=True)
 
@@ -123,6 +126,26 @@ class PlantedPullRequestTests(unittest.TestCase):
         done = self.run_step(self.checkout_merge_commit())
         self.assertEqual(0, done.returncode, done.stdout + done.stderr)
         self.assertIn("architecture lane: no move or new folder of the fx-architect v2 work", done.stdout)
+
+    def test_ambient_pr_number_in_env_does_not_skip_the_planted_lane_check(self) -> None:
+        self.write("src/host/x.zig", "const x = 1;\n")
+        workspace = self.checkout_merge_commit()
+        fake_bin = self.folder / "fake-bin"
+        fake_bin.mkdir()
+        fake_gh = fake_bin / "gh"
+        fake_gh.write_text("#!/bin/sh\nprintf 'architecture\\n'\n", encoding="utf-8")
+        fake_gh.chmod(fake_gh.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        with mock.patch.dict(
+            os.environ,
+            {
+                "PR_NUMBER": "42",
+                "GITHUB_REPOSITORY": "vercel-labs/fx",
+                "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+            },
+        ):
+            done = self.run_step(workspace)
+        self.assertEqual(1, done.returncode, done.stdout + done.stderr)
+        self.assertIn("src/host/x.zig: creates src/host/, a new fx-architect v2 folder", done.stderr)
 
 
 if __name__ == "__main__":

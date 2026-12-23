@@ -343,7 +343,7 @@ class MergeGroupTests(unittest.TestCase):
             with self.subTest(name):
                 with self.assertRaises(AssertionError):
                     cancels_in_progress(workflow(value), "merge_group")
-        # The forms ci.yml uses still read the same.
+        # The forms pr.yml uses still read the same.
         self.assertTrue(cancels_in_progress(workflow("${{ !(inputs.dev_gate) && !(github.event_name != 'merge_group') }}"), "merge_group"))
         self.assertTrue(cancels_in_progress(workflow("${{ inputs.dev_gate == false }}"), "merge_group"))
         self.assertTrue(cancels_in_progress(workflow("${{ (github.event_name == 'push') == false }}"), "merge_group"))
