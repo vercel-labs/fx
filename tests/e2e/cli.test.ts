@@ -55,7 +55,7 @@ import {
   tokenPassServedRouting,
   tokenPassUsedUpRouting,
 } from "./tmux-helpers";
-import { onlySessionId, saveAsOlderFx, savedSession, savedText, sessionDir } from "./saved-sessions";
+import { onlySessionId, saveAsOlderFx, savedSession, savedText, sessionDir, withoutConversionNotice } from "./saved-sessions";
 import { PtySession } from "./pty-session";
 import { startFakeIssuer } from "./fx-login-fakes";
 import { anyFxLoginStored, fxLoginStoreSnapshot, lastFxLoginKey, oldFxRecord, signInKeyedFxLogin, storedFxLogin, storedKeyedFxLogin } from "./fx-login-store";
@@ -14997,7 +14997,7 @@ describe("cli: ask success", () => {
           { cwd: workspaceRoot, env, timeoutMs: 60_000 },
         );
         expect(first.code, first.stderr + first.stdout).toBe(0);
-        expect(first.stderr).toBe("");
+        expect(withoutConversionNotice(first.stderr)).toBe("");
         expect(JSON.parse(first.stdout)).toMatchObject({
           session_id: sessionId,
           final_output: "LEGACY_CONVERTED_OK",

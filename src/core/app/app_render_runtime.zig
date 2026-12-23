@@ -1638,6 +1638,7 @@ pub fn Runtime(comptime App: type) type {
                 noteApprovalOnTerminal(app, null);
                 attempt.restore();
                 if (comptime @hasField(App, "terminal")) {
+                    // Best-effort cleanup while recovering from the failed frame attempt; the original error is returned.
                     _ = app_lifecycle.closeFullTranscriptIfActive(
                         app.alloc,
                         &app.terminal,

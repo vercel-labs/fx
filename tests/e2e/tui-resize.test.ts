@@ -697,20 +697,6 @@ function numericTraceField(line: string, field: string): number {
   return Number.parseInt(match[1], 10);
 }
 
-function cursorTraceField(
-  line: string,
-  field: string,
-): { row: number; col: number } {
-  const match = line.match(new RegExp(`(?:^|\\s)${field}=(\\d+),(\\d+)`));
-  if (!match?.[1] || !match[2]) {
-    throw new Error(`Missing cursor trace field ${field}: ${line}`);
-  }
-  return {
-    row: Number.parseInt(match[1], 10),
-    col: Number.parseInt(match[2], 10),
-  };
-}
-
 async function waitForLiveScrollbackText(
   s: TmuxSession,
   needle: string,
@@ -4393,10 +4379,10 @@ describe.skipIf(SKIP)("tui: resize", () => {
     async () => {
       session = await launchAt(120, 40);
       await session.sendKeys("-l 'resize-marker-alpha'");
-      await new Promise((r) => setTimeout(r, 200));
+      await session.waitForText("resize-marker-alpha", 5_000);
       await session.resizeWindow(80, 30);
 
-      const grid = await session.capturePaneGrid();
+      const grid = await waitForSettledFooter(session);
       const combined = grid.join("\n");
       expect(combined).toContain("resize-marker-alpha");
       expect(findFooter(grid)).not.toBeNull();
@@ -4409,10 +4395,10 @@ describe.skipIf(SKIP)("tui: resize", () => {
     async () => {
       session = await launchAt(120, 40);
       await session.sendKeys("-l 'resize-footer-alpha resize-footer-beta resize-footer-gamma resize-footer-delta resize-footer-epsilon'");
-      await new Promise((r) => setTimeout(r, 200));
+      await session.waitForText("resize-footer-epsilon", 5_000);
       await session.resizeWindow(70, 24);
 
-      const grid = await session.capturePaneGrid();
+      const grid = await waitForSettledFooter(session);
       const combined = grid.join("\n");
       expect(combined).toContain("resize-footer");
       expect(findFooterBlocks(grid)).toHaveLength(1);
@@ -4830,9 +4816,8 @@ describe.skipIf(SKIP)("tui: resize", () => {
     async () => {
       session = await launchAt(120, 40);
       await session.resizeWindow(80, 30);
-      await new Promise((r) => setTimeout(r, 300));
 
-      const grid = await session.capturePaneGrid();
+      const grid = await waitForSettledFooter(session);
       expect(session.paneSize()).toEqual({ cols: 80, rows: 30 });
       const footer = findFooter(grid);
       expect(footer).not.toBeNull();

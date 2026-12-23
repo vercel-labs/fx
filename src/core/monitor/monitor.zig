@@ -494,45 +494,45 @@ pub const StoredRunConfig = struct {
     }
 };
 
-fn cloneEnvironment(alloc: Allocator, env: command_environment.Environment) Allocator.Error!command_environment.Environment {
+fn cloneEnvironment(arena: Allocator, env: command_environment.Environment) Allocator.Error!command_environment.Environment {
     return switch (env) {
         .legacy => .legacy,
         .workspace_clean => .workspace_clean,
-        .clean => |path| .{ .clean = try dupeText(alloc, path) },
-        .user => |path| .{ .user = try dupeText(alloc, path) },
+        .clean => |path| .{ .clean = try dupeText(arena, path) },
+        .user => |path| .{ .user = try dupeText(arena, path) },
     };
 }
 
-fn cloneFingerprint(alloc: Allocator, fp: command_admission.AdmissionFingerprint) Allocator.Error!command_admission.AdmissionFingerprint {
+fn cloneFingerprint(arena: Allocator, fp: command_admission.AdmissionFingerprint) Allocator.Error!command_admission.AdmissionFingerprint {
     return .{
-        .command = try dupeText(alloc, fp.command),
-        .resolved_cwd = try dupeText(alloc, fp.resolved_cwd),
+        .command = try dupeText(arena, fp.command),
+        .resolved_cwd = try dupeText(arena, fp.resolved_cwd),
         .target_os = fp.target_os,
-        .environment = try cloneEnvironment(alloc, fp.environment),
+        .environment = try cloneEnvironment(arena, fp.environment),
         .execution_mode = fp.execution_mode,
         .placement = fp.placement,
-        .placement_profile = if (fp.placement_profile) |prof| try dupeText(alloc, prof) else null,
+        .placement_profile = if (fp.placement_profile) |prof| try dupeText(arena, prof) else null,
         .monitor_kind = fp.monitor_kind,
-        .monitor_every = if (fp.monitor_every) |every| try dupeText(alloc, every) else null,
+        .monitor_every = if (fp.monitor_every) |every| try dupeText(arena, every) else null,
     };
 }
 
-fn cloneAuthority(alloc: Allocator, auth: command_admission.CommandExecutionAuthority) Allocator.Error!command_admission.CommandExecutionAuthority {
+fn cloneAuthority(arena: Allocator, auth: command_admission.CommandExecutionAuthority) Allocator.Error!command_admission.CommandExecutionAuthority {
     return switch (auth) {
-        .direct_only => |fp| .{ .direct_only = try cloneFingerprint(alloc, fp) },
+        .direct_only => |fp| .{ .direct_only = try cloneFingerprint(arena, fp) },
         .shell_allowed => |allowed| .{ .shell_allowed = .{
-            .fingerprint = try cloneFingerprint(alloc, allowed.fingerprint),
+            .fingerprint = try cloneFingerprint(arena, allowed.fingerprint),
             .source = allowed.source,
             .grant_epoch = allowed.grant_epoch,
         } },
     };
 }
 
-fn cloneIdentity(alloc: Allocator, id: child_env.Identity) Allocator.Error!child_env.Identity {
+fn cloneIdentity(arena: Allocator, id: child_env.Identity) Allocator.Error!child_env.Identity {
     return .{
-        .session_id = if (id.session_id) |value| try dupeText(alloc, value) else null,
-        .agent = if (id.agent) |value| try dupeText(alloc, value) else null,
-        .parent_session_id = if (id.parent_session_id) |value| try dupeText(alloc, value) else null,
+        .session_id = if (id.session_id) |value| try dupeText(arena, value) else null,
+        .agent = if (id.agent) |value| try dupeText(arena, value) else null,
+        .parent_session_id = if (id.parent_session_id) |value| try dupeText(arena, value) else null,
     };
 }
 

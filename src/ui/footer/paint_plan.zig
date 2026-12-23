@@ -2780,10 +2780,10 @@ test "footer paint plan composes a 2000-model menu search under budget" {
     const frame_plan = planFooterPaint(&shell, planner_input);
     try frame_plan.paint.validate();
 
-    const start_ns = io_mod.nanoTimestamp();
+    const start_ms = io_mod.awakeMilliTimestamp();
     var frame = try composeFooterFrame(alloc, &shell, planner_input, frame_plan.paint);
     defer frame.deinit(alloc);
-    const elapsed_ms = @divFloor(io_mod.nanoTimestamp() - start_ns, std.time.ns_per_ms);
+    const elapsed_ms = io_mod.awakeMilliTimestamp() - start_ms;
 
     // A single 2000-model search frame must stay well under a 16 ms frame
     // budget in release builds; allow 100 ms in debug builds to avoid CI noise.
