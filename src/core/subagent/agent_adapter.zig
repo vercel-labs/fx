@@ -536,6 +536,7 @@ pub fn run(
             .root_user_intent_context = message.root_user_intent_context,
             .root_user_messages = message.root_user_messages,
             .root_user_evidence_complete = message.root_user_evidence_complete,
+            .peer_tainted = message.peer_tainted,
             .session_child_capability = turn.childCapability() catch null,
             .subagent_id = trace_context.subagent_id,
             .trace_chat = config.tool_context.trace_chat,
@@ -641,6 +642,9 @@ pub const Shown = union(enum) {
 };
 
 fn childSees(registry: tool_dispatch.Registry, shown: Shown, name: []const u8) bool {
+    if (comptime @import("../config/experiment_build.zig").native and @import("build_options").builtin_tools) {
+        if (std.mem.eql(u8, name, "session_message")) return false;
+    }
     const subagent = std.mem.eql(u8, name, "subagent");
     switch (shown) {
         .profile => |profile| {

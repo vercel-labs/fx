@@ -3012,6 +3012,9 @@ pub const ChatMessage = struct {
     /// words: a compaction summarizes it instead of keeping it word for
     /// word. In-memory only; never sent to a provider or saved.
     author: MessageAuthor = .user,
+    /// In-memory only: true when a non-peer message (such as a report or note
+    /// from a peer-tainted subagent) carries peer taint into the current turn.
+    peer_tainted: bool = false,
     /// Checkpoint steering text has already had its envelope removed.
     restored_steering: bool = false,
     /// A message fx sent the model on its own, as plain user text: a prompt

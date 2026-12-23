@@ -1,6 +1,7 @@
 const std = @import("std");
 const experiment_build = @import("../../config/experiment_build.zig");
 const sort_utils = @import("../../shared/sort_utils.zig");
+const agent_frame = @import("../../shared/agent_frame.zig");
 const toolbox = @import("../../tooling/toolbox.zig");
 const mcp_tool_words = @import("../../mcp/tool_words.zig");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
@@ -701,6 +702,7 @@ fn append_steering_guidance(
             .role = .user,
             .content = try framedMessage(arena, message.author, message.text),
             .author = message.author,
+            .peer_tainted = message.peer_tainted,
             .input_id = message.input_id,
         });
         if (message.author == .child) subagent_reports.traceTaken(arena, .{}, message.text);
@@ -841,7 +843,7 @@ fn append_pending_steering_after_assistant(
 fn framedMessage(arena: Allocator, author: worker_runtime.MessageAuthor, text: []const u8) ![]u8 {
     return switch (author) {
         .user => runtime_execution_memory.steeringMessage(arena, text),
-        .parent => runtime_execution_memory.parentSteeringMessage(arena, text),
+        .parent => if (agent_frame.isFrame(text)) arena.dupe(u8, text) else runtime_execution_memory.parentSteeringMessage(arena, text),
         // Framed by the sender, as an untrusted report or a linked
         // session's message (`agent_frame.peerMessage`).
         .child, .peer => arena.dupe(u8, text),
@@ -10435,6 +10437,7 @@ pub fn processAgentPrompt(
         effective_job.turn_id = debug_trace.nextTurnId();
     }
     var effective_config = config;
+    if (effective_job.peer_tainted) effective_config.peer_tainted = true;
     if (effective_config.origin == .subagent and effective_config.subagent_id == 0) {
         effective_config.subagent_id = debug_trace.nextSubagentId();
     }
@@ -11842,7 +11845,7 @@ fn containsImageId(image_ids: []const usize, candidate: usize) bool {
 
 fn hasPeerMessage(messages: []const ChatMessage) bool {
     for (messages) |message| {
-        if (message.role == .user and message.author == .peer) return true;
+        if (message.role == .user and (message.author == .peer or message.peer_tainted)) return true;
     }
     return false;
 }

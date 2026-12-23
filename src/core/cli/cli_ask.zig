@@ -667,6 +667,7 @@ fn postAskReport(
         .grants = &.{},
         .author = .child,
         .mail = if (delivery == .report) .report else .message,
+        .peer_tainted = delivery.isPeerTainted(),
     }) catch |err| {
         alloc.free(text);
         return switch (err) {
@@ -3034,6 +3035,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         follow.turn_id = ctx.active_turn_id;
         follow.prompt = next.prompt;
         follow.author = next.author;
+        follow.peer_tainted = next.peer_tainted;
         follow.delivery = .continuation;
         follow.images = &.{};
         follow.authorized_image_catalog = image_catalog;

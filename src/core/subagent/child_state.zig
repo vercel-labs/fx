@@ -81,6 +81,9 @@ pub const ActiveWork = struct {
     root_user_intent_context: []u8 = &.{},
     root_user_messages: [][]u8 = &.{},
     root_user_evidence_complete: bool = false,
+    /// True when started from a peer-tainted parent turn; prevents child mode
+    /// escalation past `inherited` and auto-continuation on restart.
+    peer_tainted: bool = false,
     permission_mode: types.PermissionMode = .yolo,
     created_at_ms: i64,
     /// Who started the work: its parent's message, or a turn the user typed
@@ -118,6 +121,7 @@ pub const ActiveWork = struct {
             .root_user_intent_context = context,
             .root_user_messages = try cloneStrings(alloc, self.root_user_messages),
             .root_user_evidence_complete = self.root_user_evidence_complete,
+            .peer_tainted = self.peer_tainted,
             .permission_mode = self.permission_mode,
             .created_at_ms = self.created_at_ms,
             .started_by = self.started_by,
@@ -152,6 +156,7 @@ pub const ActiveWork = struct {
             .root_user_intent_context = root_context,
             .root_user_messages = try cloneStrings(alloc, self.root_user_messages),
             .root_user_evidence_complete = self.root_user_evidence_complete,
+            .peer_tainted = self.peer_tainted,
             .created_at_ms = self.created_at_ms,
         };
     }
@@ -166,6 +171,7 @@ pub const Admission = struct {
     root_user_intent_context: []u8 = &.{},
     root_user_messages: [][]u8 = &.{},
     root_user_evidence_complete: bool = false,
+    peer_tainted: bool = false,
 
     fn deinit(self: *Admission, alloc: Allocator) void {
         if (self.root_user_intent_context.len > 0) alloc.free(self.root_user_intent_context);
@@ -182,6 +188,7 @@ pub const Admission = struct {
             .root_user_intent_context = context,
             .root_user_messages = try cloneStrings(alloc, self.root_user_messages),
             .root_user_evidence_complete = self.root_user_evidence_complete,
+            .peer_tainted = self.peer_tainted,
         };
     }
 };
@@ -231,6 +238,10 @@ pub const Child = struct {
     /// since such a line names no permission mode, and a continuation must
     /// not run under a guessed one. Owned.
     last_admission: ?Admission = null,
+    /// Whether the last work on this child was started from a peer-tainted
+    /// turn. Kept alongside `last_admission` so taint survives when
+    /// `workMembers` omits `permission_mode` and after in-process finishes.
+    last_peer_tainted: bool = false,
 
     pub fn deinit(self: *Child, alloc: Allocator) void {
         alloc.free(self.id);
@@ -286,7 +297,16 @@ pub const Child = struct {
             .report_rule = self.report_rule,
             .logged_rule = self.logged_rule,
             .last_admission = last_admission,
+            .last_peer_tainted = self.last_peer_tainted,
         };
+    }
+
+    pub fn lastPeerTainted(self: Child) bool {
+        return self.last_peer_tainted or (self.last_admission != null and self.last_admission.?.peer_tainted);
+    }
+
+    pub fn isPeerTainted(self: Child) bool {
+        return if (self.active) |work| work.peer_tainted else self.lastPeerTainted();
     }
 
     pub fn agentName(self: Child) ?[]const u8 {
@@ -558,6 +578,8 @@ pub const Registry = struct {
         child.last_failure = failure;
         child.last_report_owed = report_owed;
         child.last_end = if (report_owed) end else .{};
+        child.last_peer_tainted = active.peer_tainted;
+        if (child.last_admission) |*admission| admission.peer_tainted = active.peer_tainted;
         child.active.?.deinit(alloc);
         child.active = null;
         child.phase = switch (child.kind) {
@@ -577,6 +599,8 @@ pub const Registry = struct {
                 child.last_request_fingerprint = active.request_fingerprint;
                 child.last_outcome = .interrupted;
                 child.last_failure = null;
+                child.last_peer_tainted = active.peer_tainted;
+                if (child.last_admission) |*admission| admission.peer_tainted = active.peer_tainted;
                 child.active.?.deinit(alloc);
                 child.active = null;
             }
@@ -988,6 +1012,7 @@ const SpawnData = struct {
     root_user_intent_context: ?[]const u8 = null,
     root_user_messages: ?[]const []const u8 = null,
     root_user_evidence_complete: ?bool = null,
+    peer_tainted: ?bool = null,
 };
 
 /// A spawn line's data. `rule` is null only for a converted v1 session,
@@ -1039,7 +1064,8 @@ const AdmissionPart = enum { whole, without_root_requests, replaces_only };
 fn workMembers(arena: Allocator, work: ?ActiveWork, part: AdmissionPart) ![]const u8 {
     const saved = work orelse return "{}";
     const replaces = nonEmptyText(saved.replaces);
-    if (part == .replaces_only) return stringifyOmittingNulls(arena, .{ .replaces = replaces });
+    const peer_tainted: ?bool = if (saved.peer_tainted) true else null;
+    if (part == .replaces_only or saved.peer_tainted) return stringifyOmittingNulls(arena, .{ .replaces = replaces, .peer_tainted = peer_tainted });
     const whole = part == .whole;
     return stringifyOmittingNulls(arena, .{
         .replaces = replaces,
@@ -1271,6 +1297,15 @@ pub fn spawnReplaces(data: ?[]const u8, work_id: []const u8) bool {
     const wire = parseChildData(Wire, .string, &buf, bytes) orelse return false;
     const replaces = wire.replaces orelse return false;
     return std.mem.eql(u8, replaces, work_id);
+}
+
+/// Whether a `child_spawned` line's data marks the work peer-tainted.
+pub fn spawnPeerTainted(data: ?[]const u8) bool {
+    const bytes = data orelse return false;
+    var buf: ChildDataBuffer = undefined;
+    const Wire = struct { peer_tainted: ?bool = null };
+    const wire = parseChildData(Wire, .string_or_bytes, &buf, bytes) orelse return false;
+    return wire.peer_tainted orelse false;
 }
 
 /// A `child_finished` line's `report` flag: true when its work owes a
@@ -2653,6 +2688,7 @@ fn childFromFolded(alloc: Allocator, entry: session_adapter.Child) !Child {
         .started_with = started_with,
         .purpose = purpose,
         .last_admission = last_admission,
+        .last_peer_tainted = spawn.peer_tainted orelse false,
         .phase = switch (last_outcome) {
             .interrupted, .lost => .interrupted,
             .completed, .failed, .cancelled => switch (kind) {
@@ -2708,6 +2744,7 @@ fn savedAdmission(alloc: Allocator, child_id: []const u8, spawn: SpawnData) !?Ad
         .root_user_intent_context = context,
         .root_user_messages = copies,
         .root_user_evidence_complete = spawn.root_user_evidence_complete orelse false,
+        .peer_tainted = spawn.peer_tainted orelse false,
     };
 }
 

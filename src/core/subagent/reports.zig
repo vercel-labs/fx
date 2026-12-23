@@ -60,6 +60,8 @@ pub const Pending = struct {
     /// What the finish saved about why the work failed, so its report says
     /// what the one posted when the work ended said.
     failure: ?types.ModelFailureDiagnostic = null,
+    /// True when the work was started from a peer-tainted turn.
+    peer_tainted: bool = false,
 };
 
 /// Folds a parent's report lines, oldest first, into the reports it is
@@ -74,7 +76,8 @@ pub const PendingFold = struct {
     started: std.ArrayList(Key) = .empty,
     pending: std.ArrayList(Pending) = .empty,
 
-    const Key = struct { child_id: []const u8, work_id: []const u8, started_by: StartedBy };
+    const Key = struct { child_id: []const u8, work_id: []const u8, started_by: StartedBy, peer_tainted: bool = false };
+    const Started = struct { started_by: StartedBy, peer_tainted: bool };
 
     pub fn deinit(self: *PendingFold, alloc: Allocator) void {
         self.started.deinit(alloc);
@@ -95,18 +98,20 @@ pub const PendingFold = struct {
                         .child_id = spawned.child,
                         .work_id = spawned.work_id,
                         .started_by = child_state.spawnStartedBy(spawned.data),
+                        .peer_tainted = child_state.spawnPeerTainted(spawned.data),
                     });
                 }
             },
             .finished => |finished| {
                 const started = self.takeStarted(finished.child, finished.work_id);
-                const owed = child_state.finishOwed(finished.data, finished.outcome, started);
+                const owed = child_state.finishOwed(finished.data, finished.outcome, if (started) |item| item.started_by else null);
                 if (owed.owed and self.findPending(finished.child, finished.work_id) == null) try self.pending.append(alloc, .{
                     .child_id = finished.child,
                     .work_id = finished.work_id,
                     .outcome = child_state.fxOutcome(finished.outcome),
                     .end = owed.end,
                     .failure = child_state.finishFailure(finished.data),
+                    .peer_tainted = if (started) |item| item.peer_tainted else false,
                 });
             },
             .taken => |taken| if (self.findPending(taken.child, taken.work_id)) |index| {
@@ -134,10 +139,11 @@ pub const PendingFold = struct {
 
     /// Who started the work this fx opened, forgotten once taken; null for
     /// one it didn't open.
-    fn takeStarted(self: *PendingFold, child_id: []const u8, work_id: []const u8) ?StartedBy {
+    fn takeStarted(self: *PendingFold, child_id: []const u8, work_id: []const u8) ?Started {
         for (self.started.items, 0..) |key, index| {
             if (std.mem.eql(u8, key.child_id, child_id) and std.mem.eql(u8, key.work_id, work_id)) {
-                return self.started.swapRemove(index).started_by;
+                const taken = self.started.swapRemove(index);
+                return .{ .started_by = taken.started_by, .peer_tainted = taken.peer_tainted };
             }
         }
         return null;
@@ -203,6 +209,8 @@ pub const Report = struct {
     /// Whether the child is idle once the report goes, so the report tells
     /// the parent to send it related work or close it.
     idle: bool = false,
+    /// True when the reported work was peer-tainted.
+    peer_tainted: bool = false,
 };
 
 const header = agent_frame.report_header;
@@ -221,6 +229,8 @@ pub const Message = struct {
     /// What the user typed in the turn that sent it, newest last, which fx
     /// adds and the sender can't write (`WorkerRuntime.typedThisTurn`).
     user_typed: []const []const u8 = &.{},
+    /// True when the sending subagent turn was peer-tainted.
+    peer_tainted: bool = false,
 };
 
 /// The text the parent receives for a subagent's message, framed as a

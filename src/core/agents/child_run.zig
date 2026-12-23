@@ -38,6 +38,7 @@ pub const ChildRun = struct {
     root_user_intent_context: []u8 = &.{},
     root_user_messages: [][]u8 = &.{},
     root_user_evidence_complete: bool = false,
+    peer_tainted: bool = false,
     /// The run's work id, stamped on its turn in the child's log, where the
     /// parent finds the answer. Owned.
     work_id: []u8 = &.{},

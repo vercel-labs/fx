@@ -3840,6 +3840,7 @@ fn executeSubagentProvider(
         .root_user_intent_context = ctx.root_user_intent_context,
         .root_user_messages = ctx.root_user_messages,
         .root_user_evidence_complete = ctx.root_user_evidence_complete,
+        .peer_tainted = ctx.peer_tainted,
         .defaults = .{
             .provider = ctx.provider,
             .model = ctx.model,
