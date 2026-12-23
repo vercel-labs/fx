@@ -18,10 +18,55 @@ pub const max_direct_pipeline_stages = 8;
 pub const git_config_null_byte_warning = safe_git.repo_config_null_byte_warning;
 pub const repoConfigHasNullByte = safe_git.repoConfigHasNullByte;
 
-/// Whether `safe_git.prepare` accepts `cwd` (true outside macOS and Linux).
+pub const GitRefusal = safe_git.Refusal;
+
+var git_prepared_for_test: if (@import("builtin").is_test) ?safe_git.Prepared else void = if (@import("builtin").is_test) null else {};
+
+pub fn setGitPreparedForTest(prepared: ?safe_git.Prepared) void {
+    comptime std.debug.assert(@import("builtin").is_test);
+    git_prepared_for_test = prepared;
+}
+
+/// Whether a `safe_git.prepare` refusal comes from the repository itself rather
+/// than the host git binary or a deadline/cancel check. Exhaustive so any new
+/// `safe_git.Refusal` variant must be classified explicitly.
+pub fn isRepoUnsafeRefusal(reason: safe_git.Refusal) bool {
+    return switch (reason) {
+        .repo_config_unavailable,
+        .unsupported_filter_name,
+        .repository_mismatch,
+        .hook_config_unavailable,
+        .unsupported_hook_name,
+        => true,
+        .git_missing,
+        .git_version_unknown,
+        .git_too_old,
+        .timed_out,
+        .cancelled,
+        => false,
+    };
+}
+
+fn isPreparedRepoSafe(prepared: safe_git.Prepared) bool {
+    return switch (prepared) {
+        .ready => true,
+        .refused => |reason| !isRepoUnsafeRefusal(reason),
+    };
+}
+
+fn prepareGit(arena: std.mem.Allocator, cwd: []const u8) std.mem.Allocator.Error!safe_git.Prepared {
+    if (@import("builtin").is_test) {
+        if (git_prepared_for_test) |fixed| return fixed;
+    }
+    return safe_git.prepare(arena, cwd);
+}
+
+/// Whether `cwd` may proceed without a repository-refusal hold (true outside
+/// macOS and Linux, and on non-repository refusals such as missing/old git or
+/// timeout, which route to normal review).
 pub fn isGitRepoSafe(arena: std.mem.Allocator, cwd: []const u8) std.mem.Allocator.Error!bool {
     const os = @import("builtin").target.os.tag;
-    return (os != .macos and os != .linux) or (try safe_git.prepare(arena, cwd)) == .ready;
+    return (os != .macos and os != .linux) or isPreparedRepoSafe(try prepareGit(arena, cwd));
 }
 
 const shell_prefixes = packed_words.pack(.{ "!", "if", "then", "else", "elif", "while", "until", "do", "nohup", "noglob", "nocorrect", "coproc" });
@@ -33,14 +78,25 @@ const wrappers = packed_words.pack(.{ "env", "command", "exec", "time", "nice", 
 const SubSpan = struct { start: usize, body: []const u8, bt: bool = false, dq: bool = false };
 const CwdMark = struct { off: usize, cwd: []const u8, unc: bool };
 
+pub const GitTargetScan = struct {
+    dirs: []const []const u8,
+    /// True when the command exceeded length/depth/target limits or could not
+    /// be tokenized completely; `dirs` still holds every folder found before
+    /// stopping, and the caller must send the command to normal review (never
+    /// treat it as review-free and never synthesize `resolved_cwd`).
+    incomplete: bool = false,
+};
+
 /// Deduplicated directories targeted by `git` in command position (cap 16, depth 4).
-/// Fails closed with `resolved_cwd` on lex errors, malformed syntax, or overflow.
-/// Plain arguments mentioning `git` (such as `echo git`) return empty.
-pub fn collectGitTargetDirs(arena: std.mem.Allocator, command: []const u8, resolved_cwd: []const u8) std.mem.Allocator.Error![]const []const u8 {
-    if (std.mem.trim(u8, command, command_lex.whitespace).len == 0) return &.{};
+/// Keeps every folder discovered before stopping on length/depth/target limits
+/// or unreadable syntax, sets `incomplete = true`, and never synthesizes
+/// `resolved_cwd` for non-git commands. Memory belongs to `arena`.
+pub fn collectGitTargetDirs(arena: std.mem.Allocator, command: []const u8, resolved_cwd: []const u8) std.mem.Allocator.Error!GitTargetScan {
+    if (std.mem.trim(u8, command, command_lex.whitespace).len == 0) return .{ .dirs = &.{} };
     var col: GitTargetCollector = .{ .arena = arena, .resolved_cwd = try arena.dupe(u8, resolved_cwd) };
     try col.scan(command, col.resolved_cwd, false, 0);
-    return if (col.len == 0) &.{} else arena.dupe([]const u8, col.targets[0..col.len]);
+    const dirs: []const []const u8 = if (col.len == 0) &.{} else try arena.dupe([]const u8, col.targets[0..col.len]);
+    return .{ .dirs = dirs, .incomplete = col.incomplete };
 }
 
 const GitTargetCollector = struct {
@@ -48,28 +104,44 @@ const GitTargetCollector = struct {
     resolved_cwd: []const u8,
     targets: [max_git_target_dirs][]const u8 = undefined,
     len: usize = 0,
+    incomplete: bool = false,
 
     fn add(self: *GitTargetCollector, dir: []const u8) void {
         for (self.targets[0..self.len]) |seen| if (std.mem.eql(u8, seen, dir)) return;
         if (self.len < max_git_target_dirs) {
             self.targets[self.len] = dir;
             self.len += 1;
-        } else self.failClosed();
-    }
-
-    fn failClosed(self: *GitTargetCollector) void {
-        for (self.targets[0..self.len]) |seen| if (std.mem.eql(u8, seen, self.resolved_cwd)) return;
-        self.len = @min(self.len + 1, max_git_target_dirs);
-        self.targets[self.len - 1] = self.resolved_cwd;
+        } else self.incomplete = true;
     }
 
     fn scan(self: *GitTargetCollector, command: []const u8, init_cwd: []const u8, init_unc: bool, depth: usize) std.mem.Allocator.Error!void {
-        if (depth > max_git_scan_depth or command.len > max_command_bytes) return self.failClosed();
+        if (depth > max_git_scan_depth) {
+            self.incomplete = true;
+            return;
+        }
+        var slice = command;
+        if (slice.len > max_command_bytes) {
+            self.incomplete = true;
+            slice = slice[0..max_command_bytes];
+        }
+        const valid_len = validUtf8NoNulPrefixLen(slice);
+        if (valid_len < slice.len) {
+            self.incomplete = true;
+            slice = slice[0..valid_len];
+        }
         var spans: [32]SubSpan = undefined;
         var sl: usize = 0;
-        const masked = try maskSubSpans(self.arena, command, &spans, &sl) orelse return self.failClosed();
-        const argv = command_lex.tokenize_argv(self.arena, masked) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else self.failClosed();
-        const toks = argv.tokens;
+        const masked = try maskSubSpans(self.arena, slice, &spans, &sl);
+        if (masked.incomplete) self.incomplete = true;
+        const toks: []const command_lex.ArgvToken = if (command_lex.tokenize_argv(self.arena, masked.text)) |argv|
+            argv.tokens
+        else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => blk: {
+                self.incomplete = true;
+                break :blk &.{};
+            },
+        };
         var cwd = init_cwd;
         var unc = init_unc;
         var stack: [8]CwdMark = undefined;
@@ -80,7 +152,7 @@ const GitTargetCollector = struct {
         while (i < toks.len) {
             const t = toks[i];
             if (!t.quoted and t.value.len > 0 and t.value[0] == '#') {
-                while (i + 1 < toks.len and !hasNewlineBetween(masked, toks[i].end, toks[i + 1].start)) i += 1;
+                while (i + 1 < toks.len and !hasNewlineBetween(masked.text, toks[i].end, toks[i + 1].start)) i += 1;
                 i += 1;
                 continue;
             }
@@ -88,21 +160,24 @@ const GitTargetCollector = struct {
                 if (std.mem.eql(u8, t.value, "(") and sp < stack.len) {
                     stack[sp] = .{ .off = t.end, .cwd = cwd, .unc = unc };
                     sp += 1;
-                } else if (std.mem.eql(u8, t.value, "(")) self.failClosed() else if (std.mem.eql(u8, t.value, ")") and sp > 0) {
+                } else if (std.mem.eql(u8, t.value, "(")) {
+                    self.incomplete = true;
+                    unc = true;
+                } else if (std.mem.eql(u8, t.value, ")") and sp > 0) {
                     sp -= 1;
                     cwd = stack[sp].cwd;
                     unc = stack[sp].unc;
                     if (ml < marks.len) {
                         marks[ml] = .{ .off = t.end, .cwd = cwd, .unc = unc };
                         ml += 1;
-                    }
+                    } else if (sl > 0) self.incomplete = true;
                 }
                 i += 1;
                 continue;
             }
             var end = i + 1;
-            while (end < toks.len and !hasNewlineBetween(masked, toks[end - 1].end, toks[end].start) and (toks[end].quoted or !command_lex.isControlOperator(toks[end].value))) end += 1;
-            const sep_nl = end < toks.len and hasNewlineBetween(masked, toks[end - 1].end, toks[end].start);
+            while (end < toks.len and !hasNewlineBetween(masked.text, toks[end - 1].end, toks[end].start) and (toks[end].quoted or !command_lex.isControlOperator(toks[end].value))) end += 1;
+            const sep_nl = end < toks.len and hasNewlineBetween(masked.text, toks[end - 1].end, toks[end].start);
             const sep = if (end < toks.len and !sep_nl and !toks[end].quoted) toks[end].value else "";
             var cd_dir: ?[]const u8 = null;
             var cd_dyn = false;
@@ -111,9 +186,11 @@ const GitTargetCollector = struct {
                 unc = unc or !std.mem.eql(u8, sep, "&&");
                 cwd = d;
             };
-            if ((cd_dyn or cd_dir != null) and ml < marks.len) {
-                marks[ml] = .{ .off = toks[end - 1].end, .cwd = cwd, .unc = unc };
-                ml += 1;
+            if (cd_dyn or cd_dir != null) {
+                if (ml < marks.len) {
+                    marks[ml] = .{ .off = toks[end - 1].end, .cwd = cwd, .unc = unc };
+                    ml += 1;
+                } else if (sl > 0) self.incomplete = true;
             }
             i = end;
         }
@@ -143,7 +220,9 @@ const GitTargetCollector = struct {
             }
             if (hasDyn(tok.raw)) {
                 self.add(cmd_cwd);
-                return self.failClosed();
+                if (cmd_unc) self.add(self.resolved_cwd);
+                self.incomplete = true;
+                return;
             }
             base = std.Io.Dir.path.basename(tok.value);
             if (!packed_words.contains(&wrappers, base)) break;
@@ -225,7 +304,10 @@ const GitTargetCollector = struct {
                     if (!gd_dyn) gd = p;
                 } else if (packed_words.contains(&git_val_opts, v)) _ = nextWord(toks, &i);
             }
-            if (cmd_unc or gd_dyn) self.failClosed();
+            if (cmd_unc or gd_dyn) {
+                self.add(self.resolved_cwd);
+                self.incomplete = true;
+            }
             if (gd_dyn or gd == null) return self.add(cmd_cwd);
             const res = try std.Io.Dir.path.resolveAlloc(self.arena, &.{ cmd_cwd, gd.? });
             self.add(if (std.mem.eql(u8, std.Io.Dir.path.basename(res), ".git")) std.Io.Dir.path.dirname(res) orelse "/" else res);
@@ -233,12 +315,16 @@ const GitTargetCollector = struct {
     }
 
     fn scanEnvSplit(self: *GitTargetCollector, s: []const u8, rest: []const command_lex.ArgvToken, cwd: []const u8, unc: bool, gd: ?[]const u8, gd_dyn: bool, depth: usize) std.mem.Allocator.Error!void {
-        if (gd_dyn) self.failClosed();
+        if (depth > max_git_scan_depth) {
+            self.incomplete = true;
+            return;
+        }
+        if (gd_dyn) self.incomplete = true;
         var parts: std.ArrayList([]const u8) = .empty;
-        if (gd) |g| try parts.appendSlice(self.arena, &.{ "GIT_DIR=", try command_lex.quoteWord(self.arena, g), " " });
+        if (!gd_dyn) if (gd) |g| try parts.appendSlice(self.arena, &.{ "GIT_DIR=", try command_lex.quoteWord(self.arena, g), " " });
         try parts.appendSlice(self.arena, &.{ "env ", s });
         for (rest) |t| try parts.appendSlice(self.arena, &.{ " ", t.raw });
-        try self.scan(try std.mem.concat(self.arena, u8, parts.items), cwd, unc, depth);
+        try self.scan(try std.mem.concat(self.arena, u8, parts.items), cwd, unc or gd_dyn, depth);
     }
 };
 
@@ -287,20 +373,70 @@ fn isCommentStart(s: []const u8, i: usize) bool {
     return b == 0 or command_lex.delimitsWordAt(s, b - 1);
 }
 
-fn maskSubSpans(arena: std.mem.Allocator, s: []const u8, buf: *[32]SubSpan, len: *usize) std.mem.Allocator.Error!?[]const u8 {
+const MaskedCommand = struct {
+    text: []const u8,
+    incomplete: bool = false,
+};
+
+fn validUtf8NoNulPrefixLen(s: []const u8) usize {
+    const no_nul = std.mem.findScalar(u8, s, 0) orelse s.len;
+    if (std.unicode.utf8ValidateSlice(s[0..no_nul])) return no_nul;
+    var i: usize = 0;
+    while (i < no_nul) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(s[i]) catch return i;
+        if (i + seq_len > no_nul or !std.unicode.utf8ValidateSlice(s[i .. i + seq_len])) return i;
+        i += seq_len;
+    }
+    return no_nul;
+}
+
+fn maskSubSpans(arena: std.mem.Allocator, s: []const u8, buf: *[32]SubSpan, len: *usize) std.mem.Allocator.Error!MaskedCommand {
     var masked: ?[]u8 = null;
     var sq = false;
     var dq = false;
+    var quote_start: usize = 0;
+    var incomplete = false;
+    var stop = s.len;
     var i: usize = 0;
     while (i < s.len) : (i += 1) {
         const c = s[i];
-        if (sq) sq = c != '\'' else if (c == '\\') i += 1 else if (c == '\'' and !dq) sq = true else if (c == '"') dq = !dq else if (!dq and c == '#' and isCommentStart(s, i)) {
+        if (sq) {
+            if (c == '\'') sq = false;
+        } else if (c == '\\') {
+            if (i + 1 >= s.len) {
+                incomplete = true;
+                stop = if (dq) quote_start else i;
+                break;
+            }
+            i += 1;
+        } else if (c == '\'' and !dq) {
+            sq = true;
+            quote_start = i;
+        } else if (c == '"') {
+            if (!dq) quote_start = i;
+            dq = !dq;
+        } else if (!dq and c == '#' and isCommentStart(s, i)) {
+            const start = i;
             while (i + 1 < s.len and s[i + 1] != '\n') i += 1;
+            if (masked == null) masked = try arena.dupe(u8, s);
+            @memset(masked.?[start .. i + 1], ' ');
         } else if (c == '`' or ((c == '$' or (!dq and (c == '<' or c == '>'))) and command_lex.byteAfterContinuations(s, i + 1) == '(')) {
             const bt = c == '`';
             const open = if (bt) i + 1 else command_lex.skipLineContinuations(s, i + 1) + 1;
-            const close = findSubEnd(s, open, bt, 0) orelse return null;
-            if (len.* >= buf.len) return null;
+            const close = findSubEnd(s, open, bt, 0) orelse {
+                incomplete = true;
+                if (len.* < buf.len) {
+                    buf[len.*] = .{ .start = i, .body = s[open..], .bt = bt, .dq = dq };
+                    len.* += 1;
+                }
+                stop = if (dq) quote_start else i;
+                break;
+            };
+            if (len.* >= buf.len) {
+                incomplete = true;
+                stop = if (dq) quote_start else i;
+                break;
+            }
             buf[len.*] = .{ .start = i, .body = s[open..close], .bt = bt, .dq = dq };
             len.* += 1;
             if (masked == null) masked = try arena.dupe(u8, s);
@@ -308,9 +444,12 @@ fn maskSubSpans(arena: std.mem.Allocator, s: []const u8, buf: *[32]SubSpan, len:
             masked.?[i] = '$';
             i = close;
         }
-        if (i >= s.len) return null;
     }
-    return if (sq or dq) null else masked orelse s;
+    if (stop == s.len and (sq or dq)) {
+        incomplete = true;
+        stop = quote_start;
+    }
+    return .{ .text = (masked orelse s)[0..stop], .incomplete = incomplete };
 }
 
 fn findSubEnd(s: []const u8, start: usize, bt: bool, nest: usize) ?usize {
@@ -910,7 +1049,7 @@ const GitResolver = struct {
     fn get(self: *GitResolver, arena: std.mem.Allocator) std.mem.Allocator.Error!safe_git.Prepared {
         if (self.prepared) |prepared| return prepared;
         const prepared = switch (self.source) {
-            .prepare => try safe_git.prepare(arena, self.cwd),
+            .prepare => try prepareGit(arena, self.cwd),
             .fixed => |fixed| fixed,
         };
         self.prepared = prepared;
@@ -955,7 +1094,7 @@ fn planWithGit(
 
     var git: GitResolver = .{ .source = git_source, .cwd = resolved_cwd };
     defer {
-        if (checked_git_cwd) |flag| flag.* = git.prepared != null and git.prepared.? == .ready;
+        if (checked_git_cwd) |flag| flag.* = git.prepared != null and isPreparedRepoSafe(git.prepared.?);
     }
     var planned: std.ArrayList(TemporaryStage) = .empty;
     for (segments) |segment| {
@@ -1372,7 +1511,7 @@ fn planGit(
         return .{ .approval_required = .command_owned_input };
     const ready = switch (try git.get(alloc)) {
         .ready => |ready| ready,
-        .refused => return .{ .approval_required = .unsafe_git },
+        .refused => |reason| return .{ .approval_required = if (isRepoUnsafeRefusal(reason)) .unsafe_git else .command_owned_input },
     };
     return switch (subcommand) {
         .status => planGitStatus(alloc, ready, words[2..]),
@@ -2074,12 +2213,15 @@ test "git config null byte helper keeps unavailable refusal unsafe_git and detec
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     for ([_][]const u8{ "git", "git status", "  \tgit\tdiff", "git|cat", "git;echo" }) |command| {
-        const targets = try collectGitTargetDirs(arena, command, "/workspace");
-        try std.testing.expectEqual(@as(usize, 1), targets.len);
-        try std.testing.expectEqualStrings("/workspace", targets[0]);
+        const scan = try collectGitTargetDirs(arena, command, "/workspace");
+        try std.testing.expect(!scan.incomplete);
+        try std.testing.expectEqual(@as(usize, 1), scan.dirs.len);
+        try std.testing.expectEqualStrings("/workspace", scan.dirs[0]);
     }
     for ([_][]const u8{ "", "git-lfs", "github", "echo git", "git/foo" }) |command| {
-        try std.testing.expectEqual(@as(usize, 0), (try collectGitTargetDirs(arena, command, "/workspace")).len);
+        const scan = try collectGitTargetDirs(arena, command, "/workspace");
+        try std.testing.expect(!scan.incomplete);
+        try std.testing.expectEqual(@as(usize, 0), scan.dirs.len);
     }
 }
 
@@ -3227,12 +3369,17 @@ test "harden auto git routing: planGitStatus enforces 64-path cap and checked_gi
     try std.testing.expect(!checked);
 }
 
-fn expectTargets(command: []const u8, expected: []const []const u8) !void {
+fn expectScan(command: []const u8, expected: []const []const u8, expected_incomplete: bool) !void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const got = try collectGitTargetDirs(arena_state.allocator(), command, "/ws");
-    try std.testing.expectEqual(expected.len, got.len);
-    for (expected, got) |exp, act| try std.testing.expectEqualStrings(exp, act);
+    try std.testing.expectEqual(expected_incomplete, got.incomplete);
+    try std.testing.expectEqual(expected.len, got.dirs.len);
+    for (expected, got.dirs) |exp, act| try std.testing.expectEqualStrings(exp, act);
+}
+
+fn expectTargets(command: []const u8, expected: []const []const u8) !void {
+    return expectScan(command, expected, false);
 }
 
 fn checkCollectGitTargetDirsOom(alloc: std.mem.Allocator) !void {
@@ -3243,7 +3390,7 @@ fn checkCollectGitTargetDirsOom(alloc: std.mem.Allocator) !void {
         "cd /a && env -C /b GIT_DIR=/c/.git git status; echo \"$(git -C /d log)\" && `git status` && cat <(git -C /e diff)",
         "/ws",
     );
-    try std.testing.expect(got.len >= 3);
+    try std.testing.expect(got.dirs.len >= 3);
 }
 
 test "harden auto git routing: collectGitTargetDirs covers wrappers, dirs, substitutions, newlines, bounds, and ignores plain text" {
@@ -3331,7 +3478,7 @@ test "harden auto git routing: collectGitTargetDirs covers wrappers, dirs, subst
     try expectTargets("git -c core.pager=cat -C /p status", &.{"/p"});
     try expectTargets("cd /p && git status", &.{"/p"});
     try expectTargets("pushd /p && git status", &.{"/p"});
-    try expectTargets("cd /p; git status", &.{ "/ws", "/p" });
+    try expectScan("cd /p; git status", &.{ "/ws", "/p" }, true);
     try expectTargets("(cd /p) && git status", &.{"/ws"});
     try expectTargets("(cd /p && git status)", &.{"/p"});
     try expectTargets("cd /p && echo \"$(git status)\"", &.{"/p"});
@@ -3352,22 +3499,122 @@ test "harden auto git routing: collectGitTargetDirs covers wrappers, dirs, subst
     try expectTargets("eval git -C /p status", &.{"/p"});
     try expectTargets("sh -c 'cd /p && git status'", &.{"/p"});
 
-    // Fail-closed on malformed syntax, dynamic command/dir, depth overflow, cap overflow.
-    try expectTargets("echo 'unterminated", &.{"/ws"});
-    try expectTargets("echo $(git status", &.{"/ws"});
-    try expectTargets("$(echo git) status", &.{"/ws"});
-    try expectTargets("git -C \"$D\" status", &.{"/ws"});
-    try expectTargets("$(echo $(echo $(echo $(echo $(echo hi)))))", &.{"/ws"});
+    // Incomplete scans keep discovered folders, mark incomplete, and never invent resolved_cwd for non-git commands.
+    try expectScan("echo 'unterminated", &.{}, true);
+    try expectScan("echo \"unterminated", &.{}, true);
+    try expectScan("echo \"$(unterminated", &.{}, true);
+    try expectScan("echo $(git status", &.{"/ws"}, true);
+    try expectScan("git -C /blocked && echo \"$(unterminated", &.{"/blocked"}, true);
+    try expectScan("git -C /blocked && echo 'unterminated", &.{"/blocked"}, true);
+    try expectScan("git -C /blocked && echo \\", &.{"/blocked"}, true);
+    try expectScan("git -C /blocked commit -m \"unterminated", &.{"/blocked"}, true);
+    try expectScan("GIT_DIR=/blocked/.git git commit -m \"unterminated", &.{"/blocked"}, true);
+    try expectScan("git -C /blocked && echo \"$(git -C /evil status", &.{ "/blocked", "/evil" }, true);
+    try expectScan("git -C /blocked status && env -S 'git -C /evil status && echo \"unterminated'", &.{ "/blocked", "/evil" }, true);
+    try expectScan("git -C /blocked status && eval 'git -C /evil status && echo \"unterminated'", &.{ "/blocked", "/evil" }, true);
+    try expectScan("env -S 'echo \"unterminated'", &.{}, true);
+    try expectScan("GIT_DIR=\"$D\" env -S 'echo hi'", &.{}, true);
+    try expectScan("git -C /blocked\x00echo hi", &.{"/blocked"}, true);
+    try expectScan("git -C /blocked && echo \xff", &.{"/blocked"}, true);
+    try expectScan("git -C /blocked && echo hi # it's", &.{"/blocked"}, false);
+    try expectScan("$(echo git) status", &.{"/ws"}, true);
+    try expectScan("git -C \"$D\" status", &.{"/ws"}, true);
+    try expectScan("$(echo $(echo $(echo $(echo $(echo hi)))))", &.{"/ws"}, true);
+    try expectScan("echo $(echo $(echo $(echo $(echo $(echo hi)))))", &.{}, true);
+    try expectScan(
+        "sh -c \"sh -c 'sh -c \\\"sh -c hi\\\"'\"",
+        &.{},
+        false,
+    );
+    try expectScan(
+        "git -C /blocked status && sh -c \"sh -c 'sh -c \\\"sh -c \\\\\\\"sh -c hi\\\\\\\"\\\"'\"",
+        &.{"/blocked"},
+        true,
+    );
 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    var many: std.Io.Writer.Allocating = .init(arena_state.allocator());
+    const arena = arena_state.allocator();
+
+    // 20 distinct -C targets keep the first 16 in order and mark incomplete.
+    var many: std.Io.Writer.Allocating = .init(arena);
     for (0..20) |idx| try many.writer.print("git -C /r{d} status; ", .{idx});
-    const capped = try collectGitTargetDirs(arena_state.allocator(), many.written(), "/ws");
-    try std.testing.expectEqual(@as(usize, max_git_target_dirs), capped.len);
-    try std.testing.expectEqualStrings("/ws", capped[capped.len - 1]);
+    const capped = try collectGitTargetDirs(arena, many.written(), "/ws");
+    try std.testing.expect(capped.incomplete);
+    try std.testing.expectEqual(@as(usize, max_git_target_dirs), capped.dirs.len);
+    for (0..max_git_target_dirs) |idx| {
+        const expected_dir = try arena.print("/r{d}", .{idx});
+        try std.testing.expectEqualStrings(expected_dir, capped.dirs[idx]);
+    }
+
+    // Commands longer than max_command_bytes scan their prefix, keep discovered folders, and mark incomplete.
+    const pad: [10_000]u8 = @splat('a');
+    const long_blocked = try std.mem.concat(arena, u8, &.{ "git -C /blocked && echo ", &pad });
+    const long_blocked_scan = try collectGitTargetDirs(arena, long_blocked, "/ws");
+    try std.testing.expect(long_blocked_scan.incomplete);
+    try std.testing.expectEqual(@as(usize, 1), long_blocked_scan.dirs.len);
+    try std.testing.expectEqualStrings("/blocked", long_blocked_scan.dirs[0]);
+
+    const long_quoted_blocked = try std.mem.concat(arena, u8, &.{ "git -C /blocked && echo \"", &pad, "\"" });
+    const long_quoted_scan = try collectGitTargetDirs(arena, long_quoted_blocked, "/ws");
+    try std.testing.expect(long_quoted_scan.incomplete);
+    try std.testing.expectEqual(@as(usize, 1), long_quoted_scan.dirs.len);
+    try std.testing.expectEqualStrings("/blocked", long_quoted_scan.dirs[0]);
+
+    const long_plain = try std.mem.concat(arena, u8, &.{ "echo ", &pad });
+    const long_plain_scan = try collectGitTargetDirs(arena, long_plain, "/ws");
+    try std.testing.expect(long_plain_scan.incomplete);
+    try std.testing.expectEqual(@as(usize, 0), long_plain_scan.dirs.len);
+
+    // Multi-byte UTF-8 split across max_command_bytes still keeps earlier discovered folder.
+    const utf8_pad: [max_command_bytes - 25]u8 = @splat('a');
+    const long_utf8 = try std.mem.concat(arena, u8, &.{ "git -C /blocked && echo ", &utf8_pad, "\xf0\x9f\x98\x80" });
+    const long_utf8_scan = try collectGitTargetDirs(arena, long_utf8, "/ws");
+    try std.testing.expect(long_utf8_scan.incomplete);
+    try std.testing.expectEqual(@as(usize, 1), long_utf8_scan.dirs.len);
+    try std.testing.expectEqualStrings("/blocked", long_utf8_scan.dirs[0]);
 
     try std.testing.checkAllAllocationFailures(@import("../shared/testing_allocator.zig").no_resize, checkCollectGitTargetDirsOom, .{});
+}
+
+test "harden auto git routing: isRepoUnsafeRefusal classifies every safe_git.Refusal exhaustively" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    defer setGitPreparedForTest(null);
+
+    inline for (@typeInfo(safe_git.Refusal).@"enum".field_values) |field_value| {
+        const reason: safe_git.Refusal = @fromBackingInt(@intCast(field_value));
+        const expected_unsafe = switch (reason) {
+            .repo_config_unavailable,
+            .unsupported_filter_name,
+            .repository_mismatch,
+            .hook_config_unavailable,
+            .unsupported_hook_name,
+            => true,
+            .git_missing,
+            .git_version_unknown,
+            .git_too_old,
+            .timed_out,
+            .cancelled,
+            => false,
+        };
+        try std.testing.expectEqual(expected_unsafe, isRepoUnsafeRefusal(reason));
+        setGitPreparedForTest(.{ .refused = reason });
+        try std.testing.expectEqual(!expected_unsafe, try isGitRepoSafe(arena, "/ws"));
+
+        var checked = false;
+        const source: GitSource = .{ .fixed = .{ .refused = reason } };
+        var status_adm = try planWithGit(alloc, "git status", "/ws", false, .linux, source, &checked);
+        defer status_adm.deinit(alloc);
+        try std.testing.expectEqual(if (expected_unsafe) ApprovalReason.unsafe_git else ApprovalReason.command_owned_input, status_adm.approval_required);
+        try std.testing.expectEqual(!expected_unsafe, checked);
+
+        var commit_adm = try planWithGit(alloc, "git commit -m hi", "/ws", false, .linux, source, &checked);
+        defer commit_adm.deinit(alloc);
+        try std.testing.expectEqual(ApprovalReason.command_owned_input, commit_adm.approval_required);
+    }
 }
 
 const collect_git_target_dirs_buffer_bytes: usize = 1024;
@@ -3377,8 +3624,9 @@ fn fuzzCollectGitTargetDirs(_: void, smith: *std.testing.Smith) anyerror!void {
     defer arena_state.deinit();
     var buffer: [collect_git_target_dirs_buffer_bytes]u8 = undefined;
     const bytes = buffer[0..smith.slice(&buffer)];
-    const targets = try collectGitTargetDirs(arena_state.allocator(), bytes, "/workspace");
-    try std.testing.expect(targets.len <= max_git_target_dirs);
+    const scan = try collectGitTargetDirs(arena_state.allocator(), bytes, "/workspace");
+    try std.testing.expect(scan.dirs.len <= max_git_target_dirs);
+    for (scan.dirs) |dir| try std.testing.expect(dir.len > 0);
 }
 
 test "collectGitTargetDirs stays bounded and fails closed on fuzzed commands" {
@@ -3392,6 +3640,11 @@ test "collectGitTargetDirs stays bounded and fails closed on fuzzed commands" {
             "echo \"$(git status)\" `git log` <(git diff)",
             "sh -c 'git status'",
             "echo 'unterminated",
+            "echo \"unterminated",
+            "git -C /blocked && $(unterminated",
+            "git -C /blocked && echo hi # it's",
+            "git -C /blocked && echo \\",
+            "git -C /blocked\x00echo",
         }) ++ @import("fuzz_corpus").collect_git_target_dirs.*),
     });
 }
