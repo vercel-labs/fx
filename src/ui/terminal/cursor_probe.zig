@@ -391,7 +391,9 @@ pub const Parser = struct {
             @memcpy(self.abandoned_tail[0..self.candidate_len], cand);
             self.abandoned_tail_len = self.candidate_len;
             self.abandoned_tail_prefix_len = self.candidate_len;
-            self.abandoned_tail_held_across_gap = self.candidate_held_across_gap;
+            // Any prefix retained across the 400 ms probe timeout was by
+            // definition held across a timing gap (`RULES.md` R4.1).
+            self.abandoned_tail_held_across_gap = true;
             // Ambiguous paste-start prefixes (`ESC[`, `ESC[2`, `ESC[20`,
             // `ESC[200`) ALWAYS defer to `terminal_action_decoder` so its
             // `LateMarker` framing owner stays intact (`RULES.md` R4.1),
@@ -428,6 +430,7 @@ pub const Parser = struct {
         self.deferred_len = @intCast(extra.len);
         self.abandoned_tail_len = 0;
         self.abandoned_tail_prefix_len = 0;
+        self.abandoned_tail_held_across_gap = false;
     }
 
     fn extendLateWindowForObservedCpr(self: *Parser) void {
@@ -510,13 +513,18 @@ pub const Parser = struct {
             // bytes untrusted and let the normal parser classify `byte`.
             const extra_start = self.abandoned_tail_prefix_len;
             const extra_len = self.abandoned_tail_len - extra_start;
+            const across_gap = self.abandoned_tail_held_across_gap;
+            if (across_gap) self.completed_across_gap = true;
             self.abandoned_tail_len = 0;
             self.abandoned_tail_prefix_len = 0;
+            self.abandoned_tail_held_across_gap = false;
             if (extra_len == 0) return null;
             var forwarded = ForwardBytes{};
             @memcpy(forwarded.storage[0..extra_len], self.abandoned_tail[extra_start..][0..extra_len]);
             forwarded.len = extra_len;
             forwarded.held_prefix_len = extra_len;
+            forwarded.held_across_gap = across_gap;
+            forwarded.gap_prefix_len = if (across_gap) extra_len else 0;
             self.candidate[0] = byte;
             self.candidate_len = 1;
             return .{ .forward = forwarded };
@@ -560,19 +568,33 @@ pub const Parser = struct {
             }
         }
         // Byte disproved the abandoned CPR tail: release only the newly seen
-        // bytes (never re-emit the already-deferred prefix). For non-CPR
-        // paste-start completions (`~`), keep the suffix trusted so
-        // `terminal_action_decoder` opens bracketed paste cleanly (`RULES.md` R4.1).
+        // bytes (never re-emit the already-deferred prefix). Preserve read-gap
+        // evidence via `completed_across_gap` before clearing so decision
+        // surfaces latch their sticky guard even when the replay decodes to
+        // `.ignore` without `discarded.all` (`RULES.md` R4.1). Keep fresh
+        // Ctrl+C (`0x03`) trusted (matching `main`'s immediate Deny/cancel)
+        // and keep deferred paste-start completions (`~`) trusted so
+        // `terminal_action_decoder` opens bracketed paste cleanly.
         const extra_start = self.abandoned_tail_prefix_len;
         const extra_len = self.abandoned_tail_len - extra_start;
         const had_deferred_prefix = self.abandoned_tail_prefix_len > 0;
+        const across_gap = self.abandoned_tail_held_across_gap;
+        const is_deferred_paste_start = had_deferred_prefix and byte == '~';
+        if (across_gap and !is_deferred_paste_start) self.completed_across_gap = true;
         self.abandoned_tail_len = 0;
         self.abandoned_tail_prefix_len = 0;
         self.abandoned_tail_held_across_gap = false;
         var forwarded = ForwardBytes{};
         @memcpy(forwarded.storage[0..extra_len], self.abandoned_tail[extra_start..][0..extra_len]);
         forwarded.len = extra_len;
-        forwarded.held_prefix_len = if (had_deferred_prefix and byte == '~') 0 else extra_len;
+        forwarded.held_prefix_len = if (is_deferred_paste_start)
+            0
+        else if (byte == 0x03)
+            extra_len - 1
+        else
+            extra_len;
+        forwarded.held_across_gap = across_gap and !is_deferred_paste_start;
+        forwarded.gap_prefix_len = if (forwarded.held_across_gap and extra_len > 1) extra_len - 1 else 0;
         return .{ .forward = forwarded };
     }
 
@@ -1713,5 +1735,81 @@ test "split CPR: real CSI keys (arrows, paste start, Kitty u) still forward whol
             _ = try appendForwarded(probe.feed(b), &forwarded);
         }
         try std.testing.expectEqualStrings(seq, forwarded.items);
+    }
+}
+
+test "abandoned tail invalidation propagates held_across_gap and keeps fresh Ctrl+C trusted" {
+    // 1. Non-paste CSI prefix held across a read gap, timed out into
+    //    `abandoned_tail`, then invalidated by a non-reply final byte (`'c'` / `'n'`).
+    for ([_]u8{ 'c', 'n' }) |reject_byte| {
+        var probe = Parser{};
+        probe.setDecisionSurfaceActive(true);
+        try probe.beginOrQueueWithTimeout(.ansi_tagged, 1_000, native_clear_idle_timeout_ms);
+        for ("\x1b[3") |b| try std.testing.expectEqual(FeedResult.pending, probe.feed(b));
+        probe.noteDeliveryEnd();
+        try std.testing.expectEqual(PollResult.probe_timed_out, probe.poll(1_000 + native_clear_idle_timeout_ms));
+        try std.testing.expectEqual(@as(?u8, null), probe.takeDeferredByte());
+
+        const res = probe.feed(reject_byte);
+        try std.testing.expect(res == .forward);
+        try std.testing.expect(probe.takeCompletedAcrossGap());
+        try std.testing.expect(res.forward.held_across_gap);
+        try std.testing.expectEqual(@as(u8, 4), res.forward.len);
+        try std.testing.expectEqual(@as(u8, 4), res.forward.held_prefix_len);
+    }
+
+    // 2. Same non-paste CSI prefix invalidated by fresh Ctrl+C (`0x03`):
+    //    `completed_across_gap` is still latched, while `0x03` itself stays
+    //    trusted (`held_prefix_len == len - 1`) so Ctrl+C cancels like main.
+    {
+        var probe = Parser{};
+        probe.setDecisionSurfaceActive(true);
+        try probe.beginOrQueueWithTimeout(.ansi_tagged, 2_000, native_clear_idle_timeout_ms);
+        for ("\x1b[3") |b| try std.testing.expectEqual(FeedResult.pending, probe.feed(b));
+        probe.noteDeliveryEnd();
+        try std.testing.expectEqual(PollResult.probe_timed_out, probe.poll(2_000 + native_clear_idle_timeout_ms));
+
+        const res = probe.feed(0x03);
+        try std.testing.expect(res == .forward);
+        try std.testing.expect(probe.takeCompletedAcrossGap());
+        try std.testing.expect(res.forward.held_across_gap);
+        try std.testing.expectEqualStrings("\x1b[3\x03", res.forward.slice());
+        try std.testing.expectEqual(@as(u8, 3), res.forward.held_prefix_len);
+    }
+
+    // 3. Same non-paste CSI prefix interrupted by fresh `0x1b` still latches
+    //    `completed_across_gap` and clears `abandoned_tail_held_across_gap`.
+    {
+        var probe = Parser{};
+        probe.setDecisionSurfaceActive(true);
+        try probe.beginOrQueueWithTimeout(.ansi_tagged, 3_000, native_clear_idle_timeout_ms);
+        for ("\x1b[3") |b| try std.testing.expectEqual(FeedResult.pending, probe.feed(b));
+        probe.noteDeliveryEnd();
+        try std.testing.expectEqual(PollResult.probe_timed_out, probe.poll(3_000 + native_clear_idle_timeout_ms));
+
+        const res = probe.feed(0x1b);
+        try std.testing.expect(res == .forward);
+        try std.testing.expect(probe.takeCompletedAcrossGap());
+        try std.testing.expect(!probe.abandoned_tail_held_across_gap);
+        try std.testing.expect(res.forward.held_across_gap);
+        try std.testing.expectEqualStrings("\x1b[3", res.forward.slice());
+    }
+
+    // 4. Deferred paste-start prefix (`ESC[200`) completed by `'~'` does NOT
+    //    falsely latch `completed_across_gap` and keeps `'~'` trusted.
+    {
+        var probe = Parser{};
+        probe.setDecisionSurfaceActive(true);
+        try probe.beginOrQueueWithTimeout(.ansi_tagged, 4_000, native_clear_idle_timeout_ms);
+        for ("\x1b[200") |b| try std.testing.expectEqual(FeedResult.pending, probe.feed(b));
+        probe.noteDeliveryEnd();
+        try std.testing.expectEqual(PollResult.probe_timed_out, probe.poll(4_000 + native_clear_idle_timeout_ms));
+        while (probe.takeDeferredByte()) |_| _ = probe.consumeDeferredInputDispatch();
+
+        const res = probe.feed('~');
+        try std.testing.expect(res == .forward);
+        try std.testing.expect(!probe.takeCompletedAcrossGap());
+        try std.testing.expectEqualStrings("~", res.forward.slice());
+        try std.testing.expectEqual(@as(u8, 0), res.forward.held_prefix_len);
     }
 }

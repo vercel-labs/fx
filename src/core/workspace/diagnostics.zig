@@ -19,6 +19,7 @@ const inflight_metrics = @import("inflight_metrics.zig");
 const sign_in_trace = @import("../auth/sign_in_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const os_errors = @import("../shared/os_errors.zig");
+const net_steps = @import("../net_steps/net_steps.zig");
 
 /// `/trace` in-memory summary rings. libfx core artifacts (`fx-core.wasm` and
 /// `libfx.node`, where `build_options.libfx_kernel` is true) never expose
@@ -28,6 +29,7 @@ const diagnostics_compiled_in = debug_trace.local_diagnostics_enabled;
 
 pub const NetworkCall = network_metrics.NetworkCall;
 pub const NetworkCallKind = network_metrics.NetworkCallKind;
+pub const NetworkCallDelivery = network_metrics.Delivery;
 pub const NetworkLifetimeStats = network_metrics.LifetimeStats;
 pub const NetworkTurnRollup = network_metrics.TurnRollup;
 pub const network_turn_rollup_capacity = network_metrics.turn_rollup_capacity;
@@ -210,6 +212,21 @@ pub fn snapshotOsErrors(out: []OsError) usize {
 pub fn osErrorCount() u64 {
     if (!diagnostics_compiled_in) return 0;
     return os_errors.count(io_mod.getIo());
+}
+
+pub const NetStep = net_steps.Step;
+pub const net_step_capacity = net_steps.capacity;
+/// False where no step is ever kept, such as the wasm builds.
+pub const net_steps_kept = net_steps.supported;
+
+/// Copies the kept connection open steps, oldest first.
+pub fn snapshotNetSteps(out: []NetStep) usize {
+    return net_steps.snapshot(io_mod.getIo(), out);
+}
+
+/// Connection open steps begun this session, including any no longer kept.
+pub fn netStepCount() u64 {
+    return net_steps.count(io_mod.getIo());
 }
 
 pub fn snapshotNetworkTurnRollups(out: []NetworkTurnRollup) usize {
@@ -428,6 +445,7 @@ pub fn resetSession() void {
     sign_in_trace.reset();
     auto_review_metrics.reset();
     os_errors.reset(io_mod.getIo());
+    net_steps.reset(io_mod.getIo());
     output_limit_metrics.reset();
     stop_key_metrics.reset();
     inflight_metrics.reset();

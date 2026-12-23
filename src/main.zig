@@ -51,6 +51,7 @@ pub const std_options: std.Options = .{
 };
 
 const app_lifecycle = @import("core/app/app_lifecycle.zig");
+const network_watch = @import("core/network_watch/network_watch.zig");
 const provider_runtime = @import("core/app/provider_runtime.zig");
 const auth_runtime = @import("core/auth/auth_runtime.zig");
 const command_auth = if (build_options.libfx) struct {} else @import("core/auth/command_auth.zig");
@@ -1570,6 +1571,7 @@ const App = struct {
         // screen, so quitting from a subagent's screen stops main.
         const main_agent = &self.main_agent;
         var shutdown_trace = app_lifecycle.ShutdownStageTrace.init();
+        if (SessionAppRuntime.activeSessionId(main_agent)) |id| shutdown_trace.setSessionId(id);
         // First, so a /trace job whose git ends during the stages below writes no file; `trace_job_wait` waits for it
         // within the exit's deadline.
         self.trace_job.cancel();
@@ -1757,6 +1759,7 @@ const App = struct {
         // and the tool images the terminal drew go (`closer.setRemoveFiles`).
         shutdown_trace.begin("save_and_stop");
         _ = closer.finishExit();
+        network_watch.shutdown();
         if (was_interactive) app_lifecycle.writeLastShutdownReport(self.alloc, &shutdown_trace);
         return .{ .handoff = resume_handoff, .failure = shutdown_failure, .dropped_prompts = dropped_prompts };
     }
@@ -1774,6 +1777,7 @@ const App = struct {
         // screen, so quitting from a subagent's screen stops main.
         const main_agent = &self.main_agent;
         var shutdown_trace = app_lifecycle.ShutdownStageTrace.init();
+        if (SessionAppRuntime.activeSessionId(main_agent)) |id| shutdown_trace.setSessionId(id);
         // First, so a /trace job whose git ends during the stages below writes no file; `trace_job_join` awaits it.
         self.trace_job.cancel();
         // First too, so an MCP reload changes no host from here on; the MCP stop awaits it.
@@ -1940,6 +1944,7 @@ const App = struct {
         WorkspaceAppRuntime.deinit(self);
         self.workspace_identity.deinit(self.alloc);
         if (self.workspace_root.len > 0) self.alloc.free(self.workspace_root);
+        network_watch.shutdown();
         if (was_interactive) app_lifecycle.writeLastShutdownReport(self.alloc, &shutdown_trace);
     }
 
@@ -4785,14 +4790,24 @@ const App = struct {
                 debug_trace.logf("native_clear", "native_clear_probe_late_response_discarded", .{});
             },
             .forward => |forwarded| {
-                for (forwarded.slice(), 0..) |fwd_byte, index| {
+                const batch = forwarded.slice();
+                for (batch, 0..) |fwd_byte, index| {
+                    if (forwarded.held_across_gap and
+                        forwarded.gap_prefix_len > 0 and
+                        index == forwarded.gap_prefix_len)
+                    {
+                        self.terminal_input_runtime.terminal_action_decoder.noteDeliveryEnd();
+                    }
                     const is_replay = index < forwarded.held_prefix_len;
                     if (!is_replay) self.beginNativeClearProbe(fwd_byte);
                     try self.handleTerminalInputByteWithReplay(fwd_byte, is_replay);
                     if (self.should_exit) {
-                        traceForwardedDropAfterExit("cursor probe", forwarded.slice().len - index - 1);
+                        traceForwardedDropAfterExit("cursor probe", batch.len - index - 1);
                         return;
                     }
+                }
+                if (forwarded.held_across_gap and forwarded.gap_prefix_len == batch.len) {
+                    self.terminal_input_runtime.terminal_action_decoder.noteDeliveryEnd();
                 }
             },
         }
@@ -9713,6 +9728,97 @@ test "stalled CPR row on open approval with interleaved Deny digit and early Ent
         const trace = try trace_log.read(alloc);
         defer alloc.free(trace);
         try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "approval response submitted"));
+    }
+}
+
+test "timed-out native-clear CPR non-paste prefix invalidated by Ctrl+C or non-reply byte never approves on Enter" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var written_file = try tmp.dir.createFile(io, "written", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    const Case = enum { ctrl_c_denies, c_reply_like_ignore_latches, n_ignore_latches };
+    const approvals = [_][]const u8{
+        "shell.run echo pwned",
+        "files.edit notes.md",
+    };
+
+    for (approvals) |label| {
+        for ([_]Case{ .ctrl_c_denies, .c_reply_like_ignore_latches, .n_ignore_latches }) |case| {
+            var trace_log = try ExitDropTrace.start(alloc, "input,permission");
+            defer trace_log.deinit(alloc);
+
+            var app = nativeClearProbeExitTestApp(alloc, written_file);
+            defer app.deinit();
+            app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+            try app.shell.initBacking(alloc);
+            try app.shell.enableShadowVt(alloc);
+            app.shell.has_committed_frame = true;
+            app.shell.footer_viewport.has_frame = true;
+            app.shell.footer_viewport.cursor = .{ .row = 3, .col = 3 };
+
+            try app.handleAfterLaunchCursorByte('a');
+            try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
+            try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{ .label = label }));
+            app.shell.render_requests.request(.modal);
+            try flushFrameForTest(&app);
+
+            // Non-paste CSI prefix stalls across a read delivery boundary and times out.
+            for ("\x1b[3") |b| try app.handleAfterLaunchCursorByte(b);
+            try App.loopSettleInputDeliveryEpoch(&app);
+
+            const probe = &app.terminal_input_runtime.terminal_cursor_probe;
+            const deadline = probe.deadline_ms;
+            try std.testing.expectEqual(cursor_probe.PollResult.probe_timed_out, probe.poll(deadline));
+            app.terminal_input_runtime.native_clear_probe.noteTimeout(deadline);
+            while (probe.takeDeferredByte()) |deferred| {
+                std.debug.assert(probe.consumeDeferredInputDispatch());
+                try app.handleCursorDeferredInputByte(deferred);
+            }
+            try App.loopSettleInputDeliveryEpoch(&app);
+
+            switch (case) {
+                .ctrl_c_denies => {
+                    // Fresh Ctrl+C must cancel/deny the approval immediately
+                    // (matching main) AND latch the sticky guard so even a
+                    // subsequent Enter before the prompt closes can never
+                    // submit `decision=once` (`RULES.md` R4.1).
+                    try app.handleAfterLaunchCursorByte(0x03);
+                    try App.loopSettleInputDeliveryEpoch(&app);
+                    try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+                    try app.handleAfterLaunchCursorByte('\r');
+                    try App.loopSettleInputDeliveryEpoch(&app);
+                    const trace = try trace_log.read(alloc);
+                    defer alloc.free(trace);
+                    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "approval response submitted request_id=0 decision=deny"));
+                    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "approval_answer_blocked request_id=0 decision=once reason=dropped_input_before_enter"));
+                    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "approval response submitted request_id=0 decision=once"));
+                },
+                .c_reply_like_ignore_latches, .n_ignore_latches => {
+                    const reject_byte: u8 = if (case == .c_reply_like_ignore_latches) 'c' else 'n';
+                    try app.handleAfterLaunchCursorByte(reject_byte);
+                    try App.loopSettleInputDeliveryEpoch(&app);
+                    // Even when the replayed CSI decodes to `.ignore` without
+                    // `discarded.all` (such as `\x1b[3c`), the sticky guard
+                    // MUST be latched so a following Enter never approves Once.
+                    try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+                    try app.handleAfterLaunchCursorByte('\r');
+                    try App.loopSettleInputDeliveryEpoch(&app);
+                    try std.testing.expect(app.main_agent.approval_prompt.isActive());
+                    const trace = try trace_log.read(alloc);
+                    defer alloc.free(trace);
+                    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "approval_answer_blocked request_id=0 decision=once reason=dropped_input_before_enter"));
+                    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "approval response submitted"));
+                },
+            }
+        }
     }
 }
 
