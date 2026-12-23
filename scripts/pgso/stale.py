@@ -108,7 +108,7 @@ from scripts.pgso.pipeline import (
     verify_candidate,
     zeroext_i16_evidence,
 )
-from scripts.pgso.runner import PipelineCancelled, emit_progress, run_checked
+from scripts.pgso.runner import LARGE_OUTPUT_CHARS, PipelineCancelled, emit_progress, run_checked
 from scripts.pgso.toolchain import Toolchain
 from scripts.zig_imports import show_error
 
@@ -328,9 +328,15 @@ def probe_profile_use(toolchain: Toolchain, paths: PipelinePaths, exempt: frozen
             env=os.environ.copy(),
             timeout_s=900,
             log_path=paths.logs / "stale-profile-probe.json",
+            max_capture_chars=LARGE_OUTPUT_CHARS,
         )
     finally:
         remove_file(probe, "stale profile probe bitcode", missing_ok=True)
+    if getattr(result, "stderr_truncated", False):
+        raise PgsoError(
+            f"stale profile probe stderr exceeded the {LARGE_OUTPUT_CHARS} character capture limit "
+            f"({result.stderr_total_chars} characters)"
+        )
     return StaleRecords.from_probe(result.stderr, exempt)
 
 
