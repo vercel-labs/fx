@@ -1162,10 +1162,6 @@ pub fn Runtime(comptime App: type) type {
             return activeCompactCommandMenu(app) == null;
         }
 
-        pub fn prepareTerminalDecode(app: *App, agent: *AppAgent) !?input_action.TerminalDecodeContext {
-            return prepareTerminalDecodeAt(app, agent, null);
-        }
-
         pub fn prepareTerminalDecodeAt(
             app: *App,
             agent: *AppAgent,

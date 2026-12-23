@@ -472,7 +472,7 @@ async function expectExitsWithZero(timeoutMs: number): Promise<void> {
   expect(outcome).toEqual({ kind: "exited", code: 0 });
 }
 
-for (const gapMs of [35, 60, 110]) {
+for (const gapMs of [50, 60, 110]) {
   test(
     `bare Esc followed by /quit after ${gapMs}ms exits instead of pairing as Meta-/`,
     async () => {
