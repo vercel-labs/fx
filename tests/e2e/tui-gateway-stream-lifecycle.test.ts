@@ -16841,3 +16841,345 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
     TIMEOUT * 4,
   );
 });
+
+describe("steering during read-only provider search", () => {
+  const ABORT_WAIT_MS = 3_000;
+  const STOP_FINISH = [{ type: "finish", finishReason: { unified: "stop", raw: "stop" } }];
+
+  type SteerCaseOptions = {
+    prompt: string;
+    steering: string;
+    finalText: string;
+    initialEvents: Record<string, unknown>[];
+    releaseEvents?: Record<string, unknown>[];
+    waitReady: (ctx: {
+      tui: TmuxSession;
+      tracePath: string;
+    }) => Promise<void>;
+  };
+
+  function providerSearchStart(
+    toolName: string,
+    callId: string,
+    query: string,
+  ): Record<string, unknown>[] {
+    return [
+      { type: "tool-input-start", id: callId, toolName, providerExecuted: true },
+      { type: "tool-input-delta", id: callId, delta: JSON.stringify({ query }) },
+      { type: "tool-input-end", id: callId },
+      { type: "tool-call", toolCallId: callId, toolName, input: { query }, providerExecuted: true },
+    ];
+  }
+
+  function hasTrace(tracePath: string, needle: string): boolean {
+    return existsSync(tracePath) && readFileSync(tracePath, "utf8").includes(needle);
+  }
+
+  async function withSteerSession(
+    opts: SteerCaseOptions,
+    body: (ctx: {
+      tui: TmuxSession;
+      hold: HoldState;
+      host: ReturnType<typeof startDynamicFakeGateway>;
+      workspace: string;
+      tracePath: string;
+      stderrPath: string;
+    }) => Promise<void>,
+  ): Promise<void> {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-steer-search-")));
+    const home = join(dir, "home");
+    const fxHome = join(home, ".fx");
+    const workspace = join(dir, "workspace");
+    const stderrPath = join(dir, "stderr.log");
+    const tracePath = join(dir, "trace.log");
+    mkdirSync(fxHome, { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(fxHome, "settings.json"), "{}");
+
+    const hold: HoldState = { started: false, cancelled: false };
+    let requestIndex = 0;
+    const host = startDynamicFakeGateway(() => {
+      requestIndex += 1;
+      if (requestIndex === 1) {
+        return heldGatewayResponse(hold, opts.initialEvents, opts.releaseEvents ?? STOP_FINISH);
+      }
+      return fakeGatewayFinalText(opts.finalText);
+    });
+
+    let tui: TmuxSession | null = null;
+    try {
+      tui = await TmuxSession.create({
+        cwd: workspace,
+        width: 120,
+        height: 34,
+        isolated: true,
+        stderrPath,
+        env: {
+          HOME: home,
+          FX_HOME: fxHome,
+          AI_GATEWAY_API_KEY: "fake-steering-search-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_PERMISSION_MODE: "yolo",
+          FX_GATEWAY_BASE_URL: host.baseUrl,
+          FX_GATEWAY_CHAT_URL: host.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: host.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${host.baseUrl}/coding-agent/v1/models`,
+          FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits",
+          FX_TEST_GEMINI_BASE_URL: "http://127.0.0.1:9",
+          FX_MODEL: MODEL,
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "agent,gateway,sse,stream,tool,worker,input,interrupt",
+        },
+      });
+      await tui.waitForStableComposer(TIMEOUT);
+      await tui.sendText(opts.prompt);
+      await waitForCondition(() => host.requests.length >= 1 && hold.started, "held initial request");
+      await opts.waitReady({ tui, tracePath });
+      await body({ tui, hold, host, workspace, tracePath, stderrPath });
+    } finally {
+      hold.release?.();
+      if (tui) await tui.kill();
+      host.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  async function expectAbortsBeforeRelease(opts: SteerCaseOptions): Promise<void> {
+    await withSteerSession(opts, async ({ tui, hold, host, stderrPath }) => {
+      await tui.sendText(opts.steering);
+      let abortedBeforeRelease = false;
+      try {
+        await waitForCondition(
+          () => hold.cancelled,
+          "held stream cancellation after steering",
+          ABORT_WAIT_MS,
+        );
+        abortedBeforeRelease = true;
+      } catch {
+        // Release the held stream so the assertion fails cleanly instead of leaving the request open.
+        hold.release?.();
+      }
+      expect(abortedBeforeRelease).toBe(true);
+      await waitForCondition(() => host.requests.length >= 2, "steered follow-up request");
+      const nextBody = host.requests[1]!.body;
+      const promptText = contentText(parseGatewayRequest(nextBody).prompt);
+      const steeringInner = promptText.match(/<user_steering>([\s\S]*?)<\/user_steering>/)?.[1] ?? "";
+      const steeringLines = steeringInner.split("\n").map((line) => line.trim());
+      expect(steeringLines).toContain(opts.steering);
+      await tui.waitForReplyAndTurnEnd(opts.finalText, TIMEOUT);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    });
+  }
+
+  test.skipIf(!tmuxAvailable())(
+    "short non-blank steering aborts a held plain-text stream before end of stream",
+    async () => {
+      await expectAbortsBeforeRelease({
+        prompt: "Begin a plain-text reply.",
+        steering: "y",
+        finalText: "PLAIN_STEER_COMPLETE",
+        initialEvents: [
+          { type: "text-start", id: "plain_1" },
+          { type: "text-delta", id: "plain_1", delta: "HOLD_PLAIN_TEXT " },
+        ],
+        waitReady: async ({ tui }) => {
+          await tui.waitForText("HOLD_PLAIN_TEXT", TIMEOUT);
+        },
+      });
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "steering waits for the tool boundary during a local write_file input stream",
+    async () => {
+      const steering = "STEER_AFTER_WRITE";
+      const finalText = "WRITE_STEER_COMPLETE";
+      await withSteerSession(
+        {
+          prompt: "Write draft.txt now.",
+          steering,
+          finalText,
+          initialEvents: [
+            { type: "tool-input-start", id: "write_1", toolName: "write_file" },
+            { type: "tool-input-delta", id: "write_1", delta: '{"path":"draft.txt","content":"hello' },
+          ],
+          releaseEvents: [
+            { type: "tool-input-delta", id: "write_1", delta: ' world"}' },
+            { type: "tool-input-end", id: "write_1" },
+            {
+              type: "tool-call",
+              toolCallId: "write_1",
+              toolName: "write_file",
+              input: { path: "draft.txt", content: "hello world" },
+            },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ],
+          waitReady: async ({ tui }) => {
+            await tui.waitForText("Writing draft.txt", TIMEOUT);
+          },
+        },
+        async ({ tui, hold, host, workspace, stderrPath }) => {
+          await tui.sendText(steering);
+          await tui.waitForSteadyPane((pane) => pane.includes(`┋ ${steering}`), TIMEOUT);
+          expect(hold.cancelled).toBe(false);
+          expect(host.requests).toHaveLength(1);
+
+          hold.release?.();
+          await waitForCondition(() => host.requests.length >= 2, "post-write steered request");
+          await tui.waitForReplyAndTurnEnd(finalText, TIMEOUT);
+          expect(readFileSync(join(workspace, "draft.txt"), "utf8")).toBe("hello world");
+          const nextBody = host.requests[1]!.body;
+          expect(nextBody).toContain("<user_steering>");
+          expect(nextBody.indexOf(steering)).toBeGreaterThan(nextBody.indexOf("write_1"));
+          expect(readFileSync(stderrPath, "utf8")).toBe("");
+        },
+      );
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "steering does not abort a held stream during provider-executed code_execution",
+    async () => {
+      const steering = "STEER_AFTER_CODE";
+      const finalText = "CODE_STEER_COMPLETE";
+      await withSteerSession(
+        {
+          prompt: "Run provider code execution.",
+          steering,
+          finalText,
+          initialEvents: [
+            { type: "tool-input-start", id: "code_1", toolName: "code_execution", providerExecuted: true },
+            { type: "tool-input-end", id: "code_1" },
+            {
+              type: "tool-call",
+              toolCallId: "code_1",
+              toolName: "code_execution",
+              input: { code: "print(1 + 1)" },
+              providerExecuted: true,
+            },
+          ],
+          releaseEvents: [
+            {
+              type: "tool-result",
+              toolCallId: "code_1",
+              toolName: "code_execution",
+              providerExecuted: true,
+              result: { stdout: "2" },
+            },
+            { type: "text-start", id: "code_text" },
+            { type: "text-delta", id: "code_text", delta: "CODE_OUTPUT_READY" },
+            { type: "text-end", id: "code_text" },
+            ...STOP_FINISH,
+          ],
+          waitReady: async ({ tracePath, tui }) => {
+            await waitForCondition(
+              () => hasTrace(tracePath, "event type=tool-call"),
+              "code_execution tool-call SSE ingestion",
+            );
+            await tui.waitForSteadyPane((pane) => RUNNING_ROW.test(pane), TIMEOUT, 200);
+          },
+        },
+        async ({ tui, hold, host, stderrPath }) => {
+          await tui.sendText(steering);
+          await tui.waitForSteadyPane((pane) => pane.includes(`┋ ${steering}`), TIMEOUT);
+          expect(hold.cancelled).toBe(false);
+          expect(host.requests).toHaveLength(1);
+
+          hold.release?.();
+          await waitForCondition(() => host.requests.length >= 2, "post-code follow-up request");
+          await tui.waitForReplyAndTurnEnd(finalText, TIMEOUT);
+          expect(host.requests[1]!.body).toContain(steering);
+          expect(readFileSync(stderrPath, "utf8")).toBe("");
+        },
+      );
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "steering aborts a held stream during active provider-executed exa_search",
+    async () => {
+      await expectAbortsBeforeRelease({
+        prompt: "Search for release notes.",
+        steering: "STEER_NOW",
+        finalText: "EXA_STEER_COMPLETE",
+        initialEvents: providerSearchStart("exa_search", "search_exa_1", "release notes"),
+        releaseEvents: [
+          {
+            type: "tool-result",
+            toolCallId: "search_exa_1",
+            toolName: "exa_search",
+            providerExecuted: true,
+            result: { results: [] },
+          },
+          ...STOP_FINISH,
+        ],
+        waitReady: async ({ tui }) => {
+          await tui.waitForText("Searching", TIMEOUT);
+        },
+      });
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "steering aborts trailing plain text after a completed provider-executed exa_search in the same step",
+    async () => {
+      await expectAbortsBeforeRelease({
+        prompt: "Search and summarize release notes.",
+        steering: "STEER_AFTER_SEARCH",
+        finalText: "AFTER_SEARCH_STEER_COMPLETE",
+        initialEvents: [
+          ...providerSearchStart("exa_search", "search_exa_done", "release summary"),
+          {
+            type: "tool-result",
+            toolCallId: "search_exa_done",
+            toolName: "exa_search",
+            providerExecuted: true,
+            result: { results: [{ title: "Release", url: "https://example.org/release" }] },
+          },
+          { type: "text-start", id: "after_search_text" },
+          { type: "text-delta", id: "after_search_text", delta: "PARTIAL_TEXT " },
+        ],
+        waitReady: async ({ tui }) => {
+          await tui.waitForText("PARTIAL_TEXT", TIMEOUT);
+        },
+      });
+    },
+    TIMEOUT * 2,
+  );
+
+  for (const toolName of ["web_search", "perplexity_search", "parallel_search"] as const) {
+    test.skipIf(!tmuxAvailable())(
+      `steering aborts a held stream during active provider-executed ${toolName}`,
+      async () => {
+        const callId = `search_${toolName}_1`;
+        await expectAbortsBeforeRelease({
+          prompt: `Run ${toolName} for release notes.`,
+          steering: `STEER_${toolName.toUpperCase()}`,
+          finalText: `${toolName.toUpperCase()}_STEER_COMPLETE`,
+          initialEvents: providerSearchStart(toolName, callId, "release notes"),
+          releaseEvents: [
+            {
+              type: "tool-result",
+              toolCallId: callId,
+              toolName,
+              providerExecuted: true,
+              result: { results: [] },
+            },
+            ...STOP_FINISH,
+          ],
+          waitReady: async ({ tui }) => {
+            await tui.waitForText("Searching", TIMEOUT);
+          },
+        });
+      },
+      TIMEOUT * 2,
+    );
+  }
+});
