@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import {
   chmodSync,
   copyFileSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -26,7 +27,7 @@ import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { paddedPng, solidGif, solidPng } from "./fixtures/image-encoding";
 import { bearer, FX_LOGIN_TEAM_ID, rotateFxLogin, signInFxLoginToTeam, startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
 import { signInKeyedFxLogin } from "./fx-login-store";
-import { FX_BIN, fxChildEnv, makeSkillFixtureRoot, REPO_ROOT } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, fxChildEnv, makeSkillFixtureRoot, REPO_ROOT, runFx } from "../evals/eval-helpers";
 import { closePanel, waitForPanel } from "./info-panel";
 import {
   parseGatewayRequest,
@@ -59,7 +60,7 @@ import {
   RUNNING_ROW,
   toolRowLines,
 } from "./tmux-helpers";
-import { childLines, childWork, parseCompleteJsonlLines, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot } from "./saved-sessions";
+import { childLines, childWork, committedRootTurns, logLines, parseCompleteJsonlLines, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot } from "./saved-sessions";
 import { FRAME_END, firstPaintAfter, joinStdout, tapeBytes } from "./render-lab/joined-stdout";
 import { readTapeFrames, readWholeStdoutFrames, readWholeTape, stdoutFrames } from "./render-lab/tape";
 import { bunSpawnFxSync, execFxSync, spawnFxSync } from "./fx-spawn";
@@ -16839,5 +16840,462 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
       }
     },
     TIMEOUT * 4,
+  );
+});
+
+// Completed provider-executed searches must match between the next live turn
+// and --resume (tests/tla/session/HistoryReadBack.tla LiveIsReload).
+describe("interrupted provider search history parity", () => {
+  const FIRST_CALL_ID = "search_first";
+  const SECOND_CALL_ID = "search_second";
+  const FIRST_QUERY = "alpha parity query";
+  const SECOND_QUERY = "beta parity query";
+  const FIRST_MARKER = "PARITY_FIRST_RESULT_MARKER";
+  const PARTIAL_TEXT = "PARITY_PARTIAL_TRAILING_TEXT";
+  const INITIAL_PROMPT = "Run the provider search checks.";
+  const LIVE_PROMPT = "LIVE_FOLLOW_UP_CHECK";
+  const RESUME_PROMPT = "RESUME_FOLLOW_UP_CHECK";
+
+  type PromptToolEntry = { messageIndex: number; role: string; part: Record<string, unknown> };
+  type HeldStage = { events: Record<string, unknown>[]; readyTexts: string[] };
+  type ParityCase =
+    | { interrupt: "none"; events: Record<string, unknown>[]; normalReply: string }
+    | { interrupt: "ctrl-c" | "double-esc"; stages: HeldStage[] };
+
+  type HeldParityStream = {
+    readonly response: Response;
+    readonly started: boolean;
+    readonly cancelled: boolean;
+    sendEvents(events: Record<string, unknown>[]): void;
+    close(): void;
+  };
+
+  function openHeldParityStream(): HeldParityStream {
+    const encoder = new TextEncoder();
+    let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+    let timer: ReturnType<typeof setInterval> | undefined;
+    let started = false;
+    let closed = false;
+    let cancelled = false;
+    const queued: string[] = [];
+
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      if (timer) {
+        clearInterval(timer);
+        timer = undefined;
+      }
+      try {
+        controller?.close();
+      } catch {
+        // Stream already closed or cancelled by the client.
+      }
+    };
+
+    const write = (chunk: string) => {
+      if (closed) return;
+      if (!controller) {
+        queued.push(chunk);
+        return;
+      }
+      try {
+        controller.enqueue(encoder.encode(chunk));
+      } catch {
+        cancelled = true;
+        close();
+      }
+    };
+
+    const response = new Response(
+      new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          controller = ctrl;
+          started = true;
+          for (const chunk of queued.splice(0)) write(chunk);
+          write(": hold-active-turn\n\n");
+          timer = setInterval(() => write(": hold-active-turn\n\n"), 50);
+        },
+        cancel() {
+          cancelled = true;
+          close();
+        },
+      }),
+      { headers: { "content-type": "text/event-stream" } },
+    );
+
+    return {
+      response,
+      get started() {
+        return started;
+      },
+      get cancelled() {
+        return cancelled;
+      },
+      sendEvents(events) {
+        for (const event of events) write(sseData(event));
+      },
+      close,
+    };
+  }
+
+  function providerSearchStart(id: string, query: string): Record<string, unknown>[] {
+    const input = { query };
+    return [
+      { type: "tool-input-start", id, toolName: "exa_search", providerExecuted: true },
+      { type: "tool-input-delta", id, delta: JSON.stringify(input) },
+      { type: "tool-input-end", id },
+      { type: "tool-call", toolCallId: id, toolName: "exa_search", input, providerExecuted: true },
+    ];
+  }
+
+  function providerSearchResult(id: string, marker: string): Record<string, unknown> {
+    return {
+      type: "tool-result",
+      toolCallId: id,
+      toolName: "exa_search",
+      providerExecuted: true,
+      result: {
+        results: [{ title: "Example result", url: "https://example.com/result", highlights: [marker] }],
+      },
+    };
+  }
+
+  function toolEntriesForCall(prompt: unknown, callId: string): PromptToolEntry[] {
+    if (!Array.isArray(prompt)) return [];
+    const entries: PromptToolEntry[] = [];
+    for (const [messageIndex, message] of (prompt as Array<{ role?: unknown; content?: unknown }>).entries()) {
+      if (typeof message?.role !== "string" || !Array.isArray(message.content)) continue;
+      for (const part of message.content as Array<Record<string, unknown>>) {
+        if (part && typeof part === "object" && (part.toolCallId === callId || part.id === callId)) {
+          entries.push({ messageIndex, role: message.role, part });
+        }
+      }
+    }
+    return entries;
+  }
+
+  function userMessageIndex(prompt: unknown, needle: string): number {
+    if (!Array.isArray(prompt)) return -1;
+    return (prompt as Array<{ role?: unknown; content?: unknown }>).findIndex(
+      (message) => message?.role === "user" && contentText(message.content).includes(needle),
+    );
+  }
+
+  function singleRootSessionId(targetHome: string): string | null {
+    if (!existsSync(storeRoot(targetHome))) return null;
+    const ids = rootSessionIds(targetHome);
+    return ids.length === 1 ? ids[0]! : null;
+  }
+
+  function hasTurnLogKind(targetHome: string, id: string, kind: string): boolean {
+    const path = join(sessionDir(targetHome, id), "log.jsonl");
+    if (!existsSync(path)) return false;
+    return logLines(targetHome, id).some((line) => line.kind === kind && line.turn === 1);
+  }
+
+  async function runParityCase(spec: ParityCase): Promise<{ livePrompt: unknown; resumePrompt: unknown }> {
+    const home = createIsolatedTestHome();
+    const resumeHome = createIsolatedTestHome();
+    const fxHome = join(home, ".fx");
+    const resumeFxHome = join(resumeHome, ".fx");
+    root = realpathSync(mkdtempSync(join(tmpdir(), "fx-provider-search-parity-")));
+    const workspace = join(root, "workspace");
+    const stderrPath = join(root, "stderr.log");
+    mkdirSync(fxHome, { recursive: true });
+    mkdirSync(resumeFxHome, { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(fxHome, "settings.json"), "{}");
+
+    let heldStream: HeldParityStream | null = null;
+    const routeErrors: string[] = [];
+    let livePrompt: unknown = null;
+    let resumePrompt: unknown = null;
+
+    const host = startDynamicFakeGateway(
+      (raw) => {
+        try {
+          const parsed = JSON.parse(raw) as { prompt?: Array<{ role?: string; content?: unknown }> };
+          const latest = contentText(parsed.prompt?.findLast((m) => m.role === "user")?.content);
+          if (latest.includes(INITIAL_PROMPT)) {
+            if (spec.interrupt === "none") return fakeGatewaySse(spec.events);
+            heldStream = openHeldParityStream();
+            return heldStream.response;
+          }
+          if (latest.includes(LIVE_PROMPT)) {
+            livePrompt = parsed.prompt ?? [];
+            return fakeGatewayFinalText("LIVE_PARITY_OK");
+          }
+          if (latest.includes(RESUME_PROMPT)) {
+            resumePrompt = parsed.prompt ?? [];
+            return fakeGatewayFinalText("RESUME_PARITY_OK");
+          }
+          throw new Error(`unexpected gateway prompt: ${latest}`);
+        } catch (error) {
+          routeErrors.push(String(error));
+          return new Response("fixture route error", { status: 422 });
+        }
+      },
+      { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }], classifierDecision: "clear" },
+    );
+    gateway = host;
+
+    const envFor = (targetHome: string, targetFxHome: string) => ({
+      HOME: targetHome,
+      FX_HOME: targetFxHome,
+      AI_GATEWAY_API_KEY: "fake-provider-search-parity",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0",
+      FX_MODEL: MODEL,
+      FX_PERMISSION_MODE: "full-access",
+      FX_GATEWAY_BASE_URL: host.baseUrl,
+      FX_GATEWAY_CHAT_URL: host.chatUrl,
+      FX_TEST_GATEWAY_CHAT_URL: host.chatUrl,
+      FX_TEST_GEMINI_BASE_URL: "http://127.0.0.1:9",
+      FX_TEST_GATEWAY_MODELS_URL: `${host.baseUrl}/coding-agent/v1/models`,
+      FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits",
+      NO_COLOR: "1",
+    });
+
+    session = await TmuxSession.create({
+      cmd: `${shellQuote(FX_BIN)} --model ${shellQuote(MODEL)}`,
+      cwd: workspace,
+      width: 140,
+      height: 36,
+      isolated: true,
+      remainOnExit: true,
+      stderrPath,
+      env: envFor(home, fxHome),
+    });
+
+    try {
+      await session.waitForStableComposer(TIMEOUT);
+      await session.sendText(INITIAL_PROMPT);
+
+      if (spec.interrupt === "none") {
+        await session.waitForReplyAndTurnEnd(spec.normalReply, TIMEOUT);
+        await waitForCondition(() => committedRootTurns(home) === 1, "completed turn committed", TIMEOUT);
+      } else {
+        await waitForCondition(() => heldStream?.started === true, "initial provider search stream started", TIMEOUT);
+        for (const stage of spec.stages) {
+          heldStream!.sendEvents(stage.events);
+          await session.waitForPane(
+            (pane) => stage.readyTexts.every((text) => pane.includes(text)),
+            TIMEOUT,
+          );
+        }
+        if (spec.interrupt === "ctrl-c") {
+          await session.sendKeys("C-c");
+        } else {
+          await session.sendInterruptEscapePair(TIMEOUT);
+        }
+        await waitForCondition(() => heldStream?.cancelled === true, "interrupted stream aborted", TIMEOUT);
+        await session.waitForPane(
+          (pane) => (pane.includes("Cancelled") || pane.includes("What can fx do differently?")) && hasEmptyComposer(pane),
+          TIMEOUT,
+        );
+        await waitForCondition(() => {
+          const id = singleRootSessionId(home);
+          return id !== null && hasTurnLogKind(home, id, "turn_interrupted");
+        }, "interrupted turn persisted", TIMEOUT);
+      }
+
+      // Snapshot the saved session right after turn 1 settles so --resume reads
+      // the exact same pre-follow-up point as the next live turn.
+      const sessionId = singleRootSessionId(home);
+      expect(sessionId).not.toBeNull();
+      cpSync(join(fxHome, "sessions"), join(resumeFxHome, "sessions"), { recursive: true });
+      copyFileSync(join(fxHome, "settings.json"), join(resumeFxHome, "settings.json"));
+
+      await session.waitForStableComposer(TIMEOUT);
+      await session.sendText(LIVE_PROMPT);
+      await session.waitForReplyAndTurnEnd("LIVE_PARITY_OK", TIMEOUT);
+      await waitForCondition(() => livePrompt !== null, "live follow-up request captured", TIMEOUT);
+
+      await session.waitForStableComposer(TIMEOUT);
+      await session.sendText("/quit");
+      await waitForCondition(() => session!.paneStatus().dead, "tui exit", TIMEOUT);
+      expect(session.paneStatus().status).toBe(0);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+      await session.kill();
+      session = null;
+
+      const resumed = await runFx(["ask", "--resume", sessionId!, RESUME_PROMPT], {
+        cwd: workspace,
+        env: envFor(resumeHome, resumeFxHome),
+        timeoutMs: TIMEOUT,
+      });
+      expect(resumed.stderr).toBe("");
+      expect(resumed.code).toBe(0);
+      expect(resumed.stdout).toContain("RESUME_PARITY_OK");
+      await waitForCondition(() => resumePrompt !== null, "resumed follow-up request captured", TIMEOUT);
+      expect(routeErrors).toEqual([]);
+      return { livePrompt, resumePrompt };
+    } finally {
+      heldStream?.close();
+      if (session) {
+        await session.kill();
+        session = null;
+      }
+      host.stop();
+      gateway = null;
+      cleanupIsolatedTestHome(home);
+      cleanupIsolatedTestHome(resumeHome);
+    }
+  }
+
+  function expectOrderedSearchPair(
+    prompt: unknown,
+    entries: PromptToolEntry[],
+    followUpNeedle: string,
+  ): void {
+    expect(entries.map((entry) => entry.role)).toEqual(["assistant", "tool"]);
+    expect(entries.map((entry) => entry.part.type)).toEqual(["tool-call", "tool-result"]);
+    expect(JSON.stringify(entries)).toContain(FIRST_MARKER);
+    const initialIndex = userMessageIndex(prompt, INITIAL_PROMPT);
+    const followUpIndex = userMessageIndex(prompt, followUpNeedle);
+    expect(initialIndex).toBeGreaterThanOrEqual(0);
+    expect(entries[0]!.messageIndex).toBeGreaterThan(initialIndex);
+    expect(entries[1]!.messageIndex).toBe(entries[0]!.messageIndex + 1);
+    expect(entries[1]!.messageIndex).toBeLessThan(followUpIndex);
+  }
+
+  function expectCompletedSearchParity(livePrompt: unknown, resumePrompt: unknown): void {
+    const liveFirst = toolEntriesForCall(livePrompt, FIRST_CALL_ID);
+    const resumeFirst = toolEntriesForCall(resumePrompt, FIRST_CALL_ID);
+    const payload = (entries: PromptToolEntry[]) => entries.map(({ role, part }) => ({ role, part }));
+    expect(payload(liveFirst)).toEqual(payload(resumeFirst));
+
+    const liveHasMarker = JSON.stringify(livePrompt).includes(FIRST_MARKER);
+    const resumeHasMarker = JSON.stringify(resumePrompt).includes(FIRST_MARKER);
+    expect(liveHasMarker).toBe(resumeHasMarker);
+    expect(liveHasMarker).toBe(liveFirst.length > 0);
+
+    if (liveFirst.length > 0) {
+      expectOrderedSearchPair(livePrompt, liveFirst, LIVE_PROMPT);
+      expectOrderedSearchPair(resumePrompt, resumeFirst, RESUME_PROMPT);
+    }
+  }
+
+  function expectCallAbsent(prompt: unknown, callId: string, query: string): void {
+    expect(toolEntriesForCall(prompt, callId)).toEqual([]);
+    const serialized = JSON.stringify(prompt);
+    expect(serialized).not.toContain(JSON.stringify(callId));
+    expect(serialized).not.toContain(query);
+  }
+
+  test.skipIf(!tmuxAvailable())(
+    "completed provider search followed by normal finish appears identically live and on resume",
+    async () => {
+      const { livePrompt, resumePrompt } = await runParityCase({
+        interrupt: "none",
+        normalReply: "NORMAL_SEARCH_DONE",
+        events: [
+          ...providerSearchStart(FIRST_CALL_ID, FIRST_QUERY),
+          providerSearchResult(FIRST_CALL_ID, FIRST_MARKER),
+          { type: "text-delta", id: "answer", delta: "NORMAL_SEARCH_DONE" },
+          { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+        ],
+      });
+      const liveFirst = toolEntriesForCall(livePrompt, FIRST_CALL_ID);
+      expect(liveFirst).toHaveLength(2);
+      expectCompletedSearchParity(livePrompt, resumePrompt);
+    },
+    TIMEOUT * 3,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "uncompleted provider search interrupted by Ctrl+C is absent live and on resume",
+    async () => {
+      const { livePrompt, resumePrompt } = await runParityCase({
+        interrupt: "ctrl-c",
+        stages: [
+          {
+            events: providerSearchStart(FIRST_CALL_ID, FIRST_QUERY),
+            readyTexts: ["Searching", FIRST_QUERY],
+          },
+        ],
+      });
+      expectCallAbsent(livePrompt, FIRST_CALL_ID, FIRST_QUERY);
+      expectCallAbsent(resumePrompt, FIRST_CALL_ID, FIRST_QUERY);
+    },
+    TIMEOUT * 3,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "Ctrl+C during a second provider search keeps completed search history identical live and on resume",
+    async () => {
+      const { livePrompt, resumePrompt } = await runParityCase({
+        interrupt: "ctrl-c",
+        stages: [
+          {
+            events: [
+              ...providerSearchStart(FIRST_CALL_ID, FIRST_QUERY),
+              providerSearchResult(FIRST_CALL_ID, FIRST_MARKER),
+            ],
+            readyTexts: ["Searched"],
+          },
+          {
+            events: providerSearchStart(SECOND_CALL_ID, SECOND_QUERY),
+            readyTexts: ["Searching the web", FIRST_QUERY, SECOND_QUERY],
+          },
+        ],
+      });
+      expectCallAbsent(livePrompt, SECOND_CALL_ID, SECOND_QUERY);
+      expectCallAbsent(resumePrompt, SECOND_CALL_ID, SECOND_QUERY);
+      expectCompletedSearchParity(livePrompt, resumePrompt);
+    },
+    TIMEOUT * 3,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "double-Escape during a second provider search keeps completed search history identical live and on resume",
+    async () => {
+      const { livePrompt, resumePrompt } = await runParityCase({
+        interrupt: "double-esc",
+        stages: [
+          {
+            events: [
+              ...providerSearchStart(FIRST_CALL_ID, FIRST_QUERY),
+              providerSearchResult(FIRST_CALL_ID, FIRST_MARKER),
+            ],
+            readyTexts: ["Searched"],
+          },
+          {
+            events: providerSearchStart(SECOND_CALL_ID, SECOND_QUERY),
+            readyTexts: ["Searching the web", FIRST_QUERY, SECOND_QUERY],
+          },
+        ],
+      });
+      expectCallAbsent(livePrompt, SECOND_CALL_ID, SECOND_QUERY);
+      expectCallAbsent(resumePrompt, SECOND_CALL_ID, SECOND_QUERY);
+      expectCompletedSearchParity(livePrompt, resumePrompt);
+    },
+    TIMEOUT * 3,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "Ctrl+C during trailing text after a completed provider search keeps completed search history identical live and on resume",
+    async () => {
+      const { livePrompt, resumePrompt } = await runParityCase({
+        interrupt: "ctrl-c",
+        stages: [
+          {
+            events: [
+              ...providerSearchStart(FIRST_CALL_ID, FIRST_QUERY),
+              providerSearchResult(FIRST_CALL_ID, FIRST_MARKER),
+            ],
+            readyTexts: ["Searched"],
+          },
+          {
+            events: [{ type: "text-delta", id: "partial", delta: PARTIAL_TEXT }],
+            readyTexts: ["Searched", PARTIAL_TEXT],
+          },
+        ],
+      });
+      expectCompletedSearchParity(livePrompt, resumePrompt);
+    },
+    TIMEOUT * 3,
   );
 });
