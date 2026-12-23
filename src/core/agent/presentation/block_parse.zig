@@ -1,4 +1,5 @@
 const std = @import("std");
+const ansi = @import("ansi.zig");
 const tu = @import("text_util.zig");
 
 pub const CodeFence = struct {
@@ -287,32 +288,125 @@ pub fn isPipeLine(line: []const u8) bool {
     return false;
 }
 
-pub fn isSeparatorLine(line: []const u8) bool {
-    const trimmed = tu.leftTrim(line);
-    if (trimmed.len == 0) return false;
-    var seen_dash = false;
-    var seen_pipe = false;
-    for (trimmed) |c| {
-        switch (c) {
-            '|' => seen_pipe = true,
-            ':', ' ', '\t' => {},
-            '-' => seen_dash = true,
-            else => return false,
-        }
+pub fn trimOuterPipes(line: []const u8) []const u8 {
+    var body = std.mem.trim(u8, line, " \t");
+    if (body.len > 0 and body[0] == '|') body = body[1..];
+    if (body.len > 0 and body[body.len - 1] == '|' and !tu.isEscapedPunctuationAt(body, body.len - 1)) {
+        body = body[0 .. body.len - 1];
     }
-    return seen_dash and seen_pipe;
+    return body;
+}
+
+/// Counts the columns of a pipe row: the unescaped pipes between its outer pipes, plus one.
+pub fn tableColumnCount(row: []const u8) usize {
+    const body = trimOuterPipes(row);
+    var columns: usize = 1;
+    for (body, 0..) |byte, index| {
+        if (byte == '|' and !tu.isEscapedPunctuationAt(body, index)) columns += 1;
+    }
+    return columns;
+}
+
+fn separatorColumnCount(line: []const u8) ?usize {
+    if (!isPipeLine(line)) return null;
+    var columns: usize = 0;
+    var cells = std.mem.splitScalar(u8, trimOuterPipes(line), '|');
+    while (cells.next()) |cell| {
+        var seen_dash = false;
+        for (cell) |c| switch (c) {
+            '-' => seen_dash = true,
+            ':', ' ', '\t' => {},
+            else => return null,
+        };
+        if (!seen_dash) return null;
+        columns += 1;
+    }
+    return columns;
+}
+
+pub fn isSeparatorLine(line: []const u8) bool {
+    return separatorColumnCount(line) != null;
+}
+
+pub fn isMatchingSeparator(header: []const u8, separator: []const u8) ?usize {
+    if (!isPipeLine(header)) return null;
+    const sep_cols = separatorColumnCount(separator) orelse return null;
+    const header_cols = tableColumnCount(header);
+    if (header_cols == 0 or header_cols > ansi.max_table_columns or sep_cols != header_cols) return null;
+    return header_cols;
 }
 
 pub fn isValidTable(buf: []const u8) bool {
     var line_count: usize = 0;
-    var saw_separator = false;
+    var header: []const u8 = "";
+    var columns: usize = 0;
     var start: usize = 0;
     while (start < buf.len) {
         const end = std.mem.findScalarPos(u8, buf, start, '\n') orelse buf.len;
         const line = buf[start..end];
-        if (line_count == 1 and isSeparatorLine(line)) saw_separator = true;
+        if (line_count == 0) header = line else if (line_count == 1) columns = isMatchingSeparator(header, line) orelse return false;
         line_count += 1;
         start = end + 1;
     }
-    return line_count >= 2 and saw_separator;
+    return line_count >= 2 and ansi.TableBudget.withinCaps(line_count - 1, columns);
+}
+
+test "bounded markdown table rejects mismatched and dashless dividers and handles escaped pipes" {
+    try std.testing.expect(isValidTable("| a | b |\n|---|---|\n"));
+    try std.testing.expect(isValidTable("a | b\n--- | :---:\nx\\|y | z\n"));
+    try std.testing.expect(isValidTable("| a\\|b | c |\n|---|---|\n"));
+    try std.testing.expect(isValidTable("| a\\\\|b | c |\n|---|---|---|\n"));
+    try std.testing.expect(isValidTable("| a |\n| ::- |\n"));
+
+    try std.testing.expect(!isValidTable("| a | b | c |\n|-|\n"));
+    try std.testing.expect(!isValidTable("| a |\n|---|---|\n"));
+    try std.testing.expect(!isValidTable("| a | b |\n|-||\n"));
+    try std.testing.expect(!isValidTable("| a | b | c |\n|-|||\n"));
+    try std.testing.expect(!isValidTable("| a |\n|:|\n"));
+    try std.testing.expect(!isValidTable("| a\\|b | c |\n|---|---|---|\n"));
+    try std.testing.expect(!isValidTable("a\n|-|\n"));
+    try std.testing.expect(!isSeparatorLine("|-||"));
+    try std.testing.expect(!isSeparatorLine("|-|||"));
+}
+
+test "bounded markdown table enforces column and cell count boundaries" {
+    const alloc = std.testing.allocator;
+    const makeTable = struct {
+        fn build(a: std.mem.Allocator, cols: usize, body_rows: usize) ![]u8 {
+            var buf: std.ArrayList(u8) = .empty;
+            errdefer buf.deinit(a);
+            for (0..cols) |_| try buf.appendSlice(a, "|h");
+            try buf.appendSlice(a, "|\n");
+            for (0..cols) |_| try buf.appendSlice(a, "|-");
+            try buf.appendSlice(a, "|\n");
+            for (0..body_rows) |_| {
+                for (0..cols) |_| try buf.appendSlice(a, "|v");
+                try buf.appendSlice(a, "|\n");
+            }
+            return buf.toOwnedSlice(a);
+        }
+    }.build;
+
+    const cols64 = try makeTable(alloc, 64, 1);
+    defer alloc.free(cols64);
+    const cols65 = try makeTable(alloc, 65, 1);
+    defer alloc.free(cols65);
+    try std.testing.expect(isValidTable(cols64));
+    try std.testing.expect(!isValidTable(cols65));
+
+    // 1 header row + 8191 body rows = 8192 cells (1 col); +8192 = 8193 cells.
+    const cells8192 = try makeTable(alloc, 1, 8191);
+    defer alloc.free(cells8192);
+    const cells8193 = try makeTable(alloc, 1, 8192);
+    defer alloc.free(cells8193);
+    try std.testing.expect(isValidTable(cells8192));
+    try std.testing.expect(!isValidTable(cells8193));
+
+    // 64 cols * (1 header + 127 body) = 8192 vs 64 * 129 = 8256.
+    const wide8192 = try makeTable(alloc, 64, 127);
+    defer alloc.free(wide8192);
+    const wide_over = try makeTable(alloc, 64, 128);
+    defer alloc.free(wide_over);
+    try std.testing.expect(isValidTable(wide8192));
+    try std.testing.expect(!isValidTable(wide_over));
 }

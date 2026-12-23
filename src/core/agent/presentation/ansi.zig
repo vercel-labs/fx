@@ -63,6 +63,50 @@ pub const task_pending_marker = "\xe2\x98\x90";
 pub const task_completed_marker = "\xe2\x9c\x93";
 
 pub const max_pipe_buffer_bytes: usize = 32 * 1024;
+pub const max_table_columns: usize = 64;
+const max_table_cells: usize = 8_192;
+const max_table_output_cap_bytes: usize = 256 * 1024;
+const table_output_slack_bytes: usize = 48 * 1024;
+
+pub const TableBudget = struct {
+    remaining: usize,
+
+    pub fn withinCaps(rows: usize, columns: usize) bool {
+        return columns <= max_table_columns and rows *| columns <= max_table_cells;
+    }
+
+    pub fn forTable(source_bytes: usize, rows: anytype) TableBudget {
+        if (source_bytes != 0) return .{ .remaining = @min(max_table_output_cap_bytes, source_bytes *| 8 +| table_output_slack_bytes) };
+        var raw_bytes: usize = 0;
+        for (rows) |row| for (row.cells[0..@min(row.cells.len, max_table_columns)]) |cell| {
+            raw_bytes +|= cell.len;
+            if (raw_bytes >= max_table_output_cap_bytes) return .{ .remaining = max_table_output_cap_bytes };
+        };
+        return .{ .remaining = @min(max_table_output_cap_bytes, raw_bytes *| 4 +| table_output_slack_bytes) };
+    }
+
+    pub fn consume(budget: ?*TableBudget, bytes: usize) error{TableBudgetExceeded}!void {
+        const self = budget orelse return;
+        if (bytes > self.remaining) return error.TableBudgetExceeded;
+        self.remaining -= bytes;
+    }
+
+    pub fn consumeRule(budget: ?*TableBudget, widths: []const usize, pad_per_col: usize, cell_len: usize, sep_len: usize, fixed: usize) error{TableBudgetExceeded}!void {
+        var total = fixed +| sep_len *| (widths.len -| 1);
+        for (widths) |w| total +|= (w +| pad_per_col) *| cell_len;
+        try consume(budget, total);
+    }
+
+    pub fn writeSlice(budget: ?*TableBudget, alloc: Allocator, out: *std.ArrayList(u8), bytes: []const u8) !void {
+        try consume(budget, bytes.len);
+        try out.appendSlice(alloc, bytes);
+    }
+
+    pub fn writeNTimes(budget: ?*TableBudget, alloc: Allocator, out: *std.ArrayList(u8), byte: u8, n: usize) !void {
+        try consume(budget, n);
+        try out.appendNTimes(alloc, byte, n);
+    }
+};
 pub const horizontal_rule_width: usize = 60;
 /// OSC 8 links longer than this fall back to literal rendering.
 pub const max_link_url_bytes: usize = 2083;

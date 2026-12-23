@@ -293,7 +293,7 @@ fn listOwnsPipe(line: []const u8, reply: []const u8, after_line: usize) bool {
     var next = after_line;
     const separator = nextLine(reply, &next);
     return indentation(separator) >= listContentColumn(line).? and
-        block.isPipeLine(separator) and block.isSeparatorLine(separator);
+        block.isMatchingSeparator(content, separator) != null;
 }
 
 fn indentation(line: []const u8) usize {
@@ -872,18 +872,19 @@ fn nextLine(source: []const u8, pos: *usize) []const u8 {
 fn pipeBlock(reply: []const u8, first: []const u8, after_first: usize) struct { end: usize, is_table: bool } {
     var pos = after_first;
     var bytes = first.len + 1;
-    var is_table = false;
-    var second = true;
+    var columns: ?usize = null;
+    var line_count: usize = 1;
     while (pos < reply.len) {
         var next = pos;
         const line = nextLine(reply, &next);
         if (!block.isPipeLine(line) or bytes > ansi.max_pipe_buffer_bytes or
             line.len + 1 > ansi.max_pipe_buffer_bytes - bytes) break;
-        if (second) is_table = block.isSeparatorLine(line);
-        second = false;
+        if (line_count == 1) columns = block.isMatchingSeparator(first, line);
+        line_count += 1;
         bytes += line.len + 1;
         pos = next;
     }
+    const is_table = if (columns) |cols| line_count >= 2 and ansi.TableBudget.withinCaps(line_count - 1, cols) else false;
     return .{ .end = pos, .is_table = is_table };
 }
 
@@ -955,7 +956,7 @@ test "table separators and escaped pipes" {
     try std.testing.expectEqual(@as(usize, 5), targets.len);
     try std.testing.expectEqualStrings("a | b\n--- | :---:\nx\\|y | z\n", targets[1].text);
     try std.testing.expectEqualStrings("paragraph_a_b", targets[2].name);
-    try std.testing.expectEqualStrings("table_a_b_2", targets[3].name);
+    try std.testing.expectEqualStrings("paragraph_a_b_2", targets[3].name);
     try std.testing.expectEqualStrings("a\\|b | c\n--- | ---\nrow | x\n", targets[4].text);
 }
 
@@ -973,12 +974,12 @@ test "pipe blocks follow renderer separator and row rules" {
     const reply = "| A | B |\r\n| --- |\r\n``` | row |\r\n| x | y |\r\n\r\n" ++
         "A\n| - |\n| value |\n\n" ++
         "| first |\n| not separator |\n| later |\n| --- |\n";
-    try std.testing.expect(block.isValidTable("| A | B |\n| --- |\n"));
+    try std.testing.expect(!block.isValidTable("| A | B |\n| --- |\n"));
     try std.testing.expect(!block.isPipeLine("A"));
     const targets = try collect(std.testing.allocator, &.{reply});
     defer free(std.testing.allocator, targets);
     try std.testing.expectEqual(@as(usize, 5), targets.len);
-    try std.testing.expectEqualStrings("table_a_b", targets[1].name);
+    try std.testing.expectEqualStrings("paragraph_a_b", targets[1].name);
     try std.testing.expectEqualStrings("| A | B |\r\n| --- |\r\n``` | row |\r\n| x | y |\r\n", targets[1].text);
     try std.testing.expectEqualStrings("paragraph_a", targets[2].name);
     try std.testing.expectEqualStrings("paragraph", targets[3].name);
@@ -2209,4 +2210,34 @@ fn expectTargetProperties(alloc: std.mem.Allocator, replies: []const []const u8)
     }
     try std.testing.expect(targets.len <= max_targets);
     try std.testing.expect(copied <= (max_nesting + 2) * total);
+}
+
+test "bounded markdown table copy targets reject mismatched dividers and oversize tables" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { reply: []const u8, expect_table: bool }{
+        .{ .reply = "| a | b | c |\n|-|\n| 1 | 2 | 3 |\n", .expect_table = false },
+        .{ .reply = "| a |\n|---|---|\n| 1 |\n", .expect_table = false },
+        .{ .reply = "| a | b |\n|-||\n| 1 | 2 |\n", .expect_table = false },
+        .{ .reply = "- A | B\n  --- | --- | ---\n  1 | 2\n", .expect_table = false },
+        .{ .reply = "| a | b |\n|---|---|\n| 1 | 2 |\n", .expect_table = true },
+    };
+    for (cases) |case| {
+        const targets = try collect(alloc, &.{case.reply});
+        defer free(alloc, targets);
+        var has_table = false;
+        for (targets) |t| {
+            if (std.mem.eql(u8, t.name, "table") or std.mem.startsWith(u8, t.name, "table_")) has_table = true;
+        }
+        try std.testing.expectEqual(case.expect_table, has_table);
+    }
+
+    var wide: std.ArrayList(u8) = .empty;
+    defer wide.deinit(alloc);
+    for (0..65) |_| try wide.appendSlice(alloc, "|a");
+    try wide.appendSlice(alloc, "|\n");
+    for (0..65) |_| try wide.appendSlice(alloc, "|-");
+    try wide.appendSlice(alloc, "|\n");
+    const wide_targets = try collect(alloc, &.{wide.items});
+    defer free(alloc, wide_targets);
+    try std.testing.expect(!std.mem.startsWith(u8, wide_targets[1].name, "table"));
 }

@@ -125,6 +125,7 @@
     {"name": "transcript_paint", "module": "fx", "test": "transcript painting keeps the shadow terminal in step with the screen", "iterations": 440},
     {"name": "resumed_history_fill", "module": "fx", "test": "a resumed history fill keeps its laws for fuzzed histories and steps", "iterations": 6},
     {"name": "markdown_lists", "module": "fx", "test": "Markdown lists render the same however assistant text is split", "iterations": 370000},
+    {"name": "markdown_table", "module": "fx", "test": "markdown tables render within byte bounds across both renderers on fuzzed bytes", "iterations": 20000},
     {"name": "copy_targets", "module": "fx", "test": "copy targets keep safe unique names and bounded text for fuzzed replies", "iterations": 200000},
     {"name": "file_link_location", "module": "fx", "test": "file link location fragments contain only numeric coordinates on fuzzed bytes", "iterations": 100000},
     {"name": "inline_open_end", "module": "fx", "test": "inline open end matches committed text when no open-end rule applies", "iterations": 200000},

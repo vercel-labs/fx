@@ -1808,24 +1808,80 @@ fn renderTableForTranscriptInterruptible(
     var rendered: std.ArrayList(u8) = .empty;
     errdefer rendered.deinit(alloc);
     if (table.column_count == 0 or table.rows.len == 0) return rendered.toOwnedSlice(alloc);
+    if (!ansi.TableBudget.withinCaps(table.rows.len, table.column_count)) {
+        try build_checkpoint.consume(checkpoint, table.column_count);
+        try renderTablePlain(alloc, table, cols, &rendered, checkpoint);
+        return rendered.toOwnedSlice(alloc);
+    }
+    var budget = ansi.TableBudget.forTable(table.source_bytes, table.rows);
+    renderTableLayout(alloc, table, cols, &rendered, checkpoint, &budget) catch |err| switch (err) {
+        error.TableBudgetExceeded => {
+            rendered.clearRetainingCapacity();
+            try renderTablePlain(alloc, table, cols, &rendered, checkpoint);
+        },
+        else => |other| return other,
+    };
+    return rendered.toOwnedSlice(alloc);
+}
+
+fn renderTableLayout(alloc: Allocator, table: assistant_presentation.TablePayload, cols: u16, rendered: *std.ArrayList(u8), checkpoint: ?*build_checkpoint.BuildCheckpoint, budget: *ansi.TableBudget) !void {
     var drawn_cells: std.heap.ArenaAllocator = .init(alloc);
     defer drawn_cells.deinit();
     const drawn = try drawnTable(drawn_cells.allocator(), table, checkpoint);
-    if (cols <= 2) {
-        try renderUnboxedTable(alloc, drawn, cols, &rendered, checkpoint);
-        return rendered.toOwnedSlice(alloc);
-    }
+    if (cols <= 2) return renderUnboxedTable(alloc, drawn, cols, rendered, checkpoint, budget);
     const columns = try alloc.alloc(table_layout.Column, drawn.column_count);
     defer alloc.free(columns);
     const widths = try alloc.alloc(usize, drawn.column_count);
     defer alloc.free(widths);
     try measureTableColumns(drawn, columns, checkpoint);
     switch (table_layout.choose(columns, cols, widths)) {
-        .boxed => try renderBoxedGrid(alloc, drawn, widths, &rendered, checkpoint),
-        .borderless => try renderBorderlessGrid(alloc, drawn, widths, &rendered, checkpoint),
-        .cards => try renderCards(alloc, drawn, cols, &rendered, checkpoint),
+        .boxed => try renderBoxedGrid(alloc, drawn, widths, rendered, checkpoint, budget),
+        .borderless => try renderBorderlessGrid(alloc, drawn, widths, rendered, checkpoint, budget),
+        .cards => try renderCards(alloc, drawn, cols, rendered, checkpoint, budget),
     }
-    return rendered.toOwnedSlice(alloc);
+}
+
+fn renderTablePlain(alloc: Allocator, table: assistant_presentation.TablePayload, cols: u16, out: *std.ArrayList(u8), checkpoint: ?*build_checkpoint.BuildCheckpoint) !void {
+    var row_buf: std.ArrayList(u8) = .empty;
+    defer row_buf.deinit(alloc);
+    var lines: std.ArrayList(TableCellLine) = .empty;
+    defer lines.deinit(alloc);
+    for (table.rows) |row| {
+        try build_checkpoint.tick(checkpoint);
+        row_buf.clearRetainingCapacity();
+        for (row.cells, 0..) |cell, col| {
+            try build_checkpoint.tick(checkpoint);
+            try row_buf.appendSlice(alloc, if (col == 0) "| " else " | ");
+            try appendPlainTableCell(alloc, &row_buf, cell, checkpoint);
+        }
+        if (row.cells.len > 0) try row_buf.appendSlice(alloc, " |");
+        const res = if (cols <= 2) appendCutLine(alloc, out, row_buf.items, cols, checkpoint, null) else appendWrappedLines(alloc, out, row_buf.items, cols, 0, false, &lines, checkpoint, null);
+        // With no budget it never exceeds one.
+        res catch |err| if (err == error.TableBudgetExceeded) unreachable else return err;
+    }
+}
+
+fn appendPlainTableCell(alloc: Allocator, out: *std.ArrayList(u8), cell: []const u8, checkpoint: ?*build_checkpoint.BuildCheckpoint) !void {
+    var i: usize = 0;
+    while (i < cell.len) {
+        if (cell[i] == 0x1b) {
+            const end = @max(display_width.ansiSequenceEnd(cell, i), i + 1);
+            try build_checkpoint.consume(checkpoint, end - i);
+            i = end;
+            continue;
+        }
+        if (cell[i] == line_break) {
+            try build_checkpoint.tick(checkpoint);
+            try out.appendSlice(alloc, "<br>");
+            i += 1;
+            continue;
+        }
+        const start = i;
+        while (i < cell.len and cell[i] != 0x1b and cell[i] != line_break) : (i += 1) {
+            if (drawnPieceEndsBefore(cell, start, i)) break;
+        }
+        try appendDrawnText(alloc, out, cell[start..i], checkpoint);
+    }
 }
 
 /// `table` with each cell as the table draws it (`appendDrawnCell`), so
@@ -1843,7 +1899,7 @@ fn drawnTable(arena: Allocator, table: assistant_presentation.TablePayload, chec
         }
         row.* = .{ .cells = cells };
     }
-    return .{ .rows = rows, .alignments = table.alignments, .column_count = table.column_count };
+    return .{ .rows = rows, .alignments = table.alignments, .column_count = table.column_count, .source_bytes = table.source_bytes };
 }
 
 /// Appends `cell` as the table draws it. The layout gives a control no cell,
@@ -2346,8 +2402,9 @@ const grid_rule_cell = "─";
 
 /// Writes a boxed grid's border. Each column's bytes count as work for
 /// `checkpoint` as they go, so a pending key stops a wide border (R2.1).
-fn appendTableBorder(alloc: Allocator, out: *std.ArrayList(u8), left: []const u8, middle: []const u8, right: []const u8, widths: []const usize, checkpoint: ?*build_checkpoint.BuildCheckpoint) !void {
+fn appendTableBorder(alloc: Allocator, out: *std.ArrayList(u8), left: []const u8, middle: []const u8, right: []const u8, widths: []const usize, checkpoint: ?*build_checkpoint.BuildCheckpoint, budget: ?*ansi.TableBudget) !void {
     const rule = ansi.mark(shared_theme.current().rule_open, .plain);
+    try ansi.TableBudget.consumeRule(budget, widths, 2, grid_rule_cell.len, middle.len, rule.open.len +| left.len +| right.len +| rule.close.len +| 1);
     try out.appendSlice(alloc, rule.open);
     try out.appendSlice(alloc, left);
     for (widths, 0..) |width, index| {
@@ -2359,27 +2416,29 @@ fn appendTableBorder(alloc: Allocator, out: *std.ArrayList(u8), left: []const u8
     try out.append(alloc, '\n');
 }
 
-fn renderBoxedGrid(alloc: Allocator, table: assistant_presentation.TablePayload, widths: []const usize, out: *std.ArrayList(u8), checkpoint: ?*build_checkpoint.BuildCheckpoint) !void {
+fn renderBoxedGrid(alloc: Allocator, table: assistant_presentation.TablePayload, widths: []const usize, out: *std.ArrayList(u8), checkpoint: ?*build_checkpoint.BuildCheckpoint, budget: ?*ansi.TableBudget) !void {
     const cell_lines = try allocCellLines(alloc, widths.len);
     defer freeCellLines(alloc, cell_lines);
 
-    try appendTableBorder(alloc, out, "┌", "┬", "┐", widths, checkpoint);
+    try appendTableBorder(alloc, out, "┌", "┬", "┐", widths, checkpoint, budget);
     for (table.rows, 0..) |row, row_index| {
         const row_height = try wrapTableRow(alloc, row, widths, cell_lines, checkpoint);
         for (0..row_height) |line_index| {
+            const rule = ansi.mark(shared_theme.current().rule_open, .plain);
+            try ansi.TableBudget.consume(budget, (rule.open.len +| "│".len +| rule.close.len) *| (widths.len +| 1) +| widths.len *| 2 +| 1);
             try ansi.writeMarked(alloc, out, shared_theme.current().rule_open, "│", .plain);
             for (widths, cell_lines, 0..) |width, lines, col| {
                 try out.append(alloc, ' ');
-                try appendGridCellLine(alloc, out, lines.items, line_index, width, cellAlignment(table, row_index, col), row_index == 0, .padded, checkpoint);
+                try appendGridCellLine(alloc, out, lines.items, line_index, width, cellAlignment(table, row_index, col), row_index == 0, .padded, checkpoint, budget);
                 try out.append(alloc, ' ');
                 try ansi.writeMarked(alloc, out, shared_theme.current().rule_open, "│", .plain);
             }
             try out.append(alloc, '\n');
         }
-        if (row_index == 0 and table.rows.len > 1) try appendTableBorder(alloc, out, "├", "┼", "┤", widths, checkpoint);
-        if (row_index > 0 and row_index + 1 < table.rows.len) try appendTableBorder(alloc, out, "├", "┼", "┤", widths, checkpoint);
+        if (row_index == 0 and table.rows.len > 1) try appendTableBorder(alloc, out, "├", "┼", "┤", widths, checkpoint, budget);
+        if (row_index > 0 and row_index + 1 < table.rows.len) try appendTableBorder(alloc, out, "├", "┼", "┤", widths, checkpoint, budget);
     }
-    try appendTableBorder(alloc, out, "└", "┴", "┘", widths, checkpoint);
+    try appendTableBorder(alloc, out, "└", "┴", "┘", widths, checkpoint, budget);
 }
 
 /// The space between two borderless columns.
@@ -2390,12 +2449,12 @@ const borderless_gap = text_utils.repeat(" ", table_layout.borderless_gap_cells)
 /// so the lines of one row stay together. Whether one wraps is known only
 /// after the last row, so the body is drawn first, each row wrapped once, and
 /// the blank lines go in as it is copied out.
-fn renderBorderlessGrid(alloc: Allocator, table: assistant_presentation.TablePayload, widths: []const usize, out: *std.ArrayList(u8), checkpoint: ?*build_checkpoint.BuildCheckpoint) !void {
+fn renderBorderlessGrid(alloc: Allocator, table: assistant_presentation.TablePayload, widths: []const usize, out: *std.ArrayList(u8), checkpoint: ?*build_checkpoint.BuildCheckpoint, budget: ?*ansi.TableBudget) !void {
     const cell_lines = try allocCellLines(alloc, widths.len);
     defer freeCellLines(alloc, cell_lines);
 
-    _ = try appendBorderlessRow(alloc, out, table, 0, widths, cell_lines, checkpoint);
-    try appendBorderlessRule(alloc, out, widths, checkpoint);
+    _ = try appendBorderlessRow(alloc, out, table, 0, widths, cell_lines, checkpoint, budget);
+    try appendBorderlessRule(alloc, out, widths, checkpoint, budget);
 
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(alloc);
@@ -2404,10 +2463,12 @@ fn renderBorderlessGrid(alloc: Allocator, table: assistant_presentation.TablePay
     defer alloc.free(row_ends);
     var body_wraps = false;
     for (row_ends, 1..) |*row_end, row_index| {
-        if (try appendBorderlessRow(alloc, &body, table, row_index, widths, cell_lines, checkpoint) > 1) body_wraps = true;
+        if (try appendBorderlessRow(alloc, &body, table, row_index, widths, cell_lines, checkpoint, budget) > 1) body_wraps = true;
         row_end.* = body.items.len;
     }
+    // `body` was already charged to `budget` as rows were appended above.
     if (!body_wraps) return appendCounted(alloc, out, body.items, checkpoint);
+    try ansi.TableBudget.consume(budget, row_ends.len -| 1);
     var row_start: usize = 0;
     for (row_ends, 0..) |row_end, index| {
         if (index > 0) try out.append(alloc, '\n');
@@ -2437,13 +2498,15 @@ fn appendBorderlessRow(
     widths: []const usize,
     cell_lines: []std.ArrayList(TableCellLine),
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
+    budget: ?*ansi.TableBudget,
 ) !usize {
     const row_height = try wrapTableRow(alloc, table.rows[row_index], widths, cell_lines, checkpoint);
     for (0..row_height) |line_index| {
+        try ansi.TableBudget.consume(budget, borderless_gap.len *| (widths.len -| 1) +| 1);
         for (widths, cell_lines, 0..) |width, lines, col| {
             if (col > 0) try out.appendSlice(alloc, borderless_gap);
             const padding: CellPadding = if (col + 1 == widths.len) .unpadded_right else .padded;
-            try appendGridCellLine(alloc, out, lines.items, line_index, width, cellAlignment(table, row_index, col), row_index == 0, padding, checkpoint);
+            try appendGridCellLine(alloc, out, lines.items, line_index, width, cellAlignment(table, row_index, col), row_index == 0, padding, checkpoint, budget);
         }
         try out.append(alloc, '\n');
     }
@@ -2453,8 +2516,9 @@ fn appendBorderlessRow(
 /// Writes the rule under a borderless grid's header. Each column's bytes
 /// count as work for `checkpoint` as they go, so a pending key stops a wide
 /// rule (R2.1).
-fn appendBorderlessRule(alloc: Allocator, out: *std.ArrayList(u8), widths: []const usize, checkpoint: ?*build_checkpoint.BuildCheckpoint) !void {
+fn appendBorderlessRule(alloc: Allocator, out: *std.ArrayList(u8), widths: []const usize, checkpoint: ?*build_checkpoint.BuildCheckpoint, budget: ?*ansi.TableBudget) !void {
     const rule = ansi.mark(shared_theme.current().rule_open, .dim);
+    try ansi.TableBudget.consumeRule(budget, widths, 0, grid_rule_cell.len, borderless_gap.len, rule.open.len +| rule.close.len +| 1);
     try out.appendSlice(alloc, rule.open);
     for (widths, 0..) |width, col| {
         if (col > 0) try appendCounted(alloc, out, borderless_gap, checkpoint);
@@ -2497,7 +2561,7 @@ fn cellAt(row: assistant_presentation.TableRow, col: usize) []const u8 {
 
 /// Header cells sit at the left; body cells follow their column.
 fn cellAlignment(table: assistant_presentation.TablePayload, row_index: usize, col: usize) assistant_presentation.TableColumnAlign {
-    return if (row_index == 0) .left else table.alignments[col];
+    return if (row_index == 0 or col >= table.alignments.len) .left else table.alignments[col];
 }
 
 const CellPadding = enum {
@@ -2519,13 +2583,14 @@ fn appendGridCellLine(
     header: bool,
     padding: CellPadding,
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
+    budget: ?*ansi.TableBudget,
 ) !void {
     const text_bytes = if (line_index < lines.len) lines[line_index].text.len else 0;
     // An empty column of no width counts too, so a row of many draws them
     // a quota at a time.
     try build_checkpoint.consume(checkpoint, @max(width + text_bytes, 1));
     if (line_index >= lines.len) {
-        if (padding == .padded) try out.appendNTimes(alloc, ' ', width);
+        if (padding == .padded) try ansi.TableBudget.writeNTimes(budget, alloc, out, ' ', width);
         return;
     }
     const line = lines[line_index];
@@ -2535,9 +2600,9 @@ fn appendGridCellLine(
         .right => pad,
         .center => pad / 2,
     };
-    try out.appendNTimes(alloc, ' ', left_pad);
-    try appendTableCellLine(alloc, out, line, header, checkpoint);
-    if (padding == .padded) try out.appendNTimes(alloc, ' ', pad - left_pad);
+    try ansi.TableBudget.writeNTimes(budget, alloc, out, ' ', left_pad);
+    try appendTableCellLine(alloc, out, line, header, checkpoint, budget);
+    if (padding == .padded) try ansi.TableBudget.writeNTimes(budget, alloc, out, ' ', pad - left_pad);
 }
 
 /// One physical line of a wrapped cell. `text` borrows the cell bytes; the
@@ -2766,11 +2831,11 @@ fn trackTableCellEscapes(text: []const u8, style: *assistant_pacer.SgrState, hyp
     return styled;
 }
 
-fn appendTableCellLine(alloc: Allocator, out: *std.ArrayList(u8), line: TableCellLine, header: bool, checkpoint: ?*build_checkpoint.BuildCheckpoint) !void {
+fn appendTableCellLine(alloc: Allocator, out: *std.ArrayList(u8), line: TableCellLine, header: bool, checkpoint: ?*build_checkpoint.BuildCheckpoint, budget: ?*ansi.TableBudget) !void {
     if (line.style.isActive()) {
         var reopen: [assistant_pacer.SgrState.max_opens_bytes]u8 = undefined;
         const len = line.style.writeOpens(reopen[0..]);
-        try out.appendSlice(alloc, reopen[0..len]);
+        try ansi.TableBudget.writeSlice(budget, alloc, out, reopen[0..len]);
     }
     // The line takes the cell's link back only when its first cell is in it,
     // and leaves out each close that closes nothing and each opener after
@@ -2779,11 +2844,12 @@ fn appendTableCellLine(alloc: Allocator, out: *std.ArrayList(u8), line: TableCel
     if (line.hyperlink) |open| {
         const first = try link_rows.countedRowFirstCell(line.text, 0, line.text.len, build_checkpoint.work(checkpoint));
         if (link_rows.rowTakesLinkBack(open, line.text[0..first], first < line.text.len)) {
-            try out.appendSlice(alloc, open);
+            try ansi.TableBudget.writeSlice(budget, alloc, out, open);
             held = open;
         }
     }
     if (header) {
+        try ansi.TableBudget.consume(budget, ansi.bold_open.len +| line.text.len +| ansi.bold_close.len);
         // Only a header line needs its text whole, to wrap it in bold.
         var kept: std.ArrayList(u8) = .empty;
         defer kept.deinit(alloc);
@@ -2795,11 +2861,12 @@ fn appendTableCellLine(alloc: Allocator, out: *std.ArrayList(u8), line: TableCel
         try build_checkpoint.consume(checkpoint, text.len);
         try assistant_presentation.writeTableHeaderCell(alloc, out, text);
     } else {
+        try ansi.TableBudget.consume(budget, line.text.len);
         try appendRowTextCounted(alloc, out, line.text, &held, checkpoint);
     }
-    if (line.close_style) try out.appendSlice(alloc, "\x1b[0m");
+    if (line.close_style) try ansi.TableBudget.writeSlice(budget, alloc, out, "\x1b[0m");
     // The padding after the line stays out of the link the line holds.
-    if (held != null) try out.appendSlice(alloc, notice_osc8_close);
+    if (held != null) try ansi.TableBudget.writeSlice(budget, alloc, out, notice_osc8_close);
 }
 
 test "a wrapped table body cell's line with a link takes no buffer of its own" {
@@ -2810,7 +2877,7 @@ test "a wrapped table body cell's line with a link takes no buffer of its own" {
     try out.ensureTotalCapacity(alloc, 256);
     const line: TableCellLine = .{ .text = link_rows.test_link_a ++ "ab" ++ link_rows.link_close ++ " cd", .width = 5 };
     const before = counting.allocations;
-    try appendTableCellLine(alloc, &out, line, false, null);
+    try appendTableCellLine(alloc, &out, line, false, null, null);
     try std.testing.expectEqual(before, counting.allocations);
     try std.testing.expectEqualStrings(line.text, out.items);
 }
@@ -2821,20 +2888,20 @@ const card_value_indent = 2;
 /// Each body row as fields, rows apart by a dim rule. A field is
 /// `Label: value` when that fits on one line; otherwise the label takes its
 /// own lines and the value wraps under it, indented.
-fn renderCards(alloc: Allocator, table: assistant_presentation.TablePayload, cols: u16, out: *std.ArrayList(u8), checkpoint: ?*build_checkpoint.BuildCheckpoint) !void {
+fn renderCards(alloc: Allocator, table: assistant_presentation.TablePayload, cols: u16, out: *std.ArrayList(u8), checkpoint: ?*build_checkpoint.BuildCheckpoint, budget: ?*ansi.TableBudget) !void {
     const width: usize = cols;
     var lines: std.ArrayList(TableCellLine) = .empty;
     defer lines.deinit(alloc);
     const header = table.rows[0];
     if (table.rows.len == 1) {
         // A table with no body rows still shows its labels.
-        for (0..table.column_count) |col| try appendWrappedLines(alloc, out, cellAt(header, col), width, 0, true, &lines, checkpoint);
+        for (0..table.column_count) |col| try appendWrappedLines(alloc, out, cellAt(header, col), width, 0, true, &lines, checkpoint, budget);
         return;
     }
     for (table.rows[1..], 0..) |row, row_index| {
-        if (row_index > 0) try appendCardRule(alloc, out, width);
+        if (row_index > 0) try appendCardRule(alloc, out, width, budget);
         for (0..table.column_count) |col| {
-            try appendCardField(alloc, out, cellAt(header, col), cellAt(row, col), width, &lines, checkpoint);
+            try appendCardField(alloc, out, cellAt(header, col), cellAt(row, col), width, &lines, checkpoint, budget);
         }
     }
 }
@@ -2847,6 +2914,7 @@ fn appendCardField(
     width: usize,
     lines: *std.ArrayList(TableCellLine),
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
+    budget: ?*ansi.TableBudget,
 ) !void {
     // A field counts also when its label and value are empty, so a row of
     // many draws them a quota at a time.
@@ -2860,20 +2928,21 @@ fn appendCardField(
         if (lines.items.len != 1) break :inline_field;
         // The label is one line of its cell, as in the wrapped field below,
         // so it keeps the link-row rule and closes its link before the `:`.
-        try appendTableCellLine(alloc, out, .{ .text = label, .width = label_width }, true, checkpoint);
+        try ansi.TableBudget.consume(budget, if (value_width > 0) 3 else 2);
+        try appendTableCellLine(alloc, out, .{ .text = label, .width = label_width }, true, checkpoint, budget);
         try out.append(alloc, ':');
         if (value_width > 0) {
             try out.append(alloc, ' ');
-            try appendTableCellLine(alloc, out, lines.items[0], false, checkpoint);
+            try appendTableCellLine(alloc, out, lines.items[0], false, checkpoint, budget);
         }
         try out.append(alloc, '\n');
         return;
     }
-    try appendWrappedLines(alloc, out, label, width, 0, true, lines, checkpoint);
+    try appendWrappedLines(alloc, out, label, width, 0, true, lines, checkpoint, budget);
     if (value_width == 0) return;
     // A screen too narrow for the indent and a legible value drops the indent.
     const indent: usize = if (width >= card_value_indent + table_layout.min_column_cells) card_value_indent else 0;
-    try appendWrappedLines(alloc, out, value, width - indent, indent, false, lines, checkpoint);
+    try appendWrappedLines(alloc, out, value, width - indent, indent, false, lines, checkpoint, budget);
 }
 
 /// Writes `text` wrapped at `width`, each line after `indent` spaces. Each
@@ -2887,18 +2956,21 @@ fn appendWrappedLines(
     header: bool,
     lines: *std.ArrayList(TableCellLine),
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
+    budget: ?*ansi.TableBudget,
 ) !void {
     try wrapTableCell(alloc, text, width, lines, checkpoint);
     for (lines.items) |line| {
         try build_checkpoint.consume(checkpoint, indent + line.text.len + 1);
+        try ansi.TableBudget.consume(budget, indent +| 1);
         try out.appendNTimes(alloc, ' ', indent);
-        try appendTableCellLine(alloc, out, line, header, checkpoint);
+        try appendTableCellLine(alloc, out, line, header, checkpoint, budget);
         try out.append(alloc, '\n');
     }
 }
 
-fn appendCardRule(alloc: Allocator, out: *std.ArrayList(u8), width: usize) !void {
+fn appendCardRule(alloc: Allocator, out: *std.ArrayList(u8), width: usize, budget: ?*ansi.TableBudget) !void {
     const rule = ansi.mark(shared_theme.current().rule_open, .dim);
+    try ansi.TableBudget.consume(budget, rule.open.len +| width *| "─".len +| rule.close.len +| 1);
     try out.appendSlice(alloc, rule.open);
     for (0..width) |_| try out.appendSlice(alloc, "─");
     try out.appendSlice(alloc, rule.close);
@@ -2907,28 +2979,44 @@ fn appendCardRule(alloc: Allocator, out: *std.ArrayList(u8), width: usize) !void
 
 /// A screen of one or two columns: each field as `Label: value` cut to the
 /// width, one line each. Like cards, a table with no body rows shows its labels.
-fn renderUnboxedTable(alloc: Allocator, table: assistant_presentation.TablePayload, cols: u16, out: *std.ArrayList(u8), checkpoint: ?*build_checkpoint.BuildCheckpoint) !void {
+fn renderUnboxedTable(alloc: Allocator, table: assistant_presentation.TablePayload, cols: u16, out: *std.ArrayList(u8), checkpoint: ?*build_checkpoint.BuildCheckpoint, budget: ?*ansi.TableBudget) !void {
+    std.debug.assert(cols <= 2);
     const width: usize = cols;
     const header = table.rows[0];
     if (table.rows.len == 1) {
-        for (0..table.column_count) |col| try appendCutLine(alloc, out, cellAt(header, col), width, checkpoint);
+        for (0..table.column_count) |col| try appendCutLine(alloc, out, cellAt(header, col), width, checkpoint, budget);
         return;
     }
+    // Pre-cut each header once: `": "` already spans `cols <= 2`, so values never show.
+    var precut: std.ArrayList(u8) = .empty;
+    defer precut.deinit(alloc);
+    const ends = try alloc.alloc(usize, table.column_count);
+    defer alloc.free(ends);
     var field: std.ArrayList(u8) = .empty;
     defer field.deinit(alloc);
-    for (table.rows[1..]) |row| {
-        for (0..table.column_count) |col| {
-            field.clearRetainingCapacity();
-            // The label keeps the link-row rule and closes its link before the
-            // `:`, as the cards' inline field does (`appendCardField`).
-            var held: ?[]const u8 = null;
-            try appendRowTextCounted(alloc, &field, cellAt(header, col), &held, checkpoint);
-            if (held != null) try field.appendSlice(alloc, notice_osc8_close);
-            try field.appendSlice(alloc, ": ");
-            const value = cellAt(row, col);
-            try build_checkpoint.consume(checkpoint, value.len);
-            try field.appendSlice(alloc, value);
-            try appendCutLine(alloc, out, field.items, width, checkpoint);
+    for (ends, 0..) |*end, col| {
+        field.clearRetainingCapacity();
+        const raw = cellAt(header, col);
+        const nl = std.mem.findScalar(u8, raw, line_break);
+        const first_line = raw[0 .. nl orelse raw.len];
+        const cut = try display_width.countedCutPrefixIgnoringAnsi(first_line, width, build_checkpoint.work(checkpoint));
+        const fits = nl == null and try countedFirstCodeGlyph(first_line[cut.len..], checkpoint) == null;
+        // The label keeps the link-row rule and closes its link before the
+        // `:`, as the cards' inline field does (`appendCardField`).
+        var held: ?[]const u8 = null;
+        try appendRowTextCounted(alloc, &field, if (fits) first_line else cut, &held, checkpoint);
+        if (held != null) try field.appendSlice(alloc, notice_osc8_close);
+        if (fits) try field.appendSlice(alloc, ": ");
+        try appendCutLine(alloc, &precut, field.items, width, checkpoint, null);
+        end.* = precut.items.len;
+    }
+    for (table.rows[1..]) |_| {
+        var start: usize = 0;
+        for (ends) |end| {
+            const line = precut.items[start..end];
+            try build_checkpoint.consume(checkpoint, @max(line.len, 1));
+            try ansi.TableBudget.writeSlice(budget, alloc, out, line);
+            start = end;
         }
     }
 }
@@ -2937,7 +3025,7 @@ fn renderUnboxedTable(alloc: Allocator, table: assistant_presentation.TablePaylo
 /// drop the closes of the styles and links that part opens, so the line
 /// closes them itself, as a wrapped cell line does (`appendTableCellLine`).
 /// The bytes it reads and copies count as work for `checkpoint` (R2.1).
-fn appendCutLine(alloc: Allocator, out: *std.ArrayList(u8), text: []const u8, width: usize, checkpoint: ?*build_checkpoint.BuildCheckpoint) !void {
+fn appendCutLine(alloc: Allocator, out: *std.ArrayList(u8), text: []const u8, width: usize, checkpoint: ?*build_checkpoint.BuildCheckpoint, budget: ?*ansi.TableBudget) !void {
     // A line counts also when it is empty, so a table of many empty fields
     // draws them a quota at a time.
     try build_checkpoint.tick(checkpoint);
@@ -2951,11 +3039,12 @@ fn appendCutLine(alloc: Allocator, out: *std.ArrayList(u8), text: []const u8, wi
     const styled = try trackTableCellEscapes(prefix, &style, null, checkpoint);
     // The line leaves out each close that closes nothing and each opener
     // after its last cell, so it closes only a link it holds (`link_rows`).
+    try ansi.TableBudget.consume(budget, prefix.len);
     var held: ?[]const u8 = null;
     try appendRowTextCounted(alloc, out, prefix, &held, checkpoint);
-    if (styled or style.isActive()) try out.appendSlice(alloc, "\x1b[0m");
-    if (held != null) try out.appendSlice(alloc, notice_osc8_close);
-    try out.append(alloc, '\n');
+    if (styled or style.isActive()) try ansi.TableBudget.writeSlice(budget, alloc, out, "\x1b[0m");
+    if (held != null) try ansi.TableBudget.writeSlice(budget, alloc, out, notice_osc8_close);
+    try ansi.TableBudget.writeSlice(budget, alloc, out, "\n");
 }
 
 const NoticeLine = struct {
@@ -11440,7 +11529,7 @@ test "a table field line cut right where a style or a link opens leaves it out" 
     for (cases) |case| {
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(alloc);
-        try appendCutLine(alloc, &out, case.text, 2, null);
+        try appendCutLine(alloc, &out, case.text, 2, null, null);
         try std.testing.expectEqualStrings(case.want, out.items);
     }
 }
@@ -12002,7 +12091,7 @@ test "markdown rules and table edges take the theme's rule color" {
 
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(alloc);
-    try appendTableBorder(alloc, &out, "┌", "┬", "┐", &.{ 3, 4 }, null);
+    try appendTableBorder(alloc, &out, "┌", "┬", "┐", &.{ 3, 4 }, null, null);
     try std.testing.expect(std.mem.startsWith(u8, out.items, "\x1b[38;5;4m┌"));
 
     out.clearRetainingCapacity();
@@ -12820,10 +12909,10 @@ test "a pending key stops a table of many columns whose rows hold no cells" {
             var out: std.ArrayList(u8) = .empty;
             defer out.deinit(alloc);
             switch (layout) {
-                .boxed => try renderBoxedGrid(alloc, table, widths, &out, &checkpoint),
-                .borderless => try renderBorderlessGrid(alloc, table, widths, &out, &checkpoint),
-                .cards => try renderCards(alloc, table, 80, &out, &checkpoint),
-                .unboxed => try renderUnboxedTable(alloc, table, 1, &out, &checkpoint),
+                .boxed => try renderBoxedGrid(alloc, table, widths, &out, &checkpoint, null),
+                .borderless => try renderBorderlessGrid(alloc, table, widths, &out, &checkpoint, null),
+                .cards => try renderCards(alloc, table, 80, &out, &checkpoint, null),
+                .unboxed => try renderUnboxedTable(alloc, table, 1, &out, &checkpoint, null),
             }
             const drawn_rows = @max(row_count - 1, 1);
             errdefer std.debug.print("{d} polls\n", .{probe.polls});
@@ -12859,8 +12948,8 @@ test "a table cell line, a cut field, a notice topic, and a tool row poll while 
         defer out.deinit(alloc);
         var held: ?[]const u8 = null;
         const drawn: anyerror!void = switch (case) {
-            .body_cell_line, .header_cell_line => appendTableCellLine(alloc, &out, .{ .text = row, .width = text_bytes }, case == .header_cell_line, &checkpoint),
-            .cut_line => appendCutLine(alloc, &out, row, text_bytes, &checkpoint),
+            .body_cell_line, .header_cell_line => appendTableCellLine(alloc, &out, .{ .text = row, .width = text_bytes }, case == .header_cell_line, &checkpoint, null),
+            .cut_line => appendCutLine(alloc, &out, row, text_bytes, &checkpoint, null),
             // The whole row is the notice's topic.
             .notice_topic => appendNoticeRow(&out, alloc, row, 0, row.len, 0, row.len, .{}, 0, .{}, .warning, &held, &checkpoint),
             // The whole row is the text
@@ -13047,7 +13136,7 @@ test "a notice row and a table cell's line that take a link back poll within a b
                 var held: ?[]const u8 = link_rows.test_link_a;
                 try appendNoticeRow(&out, alloc, row, 0, 0, 0, row.len, .{}, 0, .{}, .warning, &held, &checkpoint);
             },
-            .table_cell_line => try appendTableCellLine(alloc, &out, .{ .text = row, .width = 1, .hyperlink = link_rows.test_link_a }, false, &checkpoint),
+            .table_cell_line => try appendTableCellLine(alloc, &out, .{ .text = row, .width = 1, .hyperlink = link_rows.test_link_a }, false, &checkpoint, null),
         }
         idle.noteReads();
         errdefer std.debug.print("widest gap {d} reads\n", .{idle.widest_gap});
@@ -13107,10 +13196,10 @@ test "a grid polls for input while it writes a border, a rule, or its body" {
         var probe = OutputGrowthProbe{ .out = &out };
         var checkpoint = build_checkpoint.BuildCheckpoint.init(&probe, OutputGrowthProbe.inputPending);
         switch (case) {
-            .wide_border => try appendTableBorder(alloc, &out, "├", "┼", "┤", one_wide, &checkpoint),
-            .empty_columns_border => try appendTableBorder(alloc, &out, "├", "┼", "┤", many_empty, &checkpoint),
-            .wide_borderless_grid => try renderBorderlessGrid(alloc, table, one_wide, &out, &checkpoint),
-            .empty_columns_rule => try appendBorderlessRule(alloc, &out, many_empty, &checkpoint),
+            .wide_border => try appendTableBorder(alloc, &out, "├", "┼", "┤", one_wide, &checkpoint, null),
+            .empty_columns_border => try appendTableBorder(alloc, &out, "├", "┼", "┤", many_empty, &checkpoint, null),
+            .wide_borderless_grid => try renderBorderlessGrid(alloc, table, one_wide, &out, &checkpoint, null),
+            .empty_columns_rule => try appendBorderlessRule(alloc, &out, many_empty, &checkpoint, null),
         }
         probe.noteGrowth();
         errdefer std.debug.print("widest growth {d} bytes of {d}\n", .{ probe.widest_growth, out.items.len });
@@ -13205,7 +13294,7 @@ test "a table header line, a tool row's left-out character, and a tool row's dra
         defer out.deinit(alloc);
         var held: ?[]const u8 = null;
         const drawn: anyerror!void = switch (case) {
-            .header_cell_line => appendTableCellLine(alloc, &out, .{ .text = row, .width = 0 }, true, &checkpoint),
+            .header_cell_line => appendTableCellLine(alloc, &out, .{ .text = row, .width = 0 }, true, &checkpoint, null),
             .left_out_character => if (appendToolStatusRowText(alloc, &out, row, 0, .{ .end = row.len, .next = row.len, .omitted_rune = true }, &held, &checkpoint)) |_| {} else |err| err,
             .tool_row_draws => if (toolStatusRowDraws(row, 0, .{ .end = row.len, .next = row.len }, &checkpoint)) |_| {} else |err| err,
         };
@@ -13515,5 +13604,164 @@ test "restart notice: whitespace-only tail after closed code block or table leav
             try std.testing.expect(std.mem.find(u8, rendered, "\n\n\n  ↻ Restarted the answer") == null);
             try std.testing.expect(std.mem.find(u8, rendered, "\n\n  ↻ Restarted the answer\n\n  Replacement.") != null);
         }
+    }
+}
+
+test "bounded markdown table bounds br padding in transcript renderer" {
+    const alloc = std.testing.allocator;
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(alloc);
+    try src.appendSlice(alloc, "| a | b |\n|---|---|\n| ");
+    try src.appendNTimes(alloc, '1', 16_000);
+    try src.appendSlice(alloc, " | ");
+    for (0..4_000) |_| try src.appendSlice(alloc, "<br>");
+    try src.appendSlice(alloc, " |\n");
+    var table = try assistant_presentation.parseTablePayload(alloc, src.items);
+    defer table.deinit(alloc);
+    const limit = 10 * src.items.len + 64 * 1024;
+    for ([_]u16{ 80, 10_000 }) |cols| {
+        const out = try renderTableForTranscript(alloc, table, cols);
+        defer alloc.free(out);
+        try std.testing.expect(out.len <= limit);
+    }
+}
+
+test "bounded markdown table bounds renderCards repeated header" {
+    const alloc = std.testing.allocator;
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(alloc);
+    try src.appendSlice(alloc, "| ");
+    try src.appendNTimes(alloc, 'H', 16_000);
+    try src.appendSlice(alloc, " | B | C |\n|---|---|---|\n");
+    for (0..100) |_| try src.appendSlice(alloc, "| x | y | z |\n");
+    var table = try assistant_presentation.parseTablePayload(alloc, src.items);
+    defer table.deinit(alloc);
+    const out = try renderTableForTranscript(alloc, table, 10);
+    defer alloc.free(out);
+    try std.testing.expect(out.len <= 10 * src.items.len + 64 * 1024);
+}
+
+test "bounded markdown table bounds boxed huge-width border padding" {
+    const alloc = std.testing.allocator;
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(alloc);
+    try src.appendSlice(alloc, "| ");
+    try src.appendNTimes(alloc, 'W', 9_900);
+    try src.appendSlice(alloc, " | b |\n|---|---|\n");
+    for (0..100) |_| try src.appendSlice(alloc, "| 1 | 2 |\n");
+    var table = try assistant_presentation.parseTablePayload(alloc, src.items);
+    defer table.deinit(alloc);
+    const out = try renderTableForTranscript(alloc, table, 10_000);
+    defer alloc.free(out);
+    try std.testing.expect(out.len <= 10 * src.items.len + 64 * 1024);
+}
+
+test "bounded markdown table bounds unboxed cols=2 and OSC 8 replay and synthetic payloads" {
+    const alloc = std.testing.allocator;
+    // renderUnboxedTable (cols=2) with 16 KB header and 4000 rows (8002 cells <= 8192).
+    {
+        var src: std.ArrayList(u8) = .empty;
+        defer src.deinit(alloc);
+        try src.appendSlice(alloc, "| ");
+        try src.appendNTimes(alloc, 'U', 16_000);
+        try src.appendSlice(alloc, " | b |\n|---|---|\n");
+        for (0..4_000) |_| try src.appendSlice(alloc, "| 1 |\n");
+        var table = try assistant_presentation.parseTablePayload(alloc, src.items);
+        defer table.deinit(alloc);
+        const out = try renderTableForTranscript(alloc, table, 2);
+        defer alloc.free(out);
+        try std.testing.expect(out.len <= 10 * src.items.len + 64 * 1024);
+    }
+
+    // OSC 8 replay on wrapped cells (2000B URL over 1000 words).
+    {
+        var src: std.ArrayList(u8) = .empty;
+        defer src.deinit(alloc);
+        try src.appendSlice(alloc, "| L |\n|---|\n| [");
+        for (0..1_000) |_| try src.appendSlice(alloc, "a ");
+        try src.appendSlice(alloc, "](https://example.com/");
+        try src.appendNTimes(alloc, 'p', 1_980);
+        try src.appendSlice(alloc, ") |\n");
+        var table = try assistant_presentation.parseTablePayload(alloc, src.items);
+        defer table.deinit(alloc);
+        const out = try renderTableForTranscript(alloc, table, 12);
+        defer alloc.free(out);
+        try std.testing.expect(out.len <= 10 * src.items.len + 64 * 1024);
+    }
+
+    // Synthetic payload (source_bytes == 0) with ANSI/controls exceeding column cap.
+    {
+        const wide_cols = 65;
+        const hdr = try alloc.alloc([]u8, wide_cols);
+        defer alloc.free(hdr);
+        for (hdr) |*c| c.* = @constCast("h");
+        hdr[0] = @constCast("\x1b[31mred\x1b[0m\n\x1b]8;;https://example.com\x1b\\lnk\x1b]8;;\x1b\\\x07");
+        var rows = [_]assistant_presentation.TableRow{.{ .cells = hdr }};
+        const aligns = try alloc.alloc(assistant_presentation.TableColumnAlign, wide_cols);
+        defer alloc.free(aligns);
+        @memset(aligns, .left);
+        const out = try renderTableForTranscript(alloc, .{ .rows = &rows, .alignments = aligns, .column_count = wide_cols }, 80);
+        defer alloc.free(out);
+        try std.testing.expect(std.mem.findScalar(u8, out, 0x1b) == null);
+        try std.testing.expect(std.mem.findScalar(u8, out, 0x07) == null);
+        try std.testing.expect(std.mem.find(u8, out, "red<br>lnk") != null);
+    }
+
+    // Synthetic payload with fewer alignments than column_count and extra row cells.
+    {
+        var sh = [_][]u8{ @constCast("A"), @constCast("B") };
+        var sb = [_][]u8{ @constCast("1"), @constCast("2"), @constCast("3"), @constCast("4") };
+        var srows = [_]assistant_presentation.TableRow{ .{ .cells = &sh }, .{ .cells = &sb } };
+        var short_align = [_]assistant_presentation.TableColumnAlign{.right};
+        const out = try renderTableForTranscript(alloc, .{ .rows = &srows, .alignments = &short_align, .column_count = 2 }, 80);
+        defer alloc.free(out);
+        try std.testing.expect(std.mem.find(u8, out, "1") != null);
+    }
+}
+
+const max_markdown_table_fuzz_bytes = ansi.max_pipe_buffer_bytes;
+
+test "markdown tables render within byte bounds across both renderers on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzMarkdownTable, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "| a | b |\n|---|---|\n| 1 | 2 |\n",
+            "| a | b | c |\n|-|\n| 1 | 2 | 3 |\n",
+            "| a |\n|---|---|\n| 1 |\n",
+            "| a | b |\n|-||\n| 1 | 2 |\n",
+            "| a\\|b | c |\n|---|---|\n| x | y | z |\n",
+            "a | b\n--- | :---:\n1 | 2\n",
+            "| H |\n|-|\n| [link](https://example.com) |\n",
+            "| H |\n|-|\n| a<br>b<br>c |\n",
+            "| \x1b[31mred\x1b[0m |\n|-|\n| \x07val |\n",
+            "|\n|-\n|\n",
+            "| | |\n| - | - |\n| |\n",
+        }) ++ @import("fuzz_corpus").markdown_table.*),
+    });
+}
+
+test "every saved input of the markdown_table fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").markdown_table, max_markdown_table_fuzz_bytes);
+}
+
+fn fuzzMarkdownTable(_: void, smith: *std.testing.Smith) !void {
+    const alloc = std.testing.allocator;
+    var input: [max_markdown_table_fuzz_bytes]u8 = undefined;
+    const bytes = input[0..smith.slice(&input)];
+    const limit = 10 * bytes.len + 64 * 1024;
+    errdefer std.debug.print("bytes ({d}): \"{f}\"\n", .{ bytes.len, @import("fuzz_seed").preview(bytes) });
+
+    var table = try assistant_presentation.parseTablePayload(alloc, bytes);
+    defer table.deinit(alloc);
+
+    var payload_out: std.ArrayList(u8) = .empty;
+    defer payload_out.deinit(alloc);
+    try assistant_presentation.renderTablePayload(alloc, table, &payload_out);
+    try std.testing.expect(payload_out.items.len <= limit);
+
+    for ([_]u16{ 1, 2, 7, 80, 10_000 }) |cols| {
+        const out = try renderTableForTranscript(alloc, table, cols);
+        defer alloc.free(out);
+        try std.testing.expect(out.len <= limit);
     }
 }

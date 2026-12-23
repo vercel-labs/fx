@@ -1200,7 +1200,7 @@ pub const MarkdownProcessor = struct {
 
 const pipe_byte: u8 = '|';
 const delimiter_row_lead = "|";
-const delimiter_cell = " --- |";
+const delimiter_cell = "---|";
 const max_utf8_sequence_bytes = 4;
 
 const block_marker_bytes = "-=*#>|`_+~";
@@ -1353,17 +1353,10 @@ fn completeOpenTableHeader(alloc: Allocator, preview: *MarkdownProcessor, result
         if (!startsWithPipe(header) or bp.isSeparatorLine(header)) return;
         const open = preview.line_buf.items;
         if (!acceptsDelimiterNext(open)) return;
-        // The delimiter row still to come is at least the open line, and one
-        // more byte for each of a dash and a pipe that it does not have yet,
-        // since a delimiter row needs both (`bp.isSeparatorLine`). When that
-        // does not fit under the cap after this header, the commit can never
-        // make it a table. The open line holds only delimiter bytes, which
-        // escaping keeps as they are.
-        const missing_dash: usize = @intFromBool(std.mem.findScalar(u8, open, '-') == null);
-        const missing_pipe: usize = @intFromBool(std.mem.findScalar(u8, open, pipe_byte) == null);
-        const delimiter_bytes = open.len + missing_dash + missing_pipe;
-        if (!preview.pipeBlockHasRoom(delimiter_bytes)) return;
-        try appendDelimiterRow(alloc, &preview.pipe_buf, tableColumnCount(header));
+        const columns = bp.tableColumnCount(header);
+        if (columns == 0 or columns > ansi.max_table_columns) return;
+        if (!preview.pipeBlockHasRoom(minDelimiterBytes(open, columns))) return;
+        try appendDelimiterRow(alloc, &preview.pipe_buf, columns);
         preview.pipe_last_line_has_lf = true;
         result.table_header_completed = true;
         // The added row stands in for the delimiter row still arriving
@@ -1387,7 +1380,9 @@ fn completeOpenTableHeader(alloc: Allocator, preview: *MarkdownProcessor, result
     if (bp.isSeparatorLine(open)) return;
     // `opensTableRowSafe` found that a delimiter row after this line makes a
     // table, which is why the caller guesses a header for it.
-    const columns = tableColumnCount(open);
+    const columns = bp.tableColumnCount(open);
+    if (columns == 0 or columns > ansi.max_table_columns) return;
+    if (open.len >= ansi.max_pipe_buffer_bytes or minDelimiterBytes("", columns) + 1 >= ansi.max_pipe_buffer_bytes - open.len) return;
     try preview.pipe_buf.appendSlice(alloc, open);
     try preview.pipe_buf.append(alloc, '\n');
     preview.open_pipe_row = std.mem.count(u8, preview.pipe_buf.items, "\n") - 1;
@@ -1402,6 +1397,7 @@ fn completeOpenTableHeader(alloc: Allocator, preview: *MarkdownProcessor, result
 /// delimiter row follows it. It runs the committed path on a copy, so the context
 /// the row sits in (a footnote, a quote, a list) decides, as it does for the commit.
 fn wouldFormTable(alloc: Allocator, preview: *const MarkdownProcessor, columns: usize) !bool {
+    if (columns == 0 or columns > ansi.max_table_columns) return false;
     var copy_link_id = preview.link_ids.*;
     var copy = try preview.cloneForPreview(alloc, &copy_link_id);
     defer copy.deinit(alloc);
@@ -1448,7 +1444,10 @@ fn opensTableRow(p: *const MarkdownProcessor, line: []const u8) bool {
     }
     if (!p.pipeBlockTakes(line)) return false;
     if (bp.isValidTable(p.pipe_buf.items)) return true;
-    return isSingleHeaderLine(p.pipe_buf.items) and hasOnlyDelimiterBytes(line);
+    if (!isSingleHeaderLine(p.pipe_buf.items) or !hasOnlyDelimiterBytes(line)) return false;
+    const header = std.mem.trimEnd(u8, p.pipe_buf.items, "\n");
+    const columns = bp.tableColumnCount(header);
+    return columns > 0 and columns <= ansi.max_table_columns and p.pipeBlockHasRoom(minDelimiterBytes(line, columns));
 }
 
 /// `opensTableRow` for the processor's raw open line. With no held rows, a
@@ -1464,7 +1463,9 @@ fn opensTableRowSafe(alloc: Allocator, p: *const MarkdownProcessor) !bool {
     try text_utils.appendTerminalSafeText(alloc, &safe, p.line_buf.items);
     if (!opensTableRow(p, safe.items)) return false;
     if (p.in_pipe_block or bp.isSeparatorLine(safe.items)) return true;
-    return wouldFormTable(alloc, p, tableColumnCount(safe.items));
+    const columns = bp.tableColumnCount(safe.items);
+    if (columns == 0 or columns > ansi.max_table_columns) return false;
+    return wouldFormTable(alloc, p, columns);
 }
 
 /// Only a row that starts with a pipe may be a guessed table header. A list
@@ -1492,18 +1493,19 @@ fn hasOnlyDelimiterBytes(line: []const u8) bool {
     return true;
 }
 
-/// Counts the columns of a header row: the unescaped pipes between its outer pipes, plus one.
-fn tableColumnCount(row: []const u8) usize {
-    var body = std.mem.trim(u8, row, " \t");
-    if (body.len > 0 and body[0] == pipe_byte) body = body[1..];
-    if (body.len > 0 and body[body.len - 1] == pipe_byte and !tu.isEscapedPunctuationAt(body, body.len - 1)) {
-        body = body[0 .. body.len - 1];
+/// Lower bound on the byte length of a valid `columns`-column delimiter row starting with `open`.
+fn minDelimiterBytes(open: []const u8, columns: usize) usize {
+    const trimmed = tu.leftTrim(open);
+    const has_lead = trimmed.len > 0 and trimmed[0] == pipe_byte;
+    var parts: usize = 0;
+    var dashed: usize = 0;
+    var it = std.mem.splitScalar(u8, if (has_lead) trimmed[1..] else trimmed, pipe_byte);
+    while (it.next()) |seg| {
+        if (std.mem.findScalar(u8, seg, '-') != null) dashed += 1;
+        parts += 1;
     }
-    var pipes: usize = 0;
-    for (body, 0..) |byte, index| {
-        if (byte == pipe_byte and !tu.isEscapedPunctuationAt(body, index)) pipes += 1;
-    }
-    return pipes + 1;
+    const need_pipes: usize = if (columns == 1) @intFromBool(!has_lead and parts == 1) else (columns - 1) -| (parts - 1);
+    return open.len +| (columns -| dashed) +| need_pipes;
 }
 
 fn appendDelimiterRow(alloc: Allocator, buf: *std.ArrayList(u8), columns: usize) !void {
@@ -5154,12 +5156,12 @@ test "pipe table parsing retains styled cells alignment and ragged rows" {
     );
     defer table.deinit(alloc);
 
-    try std.testing.expectEqual(@as(usize, 4), table.column_count);
+    try std.testing.expectEqual(@as(usize, 3), table.column_count);
     try std.testing.expectEqual(@as(usize, 3), table.rows.len);
     try std.testing.expectEqual(TableColumnAlign.center, table.alignments[1]);
     try std.testing.expectEqual(TableColumnAlign.right, table.alignments[2]);
+    try std.testing.expectEqual(@as(usize, 3), table.rows[1].cells.len);
     try std.testing.expectEqualStrings("\x1b[1mapi\x1b[22m", table.rows[1].cells[0]);
-    try std.testing.expectEqualStrings("extra", table.rows[1].cells[3]);
     try std.testing.expectEqual(@as(usize, 2), table.rows[2].cells.len);
 }
 
@@ -5492,6 +5494,21 @@ fn expectNoRawMarks(plain: []const u8) !void {
     }
 }
 
+/// Prefix of a table body row up to its first `max_cols` cells (GFM 4.10 trims extra cells).
+fn pipeRowPrefixWithinColumns(line: []const u8, max_cols: usize) []const u8 {
+    const trimmed = tu.leftTrim(line);
+    const body = if (trimmed.len > 0 and trimmed[0] == pipe_byte) trimmed[1..] else trimmed;
+    const offset = @intFromPtr(body.ptr) - @intFromPtr(line.ptr);
+    var cols: usize = 0;
+    for (body, 0..) |byte, index| {
+        if (byte == pipe_byte and !tu.isEscapedPunctuationAt(body, index)) {
+            cols += 1;
+            if (cols == max_cols) return line[0 .. offset + index];
+        }
+    }
+    return line;
+}
+
 /// Counts the held words and checks each is in the preview. A line that
 /// rule 4 hides, such as "1.", holds a digit but shows nothing.
 fn expectHeldWordsShown(alloc: Allocator, p: *const MarkdownProcessor, plain: []const u8) !usize {
@@ -5500,14 +5517,37 @@ fn expectHeldWordsShown(alloc: Allocator, p: *const MarkdownProcessor, plain: []
     // bytes. The preview cuts the line as it shows, its terminal-safe copy.
     var safe_open: std.ArrayList(u8) = .empty;
     defer safe_open.deinit(alloc);
-    const decided = if (p.in_code_block or try opensTableRowSafe(alloc, p))
+    const table_open = !p.in_code_block and try opensTableRowSafe(alloc, p);
+    const decided = if (p.in_code_block or table_open)
         p.line_buf.items
     else blk: {
         try text_utils.appendTerminalSafeText(alloc, &safe_open, withoutIncompleteUtf8(p.line_buf.items));
         break :blk safe_open.items[0..try inline_render.decidedOpenLength(alloc, safe_open.items)];
     };
     const open_line_hidden = decided.len > 0 and opensWithBlockMarkersOnly(decided);
-    const parts = [_][]const u8{ p.pending_top_level_line.items, if (open_line_hidden) "" else decided, p.pipe_buf.items, p.code_buf.items };
+    const valid_table_cols: ?usize = if (p.in_pipe_block and bp.isValidTable(p.pipe_buf.items))
+        bp.tableColumnCount(tu.nthLine(p.pipe_buf.items, 0).?)
+    else
+        null;
+    const shown_decided = if (open_line_hidden)
+        ""
+    else if (valid_table_cols) |cols|
+        if (table_open) pipeRowPrefixWithinColumns(decided, cols) else decided
+    else
+        decided;
+    var trimmed_pipe: std.ArrayList(u8) = .empty;
+    defer trimmed_pipe.deinit(alloc);
+    const shown_pipe = if (valid_table_cols) |cols| blk: {
+        var line_idx: usize = 0;
+        var lines = std.mem.splitScalar(u8, p.pipe_buf.items, '\n');
+        while (lines.next()) |line| : (line_idx += 1) {
+            if (line_idx == 1) continue;
+            try trimmed_pipe.appendSlice(alloc, if (line_idx >= 2) pipeRowPrefixWithinColumns(line, cols) else line);
+            try trimmed_pipe.append(alloc, '\n');
+        }
+        break :blk trimmed_pipe.items;
+    } else p.pipe_buf.items;
+    const parts = [_][]const u8{ p.pending_top_level_line.items, shown_decided, shown_pipe, p.code_buf.items };
     for (parts) |held| {
         var i: usize = 0;
         while (i < held.len) {
@@ -6049,12 +6089,12 @@ fn withDelimiterRow(alloc: Allocator, held: *const MarkdownProcessor, prefix: []
         const header_line = held.pipe_buf.items[0..std.mem.findScalar(u8, held.pipe_buf.items, '\n').?];
         const header_end = prefix.len - held.line_buf.items.len;
         try out.appendSlice(alloc, prefix[0..header_end]);
-        try appendLiteralDelimiter(alloc, out, tableColumnCount(header_line));
+        try appendLiteralDelimiter(alloc, out, bp.tableColumnCount(header_line));
         try out.appendSlice(alloc, prefix[header_end..]);
     } else {
         try out.appendSlice(alloc, prefix);
         try out.append(alloc, '\n');
-        try appendLiteralDelimiter(alloc, out, tableColumnCount(held.line_buf.items));
+        try appendLiteralDelimiter(alloc, out, bp.tableColumnCount(held.line_buf.items));
     }
     return out.items;
 }
@@ -6935,4 +6975,36 @@ test "provisional code block tracks open line termination and skips empty open i
         try std.testing.expectEqualStrings(case.code, block.code);
         try std.testing.expectEqual(case.last_line_has_lf, block.last_line_has_lf);
     }
+}
+
+test "bounded markdown table streaming preview caps open header columns at 64" {
+    const alloc = std.testing.allocator;
+    const makeHeader = struct {
+        fn build(a: Allocator, cols: usize, suffix: []const u8) ![]u8 {
+            var buf: std.ArrayList(u8) = .empty;
+            errdefer buf.deinit(a);
+            for (0..cols) |_| try buf.appendSlice(a, "|a");
+            try buf.appendSlice(a, suffix);
+            return buf.toOwnedSlice(a);
+        }
+    }.build;
+
+    const ok_open = try makeHeader(alloc, 64, "|");
+    defer alloc.free(ok_open);
+    const over_open = try makeHeader(alloc, 65, "|");
+    defer alloc.free(over_open);
+    const over_held = try makeHeader(alloc, 65, "|\n| :");
+    defer alloc.free(over_held);
+    try std.testing.expectEqual(@as(usize, 1), try previewTableCount(alloc, ok_open));
+    try std.testing.expectEqual(@as(usize, 0), try previewTableCount(alloc, over_open));
+    try std.testing.expectEqual(@as(usize, 0), try previewTableCount(alloc, over_held));
+
+    // Held 64-col header near max_pipe_buffer_bytes without room for 64-col delimiter (127 bytes min).
+    var tight: std.ArrayList(u8) = .empty;
+    defer tight.deinit(alloc);
+    try tight.appendSlice(alloc, "| ");
+    try tight.appendNTimes(alloc, 'h', ansi.max_pipe_buffer_bytes - 200);
+    for (0..63) |_| try tight.appendSlice(alloc, "|a");
+    try tight.appendSlice(alloc, "|\n| :");
+    try std.testing.expectEqual(@as(usize, 0), try previewTableCount(alloc, tight.items));
 }

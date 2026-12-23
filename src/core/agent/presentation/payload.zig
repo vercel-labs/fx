@@ -16,6 +16,7 @@ pub const TablePayload = struct {
     rows: []TableRow,
     alignments: []TableColumnAlign,
     column_count: usize,
+    source_bytes: usize = 0,
 
     pub fn deinit(self: *TablePayload, alloc: Allocator) void {
         deinitTableRows(alloc, self.rows);
@@ -53,6 +54,7 @@ pub const TablePayload = struct {
             .rows = rows,
             .alignments = alignments,
             .column_count = self.column_count,
+            .source_bytes = self.source_bytes,
         };
     }
 };

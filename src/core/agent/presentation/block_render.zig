@@ -1,6 +1,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const display_width = @import("../../shared/display_width.zig");
+const text_utils = @import("../../shared/text_utils.zig");
 const ansi = @import("ansi.zig");
 const shared_theme = @import("../../shared/theme.zig");
 const tu = @import("text_util.zig");
@@ -205,15 +206,9 @@ fn rowMode(open: OpenRows, line_idx: usize) inline_render.Mode {
     return if (line_idx >= first) open.mode else .committed;
 }
 
-fn splitCells(line: []const u8, alloc: Allocator, cells: *std.ArrayList([]const u8)) !void {
-    var rest = tu.leftTrim(line);
-    if (rest.len > 0 and rest[0] == '|') rest = rest[1..];
-    while (rest.len > 0 and (rest[rest.len - 1] == ' ' or rest[rest.len - 1] == '\t')) {
-        rest = rest[0 .. rest.len - 1];
-    }
-    if (rest.len > 0 and rest[rest.len - 1] == '|' and !tu.isEscapedPunctuationAt(rest, rest.len - 1)) {
-        rest = rest[0 .. rest.len - 1];
-    }
+fn splitCells(line: []const u8, max_cells: usize, alloc: Allocator, cells: *std.ArrayList([]const u8)) !void {
+    if (max_cells == 0) return;
+    const rest = bp.trimOuterPipes(line);
 
     var cell_start: usize = 0;
     var i: usize = 0;
@@ -221,6 +216,7 @@ fn splitCells(line: []const u8, alloc: Allocator, cells: *std.ArrayList([]const 
         if (i == rest.len or (rest[i] == '|' and !tu.isEscapedPunctuationAt(rest, i))) {
             const cell = std.mem.trim(u8, rest[cell_start..i], " \t");
             try cells.append(alloc, cell);
+            if (cells.items.len == max_cells) return;
             cell_start = i + 1;
         }
     }
@@ -230,10 +226,13 @@ fn splitCells(line: []const u8, alloc: Allocator, cells: *std.ArrayList([]const 
 /// lone link close and no link opener after its last character, and a link
 /// it opens closed before the padding and the column rule, so neither takes
 /// the link. A cell that a caller built itself can hold any of these.
-fn writeTableCell(alloc: Allocator, out: *std.ArrayList(u8), cell: []const u8, is_header: bool) !void {
+fn writeTableCell(alloc: Allocator, out: *std.ArrayList(u8), cell: []const u8, is_header: bool, budget: *ansi.TableBudget) !void {
+    const header_wrap = if (is_header) ansi.bold_open.len + ansi.bold_close.len else 0;
     if (std.mem.find(u8, cell, link_rows.osc8_prefix) == null) {
+        try ansi.TableBudget.consume(budget, cell.len +| header_wrap);
         return if (is_header) writeTableHeaderCell(alloc, out, cell) else out.appendSlice(alloc, cell);
     }
+    try ansi.TableBudget.consume(budget, cell.len +| link_rows.link_close.len +| header_wrap);
     var held: ?[]const u8 = null;
     if (!is_header) {
         // A body cell is written in place; only the header needs the cell's
@@ -257,8 +256,9 @@ pub fn writeTableHeaderCell(alloc: Allocator, out: *std.ArrayList(u8), cell: []c
     try out.appendSlice(alloc, ansi.bold_close);
 }
 
-fn writeTableSeparator(alloc: Allocator, widths: []const usize, out: *std.ArrayList(u8)) !void {
+fn writeTableSeparator(alloc: Allocator, widths: []const usize, out: *std.ArrayList(u8), budget: *ansi.TableBudget) !void {
     const rule = ansi.mark(shared_theme.current().rule_open, .plain);
+    try ansi.TableBudget.consumeRule(budget, widths, 0, ansi.table_horiz.len, ansi.table_junction.len, rule.open.len +| rule.close.len +| 1);
     try out.appendSlice(alloc, rule.open);
     for (widths, 0..) |col_width, col| {
         if (col > 0) try out.appendSlice(alloc, ansi.table_junction);
@@ -275,7 +275,7 @@ fn parseColumnAlignments(alloc: Allocator, buf: []const u8, alignments: []payloa
 
     var cells: std.ArrayList([]const u8) = .empty;
     defer cells.deinit(alloc);
-    splitCells(sep_line, alloc, &cells) catch return;
+    splitCells(sep_line, alignments.len, alloc, &cells) catch return;
 
     for (cells.items, 0..) |cell, col| {
         if (col >= alignments.len) break;
@@ -289,15 +289,59 @@ fn parseColumnAlignments(alloc: Allocator, buf: []const u8, alignments: []payloa
 
 pub fn renderTablePayload(alloc: Allocator, table: payload.TablePayload, out: *std.ArrayList(u8)) !void {
     if (table.rows.len == 0 or table.column_count == 0) return;
+    if (!ansi.TableBudget.withinCaps(table.rows.len, table.column_count)) return renderTablePlain(alloc, table, out);
+    const start_len = out.items.len;
+    var budget = ansi.TableBudget.forTable(table.source_bytes, table.rows);
+    renderTablePayloadBudgeted(alloc, table, out, &budget) catch |err| switch (err) {
+        error.TableBudgetExceeded => {
+            out.shrinkRetainingCapacity(start_len);
+            try renderTablePlain(alloc, table, out);
+        },
+        else => |other| return other,
+    };
+}
 
+fn renderTablePayloadBudgeted(alloc: Allocator, table: payload.TablePayload, out: *std.ArrayList(u8), budget: *ansi.TableBudget) !void {
     const widths = try alloc.alloc(usize, table.column_count);
     defer alloc.free(widths);
     computeTablePayloadWidths(table.rows, widths);
 
     for (table.rows, 0..) |row, row_idx| {
         const is_header = row_idx == 0;
-        try writeTablePayloadRow(alloc, row.cells, widths, table.alignments, is_header, out);
-        if (is_header) try writeTableSeparator(alloc, widths, out);
+        try writeTablePayloadRow(alloc, row.cells, widths, table.alignments, is_header, out, budget);
+        if (is_header) try writeTableSeparator(alloc, widths, out, budget);
+    }
+}
+
+fn renderTablePlain(alloc: Allocator, table: payload.TablePayload, out: *std.ArrayList(u8)) !void {
+    for (table.rows) |row| {
+        if (row.cells.len == 0) {
+            try out.append(alloc, '\n');
+            continue;
+        }
+        for (row.cells, 0..) |cell, col| {
+            try out.appendSlice(alloc, if (col == 0) "| " else " | ");
+            try appendPlainTableCell(alloc, out, cell);
+        }
+        try out.appendSlice(alloc, " |\n");
+    }
+}
+
+fn appendPlainTableCell(alloc: Allocator, out: *std.ArrayList(u8), cell: []const u8) !void {
+    var i: usize = 0;
+    while (i < cell.len) {
+        if (cell[i] == 0x1b) {
+            i = @max(display_width.ansiSequenceEnd(cell, i), i + 1);
+            continue;
+        }
+        if (cell[i] == payload.table_cell_line_break) {
+            try out.appendSlice(alloc, "<br>");
+            i += 1;
+            continue;
+        }
+        const start = i;
+        while (i < cell.len and cell[i] != 0x1b and cell[i] != payload.table_cell_line_break) : (i += 1) {}
+        try out.print(alloc, "{f}", .{text_utils.terminalSafeTextLine(cell[start..i])});
     }
 }
 
@@ -305,6 +349,7 @@ fn computeTablePayloadWidths(rows: []const payload.TableRow, widths: []usize) vo
     @memset(widths, 0);
     for (rows) |row| {
         for (row.cells, 0..) |cell, col| {
+            if (col >= widths.len) break;
             var lines = std.mem.splitScalar(u8, cell, payload.table_cell_line_break);
             while (lines.next()) |line| widths[col] = @max(widths[col], display_width.visibleWidthIgnoringAnsi(line));
         }
@@ -321,6 +366,7 @@ fn writeTablePayloadRow(
     alignments: []const payload.TableColumnAlign,
     is_header: bool,
     out: *std.ArrayList(u8),
+    budget: *ansi.TableBudget,
 ) !void {
     const lines = try alloc.alloc(std.mem.SplitIterator(u8, .scalar), widths.len);
     defer alloc.free(lines);
@@ -332,30 +378,28 @@ fn writeTablePayloadRow(
     }
     for (0..height) |_| {
         for (widths, lines, 0..) |col_width, *cell_lines, col| {
-            if (col > 0) try ansi.writeMarked(alloc, out, shared_theme.current().rule_open, ansi.table_column_sep, .plain);
+            if (col > 0) {
+                const rule = ansi.mark(shared_theme.current().rule_open, .plain);
+                try ansi.TableBudget.consume(budget, rule.open.len +| ansi.table_column_sep.len +| rule.close.len);
+                try ansi.writeMarked(alloc, out, shared_theme.current().rule_open, ansi.table_column_sep, .plain);
+            }
             const line = cell_lines.next() orelse {
-                try out.appendNTimes(alloc, ' ', col_width);
+                try ansi.TableBudget.writeNTimes(budget, alloc, out, ' ', col_width);
                 continue;
             };
-            const col_align: payload.TableColumnAlign = if (is_header) .left else alignments[col];
+            const col_align: payload.TableColumnAlign = if (is_header or col >= alignments.len) .left else alignments[col];
             const pad = col_width -| display_width.visibleWidthIgnoringAnsi(line);
             const left_pad: usize = switch (col_align) {
                 .left => 0,
                 .right => pad,
                 .center => pad / 2,
             };
-            try out.appendNTimes(alloc, ' ', left_pad);
-            try writeTableCell(alloc, out, line, is_header);
-            try out.appendNTimes(alloc, ' ', pad - left_pad);
+            try ansi.TableBudget.writeNTimes(budget, alloc, out, ' ', left_pad);
+            try writeTableCell(alloc, out, line, is_header, budget);
+            try ansi.TableBudget.writeNTimes(budget, alloc, out, ' ', pad - left_pad);
         }
-        try out.append(alloc, '\n');
+        try ansi.TableBudget.writeSlice(budget, alloc, out, "\n");
     }
-}
-
-fn maxTablePayloadRowLen(rows: []const payload.TableRow) usize {
-    var max: usize = 0;
-    for (rows) |row| max = @max(max, row.cells.len);
-    return max;
 }
 
 pub fn parseTablePayload(alloc: Allocator, buf: []const u8, link_id: *u32) !payload.TablePayload {
@@ -375,6 +419,7 @@ pub fn parseTablePayloadWithFootnotes(
         rows.deinit(alloc);
     }
 
+    var column_count: usize = 0;
     var line_idx: usize = 0;
     var start: usize = 0;
     while (start < buf.len) {
@@ -387,7 +432,9 @@ pub fn parseTablePayloadWithFootnotes(
 
         var raw: std.ArrayList([]const u8) = .empty;
         defer raw.deinit(alloc);
-        try splitCells(buf[start..end], alloc, &raw);
+        const max_cells = if (line_idx == 0) ansi.max_table_columns else column_count;
+        try splitCells(buf[start..end], max_cells, alloc, &raw);
+        if (line_idx == 0) column_count = raw.items.len;
 
         var rendered_cells: std.ArrayList([]u8) = .empty;
         errdefer {
@@ -413,7 +460,6 @@ pub fn parseTablePayloadWithFootnotes(
         handed_off = true;
     }
 
-    const column_count = maxTablePayloadRowLen(rows.items);
     const alignments = try alloc.alloc(payload.TableColumnAlign, column_count);
     errdefer alloc.free(alignments);
     parseColumnAlignments(alloc, buf, alignments);
@@ -421,6 +467,7 @@ pub fn parseTablePayloadWithFootnotes(
         .rows = try rows.toOwnedSlice(alloc),
         .alignments = alignments,
         .column_count = column_count,
+        .source_bytes = buf.len,
     };
 }
 
@@ -1217,4 +1264,77 @@ test "a table payload's header and aligned body cells keep each link on its own 
     // The centered and right-aligned cells take their padding outside the link.
     try std.testing.expect(std.mem.find(u8, out.items, " \x1b]8;;https://a.example\x07a" ++ link_rows.link_close ++ " ") != null);
     try std.testing.expect(std.mem.find(u8, out.items, " \x1b]8;id=x;https://b.example\x1b\\b") != null);
+}
+
+test "bounded markdown table truncates ragged body rows to header columns" {
+    const alloc = std.testing.allocator;
+    var link_id: u32 = 1;
+    var table = try parseTablePayload(alloc, "| A | B | C |\n|---|---|---|\n| 1 | 2 | 3 | 4 | 5 |\n| x |\n", &link_id);
+    defer table.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 3), table.column_count);
+    try std.testing.expectEqual(@as(usize, 3), table.rows[1].cells.len);
+    try std.testing.expectEqual(@as(usize, 1), table.rows[2].cells.len);
+}
+
+test "bounded markdown table bounds br-padded renderTable and synthetic payloads" {
+    const alloc = std.testing.allocator;
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(alloc);
+    try src.appendSlice(alloc, "| a | b |\n|---|---|\n| ");
+    try src.appendNTimes(alloc, '1', 16_000);
+    try src.appendSlice(alloc, " | ");
+    for (0..4_000) |_| try src.appendSlice(alloc, "<br>");
+    try src.appendSlice(alloc, " |\n");
+
+    var link_id: u32 = 1;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    try out.appendSlice(alloc, "KEEP:");
+    try renderTable(alloc, src.items, &out, null, &link_id, .{});
+    const limit = 10 * src.items.len + 64 * 1024;
+    try std.testing.expect(std.mem.startsWith(u8, out.items, "KEEP:"));
+    try std.testing.expect(out.items.len <= limit);
+    try std.testing.expect(std.mem.find(u8, out.items, "<br>") != null);
+
+    // Synthetic payload (source_bytes == 0) with ANSI/OSC 8 and raw controls exceeding column cap.
+    const wide_cols = 65;
+    var hdr = try alloc.alloc([]u8, wide_cols);
+    defer alloc.free(hdr);
+    for (hdr) |*c| c.* = @constCast("h");
+    hdr[0] = @constCast("\x1b[31mred\x1b[0m\n\x1b]8;;https://example.com\x1b\\lnk\x1b]8;;\x1b\\\x07");
+    var rows = [_]payload.TableRow{.{ .cells = hdr }};
+    const aligns = try alloc.alloc(payload.TableColumnAlign, wide_cols);
+    defer alloc.free(aligns);
+    @memset(aligns, .left);
+    var synth_out: std.ArrayList(u8) = .empty;
+    defer synth_out.deinit(alloc);
+    try renderTablePayload(alloc, .{ .rows = &rows, .alignments = aligns, .column_count = wide_cols }, &synth_out);
+    try std.testing.expect(std.mem.findScalar(u8, synth_out.items, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, synth_out.items, 0x07) == null);
+    try std.testing.expect(std.mem.find(u8, synth_out.items, "red<br>lnk") != null);
+
+    // Synthetic payload (source_bytes == 0) with <br> padding blowup.
+    const wide_cell = try alloc.alloc(u8, 16_000);
+    defer alloc.free(wide_cell);
+    @memset(wide_cell, 'z');
+    const br_cell = try alloc.alloc(u8, 4_000);
+    defer alloc.free(br_cell);
+    @memset(br_cell, payload.table_cell_line_break);
+    var sh = [_][]u8{ @constCast("a"), @constCast("b") };
+    var sb = [_][]u8{ wide_cell, br_cell };
+    var srows = [_]payload.TableRow{ .{ .cells = &sh }, .{ .cells = &sb } };
+    var saligns = [_]payload.TableColumnAlign{ .left, .left };
+    var pad_out: std.ArrayList(u8) = .empty;
+    defer pad_out.deinit(alloc);
+    try renderTablePayload(alloc, .{ .rows = &srows, .alignments = &saligns, .column_count = 2 }, &pad_out);
+    try std.testing.expect(pad_out.items.len <= 256 * 1024);
+
+    // Synthetic payload with more row cells than column_count and fewer alignments than column_count.
+    var extra_row = [_][]u8{ @constCast("1"), @constCast("2"), @constCast("3"), @constCast("4") };
+    var erows = [_]payload.TableRow{ .{ .cells = &sh }, .{ .cells = &extra_row } };
+    var short_align = [_]payload.TableColumnAlign{.right};
+    var oob_out: std.ArrayList(u8) = .empty;
+    defer oob_out.deinit(alloc);
+    try renderTablePayload(alloc, .{ .rows = &erows, .alignments = &short_align, .column_count = 2 }, &oob_out);
+    try std.testing.expect(std.mem.find(u8, oob_out.items, "1") != null);
 }

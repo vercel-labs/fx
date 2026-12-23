@@ -88,12 +88,12 @@ pub const borderless_gap_cells: usize = 2;
 /// Cells the boxed frame takes around `count` columns: `│ ` before each, and
 /// ` │` after the last, so three per column and one more.
 fn boxedFrameCells(count: usize) usize {
-    return count * 3 + 1;
+    return count *| 3 +| 1;
 }
 
 /// Cells between `count` borderless columns.
 fn borderlessGapCells(count: usize) usize {
-    return borderless_gap_cells * (count -| 1);
+    return borderless_gap_cells *| (count -| 1);
 }
 
 /// The first layout that keeps every column at its need within `cols`. Fills
