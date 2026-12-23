@@ -629,12 +629,16 @@ pub const MarkdownProcessor = struct {
                 var safe: std.ArrayList(u8) = .empty;
                 defer safe.deinit(alloc);
                 try text_utils.appendTerminalSafeText(alloc, &safe, partial);
-                const stripped = if (self.code_fence) |fence|
+                const stripped: []const u8 = if (self.code_fence) |fence|
                     bp.stripFenceIndent(safe.items, fence.indent)
-                else if (!tu.isBlankMarkdownLine(safe.items))
+                else if (bp.hasIndentedCodePrefix(safe.items))
                     bp.deindentCodeLine(safe.items)
                 else
-                    safe.items;
+                    // Inside an indented code block, a non-indented partial
+                    // line is not part of the block (either <4 leading spaces
+                    // or prose that will close the block on '\n'); leave it
+                    // out of the snapshot until normal line handling runs.
+                    "";
                 break :blk if (stripped.len > 0) try alloc.dupe(u8, stripped) else &.{};
             };
             return .{
@@ -7191,5 +7195,112 @@ test "open code blocks and tables stay held off provisional tail across edge cas
         const shown = try displayOf(alloc, tail.items);
         defer alloc.free(shown);
         try std.testing.expect(std.mem.find(u8, shown, "for OR.") != null);
+    }
+}
+
+test "indented code block heldBlockRaw handles short non-indented partial prose and random chunking without crashing" {
+    const alloc = std.testing.allocator;
+
+    // 0. Direct defense-in-depth bounds checks on bp.deindentCodeLine.
+    try std.testing.expectEqualStrings("", bp.deindentCodeLine(""));
+    try std.testing.expectEqualStrings("a", bp.deindentCodeLine("a"));
+    try std.testing.expectEqualStrings("ab", bp.deindentCodeLine("ab"));
+    try std.testing.expectEqualStrings("abc", bp.deindentCodeLine("abc"));
+    try std.testing.expectEqualStrings("x", bp.deindentCodeLine("  x"));
+    try std.testing.expectEqualStrings("", bp.deindentCodeLine("   "));
+    try std.testing.expectEqualStrings("", bp.deindentCodeLine("\t"));
+    try std.testing.expectEqualStrings("code", bp.deindentCodeLine("\tcode"));
+    try std.testing.expectEqualStrings("x", bp.deindentCodeLine("    x"));
+    try std.testing.expectEqualStrings("  x", bp.deindentCodeLine("      x"));
+
+    // 1. Exact failing-first cases after an open indented code block (no trailing newline).
+    for ([_][]const u8{ "a", "ab", "abc", "\t", "  x", "   ", "    y", "\tcode", "abcd", "x\x1b]52;c;cHdu\x07" }) |tail_chunk| {
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var committed: std.ArrayList(Event) = .empty;
+        defer deinitEvents(alloc, &committed);
+
+        try commitCollect(alloc, &processor, "Intro.\n\n    const x = 1;\n", &committed);
+        try commitCollect(alloc, &processor, tail_chunk, &committed);
+
+        if (try processor.heldBlockRaw(alloc)) |*raw| {
+            var owned = raw.*;
+            defer owned.deinit(alloc);
+            try std.testing.expectEqual(types.HeldBlockProgress.Kind.code, owned.kind);
+            try std.testing.expectEqualStrings("const x = 1;\n", owned.committed);
+            if (bp.hasIndentedCodePrefix(tail_chunk)) {
+                try std.testing.expectEqualStrings(bp.deindentCodeLine(tail_chunk), owned.open_line);
+            } else {
+                // Non-indented partial prose is not part of the indented code block.
+                try std.testing.expectEqualStrings("", owned.open_line);
+            }
+        }
+
+        // Complete the line and finish the document; final output must match single-push.
+        try commitCollect(alloc, &processor, "\nAfter.\n", &committed);
+        try commitCollect(alloc, &processor, null, &committed);
+
+        const full = try std.mem.concat(alloc, u8, &.{ "Intro.\n\n    const x = 1;\n", tail_chunk, "\nAfter.\n" });
+        defer alloc.free(full);
+        var ref_proc = MarkdownProcessor{};
+        defer ref_proc.deinit(alloc);
+        var ref_committed: std.ArrayList(Event) = .empty;
+        defer deinitEvents(alloc, &ref_committed);
+        try commitCollect(alloc, &ref_proc, full, &ref_committed);
+        try commitCollect(alloc, &ref_proc, null, &ref_committed);
+
+        const got_display = try displayOf(alloc, committed.items);
+        defer alloc.free(got_display);
+        const ref_display = try displayOf(alloc, ref_committed.items);
+        defer alloc.free(ref_display);
+        try std.testing.expectEqualStrings(ref_display, got_display);
+    }
+
+    // 2. Seeded random-chunk property test over markdown mixing indented code,
+    //    short 1-3 char prose closers, tabs, fences, and tables.
+    const docs = [_][]const u8{
+        "Lead\n\n    a = 1\n    b = 2\nx\n\n\trow1\n\trow2\nab\n\n    z = 3\n  p\n\n    end = 4\nabc\n",
+        "Start\n\n    line1\n\n    line2\n  \n   \nq\n\n```sh\necho hi\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\nxy\n",
+        "P\n\n\tfirst\n   \n  x\n\n    second\n\x1b]52;c;cHdu\x07\nDone.\n",
+    };
+    var prng = std.Random.DefaultPrng.init(0x5e334c0de);
+    const rand = prng.random();
+    for (docs) |doc| {
+        var ref_proc = MarkdownProcessor{};
+        defer ref_proc.deinit(alloc);
+        var ref_committed: std.ArrayList(Event) = .empty;
+        defer deinitEvents(alloc, &ref_committed);
+        try commitCollect(alloc, &ref_proc, doc, &ref_committed);
+        try commitCollect(alloc, &ref_proc, null, &ref_committed);
+        const ref_display = try displayOf(alloc, ref_committed.items);
+        defer alloc.free(ref_display);
+
+        for (0..32) |_| {
+            var processor = MarkdownProcessor{};
+            defer processor.deinit(alloc);
+            var committed: std.ArrayList(Event) = .empty;
+            defer deinitEvents(alloc, &committed);
+
+            var pos: usize = 0;
+            while (pos < doc.len) {
+                const step = @min(doc.len - pos, rand.intRangeAtMost(usize, 1, 7));
+                try commitCollect(alloc, &processor, doc[pos .. pos + step], &committed);
+                _ = processor.heldBlockProgress();
+                if (try processor.heldBlockRaw(alloc)) |*raw| {
+                    var owned = raw.*;
+                    defer owned.deinit(alloc);
+                    try std.testing.expect(std.mem.findScalar(u8, owned.open_line, 0x1b) == null);
+                    try std.testing.expect(std.mem.findScalar(u8, owned.committed, 0x1b) == null);
+                }
+                var tail: std.ArrayList(Event) = .empty;
+                defer deinitEvents(alloc, &tail);
+                _ = try processor.renderProvisionalWithPolicy(alloc, &tail, .live);
+                pos += step;
+            }
+            try commitCollect(alloc, &processor, null, &committed);
+            const got_display = try displayOf(alloc, committed.items);
+            defer alloc.free(got_display);
+            try std.testing.expectEqualStrings(ref_display, got_display);
+        }
     }
 }
