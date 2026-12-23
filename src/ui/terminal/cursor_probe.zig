@@ -29,6 +29,11 @@ pub const response_idle_timeout_ms: i64 = 100;
 /// so they wait 400 ms of silence to keep external-clear detection alive across
 /// 120-300 ms SSH links and split CPR reads without leaking fragments.
 pub const native_clear_idle_timeout_ms: i64 = 400;
+/// Late-discard window used ONLY after a partial CSI introducer or col-1 half
+/// was already observed before timeout, so slow links with 1000–2000 ms chunk
+/// gaps still discard the late CPR tail cleanly without affecting silent
+/// terminals (`RULES.md` R1.8, R3.8).
+const late_csi_discard_timeout_ms: i64 = 2_500;
 
 pub const ForwardBytes = struct {
     storage: [max_forward_bytes]u8 = undefined,
@@ -92,9 +97,18 @@ pub const Parser = struct {
     abandoned_tail: [max_candidate_bytes]u8 = undefined,
     abandoned_tail_len: u8 = 0,
     abandoned_tail_prefix_len: u8 = 0,
+    abandoned_tail_held_across_gap: bool = false,
     abandoned_col1_row: ?u16 = null,
     late_activity_now_ms: i64 = 0,
     late_extensions_remaining: u8 = 0,
+    /// Set whenever a CPR (or abandoned CPR tail) completes or mismatches across
+    /// a read delivery boundary so focused decision surfaces latch their sticky
+    /// dropped-input guard (`RULES.md` R4.1).
+    completed_across_gap: bool = false,
+    /// Set when `abandoned_tail` consumes a grammar-verified CPR completion whose
+    /// ambiguous paste-start prefix had already been handed to
+    /// `terminal_action_decoder`, so the decoder can clear that stale prefix.
+    consumed_deferred_prefix: bool = false,
     /// True for interactive runtime probes (`beginOrQueueWithTimeout`) so
     /// user typing interleaved mid-split-CPR passes through cleanly without
     /// altering launch-cursor verbatim buffering (`begin`).
@@ -109,6 +123,7 @@ pub const Parser = struct {
     candidate_held_across_gap: bool = false,
     pending_response: [max_response_bytes]u8 = undefined,
     pending_response_len: u8 = 0,
+    pending_held_across_gap: bool = false,
     pending_position: ?Position = null,
     deferred: [max_deferred_bytes]u8 = undefined,
     deferred_start: u8 = 0,
@@ -200,6 +215,24 @@ pub const Parser = struct {
         if (self.candidate_len > 0) {
             self.candidate_held_across_gap = true;
         }
+        if (self.pending_position != null) {
+            self.pending_held_across_gap = true;
+        }
+        if (self.abandoned_tail_len > 0) {
+            self.abandoned_tail_held_across_gap = true;
+        }
+    }
+
+    pub fn takeCompletedAcrossGap(self: *Parser) bool {
+        const hit = self.completed_across_gap;
+        self.completed_across_gap = false;
+        return hit;
+    }
+
+    pub fn takeConsumedDeferredPrefix(self: *Parser) bool {
+        const hit = self.consumed_deferred_prefix;
+        self.consumed_deferred_prefix = false;
+        return hit;
     }
 
     pub fn noteInputActivity(self: *Parser, now_ms: i64) void {
@@ -279,10 +312,15 @@ pub const Parser = struct {
                 self.discarding_count = self.waiting_count;
                 self.waiting_count = 0;
                 self.mode = .discarding_late;
-                self.deadline_ms = addMillis(now_ms, self.idle_timeout_ms);
+                const late_window_ms = if (self.abandoned_tail_len > 0 or self.abandoned_col1_row != null)
+                    late_csi_discard_timeout_ms
+                else
+                    self.idle_timeout_ms;
+                self.deadline_ms = addMillis(now_ms, late_window_ms);
                 break :blk .probe_timed_out;
             },
             .discarding_late => blk: {
+                self.deferAbandonedTailBytes();
                 self.deferProbeBytes();
                 self.clearAbandonedState();
                 self.discarding_count = 0;
@@ -301,31 +339,51 @@ pub const Parser = struct {
         self.discarding_count = self.waiting_count;
         self.waiting_count = 0;
         self.mode = .discarding_late;
-        self.deadline_ms = addMillis(now_ms, self.idle_timeout_ms);
+        const late_window_ms = if (self.abandoned_tail_len > 0 or self.abandoned_col1_row != null)
+            late_csi_discard_timeout_ms
+        else
+            self.idle_timeout_ms;
+        self.deadline_ms = addMillis(now_ms, late_window_ms);
         return true;
     }
 
     fn clearAbandonedState(self: *Parser) void {
         self.abandoned_tail_len = 0;
         self.abandoned_tail_prefix_len = 0;
+        self.abandoned_tail_held_across_gap = false;
         self.abandoned_col1_row = null;
         self.late_activity_now_ms = 0;
         self.late_extensions_remaining = 0;
     }
 
+    /// Whether `bytes` is a prefix of the bracketed-paste start marker
+    /// `ESC [ 200 ~` (`ESC [`, `ESC [ 2`, `ESC [ 20`, or `ESC [ 200`).
+    /// Ambiguous paste-start prefixes must be handed to `terminal_action_decoder`
+    /// at probe timeout so `holdsPasteStartMarkerDigits` and `LateMarker`
+    /// preserve paste framing across arbitrary gaps (`RULES.md` R1.8, R3.8, R4.1).
+    fn isPasteStartMarkerPrefix(bytes: []const u8) bool {
+        const marker = "\x1b[200~";
+        return bytes.len >= 2 and bytes.len < marker.len and std.mem.startsWith(u8, marker, bytes);
+    }
+
     fn captureAbandonedState(self: *Parser, now_ms: i64) void {
         self.clearAbandonedState();
         self.late_activity_now_ms = now_ms;
-        self.late_extensions_remaining = 4;
-        if (candidateHasCsiIntroducer(self.candidate[0..self.candidate_len])) {
-            @memcpy(self.abandoned_tail[0..self.candidate_len], self.candidate[0..self.candidate_len]);
+        self.late_extensions_remaining = 8;
+        const cand = self.candidate[0..self.candidate_len];
+        if (candidateHasCsiIntroducer(cand)) {
+            @memcpy(self.abandoned_tail[0..self.candidate_len], cand);
             self.abandoned_tail_len = self.candidate_len;
             self.abandoned_tail_prefix_len = self.candidate_len;
-            // Single-owner handoff (`RULES.md` R1.8): for `.ansi_tagged` probes,
-            // keep a partial CSI solely in `abandoned_tail` instead of also
-            // dumping a broken half-CSI into `terminal_action_decoder` (lone `Esc`
-            // still defers normally via `deferProbeBytes()`).
-            if (self.protocol == .ansi_tagged) {
+            self.abandoned_tail_held_across_gap = self.candidate_held_across_gap;
+            // Ambiguous paste-start prefixes (`ESC[`, `ESC[2`, `ESC[20`,
+            // `ESC[200`) ALWAYS defer to `terminal_action_decoder` so its
+            // `LateMarker` framing owner stays intact (`RULES.md` R4.1),
+            // while `abandoned_tail` keeps a read-only grammar shadow to consume
+            // slow CPR tails (`k=2..5`, up to 2000 ms gaps). Non-paste CPR
+            // prefixes stay solely in `abandoned_tail` until verified or
+            // deferred at late-window expiry (`RULES.md` R1.8, R3.8).
+            if (self.protocol == .ansi_tagged and !isPasteStartMarkerPrefix(cand)) {
                 self.abandoned_tail_prefix_len = 0;
                 self.candidate_len = 0;
                 self.candidate_held_across_gap = false;
@@ -333,17 +391,33 @@ pub const Parser = struct {
         }
         if (self.pending_position) |pending| {
             self.abandoned_col1_row = pending.row;
+            if (self.pending_held_across_gap) self.abandoned_tail_held_across_gap = true;
             if (self.protocol == .ansi_tagged) {
                 self.pending_response_len = 0;
                 self.pending_position = null;
+                self.pending_held_across_gap = false;
             }
         }
+    }
+
+    /// Hands any un-deferred abandoned prefix bytes to `deferred` when the late
+    /// window expires without ever seeing a grammar-verified CPR completion, so
+    /// non-CPR sequences are never silently discarded (`RULES.md` R3.8).
+    fn deferAbandonedTailBytes(self: *Parser) void {
+        if (self.abandoned_tail_len <= self.abandoned_tail_prefix_len) return;
+        if (self.deferred_start != self.deferred_len or self.pending_response_len > 0 or self.candidate_len > 0) return;
+        const extra = self.abandoned_tail[self.abandoned_tail_prefix_len..self.abandoned_tail_len];
+        @memcpy(self.deferred[0..extra.len], extra);
+        self.deferred_start = 0;
+        self.deferred_len = @intCast(extra.len);
+        self.abandoned_tail_len = 0;
+        self.abandoned_tail_prefix_len = 0;
     }
 
     fn extendLateWindowForObservedCpr(self: *Parser) void {
         if (self.mode != .discarding_late or self.late_extensions_remaining == 0) return;
         const base = @max(self.late_activity_now_ms, self.deadline_ms - self.idle_timeout_ms);
-        const extended = addMillis(base, self.idle_timeout_ms * 2);
+        const extended = addMillis(base, late_csi_discard_timeout_ms);
         if (extended > self.deadline_ms) {
             self.deadline_ms = extended;
             self.late_extensions_remaining -= 1;
@@ -360,17 +434,32 @@ pub const Parser = struct {
         if (!candidateHasCsiIntroducer(candidate)) return false;
         const param_start: usize = if (candidate[0] == 0x9b) 1 else 2;
         const params = candidate[param_start..];
+        const semi_opt = std.mem.findScalar(u8, params, ';');
         // Once `;` has been seen, only a tagged col-1 or col-2 prefix (`;`, `;1`,
         // `;2`) can still be our CPR reply; other columns like `\x1b[3;9` must
         // fall through to normal invalidation so non-CPR sequences stay verbatim.
-        if (std.mem.indexOfScalar(u8, params, ';')) |semi| {
+        if (semi_opt) |semi| {
             const col_part = params[semi + 1 ..];
             if (!(col_part.len == 0 or std.mem.eql(u8, col_part, "1") or std.mem.eql(u8, col_part, "2"))) {
                 return false;
             }
         }
         if (byte == 0x1b or byte == 0x9b) return false;
-        if ((byte >= '0' and byte <= '9') or byte == ';' or byte == 'R' or byte == '?') return false;
+        if (byte == '?') return false;
+        if (byte == ';') {
+            // `;` can continue CPR only after row digits and before any prior `;`.
+            if (semi_opt != null or params.len == 0) return true;
+            return false;
+        }
+        if (byte == 'R') {
+            // `R` can finish CPR only after `;1` or `;2`.
+            if (semi_opt) |semi| {
+                const col_part = params[semi + 1 ..];
+                if (std.mem.eql(u8, col_part, "1") or std.mem.eql(u8, col_part, "2")) return false;
+            }
+            return true;
+        }
+        if (byte >= '0' and byte <= '9') return false;
         if (byte >= 'A' and byte <= 'Z') return false;
         if (byte == '~' or byte == '<' or byte == '>' or byte == '=' or byte == ':' or byte == '$' or byte == '!') return false;
         if (byte == 'u' and candidate.len > param_start) return false;
@@ -429,14 +518,21 @@ pub const Parser = struct {
                     return .pending;
                 },
                 .complete => |position| {
+                    const had_deferred_prefix = self.abandoned_tail_prefix_len > 0;
+                    const across_gap = self.abandoned_tail_held_across_gap;
                     self.abandoned_tail_len = 0;
                     self.abandoned_tail_prefix_len = 0;
+                    self.abandoned_tail_held_across_gap = false;
                     if (position.col == first_tag_column) {
+                        if (had_deferred_prefix) self.consumed_deferred_prefix = true;
+                        if (across_gap) self.completed_across_gap = true;
                         self.abandoned_col1_row = position.row;
                         self.extendLateWindowForObservedCpr();
                         return .pending;
                     }
                     if (position.col == confirmation_tag_column) {
+                        if (had_deferred_prefix) self.consumed_deferred_prefix = true;
+                        if (across_gap) self.completed_across_gap = true;
                         self.abandoned_col1_row = null;
                         return self.complete(position);
                     }
@@ -446,15 +542,19 @@ pub const Parser = struct {
             }
         }
         // Byte disproved the abandoned CPR tail: release only the newly seen
-        // bytes (never re-emit the already-deferred prefix) marked untrusted.
+        // bytes (never re-emit the already-deferred prefix). For non-CPR
+        // paste-start completions (`~`), keep the suffix trusted so
+        // `terminal_action_decoder` opens bracketed paste cleanly (`RULES.md` R4.1).
         const extra_start = self.abandoned_tail_prefix_len;
         const extra_len = self.abandoned_tail_len - extra_start;
+        const had_deferred_prefix = self.abandoned_tail_prefix_len > 0;
         self.abandoned_tail_len = 0;
         self.abandoned_tail_prefix_len = 0;
+        self.abandoned_tail_held_across_gap = false;
         var forwarded = ForwardBytes{};
         @memcpy(forwarded.storage[0..extra_len], self.abandoned_tail[extra_start..][0..extra_len]);
         forwarded.len = extra_len;
-        forwarded.held_prefix_len = extra_len;
+        forwarded.held_prefix_len = if (had_deferred_prefix and byte == '~') 0 else extra_len;
         return .{ .forward = forwarded };
     }
 
@@ -551,11 +651,16 @@ pub const Parser = struct {
     fn handlePosition(self: *Parser, position: Position) FeedResult {
         const pending = self.pending_position;
         if (pending) |first| {
+            const across_gap = self.candidate_held_across_gap or self.pending_held_across_gap;
             if (position.row == first.row and position.col == confirmation_tag_column) {
+                if (across_gap) self.completed_across_gap = true;
                 self.candidate_len = 0;
+                self.candidate_held_across_gap = false;
+                self.pending_held_across_gap = false;
                 return self.complete(first);
             }
 
+            if (across_gap) self.completed_across_gap = true;
             var forwarded = ForwardBytes{};
             @memcpy(
                 forwarded.storage[0..self.pending_response_len],
@@ -564,6 +669,7 @@ pub const Parser = struct {
             forwarded.len = self.pending_response_len;
             self.pending_response_len = 0;
             self.pending_position = null;
+            self.pending_held_across_gap = false;
 
             if (position.col == first_tag_column) {
                 self.storePendingPosition(position);
@@ -574,8 +680,13 @@ pub const Parser = struct {
                 );
                 forwarded.len += self.candidate_len;
                 self.candidate_len = 0;
+                self.candidate_held_across_gap = false;
             }
             forwarded.held_prefix_len = forwarded.len;
+            if (across_gap) {
+                forwarded.held_across_gap = true;
+                forwarded.gap_prefix_len = forwarded.len;
+            }
             return .{ .forward = forwarded };
         }
 
@@ -583,8 +694,10 @@ pub const Parser = struct {
             if (self.mode == .discarding_late and position.col == confirmation_tag_column) {
                 if (self.abandoned_col1_row) |abandoned_row| {
                     if (position.row == abandoned_row) {
+                        if (self.candidate_held_across_gap) self.completed_across_gap = true;
                         self.abandoned_col1_row = null;
                         self.candidate_len = 0;
+                        self.candidate_held_across_gap = false;
                         return self.complete(.{ .row = abandoned_row, .col = first_tag_column });
                     }
                 }
@@ -594,6 +707,8 @@ pub const Parser = struct {
             // 8-bit C1 `0x9B` or 7-bit `ESC [` terminal) is terminal reply
             // output, never a user keystroke: release every byte untrusted
             // (`RULES.md` R4.1).
+            const across_gap = self.candidate_held_across_gap;
+            if (across_gap) self.completed_across_gap = true;
             var forwarded = ForwardBytes{};
             @memcpy(
                 forwarded.storage[0..self.candidate_len],
@@ -601,7 +716,12 @@ pub const Parser = struct {
             );
             forwarded.len = self.candidate_len;
             forwarded.held_prefix_len = forwarded.len;
+            if (across_gap) {
+                forwarded.held_across_gap = true;
+                forwarded.gap_prefix_len = forwarded.len;
+            }
             self.candidate_len = 0;
+            self.candidate_held_across_gap = false;
             return .{ .forward = forwarded };
         }
         self.storePendingPosition(position);
@@ -616,7 +736,10 @@ pub const Parser = struct {
         );
         self.pending_response_len = self.candidate_len;
         self.pending_position = position;
+        self.pending_held_across_gap = self.candidate_held_across_gap;
+        if (self.candidate_held_across_gap) self.completed_across_gap = true;
         self.candidate_len = 0;
+        self.candidate_held_across_gap = false;
     }
 
     fn complete(self: *Parser, position: Position) FeedResult {
@@ -1494,6 +1617,51 @@ test "split CPR: slow chunked CPR across 400 ms timeout discards entire reply wi
     try std.testing.expect(saw_late);
     try std.testing.expect(!probe.interceptsInput());
     try std.testing.expectEqualStrings("", forwarded.items);
+}
+
+test "split CPR: very slow chunked CPR with 2000 ms gaps (k=2..5) discards entire reply with zero leaked bytes" {
+    const alloc = std.testing.allocator;
+    const reply = "\x1b[3;1R\x1b[3;2R";
+
+    for ([_]usize{ 2, 3, 4, 5 }) |chunk_size| {
+        var probe = Parser{};
+        try probe.beginOrQueueWithTimeout(.ansi_tagged, 1_000, native_clear_idle_timeout_ms);
+
+        var forwarded: std.ArrayList(u8) = .empty;
+        defer forwarded.deinit(alloc);
+
+        var now_ms: i64 = 1_000;
+        var timed_out = false;
+        var saw_late = false;
+        var idx: usize = 0;
+        while (idx < reply.len) {
+            const end = @min(idx + chunk_size, reply.len);
+            for (reply[idx..end]) |b| {
+                probe.noteInputActivity(now_ms);
+                switch (probe.feed(b)) {
+                    .pending => {},
+                    .late_response => saw_late = true,
+                    .forward => |batch| try forwarded.appendSlice(alloc, batch.slice()),
+                    .position => return error.TestUnexpectedFeedResult,
+                }
+            }
+            idx = end;
+            if (idx < reply.len) {
+                if (!timed_out) {
+                    try std.testing.expectEqual(PollResult.probe_timed_out, probe.poll(now_ms + 400));
+                    timed_out = true;
+                    while (probe.takeDeferredByte()) |_| {
+                        _ = probe.consumeDeferredInputDispatch();
+                    }
+                }
+                now_ms += 2_000;
+                try std.testing.expectEqual(PollResult.none, probe.poll(now_ms));
+            }
+        }
+        try std.testing.expect(saw_late);
+        try std.testing.expect(!probe.interceptsInput());
+        try std.testing.expectEqualStrings("", forwarded.items);
+    }
 }
 
 test "split CPR: real CSI keys (arrows, paste start, Kitty u) still forward whole during active probe" {

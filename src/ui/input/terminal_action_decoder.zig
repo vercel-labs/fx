@@ -238,6 +238,18 @@ pub const Decoder = struct {
         return escape_parser.startsPasteStartMarker(self.stage, self.param, self.param2);
     }
 
+    /// Clears a stale ambiguous paste-start prefix (`ESC[`, `ESC[2`, `ESC[20`,
+    /// `ESC[200`) once `cursor_probe` proves the bytes were a late split CPR
+    /// reply (`RULES.md` R1.8, R3.8).
+    pub fn discardPendingPastePrefixForConsumedCpr(self: *Decoder) void {
+        if (self.stage != 0 and self.pendingMayStartPaste()) {
+            self.reset();
+        }
+        if (self.late_marker.next != null and !self.late_marker.holds()) {
+            self.late_marker = .{};
+        }
+    }
+
     /// Decodes one byte the terminal sent. The result carries the chord the
     /// byte names, next to its unchanged event.
     pub fn feed(
