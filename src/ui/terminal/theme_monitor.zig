@@ -1151,6 +1151,8 @@ pub const Monitor = struct {
         self.deferred_len = self.candidate_len;
         self.candidate_len = 0;
         self.candidate_deadline_ms = 0;
+        self.candidate_started_ms = 0;
+        self.candidate_held_across_gap = false;
     }
 
     fn forwardCandidate(self: *Monitor) FeedResult {
