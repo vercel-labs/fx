@@ -634,11 +634,14 @@ pub fn prepareIdentity(alloc: Allocator, catalog: Catalog, name: ?[]const u8, lo
     errdefer alloc.free(path);
     const read_authority = if (selected.read_authority) |value| try alloc.dupe(u8, value) else null;
     errdefer if (read_authority) |value| alloc.free(value);
+    const root_read_authority = if (selected.root_read_authority) |value| try alloc.dupe(u8, value) else null;
+    errdefer if (root_read_authority) |value| alloc.free(value);
     var copied = selected;
     copied.name = owned_name;
     copied.description = description;
     copied.path = path;
     copied.read_authority = read_authority;
+    copied.root_read_authority = root_read_authority;
     const diagnostics = try alloc.alloc(skill_runtime.SkillDiagnostic, catalog.diagnostics.len);
     var initialized: usize = 0;
     errdefer {

@@ -120,14 +120,16 @@ fn besideRequestFailure(alloc: Allocator, args: std.json.ObjectMap) Allocator.Er
     );
 }
 
+/// Takes any number of phrases: `compactor.search` looks for the first
+/// `compactor.max_search_phrases` and names the rest in its result.
 fn decodeSearch(alloc: Allocator, value: std.json.Value) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
-    const invalid = std.fmt.comptimePrint("read_tool_result field \"search\" must be 1 to {d} non-empty strings", .{compactor.max_search_phrases});
+    const invalid = "read_tool_result field \"search\" must be one or more non-empty strings";
     const items: []const std.json.Value = switch (value) {
         .string => (&value)[0..1],
         .array => |array| array.items,
         else => return .{ .failure = try alloc.dupe(u8, invalid) },
     };
-    if (items.len == 0 or items.len > compactor.max_search_phrases) return .{ .failure = try alloc.dupe(u8, invalid) };
+    if (items.len == 0) return .{ .failure = try alloc.dupe(u8, invalid) };
     for (items) |item| {
         if (item != .string or std.mem.trim(u8, item.string, " \t\r\n").len == 0) return .{ .failure = try alloc.dupe(u8, invalid) };
     }
@@ -1053,7 +1055,6 @@ test "read_tool_result opens and searches turns and tool calls saved by compacti
         }
     }
     for ([_][]const u8{
-        "{\"request\":{\"search\":[\"a\",\"b\",\"c\",\"d\"]}}",
         "{\"request\":{\"search\":[]}}",
         "{\"request\":{\"search\":[\" \"]}}",
     }) |args| switch (try decode(ctx, args)) {
@@ -1063,6 +1064,80 @@ test "read_tool_result opens and searches turns and tool calls saved by compacti
             return error.TestExpectedDecodeFailure;
         },
     };
+}
+
+test "read_tool_result search takes six phrases and finds each, and past six searches the first six and names the rest" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    var capability = try session_child_store.SessionChildCapability.initLegacyRoute(alloc, dir, .tool_results, .writable);
+    defer capability.deinit();
+    // One record per phrase, so each phrase is found in its own record.
+    const saved = [_]struct { []const u8, []const u8 }{
+        .{ "M1", "M1 turn: deploy code\nUser 1:\nthe deploy code is ZEBRA-4471\n" },
+        .{ "M2", "M2 turn: customer\nUser 2:\nthe customer is Acme Fjord\n" },
+        .{ "T3", "T3 read_file: notes/plan.md\nCall ID: c3\n\nResult:\nplan token TULIP-903\n" },
+        .{ "M4", "M4 turn: release manager\nUser 4:\nthe release manager is Ilse Varga\n" },
+        .{ "T5", "T5 read_file: data/part-01.txt\nCall ID: c5\n\nResult:\nfirst checksum 1A2B3\n" },
+        .{ "M6", "M6 turn: pending task\nUser 6:\nremind me to rotate the staging key\n" },
+    };
+    for (saved) |record| {
+        const id, const content = record;
+        var name: compactor.RecordFileBuffer = undefined;
+        var entry = try capability.atomicReplace(alloc, .tool_results, compactor.recordFile(&name, id).?, content);
+        entry.deinit(alloc);
+    }
+    const ctx: tool_dispatch.DispatchContext = .{ .allocator = alloc, .session_child_capability = &capability };
+
+    const six = "{\"search\":[\"deploy code\",\"Acme Fjord\",\"plan token\",\"release manager\",\"first checksum\",\"staging key\"]}";
+    switch (try decode(ctx, six)) {
+        .input => |value| value.deinit(alloc),
+        .failure => |text| {
+            defer alloc.free(text);
+            std.debug.print("six phrases refused: {s}\n", .{text});
+            return error.TestUnexpectedDecodeFailure;
+        },
+    }
+    const found = try runForTest(ctx, six);
+    defer alloc.free(found.text);
+    for ([_][]const u8{
+        "Every word of \"deploy code\" is in 1 turn (M1).",
+        "Every word of \"Acme Fjord\" is in 1 turn (M2).",
+        "Every word of \"plan token\" is in 1 tool call (T3).",
+        "Every word of \"release manager\" is in 1 turn (M4).",
+        "Every word of \"first checksum\" is in 1 tool call (T5).",
+        "Every word of \"staging key\" is in 1 turn (M6).",
+    }) |line| {
+        if (std.mem.find(u8, found.text, line) == null) {
+            std.debug.print("missing {s} in:\n{s}\n", .{ line, found.text });
+            return error.TestExpectedEqual;
+        }
+    }
+
+    // Past the limit nothing is refused: the first six are searched and the
+    // result names the rest, so the model can search them in another call.
+    const ten = "{\"search\":[\"deploy code\",\"Acme Fjord\",\"plan token\",\"release manager\",\"first checksum\",\"staging key\",\"codename\",\"database password\",\"image code\",\"vendor folder\"]}";
+    switch (try decode(ctx, ten)) {
+        .input => |value| value.deinit(alloc),
+        .failure => |text| {
+            defer alloc.free(text);
+            std.debug.print("ten phrases refused: {s}\n", .{text});
+            return error.TestUnexpectedDecodeFailure;
+        },
+    }
+    const partial = try runForTest(ctx, ten);
+    defer alloc.free(partial.text);
+    const note = "Searched the first 6 of 10 phrases. Not searched: \"codename\", \"database password\", \"image code\", \"vendor folder\". Search them in another read_tool_result call.\n";
+    if (!std.mem.startsWith(u8, partial.text, note)) {
+        std.debug.print("expected the result to start with:\n{s}got:\n{s}\n", .{ note, partial.text });
+        return error.TestExpectedEqual;
+    }
+    // The six it searched are found as before; the four it did not are not
+    // reported as missing.
+    try std.testing.expect(std.mem.find(u8, partial.text, "Every word of \"staging key\" is in 1 turn (M6).") != null);
+    try std.testing.expect(std.mem.find(u8, partial.text, "Every word of \"codename\"") == null);
 }
 
 /// Runs one `read_tool_result` call through decode, validate, and call, and

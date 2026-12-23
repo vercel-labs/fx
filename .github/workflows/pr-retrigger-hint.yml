@@ -1,0 +1,83 @@
+# Posts or updates one deduped PR comment with the exact re-run or reopen
+# command when a label change affects the check plan, an `architecture` PR's
+# text is edited, or a PR's base branch changes.
+#
+# Never runs CI jobs and never posts a check named `CI`. On fork pull requests
+# the token is read-only, so scripts/pr_label_plan.py writes the hint to the
+# job summary and exits 0.
+name: PR re-run hint
+
+on:
+  pull_request:
+    types: [labeled, unlabeled, edited]
+
+concurrency:
+  group: ${{ ((github.event.action == 'edited' && (github.event.changes.base != null || contains(github.event.pull_request.labels.*.name, 'architecture'))) || ((github.event.action == 'labeled' || (github.event.action == 'unlabeled' && (github.event.label.name == 'architecture' || github.event.label.name == 'size-ok'))) && contains(fromJSON('["architecture","ci:fuzz","ci:macos","ci:pgso-stale","ci:sdk","ci:sdk-model","ci:tla-configured-provider","ci:tla-mcp-call","ci:tsan","macos","size-ok"]'), github.event.label.name))) && format('pr-hint-{0}', github.event.pull_request.number) || format('pr-hint-ignore-{0}', github.run_id) }}
+  cancel-in-progress: true
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  hint:
+    name: PR re-run hint
+    if: github.event.pull_request.state == 'open' && ((github.event.action == 'edited' && (github.event.changes.base != null || contains(github.event.pull_request.labels.*.name, 'architecture'))) || ((github.event.action == 'labeled' || (github.event.action == 'unlabeled' && (github.event.label.name == 'architecture' || github.event.label.name == 'size-ok'))) && contains(fromJSON('["architecture","ci:fuzz","ci:macos","ci:pgso-stale","ci:sdk","ci:sdk-model","ci:tla-configured-provider","ci:tla-mcp-call","ci:tsan","macos","size-ok"]'), github.event.label.name)))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-checks
+
+      - name: Download the coverage map
+        if: github.event.action == 'labeled'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/map"
+          while IFS= read -r run_id; do
+            [ -n "$run_id" ] || continue
+            ready="$(
+              gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" 2>/dev/null \
+                | jq -r --arg repo "$GITHUB_REPOSITORY" '
+                  select(
+                    .path == ".github/workflows/nightly.yml"
+                    and .status == "completed"
+                    and (.event == "schedule" or .event == "workflow_dispatch")
+                    and .head_branch == "main"
+                    and .head_repository.full_name == $repo
+                    and .repository.full_name == $repo
+                  ) | .id
+                ' 2>/dev/null || true
+            )"
+            [ -n "$ready" ] || continue
+            if gh run download "$run_id" -R "$GITHUB_REPOSITORY" -n coverage-map -D "$RUNNER_TEMP/map"; then
+              printf 'Coverage map from nightly run %s\n' "$run_id"
+              break
+            fi
+          done < <(
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=coverage-map&per_page=30" 2>/dev/null \
+              | jq -r '.artifacts[] | select(.expired == false and .workflow_run.head_branch == "main" and .workflow_run.repository_id == .workflow_run.head_repository_id) | .workflow_run.id' \
+              2>/dev/null || true
+          )
+
+      - name: Post or update PR re-run hint
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -m scripts.pr_label_plan hint \
+            --event "$GITHUB_EVENT_PATH" \
+            --repo "$GITHUB_REPOSITORY" \
+            --map "$RUNNER_TEMP/map/coverage-map.json"
