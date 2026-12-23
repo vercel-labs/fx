@@ -81,6 +81,7 @@ test "a timed wait starts no task, so it works where none can run" {
 test "a ring from another thread ends a long timed wait early" {
     const Ringer = struct {
         fn run(b: *Bell) void {
+            // Kept sleep: no hook announces when `Bell.wait` enters `cond.waitTimeout`.
             std.Io.sleep(b.io, .fromMilliseconds(ring_after_ms), .awake) catch {};
             b.ring();
         }
