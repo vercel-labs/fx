@@ -221,7 +221,7 @@ CI can skip a model or omit its planted defects. Check these cases explicitly:
 
 ## Reproducing render bugs
 
-Rendering stays inline except for interactive file-approval review and the full transcript. Use `AlternateScreenOwner` in `src/ui/shell_runtime.zig` for exclusive ownership. Check that exit restores the grid, composer, cursor, paste, mouse, focus, and keyboard modes (R1.6).
+Rendering stays inline except for interactive file-approval review, the full transcript, and the catalog menu. Use `AlternateScreenOwner` in `src/ui/shell_runtime.zig` for exclusive ownership. Check that exit restores the grid, composer, cursor, paste, mouse, focus, and keyboard modes (R1.6).
 
 * For real resize events, use `tests/e2e/tmux-helpers.ts` and `cd tests/e2e && FX_SOUND=0 bun test tui-resize.test.ts`. Use the helpers' isolated server, never the developer's tmux session.
 * For deterministic replay, set `FX_DEBUG_RECORD=1` to write a private tape under `~/.fx/recordings/`, or set `FX_RECORD` to an exact file path. Replay it with `./zig-out/bin/fx replay recording.fxtape`. Use `--frames`, `--cells`, `--json`, or `--golden out.txt` as needed. Tapes contain terminal output. Recreate the failure with synthetic inputs before sharing any fixture.
@@ -236,7 +236,7 @@ Before requesting review or marking ready, verify the [required `CI` check](CONT
 | Question | Source of truth |
 | --- | --- |
 | Which checks run? | `.github/workflows/pr.yml` and `scripts/ci_check_inventory.json`. For intentional changes, run `python3 -m scripts.ci_check_inventory write` and review the diff. Keep the required `CI` check on `merge_group` and use `scripts/ci-diff-base.sh` for the queue base. |
-| Why was a job skipped? | `scripts/select_checks.py`, `scripts/ci_checks/`, and the `Plan` job summary in `.github/workflows/pr.yml`. The `macos` group skips when the change does not touch macOS code or measured macOS files. Request `ci:macos` (or `macos`) when needed. Cross-compilation alone doesn't exercise platform behavior. |
+| Why was a job skipped? | `scripts/select_checks.py`, `scripts/ci_checks/`, and the `Plan` job summary in `.github/workflows/pr.yml`. The `macos` group skips when the change does not touch macOS code or measured macOS files. Add `ci:macos` (or `macos`) and re-run `PR` (`gh run rerun <run-id>`) when needed. Cross-compilation alone doesn't exercise platform behavior. |
 | Which performance test applies? | `.github/workflows/pr.yml` (`bench-*` jobs), `.github/workflows/nightly.yml`, `benchmarks/check_budgets.py`, and `tests/e2e/tui-performance.test.ts`. For startup, use `./benchmarks/startup.sh --quick` with hyperfine. Report raw timings without subtracting a baseline. Use `benchmarks/first_frame.py` for interleaved terminal comparisons. |
 
 ### Binary size and release checks

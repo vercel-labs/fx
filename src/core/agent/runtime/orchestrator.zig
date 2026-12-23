@@ -294,14 +294,13 @@ fn outputLimitNote(arena: Allocator, limit: ?u32, ran: usize, cut: usize, cut_to
 }
 
 /// What fx shows when it goes on after a cut reply: the raised limit the
-/// next requests allow, if any, and whether the next step reasons at low
-/// effort.
-fn outputLimitNotice(arena: Allocator, limit: ?u32, ran: usize, raised: ?u32, low_effort: bool) ![]const u8 {
+/// next requests allow, if any.
+fn outputLimitNotice(arena: Allocator, limit: ?u32, ran: usize, raised: ?u32) ![]const u8 {
     const reached = try outputLimitName(arena, limit);
     const raise_text = if (raised) |tokens| try arena.print(" The next requests allow {d} output tokens.", .{tokens}) else "";
     if (ran == 0) return try arena.print(
-        "The reply reached {s} before its tool call was complete. Asking the model to do it in smaller steps{s}.{s}",
-        .{ reached, if (low_effort) ", at low effort" else "", raise_text },
+        "The reply reached {s} before its tool call was complete. Asking the model to do it in smaller steps.{s}",
+        .{ reached, raise_text },
     );
     return try arena.print(
         "The reply reached {s} and was cut off. fx ran its {d} complete tool {s} and asked the model to continue in smaller steps.{s}",
@@ -390,7 +389,7 @@ const ContinuedAnswer = struct {
 
 /// What fx shows after a reply cut off before any tool call, as it asks the
 /// model to go on.
-fn outputLimitTextNotice(arena: Allocator, limit: ?u32, text: bool, raised: ?u32, low_effort: bool) ![]const u8 {
+fn outputLimitTextNotice(arena: Allocator, limit: ?u32, text: bool, raised: ?u32) ![]const u8 {
     const reached = try outputLimitName(arena, limit);
     const raise_text = if (raised) |tokens| try arena.print(" The next requests allow {d} output tokens.", .{tokens}) else "";
     if (text) return try arena.print(
@@ -398,8 +397,8 @@ fn outputLimitTextNotice(arena: Allocator, limit: ?u32, text: bool, raised: ?u32
         .{ reached, raise_text },
     );
     return try arena.print(
-        "The reply reached {s} before any text or tool call. Asking the model to take a smaller step{s}.{s}",
-        .{ reached, if (low_effort) ", at low effort" else "", raise_text },
+        "The reply reached {s} before any text or tool call. Asking the model to take a smaller step.{s}",
+        .{ reached, raise_text },
     );
 }
 
@@ -421,15 +420,15 @@ test "output limit notes say what ran, what was cut, and how to go on" {
     );
     try std.testing.expectEqualStrings(
         "The reply reached the output limit of 32768 tokens and was cut off. fx ran its 6 complete tool calls and asked the model to continue in smaller steps. The next requests allow 65536 output tokens.",
-        try outputLimitNotice(arena, 32_768, 6, 65_536, false),
+        try outputLimitNotice(arena, 32_768, 6, 65_536),
     );
     try std.testing.expectEqualStrings(
         "The reply reached its output limit before its tool call was complete. Asking the model to do it in smaller steps.",
-        try outputLimitNotice(arena, null, 0, null, false),
+        try outputLimitNotice(arena, null, 0, null),
     );
     try std.testing.expectEqualStrings(
-        "The reply reached the output limit of 8000 tokens before its tool call was complete. Asking the model to do it in smaller steps, at low effort.",
-        try outputLimitNotice(arena, 8_000, 0, null, true),
+        "The reply reached the output limit of 8000 tokens before its tool call was complete. Asking the model to do it in smaller steps.",
+        try outputLimitNotice(arena, 8_000, 0, null),
     );
     try std.testing.expectEqualStrings(
         "The reply reached the output limit of 65536 tokens 3 times in a row before its tool calls were complete, so fx did not run them. Continue with a follow-up prompt if needed.",
@@ -449,11 +448,11 @@ test "output limit notes say what ran, what was cut, and how to go on" {
     );
     try std.testing.expectEqualStrings(
         "The reply reached the output limit of 32768 tokens and was cut off. Asking the model to continue from where it stopped. The next requests allow 65536 output tokens.",
-        try outputLimitTextNotice(arena, 32_768, true, 65_536, false),
+        try outputLimitTextNotice(arena, 32_768, true, 65_536),
     );
     try std.testing.expectEqualStrings(
-        "The reply reached its output limit before any text or tool call. Asking the model to take a smaller step, at low effort.",
-        try outputLimitTextNotice(arena, null, false, null, true),
+        "The reply reached its output limit before any text or tool call. Asking the model to take a smaller step.",
+        try outputLimitTextNotice(arena, null, false, null),
     );
 }
 
@@ -727,6 +726,80 @@ fn insertBoundaryNotes(
     try within_turn_suffix.insertSlice(arena, at, notes);
 }
 
+const SteeringGuidanceKind = enum {
+    none,
+    child_only,
+    other,
+};
+
+fn classifySteeringGuidance(guidance: []const worker_runtime.SteeringMessage) SteeringGuidanceKind {
+    if (guidance.len == 0) return .none;
+    for (guidance) |message| {
+        if (message.author != .child) return .other;
+    }
+    return .child_only;
+}
+
+/// Captures a completed reply before a child-only mid-turn report continues
+/// the turn. When `reply` normalizes to whitespace, returns early without
+/// appending or clearing `stop_state.retained_candidate`. When a prior Stop
+/// hook already retained a non-synthetic, visible candidate, folds it ahead of
+/// `reply` with `joinVisibleSegments` so the original `T1\nT2\n\nT3` ordering
+/// holds. Leaves `stop_state` unchanged on OOM.
+fn retainJoinedReply(
+    arena: Allocator,
+    joined_replies: *std.ArrayList([]const u8),
+    stop_state: *CommonStopState,
+    reply: []const u8,
+) Allocator.Error!void {
+    if (!try runtime_assistant_stream.hasVisibleCompletedPresentation(arena, reply)) return;
+    const entry: []const u8 = if (stop_state.retained_candidate) |retained|
+        if (!stop_state.retained_candidate_is_synthetic and try runtime_assistant_stream.hasVisibleCompletedPresentation(arena, retained))
+            try hooks.prompt.joinVisibleSegments(arena, retained, reply)
+        else
+            reply
+    else
+        reply;
+    try joined_replies.append(arena, entry);
+    if (stop_state.retained_candidate != null) {
+        stop_state.retained_candidate = null;
+        stop_state.retained_candidate_is_synthetic = false;
+    }
+}
+
+/// Prepends completed replies retained across child-only mid-turn joins onto a
+/// `.completed` terminal emission, omitting a trailing synthetic `"Done."`
+/// when prior joined replies exist and no real Stop-hook candidate is held.
+fn withJoinedReplies(
+    arena: Allocator,
+    joined_replies: []const []const u8,
+    terminal_text: runtime_finalization.TerminalText,
+    synthetic_empty_step: bool,
+    has_prior_retained: bool,
+) Allocator.Error!runtime_finalization.TerminalText {
+    var result = terminal_text;
+    if (joined_replies.len == 0) {
+        result.synthetic_empty = if (synthetic_empty_step)
+            if (has_prior_retained) .history_only else .all
+        else
+            .none;
+        return result;
+    }
+    var combined: std.ArrayList(u8) = .empty;
+    for (joined_replies) |segment| {
+        try runtime_assistant_stream.appendParagraphSegment(arena, &combined, segment);
+    }
+    if (!(synthetic_empty_step and !has_prior_retained)) {
+        const current = terminal_text.presentation orelse terminal_text.history;
+        if (try runtime_assistant_stream.hasVisibleCompletedPresentation(arena, current)) {
+            try runtime_assistant_stream.appendParagraphSegment(arena, &combined, current);
+        }
+    }
+    result.presentation = combined.items;
+    result.synthetic_empty = if (synthetic_empty_step) .history_only else .none;
+    return result;
+}
+
 fn append_pending_steering_after_assistant(
     deps: *const AgentRuntimeDeps,
     arena: Allocator,
@@ -736,17 +809,19 @@ fn append_pending_steering_after_assistant(
     assistant_text: []const u8,
     provider_replay: ?types.ProviderReplay,
     boundary_kind: worker_runtime.SteeringBoundaryKind,
-) !bool {
+) !SteeringGuidanceKind {
     const boundary = try take_steering_boundary(deps, finalization, arena, turn_id, boundary_kind);
     const guidance = switch (boundary) {
         .continue_turn => |messages| messages,
-        .none, .handoff, .interrupt => return false,
+        .none, .handoff, .interrupt => return .none,
     };
+    const guidance_kind = classifySteeringGuidance(guidance);
+    if (guidance_kind == .none) return .none;
 
     // A reply with no text and nothing to replay adds no assistant message, as
     // after a cancel (append_immediate_steering_after_cancel). The text is
     // copied: a caller may pass the step's streamed text, which the step frees
-    // before the next request reads the message (`tests/gateway_flow.zig`
+    // before the next request reads the message (`src/core/agent/runtime/tests/gateway_flow.zig`
     // "steering after a reply that follows a provider-run tool keeps the
     // reply's text").
     if (assistant_text.len > 0 or provider_replay != null) {
@@ -757,7 +832,7 @@ fn append_pending_steering_after_assistant(
         });
     }
     try append_steering_guidance(arena, within_turn_suffix, guidance);
-    return true;
+    return guidance_kind;
 }
 
 /// A message an agent receives mid-turn, framed by its author.
@@ -805,11 +880,26 @@ fn continue_steering_after_stop(
     finalization: *TurnFinalizationGuard,
     turn_id: u64,
     stop_state: *CommonStopState,
+    joined_replies: *std.ArrayList([]const u8),
     kind: worker_runtime.SteeringBoundaryKind,
 ) !bool {
-    const action = try observe_steering_boundary(deps, arena, arena, within_turn_suffix, finalization, turn_id, kind);
-    if (action != .continued) return false;
+    const boundary = try take_steering_boundary(deps, finalization, arena, turn_id, kind);
+    const guidance = switch (boundary) {
+        .continue_turn => |messages| messages,
+        .none, .handoff, .interrupt => return false,
+    };
+    const guidance_kind = classifySteeringGuidance(guidance);
+    if (guidance_kind == .none) return false;
+    try append_steering_guidance(arena, within_turn_suffix, guidance);
+    if (guidance_kind == .child_only and !stop_state.retained_candidate_is_synthetic) {
+        if (stop_state.retained_candidate) |retained| {
+            if (try runtime_assistant_stream.hasVisibleCompletedPresentation(arena, retained)) {
+                try joined_replies.append(arena, retained);
+            }
+        }
+    }
     stop_state.retained_candidate = null;
+    stop_state.retained_candidate_is_synthetic = false;
     stop_state.latest_partial = null;
     stop_state.dispatched = false;
     stop_state.user_stop_done = false;
@@ -831,6 +921,7 @@ fn steerAfterCancelledStop(
     if (!step_left) return false;
     if (!try append_immediate_steering_after_cancel(deps, arena, within_turn_suffix, finalization, turn_id, "")) return false;
     stop_state.retained_candidate = null;
+    stop_state.retained_candidate_is_synthetic = false;
     stop_state.latest_partial = null;
     return true;
 }
@@ -846,6 +937,7 @@ fn continueAfterFxStopAllowed(
     finalization: *TurnFinalizationGuard,
     turn_id: u64,
     stop_state: *CommonStopState,
+    joined_replies: *std.ArrayList([]const u8),
     user_hooks: *runtime_user_hooks.TurnHooks,
     user_stop_message: ?[]const u8,
     reply: []const u8,
@@ -856,7 +948,7 @@ fn continueAfterFxStopAllowed(
     const user_stop_may_continue = user_stop_message != null or
         user_hooks.stopPending(stop_state.user_stop_continuations, stop_state.user_stop_done);
     const kind: worker_runtime.SteeringBoundaryKind = if (user_stop_may_continue) .model else .finalizing;
-    if (can_continue and try continue_steering_after_stop(deps, arena, within_turn_suffix, finalization, turn_id, stop_state, kind)) return true;
+    if (can_continue and try continue_steering_after_stop(deps, arena, within_turn_suffix, finalization, turn_id, stop_state, joined_replies, kind)) return true;
     const message = user_stop_message orelse if (can_continue)
         user_hooks.stop(arena, reply, stop_state.user_stop_continuations)
     else
@@ -870,7 +962,7 @@ fn continueAfterFxStopAllowed(
         });
         return true;
     }
-    return can_continue and try continue_steering_after_stop(deps, arena, within_turn_suffix, finalization, turn_id, stop_state, .finalizing);
+    return can_continue and try continue_steering_after_stop(deps, arena, within_turn_suffix, finalization, turn_id, stop_state, joined_replies, .finalizing);
 }
 
 /// Settles a cancel that steering asked for as a finished reply's tools phase ended, before the reply's Stop hooks
@@ -894,7 +986,7 @@ fn settleSteeringAfterReply(
         _ = try take_steering_boundary(deps, finalization, arena, turn_id, .release);
         return false;
     }
-    return append_pending_steering_after_assistant(deps, arena, within_turn_suffix, finalization, turn_id, reply, provider_replay, .model);
+    return (try append_pending_steering_after_assistant(deps, arena, within_turn_suffix, finalization, turn_id, reply, provider_replay, .model)) != .none;
 }
 
 /// The resend a step's request planned after a failed attempt.
@@ -1005,6 +1097,7 @@ const StepCancel = struct {
     ) ![]const u8 {
         try request_recovery.cancel();
         try stream_ctx.provisional_statuses.finishTrackedCancelled(self.deps, stream_ctx.alloc, self.arena, self.turn_id);
+        try stream_ctx.resolveHeldResponseLanguageOnCancel();
         const partial_assistant = stream_ctx.interruption_source_or("");
         try runtime_assistant_stream.flushAssistantStream(stream_ctx);
         return partial_assistant;
@@ -1067,6 +1160,7 @@ const StepCancel = struct {
     fn steerInStep(self: *const StepCancel, stream_ctx: *runtime_assistant_stream.StreamChunkContext) !bool {
         runtime_telemetry.traceCancelObserved(self.step_ctx, false);
         try stream_ctx.provisional_statuses.finishTrackedCancelled(self.deps, stream_ctx.alloc, self.arena, self.turn_id);
+        try stream_ctx.resolveHeldResponseLanguageOnCancel();
         try runtime_assistant_stream.flushAssistantStream(stream_ctx);
         if (!try self.joinSteering(stream_ctx.interruption_source_or(""))) return false;
         stream_ctx.forgetInterruptedSource();
@@ -1091,6 +1185,7 @@ const StepCancel = struct {
             .none, .interrupt => return .none,
         };
         try stream_ctx.provisional_statuses.finishTrackedCancelled(self.deps, stream_ctx.alloc, self.arena, self.turn_id);
+        try stream_ctx.resolveHeldResponseLanguageOnCancel();
         try runtime_assistant_stream.flushAssistantStream(stream_ctx);
         const partial_assistant = stream_ctx.interruption_source_or("");
         if (partial_assistant.len > 0) {
@@ -6451,6 +6546,7 @@ fn finishPendingCancelledCalls(
 
 pub const CommonStopState = struct {
     retained_candidate: ?[]const u8 = null,
+    retained_candidate_is_synthetic: bool = false,
     latest_partial: ?[]const u8 = null,
     dispatched: bool = false,
     terminal_materializing: bool = false,
@@ -6478,6 +6574,26 @@ fn streamReplaySafe(
     stream_ctx: *const runtime_assistant_stream.StreamChunkContext,
 ) bool {
     return stream_ctx.interruption_source_or("").len == 0 and !stream_ctx.saw_tool_start;
+}
+
+/// The request carries the compaction block `writer` wrote: only a
+/// checkpoint's block has a text fallback, and it keeps its replay only for
+/// the model that wrote it (`types.projectProviderReplay`).
+fn sendsCompactionBlock(messages: []const ChatMessage, writer: model_provider.ProviderSelection) bool {
+    for (messages) |message| {
+        const replay = message.provider_replay orelse continue;
+        if (message.replay_fallback != null and replay.matches(writer)) return true;
+    }
+    return false;
+}
+
+test "only a request that carries its own model's compaction block sends one" {
+    const writer: model_provider.ProviderSelection = .{ .provider = .gateway, .model = "anthropic/claude-fable-5.2" };
+    const block = ChatMessage{ .role = .assistant, .content = "summary", .provider_replay = .{ .source = writer, .parts_json = "[]" }, .replay_fallback = "fx's text", .context_origin = .handoff };
+    const signed_reply = ChatMessage{ .role = .assistant, .content = "reply", .provider_replay = .{ .source = writer, .parts_json = "[]" } };
+    try std.testing.expect(sendsCompactionBlock(&.{ block, signed_reply }, writer));
+    try std.testing.expect(!sendsCompactionBlock(&.{signed_reply}, writer));
+    try std.testing.expect(!sendsCompactionBlock(&.{block}, .{ .provider = .gateway, .model = "openai/gpt-6.1-sol" }));
 }
 
 /// Whether the current attempt has shown no output. A provider refuses a
@@ -8161,8 +8277,8 @@ fn sentHistory(job: QueuedPrompt) []const HistoryTurn {
 /// The options of the compaction request made from a step's own `options`.
 /// On a model that takes effort changes as messages, it names the session's
 /// first effort, the one a provider block saves as `reasoning_anchor`, even
-/// when the step names another: a lower-effort resend after a cut reply,
-/// or a resend without the updates a fallback refused (D106).
+/// when the step names another: a resend without the updates a fallback refused
+/// (D106).
 /// After such a refusal it sends no updates, as the compaction's own resend
 /// does (`text_completion.zig` compactWithProvider).
 fn compactionRequestOptions(
@@ -12218,6 +12334,9 @@ fn appendStablePromptContext(
     // per-step turn context after them changes (PromptCache.tla
     // SameWorktreeReuse and ContextChangeKeepsStable).
     markCacheBreakpoint(messages.items[start..]);
+    if (config.subagent_context.len > 0) {
+        try messages.append(alloc, .{ .role = .system, .content = config.subagent_context });
+    }
     if (inputs.session_context) |text| {
         // Keep at most two manual breakpoints (src/gateway/vercel_protocol.zig);
         // Gateway auto and OpenAI implicit caching still cover later blocks (Amazon Nova does not).
@@ -12401,6 +12520,20 @@ test "a /compact takes the calibration its history saved for its own provider an
     defer fresh.deinit(std.testing.allocator);
     const sized = try manualCompactionSize(arena, &fresh, &poisoned_history, .{}, 80, .gateway, "fixture/model");
     try std.testing.expectEqual(@as(usize, 90), sized.correction.?.measured);
+
+    // A continued reply saves both summed input_tokens and initial_input_tokens; /compact calibrates from initial_input_tokens.
+    var continued = [_]types.ModelCallRecord{
+        .{ .at_ms = 1, .provider = "gateway", .model = "fixture/model", .finish = "stop", .initial_input_tokens = 13_600, .input_tokens = 91_394, .request_estimate = runtime_prompt_context.estimateOf(measured) },
+    };
+    const continued_history = [_]types.HistoryTurn{.{ .assistant = .{
+        .user = .{ .text = @constCast("question") },
+        .assistant = @constCast("answer"),
+        .execution = .{ .model_calls = &continued },
+    } }};
+    var resumed: runtime_agent.Agent = .{};
+    defer resumed.deinit(std.testing.allocator);
+    const continued_sized = try manualCompactionSize(arena, &resumed, &continued_history, .{}, 80, .gateway, "fixture/model");
+    try std.testing.expectEqual(@as(usize, 13_600), continued_sized.correction.?.measured);
 }
 
 test "compaction stays below a learned context window only where the catalog gives none" {
@@ -12521,10 +12654,12 @@ fn compactWithProgress(
 }
 
 /// What the person reads when the provider writes no compaction block for
-/// this compaction: fx's own summary of every turn follows, which takes
-/// longer than the block.
-fn ownSummaryNotice(reason: compactor.OwnSummaryReason) []const u8 {
-    const after = "so fx is writing its own summary of every turn. This can take a few minutes.";
+/// this compaction: fx's own summary follows, which takes longer than the
+/// block. Null for a compaction with no request to hand the provider: only a
+/// typed `/compact` has none, and it asked the person first
+/// (`compaction_note.local_compaction_question`).
+fn ownSummaryNotice(reason: compactor.OwnSummaryReason) ?[]const u8 {
+    const after = "so fx is writing its own summary. This can take a few minutes.";
     const too_long = "The conversation is too long for the provider to compact, " ++ after;
     return switch (reason) {
         .block_failed => |failure| switch (failure) {
@@ -12536,7 +12671,7 @@ fn ownSummaryNotice(reason: compactor.OwnSummaryReason) []const u8 {
             .truncated => "The provider's compaction reply was not valid text, " ++ after,
         },
         .overflow_recovery => too_long,
-        .no_request => "The provider compacts only right before a request, " ++ after,
+        .no_request => null,
     };
 }
 
@@ -12556,7 +12691,8 @@ const CompactionProgress = struct {
 
     fn ownSummary(context: *anyopaque, reason: compactor.OwnSummaryReason) void {
         const self: *CompactionProgress = @ptrCast(@alignCast(context));
-        self.deps.pushWarningNotice(ownSummaryNotice(reason)) catch |err| {
+        const notice = ownSummaryNotice(reason) orelse return;
+        self.deps.pushWarningNotice(notice) catch |err| {
             debug_trace.logf("compaction", "own summary notice dropped: {s}", .{@errorName(err)});
         };
     }
@@ -12966,7 +13102,7 @@ test "compaction activity transaction settles only after publication and preserv
         // A tool call leaves work to summarize, so the model is asked. Its
         // output is larger than the kept budget, so the turn is compacted,
         // while its user message still fits word for word.
-        const notes = text_utils.repeat("recorded notes ", 400);
+        const notes = text_utils.repeat("recorded notes ", 1000);
         const calls = [_]types.ToolCall{.{ .id = "record-1", .name = "read_file", .arguments_json = "{\"path\":\"notes.md\"}" }};
         const results = [_]types.PersistedToolResult{.{
             .tool_call_id = @constCast("record-1"),
@@ -13375,6 +13511,9 @@ fn processQueuedPromptLoop(
     var image_route_state = image_route.step(.{}, .{ .turn_started = request_capabilities.image_input_support }).state;
     const history_messages = history_messages_ptr.*;
     var within_turn_suffix = within_turn_suffix_ptr.*;
+    // Completed replies kept across child-only mid-turn joins (`delivery=joined`),
+    // arena-backed and decoupled from `stop_state.retained_candidate`.
+    var joined_replies: std.ArrayList([]const u8) = .empty;
     var local_grants = local_grants_ptr.*;
     var turn_file_mutation_denials: runtime_tool_admission.TurnFileMutationDenials = .{};
     var turn_review_cache: runtime_tool_admission.TurnReviewCache = .{};
@@ -13398,6 +13537,13 @@ fn processQueuedPromptLoop(
     // the route binds compacts them all before its first request
     // (`tests/tla/compaction/ProviderCompaction.tla` Refold).
     var refold_kept = try keptReasoningToRefold(arena, deps.agent_stream_provider, compaction_history);
+    // A request of this turn stored the calibration, and no compaction has
+    // cleared it since: a later count of the turn is checked against it
+    // (`Agent.calibrateFromTurnRequest`).
+    var calibrated_in_turn = false;
+    // The provider refused a request for the compaction block its model
+    // wrote, so the next compaction drops it (`compactor.Request.drop_block`).
+    var drop_block = false;
     // What this turn's automatic compactions achieved, which holds or stops
     // the next one after compactions that made no progress
     // (`tests/tla/compaction/CompactionHold.tla`).
@@ -13542,11 +13688,6 @@ fn processQueuedPromptLoop(
     var empty_reply_nudged = false;
     // The limit the turn's one retry of an empty, cut-short reply set. Later
     // steps keep it until the catalog names a limit of its own.
-    // The effort of the next step when it resends a reply that hit its output
-    // limit with nothing usable; null when the next step is not a resend. A
-    // resend's own reply is never resent, so one such reply costs at most one
-    // more request.
-    var length_resend_effort: ?types.ReasoningEffort = null;
     // Replies in a row cut off at the output limit. A step that ends without
     // a cut starts the count again
     // (`tests/tla/agent_runtime/OutputLimit.tla` EveryCutGetsNote).
@@ -13675,9 +13816,6 @@ fn processQueuedPromptLoop(
             pending_context_notes.clearRetainingCapacity();
         }
         current_step_index = step + 1;
-        var resend_effort = length_resend_effort;
-        length_resend_effort = null;
-        var step_effort = resend_effort orelse job.agent_settings.effort;
         if (deps.observer) |observer| if (!joined_by_steering) observer.beginStep(current_step_index);
         var step_scope: StepExitScope = .{
             .deps = deps,
@@ -13894,6 +14032,8 @@ fn processQueuedPromptLoop(
         // screen; its resends do not repeat it.
         var auth_reason_shown = false;
         var assistant_prefill_recovery_used = false;
+        // This step dropped a compaction block its provider refused.
+        var refused_block_dropped = false;
         // Malformed tool calls this step has answered with feedback.
         var malformed_tool_call_feedbacks: usize = 0;
         var skip_next_preflight_refresh = false;
@@ -14039,11 +14179,8 @@ fn processQueuedPromptLoop(
                 // The effort and speed picked with the model apply from this
                 // request on, as the line that announced the pick says, and
                 // every later save of the turn names that speed as the
-                // person's. A lower effort that a cut reply of the old model
-                // asked for was that model's, so it goes with it.
+                // person's.
                 settings.applyTo(&job.agent_settings);
-                resend_effort = null;
-                step_effort = job.agent_settings.effort;
                 route_fast_mode = model_capabilities.requestsFastMode(job.agent_settings.fast_mode, job.agent_settings.ultrafast_mode);
                 selected_fast_mode = route_fast_mode;
                 // The picked model's levels and Fast support decide this
@@ -14372,8 +14509,8 @@ fn processQueuedPromptLoop(
                 debug_trace.eventf("history", "assistant_tail_continued", step_ctx, "messages={d}", .{noted_messages.len});
             }
             last_gateway_message_count = gateway_instructions.items.len + request_messages.len;
-            var provider_opts = config.requestProviderOptions(try model_capabilities.resolveUltrafastProviderOptions(request_capabilities, job.provider, gateway_model, step_effort, attempt_fast_mode, job.agent_settings.ultrafast_mode), job.agent_settings.gatewayRouting(job.provider));
-            runtime_telemetry.traceGatewayProviderOptions(step_ctx, gateway_model, attempt_fast_mode, step_effort, provider_opts);
+            var provider_opts = config.requestProviderOptions(try model_capabilities.resolveUltrafastProviderOptions(request_capabilities, job.provider, gateway_model, job.agent_settings.effort, attempt_fast_mode, job.agent_settings.ultrafast_mode), job.agent_settings.gatewayRouting(job.provider));
+            runtime_telemetry.traceGatewayProviderOptions(step_ctx, gateway_model, attempt_fast_mode, job.agent_settings.effort, provider_opts);
             // An effort the model does not list runs at the level it fits to
             // (`model_capabilities.effectiveEffort`), or names none when
             // nothing fits, and no turn prints a notice about it
@@ -14412,13 +14549,11 @@ fn processQueuedPromptLoop(
             // The anchor and the saved updates go only to a model that takes
             // effort changes as messages: a subagent's request can go on on
             // another model after a wait (`applyContinuedSelection`), and that
-            // model gets its own effort (D106). A resend after a reply cut
-            // while it reasoned names its lower effort itself, so that effort
-            // applies; the next step names the anchor again. So does a
-            // request the recovery module sends again without its updates
-            // after a provider refused them.
+            // model gets its own effort (D106). A request the recovery module
+            // sends again without its updates after a provider refused them
+            // names the turn's effort itself.
             const takes_effort_updates = deps.agent_stream_provider.effortUpdates(gateway_model);
-            if (effort_anchor) |anchor| if (resend_effort == null and takes_effort_updates and !request_recovery.send.no_effort_updates) {
+            if (effort_anchor) |anchor| if (takes_effort_updates and !request_recovery.send.no_effort_updates) {
                 provider_opts = model_capabilities.withEffortUpdates(request_capabilities, provider_opts, anchor);
             };
             var sent_effort_labels_buffer: [256]u8 = undefined;
@@ -14548,13 +14683,13 @@ fn processQueuedPromptLoop(
                 }
                 const usable_tokens = size.usable_tokens;
                 const compact_at_tokens = size.compact_at_tokens;
-                const next_compaction = compaction_headway.next(size, measured_request_cost.estimated_input_tokens, overflow_pending or agent.requested_compaction != null or refold_kept != null);
+                const next_compaction = compaction_headway.next(size, measured_request_cost.estimated_input_tokens, overflow_pending or refold_kept != null or drop_block);
                 if (has_new_compactable_context) switch (next_compaction) {
                     .send => {},
                     .hold => compactor.traceLog(false, "automatic compaction held: the last one made no progress estimated_tokens={d} hold_until_tokens={any} no_progress={d}", .{ measured_request_cost.estimated_input_tokens, compaction_headway.hold_until_tokens, compaction_headway.no_progress }),
                     .compact => if (compaction_headway.hold_until_tokens) |until| {
-                        if (overflow_pending or agent.requested_compaction != null or refold_kept != null)
-                            compactor.traceLog(false, "compaction runs while automatic compaction is held overflow={} manual={} refold={} estimated_tokens={d} hold_until_tokens={d}", .{ overflow_pending, agent.requested_compaction != null, refold_kept != null, measured_request_cost.estimated_input_tokens, until })
+                        if (overflow_pending or refold_kept != null or drop_block)
+                            compactor.traceLog(false, "compaction runs while automatic compaction is held overflow={} refold={} drop_block={} estimated_tokens={d} hold_until_tokens={d}", .{ overflow_pending, refold_kept != null, drop_block, measured_request_cost.estimated_input_tokens, until })
                         else
                             compactor.traceLog(false, "automatic compaction hold released estimated_tokens={d} hold_until_tokens={d}", .{ measured_request_cost.estimated_input_tokens, until });
                     },
@@ -14598,10 +14733,8 @@ fn processQueuedPromptLoop(
                         return error.ContextCapacityExceeded;
                     };
                 } else {
-                    const requested_compaction = agent.requested_compaction;
-                    agent.requested_compaction = null;
                     // Only this one counts toward the hold and the stop.
-                    const automatic_compaction = !overflow_pending and requested_compaction == null and refold_kept == null;
+                    const automatic_compaction = !overflow_pending and refold_kept == null;
                     // The pending user is source too, even before the first tool.
                     const active_prefix: types.AssistantHistoryTurn = .{
                         .user = .{ .text = job.prompt, .images = job.images, .work_id = job.work_id, .author = job.author, .input_id = job.input_id },
@@ -14647,9 +14780,11 @@ fn processQueuedPromptLoop(
                         .capabilities_fn = deps.available_model_capabilities,
                         // The request just built starts like the one sent
                         // before it, so the provider has most of it cached.
-                        // After an overflow it no longer fits, and before a
-                        // refold it holds the reasoning the provider refuses.
-                        .conversation = if (overflow_pending or refold_kept != null) null else compaction_request: {
+                        // After an overflow the provider still compacts the
+                        // part an earlier request carried (`compactor.compact`).
+                        // Before a refold it holds the reasoning the provider
+                        // refuses.
+                        .conversation = if (refold_kept != null) null else compaction_request: {
                             var anchored = request_data;
                             anchored.provider_options = compactionRequestOptions(request_capabilities, request_data.provider_options, effort_anchor, takes_effort_updates, request_recovery.send.no_effort_updates);
                             break :compaction_request anchored;
@@ -14706,6 +14841,7 @@ fn processQueuedPromptLoop(
                             // The effort this compaction's request named.
                             .reasoning_anchor = if (!takes_effort_updates) null else if (effort_anchor) |*anchor| anchor.label() else null,
                             .fold_every_turn = refold_kept != null,
+                            .drop_block = drop_block,
                         },
                     });
                     // The turn's duration leaves out the compaction, as its
@@ -14733,10 +14869,7 @@ fn processQueuedPromptLoop(
                             // image or `$skill` steer that the boundary reports
                             // as `.interrupt`, ends the turn as a cancelled
                             // compaction.
-                            if (try step_cancel.steerInStep(&stream_ctx)) {
-                                if (requested_compaction) |requested| agent.requested_compaction = requested;
-                                continue;
-                            }
+                            if (try step_cancel.steerInStep(&stream_ctx)) continue;
                             try step_cancel.interrupt(try step_cancel.stopRequest(&request_recovery, &stream_ctx), .compaction);
                             return;
                         }
@@ -14744,6 +14877,7 @@ fn processQueuedPromptLoop(
                         return err;
                     };
                     refold_kept = null;
+                    drop_block = false;
                     if (compacted) |outcome| {
                         user_hooks.postCompact(arena, "auto", outcome.cut.turns, outcome.model_text.len);
                         const raw_history_turns = history_range.rawHistoryTurnCount(compaction_history);
@@ -14752,6 +14886,13 @@ fn processQueuedPromptLoop(
                             .steering = outcome.cut.steering,
                         } else .{};
                         compacted_suffix_len += try runtime_execution_memory.retainedMessageOffset(within_turn_suffix.items[compacted_suffix_len..], active_cut);
+                        // The steps of this turn that fx's own summary kept go
+                        // without their reasoning, as its kept turns do
+                        // (`compactor.withoutReasoning`); the turn's history
+                        // is built from these messages when it ends.
+                        if (outcome.checkpoint.kept_without_reasoning) {
+                            for (within_turn_suffix.items[compacted_suffix_len..]) |*message| message.provider_replay = null;
+                        }
                         explicit_note_index = try keepExplicitSkillNote(arena, &within_turn_suffix, skills.explicit, explicit_note_index, compacted_suffix_len);
                         const next_history = try arena.alloc(HistoryTurn, outcome.retained_history.len + 1);
                         next_history[0] = .{ .compacted_summary = outcome.checkpoint };
@@ -14839,6 +14980,7 @@ fn processQueuedPromptLoop(
                         );
                         if (automatic_compaction) compaction_headway = compaction_headway.compacted(measured_request_cost.estimated_input_tokens);
                         agent.request_token_calibration = null;
+                        calibrated_in_turn = false;
                         skip_next_preflight_refresh = true;
                         // A message queued while the compaction ran must ride the
                         // rebuilt request, not wait for the reply after it.
@@ -15744,7 +15886,7 @@ fn processQueuedPromptLoop(
                         sent_effort_updates,
                         sent_effort_labels.buffered(),
                         gateway_model,
-                        step_effort.label(),
+                        job.agent_settings.effort.label(),
                     });
                     stream_result.deinit(arena);
                     stream_result_set = false;
@@ -15754,6 +15896,30 @@ fn processQueuedPromptLoop(
                     continue;
                 };
                 debug_trace.logf("recovery", "effort update refusal kept count={d} reason=the recovery module sends no request without them", .{sent_effort_updates});
+            };
+
+            // A provider can refuse the compaction block its model wrote, such
+            // as an AI Gateway fallback without on-demand compaction, and the
+            // session would send that block again on every request. Once per
+            // step, any refusal of a request that carries it drops it: the
+            // checkpoint goes on as fx's exact text, which it keeps beside the
+            // block, and the turns after it stay without their reasoning,
+            // asking no model (`compactor.Request.drop_block`). The compaction
+            // saves it like any other and the request goes again; a second
+            // refusal ends the step as before.
+            if (response_failure) |failure| if (failure.kind == .invalid_request and !refused_block_dropped and
+                !config.cancel_flag.load(.seq_cst) and attemptReplaySafe(&stream_ctx) and
+                sendsCompactionBlock(request_data.messages, .{ .provider = job.provider, .model = gateway_model }))
+            {
+                compactor.traceLog(true, "provider refused its compaction block model={s}; fx drops it for its own text", .{gateway_model});
+                refused_block_dropped = true;
+                drop_block = true;
+                stream_result.deinit(arena);
+                stream_result_set = false;
+                // A refused request reached no model.
+                recovery_strategy = resend_strategy.select(.definitely_unsent, .none);
+                reset_stream_for_next_attempt = true;
+                continue;
             };
 
             // fx refreshed the login after a 401, or took the one another fx
@@ -16007,6 +16173,7 @@ fn processQueuedPromptLoop(
                     attempt_completion.tool_calls,
                     advertised_dynamic_tool_names,
                 );
+                try stream_ctx.resolveHeldResponseLanguageOnCancel();
                 // Steering after a reply starts the next step, so it joins
                 // only when another step is allowed. A request that failed,
                 // or whose reply failed or was cut off, gave none: the cancel
@@ -16084,10 +16251,9 @@ fn processQueuedPromptLoop(
                         if (can_retry) {
                             if (!completionRanProviderTools(attempt_completion, stream_ctx.saw_provider_tool_start)) {
                                 if (deps.report_usage) |report_fn| {
-                                    if (attempt_completion.usage.input_tokens != null or
-                                        attempt_completion.usage.output_tokens != null)
-                                    {
-                                        report_fn(deps.ctx, attempt_completion.usage);
+                                    const context_usage = attempt_completion.contextUsage();
+                                    if (context_usage.input_tokens != null or context_usage.output_tokens != null) {
+                                        report_fn(deps.ctx, context_usage);
                                     }
                                 }
                             }
@@ -16510,17 +16676,17 @@ fn processQueuedPromptLoop(
             break :replay .{ .source = .{ .provider = job.provider, .model = gateway_model }, .parts_json = parts };
         } else null;
         if (successful_request_cost) |request_cost| {
-            if (completion.usage.input_tokens) |exact_input_tokens| {
+            if (completion.calibrationInputTokens()) |exact_input_tokens| {
                 if (trace_count_after_compaction) compactor.traceLog(false, "request after compaction exact_input_tokens={d} estimated_tokens={d}", .{ exact_input_tokens, request_cost.estimated_input_tokens });
                 trace_count_after_compaction = false;
                 if (!ran_provider_tools) {
-                    agent.storeRequestTokenCalibration(try model_provider.routeKey(arena, job.provider, successful_gateway_model), .{
+                    if (agent.calibrateFromTurnRequest(try model_provider.routeKey(arena, job.provider, successful_gateway_model), .{
                         .request = request_cost,
                         .exact_input_tokens = @intCast(@min(
                             exact_input_tokens,
                             std.math.maxInt(usize),
                         )),
-                    });
+                    }, calibrated_in_turn)) calibrated_in_turn = true;
                 }
             }
         }
@@ -16755,8 +16921,9 @@ fn processQueuedPromptLoop(
         // provider sub-rounds, so skip updating the context meter (`report_usage`).
         if (!ran_provider_tools) {
             if (deps.report_usage) |report_fn| {
-                if (completion.usage.input_tokens != null or completion.usage.output_tokens != null) {
-                    report_fn(deps.ctx, completion.usage);
+                const context_usage = completion.contextUsage();
+                if (context_usage.input_tokens != null or context_usage.output_tokens != null) {
+                    report_fn(deps.ctx, context_usage);
                 }
             }
         }
@@ -16945,14 +17112,6 @@ fn processQueuedPromptLoop(
                 }
             }
             const ran = if (action == .run_complete_calls) calls.complete.len else 0;
-            // A reply with nothing to run or show may have spent its limit
-            // reasoning, so the step after its note reasons less when the
-            // model offers it.
-            const lowered_effort = if ((action == .ask_smaller_steps or action == .act_now) and resend_effort == null)
-                model_capabilities.lengthResendEffort(request_capabilities, step_effort)
-            else
-                null;
-            if (lowered_effort) |effort| length_resend_effort = effort;
             const again = output_limit_cuts > 1;
             const note = if (tool_cut)
                 try outputLimitNote(arena, sent_output_limit, ran, calls.cut, calls.cut_tool, again)
@@ -16966,7 +17125,7 @@ fn processQueuedPromptLoop(
                 output_limit_cuts,
                 sent_output_limit,
                 raised,
-                if (lowered_effort) |effort| effort.label() else step_effort.label(),
+                job.agent_settings.effort.label(),
             });
             diagnostics.recordOutputLimitStop(.{
                 .model = job.model,
@@ -16990,9 +17149,9 @@ fn processQueuedPromptLoop(
                 },
             });
             const notice = if (tool_cut)
-                try outputLimitNotice(arena, sent_output_limit, ran, raised, lowered_effort != null)
+                try outputLimitNotice(arena, sent_output_limit, ran, raised)
             else
-                try outputLimitTextNotice(arena, sent_output_limit, action == .continue_text, raised, lowered_effort != null);
+                try outputLimitTextNotice(arena, sent_output_limit, action == .continue_text, raised);
             // The notice starts a line of its own when the stream's last shown
             // byte left a line open: cut text, text before a call the provider
             // dropped, text after a cut call's start, or text before a start
@@ -17096,7 +17255,7 @@ fn processQueuedPromptLoop(
             // content: the replay keeps no text part, and no part of a call
             // the turn does not send.
             if (agent_steps.allowsStep(config.agent_step_limit, step + 1) and
-                try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, finalization, turn_id, assistant_text, try cutReplyReplay(deps, arena, provider_replay, &.{}, false), .finalizing))
+                (try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, finalization, turn_id, assistant_text, try cutReplyReplay(deps, arena, provider_replay, &.{}, false), .finalizing)) != .none)
             {
                 try endReply(deps);
                 continue :agent_steps_loop;
@@ -17212,11 +17371,15 @@ fn processQueuedPromptLoop(
             if (empty_other and !empty_reply_nudged and !lifecycle.view.hasStop() and agent_steps.allowsStep(config.agent_step_limit, step + 1)) {
                 awaitHandoffMail(deps, turn_id, step_ctx);
             }
-            if (agent_steps.allowsStep(config.agent_step_limit, step + 1) and
-                try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, finalization, turn_id, history_text, history_replay, if (stopGateClosed(lifecycle, stop_state, &user_hooks)) .finalizing else .model))
-            {
-                try endReply(deps);
-                continue;
+            if (agent_steps.allowsStep(config.agent_step_limit, step + 1)) {
+                const steering_kind = try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, finalization, turn_id, history_text, history_replay, if (stopGateClosed(lifecycle, stop_state, &user_hooks)) .finalizing else .model);
+                if (steering_kind != .none) {
+                    if (steering_kind == .child_only and has_content) {
+                        try retainJoinedReply(arena, &joined_replies, stop_state, history_text);
+                    }
+                    try endReply(deps);
+                    continue;
+                }
             }
 
             if (empty_other) {
@@ -17287,7 +17450,13 @@ fn processQueuedPromptLoop(
                     job,
                     within_turn_suffix.items,
                     &summary_accumulator,
-                    persisted_text,
+                    try withJoinedReplies(
+                        arena,
+                        joined_replies.items,
+                        persisted_text,
+                        !has_content,
+                        stop_state.retained_candidate != null and !stop_state.retained_candidate_is_synthetic,
+                    ),
                     .completed,
                     if (disposition == .length_limited)
                         .length_limited
@@ -17307,6 +17476,7 @@ fn processQueuedPromptLoop(
                 .standalone_response = true,
             });
             stop_state.retained_candidate = history_text;
+            stop_state.retained_candidate_is_synthetic = !has_content;
             stop_state.latest_partial = null;
             if (!has_content) {
                 try deps.push_text(deps.ctx, .{ .saved_reply = rendered });
@@ -17360,7 +17530,7 @@ fn processQueuedPromptLoop(
             stop_state.dispatched = true;
             switch (stop_outcome) {
                 .allow => {
-                    if (try continueAfterFxStopAllowed(deps, arena, &within_turn_suffix, finalization, turn_id, stop_state, &user_hooks, user_stop_message, rendered, agent_steps.allowsStep(config.agent_step_limit, step + 1)))
+                    if (try continueAfterFxStopAllowed(deps, arena, &within_turn_suffix, finalization, turn_id, stop_state, &joined_replies, &user_hooks, user_stop_message, rendered, agent_steps.allowsStep(config.agent_step_limit, step + 1)))
                         continue :agent_steps_loop;
                     stop_state.user_stop_done = true;
                     stop_state.terminal_materializing = true;
@@ -17371,7 +17541,7 @@ fn processQueuedPromptLoop(
                         job,
                         within_turn_suffix.items,
                         &summary_accumulator,
-                        .{ .history = "", .presentation = history_text },
+                        try withJoinedReplies(arena, joined_replies.items, .{ .history = "", .presentation = history_text }, !has_content, false),
                         .completed,
                         if (disposition == .length_limited)
                             .length_limited
@@ -18387,7 +18557,7 @@ fn processQueuedPromptLoop(
                         advertised_dynamic_tool_names,
                     );
                     try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
-                    try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, partial_assistant, cancelled_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
+                    try runtime_interruption.persistInterruptedTurnWithPendingOnce(deps, finalization, job, partial_assistant, cancelled_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing, later_calls);
                     finish_trace.finish("interrupted");
                     return;
                 }
@@ -18420,7 +18590,7 @@ fn processQueuedPromptLoop(
                     advertised_dynamic_tool_names,
                 );
                 try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
-                try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, partial_assistant, identity_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
+                try runtime_interruption.persistInterruptedTurnWithPendingOnce(deps, finalization, job, partial_assistant, identity_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing, effective_tool_calls[tool_call_index + 1 ..]);
                 finish_trace.finish("interrupted");
                 return;
             }
@@ -19356,7 +19526,7 @@ fn processQueuedPromptLoop(
                     advertised_dynamic_tool_names,
                 );
                 try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
-                try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, partial_assistant, identity_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
+                try runtime_interruption.persistInterruptedTurnWithPendingOnce(deps, finalization, job, partial_assistant, identity_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing, effective_tool_calls[tool_call_index + 1 ..]);
                 finish_trace.finish("interrupted");
                 return;
             };
@@ -19678,7 +19848,7 @@ fn processQueuedPromptLoop(
                     advertised_dynamic_tool_names,
                 );
                 try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
-                try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, partial_assistant, identity_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
+                try runtime_interruption.persistInterruptedTurnWithPendingOnce(deps, finalization, job, partial_assistant, identity_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing, effective_tool_calls[tool_call_index + 1 ..]);
                 finish_trace.finish("interrupted");
                 return;
             }
@@ -19823,6 +19993,7 @@ fn processQueuedPromptLoop(
                     .{ .waited_for = tool_display_target }
                 else
                     null;
+                const pending_siblings = effective_tool_calls[tool_call_index + 1 ..];
                 const persist_error = if (execution_is_command)
                     runtime_interruption.persistInterruptedCommandTurnOnce(
                         deps,
@@ -19837,6 +20008,7 @@ fn processQueuedPromptLoop(
                         stop_state.retained_candidate,
                         &stop_state.terminal_materializing,
                         cancelled_command,
+                        pending_siblings,
                     )
                 else if (cancelled_wait) |wait|
                     runtime_interruption.persistInterruptedWaitTurnOnce(
@@ -19852,9 +20024,10 @@ fn processQueuedPromptLoop(
                         stop_state.retained_candidate,
                         &stop_state.terminal_materializing,
                         wait,
+                        pending_siblings,
                     )
                 else
-                    runtime_interruption.persistInterruptedTurnOnce(
+                    runtime_interruption.persistInterruptedTurnWithPendingOnce(
                         deps,
                         finalization,
                         job,
@@ -19866,6 +20039,7 @@ fn processQueuedPromptLoop(
                         within_turn_suffix.items,
                         stop_state.retained_candidate,
                         &stop_state.terminal_materializing,
+                        pending_siblings,
                     );
                 persist_error catch |err| {
                     if (interrupted_persisted) tool_scope.command_replay_capture = null;
@@ -20109,7 +20283,7 @@ fn processQueuedPromptLoop(
                     job,
                     within_turn_suffix.items,
                     &summary_accumulator,
-                    assistant_text,
+                    try withJoinedReplies(arena, joined_replies.items, assistant_text, false, false),
                     .completed,
                     null,
                     &finish_trace,
@@ -20224,7 +20398,7 @@ fn processQueuedPromptLoop(
             try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
             if (step_batch.stop_reason == null and
                 agent_steps.allowsStep(config.agent_step_limit, step + 1) and
-                try append_pending_steering_after_assistant(
+                (try append_pending_steering_after_assistant(
                     deps,
                     arena,
                     &within_turn_suffix,
@@ -20233,7 +20407,7 @@ fn processQueuedPromptLoop(
                     terminal_history orelse "",
                     terminal_replay,
                     .cancelled,
-                ))
+                )) != .none)
             {
                 step_cancel.resend.drop();
                 if (terminal_reply != null) try endReply(deps);
@@ -20277,7 +20451,7 @@ fn processQueuedPromptLoop(
                 job,
                 within_turn_suffix.items,
                 &summary_accumulator,
-                assistant_text,
+                try withJoinedReplies(arena, joined_replies.items, assistant_text, false, false),
                 .completed,
                 null,
                 &finish_trace,
@@ -20342,11 +20516,15 @@ fn processQueuedPromptLoop(
                 if (user_stop_message == null) stop_state.user_stop_done = true;
             }
 
-            if (agent_steps.allowsStep(config.agent_step_limit, step + 1) and
-                try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, finalization, turn_id, terminal_history.?, terminal_replay, if (stopGateClosed(lifecycle, stop_state, &user_hooks)) .finalizing else .model))
-            {
-                try endReply(deps);
-                continue;
+            if (agent_steps.allowsStep(config.agent_step_limit, step + 1)) {
+                const steering_kind = try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, finalization, turn_id, terminal_history.?, terminal_replay, if (stopGateClosed(lifecycle, stop_state, &user_hooks)) .finalizing else .model);
+                if (steering_kind != .none) {
+                    if (steering_kind == .child_only) {
+                        try retainJoinedReply(arena, &joined_replies, stop_state, raw_final);
+                    }
+                    try endReply(deps);
+                    continue;
+                }
             }
 
             if (stopGateClosed(lifecycle, stop_state, &user_hooks)) {
@@ -20377,7 +20555,13 @@ fn processQueuedPromptLoop(
                     job,
                     within_turn_suffix.items,
                     &summary_accumulator,
-                    persisted_text,
+                    try withJoinedReplies(
+                        arena,
+                        joined_replies.items,
+                        persisted_text,
+                        false,
+                        stop_state.retained_candidate != null and !stop_state.retained_candidate_is_synthetic,
+                    ),
                     .completed,
                     null,
                     &finish_trace,
@@ -20395,6 +20579,7 @@ fn processQueuedPromptLoop(
                 .standalone_response = true,
             });
             stop_state.retained_candidate = retained_final;
+            stop_state.retained_candidate_is_synthetic = false;
             stop_state.latest_partial = null;
             try endReply(deps);
 
@@ -20444,7 +20629,7 @@ fn processQueuedPromptLoop(
             stop_state.dispatched = true;
             switch (stop_outcome) {
                 .allow => {
-                    if (try continueAfterFxStopAllowed(deps, arena, &within_turn_suffix, finalization, turn_id, stop_state, &user_hooks, user_stop_message, rendered, agent_steps.allowsStep(config.agent_step_limit, step + 1)))
+                    if (try continueAfterFxStopAllowed(deps, arena, &within_turn_suffix, finalization, turn_id, stop_state, &joined_replies, &user_hooks, user_stop_message, rendered, agent_steps.allowsStep(config.agent_step_limit, step + 1)))
                         continue :agent_steps_loop;
                     stop_state.user_stop_done = true;
                     stop_state.terminal_materializing = true;
@@ -20455,7 +20640,7 @@ fn processQueuedPromptLoop(
                         job,
                         within_turn_suffix.items,
                         &summary_accumulator,
-                        .{ .history = "", .presentation = retained_final },
+                        try withJoinedReplies(arena, joined_replies.items, .{ .history = "", .presentation = retained_final }, false, false),
                         .completed,
                         null,
                         &finish_trace,
@@ -20664,6 +20849,7 @@ pub fn finishCommonAssistantTerminal(
         trace_outcome,
         replay,
         presentation_text,
+        assistant_text.synthetic_empty,
     );
 }
 
@@ -20680,6 +20866,7 @@ fn finishCommonAssistantTerminalWithExecution(
     trace_outcome: []const u8,
     replay: ?types.ProviderReplay,
     presentation_text: ?[]const u8,
+    synthetic_empty: types.SyntheticEmpty,
 ) !void {
     try runtime_finalization.finishAssistantTerminalWithExecution(
         deps,
@@ -20694,6 +20881,7 @@ fn finishCommonAssistantTerminalWithExecution(
         trace_outcome,
         replay,
         presentation_text,
+        synthetic_empty,
     );
 }
 

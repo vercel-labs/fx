@@ -1212,8 +1212,12 @@ pub const Provider = struct {
     /// has its own limit below any provider's.
     max_request_bytes: ?usize = null,
     /// Whose own on-demand compaction writes `model`'s compaction block
-    /// through this provider; null when none does.
+    /// through this provider; null when none does. The only answer to
+    /// whether a compaction asks the provider for its block: callers ask
+    /// `providerCompaction` and never check the provider id themselves. Only
+    /// the AI Gateway stream sets it (`vercel_model_policy.providerCompaction`).
     provider_compaction_fn: ?*const fn (model: []const u8) ?model_capabilities.ProviderCompaction = null,
+    keeps_turns_after_block_fn: ?*const fn (model: []const u8) bool = null,
     /// A reply `model` wrote keeps its reasoning only after the exact
     /// messages it was written after, for any model whose replies a session
     /// on this provider may hold. A provider that also sets
@@ -1256,6 +1260,12 @@ pub const Provider = struct {
     pub fn providerCompaction(self: Provider, model: []const u8) ?model_capabilities.ProviderCompaction {
         const find = self.provider_compaction_fn orelse return null;
         return find(model);
+    }
+
+    /// Whether turns stay unchanged after `model`'s own compaction block.
+    pub fn keepsTurnsAfterBlock(self: Provider, model: []const u8) bool {
+        const keeps = self.keeps_turns_after_block_fn orelse return true;
+        return keeps(model);
     }
 
     /// A reply `model` wrote keeps its reasoning only after the exact

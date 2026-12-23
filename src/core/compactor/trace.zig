@@ -13,6 +13,8 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const chat_totals = @import("../shared/chat_totals.zig");
 
+const enabled = debug_trace.local_diagnostics_enabled;
+
 const trace_scope = "context_compaction";
 
 /// Records an informational compaction decision in the always-on ring and
@@ -157,6 +159,7 @@ var chat_failures: chat_totals.ChatTotals(ChatFailures) = .{};
 // Keep format specialization at the caller while sharing ring mutation without
 // adding another Event-sized stack copy.
 inline fn record(kind: Kind, ctx: debug_trace.TraceContext, failed: bool, comptime fmt: []const u8, args: anytype) void {
+    if (comptime !enabled) return;
     var recorded: Event = .{
         .timestamp_ms = io_mod.milliTimestamp(),
         .turn_id = ctx.turn_id,
@@ -192,6 +195,7 @@ noinline fn append_recorded_event(event: *Event) void {
 }
 
 pub fn snapshot(out: []Event) usize {
+    if (comptime !enabled) return 0;
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
@@ -201,6 +205,7 @@ pub fn snapshot(out: []Event) usize {
 /// Copies the newest kept failed events into `out`, oldest first. Later
 /// events never remove them; only newer failures and `reset` do.
 pub fn snapshotFailures(out: []Event) usize {
+    if (comptime !enabled) return 0;
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
@@ -210,6 +215,7 @@ pub fn snapshotFailures(out: []Event) usize {
 /// Failed events recorded this session, including any the failure ring no
 /// longer holds.
 pub fn failureCount() u64 {
+    if (comptime !enabled) return 0;
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
@@ -218,6 +224,7 @@ pub fn failureCount() u64 {
 
 /// Starts counting the failed events of `chat` from zero.
 pub fn openChat(chat: u64) void {
+    if (comptime !enabled) return;
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
@@ -226,6 +233,7 @@ pub fn openChat(chat: u64) void {
 
 /// Stops counting the failed events of `chat`.
 pub fn closeChat(chat: u64) void {
+    if (comptime !enabled) return;
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
@@ -235,6 +243,7 @@ pub fn closeChat(chat: u64) void {
 /// Failed events of `chat` since it opened, kept or not, or null when it
 /// keeps no count (`chat_totals.capacity`).
 pub fn chatFailureCount(chat: u64) ?u64 {
+    if (comptime !enabled) return null;
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
@@ -243,6 +252,7 @@ pub fn chatFailureCount(chat: u64) ?u64 {
 }
 
 pub fn reset() void {
+    if (comptime !enabled) return;
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);

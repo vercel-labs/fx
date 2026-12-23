@@ -728,7 +728,7 @@ const Retries = struct {
     /// Waits until the plan sends its next try, and shows that it waits
     /// with its countdown, then that it sends again. Esc, through
     /// `cancel_flag`, ends the wait and the review
-    /// (`tests/tla/auto_classifier/ReviewWait.tla` EscEnds).
+    /// (`tests/tla/auto_classifier/ReviewWait.tla` Esc).
     fn wait(self: *Retries, cancel_flag: *std.atomic.Value(bool)) error{Cancelled}!void {
         self.showPlanned();
         var next_tick_ms = retryNowMs() +| retry_tick_ms;

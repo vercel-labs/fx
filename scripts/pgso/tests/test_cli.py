@@ -108,7 +108,7 @@ class PgsoCliTests(unittest.TestCase):
             self.assertNotIn("Traceback", cli.stderr)
             self.assertIn("invalid --shard", cli.stderr)
             self.assertLess(len(cli.stderr), 512)
-        for target in (None, "aarch64-macos"):
+        for target in (None, "x86_64-macos"):
             with self.subTest(target=target), self.assertRaises(SystemExit):
                 parse_args([*self.required_arguments("unit-tests"), *(("--target", target) if target else ())])
 
@@ -337,9 +337,9 @@ class PgsoCliTests(unittest.TestCase):
             no_merge_functions=None,
             cold_rodata_exclude_functions=None,
         ):
-            # macOS has no startup exemption, so nothing gets optsize or is kept out of outlining.
-            self.assertIsNone(opt_size_functions)
-            self.assertIsNone(no_outline_functions)
+            # macOS runs CLI startup exemption, passing startup_exempt and startup_order.
+            self.assertEqual(paths.startup_exempt, opt_size_functions)
+            self.assertEqual(paths.startup_order, no_outline_functions)
             self.assertIsNone(no_merge_functions)
             self.assertIsNone(cold_rodata_exclude_functions)
             paths.profile_use_ir.write_text("ir\n", encoding="utf-8")
@@ -380,6 +380,7 @@ class PgsoCliTests(unittest.TestCase):
             merge_profile_batch=mock.Mock(side_effect=merge_profile),
             profile_evidence=mock.Mock(return_value={}),
             run_corpus=mock.Mock(side_effect=fake_run_corpus),
+            exempt_cold_startup_functions=mock.Mock(return_value={}),
             collect_no_merge_functions=mock.Mock(return_value=None),
             collect_cold_rodata_exclude_functions=mock.Mock(return_value=None),
             _profile_summary=mock.Mock(return_value={}),
@@ -390,6 +391,9 @@ class PgsoCliTests(unittest.TestCase):
             verify_candidate=mock.Mock(return_value=candidate),
             profile_linked_benchmark_evidence=mock.Mock(return_value={}),
             run_behavior_corpus=mock.Mock(return_value=CorpusResult()),
+            run_differential_corpus=mock.Mock(
+                return_value=mock.Mock(status="passed", passed=1, failed=0, results=())
+            ),
             measure_startup=mock.Mock(return_value=()),
             measure_heavy_workloads=mock.Mock(side_effect=capture_heavy),
         ) as mocks, mock.patch.object(
