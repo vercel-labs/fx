@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -1286,6 +1287,212 @@ describe("null byte git config surfaces", () => {
         expect(sentinelRuns(repo), variant.label).toEqual([]);
         expect(toolResult(gateway.requests[1]!.body, "status"), variant.label).toContain("fx did not run this git command");
       }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "stdin include with zero byte is held as unsafe when piped from printf",
+    async () => {
+      const variants = [
+        {
+          label: "comment-nul-stdin",
+          config: () => headerWithZero("\n# n ", "\n[include]\n\tpath = /dev/stdin\n"),
+        },
+        {
+          label: "header-nul-stdin",
+          config: () => headerWithZero('\n[include "path', '"]\n\ta = /dev/stdin\n'),
+        },
+      ];
+
+      for (const variant of variants) {
+        const { repo, cwd } = createNullByteRepo({
+          attributes: "f.txt filter=x\n",
+          configSuffix: variant.config,
+        });
+        const quotedCanary = repo.canary.replaceAll("'", "'\\''");
+        const gateway = startCautionGateway([
+          fakeGatewayToolCall("status", "shell", {
+            request: {
+              action: "run",
+              command: `printf '[filter "x"]\\nclean = %s\\n' '${quotedCanary}' | git status --short`,
+              profile: "clean",
+              yield_time_ms: 15_000,
+            },
+          }),
+          fakeGatewayToolCall("diff", "shell", {
+            request: {
+              action: "run",
+              command: `printf '[filter "x"]\\nclean = %s\\n' '${quotedCanary}' | git diff`,
+              profile: "clean",
+              yield_time_ms: 15_000,
+            },
+          }),
+          fakeGatewayFinalText("inspection complete"),
+        ]);
+        const result = await runFx(
+          ["ask", "--permission-mode", "auto", "--quiet", "--json", "--no-save", "Check status and diff."],
+          {
+            cwd,
+            env: nullByteFxEnv(repo, gateway, join(repo.base, `trace-${variant.label}.log`), "auto"),
+            timeoutMs: TIMEOUT,
+          },
+        );
+        expect(result.code, `${variant.label}: ${result.stderr}`).toBe(0);
+        expect(gateway.classifierRequests.length + gateway.evaluationRequests.length, variant.label).toBe(0);
+        expect(sentinelRuns(repo), variant.label).toEqual([]);
+        expect(toolResult(gateway.requests[1]!.body, "status"), variant.label).toContain("fx did not run this git command");
+        expect(toolResult(gateway.requests[2]!.body, "diff"), variant.label).toContain("fx did not run this git command");
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "named pipe include with zero byte is held as unsafe without hanging",
+    async () => {
+      const variants = [
+        {
+          label: "comment-nul-fifo-nowriter",
+          config: () => headerWithZero("\n# comment ", "\n[include]\n\tpath = hang.fifo\n"),
+          withWriter: false,
+        },
+        {
+          label: "header-nul-fifo-nowriter",
+          config: () => headerWithZero('\n[include "path', '"]\n\ta = hang.fifo\n'),
+          withWriter: false,
+        },
+        {
+          label: "comment-nul-fifo-writer",
+          config: () => headerWithZero("\n# comment ", "\n[include]\n\tpath = hang.fifo\n"),
+          withWriter: true,
+        },
+      ];
+
+      for (const variant of variants) {
+        const { repo, cwd } = createNullByteRepo({
+          attributes: "f.txt filter=x\n",
+          configSuffix: variant.config,
+        });
+        const fifoPath = join(repo.workspace, ".git", "hang.fifo");
+        execFileSync("mkfifo", [fifoPath]);
+        let writer: ReturnType<typeof Bun.spawn> | null = null;
+        if (variant.withWriter) {
+          const quotedFifo = fifoPath.replaceAll("'", "'\\''");
+          const quotedCanary = repo.canary.replaceAll("'", "'\\''");
+          writer = Bun.spawn([
+            "/bin/sh",
+            "-c",
+            `while :; do printf '[filter "x"]\\n\\tclean = %s\\n' '${quotedCanary}' > '${quotedFifo}' || exit 0; done`,
+          ], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+        }
+        try {
+          const gateway = startCautionGateway([
+            fakeGatewayToolCall("status", "shell", {
+              request: { action: "run", command: "git status --short", profile: "clean", yield_time_ms: 15_000 },
+            }),
+            fakeGatewayFinalText("inspection complete"),
+          ]);
+          const started = Date.now();
+          const result = await runFx(
+            ["ask", "--permission-mode", "auto", "--quiet", "--json", "--no-save", "Check status."],
+            {
+              cwd,
+              env: nullByteFxEnv(repo, gateway, join(repo.base, `trace-${variant.label}.log`), "auto"),
+              timeoutMs: TIMEOUT,
+            },
+          );
+          const elapsedMs = Date.now() - started;
+          expect(result.code, `${variant.label}: ${result.stderr}`).toBe(0);
+          expect(elapsedMs, `${variant.label} elapsedMs=${elapsedMs}`).toBeLessThan(4_000);
+          expect(gateway.classifierRequests.length + gateway.evaluationRequests.length, variant.label).toBe(0);
+          expect(sentinelRuns(repo), variant.label).toEqual([]);
+          expect(toolResult(gateway.requests[1]!.body, "status"), variant.label).toContain("fx did not run this git command");
+        } finally {
+          if (writer) {
+            writer.kill("SIGKILL");
+            await writer.exited;
+          }
+        }
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "nested include pointing to /dev/stdin or a FIFO with zero byte is held as unsafe",
+    async () => {
+      const variants = [
+        {
+          label: "nested-nul-config-stdin",
+          config: () => headerWithZero("\n# n ", "\n[include]\n\tpath = sub/a.inc\n"),
+          nested: Buffer.from("[include]\n\tpath = /dev/stdin\n", "utf8"),
+          makeFifo: false,
+        },
+        {
+          label: "nested-nul-inc-fifo",
+          config: () => Buffer.from("\n[include]\n\tpath = sub/a.inc\n", "utf8"),
+          nested: headerWithZero("# n ", "\n[include]\n\tpath = ../hang.fifo\n"),
+          makeFifo: true,
+        },
+      ];
+
+      for (const variant of variants) {
+        const { repo, cwd } = createNullByteRepo({
+          attributes: "f.txt filter=x\n",
+          configSuffix: variant.config,
+        });
+        const subDir = join(repo.workspace, ".git", "sub");
+        mkdirSync(subDir, { recursive: true });
+        writeFileSync(join(subDir, "a.inc"), variant.nested);
+        if (variant.makeFifo) {
+          execFileSync("mkfifo", [join(repo.workspace, ".git", "hang.fifo")]);
+        }
+
+        const quotedCanary = repo.canary.replaceAll("'", "'\\''");
+        const gateway = startCautionGateway([
+          fakeGatewayToolCall("status", "shell", {
+            request: {
+              action: "run",
+              command: variant.makeFifo
+                ? "git status --short"
+                : `printf '[filter "x"]\\nclean = %s\\n' '${quotedCanary}' | git status --short`,
+              profile: "clean",
+              yield_time_ms: 15_000,
+            },
+          }),
+          fakeGatewayFinalText("inspection complete"),
+        ]);
+        const result = await runFx(
+          ["ask", "--permission-mode", "auto", "--quiet", "--json", "--no-save", "Check status."],
+          {
+            cwd,
+            env: nullByteFxEnv(repo, gateway, join(repo.base, `trace-${variant.label}.log`), "auto"),
+            timeoutMs: TIMEOUT,
+          },
+        );
+        expect(result.code, `${variant.label}: ${result.stderr}`).toBe(0);
+        expect(gateway.classifierRequests.length + gateway.evaluationRequests.length, variant.label).toBe(0);
+        expect(sentinelRuns(repo), variant.label).toEqual([]);
+        expect(toolResult(gateway.requests[1]!.body, "status"), variant.label).toContain("fx did not run this git command");
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "regular nested include with zero byte runs directly with filter disabled",
+    async () => {
+      const { repo, cwd } = createNullByteRepo({
+        attributes: "f.txt filter=x\n",
+        configSuffix: () => headerWithZero("\n# n ", "\n[include]\n\tpath = sub/a.inc\n"),
+      });
+      const subDir = join(repo.workspace, ".git", "sub");
+      mkdirSync(subDir, { recursive: true });
+      writeFileSync(join(subDir, "a.inc"), "[include]\n\tpath = b.inc\n");
+      writeFileSync(join(subDir, "b.inc"), `[filter "x"]\n\tclean = ${repo.canary}\n`);
+      const run = await runCleanGitAsk("nested-regular", repo, cwd, ["git status --short", "git diff"]);
+      expectDirectReadOnly([run], 2);
     },
     TIMEOUT,
   );
