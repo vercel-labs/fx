@@ -12434,7 +12434,16 @@ test.skipIf(!tmuxAvailable())(
         width: 110,
         height: 32,
       });
-      await active.waitForPane((pane) => pane.includes("MAIN_SAW_REPORT") && hasEmptyComposer(pane) && turnSettled(pane), UPGRADE_TIMEOUT);
+      // `draft_saver` persists `"draft held"` after `quiet_ms` (300 ms), so
+      // depending on whether `kill -9` landed before or after that write, `-c`
+      // restores either an empty composer or `"draft held"`.
+      await active.waitForPane(
+        (pane) =>
+          pane.includes("MAIN_SAW_REPORT") &&
+          (hasEmptyComposer(pane) || composerContains(pane, "draft held")) &&
+          turnSettled(pane),
+        UPGRADE_TIMEOUT,
+      );
 
       const solo = soloBodies();
       const soloAfterKill = gateway.requests.slice(requestsAtKill).map((request) => request.body).filter(isSoloSubagentRequest);
