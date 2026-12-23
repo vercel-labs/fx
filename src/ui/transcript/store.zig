@@ -93,7 +93,10 @@ pub fn readOnlyPreparationView(self: anytype, include_assistant_tail: bool) @Typ
     }
     if (comptime @hasField(Runtime, "preparation_read_only")) view.preparation_read_only = true;
     if (comptime @hasField(Runtime, "frozen_prefix")) {
-        view.frozen_prefix = self.frozen_prefix;
+        view.frozen_prefix = if (comptime @hasDecl(Runtime, "borrowedFrozenPrefix"))
+            self.borrowedFrozenPrefix().*
+        else
+            self.frozen_prefix;
         view.frozen_prefix.read_only = true;
     }
     if (comptime @hasField(Runtime, "frozen_prefix_source")) view.frozen_prefix_source = null;
@@ -766,17 +769,26 @@ pub fn pruneOrphanedCommandStateAndReport(self: anytype, alloc: Allocator) !bool
         return false;
     }
     // A pruned detail takes its process row out of its block's render, so
-    // the sync comes after it.
+    // the sync comes after it. If any detail was removed, a pruned-range-only
+    // block may now be orphaned, so leave `command_output_state_clean` false.
+    var details_pruned = false;
     if (comptime @hasDecl(@TypeOf(self.*), "pruneToolDetailsForRetainedEntries")) {
+        const details_before = if (comptime hasNotebookField(@TypeOf(self.*), "tool_details"))
+            self.notebook.tool_details.items.len
+        else
+            0;
         try rebuildEntryIdSet(self, alloc, &entry_ids);
         self.pruneToolDetailsForRetainedEntries(alloc, &entry_ids);
+        if (comptime hasNotebookField(@TypeOf(self.*), "tool_details")) {
+            details_pruned = self.notebook.tool_details.items.len != details_before;
+        }
     }
     _ = try command_output_runtime.syncCommandOutputBlockEntries(self, alloc);
     try self.refreshFoldedCommandSummaryIndices(alloc);
     try rebuildTranscriptCacheAfterStructuredRewrite(self, alloc, "structured retention");
     requestTranscriptPaint(self);
     if (comptime hasNotebookField(@TypeOf(self.*), "command_output_state_clean")) {
-        self.notebook.command_output_state_clean = true;
+        self.notebook.command_output_state_clean = !details_pruned;
     }
     return true;
 }
@@ -881,17 +893,26 @@ pub fn dropEntries(self: anytype, alloc: Allocator, ids: []const u32) !bool {
     _ = pruneOrphanedFoldedCommandBlocks(self, alloc, &entry_ids);
     _ = pruneOrphanedCommandOutputBlocks(self, alloc, &entry_ids);
     // A pruned detail takes its process row out of its block's render, so
-    // the sync comes after it.
+    // the sync comes after it. If any detail was removed, a pruned-range-only
+    // block may now be orphaned, so leave `command_output_state_clean` false.
+    var details_pruned = false;
     if (comptime @hasDecl(@TypeOf(self.*), "pruneToolDetailsForRetainedEntries")) {
+        const details_before = if (comptime hasNotebookField(@TypeOf(self.*), "tool_details"))
+            self.notebook.tool_details.items.len
+        else
+            0;
         try rebuildEntryIdSet(self, alloc, &entry_ids);
         self.pruneToolDetailsForRetainedEntries(alloc, &entry_ids);
+        if (comptime hasNotebookField(@TypeOf(self.*), "tool_details")) {
+            details_pruned = self.notebook.tool_details.items.len != details_before;
+        }
     }
     _ = try command_output_runtime.syncCommandOutputBlockEntries(self, alloc);
     try self.refreshFoldedCommandSummaryIndices(alloc);
     try rebuildTranscriptCacheAfterStructuredRewrite(self, alloc, "transcript window drop");
     requestTranscriptPaint(self);
     if (comptime hasNotebookField(@TypeOf(self.*), "command_output_state_clean")) {
-        self.notebook.command_output_state_clean = true;
+        self.notebook.command_output_state_clean = !details_pruned;
     }
     debug_trace.logf("transcript_window", "dropped entries={d} bytes={d} retained={d}", .{ removed, removed_bytes, retainedStructuredBytes(self) });
     return true;
@@ -1042,6 +1063,9 @@ pub fn resetVisualEpoch(self: anytype, alloc: Allocator, welcome: []const u8) !v
         self.closeFullTranscriptState();
     }
     self.notebook.command_output_display = .{};
+    if (comptime hasNotebookField(@TypeOf(self.*), "command_output_state_clean")) {
+        self.notebook.command_output_state_clean = false;
+    }
     replaceable_line.end(&self.notebook);
     self.resetPaintedTranscriptView(null);
     self.recomputeCursorFromTranscript();
@@ -1410,31 +1434,25 @@ fn writeRecordedTranscriptAppendInPlace(
         alloc.free(owned);
     };
 
-    var source: ?source_preparation.TranscriptPreparationSource = null;
-    defer if (source) |*value| value.deinit(alloc);
-    if (self.committedTranscriptFlow() != null) {
-        var overlay = readOnlyPreparationView(self, true);
-        if (class == .command_output) {
-            overlay.notebook.derived.floors.noteRows(old_len);
-        } else {
-            overlay.notebook.derived.floors.note(old_len);
-        }
-        overlay.notebook.replaceable_last_line = false;
-        overlay.notebook.replaceable_start = 0;
-        overlay.notebook.transcript_cache_origin_untrimmed = false;
-        const prepared = try source_preparation.prepareTranscriptSource(&overlay, alloc, null);
-        source = prepared;
-        if (!committedFlowPrefix(self, prepared.bytes)) {
-            // The source rewrote committed rows: use the shadow path for the
-            // full rebase. Undo the staged entry first.
-            var staged = source.?;
-            source = null;
-            staged.deinit(alloc);
-            _ = self.notebook.entries.pop();
-            in_entries = false;
-            alloc.free(owned);
-            return null;
-        }
+    const has_committed_flow = self.committedTranscriptFlow() != null;
+    var overlay = readOnlyPreparationView(self, true);
+    if (class == .command_output) {
+        overlay.notebook.derived.floors.noteRows(old_len);
+    } else {
+        overlay.notebook.derived.floors.note(old_len);
+    }
+    overlay.notebook.replaceable_last_line = false;
+    overlay.notebook.replaceable_start = 0;
+    overlay.notebook.transcript_cache_origin_untrimmed = false;
+    var source = try source_preparation.prepareTranscriptSource(&overlay, alloc, null);
+    defer source.deinit(alloc);
+    if (has_committed_flow and !committedFlowPrefix(self, source.bytes)) {
+        // The source rewrote committed rows: use the shadow path for the
+        // full rebase. Undo the staged entry first.
+        _ = self.notebook.entries.pop();
+        in_entries = false;
+        alloc.free(owned);
+        return null;
     }
 
     const saved_shimmer_active = if (comptime @hasField(Runtime, "shimmer_active")) self.shimmer_active else false;
@@ -1453,10 +1471,10 @@ fn writeRecordedTranscriptAppendInPlace(
         derived.noteAt(&self.notebook, old_len);
     }
     replaceable_line.end(&self.notebook);
-    if (source) |*prepared| {
+    if (has_committed_flow) {
         reconcileTranscriptAnchorAfterSourceChangeUsingSource(
             self,
-            prepared.bytes,
+            source.bytes,
             false,
             "atomic_recorded_transcript_append",
             .preserve_same_epoch,
@@ -1802,6 +1820,13 @@ fn flushRecordedCommandOutputSummaryInPlace(
     command_output_runtime.setCommandOutputRenderPolicy(self, styles);
     try command_output_runtime.finishCommandOutputBlockForFlush(self, alloc, block_index);
     try command_output_runtime.sealCommandOutputBlockForFlush(self, alloc, block_index);
+    if (self.notebook.command_output_blocks.items[block_index].entry_id == null) {
+        // A line-only retained block needs pruneOrphanedCommandOutputBlocks on
+        // the shadow path to restore its canonical entry_id.
+        undo.restore(self, alloc);
+        committed = true;
+        return null;
+    }
     _ = try command_output_runtime.syncCommandOutputBlockEntriesAt(self, alloc, block_index);
     if (was_displayed) self.notebook.command_output_display.open_command_block = null;
 
@@ -1841,7 +1866,7 @@ fn flushRecordedCommandOutputSummaryInPlace(
         else
             true;
         if (publication_free and tail_empty and full_inactive) {
-            reconciliation_bytes = rendered;
+            reconciliation_bytes = transcript_blocks.trimTrailingBoundaryRows(rendered);
         } else {
             var view = readOnlyPreparationView(self, true);
             commit_source = try source_preparation.prepareTranscriptSource(&view, alloc, null);
@@ -2003,7 +2028,12 @@ fn foldCommandOutputInShadow(
         true,
     );
     const compacted = compactTrimmedOutput(shadow, alloc, anchor) or first_dropped != null;
-    if (compacted) try shadow.refreshFoldedCommandSummaryIndices(alloc);
+    if (compacted) {
+        if (comptime hasNotebookField(@TypeOf(shadow.*), "command_output_state_clean")) {
+            shadow.notebook.command_output_state_clean = false;
+        }
+        try shadow.refreshFoldedCommandSummaryIndices(alloc);
+    }
     try rebuildCommandOutputTranscriptCache(
         shadow,
         alloc,
@@ -2201,8 +2231,10 @@ fn replacePinnedToolStatusAtomicInternal(
     } else noteRawChange(&shadow.notebook, shadow_index, new_bytes, .tool_status);
     const replacement = try alloc.dupe(u8, new_bytes);
     alloc.free(shadow.notebook.entries.items[shadow_index].raw_bytes.bytes);
+    const old_class = shadow.notebook.entries.items[shadow_index].raw_bytes.class;
     shadow.notebook.entries.items[shadow_index].raw_bytes.bytes = replacement;
     shadow.notebook.entries.items[shadow_index].raw_bytes.class = .tool_status;
+    command_output_runtime.noteEntryClassChange(&shadow, entry_id, old_class, .tool_status);
     if (reposition) {
         const entry = shadow.notebook.entries.orderedRemove(shadow_index);
         const dest_index = @min(target_index, shadow.notebook.entries.items.len);
@@ -2307,8 +2339,10 @@ fn replacePinnedToolStatusesAtomicWithRewriteMode(
         noteRawChange(&shadow.notebook, entry_index, update.bytes, .tool_status);
         const replacement = try alloc.dupe(u8, update.bytes);
         alloc.free(shadow.notebook.entries.items[entry_index].raw_bytes.bytes);
+        const old_class = shadow.notebook.entries.items[entry_index].raw_bytes.class;
         shadow.notebook.entries.items[entry_index].raw_bytes.bytes = replacement;
         shadow.notebook.entries.items[entry_index].raw_bytes.class = .tool_status;
+        command_output_runtime.noteEntryClassChange(&shadow, update.entry_id, old_class, .tool_status);
     }
     var turn_cancellation_entry_id: ?u32 = null;
     if (turn_cancellation_line) |line| {
@@ -2494,7 +2528,10 @@ fn replacePinnedToolStatusFast(
     const start = cappedTailStart(rendered, self.notebook.max_transcript_bytes);
     try self.notebook.transcript.ensureTotalCapacity(alloc, rendered.len - start);
 
+    const old_class = self.notebook.entries.items[entry_index].raw_bytes.class;
+    const updated_entry_id = self.notebook.entries.items[entry_index].raw_bytes.id;
     self.notebook.entries.items[entry_index].raw_bytes.class = .tool_status;
+    command_output_runtime.noteEntryClassChange(self, updated_entry_id, old_class, .tool_status);
     self.notebook.transcript.clearRetainingCapacity();
     self.notebook.transcript.appendSliceAssumeCapacity(rendered[start..]);
     self.notebook.transcript_cache_origin_untrimmed = start == 0;
@@ -3433,6 +3470,10 @@ pub fn swapNotebookLists(target: anytype, built: anytype) void {
             &target.notebook.command_output_index,
             &built.notebook.command_output_index,
         );
+    } else if (comptime hasNotebookField(@TypeOf(target.*), "command_output_index")) {
+        target.notebook.command_output_index.valid = false;
+    } else if (comptime hasNotebookField(@TypeOf(built.*), "command_output_index")) {
+        built.notebook.command_output_index.valid = false;
     }
     if (comptime hasNotebookField(@TypeOf(target.*), "command_output_state_clean") and
         hasNotebookField(@TypeOf(built.*), "command_output_state_clean"))
@@ -3442,6 +3483,10 @@ pub fn swapNotebookLists(target: anytype, built: anytype) void {
             &target.notebook.command_output_state_clean,
             &built.notebook.command_output_state_clean,
         );
+    } else if (comptime hasNotebookField(@TypeOf(target.*), "command_output_state_clean")) {
+        target.notebook.command_output_state_clean = false;
+    } else if (comptime hasNotebookField(@TypeOf(built.*), "command_output_state_clean")) {
+        built.notebook.command_output_state_clean = false;
     }
     if (comptime hasNotebookField(@TypeOf(target.*), "command_entries_sync_key")) {
         target.notebook.command_entries_sync_key = built.notebook.command_entries_sync_key;
@@ -4513,19 +4558,6 @@ test "rewrite publication compatible append and same geometry status retain fast
             .occupied_last_row_blank = false,
             .layout_id = 0,
         } };
-        const control_flow = try alloc.dupe(u8, source.bytes);
-        var control_state_owned = false;
-        errdefer if (!control_state_owned) alloc.free(control_flow);
-        const control_identity = try runtime.transcript_commit_state.stable.retention_identity.clone(alloc);
-        errdefer if (!control_state_owned) {
-            var identity = control_identity;
-            identity.deinit(alloc);
-        };
-        var control_state = runtime.transcript_commit_state.stable;
-        control_state.flow = control_flow;
-        control_state.retention_identity = control_identity;
-        control.transcript_commit_state = .{ .stable = control_state };
-        control_state_owned = true;
         const flow = runtime.transcript_commit_state.stable.flow.ptr;
         var published_counter = std.testing.FailingAllocator.init(alloc, .{});
         var control_counter = std.testing.FailingAllocator.init(alloc, .{});
@@ -5972,4 +6004,77 @@ test "reply finish: full-only notice append stays O(1) in transcript size" {
     try std.testing.expect(counter.allocated_bytes < 4096);
     try std.testing.expectEqual(@as(usize, 2), runtime.notebook.entries.items.len);
     try std.testing.expectEqual(types.NoticeVisibility.full_only, runtime.notebook.entries.items[1].semantic_notice.visibility);
+}
+
+test "pruning tool details leaves command_output_state_clean false when a pruned-range-only block becomes orphaned" {
+    const alloc = std.testing.allocator;
+    const Runtime = @import("runtime.zig").TranscriptRuntime;
+    var runtime = Runtime{
+        .layout = .{ .cols = 80, .rows = 24, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 },
+    };
+    defer runtime.deinit(alloc);
+
+    const status_id = try runtime.appendRawTranscriptEntryClassified(alloc, "● Ran cmd\n", .tool_status);
+    const anchor_id = try runtime.appendRawTranscriptEntryClassified(alloc, "x\n", .command_output);
+    {
+        const tool_name = try alloc.dupe(u8, "run_command");
+        errdefer alloc.free(tool_name);
+        try runtime.notebook.tool_details.append(alloc, .{
+            .entry_id = status_id,
+            .tool_name = tool_name,
+            .captured_command = true,
+            .command_output_entry_id = anchor_id,
+        });
+    }
+    {
+        var block: CommandOutputBlock = .{ .entry_id = anchor_id, .total_lines = 1 };
+        errdefer block.deinit(alloc);
+        try block.pruned_ranges.append(alloc, .{ .anchor_entry_id = anchor_id, .start_record = 0, .end_record = 1 });
+        try runtime.notebook.command_output_blocks.append(alloc, block);
+    }
+
+    // dropEntries prunes blocks before pruning tool details; removing status_id
+    // drops the detail that kept the pruned-range-only block alive.
+    try std.testing.expect(try dropEntries(&runtime, alloc, &.{status_id}));
+    try std.testing.expect(!runtime.notebook.command_output_state_clean);
+    var metrics: Metrics = .{};
+    _ = try writeRecordedTranscriptClassifiedAtomic(&runtime, alloc, &metrics, "after\n", .unknown_raw);
+    try std.testing.expectEqual(@as(usize, 0), runtime.notebook.command_output_blocks.items.len);
+}
+
+test "in-place command flush falls back to shadow for a line-only retained block" {
+    const alloc = std.testing.allocator;
+    const Runtime = @import("runtime.zig").TranscriptRuntime;
+    var runtime = Runtime{
+        .layout = .{ .cols = 80, .rows = 24, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 },
+    };
+    defer runtime.deinit(alloc);
+
+    const line_entry_id = try runtime.appendRawTranscriptEntryClassified(alloc, "x\n", .command_output);
+    const id = types.ToolLifecycleId{ .turn_id = 5, .call_id = "line-only" };
+    {
+        const call_id = try alloc.dupe(u8, id.call_id);
+        errdefer alloc.free(call_id);
+        var block: CommandOutputBlock = .{ .lifecycle_id = .{ .turn_id = id.turn_id, .call_id = call_id }, .total_lines = 1 };
+        errdefer block.deinit(alloc);
+        {
+            const text = try alloc.dupe(u8, "x\n");
+            errdefer alloc.free(text);
+            try block.lines.append(alloc, .{ .stream = .stdout, .text = text, .entry_id = line_entry_id, .terminated = true });
+        }
+        try runtime.notebook.command_output_blocks.append(alloc, block);
+    }
+    _ = try command_output_runtime.syncCommandOutputBlockEntries(&runtime, alloc);
+    runtime.notebook.command_output_state_clean = true;
+
+    var metrics: Metrics = .{};
+    try flushRecordedCommandOutputSummaryAtomic(&runtime, alloc, &metrics, runtime.command_output_render.styles, id);
+    try std.testing.expectEqual(@as(usize, 1), runtime.notebook.command_output_blocks.items.len);
+    try std.testing.expectEqual(@as(?u32, line_entry_id), runtime.notebook.command_output_blocks.items[0].entry_id);
+}
+
+test "in-place command flush trims trailing boundary rows before reconciliation" {
+    try std.testing.expectEqualStrings("hello", transcript_blocks.trimTrailingBoundaryRows("hello\n\n"));
+    try std.testing.expectEqualStrings("", transcript_blocks.trimTrailingBoundaryRows("\n\n"));
+    try std.testing.expectEqualStrings("a\nb", transcript_blocks.trimTrailingBoundaryRows("a\nb\n"));
 }

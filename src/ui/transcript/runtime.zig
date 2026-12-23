@@ -8433,19 +8433,6 @@ pub const TranscriptRuntime = struct {
         command_output_entry_id: u32,
     ) void {
         const id = lifecycle_id orelse return;
-        if (self.notebook.lifecycle_state.record(id)) |record| {
-            const search = self.toolDetailSearch(record.entry_id);
-            if (search.found) {
-                const detail = &self.notebook.tool_details.items[search.index];
-                if (command_output_runtime.sameLifecycleId(detail.lifecycle_id, id)) {
-                    if (detail.command_output_entry_id != command_output_entry_id) {
-                        derived.noteEntryId(&self.notebook, detail.entry_id);
-                    }
-                    detail.command_output_entry_id = command_output_entry_id;
-                    return;
-                }
-            }
-        }
         for (self.notebook.tool_details.items) |*detail| {
             if (!command_output_runtime.sameLifecycleId(detail.lifecycle_id, id)) continue;
             if (detail.command_output_entry_id != command_output_entry_id) derived.noteEntryId(&self.notebook, detail.entry_id);
@@ -9427,42 +9414,15 @@ pub const TranscriptRuntime = struct {
         }
     }
 
-    /// The block a finished command's detail settles: its lifecycle's block,
-    /// else the block whose canonical entry the detail names, else the legacy
-    /// ownership scan for hand-built blocks.
+    /// The first block whose output or lifecycle matches the settled detail.
+    /// Ordered blocks check entry ownership via binary search instead of
+    /// walking every shown entry id.
     fn commandOutputBlockIndexForDetail(
         self: *const TranscriptRuntime,
         detail: ToolDetailRecord,
         lifecycle_id: types.ToolLifecycleId,
     ) ?usize {
-        const blocks = self.notebook.command_output_blocks.items;
-        if (blocks.len == 0) return null;
-        if (detail.lifecycle_id) |detail_lifecycle| {
-            for (blocks, 0..) |block, index| {
-                if (!command_output_runtime.sameLifecycleId(block.lifecycle_id, detail_lifecycle)) continue;
-                if (command_output_runtime.sameLifecycleId(block.lifecycle_id, detail_lifecycle) or
-                    command_output_runtime.commandBlockOwnsDetailOutput(block, detail))
-                {
-                    return index;
-                }
-            }
-        }
-        for (blocks, 0..) |block, index| {
-            if (command_output_runtime.sameLifecycleId(block.lifecycle_id, lifecycle_id)) return index;
-        }
-        if (detail.command_output_entry_id) |entry_id| {
-            if (command_output_runtime.commandOutputBlockIndexForEntryId(self, entry_id)) |index| {
-                if (blocks[index].entry_id == entry_id or
-                    command_output_runtime.commandBlockOwnsDetailOutput(blocks[index], detail))
-                {
-                    return index;
-                }
-            }
-            for (blocks, 0..) |block, index| {
-                if (block.entry_id == entry_id) return index;
-            }
-        }
-        for (blocks, 0..) |block, index| {
+        for (self.notebook.command_output_blocks.items, 0..) |block, index| {
             const same_entry = command_output_runtime.commandBlockOwnsDetailOutput(block, detail);
             const same_lifecycle = command_output_runtime.sameLifecycleId(block.lifecycle_id, lifecycle_id);
             if (same_entry or same_lifecycle) return index;
@@ -10476,7 +10436,7 @@ pub const TranscriptRuntime = struct {
         self: *const TranscriptRuntime,
         lifecycle_id: ?types.ToolLifecycleId,
     ) ?u32 {
-        const index = command_output_runtime.commandOutputBlockIndexForLifecycle(self, lifecycle_id) orelse return null;
+        const index = command_output_runtime.commandOutputFirstBlockIndexForLifecycle(self, lifecycle_id) orelse return null;
         return command_output_runtime.commandBlockEntryId(self.notebook.command_output_blocks.items[index]);
     }
 
@@ -11720,6 +11680,7 @@ pub const TranscriptRuntime = struct {
             held.runtime.notebook.transcript.shrinkAndFree(held.alloc, 0);
             held.runtime.notebook.tool_details.shrinkAndFree(held.alloc, 0);
             held.runtime.notebook.command_output_blocks.shrinkAndFree(held.alloc, 0);
+            held.runtime.notebook.command_output_index.deinit(held.alloc);
             held.runtime.notebook.folded_command_blocks.shrinkAndFree(held.alloc, 0);
         }
         held.trimmed += drop_count;
@@ -24144,6 +24105,73 @@ fn testCopyToolDetailIntoPage(alloc: Allocator, detail: ToolDetailRecord) !void 
     var source: full_transcript_worker.Source = .{ .request = .{ .content_revision = 0, .cols = 80, .anchor = .tail }, .range = .{ .start = 0, .end = 0 }, .styles = test_command_output_styles };
     defer source.deinit(alloc);
     try TranscriptRuntime.appendSnapshotToolDetail(alloc, &source, detail);
+}
+
+test "duplicate lifecycle lookups preserve pre-index semantics" {
+    const alloc = std.testing.allocator;
+    var runtime = testCommandOutputRuntime();
+    defer runtime.deinit(alloc);
+    const id = types.ToolLifecycleId{ .turn_id = 77, .call_id = "dup-lifecycle" };
+    // Insert an earlier tool detail sharing `id` before testStartCommand registers
+    // `id` in lifecycle_state; attachCommandOutputEntryForLifecycle must update
+    // the first matching detail (pre-PR behavior), not jump to the later record.
+    {
+        const dup_tool = try alloc.dupe(u8, "run_command");
+        errdefer alloc.free(dup_tool);
+        const dup_call = try alloc.dupe(u8, id.call_id);
+        errdefer alloc.free(dup_call);
+        try runtime.notebook.tool_details.append(alloc, .{
+            .entry_id = 0,
+            .tool_name = dup_tool,
+            .captured_command = true,
+            .lifecycle_id = .{ .turn_id = id.turn_id, .call_id = dup_call },
+        });
+    }
+    try testStartCommand(&runtime, alloc, id);
+    try std.testing.expectEqual(@as(usize, 2), runtime.notebook.tool_details.items.len);
+    runtime.attachCommandOutputEntryForLifecycle(id, 99);
+    try std.testing.expectEqual(@as(?u32, 99), runtime.notebook.tool_details.items[0].command_output_entry_id);
+    try std.testing.expectEqual(@as(?u32, null), runtime.notebook.tool_details.items[1].command_output_entry_id);
+
+    // Duplicate blocks with the same lifecycle_id: commandOutputEntryIdForLifecycle
+    // must return the oldest (first) matching block, not the newest (both unsynced
+    // and after ensureBlockIndex marks duplicate_lifecycles).
+    for ([_]u32{ 10, 20 }) |entry_id| {
+        const dup_call = try alloc.dupe(u8, id.call_id);
+        errdefer alloc.free(dup_call);
+        try runtime.notebook.command_output_blocks.append(alloc, .{
+            .entry_id = entry_id,
+            .lifecycle_id = .{ .turn_id = id.turn_id, .call_id = dup_call },
+        });
+    }
+    try std.testing.expectEqual(@as(?u32, 10), runtime.commandOutputEntryIdForLifecycle(id));
+    _ = try command_output_runtime.ensureBlockIndex(&runtime, alloc);
+    try std.testing.expectEqual(@as(?u32, 10), runtime.commandOutputEntryIdForLifecycle(id));
+    // Even if open_command_block points at the newer duplicate, oldest still wins.
+    runtime.notebook.command_output_display.open_command_block = 1;
+    try std.testing.expectEqual(@as(?u32, 10), runtime.commandOutputEntryIdForLifecycle(id));
+
+    // commandOutputBlockIndexForDetail must return the first block matching
+    // same_entry or same_lifecycle(block, id), not prefer a later lifecycle match.
+    var runtime2 = testCommandOutputRuntime();
+    defer runtime2.deinit(alloc);
+    try runtime2.notebook.command_output_blocks.append(alloc, .{ .entry_id = 10 });
+    {
+        const later_call = try alloc.dupe(u8, id.call_id);
+        errdefer alloc.free(later_call);
+        try runtime2.notebook.command_output_blocks.append(alloc, .{
+            .entry_id = 20,
+            .lifecycle_id = .{ .turn_id = id.turn_id, .call_id = later_call },
+        });
+    }
+    const detail = ToolDetailRecord{
+        .entry_id = 1,
+        .tool_name = @constCast("run_command"),
+        .captured_command = true,
+        .lifecycle_id = id,
+        .command_output_entry_id = 10,
+    };
+    try std.testing.expectEqual(@as(?usize, 0), runtime2.commandOutputBlockIndexForDetail(detail, id));
 }
 
 test "a Ctrl+O page frees its copy of a command block and a tool detail when it cannot take them" {

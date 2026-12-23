@@ -94,6 +94,7 @@ pub const FrozenPrefix = struct {
     recent_lines: ?RecentLines = null,
 
     pub fn deinit(self: *FrozenPrefix) void {
+        if (self.read_only) return;
         for (&self.slots) |*slot| clear(slot);
         self.clearStreamingCaches();
     }

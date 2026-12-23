@@ -1278,43 +1278,53 @@ fn blockCrossesPrefixBoundary(
             break;
         }
     }
-    const Position = struct {
-        fn find(all: []const transcript_blocks.TranscriptEntry, ordered: bool, id: u32) ?usize {
+    const Shown = struct {
+        fn record(
+            all: []const transcript_blocks.TranscriptEntry,
+            index: usize,
+            count: usize,
+            before: *bool,
+            after: *bool,
+        ) void {
+            if (index < count) {
+                if (derived.rawClass(all[index]) != .command_output) before.* = true;
+            } else {
+                after.* = true;
+            }
+        }
+
+        fn note(
+            all: []const transcript_blocks.TranscriptEntry,
+            ordered: bool,
+            id: u32,
+            count: usize,
+            before: *bool,
+            after: *bool,
+        ) void {
             if (ordered) {
                 var low: usize = 0;
                 var high = all.len;
                 while (low < high) {
                     const middle = low + (high - low) / 2;
                     const current = all[middle].id();
-                    if (current == id) return middle;
+                    if (current == id) {
+                        record(all, middle, count, before, after);
+                        return;
+                    }
                     if (current < id) low = middle + 1 else high = middle;
                 }
-                return null;
+                return;
             }
-            for (all, 0..) |entry, index| if (entry.id() == id) return index;
-            return null;
+            // When entries are not strictly ascending, duplicate IDs can exist
+            // on both sides of `count`; inspect every matching index.
+            for (all, 0..) |entry, index| {
+                if (entry.id() == id) record(all, index, count, before, after);
+            }
         }
     };
     for (blocks) |block| {
         var non_output_before = false;
         var shown_after = false;
-        const Shown = struct {
-            fn note(
-                all: []const transcript_blocks.TranscriptEntry,
-                ordered: bool,
-                id: u32,
-                count: usize,
-                before: *bool,
-                after: *bool,
-            ) void {
-                const index = Position.find(all, ordered, id) orelse return;
-                if (index < count) {
-                    if (derived.rawClass(all[index]) != .command_output) before.* = true;
-                } else {
-                    after.* = true;
-                }
-            }
-        };
         if (block.entry_id) |id| Shown.note(entries, ascending, id, prefix_count, &non_output_before, &shown_after);
         for (block.live_entry_ids.items) |id| Shown.note(entries, ascending, id, prefix_count, &non_output_before, &shown_after);
         for (block.source_entry_ids.items) |id| Shown.note(entries, ascending, id, prefix_count, &non_output_before, &shown_after);
@@ -2585,13 +2595,20 @@ fn commandOutputOverridesFrom(
     if (comptime command_output_runtime.hasBlockIndex(@TypeOf(self.*))) {
         _ = try command_output_runtime.ensureBlockIndex(self, alloc);
     }
-    if (command_output_runtime.blockIndexCandidateCount(self)) |initial_candidates| {
-        _ = initial_candidates;
+    if (command_output_runtime.blockIndexCandidateCount(self)) |_| {
+        const block_overrides_start = overrides.items.len;
+        var completed_candidates = true;
         var position: usize = 0;
         while (true) {
-            const candidate_count = command_output_runtime.blockIndexCandidateCount(self) orelse break;
+            const candidate_count = command_output_runtime.blockIndexCandidateCount(self) orelse {
+                completed_candidates = false;
+                break;
+            };
             if (position >= candidate_count) break;
-            const block_index = command_output_runtime.blockIndexCandidateAt(self, position) orelse break;
+            const block_index = command_output_runtime.blockIndexCandidateAt(self, position) orelse {
+                completed_candidates = false;
+                break;
+            };
             const block = self.notebook.command_output_blocks.items[block_index];
             try build_checkpoint.tick(checkpoint);
             if (block.override_relevance == .none) {
@@ -2633,17 +2650,16 @@ fn commandOutputOverridesFrom(
                 };
             }
             const produced = overrides.items.len > override_count_before;
-            const relevance: command_output_runtime.OverrideRelevance = if (produced)
-                .some
-            else if (start == 0)
-                .none
-            else
-                block.override_relevance;
+            // The block still references a non-command-output entry, so keep it
+            // as `.unknown` rather than pinning `.none` when nothing was emitted yet.
+            const relevance: command_output_runtime.OverrideRelevance = if (produced) .some else .unknown;
             command_output_runtime.setBlockRelevance(self, block_index, relevance);
             const now = command_output_runtime.blockIndexCandidateAt(self, position);
             if (now != null and now.? == block_index) position += 1;
         }
-        return overrides;
+        if (completed_candidates) return overrides;
+        for (overrides.items[block_overrides_start..]) |item| alloc.free(item.bytes);
+        overrides.items.len = block_overrides_start;
     }
     for (blocks) |block| {
         try build_checkpoint.tick(checkpoint);
@@ -3229,4 +3245,109 @@ test "minimal projection does not take ownership of command output overrides" {
     const bytes = try renderCompactTranscriptBytes(&source, alloc);
     defer alloc.free(bytes);
     try std.testing.expect(std.mem.find(u8, bytes, "replacement") != null);
+}
+
+test "command output overrides fall back to full scan when block index invalidates mid-loop" {
+    const alloc = std.testing.allocator;
+    const TestSource = struct {
+        notebook: struct {
+            entries: std.ArrayList(transcript_blocks.TranscriptEntry) = .empty,
+            tool_details: std.ArrayList(transcript_blocks.ToolDetailRecord) = .empty,
+            command_output_blocks: std.ArrayList(command_output_runtime.CommandOutputBlock) = .empty,
+            command_output_index: command_output_runtime.BlockIndex = .{},
+            command_output_display: transcript_blocks.CommandOutputDisplayState = .{},
+        } = .{},
+        layout: struct { cols: u16 = 80 } = .{},
+        command_output_render: command_output_runtime.CommandOutputRenderPolicy = .{},
+
+        fn deinit(self: *@This(), allocator: Allocator) void {
+            self.notebook.command_output_index.deinit(allocator);
+            for (self.notebook.command_output_blocks.items) |*block| block.deinit(allocator);
+            self.notebook.command_output_blocks.deinit(allocator);
+            self.notebook.tool_details.deinit(allocator);
+            self.notebook.entries.deinit(allocator);
+        }
+    };
+
+    var source: TestSource = .{};
+    defer source.deinit(alloc);
+    for ([_]u32{ 1, 2, 3 }) |id| {
+        try source.notebook.entries.append(alloc, .{ .raw_bytes = .{
+            .id = id,
+            .bytes = @constCast("status\n"),
+            .class = .tool_status,
+        } });
+        var block: command_output_runtime.CommandOutputBlock = .{ .entry_id = id, .total_lines = 1 };
+        errdefer block.deinit(alloc);
+        {
+            const text = try alloc.dupe(u8, "out\n");
+            errdefer alloc.free(text);
+            try block.lines.append(alloc, .{ .stream = .stdout, .text = text, .entry_id = id, .terminated = true });
+        }
+        try source.notebook.command_output_blocks.append(alloc, block);
+    }
+    _ = try command_output_runtime.ensureBlockIndex(&source, alloc);
+    // Simulate a corrupted/unsorted full candidate list so setCandidateAssumeCapacity
+    // invalidates the index on the first candidate instead of finding it in place.
+    source.notebook.command_output_index.candidates.shrinkAndFree(alloc, 3);
+    source.notebook.command_output_index.candidates.items[0] = 2;
+    source.notebook.command_output_index.candidates.items[1] = 0;
+    source.notebook.command_output_index.candidates.items[2] = 1;
+
+    var overrides = try commandOutputOverridesFrom(&source, alloc, 0, .render, null);
+    defer derived.freeOverrides(alloc, &overrides);
+    try std.testing.expectEqual(@as(usize, 3), overrides.items.len);
+}
+
+test "blockCrossesPrefixBoundary detects duplicate entry ids spanning the prefix" {
+    const alloc = std.testing.allocator;
+    const entries = [_]transcript_blocks.TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = @constCast("status\n"), .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 1, .bytes = @constCast("out\n"), .class = .command_output } },
+    };
+    var block: command_output_runtime.CommandOutputBlock = .{ .entry_id = 1 };
+    defer block.deinit(alloc);
+    try block.source_entry_ids.append(alloc, 1);
+    const blocks = [_]command_output_runtime.CommandOutputBlock{block};
+    try std.testing.expect(blockCrossesPrefixBoundary(&entries, &blocks, 1));
+}
+
+test "commandOutputOverridesFrom keeps override_relevance unknown when a non-output entry emits no override" {
+    const alloc = std.testing.allocator;
+    var source: struct {
+        notebook: struct {
+            entries: std.ArrayList(transcript_blocks.TranscriptEntry) = .empty,
+            tool_details: std.ArrayList(transcript_blocks.ToolDetailRecord) = .empty,
+            command_output_blocks: std.ArrayList(command_output_runtime.CommandOutputBlock) = .empty,
+            command_output_index: command_output_runtime.BlockIndex = .{},
+            command_output_display: transcript_blocks.CommandOutputDisplayState = .{},
+        } = .{},
+        layout: struct { cols: u16 = 80 } = .{},
+        command_output_render: command_output_runtime.CommandOutputRenderPolicy = .{},
+    } = .{};
+    defer {
+        source.notebook.command_output_index.deinit(alloc);
+        for (source.notebook.command_output_blocks.items) |*block| block.deinit(alloc);
+        source.notebook.command_output_blocks.deinit(alloc);
+        source.notebook.tool_details.deinit(alloc);
+        source.notebook.entries.deinit(alloc);
+    }
+
+    try source.notebook.entries.append(alloc, .{ .raw_bytes = .{
+        .id = 1,
+        .bytes = @constCast("status\n"),
+        .class = .tool_status,
+    } });
+    // Block references entry 1 (non-output) via entry_id, with no lines yet so
+    // renderCompactCommandOutputWithProcessPresentation emits 0 overrides.
+    try source.notebook.command_output_blocks.append(alloc, .{ .entry_id = 1, .override_relevance = .unknown });
+    _ = try command_output_runtime.ensureBlockIndex(&source, alloc);
+
+    var overrides = try commandOutputOverridesFrom(&source, alloc, 0, .render, null);
+    defer derived.freeOverrides(alloc, &overrides);
+    try std.testing.expectEqual(@as(usize, 0), overrides.items.len);
+    try std.testing.expectEqual(
+        command_output_runtime.OverrideRelevance.unknown,
+        source.notebook.command_output_blocks.items[0].override_relevance,
+    );
 }

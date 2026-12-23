@@ -343,6 +343,7 @@ pub fn removeFoldedCommandBlock(shell: anytype, alloc: Allocator, index: usize) 
 fn noteBlock(shell: anytype, index: usize) void {
     const block = &shell.notebook.command_output_blocks.items[index];
     block.entries_stale = true;
+    invalidateBlockRelevance(shell, index);
     if (ShownEntryIds.lowest(block)) |id| derived.noteRowsFromLowestEntryId(&shell.notebook, id);
 }
 
@@ -940,6 +941,8 @@ pub fn removeCommandOutputBlock(shell: anytype, alloc: Allocator, index: usize) 
         const block_index = &shell.notebook.command_output_index;
         if (block_index.synced(blocks.len)) {
             block_index.removeBlockAssumeCapacity(index, blocks[index], blocks);
+        } else {
+            block_index.valid = false;
         }
     }
     var block = shell.notebook.command_output_blocks.orderedRemove(index);
@@ -1272,9 +1275,7 @@ pub fn applyDecodedCommandOutputInPlace(
     defer updates.deinit(alloc);
     applied = true;
     applyBlockEntryUpdates(shell, alloc, &updates);
-    if (shell.notebook.command_output_blocks.items[block_index].override_relevance == .some) {
-        invalidateBlockRelevance(shell, block_index);
-    }
+    invalidateBlockRelevance(shell, block_index);
     requestDecodedOutputPaint(shell, entry_id);
     return entry_id;
 }
@@ -1351,6 +1352,7 @@ const DecodeUndo = struct {
         if (self.block) |saved| {
             restoreBlock(&notebook.command_output_blocks.items[saved.index], alloc, saved);
             refreshBlockIndex(shell, saved.index);
+            setBlockRelevance(shell, saved.index, saved.fields.override_relevance);
         }
         while (notebook.command_output_blocks.items.len > self.blocks_len) {
             const added_index = notebook.command_output_blocks.items.len - 1;
@@ -1358,6 +1360,8 @@ const DecodeUndo = struct {
                 const block_index = &shell.notebook.command_output_index;
                 if (block_index.synced(notebook.command_output_blocks.items.len)) {
                     block_index.removeBlockAssumeCapacity(added_index, notebook.command_output_blocks.items[added_index], notebook.command_output_blocks.items);
+                } else {
+                    block_index.valid = false;
                 }
             }
             var added = notebook.command_output_blocks.pop().?;
@@ -1543,7 +1547,7 @@ fn applyCanonicalCommandOutputBatch(
             .bytes = prepared_record.placeholder,
             .class = .command_output,
         } });
-        const previous_live = block.live_entry_ids.getLastOrNull();
+        const previous_live = block.live_entry_ids.last();
         const previous_line = if (block.lines.items.len > 0) block.lines.items[block.lines.items.len - 1].entry_id else null;
         const had_lines = block.lines.items.len > 0;
         block.lines.appendAssumeCapacity(.{
@@ -1830,7 +1834,10 @@ pub fn flushCommandOutputSummaryDetached(
     try finishCommandOutputBlock(shell, alloc, block_index, true, created_at_ms);
     if (was_displayed) shell.notebook.command_output_display.open_command_block = null;
     try sealCommandOutputBlock(shell, alloc, block_index);
-    if (was_displayed) shell.notebook.command_output_display = .{};
+    if (was_displayed) {
+        shell.notebook.command_output_display = .{};
+        markCommandOutputStateDirty(shell);
+    }
     // The block's entries wait for the resume's finish step to sync them.
     markCommandEntriesUnsynced(shell);
 }
@@ -1979,6 +1986,7 @@ fn discardEmptyProvisionalRecord(
         else
             overflow_index;
     }
+    refreshBlockIndex(shell, block_index);
 }
 
 /// The ids a trim takes out of a block's two id lists: one use of each id
@@ -2119,6 +2127,9 @@ pub fn trimRetainedCommandOutputLine(
         @min(overflow_index, line_index)
     else
         line_index;
+    if (block.lines.items.len == 0 and block.pruned_ranges.items.len > 0) {
+        markCommandOutputStateDirty(shell);
+    }
     refreshBlockIndex(shell, block_index);
     return true;
 }
@@ -2136,6 +2147,9 @@ fn ensureOpenCommandOutputBlock(
                 .{},
             );
         }
+        if (shell.notebook.command_output_display.open_command_block) |previous| {
+            if (previous != index) markCommandOutputStateDirty(shell);
+        }
         shell.notebook.command_output_display.open_command_block = index;
         return index;
     }
@@ -2149,8 +2163,36 @@ fn ensureOpenCommandOutputBlock(
     });
     const index = shell.notebook.command_output_blocks.items.len - 1;
     registerAppendedBlock(shell, index);
+    if (shell.notebook.command_output_display.open_command_block != null) {
+        markCommandOutputStateDirty(shell);
+    }
     shell.notebook.command_output_display.open_command_block = index;
     return index;
+}
+
+/// The oldest (first) block matching `lifecycle_id`. Uses the index only when
+/// it is synced and has no duplicate lifecycles; otherwise scans forward to
+/// preserve pre-index ordering.
+pub fn commandOutputFirstBlockIndexForLifecycle(
+    shell: anytype,
+    lifecycle_id: ?types.ToolLifecycleId,
+) ?usize {
+    const id = lifecycle_id orelse return null;
+    const blocks = shell.notebook.command_output_blocks.items;
+    if (comptime hasBlockIndex(@TypeOf(shell.*))) {
+        const index = &shell.notebook.command_output_index;
+        if (index.synced(blocks.len) and !index.duplicate_lifecycles) {
+            if (index.by_lifecycle.getContext(id, .{})) |block_index| {
+                if (block_index < blocks.len and sameLifecycleId(blocks[block_index].lifecycle_id, id)) {
+                    return block_index;
+                }
+            }
+        }
+    }
+    for (blocks, 0..) |block, index| {
+        if (sameLifecycleId(block.lifecycle_id, id)) return index;
+    }
+    return null;
 }
 
 pub fn commandOutputBlockIndexForLifecycle(
@@ -2360,7 +2402,7 @@ fn CommandOutputRecordSink(comptime Shell: type) type {
                         .command_output,
                     );
                 placeholder_owned = false;
-                const previous_live = block.live_entry_ids.getLastOrNull();
+                const previous_live = block.live_entry_ids.last();
                 try block.live_entry_ids.append(self.alloc, entry_id.?);
                 if (block.entry_id_order == .ordered) {
                     if (previous_live) |previous| {
@@ -2645,11 +2687,15 @@ fn rawEntryIndex(shell: anytype, id: u32) ?usize {
     return null;
 }
 
-fn removeRawEntriesByIds(shell: anytype, alloc: Allocator, ids: []const u32) void {
-    if (ids.len == 0) return;
+fn markCommandOutputStateDirty(shell: anytype) void {
     if (comptime hasNotebookField(@TypeOf(shell.*), "command_output_state_clean")) {
         shell.notebook.command_output_state_clean = false;
     }
+}
+
+fn removeRawEntriesByIds(shell: anytype, alloc: Allocator, ids: []const u32) void {
+    if (ids.len == 0) return;
+    markCommandOutputStateDirty(shell);
 
     var i: usize = 0;
     while (i < shell.notebook.entries.items.len) {
@@ -3088,7 +3134,6 @@ pub fn processPresentationForBlock(
 ) ?types.CommandProcessPresentation {
     const Shell = @TypeOf(shell.*);
     if (comptime !hasNotebookField(Shell, "tool_details")) return null;
-    if (detailForBlockFromIndex(shell, block)) |detail| return detail.command_process_presentation;
     for (shell.notebook.tool_details.items) |detail| {
         if (detailPresentsOnBlock(block, detail)) return detail.command_process_presentation;
     }
@@ -3130,29 +3175,6 @@ pub fn commandOutputBlockIndexForEntryId(shell: anytype, entry_id: u32) ?usize {
     }
     for (blocks, 0..) |block, index| {
         if (block.entry_id == entry_id) return index;
-    }
-    return null;
-}
-
-/// The one detail that presents on `block`, when a synced lifecycle record or
-/// canonical entry points at it; null when the caller must use the legacy
-/// detail scan.
-fn detailForBlockFromIndex(shell: anytype, block: CommandOutputBlock) ?*const transcript_blocks.ToolDetailRecord {
-    const Runtime = @TypeOf(shell.*);
-    if (comptime !@hasDecl(Runtime, "toolDetailForEntry")) return null;
-    if (block.lifecycle_id) |block_lifecycle| {
-        if (comptime hasNotebookField(Runtime, "lifecycle_state")) {
-            if (shell.notebook.lifecycle_state.record(block_lifecycle)) |record| {
-                if (shell.toolDetailForEntry(record.entry_id)) |detail| {
-                    if (detail.isCapturedCommand() and
-                        detail.lifecycle_id != null and
-                        sameLifecycleId(detail.lifecycle_id, block_lifecycle))
-                    {
-                        return detail;
-                    }
-                }
-            }
-        }
     }
     return null;
 }
@@ -3800,7 +3822,7 @@ pub fn trimFinishedCommandOutputBlock(shell: anytype, alloc: Allocator, index: u
     block.lines.shrinkAndFree(alloc, keep_end);
     block.live_entry_ids.shrinkAndFree(alloc, block.live_entry_ids.items.len);
     block.source_entry_ids.shrinkAndFree(alloc, block.source_entry_ids.items.len);
-    if (block.override_relevance == .some) invalidateBlockRelevance(shell, index);
+    invalidateBlockRelevance(shell, index);
     refreshBlockIndex(shell, index);
     // The trim changed entries' bytes only, so the index still holds.
     _ = try syncBlockEntriesAt(shell, alloc, index, &entry_index);
@@ -3885,13 +3907,16 @@ fn syncBlockEntriesAt(shell: anytype, alloc: Allocator, index: usize, entry_inde
             shell.notebook.command_entries_sync_key
         else
             null;
+        var oracle_changed = false;
         defer {
             for (blocks, 0..) |*block, block_index| {
                 block.entries_stale = saved_blocks[block_index].entries_stale;
                 block.override_relevance = saved_blocks[block_index].override_relevance;
             }
-            for (shell.notebook.entries.items, 0..) |*entry, entry_pos| {
-                if (entry_pos < saved_entries.len) entry.* = saved_entries[entry_pos];
+            if (!oracle_changed) {
+                for (shell.notebook.entries.items, 0..) |*entry, entry_pos| {
+                    if (entry_pos < saved_entries.len) entry.* = saved_entries[entry_pos];
+                }
             }
             derived.restoreNotes(&shell.notebook, saved_notes);
             if (comptime hasNotebookField(@TypeOf(shell.*), "command_entries_sync_key")) {
@@ -3906,7 +3931,8 @@ fn syncBlockEntriesAt(shell: anytype, alloc: Allocator, index: usize, entry_inde
                 }
             }
         }
-        if (try syncCommandOutputBlockEntries(shell, oracle_alloc)) return error.TestOtherBlockOutOfSync;
+        oracle_changed = try syncCommandOutputBlockEntries(shell, oracle_alloc);
+        if (oracle_changed) return error.TestOtherBlockOutOfSync;
     }
     return changed;
 }
@@ -3927,16 +3953,23 @@ fn syncBlockEntries(shell: anytype, alloc: Allocator, index: usize, entry_index:
     );
     defer projection.deinit(alloc);
     var changed = false;
+    var has_non_raw = false;
     for (block.lines.items, 0..) |_, line_index| {
         const entry_id = commandOutputLineEntryId(block.*, line_index) orelse continue;
+        if (entry_index.get(entry_id)) |pos| {
+            if (shell.notebook.entries.items[pos] != .raw_bytes) has_non_raw = true;
+        }
         changed = try syncCommandOutputEntry(shell, alloc, projection, entry_id, entry_index) or changed;
     }
     for (block.pruned_ranges.items) |range| {
+        if (entry_index.get(range.anchor_entry_id)) |pos| {
+            if (shell.notebook.entries.items[pos] != .raw_bytes) has_non_raw = true;
+        }
         changed = try syncCommandOutputEntry(shell, alloc, projection, range.anchor_entry_id, entry_index) or changed;
     }
     block.entries_stale = false;
-    // Every entry the compact projection names is now class `.command_output`.
-    setBlockRelevance(shell, index, .none);
+    // Only mark `.none` when every shown entry was a raw entry synced to `.command_output`.
+    setBlockRelevance(shell, index, if (has_non_raw) .unknown else .none);
     return changed;
 }
 
@@ -4960,4 +4993,113 @@ test "a finished command's trim walks the notebook's entries once" {
         try std.testing.expect(commandEntriesSynced(&runtime));
         try std.testing.expect(!try syncCommandOutputBlockEntries(&runtime, alloc));
     }
+}
+
+test "removing a block while block index is unsynced invalidates the index" {
+    const alloc = std.testing.allocator;
+    var shell: struct {
+        notebook: struct {
+            entries: std.ArrayList(transcript_blocks.TranscriptEntry) = .empty,
+            command_output_blocks: std.ArrayList(CommandOutputBlock) = .empty,
+            command_output_index: BlockIndex = .{},
+            command_output_display: transcript_blocks.CommandOutputDisplayState = .{},
+            next_entry_id: u32 = 1,
+            replaceable_last_line: bool = false,
+            replaceable_start: usize = 0,
+        } = .{},
+        command_output_render: CommandOutputRenderPolicy = .{},
+    } = .{};
+    defer {
+        shell.notebook.command_output_index.deinit(alloc);
+        for (shell.notebook.command_output_blocks.items) |*block| block.deinit(alloc);
+        shell.notebook.command_output_blocks.deinit(alloc);
+        shell.notebook.entries.deinit(alloc);
+    }
+
+    for ([_][]const u8{ "call-a", "call-b" }) |name| {
+        const duped = try alloc.dupe(u8, name);
+        errdefer alloc.free(duped);
+        try shell.notebook.command_output_blocks.append(alloc, .{
+            .lifecycle_id = .{ .turn_id = 1, .call_id = duped },
+        });
+    }
+    try std.testing.expect(try ensureBlockIndex(&shell, alloc));
+    try std.testing.expect(shell.notebook.command_output_index.synced(2));
+
+    // Direct append leaves the index unsynced while valid stays true.
+    {
+        const call_c = try alloc.dupe(u8, "call-c");
+        errdefer alloc.free(call_c);
+        try shell.notebook.command_output_blocks.append(alloc, .{
+            .lifecycle_id = .{ .turn_id = 1, .call_id = call_c },
+        });
+    }
+    // Removing block 0 frees call-a and returns blocks.len to 2; the index
+    // must not become synced again with a dangling slice in by_lifecycle.
+    removeCommandOutputBlock(&shell, alloc, 0);
+    try std.testing.expect(!shell.notebook.command_output_index.valid);
+    try std.testing.expect(!shell.notebook.command_output_index.synced(shell.notebook.command_output_blocks.items.len));
+    // Re-syncing and looking up call-a must return null without touching freed memory.
+    try std.testing.expect(try ensureBlockIndex(&shell, alloc));
+    try std.testing.expectEqual(@as(?usize, null), commandOutputBlockIndexForLifecycle(&shell, .{ .turn_id = 1, .call_id = "call-a" }));
+    try std.testing.expectEqual(@as(?usize, 1), commandOutputBlockIndexForLifecycle(&shell, .{ .turn_id = 1, .call_id = "call-c" }));
+
+    // Same for DecodeUndo.restore popping an unsynced appended block.
+    var undo = DecodeUndo.capture(&shell, null, .stdout);
+    {
+        const call_d = try alloc.dupe(u8, "call-d");
+        errdefer alloc.free(call_d);
+        try shell.notebook.command_output_blocks.append(alloc, .{
+            .lifecycle_id = .{ .turn_id = 1, .call_id = call_d },
+        });
+    }
+    undo.finish(&shell, alloc, false);
+    try std.testing.expect(!shell.notebook.command_output_index.valid);
+}
+
+test "syncBlockEntries keeps override_relevance non-none for non-raw entries" {
+    const alloc = std.testing.allocator;
+    var shell: struct {
+        notebook: struct {
+            entries: std.ArrayList(transcript_blocks.TranscriptEntry) = .empty,
+            command_output_blocks: std.ArrayList(CommandOutputBlock) = .empty,
+            command_output_index: BlockIndex = .{},
+            command_output_display: transcript_blocks.CommandOutputDisplayState = .{},
+            derived: derived.Derived = .{},
+        } = .{},
+        layout: struct { cols: u16 = 80 } = .{},
+        command_output_render: CommandOutputRenderPolicy = .{},
+    } = .{};
+    defer {
+        shell.notebook.command_output_index.deinit(alloc);
+        for (shell.notebook.command_output_blocks.items) |*block| block.deinit(alloc);
+        shell.notebook.command_output_blocks.deinit(alloc);
+        shell.notebook.entries.deinit(alloc);
+        shell.notebook.derived.deinit();
+    }
+
+    try shell.notebook.entries.append(alloc, .{ .semantic_notice = .{
+        .id = 1,
+        .created_at_ms = 0,
+        .topic = "info",
+        .tone = .neutral,
+        .body = "kept notice",
+        .visibility = .full_only,
+        .detail = "",
+        .detail_visibility = .full_only,
+        .pending_replacement = false,
+    } });
+    {
+        var block: CommandOutputBlock = .{ .entry_id = 1, .total_lines = 1, .override_relevance = .unknown };
+        errdefer block.deinit(alloc);
+        {
+            const text = try alloc.dupe(u8, "line\n");
+            errdefer alloc.free(text);
+            try block.lines.append(alloc, .{ .stream = .stdout, .text = text, .entry_id = 1, .terminated = true });
+        }
+        try shell.notebook.command_output_blocks.append(alloc, block);
+    }
+
+    _ = try syncCommandOutputBlockEntriesAt(&shell, alloc, 0);
+    try std.testing.expect(shell.notebook.command_output_blocks.items[0].override_relevance != .none);
 }

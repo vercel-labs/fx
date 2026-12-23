@@ -5653,6 +5653,10 @@ const BoundarySplit = struct {
     blank_rows: u16,
 };
 
+pub fn trimTrailingBoundaryRows(bytes: []const u8) []const u8 {
+    return bytes[0..splitTrailingBoundaryRows(bytes).content_len];
+}
+
 fn splitTrailingBoundaryRows(bytes: []const u8) BoundarySplit {
     var blank_rows: usize = 0;
     var content_len = if (bytes.len > 0 and bytes[bytes.len - 1] == '\n') bytes.len - 1 else bytes.len;
