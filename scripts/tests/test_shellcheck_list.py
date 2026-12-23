@@ -1,7 +1,7 @@
 """Checks that CI lints every shell script the workflows call.
 
 The required Shellcheck job runs `bash -n` and `shellcheck -x` on a list of
-scripts in .github/workflows/ci.yml. A script that a workflow runs but that
+scripts in .github/workflows/pr.yml. A script that a workflow runs but that
 list leaves out is never linted, so an edit to it can break CI or a release
 unnoticed. The arch-v2 workflow runs the commands of the check files in
 ci/arch-v2/ (ci/arch-v2/run.py), so a script one of them runs counts too.
@@ -48,7 +48,7 @@ SHELLCHECK_STEP = "      - name: Shellcheck Fx scripts\n"
 def linted_scripts(ci: str) -> set[str]:
     """The scripts in the `scripts=(...)` list of the Shellcheck job's step:
     the lines between its whole `scripts=(` and `)` lines, read only from that
-    step's own `run:` script, so a copy of the list elsewhere in ci.yml does
+    step's own `run:` script, so a copy of the list elsewhere in pr.yml does
     not stand in for it."""
     script = run_script(workflow_step(workflow_job(ci, "shellcheck"), SHELLCHECK_STEP), "        ")
     start = re.search(r"(?m)^scripts=\($\n", script)
@@ -118,7 +118,7 @@ class ShellcheckListTests(unittest.TestCase):
 
     def test_a_copy_of_the_list_elsewhere_is_not_the_shellcheck_list(self) -> None:
         # The list is read from the Shellcheck step's own `scripts=(`, not
-        # the first one in ci.yml, so a copy in an earlier job does not stand
+        # the first one in pr.yml, so a copy in an earlier job does not stand
         # in for it after a script drops out of it.
         ci = (WORKFLOWS / "pr.yml").read_text(encoding="utf-8")
         start = ci.index("          scripts=(\n")

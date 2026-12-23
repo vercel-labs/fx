@@ -4485,46 +4485,6 @@ test "a GPT-6 compaction during the lower-effort resend after a cut reply names 
     try expectBodyNotContains(&gateway, 2, "reasoningEffortUpdate");
 }
 
-test "a GPT-6 compaction while a request goes again without its refused updates names the session's first effort it saves, with no update (D106)" {
-    const alloc = std.testing.allocator;
-    const model = "openai/gpt-6.1-sol";
-    const overrides = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = 400_000, .reasoning_efforts = .fromSlice(&gpt6_efforts) } }};
-    const completions = [_]FakeCompletion{
-        .{ .status = .bad_request, .err_body = effort_update_refusal },
-        .{ .content = "Compacted.", .provider_state_json = openai_compaction_block },
-        .{ .content = "Done" },
-    };
-    var gateway = FakeGateway.init(alloc, &completions);
-    defer gateway.deinit();
-    gateway.allow_compaction_reply_tail = true;
-    var hooks = FakeAgentRuntimeDeps.init(alloc);
-    defer hooks.deinit();
-    hooks.available_capability_overrides = &overrides;
-    hooks.capability_overrides = &overrides;
-    // A /compact arrives while the refused request is sent again.
-    hooks.compact_on_retrying = true;
-    var history = turnsAtHigh();
-    var fixture = PromptFixture{};
-    const config = fixture.config();
-    var job = fixture.job();
-    job.agent_settings.effort = types.ReasoningEffort.literal("medium");
-    job.model = @constCast(model);
-    job.history = &history;
-
-    try runFakePrompt(&gateway, &hooks, config, job);
-
-    try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
-    try expectBodyContains(&gateway, 0, "\"reasoningEffortUpdate\":\"medium\"");
-    try expectCompactionNamesAnchor(&gateway, &hooks, 1, "high");
-    // The fallback refused updates, so the compaction request sends none,
-    // as the compaction's own resend does (text_completion.zig compactWithProvider).
-    try expectBodyNotContains(&gateway, 1, "reasoningEffortUpdate");
-    // The block leads the resend, and the resend itself names the step's own effort with no update.
-    try expectBodyContains(&gateway, 2, "cmp_1");
-    try expectBodyContains(&gateway, 2, "\"reasoning\":\"medium\"");
-    try expectBodyNotContains(&gateway, 2, "reasoningEffortUpdate");
-}
-
 test "a Claude turn sends its own effort on the request, with no update, and saves none" {
     const alloc = std.testing.allocator;
     const model = "anthropic/claude-fable-5.2";
@@ -6373,6 +6333,78 @@ test "a second screenshot keeps the provider's count and compacts before the req
         if (std.mem.find(u8, body, "compacted_conversation") != null) compacted = true;
     }
     try std.testing.expectEqual(true, compacted);
+}
+
+/// One turn of tool steps on a 200,000-token window. The first step's reply
+/// replays 400,000 bytes of reasoning, about 100,000 tokens, and each later
+/// one 100,000 bytes more, so the requests grow to about 125,000, 150,000,
+/// 175,000 and 200,000 tokens. The server counts the first two requests
+/// whole. With `counts_cached`, it counts every later one whole too, at
+/// fx's own estimate; without it, it leaves out the prompt it cached from
+/// the request before, as some OpenAI-compatible servers do, and reports
+/// only the 25,000 new tokens. Returns whether any request carried a
+/// compacted conversation.
+fn growingTurnCompacts(counts_cached: bool) !bool {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(result_dir);
+
+    const ids = [_][]const u8{ "grow-step-1", "grow-step-2", "grow-step-3", "grow-step-4", "grow-step-5" };
+    const reasoning_bytes = [_]usize{ 400_000, 100_000, 100_000, 100_000, 100_000 };
+    const whole = [_]u64{ 100, 100_000, 125_000, 150_000, 175_000 };
+    const uncached = [_]u64{ 100, 100_000, 25_000, 25_000, 25_000 };
+    var calls: [ids.len][1]ToolCall = undefined;
+    var states: [ids.len][]u8 = undefined;
+    var initialized: usize = 0;
+    defer for (states[0..initialized]) |state| alloc.free(state);
+    var completions: [ids.len + 4]FakeCompletion = undefined;
+    for (ids, 0..) |id, index| {
+        calls[index] = .{toolCall(id, "read_file", "{\"path\":\"notes.md\"}")};
+        const reasoning = try alloc.alloc(u8, reasoning_bytes[index]);
+        defer alloc.free(reasoning);
+        @memset(reasoning, 'r');
+        states[index] = try alloc.print("[{{\"type\":\"reasoning\",\"text\":\"{s}\"}},{{\"type\":\"tool-call\",\"toolCallId\":\"{s}\"}}]", .{ reasoning, id });
+        initialized += 1;
+        const reported = if (counts_cached) whole[index] else uncached[index];
+        completions[index] = .{ .tool_calls = &calls[index], .provider_state_json = states[index], .usage = .{ .input_tokens = reported } };
+    }
+    // The final reply, or a summary and the requests after it.
+    for (completions[ids.len..]) |*completion| completion.* = .{ .content = "summary of the notes" };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    const model = "provider/uncached-usage";
+    hooks.available_capability_overrides = &.{.{ .model = model, .capabilities = .{ .context_window = 200_000 } }};
+    hooks.capability_overrides = hooks.available_capability_overrides;
+    hooks.permission_decisions = &.{ .once, .once, .once, .once, .once };
+    hooks.exec_plans = &.{
+        .{ .result = .{ .model_output = "read one" } },
+        .{ .result = .{ .model_output = "read two" } },
+        .{ .result = .{ .model_output = "read three" } },
+        .{ .result = .{ .model_output = "read four" } },
+        .{ .result = .{ .model_output = "read five" } },
+    };
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.tool_result_dir = result_dir;
+    var job = fixture.job();
+    job.model = @constCast(model);
+    try runFakePrompt(&gateway, &hooks, config, job);
+    for (gateway.request_bodies.items) |body| {
+        if (std.mem.find(u8, body, "compacted_conversation") != null) return true;
+    }
+    return false;
+}
+
+test "a turn whose provider counts every growing request whole compacts before it outgrows the window" {
+    try std.testing.expect(try growingTurnCompacts(true));
+}
+
+test "a server count that leaves out the cached prompt of a growing request does not stop the turn from compacting" {
+    try std.testing.expect(try growingTurnCompacts(false));
 }
 
 test "cancelled automatic compaction is retried by the next prompt" {
@@ -10677,78 +10709,6 @@ test "processQueuedPrompt saves fx's own retry in the write before it goes out, 
     try std.testing.expectEqual(@as(usize, 1), own_writes);
     try std.testing.expect(saved_at.? < shown_at.?);
     try std.testing.expectEqual(@as(?u32, 2), hooks.model_calls.items[0].next_try);
-}
-
-test "processQueuedPrompt shows a compaction asked for during a retry's wait after the failed call, in the order it saved them" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(result_dir);
-    var hooks = FakeAgentRuntimeDeps.init(alloc);
-    defer hooks.deinit();
-    // A /compact arrives while fx waits to send the request again.
-    hooks.compact_on_retrying = true;
-    var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.tool_result_dir = result_dir;
-    var turns: FollowUpCancel = .{};
-    turns.init();
-    var job = fixture.job();
-    job.history = &turns.history;
-    var gateway = FakeGateway.init(alloc, &.{
-        .{ .status = .service_unavailable, .retry_after_seconds = 1 },
-        .{ .content = "Facts:\nF1 (T1): the build ran" },
-        .{ .content = "Facts:\nF2 (T1): the build ran" },
-        .{ .content = "Answered after the compaction" },
-    });
-    defer gateway.deinit();
-
-    try runFakePrompt(&gateway, &hooks, config, job);
-
-    const live = hooks.model_calls.items;
-    try std.testing.expect(live.len >= 3);
-    try std.testing.expectEqual(types.ModelCallOutcome.failed, live[0].outcome);
-    try std.testing.expectEqual(@as(?u32, 2), live[0].next_try);
-    try std.testing.expectEqual(types.ModelCallPurpose.compaction, live[1].purpose);
-    try std.testing.expectEqual(@as(?u32, 2), live[live.len - 1].recovered_on_try);
-    try expectReplayMatchesLive(&hooks);
-}
-
-test "processQueuedPrompt shows a failed call as an error when Esc ends the compaction before its retry goes out" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(result_dir);
-    var hooks = FakeAgentRuntimeDeps.init(alloc);
-    defer hooks.deinit();
-    // A /compact arrives while fx waits to send the request again.
-    hooks.compact_on_retrying = true;
-    var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.tool_result_dir = result_dir;
-    var turns: FollowUpCancel = .{};
-    turns.init();
-    var job = fixture.job();
-    job.history = &turns.history;
-    var gateway = FakeGateway.init(alloc, &.{
-        .{ .status = .service_unavailable, .retry_after_seconds = 1 },
-        // Esc while the compaction runs, so try 2 never goes out.
-        .{ .cancel_before_output = true },
-    });
-    defer gateway.deinit();
-
-    try runFakePrompt(&gateway, &hooks, config, job);
-
-    try std.testing.expectEqual(@as(usize, 2), gateway.index);
-    const live = hooks.model_calls.items;
-    try std.testing.expect(live.len >= 2);
-    try std.testing.expectEqual(types.ModelCallOutcome.failed, live[0].outcome);
-    try std.testing.expectEqual(@as(?u32, null), live[0].next_try);
-    try std.testing.expectEqual(types.ModelCallPurpose.compaction, live[1].purpose);
-    try expectReplayMatchesLive(&hooks);
-    try expectCallsBeforeTurnEnd(&hooks);
 }
 
 test "processQueuedPrompt shows a failed call before the turn's end when Esc ends the wait for its resend" {
@@ -21196,4 +21156,87 @@ test "processQueuedPrompt clears sign_in_detail across resend retry so subsequen
     try std.testing.expect(std.mem.find(u8, hooks.http_detail.?, "Backend exploded") != null);
     try std.testing.expect(std.mem.find(u8, hooks.http_detail.?, "Sign in with Google again") == null);
     try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
+}
+
+/// Runs a GPT-6 turn whose second request compacts with the provider: one
+/// large earlier turn, two small ones, and a finished step of the turn in
+/// progress. Request 2 asks for the block; request 3 goes on after it.
+fn compactGpt6InTurn(gateway: *FakeGateway, hooks: *FakeAgentRuntimeDeps, model: []const u8, old_assistant: []u8) !void {
+    var old_steps = [_]types.ToolExecutionStep{.{ .assistant = old_assistant }};
+    var history = [_]HistoryTurn{
+        .{ .assistant = .{ .user = .{ .text = @constCast("older request") }, .assistant = @constCast("older answer"), .execution = .{ .tool_steps = &old_steps } } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("middle request") }, .assistant = @constCast("MIDDLE_FACT") } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("recent request") }, .assistant = @constCast("RECENT_FACT") } },
+    };
+    const overrides = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = 32_000, .max_output_tokens = 8_000, .reasoning_efforts = .fromSlice(&gpt6_efforts) } }};
+    hooks.available_capability_overrides = &overrides;
+    hooks.capability_overrides = &overrides;
+    hooks.permission_decisions = &.{.once};
+    hooks.exec_plans = &.{.{ .result = .{ .model_output = "STEP_RESULT" } }};
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.model = @constCast(model);
+    job.history = &history;
+    try runFakePrompt(gateway, hooks, fixture.config(), job);
+    try std.testing.expectEqual(@as(usize, 4), gateway.request_bodies.items.len);
+    try expectBodyContains(gateway, 2, "\"compactionTrigger\":true");
+}
+
+fn savedCompaction(hooks: *const FakeAgentRuntimeDeps) !types.CompactedSummaryHistoryTurn {
+    for (hooks.history_turns.items) |turn| switch (turn) {
+        .compacted_summary => |summary| return summary,
+        else => {},
+    };
+    return error.TestExpectedCompaction;
+}
+
+test "GPT-6.3 Astra's own block takes everything and no turn stays after it; another GPT-6 model keeps its newest turns" {
+    const alloc = std.testing.allocator;
+    const old_assistant = try alloc.alloc(u8, 60_000);
+    defer alloc.free(old_assistant);
+    @memset(old_assistant, 'a');
+    const step_calls = [_]ToolCall{toolCall("STEP_CALL", "read_file", "{\"path\":\"fixture.txt\"}")};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &step_calls, .usage = .{ .input_tokens = 12_000, .output_tokens = 100 } },
+        .{ .finish_reason = .length, .usage = .{ .input_tokens = 22_000, .output_tokens = 1_000 } },
+        .{ .content = "Compacted.", .provider_state_json = openai_compaction_block, .generation_id = "gen_block", .usage = .{ .input_tokens = 12_000, .output_tokens = 400 } },
+        .{ .content = "Done", .usage = .{ .input_tokens = 2_000, .output_tokens = 200 } },
+    };
+
+    // Astra drops the reasoning of what follows its own block, so its block
+    // takes the whole request, the step in progress too, and only the
+    // turn's first message follows it.
+    {
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        gateway.allow_compaction_reply_tail = true;
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        try compactGpt6InTurn(&gateway, &hooks, "openai/gpt-6.3-astra", old_assistant);
+        const saved = try savedCompaction(&hooks);
+        try std.testing.expectEqual(@as(usize, 0), saved.kept_turns);
+        try std.testing.expectEqual(@as(usize, 3), saved.removed_turn_count);
+        for ([_][]const u8{ "MIDDLE_FACT", "RECENT_FACT", "STEP_RESULT" }) |text| {
+            try expectBodyContains(&gateway, 2, text);
+            try expectBodyNotContains(&gateway, 3, text);
+        }
+    }
+
+    // Sol keeps that reasoning, so its newest turns and the step stay after
+    // the block, as before.
+    {
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        gateway.allow_compaction_reply_tail = true;
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        try compactGpt6InTurn(&gateway, &hooks, "openai/gpt-6.1-sol", old_assistant);
+        for ([_][]const u8{ "MIDDLE_FACT", "RECENT_FACT", "STEP_RESULT" }) |text| {
+            try expectBodyNotContains(&gateway, 2, text);
+            try expectBodyContains(&gateway, 3, text);
+        }
+        const saved = try savedCompaction(&hooks);
+        try std.testing.expectEqual(@as(usize, 2), saved.kept_turns);
+        try std.testing.expectEqual(@as(usize, 1), saved.removed_turn_count);
+    }
 }

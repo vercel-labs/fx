@@ -1210,6 +1210,7 @@ pub const RequestRecovery = struct {
                 debug_trace.logf("recovery", "wait pulse failed err={s}", .{@errorName(err)});
             };
         }
+        // An early wakeup (such as task cancellation) simply returns to the loop, which rechecks cancellation and the clock.
         io_mod.getIo().sleep(.fromNanoseconds(@as(i96, ms) * std.time.ns_per_ms), .awake) catch {};
     }
 };

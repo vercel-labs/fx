@@ -104,10 +104,13 @@ pub const Held = struct {
 
 /// `reason` with its text copied into `alloc`.
 pub fn copy(alloc: Allocator, reason: Reason) Allocator.Error!Reason {
+    const code = if (reason.code) |text| try alloc.dupe(u8, text) else null;
+    errdefer if (code) |text| alloc.free(text);
+    const description = if (reason.description) |text| try alloc.dupe(u8, text) else null;
     return .{
         .kind = reason.kind,
-        .code = if (reason.code) |text| try alloc.dupe(u8, text) else null,
-        .description = if (reason.description) |text| try alloc.dupe(u8, text) else null,
+        .code = code,
+        .description = description,
         .status = reason.status,
         .at_ms = reason.at_ms,
     };

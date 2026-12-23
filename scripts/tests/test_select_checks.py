@@ -450,6 +450,50 @@ class CliAllTests(unittest.TestCase):
         self.assertGreater(len(plan["checks"]), 0)
         self.assertGreater(len(plan["shards"]), 0)
         self.assertIn("e2e", plan["groups"])
+        self.assertIn("macos", plan["groups"])
+        self.assertIn("macos-e2e", plan["groups"])
+        self.assertIn("macos-sdk-native", plan["groups"])
+
+    def test_all_with_exclude_group_macos_e2e_keeps_other_macos_groups(self) -> None:
+        import io
+        import json
+        from contextlib import redirect_stderr, redirect_stdout
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = select_checks.main(["select_checks", "--all", "--exclude-group", "macos-e2e"])
+        self.assertEqual(code, 0)
+        plan = json.loads(buf.getvalue())
+        self.assertNotIn("macos-e2e", plan["groups"])
+        self.assertIn("macos", plan["groups"])
+        self.assertIn("macos-sdk-native", plan["groups"])
+        self.assertIn("e2e", plan["groups"])
+
+        err = io.StringIO()
+        with redirect_stderr(err):
+            bad_unknown = select_checks.main(["select_checks", "--all", "--exclude-group", "nonexistent"])
+        self.assertEqual(bad_unknown, 1)
+        self.assertIn("unknown excluded group", err.getvalue())
+
+        err2 = io.StringIO()
+        with redirect_stderr(err2):
+            bad_without_all = select_checks.main(["select_checks", "HEAD~1", "HEAD", "--exclude-group", "macos-e2e"])
+        self.assertEqual(bad_without_all, 1)
+        self.assertIn("--exclude-group requires --all", err2.getvalue())
+
+    def test_pr_macos_selection_always_includes_macos_e2e(self) -> None:
+        groups = select_checks.read_groups_dir(select_checks.REPO_ROOT / select_checks.GROUPS)
+        chosen_by_path = select_checks.select_groups(["src/core/hosts/native_keychain.zig"], groups, own_files={})
+        self.assertIn("macos", chosen_by_path)
+        self.assertIn("macos-e2e", chosen_by_path)
+
+        chosen_by_label = select_checks.select_groups(["docs/reference.md"], groups, own_files={}, labels=["ci:macos"])
+        self.assertIn("macos", chosen_by_label)
+        self.assertIn("macos-e2e", chosen_by_label)
+
+        unchosen = select_checks.select_groups(["docs/reference.md"], groups, own_files={})
+        self.assertNotIn("macos", unchosen)
+        self.assertNotIn("macos-e2e", unchosen)
 
 
 if __name__ == "__main__":
