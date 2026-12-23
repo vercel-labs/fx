@@ -1064,39 +1064,34 @@ fn appendFullOnlyNoticeAtomic(
     std.debug.assert(notice.body.len > 0 and notice.visibility == .full_only);
     try self.assertCanMutateTranscript();
 
-    var shadow = try cloneMutationState(self, alloc);
-    defer shadow.deinit(alloc);
-
-    const entry_id = try appendSemanticNoticeEntry(&shadow, alloc, notice, false);
-    const entries = shadow.notebook.entries.items;
+    const entry_id = try appendSemanticNoticeEntry(self, alloc, notice, false);
+    const entries = self.notebook.entries.items;
+    var rotated = false;
     if (notice.of_stopped_turn) {
         if (stoppedTurnEnd(entries[0 .. entries.len - 1])) |end| {
             std.mem.rotate(TranscriptEntry, entries[end..], entries.len - 1 - end);
-            derived.noteMoved(&shadow.notebook, end);
+            derived.noteMoved(&self.notebook, end);
+            rotated = true;
         }
     } else if (std.mem.eql(u8, notice.topic, full_transcript_metadata.model_call_topic)) {
         if (pendingLocalToolStart(self, entries[0 .. entries.len - 1])) |start| {
             std.mem.rotate(TranscriptEntry, entries[start..], entries.len - 1 - start);
-            derived.noteMoved(&shadow.notebook, start);
+            derived.noteMoved(&self.notebook, start);
+            rotated = true;
         }
     }
-    try pruneOrphanedCommandState(&shadow, alloc);
-    try rebuildTranscriptCacheFromEntries(
-        &shadow,
-        alloc,
-        "full-only notice append",
-    );
-    shadow.recomputeCursorFromTranscript();
-    requestTranscriptPaint(&shadow);
-
-    try commitAuthoritativeRecordedMutationState(
-        self,
-        &shadow,
-        alloc,
-        "atomic_full_only_notice_append",
-        .preserve_same_epoch,
-        .preserve,
-    );
+    const Runtime = @TypeOf(self.*);
+    if (rotated) {
+        if (comptime @hasDecl(Runtime, "markTranscriptStructureDirty")) {
+            self.markTranscriptStructureDirty();
+        } else if (comptime @hasDecl(Runtime, "markTranscriptContentDirty")) {
+            self.markTranscriptContentDirty();
+        } else {
+            requestTranscriptPaint(self);
+        }
+    } else {
+        requestTranscriptPaint(self);
+    }
     return entry_id;
 }
 
@@ -1903,6 +1898,102 @@ pub fn settlePinnedLineAtomic(
     return true;
 }
 
+/// Inserts committed assistant text directly before the pinned line `before_entry_id`
+/// (coalescing into an immediately preceding `.assistant_turn` if present), keeping
+/// `before_entry_id` pinned. Returns false when `before_entry_id` is absent or no
+/// longer pinned.
+pub fn insertAssistantTextBeforePinnedLineAtomic(
+    self: anytype,
+    alloc: Allocator,
+    before_entry_id: u32,
+    text: []const u8,
+) !bool {
+    if (text.len == 0) return true;
+    try self.assertCanMutateTranscript();
+    const index = rawEntryIndex(self, before_entry_id) orelse return false;
+    if (self.notebook.entries.items[index].raw_bytes.class != .turn_cancellation) return false;
+
+    var shadow = try cloneMutationState(self, alloc);
+    defer shadow.deinit(alloc);
+    const shadow_index = rawEntryIndex(&shadow, before_entry_id) orelse
+        return error.MissingLifecycleTranscriptEntry;
+    const first_changed_id: u32 = blk: {
+        if (shadow_index > 0 and shadow.notebook.entries.items[shadow_index - 1] == .assistant_turn) {
+            const prev = &shadow.notebook.entries.items[shadow_index - 1].assistant_turn;
+            try prev.segments.text.appendSlice(alloc, text);
+            derived.noteMoved(&shadow.notebook, shadow_index - 1);
+            break :blk prev.id;
+        }
+        var segments: AssistantTurnSegments = .{};
+        errdefer segments.deinit(alloc);
+        try segments.text.appendSlice(alloc, text);
+        const new_id = shadow.notebook.next_entry_id;
+        try shadow.notebook.entries.insert(alloc, shadow_index, .{ .assistant_turn = .{
+            .id = new_id,
+            .created_at_ms = io_mod.milliTimestamp(),
+            .segments = segments,
+        } });
+        shadow.notebook.next_entry_id +%= 1;
+        derived.noteMoved(&shadow.notebook, shadow_index);
+        break :blk new_id;
+    };
+    try rebuildTranscriptCacheFromEntries(&shadow, alloc, "cancelled held assistant text insert");
+    shadow.recomputeCursorFromTranscript();
+    requestTranscriptPaint(&shadow);
+    try commitAuthoritativeRecordedMutationStateFromEntry(
+        self,
+        &shadow,
+        alloc,
+        "cancelled_held_assistant_insert",
+        .preserve_same_epoch,
+        first_changed_id,
+        .preserve,
+    );
+    return true;
+}
+
+/// Inserts a committed assistant block (`assistant_table`, `assistant_code_block`,
+/// or `assistant_thematic_rule`) directly before the pinned line `before_entry_id`.
+/// Takes ownership of `entry` only when returning `true`.
+pub fn insertAssistantBlockBeforePinnedLineAtomic(
+    self: anytype,
+    alloc: Allocator,
+    before_entry_id: u32,
+    entry: TranscriptEntry,
+) !bool {
+    try self.assertCanMutateTranscript();
+    const index = rawEntryIndex(self, before_entry_id) orelse return false;
+    if (self.notebook.entries.items[index].raw_bytes.class != .turn_cancellation) return false;
+
+    var shadow = try cloneMutationState(self, alloc);
+    defer shadow.deinit(alloc);
+    const shadow_index = rawEntryIndex(&shadow, before_entry_id) orelse
+        return error.MissingLifecycleTranscriptEntry;
+    const new_id = shadow.notebook.next_entry_id;
+    var inserted = entry;
+    setEntryId(&inserted, new_id);
+    try shadow.notebook.entries.insert(alloc, shadow_index, inserted);
+    errdefer {
+        // Caller retains ownership of `entry` on error.
+        _ = shadow.notebook.entries.orderedRemove(shadow_index);
+    }
+    shadow.notebook.next_entry_id +%= 1;
+    derived.noteMoved(&shadow.notebook, shadow_index);
+    try rebuildTranscriptCacheFromEntries(&shadow, alloc, "cancelled held assistant block insert");
+    shadow.recomputeCursorFromTranscript();
+    requestTranscriptPaint(&shadow);
+    try commitAuthoritativeRecordedMutationStateFromEntry(
+        self,
+        &shadow,
+        alloc,
+        "cancelled_held_assistant_block_insert",
+        .preserve_same_epoch,
+        new_id,
+        .preserve,
+    );
+    return true;
+}
+
 /// Releases the pin of line `entry_id` and leaves its text as it is. False
 /// when the line is gone or no longer pinned.
 pub fn releasePinnedLineAtomic(self: anytype, alloc: Allocator, entry_id: u32) !bool {
@@ -2383,6 +2474,7 @@ pub fn cloneEntryForSnapshot(alloc: Allocator, entry: TranscriptEntry) !Transcri
                 .created_at_ms = assistant.created_at_ms,
                 .inline_hidden = assistant.inline_hidden,
                 .operational = assistant.operational,
+                .sealed = assistant.sealed,
                 .segments = segments,
             } };
         },
@@ -3316,6 +3408,37 @@ pub fn appendAssistantThematicRule(self: anytype, alloc: Allocator) !u32 {
     return appendAssistantBlockAtomic(self, alloc, entry, "assistant_rule_append", "append_assistant_thematic_rule");
 }
 
+/// Seals the trailing open `.assistant_turn` (if any) so subsequent streaming
+/// appends open a fresh entry.
+pub fn sealTrailingAssistantTurn(self: anytype) void {
+    const index = shownTailReplyIndex(self) orelse return;
+    self.notebook.entries.items[index].assistant_turn.sealed = true;
+}
+
+/// Appends a restarted-answer notice as its own sealed `.assistant_turn` block
+/// so block-gap policy enforces exactly one blank row before and after it and
+/// the next attempt starts in a fresh entry (`discardAssistantAttempt`).
+pub fn appendAssistantRestartNotice(
+    self: anytype,
+    alloc: Allocator,
+    text: []const u8,
+) !u32 {
+    const trimmed = std.mem.trim(u8, text, "\r\n");
+    if (trimmed.len == 0) return 0;
+    var segments: AssistantTurnSegments = .{};
+    errdefer segments.deinit(alloc);
+    try segments.text.appendSlice(alloc, trimmed);
+    const entry: TranscriptEntry = .{ .assistant_turn = .{
+        .id = self.notebook.next_entry_id,
+        .created_at_ms = io_mod.milliTimestamp(),
+        .sealed = true,
+        .segments = segments,
+    } };
+    const id = try appendAssistantBlockAtomic(self, alloc, entry, "assistant_restart_notice_append", "append_assistant_restart_notice");
+    self.notebook.assistant_attempt_first_entry_id = self.notebook.next_entry_id;
+    return id;
+}
+
 /// Copies `answers`; the caller keeps its own.
 pub fn appendQuestionAnswers(self: anytype, alloc: Allocator, answers: []const types.QuestionAnswer) !u32 {
     const owned = try question_resolution.dupeAnswers(alloc, answers);
@@ -3378,6 +3501,22 @@ fn shownTailReplyIndex(self: anytype) ?usize {
 /// keyed by entry id cannot hold a tail block as a committed one.
 pub const tail_entry_id: u32 = std.math.maxInt(u32);
 
+fn noteAssistantTailChanged(self: anytype) void {
+    if (comptime @hasField(@TypeOf(self.*), "assistant_tail_revision")) {
+        self.assistant_tail_revision +%= 1;
+    }
+}
+
+noinline fn requestAssistantTailPaint(self: anytype) void {
+    const Runtime = @TypeOf(self.*);
+    if (comptime @hasDecl(Runtime, "markTranscriptTailDirty")) {
+        self.markTranscriptTailDirty();
+    } else {
+        noteAssistantTailChanged(self);
+        requestTranscriptPaint(self);
+    }
+}
+
 /// Replaces the assistant tail with `entries`. Takes ownership of `entries`.
 pub fn setAssistantTail(self: anytype, alloc: Allocator, entries: []TranscriptEntry) void {
     const was_shown = self.assistant_tail.items.len > 0;
@@ -3387,7 +3526,7 @@ pub fn setAssistantTail(self: anytype, alloc: Allocator, entries: []TranscriptEn
         self.tail_block_previews.syncWithTail(alloc, self.assistant_tail.items);
     }
     noteTailShownChange(self, was_shown);
-    requestTranscriptPaint(self);
+    requestAssistantTailPaint(self);
 }
 
 /// Drops the assistant tail at a handoff or turn boundary.
@@ -3398,7 +3537,7 @@ pub fn clearAssistantTail(self: anytype, alloc: Allocator) void {
     if (!had_tail) return;
     freeAssistantTailEntries(self, alloc);
     noteTailShownChange(self, true);
-    requestTranscriptPaint(self);
+    requestAssistantTailPaint(self);
 }
 
 /// A shown tail closes the tool group the entries end with, which then reads
@@ -3436,6 +3575,7 @@ pub fn freeAssistantTail(self: anytype, alloc: Allocator) void {
 }
 
 fn freeAssistantTailEntries(self: anytype, alloc: Allocator) void {
+    if (self.assistant_tail.items.len > 0) noteAssistantTailChanged(self);
     for (self.assistant_tail.items) |*entry| entry.deinit(alloc);
     self.assistant_tail.deinit(alloc);
     self.assistant_tail = .empty;
@@ -3515,7 +3655,7 @@ fn replaceOpenAssistantTailEntriesWithPrev(
     alloc.free(open_entries);
     self.tail_block_previews.syncWithTail(alloc, self.assistant_tail.items);
     noteTailShownChange(self, was_shown);
-    requestTranscriptPaint(self);
+    requestAssistantTailPaint(self);
 }
 
 fn appendStagedTailPrefix(
@@ -3537,6 +3677,7 @@ fn appendStagedTailPrefix(
         self.staged_tail_prefix.active = true;
     }
     capStagedTailPrefix(self, alloc);
+    noteAssistantTailChanged(self);
 }
 
 /// Bounds the retained staged prefix to `notebook.max_transcript_bytes`
@@ -3589,6 +3730,7 @@ pub fn safePrefixTrimStart(items: []const u8, cap: usize) usize {
 fn clearTailBlockPreviews(self: anytype, alloc: Allocator) void {
     if (comptime @hasField(@TypeOf(self.*), "tail_block_previews")) {
         self.tail_block_previews.clear(alloc);
+        noteAssistantTailChanged(self);
     }
 }
 
@@ -3702,7 +3844,7 @@ pub fn tailEntriesFromEvents(alloc: Allocator, events: []const assistant_present
             try entries.append(alloc, .{ .assistant_code_block = .{ .id = tail_entry_id, .block = owned } });
         },
         .thematic_rule => try entries.append(alloc, .{ .assistant_thematic_rule = .{ .id = tail_entry_id } }),
-        .attempt_start, .operational_text_shown, .attempt_restart, .assistant_tail, .staged_assistant_tail => {},
+        .attempt_start, .operational_text_shown, .cancelled_held_begin, .cancelled_held_end, .attempt_restart, .assistant_tail, .staged_assistant_tail => {},
     };
     return entries.toOwnedSlice(alloc);
 }
@@ -3746,7 +3888,7 @@ test "detached and mutation shadows preserve tail_last_line wrapping policy" {
         .hint_row = 12,
     };
 
-    for ([_]transcript_blocks.LastLine{ .open, .closed }) |policy| {
+    for ([_]transcript_blocks.LastLine{ .open, .live, .closed }) |policy| {
         var runtime = Runtime{ .layout = layout, .tail_last_line = policy };
         defer runtime.deinit(alloc);
 
@@ -4150,8 +4292,8 @@ fn finalizedPublicationEntry(
     if (replaceable_id == entry.id()) return false;
     return switch (entry) {
         .raw_bytes => |raw| !raw.inline_hidden and !raw.lifecycle_pinned and switch (raw.class) {
-            .tool_status, .command_output, .subagent_status, .welcome => false,
-            .turn_summary, .diff_block, .question_resolution, .turn_cancellation, .unknown_raw => true,
+            .tool_status, .command_output, .diff_block, .subagent_status, .welcome => false,
+            .turn_summary, .question_resolution, .turn_cancellation, .unknown_raw => true,
         },
         .semantic_notice => |notice| !notice.inline_hidden and !notice.pending_replacement,
         .assistant_turn => |assistant| !assistant.inline_hidden and
@@ -5272,4 +5414,55 @@ test "refreshFoldedCommandSummaryIndices uses final preparation indices" {
     for (runtime.notebook.folded_command_blocks.items, expected.folded_summary_indices) |block, index| {
         try std.testing.expectEqual(index, block.summary_transcript_index);
     }
+}
+
+test "reply finish: full-only notice append stays O(1) in transcript size" {
+    const alloc = testing_allocator.no_resize;
+    const Runtime = @import("runtime.zig").TranscriptRuntime;
+    var runtime = Runtime{
+        .layout = .{ .cols = 80, .rows = 24, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 },
+        .detached_commit_alloc = alloc,
+        .committed_frame_layout = .{ .terminal_cols = 80, .terminal_rows = 24 },
+    };
+    defer runtime.deinit(alloc);
+    var metrics: Metrics = .{};
+
+    var reply: std.ArrayList(u8) = .empty;
+    defer reply.deinit(alloc);
+    for (0..500) |i| {
+        try reply.print(alloc, "Line {d}: the quick brown fox jumps over the lazy dog for padding.\n", .{i});
+    }
+    _ = try runtime.streamAssistantChunk(alloc, &metrics, reply.items);
+
+    var source = try source_preparation.prepareRetentionSource(&runtime, alloc);
+    defer source.deinit(alloc);
+    runtime.transcript_commit_state = .{ .stable = .{
+        .history_catchup_pending = false,
+        .normal_buffer_recovery_pending = false,
+        .flow = try alloc.dupe(u8, source.bytes),
+        .retention_identity = try source_preparation.RetentionIdentity.capture(&runtime, alloc, &source),
+        .visual_offset = 0,
+        .history_visual_offset = 0,
+        .total_visual_rows = source.transcript_visual_row_offsets[source.transcript_visual_row_offsets.len - 1],
+        .selection = .{ .start_line = 0, .top_row = 1, .bottom_row = 20, .partial_skip_rows = 0, .line_count = 20 },
+        .cursor_row = 20,
+        .cursor_col = 1,
+        .occupied_last_row = 20,
+        .occupied_last_row_blank = false,
+        .layout_id = 0,
+    } };
+    const flow_ptr = runtime.transcript_commit_state.stable.flow.ptr;
+
+    var counter = std.testing.FailingAllocator.init(alloc, .{});
+    try writeNotice(&runtime, counter.allocator(), &metrics, .{
+        .topic = "model call",
+        .tone = .neutral,
+        .body = "12:00:00 · test-model · 0.1 s",
+        .visibility = .full_only,
+    }, true);
+
+    try std.testing.expectEqual(flow_ptr, runtime.transcript_commit_state.stable.flow.ptr);
+    try std.testing.expect(counter.allocated_bytes < 4096);
+    try std.testing.expectEqual(@as(usize, 2), runtime.notebook.entries.items.len);
+    try std.testing.expectEqual(types.NoticeVisibility.full_only, runtime.notebook.entries.items[1].semantic_notice.visibility);
 }

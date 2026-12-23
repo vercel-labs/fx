@@ -497,7 +497,11 @@ fn selectProjectContext(alloc: Allocator, options: SelectionOptions) context_con
                 if (pathing.pathInside(home_root, options.workspace_root)) {
                     try collectLaunchAncestorCandidates(arena, &scratch, home_root, options.workspace_root, options.delivered_sources);
                 } else {
-                    try scratch.addOmission(options.workspace_root, .home_outside_workspace);
+                    // Workspace, global, and nested AGENTS.md files still load; only
+                    // the launch-ancestor walk stops at HOME. Reporting `from="."`
+                    // misleads models into treating root or global rules as omitted,
+                    // so keep this topology note trace-only (R6.4).
+                    logBoundedOmission(.home_outside_workspace, options.workspace_root);
                 }
             }
 
@@ -4323,7 +4327,7 @@ test "hosts without instruction files skip home probes and still report carried-
     try std.testing.expect(std.mem.find(u8, context.notices[0], "(not a safe local path)") != null);
 }
 
-test "HOME availability failures and non-ancestor diagnostics stay explicit" {
+test "HOME availability failures stay explicit while non-ancestor topology stays trace-only" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4345,14 +4349,26 @@ test "HOME availability failures and non-ancestor diagnostics stay explicit" {
     try std.testing.expectEqual(@as(usize, 1), unavailable.notices.len);
     try std.testing.expect(std.mem.find(u8, unavailable.notices[0], "set HOME") != null);
 
+    try writeTestFile(tmp.dir, "home/.fx/AGENTS.md", "GLOBAL_OUTSIDE_RULE");
+    try writeTestFile(tmp.dir, "outside/AGENTS.md", "ANCESTOR_OUTSIDE_RULE");
+    try writeTestFile(tmp.dir, "outside/work/AGENTS.md", "PROJECT_OUTSIDE_RULE");
+
     var non_ancestor = try gatherProjectContextWithHome(alloc, .{ .workspace_root = outside }, home);
     defer non_ancestor.deinit(alloc);
-    try std.testing.expect(std.mem.find(
-        u8,
-        non_ancestor.modelVisibleBytes(),
-        "reason=\"workspace is not below home\"",
-    ) != null);
+    const visible = non_ancestor.modelVisibleBytes();
+    try std.testing.expect(std.mem.find(u8, visible, "reason=\"workspace is not below home\"") == null);
+    try std.testing.expect(std.mem.find(u8, visible, "<project-rules-omitted") == null);
+    try std.testing.expect(std.mem.find(u8, visible, project_instruction_guidance) != null);
+    try std.testing.expect(std.mem.find(u8, visible, "GLOBAL_OUTSIDE_RULE") != null);
+    try std.testing.expect(std.mem.find(u8, visible, "PROJECT_OUTSIDE_RULE") != null);
+    try std.testing.expect(std.mem.find(u8, visible, "ANCESTOR_OUTSIDE_RULE") == null);
+    try std.testing.expectEqual(@as(usize, 2), non_ancestor.delivered_sources.len);
     try std.testing.expectEqual(@as(usize, 0), non_ancestor.notices.len);
+
+    var relative = try gatherProjectContextWithHome(alloc, .{ .workspace_root = "outside/work" }, home);
+    defer relative.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, relative.modelVisibleBytes(), "reason=\"unsafe target\"") != null);
+    try std.testing.expect(std.mem.find(u8, relative.modelVisibleBytes(), "reason=\"workspace is not below home\"") == null);
 
     var equal = try gatherProjectContextWithHome(alloc, .{ .workspace_root = home }, home);
     defer equal.deinit(alloc);

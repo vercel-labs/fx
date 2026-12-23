@@ -45,7 +45,7 @@ from scripts.pgso.pipeline import (
     parse_llvm_function_name,
     ir_size_argv,
 )
-from scripts.pgso.runner import CommandResult, run_checked
+from scripts.pgso.runner import CommandResult, LARGE_OUTPUT_CHARS, run_checked
 from scripts.pgso.toolchain import Toolchain, llvm_profile_runtime
 from scripts.zig_imports import display
 
@@ -69,9 +69,6 @@ def external_control_strip_argv(
     # The link's `-s` already removes every symbol.
     return ()
 PROFILE_SECTIONS = ("__llvm_prf_cnts", "__llvm_prf_data")
-# The whole fx object's symbol table and the linker's removed-section list
-# exceed the default capture limit.
-LARGE_OUTPUT_CHARS = 256 * 1024 * 1024
 
 _GC_REMOVED = re.compile(r"removing unused section (.+):\((.+)\)")
 _OUTLINED_IR_HELPER = re.compile(r"outlined_ir_func_[0-9]+(?:\.[0-9]+)?")

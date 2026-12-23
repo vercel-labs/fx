@@ -495,8 +495,10 @@ fn parseLegacyHistoryTurn(alloc: Allocator, value: std.json.Value) !session.Hist
         );
         errdefer types.freePermissionFeedback(alloc, permission_feedback);
         const removed_turn_count = try requireUsize(object, "removed_turn_count");
+        const summary = try alloc.dupe(u8, try requireString(object, "summary"));
+        errdefer mem_utils.free(alloc, summary);
         return .{ .compacted_summary = .{
-            .summary = try alloc.dupe(u8, try requireString(object, "summary")),
+            .summary = summary,
             .removed_turn_count = removed_turn_count,
             .compaction_count = try requireUsize(object, "compaction_count"),
             .root_user_messages = root_user_messages,

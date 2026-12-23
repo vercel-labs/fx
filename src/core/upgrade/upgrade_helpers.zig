@@ -2,6 +2,7 @@ const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
+const poll_once = @import("../shared/poll_once.zig");
 const self_exe = @import("../shared/self_exe.zig");
 const process_group = @import("../shared/process_group.zig");
 const testing_close_hold = @import("../shared/testing_close_hold.zig");
@@ -134,45 +135,148 @@ fn platformFromTarget() ?[]const u8 {
     return null;
 }
 
-pub fn fetchTarget(alloc: Allocator, channel: Channel, base_url: []const u8, control: TransferControl) !Target {
-    return switch (channel) {
-        .stable => blk: {
-            const latest = try fetchLatestVersion(alloc, base_url, control);
-            defer alloc.free(latest);
-            break :blk Target.initStable(alloc, latest) catch return error.FetchFailed;
-        },
-        .dev => blk: {
-            var client = net_proxy.newClient(alloc);
-            defer client.deinit();
-            const url = try fmt_rt.allocPrint(alloc, "{s}/dev.json", .{base_url});
-            defer alloc.free(url);
-            const manifest = try fetchTextBounded(
-                &client,
-                alloc,
-                url,
-                update_target.max_manifest_bytes,
-                control,
-            );
-            defer alloc.free(manifest);
-            break :blk Target.parseDevManifest(alloc, manifest) catch return error.FetchFailed;
-        },
-    };
+const check_mode_arg = "__upgrade-check";
+const check_subprocess_poll_ms: i64 = 50;
+const check_subprocess_reap_grace_ms: i64 = 2 * std.time.ms_per_s;
+const subprocess_supported = builtin.target.os.tag == .macos or builtin.target.os.tag == .linux;
+
+pub fn isCheckModeRaw(raw_args: []const [*:0]const u8) bool {
+    if (comptime !subprocess_supported) return false;
+    return raw_args.len == 3 and
+        std.mem.eql(u8, std.mem.sliceTo(raw_args[1], 0), check_mode_arg) and
+        Channel.parse(std.mem.sliceTo(raw_args[2], 0)) != null;
 }
 
-fn fetchLatestVersion(alloc: Allocator, base_url: []const u8, control: TransferControl) ![]u8 {
+/// Runs one bounded release check in a short-lived child process so DNS
+/// (`getaddrinfo`), TLS roots, and HTTP client pages stay out of the long-lived
+/// idle parent process (`RULES.md` R3.9, R6.3).
+pub fn runCheckMode(raw_args: []const [*:0]const u8) u8 {
+    if (comptime !subprocess_supported) return 1;
+    if (!isCheckModeRaw(raw_args)) return 1;
+    const channel = Channel.parse(std.mem.sliceTo(raw_args[2], 0)) orelse return 1;
+    // check_alloc_literals: page_allocator arena is freed via defer before exit.
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch.deinit();
+    const raw = fetchTargetRaw(scratch.allocator(), channel, resolveCdnBase(), .{}) catch return 1;
+    var validated = parseTargetRaw(scratch.allocator(), channel, raw) catch return 1;
+    defer validated.deinit(scratch.allocator());
+    std.Io.File.stdout().writeStreamingAll(io_mod.getIo(), raw) catch return 1;
+    return 0;
+}
+
+pub fn fetchTarget(alloc: Allocator, channel: Channel, base_url: []const u8, control: TransferControl) !Target {
+    // Run the HTTP client, TLS CA bundle, and raw response reads in a
+    // request-scoped page-backed arena so temporary pages return to the OS via
+    // munmap instead of staying retained in c_allocator magazines (`RULES.md` R6.3).
+    // check_alloc_literals: page_allocator arena is freed via defer before return.
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch.deinit();
+    const raw = try fetchTargetRaw(scratch.allocator(), channel, base_url, control);
+    return parseTargetRaw(alloc, channel, raw);
+}
+
+/// Runs the release check in a short-lived owned subprocess of the current
+/// binary through `process_group.spawn` so macOS/Linux resolver libraries,
+/// TLS CA bundles, and HTTP buffers are reclaimed by the OS on exit (`RULES.md` R3.9).
+pub fn fetchTargetInSubprocess(alloc: Allocator, channel: Channel, control: TransferControl) !Target {
+    if (comptime !subprocess_supported) return fetchTarget(alloc, channel, resolveCdnBase(), control);
+    const exe_path = self_exe.pathForReexec(alloc) catch return error.FetchFailed;
+    defer alloc.free(exe_path);
+    return fetchTargetFromExecutable(alloc, exe_path, channel, control);
+}
+
+fn fetchTargetFromExecutable(
+    alloc: Allocator,
+    exe_path: []const u8,
+    channel: Channel,
+    control: TransferControl,
+) !Target {
+    if (cancelRequested(control.cancel)) return error.Cancelled;
+    const io = io_mod.getIo();
+    const argv = [_][]const u8{ exe_path, check_mode_arg, channel.label() };
+    const spawned = process_group.spawn(io, .{
+        .argv = &argv,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .ignore,
+        .pgid = 0,
+    }, .{}) catch |err| return switch (err) {
+        error.Canceled => error.Cancelled,
+        else => error.FetchFailed,
+    };
+    var child = spawned.child;
+    const slot = spawned.slot;
+    defer if (child.id != null) process_group.killAndReap(&child, slot, "upgrade-check");
+
+    var stdout_file = child.stdout;
+    child.stdout = null;
+    defer if (stdout_file) |file| file.close(io);
+
+    const file = stdout_file orelse return error.FetchFailed;
+    const max_bytes: usize = switch (channel) {
+        .stable => update_target.max_latest_version_bytes,
+        .dev => update_target.max_manifest_bytes,
+    };
+    var out_buf: [update_target.max_manifest_bytes + 1]u8 = undefined;
+    var out_len: usize = 0;
+    const deadline_ms = io_mod.awakeMilliTimestamp() + idle_timeout_ms;
+
+    while (true) {
+        if (cancelRequested(control.cancel)) return error.Cancelled;
+        const now_ms = io_mod.awakeMilliTimestamp();
+        if (now_ms >= deadline_ms) return error.FetchFailed;
+        const wait_ms = @min(check_subprocess_poll_ms, deadline_ms - now_ms);
+        var fds = [_]std.posix.pollfd{.{ .fd = file.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+        const outcome = poll_once.pollOnce(&fds, wait_ms) catch return error.FetchFailed;
+        switch (outcome) {
+            .timed_out, .interrupted => continue,
+            .ready => {},
+        }
+        if (cancelRequested(control.cancel)) return error.Cancelled;
+
+        const n_raw = std.posix.system.read(file.handle, out_buf[out_len..].ptr, out_buf.len - out_len);
+        const err_code = std.posix.errno(n_raw);
+        if (err_code == .INTR) continue;
+        if (err_code != .SUCCESS) return error.FetchFailed;
+        const n: usize = @intCast(n_raw);
+        if (n == 0) break;
+        out_len += n;
+        if (out_len > max_bytes) return error.FetchFailed;
+    }
+
+    if (stdout_file) |open_file| {
+        open_file.close(io);
+        stdout_file = null;
+    }
+    const reap_deadline = std.Io.Clock.Timestamp.now(io, .awake).addDuration(.{
+        .clock = .awake,
+        .raw = .fromMilliseconds(check_subprocess_reap_grace_ms),
+    });
+    const term = process_group.waitWithDeadline(&child, slot, reap_deadline) catch return error.FetchFailed;
+    switch (term) {
+        .exited => |code| if (code != 0) return error.FetchFailed,
+        else => return error.FetchFailed,
+    }
+    return parseTargetRaw(alloc, channel, out_buf[0..out_len]);
+}
+
+fn fetchTargetRaw(alloc: Allocator, channel: Channel, base_url: []const u8, control: TransferControl) ![]u8 {
     var client = net_proxy.newClient(alloc);
     defer client.deinit();
-    const url = try fmt_rt.allocPrint(alloc, "{s}/latest.txt", .{base_url});
+    const path, const max_bytes = switch (channel) {
+        .stable => .{ "latest.txt", update_target.max_latest_version_bytes },
+        .dev => .{ "dev.json", update_target.max_manifest_bytes },
+    };
+    const url = try fmt_rt.allocPrint(alloc, "{s}/{s}", .{ base_url, path });
     defer alloc.free(url);
+    return fetchTextBounded(&client, alloc, url, max_bytes, control);
+}
 
-    const raw = try fetchTextBounded(
-        &client,
-        alloc,
-        url,
-        update_target.max_latest_version_bytes,
-        control,
-    );
-    return trimOwnedVersion(alloc, raw);
+fn parseTargetRaw(alloc: Allocator, channel: Channel, raw: []const u8) !Target {
+    return switch (channel) {
+        .stable => Target.initStable(alloc, raw) catch return error.FetchFailed,
+        .dev => Target.parseDevManifest(alloc, raw) catch return error.FetchFailed,
+    };
 }
 
 /// Takes ownership of `raw` and returns it without surrounding whitespace.
@@ -922,14 +1026,11 @@ test "replaceBinary fallback copy keeps the new binary executable" {
     defer src_dir.close(io_mod.getIo());
     try writeTempFile(src_dir, "fx-new", "new");
     try tmp.dir.setFilePermissions(io_mod.getIo(), "fx-src/fx-new", std.Io.File.Permissions.fromMode(0o755), .{});
+    const testing_permissions = @import("testing_permissions");
+    try testing_permissions.skipIfWritePermissionsBypassed();
     try tmp.dir.setFilePermissions(io_mod.getIo(), "fx-src", std.Io.File.Permissions.fromMode(0o555), .{});
     // Cleanup needs fx-src writable again; if this fails, only the temp dir is left, and cleanup ignores that.
     defer tmp.dir.setFilePermissions(io_mod.getIo(), "fx-src", std.Io.File.Permissions.fromMode(0o755), .{}) catch {};
-    // Root and CAP_DAC_OVERRIDE write into fx-src whatever its mode, so the rename
-    // succeeds, the copy never runs, and this test has nothing to prove.
-    if (tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "fx-src/mode-probe", .data = "" })) |_| {
-        return error.SkipZigTest;
-    } else |_| {}
     const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(root);
     const new_path = try std.Io.Dir.path.join(alloc, &.{ root, "fx-src", "fx-new" });
@@ -2306,4 +2407,177 @@ test "the archive extract holds at the process door once a close saved" {
         }
     };
     try std.testing.expect(try testing_close_hold.heldAfterSave(Extract.run, .{}));
+}
+
+test "fetchTarget isolates temporary HTTP and TLS scratch allocations off the caller allocator" {
+    const Counting = struct {
+        backing: Allocator,
+        allocations: usize = 0,
+        bytes: usize = 0,
+
+        fn allocator(self: *@This()) Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = allocFn,
+                    .resize = resizeFn,
+                    .remap = remapFn,
+                    .free = freeFn,
+                },
+            };
+        }
+
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.allocations += 1;
+            self.bytes += len;
+            return self.backing.rawAlloc(len, alignment, ret_addr);
+        }
+
+        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawResize(memory, alignment, new_len, ret_addr);
+        }
+
+        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(memory, alignment, ret_addr);
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    const answer = "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nv0.4.10";
+    var server: OneAnswerServer = .{};
+    try server.start(answer);
+    defer server.deinit();
+    const base = try server.url(alloc);
+    defer alloc.free(base);
+
+    var counting: Counting = .{ .backing = alloc };
+    var target = try fetchTarget(counting.allocator(), .stable, base, .{});
+    defer target.deinit(counting.allocator());
+
+    try std.testing.expectEqualStrings("0.4.10", target.version());
+    // Caller allocator should only hold the validated Target fields (version +
+    // artifact_ref), never temporary HTTP client, URL, or TLS scratch buffers.
+    try std.testing.expect(counting.allocations <= 2);
+    try std.testing.expect(counting.bytes <= 64);
+}
+
+test "isCheckModeRaw matches only exact internal upgrade check invocations" {
+    if (comptime !subprocess_supported) return error.SkipZigTest;
+    const ok_stable = [_][*:0]const u8{ "fx", check_mode_arg, "stable" };
+    const ok_dev = [_][*:0]const u8{ "fx", check_mode_arg, "dev" };
+    const bad_channel = [_][*:0]const u8{ "fx", check_mode_arg, "nightly" };
+    const too_short = [_][*:0]const u8{ "fx", check_mode_arg };
+    const too_long = [_][*:0]const u8{ "fx", check_mode_arg, "stable", "extra" };
+    try std.testing.expect(isCheckModeRaw(&ok_stable));
+    try std.testing.expect(isCheckModeRaw(&ok_dev));
+    try std.testing.expect(!isCheckModeRaw(&bad_channel));
+    try std.testing.expect(!isCheckModeRaw(&too_short));
+    try std.testing.expect(!isCheckModeRaw(&too_long));
+}
+
+test "fetchTargetFromExecutable parses stable and dev stdout, rejects errors, and cancels promptly" {
+    if (comptime !subprocess_supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+
+    const writeExec = struct {
+        fn call(dir: std.Io.Dir, name: []const u8, body: []const u8) !void {
+            var f = try dir.createFile(std.testing.io, name, .{ .permissions = .fromMode(0o755) });
+            defer f.close(std.testing.io);
+            try f.writeStreamingAll(std.testing.io, body);
+        }
+    }.call;
+
+    // 1. Valid stable + dev output.
+    try writeExec(
+        tmp.dir,
+        "ok.sh",
+        "#!/bin/sh\n" ++
+            "if [ \"$2\" = \"dev\" ]; then\n" ++
+            "  printf '{\"version\":\"0.4.10\",\"commit\":\"0123456789abcdef0123456789abcdef01234567\",\"build\":42}'\n" ++
+            "else\n" ++
+            "  printf 'v0.4.10\\n'\n" ++
+            "fi\n",
+    );
+    const ok_path = try std.Io.Dir.path.join(alloc, &.{ root, "ok.sh" });
+    defer alloc.free(ok_path);
+
+    var stable = try fetchTargetFromExecutable(alloc, ok_path, .stable, .{});
+    defer stable.deinit(alloc);
+    try std.testing.expectEqualStrings("0.4.10", stable.version());
+
+    var dev = try fetchTargetFromExecutable(alloc, ok_path, .dev, .{});
+    defer dev.deinit(alloc);
+    try std.testing.expectEqualStrings("0.4.10", dev.version());
+    try std.testing.expectEqualStrings("0123456789abcdef0123456789abcdef01234567", dev.revision().?);
+
+    // 2. Non-zero exit fails cleanly.
+    try writeExec(tmp.dir, "fail.sh", "#!/bin/sh\nprintf 'v0.4.10\\n'\nexit 1\n");
+    const fail_path = try std.Io.Dir.path.join(alloc, &.{ root, "fail.sh" });
+    defer alloc.free(fail_path);
+    try std.testing.expectError(error.FetchFailed, fetchTargetFromExecutable(alloc, fail_path, .stable, .{}));
+
+    // 3. Oversized stdout fails cleanly.
+    try writeExec(tmp.dir, "big.sh", "#!/bin/sh\nhead -c 256 /dev/zero | tr '\\0' 'a'\n");
+    const big_path = try std.Io.Dir.path.join(alloc, &.{ root, "big.sh" });
+    defer alloc.free(big_path);
+    try std.testing.expectError(error.FetchFailed, fetchTargetFromExecutable(alloc, big_path, .stable, .{}));
+
+    // 4. Cancellation stops and reaps the child promptly once it has started.
+    const fifo_c = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+    const ready_fifo = try std.Io.Dir.path.joinZ(alloc, &.{ root, "ready.fifo" });
+    defer alloc.free(ready_fifo);
+    try std.testing.expectEqual(@as(c_int, 0), fifo_c.mkfifo(ready_fifo.ptr, 0o600));
+    const hang_script = try fmt_rt.allocPrint(
+        alloc,
+        "#!/bin/sh\nprintf '1' > '{s}'\nsleep 30\n",
+        .{ready_fifo},
+    );
+    defer alloc.free(hang_script);
+    try writeExec(tmp.dir, "hang.sh", hang_script);
+    const hang_path = try std.Io.Dir.path.join(alloc, &.{ root, "hang.sh" });
+    defer alloc.free(hang_path);
+    var cancel = std.atomic.Value(bool).init(false);
+    var stopper = try io.concurrent(struct {
+        fn trigger(zio: Io, fifo_path: []const u8, flag: *std.atomic.Value(bool)) void {
+            const file = std.Io.Dir.openFileAbsolute(zio, fifo_path, .{}) catch return;
+            defer file.close(zio);
+            var byte: [1]u8 = undefined;
+            var r = file.reader(zio, &byte);
+            _ = r.interface.readSliceShort(&byte) catch {};
+            flag.store(true, .release);
+        }
+    }.trigger, .{ io, ready_fifo, &cancel });
+    defer stopper.cancel(io);
+    const started_ms = io_mod.awakeMilliTimestamp();
+    try std.testing.expectError(
+        error.Cancelled,
+        fetchTargetFromExecutable(alloc, hang_path, .stable, .{ .cancel = &cancel }),
+    );
+    try std.testing.expect(io_mod.awakeMilliTimestamp() - started_ms < 2_000);
+}
+
+test "the subprocess upgrade check holds at the process door once a close saved" {
+    if (comptime !subprocess_supported) return error.SkipZigTest;
+    const Check = struct {
+        fn run() void {
+            var target = fetchTargetFromExecutable(std.testing.allocator, "/nonexistent/fx-upgrade-check", .stable, .{}) catch return;
+            target.deinit(std.testing.allocator);
+        }
+    };
+    try std.testing.expect(try testing_close_hold.heldAfterSave(Check.run, .{}));
 }

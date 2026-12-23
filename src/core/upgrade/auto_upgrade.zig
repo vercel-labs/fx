@@ -3,6 +3,7 @@ const fmt_rt = @import("../shared/fmt_rt.zig");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const net_proxy = @import("../shared/net_proxy.zig");
+const testing_event = @import("../shared/testing_event.zig");
 const helpers = @import("upgrade_helpers.zig");
 const update_target = @import("update_target.zig");
 
@@ -360,7 +361,13 @@ pub const AutoUpgrade = struct {
     ) void {
         const cdn_base = helpers.resolveCdnBase();
         if (helpers.cancelRequested(&self.should_stop)) return;
-        var target = helpers.fetchTarget(alloc, self.selected_channel, cdn_base, self.transferControl()) catch return;
+        // Run steady-state update checks in a short-lived owned subprocess while
+        // the current binary is still on disk, so DNS/TLS/keychain pages are
+        // reclaimed by the OS on exit instead of growing idle RSS (`RULES.md` R3.9, R6.3).
+        var target = (if (!staged.installed and !@import("builtin").is_test)
+            helpers.fetchTargetInSubprocess(alloc, self.selected_channel, self.transferControl())
+        else
+            helpers.fetchTarget(alloc, self.selected_channel, cdn_base, self.transferControl())) catch return;
         defer target.deinit(alloc);
 
         if (!target.shouldInstall(staged.baseline(current))) return;
@@ -531,19 +538,19 @@ test "download sweep removes only stale upgrade directories" {
 
 test "process-exit stop waits out an install already under way" {
     var au = AutoUpgrade{};
-    var install_started = std.atomic.Value(bool).init(false);
+    var install_started: std.Io.Event = .unset;
     var install_done = std.atomic.Value(bool).init(false);
     const installer = try std.Thread.spawn(.{}, struct {
-        fn run(self: *AutoUpgrade, started: *std.atomic.Value(bool), done: *std.atomic.Value(bool)) void {
+        fn run(self: *AutoUpgrade, started: *std.Io.Event, done: *std.atomic.Value(bool)) void {
             self.install_mutex.lockUncancelable(io_mod.getIo());
-            started.store(true, .release);
+            started.set(io_mod.getIo());
             io_mod.sleep(50 * std.time.ns_per_ms);
             done.store(true, .release);
             self.install_mutex.unlock(io_mod.getIo());
         }
     }.run, .{ &au, &install_started, &install_done });
     defer installer.join();
-    while (!install_started.load(.acquire)) io_mod.sleep(std.time.ns_per_ms);
+    try std.testing.expect(testing_event.setInTime(&install_started));
     au.stopForProcessExit();
     try std.testing.expect(install_done.load(.acquire));
 }
@@ -660,19 +667,19 @@ test "stop joins a finished upgrade thread" {
 
 test "stop detaches instead of blocking on a stuck upgrade thread" {
     var au = AutoUpgrade{};
-    var blocker = std.atomic.Value(bool).init(false);
+    var blocker: std.Io.Event = .unset;
     const t = try std.Thread.spawn(.{}, struct {
-        fn run(block: *std.atomic.Value(bool)) void {
+        fn run(block: *std.Io.Event) void {
             // Never reports stopped; simulates a thread wedged in a network
             // read. The blocker keeps it alive until the test process moves on.
-            while (!block.load(.acquire)) io_mod.sleep(std.time.ns_per_ms);
+            block.waitUncancelable(io_mod.getIo());
         }
     }.run, .{&blocker});
     au.thread = t;
     const started_ms = io_mod.milliTimestamp();
     au.stop();
     const elapsed_ms = io_mod.milliTimestamp() - started_ms;
-    blocker.store(true, .release);
+    blocker.set(io_mod.getIo());
     t.join();
     try std.testing.expect(elapsed_ms >= stop_join_budget_ms);
     try std.testing.expect(elapsed_ms < stop_join_budget_ms * 4);

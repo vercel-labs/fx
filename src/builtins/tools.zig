@@ -44,9 +44,9 @@ pub const ToolSpec = tool_specs.ToolSpec;
 const path_description = "Relative to the workspace, or absolute.";
 
 const glob_files_description =
-    "Find files whose paths match a glob pattern. mode=count returns only the number of matches.";
+    "Find files (not directories) matching a glob pattern. Skips gitignored paths and skips hidden directories unless named. mode=count returns only the number of matches.";
 const grep_files_description =
-    "Search file contents for literal text (not a regex).";
+    "Search file contents for literal text (not a regex). Skips gitignored paths.";
 const read_file_description =
     "Read a text file as numbered lines, or view an image file (PNG, JPEG, GIF, WebP). For part of a large file, pass start_line and line_count.";
 // A reply that runs out of output tokens is cut off, and fx cannot run a call
@@ -77,7 +77,7 @@ comptime {
 const shell_base_description =
     "Run a shell command. Each call starts a new shell with the user's startup files, so cd and export do not carry over. If the command is still running after yield_time_ms, you get a session_id: call again with action=interact to wait for more output, or action=stop to end it. Never rerun it. Owned sessions end when fx exits; & and nohup jobs end with their command. To keep a service running, use `" ++ detach_command ++ "` and check it is ready in that call. In zsh, quote globs meant for another program.";
 const shell_file_tools_sentence =
-    " To list, find, or read files, use glob_files, grep_files, and read_file, not ls, find, grep, or cat.";
+    " To list, find, or read files, use glob_files, grep_files, and read_file, not ls, find, grep, or cat; use ls only for gitignored or hidden entries, or metadata.";
 const shell_process_description = shell_base_description ++ shell_file_tools_sentence;
 const shell_description = shell_base_description ++
     " For an interactive program, run it with tty=true, then type into it with action=interact and chars." ++
@@ -106,7 +106,7 @@ const shell_properties = [_]model_tool_schema.Property{
     .{ .name = "profile", .json_type = .string, .shape = &.{ .enum_values = &.{ "clean", "user" } }, .description = "For run: clean skips the user's startup files." },
     .{ .name = "shell", .json_type = .object, .shape = &.{ .object = &shell_executable_schema }, .description = "For run with tty=true: use this shell instead of the default." },
     .{ .name = "tty", .json_type = .boolean, .description = "For run: give the command a terminal, for interactive programs." },
-    .{ .name = "yield_time_ms", .json_type = .integer, .description = "For run and interact: how long to wait for output before returning. run waits up to 300000 (default 30000), interact up to 300000 (default 5000). For a command you expect to run longer than 30000 ms, set yield_time_ms to a little more than its expected time." },
+    .{ .name = "yield_time_ms", .json_type = .integer, .description = "For run and interact: how long to wait for output before returning. run waits up to 300000 (default 30000), interact 30000 to 300000 (default 30000; tty default 5000). For a command you expect to run longer than 30000 ms, set yield_time_ms to a little more than its expected time." },
     .{ .name = "timeout_ms", .json_type = .integer, .description = "For run: kill the command after this long. Only when asked for a deadline." },
     .{ .name = "reload", .json_type = .boolean, .description = "For run: reload the user's startup files first, such as after installing a tool." },
     .{ .name = "session_id", .json_type = .string, .description = "For interact and stop." },
@@ -785,9 +785,10 @@ const read_tool_result_properties = [_]model_tool_schema.Property{
     .{
         .name = "search",
         .json_type = .array,
-        .bounds = &.{ .max_items = compactor.max_search_phrases },
+        // No maxItems: a provider that enforces the schema would refuse
+        // more phrases, which fx searches in part rather than refuses.
         .shape = &.{ .array_values = .{ .json_type = .string } },
-        .description = "Without a handle: up to three phrases to find in turns and tool calls saved by compaction.",
+        .description = std.fmt.comptimePrint("Without a handle: phrases to find in turns and tool calls saved by compaction. The first {d} are searched; the result names any others, to search in another call.", .{compactor.max_search_phrases}),
     },
 };
 
@@ -1002,9 +1003,9 @@ test "built-in model-facing tool contract stays byte exact" {
     const actual_hex = std.fmt.bytesToHex(hasher.finalResult(), .lower);
     try std.testing.expectEqualStrings(
         if (builtin.target.os.tag.isDarwin())
-            "1d59373e8de994cd6bae4297ec2c4a8fa6174d4278f9a1d2640039f0ecf78429"
+            "80cea2b634cbee3a8b69c964ddd6a49547abd7728fbeaf5fb90eba8d51cbc620"
         else
-            "5539b39c918c35e7096e76526d610e87f5e07b760197977f495938e35d081f6b",
+            "555aeaed82e48ebc510fbc16a4bcc51414ef3c9fcf57defadb88686698fe9c0b",
         &actual_hex,
     );
 }
@@ -1177,9 +1178,10 @@ test "shell advertises only run interact and stop" {
         "Only when asked for a deadline",
         "Never rerun it",
         "check it is ready in that call",
-        "run waits up to 300000 (default 30000), interact up to 300000 (default 5000)",
+        "run waits up to 300000 (default 30000), interact 30000 to 300000 (default 30000; tty default 5000)",
         "set yield_time_ms to a little more than its expected time",
         "run it with tty=true",
+        "not ls, find, grep, or cat; use ls only for gitignored or hidden entries, or metadata",
     }) |guidance| {
         try std.testing.expect(std.mem.find(u8, schema_json, guidance) != null);
     }
@@ -1264,6 +1266,9 @@ test "built-in glob_files owns product metadata schema and callbacks" {
 
     try std.testing.expectEqualStrings("glob_files", glob_files.name);
     try std.testing.expect(std.mem.find(u8, glob_files.description, "mode=count returns only the number of matches") != null);
+    try std.testing.expect(std.mem.find(u8, glob_files.description, "not directories") != null);
+    try std.testing.expect(std.mem.find(u8, glob_files.description, "Skips gitignored paths and skips hidden directories unless named") != null);
+    try std.testing.expect(std.mem.find(u8, glob_files.description, "shell") == null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"required\":[\"pattern\"]") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"mode\":{\"type\":\"string\",\"enum\":[\"matches\",\"count\"]") != null);
     // The decoder reads an empty path as the workspace, so no bound is needed.
@@ -1289,6 +1294,8 @@ test "built-in grep_files owns product metadata schema and callbacks" {
 
     try std.testing.expectEqualStrings("grep_files", grep_files.name);
     try std.testing.expect(std.mem.find(u8, grep_files.description, "literal text (not a regex)") != null);
+    try std.testing.expect(std.mem.find(u8, grep_files.description, "Skips gitignored paths") != null);
+    try std.testing.expect(std.mem.find(u8, grep_files.description, "hidden") == null);
     try std.testing.expect(std.mem.find(u8, grep_files.description, "shell") == null);
     try std.testing.expect(std.mem.find(u8, grep_files.description, "glob_files") == null);
     try std.testing.expect(std.mem.find(u8, grep_files.description, "read_file") == null);
@@ -1777,8 +1784,13 @@ test "built-in read_tool_result owns product metadata schema and callbacks" {
     for ([_][]const u8{ "handle", "query", "start_byte", "byte_count", "search" }) |name| {
         try std.testing.expect(properties.get(name) != null);
     }
-    try std.testing.expectEqual(@as(i64, 3), properties.get("search").?.object.get("maxItems").?.integer);
-    try std.testing.expect(std.mem.find(u8, properties.get("search").?.object.get("description").?.string, "Without a handle") != null);
+    // More phrases than one search takes are not refused, so the schema sets
+    // no maxItems a provider could enforce; the description says what happens.
+    try std.testing.expect(properties.get("search").?.object.get("maxItems") == null);
+    try std.testing.expectEqualStrings(
+        "Without a handle: phrases to find in turns and tool calls saved by compaction. The first 6 are searched; the result names any others, to search in another call.",
+        properties.get("search").?.object.get("description").?.string,
+    );
     try std.testing.expectEqual(tool_dispatch.ExecutorKind.read_tool_result, read_tool_result.executor_kind);
     try std.testing.expectEqual(types.ToolActivityKind.read, read_tool_result.activity_kind);
     try std.testing.expect(!read_tool_result.requires_approval);

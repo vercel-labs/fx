@@ -2,7 +2,7 @@ name: Publish libfx
 
 on:
   workflow_run:
-    workflows: [CI, Release]
+    workflows: [PR, Release]
     types: [completed]
     branches: [main]
   workflow_dispatch:

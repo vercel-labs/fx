@@ -19,9 +19,14 @@ pub const RequestCost = struct {
     image_identity: ?[32]u8 = null,
     estimated_input_tokens: usize,
     /// The request's images in order, when this process measured them and
-    /// they were no more than `max_ordered_images`. A saved estimate keeps
-    /// only `image_identity`, so a restored cost has none.
+    /// they were no more than `max_ordered_images`.
     images: ?ImageOrder = null,
+    /// What a later request must send first to keep this request's
+    /// calibration: how many images it sent and one digest of their order.
+    /// A measurement sets it beside `images`, and a saved estimate keeps it,
+    /// so a resumed calibration anchors as the live one does. Null when the
+    /// order is unknown, as in an estimate an older fx saved.
+    image_order: ?types.ImageOrderDigest = null,
 };
 
 /// The most images whose order a measurement keeps. A request re-sends at
@@ -34,10 +39,15 @@ const ImageOrder = struct {
     len: usize = 0,
     digests: [max_ordered_images]u64 = @splat(0),
 
-    /// Whether `later` sends these images first, in this order, and more
-    /// after them.
-    fn onlyAddedIn(self: *const ImageOrder, later: *const ImageOrder) bool {
-        return later.len > self.len and std.mem.eql(u64, self.digests[0..self.len], later.digests[0..self.len]);
+    /// The first `count` images as one digest of their digests in order.
+    /// Session logs keep it, so a digest another fx build or platform
+    /// computes differently only makes a resumed request measure afresh.
+    fn digestOf(self: *const ImageOrder, count: usize) u64 {
+        return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(self.digests[0..count]));
+    }
+
+    fn whole(self: *const ImageOrder) types.ImageOrderDigest {
+        return .{ .count = self.len, .digest = self.digestOf(self.len) };
     }
 };
 
@@ -51,11 +61,56 @@ pub const RequestTokenCalibration = struct {
     pub fn applies(self: RequestTokenCalibration, cost: RequestCost) bool {
         if (self.request.serialized_bytes == 0 or self.exact_input_tokens == 0) return false;
         if (std.meta.eql(cost.image_identity, self.request.image_identity)) return true;
-        const before = self.request.images orelse return false;
+        const before = self.request.image_order orelse return false;
         const after = cost.images orelse return false;
-        return before.onlyAddedIn(&after);
+        if (after.len <= before.count) return false;
+        return after.digestOf(@intCast(before.count)) == before.digest;
+    }
+
+    /// Whether the provider's count for `later`, a request of the same turn
+    /// on the same route with no compaction since this one, is wrong. Inside
+    /// a turn fx only adds to a request, so one no smaller than this, with
+    /// the same images or more, holds everything this one held, and the
+    /// provider cannot count fewer tokens for it. A smaller count leaves out
+    /// part of the request, as a server does that reports its prompt without
+    /// the part it cached. The caller keeps this calibration then: it still
+    /// holds, and the new request's added text scales from it.
+    pub fn contradictedBy(self: RequestTokenCalibration, later: RequestTokenCalibration) bool {
+        if (later.request.serialized_bytes < self.request.serialized_bytes) return false;
+        if (!self.applies(later.request)) return false;
+        return later.exact_input_tokens < self.exact_input_tokens;
     }
 };
+
+test "a smaller count for a request that only grew contradicts the calibration, and nothing else does" {
+    const earlier: RequestTokenCalibration = .{
+        .request = .{ .serialized_bytes = 400_000, .text_tokens = 100_000, .estimated_input_tokens = 100_000, .images = .{} },
+        .exact_input_tokens = 100_000,
+    };
+    const grown: RequestCost = .{ .serialized_bytes = 500_000, .text_tokens = 125_000, .estimated_input_tokens = 125_000, .images = .{} };
+    // A server that leaves out the prompt it cached reports only what is new.
+    try std.testing.expect(earlier.contradictedBy(.{ .request = grown, .exact_input_tokens = 25_000 }));
+    // A count of the whole request, even one barely above or equal, stands.
+    try std.testing.expect(!earlier.contradictedBy(.{ .request = grown, .exact_input_tokens = 125_000 }));
+    try std.testing.expect(!earlier.contradictedBy(.{ .request = grown, .exact_input_tokens = 100_000 }));
+    // The same request counted again lower is wrong too.
+    try std.testing.expect(earlier.contradictedBy(.{ .request = earlier.request, .exact_input_tokens = 99_999 }));
+    // A request fx made smaller, such as a resend with shortened results,
+    // can count fewer tokens.
+    const shrunk: RequestCost = .{ .serialized_bytes = 399_999, .text_tokens = 99_999, .estimated_input_tokens = 99_999, .images = .{} };
+    try std.testing.expect(!earlier.contradictedBy(.{ .request = shrunk, .exact_input_tokens = 1_000 }));
+    // Other images, such as descriptions in place of images, can count fewer.
+    var described = grown;
+    described.image_identity = @splat(7);
+    described.images = null;
+    var with_image = earlier;
+    with_image.request.image_identity = @splat(9);
+    try std.testing.expect(!with_image.contradictedBy(.{ .request = described, .exact_input_tokens = 1_000 }));
+    // No count yet: nothing to contradict.
+    var uncounted = earlier;
+    uncounted.exact_input_tokens = 0;
+    try std.testing.expect(!uncounted.contradictedBy(.{ .request = grown, .exact_input_tokens = 1 }));
+}
 
 pub fn estimateOf(cost: RequestCost) types.RequestEstimate {
     return .{
@@ -63,6 +118,7 @@ pub fn estimateOf(cost: RequestCost) types.RequestEstimate {
         .text_tokens = cost.text_tokens,
         .estimated_input_tokens = cost.estimated_input_tokens,
         .image_identity = cost.image_identity,
+        .image_order = cost.image_order,
     };
 }
 
@@ -74,6 +130,7 @@ pub fn costOfEstimate(estimate: types.RequestEstimate) ?RequestCost {
         .text_tokens = std.math.cast(usize, estimate.text_tokens) orelse return null,
         .estimated_input_tokens = std.math.cast(usize, estimate.estimated_input_tokens) orelse return null,
         .image_identity = estimate.image_identity,
+        .image_order = estimate.image_order,
     };
 }
 
@@ -161,7 +218,8 @@ pub fn measureProviderRequest(alloc: Allocator, body: []const u8, request: strea
     };
     if (!has_images) {
         const tokens = textTokens(body);
-        return .{ .serialized_bytes = body.len, .text_tokens = tokens, .estimated_input_tokens = tokens, .images = .{} };
+        const none: ImageOrder = .{};
+        return .{ .serialized_bytes = body.len, .text_tokens = tokens, .estimated_input_tokens = tokens, .images = none, .image_order = none.whole() };
     }
 
     // Typed parsing borrows unescaped payload strings. Value parsing copies them.
@@ -247,6 +305,7 @@ pub fn measureProviderRequest(alloc: Allocator, body: []const u8, request: strea
         .image_identity = if (found_image) identity.finalResult() else null,
         .estimated_input_tokens = tokens,
         .images = if (order_complete) order else null,
+        .image_order = if (order_complete) order.whole() else null,
     };
 }
 
@@ -817,17 +876,61 @@ test "a request that drops, reorders or replaces an earlier image measures afres
     }
 }
 
-test "a calibration restored from a saved estimate anchors only the same images" {
-    // A saved estimate keeps the identity of all its images, not their
-    // order, so after a resume only the same images match.
+test "a calibration restored from an estimate an older fx saved anchors only the same images" {
+    // An older fx saved the identity of all the images, not their order, so
+    // after a resume only the same images match.
     const alloc = std.testing.allocator;
     const first = try measureImageList(alloc, &.{"AAAA"}, 600_000);
-    const restored = costOfEstimate(estimateOf(first)).?;
+    var older = estimateOf(first);
+    older.image_order = null;
+    const restored = costOfEstimate(older).?;
     const same = try measureImageList(alloc, &.{"AAAA"}, 606_000);
     const grown = try measureImageList(alloc, &.{ "AAAA", "BBBB" }, 606_000);
     const calibration: RequestTokenCalibration = .{ .request = restored, .exact_input_tokens = 282_000 };
     try std.testing.expectEqual(282_000 + (same.text_tokens - first.text_tokens), calibrateProviderRequest(same, calibration).estimated_input_tokens);
     try std.testing.expectEqual(grown, calibrateProviderRequest(grown, calibration));
+}
+
+test "a calibration restored from a saved estimate keeps the anchor for added images" {
+    // After a resume, a request that only adds images starts from the
+    // provider's count plus the text growth, as it does live. Dropping,
+    // reordering or replacing an earlier image still measures afresh.
+    const alloc = std.testing.allocator;
+    const first = try measureImageList(alloc, &.{"AAAA"}, 600_000);
+    const restored: RequestTokenCalibration = .{ .request = costOfEstimate(estimateOf(first)).?, .exact_input_tokens = 282_000 };
+    const grown = try measureImageList(alloc, &.{ "AAAA", "BBBB" }, 606_000);
+    try std.testing.expectEqual(282_000 + (grown.text_tokens - first.text_tokens), calibrateProviderRequest(grown, restored).estimated_input_tokens);
+
+    const two = try measureImageList(alloc, &.{ "AAAA", "BBBB" }, 600_000);
+    const restored_two: RequestTokenCalibration = .{ .request = costOfEstimate(estimateOf(two)).?, .exact_input_tokens = 282_000 };
+    inline for (.{
+        &[_][]const u8{"BBBB"},
+        &[_][]const u8{ "BBBB", "AAAA" },
+        &[_][]const u8{ "BBBB", "AAAA", "CCCC" },
+        &[_][]const u8{ "AAAA", "CCCC", "DDDD" },
+        &[_][]const u8{},
+    }) |images| {
+        const next = try measureImageList(alloc, images, 606_000);
+        try std.testing.expectEqual(next, calibrateProviderRequest(next, restored_two));
+    }
+
+    // A text-only conversation, then a request with its first image.
+    const text_only = try measureImageList(alloc, &.{}, 600_000);
+    const restored_text: RequestTokenCalibration = .{ .request = costOfEstimate(estimateOf(text_only)).?, .exact_input_tokens = 282_000 };
+    const first_image = try measureImageList(alloc, &.{"AAAA"}, 606_000);
+    try std.testing.expectEqual(282_000 + (first_image.text_tokens - text_only.text_tokens), calibrateProviderRequest(first_image, restored_text).estimated_input_tokens);
+
+    // An order a damaged or foreign log holds anchors nothing.
+    for ([_]types.ImageOrderDigest{
+        .{ .count = std.math.maxInt(u64), .digest = first.image_order.?.digest },
+        .{ .count = 1, .digest = first.image_order.?.digest +% 1 },
+        .{ .count = 0, .digest = first.image_order.?.digest },
+    }) |damaged| {
+        var estimate = estimateOf(first);
+        estimate.image_order = damaged;
+        const calibration: RequestTokenCalibration = .{ .request = costOfEstimate(estimate).?, .exact_input_tokens = 282_000 };
+        try std.testing.expectEqual(grown, calibrateProviderRequest(grown, calibration));
+    }
 }
 
 test "the request's fixed part takes no calibration from a request with images" {

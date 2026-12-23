@@ -1561,8 +1561,8 @@ test "a summary the pass cannot open for a permission reason fails the pass clos
     try file.setPermissions(testing.io, .fromMode(0));
     file.close(testing.io);
     // Root and CAP_DAC_OVERRIDE ignore mode bits, so the refused case cannot be built there.
-    const refused = try test_support.fileModeRefuses(tmp.dir, testing.io, gaps.file_name);
-    if (!refused) {
+    const testing_permissions = @import("testing_permissions");
+    if (testing_permissions.canBypassReadPermissions()) {
         rec_owner.stop();
         return error.SkipZigTest;
     }
