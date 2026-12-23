@@ -282,6 +282,20 @@
       "requires_tmux": false,
       "profile_runs": 5,
       "timeout_seconds": 120
+    },
+    {
+      "name": "direct-tui-first-frame",
+      "workload_file": "tui-first-frame.ts",
+      "argv": [
+        "bun",
+        "run",
+        "./tui-first-frame.ts",
+        "{binary}"
+      ],
+      "cwd": "scripts/pgso/workloads",
+      "requires_tmux": false,
+      "profile_runs": 3,
+      "timeout_seconds": 180
     }
   ],
   "verification_scenarios": [

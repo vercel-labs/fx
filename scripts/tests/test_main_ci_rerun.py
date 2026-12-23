@@ -498,6 +498,103 @@ class DevGateAttempt2Tests(unittest.TestCase):
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
             self.assertIn(f"needed=true\nsha={green_sha}\n", out_file.read_text(encoding="utf-8"))
 
+    def test_gate_ignores_boolean_run_id(self) -> None:
+        seq = [
+            make_run(
+                id=True,
+                run_attempt=1,
+                status="completed",
+                conclusion="success",
+                html_url=f"https://github.com/{REPO}/actions/runs/True",
+            ),
+        ]
+        check_runs = {
+            "check_runs": [
+                {
+                    "id": 202,
+                    "name": "CI",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "html_url": f"https://github.com/{REPO}/actions/runs/True/job/202",
+                    "details_url": f"https://github.com/{REPO}/actions/runs/True/job/202",
+                },
+            ],
+        }
+        done = self._run_dev_gate(seq, check_runs, run_ref="refs/heads/topic")
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("No pr.yml push run on main found", done.stdout)
+
+    def test_select_ignores_boolean_run_id(self) -> None:
+        script = extract_dev_job_python("select")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            repo_dir = root / "repo"
+            repo_dir.mkdir()
+            identity = ["-c", "user.name=Example", "-c", "user.email=example@example.com", "-c", "commit.gpgsign=false"]
+            subprocess.run(["git", *identity, "init", "-q", "-b", "main"], cwd=repo_dir, check=True)
+            (repo_dir / "a").write_text("a", encoding="utf-8")
+            subprocess.run(["git", *identity, "add", "a"], cwd=repo_dir, check=True)
+            subprocess.run(["git", *identity, "commit", "-q", "-m", "base"], cwd=repo_dir, check=True)
+            base_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo_dir, check=True, capture_output=True, text=True).stdout.strip()
+            (repo_dir / "b").write_text("b", encoding="utf-8")
+            subprocess.run(["git", *identity, "add", "b"], cwd=repo_dir, check=True)
+            subprocess.run(["git", *identity, "commit", "-q", "-m", "green"], cwd=repo_dir, check=True)
+            green_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo_dir, check=True, capture_output=True, text=True).stdout.strip()
+            subprocess.run(["git", "update-ref", "refs/remotes/origin/main", green_sha], cwd=repo_dir, check=True)
+
+            run_obj = make_run(
+                id=True,
+                check_suite_id=9402,
+                head_sha=green_sha,
+                run_attempt=1,
+                status="completed",
+                conclusion="success",
+                html_url=f"https://github.com/{REPO}/actions/runs/True",
+            )
+            check_runs = {
+                "check_runs": [
+                    {
+                        "id": 202,
+                        "name": "CI",
+                        "status": "completed",
+                        "conclusion": "success",
+                        "html_url": f"https://github.com/{REPO}/actions/runs/True/job/202",
+                        "details_url": f"https://github.com/{REPO}/actions/runs/True/job/202",
+                    },
+                ],
+            }
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            fake_gh = fake_bin / "gh"
+            fake_gh.write_text(
+                f"#!{sys.executable}\n"
+                "import json, sys\n"
+                "args = sys.argv[1:]\n"
+                "path = [a for a in args[1:] if not a.startswith('--')][0]\n"
+                "if 'workflows/pr.yml/runs' in path:\n"
+                f"    print(json.dumps({{'workflow_runs': [{run_obj!r}]}}))\n"
+                "elif '/check-suites/9402/check-runs?' in path:\n"
+                f"    print(json.dumps({check_runs!r}))\n"
+                "else:\n"
+                "    raise SystemExit(f'unexpected path: {path}')\n",
+                encoding="utf-8",
+            )
+            fake_gh.chmod(fake_gh.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            out_file = root / "github_output"
+            env = {
+                **os.environ,
+                "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+                "PYTHONPATH": str(REPO_ROOT),
+                "GITHUB_OUTPUT": str(out_file),
+                "REPO": REPO,
+                "GATE_RESULT": "failure",
+                "HEAD_SHA": green_sha,
+                "CHANNEL_SHA": base_sha,
+            }
+            done = subprocess.run([sys.executable, "-c", script], cwd=repo_dir, env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertIn("needed=false\nsha=\n", out_file.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

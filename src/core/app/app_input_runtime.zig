@@ -6400,6 +6400,8 @@ const RoutingWorker = struct {
 const RoutingPacer = struct {
     pub fn clear(_: *RoutingPacer, _: std.mem.Allocator) void {}
 
+    pub fn discardDeferredPresentationForVisualEpoch(_: *RoutingPacer, _: std.mem.Allocator) void {}
+
     pub fn takeDeferredSaveFailure(_: *RoutingPacer) ?anyerror {
         return null;
     }

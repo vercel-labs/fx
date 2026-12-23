@@ -574,6 +574,17 @@ pub fn atTurnStart(
     return fromCut(arena, history, combined.items, cut, chosen.kept_tokens, chosen.kept_used);
 }
 
+/// The window that compacts nothing and keeps everything after the summary
+/// where the context starts (`compactor.Request.drop_block`). Null without a
+/// summary.
+pub fn fromContextStart(arena: Allocator, history: []const HistoryTurn, active: ?types.AssistantHistoryTurn) !?Window {
+    const start = checkpoint.contextStart(history) orelse return null;
+    var combined: std.ArrayList(HistoryTurn) = .empty;
+    try combined.appendSlice(arena, history);
+    if (active) |turn| try combined.append(arena, .{ .assistant = turn });
+    return try fromCut(arena, history, combined.items, .{ .turns = history_range.rawHistoryTurnCount(history[0..start]) }, 0, 0);
+}
+
 /// The window that keeps everything from `cut` on.
 fn fromCut(
     arena: Allocator,
