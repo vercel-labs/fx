@@ -792,6 +792,7 @@ pub fn Bindings(comptime App: type) type {
                 .write_user_prompt = workerBridgeWriteUserPrompt,
                 .write_user_prompt_with_skill_bindings = workerBridgeWriteUserPromptWithSkillBindings,
                 .append_text = workerBridgeAppendText,
+                .append_restart_notice = workerBridgeAppendRestartNotice,
                 .append_table = workerBridgeAppendTable,
                 .append_code_block = workerBridgeAppendCodeBlock,
                 .append_thematic_rule = workerBridgeAppendThematicRule,
@@ -2012,6 +2013,17 @@ pub fn Bindings(comptime App: type) type {
         fn workerBridgeAppendText(ctx: *anyopaque, text: []const u8) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
+            try app.pacer.enqueue(app.alloc, text);
+        }
+
+        fn workerBridgeAppendRestartNotice(ctx: *anyopaque, text: []const u8) !void {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            const app = appOf(agent);
+            app.pacer.dropTail();
+            if (comptime @hasDecl(@TypeOf(app.shell), "appendAssistantRestartNotice")) {
+                _ = try app.shell.appendAssistantRestartNotice(app.alloc, text);
+                return;
+            }
             try app.pacer.enqueue(app.alloc, text);
         }
 

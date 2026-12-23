@@ -2474,6 +2474,7 @@ pub fn cloneEntryForSnapshot(alloc: Allocator, entry: TranscriptEntry) !Transcri
                 .created_at_ms = assistant.created_at_ms,
                 .inline_hidden = assistant.inline_hidden,
                 .operational = assistant.operational,
+                .sealed = assistant.sealed,
                 .segments = segments,
             } };
         },
@@ -3405,6 +3406,37 @@ pub fn appendAssistantThematicRule(self: anytype, alloc: Allocator) !u32 {
         .created_at_ms = io_mod.milliTimestamp(),
     } };
     return appendAssistantBlockAtomic(self, alloc, entry, "assistant_rule_append", "append_assistant_thematic_rule");
+}
+
+/// Seals the trailing open `.assistant_turn` (if any) so subsequent streaming
+/// appends open a fresh entry.
+pub fn sealTrailingAssistantTurn(self: anytype) void {
+    const index = shownTailReplyIndex(self) orelse return;
+    self.notebook.entries.items[index].assistant_turn.sealed = true;
+}
+
+/// Appends a restarted-answer notice as its own sealed `.assistant_turn` block
+/// so block-gap policy enforces exactly one blank row before and after it and
+/// the next attempt starts in a fresh entry (`discardAssistantAttempt`).
+pub fn appendAssistantRestartNotice(
+    self: anytype,
+    alloc: Allocator,
+    text: []const u8,
+) !u32 {
+    const trimmed = std.mem.trim(u8, text, "\r\n");
+    if (trimmed.len == 0) return 0;
+    var segments: AssistantTurnSegments = .{};
+    errdefer segments.deinit(alloc);
+    try segments.text.appendSlice(alloc, trimmed);
+    const entry: TranscriptEntry = .{ .assistant_turn = .{
+        .id = self.notebook.next_entry_id,
+        .created_at_ms = io_mod.milliTimestamp(),
+        .sealed = true,
+        .segments = segments,
+    } };
+    const id = try appendAssistantBlockAtomic(self, alloc, entry, "assistant_restart_notice_append", "append_assistant_restart_notice");
+    self.notebook.assistant_attempt_first_entry_id = self.notebook.next_entry_id;
+    return id;
 }
 
 /// Copies `answers`; the caller keeps its own.

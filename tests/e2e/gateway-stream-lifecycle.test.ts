@@ -762,6 +762,7 @@ function parseAskJson(stdout: string): {
   output: string;
   final_output: string;
   exit_code: number;
+  partial?: boolean;
   error?: string;
   session_id: string;
   tool_calls: Array<{ name: string; status: string }>;
@@ -9254,6 +9255,11 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       finishReason: { unified, raw: unified },
       usage: { inputTokens: { total: input, cacheRead }, outputTokens: { total: output } },
     });
+    const parentReplies: string[] = [];
+    const parentText = (id: string, delta: string, end: object) => {
+      parentReplies.push(delta);
+      return fakeGatewaySse([{ type: "text-delta", id, delta }, end]);
+    };
     const gateway = startDynamicFakeGateway((body) => {
       if (!body.includes('"name":"subagent"')) {
         return fakeGatewaySse([{ type: "text-delta", id: "child_answer", delta: "CHILD_DONE" }, finish("stop", 7000, 700, 70)]);
@@ -9262,10 +9268,10 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       // the turn that is still running, so the reply that carries it ends the
       // run either way, and the reply between them uses no tokens.
       if (body.includes("Subagent report")) {
-        return fakeGatewaySse([{ type: "text-delta", id: "parent_answer", delta: "PARENT_DONE" }, finish("stop", 200, 20, 2)]);
+        return parentText("parent_answer", "PARENT_DONE", finish("stop", 200, 20, 2));
       }
       if (hasCurrentToolResult(body, "usage_child")) {
-        return fakeGatewaySse([{ type: "text-delta", id: "parent_wait", delta: "PARENT_WAITING" }, finish("stop", 0, 0, 0)]);
+        return parentText("parent_wait", "PARENT_WAITING", finish("stop", 0, 0, 0));
       }
       return fakeGatewaySse([
         { type: "tool-call", toolCallId: "usage_child", toolName: "subagent", input: { request: { action: "message", agent: "usage", message: "Reply CHILD_DONE." } } },
@@ -9288,7 +9294,8 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         timeoutMs: 30_000,
       });
       expect(result.code).toBe(0);
-      expect(parseAskJson(result.stdout).final_output).toBe("PARENT_DONE");
+      expect(parentReplies.at(-1)).toBe("PARENT_DONE");
+      expect(parseAskJson(result.stdout).final_output).toBe(parentReplies.join("\n\n"));
       const [parent] = rootSessionIds(root.home);
       const children = savedSessionIds(root.home).filter((id) => id !== parent);
       expect(children.length).toBe(1);
@@ -9310,6 +9317,11 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     // The child's requests are the ones whose tools lack `subagent`. Its first
     // fails with a 503, and its retry gets the reply.
     let childRequests = 0;
+    const parentReplies: string[] = [];
+    const parentText = (id: string, delta: string, end: object) => {
+      parentReplies.push(delta);
+      return fakeGatewaySse([{ type: "text-delta", id, delta }, end]);
+    };
     const gateway = startDynamicFakeGateway((body) => {
       if (!body.includes('"name":"subagent"')) {
         childRequests += 1;
@@ -9320,10 +9332,10 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       // the turn that is still running, so the reply that carries it ends the
       // run either way.
       if (body.includes("Subagent report")) {
-        return fakeGatewaySse([{ type: "text-delta", id: "parent_answer", delta: "PARENT_DONE" }, finish("stop", 200, 20, 2)]);
+        return parentText("parent_answer", "PARENT_DONE", finish("stop", 200, 20, 2));
       }
       if (hasCurrentToolResult(body, "usage_child")) {
-        return fakeGatewaySse([{ type: "text-delta", id: "parent_wait", delta: "PARENT_WAITING" }, finish("stop", 0, 0, 0)]);
+        return parentText("parent_wait", "PARENT_WAITING", finish("stop", 0, 0, 0));
       }
       return fakeGatewaySse([
         { type: "tool-call", toolCallId: "usage_child", toolName: "subagent", input: { request: { action: "message", agent: "usage", message: "Reply CHILD_DONE." } } },
@@ -9341,7 +9353,8 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         timeoutMs: 30_000,
       });
       expect(result.code).toBe(0);
-      expect(parseAskJson(result.stdout).final_output).toBe("PARENT_DONE");
+      expect(parentReplies.at(-1)).toBe("PARENT_DONE");
+      expect(parseAskJson(result.stdout).final_output).toBe(parentReplies.join("\n\n"));
       const [parent] = rootSessionIds(root.home);
       const children = savedSessionIds(root.home).filter((id) => id !== parent);
       expect(children.length).toBe(1);
@@ -9420,7 +9433,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       await released;
       expect(result.code).toBe(0);
       const json = parseAskJson(result.stdout);
-      expect(json.final_output).toBe("USAGE_REPORT_READ");
+      expect(json.final_output).toBe("USAGE_DISPATCHED\n\nUSAGE_REPORT_READ");
       expect(mainTurnsEnded(tracePath)).toBe(2);
       expect(json.usage).toEqual({ input_tokens: 700, output_tokens: 7, cache_read_tokens: 70 });
       // The subagent's own usage is listed apart, under its saved id.
@@ -9495,7 +9508,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       await released;
       expect(result.code).toBe(0);
       const json = parseAskJson(result.stdout);
-      expect(json.final_output).toBe("USAGE_ALL_DONE");
+      expect(json.final_output).toBe("USAGE_FIRST_SENT\n\nUSAGE_SECOND_SENT\n\nUSAGE_ALL_DONE");
       expect(mainTurnsEnded(tracePath)).toBe(3);
       expect(json.usage).toEqual({ input_tokens: 3100, output_tokens: 31, cache_read_tokens: 310 });
       // One subagent did both works, so it has one entry that holds both.
@@ -9530,6 +9543,11 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     const alphaRunning = new Promise<void>((resolve) => { alphaStarted = resolve; });
     const betaReported = new Promise<void>((resolve) => { betaRead = resolve; });
     const answered: string[] = [];
+    const parentReplies: string[] = [];
+    const parentText = (id: string, delta: string, ...rest: object[]) => {
+      parentReplies.push(delta);
+      return text(id, delta, ...rest);
+    };
     const gateway = startDynamicFakeGateway(async (body) => {
       if (!body.includes('"name":"subagent"')) {
         if (body.includes("ORDER_ALPHA_DONE")) {
@@ -9541,7 +9559,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         answered.push("beta");
         return text("beta_answer", "ORDER_BETA_DONE", finishWithUsage("stop", 3000, 300, 30));
       }
-      if (hasCurrentToolResult(body, "order_beta")) return text("both_sent", "ORDER_BOTH_SENT", finishWithUsage("stop", 200, 20, 2));
+      if (hasCurrentToolResult(body, "order_beta")) return parentText("both_sent", "ORDER_BOTH_SENT", finishWithUsage("stop", 200, 20, 2));
       if (hasCurrentToolResult(body, "order_alpha")) {
         // Beta starts only once alpha's turn has begun.
         await alphaRunning;
@@ -9550,7 +9568,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       const reports = allReports(body);
       if (reports.length > 0) {
         if (reports.some((report) => String(report.output).includes("ORDER_BETA_DONE"))) betaRead();
-        return text("reports_read", "ORDER_REPORTS_READ", finishWithUsage("stop", 400, 40, 4));
+        return parentText("reports_read", "ORDER_REPORTS_READ", finishWithUsage("stop", 400, 40, 4));
       }
       return send("order_alpha", "alpha", "Reply exactly ORDER_ALPHA_DONE without using tools.");
     }, {
@@ -9566,7 +9584,8 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       });
       expect(result.code).toBe(0);
       const json = parseAskJson(result.stdout);
-      expect(json.final_output).toBe("ORDER_REPORTS_READ");
+      expect(parentReplies.at(-1)).toBe("ORDER_REPORTS_READ");
+      expect(json.final_output).toBe(parentReplies.join("\n\n"));
       // Beta ended before alpha, yet alpha is listed first.
       expect(answered).toEqual(["beta", "alpha"]);
       const ids = childIdsByName(root.home, json.session_id);
@@ -9588,6 +9607,11 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
   test("fx ask --json lists a subagent that reported no token counts with null counts", async () => {
     const root = createFixtureRoot("ask-subagents-null-usage");
     const text = (id: string, delta: string, ...rest: object[]) => fakeGatewaySse([{ type: "text-delta", id, delta }, ...rest]);
+    const parentReplies: string[] = [];
+    const parentText = (id: string, delta: string, ...rest: object[]) => {
+      parentReplies.push(delta);
+      return text(id, delta, ...rest);
+    };
     const gateway = startDynamicFakeGateway((body) => {
       if (!body.includes('"name":"subagent"')) {
         return fakeGatewaySse([
@@ -9595,8 +9619,8 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
         ]);
       }
-      if (hasCurrentToolResult(body, "quiet_send")) return text("quiet_sent", "QUIET_SENT", finishWithUsage("stop", 200, 20, 2));
-      if (allReports(body).length > 0) return text("quiet_read", "QUIET_REPORT_READ", finishWithUsage("stop", 400, 40, 4));
+      if (hasCurrentToolResult(body, "quiet_send")) return parentText("quiet_sent", "QUIET_SENT", finishWithUsage("stop", 200, 20, 2));
+      if (allReports(body).length > 0) return parentText("quiet_read", "QUIET_REPORT_READ", finishWithUsage("stop", 400, 40, 4));
       return fakeGatewaySse([messageCall("quiet_send", "Reply exactly QUIET_CHILD_DONE without using tools."), finishWithUsage("tool-calls", 100, 10, 1)]);
     }, {
       classifierDecision: "clear",
@@ -9611,7 +9635,8 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       });
       expect(result.code).toBe(0);
       const json = parseAskJson(result.stdout);
-      expect(json.final_output).toBe("QUIET_REPORT_READ");
+      expect(parentReplies.at(-1)).toBe("QUIET_REPORT_READ");
+      expect(json.final_output).toBe(parentReplies.join("\n\n"));
       expect(json.subagents).toEqual([
         { name: "worker", id: childIdsByName(root.home, json.session_id).worker, usage: { input_tokens: null, output_tokens: null } },
       ]);
@@ -9662,6 +9687,8 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       expect(result.code).toBe(1);
       const json = parseAskJson(result.stdout);
       expect(json.exit_code).toBe(1);
+      expect(json.final_output).toBe("ERROR_DISPATCHED");
+      expect(json.partial).toBeUndefined();
       expect(json.usage).toEqual({ input_tokens: 300, output_tokens: 3, cache_read_tokens: 30 });
       expect(json.subagents).toEqual([
         {
@@ -10717,7 +10744,9 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
             case 2: {
               const page = toolResultOutput(body, "retrieval-page");
               expect(page).toContain(token);
-              expect(page).toContain("tool result truncated");
+              expect(page).toContain("stopped at 65536-byte limit after 1 matches");
+              expect(page).toContain("</command_output_query>");
+              expect(page.length).toBeLessThanOrEqual(65536);
               expect(page).not.toContain(tail);
               return fakeGatewaySse([
                 { type: "reasoning-start", id: "retained_reasoning" },
@@ -10783,15 +10812,29 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           const latest = await runFx(["session", "last", "--json"], { cwd: root.workspace, env });
           expect(latest.code).toBe(0);
           const sessionId = JSON.parse(latest.stdout).id;
-          // The clipped page keeps its whole copy as one of the session's blobs,
-          // beside the command's own output, and the session names it.
+          // The capped query page fits within 64 KiB as one of the session's
+          // blobs beside the command's own output, with no secondary overflow spill.
           const blobs = join(sessionDir(root.home, sessionId), "blobs");
-          const pages = readdirSync(blobs)
+          const savedBlobs = readdirSync(blobs)
             .filter((hash) => !sourceHandle.includes(hash))
-            .map((hash) => ({ hash, body: readFileSync(join(blobs, hash), "utf8") }))
-            .filter((page) => Buffer.byteLength(page.body) > 65536 && page.body.includes(token) && page.body.includes(tail));
+            .map((hash) => ({ hash, body: readFileSync(join(blobs, hash), "utf8") }));
+          const pages = savedBlobs.filter(
+            (page) =>
+              page.body.startsWith("<command_output_query ") &&
+              Buffer.byteLength(page.body) <= 65536 &&
+              page.body.includes(token) &&
+              page.body.includes("stopped at 65536-byte limit after 1 matches") &&
+              page.body.includes("</command_output_query>") &&
+              !page.body.includes(tail),
+          );
           expect(pages).toHaveLength(1);
-          expect(savedText(root.home, sessionId)).toContain(pages[0]!.hash);
+          const overflowPages = savedBlobs.filter(
+            (page) => Buffer.byteLength(page.body) > 65536 && page.body.includes(token) && page.body.includes(tail),
+          );
+          expect(overflowPages).toHaveLength(0);
+          const saved = savedText(root.home, sessionId);
+          expect(saved).toContain(pages[0]!.hash);
+          expect(saved).not.toContain("result-read_tool_result");
           // The compacted command is saved as T1 with the handle of its whole output.
           expect(readFileSync(compactionRecordPath(root.home, sessionId, "compacted-T1.txt")!, "utf8")).toContain(sourceHandle);
           const resumed = await runFx(["ask", "--json", "--resume", sessionId, "Recover the clipped tail from the saved retrieval without rerunning the command."], { cwd: root.workspace, env, timeoutMs: 30000 });
@@ -12723,15 +12766,20 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       { id: "loop-search", name: "glob_files", input: { path: "loop/child", pattern: "*" }, expected: 'Cannot resolve path "loop/child": SymLinkLoop' },
     ];
     let childRequests = 0;
+    const parentReplies: string[] = [];
+    const parentFinal = (text: string) => {
+      parentReplies.push(text);
+      return fakeGatewayFinalText(text);
+    };
     const gateway = startDynamicFakeGateway((body) => {
       // The child's report starts the parent's next turn.
       if (latestUserIsReport(body)) {
         expect(body).toContain("CHILD_RECOVERED");
-        return fakeGatewayFinalText("SEARCH_RECOVERY_COMPLETE");
+        return parentFinal("SEARCH_RECOVERY_COMPLETE");
       }
       if (hasCurrentToolResult(body, "recover-child")) {
         expect(JSON.parse(toolResultOutput(body, "recover-child")).ok).toBe(true);
-        return fakeGatewayFinalText("SEARCH_RECOVERY_SENT");
+        return parentFinal("SEARCH_RECOVERY_SENT");
       }
       if (!body.includes('"name":"subagent"')) {
         childRequests++;
@@ -12757,7 +12805,8 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         timeoutMs: 20_000,
       });
       expect(result.code).toBe(0);
-      expect(parseAskJson(result.stdout).final_output).toBe("SEARCH_RECOVERY_COMPLETE");
+      expect(parentReplies.at(-1)).toBe("SEARCH_RECOVERY_COMPLETE");
+      expect(parseAskJson(result.stdout).final_output).toBe(parentReplies.join("\n\n"));
       expect(childRequests).toBe(2);
       // The parent's call, two child requests, the parent after its receipt,
       // and the report's turn.
@@ -19979,6 +20028,11 @@ test("a repeated subagent message with the same model and effort is delivered an
       },
       finishWithUsage("tool-calls", 100, 10, 1),
     ]);
+  const parentReplies: string[] = [];
+  const parentFinal = (text: string) => {
+    parentReplies.push(text);
+    return fakeGatewayFinalText(text);
+  };
   const gateway = startDynamicFakeGateway((body) => {
     if (!body.includes('"name":"subagent"')) {
       if (body.includes("SECOND_REVIEW_TASK")) return fakeGatewayFinalText("REVIEW_TWO_DONE");
@@ -19986,16 +20040,16 @@ test("a repeated subagent message with the same model and effort is delivered an
     }
     if (hasCurrentToolResult(body, "send_two")) {
       secondSendToolResult = toolResultOutput(body, "send_two");
-      return fakeGatewayFinalText("SECOND_DISPATCHED");
+      return parentFinal("SECOND_DISPATCHED");
     }
     const reports = allReports(body);
     if (reports.some((report) => String(report.output).includes("REVIEW_TWO_DONE"))) {
-      return fakeGatewayFinalText("ALL_REVIEWS_DONE");
+      return parentFinal("ALL_REVIEWS_DONE");
     }
     if (reports.some((report) => String(report.output).includes("REVIEW_ONE_DONE"))) {
       return sendWithSettings("send_two", "SECOND_REVIEW_TASK");
     }
-    if (hasCurrentToolResult(body, "send_one")) return fakeGatewayFinalText("FIRST_DISPATCHED");
+    if (hasCurrentToolResult(body, "send_one")) return parentFinal("FIRST_DISPATCHED");
     return sendWithSettings("send_one", "FIRST_REVIEW_TASK");
   }, {
     classifierDecision: "clear",
@@ -20015,7 +20069,8 @@ test("a repeated subagent message with the same model and effort is delivered an
     expect(secondSendToolResult).toContain('"ok":true');
     expect(secondSendToolResult).not.toContain("override_after_create");
     const json = parseAskJson(result.stdout);
-    expect(json.final_output).toBe("ALL_REVIEWS_DONE");
+    expect(parentReplies.at(-1)).toBe("ALL_REVIEWS_DONE");
+    expect(json.final_output).toBe(parentReplies.join("\n\n"));
   } finally {
     gateway.stop();
     rmSync(root.root, { recursive: true, force: true });
@@ -21050,3 +21105,127 @@ test.skipIf(!tmuxAvailable())(
   },
   150_000,
 );
+
+test("fx ask --json and --stream-events join a completed answer with a late delivery=waits addendum and ignore synthetic empty stops", async () => {
+  for (const mode of ["json", "stream-events"] as const) {
+    const root = createFixtureRoot(`ask-join-waits-${mode}`);
+    const tracePath = join(root.root, "trace.log");
+    let aborted = false;
+    let releaseFirst: () => void = () => {};
+    let releaseSecond: () => void = () => {};
+    const firstHeld = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    const secondHeld = new Promise<void>((resolve) => { releaseSecond = resolve; });
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (!body.includes('"name":"subagent"')) {
+        if (body.includes("WAIT_TWO_TASK")) {
+          await secondHeld;
+          return fakeGatewayFinalText("CHILD_TWO_DONE");
+        }
+        await firstHeld;
+        return fakeGatewayFinalText("CHILD_ONE_DONE");
+      }
+      if (latestUserIsReport(body)) {
+        if (String(latestReport(body)?.output).includes("CHILD_TWO_DONE")) {
+          return fakeGatewaySse([{ type: "finish", finishReason: { unified: "stop", raw: "stop" } }]);
+        }
+        return fakeGatewayFinalText("LATE_ADDENDUM");
+      }
+      if (hasCurrentToolResult(body, "wait_two")) {
+        return fakeGatewayFinalText("MAIN_ANSWER");
+      }
+      return fakeGatewaySse([
+        { type: "tool-call", toolCallId: "wait_one", toolName: "subagent", input: { request: { action: "message", agent: "alpha", message: "WAIT_ONE_TASK" } } },
+        { type: "tool-call", toolCallId: "wait_two", toolName: "subagent", input: { request: { action: "message", agent: "beta", message: "WAIT_TWO_TASK" } } },
+        finishWithUsage("tool-calls", 100, 10, 1),
+      ]);
+    }, {
+      classifierDecision: "clear",
+      models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+    });
+    const released = (async () => {
+      if (await waitUntil(() => aborted || mainTurnsEnded(tracePath) >= 1, 20_000)) releaseFirst();
+      if (await waitUntil(() => aborted || mainTurnsEnded(tracePath) >= 2, 20_000)) releaseSecond();
+    })();
+
+    try {
+      const result = await runFx(["ask", "--yolo", `--${mode}`, "--", "Delegate two waited tasks."], {
+        cwd: root.workspace,
+        env: { ...fixtureEnv(root, gateway, tracePath), FX_TRACE_SCOPES: "worker" },
+        timeoutMs: 40_000,
+      });
+      await released;
+      expect(result.code).toBe(0);
+      expect(mainTurnsEnded(tracePath)).toBe(3);
+      if (mode === "json") {
+        expect(parseAskJson(result.stdout).final_output).toBe("MAIN_ANSWER\n\nLATE_ADDENDUM");
+      } else {
+        const events = result.stdout.trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
+        const terminal = events.at(-1);
+        expect(terminal?.type).toBe("result");
+        expect(terminal?.final_output).toBe("MAIN_ANSWER\n\nLATE_ADDENDUM");
+      }
+    } finally {
+      aborted = true;
+      releaseFirst();
+      releaseSecond();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }
+}, 90_000);
+
+test("fx ask --json joins a completed answer with a delivery=joined report and suppresses trailing synthetic empty stop", async () => {
+  for (const followUp of ["JOINED_ADDENDUM", ""] as const) {
+    const root = createFixtureRoot(`ask-join-same-turn-${followUp ? "text" : "empty"}`);
+    const tracePath = join(root.root, "trace.log");
+    let aborted = false;
+    let joined = false;
+    let releaseChild: () => void = () => {};
+    const childHeld = new Promise<void>((resolve) => { releaseChild = resolve; });
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (!body.includes('"name":"subagent"')) {
+        await childHeld;
+        return fakeGatewayFinalText("JOIN_CHILD_DONE");
+      }
+      if (allReports(body).length > 0) {
+        return followUp
+          ? fakeGatewayFinalText(followUp)
+          : fakeGatewaySse([{ type: "finish", finishReason: { unified: "stop", raw: "stop" } }]);
+      }
+      if (hasCurrentToolResult(body, "join_send")) {
+        releaseChild();
+        joined = await waitUntil(
+          () => aborted || (existsSync(tracePath) && /event=mail_posted .*mail=report delivery=joined/.test(readFileSync(tracePath, "utf8"))),
+          15_000,
+        );
+        return fakeGatewayFinalText("JOIN_MAIN_ANSWER");
+      }
+      return fakeGatewaySse([
+        { type: "tool-call", toolCallId: "join_send", toolName: "subagent", input: { request: { action: "message", agent: "worker", message: "JOIN_CHILD_TASK" } } },
+        finishWithUsage("tool-calls", 100, 10, 1),
+      ]);
+    }, {
+      classifierDecision: "clear",
+      models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+    });
+
+    try {
+      const result = await runFx(["ask", "--yolo", "--json", "--", "Delegate a joined task."], {
+        cwd: root.workspace,
+        env: { ...fixtureEnv(root, gateway, tracePath), FX_TRACE_SCOPES: "worker" },
+        timeoutMs: 40_000,
+      });
+      expect(result.code).toBe(0);
+      expect(joined).toBe(true);
+      expect(mainTurnsEnded(tracePath)).toBe(1);
+      expect(parseAskJson(result.stdout).final_output).toBe(
+        followUp ? "JOIN_MAIN_ANSWER\n\nJOINED_ADDENDUM" : "JOIN_MAIN_ANSWER",
+      );
+    } finally {
+      aborted = true;
+      releaseChild();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }
+}, 90_000);

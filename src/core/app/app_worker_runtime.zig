@@ -236,6 +236,7 @@ pub const WorkerEventHandlers = struct {
     write_user_prompt: *const fn (*anyopaque, types.UserTurn) anyerror!void,
     write_user_prompt_with_skill_bindings: ?*const fn (*anyopaque, types.UserTurn, []const worker_runtime.SkillBinding, []const worker_runtime.SkillDisplaySpan) anyerror!void = null,
     append_text: *const fn (*anyopaque, []const u8) anyerror!void,
+    append_restart_notice: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
     append_table: *const fn (*anyopaque, assistant_presentation.TablePayload) anyerror!void = discardTable,
     append_code_block: *const fn (*anyopaque, assistant_presentation.CodeBlockPayload) anyerror!void = discardCodeBlock,
     append_thematic_rule: *const fn (*anyopaque) anyerror!void = discardThematicRule,
@@ -2244,7 +2245,16 @@ pub fn Runtime(comptime App: type) type {
                             .cancelled_held_end => setReleasingCancelledHeld(agent, false),
                             .attempt_restart => |fallback| {
                                 if (!try replaceRestartedAttempt(app)) {
-                                    try handlers.append_text(handlers.ctx, fallback);
+                                    if (handlers.append_restart_notice) |append_notice| {
+                                        if (!try requireAssistantTextDrain(handlers)) {
+                                            try retainClaimedEventAndSuffix(agent, &batch, "assistant_text_drain_blocked");
+                                            drain_owns_current = false;
+                                            break :events;
+                                        }
+                                        try append_notice(handlers.ctx, fallback);
+                                    } else {
+                                        try handlers.append_text(handlers.ctx, fallback);
+                                    }
                                 }
                             },
                         }

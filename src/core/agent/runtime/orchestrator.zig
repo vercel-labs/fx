@@ -727,6 +727,80 @@ fn insertBoundaryNotes(
     try within_turn_suffix.insertSlice(arena, at, notes);
 }
 
+const SteeringGuidanceKind = enum {
+    none,
+    child_only,
+    other,
+};
+
+fn classifySteeringGuidance(guidance: []const worker_runtime.SteeringMessage) SteeringGuidanceKind {
+    if (guidance.len == 0) return .none;
+    for (guidance) |message| {
+        if (message.author != .child) return .other;
+    }
+    return .child_only;
+}
+
+/// Captures a completed reply before a child-only mid-turn report continues
+/// the turn. When `reply` normalizes to whitespace, returns early without
+/// appending or clearing `stop_state.retained_candidate`. When a prior Stop
+/// hook already retained a non-synthetic, visible candidate, folds it ahead of
+/// `reply` with `joinVisibleSegments` so the original `T1\nT2\n\nT3` ordering
+/// holds. Leaves `stop_state` unchanged on OOM.
+fn retainJoinedReply(
+    arena: Allocator,
+    joined_replies: *std.ArrayList([]const u8),
+    stop_state: *CommonStopState,
+    reply: []const u8,
+) Allocator.Error!void {
+    if (!try runtime_assistant_stream.hasVisibleCompletedPresentation(arena, reply)) return;
+    const entry: []const u8 = if (stop_state.retained_candidate) |retained|
+        if (!stop_state.retained_candidate_is_synthetic and try runtime_assistant_stream.hasVisibleCompletedPresentation(arena, retained))
+            try hooks.prompt.joinVisibleSegments(arena, retained, reply)
+        else
+            reply
+    else
+        reply;
+    try joined_replies.append(arena, entry);
+    if (stop_state.retained_candidate != null) {
+        stop_state.retained_candidate = null;
+        stop_state.retained_candidate_is_synthetic = false;
+    }
+}
+
+/// Prepends completed replies retained across child-only mid-turn joins onto a
+/// `.completed` terminal emission, omitting a trailing synthetic `"Done."`
+/// when prior joined replies exist and no real Stop-hook candidate is held.
+fn withJoinedReplies(
+    arena: Allocator,
+    joined_replies: []const []const u8,
+    terminal_text: runtime_finalization.TerminalText,
+    synthetic_empty_step: bool,
+    has_prior_retained: bool,
+) Allocator.Error!runtime_finalization.TerminalText {
+    var result = terminal_text;
+    if (joined_replies.len == 0) {
+        result.synthetic_empty = if (synthetic_empty_step)
+            if (has_prior_retained) .history_only else .all
+        else
+            .none;
+        return result;
+    }
+    var combined: std.ArrayList(u8) = .empty;
+    for (joined_replies) |segment| {
+        try runtime_assistant_stream.appendParagraphSegment(arena, &combined, segment);
+    }
+    if (!(synthetic_empty_step and !has_prior_retained)) {
+        const current = terminal_text.presentation orelse terminal_text.history;
+        if (try runtime_assistant_stream.hasVisibleCompletedPresentation(arena, current)) {
+            try runtime_assistant_stream.appendParagraphSegment(arena, &combined, current);
+        }
+    }
+    result.presentation = combined.items;
+    result.synthetic_empty = if (synthetic_empty_step) .history_only else .none;
+    return result;
+}
+
 fn append_pending_steering_after_assistant(
     deps: *const AgentRuntimeDeps,
     arena: Allocator,
@@ -736,12 +810,14 @@ fn append_pending_steering_after_assistant(
     assistant_text: []const u8,
     provider_replay: ?types.ProviderReplay,
     boundary_kind: worker_runtime.SteeringBoundaryKind,
-) !bool {
+) !SteeringGuidanceKind {
     const boundary = try take_steering_boundary(deps, finalization, arena, turn_id, boundary_kind);
     const guidance = switch (boundary) {
         .continue_turn => |messages| messages,
-        .none, .handoff, .interrupt => return false,
+        .none, .handoff, .interrupt => return .none,
     };
+    const guidance_kind = classifySteeringGuidance(guidance);
+    if (guidance_kind == .none) return .none;
 
     // A reply with no text and nothing to replay adds no assistant message, as
     // after a cancel (append_immediate_steering_after_cancel). The text is
@@ -757,7 +833,7 @@ fn append_pending_steering_after_assistant(
         });
     }
     try append_steering_guidance(arena, within_turn_suffix, guidance);
-    return true;
+    return guidance_kind;
 }
 
 /// A message an agent receives mid-turn, framed by its author.
@@ -805,11 +881,26 @@ fn continue_steering_after_stop(
     finalization: *TurnFinalizationGuard,
     turn_id: u64,
     stop_state: *CommonStopState,
+    joined_replies: *std.ArrayList([]const u8),
     kind: worker_runtime.SteeringBoundaryKind,
 ) !bool {
-    const action = try observe_steering_boundary(deps, arena, arena, within_turn_suffix, finalization, turn_id, kind);
-    if (action != .continued) return false;
+    const boundary = try take_steering_boundary(deps, finalization, arena, turn_id, kind);
+    const guidance = switch (boundary) {
+        .continue_turn => |messages| messages,
+        .none, .handoff, .interrupt => return false,
+    };
+    const guidance_kind = classifySteeringGuidance(guidance);
+    if (guidance_kind == .none) return false;
+    try append_steering_guidance(arena, within_turn_suffix, guidance);
+    if (guidance_kind == .child_only and !stop_state.retained_candidate_is_synthetic) {
+        if (stop_state.retained_candidate) |retained| {
+            if (try runtime_assistant_stream.hasVisibleCompletedPresentation(arena, retained)) {
+                try joined_replies.append(arena, retained);
+            }
+        }
+    }
     stop_state.retained_candidate = null;
+    stop_state.retained_candidate_is_synthetic = false;
     stop_state.latest_partial = null;
     stop_state.dispatched = false;
     stop_state.user_stop_done = false;
@@ -831,6 +922,7 @@ fn steerAfterCancelledStop(
     if (!step_left) return false;
     if (!try append_immediate_steering_after_cancel(deps, arena, within_turn_suffix, finalization, turn_id, "")) return false;
     stop_state.retained_candidate = null;
+    stop_state.retained_candidate_is_synthetic = false;
     stop_state.latest_partial = null;
     return true;
 }
@@ -846,6 +938,7 @@ fn continueAfterFxStopAllowed(
     finalization: *TurnFinalizationGuard,
     turn_id: u64,
     stop_state: *CommonStopState,
+    joined_replies: *std.ArrayList([]const u8),
     user_hooks: *runtime_user_hooks.TurnHooks,
     user_stop_message: ?[]const u8,
     reply: []const u8,
@@ -856,7 +949,7 @@ fn continueAfterFxStopAllowed(
     const user_stop_may_continue = user_stop_message != null or
         user_hooks.stopPending(stop_state.user_stop_continuations, stop_state.user_stop_done);
     const kind: worker_runtime.SteeringBoundaryKind = if (user_stop_may_continue) .model else .finalizing;
-    if (can_continue and try continue_steering_after_stop(deps, arena, within_turn_suffix, finalization, turn_id, stop_state, kind)) return true;
+    if (can_continue and try continue_steering_after_stop(deps, arena, within_turn_suffix, finalization, turn_id, stop_state, joined_replies, kind)) return true;
     const message = user_stop_message orelse if (can_continue)
         user_hooks.stop(arena, reply, stop_state.user_stop_continuations)
     else
@@ -870,7 +963,7 @@ fn continueAfterFxStopAllowed(
         });
         return true;
     }
-    return can_continue and try continue_steering_after_stop(deps, arena, within_turn_suffix, finalization, turn_id, stop_state, .finalizing);
+    return can_continue and try continue_steering_after_stop(deps, arena, within_turn_suffix, finalization, turn_id, stop_state, joined_replies, .finalizing);
 }
 
 /// Settles a cancel that steering asked for as a finished reply's tools phase ended, before the reply's Stop hooks
@@ -894,7 +987,7 @@ fn settleSteeringAfterReply(
         _ = try take_steering_boundary(deps, finalization, arena, turn_id, .release);
         return false;
     }
-    return append_pending_steering_after_assistant(deps, arena, within_turn_suffix, finalization, turn_id, reply, provider_replay, .model);
+    return (try append_pending_steering_after_assistant(deps, arena, within_turn_suffix, finalization, turn_id, reply, provider_replay, .model)) != .none;
 }
 
 /// The resend a step's request planned after a failed attempt.
@@ -6421,6 +6514,7 @@ fn finishPendingCancelledCalls(
 
 pub const CommonStopState = struct {
     retained_candidate: ?[]const u8 = null,
+    retained_candidate_is_synthetic: bool = false,
     latest_partial: ?[]const u8 = null,
     dispatched: bool = false,
     terminal_materializing: bool = false,
@@ -12187,6 +12281,9 @@ fn appendStablePromptContext(
     // per-step turn context after them changes (PromptCache.tla
     // SameWorktreeReuse and ContextChangeKeepsStable).
     markCacheBreakpoint(messages.items[start..]);
+    if (config.subagent_context.len > 0) {
+        try messages.append(alloc, .{ .role = .system, .content = config.subagent_context });
+    }
     if (inputs.session_context) |text| {
         // Keep at most two manual breakpoints (src/gateway/vercel_protocol.zig);
         // Gateway auto and OpenAI implicit caching still cover later blocks (Amazon Nova does not).
@@ -13344,6 +13441,9 @@ fn processQueuedPromptLoop(
     var image_route_state = image_route.step(.{}, .{ .turn_started = request_capabilities.image_input_support }).state;
     const history_messages = history_messages_ptr.*;
     var within_turn_suffix = within_turn_suffix_ptr.*;
+    // Completed replies kept across child-only mid-turn joins (`delivery=joined`),
+    // arena-backed and decoupled from `stop_state.retained_candidate`.
+    var joined_replies: std.ArrayList([]const u8) = .empty;
     var local_grants = local_grants_ptr.*;
     var turn_file_mutation_denials: runtime_tool_admission.TurnFileMutationDenials = .{};
     var turn_review_cache: runtime_tool_admission.TurnReviewCache = .{};
@@ -16990,7 +17090,7 @@ fn processQueuedPromptLoop(
             // content: the replay keeps no text part, and no part of a call
             // the turn does not send.
             if (agent_steps.allowsStep(config.agent_step_limit, step + 1) and
-                try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, finalization, turn_id, assistant_text, try cutReplyReplay(deps, arena, provider_replay, &.{}, false), .finalizing))
+                (try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, finalization, turn_id, assistant_text, try cutReplyReplay(deps, arena, provider_replay, &.{}, false), .finalizing)) != .none)
             {
                 try endReply(deps);
                 continue :agent_steps_loop;
@@ -17106,11 +17206,15 @@ fn processQueuedPromptLoop(
             if (empty_other and !empty_reply_nudged and !lifecycle.view.hasStop() and agent_steps.allowsStep(config.agent_step_limit, step + 1)) {
                 awaitHandoffMail(deps, turn_id, step_ctx);
             }
-            if (agent_steps.allowsStep(config.agent_step_limit, step + 1) and
-                try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, finalization, turn_id, history_text, history_replay, if (stopGateClosed(lifecycle, stop_state, &user_hooks)) .finalizing else .model))
-            {
-                try endReply(deps);
-                continue;
+            if (agent_steps.allowsStep(config.agent_step_limit, step + 1)) {
+                const steering_kind = try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, finalization, turn_id, history_text, history_replay, if (stopGateClosed(lifecycle, stop_state, &user_hooks)) .finalizing else .model);
+                if (steering_kind != .none) {
+                    if (steering_kind == .child_only and has_content) {
+                        try retainJoinedReply(arena, &joined_replies, stop_state, history_text);
+                    }
+                    try endReply(deps);
+                    continue;
+                }
             }
 
             if (empty_other) {
@@ -17181,7 +17285,13 @@ fn processQueuedPromptLoop(
                     job,
                     within_turn_suffix.items,
                     &summary_accumulator,
-                    persisted_text,
+                    try withJoinedReplies(
+                        arena,
+                        joined_replies.items,
+                        persisted_text,
+                        !has_content,
+                        stop_state.retained_candidate != null and !stop_state.retained_candidate_is_synthetic,
+                    ),
                     .completed,
                     if (disposition == .length_limited)
                         .length_limited
@@ -17201,6 +17311,7 @@ fn processQueuedPromptLoop(
                 .standalone_response = true,
             });
             stop_state.retained_candidate = history_text;
+            stop_state.retained_candidate_is_synthetic = !has_content;
             stop_state.latest_partial = null;
             if (!has_content) {
                 try deps.push_text(deps.ctx, .{ .saved_reply = rendered });
@@ -17254,7 +17365,7 @@ fn processQueuedPromptLoop(
             stop_state.dispatched = true;
             switch (stop_outcome) {
                 .allow => {
-                    if (try continueAfterFxStopAllowed(deps, arena, &within_turn_suffix, finalization, turn_id, stop_state, &user_hooks, user_stop_message, rendered, agent_steps.allowsStep(config.agent_step_limit, step + 1)))
+                    if (try continueAfterFxStopAllowed(deps, arena, &within_turn_suffix, finalization, turn_id, stop_state, &joined_replies, &user_hooks, user_stop_message, rendered, agent_steps.allowsStep(config.agent_step_limit, step + 1)))
                         continue :agent_steps_loop;
                     stop_state.user_stop_done = true;
                     stop_state.terminal_materializing = true;
@@ -17265,7 +17376,7 @@ fn processQueuedPromptLoop(
                         job,
                         within_turn_suffix.items,
                         &summary_accumulator,
-                        .{ .history = "", .presentation = history_text },
+                        try withJoinedReplies(arena, joined_replies.items, .{ .history = "", .presentation = history_text }, !has_content, false),
                         .completed,
                         if (disposition == .length_limited)
                             .length_limited
@@ -20007,7 +20118,7 @@ fn processQueuedPromptLoop(
                     job,
                     within_turn_suffix.items,
                     &summary_accumulator,
-                    assistant_text,
+                    try withJoinedReplies(arena, joined_replies.items, assistant_text, false, false),
                     .completed,
                     null,
                     &finish_trace,
@@ -20122,7 +20233,7 @@ fn processQueuedPromptLoop(
             try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
             if (step_batch.stop_reason == null and
                 agent_steps.allowsStep(config.agent_step_limit, step + 1) and
-                try append_pending_steering_after_assistant(
+                (try append_pending_steering_after_assistant(
                     deps,
                     arena,
                     &within_turn_suffix,
@@ -20131,7 +20242,7 @@ fn processQueuedPromptLoop(
                     terminal_history orelse "",
                     terminal_replay,
                     .cancelled,
-                ))
+                )) != .none)
             {
                 step_cancel.resend.drop();
                 if (terminal_reply != null) try endReply(deps);
@@ -20175,7 +20286,7 @@ fn processQueuedPromptLoop(
                 job,
                 within_turn_suffix.items,
                 &summary_accumulator,
-                assistant_text,
+                try withJoinedReplies(arena, joined_replies.items, assistant_text, false, false),
                 .completed,
                 null,
                 &finish_trace,
@@ -20240,11 +20351,15 @@ fn processQueuedPromptLoop(
                 if (user_stop_message == null) stop_state.user_stop_done = true;
             }
 
-            if (agent_steps.allowsStep(config.agent_step_limit, step + 1) and
-                try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, finalization, turn_id, terminal_history.?, terminal_replay, if (stopGateClosed(lifecycle, stop_state, &user_hooks)) .finalizing else .model))
-            {
-                try endReply(deps);
-                continue;
+            if (agent_steps.allowsStep(config.agent_step_limit, step + 1)) {
+                const steering_kind = try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, finalization, turn_id, terminal_history.?, terminal_replay, if (stopGateClosed(lifecycle, stop_state, &user_hooks)) .finalizing else .model);
+                if (steering_kind != .none) {
+                    if (steering_kind == .child_only) {
+                        try retainJoinedReply(arena, &joined_replies, stop_state, raw_final);
+                    }
+                    try endReply(deps);
+                    continue;
+                }
             }
 
             if (stopGateClosed(lifecycle, stop_state, &user_hooks)) {
@@ -20275,7 +20390,13 @@ fn processQueuedPromptLoop(
                     job,
                     within_turn_suffix.items,
                     &summary_accumulator,
-                    persisted_text,
+                    try withJoinedReplies(
+                        arena,
+                        joined_replies.items,
+                        persisted_text,
+                        false,
+                        stop_state.retained_candidate != null and !stop_state.retained_candidate_is_synthetic,
+                    ),
                     .completed,
                     null,
                     &finish_trace,
@@ -20293,6 +20414,7 @@ fn processQueuedPromptLoop(
                 .standalone_response = true,
             });
             stop_state.retained_candidate = retained_final;
+            stop_state.retained_candidate_is_synthetic = false;
             stop_state.latest_partial = null;
             try endReply(deps);
 
@@ -20342,7 +20464,7 @@ fn processQueuedPromptLoop(
             stop_state.dispatched = true;
             switch (stop_outcome) {
                 .allow => {
-                    if (try continueAfterFxStopAllowed(deps, arena, &within_turn_suffix, finalization, turn_id, stop_state, &user_hooks, user_stop_message, rendered, agent_steps.allowsStep(config.agent_step_limit, step + 1)))
+                    if (try continueAfterFxStopAllowed(deps, arena, &within_turn_suffix, finalization, turn_id, stop_state, &joined_replies, &user_hooks, user_stop_message, rendered, agent_steps.allowsStep(config.agent_step_limit, step + 1)))
                         continue :agent_steps_loop;
                     stop_state.user_stop_done = true;
                     stop_state.terminal_materializing = true;
@@ -20353,7 +20475,7 @@ fn processQueuedPromptLoop(
                         job,
                         within_turn_suffix.items,
                         &summary_accumulator,
-                        .{ .history = "", .presentation = retained_final },
+                        try withJoinedReplies(arena, joined_replies.items, .{ .history = "", .presentation = retained_final }, false, false),
                         .completed,
                         null,
                         &finish_trace,
@@ -20562,6 +20684,7 @@ pub fn finishCommonAssistantTerminal(
         trace_outcome,
         replay,
         presentation_text,
+        assistant_text.synthetic_empty,
     );
 }
 
@@ -20578,6 +20701,7 @@ fn finishCommonAssistantTerminalWithExecution(
     trace_outcome: []const u8,
     replay: ?types.ProviderReplay,
     presentation_text: ?[]const u8,
+    synthetic_empty: types.SyntheticEmpty,
 ) !void {
     try runtime_finalization.finishAssistantTerminalWithExecution(
         deps,
@@ -20592,6 +20716,7 @@ fn finishCommonAssistantTerminalWithExecution(
         trace_outcome,
         replay,
         presentation_text,
+        synthetic_empty,
     );
 }
 
