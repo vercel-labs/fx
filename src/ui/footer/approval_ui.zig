@@ -1591,6 +1591,27 @@ pub fn composeApprovalPanelRow(alloc: Allocator, approval: ApprovalProjection, w
         return composeApprovalHeaderRow(alloc, approval, label.bytes, width);
     }
     if (approvalActionRowIndex(row_index, row_count)) {
+        if (approval.peer_message) |pm| {
+            var preview_safe = try text_utils.encodeTerminalSafe(
+                alloc,
+                pm.preview,
+                permission_request.max_tool_arguments_preview_bytes,
+            );
+            defer preview_safe.deinit(alloc);
+            var action_line: std.Io.Writer.Allocating = .init(alloc);
+            defer action_line.deinit();
+            try action_line.writer.print("  \"{s}\"", .{preview_safe.bytes});
+            var action_row: std.ArrayList(u8) = .empty;
+            errdefer action_row.deinit(alloc);
+            try row_text.appendSingleLineEllipsized(
+                alloc,
+                &action_row,
+                action_line.written(),
+                width,
+            );
+            try action_row.appendSlice(alloc, ui_render.reset_style);
+            return action_row;
+        }
         var preview = if (approval.request.tool_arguments_preview) |raw_preview|
             try text_utils.encodeTerminalSafe(
                 alloc,
@@ -1679,6 +1700,35 @@ fn buildApprovalPanelLineWithLabel(
     const explanation = approval.request.explanation;
     const risk_note = approval.request.risk_note;
     const dynamic_mcp = approval.request.tool_arguments_preview != null;
+    if (approval.peer_message) |pm| {
+        if (row_count >= interaction_state.approval_panel_rows_spacious) {
+            return switch (row_index) {
+                0 => "  Peer message · Choose one",
+                1 => "",
+                2 => std.mem.print(buf, "  {s}Allow this peer message?{s}", .{ b, r }) catch "  Allow this peer message?",
+                3 => peerMessageReasonLine(buf, pm),
+                4 => peerMessageActionLine(buf, pm.preview),
+                5 => "",
+                6 => approvalChoiceLine(buf, approval.choice_index == 0, approvalChoiceLabel(approval, 0)),
+                7 => approvalChoiceLine(buf, approval.choice_index == 1, approvalChoiceLabel(approval, 1)),
+                8 => approvalChoiceLine(buf, approval.choice_index == 2, approvalChoiceLabel(approval, 2)),
+                9 => "",
+                10 => std.mem.print(buf, "  {s}{s}{s}", .{ dim, approvalHint(approval, width -| 2), r }) catch interaction_state.approval_hint,
+                else => "",
+            };
+        }
+        return switch (row_index) {
+            0 => "  Peer message · Choose one",
+            1 => std.mem.print(buf, "  {s}Allow this peer message?{s}", .{ b, r }) catch "  Allow this peer message?",
+            2 => peerMessageReasonLine(buf, pm),
+            3 => peerMessageActionLine(buf, pm.preview),
+            4 => approvalChoiceLine(buf, approval.choice_index == 0, approvalChoiceLabel(approval, 0)),
+            5 => approvalChoiceLine(buf, approval.choice_index == 1, approvalChoiceLabel(approval, 1)),
+            6 => approvalChoiceLine(buf, approval.choice_index == 2, approvalChoiceLabel(approval, 2)),
+            7 => std.mem.print(buf, "  {s}{s}{s}", .{ dim, approvalHint(approval, width -| 2), r }) catch interaction_state.approval_hint,
+            else => "",
+        };
+    }
 
     if (row_count >= interaction_state.approval_panel_rows_spacious) {
         var q_buf: [192]u8 = undefined;
@@ -1885,12 +1935,33 @@ pub fn approvalChoiceLabelsWhole(approval: ApprovalProjection, width: u16) [3]bo
 /// prefix, then the person's own draft scrolled to fit the rest
 /// (`composeApprovalAmendmentPanelRow`).
 fn approvalChoiceLabel(approval: ApprovalProjection, choice: u8) []const u8 {
+    if (approval.peer_message) |pm| {
+        if (!pm.allow_session) return switch (choice) {
+            0 => "1. Allow once",
+            1 => "2. Deny",
+            else => "",
+        };
+        return switch (choice) {
+            0 => "1. Allow once",
+            1 => "2. Allow this session",
+            2 => "3. Deny",
+            else => "",
+        };
+    }
     if (!approval.request.confirmation_only and approval.amendmentChoice() == choice) return approvalChoicePrefix(choice);
     return requestChoiceLabel(approval.request, choice);
 }
 
 /// The numbered label of `choice` before the person types an amendment.
 fn requestChoiceLabel(request: permission_request.PermissionRequest, choice: u8) []const u8 {
+    if (approval_prompt.isPeerMessageRequestId(request.id)) {
+        return switch (choice) {
+            0 => "1. Allow once",
+            1 => "2. Allow this session",
+            2 => "3. Deny",
+            else => "",
+        };
+    }
     if (request.confirmation_only) return switch (choice) {
         0 => "1. Confirm",
         1 => "2. Cancel",
@@ -1966,6 +2037,21 @@ fn approvalChoicePrefix(choice: u8) []const u8 {
 }
 
 fn approvalHint(approval: ApprovalProjection, width: u16) []const u8 {
+    if (approval.peer_message) |pm| {
+        if (!pm.allow_session) {
+            const cli_variants = [_][]const u8{
+                "1–2 choose    enter confirm    esc deny",
+                "enter confirm    esc deny",
+            };
+            return display_width.widestFitting(&cli_variants, width);
+        }
+        const peer_variants = [_][]const u8{
+            "1–3 choose    ↑↓ options    enter confirm    esc deny",
+            "1–3 choose    enter confirm    esc deny",
+            "enter confirm    esc deny",
+        };
+        return display_width.widestFitting(&peer_variants, width);
+    }
     if (approval.request.confirmation_only) {
         const confirmation_variants = [_][]const u8{
             "1–2 choose    enter confirm    esc cancel",
@@ -2006,16 +2092,32 @@ fn composeApprovalHeaderRow(
     label: []const u8,
     width: u16,
 ) !std.ArrayList(u8) {
-    var title = try approvalTitle(
+    var title = if (approval.peer_message) |pm| blk: {
+        const owned = if (pm.queued_extra > 0)
+            try alloc.print("{f} -> {f} (+{d})", .{
+                text_utils.terminalSafe(pm.from_label),
+                text_utils.terminalSafe(pm.to_label),
+                pm.queued_extra,
+            })
+        else
+            try alloc.print("{f} -> {f}", .{
+                text_utils.terminalSafe(pm.from_label),
+                text_utils.terminalSafe(pm.to_label),
+            });
+        break :blk ApprovalTitle{ .text = owned, .owned = owned };
+    } else try approvalTitle(
         alloc,
         approval.request.origin,
         "Permission needed · Choose one",
     );
     defer title.deinit(alloc);
-    const kind = approvalKind(
-        label,
-        approval.request.tool_arguments_preview != null,
-    );
+    const kind = if (approval.peer_message != null)
+        "Peer message"
+    else
+        approvalKind(
+            label,
+            approval.request.tool_arguments_preview != null,
+        );
     const inset_width = 2;
     const right_margin = 2;
     const inner_width = @as(usize, width) -| (inset_width + right_margin);
@@ -2185,6 +2287,44 @@ fn approvalReasonLine(
     return std.mem.print(buf, "  {s}Reason:{s} This action needs approval before fx can continue.", .{ dim, r }) catch "  Reason: permission required";
 }
 
+fn peerMessageModeLabel(raw: []const u8) []const u8 {
+    if (std.mem.eql(u8, raw, "ask")) return "ask";
+    if (std.mem.eql(u8, raw, "auto")) return "auto";
+    if (std.mem.eql(u8, raw, "full-access") or
+        std.mem.eql(u8, raw, "full access") or
+        std.mem.eql(u8, raw, "yolo")) return "full access";
+    return "unknown";
+}
+
+fn peerMessageReasonLine(buf: []u8, pm: approval_prompt.PeerMessageView) []const u8 {
+    const dim = ui_render.dim_style;
+    const r = ui_render.reset_style;
+    const detail: []const u8 = switch (pm.reason) {
+        .cross_class => "Cross-class message",
+        .untrusted_folder => "Cross-folder message in untrusted workspace",
+    };
+    return std.mem.print(
+        buf,
+        "  {s}Reason:{s} {s} ({f} -> {f}).",
+        .{
+            dim,
+            r,
+            detail,
+            text_utils.terminalSafe(peerMessageModeLabel(pm.from_mode)),
+            text_utils.terminalSafe(peerMessageModeLabel(pm.to_mode)),
+        },
+    ) catch "  Reason: peer message requires approval";
+}
+
+fn peerMessageActionLine(buf: []u8, preview: []const u8) []const u8 {
+    const prefix = "  \"";
+    if (buf.len <= prefix.len + 1) return "  ";
+    @memcpy(buf[0..prefix.len], prefix);
+    const shown = text_utils.writeTerminalSafePrefix(buf[prefix.len .. buf.len - 1], preview);
+    buf[prefix.len + shown.len] = '"';
+    return buf[0 .. prefix.len + shown.len + 1];
+}
+
 fn approvalActionLine(buf: []u8, label: []const u8, target: []const u8) []const u8 {
     if (commandLabelPrefix(label) != null) {
         return std.mem.print(buf, "  $ {s}", .{target}) catch "  $";
@@ -2228,6 +2368,9 @@ pub fn commandTargetForApproval(label: []const u8, command: ?[]const u8) ?[]cons
 }
 
 fn approvalAlwaysChoice(request: permission_request.PermissionRequest) []const u8 {
+    if (approval_prompt.isPeerMessageRequestId(request.id)) {
+        return "2. Allow this session";
+    }
     if (request.tool_arguments_preview != null) {
         return "2. Allow this MCP tool for this session";
     }
@@ -2268,6 +2411,59 @@ fn firstUrlHost(text: []const u8) ?[]const u8 {
 fn expectProgramStatusChoices(request: permission_request.PermissionRequest, expected: []const u8) !void {
     var message: program_status.MessageBuilder = .{};
     try std.testing.expectEqualStrings(expected, programStatusMessage(request, &message));
+}
+
+test "peer message approval renders terminal-safe preview, header, modes without yolo, and cli two-choice layout" {
+    const alloc = std.testing.allocator;
+    var prompt = ApprovalPrompt{};
+    defer prompt.deinit(alloc);
+    try prompt.syncPeerMessage(alloc, 3, "peer_message @round-yak -> @calm-oak", .{
+        .from_label = "@round-yak",
+        .to_label = "@calm-oak",
+        .from_mode = "yolo",
+        .to_mode = "auto",
+        .preview = "hi \x1b[31mred\x1b[0m",
+        .reason = .cross_class,
+        .queued_extra = 2,
+        .allow_session = true,
+    });
+    const proj = prompt.projection().?;
+    try std.testing.expectEqual(@as(?[]const u8, null), proj.request.tool_arguments_preview);
+    try std.testing.expectEqualStrings("Tool", approvalKind(proj.request.label, false));
+    try std.testing.expectEqualStrings("2. Allow this session", approvalAlwaysChoice(proj.request));
+
+    const rows = interaction_state.approval_panel_rows_compact;
+    var joined: std.ArrayList(u8) = .empty;
+    defer joined.deinit(alloc);
+    for (0..rows) |i| {
+        var row = try composeApprovalPanelRow(alloc, proj, 100, @intCast(i), rows);
+        defer row.deinit(alloc);
+        try joined.appendSlice(alloc, row.items);
+        try joined.append(alloc, '\n');
+    }
+    try std.testing.expect(std.mem.find(u8, joined.items, "@round-yak -> @calm-oak (+2)") != null);
+    try std.testing.expect(std.mem.find(u8, joined.items, "Peer message") != null);
+    try std.testing.expect(std.mem.find(u8, joined.items, "full access -> auto") != null);
+    try std.testing.expect(!text_utils.containsIgnoreCase(joined.items, "yolo"));
+    try std.testing.expect(std.mem.find(u8, joined.items, "\x1b[31m") == null);
+    try std.testing.expect(std.mem.find(u8, joined.items, "1. Allow once") != null);
+    try std.testing.expect(std.mem.find(u8, joined.items, "2. Allow this session") != null);
+    try std.testing.expect(std.mem.find(u8, joined.items, "3. Deny") != null);
+
+    // CLI omits Allow this session.
+    try prompt.syncPeerMessage(alloc, 4, "peer_message cli -> @calm-oak", .{
+        .from_label = "cli",
+        .to_label = "@calm-oak",
+        .from_mode = "ask",
+        .to_mode = "full-access",
+        .preview = "ping",
+        .reason = .cross_class,
+        .allow_session = false,
+    });
+    const cli_proj = prompt.projection().?;
+    try std.testing.expectEqualStrings("1. Allow once", approvalChoiceLabel(cli_proj, 0));
+    try std.testing.expectEqualStrings("2. Deny", approvalChoiceLabel(cli_proj, 1));
+    try std.testing.expectEqualStrings("", approvalChoiceLabel(cli_proj, 2));
 }
 
 test "program status permission choices match the prompt's numbered choices" {

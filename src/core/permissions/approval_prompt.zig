@@ -7,6 +7,85 @@ const session_permission_state = @import("session_permission_state.zig");
 
 const Allocator = std.mem.Allocator;
 
+const peer_message_id_bit: u64 = @as(u64, 1) << 63;
+
+/// Whether `id` lies in the host-owned `peer_message` request ID space.
+pub fn isPeerMessageRequestId(id: u64) bool {
+    return (id & peer_message_id_bit) != 0;
+}
+
+pub const PeerMessageReason = enum {
+    cross_class,
+    untrusted_folder,
+};
+
+pub const PeerMessageView = struct {
+    from_label: []const u8,
+    to_label: []const u8,
+    from_mode: []const u8,
+    to_mode: []const u8,
+    preview: []const u8,
+    reason: PeerMessageReason,
+    queued_extra: usize = 0,
+    allow_session: bool = false,
+};
+
+const OwnedPeerMessage = struct {
+    from_label: []u8,
+    to_label: []u8,
+    from_mode: []u8,
+    to_mode: []u8,
+    preview: []u8,
+    reason: PeerMessageReason,
+    queued_extra: usize = 0,
+    allow_session: bool = false,
+
+    fn dupe(alloc: Allocator, src: PeerMessageView) Allocator.Error!OwnedPeerMessage {
+        const from_label = try alloc.dupe(u8, src.from_label);
+        errdefer alloc.free(from_label);
+        const to_label = try alloc.dupe(u8, src.to_label);
+        errdefer alloc.free(to_label);
+        const from_mode = try alloc.dupe(u8, src.from_mode);
+        errdefer alloc.free(from_mode);
+        const to_mode = try alloc.dupe(u8, src.to_mode);
+        errdefer alloc.free(to_mode);
+        const preview = try alloc.dupe(u8, src.preview);
+        errdefer alloc.free(preview);
+        return .{
+            .from_label = from_label,
+            .to_label = to_label,
+            .from_mode = from_mode,
+            .to_mode = to_mode,
+            .preview = preview,
+            .reason = src.reason,
+            .queued_extra = src.queued_extra,
+            .allow_session = src.allow_session,
+        };
+    }
+
+    fn view(self: *const OwnedPeerMessage) PeerMessageView {
+        return .{
+            .from_label = self.from_label,
+            .to_label = self.to_label,
+            .from_mode = self.from_mode,
+            .to_mode = self.to_mode,
+            .preview = self.preview,
+            .reason = self.reason,
+            .queued_extra = self.queued_extra,
+            .allow_session = self.allow_session,
+        };
+    }
+
+    fn deinit(self: *OwnedPeerMessage, alloc: Allocator) void {
+        alloc.free(self.preview);
+        alloc.free(self.to_mode);
+        alloc.free(self.from_mode);
+        alloc.free(self.to_label);
+        alloc.free(self.from_label);
+        self.* = undefined;
+    }
+};
+
 pub const Projection = struct {
     request: permission_request.PermissionRequest,
     choice_index: u8,
@@ -16,6 +95,7 @@ pub const Projection = struct {
     deny_draft: []const u8,
     deny_draft_cursor: usize,
     review: ?*const diff_mod.FileReview,
+    peer_message: ?PeerMessageView = null,
 
     pub fn can_amend_selected_choice(self: Projection) bool {
         return self.request.amendment_allowed and
@@ -56,9 +136,13 @@ pub const ApprovalPrompt = struct {
     review_source: ?*const diff_mod.FileReview = null,
     review_request_id: u64 = 0,
     rule_management: ?session_permission_state.OwnedConfirmedRuleEvent = null,
-    /// The request is a command's `fx mcp call`, which the person answers on
-    /// screen whether or not a turn runs. A subagent's is the person's even in
-    /// a run its parent started, so it shows wherever the person looks.
+    /// Host-owned slot for a held cross-class or untrusted-folder peer message.
+    /// Never originates from `permission_gate` or `tool_admission`.
+    peer_message: ?OwnedPeerMessage = null,
+    /// The request is a command's `fx mcp call` or a held peer message, which
+    /// the person answers on screen whether or not a turn runs. A subagent's is
+    /// the person's even in a run its parent started, so it shows wherever the
+    /// person looks.
     any_time: bool = false,
 
     pub fn deinit(self: *ApprovalPrompt, alloc: Allocator) void {
@@ -67,6 +151,10 @@ pub const ApprovalPrompt = struct {
 
     pub fn isActive(self: ApprovalPrompt) bool {
         return self.request != null;
+    }
+
+    pub fn isPeerMessage(self: ApprovalPrompt) bool {
+        return self.peer_message != null;
     }
 
     /// Returns a borrowed immutable view of the active prompt. Every slice in
@@ -82,6 +170,7 @@ pub const ApprovalPrompt = struct {
             .deny_draft = self.decision.draftForChoice(2),
             .deny_draft_cursor = self.decision.draftCursorForChoice(2),
             .review = self.currentReview(),
+            .peer_message = if (self.peer_message) |*pm| pm.view() else null,
         };
     }
 
@@ -92,7 +181,9 @@ pub const ApprovalPrompt = struct {
     pub fn clearWithReason(self: *ApprovalPrompt, alloc: Allocator, reason: []const u8) void {
         if (self.request) |*request| request.deinit(alloc);
         if (self.rule_management) |*event| event.deinit(alloc);
+        if (self.peer_message) |*pm| pm.deinit(alloc);
         self.rule_management = null;
+        self.peer_message = null;
         self.request = null;
         self.any_time = false;
         self.decision.reset(alloc, reason);
@@ -151,6 +242,39 @@ pub const ApprovalPrompt = struct {
         request_owned = false;
         self.rule_management = owned_event;
         self.decision.setConfirmationOnly(true);
+    }
+
+    pub fn syncPeerMessage(
+        self: *ApprovalPrompt,
+        alloc: Allocator,
+        seq: u64,
+        label: []const u8,
+        meta: PeerMessageView,
+    ) !void {
+        const request: permission_request.PermissionRequest = .{
+            .id = peer_message_id_bit | seq,
+            .label = label,
+            .tool_arguments_preview = null,
+            .amendment_allowed = false,
+            .confirmation_only = false,
+        };
+        const owned_request = try permission_request.OwnedPermissionRequest.dupe(alloc, request);
+        var request_owned = true;
+        errdefer if (request_owned) {
+            var value = owned_request;
+            value.deinit(alloc);
+        };
+        const owned_meta = try OwnedPeerMessage.dupe(alloc, meta);
+        self.clearWithReason(alloc, "peer_message_started");
+        self.request = owned_request;
+        request_owned = false;
+        self.peer_message = owned_meta;
+        self.any_time = true;
+        // `request.confirmation_only` stays false so the peer-message renderer
+        // owns the labels, while `decision` uses 2 options when `allow_session`
+        // is false (e.g. `cli`).
+        self.decision.setConfirmationOnly(!meta.allow_session);
+        self.decision.choice_index = if (meta.allow_session) 2 else 1;
     }
 
     /// Whether the prompt already holds a copy of `source` as the review for
@@ -229,8 +353,11 @@ pub const ApprovalPrompt = struct {
     pub fn clearAfterAcceptedSubmission(self: *ApprovalPrompt, alloc: Allocator) void {
         if (self.request) |*request| request.deinit(alloc);
         if (self.rule_management) |*event| event.deinit(alloc);
+        if (self.peer_message) |*pm| pm.deinit(alloc);
         self.rule_management = null;
+        self.peer_message = null;
         self.request = null;
+        self.any_time = false;
         self.decision.resetAfterSubmission(alloc);
         self.clearReview(alloc);
     }
@@ -422,6 +549,70 @@ fn checkApprovalPromptCloneAllocationFailures(alloc: Allocator) !void {
         .file = approvalFileRequest(approvalPreview()),
     };
     try std.testing.expect(try prompt.syncRequest(alloc, request));
+}
+
+test "approval prompt peer_message defaults to deny, separates ids, resets any_time, and restricts cli to two choices" {
+    const alloc = std.testing.allocator;
+    var prompt = ApprovalPrompt{};
+    defer prompt.deinit(alloc);
+
+    try prompt.syncPeerMessage(alloc, 7, "peer_message @round-yak -> @calm-oak", .{
+        .from_label = "@round-yak",
+        .to_label = "@calm-oak",
+        .from_mode = "full access",
+        .to_mode = "auto",
+        .preview = "hello",
+        .reason = .cross_class,
+        .queued_extra = 2,
+        .allow_session = true,
+    });
+    try std.testing.expect(prompt.isActive());
+    try std.testing.expect(prompt.isPeerMessage());
+    try std.testing.expect(prompt.any_time);
+    try std.testing.expect(isPeerMessageRequestId(prompt.request.?.id));
+    try std.testing.expect(!isPeerMessageRequestId(7));
+    try std.testing.expectEqual(@as(?[]const u8, null), prompt.request.?.tool_arguments_preview);
+    try std.testing.expect(!prompt.request.?.confirmation_only);
+    try std.testing.expect(!prompt.request.?.amendment_allowed);
+    try std.testing.expectEqual(@as(u8, 2), prompt.decision.choice_index);
+    const proj = prompt.projection().?;
+    try std.testing.expectEqual(@as(usize, 2), proj.peer_message.?.queued_extra);
+    try std.testing.expect(proj.peer_message.?.allow_session);
+
+    // Default submit on a peer message yields deny.
+    try std.testing.expectEqual(
+        @import("../shared/types.zig").ToolPermissionDecision.deny,
+        (try prompt.decision.apply(alloc, .submit, false, null)).decision,
+    );
+
+    prompt.clearAfterAcceptedSubmission(alloc);
+    try std.testing.expect(!prompt.isActive());
+    try std.testing.expect(!prompt.isPeerMessage());
+    try std.testing.expect(!prompt.any_time);
+
+    // CLI peer message offers only two choices (Allow once, Deny) defaulting to Deny (1).
+    try prompt.syncPeerMessage(alloc, 8, "peer_message cli -> @calm-oak", .{
+        .from_label = "cli",
+        .to_label = "@calm-oak",
+        .from_mode = "ask",
+        .to_mode = "full access",
+        .preview = "from cli",
+        .reason = .cross_class,
+        .allow_session = false,
+    });
+    try std.testing.expect(!prompt.request.?.confirmation_only);
+    try std.testing.expectEqual(@as(u8, 1), prompt.decision.choice_index);
+    try std.testing.expectEqual(
+        approval_decision.Event.none,
+        try prompt.decision.apply(alloc, .{ .number = 2 }, false, null),
+    );
+    try std.testing.expectEqual(
+        @import("../shared/types.zig").ToolPermissionDecision.deny,
+        (try prompt.decision.apply(alloc, .submit, false, null)).decision,
+    );
+    prompt.clearWithReason(alloc, "done");
+    try std.testing.expect(!prompt.any_time);
+    try std.testing.expect(!prompt.isPeerMessage());
 }
 
 test "approval prompt frees partial cloned request allocations" {
