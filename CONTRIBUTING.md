@@ -132,7 +132,7 @@ zig build fuzz -Dfuzz-target=sse_framing -Dfuzz-extra-input=/tmp/input   # and o
 
 When the search finds a failure, Zig 0.17 prints `error: test '...'` but still exits with status 0, so read the output. Without a limit, `--fuzz` runs until you stop it and opens Zig's web interface.
 
-The Fuzz workflow fuzzes each target on `main` every night for about 20 minutes, and for two minutes on a pull request that changes the fuzzing setup. When the nightly run finds a failure, it uploads the failing input as an artifact and opens an issue titled `Nightly fuzz failure: <target>`, or comments on that issue if it is already open. To fix the failure, copy the input into `tests/fuzz/corpus/<target>/` and run `zig build fuzz -Dfuzz-target=<target>` to reproduce it. That build uses Debug by default, which adds allocation stack traces to leak reports. Keep the input file in the fix's pull request, so `zig build test` replays it on every pull request after that.
+The `fuzz` suite in `.github/workflows/nightly.yml` fuzzes each target on `main` every night for about 20 minutes, and `.github/workflows/pr.yml` runs a short search on pull requests that change affected decoders or the fuzzing setup. When the nightly run finds a failure, it uploads the failing input as an artifact and opens an issue titled `Nightly fuzz failure: <target>`, or comments on that issue if it is already open. To fix the failure, copy the input into `tests/fuzz/corpus/<target>/` and run `zig build fuzz -Dfuzz-target=<target>` to reproduce it. That build uses Debug by default, which adds allocation stack traces to leak reports. Keep the input file in the fix's pull request, so `zig build test` replays it on every pull request after that.
 
 A saved input holds the values the test reads from its `std.testing.Smith`, in order. For example, a test that calls `smith.slice` reads a 4-byte little-endian length and then that many bytes. Inputs that the fuzzer saves are already in this form. Inline seeds go through `@import("fuzz_seed").slices`, which writes each one in this form for a test whose first read is `smith.slice`. A seed written as a plain string would lose its first four bytes to the length. A target whose first read is `smith.slice` names the size of the buffer that slice reads into once, as a constant, and checks its saved files in a test next to its fuzz test, with `try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").<target>, <buffer_bytes>);`. Smith reads a saved length past the buffer as an empty slice, so that check refuses it. A session manager target uses `testing_corpus.expectSavedSlicesWithin` in the same way.
 
@@ -146,7 +146,7 @@ To add a target, write the fuzz test in the file it covers and add an entry to `
 TSAN_OPTIONS=halt_on_error=0:abort_on_error=0 zig build test -Dsanitize-thread=true -p /tmp/fx-tsan
 ```
 
-Without those options, the sanitizer aborts a test binary once it has reported a race, so that binary's later tests don't run. The Thread Sanitizer workflow runs the unit tests this way on `main` every night and lists each race in its job summary. It reports races without failing. A sanitized suite runs slower, so a few tests that depend on timing fail in it, such as the `command_runner` tests of output read after a command exits. Those failures aren't races.
+Without those options, the sanitizer aborts a test binary once it has reported a race, so that binary's later tests don't run. The `tsan` suite in `.github/workflows/nightly.yml` runs the unit tests this way on `main` every night and lists each race in its job summary. It reports races without failing. A sanitized suite runs slower, so a few tests that depend on timing fail in it, such as the `command_runner` tests of output read after a command exits. Those failures aren't races.
 
 ### Check startup performance
 
@@ -365,17 +365,7 @@ Maintainers prepare each release in a pull request that bumps `pub const version
 
 Releases always build all four targets on GitHub-hosted runners.
 
-For v0.0.21 only, use **Actions > Recover v0.0.21** on `main` after the original Release run ends without publishing. This workflow requires both Mac jobs to have succeeded. It checks the original binaries against pinned hashes and builds only Linux arm64 and x86_64 with `ReleaseSafe`. It runs no new PGSO builds. The Apple and release approvals still apply. It tags the original version commit, not the workflow commit. After publication, run **Publish libfx** with channel `stable` and tag `v0.0.21`.
-
-To rehearse without signing or publishing, use **Actions > Release dry run**. Leave `external_builds` off to build all four targets on GitHub. The nightly run also uses GitHub runners.
-
-For a coordinated rehearsal on `main`, the maintainer's coordinator dispatches **Release dry run** with `external_builds` enabled. The run uses its own commit, not the latest green commit. GitHub builds Linux arm64 and macOS Intel. The other two jobs wait up to three hours for the Linux x86_64 and macOS arm64 builds. Each must have a signed receipt for this run, attempt, commit, and target. GitHub verifies each external build before a separate read-only job runs that binary on its native platform. The Intel smoke test runs independently. Start a fresh run instead of rerunning jobs. An external rehearsal doesn't change the nightly issue or qualify a binary for signing.
-
-The workflow creates a temporary, unpublished GitHub release named `fx-staging-dry-run-<run-id>-1`. The coordinator uploads each binary, manifest, and native test report, then the receipt and its signature. GitHub checks the draft ID, commit, run, attempt, and file digests. Only the verified candidate and PGSO manifest become Actions artifacts. Keep private information out of both. After all four targets pass, the workflow removes its staging draft. If a run fails, inspect its draft and remove it without publishing it.
-
-Restrict the `dry-run-inbox` environment to `main`. Set `FX_INBOX_SIGNERS` to the allowed dry-run principals and Ed25519 public keys. The staging jobs need `Contents: write` to access the unpublished draft. They never run the uploaded binaries.
-
-Run the coordinator on a trusted maintainer machine. It uses the local GitHub CLI account to dispatch the workflow and upload files. GitHub can't restrict `Contents: write` to a single draft. That permission also allows changes to other releases and tags. Keep the GitHub login and the private receipt key off both builders. For automation, use short-lived credentials scoped to this repository and the permissions needed for dispatch and uploads.
+To rehearse without signing or publishing, use **Actions > Release dry run**. Both manual dispatches and the nightly run build all four targets on GitHub-hosted runners.
 
 To check release artifacts without publishing anything, run **Actions > Release** on `main` with `validate_only` enabled. The run builds every target, runs the PGSO qualification, and notarizes the macOS binaries. It creates no tag or GitHub Release, uploads nothing to the CDN, and changes no update channel.
 

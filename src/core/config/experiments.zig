@@ -83,7 +83,7 @@ fn readProfile(experiment: Experiment) bool {
     var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    const root = (profile_paths.activeRoot(alloc, io_mod.getenv("HOME")) catch return false) orelse return false;
+    const root = (profile_paths.activeRoot(alloc, io_mod.homeDir()) catch return false) orelse return false;
     const path = std.Io.Dir.path.join(alloc, &.{ root, "settings.json" }) catch return false;
     return enabledInFile(alloc, path, experiment);
 }

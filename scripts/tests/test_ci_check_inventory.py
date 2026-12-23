@@ -1,4 +1,4 @@
-"""Checks that .github/workflows/ci.yml runs every command that
+"""Checks that .github/workflows/pr.yml runs every command that
 scripts/ci_check_inventory.json pins, once, in a job its required checks need,
 on the same events, and that each kind of silent drop is caught."""
 
@@ -40,7 +40,7 @@ def insert_step(text: str, job: str, step: str) -> str:
 
 
 def replace_once(text: str, old: str, new: str) -> str:
-    """`text` with its one `old` replaced, so a plant whose pattern ci.yml
+    """`text` with its one `old` replaced, so a plant whose pattern pr.yml
     no longer has fails instead of planting nothing."""
     if text.count(old) != 1:
         raise AssertionError(f"{text.count(old)} matches for {old!r}")
