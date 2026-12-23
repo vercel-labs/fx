@@ -573,7 +573,7 @@ function connectionOf(binding: Binding, port: number, other: boolean): Record<st
     base_url: `http://127.0.0.1:${port}/${binding.url}/v1`,
     auth: binding.auth === "key" ? { type: "bearer", env: "FX_TEST_TOKEN_RESUME" } : { type: "none" },
     model_metadata: { m: { context_window: 32768, max_output_tokens: 1024 } },
-    ...(other ? { timeouts: { stall_ms: 60000 } } : {}),
+    ...(other ? { timeouts: { stall_ms: 60000 }, headers: { "X-Org": { env: "FX_TEST_ORG" } } } : {}),
   };
 }
 

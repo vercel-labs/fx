@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, connect as netConnect, type AddressInfo, type Socket } from "node:net";
 import { createServer as createTlsServer, type TLSSocket } from "node:tls";
@@ -2223,7 +2224,6 @@ describe("custom connection errors name the setting", () => {
     ["its protocol", (f: ReturnType<typeof fixture>) => { connection(f).protocol = "anthropic-messages"; }],
     ["its base_url", (f: ReturnType<typeof fixture>) => { connection(f).base_url = connection(f).base_url.replace("127.0.0.1", "localhost"); }],
     ["its auth", (f: ReturnType<typeof fixture>) => { connection(f).auth = { type: "bearer", env: "FX_TEST_PROVIDER_TOKEN" }; }],
-    ["its headers", (f: ReturnType<typeof fixture>) => { connection(f).headers = { "X-Org": { env: "FX_TEST_PROVIDER_ORG" } }; }],
   ])("resume: a session whose connection changed %s says so and sends nothing", async (_what, change) => {
     const f = fixture();
     try {
@@ -2232,7 +2232,7 @@ describe("custom connection errors name the setting", () => {
       const session = JSON.parse(first.stdout).session_id;
       change(f);
       f.save();
-      const resumed = await runFx(["ask", "--resume", session, "second turn"], { cwd: f.workspace, env: { ...f.env, FX_TEST_PROVIDER_ORG: "org-fixture-123" }, timeoutMs: 15000 });
+      const resumed = await runFx(["ask", "--resume", session, "second turn"], { cwd: f.workspace, env: f.env, timeoutMs: 15000 });
       expect(resumed.code).toBe(1);
       expect(resumed.stderr).toBe(changed);
       expect(f.requests).toHaveLength(1);
@@ -2263,10 +2263,47 @@ describe("custom connection errors name the setting", () => {
       const session = JSON.parse(first.stdout).session_id;
       connection(f).timeouts = { stall_ms: 60000 };
       metadata(f).reasoning_efforts = { high: { reasoning_effort: "high" } };
+      connection(f).headers = { "X-Org": { env: "FX_TEST_PROVIDER_ORG" } };
       f.save();
-      const resumed = await runFx(["ask", "--json", "--resume", session, "second turn"], { cwd: f.workspace, env: f.env, timeoutMs: 15000 });
+      const resumed = await runFx(["ask", "--json", "--resume", session, "second turn"], { cwd: f.workspace, env: { ...f.env, FX_TEST_PROVIDER_ORG: "org-fixture-123" }, timeoutMs: 15000 });
       if (resumed.code !== 0) throw new Error(resumed.stdout + resumed.stderr);
       expect(f.requests).toHaveLength(2);
+      expect(f.requests[1].headers["x-org"]).toBe("org-fixture-123");
+    } finally { f.close(); }
+  }, 30000);
+
+  test("resume: a session saved with the 0.0.21 identity for a connection with headers still resumes", async () => {
+    const f = fixture();
+    try {
+      connection(f).headers = { "X-Org": { env: "FX_TEST_PROVIDER_ORG" } };
+      f.save();
+      const env = { ...f.env, FX_TEST_PROVIDER_ORG: "org-fixture-123" };
+      const first = await runFx(["ask", "--json", "first turn"], { cwd: f.workspace, env, timeoutMs: 15000 });
+      if (first.code !== 0) throw new Error(first.stdout + first.stderr);
+      const session = JSON.parse(first.stdout).session_id as string;
+      const hash = createHash("sha256").update("fx-configured-provider-v1");
+      const hashPart = (part: string) => {
+        const bytes = Buffer.from(part, "utf8");
+        const len = Buffer.alloc(8);
+        len.writeBigUInt64BE(BigInt(bytes.length), 0);
+        hash.update(len);
+        hash.update(bytes);
+      };
+      hashPart("local");
+      hashPart("openai-chat-completions");
+      hashPart(String(connection(f).base_url));
+      hashPart("none");
+      const legacyBinding = hash.digest("hex");
+      rebuildLog(f.home, session, (line) => {
+        if (line?.kind === "set" && line?.key === "prefs" && line?.value?.provider && typeof line.value.provider === "object") {
+          return { ...line, value: { ...line.value, provider: { ...line.value.provider, binding: legacyBinding } } };
+        }
+        return line;
+      });
+      const resumed = await runFx(["ask", "--json", "--resume", session, "second turn"], { cwd: f.workspace, env, timeoutMs: 15000 });
+      expect([resumed.code, resumed.stdout, resumed.stderr]).toEqual([0, expect.any(String), ""]);
+      expect(f.requests).toHaveLength(2);
+      expect(f.requests[1].headers["x-org"]).toBe("org-fixture-123");
     } finally { f.close(); }
   }, 30000);
 });

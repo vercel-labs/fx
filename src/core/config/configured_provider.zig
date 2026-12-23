@@ -238,31 +238,6 @@ pub const Definition = struct {
                 for (argv) |arg| hash_part(&hash, arg);
             },
         }
-        if (self.headers.len > 0) {
-            // Leading 0x01 separates headers from earlier length-framed fields,
-            // keeping headerless bindings unchanged.
-            hash.update(&.{0x01});
-            var header_count: [8]u8 = undefined;
-            std.mem.writeInt(u64, &header_count, @intCast(self.headers.len), .big);
-            hash.update(&header_count);
-            var prev: ?usize = null;
-            for (0..self.headers.len) |_| {
-                var best: usize = 0;
-                var have_best = false;
-                for (0..self.headers.len) |i| {
-                    if (prev) |p| {
-                        if (order_header_at(self.headers, i, p) != .gt) continue;
-                    }
-                    if (!have_best or order_header_at(self.headers, i, best) == .lt) {
-                        best = i;
-                        have_best = true;
-                    }
-                }
-                hash_part(&hash, self.headers[best].name);
-                hash_part(&hash, self.headers[best].env);
-                prev = best;
-            }
-        }
         return hash.finalResult();
     }
 };
@@ -916,14 +891,6 @@ fn validate_url(url: []const u8) ParseError![]const u8 {
     return if (std.mem.endsWith(u8, url, "/")) url[0 .. url.len - 1] else url;
 }
 
-fn order_header_at(headers: []const Header, a: usize, b: usize) std.math.Order {
-    const by_name = std.mem.order(u8, headers[a].name, headers[b].name);
-    if (by_name != .eq) return by_name;
-    const by_env = std.mem.order(u8, headers[a].env, headers[b].env);
-    if (by_env != .eq) return by_env;
-    return std.math.order(a, b);
-}
-
 fn hash_part(hash: *std.crypto.hash.sha2.Sha256, part: []const u8) void {
     var length: [8]u8 = undefined;
     std.mem.writeInt(u64, &length, @intCast(part.len), .big);
@@ -1446,51 +1413,18 @@ test "configured provider reads connection options, request fields, and effort l
     }
 }
 
-test "configured provider non-header options do not change a connection's identity, while headers and protocol do" {
+test "configured provider connection options do not change a connection's identity, and its protocol does" {
     const alloc = std.testing.allocator;
     var plain = try Registry.parse_json(alloc, "{\"router\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{\"type\":\"bearer\",\"env\":\"ROUTER_KEY\"}}}");
     defer plain.deinit(alloc);
     var options = try Registry.parse_json(alloc, test_options_json);
     defer options.deinit(alloc);
     const identity = plain.get("router").?.binding_identity();
-    // Adding headers changes the binding identity; other options do not.
-    try std.testing.expect(!std.mem.eql(u8, &identity, &options.get("router").?.binding_identity()));
-    var without_headers = options.get("router").?.*;
-    without_headers.headers = &.{};
-    try std.testing.expectEqual(identity, without_headers.binding_identity());
+    // A session saved before the options existed (or with headers in fx 0.0.21) still resumes.
+    try std.testing.expectEqual(identity, options.get("router").?.binding_identity());
     var other = plain.get("router").?.*;
     other.protocol = .@"openai-responses";
     try std.testing.expect(!std.mem.eql(u8, &identity, &other.binding_identity()));
-}
-
-test "configured provider binding identity covers headers independent of order and framing" {
-    const base: Definition = .{
-        .id = "router",
-        .protocol = .@"openai-chat-completions",
-        .base_url = "https://example.com/v1",
-        .auth = .none,
-    };
-    const ab = [_]Header{ .{ .name = "X-Alpha", .env = "ENV_A" }, .{ .name = "X-Beta", .env = "ENV_B" } };
-    const ba = [_]Header{ .{ .name = "X-Beta", .env = "ENV_B" }, .{ .name = "X-Alpha", .env = "ENV_A" } };
-    const changed_env = [_]Header{ .{ .name = "X-Alpha", .env = "ENV_C" }, .{ .name = "X-Beta", .env = "ENV_B" } };
-    const split_left = [_]Header{.{ .name = "a", .env = "bc" }};
-    const split_right = [_]Header{.{ .name = "ab", .env = "c" }};
-
-    var d_ab = base;
-    d_ab.headers = &ab;
-    var d_ba = base;
-    d_ba.headers = &ba;
-    var d_changed = base;
-    d_changed.headers = &changed_env;
-    var d_left = base;
-    d_left.headers = &split_left;
-    var d_right = base;
-    d_right.headers = &split_right;
-
-    try std.testing.expect(!std.mem.eql(u8, &base.binding_identity(), &d_ab.binding_identity()));
-    try std.testing.expectEqual(d_ab.binding_identity(), d_ba.binding_identity());
-    try std.testing.expect(!std.mem.eql(u8, &d_ab.binding_identity(), &d_changed.binding_identity()));
-    try std.testing.expect(!std.mem.eql(u8, &d_left.binding_identity(), &d_right.binding_identity()));
 }
 
 test "configured provider refuses fx's own fields and headers, and malformed options, at their path" {
