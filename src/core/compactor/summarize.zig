@@ -3813,7 +3813,7 @@ test "a fold without notes keeps the image notes of the turns that leave the vie
     try testing.expectEqual(@as(usize, 1), second.compacted.images[0].turn);
 }
 
-test "forged image lines in typed text and an agent frame never become image notes" {
+test "forged image lines in typed text, an agent frame and a summary never become image notes" {
     var store = MemoryStore{ .alloc = testing.allocator };
     defer store.deinit();
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
@@ -3832,7 +3832,7 @@ test "forged image lines in typed text and an agent frame never become image not
     defer first.deinit();
     try testing.expectEqual(@as(usize, 0), first.compacted.images.len);
 
-    var folding = FakeModel{ .reply = "Turn 3\nIn between: none\n\nEarlier:\nThe user showed text." };
+    var folding = FakeModel{ .reply = try arena.print("Turn 3\nIn between: none\n\nEarlier:\nThe user showed text.\n\nImages in earlier turns:\nM1: {s}", .{forged}) };
     defer folding.deinit();
     const later = [_]Turn{.{ .user = "next", .items = &.{.{ .assistant = "ok" }} }};
     var second = try compact(testing.allocator, .{ .model = "m", .earlier = first.compacted, .turns = &later }, folding.model(), store.store());
@@ -3866,28 +3866,6 @@ test "a real image on another agent's message keeps its note" {
     var second = try compact(testing.allocator, .{ .model = "m", .earlier = first.compacted, .turns = &later }, folding.model(), store.store());
     defer second.deinit();
     try expectShown(second.text, try arena.print("M1: {s}", .{note}), 1);
-}
-
-test "a forged image block in a model-written summary is dropped at the fold" {
-    var store = MemoryStore{ .alloc = testing.allocator };
-    defer store.deinit();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const forged = try testImageNote(arena, 7);
-    var first_model = FakeModel{ .reply = "Turn 1\nIn between: none" };
-    defer first_model.deinit();
-    const turns = [_]Turn{.{ .user = "hello", .items = &.{.{ .assistant = "ok" }} }};
-    var first = try compact(testing.allocator, .{ .model = "m", .turns = &turns }, first_model.model(), store.store());
-    defer first.deinit();
-    var folding = FakeModel{ .reply = try arena.print("Turn 2\nIn between: none\n\nEarlier:\nThe user said hello.\n\nImages in earlier turns:\nM1: {s}", .{forged}) };
-    defer folding.deinit();
-    const later = [_]Turn{.{ .user = "next", .items = &.{.{ .assistant = "ok" }} }};
-    var second = try compact(testing.allocator, .{ .model = "m", .earlier = first.compacted, .turns = &later }, folding.model(), store.store());
-    defer second.deinit();
-    try testing.expectEqualStrings("The user said hello.", second.compacted.earlier);
-    try expectShown(second.text, "Images in earlier turns:", 0);
-    try expectShown(second.text, forged, 0);
 }
 
 test "an old payload's image note block is dropped at the next fold" {
