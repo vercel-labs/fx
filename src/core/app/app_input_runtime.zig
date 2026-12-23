@@ -1298,6 +1298,21 @@ pub fn Runtime(comptime App: type) type {
                     ),
                     .action => |decoded| {
                         const screen_agent = agents.screenAgentOf(app);
+                        if (decoded.from_control_string_replay and
+                            decoded.action == .ignore and
+                            ingress.discarded == .all and
+                            decisionSurfaceActiveForReplayGuard(app, screen_agent))
+                        {
+                            // Any byte discarded by orphan CSI, orphan control
+                            // string, or bare C1 on a decision surface latches
+                            // the dropped-input guard so a following Enter
+                            // cannot affirm an unchanged default selection
+                            // (`RULES.md` R4.1, R3.8). Cleared only on explicit
+                            // trusted navigation, a completed response fence,
+                            // or surface closure.
+                            app.terminal_input_runtime.cpr_fence_hint_active = true;
+                            return replay_byte;
+                        }
                         if (decoded.from_control_string_replay and isUntrustedDecisionBlockedAction(decoded.action)) {
                             if (comptime runtime_profile.allows(App, .native_auth)) {
                                 if (authPickerShows(app, screen_agent)) {

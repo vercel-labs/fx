@@ -6208,4 +6208,39 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
     },
     120_000,
   );
+
+  test(
+    "orphan CSI discard after an unfinished private CSI latches the dropped-input guard so Deny plus Enter never approves",
+    async () => {
+      const appCtx = await openApprovalPrompt("orphan csi deny enter", { FX_TRACE_SCOPES: "input,permission" });
+      const reqsBefore = appCtx.gateway.requests.length;
+
+      // 1. Unfinished private CSI (`ESC [ ?`) quiet-expires into orphan CSI.
+      await appCtx.session.sendHexBytes(["1b", "5b", "3f"]);
+      await waitForInputTrace(appCtx.tracePath, "orphan csi entered");
+
+      // 2. User types Deny digit '3' (swallowed by orphan CSI) then Enter:
+      //    the dropped-input guard must stay latched so Enter cannot approve
+      //    the unchanged default Allow Once selection.
+      await appCtx.session.sendLiteralText("3");
+      await waitForInputTrace(appCtx.tracePath, "orphan csi dropped byte");
+      await appCtx.session.sendKeys("Enter");
+      await waitForInputTrace(appCtx.tracePath, "reason=dropped_input_before_enter");
+
+      const blockedPane = await appCtx.session.capturePane();
+      expect(blockedPane).toContain("Ignoring terminal data. Press an arrow key to continue.");
+      expect(appCtx.gateway.requests).toHaveLength(reqsBefore);
+      expect(existsSync(join(appCtx.root.workspace, "generic-preview-accepted.txt"))).toBe(false);
+
+      // 3. Explicit trusted arrow navigation clears the guard so Down, Down,
+      //    Enter denies the command cleanly without executing it.
+      await appCtx.session.sendKeys("Down");
+      await appCtx.session.sendKeys("Down");
+      await appCtx.session.sendKeys("Enter");
+      await appCtx.session.waitForReplyAndTurnEnd("orphan csi deny enter handled", TIMEOUT);
+      expect(existsSync(join(appCtx.root.workspace, "generic-preview-accepted.txt"))).toBe(false);
+      await assertProcessAliveAndClean(appCtx);
+    },
+    TIMEOUT,
+  );
 });

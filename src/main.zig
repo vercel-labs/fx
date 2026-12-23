@@ -10390,6 +10390,269 @@ test "launch split ESC[ before DA1 then quiet 0-250ms then 21;1R never approves 
     }
 }
 
+test "orphan CSI and orphan control string discards latch dropped-input guard so Deny plus Enter never approves or answers" {
+    const InputAppRuntime = App.InputAppRuntime;
+    const input_limits = App.input_limits;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var written_file = try tmp.dir.createFile(io, "written", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    const idle_stdin = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (idle_stdin) |fd| {
+        _ = std.c.close(fd);
+    };
+
+    const Surface = enum { command_approval, file_approval, question };
+    const DiscardCase = enum { orphan_csi_digit_then_enter, orphan_csi_final_n_then_enter, orphan_osc_digit_bel_then_enter };
+
+    for ([_]Surface{ .command_approval, .file_approval, .question }) |surface| {
+        for ([_]DiscardCase{ .orphan_csi_digit_then_enter, .orphan_csi_final_n_then_enter, .orphan_osc_digit_bel_then_enter }) |case| {
+            errdefer std.debug.print("orphan guard fail surface={} case={}\n", .{ surface, case });
+            var trace_log = try ExitDropTrace.start(alloc, "input,permission");
+            defer trace_log.deinit(alloc);
+
+            var app = nativeClearProbeExitTestApp(alloc, written_file);
+            defer app.deinit();
+            app.terminal.stdin_fd = idle_stdin[0];
+            app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+            try app.shell.initBacking(alloc);
+            try app.shell.enableShadowVt(alloc);
+            app.shell.has_committed_frame = true;
+            app.shell.footer_viewport.has_frame = true;
+            app.shell.footer_viewport.cursor = .{ .row = 12, .col = 3 };
+
+            switch (surface) {
+                .command_approval => {
+                    try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{
+                        .label = "shell.run echo hi",
+                    }));
+                },
+                .file_approval => {
+                    try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{
+                        .label = "edit src/main.zig",
+                        .file = .{
+                            .kind = .edit,
+                            .intent = .mutation,
+                            .preview = .{
+                                .path = "note.txt",
+                                .lines = &.{.{ .op = .addition, .new_line = 1, .text = "after" }},
+                                .additions = 1,
+                                .deletions = 0,
+                                .truncated = false,
+                            },
+                            .scope = .workspace_files,
+                        },
+                    }));
+                },
+                .question => {
+                    const options = [_]types.QuestionOption{
+                        .{ .label = "Yes", .description = "" },
+                        .{ .label = "No", .description = "" },
+                    };
+                    const entries = [_]types.QuestionBatchEntry{
+                        .{ .question = "Proceed?", .options = &options },
+                    };
+                    try app.main_agent.question_prompt.syncFrom(alloc, &entries);
+                },
+            }
+            app.shell.render_requests.request(.modal);
+            try flushFrameForTest(&app);
+
+            switch (case) {
+                .orphan_csi_digit_then_enter => {
+                    // Unfinished private CSI (`ESC [ ?`) quiet-expires into `orphan_csi`.
+                    for ("\x1b[?") |byte| try app.handleTerminalInputByte(byte);
+                    try InputAppRuntime.routeQuietTerminalAction(
+                        &app,
+                        io_mod.milliTimestamp() + input_escape_timeout_ms + 5,
+                        input_escape_timeout_ms,
+                        input_limits,
+                        max_prompt_history,
+                    );
+                    try std.testing.expect(app.terminal_input_runtime.terminal_action_decoder.orphan_csi.active);
+                    // User types Deny digit '3', which orphan_csi swallows, then presses Enter.
+                    try app.handleTerminalInputByte('3');
+                    try std.testing.expect(app.terminal_input_runtime.orphanDiscardHintActive());
+                    try app.handleTerminalInputByte('\r');
+                    try std.testing.expect(!app.terminal_input_runtime.terminal_action_decoder.orphan_csi.active);
+                    try std.testing.expect(app.terminal_input_runtime.orphanDiscardHintActive());
+                },
+                .orphan_csi_final_n_then_enter => {
+                    // Unfinished private CSI -> orphan_csi -> user types 'n' (CSI final
+                    // byte, which also exits orphan_csi) -> then presses Enter.
+                    for ("\x1b[?") |byte| try app.handleTerminalInputByte(byte);
+                    try InputAppRuntime.routeQuietTerminalAction(
+                        &app,
+                        io_mod.milliTimestamp() + input_escape_timeout_ms + 5,
+                        input_escape_timeout_ms,
+                        input_limits,
+                        max_prompt_history,
+                    );
+                    try std.testing.expect(app.terminal_input_runtime.terminal_action_decoder.orphan_csi.active);
+                    try app.handleTerminalInputByte('n');
+                    try std.testing.expect(!app.terminal_input_runtime.terminal_action_decoder.orphan_csi.active);
+                    try std.testing.expect(app.terminal_input_runtime.orphanDiscardHintActive());
+                    try app.handleTerminalInputByte('\r');
+                },
+                .orphan_osc_digit_bel_then_enter => {
+                    // Orphan OSC drops Deny digit '3', then BEL ends orphan_control_string,
+                    // then user presses Enter: guard must stay latched so Enter never approves.
+                    app.terminal_input_runtime.enterOrphanForIntroducer(true, io_mod.milliTimestamp());
+                    try app.handleTerminalInputByte('3');
+                    try app.handleTerminalInputByte(0x07);
+                    try std.testing.expect(!app.terminal_input_runtime.terminal_action_decoder.orphan_control_string.active);
+                    try std.testing.expect(app.terminal_input_runtime.orphanDiscardHintActive());
+                    try app.handleTerminalInputByte('\r');
+                },
+            }
+
+            const trace = try trace_log.read(alloc);
+            defer alloc.free(trace);
+            try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "approval response submitted"));
+            try std.testing.expect(std.mem.find(u8, trace, "reason=dropped_input_before_enter") != null);
+            switch (surface) {
+                .command_approval, .file_approval => {
+                    try std.testing.expect(app.main_agent.approval_prompt.isActive());
+                    // Explicit trusted arrow navigation clears the guard so the user
+                    // can see and confirm their chosen option normally.
+                    for ("\x1b[B") |byte| try app.handleTerminalInputByte(byte);
+                    try std.testing.expect(!app.terminal_input_runtime.orphanDiscardHintActive());
+                },
+                .question => {
+                    try std.testing.expect(app.main_agent.question_prompt.isActive());
+                    for ("\x1b[B") |byte| try app.handleTerminalInputByte(byte);
+                    try std.testing.expect(!app.terminal_input_runtime.orphanDiscardHintActive());
+                },
+            }
+        }
+    }
+}
+
+test "aborted paste marker ESC[2 followed by trusted bare Esc cancels open approval and keeps later split paste in composer" {
+    const InputAppRuntime = App.InputAppRuntime;
+    const input_limits = App.input_limits;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var written_file = try tmp.dir.createFile(io, "written", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    const idle_stdin = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (idle_stdin) |fd| {
+        _ = std.c.close(fd);
+    };
+
+    const Surface = enum { command_approval, file_approval, question };
+    const gaps = [_]i64{ 0, 10, 50, 200 };
+    for ([_]Surface{ .command_approval, .file_approval, .question }) |surface| {
+        for (gaps) |gap_ms| {
+            errdefer std.debug.print("aborted ESC[2 + Esc fail surface={} gap_ms={d}\n", .{ surface, gap_ms });
+            var trace_log = try ExitDropTrace.start(alloc, "input,permission");
+            defer trace_log.deinit(alloc);
+
+            var app = nativeClearProbeExitTestApp(alloc, written_file);
+            defer app.deinit();
+            app.terminal.stdin_fd = idle_stdin[0];
+            app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+            try app.shell.initBacking(alloc);
+            try app.shell.enableShadowVt(alloc);
+            app.shell.has_committed_frame = true;
+            app.shell.footer_viewport.has_frame = true;
+            app.shell.footer_viewport.cursor = .{ .row = 12, .col = 3 };
+            app.main_agent.stream.active = true;
+
+            switch (surface) {
+                .command_approval => {
+                    try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{
+                        .label = "shell.run echo hi",
+                    }));
+                },
+                .file_approval => {
+                    try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{
+                        .label = "edit src/main.zig",
+                        .file = .{
+                            .kind = .edit,
+                            .intent = .mutation,
+                            .preview = .{
+                                .path = "note.txt",
+                                .lines = &.{.{ .op = .addition, .new_line = 1, .text = "after" }},
+                                .additions = 1,
+                                .deletions = 0,
+                                .truncated = false,
+                            },
+                            .scope = .workspace_files,
+                        },
+                    }));
+                },
+                .question => {
+                    const options = [_]types.QuestionOption{
+                        .{ .label = "Yes", .description = "" },
+                        .{ .label = "No", .description = "" },
+                    };
+                    const entries = [_]types.QuestionBatchEntry{
+                        .{ .question = "Proceed?", .options = &options },
+                    };
+                    try app.main_agent.question_prompt.syncFrom(alloc, &entries);
+                },
+            }
+            app.shell.render_requests.request(.modal);
+            try flushFrameForTest(&app);
+
+            // 1. Partial paste start marker `ESC[2`, optional gap, then user's trusted bare Esc.
+            for ("\x1b[2") |byte| try app.handleTerminalInputByte(byte);
+            if (gap_ms > 0) {
+                try InputAppRuntime.routeQuietTerminalAction(
+                    &app,
+                    io_mod.milliTimestamp() + gap_ms,
+                    input_escape_timeout_ms,
+                    input_limits,
+                    max_prompt_history,
+                );
+            }
+            try app.handleTerminalInputByte(0x1b);
+            try InputAppRuntime.routeQuietTerminalAction(
+                &app,
+                io_mod.milliTimestamp() + input_escape_timeout_ms + 5,
+                input_escape_timeout_ms,
+                input_limits,
+                max_prompt_history,
+            );
+
+            // Trusted bare Esc MUST cancel/close the approval or question prompt cleanly.
+            switch (surface) {
+                .command_approval, .file_approval => try std.testing.expect(!app.main_agent.approval_prompt.isActive()),
+                .question => try std.testing.expect(!app.main_agent.question_prompt.isActive()),
+            }
+            try std.testing.expect(!app.terminal_input_runtime.terminal_action_decoder.orphan_csi.active);
+
+            // 2. A later split paste tail `[200~hello\rworld\x1b[201~` lands in the composer
+            //    as paste content without submitting or leaking raw digits.
+            InputAppRuntime.syncDecisionPasteEvents(&app);
+            for ("[200~hello\rworld\x1b[201~") |byte| try app.handleTerminalInputByte(byte);
+            try App.loopSettleInputDeliveryEpoch(&app);
+            try std.testing.expectEqualStrings("hello\nworld", app.input_runtime.edit_state.input.items);
+
+            const trace = try trace_log.read(alloc);
+            defer alloc.free(trace);
+            try std.testing.expect(std.mem.find(u8, trace, "dropped replayed control-string action surface=decision_prompt action=escape") == null);
+        }
+    }
+}
+
 test "active native turn cancels before resize-deferred session handoff" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });

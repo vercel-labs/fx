@@ -820,10 +820,12 @@ pub const Decoder = struct {
         return false;
     }
 
-    /// True while orphan control-string discard has dropped at least one byte
-    /// and is still active, so the UI shows a non-silent recovery hint (R3.8).
+    /// True while orphan control-string or orphan-CSI discard has dropped at
+    /// least one byte and is still active, so the UI shows a non-silent
+    /// recovery hint (R3.8, R4.1).
     pub fn orphanDiscardHintActive(self: *const Decoder) bool {
-        return self.orphan_control_string.active and self.orphan_control_string.dropped_bytes > 0;
+        return (self.orphan_control_string.active and self.orphan_control_string.dropped_bytes > 0) or
+            (self.orphan_csi.active and self.orphan_csi.dropped_bytes > 0);
     }
 
     /// Enters orphan control-string discard directly after an upstream monitor
@@ -906,18 +908,24 @@ pub const Decoder = struct {
             orphan.dropped_bytes = orphan.dropped_bytes +| 1;
             debug_trace.logf("input", "orphan control string ended bytes={d} reason=cancel", .{orphan.dropped_bytes});
             self.orphan_control_string = .{};
-            if (ingress.event == null) appendAction(ingress, .ignore, false, null, false);
+            if (ingress.event == null) appendAction(ingress, .ignore, false, null, true);
             return;
         }
         if (orphan.allow_bel and byte == 0x07) {
             orphan.dropped_bytes = orphan.dropped_bytes +| 1;
             debug_trace.logf("input", "orphan control string ended bytes={d} reason=bel", .{orphan.dropped_bytes});
             self.orphan_control_string = .{};
-            if (ingress.event == null) appendAction(ingress, .ignore, false, null, false);
+            if (ingress.event == null) appendAction(ingress, .ignore, false, null, true);
             return;
         }
         orphan.dropped_bytes = orphan.dropped_bytes +| 1;
         debug_trace.logf("input", "orphan control string dropped byte total_bytes={d}", .{orphan.dropped_bytes});
+        // While `orphan_control_string` stays active, `orphanDiscardHintActive()`
+        // already shows the hint and blocks affirmative decisions (and `Enter`
+        // itself is swallowed inside the string). Passing `from_replay = false`
+        // here lets a clean terminal `ST` (`ESC \`) close a real OSC/DCS string
+        // without stranding a subsequent explicit key, while abrupt `BEL`/`CAN`/
+        // `SUB` exits above keep the persistent dropped-input guard latched.
         if (ingress.event == null) appendAction(ingress, .ignore, false, null, false);
     }
 
@@ -1080,8 +1088,12 @@ pub const Decoder = struct {
         const was_cancel_pending = self.cancel_pending;
         const was_double = escape_parser.isDoubleBareEscapeStage(self.stage);
         const was_aborted_csi = self.aborted_csi_pending;
-        const first_untrusted = self.pending_untrusted or cpr_fence_active or (was_aborted_csi and enter_orphan_csi);
-        const second_untrusted = self.second_escape_untrusted or cpr_fence_active or (was_aborted_csi and enter_orphan_csi);
+        // Keep a trusted user bare `Esc` after an aborted partial CSI (such as
+        // `ESC [ 2` + `Esc` on an approval card) trusted so it cancels/denies
+        // the surface cleanly; only an untrusted `Esc` enters `orphan_csi`
+        // (`RULES.md` R4.1).
+        const first_untrusted = self.pending_untrusted or cpr_fence_active;
+        const second_untrusted = self.second_escape_untrusted or cpr_fence_active;
         const no_idle = self.paste_marker_no_idle_timeout or paste_marker_no_idle_timeout;
         if (self.orphan_control_string.active and self.orphan_control_string.saw_escape) {
             debug_trace.logf(
@@ -1091,7 +1103,7 @@ pub const Decoder = struct {
             );
         }
         self.reset();
-        if (was_aborted_csi and enter_orphan_csi) {
+        if (was_aborted_csi and enter_orphan_csi and first_untrusted) {
             self.orphan_csi = .{ .active = true, .paste_next = null };
             debug_trace.logf("input", "orphan csi entered aborted_csi=true", .{});
         }
