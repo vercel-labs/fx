@@ -20,7 +20,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, HAS_API_KEY, runFx } from "../evals/eval-helpers";
 import { ignoresFileModes } from "./file-modes";
-import { waitForCondition, waitForPath } from "./fixtures/shared-helpers";
+import { waitForPath } from "./fixtures/shared-helpers";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,

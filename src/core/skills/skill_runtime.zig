@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const collections = @import("../shared/collections.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
@@ -15,6 +16,7 @@ const context_limits = @import("../config/context_limits.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
 const tool_result_limits = @import("../tooling/tool_result_limits.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const testing_event = @import("../shared/testing_event.zig");
 const testing_fifo = @import("../shared/testing_fifo.zig");
 
 const Allocator = std.mem.Allocator;
@@ -2177,6 +2179,7 @@ const CatalogRefreshTask = struct {
     alloc: Allocator,
     future: ?std.Io.Future(void) = null,
     done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    done_event: if (builtin.is_test) std.Io.Event else void = if (builtin.is_test) .unset else {},
     cancel_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     workspace_root: []u8,
     home: []u8,
@@ -2338,6 +2341,7 @@ const CatalogRefreshTask = struct {
         });
         var next = self.chained orelse {
             self.done.store(true, .release);
+            if (comptime builtin.is_test) self.done_event.set(io);
             return false;
         };
         self.chained = null;
@@ -2345,6 +2349,7 @@ const CatalogRefreshTask = struct {
             traceRefreshDrop(.cancelled, next.generation, null);
             next.deinit(self.alloc);
             self.done.store(true, .release);
+            if (comptime builtin.is_test) self.done_event.set(io);
             return false;
         }
         traceRefreshDrop(.rebound, self.generation, next.generation);
@@ -4691,6 +4696,7 @@ fn finishedRefreshForTest(runtime: *Runtime, alloc: Allocator, home: []const u8,
         .unchanged => task.unchanged = true,
     }
     task.done.store(true, .release);
+    task.done_event.set(io_mod.getIo());
     runtime.refresh_task = task;
 }
 
@@ -5521,7 +5527,14 @@ test "skill menu focus refuses an ambiguous duplicate name" {
 /// not a count of polls; a refresh that lands returns at once.
 const test_refresh_wait_ms: i64 = 10_000;
 
-/// Polls until the requested refresh finishes and returns how it ended, or
+/// Waits for `task.done_event` until `deadline_ms`.
+fn waitForRefreshTaskDoneForTest(task: *CatalogRefreshTask, deadline_ms: i64) bool {
+    const remaining_ms = deadline_ms - io_mod.milliTimestamp();
+    if (remaining_ms <= 0) return task.done.load(.acquire);
+    return testing_event.setWithin(&task.done_event, @intCast(@min(remaining_ms, std.math.maxInt(u32))));
+}
+
+/// Waits until the requested refresh finishes and returns how it ended, or
 /// `.none` if it does not finish within `test_refresh_wait_ms`.
 fn waitForRefreshForTest(
     runtime: *Runtime,
@@ -5532,12 +5545,13 @@ fn waitForRefreshForTest(
     const deadline_ms = io_mod.milliTimestamp() + test_refresh_wait_ms;
     while (true) {
         const completion = try runtime.pollRefresh(alloc, home, policy);
-        if (completion != .none or io_mod.milliTimestamp() >= deadline_ms) return completion;
-        io_mod.sleep(std.time.ns_per_ms);
+        if (completion != .none) return completion;
+        const task = runtime.refresh_task orelse return .none;
+        if (!waitForRefreshTaskDoneForTest(task, deadline_ms)) return .none;
     }
 }
 
-/// Polls until some refresh has been adopted and none is still running, or
+/// Waits until some refresh has been adopted and none is still running, or
 /// `test_refresh_wait_ms` passes. Returns whether a refresh was adopted.
 fn waitForAdoptedRefreshForTest(
     runtime: *Runtime,
@@ -5549,9 +5563,8 @@ fn waitForAdoptedRefreshForTest(
     var adopted = false;
     while (true) {
         if (try runtime.pollRefresh(alloc, home, policy) == .adopted) adopted = true;
-        if (adopted and runtime.refresh_task == null) return true;
-        if (io_mod.milliTimestamp() >= deadline_ms) return adopted;
-        io_mod.sleep(std.time.ns_per_ms);
+        const task = runtime.refresh_task orelse return adopted;
+        if (!waitForRefreshTaskDoneForTest(task, deadline_ms)) return adopted;
     }
 }
 

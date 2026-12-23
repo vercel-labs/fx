@@ -766,6 +766,7 @@ const TestResponseFixture = struct {
     thread: ?std.Thread = null,
     server_open: bool = true,
     stopping: std.atomic.Value(bool) = .init(false),
+    stop_event: std.Io.Event = .unset,
     reached_stage: std.atomic.Value(bool) = .init(false),
     failure: ?anyerror = null,
 
@@ -786,6 +787,7 @@ const TestResponseFixture = struct {
     fn deinit(self: *@This()) void {
         if (!self.server_open) return;
         self.stopping.store(true, .seq_cst);
+        self.stop_event.set(io_mod.getIo());
         if (self.thread) |thread| {
             thread.join();
             self.thread = null;
@@ -840,10 +842,7 @@ const TestResponseFixture = struct {
             },
         }
         self.reached_stage.store(true, .seq_cst);
-        while (!self.stopping.load(.seq_cst)) {
-            var sleep_io: std.Io.Threaded = .init_single_threaded;
-            sleep_io.io().sleep(.fromMilliseconds(5), .real) catch {};
-        }
+        self.stop_event.waitUncancelable(io_mod.getIo());
     }
 };
 

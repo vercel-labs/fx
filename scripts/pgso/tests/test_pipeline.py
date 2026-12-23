@@ -1933,9 +1933,11 @@ pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_bytes(b'artifact')""",
         self.assertFalse((paths.logs / "candidate-layout.json").exists())
 
     def test_measured_benchmark_candidate_builds_with_the_production_flags(self) -> None:
+        from scripts.pgso.pipeline import USE_POST_PREP_FLAGS
+
         for production_flags, use_flags, codegen_flags in (
             (False, BENCHMARK_USE_FLAGS, ()),
-            (True, USE_FLAGS, FX_CODEGEN_FLAGS),
+            (True, USE_POST_PREP_FLAGS, FX_CODEGEN_FLAGS),
         ):
             with self.subTest(production_flags=production_flags):
                 actions = self.root / f"measured-actions-{production_flags}"
@@ -1945,7 +1947,7 @@ pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_bytes(b'artifact')""",
 with pathlib.Path({str(actions)!r}).open('a') as stream:
     stream.write(' '.join(sys.argv[1:]) + '\\n')
 out = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])
-out.write_bytes(b'BC\\xc0\\xde' if 'after-prep.bc' in out.name else b'artifact')""",
+out.write_bytes(b'BC\\xc0\\xde' if ('after-prep.bc' in out.name or 'profile-prep.bc' in out.name) else b'artifact')""",
                 )
                 noop = self.write_executable("noop", "pass")
                 nm = self.write_executable(
@@ -1988,15 +1990,26 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
                 )
 
                 lines = actions.read_text().splitlines()
+                expected_input = (
+                    paths.candidate / f"{paths.binary_name}.profile-prep.bc"
+                    if production_flags
+                    else paths.bitcode
+                )
+                use_line = lines[1] if production_flags else lines[0]
+                if production_flags:
+                    self.assertEqual(
+                        f"-passes={PROFILE_PREPARATION_PASSES} {paths.bitcode} -o {expected_input}",
+                        lines[0],
+                    )
                 self.assertEqual(
                     " ".join((
                         *use_flags,
                         f"-profile-file={paths.merged_profile}",
-                        str(paths.bitcode),
+                        str(expected_input),
                         "-o",
                         str(paths.profile_use_base_bitcode),
                     )),
-                    lines[0],
+                    use_line,
                 )
                 self.assertIn(
                     " ".join((
@@ -2248,7 +2261,10 @@ print('{{}}')""",
         self.assertEqual("startup.cold\n", self.paths.startup_exempt.read_text())
         self.assertEqual(sha256_file(self.paths.startup_exempt), evidence["startup_exempt_sha256"])
         probe = self.paths.candidate / f"{self.paths.binary_name}.startup-probe.bc"
-        opt_line = next(line for line in actions.read_text().splitlines() if line.startswith("opt "))
+        opt_lines = [line for line in actions.read_text().splitlines() if line.startswith("opt ")]
+        self.assertEqual(2, len(opt_lines))
+        self.assertIn(f"-passes={PROFILE_PREPARATION_PASSES}", opt_lines[0])
+        opt_line = opt_lines[1]
         self.assertIn(f"-profile-file={self.paths.merged_profile}", opt_line.split())
         self.assertEqual(str(probe), opt_line.split()[-1])
         self.assertFalse(self.paths.profile_use_base_bitcode.exists())
@@ -2682,7 +2698,7 @@ print('{{}}')""",
 with pathlib.Path({str(actions)!r}).open('a') as stream:
     stream.write('opt ' + ' '.join(sys.argv[1:]) + '\\n')
 out = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])
-out.write_bytes(b'BC\\xc0\\xde' if 'after-prep.bc' in out.name else b'bitcode')""",
+out.write_bytes(b'BC\\xc0\\xde' if ('after-prep.bc' in out.name or 'profile-prep.bc' in out.name) else b'bitcode')""",
         )
         nm = self.write_executable(
             "public-nm",
@@ -2735,9 +2751,9 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
 
         lines = actions.read_text().splitlines()
         self.assertEqual(23, len(lines))
-        self.assertTrue(lines[0].startswith("opt "))
-        self.assertEqual("nm", lines[1])
-        self.assertIn(f"-passes={PROFILE_PREPARATION_PASSES}", lines[2])
+        self.assertIn(f"-passes={PROFILE_PREPARATION_PASSES}", lines[0])
+        self.assertTrue(lines[1].startswith("opt "))
+        self.assertEqual("nm", lines[2])
         marked = self.paths.profile_use_base_bitcode.with_name(
             self.paths.profile_use_base_bitcode.name + ".no-outline.bc"
         )
@@ -2766,10 +2782,10 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
         self.assertEqual(b"bitcode", result.read_bytes())
         lines = actions.read_text().splitlines()
         self.assertEqual(22, len(lines))
-        self.assertIn("-passes=function(sroa,instcombine<no-verify-fixpoint>,loop-unroll-full,instcombine<no-verify-fixpoint>,simplifycfg),default<O2>,mergefunc", lines[0])
-        self.assertNotIn("iroutliner", lines[0])
-        self.assertEqual("nm", lines[1])
-        self.assertIn(f"-passes={PROFILE_PREPARATION_PASSES}", lines[2])
+        self.assertIn(f"-passes={PROFILE_PREPARATION_PASSES}", lines[0])
+        self.assertIn("-passes=default<O2>,mergefunc", lines[1])
+        self.assertNotIn("iroutliner", lines[1])
+        self.assertEqual("nm", lines[2])
         self.assertEqual("nm", lines[3])
         source = self.paths.profile_use_base_bitcode
         outlined = self.paths.outlined_bitcode
@@ -3948,6 +3964,9 @@ sys.stderr.write('optimizer warning')""",
                     f"return-path-opt-{allowed}-{stderr.count(chr(10))}",
                     f"""import pathlib,sys
 output = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])
+if 'profile-prep.bc' in output.name:
+    output.write_bytes(b'BC\\xc0\\xdeprep')
+    sys.exit(0)
 output.write_bytes(b'profile-use bitcode')
 sys.stderr.write({stderr!r})""",
                 )
