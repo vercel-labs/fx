@@ -698,7 +698,7 @@ pub fn Runtime(comptime App: type) type {
                 .write_query => {
                     debug_trace.logf("theme", "theme_query_requested kind=background reason=pin_exit", .{});
                     if (app.terminal.requestThemeBackground()) |_| {
-                        monitor.noteDa1Sent();
+                        monitor.noteDa1SentWithProbes(app.terminal_input_runtime.terminal_cursor_probe.probes_started);
                     } else |err| {
                         debug_trace.logf("theme", "theme_query_failed kind=background err={s}", .{@errorName(err)});
                         monitor.noteDa1WriteUncertain();
@@ -2617,6 +2617,11 @@ pub fn Runtime(comptime App: type) type {
                     render_engine.frame_layout.CommittedLayoutSnapshot.fromLayout(committed_layout);
                 // The full transcript commits here, not in `commitSurfaceFooterFrame`.
                 if (footer_measurement) |*measurement| surface_frame.noteShownSurface(presentation_shell, measurement.shown_surface);
+                if (comptime @hasField(App, "terminal_input_runtime")) {
+                    if (comptime @hasField(@TypeOf(app.terminal_input_runtime), "native_clear_probe")) {
+                        app.terminal_input_runtime.native_clear_probe.noteFrameCommitted();
+                    }
+                }
             }
             if (result.is_committed()) {
                 if (comptime @hasField(App, "terminal_input_runtime")) {
@@ -2629,7 +2634,7 @@ pub fn Runtime(comptime App: type) type {
                         &app.shell,
                     ),
                 }
-            } else if (paste_events_transition == .disable and result.bytes_written > 0) {
+            } else if ((paste_events_transition == .disable or paste_events_transition == .fence_only) and result.bytes_written > 0) {
                 if (comptime @hasField(App, "terminal_input_runtime")) {
                     app.terminal_input_runtime.terminal_theme_monitor.noteDa1WriteUncertain();
                 }
@@ -2637,6 +2642,11 @@ pub fn Runtime(comptime App: type) type {
             if (result.is_committed() and presentation_commits_transcript) {
                 restore_footer_prepare_state = false;
                 presentation_shell.has_committed_frame = true;
+                if (comptime @hasField(App, "terminal_input_runtime")) {
+                    if (comptime @hasField(@TypeOf(app.terminal_input_runtime), "native_clear_probe")) {
+                        app.terminal_input_runtime.native_clear_probe.noteFrameCommitted();
+                    }
+                }
                 app_session_runtime.Runtime(App).notePaintedSaveFailure(app, agent);
                 // The transcript this frame committed, the screen agent's, holds every notice written to it before.
                 if (comptime @hasField(App, "owed_notices")) app.owed_notices.painted(agents.screenAgentOf(app).screen_id);
@@ -2794,12 +2804,21 @@ pub fn Runtime(comptime App: type) type {
 
             var wrapped_bytes: std.ArrayList(u8) = .empty;
             defer wrapped_bytes.deinit(app.alloc);
-            const screen_bytes: []const u8 = if (paste_events_transition == .disable or
+            const ui_terminal = @import("../../ui/terminal/terminal.zig");
+            const fence_prefix_len: usize = switch (paste_events_transition) {
+                .disable => ui_terminal.paste_events_disable_with_fence_sequence.len,
+                .fence_only => ui_terminal.theme_response_fence_query.len,
+                .none, .enable => 0,
+            };
+            const attaches_fence = fence_prefix_len > 0;
+            const screen_bytes: []const u8 = if (attaches_fence or
                 (orphan_hint.len > 0 and app.shell.layout.rows > 0))
             blk: {
-                const ui_terminal = @import("../../ui/terminal/terminal.zig");
                 if (paste_events_transition == .disable) {
                     wrapped_bytes.appendSlice(app.alloc, ui_terminal.paste_events_disable_with_fence_sequence) catch |err|
+                        return failApprovalScreen(app, agent, request.id, err);
+                } else if (paste_events_transition == .fence_only) {
+                    wrapped_bytes.appendSlice(app.alloc, ui_terminal.theme_response_fence_query) catch |err|
                         return failApprovalScreen(app, agent, request.id, err);
                 }
                 wrapped_bytes.appendSlice(app.alloc, screen.bytes) catch |err|
@@ -2823,7 +2842,7 @@ pub fn Runtime(comptime App: type) type {
             // larger than one write still reaches it whole. The request
             // stays open: a busy terminal never decides it (R3.8).
             const painted = app.shell.writeScreenFrame(app.alloc, &app.metrics, screen_bytes) catch |err| {
-                if (paste_events_transition == .disable) {
+                if (attaches_fence) {
                     if (comptime @hasField(App, "terminal_input_runtime")) {
                         app.terminal_input_runtime.terminal_theme_monitor.noteDa1WriteUncertain();
                     }
@@ -2831,9 +2850,18 @@ pub fn Runtime(comptime App: type) type {
                 return failApprovalScreen(app, agent, request.id, err);
             };
             if (painted == .cut) {
-                if (paste_events_transition == .disable) {
+                // Wire-accurate DA1 accounting on WouldBlock (`RULES.md` R4.1):
+                // - If the entire fence prefix crossed the PTY before the cut
+                //   (`last_screen_write_accepted_bytes >= fence_prefix_len`),
+                //   commit it now so the ledger stays exact and later resumed
+                //   or resized paints do not send a duplicate DA1.
+                // - If fewer than `fence_prefix_len` bytes crossed (including
+                //   0 bytes on a full PTY, or a split before the final `'c'`),
+                //   no DA1 reached the terminal: keep the transition pending so
+                //   the next complete paint re-sends it cleanly.
+                if (attaches_fence and app.shell.last_screen_write_accepted_bytes >= fence_prefix_len) {
                     if (comptime @hasField(App, "terminal_input_runtime")) {
-                        app.terminal_input_runtime.terminal_theme_monitor.noteDa1WriteUncertain();
+                        app.terminal_input_runtime.commitPasteEventsTransition(paste_events_transition);
                     }
                 }
                 return .{
@@ -4193,7 +4221,7 @@ test "a switch out of a pinned theme during a paste or the native clear probe wr
         const probe = &app.terminal_input_runtime.native_clear_probe;
         switch (hold) {
             .paste => app.input_runtime.paste.on = true,
-            .probe => try probe.begin(alloc, 1, 'x'),
+            .probe => probe.begin(1),
         }
 
         try std.testing.expect(try Runtime(PinExitTestApp).applyThemeSetting(&app, "geist"));
@@ -4203,7 +4231,7 @@ test "a switch out of a pinned theme during a paste or the native clear probe wr
 
         switch (hold) {
             .paste => app.input_runtime.paste.on = false,
-            .probe => _ = probe.settle(),
+            .probe => probe.settle(),
         }
         // The loop's pass after the hold (`main.zig` `collectThemeFacts`):
         // what the switch held first, and then the read.

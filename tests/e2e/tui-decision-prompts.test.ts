@@ -6426,6 +6426,115 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
   );
 
   test(
+    "orphan CSI discard latches the sticky dropped-input guard across DA1 so Deny plus Enter never approves",
+    async () => {
+      const appCtx = await openApprovalPrompt("orphan csi deny enter", { FX_TRACE_SCOPES: "input,permission" });
+      const reqsBefore = appCtx.gateway.requests.length;
+
+      // 1. An aborted CSI introducer followed by an ignored CSI (`ESC [ ESC [ ? 1 ; 2 R`)
+      //    enters orphan CSI on the focused approval surface.
+      await appCtx.session.sendHexBytes(concatHex(["1b", "5b", "1b", "5b"], textHex("?1;2R")));
+      await waitForInputTrace(appCtx.tracePath, "orphan csi entered");
+
+      // 2. User types Deny digit '3' (swallowed by orphan CSI), then a DA1
+      //    response arrives before Enter: the sticky dropped-input guard must
+      //    survive DA1 completion so Enter still cannot approve default Allow Once.
+      await appCtx.session.sendLiteralText("3");
+      await waitForInputTrace(appCtx.tracePath, "orphan csi dropped byte");
+      await appCtx.session.sendHexBytes(concatHex(["1b", "5b"], textHex("?62;22c")));
+      await appCtx.session.sendKeys("Enter");
+      await waitForInputTrace(appCtx.tracePath, "reason=dropped_input_before_enter");
+
+      const blockedPane = await appCtx.session.capturePane();
+      expect(blockedPane).toContain("Ignoring terminal data. Press an arrow key to continue.");
+      expect(appCtx.gateway.requests).toHaveLength(reqsBefore);
+      expect(existsSync(join(appCtx.root.workspace, "generic-preview-accepted.txt"))).toBe(false);
+
+      // 3. Explicit trusted arrow navigation clears the guard so Down, Down,
+      //    Enter denies the command cleanly without executing it.
+      await appCtx.session.sendKeys("Down");
+      await appCtx.session.sendKeys("Down");
+      await appCtx.session.sendKeys("Enter");
+      await appCtx.session.waitForReplyAndTurnEnd("orphan csi deny enter handled", TIMEOUT);
+      expect(existsSync(join(appCtx.root.workspace, "generic-preview-accepted.txt"))).toBe(false);
+      await assertProcessAliveAndClean(appCtx);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "CPR fence drop of Deny digit latches sticky dropped-input guard across DA1 completion so Enter never approves",
+    async () => {
+      const root = createIsolatedRoot("ask");
+      const tracePath = join(root.root, "cpr-fence-deny-trace.log");
+      const gateway = startFakeGateway([
+        outerCommandCall(),
+        outerText("cpr fence deny enter handled"),
+      ]);
+      gateways.push(gateway);
+      const ptyDir = join(root.root, "pty");
+      mkdirSync(ptyDir, { recursive: true });
+      const pty = await PtySession.launch({
+        bin: FX_BIN,
+        cwd: root.workspace,
+        dir: ptyDir,
+        cols: 120,
+        rows: 36,
+        env: definedStringEnv({
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+          TERM: "xterm-ghostty",
+          TERM_PROGRAM: "ghostty",
+          TERM_PROGRAM_VERSION: "1.3.1",
+          FX_SOUND: "0",
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "input,permission,theme",
+          ...fakeGatewayEnv(root, gateway),
+        }),
+      });
+      try {
+        // 1. Answer launch probes so native-clear probing is active on the first prompt.
+        expect(await pty.waitForOutput((out) => out.includes("\x1b[6n"), TIMEOUT)).toBe(true);
+        pty.write("\x1b[1;1R\x1b[1;2R\x1b[?62;22c");
+        expect(await pty.waitForOutput((out) => out.includes("\x1b]7501;state=idle:app=fx\x1b\\"), TIMEOUT)).toBe(true);
+
+        // 2. Submit a prompt (starting a native-clear probe) so the approval opens
+        //    with an active CPR drain fence (`cpr_fence_started`).
+        pty.write("Run the generic approval fixture.\r");
+        expect(await pty.waitForOutput((out) => out.includes(APPROVAL_PROMPT), TIMEOUT)).toBe(true);
+        await waitForInputTrace(tracePath, "cpr_fence_started");
+
+        // 3. User types Deny digit '3' while the CPR fence is pending, then DA1
+        //    completes and clears the CPR fence, then user presses Enter: the
+        //    sticky dropped-input guard must survive DA1 and block Enter.
+        pty.write("3");
+        await waitForInputTrace(tracePath, "dropped replayed control-string byte surface=decision_prompt");
+        pty.write("\x1b[?62;22c");
+        await waitForInputTrace(tracePath, "cpr_fence_cleared");
+        pty.write("\r");
+        await waitForInputTrace(tracePath, "reason=dropped_input_before_enter");
+
+        expect(existsSync(join(root.workspace, "generic-preview-accepted.txt"))).toBe(false);
+        expect(pty.output()).toContain("Ignoring terminal data. Press an arrow key to continue.");
+
+        // 4. Explicit trusted arrow navigation clears the sticky guard so
+        //    Down, Down, Enter denies the command cleanly without executing it.
+        pty.write("\x1b[B\x1b[B\r");
+        expect(
+          await pty.waitForOutput((out) => out.includes("cpr fence deny enter handled"), TIMEOUT),
+        ).toBe(true);
+        expect(existsSync(join(root.workspace, "generic-preview-accepted.txt"))).toBe(false);
+
+        pty.write("/quit\r");
+        expect(await pty.waitForExit(TIMEOUT)).toEqual({ code: 0, signal: null });
+        expect(pty.stderr()).toBe("");
+      } finally {
+        await pty.dispose();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "closing auth picker asynchronously mid-split-paste preserves bare CSI introducer and submits no prompt",
     async () => {
       const FENCE_QUERY = "\x1b[?5522l\x1b[?5522$p\x1b[c";

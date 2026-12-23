@@ -7278,6 +7278,7 @@ const transcript_screen_fields = [_][:0]const u8{
     "keeps_held_screen",
     "inline_images",
     "screen_paint_cut",
+    "last_screen_write_accepted_bytes",
     "detached_commit_alloc",
     "ui_observer",
     "tail_last_line",
@@ -7673,6 +7674,11 @@ pub const TranscriptRuntime = struct {
     /// last row it took whole; empty when no cut paint waits
     /// (`writeScreenFrame`).
     screen_paint_cut: std.ArrayList(u8) = .empty,
+    /// Bytes accepted from the start of `bytes` during the most recent
+    /// `writeScreenFrame` call when `resume_at == 0` (0 when resumed or blocked
+    /// before writing). Lets `renderApprovalScreen` know with wire accuracy
+    /// whether a prepended DA1 fence crossed the PTY before `WouldBlock` (R4.1).
+    last_screen_write_accepted_bytes: usize = 0,
     /// Detached presentations share a physical terminal shadow with their
     /// owning surface, but retain independent transcript commit state.
     /// This allocator releases that commit state without claiming ownership
@@ -8837,6 +8843,7 @@ pub const TranscriptRuntime = struct {
         }
         self.pending_session_scrollback_handoff = null;
         self.committed_frame_layout = render_engine.frame_layout.CommittedLayoutSnapshot.fromPaintPlan(plan);
+        self.footer_viewport.has_frame = false;
         self.cursor_row = 1;
         self.cursor_col = 1;
         debug_trace.logf("scroll", "session_scrollback_handoff rows={d} owned_top={d}", .{ pending.total_rows, scroll_plan.prior_owned_top });
@@ -17691,6 +17698,7 @@ pub const TranscriptRuntime = struct {
     /// written from its first byte. A hang-up or another write error is
     /// returned.
     pub fn writeScreenFrame(self: *TranscriptRuntime, alloc: Allocator, metrics: *Metrics, bytes: []const u8) !ScreenWrite {
+        self.last_screen_write_accepted_bytes = 0;
         // The approval screen can show the transcript, and its images with
         // it: a paint whose images cannot go first waits, as a busy terminal
         // that took none of it would make it.
@@ -17705,12 +17713,14 @@ pub const TranscriptRuntime = struct {
         const wire = resumed orelse bytes;
         const partial = switch (transcript_io.writeFrameBytes(self, metrics, wire)) {
             .complete => {
+                self.last_screen_write_accepted_bytes = bytes.len;
                 self.forgetScreenPaintCut(.painted);
                 return .complete;
             },
             .partial => |partial| partial,
         };
         if (partial.err != error.WouldBlock) return partial.err;
+        if (resume_at == 0) self.last_screen_write_accepted_bytes = partial.accepted_bytes;
         if (partial.accepted_bytes > 0) {
             var cleanup_buf: render_engine.terminal_diff.CutCleanupBuffer = undefined;
             const autowrap = if (self.shadow_vt) |grid| grid.autowrap else false;

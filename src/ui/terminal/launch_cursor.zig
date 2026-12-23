@@ -44,12 +44,9 @@ pub const Position = cursor_probe.Position;
 
 /// How long fx listens for the launch cursor answer, counted from the query.
 pub const cursor_reply_deadline_ms: i64 = 1000;
-/// How long an unfinished ESC candidate waits in the event loop before
+/// How long an unfinished lone-ESC candidate waits in the event loop before
 /// flushing as ordinary input (matches `theme_monitor.response_idle_timeout_ms`).
 const candidate_idle_timeout_ms: i64 = 75;
-/// How long a complete first tagged CPR waits for its column-2 confirmation
-/// before flushing as ordinary input.
-const pending_pair_idle_timeout_ms: i64 = cursor_probe.response_idle_timeout_ms;
 
 /// The most bytes held while fx waits. A full hold ends the wait, and the
 /// bytes after it stay queued in the terminal, in order.
@@ -318,10 +315,13 @@ pub const LaunchCursor = struct {
     }
 
     fn candidateIdleTimeoutMs(self: *const LaunchCursor) i64 {
-        return if (self.probe.pending_response_len > 0 and self.probe.candidate_len == 0)
-            pending_pair_idle_timeout_ms
-        else
-            candidate_idle_timeout_ms;
+        // Flush a lone 0x1b quickly as a real Esc key; hold multi-byte CPR
+        // prefixes (`ESC [ digits [; digits]`) and first-half pairs up to the
+        // non-blocking probe timeout so split launch replies never leak.
+        if (self.probe.candidate_len == 1 and self.probe.pending_response_len == 0) {
+            return candidate_idle_timeout_ms;
+        }
+        return cursor_probe.native_clear_idle_timeout_ms;
     }
 
     /// Whether the event-loop listener holds an unfinished candidate or
@@ -739,4 +739,32 @@ test "split launch cursor reply straddling launch drain and event loop completes
     }
     try testing.expectEqual(Position{ .row = 6, .col = 1 }, got.?);
     try testing.expect(!launch.waiting());
+}
+
+test "split launch cursor reply across reads with 120 ms gaps stays held without leaking" {
+    for ([_]usize{ 2, 3, 4, 5 }) |chunk_size| {
+        var launch: LaunchCursor = .{};
+        launch.noteAsked(1_000);
+        const wire = "\x1b[6;1R\x1b[6;2R";
+        var now: i64 = 1_010;
+        var pos: ?Position = null;
+        var offset: usize = 0;
+        while (offset < wire.len) : (offset += chunk_size) {
+            const end = @min(wire.len, offset + chunk_size);
+            for (wire[offset..end]) |byte| {
+                switch (launch.feedEventLoop(byte, now)) {
+                    .pending => {},
+                    .position => |p| pos = p,
+                    .forward, .late_response => return error.TestUnexpectedResult,
+                }
+            }
+            if (end < wire.len) {
+                now += 120;
+                try testing.expectEqual(@as(?Miss, null), launch.pollEventLoop(now));
+                try testing.expectEqual(@as(?u8, null), launch.takeDeferredEventLoopByte());
+            }
+        }
+        try testing.expectEqual(Position{ .row = 6, .col = 1 }, pos.?);
+        try testing.expect(!launch.waiting());
+    }
 }
