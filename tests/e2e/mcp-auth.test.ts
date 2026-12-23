@@ -1116,12 +1116,12 @@ describe("MCP login", () => {
 
   // Without a display (Linux with no DISPLAY, an SSH session, or
   // FX_NO_OPEN_BROWSER) fx offers paste-back instead of opening a browser.
-  // These tests drive the fake browser, so they declare one everywhere.
+  // `DEFAULT_UNSET_ENV_KEYS` clears ambient SSH variables; these tests drive
+  // the fake browser, so they also declare a display and clear FX_NO_OPEN_BROWSER.
   const v2Env = (root: ReturnType<typeof createRoot>) => ({
     ...baseEnv(root),
     FX_DISABLE_KEYCHAIN: "1",
     DISPLAY: ":0",
-    SSH_CONNECTION: undefined,
     FX_NO_OPEN_BROWSER: undefined,
   });
   /** The first server's `status` and `login` in `fx mcp list --json`: `["idle", "saved"]` for one that holds a saved login. */
@@ -5646,7 +5646,7 @@ describe("MCP login", () => {
     symlinkSync(join(homedir(), "Library", "Keychains"), join(root.home, "Library", "Keychains"), "dir");
     const account = `${MCP_KEYCHAIN_ACCOUNT_PREFIX}${process.pid}-${randomUUID()}`;
     const env = {
-      ...baseEnv(root), USER: account, FX_DISABLE_KEYCHAIN: undefined, DISPLAY: ":0", SSH_CONNECTION: undefined,
+      ...baseEnv(root), USER: account, FX_DISABLE_KEYCHAIN: undefined, DISPLAY: ":0",
       FX_NO_OPEN_BROWSER: undefined, FX_TRACE_SCOPES: "mcp,keychain",
     };
     const call = (id: string, done: string) => [
@@ -5728,7 +5728,7 @@ describe("MCP login", () => {
     symlinkSync(join(homedir(), "Library", "Keychains"), join(root.home, "Library", "Keychains"), "dir");
     const account = `${MCP_KEYCHAIN_ACCOUNT_PREFIX}${process.pid}-${randomUUID()}`;
     const env = {
-      ...baseEnv(root), USER: account, FX_DISABLE_KEYCHAIN: undefined, DISPLAY: ":0", SSH_CONNECTION: undefined,
+      ...baseEnv(root), USER: account, FX_DISABLE_KEYCHAIN: undefined, DISPLAY: ":0",
       FX_NO_OPEN_BROWSER: undefined, FX_TRACE_SCOPES: "mcp,keychain",
     };
     let paused: number | null = null;
@@ -5770,7 +5770,7 @@ describe("MCP login", () => {
       symlinkSync(join(homedir(), "Library", "Keychains"), join(root.home, "Library", "Keychains"), "dir");
       const account = `${MCP_KEYCHAIN_ACCOUNT_PREFIX}${process.pid}-${randomUUID()}`;
       const env = {
-        ...baseEnv(root), USER: account, FX_DISABLE_KEYCHAIN: undefined, DISPLAY: ":0", SSH_CONNECTION: undefined,
+        ...baseEnv(root), USER: account, FX_DISABLE_KEYCHAIN: undefined, DISPLAY: ":0",
         FX_NO_OPEN_BROWSER: undefined, FX_TRACE_SCOPES: "mcp,keychain",
       };
       let paused: number | null = null;
