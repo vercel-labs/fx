@@ -1044,6 +1044,34 @@ fn orderByListing(children: []*ChildAgent, listing: anytype) void {
     }
 }
 
+/// Puts instances before subagents and each subagent after the parent whose
+/// `subagent_host` matches its `parent_host`, so forward loops stop parents
+/// first and reverse loops close children before their parents and stores.
+/// Independent entries keep their relative order; cycles stop without looping.
+fn orderForShutdown(children: []*ChildAgent) void {
+    var next: usize = 0;
+    for (children, 0..) |child, index| {
+        if (child.agent.role != .instance) continue;
+        std.mem.rotate(*ChildAgent, children[next .. index + 1], index - next);
+        next += 1;
+    }
+    while (next < children.len) {
+        const ready = for (children[next..], next..) |child, index| {
+            if (!hasParentIn(children[next..], child)) break index;
+        } else break;
+        std.mem.rotate(*ChildAgent, children[next .. ready + 1], ready - next);
+        next += 1;
+    }
+}
+
+fn hasParentIn(remaining: []const *ChildAgent, child: *const ChildAgent) bool {
+    const parent = child.parent_host orelse return false;
+    for (remaining) |candidate| {
+        if (candidate != child and candidate.agent.session_persistence.subagent_host == parent) return true;
+    }
+    return false;
+}
+
 /// The app `agent` belongs to. A subagent records its app when the app
 /// creates it; main is the app's `main_agent` field, so it needs no record.
 pub fn appOf(comptime App: type, agent: *@FieldType(App, "main_agent")) *App {
@@ -3966,6 +3994,7 @@ pub fn Runtime(comptime App: type) type {
                 try show(app, if (above) |row| row.agent else parent);
             }
             const menu = &app.instances.agents_menu;
+            orderForShutdown(branch.items);
             stopSet(app, branch.items, null);
             debug_trace.eventf("host", "subagent_closed", .{}, "agent={s} subagents={d}", .{ child.id, branch.items.len - 1 });
             total.add(dropSet(app, branch.items));
@@ -4661,8 +4690,8 @@ pub fn Runtime(comptime App: type) type {
         /// context: its worker stops and is joined, its last finished turns are
         /// saved, its session closes, and its state is freed. Runs before main's
         /// persistence closes, because a child borrows main's session store.
-        /// The list is in start order, so walking it backwards closes each
-        /// subagent's own subagents before it.
+        /// Listing can move subagents ahead of instances, so this reorders
+        /// parents before children before walking backwards (`orderForShutdown`).
         pub fn shutdownChildren(app: *App) void {
             noteQuitting(app);
             releaseScreenForShutdown(app);
@@ -4674,6 +4703,11 @@ pub fn Runtime(comptime App: type) type {
             // never lets go is closed but kept.
             stopWorkersThenCommands(app.child_agents.items, .cooperative);
             for (app.child_agents.items) |child| _ = child.bound.waitReleased(releaseTimeoutMs());
+            {
+                app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
+                defer app.permission_state.authority_mutex.unlock(io_mod.getIo());
+                orderForShutdown(app.child_agents.items);
+            }
             var index = app.child_agents.items.len;
             while (index > 0) {
                 index -= 1;
@@ -5462,6 +5496,7 @@ pub fn Runtime(comptime App: type) type {
             // `tests/tla/submit_gate/SubmitGate.tla` NoSilentDrop,
             // `mutant-close-cancels-only`, `mutant-join-before-stop`).
             root.worker.requestShutdown();
+            orderForShutdown(tree.items);
             stopSet(app, tree.items, root_host);
             debug_trace.eventf("host", "instance_closed", .{}, "agent={s} subagents={d}", .{ label, tree.items.len });
             return dropSet(app, tree.items);
@@ -5494,6 +5529,7 @@ pub fn Runtime(comptime App: type) type {
             // The root's host stops first, so no work the switch ends owes
             // a report into the tree.
             const root_host: ?*subagent_tool_host.Runtime = if (comptime agents.hasAgentField(App, "session_persistence")) root.session_persistence.subagent_host else null;
+            orderForShutdown(tree.items);
             stopSet(app, tree.items, root_host);
             debug_trace.eventf("host", "switch_stopped_subagents", .{}, "subagents={d} working={d}", .{ tree.items.len, working });
             return .{ .working = working, .dropped = dropSet(app, tree.items) };
@@ -6335,6 +6371,94 @@ test "the switch list follows the registry's start order, with an unlisted agent
     var order: [4][]const u8 = undefined;
     for (children, &order) |child, *name| name.* = child.id;
     try std.testing.expectEqualDeep([4][]const u8{ "first", "second", "new", "stray" }, order);
+}
+
+fn testShutdownNode(
+    id: []const u8,
+    role: agents.Role,
+    parent_host: ?*subagent_tool_host.Runtime,
+    own_host: ?*subagent_tool_host.Runtime,
+) ChildAgent {
+    var child: ChildAgent = .{
+        .id = @constCast(id),
+        .agent = .{ .role = role },
+        .parent_host = parent_host,
+    };
+    child.agent.session_persistence.subagent_host = own_host;
+    return child;
+}
+
+fn testHostSentinel(id: usize) *subagent_tool_host.Runtime {
+    return @ptrFromInt(@alignOf(subagent_tool_host.Runtime) * id);
+}
+
+fn expectOrderedIds(comptime n: usize, expected: [n][]const u8, nodes: [n]ChildAgent) !void {
+    var storage = nodes;
+    var children: [n]*ChildAgent = undefined;
+    for (&storage, &children) |*node, *slot| slot.* = node;
+    orderForShutdown(&children);
+    var got: [n][]const u8 = undefined;
+    for (children, &got) |child, *slot| slot.* = child.id;
+    try std.testing.expectEqualDeep(expected, got);
+}
+
+test "orderForShutdown puts instances and parents before subagents, keeping order and handling cycles" {
+    const h_main = testHostSentinel(1);
+    const h_fx2 = testHostSentinel(2);
+    const h_s = testHostSentinel(3);
+    const h_g = testHostSentinel(4);
+
+    // Reordered `[fx2, worker]` after `orderByListing`, and plain `[fx2, fx3]`.
+    try expectOrderedIds(2, .{ "fx2", "worker" }, .{
+        testShutdownNode("worker", .subagent, h_fx2, null),
+        testShutdownNode("fx2", .instance, null, h_fx2),
+    });
+    try expectOrderedIds(2, .{ "fx2", "fx3" }, .{
+        testShutdownNode("fx2", .instance, null, h_fx2),
+        testShutdownNode("fx3", .instance, null, null),
+    });
+    try expectOrderedIds(3, .{ "fx2", "fx3", "worker" }, .{
+        testShutdownNode("worker", .subagent, h_fx2, null),
+        testShutdownNode("fx2", .instance, null, h_fx2),
+        testShutdownNode("fx3", .instance, null, null),
+    });
+
+    // Reversed depth-4 chain and interleaved multi-instance tree.
+    try expectOrderedIds(4, .{ "fx2", "s", "g", "gg" }, .{
+        testShutdownNode("gg", .subagent, h_g, null),
+        testShutdownNode("g", .subagent, h_s, h_g),
+        testShutdownNode("s", .subagent, h_fx2, h_s),
+        testShutdownNode("fx2", .instance, null, h_fx2),
+    });
+    try expectOrderedIds(4, .{ "fx2", "s1", "s2", "g1" }, .{
+        testShutdownNode("s1", .subagent, h_main, h_s),
+        testShutdownNode("s2", .subagent, h_fx2, null),
+        testShutdownNode("fx2", .instance, null, h_fx2),
+        testShutdownNode("g1", .subagent, h_s, null),
+    });
+
+    // Subagent-only slice (as passed to `stopSet`) and null hosts.
+    try expectOrderedIds(3, .{ "s", "g", "gg" }, .{
+        testShutdownNode("gg", .subagent, h_g, null),
+        testShutdownNode("s", .subagent, h_fx2, h_s),
+        testShutdownNode("g", .subagent, h_s, h_g),
+    });
+    try expectOrderedIds(3, .{ "fx2", "a", "b" }, .{
+        testShutdownNode("a", .subagent, null, null),
+        testShutdownNode("b", .subagent, null, null),
+        testShutdownNode("fx2", .instance, null, null),
+    });
+
+    // Self-loop and 2-node cycle terminate without dropping entries.
+    try expectOrderedIds(2, .{ "s", "c" }, .{
+        testShutdownNode("c", .subagent, h_s, null),
+        testShutdownNode("s", .subagent, h_s, h_s),
+    });
+    try expectOrderedIds(3, .{ "fx2", "a", "b" }, .{
+        testShutdownNode("a", .subagent, h_g, h_s),
+        testShutdownNode("b", .subagent, h_s, h_g),
+        testShutdownNode("fx2", .instance, null, h_fx2),
+    });
 }
 
 /// Checks the switch order `order` over `entries`: every agent once, the

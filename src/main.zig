@@ -10809,6 +10809,129 @@ test "shutdown writes no dropped prompt notice into a transcript for a child's p
     try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "had not started") == null);
 }
 
+test "shutdownChildren closes subagents before parent in closeTree, closeBranch, and stopSubagentsForSwitch" {
+    const alloc = std.testing.allocator;
+    const child_state = @import("core/subagent/child_state.zig");
+    const Case = enum { close_tree, close_branch, stop_for_switch };
+    for (std.meta.tags(Case)) |case| {
+        errdefer std.debug.print("case: {t}\n", .{case});
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var fx2_store: child_state.TestParent = undefined;
+        var s_store: child_state.TestParent = undefined;
+        var g_store: child_state.TestParent = undefined;
+        try fx2_store.init(alloc);
+        defer fx2_store.deinit();
+        try s_store.init(alloc);
+        defer s_store.deinit();
+        try g_store.init(alloc);
+        defer g_store.deinit();
+
+        var sink = try tmp.dir.createFile(std.testing.io, "out.log", .{});
+        defer sink.close(io_mod.getIo());
+        var app = closingAppForTest(alloc, sink);
+        defer deinitClosingApp(&app);
+        defer App.AgentsAppRuntime.shutdownChildren(&app);
+
+        var buf: ui_program_status.SubagentReportBuffer = undefined;
+        if (case == .close_branch) {
+            const main_host = try IdleSubagentHost.create(alloc, &fx2_store);
+            defer main_host.deinit();
+            app.main_agent.session_persistence.subagent_host = main_host;
+            defer app.main_agent.session_persistence.subagent_host = null;
+            // Reversed order so `closeBranch` collects `[s, gg, g]`.
+            const gg = try addTestChildAgent(&app, "great-grand");
+            const g = try addTestChildAgent(&app, "grand-sub");
+            const s = try addTestChildAgent(&app, "parent-sub");
+            s.parent_host = main_host;
+            s.agent.session_persistence.subagent_host = try IdleSubagentHost.create(alloc, &s_store);
+            g.parent_host = s.agent.session_persistence.subagent_host;
+            g.agent.session_persistence.subagent_host = try IdleSubagentHost.create(alloc, &g_store);
+            gg.parent_host = g.agent.session_persistence.subagent_host;
+            for ([_]*app_agents_runtime.ChildAgent{ gg, g, s }) |c| _ = c.status_record.update(&buf, c.id, c.id, .working);
+            try main_host.closed_unseen.append(alloc, try alloc.dupe(u8, s.id));
+            main_host.closed_waiting.store(true, .release);
+            try std.testing.expect(try App.AgentsAppRuntime.dropClosedSubagents(&app));
+        } else {
+            const fx2 = try addTestInstanceAgent(&app, "fx2");
+            fx2.agent.session_persistence.subagent_host = try IdleSubagentHost.create(alloc, &fx2_store);
+            const g = try addTestChildAgent(&app, "grand-sub");
+            const s = try addTestChildAgent(&app, "parent-sub");
+            s.parent_host = fx2.agent.session_persistence.subagent_host;
+            s.agent.session_persistence.subagent_host = try IdleSubagentHost.create(alloc, &s_store);
+            g.parent_host = s.agent.session_persistence.subagent_host;
+            for ([_]*app_agents_runtime.ChildAgent{ g, s }) |c| _ = c.status_record.update(&buf, c.id, c.id, .working);
+            if (case == .close_tree) {
+                try App.AgentsAppRuntime.closeInstance(&app, fx2);
+            } else {
+                _ = try App.AgentsAppRuntime.stopSubagentsForSwitch(&app, &fx2.agent);
+            }
+        }
+
+        var reader = try tmp.dir.openFile(std.testing.io, "out.log", .{ .mode = .read_only });
+        defer reader.close(std.testing.io);
+        const out = try io_mod.readFileToEnd(alloc, &reader, 64 * 1024);
+        defer alloc.free(out);
+        const g_pos = std.mem.find(u8, out, "id=subagent/grand-sub") orelse return error.TestUnexpectedResult;
+        const s_pos = std.mem.find(u8, out, "id=subagent/parent-sub") orelse return error.TestUnexpectedResult;
+        try std.testing.expect(g_pos < s_pos);
+        if (case == .close_branch) {
+            const gg_pos = std.mem.find(u8, out, "id=subagent/great-grand") orelse return error.TestUnexpectedResult;
+            try std.testing.expect(gg_pos < g_pos);
+        }
+    }
+}
+
+test "shutdownChildren closes subagents before parent instance after listRestoredSubagents reorders them" {
+    const alloc = std.testing.allocator;
+    const session_adapter = @import("core/session/session_adapter.zig");
+    const child_state = @import("core/subagent/child_state.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    var shut_down = false;
+    defer if (!shut_down) App.AgentsAppRuntime.shutdownChildren(&app);
+
+    const fx2 = try addTestInstanceAgent(&app, "fx2");
+    const store = try fx2.agent.session_persistence.adoptStore(alloc, try session_adapter.Store.open(alloc, home));
+    var model = "test-model".*;
+    const seed: session_adapter.Seed = .{
+        .preferences = .{ .model = &model, .effort = .auto, .fast_mode = false },
+        .language = types.ConversationLanguage.default(),
+        .permission_state = .{},
+    };
+    const fx2_v2 = try session_adapter.Session.create(alloc, store, home, .app, seed);
+    fx2.agent.session_persistence.v2 = fx2_v2;
+    try fx2_v2.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("hi") }, .assistant = @constCast("ok") } }, types.ConversationLanguage.default());
+    try fx2_v2.appendChildLines(&.{
+        .{ .spawned = .{ .child = "worker", .work_id = "w1", .data = "{\"agent\":\"worker\",\"fingerprint\":\"" ++ text_utils.repeat("0", 64) ++ "\"}" } },
+        .{ .finished = .{ .child = "worker", .work_id = "w1", .outcome = .ok, .data = "{}" } },
+    });
+    const children = try alloc.create(child_state.V2Children);
+    children.* = child_state.V2Children.init(alloc, fx2_v2, home);
+    fx2.agent.session_persistence.v2_children = children;
+    const fx2_host = try subagent_tool_host.Runtime.create(alloc, children, .{ .resolve_fn = IdleSubagentHost.resolve }, .{ .run_fn = IdleSubagentHost.run });
+    fx2.agent.session_persistence.subagent_host = fx2_host;
+
+    const worker = try addTestChildAgent(&app, "worker");
+    worker.parent_host = fx2_host;
+    worker.agent.session_persistence.v2 = try session_adapter.Session.openChild(alloc, store, fx2_v2.id(), "worker", home, seed);
+
+    App.AgentsAppRuntime.listRestoredSubagents(&app);
+    try std.testing.expectEqualStrings("worker", app.child_agents.items[0].id);
+    try std.testing.expectEqualStrings("fx2", app.child_agents.items[1].id);
+
+    App.AgentsAppRuntime.shutdownChildren(&app);
+    shut_down = true;
+    try std.testing.expectEqualStrings("fx2", app.child_agents.items[0].id);
+    try std.testing.expectEqualStrings("worker", app.child_agents.items[1].id);
+}
+
 test "a hidden instance's prompt that the off-screen pass moved on is counted once by a close and never sent after it" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
