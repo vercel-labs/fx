@@ -108,6 +108,12 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    // Cached test-only POSIX file mode bypass probe shared across fx and standalone modules.
+    const testing_permissions = b.createModule(.{
+        .root_source_file = b.path("src/core/shared/testing_permissions.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
 
     const exe = b.addExecutable(.{
         .name = "fx",
@@ -130,7 +136,9 @@ pub fn build(b: *std.Build) void {
     exe.root_module.addImport("build_options", build_options.createModule());
     exe.root_module.addImport("fuzz_corpus", fuzz_corpus);
     exe.root_module.addImport("fuzz_seed", fuzz_seed);
+    exe.root_module.addImport("testing_permissions", testing_permissions);
     const session_manager = addSessionManager(b, exe.root_module, target, optimize, null, fuzz_corpora);
+    session_manager.addImport("testing_permissions", testing_permissions);
     session_manager.sanitize_thread = sanitize_thread;
 
     attachColdBlobs(b, exe.root_module);
@@ -157,7 +165,9 @@ pub fn build(b: *std.Build) void {
     watcher_check.root_module.addImport("build_options", build_options.createModule());
     watcher_check.root_module.addImport("fuzz_corpus", fuzz_corpus);
     watcher_check.root_module.addImport("fuzz_seed", fuzz_seed);
-    _ = addSessionManager(b, watcher_check.root_module, target, .debug, null, fuzz_corpora);
+    watcher_check.root_module.addImport("testing_permissions", testing_permissions);
+    const watcher_session_manager = addSessionManager(b, watcher_check.root_module, target, .debug, null, fuzz_corpora);
+    watcher_session_manager.addImport("testing_permissions", testing_permissions);
     attachColdBlobs(b, watcher_check.root_module);
     attachProtocol(b, watcher_check.root_module);
     watcher_check.expect_errors = .{ .contains = "a gateway request's watcher runs beside the request, so a single-threaded build cannot send one" };
@@ -182,10 +192,22 @@ pub fn build(b: *std.Build) void {
     const run_exe_tests = runTests(b, exe_tests);
     run_exe_tests.step.dependOn(b.getInstallStep());
     // Tests launch the installed fx binary, and the session boundary test
-    // walks the source tree.
+    // walks the source tree. Local builds keep build-root paths; cross-compiled
+    // CI bundles pass -Dportable-test-paths=true so paths resolve from repo root
+    // on the target runner.
+    const portable_test_paths = b.option(
+        bool,
+        "portable-test-paths",
+        "Use repo-relative product_exe and source_root paths for cross-compiled test bundles",
+    ) orelse false;
     const test_paths = b.addOptions();
-    test_paths.addOptionPathUntracked("product_exe", b.graph.path(.install_bin, "fx"));
-    test_paths.addOptionPathUntracked("source_root", b.path("src"));
+    if (portable_test_paths) {
+        test_paths.addOption([]const u8, "product_exe", "zig-out/bin/fx");
+        test_paths.addOption([]const u8, "source_root", "src");
+    } else {
+        test_paths.addOptionPathUntracked("product_exe", b.graph.path(.install_bin, "fx"));
+        test_paths.addOptionPathUntracked("source_root", b.path("src"));
+    }
     const test_paths_module = test_paths.createModule();
     exe.root_module.addImport("test_paths", test_paths_module);
     addStagedLabs(b, exe.root_module, target, optimize);
@@ -211,6 +233,7 @@ pub fn build(b: *std.Build) void {
     const session_manager_hook_tests = b.addTest(.{
         .root_module = sessionManagerModule(b, target, optimize, null, true, fuzz_corpora),
     });
+    session_manager_hook_tests.root_module.addImport("testing_permissions", testing_permissions);
     session_manager_hook_tests.root_module.sanitize_thread = sanitize_thread;
     const session_manager_hook_surface_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -264,6 +287,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_session_manager_hook_tests.step);
     test_step.dependOn(&run_session_manager_hook_surface_tests.step);
     test_step.dependOn(&runTests(b, b.addTest(.{ .root_module = fuzz_seed })).step);
+    test_step.dependOn(&runTests(b, b.addTest(.{ .root_module = testing_permissions })).step);
     // The protocol module's tests (attachProtocol). Zig runs a test only in
     // the build whose root module holds its file, so fx's own tests skip them.
     const protocol_tests = b.addTest(.{ .root_module = b.createModule(.{
@@ -283,7 +307,7 @@ pub fn build(b: *std.Build) void {
         "Replay the fuzz targets' saved inputs; add --fuzz=N to search N new inputs",
     );
     const build_options_module = build_options.createModule();
-    const fuzz_root = createFuzzFxRoot(b, target, optimize, build_options_module, fuzz_corpus, fuzz_seed, session_manager, test_paths_module);
+    const fuzz_root = createFuzzFxRoot(b, target, optimize, build_options_module, fuzz_corpus, fuzz_seed, testing_permissions, session_manager, test_paths_module);
     addFuzzStep(b, fuzz_step, fuzz_corpora, fuzz_target, .{
         .fx = fuzz_root,
         .session_manager = session_manager,
@@ -298,6 +322,7 @@ pub fn build(b: *std.Build) void {
         "Install the coverage-instrumented fuzz replay test binaries",
     );
     const fuzz_coverage_session_manager = sessionManagerModule(b, target, optimize, null, false, fuzz_corpora);
+    fuzz_coverage_session_manager.addImport("testing_permissions", testing_permissions);
     const fuzz_coverage_fx_root = createFuzzFxRoot(
         b,
         target,
@@ -305,6 +330,7 @@ pub fn build(b: *std.Build) void {
         build_options_module,
         fuzz_corpus,
         fuzz_seed,
+        testing_permissions,
         session_manager,
         test_paths_module,
     );
@@ -352,6 +378,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
+    flight_recorder_lab.root_module.addImport("testing_permissions", testing_permissions);
     const install_flight_recorder_lab = b.addInstallArtifact(flight_recorder_lab, .{});
     const flight_recorder_lab_step = b.step(
         "flight-recorder-lab",
@@ -554,6 +581,7 @@ pub fn build(b: *std.Build) void {
     }
 
     addTestCompileStep(b, exe, test_step);
+    addInstallTestBundleStep(b, exe, test_step, test_fx_step, test_filters);
     refuseTestRunsWithTmux(b);
 }
 
@@ -598,6 +626,106 @@ fn addTestCompileStep(b: *std.Build, exe: *std.Build.Step.Compile, test_step: *s
             std.debug.panic("test-compile: no compile-only form for the test step's '{s}'", .{dependency.name});
         }
     }
+}
+
+/// `install-test-bundle` builds and installs `fx`, one unfiltered `fx-test`
+/// executable wired to `src/ci_test_runner.zig` for runtime-filtered sharding,
+/// and every `test-other` test binary under `zig-out/test-bundle/` alongside
+/// `manifest.json`. Deriving the `other` binaries from `test_step` ensures any
+/// test binary added to `zig build test` lands in the cross-compiled bundle.
+fn addInstallTestBundleStep(
+    b: *std.Build,
+    exe: *std.Build.Step.Compile,
+    test_step: *std.Build.Step,
+    test_fx_step: *std.Build.Step,
+    test_filters: []const []const u8,
+) void {
+    const step = b.step(
+        "install-test-bundle",
+        "Install fx, runtime-filtered fx-test, and every test-other binary under zig-out/test-bundle/",
+    );
+    step.dependOn(b.getInstallStep());
+
+    const ci_runner: std.Build.Step.Compile.TestRunner = .{
+        .path = b.path("src/ci_test_runner.zig"),
+        .mode = .simple,
+    };
+    const bundle_fx_tests = b.addTest(.{
+        .name = "fx-test",
+        .root_module = exe.root_module,
+        .filters = test_filters,
+        .test_runner = ci_runner,
+    });
+    const install_fx_tests = b.addInstallArtifact(bundle_fx_tests, .{
+        .dest_dir = .{ .override = .{ .custom = "test-bundle" } },
+        .dest_sub_path = "fx-test",
+    });
+    // Separate step that installs only `fx-test` (for non-zero Linux cross-compile
+    // shards that do not need to rebuild `fx` or `test-other`).
+    const fx_only_step = b.step(
+        "install-test-bundle-fx",
+        "Install only fx-test under zig-out/test-bundle/ without rebuilding fx or test-other",
+    );
+    fx_only_step.dependOn(&install_fx_tests.step);
+
+    // Serialize `fx-test` after `fx` and `test-other` inside `install-test-bundle`
+    // so their LLVM peaks do not stack on 16 GiB CI runners.
+    const full_fx_tests = b.addTest(.{
+        .name = "fx-test",
+        .root_module = exe.root_module,
+        .filters = test_filters,
+        .test_runner = ci_runner,
+    });
+    const install_full_fx_tests = b.addInstallArtifact(full_fx_tests, .{
+        .dest_dir = .{ .override = .{ .custom = "test-bundle" } },
+        .dest_sub_path = "fx-test",
+    });
+    full_fx_tests.step.dependOn(b.getInstallStep());
+    step.dependOn(&install_full_fx_tests.step);
+
+    var manifest_json: std.ArrayList(u8) = .empty;
+    manifest_json.appendSlice(b.allocator, "{\"other\":[") catch @panic("OOM");
+    var other_index: usize = 0;
+
+    for (test_step.dependencies.items) |dependency| {
+        if (std.mem.findScalar(*std.Build.Step, test_fx_step.dependencies.items, dependency) != null) {
+            if (dependency.cast(std.Build.Step.Compile)) |compile| {
+                step.dependOn(&compile.step);
+            }
+            continue;
+        }
+        if (dependency.cast(std.Build.Step.Run)) |run| {
+            const tests = run.producer orelse std.debug.panic("install-test-bundle: '{s}' is not a built binary", .{dependency.name});
+            const bin_name = b.fmt("other-{d:0>2}", .{other_index});
+            const twin = b.addTest(.{
+                .name = bin_name,
+                .root_module = tests.root_module,
+                .filters = tests.filters,
+                .test_runner = ci_runner,
+            });
+            const install_twin = b.addInstallArtifact(twin, .{
+                .dest_dir = .{ .override = .{ .custom = "test-bundle/other" } },
+                .dest_sub_path = bin_name,
+            });
+            full_fx_tests.step.dependOn(&install_twin.step);
+            step.dependOn(&install_twin.step);
+            if (other_index > 0) manifest_json.append(b.allocator, ',') catch @panic("OOM");
+            manifest_json.append(b.allocator, '"') catch @panic("OOM");
+            manifest_json.appendSlice(b.allocator, bin_name) catch @panic("OOM");
+            manifest_json.append(b.allocator, '"') catch @panic("OOM");
+            other_index += 1;
+        } else if (dependency.cast(std.Build.Step.Compile)) |compile| {
+            step.dependOn(&compile.step);
+        } else {
+            std.debug.panic("install-test-bundle: no bundle form for '{s}'", .{dependency.name});
+        }
+    }
+
+    manifest_json.appendSlice(b.allocator, "]}\n") catch @panic("OOM");
+    const wf = b.addWriteFiles();
+    const manifest_file = wf.add("manifest.json", manifest_json.items);
+    const install_manifest = b.addInstallFile(manifest_file, "test-bundle/manifest.json");
+    step.dependOn(&install_manifest.step);
 }
 
 fn addWasmArtifact(
@@ -1147,6 +1275,7 @@ fn createFuzzFxRoot(
     build_options_module: *std.Build.Module,
     fuzz_corpus: *std.Build.Module,
     fuzz_seed: *std.Build.Module,
+    testing_permissions: *std.Build.Module,
     session_manager: *std.Build.Module,
     test_paths_module: *std.Build.Module,
 ) *std.Build.Module {
@@ -1161,6 +1290,7 @@ fn createFuzzFxRoot(
     fuzz_root.addImport("build_options", build_options_module);
     fuzz_root.addImport("fuzz_corpus", fuzz_corpus);
     fuzz_root.addImport("fuzz_seed", fuzz_seed);
+    fuzz_root.addImport("testing_permissions", testing_permissions);
     fuzz_root.addImport("session_manager", session_manager);
     fuzz_root.addImport("test_paths", test_paths_module);
     return fuzz_root;

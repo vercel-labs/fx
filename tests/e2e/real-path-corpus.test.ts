@@ -1,6 +1,6 @@
 // The real-path corpus runner's own rules: which cases it selects, what it
 // refuses, and how it reads process state. The cases themselves run in
-// .github/workflows/real-path-corpus.yml.
+// .github/workflows/pr.yml.
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { REPO_ROOT } from "../evals/eval-helpers";

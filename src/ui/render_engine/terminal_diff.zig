@@ -656,6 +656,8 @@ fn flushProvisionalRelativeFrame(
     if (transition_seq.len > 0) try wire_frame.writer.writeAll(transition_seq);
     if (input.paste_events_transition == .disable) {
         try wire_frame.writer.writeAll(ui_terminal.paste_events_disable_with_fence_sequence);
+    } else if (input.paste_events_transition == .fence_only) {
+        try wire_frame.writer.writeAll(ui_terminal.theme_response_fence_query);
     }
 
     const primary_autowrap = if (input.prepared_movement) |m| m.post_movement.autowrap else input.previous.autowrap;
@@ -1250,6 +1252,8 @@ fn composeWireFrame(
     try wire_frame.writer.writeAll("\x1b[?25l");
     if (input.paste_events_transition == .disable) {
         try wire_frame.writer.writeAll(ui_terminal.paste_events_disable_with_fence_sequence);
+    } else if (input.paste_events_transition == .fence_only) {
+        try wire_frame.writer.writeAll(ui_terminal.theme_response_fence_query);
     }
     const prefix_len = wire_frame.written().len - prefix_start;
     try wire_frame.writer.writeAll(movement.bytes[movement.sync_prefix_offset..]);
@@ -2445,6 +2449,16 @@ fn writeDocumentAppendClear(
     target_rows: u16,
 ) !void {
     try out.writeAll("\x1b[0m");
+    if (start_row == 1 and start_col == 1) {
+        // Never issue ED 0 (`ESC[0J`) at row 1, col 1: tmux treats
+        // `(1, 1) + ESC[0J` as `ESC[2J` and pushes visible rows into
+        // scrollback. Erase row 1 with EL 0, then rows 2..bottom with ED 0.
+        try out.writeAll("\x1b[K");
+        if (target_rows > 1) {
+            try out.writeAll("\x1b[2;1H\x1b[0J\x1b[1;1H");
+        }
+        return;
+    }
     if (start_col < target_cols) {
         try out.writeAll("\x1b[0J");
         return;
@@ -7954,4 +7968,28 @@ test "provisional relative frame traces WouldBlock and owed tail on busy termina
         defer alloc.free(trace_bytes);
         try std.testing.expect(std.mem.find(u8, trace_bytes, case.want) != null);
     }
+}
+
+test "long reply burst: document append clear at (1, 1) avoids tmux (1, 1) ED 0" {
+    const alloc = std.testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+
+    try writeDocumentAppendClear(&out.writer, 1, 1, 80, 20);
+    const bytes = out.written();
+    // tmux treats (1, 1) + ESC[0J as ESC[2J and pushes visible rows into
+    // scrollback; row 1 must clear with ESC[K before erasing rows 2..bottom.
+    try std.testing.expect(std.mem.find(u8, bytes, "\x1b[0m\x1b[0J") == null);
+    try std.testing.expect(std.mem.find(u8, bytes, "\x1b[0m\x1b[K") != null);
+    try std.testing.expect(std.mem.find(u8, bytes, "\x1b[2;1H\x1b[0J\x1b[1;1H") != null);
+
+    var grid = try vt_emulator.Grid.init(alloc, 80, 20);
+    defer grid.deinit();
+    try grid.feed("\x1b[1;1HROW_3981\r\nROW_3982");
+    try grid.feed("\x1b[1;1H");
+    try grid.feed(bytes);
+    try std.testing.expectEqual(@as(u16, 1), grid.cursor_row);
+    try std.testing.expectEqual(@as(u16, 1), grid.cursor_col);
+    try std.testing.expectEqual(@as(u21, ' '), grid.cellAt(1, 1).?.codepoint);
+    try std.testing.expectEqual(@as(u21, ' '), grid.cellAt(2, 1).?.codepoint);
 }

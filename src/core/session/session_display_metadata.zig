@@ -242,7 +242,9 @@ fn encodeSidecar(alloc: Allocator, metadata: DisplayMetadata) ![]u8 {
 
 fn decodeSidecar(alloc: Allocator, bytes: []const u8) !DisplayMetadata {
     if (bytes.len == 0 or bytes.len > max_sidecar_bytes) return error.InvalidDisplayMetadata;
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch |err| switch (err) {
+    var parse_scratch: [2048]u8 = undefined;
+    var parse_buf: std.heap.BufferFirstAllocator = .init(&parse_scratch, alloc);
+    var parsed = std.json.parseFromSlice(std.json.Value, parse_buf.allocator(), bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidDisplayMetadata,
     };
@@ -285,13 +287,13 @@ pub fn readSidecarOrFallback(
     session_dir: *io_mod.VerifiedDir,
 ) !DisplayMetadata {
     // A special file, such as a FIFO, is never opened, so it cannot block.
-    var file = io_mod.openExistingReadOnlyRegularFile(session_dir.dir, sidecar_file, .no_follow) catch |err| switch (err) {
+    var opened = io_mod.openPrivateReadOnlyRegularFileWithStat(session_dir.dir, sidecar_file, true) catch |err| switch (err) {
         error.FileNotFound => return missingFallback(alloc),
         error.DurablePathUnsafe, error.NotDir, error.SymLinkLoop, error.IsDir => return missingFallback(alloc),
         else => return err,
     };
-    defer file.close(io_mod.getIo());
-    const bytes = io_mod.readFileToEnd(alloc, &file, max_sidecar_bytes + 1) catch |err| switch (err) {
+    defer opened.file.close(io_mod.getIo());
+    const bytes = io_mod.readOpenedRegularFileToEnd(alloc, &opened.file, opened.stat.size, max_sidecar_bytes + 1) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             debug_trace.logf("session", "event=display_sidecar_unreadable err={s}", .{@errorName(err)});

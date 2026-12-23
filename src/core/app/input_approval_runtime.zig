@@ -66,6 +66,24 @@ pub fn ApprovalRuntime(comptime App: type) type {
                     return .consumed;
                 },
                 .decision => |decision| {
+                    // Safety invariant (`RULES.md` R4.1): if an earlier byte or
+                    // action on this decision surface was dropped by the replay
+                    // guard, CPR fence, or orphan discard (for example, `'3'` in
+                    // `3\r`, a mangled arrow, or a timed-out CPR `ESC`), never
+                    // allow an affirmative decision (`.once`/`.always`, via
+                    // `Enter` OR `.number` digit) until a trusted arrow key or
+                    // DA1 fence clear resets the hint.
+                    if (comptime @hasField(App, "terminal_input_runtime")) {
+                        if (decision != .deny and
+                            app.terminal_input_runtime.decisionAffirmativeInputBlocked())
+                        {
+                            agent.approval_prompt.decision.choice_index = shown_choice;
+                            const request_id = if (agent.approval_prompt.request) |request| request.id else 0;
+                            traceBlockedAnswer(request_id, decision, "dropped_input_before_enter");
+                            requestActiveSurfaceFrame(app);
+                            return .consumed;
+                        }
+                    }
                     // A digit that picks and answers at once moves the choice
                     // first; a yes the gate drops leaves the choice the
                     // person saw.
@@ -302,6 +320,12 @@ pub fn ApprovalRuntime(comptime App: type) type {
                 app.approvalWorker(agent)
             else
                 &agent.worker;
+            // Withdraw the answered binding before waking the worker, keyed by
+            // request_id, so a stale submit cannot erase a newer binding and a
+            // fast re-prompt cannot lose its fresh one.
+            if (comptime @hasDecl(App, "withdrawAnsweredApproval")) {
+                app.withdrawAnsweredApproval(agent, request_id);
+            }
             const result = worker.submitPermissionResponse(request_id, response);
             response_submitted = true;
             switch (result) {
@@ -311,12 +335,6 @@ pub fn ApprovalRuntime(comptime App: type) type {
                         if (asker) |id| debug_trace.eventf("host", "approval_answered", .{}, "agent={s} screen={s}", .{ id, app.screenAgentId() });
                     }
                     clearApprovalPromptAfterSubmission(app, agent);
-                    // A subagent's request answered on its own screen leaves no
-                    // binding behind, so main's later answer says it no longer
-                    // waits instead of answering it a second time.
-                    if (comptime @hasDecl(App, "withdrawAnsweredApproval")) {
-                        app.withdrawAnsweredApproval(agent);
-                    }
                     app.input_runtime.input_limit_rejection = input_limit_rejection.clear();
                     requestActiveSurfaceFrame(app);
                 },
@@ -517,4 +535,74 @@ test "approval wheel keeps scrolling a committed command review after review syn
     try ApprovalRuntime(WheelApp).handleApprovalWheel(&app, (&app).agent(), .up);
     try std.testing.expectEqual(@as(usize, 3), app.approval_screen.document_scroll_rows);
     try std.testing.expect(app.shell.render_requests.hasReason(.modal));
+}
+
+test "submitExternalDecision withdraws answered approval before waking worker" {
+    const Event = enum { withdraw, submit };
+    const OrderLog = struct {
+        items: [4]Event = undefined,
+        len: usize = 0,
+        fn push(self: *@This(), event: Event) void {
+            self.items[self.len] = event;
+            self.len += 1;
+        }
+    };
+    const OrderWorker = struct {
+        log: *OrderLog,
+        pub fn submitPermissionResponse(
+            self: *@This(),
+            _: u64,
+            response: permission_request.OwnedPermissionResponse,
+        ) enum { accepted, stale, no_pending } {
+            var owned = response;
+            owned.deinit();
+            self.log.push(.submit);
+            return .accepted;
+        }
+    };
+    const OrderApp = struct {
+        alloc: std.mem.Allocator,
+        log: *OrderLog,
+        main_agent: struct {
+            approval_prompt: approval_prompt.ApprovalPrompt = .{},
+            worker: OrderWorker,
+        },
+        approval_screen: interaction_state.ApprovalScreenState = .{},
+        input_runtime: struct {
+            input_limit_rejection: input_limit_rejection.State = .{},
+        } = .{},
+        shell: struct {
+            render_requests: render_request.RenderRequestState = .{},
+        } = .{},
+
+        withdrawn_request_id: ?u64 = null,
+
+        pub fn withdrawAnsweredApproval(self: *@This(), agent: anytype, request_id: u64) void {
+            if (agent != &self.main_agent) return;
+            self.withdrawn_request_id = request_id;
+            self.log.push(.withdraw);
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    var log: OrderLog = .{};
+    var app: OrderApp = .{
+        .alloc = alloc,
+        .log = &log,
+        .main_agent = .{ .worker = .{ .log = &log } },
+    };
+    defer app.main_agent.approval_prompt.deinit(alloc);
+    try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{
+        .id = 42,
+        .label = "shell ls",
+    }));
+
+    try std.testing.expectEqual(
+        ApprovalRuntime(OrderApp).ExternalOutcome.applied,
+        try ApprovalRuntime(OrderApp).submitExternalDecision(&app, &app.main_agent, .deny),
+    );
+    try std.testing.expectEqual(@as(usize, 2), log.len);
+    try std.testing.expectEqual(Event.withdraw, log.items[0]);
+    try std.testing.expectEqual(Event.submit, log.items[1]);
+    try std.testing.expectEqual(@as(?u64, 42), app.withdrawn_request_id);
 }

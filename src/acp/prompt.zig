@@ -2401,11 +2401,7 @@ fn hasRerunMeta(obj: std.json.ObjectMap) bool {
     };
 }
 
-fn noContextToCompactOutcome(session: *server.ActiveSessionState) TerminalOutcome {
-    if (session.session_rt.agent.requested_compaction != null) {
-        debug_trace.logf("agent", "dropping the requested compaction: /compact found nothing to compact", .{});
-        session.session_rt.agent.requested_compaction = null;
-    }
+fn noContextToCompactOutcome() TerminalOutcome {
     return .{ .rpc_error = .{
         .code = ErrorCode.invalid_request,
         .message = activity_status.compactionFeedbackLabel(.{ .outcome = .no_op }),
@@ -2480,9 +2476,77 @@ fn sendManualCompactionNote(arena: Allocator, ctx: *AcpContext, route: agent_str
         debug_trace.logf("acp", "manual compaction note not built: {s}", .{@errorName(err)});
         return;
     } orelse return;
-    const sent = if (ctx.state.client_notices) ctx.sendNotice(.info, note) else ctx.sendNoticeAsText(ctx.operationalMessageId(), note);
-    // A closed client or no memory drops the note; the compaction still answers its prompt.
-    sent catch |err| debug_trace.logf("acp", "dropped the manual compaction note: bytes={d}: {s}", .{ note.len, @errorName(err) });
+    sendManualCompactionInfo(ctx, note);
+}
+
+/// `text` as an `info` Session Notice for a client that set
+/// `session.notices`, and as agent text inside the `/compact` prompt for any
+/// other. The model never reads it.
+fn sendManualCompactionInfo(ctx: *AcpContext, text: []const u8) void {
+    const sent = if (ctx.state.client_notices) ctx.sendNotice(.info, text) else ctx.sendNoticeAsText(ctx.operationalMessageId(), text);
+    // A closed client or no memory drops the text; the compaction still answers its prompt.
+    sent catch |err| debug_trace.logf("acp", "dropped manual compaction text: bytes={d}: {s}", .{ text.len, @errorName(err) });
+}
+
+/// How the person answered `compaction_note.local_compaction_question`.
+const LocalCompactionAnswer = enum { yes, no, cancelled };
+
+/// Asks `compaction_note.local_compaction_question` with
+/// `session/request_permission` on a card of fx's own, which this finishes
+/// with the answer. A dismissed question is No; a `session/cancel` while it
+/// waits is `cancelled`.
+fn askLocalCompaction(ctx: *AcpContext, alloc: Allocator, cancel_flag: *const std.atomic.Value(bool)) !LocalCompactionAnswer {
+    const request_id = server.beginPermissionRequest(ctx.state) orelse
+        return if (server.outboundClosedOrCancelled(ctx.state)) .cancelled else error.PermissionRequestAlreadyPending;
+    errdefer {
+        server.cancelPermissionRequest(ctx.state, request_id);
+        _ = server.awaitPermissionDecision(ctx.state, request_id);
+    }
+    const card_id = try alloc.print("fx-compact-{d}", .{ctx.user_turn_id});
+    defer alloc.free(card_id);
+    const question = agent_runtime.local_compaction_question;
+
+    var card: std.Io.Writer.Allocating = .init(alloc);
+    defer card.deinit();
+    try acp_types.writeToolCall(&card.writer, card_id, "compact", question, .other, .pending, null, .{});
+    try ctx.sendUpdate(card.writer.buffered());
+
+    var params: std.Io.Writer.Allocating = .init(alloc);
+    defer params.deinit();
+    try params.writer.writeAll("{\"sessionId\":");
+    try jsonrpc.writeJsonStr(ctx.session_id, &params.writer);
+    try params.writer.writeAll(",\"toolCall\":{\"toolCallId\":");
+    try jsonrpc.writeJsonStr(card_id, &params.writer);
+    try params.writer.writeAll(",\"title\":");
+    try jsonrpc.writeJsonStr(question, &params.writer);
+    try params.writer.writeAll(",\"kind\":\"other\",\"status\":\"pending\"},\"options\":[");
+    try writePermissionOption(&params.writer, "allow_once", agent_runtime.local_compaction_yes, "allow_once");
+    try params.writer.writeByte(',');
+    try writePermissionOption(&params.writer, "reject_once", agent_runtime.local_compaction_no, "reject_once");
+    try params.writer.writeAll("]}");
+    try ctx.state.writer.writeRequest(alloc, .{ .integer = @intCast(request_id) }, "session/request_permission", params.writer.buffered());
+
+    const decision = server.awaitPermissionDecision(ctx.state, request_id);
+    const answer: LocalCompactionAnswer = if (cancel_flag.load(.seq_cst)) .cancelled else switch (decision) {
+        .once, .always => .yes,
+        else => .no,
+    };
+    const shown: ?[]const u8 = switch (answer) {
+        .yes => agent_runtime.local_compaction_yes,
+        .no => agent_runtime.local_compaction_no,
+        .cancelled => null,
+    };
+    // A failed update costs only the card's status: the answer is decided.
+    finishLocalCompactionCard(ctx, alloc, card_id, if (answer == .cancelled) .failed else .completed, shown) catch |err|
+        debug_trace.logf("acp", "compaction question card not finished: {s}", .{@errorName(err)});
+    return answer;
+}
+
+fn finishLocalCompactionCard(ctx: *AcpContext, alloc: Allocator, card_id: []const u8, status: acp_types.ToolCallStatus, text: ?[]const u8) !void {
+    var finished: std.Io.Writer.Allocating = .init(alloc);
+    defer finished.deinit();
+    try acp_types.writeToolCallUpdate(&finished.writer, card_id, status, text);
+    try ctx.sendUpdate(finished.writer.buffered());
 }
 
 fn handleManualCompact(
@@ -2497,7 +2561,7 @@ fn handleManualCompact(
 ) !TerminalOutcome {
     if (session.cancel_flag.load(.seq_cst)) return .{ .stop_reason = .cancelled };
     if (session.session_rt.historyLen() == 0) {
-        return noContextToCompactOutcome(session);
+        return noContextToCompactOutcome();
     }
 
     session.pending_prompt_id = msg.id;
@@ -2537,6 +2601,11 @@ fn handleManualCompact(
     defer types.freeHistoryTurnSlice(alloc, history);
 
     const deps = agentRuntimeDeps(&ctx);
+    // A model whose provider writes the compaction block compacts by itself
+    // as requests go. A typed /compact there writes fx's own summary
+    // instead, so fx asks first, and the question replaces the note about
+    // saved thinking.
+    const asked = deps.agent_stream_provider.providerCompaction(session.model) != null;
     var start: ManualCompactStart = .{ .arena = arena, .ctx = &ctx, .deps = &deps, .model = session.model };
     const capabilities = agent_runtime.manualCompactionCapabilities(&deps, arena, session.model);
     // The summary request takes the session's turn settings, as its prompts
@@ -2577,6 +2646,26 @@ fn handleManualCompact(
     };
     defer summary_model.deinit();
 
+    const refold = try agent_runtime.keptReasoningToRefold(arena, deps.agent_stream_provider, history);
+    // Restores the conversation's calibration, which tells the size of the
+    // last request its model took.
+    const size = try agent_runtime.manualCompactionSize(arena, &session.session_rt.agent, history, capabilities, session.turn_settings.auto_compact_percent, session.provider, session.model);
+    if (asked) {
+        // A /compact with nothing to compact says so, and asks nothing.
+        if (!try agent_runtime.compactionFindsTurns(arena, history, size, .{ .provider = session.provider, .model = session.model }, refold != null, .{ .turn_id = ctx.user_turn_id })) {
+            return noContextToCompactOutcome();
+        }
+        switch (try askLocalCompaction(&ctx, alloc, &session.cancel_flag)) {
+            .yes => {},
+            .no => {
+                sendManualCompactionInfo(&ctx, activity_status.compactionFeedbackLabel(.{ .outcome = .no_op, .declined = true }));
+                observer_outcome = .completed;
+                return .{ .stop_reason = .end_turn };
+            },
+            .cancelled => return .{ .stop_reason = .cancelled },
+        }
+    }
+
     if (comptime experiment_build.included and !host_target.is_wasm) {
         if (state.hooksRuntime()) |hooks_runtime| hooks_runtime.refresh();
     }
@@ -2604,17 +2693,13 @@ fn handleManualCompact(
         } };
     }
 
-    const refold = try agent_runtime.keptReasoningToRefold(arena, deps.agent_stream_provider, history);
     const toolbox_menu = try session.session_rt.agent.compactionToolboxMenu(alloc, arena, history);
-    // Restores the conversation's calibration, which tells the size of the
-    // last request its model took.
-    const size = try agent_runtime.manualCompactionSize(arena, &session.session_rt.agent, history, capabilities, session.turn_settings.auto_compact_percent, session.provider, session.model);
     summary_model.last_taken_bytes = session.session_rt.agent.lastTakenRequestBytes(session.provider.label(), session.model);
     // The summary works in `c_allocator` under the arena, which frees as the
     // summary goes (`compactor.compact`).
     var result = agent_runtime.compactContext(arena, std.heap.c_allocator, &deps, .{
         .activity_origin = .manual,
-        .before_summary = .{ .context = &start, .run_fn = ManualCompactStart.run },
+        .before_summary = if (asked) null else .{ .context = &start, .run_fn = ManualCompactStart.run },
         .instructions = pre_compact.instructions,
         .compactor = .{
             .history = history,
@@ -2647,7 +2732,7 @@ fn handleManualCompact(
         return .{ .stop_reason = .end_turn };
     }
     if (session.cancel_flag.load(.seq_cst)) return .{ .stop_reason = .cancelled };
-    return noContextToCompactOutcome(session);
+    return noContextToCompactOutcome();
 }
 
 /// `/rename <title>` names the session `title`. A bare `/rename` asks the
@@ -5323,6 +5408,7 @@ fn executeToolCall(
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
 
     const acp_id = try pendingToolCallId(ctx, request.call_allocator, request.call);
+    // Best-effort progress update; a missed final update is closed at turn end.
     ctx.sendToolCallProgressText(acp_id, null) catch {};
 
     // The call's own copy of the sign-in lives in this arena, which frees it on
@@ -5495,11 +5581,13 @@ const AcpWebFetchProgressContext = struct {
 
 fn onWebSearchProgress(raw_ctx: *anyopaque, _: []const u8, progress: types.WebSearchProgress) void {
     const progress_ctx: *AcpWebSearchProgressContext = @ptrCast(@alignCast(raw_ctx));
+    // Best-effort progress update from a void callback; the search continues.
     progress_ctx.ctx.sendWebSearchProgress(progress_ctx.tool_call_id, progress) catch {};
 }
 
 fn onWebFetchProgress(raw_ctx: *anyopaque, _: []const u8, progress: types.WebFetchProgress) void {
     const progress_ctx: *AcpWebFetchProgressContext = @ptrCast(@alignCast(raw_ctx));
+    // Best-effort progress update from a void callback; the fetch continues.
     progress_ctx.ctx.sendWebFetchProgress(progress_ctx.tool_call_id, progress) catch {};
 }
 
@@ -7005,19 +7093,20 @@ fn finishAcpUrlElicitations(
 ) void {
     const responder: *AcpElicitationResponderContext = @ptrCast(@alignCast(raw_ctx));
     for (responder.accepted_url_ids.items) |id| {
+        defer responder.acp.state.alloc.free(id);
         if (outcome == .completed) {
             var params: std.Io.Writer.Allocating = .init(alloc);
             defer params.deinit();
             params.writer.writeAll("{\"elicitationId\":") catch continue;
             text_utils.writeJsonCompact(id, &params.writer) catch continue;
             params.writer.writeByte('}') catch continue;
+            // Best-effort completion notification; cleanup continues on write failure.
             responder.acp.state.writer.writeNotification(
                 alloc,
                 "elicitation/complete",
                 params.writer.buffered(),
             ) catch {};
         }
-        responder.acp.state.alloc.free(id);
     }
     responder.accepted_url_ids.clearRetainingCapacity();
     for (responder.accepted_legacy_urls.items) |*accepted| {

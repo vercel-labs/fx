@@ -277,6 +277,9 @@ class DevReleaseScheduleTests(unittest.TestCase):
         gate = self.jobs["gate"]
         self.assertIn("Wait for pr.yml CI gate on main", gate)
         self.assertIn("repos/{repo}/actions/workflows/pr.yml/runs", gate)
+        self.assertIn("repos/{repo}/check-suites/{check_suite_id}/check-runs", gate)
+        self.assertNotIn("/actions/runs/{run_id}/jobs", gate)
+        self.assertEqual("read", job_permissions(gate).get("checks"))
         self.assertEqual(needs(gate), {"plan"})
 
     def test_publish_waits_for_both_paths_and_runs_only_from_the_schedule_on_main(self) -> None:
@@ -299,7 +302,10 @@ class DevReleaseScheduleTests(unittest.TestCase):
         self.assertTrue(has_line(select, "GATE_RESULT: ${{ needs.gate.result }}"))
         self.assertTrue(has_line(select, "HEAD_SHA: ${{ github.sha }}"))
         self.assertIn("from scripts import green_main", select)
+        self.assertIn("repos/{repo}/check-suites/{check_suite_id}/check-runs", select)
+        self.assertNotIn("/actions/runs/{run_id}/jobs", select)
         self.assertEqual("read", job_permissions(select).get("actions"))
+        self.assertEqual("read", job_permissions(select).get("checks"))
         self.assertIn("fetch-depth: 0", select)
 
     def test_the_green_build_waits_for_a_successful_pick(self) -> None:
