@@ -295,7 +295,7 @@ pub fn compact(alloc: Allocator, work: Allocator, request: Request) !?Result {
     }
     try Progress.report(request.progress, .summarizing);
     const correction: [2]?usize = if (request.size.correction) |value| .{ value.estimated, value.measured } else .{ null, null };
-    trace.log(false, "room after compaction after_tokens={d} fixed_tokens={any} estimated_tokens={any} measured_tokens={any} kept_tokens={d} kept_used={d} compacted_tokens={d}", .{ request.size.afterTokens(), request.size.fixed_tokens, correction[0], correction[1], chosen.kept_tokens, chosen.kept_used, request.size.compactedTokens(chosen.kept_used) });
+    trace.log(false, "room after compaction after_tokens={d} fixed_tokens={any} estimated_tokens={any} measured_tokens={any} kept_tokens={d} kept_used={d} compacted_tokens={d}", .{ request.size.afterTokens(), request.size.fixed_tokens, correction[0], correction[1], chosen.kept_tokens, chosen.kept_used, request.size.compactedTokens() });
 
     var chosen_window = chosen;
     var earlier = try earlierFrom(out, request.records, chosen.earlier);
@@ -362,7 +362,7 @@ pub fn compact(alloc: Allocator, work: Allocator, request: Request) !?Result {
         .kept = try turnsFrom(out, chosen_fx.kept, request.append_messages),
         .max_prompt_tokens = request.size.summaryRequestTokens(),
         .conversation_room = if (caller.sends_after_conversation) request.size.roomAfterConversation() else null,
-        .max_text_tokens = request.size.compactedTokens(chosen_fx.kept_used),
+        .max_text_tokens = request.size.compactedTokens(),
         .counter = if (counts) &counter else null,
         .toolbox_name = request.toolbox_name,
         .toolbox_opened = request.toolbox_opened,
@@ -492,7 +492,7 @@ fn compactWithProvider(
         .turns = turns,
         .last_turn_open = chosen.splitsLastTurn(),
         .kept = try turnsFrom(out, chosen.kept, request.append_messages),
-        .max_text_tokens = request.size.compactedTokens(chosen.kept_used),
+        .max_text_tokens = request.size.compactedTokens(),
         .notes = false,
         .toolbox_name = request.toolbox_name,
         .toolbox_opened = request.toolbox_opened,
@@ -1066,7 +1066,7 @@ test "a provider's block over a text past its room folds fx's text into its ledg
     try std.testing.expect(std.mem.find(u8, second.model_text, "ASK_0 ") == null);
     try std.testing.expect(std.mem.find(u8, second.model_text, "Earlier compactions are saved whole as L1") != null);
     for (payload.turns) |turn| try std.testing.expect(turn.number > first_payload.turn_count);
-    try std.testing.expect(token_estimate.textTokens(second.model_text) <= size.compactedTokens(0));
+    try std.testing.expect(token_estimate.textTokens(second.model_text) <= size.compactedTokens());
     // No model wrote any of it.
     try std.testing.expectEqual(@as(usize, 0), Provider.sends);
     try std.testing.expectEqual(@as(usize, 2), Provider.blocks);
