@@ -4997,9 +4997,11 @@ test "only a subagent report's detail carries the report mark" {
     try std.testing.expect(!own_call.subagent_report);
     try std.testing.expectEqual(types.UpdateSource.subagent, own_call.update_source);
 
-    // A peer report whose body looks like a tool permission denial JSON keeps
-    // its body for Ctrl+O and is never rewritten into `.denied`.
-    const denial_body = "{\"error\":{\"type\":\"permission_denied\",\"reason\":\"auto_denied\"}}";
+    // A report whose body looks like a tool permission denial JSON keeps its
+    // body for Ctrl+O and is never rewritten into `.denied`, and a succeeded
+    // historical tool call keeps its body too.
+    const denial_body = "{\"error\":{\"type\":\"tool_permission_denied\",\"reason\":\"auto_denied\"}}";
+    try std.testing.expect(tool_result_errors.toolPermissionDenialReason(denial_body) != null);
     var peer_result = result;
     peer_result.output = @constCast(denial_body);
     peer_result.output_bytes = denial_body.len;
@@ -5007,8 +5009,22 @@ test "only a subagent report's detail carries the report mark" {
     const peer_id = try runtime.writeCompletedToolStatusReturningEntryId(alloc, &metrics, .completed, "from @frontend", true);
     try runtime.attachSubagentReportDetail(alloc, peer_id, call, peer_result, .peer);
     const peer_detail = runtime.toolDetailForEntry(peer_id).?;
-    try std.testing.expectEqual(types.ToolOutcomeKind.completed, peer_detail.outcome);
+    try std.testing.expectEqual(types.ToolOutcomeKind.completed, peer_detail.outcome.?);
     try std.testing.expectEqualStrings(denial_body, peer_detail.result.?);
+
+    var failed_report_result = peer_result;
+    failed_report_result.status = .failure;
+    const failed_report_id = try runtime.writeCompletedToolStatusReturningEntryId(alloc, &metrics, .failed, "reviewer failed · denied", true);
+    try runtime.attachSubagentReportDetail(alloc, failed_report_id, call, failed_report_result, .subagent);
+    const failed_report_detail = runtime.toolDetailForEntry(failed_report_id).?;
+    try std.testing.expectEqual(types.ToolOutcomeKind.failed, failed_report_detail.outcome.?);
+    try std.testing.expectEqualStrings(denial_body, failed_report_detail.result.?);
+
+    const ok_call_id = try runtime.writeCompletedToolStatusReturningEntryId(alloc, &metrics, .completed, "Finished subagent", true);
+    try runtime.attachHistoricalToolDetail(alloc, ok_call_id, call, .subagent, peer_result);
+    const ok_call_detail = runtime.toolDetailForEntry(ok_call_id).?;
+    try std.testing.expectEqual(types.ToolOutcomeKind.completed, ok_call_detail.outcome.?);
+    try std.testing.expectEqualStrings(denial_body, ok_call_detail.result.?);
 }
 
 test "an MCP call's detail keeps the server and tool core named, live and after a resume" {

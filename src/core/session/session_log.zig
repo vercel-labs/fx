@@ -1274,6 +1274,7 @@ fn findConversationReplayWindow(
 pub const ConversationTurnBuilder = struct {
     alloc: Allocator,
     user: ?types.UserTurn = null,
+    user_author_set: bool = false,
     pending_assistant: ?[]u8 = null,
     pending_replay: ?types.ProviderReplay = null,
     calls: std.ArrayList(types.ToolCall) = .empty,
@@ -1471,10 +1472,14 @@ pub const ConversationTurnBuilder = struct {
         });
     }
 
-    /// Marks who wrote the message that opened the turn being built.
+    /// Marks who wrote the message that opened the turn being built, once per
+    /// turn; a duplicate `author` item is rejected so it cannot overwrite an
+    /// earlier attribution.
     pub fn setUserAuthor(self: *ConversationTurnBuilder, author: types.MessageAuthor) !void {
         if (self.user) |*user| {
+            if (self.user_author_set) return error.InvalidConversationFrame;
             user.author = author;
+            self.user_author_set = true;
         } else return error.InvalidConversationFrame;
     }
 
@@ -1756,6 +1761,7 @@ pub const ConversationTurnBuilder = struct {
         );
         const user = self.user.?;
         self.user = null;
+        self.user_author_set = false;
         self.pending_assistant = null;
         const replay = self.pending_replay;
         self.pending_replay = null;
@@ -1842,6 +1848,7 @@ pub const ConversationTurnBuilder = struct {
         );
         const user = self.user.?;
         self.user = null;
+        self.user_author_set = false;
         return .{ .interrupted = .{
             .user = user,
             .assistant = assistant,
@@ -2900,4 +2907,36 @@ test "isConversationMetadata scans the full JSON document and uses last schema_v
     try std.testing.expect(!try isConversationMetadata(alloc, "{\"schema_version\":4,\"schema_version\":{\"nested\":4}}"));
     try std.testing.expect(!try isConversationMetadata(alloc, "{\"schema_version\":4,\"broken\":"));
     try std.testing.expect(!try isConversationMetadata(alloc, "{\"schema_version\":4} junk"));
+}
+
+test "ConversationTurnBuilder.setUserAuthor rejects duplicate author items in one turn" {
+    const alloc = std.testing.allocator;
+    var builder = ConversationTurnBuilder.init(alloc);
+    defer builder.deinit();
+
+    try std.testing.expectError(error.InvalidConversationFrame, builder.setUserAuthor(.peer));
+
+    try builder.begin(.{ .text = "peer message" });
+    try builder.setUserAuthor(.peer);
+    try std.testing.expectError(error.InvalidConversationFrame, builder.setUserAuthor(.user));
+    try std.testing.expectError(error.InvalidConversationFrame, builder.setUserAuthor(.child));
+    try std.testing.expectError(error.InvalidConversationFrame, builder.setUserAuthor(.peer));
+    const peer_turn = try builder.finishAssistant(.{});
+    defer types.freeHistoryTurn(alloc, peer_turn);
+    try std.testing.expectEqual(types.MessageAuthor.peer, peer_turn.assistant.user.author);
+
+    // Finishing resets the guard for the next turn, including interrupted turns.
+    try builder.begin(.{ .text = "child message" });
+    try builder.setUserAuthor(.child);
+    try std.testing.expectError(error.InvalidConversationFrame, builder.setUserAuthor(.user));
+    const child_turn = try builder.finishInterrupted(.{ .reason = .cancelled });
+    defer types.freeHistoryTurn(alloc, child_turn);
+    try std.testing.expectEqual(types.MessageAuthor.child, child_turn.interrupted.user.author);
+
+    try builder.begin(.{ .text = "user message" });
+    try builder.setUserAuthor(.user);
+    try std.testing.expectError(error.InvalidConversationFrame, builder.setUserAuthor(.peer));
+    const user_turn = try builder.finishAssistant(.{});
+    defer types.freeHistoryTurn(alloc, user_turn);
+    try std.testing.expectEqual(types.MessageAuthor.user, user_turn.assistant.user.author);
 }
