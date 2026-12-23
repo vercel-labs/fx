@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
 import { owesTerminal, refusalAfterStop, refusalOfStoppedTerminal, requireTerminalScope, stopBusyReader } from "./busy-terminal";
-import { DONE, FRAME_BYTES, PROMPT_ROW, TIMEOUT, TRANSCRIPT_VIEW_HINT, endedFrames, exitStatus, frameFacts, historyWritten, measureResizes, outputEvents, owedFrameTails, paintedRead, progressSent, resumeWithLiveTurn, type OutputEvent } from "./resume-fill-harness";
+import { DONE, FRAME_BYTES, PROMPT_ROW, TIMEOUT, TRANSCRIPT_VIEW_HINT, endedFrames, exitStatus, frameFacts, historyWritten, measureResizes, outputEvents, owedFrameTails, paintedRead, partialFrames, progressSent, resumeWithLiveTurn, type OutputEvent } from "./resume-fill-harness";
 import { composerContains, tmuxAvailable, turnSettled } from "./tmux-helpers";
 
 /// The stress cases run only with `FX_RESUME_FILL_STRESS=1`. They take
@@ -252,6 +252,57 @@ describe("the harness counts the tails of the frames a busy terminal cut", () =>
     const trace = plan("1") + "1 [terminal] frame owed bytes=2688\n" + sent("2", 1000, 1688);
     expect(owedFrameTails(trace)).toEqual({ resets_cut: 0, frames_while_owed: 0, tail_left: 1688 });
     expect(owedFrameTails(trace + "3 [terminal] owed frame bytes dropped bytes=1688 reason=deinit\n").tail_left).toBe(0);
+  });
+});
+
+describe("the harness checks that every refused whole frame enters recovery and retries", () => {
+  const zeroRefusal = (at: string) =>
+    `${at} [frame_commit] wire_frame bytes=4078 accepted_bytes=0 applied_scroll_rows=0 cleanup=none err=WouldBlock reset=none\n`;
+  const recovering = (at: string) =>
+    `${at} [scroll] transcript_transition_commit state=recovering accepted_resize_reflow_rows=0 accepted_semantic_rows=0\n`;
+  const stable = (at: string) =>
+    `${at} [scroll] transcript_transition_commit state=stable start=1 visual_offset=100 history_visual_offset=100\n`;
+
+  test("a refused whole frame that enters recovering and later commits stable counts as retried", () => {
+    const counts = partialFrames(zeroRefusal("1") + recovering("1") + stable("2"));
+    expect(counts).toMatchObject({
+      would_block: 1,
+      owed_frames: 0,
+      refused_whole_frames: 1,
+      dropped_refused_whole_frames: 0,
+      retried_refused_whole_frames: 1,
+      recovering_commits: 1,
+    });
+  });
+
+  test("consecutive refused whole frames that both enter recovering count as retried once stable commits", () => {
+    const counts = partialFrames(zeroRefusal("1") + recovering("1") + zeroRefusal("2") + recovering("2") + stable("3"));
+    expect(counts).toMatchObject({
+      refused_whole_frames: 2,
+      dropped_refused_whole_frames: 0,
+      retried_refused_whole_frames: 2,
+      recovering_commits: 2,
+    });
+  });
+
+  test("a refused whole frame committed as stable without recovering counts as dropped", () => {
+    const counts = partialFrames(zeroRefusal("1") + stable("1") + stable("2"));
+    expect(counts).toMatchObject({
+      refused_whole_frames: 1,
+      dropped_refused_whole_frames: 1,
+      retried_refused_whole_frames: 0,
+      recovering_commits: 0,
+    });
+  });
+
+  test("a refused whole frame that stays in recovering without a later stable commit is not retried", () => {
+    const counts = partialFrames(zeroRefusal("1") + recovering("1"));
+    expect(counts).toMatchObject({
+      refused_whole_frames: 1,
+      dropped_refused_whole_frames: 0,
+      retried_refused_whole_frames: 0,
+      recovering_commits: 1,
+    });
   });
 });
 
@@ -586,15 +637,11 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
   /// (`refused_whole_frames > 0` with `accepted_bytes=0`, where fx leaves the frame
   /// uncommitted and redraws it once POLLOUT clears `would_block`,
   /// `src/ui/render_engine/terminal_diff.zig`).
-  function expectTerminalRefusalRecovered(partial: {
-    would_block: number;
-    owed_frames: number;
-    refused_whole_frames: number;
-    owed_bytes_sent: number;
-    owed_drained: number;
-  }) {
+  function expectTerminalRefusalRecovered(partial: ReturnType<typeof partialFrames>) {
     expect(partial.would_block).toBeGreaterThan(0);
     expect(partial.owed_frames + partial.refused_whole_frames).toBeGreaterThan(0);
+    expect(partial.dropped_refused_whole_frames).toBe(0);
+    expect(partial.retried_refused_whole_frames).toBe(partial.refused_whole_frames);
     if (partial.owed_frames > 0) {
       expect(partial.owed_bytes_sent).toBeGreaterThan(0);
       expect(partial.owed_drained).toBeGreaterThan(0);
