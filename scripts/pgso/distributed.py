@@ -1128,6 +1128,7 @@ def _load_benchmark_seeds(
             merged_raw_profiles=merged_raw_profiles,
             merged_profile=pair_paths.merged_profile,
             profile_use_ir=pair_paths.profile_use_ir,
+            bitcode=pair_paths.bitcode,
         )
     missing = [plan.selector for plan in BENCHMARK_PLANS if plan.selector not in pairs]
     if missing:
@@ -1221,6 +1222,28 @@ def _load_relinked_benchmark_documents(
     return loaded
 
 
+def _expected_benchmark_function_names(
+    evidence: Mapping[str, object],
+    plan: BenchmarkPlan,
+    function_modes: Mapping[str, object],
+) -> set[str]:
+    """Return the expected benchmark-side function names for `plan`."""
+    raw_source_names = evidence.get("supplement_source_function_names")
+    if raw_source_names is not None:
+        if not isinstance(raw_source_names, list):
+            raise PgsoError(f"benchmark candidate functions are invalid: {plan.selector}")
+        if raw_source_names:
+            if len(raw_source_names) != len(function_modes) or not all(
+                isinstance(n, str) and n for n in raw_source_names
+            ):
+                raise PgsoError(f"benchmark candidate functions are invalid: {plan.selector}")
+            prefix = f"{plan.profile_module};"
+            if any(not n.startswith(prefix) for n in raw_source_names):
+                raise PgsoError(f"benchmark candidate functions are invalid: {plan.selector}")
+            return {n[len(prefix) :] for n in raw_source_names}
+    return set(function_modes)
+
+
 def _merge_relinked_benchmark_supplements(
     cand_supplements: Mapping[str, object],
     relinks_dir: pathlib.Path,
@@ -1267,7 +1290,12 @@ def _merge_relinked_benchmark_supplements(
             mode not in ("speed", "optimized_away") for mode in function_modes.values()
         ):
             raise PgsoError(f"benchmark profile functions are invalid: {plan.selector}")
-        if set(benchmark_modes) != set(function_modes) or any(
+        expected_benchmark_names = _expected_benchmark_function_names(
+            cand_entry,
+            plan,
+            function_modes,
+        )
+        if set(benchmark_modes) != expected_benchmark_names or any(
             mode not in ("speed", "optimized_away") for mode in benchmark_modes.values()
         ):
             raise PgsoError(f"benchmark candidate functions are invalid: {plan.selector}")
@@ -1287,6 +1315,10 @@ def _merge_relinked_benchmark_supplements(
             "functions": dict(function_modes),
             "benchmark_functions": dict(benchmark_modes),
         }
+        for names_key in ("supplement_function_names", "supplement_source_function_names"):
+            raw_list = cand_entry.get(names_key)
+            if isinstance(raw_list, list):
+                entry[names_key] = list(raw_list)
         for hash_key in ("candidate_profile_sha256", "mapped_profile_sha256", "candidate_sha256"):
             val = entry[hash_key]
             if not isinstance(val, str) or not val:
@@ -1357,7 +1389,12 @@ def _load_prebuilt_benchmark_pairs(
             evidence.get("benchmark_functions"),
             f"{plan.selector} benchmark function modes",
         )
-        if set(benchmark_modes) != set(function_modes) or any(
+        expected_benchmark_names = _expected_benchmark_function_names(
+            evidence,
+            plan,
+            function_modes,
+        )
+        if set(benchmark_modes) != expected_benchmark_names or any(
             mode not in ("speed", "optimized_away")
             for mode in benchmark_modes.values()
         ):

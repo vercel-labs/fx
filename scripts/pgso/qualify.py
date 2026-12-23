@@ -1233,6 +1233,8 @@ def profile_linked_benchmark_evidence(
             ),
             "functions": function_modes,
             "benchmark_functions": benchmark_modes,
+            "supplement_function_names": list(linked.supplement.function_names),
+            "supplement_source_function_names": list(benchmark_profile_names),
         }
     return evidence
 

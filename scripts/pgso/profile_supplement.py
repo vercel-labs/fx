@@ -93,11 +93,13 @@ def speed_shaped_functions(
     allowed_prefixes: Sequence[str],
     *,
     benchmark_text: str | None = None,
+    benchmark_records: Sequence[ProfileRecord] | None = None,
     source_module: str | None = None,
 ) -> tuple[str, ...]:
     if not allowed_prefixes or any(not prefix for prefix in allowed_prefixes):
         raise PgsoError("profile supplement requires nonempty function prefixes")
-    if (benchmark_text is None) != (source_module is None):
+    has_benchmark = benchmark_text is not None or benchmark_records is not None
+    if has_benchmark != (source_module is not None):
         raise PgsoError(
             "benchmark_text and source_module must be provided together"
         )
@@ -110,15 +112,19 @@ def speed_shaped_functions(
         if any(name.startswith(prefix) for prefix in allowed_prefixes)
         and "minsize" not in attributes.split()
     ]
-    if benchmark_text is not None and source_module is not None:
-        benchmark_records = _parse_profile(benchmark_text)
+    if has_benchmark and source_module is not None:
+        parsed_benchmark = (
+            benchmark_records
+            if benchmark_records is not None
+            else _parse_profile(benchmark_text or "")
+        )
         benchmark_cold_threshold = _cold_counter_threshold(
-            benchmark_records,
+            parsed_benchmark,
             cutoff=BENCHMARK_PROFILE_SUMMARY_CUTOFF_COLD,
         )
         source_prefix = f"{source_module};"
         seen = set(selected)
-        for record in benchmark_records:
+        for record in parsed_benchmark:
             if not record.name.startswith(source_prefix):
                 continue
             function_name = record.name[len(source_prefix) :]
@@ -269,9 +275,9 @@ _IR_SPACE_BEFORE_COMMA_RE = re.compile(r"\s+,")
 _IR_STRUCT_NUM_RE = re.compile(r"__struct_[0-9]+")
 _IR_ANON_NUM_RE = re.compile(r"__anon_[0-9]+")
 _IR_ALLOCA_PREFIX_RE = re.compile(r"^(?:%\S+\s*=\s*)?alloca\s+")
+_IR_LOAD_PREFIX_RE = re.compile(r"^(?:%\S+\s*=\s*)?load\s+(?:atomic\s+)?(?:volatile\s+)?")
+_IR_STORE_PREFIX_RE = re.compile(r"^store\s+(?:atomic\s+)?(?:volatile\s+)?")
 _IR_ALIGN_CLAUSE_RE = re.compile(r"^align\s+(\d+)$")
-_IR_LOAD_RE = re.compile(r"^(?:%\S+\s*=\s*)?load\s+(?:volatile\s+)?(.+?),\s*ptr\b.*?(align\s+\d+)?")
-_IR_STORE_RE = re.compile(r"^store\s+(?:volatile\s+)?(.+?)\s+[^,\s]+,\s*ptr\b.*?(align\s+\d+)?")
 _IR_GEP_RE = re.compile(r"^(?:%\S+\s*=\s*)?getelementptr\s+(?:inbounds\s+)?(?:nuw\s+)?(?:nsw\s+)?(.+?),\s*ptr\b")
 
 
@@ -321,6 +327,14 @@ def _split_top_level_commas(text: str) -> list[str]:
     return parts
 
 
+def _extract_align_clause(clauses: Sequence[str]) -> str:
+    for clause in clauses:
+        align_match = _IR_ALIGN_CLAUSE_RE.match(clause)
+        if align_match is not None:
+            return _normalize_align(f"align {align_match.group(1)}")
+    return ""
+
+
 def _parse_alloca(stripped: str) -> tuple[str, str] | None:
     prefix = _IR_ALLOCA_PREFIX_RE.match(stripped)
     if prefix is None:
@@ -328,13 +342,59 @@ def _parse_alloca(stripped: str) -> tuple[str, str] | None:
     clauses = _split_top_level_commas(stripped[prefix.end() :])
     if not clauses or not clauses[0]:
         return None
-    align = ""
-    for clause in clauses[1:]:
-        align_match = _IR_ALIGN_CLAUSE_RE.match(clause)
-        if align_match is not None:
-            align = _normalize_align(f"align {align_match.group(1)}")
-            break
-    return clauses[0], align
+    return clauses[0], _extract_align_clause(clauses[1:])
+
+
+def _parse_load(stripped: str) -> tuple[str, str] | None:
+    prefix = _IR_LOAD_PREFIX_RE.match(stripped)
+    if prefix is None:
+        return None
+    clauses = _split_top_level_commas(stripped[prefix.end() :])
+    if len(clauses) < 2 or not clauses[0] or not clauses[1].startswith("ptr"):
+        return None
+    return clauses[0], _extract_align_clause(clauses[2:])
+
+
+def _strip_store_value_operand(typed_value: str) -> str:
+    """Split `<llvm-type> <value>` into `<llvm-type>` even when `<llvm-type>`
+    is a struct/array containing spaces and commas."""
+    depth = 0
+    in_quotes = False
+    escaped = False
+    last_top_space = -1
+    for index, ch in enumerate(typed_value):
+        if in_quotes:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_quotes = False
+            continue
+        if ch == '"':
+            in_quotes = True
+        elif ch in "{[<(":
+            depth += 1
+        elif ch in "}]>)" and depth > 0:
+            depth -= 1
+        elif ch.isspace() and depth == 0:
+            last_top_space = index
+    if last_top_space <= 0:
+        return ""
+    return typed_value[:last_top_space].strip()
+
+
+def _parse_store(stripped: str) -> tuple[str, str] | None:
+    prefix = _IR_STORE_PREFIX_RE.match(stripped)
+    if prefix is None:
+        return None
+    clauses = _split_top_level_commas(stripped[prefix.end() :])
+    if len(clauses) < 2 or not clauses[1].startswith("ptr"):
+        return None
+    value_type = _strip_store_value_operand(clauses[0])
+    if not value_type:
+        return None
+    return value_type, _extract_align_clause(clauses[2:])
 
 
 def _normalize_function_block(lines: Sequence[str]) -> str:
@@ -361,21 +421,20 @@ def _normalize_function_block(lines: Sequence[str]) -> str:
     mem_types: set[str] = set()
     for raw_line in lines[1:-1]:
         stripped = raw_line.strip()
-        alloca_parsed = _parse_alloca(stripped)
-        if alloca_parsed is not None:
-            alloca_type, alloca_align = alloca_parsed
-            mem_types.add(f"alloca:{_normalize_ir_type(alloca_type)}:{alloca_align}")
-            continue
-        for kind, pattern in (
-            ("load", _IR_LOAD_RE),
-            ("store", _IR_STORE_RE),
-            ("gep", _IR_GEP_RE),
+        for kind, parser in (
+            ("alloca", _parse_alloca),
+            ("load", _parse_load),
+            ("store", _parse_store),
         ):
-            match = pattern.match(stripped)
-            if match is not None:
-                align = _normalize_align(match.group(2) if pattern.groups >= 2 else None)
-                mem_types.add(f"{kind}:{_normalize_ir_type(match.group(1))}:{align}")
+            parsed = parser(stripped)
+            if parsed is not None:
+                op_type, op_align = parsed
+                mem_types.add(f"{kind}:{_normalize_ir_type(op_type)}:{op_align}")
                 break
+        else:
+            gep_match = _IR_GEP_RE.match(stripped)
+            if gep_match is not None:
+                mem_types.add(f"gep:{_normalize_ir_type(gep_match.group(1))}:")
     return f"{ret_norm}({params_norm})|{';'.join(sorted(mem_types))}"
 
 
@@ -566,8 +625,10 @@ def _signatures_from_bitcode(
 def _bitcode_signature_pair(
     toolchain: Toolchain,
     *,
-    source_text: str,
-    destination_text: str,
+    source_text: str | None = None,
+    destination_text: str | None = None,
+    source_records: Sequence[ProfileRecord] | None = None,
+    destination_records: Sequence[ProfileRecord] | None = None,
     source_module: str,
     destination_module: str,
     allowed_prefixes: Sequence[str],
@@ -590,9 +651,17 @@ def _bitcode_signature_pair(
             raise PgsoError(f"{label} is missing or empty: {path}")
     if not allowed_prefixes:
         return None, None
+    parsed_source = (
+        source_records if source_records is not None else _parse_profile(source_text or "")
+    )
+    parsed_destination = (
+        destination_records
+        if destination_records is not None
+        else _parse_profile(destination_text or "")
+    )
     src_names, dst_names = _collect_unmatched_generic_names(
-        _parse_profile(source_text),
-        _parse_profile(destination_text),
+        parsed_source,
+        parsed_destination,
         source_prefix=f"{source_module};",
         destination_prefix=f"{destination_module};",
         allowed_prefixes=allowed_prefixes,
@@ -618,6 +687,8 @@ def extract_compatible_profile(
     destination_ir_text: str | None = None,
     source_signatures: Mapping[str, str] | None = None,
     destination_signatures: Mapping[str, str] | None = None,
+    _production_records: Sequence[ProfileRecord] | None = None,
+    _benchmark_records: Sequence[ProfileRecord] | None = None,
 ) -> ProfileSupplement:
     if not source_module or ";" in source_module:
         raise PgsoError("invalid benchmark profile module name")
@@ -629,8 +700,16 @@ def extract_compatible_profile(
         raise PgsoError("profile supplement requires speed-shaped functions")
     speed_function_set = set(speed_functions)
 
-    production_records = _parse_profile(production_text)
-    benchmark_records = _parse_profile(benchmark_text)
+    production_records = (
+        _production_records
+        if _production_records is not None
+        else _parse_profile(production_text)
+    )
+    benchmark_records = (
+        _benchmark_records
+        if _benchmark_records is not None
+        else _parse_profile(benchmark_text)
+    )
     maximum_counter = (
         _cold_counter_threshold(production_records)
         * SUPPLEMENT_COLD_THRESHOLD_MULTIPLIER
@@ -771,13 +850,23 @@ def map_production_profile(
     destination_ir_text: str | None = None,
     source_signatures: Mapping[str, str] | None = None,
     destination_signatures: Mapping[str, str] | None = None,
+    _production_records: Sequence[ProfileRecord] | None = None,
+    _benchmark_records: Sequence[ProfileRecord] | None = None,
 ) -> MappedProfile:
     if not source_module or ";" in source_module:
         raise PgsoError("invalid production profile module name")
     if not destination_module or ";" in destination_module:
         raise PgsoError("invalid benchmark profile module name")
-    production_records = _parse_profile(production_text)
-    benchmark_records = _parse_profile(benchmark_text)
+    production_records = (
+        _production_records
+        if _production_records is not None
+        else _parse_profile(production_text)
+    )
+    benchmark_records = (
+        _benchmark_records
+        if _benchmark_records is not None
+        else _parse_profile(benchmark_text)
+    )
     source_prefix = f"{source_module};"
     destination_prefix = f"{destination_module};"
     src_len = len(source_prefix)
@@ -789,6 +878,7 @@ def map_production_profile(
 
     compatible: list[str] = []
     blocks: list[str] = []
+    verified_slots: list[tuple[int, ProfileRecord, str, str]] = []
     fallback_slots: list[tuple[int, ProfileRecord, str]] = []
     total_counter_value = 0
     for index, record in enumerate(production_records):
@@ -811,18 +901,18 @@ def map_production_profile(
                     renamed_fn is not None
                     and allowed_fallback_prefixes
                     and (allowed_fn_set is None or function_name in allowed_fn_set)
-                    and any(renamed_fn.startswith(prefix) for prefix in allowed_fallback_prefixes)
+                    and any(function_name.startswith(prefix) for prefix in allowed_fallback_prefixes)
                 ):
-                    renamed_dest_name = destination_prefix + renamed_fn
-                    renamed_dest = benchmark_by_name.get(renamed_dest_name)
                     if (
-                        renamed_dest is not None
-                        and renamed_dest.function_hash == record.function_hash
-                        and len(renamed_dest.counters) == len(record.counters)
+                        not any(renamed_fn.startswith(prefix) for prefix in allowed_fallback_prefixes)
+                        or not is_renumbered_generic(function_name)
+                        or not is_renumbered_generic(renamed_fn)
+                        or generic_base(function_name) != generic_base(renamed_fn)
                     ):
-                        compatible.append(renamed_fn)
-                        blocks.append("\n".join((renamed_dest_name, *record.lines[1:])))
-                        continue
+                        raise PgsoError(
+                            f"invalid verified rename: {function_name} -> {renamed_fn}"
+                        )
+                    verified_slots.append((index, record, function_name, renamed_fn))
             elif (
                 allowed_fallback_prefixes
                 and (allowed_fn_set is None or function_name in allowed_fn_set)
@@ -835,6 +925,37 @@ def map_production_profile(
             f"{index}.{record.function_hash}"
         )
         blocks.append("\n".join((summary_name, *record.lines[1:])))
+
+    if verified_slots:
+        claimed_destinations = {destination_prefix + name for name in compatible}
+        exact_by_index = {
+            index: record.name[src_len:]
+            for index, record in enumerate(production_records)
+            if record.name.startswith(source_prefix)
+            and (destination_prefix + record.name[src_len:]) in claimed_destinations
+        }
+        verified_by_index: dict[int, str] = {}
+        for index, record, _fn, renamed_fn in verified_slots:
+            renamed_dest_name = destination_prefix + renamed_fn
+            if renamed_dest_name in claimed_destinations:
+                raise PgsoError(
+                    f"verified rename collides on destination function: {renamed_fn}"
+                )
+            renamed_dest = benchmark_by_name.get(renamed_dest_name)
+            if (
+                renamed_dest is not None
+                and renamed_dest.function_hash == record.function_hash
+                and len(renamed_dest.counters) == len(record.counters)
+            ):
+                claimed_destinations.add(renamed_dest_name)
+                blocks[index] = "\n".join((renamed_dest_name, *record.lines[1:]))
+                verified_by_index[index] = renamed_fn
+        if verified_by_index:
+            compatible = [
+                name
+                for index in range(len(production_records))
+                if (name := exact_by_index.get(index) or verified_by_index.get(index)) is not None
+            ]
 
     if fallback_slots:
         claimed_destinations = {destination_prefix + name for name in compatible}
@@ -1012,16 +1133,20 @@ def _build_supplement_from_texts(
 ) -> ProfileSupplement:
     production_profile_text = read_text(production_text, "production text profile")
     benchmark_profile_text = read_text(benchmark_text, "benchmark text profile")
+    need_bitcode = production_bitcode is not None or benchmark_bitcode is not None
+    production_records = _parse_profile(production_profile_text) if need_bitcode else None
+    benchmark_records = _parse_profile(benchmark_profile_text) if need_bitcode else None
     speed_functions = speed_shaped_functions(
         read_text(benchmark_ir, "benchmark profile-use IR", errors="replace"),
         allowed_prefixes,
-        benchmark_text=benchmark_profile_text,
+        benchmark_text=None if benchmark_records is not None else benchmark_profile_text,
+        benchmark_records=benchmark_records,
         source_module=source_module,
     )
     src_sigs, dst_sigs = _bitcode_signature_pair(
         toolchain,
-        source_text=benchmark_profile_text,
-        destination_text=production_profile_text,
+        source_records=benchmark_records,
+        destination_records=production_records,
         source_module=source_module,
         destination_module=destination_module,
         allowed_prefixes=allowed_prefixes,
@@ -1039,6 +1164,8 @@ def _build_supplement_from_texts(
         speed_functions=speed_functions,
         source_signatures=src_sigs,
         destination_signatures=dst_sigs,
+        _production_records=production_records,
+        _benchmark_records=benchmark_records,
     )
 
 
@@ -1147,10 +1274,13 @@ def create_mapped_benchmark_profile(
         )
         production_profile_text = read_text(production_text, "production text profile")
         benchmark_profile_text = read_text(benchmark_text, "benchmark text profile")
+        need_bitcode = production_bitcode is not None or benchmark_bitcode is not None
+        production_records = _parse_profile(production_profile_text) if need_bitcode else None
+        benchmark_records = _parse_profile(benchmark_profile_text) if need_bitcode else None
         src_sigs, dst_sigs = _bitcode_signature_pair(
             toolchain,
-            source_text=production_profile_text,
-            destination_text=benchmark_profile_text,
+            source_records=production_records,
+            destination_records=benchmark_records,
             source_module=source_module,
             destination_module=destination_module,
             allowed_prefixes=allowed_fallback_prefixes,
@@ -1169,6 +1299,8 @@ def create_mapped_benchmark_profile(
             verified_renames=verified_renames,
             source_signatures=src_sigs,
             destination_signatures=dst_sigs,
+            _production_records=production_records,
+            _benchmark_records=benchmark_records,
         )
         write_text(output_text, mapped.text, "mapped benchmark text profile")
         progress.started.add(temporary)

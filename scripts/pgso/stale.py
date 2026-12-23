@@ -75,7 +75,6 @@ from scripts.clean_git import clean_git_environment, git_command
 from scripts.pgso import platforms
 from scripts.pgso.corpus import load_corpus, run_corpus
 from scripts.pgso.model import (
-    _RENUMBERED_GENERIC,
     PgsoError,
     copy_file,
     generic_base,

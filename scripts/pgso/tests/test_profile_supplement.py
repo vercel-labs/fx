@@ -1565,3 +1565,192 @@ define internal fastcc void @core.workspace.file_index.alignBest__func_2(ptr %0)
             ("core.workspace.file_index.alignBest__func_747",),
             mapped.compatible_function_names,
         )
+
+    def test_load_and_store_capture_alignment_distinguishing_align_2_vs_align_8(self) -> None:
+        from scripts.pgso.profile_supplement import extract_normalized_ir_signatures
+
+        ir = """
+define internal fastcc void @mem.copy__func_1(ptr %0) unnamed_addr #0 {
+  %1 = load i8, ptr %0, align 2
+  store i8 %1, ptr %0, align 2
+  %2 = load { ptr, i64 }, ptr %0, align 4
+  store { ptr, i64 } %2, ptr %0, align 4
+  ret void
+}
+define internal fastcc void @mem.copy__func_2(ptr %0) unnamed_addr #0 {
+  %1 = load i8, ptr %0, align 8
+  store i8 %1, ptr %0, align 8
+  %2 = load { ptr, i64 }, ptr %0, align 8
+  store { ptr, i64 } %2, ptr %0, align 8
+  ret void
+}
+define internal fastcc void @mem.copy__func_3(ptr %0) unnamed_addr #0 {
+  %1 = load i8, ptr %0, align 1
+  store i8 %1, ptr %0, align 1
+  ret void
+}
+define internal fastcc void @mem.copy__func_4(ptr %0) unnamed_addr #0 {
+  %1 = load i8, ptr %0
+  store i8 %1, ptr %0
+  ret void
+}
+"""
+        sigs = extract_normalized_ir_signatures(
+            ir,
+            ("mem.copy__func_1", "mem.copy__func_2", "mem.copy__func_3", "mem.copy__func_4"),
+        )
+        self.assertNotEqual(sigs["mem.copy__func_1"], sigs["mem.copy__func_2"])
+        self.assertIn("load:i8:align 2", sigs["mem.copy__func_1"])
+        self.assertIn("store:i8:align 2", sigs["mem.copy__func_1"])
+        self.assertIn("load:{ ptr, i64 }:align 4", sigs["mem.copy__func_1"])
+        self.assertIn("store:{ ptr, i64 }:align 4", sigs["mem.copy__func_1"])
+        self.assertIn("load:i8:align 8", sigs["mem.copy__func_2"])
+        self.assertIn("store:i8:align 8", sigs["mem.copy__func_2"])
+        self.assertIn("load:{ ptr, i64 }:align 8", sigs["mem.copy__func_2"])
+        self.assertIn("store:{ ptr, i64 }:align 8", sigs["mem.copy__func_2"])
+        # Default align 1 on load/store still matches omitted align.
+        self.assertEqual(sigs["mem.copy__func_3"], sigs["mem.copy__func_4"])
+
+    def test_verified_renames_rejects_duplicate_targets_exact_collisions_and_non_generic_or_cross_base(self) -> None:
+        # 1. Duplicate destination target across two production records.
+        prod_dup = profile_text(
+            ("fx;core.workspace.file_index.alignBest__func_1", 777, (50, 25)),
+            ("fx;core.workspace.file_index.alignBest__func_2", 777, (40, 20)),
+        )
+        bench_dup = profile_text(
+            ("file-index-bench;core.workspace.file_index.alignBest__func_9", 777, (10, 5)),
+        )
+        with self.assertRaisesRegex(PgsoError, "verified rename collides"):
+            map_production_profile(
+                prod_dup,
+                bench_dup,
+                source_module="fx",
+                destination_module="file-index-bench",
+                allowed_fallback_prefixes=("core.workspace.file_index.",),
+                verified_renames={
+                    "core.workspace.file_index.alignBest__func_1": "core.workspace.file_index.alignBest__func_9",
+                    "core.workspace.file_index.alignBest__func_2": "core.workspace.file_index.alignBest__func_9",
+                },
+            )
+
+        # 2. Collision with an exact-matched function (even when exact match appears later).
+        prod_exact = profile_text(
+            ("fx;core.workspace.file_index.alignBest__func_1", 777, (50, 25)),
+            ("fx;core.workspace.file_index.alignBest__func_9", 777, (40, 20)),
+        )
+        with self.assertRaisesRegex(PgsoError, "verified rename collides"):
+            map_production_profile(
+                prod_exact,
+                bench_dup,
+                source_module="fx",
+                destination_module="file-index-bench",
+                allowed_fallback_prefixes=("core.workspace.file_index.",),
+                verified_renames={
+                    "core.workspace.file_index.alignBest__func_1": "core.workspace.file_index.alignBest__func_9",
+                },
+            )
+
+        # 3. Non-generic rename must be rejected.
+        prod_nongeneric = profile_text(
+            ("fx;core.workspace.file_index.lowerPathAt", 777, (50, 25)),
+        )
+        bench_nongeneric = profile_text(
+            ("file-index-bench;core.workspace.file_index.pathAt", 777, (10, 5)),
+        )
+        with self.assertRaisesRegex(PgsoError, "invalid verified rename"):
+            map_production_profile(
+                prod_nongeneric,
+                bench_nongeneric,
+                source_module="fx",
+                destination_module="file-index-bench",
+                allowed_fallback_prefixes=("core.workspace.file_index.",),
+                verified_renames={
+                    "core.workspace.file_index.lowerPathAt": "core.workspace.file_index.pathAt",
+                },
+            )
+
+        # 4. Cross-base generic rename must be rejected.
+        prod_cross = profile_text(
+            ("fx;core.workspace.file_index.alignBest__func_1", 777, (50, 25)),
+        )
+        bench_cross = profile_text(
+            ("file-index-bench;core.workspace.file_index.exactFit__func_2", 777, (10, 5)),
+        )
+        with self.assertRaisesRegex(PgsoError, "invalid verified rename"):
+            map_production_profile(
+                prod_cross,
+                bench_cross,
+                source_module="fx",
+                destination_module="file-index-bench",
+                allowed_fallback_prefixes=("core.workspace.file_index.",),
+                verified_renames={
+                    "core.workspace.file_index.alignBest__func_1": "core.workspace.file_index.exactFit__func_2",
+                },
+            )
+
+    def test_create_helpers_parse_each_profile_text_only_once(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            prod_prof = root / "prod.profdata"
+            bench_prof = root / "bench.profdata"
+            prod_bc = root / "fx.bc"
+            bench_bc = root / "bench.bc"
+            bench_ir = root / "bench.ll"
+            prod_prof.write_bytes(b"prod")
+            bench_prof.write_bytes(b"bench")
+            prod_bc.write_bytes(b"BC\xc0\xde")
+            bench_bc.write_bytes(b"BC\xc0\xde")
+            bench_ir.write_text(
+                "define internal void @core.workspace.file_index.hot() #0 {\n  ret void\n}\nattributes #0 = { nounwind }\n",
+                encoding="utf-8",
+            )
+            prod_txt = profile_text(("fx;core.workspace.file_index.hot", 101, (5, 0)))
+            bench_txt = profile_text(("file-index-bench;core.workspace.file_index.hot", 101, (500, 10)))
+
+            def fake_dump(_tc, *, production_text, benchmark_text, **_kw):
+                production_text.write_text(prod_txt, encoding="utf-8")
+                benchmark_text.write_text(bench_txt, encoding="utf-8")
+
+            def fake_run_checked(argv, **_kw):
+                out_idx = argv.index("-o") + 1
+                pathlib.Path(argv[out_idx]).write_bytes(b"merged")
+                return mock.Mock(stdout="")
+
+            tc = mock.Mock(llvm_profdata=root / "llvm-profdata")
+            real_parse = profile_supplement._parse_profile
+            with (
+                mock.patch.object(profile_supplement, "_dump_profile_texts", side_effect=fake_dump),
+                mock.patch.object(profile_supplement, "run_checked", side_effect=fake_run_checked),
+                mock.patch.object(profile_supplement, "_parse_profile", wraps=real_parse) as parse_spy,
+            ):
+                profile_supplement.create_profile_supplement(
+                    tc,
+                    production_profile=prod_prof,
+                    benchmark_profile=bench_prof,
+                    benchmark_ir=bench_ir,
+                    output_text=root / "supp.proftext",
+                    source_module="file-index-bench",
+                    destination_module="fx",
+                    allowed_prefixes=("core.workspace.file_index.",),
+                    log_dir=root / "logs-supp",
+                    production_bitcode=prod_bc,
+                    benchmark_bitcode=bench_bc,
+                )
+                self.assertEqual(2, parse_spy.call_count)
+                parse_spy.reset_mock()
+                profile_supplement.create_mapped_benchmark_profile(
+                    tc,
+                    production_profile=prod_prof,
+                    benchmark_profile=bench_prof,
+                    output_text=root / "mapped.proftext",
+                    output_profile=root / "mapped.profdata",
+                    source_module="fx",
+                    destination_module="file-index-bench",
+                    log_dir=root / "logs-map",
+                    allowed_fallback_prefixes=("core.workspace.file_index.",),
+                    production_bitcode=prod_bc,
+                    benchmark_bitcode=bench_bc,
+                )
+                self.assertEqual(2, parse_spy.call_count)
