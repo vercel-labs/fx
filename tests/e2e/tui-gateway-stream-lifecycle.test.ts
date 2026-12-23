@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHeldSseStream, sseData } from "./fixtures/tool-stream-parity";
 import { processAlive as isProcessAlive } from "./process-alive";
+import { parseToolResultJson } from "./tool-result-json";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -106,7 +107,7 @@ for (const variant of ["joined", "stopped", "late"] as const) test.skipIf(!tmuxA
     const last = request.prompt.at(-1);
     if (last?.role !== "tool") return null;
     const part = (Array.isArray(last.content) ? last.content : []).find((p: any) => p.type === "tool-result");
-    return part ? { id: part.toolCallId as string, output: JSON.parse(part.output.value) } : null;
+    return part ? { id: part.toolCallId as string, output: parseToolResultJson(part.output) } : null;
   };
   const host = startDynamicFakeGateway(raw => {
     try {
@@ -294,7 +295,7 @@ test.skipIf(!tmuxAvailable())("a parent's stop of a subagent turn stops the comm
     const last = request.prompt.at(-1);
     if (last?.role !== "tool") return null;
     const part = (Array.isArray(last.content) ? last.content : []).find((p: any) => p.type === "tool-result");
-    return part ? { id: part.toolCallId as string, output: JSON.parse(part.output.value) } : null;
+    return part ? { id: part.toolCallId as string, output: parseToolResultJson(part.output) } : null;
   };
   const host = startDynamicFakeGateway(raw => {
     try {
@@ -386,7 +387,7 @@ test.skipIf(!tmuxAvailable())("closing a subagent while its steered tty command 
     const last = request.prompt.at(-1);
     if (last?.role !== "tool") return null;
     const part = (Array.isArray(last.content) ? last.content : []).find((p: any) => p.type === "tool-result");
-    return part ? { id: part.toolCallId as string, output: JSON.parse(part.output.value) } : null;
+    return part ? { id: part.toolCallId as string, output: parseToolResultJson(part.output) } : null;
   };
   const host = startDynamicFakeGateway(raw => {
     try {
@@ -10885,7 +10886,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
             request: { action: "run", command: "cat source.txt", profile: "clean", yield_time_ms: 30000 },
           });
         }
-        const handle = (JSON.parse(source) as { full_output_handle: string | null }).full_output_handle;
+        const handle = parseToolResultJson<{ full_output_handle: string | null }>(source).full_output_handle;
         if (!handle) return new Response("missing saved output handle", { status: 500 });
         return fakeGatewaySse([
           {

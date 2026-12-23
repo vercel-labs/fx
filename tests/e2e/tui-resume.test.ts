@@ -1,5 +1,6 @@
 import { describe, expect, test } from "./e2e-part";
 import { processAlive } from "./process-alive";
+import { parseToolResultJson, stripCarriedContextNotes } from "./tool-result-json";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -13806,7 +13807,7 @@ test.skipIf(!tmuxAvailable())(
         .find((part: Record<string, unknown>) =>
           part.type === "tool-result" && part.toolCallId === "resume_question_batch"
         ) as { output: { value: string } } | undefined;
-      expect(JSON.parse(replayed!.output.value)).toEqual(
+      expect(parseToolResultJson(replayed!.output)).toEqual(
         Array.from({ length: batchSize }, (_, index) => ({
           question: question(index),
           answer: answer(index),
@@ -17864,7 +17865,7 @@ function toolResultsFor(body: string, callId: string): string[] {
     .flatMap((message) => (Array.isArray(message.content) ? message.content : []))
     .filter((part: any) => part.type === "tool-result" && part.toolCallId === callId)
     .map((part: any) => (typeof part.output?.value === "string" ? part.output.value : JSON.stringify(part.output)))
-    .map((output: string) => output.split("\n\n<fx-context-update>")[0]!);
+    .map((output: string) => stripCarriedContextNotes(output));
 }
 
 /// Launches fx as `launchFx` does, but waits for the question box, which
