@@ -360,7 +360,7 @@ pub const AgentsMenu = struct {
 
 /// Room for an instance's formatted label, including a disambiguated session
 /// handle (`adj-noun.ffff`, 22 bytes) and multi-instance position (` 64/64`).
-pub const max_instance_label_bytes = 48;
+pub const max_instance_label_bytes = agents.max_instance_label_bytes;
 /// Room for a subagent row's state with the time its turn has run, such
 /// as "working 59m59s".
 const activity_bytes = 32;
@@ -2582,7 +2582,7 @@ pub fn Runtime(comptime App: type) type {
             return matchesSearchText(noteName(app, target, &buf), targetAgent(app, target).session_title.items, purposeOf(target), search);
         }
 
-        fn walkieTalkieOn(app: *App) bool {
+        inline fn walkieTalkieOn(app: *App) bool {
             if (comptime !experiment_build.native or !intercom.supported) return false;
             if (comptime !@hasField(App, "intercom")) return false;
             if (comptime @FieldType(App, "intercom") == void) return false;
@@ -2590,6 +2590,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn instanceHandle(app: *App, child: ?*ChildAgent, buf: []u8) ?[]const u8 {
+            if (comptime !experiment_build.native or !intercom.supported) return null;
             if (!walkieTalkieOn(app)) return null;
             if (child) |value| if (value.agent.role == .subagent) return null;
             const agent = targetAgent(app, child);

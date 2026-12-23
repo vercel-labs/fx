@@ -2954,8 +2954,8 @@ const App = struct {
         // the app's selection for the first, a launched one's own session
         // choice.
         const child_run = agent.child_run;
-        const titled_like_main = if (child_run) |current| current.credential == null else true;
-        if (recovery_checkpoint == null and titled_like_main and author != .peer) {
+        const titled_like_main = if (child_run) |current| current.credential == null and !current.peer_tainted else true;
+        if (recovery_checkpoint == null and titled_like_main and !author.framedBySender()) {
             SessionAppRuntime.maybeStartSessionTitleGeneration(self, agent, prompt);
         }
         const source_images = if (recovery_checkpoint) |checkpoint|

@@ -3368,7 +3368,7 @@ pub const Session = struct {
             self.language = owned;
         }
         if (derived_title != null) self.titled = true;
-        if (openingAuthor(turn) != .peer) self.fresh = false;
+        if (!openingAuthor(turn).framedBySender()) self.fresh = false;
     }
 
     /// Whether the open turn belongs to another capture token than `owner`,
