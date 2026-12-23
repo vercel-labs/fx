@@ -2221,12 +2221,15 @@ def aggregate_differential_manifest(
     }
 
 
+DEFAULT_UNIT_TEST_SHARD_COUNT = 7
+
+
 def aggregate_unit_test_shards(
     documents: Sequence[Mapping[str, object]],
     *,
     expected_target: str,
     expected_identity: BuildIdentity | None = None,
-    expected_shard_count: int = 3,
+    expected_shard_count: int = DEFAULT_UNIT_TEST_SHARD_COUNT,
 ) -> dict[str, object]:
     if not documents:
         raise PgsoError("unit-tests directory contains no shard manifests")
@@ -2621,6 +2624,7 @@ def run_aggregate(arguments: argparse.Namespace) -> pathlib.Path:
             _load_documents(unit_dir),
             expected_target=identity.target,
             expected_identity=identity,
+            expected_shard_count=getattr(arguments, "unit_test_shards", DEFAULT_UNIT_TEST_SHARD_COUNT),
         )
     training = candidate_evidence.get("training")
     if not isinstance(training, dict):
@@ -2771,6 +2775,7 @@ def _parser() -> argparse.ArgumentParser:
     aggregate.add_argument("--heavy-dir", required=True, type=pathlib.Path)
     aggregate.add_argument("--differential-dir", type=pathlib.Path, default=None)
     aggregate.add_argument("--unit-tests-dir", type=pathlib.Path, default=None)
+    aggregate.add_argument("--unit-test-shards", type=int, default=DEFAULT_UNIT_TEST_SHARD_COUNT)
     aggregate.add_argument("--output-dir", required=True, type=pathlib.Path)
     return parser
 

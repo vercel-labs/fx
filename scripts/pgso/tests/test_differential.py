@@ -263,25 +263,25 @@ class DifferentialTests(unittest.TestCase):
                 "phase": "unit_tests",
                 "target": "aarch64-macos",
                 "identity": unit_id,
-                "shard": f"{i}/3",
+                "shard": f"{i}/7",
                 "status": "passed",
                 "passed": 100,
                 "skipped": 0,
                 "failed": 0,
                 "mismatches": 0,
             }
-            for i in (1, 2, 3)
+            for i in range(1, 8)
         ]
         u_agg = distributed.aggregate_unit_test_shards(
             unit_docs, expected_target="aarch64-macos", expected_identity=identity
         )
-        self.assertEqual(300, u_agg["passed"])
+        self.assertEqual(700, u_agg["passed"])
         with self.assertRaisesRegex(PgsoError, "missing unit-tests shards"):
             distributed.aggregate_unit_test_shards(
-                unit_docs[:2], expected_target="aarch64-macos", expected_identity=identity
+                unit_docs[:6], expected_target="aarch64-macos", expected_identity=identity
             )
         # Reject 1/1 shard count spoof, missing mismatches, and mismatched source_sha.
-        with self.assertRaisesRegex(PgsoError, "count 1 != expected 3"):
+        with self.assertRaisesRegex(PgsoError, "count 1 != expected 7"):
             distributed.aggregate_unit_test_shards(
                 [{**unit_docs[0], "shard": "1/1"}], expected_target="aarch64-macos", expected_identity=identity
             )
@@ -289,11 +289,11 @@ class DifferentialTests(unittest.TestCase):
             doc_no_mm = dict(unit_docs[0])
             doc_no_mm.pop("mismatches")
             distributed.aggregate_unit_test_shards(
-                [doc_no_mm, unit_docs[1], unit_docs[2]], expected_target="aarch64-macos", expected_identity=identity
+                [doc_no_mm, *unit_docs[1:]], expected_target="aarch64-macos", expected_identity=identity
             )
         with self.assertRaisesRegex(PgsoError, "identity.source_sha"):
             distributed.aggregate_unit_test_shards(
-                [{**unit_docs[0], "identity": {**unit_id, "source_sha": "9" * 40}}, unit_docs[1], unit_docs[2]],
+                [{**unit_docs[0], "identity": {**unit_id, "source_sha": "9" * 40}}, *unit_docs[1:]],
                 expected_target="aarch64-macos",
                 expected_identity=identity,
             )
@@ -445,19 +445,26 @@ class DifferentialTests(unittest.TestCase):
     def test_pgso_workflows_and_release_draft_replace_behavior_with_differential(self) -> None:
         from scripts.tests.workflow_text import workflow_jobs
 
-        for wf_name, target in (
-            ("pgso-linux-arm64.yml", "aarch64-linux"),
-            ("pgso-linux-x86_64.yml", "x86_64-linux"),
-            ("pgso-macos-arm64.yml", "aarch64-macos"),
+        for wf_name, target, has_driver_tests in (
+            ("pgso-linux-arm64.yml", "aarch64-linux", True),
+            ("pgso-linux-x86_64.yml", "x86_64-linux", True),
+            ("pgso-macos-arm64.yml", "aarch64-macos", False),
         ):
             with self.subTest(workflow=wf_name):
                 text = (WORKFLOWS / wf_name).read_text(encoding="utf-8")
                 jobs = workflow_jobs(text)
                 self.assertNotIn("behavior", jobs)
                 unit_job = workflow_job(text, "unit-tests")
-                self.assertIn("shard: [1, 2, 3]", unit_job)
+                self.assertIn("shard: [1, 2, 3, 4, 5, 6, 7]", unit_job)
                 self.assertIn(f"--target {target}", unit_job)
                 self.assertIn("manifest.json", unit_job)
+                if has_driver_tests:
+                    self.assertIn('PGSO_BUILD_WORKERS: "2"', unit_job)
+                    self.assertNotIn("unittest discover", unit_job)
+                    driver_job = workflow_job(text, "driver-tests")
+                    self.assertIn("python3 -m unittest discover -s scripts/pgso/tests -v", driver_job)
+                else:
+                    self.assertNotIn('PGSO_BUILD_WORKERS: "2"', unit_job)
                 diff_job = workflow_job(text, "differential")
                 self.assertIn("python3 -m scripts.pgso.distributed differential", diff_job)
                 if "linux" in wf_name:
@@ -465,28 +472,34 @@ class DifferentialTests(unittest.TestCase):
                 seed_job = workflow_job(text, "seed")
                 self.assertNotIn("plan --phase behavior", seed_job)
                 agg_job = workflow_job(text, "aggregate")
-                expected_needs = (
-                    "needs: [driver-tests, unit-tests, candidate, benchmark-relink, differential, measure]"
-                    if wf_name == "pgso-macos-arm64.yml"
-                    else "needs: [unit-tests, candidate, benchmark-relink, differential, measure]"
+                self.assertIn(
+                    "needs: [driver-tests, unit-tests, candidate, benchmark-relink, differential, measure]",
+                    agg_job,
                 )
-                self.assertIn(expected_needs, agg_job)
                 self.assertIn("--differential-dir", agg_job)
                 self.assertIn("--unit-tests-dir", agg_job)
+                self.assertIn("--unit-test-shards 7", agg_job)
                 self.assertNotIn("--behavior-dir", agg_job)
 
         draft = RELEASE_DRAFT_PATH.read_text(encoding="utf-8")
         draft_jobs = workflow_jobs(draft)
-        for prefix, target in (
-            ("pgso-linux-arm64", "aarch64-linux"),
-            ("pgso-linux-x86_64", "x86_64-linux"),
-            ("pgso-macos-arm64", "aarch64-macos"),
+        for prefix, target, has_driver_tests in (
+            ("pgso-linux-arm64", "aarch64-linux", True),
+            ("pgso-linux-x86_64", "x86_64-linux", True),
+            ("pgso-macos-arm64", "aarch64-macos", False),
         ):
             with self.subTest(draft_target=prefix):
                 self.assertNotIn(f"{prefix}-behavior", draft_jobs)
                 unit_job = workflow_job(draft, f"{prefix}-unit-tests")
-                self.assertIn("shard: [1, 2, 3]", unit_job)
+                self.assertIn("shard: [1, 2, 3, 4, 5, 6, 7]", unit_job)
                 self.assertIn(f"--target {target}", unit_job)
+                if has_driver_tests:
+                    self.assertIn('PGSO_BUILD_WORKERS: "2"', unit_job)
+                    self.assertNotIn("unittest discover", unit_job)
+                    driver_job = workflow_job(draft, f"{prefix}-driver-tests")
+                    self.assertIn("python3 -m unittest discover -s scripts/pgso/tests -v", driver_job)
+                else:
+                    self.assertNotIn('PGSO_BUILD_WORKERS: "2"', unit_job)
                 diff_job = workflow_job(draft, f"{prefix}-differential")
                 self.assertIn("python3 -m scripts.pgso.distributed differential", diff_job)
                 if "linux" in prefix:
@@ -494,14 +507,13 @@ class DifferentialTests(unittest.TestCase):
                 seed_job = workflow_job(draft, f"{prefix}-seed")
                 self.assertNotIn("plan --phase behavior", seed_job)
                 agg_job = workflow_job(draft, f"{prefix}-aggregate")
-                expected_draft_needs = (
-                    f"needs: [{prefix}-driver-tests, {prefix}-unit-tests, {prefix}-candidate, {prefix}-benchmark-relink, {prefix}-differential, {prefix}-measure]"
-                    if prefix == "pgso-macos-arm64"
-                    else f"needs: [{prefix}-unit-tests, {prefix}-candidate, {prefix}-benchmark-relink, {prefix}-differential, {prefix}-measure]"
+                self.assertIn(
+                    f"needs: [{prefix}-driver-tests, {prefix}-unit-tests, {prefix}-candidate, {prefix}-benchmark-relink, {prefix}-differential, {prefix}-measure]",
+                    agg_job,
                 )
-                self.assertIn(expected_draft_needs, agg_job)
                 self.assertIn("--differential-dir", agg_job)
                 self.assertIn("--unit-tests-dir", agg_job)
+                self.assertIn("--unit-test-shards 7", agg_job)
                 self.assertNotIn("--behavior-dir", agg_job)
 
 

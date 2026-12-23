@@ -232,8 +232,8 @@ jobs:
         run: scripts/check-provider-versions.sh
 
   # ---- PGSO Linux arm64 (from pgso-linux-arm64.yml) ----
-  pgso-linux-arm64-unit-tests:
-    name: PGSO linux-arm64 / Unit tests on transformed code (${{ matrix.shard }}/3)
+  pgso-linux-arm64-driver-tests:
+    name: PGSO linux-arm64 / Test the PGSO driver
     needs: check-version
     if: >-
       !cancelled() && (
@@ -242,11 +242,7 @@ jobs:
         (inputs.mode == 'pgso' && inputs.target == 'aarch64-linux')
       )
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3]
+    timeout-minutes: 45
     permissions:
       actions: read
       contents: read
@@ -270,10 +266,46 @@ jobs:
           llvm: "true"
 
       - name: Test the PGSO driver
-        if: matrix.shard == 1
         env:
           FX_PGSO_LLVM_BIN: ${{ steps.setup.outputs.llvm-bin }}
         run: python3 -m unittest discover -s scripts/pgso/tests -v
+
+  pgso-linux-arm64-unit-tests:
+    name: PGSO linux-arm64 / Unit tests on transformed code (${{ matrix.shard }}/7)
+    needs: check-version
+    if: >-
+      !cancelled() && (
+        (needs.check-version.result == 'success' && needs.check-version.outputs.needed == 'true') ||
+        (inputs.action == 'pgso' && inputs.target == 'aarch64-linux') ||
+        (inputs.mode == 'pgso' && inputs.target == 'aarch64-linux')
+      )
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7]
+    permissions:
+      actions: read
+      contents: read
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+      FX_SOUND: "0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.mode == 'pgso' && inputs.ref || '' }}
+          fetch-depth: 0
+
+      - name: Require native arm64 host
+        run: test "$(uname -m)" = aarch64
+
+      - name: Setup pinned tools
+        id: setup
+        uses: ./.github/actions/setup-pgso
+        with:
+          llvm: "true"
 
       # As in pr.yml: the zsh user profile tests need zsh, and Ubuntu's global
       # zshrc runs compinit, which fails without a terminal.
@@ -283,12 +315,14 @@ jobs:
           echo 'skip_global_compinit=1' | sudo tee -a /etc/zsh/zshenv >/dev/null
 
       - name: Run the unit tests on transformed code
+        env:
+          PGSO_BUILD_WORKERS: "2"
         run: |
           python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig
           python3 -m scripts.pgso unit-tests \
             --llvm-bin "${{ steps.setup.outputs.llvm-bin }}" \
             --output-dir "$RUNNER_TEMP/fx-pgso-unit-tests" \
-            --shard "${{ matrix.shard }}/3" \
+            --shard "${{ matrix.shard }}/7" \
             --target aarch64-linux
 
       - name: Upload unit test logs
@@ -848,7 +882,7 @@ jobs:
 
   pgso-linux-arm64-aggregate:
     name: PGSO linux-arm64 / Aggregate release eligibility
-    needs: [pgso-linux-arm64-unit-tests, pgso-linux-arm64-candidate, pgso-linux-arm64-benchmark-relink, pgso-linux-arm64-differential, pgso-linux-arm64-measure]
+    needs: [pgso-linux-arm64-driver-tests, pgso-linux-arm64-unit-tests, pgso-linux-arm64-candidate, pgso-linux-arm64-benchmark-relink, pgso-linux-arm64-differential, pgso-linux-arm64-measure]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     outputs:
@@ -916,6 +950,7 @@ jobs:
             --benchmarks-dir "$RUNNER_TEMP/fx-pgso-benchmark-relinks" \
             --differential-dir "$RUNNER_TEMP/fx-pgso-differential" \
             --unit-tests-dir "$RUNNER_TEMP/fx-pgso-unit-tests" \
+            --unit-test-shards 7 \
             --startup-dir "$RUNNER_TEMP/fx-pgso-startup" \
             --heavy-dir "$RUNNER_TEMP/fx-pgso-heavy" \
             --output-dir "$RUNNER_TEMP/fx-pgso-aggregate"
@@ -934,8 +969,8 @@ jobs:
           retention-days: ${{ ((github.event_name == 'push' && inputs.mode == '') || inputs.action == 'release') && 90 || inputs.evidence-retention-days || 14 }}
 
   # ---- PGSO Linux x86_64 (from pgso-linux-x86_64.yml) ----
-  pgso-linux-x86_64-unit-tests:
-    name: PGSO linux-x86_64 / Unit tests on transformed code (${{ matrix.shard }}/3)
+  pgso-linux-x86_64-driver-tests:
+    name: PGSO linux-x86_64 / Test the PGSO driver
     needs: check-version
     if: >-
       !cancelled() && (
@@ -944,11 +979,7 @@ jobs:
         (inputs.mode == 'pgso' && inputs.target == 'x86_64-linux')
       )
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3]
+    timeout-minutes: 45
     permissions:
       actions: read
       contents: read
@@ -972,10 +1003,46 @@ jobs:
           llvm: "true"
 
       - name: Test the PGSO driver
-        if: matrix.shard == 1
         env:
           FX_PGSO_LLVM_BIN: ${{ steps.setup.outputs.llvm-bin }}
         run: python3 -m unittest discover -s scripts/pgso/tests -v
+
+  pgso-linux-x86_64-unit-tests:
+    name: PGSO linux-x86_64 / Unit tests on transformed code (${{ matrix.shard }}/7)
+    needs: check-version
+    if: >-
+      !cancelled() && (
+        (needs.check-version.result == 'success' && needs.check-version.outputs.needed == 'true') ||
+        (inputs.action == 'pgso' && inputs.target == 'x86_64-linux') ||
+        (inputs.mode == 'pgso' && inputs.target == 'x86_64-linux')
+      )
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7]
+    permissions:
+      actions: read
+      contents: read
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+      FX_SOUND: "0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.mode == 'pgso' && inputs.ref || '' }}
+          fetch-depth: 0
+
+      - name: Require native x86_64 host
+        run: test "$(uname -m)" = x86_64
+
+      - name: Setup pinned tools
+        id: setup
+        uses: ./.github/actions/setup-pgso
+        with:
+          llvm: "true"
 
       # As in pr.yml: the zsh user profile tests need zsh, and Ubuntu's global
       # zshrc runs compinit, which fails without a terminal.
@@ -985,12 +1052,14 @@ jobs:
           echo 'skip_global_compinit=1' | sudo tee -a /etc/zsh/zshenv >/dev/null
 
       - name: Run the unit tests on transformed code
+        env:
+          PGSO_BUILD_WORKERS: "2"
         run: |
           python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig
           python3 -m scripts.pgso unit-tests \
             --llvm-bin "${{ steps.setup.outputs.llvm-bin }}" \
             --output-dir "$RUNNER_TEMP/fx-pgso-unit-tests" \
-            --shard "${{ matrix.shard }}/3" \
+            --shard "${{ matrix.shard }}/7" \
             --target x86_64-linux
 
       - name: Upload unit test logs
@@ -1550,7 +1619,7 @@ jobs:
 
   pgso-linux-x86_64-aggregate:
     name: PGSO linux-x86_64 / Aggregate release eligibility
-    needs: [pgso-linux-x86_64-unit-tests, pgso-linux-x86_64-candidate, pgso-linux-x86_64-benchmark-relink, pgso-linux-x86_64-differential, pgso-linux-x86_64-measure]
+    needs: [pgso-linux-x86_64-driver-tests, pgso-linux-x86_64-unit-tests, pgso-linux-x86_64-candidate, pgso-linux-x86_64-benchmark-relink, pgso-linux-x86_64-differential, pgso-linux-x86_64-measure]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
@@ -1618,6 +1687,7 @@ jobs:
             --benchmarks-dir "$RUNNER_TEMP/fx-pgso-benchmark-relinks" \
             --differential-dir "$RUNNER_TEMP/fx-pgso-differential" \
             --unit-tests-dir "$RUNNER_TEMP/fx-pgso-unit-tests" \
+            --unit-test-shards 7 \
             --startup-dir "$RUNNER_TEMP/fx-pgso-startup" \
             --heavy-dir "$RUNNER_TEMP/fx-pgso-heavy" \
             --output-dir "$RUNNER_TEMP/fx-pgso-aggregate"
@@ -1676,7 +1746,7 @@ jobs:
         run: python3 -m unittest discover -s scripts/pgso/tests -v
 
   pgso-macos-arm64-unit-tests:
-    name: PGSO macos-arm64 / Unit tests on transformed code (${{ matrix.shard }}/3)
+    name: PGSO macos-arm64 / Unit tests on transformed code (${{ matrix.shard }}/7)
     needs: check-version
     if: >-
       !cancelled() && (
@@ -1696,7 +1766,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4, 5, 6, 7]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -1712,13 +1782,15 @@ jobs:
         with:
           llvm: "true"
 
+      # Keep PGSO_BUILD_WORKERS at 1 on macos-15 unit-tests: two concurrent Zig
+      # unit-test builds exceed macos-15's 7 GB runner RAM limit.
       - name: Run the unit tests on transformed code
         run: |
           python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig
           python3 -m scripts.pgso unit-tests \
             --llvm-bin "${{ steps.setup.outputs.llvm-bin }}" \
             --output-dir "$RUNNER_TEMP/fx-pgso-unit-tests" \
-            --shard "${{ matrix.shard }}/3" \
+            --shard "${{ matrix.shard }}/7" \
             --target aarch64-macos
 
       - name: Upload unit test logs
@@ -2340,6 +2412,7 @@ jobs:
             --benchmarks-dir "$RUNNER_TEMP/fx-pgso-benchmark-relinks" \
             --differential-dir "$RUNNER_TEMP/fx-pgso-differential" \
             --unit-tests-dir "$RUNNER_TEMP/fx-pgso-unit-tests" \
+            --unit-test-shards 7 \
             --startup-dir "$RUNNER_TEMP/fx-pgso-startup" \
             --heavy-dir "$RUNNER_TEMP/fx-pgso-heavy" \
             --output-dir "$RUNNER_TEMP/fx-pgso-aggregate"
