@@ -28,8 +28,10 @@ HEAD_SHA = "a" * 40
 
 
 def make_run(**overrides: object) -> dict[str, object]:
+    run_id = overrides.get("id", 1001)
     base: dict[str, object] = {
-        "id": 1001,
+        "id": run_id,
+        "check_suite_id": 9001,
         "run_number": 500,
         "path": ".github/workflows/pr.yml",
         "event": "push",
@@ -38,7 +40,7 @@ def make_run(**overrides: object) -> dict[str, object]:
         "status": "completed",
         "conclusion": "failure",
         "run_attempt": 1,
-        "html_url": "https://github.com/vercel-labs/fx/actions/runs/1001",
+        "html_url": f"https://github.com/vercel-labs/fx/actions/runs/{run_id}",
         "repository": {"full_name": REPO},
         "head_repository": {"full_name": REPO},
     }
@@ -46,13 +48,36 @@ def make_run(**overrides: object) -> dict[str, object]:
     return base
 
 
-def extract_dev_gate_python() -> str:
+def make_check_run(
+    *,
+    run_id: int,
+    job_id: int,
+    conclusion: str,
+    status: str = "completed",
+    name: str = "CI",
+) -> dict[str, object]:
+    url = f"https://github.com/{REPO}/actions/runs/{run_id}/job/{job_id}"
+    return {
+        "id": job_id,
+        "name": name,
+        "status": status,
+        "conclusion": conclusion,
+        "html_url": url,
+        "details_url": url,
+    }
+
+
+def extract_dev_job_python(job_name: str) -> str:
     text = DEV_WORKFLOW.read_text(encoding="utf-8")
-    gate = workflow_jobs(text)["gate"]
-    match = re.search(r"python3 - <<'PY'\n(.*?)\n\s+PY\b", gate, re.DOTALL)
+    job = workflow_jobs(text)[job_name]
+    match = re.search(r"python3 - <<'PY'\n(.*?)\n\s+PY\b", job, re.DOTALL)
     if match is None:
-        raise AssertionError("could not find inline python3 script in dev.yml gate job")
+        raise AssertionError(f"could not find inline python3 script in dev.yml {job_name} job")
     return textwrap.dedent(match.group(1))
+
+
+def extract_dev_gate_python() -> str:
+    return extract_dev_job_python("gate")
 
 
 class MainCiRerunWorkflowTests(unittest.TestCase):
@@ -253,7 +278,7 @@ class DevGateAttempt2Tests(unittest.TestCase):
     def _run_dev_gate(
         self,
         run_sequence: list[dict[str, object]],
-        jobs_payload: dict[str, object],
+        check_runs_payload: dict[str, object],
         *,
         run_ref: str = "refs/heads/main",
         grace_seconds: str = "2.0",
@@ -263,9 +288,9 @@ class DevGateAttempt2Tests(unittest.TestCase):
             root = pathlib.Path(tmp)
             state_file = root / "poll_index.txt"
             seq_file = root / "runs.json"
-            jobs_file = root / "jobs.json"
+            check_runs_file = root / "check_runs.json"
             seq_file.write_text(json.dumps(run_sequence), encoding="utf-8")
-            jobs_file.write_text(json.dumps(jobs_payload), encoding="utf-8")
+            check_runs_file.write_text(json.dumps(check_runs_payload), encoding="utf-8")
 
             fake_bin = root / "bin"
             fake_bin.mkdir()
@@ -277,14 +302,15 @@ class DevGateAttempt2Tests(unittest.TestCase):
                 "path = [a for a in args[1:] if not a.startswith('--')][0]\n"
                 f"state = pathlib.Path({str(state_file)!r})\n"
                 f"seq = json.loads(pathlib.Path({str(seq_file)!r}).read_text())\n"
-                f"jobs = json.loads(pathlib.Path({str(jobs_file)!r}).read_text())\n"
+                f"check_runs = json.loads(pathlib.Path({str(check_runs_file)!r}).read_text())\n"
                 "if 'workflows/pr.yml/runs' in path:\n"
                 "    idx = int(state.read_text()) if state.exists() else 0\n"
                 "    state.write_text(str(idx + 1))\n"
                 "    item = seq[min(idx, len(seq) - 1)]\n"
                 "    print(json.dumps({'workflow_runs': [item]}))\n"
-                "elif '/jobs?' in path:\n"
-                "    print(json.dumps(jobs))\n"
+                "elif '/check-suites/' in path and '/check-runs?' in path:\n"
+                "    assert 'check_name=CI' in path and 'filter=all' in path, path\n"
+                "    print(json.dumps(check_runs))\n"
                 "else:\n"
                 "    raise SystemExit(f'unexpected path: {path}')\n",
                 encoding="utf-8",
@@ -320,8 +346,15 @@ class DevGateAttempt2Tests(unittest.TestCase):
             make_run(id=3001, run_attempt=2, status="in_progress", conclusion=None),
             make_run(id=3001, run_attempt=2, status="completed", conclusion="success"),
         ]
-        jobs = {"jobs": [{"name": "CI", "status": "completed", "conclusion": "success"}]}
-        done = self._run_dev_gate(seq, jobs)
+        check_runs = {
+            "check_runs": [
+                make_check_run(run_id=3001, job_id=101, conclusion="failure"),
+                make_check_run(run_id=3001, job_id=202, conclusion="success"),
+                # Another workflow run in the same check suite must be ignored.
+                make_check_run(run_id=9999, job_id=303, conclusion="failure"),
+            ],
+        }
+        done = self._run_dev_gate(seq, check_runs)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertIn("attempt 1 failed; waiting", done.stdout)
         self.assertIn("attempt 2 (in_progress)", done.stdout)
@@ -333,26 +366,38 @@ class DevGateAttempt2Tests(unittest.TestCase):
             make_run(id=3002, run_attempt=2, status="in_progress", conclusion=None),
             make_run(id=3002, run_attempt=2, status="completed", conclusion="failure"),
         ]
-        jobs = {"jobs": [{"name": "CI", "status": "completed", "conclusion": "failure"}]}
-        done = self._run_dev_gate(seq, jobs)
+        check_runs = {
+            "check_runs": [
+                make_check_run(run_id=3002, job_id=101, conclusion="failure"),
+                make_check_run(run_id=3002, job_id=202, conclusion="failure"),
+            ],
+        }
+        done = self._run_dev_gate(seq, check_runs)
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
         self.assertIn("attempt 2 did not pass", done.stdout)
 
     def test_gate_fails_immediately_when_attempt_1_is_cancelled(self) -> None:
         seq = [make_run(id=3003, run_attempt=1, status="completed", conclusion="cancelled")]
-        jobs = {"jobs": [{"name": "CI", "status": "completed", "conclusion": "cancelled"}]}
-        done = self._run_dev_gate(seq, jobs, grace_seconds="5.0")
+        check_runs = {"check_runs": [make_check_run(run_id=3003, job_id=101, conclusion="cancelled")]}
+        done = self._run_dev_gate(seq, check_runs, grace_seconds="5.0")
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
         self.assertNotIn("waiting up to", done.stdout)
         self.assertIn("run conclusion: cancelled", done.stdout)
 
     def test_gate_fails_after_grace_window_if_attempt_2_never_starts(self) -> None:
         seq = [make_run(id=3004, run_attempt=1, status="completed", conclusion="failure")]
-        jobs = {"jobs": [{"name": "CI", "status": "completed", "conclusion": "failure"}]}
-        done = self._run_dev_gate(seq, jobs, grace_seconds="0.05")
+        check_runs = {"check_runs": [make_check_run(run_id=3004, job_id=101, conclusion="failure")]}
+        done = self._run_dev_gate(seq, check_runs, grace_seconds="0.05")
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
         self.assertIn("attempt 1 failed; waiting", done.stdout)
         self.assertIn("attempt 1 did not pass", done.stdout)
+
+    def test_gate_ignores_ci_check_run_from_other_workflow_in_same_check_suite(self) -> None:
+        seq = [make_run(id=3006, run_attempt=1, status="completed", conclusion="success")]
+        check_runs = {"check_runs": [make_check_run(run_id=9999, job_id=404, conclusion="success")]}
+        done = self._run_dev_gate(seq, check_runs)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("found 0 jobs named CI", done.stdout)
 
     def test_gate_stops_after_five_consecutive_jobs_api_errors(self) -> None:
         script = extract_dev_gate_python()
@@ -370,7 +415,7 @@ class DevGateAttempt2Tests(unittest.TestCase):
                 "path = [a for a in args[1:] if not a.startswith('--')][0]\n"
                 "if 'workflows/pr.yml/runs' in path:\n"
                 f"    print(json.dumps({{'workflow_runs': [{run_obj!r}]}}))\n"
-                "elif '/jobs?' in path:\n"
+                "elif '/check-suites/' in path and '/check-runs?' in path:\n"
                 f"    p = pathlib.Path({str(jobs_calls)!r})\n"
                 "    p.write_text(str((int(p.read_text()) if p.exists() else 0) + 1))\n"
                 "    sys.stderr.write('gh: HTTP 502\\n')\n"
@@ -393,6 +438,65 @@ class DevGateAttempt2Tests(unittest.TestCase):
             self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
             self.assertIn("5 consecutive jobs API errors", done.stdout)
             self.assertEqual(int(jobs_calls.read_text()), 5)
+
+    def test_select_uses_check_runs_api_and_picks_attempt_2_green_run(self) -> None:
+        script = extract_dev_job_python("select")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            repo_dir = root / "repo"
+            repo_dir.mkdir()
+            identity = ["-c", "user.name=Example", "-c", "user.email=example@example.com", "-c", "commit.gpgsign=false"]
+            subprocess.run(["git", *identity, "init", "-q", "-b", "main"], cwd=repo_dir, check=True)
+            (repo_dir / "a").write_text("a", encoding="utf-8")
+            subprocess.run(["git", *identity, "add", "a"], cwd=repo_dir, check=True)
+            subprocess.run(["git", *identity, "commit", "-q", "-m", "base"], cwd=repo_dir, check=True)
+            base_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo_dir, check=True, capture_output=True, text=True).stdout.strip()
+            (repo_dir / "b").write_text("b", encoding="utf-8")
+            subprocess.run(["git", *identity, "add", "b"], cwd=repo_dir, check=True)
+            subprocess.run(["git", *identity, "commit", "-q", "-m", "green"], cwd=repo_dir, check=True)
+            green_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo_dir, check=True, capture_output=True, text=True).stdout.strip()
+            subprocess.run(["git", "update-ref", "refs/remotes/origin/main", green_sha], cwd=repo_dir, check=True)
+
+            run_obj = make_run(id=4001, check_suite_id=9401, head_sha=green_sha, run_attempt=2, status="completed", conclusion="success")
+            check_runs = {
+                "check_runs": [
+                    make_check_run(run_id=4001, job_id=101, conclusion="failure"),
+                    make_check_run(run_id=4001, job_id=202, conclusion="success"),
+                    make_check_run(run_id=9999, job_id=303, conclusion="failure"),
+                ],
+            }
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            fake_gh = fake_bin / "gh"
+            fake_gh.write_text(
+                f"#!{sys.executable}\n"
+                "import json, sys\n"
+                "args = sys.argv[1:]\n"
+                "path = [a for a in args[1:] if not a.startswith('--')][0]\n"
+                "if 'workflows/pr.yml/runs' in path:\n"
+                f"    print(json.dumps({{'workflow_runs': [{run_obj!r}]}}))\n"
+                "elif '/check-suites/9401/check-runs?' in path:\n"
+                "    assert 'check_name=CI' in path and 'filter=all' in path, path\n"
+                f"    print(json.dumps({check_runs!r}))\n"
+                "else:\n"
+                "    raise SystemExit(f'unexpected path: {path}')\n",
+                encoding="utf-8",
+            )
+            fake_gh.chmod(fake_gh.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            out_file = root / "github_output"
+            env = {
+                **os.environ,
+                "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+                "PYTHONPATH": str(REPO_ROOT),
+                "GITHUB_OUTPUT": str(out_file),
+                "REPO": REPO,
+                "GATE_RESULT": "failure",
+                "HEAD_SHA": green_sha,
+                "CHANNEL_SHA": base_sha,
+            }
+            done = subprocess.run([sys.executable, "-c", script], cwd=repo_dir, env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertIn(f"needed=true\nsha={green_sha}\n", out_file.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
