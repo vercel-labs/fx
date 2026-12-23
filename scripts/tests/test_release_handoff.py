@@ -372,70 +372,15 @@ class ReleaseHandoffTests(unittest.TestCase):
     def test_fixture_production_key_is_not_the_dry_run_key(self):
         self.assertNotEqual(self.production_pub, self.dry_pub)
 
-    def test_release_bundle_stages_only_from_the_production_signers(self):
+    def test_release_mode_is_refused_in_api_and_cli(self):
         bundle = self.bundle(mode="release", key_path=self.production_key, signer=PROD_SIGNER)
-        out = self.root / "release"
-        receipt = self.stage_release(bundle, output_dir=out)
-        self.assertEqual(receipt["mode"], "release")
-        self.assertIs(receipt["signing_eligible"], False)
-        self.assertEqual(set(receipt), HANDOFF_FIELDS | RECEIPT_EXTRA_FIELDS)
-        self.assertEqual(json.loads((out / "verified-handoff.json").read_bytes()), receipt)
-        for path in ("manifest.json", "native-tests.json", "candidate/fx", "handoff.json", "handoff.json.sig"):
-            self.assertEqual((out / path).read_bytes(), (bundle / path).read_bytes())
-
-    def test_a_release_signed_outside_the_production_list_is_refused(self):
-        # The production name with the dry-run key: wrong key.
-        self.reject_release(self.bundle(mode="release", signer=PROD_SIGNER), "untrusted handoff signature")
-        # The dry-run name and key: not in the production list.
-        self.reject_release(self.bundle(mode="release"), "unauthorized handoff signer")
-
-    def test_a_dry_run_bundle_never_passes_as_release(self):
-        # Signed by the production key and name, but its signed mode is dry-run.
-        bundle = self.bundle(mode="dry-run", key_path=self.production_key, signer=PROD_SIGNER)
-        self.reject_release(bundle, "handoff mode mismatch")
-
-    def test_a_release_bundle_never_passes_as_dry_run(self):
-        bundle = self.bundle(mode="release", key_path=self.production_key, signer=PROD_SIGNER)
+        self.reject(bundle, "unsupported mode: release", mode="release", allowed_signers=self.production)
         self.reject(bundle, "handoff mode mismatch", allowed_signers=self.production)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exited:
+            release_handoff.main(self.cli_release(bundle))
+        self.assertEqual(exited.exception.code, 2)
 
-    def test_release_trusts_only_the_policy_file_it_is_given(self):
-        bundle = self.bundle(mode="release", key_path=self.production_key, signer=PROD_SIGNER)
-        # The dry-run policy file does not authorize the production signer.
-        self.reject_release(bundle, "unauthorized handoff signer", allowed_signers=self.allowed)
-        # A real production policy file is the trust. No environment value is read.
-        self.stage_release(bundle, output_dir=self.root / "accepted")
-        with mock.patch.dict(os.environ, {"FX_RELEASE_INBOX_SIGNERS": "/nonexistent/value"}):
-            self.stage_release(bundle, output_dir=self.root / "accepted-again")
-
-    def test_release_policy_is_the_file_contents_passed_by_the_workflow(self):
-        # The workflow writes the environment contents to a file and passes that file.
-        written = self.root / "allowed-signers"
-        written.write_text(self.production.read_text(encoding="utf-8"), encoding="utf-8")
-        bundle = self.bundle(mode="release", key_path=self.production_key, signer=PROD_SIGNER)
-        receipt = self.stage_release(bundle, allowed_signers=written, output_dir=self.root / "workflow")
-        self.assertEqual(receipt["mode"], "release")
-
-    def test_cli_release_needs_the_production_environment_and_an_explicit_mode(self):
-        bundle = self.bundle(mode="release", key_path=self.production_key, signer=PROD_SIGNER)
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            self.assertEqual(0, release_handoff.main(self.cli_release(bundle)))
-        self.assertEqual("release", json.loads(out.getvalue())["mode"])
-
-        text = io.StringIO()
-        with contextlib.redirect_stdout(text):
-            self.assertEqual(0, release_handoff.main(
-                self.cli_release(bundle, json_output=False, output=self.root / "human")))
-        self.assertIn("Verified release handoff", text.getvalue())
-        self.assertNotIn("dry-run", text.getvalue())
-
-        argv = self.cli_release(bundle, output=self.root / "dry-policy")
-        argv[argv.index("--allowed-signers") + 1] = str(self.allowed)
-        with contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(1, release_handoff.main(argv))
-        self.assertFalse((self.root / "dry-policy").exists())
-
-        argv = self.cli_release(bundle)
+        argv = self.cli(self.bundle())
         index = argv.index("--mode")
         del argv[index:index + 2]
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exited:
