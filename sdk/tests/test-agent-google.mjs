@@ -152,6 +152,25 @@ const assertNoSecrets = (value, secrets) => {
   assert.equal(replyRequests(world.log).length, 1, "quota_exhausted is not retried");
 }
 
+// 2b. A refusal of the request's image goes again once without it, and the app
+// reads so. A refusal for another cause keeps the image and is not resent.
+for (const { message, code = "invalid_request", sent, shows } of [
+  { message: "Image input modality is not enabled for this model.", sent: [true, false], shows: "The provider refused a request with 1 new image" },
+  { message: "Request contains an invalid argument.", sent: [true, false], shows: "The request failed, so fx tried again without the new image." },
+  { message: "Invalid value for thinking_level: high", sent: [true] },
+  { message: "Request blocked due to safety violations.", code: "safety", sent: [true] },
+]) {
+  const image = { type: "image", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP0cAAAAASUVORK5CYII=", mimeType: "image/png" };
+  const world = googleWorld({
+    answer: (index) => index === 0 ? Response.json({ error: { code, message } }, { status: 400 }) : textReply("went on"),
+  });
+  const { result, text } = await runTurn({ fetch: world.fetch, credentials: () => ({ apiKey: "gm-image" }) }, [{ type: "text", text: "what is this" }, image]);
+  assert.deepEqual(world.log.map((entry) => entry.body.includes('"type":"image"')), sent, message);
+  assert.equal(result.stopReason === "end_turn", sent.length === 2, message);
+  if (shows) assert.ok(text.startsWith(shows) && text.endsWith("went on"), text);
+  else assert.doesNotMatch(text, /without the/);
+}
+
 // 3. A tool call round-trips through Gemini Interactions, preserving thought replay.
 {
   const world = googleWorld({ answer: (index) => index === 0 ? toolCallReply : textReply("alpha is beta") });

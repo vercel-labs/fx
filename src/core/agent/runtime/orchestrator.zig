@@ -30,7 +30,6 @@ const session_codec = @import("../../session/session_codec.zig");
 const continuation = @import("../../continuation/continuation.zig");
 const result_store = @import("../../session/result_store.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
-const fmt_rt = @import("../../shared/fmt_rt.zig");
 const gateway_error_format = @import("../../shared/gateway_error_format.zig");
 const diagnostics = @import("../../workspace/diagnostics.zig");
 const mem_utils = @import("../../shared/mem_utils.zig");
@@ -9016,10 +9015,24 @@ const UntriedImagesResend = struct {
     model_missing: bool = false,
 };
 
+/// What the person reads when a refused request goes again without its new
+/// images. An unclear refusal does not blame them.
+fn resentWithoutImagesNotice(arena: Allocator, images: usize, unclear: bool) Allocator.Error![]const u8 {
+    if (unclear) return if (images == 1)
+        "The request failed, so fx tried again without the new image.\n"
+    else
+        arena.print("The request failed, so fx tried again without the {d} new images.\n", .{images});
+    return if (images == 1)
+        "The provider refused a request with 1 new image, so fx sent it again without the image.\n"
+    else
+        arena.print("The provider refused a request with {d} new images, so fx sent it again without them.\n", .{images});
+}
+
 /// Whether a refused request goes again once without the images its model
 /// has not taken before (`request_image_budget.ImageRefusals`). A refusal of
 /// the request's length, of the account, or for used-up credits or limits
-/// has its own handling, and a step resends this way once for each model.
+/// has its own handling, as does one whose adapter reads another cause in it,
+/// and a step resends this way once for each model.
 fn shouldResendWithoutUntriedImages(failure: agent_stream_provider.Failure, resend: UntriedImagesResend) bool {
     const refused = failure.kind == .invalid_request or failure.kind == .provider_error;
     return !resend.cancelled and
@@ -9029,6 +9042,7 @@ fn shouldResendWithoutUntriedImages(failure: agent_stream_provider.Failure, rese
         resend.replay_safe and
         resend.untried_images > 0 and
         refused and
+        failure.image_refusal != .other_cause and
         !failure.daily_limit and
         !failure.needs_account_change and
         !agent_stream_provider.isContextOverflow(failure);
@@ -9043,6 +9057,10 @@ test "a refused request with new images goes again once without them" {
     try std.testing.expect(!shouldResendWithoutUntriedImages(refusal, .{ .untried_images = 0 }));
     try std.testing.expect(!shouldResendWithoutUntriedImages(refusal, .{ .untried_images = 1, .replay_safe = false }));
     try std.testing.expect(!shouldResendWithoutUntriedImages(refusal, .{ .untried_images = 1, .cancelled = true }));
+    // The adapter's reading of the refusal, when it has one.
+    for (std.meta.tags(agent_stream_provider.ImageRefusal)) |read| {
+        try std.testing.expectEqual(read != .other_cause, shouldResendWithoutUntriedImages(.{ .kind = .invalid_request, .image_refusal = read }, .{ .untried_images = 1 }));
+    }
     // Refusals with their own handling.
     try std.testing.expect(!shouldResendWithoutUntriedImages(refusal, .{ .untried_images = 1, .out_of_credits = true }));
     try std.testing.expect(!shouldResendWithoutUntriedImages(.{ .kind = .invalid_request }, .{ .untried_images = 1, .model_missing = true }));
@@ -14053,6 +14071,9 @@ fn processQueuedPromptLoop(
         // without them, and a success keeps them out of the conversation.
         // Allocated in `arena`.
         var images_refused_in_step: []const u64 = &.{};
+        // Images left out after a refusal that does not say why. The next
+        // step sends them again.
+        var images_doubted_in_step: []const u64 = &.{};
         // The routes (`routeKey`) this step's resends without refused images
         // went to. Each route gets one, since another provider or model has
         // refused none of its images, however the step came to it. Allocated
@@ -14600,11 +14621,23 @@ fn processQueuedPromptLoop(
                 attempt_arena,
                 request_data.messages,
                 try std.mem.concat(attempt_arena, u64, &.{ agent.image_refusals.refused[0..agent.image_refusals.refused_len], images_refused_in_step }),
+                .refused,
                 job.agent_settings.max_tool_result_bytes,
             );
             if (refused.withheld > 0) {
                 debug_trace.eventf("images", "refused_images_withheld", step_ctx, "withheld={d}", .{refused.withheld});
                 request_data.messages = refused.messages;
+            }
+            const doubted = try request_image_budget.withholdRefused(
+                attempt_arena,
+                request_data.messages,
+                images_doubted_in_step,
+                .unclear,
+                job.agent_settings.max_tool_result_bytes,
+            );
+            if (doubted.withheld > 0) {
+                debug_trace.eventf("images", "doubted_images_withheld", step_ctx, "withheld={d}", .{doubted.withheld});
+                request_data.messages = doubted.messages;
             }
             // The request re-sends every image the session keeps, and
             // building it whole would hold all of them, encoded, at once.
@@ -15991,12 +16024,13 @@ fn processQueuedPromptLoop(
                 // The request without them failed too, for a reason fx does
                 // not wait out, so they were not shown to be the cause: the
                 // next send carries them again, and none is kept out.
-                if (images_refused_in_step.len > 0) {
+                if (images_refused_in_step.len + images_doubted_in_step.len > 0) {
                     debug_trace.eventf("images", "refused_images_not_the_cause", step_ctx, "images={d} status={d}", .{
-                        images_refused_in_step.len,
+                        images_refused_in_step.len + images_doubted_in_step.len,
                         @backingInt(failureStatus(failure)),
                     });
                     images_refused_in_step = &.{};
+                    images_doubted_in_step = &.{};
                 }
                 const untried = try agent.image_refusals.untried(attempt_arena, attempt_route, try request_image_budget.imageKeys(attempt_arena, request_data.messages));
                 if (shouldResendWithoutUntriedImages(failure, .{
@@ -16007,17 +16041,17 @@ fn processQueuedPromptLoop(
                     .cancelled = config.cancel_flag.load(.seq_cst),
                     .model_missing = untried.len > 0 and gateway_error_format.namesModelSurelyMissing(attempt_arena, failureStatus(failure), failure.detail orelse "", gateway_model),
                 })) {
-                    images_refused_in_step = try std.mem.concat(arena, u64, &.{ images_refused_in_step, untried });
+                    const unclear = failure.image_refusal == .unclear;
+                    const left_out = if (unclear) &images_doubted_in_step else &images_refused_in_step;
+                    left_out.* = try arena.dupe(u64, untried);
                     try image_refusal_resent_routes.append(arena, attempt_route);
-                    debug_trace.eventf("images", "refused_request_resent_without_images", step_ctx, "model={s} images={d} status={d}", .{
+                    debug_trace.eventf("images", "refused_request_resent_without_images", step_ctx, "model={s} images={d} status={d} refusal={s}", .{
                         gateway_model,
                         untried.len,
                         @backingInt(failureStatus(failure)),
+                        @tagName(failure.image_refusal),
                     });
-                    try deps.push_text(deps.ctx, .{ .operational = if (untried.len == 1)
-                        "The provider refused a request with 1 new image, so fx sent it again without the image.\n"
-                    else
-                        try fmt_rt.allocPrint(arena, "The provider refused a request with {d} new images, so fx sent it again without them.\n", .{untried.len}) });
+                    try deps.push_text(deps.ctx, .{ .operational = try resentWithoutImagesNotice(arena, untried.len, unclear) });
                     stream_result.deinit(arena);
                     stream_result_set = false;
                     // A refused request reached no model.

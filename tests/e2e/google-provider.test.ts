@@ -478,6 +478,76 @@ describe("Google provider (Gemini API key)", () => {
     expect(user.content).toContainEqual({ type: "image", mime_type: "image/png", data: png.toString("base64") });
   }, TIMEOUT);
 
+  describe("a refused request with a new image", () => {
+    const refused = (code: string, message: string, status = 400) => () => Response.json({ error: { code, message } }, { status });
+    const streamed = (event: Record<string, unknown>) => () => sseResponse([
+      ["interaction.created", { event_type: "interaction.created", interaction: { id: "int_refused", status: "in_progress", object: "interaction", model: MODEL } }],
+      [String(event.event_type), event],
+    ]);
+    const BLOCKED = "Request blocked due to safety violations (harmful content). Please modify your input and retry.";
+    const NAMED = "The provider refused a request with 1 new image, so fx sent it again without the image.";
+    const UNCLEAR = "The request failed, so fx tried again without the new image.";
+    const cases: { name: string; refuse: () => Response; always?: boolean; sent: boolean[]; notice?: string }[] = [
+      { name: "names the image", refuse: refused("invalid_request", "Image input modality is not enabled for this model."), sent: [true, false], notice: NAMED },
+      { name: "names the image's type", refuse: refused("invalid_request", "Unsupported MIME type: image/png"), sent: [true, false], notice: NAMED },
+      { name: "names no cause", refuse: refused("invalid_request", "Request contains an invalid argument."), sent: [true, false], notice: UNCLEAR },
+      { name: "names no cause each time", refuse: refused("invalid_request", "Request contains an invalid argument."), always: true, sent: [true, false], notice: UNCLEAR },
+      { name: "has no JSON", refuse: () => new Response("bad request", { status: 400 }), sent: [true, false], notice: UNCLEAR },
+      { name: "names the thinking level", refuse: refused("invalid_request", "Invalid value for thinking_level: high"), sent: [true] },
+      { name: "names an unknown parameter", refuse: refused("parameter_unknown", "Unknown parameter: generation_config.mystery"), sent: [true] },
+      { name: "names a missing model", refuse: refused("model_not_found", "The specified model was not found.", 404), sent: [true] },
+      { name: "is a safety block", refuse: refused("safety", BLOCKED), sent: [true] },
+      { name: "is a safety block of image output", refuse: refused("image_safety", "Safety violations blocked image generation."), sent: [true] },
+      { name: "blocks the input", refuse: refused("prohibited_content", "Input blocked: prohibited content in the image."), sent: [true] },
+      { name: "is a safety block in the stream", refuse: streamed({ event_type: "error", error: { code: "safety", message: BLOCKED } }), sent: [true] },
+      {
+        name: "is a safety block in a failed interaction",
+        refuse: streamed({ event_type: "interaction.completed", interaction: { id: "int_refused", status: "failed", errors: [{ code: "image_other", message: BLOCKED }] } }),
+        sent: [true],
+      },
+    ];
+    for (const { name, refuse, always, sent, notice } of cases) {
+      test(`that ${name} ${sent.length > 1 ? "goes again once without the image" : "keeps the image and is not resent for it"}`, async () => {
+        const f = createGeminiFixture((_request, index) => (index === 0 || always ? refuse() : textTurnResponse("RESENT_OK")));
+        const image = join(f.workspace, "logo.png");
+        writeFileSync(image, readFileSync(join(import.meta.dir, "fixtures/placeholder-logo.png")));
+        const result = await runFx(
+          ["ask", "--provider", "google", "--model", MODEL, "--no-save", "--image", image, "whats this ?"],
+          { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT },
+        );
+        expect(f.requests.map((request) => request.rawBody.includes('"type":"image"'))).toEqual(sent);
+        for (const text of [NAMED, UNCLEAR]) {
+          if (text === notice) expect(result.stderr).toContain(text);
+          else expect(result.stderr).not.toContain(text);
+        }
+        expect(result.code).toBe(sent.length > 1 && !always ? 0 : 1);
+        if (result.code === 0) expect(result.stdout).toContain("RESENT_OK");
+        const resent = f.requests[1]?.rawBody ?? "";
+        if (notice === NAMED) expect(resent).toContain("[Image #1 not sent: the provider refused a request that carried it.]");
+        if (notice === UNCLEAR) {
+          expect(resent).toContain("[Image #1 not sent: a request with it failed, so fx sent this one without it.]");
+          expect(resent).not.toContain("refused");
+        }
+      }, TIMEOUT);
+    }
+
+    test("that Google calls too large goes again with fewer images", async () => {
+      const f = createGeminiFixture((_request, index) => index === 0
+        ? refused("invalid_request", "Request payload size exceeds the limit: 20971520 bytes.")()
+        : textTurnResponse("SMALLER_OK"));
+      const image = join(f.workspace, "logo.png");
+      writeFileSync(image, readFileSync(join(import.meta.dir, "fixtures/placeholder-logo.png")));
+      const result = await runFx(
+        ["ask", "--provider", "google", "--model", MODEL, "--no-save", "--image", image, "whats this ?"],
+        { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT },
+      );
+      expect(result.code).toBe(0);
+      expect(result.stdout).toContain("SMALLER_OK");
+      expect(f.requests.map((request) => request.rawBody.includes('"type":"image"'))).toEqual([true, false]);
+      expect(result.stderr).not.toContain("refused");
+    }, TIMEOUT);
+  });
+
   test("counts thought tokens in the output, so a cut reply whose tool call never arrived gets the tool-call note", async () => {
     // Google sends a function call only once it is whole, so a reply cut while
     // it wrote one shows only its preamble, and only the usage counts the call.

@@ -852,8 +852,22 @@ pub const Completed = struct {
     ownership: ResultOwnership = .borrowed,
 };
 
+/// What a refusal says about the images of its request, as the provider's
+/// adapter reads it.
+pub const ImageRefusal = enum {
+    /// The adapter does not read it.
+    not_judged,
+    /// The provider refused an image or its type.
+    named,
+    /// The provider named another cause, such as a safety block.
+    other_cause,
+    /// The refusal names no cause fx knows, or an image and another cause.
+    unclear,
+};
+
 pub const Failure = struct {
     kind: FailureKind,
+    image_refusal: ImageRefusal = .not_judged,
     daily_limit: bool = false,
     /// No request on this credential can work until the person changes the
     /// account or credential, as `detail` says, such as a plan the account

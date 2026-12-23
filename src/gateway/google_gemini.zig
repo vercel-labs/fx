@@ -323,6 +323,8 @@ const HttpFailurePlan = struct {
     daily_limit: bool = false,
     needs_account_change: bool = false,
     message: []u8,
+    /// Every class but `.other` names its own cause.
+    image_refusal: stream_provider.ImageRefusal = .other_cause,
     interactive_message: ?[]u8 = null,
     retry_after_seconds: ?u64,
     resend_waits_ms: ?[]const u32 = null,
@@ -416,6 +418,11 @@ pub fn classifyHttpFailure(
             .retry_after_seconds = parsed_retry_after,
             .resend_waits_ms = resendWaitsForServerError(route, status),
         },
+        .request_too_large => .{
+            .kind = .request_too_large,
+            .message = try alloc.dupe(u8, "Gemini request is too large."),
+            .retry_after_seconds = parsed_retry_after,
+        },
         .other => |other| blk: {
             const kind = stream_provider.FailureKind.fromHttpStatus(status);
             const message = if (kind == .invalid_request and
@@ -426,6 +433,7 @@ pub fn classifyHttpFailure(
             break :blk .{
                 .kind = kind,
                 .message = message,
+                .image_refusal = other.image,
                 .retry_after_seconds = parsed_retry_after,
             };
         },
@@ -821,6 +829,7 @@ pub fn streamPrepared(
                 .interactive_detail = interactive_detail,
                 .retry_after_seconds = plan.retry_after_seconds,
                 .resend_waits_ms = plan.resend_waits_ms,
+                .image_refusal = plan.image_refusal,
                 .ownership = .owned,
             },
         };
