@@ -1,8 +1,8 @@
-"""Stage one unsigned PGSO handoff in a temporary GitHub draft release.
+"""Stage one unsigned dry-run PGSO handoff in a temporary GitHub draft release.
 
-A dry run uses the release-dry-run workflow. A release uses the release
-workflow on a push to main. The draft's tag shows which one it is, and nothing
-here publishes a draft.
+Only manual dry-run dispatches on main (`release-dry-run.yml`) may create,
+read, or discard a staging draft. Nothing here publishes a draft or accepts
+production release runs.
 """
 
 from __future__ import annotations
@@ -32,10 +32,8 @@ from scripts.zig_imports import display
 
 REPOSITORY = "vercel-labs/fx"
 DRY_RUN_WORKFLOW = f"{REPOSITORY}/.github/workflows/release-dry-run.yml@refs/heads/main"
-RELEASE_WORKFLOW = f"{REPOSITORY}/.github/workflows/release.yml@refs/heads/main"
 WORKFLOW = DRY_RUN_WORKFLOW
 WAIT_SECONDS = 3 * 60 * 60
-RELEASE_WAIT_SECONDS = 5 * 60 * 60
 RECHECK_SECONDS = 30
 REQUEST_SECONDS = 30
 ASSET_ATTEMPTS = 3
@@ -133,7 +131,7 @@ class Draft:
 
     @property
     def wait_seconds(self) -> int:
-        return RELEASE_WAIT_SECONDS if self.mode == "release" else WAIT_SECONDS
+        return WAIT_SECONDS
 
     @classmethod
     def current(cls) -> Draft:
@@ -144,12 +142,10 @@ class Draft:
         if (env["GITHUB_REPOSITORY"] != REPOSITORY or env["GITHUB_REF"] != "refs/heads/main"
                 or env["GITHUB_RUN_ATTEMPT"] != "1" or not re.fullmatch(r"[1-9][0-9]*", run)
                 or not re.fullmatch(r"[0-9a-f]{40}", sha)):
-            raise ValueError("expected a new release run on main")
-        if workflow == RELEASE_WORKFLOW and env["GITHUB_EVENT_NAME"] == "push":
-            return cls(f"fx-staging-release-{run}-1", sha, "release")
+            raise ValueError("expected a new dry-run dispatch on main")
         if workflow == DRY_RUN_WORKFLOW and env["GITHUB_EVENT_NAME"] == "workflow_dispatch":
             return cls(f"fx-staging-dry-run-{run}-1", sha, "dry-run")
-        raise ValueError("expected a new release dry run or a push of the release workflow on main")
+        raise ValueError("expected a new release dry run dispatch on main")
 
     def validate(self, doc: dict | None, draft_id: int) -> dict[str, dict]:
         if (not doc or not positive(draft_id) or doc.get("id") != draft_id
