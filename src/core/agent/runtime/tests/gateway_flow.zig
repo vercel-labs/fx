@@ -21331,3 +21331,41 @@ test "streaming repetition breaker: blocks auto-heal after provider_tool_result 
         try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
     }
 }
+
+test "streaming repetition breaker: does not auto-heal or re-enable tools during uncertain-call reconciliation" {
+    const alloc = std.testing.allocator;
+    const local_starts = [_]ToolCall{toolCall("local_1", "write_file", "{\"path\":\"a.txt\"}")};
+    for ([_]bool{ true, false }) |with_local_start| {
+        const completions = [_]FakeCompletion{
+            if (with_local_start) .{
+                .streamed_tool_starts = &local_starts,
+                .chunks_after_tool_starts = &.{"REP_RECON_TOOL"},
+                .stream_error_after_tool_starts = error.GatewayStreamRepetition,
+            } else .{
+                .chunks = &.{"REP_RECON_TEXT"},
+                .stream_error_after_chunks = error.GatewayStreamRepetition,
+            },
+            .{ .content = "SHOULD_NOT_SEND_TOOLS" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        hooks.enable_recovery_checkpoint = true;
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.resumed.checkpoint = resumedCheckpoint(job, "", .uncertain);
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+        // Must not send a second request (which would re-enable tools after clearing reconcile_tool).
+        try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+        try expectBodyContains(&gateway, 0, "\"toolChoice\":{\"type\":\"none\"}");
+        try std.testing.expect(hooks.recovery_checkpoints.items.len > 0);
+        const checkpoint = hooks.recovery_checkpoints.items[hooks.recovery_checkpoints.items.len - 1];
+        try std.testing.expectEqual(session_codec.RecoveryToolState.uncertain, checkpoint.tool_state);
+        if (with_local_start) {
+            try std.testing.expectEqual(types.TurnPresentationOutcome.paused, hooks.finalized_outcome.?);
+        } else {
+            try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
+        }
+    }
+}

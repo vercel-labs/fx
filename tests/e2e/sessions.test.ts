@@ -45,6 +45,7 @@ import {
   droppedPath,
   shellQuote,
   answeredToolRun,
+  nonRepeatingText,
   ProcessToolFailed,
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
@@ -1952,7 +1953,7 @@ test.skipIf(!tmuxAvailable())("a flipped byte in a turn the newest compaction ke
 
 test("a blob that went missing stops resume as damage, not as a missing session", async () => {
   const fixture = createFixture("fx-v2-lost-blob-");
-  const big = "LOST_BLOB_START " + "blob-body ".repeat(30_000) + "LOST_BLOB_END";
+  const big = "LOST_BLOB_START " + nonRepeatingText("blob-body ".length * 30_000, 1, "blob-body ") + "LOST_BLOB_END";
   const gateway = startFakeGateway([fakeGatewayFinalText(big)]);
   try {
     const created = await ask(fixture, gateway, ["Answer at great length."]);
@@ -8565,7 +8566,7 @@ test("doctor reports a damaged session and removes only old terminal and side fo
 
 test("doctor reports a session whose blob went missing, and recover copies the turns before it", async () => {
   const fixture = createFixture("fx-v2-lost-blob-recover-");
-  const big = "RECOVER_BLOB_START " + "blob-body ".repeat(30_000) + "RECOVER_BLOB_END";
+  const big = "RECOVER_BLOB_START " + nonRepeatingText("blob-body ".length * 30_000, 2, "blob-body ") + "RECOVER_BLOB_END";
   const gateway = startFakeGateway([
     fakeGatewayFinalText("RECOVER_TURN_ONE"),
     fakeGatewayFinalText(big),
@@ -8611,7 +8612,7 @@ test("doctor reports a session whose blob went missing, and recover copies the t
 
 test("plain doctor only checks that each blob is there, --deep reads it, and the time limit is reported", async () => {
   const fixture = createFixture("fx-v2-doctor-deep-");
-  const big = "DEEP_BLOB_START " + "blob-body ".repeat(30_000) + "DEEP_BLOB_END";
+  const big = "DEEP_BLOB_START " + nonRepeatingText("blob-body ".length * 30_000, 3, "blob-body ") + "DEEP_BLOB_END";
   const gateway = startFakeGateway([fakeGatewayFinalText(big), fakeGatewayFinalText("DEEP_TURN_TWO")]);
   try {
     const id = JSON.parse((await ask(fixture, gateway, ["Deep question one."])).stdout).session_id;
@@ -8657,7 +8658,7 @@ test("plain doctor only checks that each blob is there, --deep reads it, and the
 
 test("fx ask keeps a piece over 256 KB as a blob, and resume sends it whole", async () => {
   const fixture = createFixture("fx-v2-blob-");
-  const big = "BLOB_PIECE_START " + "blob-body ".repeat(30_000) + "BLOB_PIECE_END";
+  const big = "BLOB_PIECE_START " + nonRepeatingText("blob-body ".length * 30_000, 4, "blob-body ") + "BLOB_PIECE_END";
   const gateway = startFakeGateway([fakeGatewayFinalText(big), fakeGatewayFinalText("AFTER_BLOB_RESUME")]);
   try {
     const created = await ask(fixture, gateway, ["Answer at great length."]);
@@ -9335,7 +9336,7 @@ test.skipIf(fileModesIgnored)("ACP refuses a damaged or read-only session and le
 
 test.skipIf(!tmuxAvailable())("the app and ACP refuse a session whose blob went missing as damaged, not missing", async () => {
   const fixture = createFixture("fx-v2-lost-blob-hosts-");
-  const big = "HOST_BLOB_START " + "blob-body ".repeat(30_000) + "HOST_BLOB_END";
+  const big = "HOST_BLOB_START " + nonRepeatingText("blob-body ".length * 30_000, 5, "blob-body ") + "HOST_BLOB_END";
   const gateway = startFakeGateway([fakeGatewayFinalText(big)]);
   let client: AcpRpc | undefined;
   try {
@@ -9865,7 +9866,7 @@ const GRID_SAYS: Record<"damaged" | "denied" | "busy" | "full", Record<GridHost,
 };
 
 /// A first reply over the blob limit, so every base session has a blob.
-const GRID_BIG = `GRID_BIG_START ${"grid-body ".repeat(30_000)}GRID_BIG_END`;
+const GRID_BIG = `GRID_BIG_START ${nonRepeatingText("grid-body ".length * 30_000, 6, "grid-body ")}GRID_BIG_END`;
 
 /// One saved home per exit and host, made once and copied into every case.
 /// The first turn is always `fx ask`'s; the app's `-c` continues only a

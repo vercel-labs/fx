@@ -137,6 +137,7 @@ RepetitionBreaker repetition-breaker -
 RepetitionBreaker repetition-breaker-today NoUnboundedRepetition
 RepetitionBreaker repetition-breaker-mutation-no-cap HealsCapped
 RepetitionBreaker repetition-breaker-mutation-heal-after-provider-tool NoHealAfterUnrepeatableTool
+RepetitionBreaker repetition-breaker-mutation-heal-while-reconciling NoHealWhileReconciling
 RepetitionBreaker repetition-breaker-mutation-transport-retry NeverTransportRetry
 RepetitionBreaker repetition-breaker-mutation-raise-max-tokens MaxTokensUnchanged
 

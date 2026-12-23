@@ -7018,7 +7018,7 @@ fn fillUniqueSseAscii(buf: []u8, offset: usize) void {
 test "SSE text capture keeps arena capacity proportional to the retained response" {
     const alloc = std.testing.allocator;
     const chunk_len = 256;
-    const chunk_count = 2048;
+    const chunk_count = 4096;
     const output_bytes = chunk_len * chunk_count;
     const expected = try alloc.alloc(u8, output_bytes);
     defer alloc.free(expected);
@@ -7030,7 +7030,8 @@ test "SSE text capture keeps arena capacity proportional to the retained respons
         try wire.writer.print("data: {{\"type\":\"text-delta\",\"delta\":\"{s}\"}}\n\n", .{chunk});
     }
     try wire.writer.writeAll("data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"stop\"}}\n\n");
-    var arena = std.heap.ArenaAllocator.init(alloc);
+    // Disable in-place resize so ArenaAllocator's slab sequence is independent of OS page size.
+    var arena = std.heap.ArenaAllocator.init(testing_allocator.no_resize);
     defer arena.deinit();
     var reader = std.Io.Reader.fixed(wire.written());
     var cancelled = std.atomic.Value(bool).init(false);

@@ -65,6 +65,7 @@ import {
   localCreditsEnv,
   tokenPassCatalog,
   tokenPassServedRouting,
+  nonRepeatingText,
   tokenPassUsedUpRouting,
   turnSettled,
 } from "./tmux-helpers";
@@ -7190,7 +7191,8 @@ describe("acp: model-independent", () => {
       ]);
       // About 30,000 estimated tokens: past 20 percent of the model's input,
       // well short of the default 80 percent.
-      const large = "ACP_LARGE_REPLY\n" + "historical reference line, not new completed work.\n".repeat(2_400);
+      const refLine = "historical reference line, not new completed work.\n";
+      const large = "ACP_LARGE_REPLY\n" + nonRepeatingText(refLine.length * 2_400, 0, refLine);
       for (const percent of [undefined, "20"]) {
         const root = createIsolatedRoot("fx-acp-compact-percent-");
         const gateway = startFakeGateway([reply(large), reply("ACP_AFTER_REPLY")], {
@@ -9254,7 +9256,7 @@ describe("acp: model-independent", () => {
           return text("SECOND_REPORT_DONE_7K");
         }
         // The user's turn ends with a reply far past the compaction point.
-        if (acpHasCurrentToolResult(body, "send_b_7k")) return text(`USER_TURN_DONE_7K ${"detail ".repeat(30_000)}`);
+        if (acpHasCurrentToolResult(body, "send_b_7k")) return text(`USER_TURN_DONE_7K ${nonRepeatingText("detail ".length * 30_000, 0, "detail ")}`);
         if (acpHasCurrentToolResult(body, "send_a_7k")) {
           return fakeGatewayToolCall("send_b_7k", "subagent", {
             request: { action: "message", agent: "helper-b", message: "Helper B task: read the license." },

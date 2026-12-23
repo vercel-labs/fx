@@ -6791,6 +6791,8 @@ noinline fn effectiveRecoveryToolEvidence(
     completion: ?types.ModelCompletion,
     stream_ctx: *const runtime_assistant_stream.StreamChunkContext,
 ) resend_strategy.ToolEvidence {
+    // Never let a newer attempt's local observation erase an unresolved uncertain call (RULES.md R3.3).
+    if (preserved == .uncertain) return .uncertain;
     const observed = recoveryToolEvidence(completion, stream_ctx);
     return if (observed == .none) preserved else observed;
 }
@@ -15267,7 +15269,12 @@ fn processQueuedPromptLoop(
                 if (err == error.GatewayStreamRepetition and !cancel_requested) {
                     const saw_tool = stream_ctx.saw_tool_start;
                     const saw_provider_tool = stream_ctx.saw_provider_tool_start;
-                    const can_heal = failure_tool_evidence != .uncertain and repetition_auto_heals < repetition_max_auto_heals;
+                    // Never auto-heal or clear `.reconcile_tool` while recovering an uncertain call (RULES.md R3.3).
+                    const reconciling = recovery_strategy == .reconcile_tool or preserved_tool_evidence == .uncertain;
+                    const can_heal = !reconciling and
+                        !reconciliation_tool_violation and
+                        failure_tool_evidence != .uncertain and
+                        repetition_auto_heals < repetition_max_auto_heals;
                     if (can_heal) {
                         if (saw_tool) recovery_has_unexecuted_tool_start = true;
                         try stream_ctx.discardRepetitiveAttempt();
@@ -15285,10 +15292,40 @@ fn processQueuedPromptLoop(
                         continue :attempt;
                     }
                     try stream_ctx.discardRepetitiveAttempt();
-                    if (!recovery_has_unexecuted_tool_start and saw_tool and !saw_provider_tool) {
+                    runtime_assistant_stream.endToolsPhase(&stream_ctx);
+                    if (reconciling) {
+                        try persistRecoveryCheckpoint(
+                            deps,
+                            finalization,
+                            job,
+                            within_turn_suffix.items,
+                            "",
+                            gateway_model,
+                            selected_fast_mode,
+                            attempt_fast_mode,
+                            consumed_attempts,
+                            false,
+                            failure_cause,
+                            recovery_strategy orelse .reconcile_tool,
+                            .uncertain,
+                            step_ctx,
+                            .keep,
+                        );
+                        if (reconciliation_tool_violation) {
+                            try finishUncertainToolReview(
+                                deps,
+                                &request_recovery,
+                                finalization,
+                                &stream_ctx,
+                                arena,
+                                &finish_trace,
+                                failure_diagnostic,
+                            );
+                            return;
+                        }
+                    } else if (!recovery_has_unexecuted_tool_start and saw_tool and !saw_provider_tool) {
                         try stream_ctx.provisional_statuses.finishUnmatchedRecoveryStarts(deps, stream_ctx.alloc, arena, turn_id, &.{});
                     }
-                    runtime_assistant_stream.endToolsPhase(&stream_ctx);
                     try finishFailedTurnWithNotice(
                         deps,
                         finalization,

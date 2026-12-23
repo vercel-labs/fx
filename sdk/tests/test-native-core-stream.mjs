@@ -6,7 +6,28 @@ import { fileURLToPath } from "node:url";
 import { createFxEngine } from "../node.js";
 
 const events = [];
-const unicodeText = "\u{1f600}界".repeat(200_000);
+const nonRepeatingUnicode = (totalBytes) => {
+  const unit = "\u{1f600}界";
+  const body = unit.repeat(8);
+  const parts = [];
+  let remaining = totalBytes;
+  for (let i = 0; remaining > 0; i++) {
+    const tag = `${i.toString(36).padStart(6, "0")}:`;
+    if (remaining >= 63) {
+      parts.push(tag + body);
+      remaining -= 63;
+    } else {
+      let tail = "";
+      if (remaining >= 7) { tail += tag; remaining -= 7; }
+      while (remaining >= 7) { tail += unit; remaining -= 7; }
+      if (remaining > 0) tail += "a".repeat(remaining);
+      parts.push(tail);
+      break;
+    }
+  }
+  return parts.join("");
+};
+const unicodeText = nonRepeatingUnicode(7 * 200_000);
 let requestCount = 0;
 let firstResponse;
 let firstConnectionClosedResolve;

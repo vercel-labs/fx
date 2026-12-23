@@ -29,6 +29,7 @@ import {
   startDynamicFakeGateway,
   startFakeGateway,
   TmuxSession,
+  nonRepeatingText,
   tmuxAvailable,
   tmuxRawPasteFlags,
 } from "./tmux-helpers";
@@ -2183,7 +2184,7 @@ test.skipIf(!tmuxAvailable())(
     // before the reply, where each line repeats the workspace path, so a long
     // temp folder still fits. The reply alone is longer, so its save cannot fit.
     const limitBytes = 64 * 1024;
-    const bigReply = `BIG_REPLY_DONE ${"x".repeat(limitBytes)}`;
+    const bigReply = `BIG_REPLY_DONE ${nonRepeatingText(limitBytes)}`;
     const fixture = await setupTwoFolders((body) =>
       body.includes("BIG_REPLY_PLEASE") && !body.includes("AFTER_THE_SKIP") ? fakeGatewayFinalText(bigReply) : undefined,
     );

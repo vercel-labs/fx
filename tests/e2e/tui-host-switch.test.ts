@@ -20,6 +20,7 @@ import {
   tmuxAvailable,
   turnSettled,
   hasEmptyComposer,
+  nonRepeatingText,
   shellQuote,
 } from "./tmux-helpers";
 import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
@@ -4084,7 +4085,8 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
     "/compact on a subagent's screen saves to its own session, and its next turns use it, after a restart too",
     async () => {
       const summary = "Facts:\nF1: SWITCH_COMPACT_SUMMARY: the subagent read notes.txt for main.";
-      const history = "history alpha beta gamma delta sample line\n".repeat(1600);
+      const historyLine = "history alpha beta gamma delta sample line\n";
+      const history = nonRepeatingText(historyLine.length * 1600, 0, historyLine);
       let mainCalls = 0;
       const bodies = await withFx((body) => {
         // The compactor asks for its summary with no tools.
