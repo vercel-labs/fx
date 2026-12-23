@@ -8779,23 +8779,18 @@ test "split CPR inside digits that times out never approves a visible approval p
         std.debug.assert(probe.consumeDeferredInputDispatch());
         try app.handleCursorDeferredInputByte(deferred);
     }
-    // With `holdsNoIdleDecisionCsi`, `ESC[1` stays pending on the focused
-    // approval surface across the quiet pause so `;1R` completes `\x1b[1;1R`
-    // cleanly as `.ignore`; any subsequent orphaned tail (`;1R`) arriving
-    // during `.discarding_late` is still marked replay by `abandoned_csi_tail`
-    // and dropped with a decision-prompt trace (`RULES.md` R4.1).
-    _ = app.terminal_input_runtime.terminal_action_decoder.flush(deadline + 40, input_escape_timeout_ms, false);
-    try std.testing.expect(app.terminal_input_runtime.hasPendingTerminalAction());
-    for (";1R") |byte| try app.handleAfterLaunchCursorByte(byte);
+    // Single-owner abandoned-tail handling keeps `ESC[1` inside `cursor_probe`
+    // (never leaving a dangling partial CSI in `terminal_action_decoder`) and
+    // consumes the late `;1R` + `\x1b[1;2R` pair so neither the composer nor
+    // the focused approval prompt receives a leaked digit (`RULES.md` R1.8, R4.1).
     try std.testing.expect(!app.terminal_input_runtime.hasPendingTerminalAction());
-    for (";1R") |byte| try app.handleAfterLaunchCursorByte(byte);
-
-    // Neither the released fragment nor the orphaned `;1R` tail may grant approval,
-    // and the replayed tail bytes are dropped with a decision-prompt trace.
+    for (";1R\x1b[1;2R") |byte| try app.handleAfterLaunchCursorByte(byte);
+    try std.testing.expect(!app.terminal_input_runtime.hasPendingTerminalAction());
     try std.testing.expect(app.main_agent.approval_prompt.isActive());
+    try std.testing.expectEqualStrings("a", app.input_runtime.edit_state.input.items);
     const trace = try trace_log.read(alloc);
     defer alloc.free(trace);
-    try std.testing.expect(std.mem.find(u8, trace, "dropped replayed control-string byte surface=decision_prompt") != null);
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "approval response submitted"));
 }
 
 test "timed-out CPR introducer followed by row 21 or 201 tail through LateMarker never approves or answers" {
@@ -8886,11 +8881,11 @@ test "timed-out CPR introducer followed by row 21 or 201 tail through LateMarker
                 try app.handleCursorDeferredInputByte(deferred);
             }
 
-            // 2. Another 30+ ms passes: with `paste_marker_no_idle_timeout`,
-            //    `ESC[` is a valid bracketed-paste start prefix so it stays pending
-            //    on a focused decision surface instead of quiet-expiring into raw
-            //    keys (R4.1). Consequently, late `21;1R` / `201;1R` complete the
-            //    CSI cleanly as `.ignore` with zero approvals or answers.
+            // 2. Another 30+ ms passes: with single-owner `abandoned_tail`,
+            //    `ESC[` stayed inside `cursor_probe` instead of leaking into
+            //    `terminal_action_decoder`, and late `21;1R\x1b[21;2R` or
+            //    `201;1R\x1b[201;2R` is consumed silently with zero approvals or
+            //    answers (`RULES.md` R1.8, R4.1).
             try InputAppRuntime.routeQuietTerminalAction(
                 &app,
                 io_mod.milliTimestamp() + input_escape_timeout_ms + 5,
@@ -8898,10 +8893,11 @@ test "timed-out CPR introducer followed by row 21 or 201 tail through LateMarker
                 input_limits,
                 max_prompt_history,
             );
-            try std.testing.expect(app.terminal_input_runtime.hasPendingTerminalAction());
+            try std.testing.expect(!app.terminal_input_runtime.hasPendingTerminalAction());
 
-            // 3. Late orphaned tail (`21;1R` or `201;1R`) completes the held CSI as `.ignore`.
+            // 3. Late orphaned tail (`21;1R\x1b[21;2R` or `201;1R\x1b[201;2R`) is consumed inside `cursor_probe`.
             for (tail) |byte| try app.handleAfterLaunchCursorByte(byte);
+            try std.testing.expect(!app.terminal_input_runtime.hasPendingTerminalAction());
 
             // 4. With `holdsNoIdleDecisionCsi`, `ESC[21` also stays pending on
             //    a focused decision surface across quiet pauses so `;1R`
