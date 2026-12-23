@@ -30,6 +30,10 @@ const Allocator = std.mem.Allocator;
 /// How long after a check starts a new session or its first prompt waits
 /// for an answer fx has not saved before.
 pub const first_prompt_wait_ms: i64 = 2_000;
+/// Maximum sleep slice inside `Check.awaitAnswer` when `cancel` is provided,
+/// so callers that set the flag without calling `wakeWaiter` (such as an
+/// async `SIGINT` handler or ACP's `input_watch`) still return promptly.
+const cancel_poll_ms: i64 = 25;
 
 const Identity = [token_pass.identity_len]u8;
 
@@ -222,7 +226,8 @@ pub const Check = struct {
                         cancelled = true;
                         break;
                     };
-                    self.awaitFinishUnlocked(seen, taken.wait_ms) catch |err| switch (err) {
+                    const step_ms = if (cancel != null) @min(taken.wait_ms, cancel_poll_ms) else taken.wait_ms;
+                    self.awaitFinishUnlocked(seen, step_ms) catch |err| switch (err) {
                         error.Canceled => {
                             debug_trace.logf("token_pass", "check wait stopped reason=cancelled", .{});
                             cancelled = true;
@@ -1376,4 +1381,51 @@ test "token pass check: enqueue after close is refused and traced without starti
     try std.testing.expect(std.mem.find(u8, trace, "saved answer not queued reason=closed op=save") != null);
     try std.testing.expect(std.mem.find(u8, trace, "saved answer not queued reason=closed op=forget") != null);
     try std.testing.expect(std.mem.find(u8, trace, &team) != null);
+}
+
+test "token pass check: awaitAnswer stops promptly when cancel flag is set without wakeWaiter" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const Hold = struct {
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+
+        fn fetch(raw: ?*anyopaque, _: Allocator, _: gateway_provider.CreditsLookupInput) output_contracts.CreditsSnapshot {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const io = io_mod.getIo();
+            self.entered.set(io);
+            self.release.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(5_000), .clock = .awake } }) catch {};
+            return .{ .no_token_pass = true };
+        }
+    };
+
+    var hold: Hold = .{};
+    var cancel = std.atomic.Value(bool).init(false);
+    var check: Check = .{
+        .named = name(alloc, .ai_gateway_api_key, "vck_example_cancel_wait", null, null).?,
+        .home = null,
+        .use = .read_only,
+    };
+    defer {
+        hold.release.set(io_mod.getIo());
+        check.finish(alloc, "test_done");
+    }
+    check.begin(alloc, .{ .context = &hold, .fetch_fn = Hold.fetch }, .{
+        .credential = "vck_example_cancel_wait",
+        .credential_source = .ai_gateway_api_key,
+        .tenant = null,
+    });
+    const Trigger = struct {
+        fn run(h: *Hold, flag: *std.atomic.Value(bool)) void {
+            h.entered.waitTimeout(io_mod.getIo(), .{ .duration = .{ .raw = .fromMilliseconds(5_000), .clock = .awake } }) catch {};
+            flag.store(true, .seq_cst);
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, Trigger.run, .{ &hold, &cancel });
+    defer thread.join();
+
+    const started_ms = io_mod.awakeMilliTimestamp();
+    check.awaitAnswer(alloc, &cancel);
+    const elapsed_ms = io_mod.awakeMilliTimestamp() - started_ms;
+    try std.testing.expect(elapsed_ms < 500);
 }

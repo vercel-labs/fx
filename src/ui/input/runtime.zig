@@ -894,7 +894,16 @@ pub const Runtime = struct {
         timeout_ms: i64,
         paste_marker_no_idle_timeout: bool,
     ) ?i32 {
-        return self.terminal_action_decoder.nextFlushWakeMsWithPolicy(now_ms, timeout_ms, paste_marker_no_idle_timeout);
+        const decoder_wake = self.terminal_action_decoder.nextFlushWakeMsWithPolicy(
+            now_ms,
+            timeout_ms,
+            paste_marker_no_idle_timeout,
+        );
+        const theme_wake = self.terminal_theme_monitor.nextInputWakeMs(now_ms);
+        return if (decoder_wake) |dw|
+            if (theme_wake) |tw| @min(dw, tw) else dw
+        else
+            theme_wake;
     }
 
     pub fn terminalActionFlushDue(

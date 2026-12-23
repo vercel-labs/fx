@@ -51,6 +51,7 @@ pub const std_options: std.Options = .{
 };
 
 const app_lifecycle = @import("core/app/app_lifecycle.zig");
+const network_watch = @import("core/network_watch/network_watch.zig");
 const provider_runtime = @import("core/app/provider_runtime.zig");
 const auth_runtime = @import("core/auth/auth_runtime.zig");
 const command_auth = if (build_options.libfx) struct {} else @import("core/auth/command_auth.zig");
@@ -219,6 +220,7 @@ const loop_timeout = @import("ui/loop_timeout.zig");
 const loop_wake = @import("core/agent/loop_wake.zig");
 const footer_runtime = @import("ui/footer/runtime.zig");
 const ui_input = @import("ui/input/runtime.zig");
+const input_action = @import("core/input/input_action.zig");
 const paste_framing = @import("core/input/paste_framing.zig");
 const registered_entities = @import("core/input/registered_entities.zig");
 const ui_render = @import("ui/render.zig");
@@ -274,7 +276,7 @@ const max_read_file_bytes: usize = 50 * 1024;
 const max_read_file_lines: usize = tool_dispatch.default_max_read_file_lines;
 const max_read_file_line_len: usize = 2000;
 const max_command_output_bytes: usize = 64 * 1024;
-const input_escape_timeout_ms: i64 = 30;
+const input_escape_timeout_ms: i64 = input_action.escape_timeout_ms;
 
 const max_prompt_history: usize = 100;
 
@@ -946,7 +948,7 @@ const App = struct {
     rex_session_rename_enabled: bool = true,
     /// Resolved `cache_warming` preference: ping a waiting Claude
     /// conversation's prompt cache so it stays alive.
-    cache_warming: bool = true,
+    cache_warming: std.atomic.Value(bool) = .init(true),
 
     metrics: Metrics = .{},
     pub fn screenAgent(self: anytype) @TypeOf(&self.main_agent) {
@@ -1110,7 +1112,7 @@ const App = struct {
             app.provider_selection.ensureGatewayHttpPool();
             if (app.provider_selection.selection().provider == .gateway) {
                 if (app.provider_selection.gateway_http_pool) |pool| {
-                    if (gateway_client.resolveChatUrlForWarmup(builtin_gateway.agentChatUrl())) |url| pool.warmAsync(url);
+                    if (gateway_client.resolveChatUrlForWarmup(builtin_gateway.agentChatUrl())) |url| pool.warmForegroundAsync(url);
                 }
             }
         }
@@ -1569,6 +1571,7 @@ const App = struct {
         // screen, so quitting from a subagent's screen stops main.
         const main_agent = &self.main_agent;
         var shutdown_trace = app_lifecycle.ShutdownStageTrace.init();
+        if (SessionAppRuntime.activeSessionId(main_agent)) |id| shutdown_trace.setSessionId(id);
         // First, so a /trace job whose git ends during the stages below writes no file; `trace_job_wait` waits for it
         // within the exit's deadline.
         self.trace_job.cancel();
@@ -1681,7 +1684,7 @@ const App = struct {
         // Children close first: they borrow main's session store.
         AgentsAppRuntime.shutdownChildren(self);
         shutdown_trace.beginCloseStage("session_close", "draft_flush");
-        SessionAppRuntime.flushDraftForExit(self, main_agent);
+        SessionAppRuntime.flushDraftForExitBefore(self, main_agent, handover_ms);
         // The resume command is the first instance's, or the launched
         // instance's the user quit from, which its teardown kept.
         const resume_handoff = SessionAppRuntime.finalizePersistenceWithResumeHandoff(self, main_agent) orelse
@@ -1756,6 +1759,7 @@ const App = struct {
         // and the tool images the terminal drew go (`closer.setRemoveFiles`).
         shutdown_trace.begin("save_and_stop");
         _ = closer.finishExit();
+        network_watch.shutdown();
         if (was_interactive) app_lifecycle.writeLastShutdownReport(self.alloc, &shutdown_trace);
         return .{ .handoff = resume_handoff, .failure = shutdown_failure, .dropped_prompts = dropped_prompts };
     }
@@ -1773,6 +1777,7 @@ const App = struct {
         // screen, so quitting from a subagent's screen stops main.
         const main_agent = &self.main_agent;
         var shutdown_trace = app_lifecycle.ShutdownStageTrace.init();
+        if (SessionAppRuntime.activeSessionId(main_agent)) |id| shutdown_trace.setSessionId(id);
         // First, so a /trace job whose git ends during the stages below writes no file; `trace_job_join` awaits it.
         self.trace_job.cancel();
         // First too, so an MCP reload changes no host from here on; the MCP stop awaits it.
@@ -1939,6 +1944,7 @@ const App = struct {
         WorkspaceAppRuntime.deinit(self);
         self.workspace_identity.deinit(self.alloc);
         if (self.workspace_root.len > 0) self.alloc.free(self.workspace_root);
+        network_watch.shutdown();
         if (was_interactive) app_lifecycle.writeLastShutdownReport(self.alloc, &shutdown_trace);
     }
 
@@ -2362,6 +2368,7 @@ const App = struct {
     /// passes at the active rate, which drew its request, costs one more pass.
     fn anyAgentHasNewWork(self: *App) bool {
         var found = self.main_agent.worker.takePermissionRequestPosted();
+        if (self.child_handoffs.takeDeliveryPosted()) found = true;
         if (self.main_agent.worker.hasPendingEvents()) found = true;
         for (self.child_agents.items) |child| {
             if (child.agent.worker.takePermissionRequestPosted()) found = true;
@@ -3073,6 +3080,7 @@ const App = struct {
             },
             .user_prompt_already_presented = user_prompt_already_presented,
             .stale_shell_handles = agent.session.takeStaleShellHandles(),
+            .warming_epoch = agent.session.warmingEpoch(),
         };
     }
 
@@ -3612,7 +3620,7 @@ const App = struct {
         }
         var providers = builtin_providers.native;
         providers.definitions = self.provider_selection.definitions.definitions;
-        if (self.provider_selection.gateway_http_pool) |pool| providers.useGatewayHttpPool(pool);
+        if (self.provider_selection.gateway_http_pool) |pool| providers.useGatewayHttpPools(pool);
         if (comptime !host_profile.tools) {
             providers.gateway.permission_reviewer = null;
             providers.codex.permission_reviewer = null;
@@ -4644,9 +4652,14 @@ const App = struct {
     }
 
     fn handleTerminalInputByte(self: *App, byte: u8) !void {
-        try InputAppRuntime.handleTerminalByteAcrossSessionTransition(
+        try self.handleTerminalInputByteAt(byte, null);
+    }
+
+    fn handleTerminalInputByteAt(self: *App, byte: u8, arrival_ms: ?i64) !void {
+        try InputAppRuntime.handleTerminalByteAcrossSessionTransitionAt(
             self,
             byte,
+            arrival_ms,
             input_limits,
             max_prompt_history,
         );
@@ -5629,6 +5642,10 @@ const App = struct {
     }
 
     fn handleAfterThemeMonitorByte(self: *App, byte: u8) !void {
+        try self.handleAfterThemeMonitorByteAt(byte, null);
+    }
+
+    fn handleAfterThemeMonitorByteAt(self: *App, byte: u8, arrival_ms: ?i64) !void {
         if (comptime !host_target.is_wasm) {
             const launch = &self.terminal_input_runtime.terminal_launch_cursor;
             if (launch.waiting()) {
@@ -5667,7 +5684,7 @@ const App = struct {
                 }
             }
         }
-        try self.handleAfterLaunchCursorByte(byte);
+        try self.handleAfterLaunchCursorByteAt(byte, arrival_ms);
     }
 
     fn handleAfterLaunchCursorByteWithReplay(self: *App, byte: u8, from_reply_hold: bool) !void {
@@ -5683,6 +5700,10 @@ const App = struct {
     }
 
     fn handleAfterLaunchCursorByte(self: *App, byte: u8) !void {
+        try self.handleAfterLaunchCursorByteAt(byte, null);
+    }
+
+    fn handleAfterLaunchCursorByteAt(self: *App, byte: u8, arrival_ms: ?i64) !void {
         if (self.nativeClearProbeExpectsReply()) {
             if (self.terminal_input_runtime.native_clear_probe.active()) {
                 try self.handleNativeClearProbeInput(byte);
@@ -5706,7 +5727,7 @@ const App = struct {
         if (!self.terminal_input_runtime.terminal_cursor_probe.interceptsInput()) {
             const focus_in = self.terminal_input_runtime.native_clear_probe.observeFocusInByte(byte);
             if (!focus_in) self.beginNativeClearProbe(byte);
-            try self.handleTerminalInputByte(byte);
+            try self.handleTerminalInputByteAt(byte, arrival_ms);
             if (focus_in) self.issueFocusInNativeClearProbe();
             return;
         }
@@ -5820,7 +5841,10 @@ const App = struct {
                         self.terminal_input_runtime.terminal_cursor_probe.noteDeliveryEnd();
                         self.terminal_input_runtime.terminal_action_decoder.noteDeliveryEnd();
                     }
-                    try self.handleAfterThemeMonitorByte(forwarded_byte);
+                    try self.handleAfterThemeMonitorByteAt(
+                        forwarded_byte,
+                        forwarded.arrivalMsAt(index, now_ms),
+                    );
                     if (self.should_exit) {
                         traceForwardedDropAfterExit("theme monitor", batch.len - index - 1);
                         return;
@@ -5861,7 +5885,8 @@ const App = struct {
                     }
                 },
                 .theme_monitor => {
-                    try self.handleAfterThemeMonitorByte(byte);
+                    const deferred_arrival_ms = self.terminal_input_runtime.terminal_theme_monitor.deferredArrivalMs();
+                    try self.handleAfterThemeMonitorByteAt(byte, deferred_arrival_ms);
                     if (!self.terminal_input_runtime.terminal_theme_monitor.hasPendingInput()) {
                         self.terminal_input_runtime.terminal_launch_cursor.noteDeliveryEnd();
                         self.terminal_input_runtime.terminal_cursor_probe.noteDeliveryEnd();
@@ -6763,8 +6788,136 @@ test "poll timeout stays active 8 ms while theme monitor buffers an escape byte"
     app.terminal_input_runtime.terminal_theme_monitor.start();
     try std.testing.expectEqual(@as(i32, 250), App.loopPollTimeoutMs(&app, 8));
 
-    try std.testing.expectEqual(.pending, app.terminal_input_runtime.terminal_theme_monitor.feed(0x1b, 1_000));
+    const now_ms = io_mod.milliTimestamp();
+    try std.testing.expectEqual(.pending, app.terminal_input_runtime.terminal_theme_monitor.feed(0x1b, now_ms));
     try std.testing.expectEqual(@as(i32, 8), App.loopPollTimeoutMs(&app, 8));
+
+    // Once the buffered Escape is past its 75 ms hold, poll wakes immediately
+    // instead of overshooting by an 8 ms active tick.
+    app.terminal_input_runtime.terminal_theme_monitor.candidate_deadline_ms = now_ms - 1;
+    try std.testing.expectEqual(@as(i32, 0), App.loopPollTimeoutMs(&app, 8));
+}
+
+test "bare Escape held in theme monitor for 35ms executes /quit instead of Meta-/" {
+    // 1. Direct forward path: 0x1b is still held in theme_monitor when "/quit\r" arrives 35 ms later.
+    {
+        var app = App{ .alloc = std.testing.allocator };
+        defer app.deinit();
+        app.terminal_input_runtime.terminal_theme_monitor.start();
+
+        const now_ms = io_mod.milliTimestamp();
+        try std.testing.expectEqual(.pending, app.terminal_input_runtime.terminal_theme_monitor.feed(0x1b, now_ms - 35));
+        for ("/quit\r") |byte| try app.handleThemeMonitorByte(byte);
+        try std.testing.expect(app.should_exit);
+    }
+
+    // 2. Deferred handoff path: theme_monitor.poll hands off 0x1b at 75 ms, then "/quit\r" arrives at 80 ms.
+    {
+        var app = App{ .alloc = std.testing.allocator };
+        defer app.deinit();
+        app.terminal_input_runtime.terminal_theme_monitor.start();
+
+        const now_ms = io_mod.milliTimestamp();
+        try std.testing.expectEqual(.pending, app.terminal_input_runtime.terminal_theme_monitor.feed(0x1b, now_ms - 80));
+        app.terminal_input_runtime.terminal_theme_monitor.poll(now_ms - 5);
+        while (App.loopNextCollectedByte(&app)) |deferred| {
+            try App.loopHandleByte(&app, deferred);
+        }
+        for ("/quit\r") |byte| try app.handleThemeMonitorByte(byte);
+        try std.testing.expect(app.should_exit);
+    }
+}
+
+test "split arrow, SS3, mouse, and DA1 after lone Escape stay intact at 40ms, 60ms, and 100ms" {
+    const InputAppRuntime = App.InputAppRuntime;
+    const input_limits = App.input_limits;
+    // 1. Composer split Left arrow (`\x1b` | `[D`) at 40 ms, 60 ms, and 100 ms:
+    //    never emits spurious .escape or leaks `[D`.
+    for ([_]i64{ 40, 60, 100 }) |gap_ms| {
+        var app = App{ .alloc = std.testing.allocator };
+        defer app.deinit();
+        app.terminal_input_runtime.terminal_theme_monitor.start();
+
+        for ("hello") |byte| try app.handleThemeMonitorByte(byte);
+        const now_ms = io_mod.milliTimestamp();
+        const t0 = now_ms - gap_ms;
+        try std.testing.expectEqual(.pending, app.terminal_input_runtime.terminal_theme_monitor.feed(0x1b, t0));
+
+        // Advance through the gap via theme_monitor.poll, deferred drain, and
+        // routeQuietTerminalAction just as the real event loop does.
+        var tick = t0 + 10;
+        while (tick <= now_ms) : (tick += 10) {
+            app.terminal_input_runtime.terminal_theme_monitor.poll(tick);
+            while (App.loopNextCollectedByte(&app)) |deferred| {
+                try App.loopHandleByte(&app, deferred);
+            }
+            try InputAppRuntime.routeQuietTerminalAction(
+                &app,
+                tick,
+                input_escape_timeout_ms,
+                input_limits,
+                max_prompt_history,
+            );
+        }
+
+        for ("[DX") |byte| try app.handleThemeMonitorByte(byte);
+        try std.testing.expectEqualStrings("hellXo", app.input_runtime.edit_state.input.items);
+    }
+
+    // 2. Composer split SS3 F1 (`\x1b` | `OP`) and split DA1 (`\x1b` | `[?62;22c`) at 40 ms:
+    //    neither leaks its tail into the composer.
+    for ([_][]const u8{ "OP", "[?62;22c" }) |tail| {
+        var app = App{ .alloc = std.testing.allocator };
+        defer app.deinit();
+        app.terminal_input_runtime.terminal_theme_monitor.start();
+
+        const now_ms = io_mod.milliTimestamp();
+        const t0 = now_ms - 40;
+        try std.testing.expectEqual(.pending, app.terminal_input_runtime.terminal_theme_monitor.feed(0x1b, t0));
+        app.terminal_input_runtime.terminal_theme_monitor.poll(now_ms);
+        while (App.loopNextCollectedByte(&app)) |deferred| {
+            try App.loopHandleByte(&app, deferred);
+        }
+        try InputAppRuntime.routeQuietTerminalAction(
+            &app,
+            now_ms,
+            input_escape_timeout_ms,
+            input_limits,
+            max_prompt_history,
+        );
+        for (tail) |byte| try app.handleThemeMonitorByte(byte);
+        try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    }
+
+    // 3. Active approval card: split SGR mouse wheel (`\x1b` | `[<65;79;12M`),
+    //    split Down arrow (`\x1b` | `[B`), and split DA1 (`\x1b` | `[?62;1;2c`)
+    //    at 40 ms keep the approval card open and leak nothing.
+    for ([_][]const u8{ "[<65;79;12M", "[B", "[?62;1;2c" }) |tail| {
+        var app = App{ .alloc = std.testing.allocator };
+        defer app.deinit();
+        app.terminal_input_runtime.terminal_theme_monitor.start();
+        try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(std.testing.allocator, .{
+            .label = "shell.run echo hi",
+        }));
+
+        const now_ms = io_mod.milliTimestamp();
+        const t0 = now_ms - 40;
+        try std.testing.expectEqual(.pending, app.terminal_input_runtime.terminal_theme_monitor.feed(0x1b, t0));
+        app.terminal_input_runtime.terminal_theme_monitor.poll(now_ms);
+        while (App.loopNextCollectedByte(&app)) |deferred| {
+            try App.loopHandleByte(&app, deferred);
+        }
+        try InputAppRuntime.routeQuietTerminalAction(
+            &app,
+            now_ms,
+            input_escape_timeout_ms,
+            input_limits,
+            max_prompt_history,
+        );
+        for (tail) |byte| try app.handleThemeMonitorByte(byte);
+        try std.testing.expect(app.main_agent.approval_prompt.isActive());
+        try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    }
 }
 
 test "inside tmux, a report read right after a frame set fx's background is dropped as fx's own echo" {
@@ -7973,11 +8126,11 @@ fn runAcpServer(_: ?*anyopaque, alloc: Allocator, cfg: acp_runner.Config) anyerr
     // `fx acp` lives as long as its client, as the TUI does, so its gateway chat requests share one pool of
     // keep-alive connections across turns and sessions. The server returns only after its prompts,
     // subagents, title calls, and cache pings have stopped, so nothing uses the pool once it is freed.
-    const pool = try alloc.create(http_pool.HttpPool);
+    const pool = try alloc.create(http_pool.PoolPair);
     pool.init(alloc);
     defer if (pool.deinit() == .destroyed) alloc.destroy(pool);
     var pooled = cfg;
-    pooled.provider_set.useGatewayHttpPool(pool);
+    pooled.provider_set.useGatewayHttpPools(pool);
     return acp_server.run(alloc, pooled);
 }
 
@@ -15591,6 +15744,108 @@ test "closing the first instance while its interrupted-turn hint waits drops the
     const trace = try io_mod.readFileToEnd(alloc, &trace_file, 1024 * 1024);
     defer alloc.free(trace);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "event=interrupted_turn_hint_dropped reason=first_instance_closed"));
+}
+
+test "closing the first instance on the input loop while its draft open task runs hands it off without blocking" {
+    if (comptime builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
+    const draft_saver = @import("core/session/draft_saver.zig");
+    const input_loop_guard = @import("core/shared/input_loop_guard.zig");
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+
+    const Hold = struct {
+        var inside: std.atomic.Value(u32) = .init(0);
+        var gate: std.atomic.Value(u32) = .init(0);
+
+        fn reset() void {
+            inside.store(0, .seq_cst);
+            gate.store(0, .seq_cst);
+        }
+
+        fn pause() void {
+            const zio = io_mod.getIo();
+            inside.store(1, .seq_cst);
+            zio.futexWake(u32, &inside.raw, std.math.maxInt(u32));
+            const until = io_mod.awakeMilliTimestamp() + 10_000;
+            while (gate.load(.seq_cst) == 0) {
+                const left_ms = until - io_mod.awakeMilliTimestamp();
+                if (left_ms <= 0) break;
+                zio.futexWaitTimeout(u32, &gate.raw, 0, .{ .duration = .{ .raw = .fromMilliseconds(left_ms), .clock = .awake } }) catch |err| switch (err) {
+                    // Canceled wakes the loop, which re-checks `gate` and deadline.
+                    error.Canceled => {},
+                };
+            }
+            inside.store(0, .seq_cst);
+        }
+
+        fn waitInside() void {
+            const zio = io_mod.getIo();
+            while (inside.load(.seq_cst) == 0) {
+                zio.futexWaitTimeout(u32, &inside.raw, 0, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch |err| switch (err) {
+                    // Canceled wakes the loop, which re-checks `inside`.
+                    error.Canceled => {},
+                };
+            }
+        }
+
+        fn letGo() void {
+            gate.store(1, .seq_cst);
+            io_mod.getIo().futexWake(u32, &gate.raw, std.math.maxInt(u32));
+        }
+
+        fn letGoOnceReported(seen: u32) void {
+            const until = io_mod.awakeMilliTimestamp() + 10_000;
+            while (gate.load(.seq_cst) == 0 and input_loop_guard.reportCountForTest() == seen) {
+                if (io_mod.awakeMilliTimestamp() >= until) break;
+                io_mod.getIo().futexWaitTimeout(u32, &gate.raw, 0, .{ .duration = .{ .raw = .fromMilliseconds(1), .clock = .awake } }) catch |err| switch (err) {
+                    // Canceled when the defer cancels this helper on pass; exit and let go.
+                    error.Canceled => break,
+                };
+            }
+            letGo();
+        }
+    };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const folder = try std.Io.Dir.path.join(alloc, &.{ root, "drafts", "workspace" });
+    defer alloc.free(folder);
+
+    Hold.reset();
+    draft_saver.test_before_run = Hold.pause;
+    defer {
+        draft_saver.test_before_run = null;
+        Hold.letGo();
+        session_persistence.awaitHandedOffTasks(null);
+    }
+
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io);
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    _ = try addTestInstanceAgent(&app, "second");
+    App.SessionAppRuntime.queueInterruptedTurnHint(&app);
+    app.main_agent.session_persistence.draft = .{ .alloc = alloc };
+    try app.main_agent.session_persistence.draft.rebind(1, .{ .folder = folder, .kind = .new_session }, 64 * 1024, 1_000);
+    Hold.waitInside();
+
+    const reports = input_loop_guard.reportCountForTest();
+    var release_if_reported = try io.concurrent(Hold.letGoOnceReported, .{reports});
+    defer release_if_reported.cancel(io);
+    input_loop_guard.enter();
+    try App.AgentsAppRuntime.closeFirstInstance(&app);
+    input_loop_guard.leave();
+
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expectEqual(@as(usize, 1), session_persistence.handedOffTasksForTest());
+    Hold.letGo();
+    session_persistence.awaitHandedOffTasks(null);
+    try std.testing.expectEqual(@as(usize, 0), session_persistence.handedOffTasksForTest());
 }
 
 // The per-step refresh of a selected MCP tool reads the host's rules through the agent's own deps, in

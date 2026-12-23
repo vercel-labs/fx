@@ -103,6 +103,8 @@ PR_CI_ONLY_E2E_TESTS = (
     "tui-interrupt-recovery.test.ts",
     "tui-terminal-tool.test.ts",
     "tui-native-clear-recovery.test.ts",
+    "network-recovery-rsi.test.ts",
+    "tui-network-recovery-rsi.test.ts",
     "tui-gateway-stream-lifecycle.test.ts",
     "tui-tool-story.test.ts",
     "slack-install.test.ts",
@@ -153,6 +155,7 @@ PR_CI_ONLY_E2E_TESTS = (
     "login-per-team.test.ts",
     "gateway-endpoint.test.ts",
     "tui-wait-wakeups.test.ts",
+    "tui-cache-warming-stop.test.ts",
 )
 
 EXCLUDED_E2E_TESTS = (
