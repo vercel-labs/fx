@@ -1304,6 +1304,18 @@
         "./tui-wait-wakeups.test.ts"
       ],
       "test_file": "tui-wait-wakeups.test.ts"
+    },
+    {
+      "name": "verify-gateway-replay",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./gateway-replay.test.ts"
+      ],
+      "test_file": "gateway-replay.test.ts",
+      "requires_tmux": false
     }
   ]
 }
