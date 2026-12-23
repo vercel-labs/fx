@@ -144,6 +144,73 @@ test "interruptible full projection checks inside one oversized assistant entry"
     try std.testing.expectEqualStrings(baseline_bytes, retry_bytes);
 }
 
+test "bounded code tab and blockquote full transcript projection stays bounded across widths" {
+    const alloc = std.testing.allocator;
+    var code: std.ArrayList(u8) = .empty;
+    defer code.deinit(alloc);
+    try code.appendNTimes(alloc, '\t', 50);
+    try code.appendSlice(alloc, "   ");
+    try code.appendNTimes(alloc, 'a', 200);
+    try code.appendSlice(alloc, "CODE_END");
+
+    var quote_text: std.ArrayList(u8) = .empty;
+    defer quote_text.deinit(alloc);
+    for (0..16) |_| try quote_text.appendSlice(alloc, "\x1b[2m\xe2\x94\x82 \x1b[22m");
+    try quote_text.appendSlice(alloc, "> > > > Q_HEAD middle Q_TAIL\n");
+    try quote_text.appendNTimes(alloc, 'z', 200);
+    try quote_text.appendSlice(alloc, "QUOTE_END");
+
+    var entries = [_]transcript_blocks.TranscriptEntry{
+        .{ .assistant_code_block = .{ .id = 1, .block = .{ .language = "", .code = code.items } } },
+        .{ .assistant_turn = .{ .id = 2, .segments = .{} } },
+    };
+    defer entries[1].assistant_turn.segments.deinit(alloc);
+    try entries[1].assistant_turn.segments.text.appendSlice(alloc, quote_text.items);
+
+    for ([_]u16{ 0, 1, 2, 7, 20, 80 }) |cols| {
+        var projection = try buildProjectionWithDiffResolverInterruptible(
+            alloc,
+            &entries,
+            &.{},
+            &.{},
+            .{},
+            cols,
+            null,
+            null,
+            null,
+        );
+        defer projection.deinit(alloc);
+        if (cols == 0) continue;
+        const rendered = try renderProjectionViewportSource(
+            alloc,
+            &projection,
+            null,
+            cols,
+            std.math.maxInt(u16),
+            0,
+        );
+        defer alloc.free(rendered);
+        try std.testing.expectEqual(@as(usize, 50), std.mem.count(u8, rendered, "\t"));
+        try std.testing.expect(rendered.len <= 10 * (code.items.len + quote_text.items.len) + 16 * 1024);
+        var plain: std.ArrayList(u8) = .empty;
+        defer plain.deinit(alloc);
+        var i: usize = 0;
+        while (i < rendered.len) {
+            if (rendered[i] == 0x1b) {
+                i = @max(display_width.ansiSequenceEnd(rendered, i), i + 1);
+                continue;
+            }
+            if (rendered[i] != ' ' and rendered[i] != '\n' and rendered[i] != '\t') {
+                try plain.append(alloc, rendered[i]);
+            }
+            i += 1;
+        }
+        for ([_][]const u8{ "CODE_END", ">>>>Q_HEADmiddleQ_TAIL", "QUOTE_END" }) |needle| {
+            try std.testing.expect(std.mem.find(u8, plain.items, needle) != null);
+        }
+    }
+}
+
 test "interruptible full projection measurement checks inside one static segment" {
     const alloc = std.testing.allocator;
     var projection = Projection{ .styles = .{} };

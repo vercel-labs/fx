@@ -1419,6 +1419,77 @@ test.skipIf(!tmuxAvailable())(
   60_000,
 );
 
+test.skipIf(!tmuxAvailable())(
+  "bounded code tab and blockquote stays bounded and preserves deep quote text in full transcript",
+  async () => {
+    const paths = makeRoot("code-tab-quote");
+    const fxHome = join(paths.root, "fx");
+    mkdirSync(join(paths.home, ".fx"), { recursive: true });
+    mkdirSync(fxHome, { recursive: true });
+    mkdirSync(paths.workspace);
+    const reply = [
+      "```",
+      `${"\t".repeat(200)}${" ".repeat(77)}${"a".repeat(600)}CTRL_O_CODE_END`,
+      "```",
+      "",
+      `${"> ".repeat(20)}CTRL_O_Q_START middle-payload-42 CTRL_O_Q_END`,
+      "",
+      "CTRL_O_ALL_DONE",
+    ].join("\n") + "\n";
+    const gateway = startFakeGateway([fakeGatewayFinalText(reply)]);
+    let active: TmuxSession | null = null;
+    try {
+      active = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: paths.workspace,
+        env: {
+          ...gatewayEnv(paths.home, gateway),
+          FX_HOME: fxHome,
+          FX_SOUND: "0",
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GEMINI_BASE_URL: gateway.baseUrl,
+          FX_RECORD: paths.tapePath,
+        },
+        stderrPath: paths.stderrPath,
+        width: 100,
+        height: 32,
+      });
+      await active.waitForComposer(TIMEOUT);
+      await active.sendText("Show tabbed code and deep quote.");
+      await active.waitForReplyAndTurnEnd("CTRL_O_ALL_DONE", TIMEOUT);
+
+      await active.sendHexBytes(CTRL_O);
+      await active.waitForText(FULL_FOOTER, TIMEOUT);
+      const pane = await active.waitForPane(
+        (text) => {
+          const flat = text.replace(/\s+/g, "").replace(/[│─]/g, "");
+          return flat.includes("CTRL_O_Q_START") && flat.includes("CTRL_O_CODE_END") && flat.includes("CTRL_O_ALL_DONE");
+        },
+        TIMEOUT,
+      );
+      const quoteLine = pane.split(/\r?\n/).find((line) => line.includes("CTRL_O_Q_START"));
+      expect(quoteLine).toBeDefined();
+      expect((quoteLine!.match(/│/g) ?? []).length).toBe(16);
+      const compact = pane.replace(/\s+/g, "").replace(/[│─]/g, "");
+      expect(compact).toContain("CTRL_O_CODE_END");
+      expect(compact).toContain(">>>>CTRL_O_Q_STARTmiddle-payload-42CTRL_O_Q_END");
+      expect(compact).toContain("CTRL_O_ALL_DONE");
+
+      await active.sendKeys("Escape");
+      await active.waitForComposer(TIMEOUT);
+      expect(statSync(paths.tapePath).size).toBeLessThan(256 * 1024);
+      expect(readFileSync(paths.stderrPath, "utf8")).toBe("");
+      expect(gateway.requests).toHaveLength(1);
+    } finally {
+      await active?.kill();
+      gateway.stop();
+      rmSync(paths.root, { recursive: true, force: true });
+    }
+  },
+  60_000,
+);
+
 /** Where the pane's first and last command output lines are, as CMD × 10000 + line. */
 function commandLineSpan(pane: string): { first: number; last: number } | null {
   const lines = [...pane.matchAll(/CMD(\d)_(\d{4})/g)].map((match) => Number(match[1]) * 10_000 + Number(match[2]));

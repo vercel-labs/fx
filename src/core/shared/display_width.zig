@@ -675,6 +675,26 @@ pub fn shouldWrapAt(col: u16, w: u16, cols: u16) bool {
     return @as(u32, col) + @as(u32, w) - 1 > @as(u32, cols);
 }
 
+const tab_stop_width: usize = 8;
+const max_continuation_row_bytes_per_col: usize = 6;
+
+fn tabAdvance(col: usize) usize {
+    return tab_stop_width - (col % tab_stop_width);
+}
+
+/// Visible width of a leading code indent of spaces and tabs at eight-column stops.
+pub fn codeIndentWidth(indent: []const u8) usize {
+    var width: usize = 0;
+    for (indent) |byte| width +|= if (byte == '\t') tabAdvance(width) else 1;
+    return width;
+}
+
+/// Whether repeating a continuation prefix leaves enough columns to stay bounded.
+pub fn continuationPrefixFits(prefix_width: usize, prefix_bytes: usize, row_width: usize) bool {
+    return prefix_width < row_width and
+        1 +| prefix_bytes <= max_continuation_row_bytes_per_col *| (row_width - prefix_width);
+}
+
 /// Returns the next fixed eight-column tab stop, clamped to the right margin.
 /// Columns are one-based. Callers must provide non-zero `col` and `cols`.
 pub fn nextTabStopColumn(col: u16, cols: u16) u16 {
@@ -683,7 +703,7 @@ pub fn nextTabStopColumn(col: u16, cols: u16) u16 {
     if (col >= cols) return cols;
 
     const zero_based: u32 = @as(u32, col) - 1;
-    const next_stop = ((zero_based / 8) + 1) * 8 + 1;
+    const next_stop = zero_based + @as(u32, @intCast(tabAdvance(zero_based))) + 1;
     return @intCast(@min(next_stop, @as(u32, cols)));
 }
 
@@ -1449,6 +1469,29 @@ test "nextTabStopColumn uses absolute stops and clamps safely" {
     try std.testing.expectEqual(@as(u16, 10), nextTabStopColumn(10, 10));
     try std.testing.expectEqual(@as(u16, 10), nextTabStopColumn(11, 10));
     try std.testing.expectEqual(@as(u16, 65535), nextTabStopColumn(65535, 65535));
+}
+
+test "bounded code tab and blockquote displayUnitAt keeps tab width zero" {
+    const unit = displayUnitAt("\t", 0);
+    try std.testing.expectEqual(@as(usize, 1), unit.byte_len);
+    try std.testing.expectEqual(@as(usize, 0), unit.cell_width);
+    try std.testing.expectEqual(@as(usize, 8), tab_stop_width);
+    try std.testing.expectEqual(@as(usize, 8), tabAdvance(0));
+    try std.testing.expectEqual(@as(usize, 1), tabAdvance(7));
+    try std.testing.expectEqual(@as(usize, 8), tabAdvance(8));
+    try std.testing.expectEqual(@as(usize, 0), codeIndentWidth(""));
+    try std.testing.expectEqual(@as(usize, 8), codeIndentWidth("\t"));
+    try std.testing.expectEqual(@as(usize, 8), codeIndentWidth("   \t"));
+    try std.testing.expectEqual(@as(usize, 77), codeIndentWidth("\t\t\t\t\t\t\t\t\t     "));
+    try std.testing.expect(continuationPrefixFits(5, 5, 6));
+    try std.testing.expect(!continuationPrefixFits(6, 6, 6));
+    try std.testing.expect(!continuationPrefixFits(7, 7, 6));
+    try std.testing.expect(!continuationPrefixFits(0, 0, 0));
+    try std.testing.expect(!continuationPrefixFits(77, 14, 78));
+    try std.testing.expect(continuationPrefixFits(8, 1, 18));
+    try std.testing.expect(!continuationPrefixFits(0, std.math.maxInt(usize), 1));
+    try std.testing.expect(continuationPrefixFits(0, 0, std.math.maxInt(usize)));
+    try std.testing.expect(!continuationPrefixFits(std.math.maxInt(usize), 0, std.math.maxInt(usize)));
 }
 
 test "prefixByWidthIgnoringAnsi keeps opening OSC-8 attached to visible bytes" {

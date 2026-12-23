@@ -74,6 +74,11 @@ pub fn writeBlockquoteLine(
     try writeQuotedBlockContent(alloc, content, line_has_lf, out, footnotes, link_id, mode);
 }
 
+pub fn blockquotePrefixBytes(blockquote: bp.BlockquotePrefix) usize {
+    const rail = ansi.mark(shared_theme.current().quote_open, .dim);
+    return blockquote.indent +| blockquote.depth *| (rail.open.len +| ansi.vertical_rule_prefix.len +| rail.close.len);
+}
+
 /// Renders headings and list items inside a blockquote with their usual
 /// styling; everything else is inline prose.
 fn writeQuotedBlockContent(

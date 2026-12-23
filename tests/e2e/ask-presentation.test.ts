@@ -6618,3 +6618,192 @@ describe("code tab indent and blockquote wrapping stay bounded", () => {
     expect(results, detail).toEqual(expected);
   }, TIMEOUT * 3);
 });
+
+describe("bounded code tab and blockquote narrow widths and deep quote text", () => {
+  const WATCHDOG_TIMEOUT_MS = 15_000;
+  const OUTPUT_MULTIPLIER = 10;
+  const OUTPUT_OVERHEAD_BYTES = 64 * 1024;
+  const MAX_CAPTURE_BYTES = 256 * 1024;
+
+  async function runBoundedPty(reply: string, cols: number) {
+    const { root, home, workspace } = createShortRoot();
+    const fxHome = join(root, "fx");
+    mkdirSync(fxHome, { recursive: true });
+    const stderrPath = join(root, "stderr.log");
+    const gateway = startFakeGateway([fakeGatewayFinalText(reply)]);
+    gateways.push(gateway);
+
+    let ptyBytes = 0;
+    let tabCount = 0;
+    let captured = "";
+    let probeBuf = "";
+    let sawOsc11 = false;
+    let sawDa1 = false;
+    let probed = false;
+    const decoder = new TextDecoder();
+
+    const terminal = new Bun.Terminal({
+      cols,
+      rows: 24,
+      data(term, chunk) {
+        const bytes = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+        ptyBytes += bytes.byteLength;
+        for (let i = 0; i < bytes.byteLength; i++) {
+          if (bytes[i] === 0x09) tabCount += 1;
+        }
+        const text = typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
+        if (captured.length < MAX_CAPTURE_BYTES) {
+          captured += text.slice(0, MAX_CAPTURE_BYTES - captured.length);
+        }
+        if (!probed) {
+          const window = probeBuf + text;
+          if (window.includes("\x1b]11;?")) sawOsc11 = true;
+          if (window.includes("\x1b[c")) sawDa1 = true;
+          if (window.includes("\x1b[6n")) {
+            probed = true;
+            let answer = "";
+            if (sawOsc11) answer += "\x1b]11;rgb:0000/0000/0000\x1b\\";
+            if (sawDa1) answer += "\x1b[?62;22c";
+            probeBuf = "";
+            try {
+              term.write(`${answer}\x1b[1;1R`);
+            } catch {
+              // The PTY master may already be closing after fx finishes.
+            }
+          } else {
+            probeBuf = window.slice(-64);
+          }
+        }
+      },
+    });
+
+    const env: Record<string, string> = {};
+    for (const [name, value] of Object.entries(gatewayEnv(home, gateway))) {
+      if (value !== undefined) env[name] = value;
+    }
+    Object.assign(env, {
+      PATH: "/usr/bin:/bin",
+      TERM: "xterm-256color",
+      FX_HOME: fxHome,
+      FX_SOUND: "0",
+      FX_AUTO_UPGRADE: "0",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GEMINI_BASE_URL: gateway.baseUrl,
+    });
+
+    const proc = bunSpawnFx(["ask", "--no-save", "--", "Render reply."], {
+      cwd: workspace,
+      env,
+      terminal,
+      stderr: Bun.file(stderrPath),
+    });
+
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      proc.kill("SIGKILL");
+    }, WATCHDOG_TIMEOUT_MS);
+
+    try {
+      await proc.exited;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    } finally {
+      clearTimeout(timer);
+      try {
+        terminal.close();
+      } catch {
+        // Terminal master already closed.
+      }
+      gateway.stop();
+    }
+
+    const tail = decoder.decode();
+    if (tail && captured.length < MAX_CAPTURE_BYTES) {
+      captured += tail.slice(0, MAX_CAPTURE_BYTES - captured.length);
+    }
+
+    return {
+      inputBytes: Buffer.byteLength(reply),
+      ptyBytes,
+      tabCount,
+      stripped: withoutEscapes(captured),
+      exitCode: proc.exitCode,
+      signal: proc.signalCode ?? null,
+      timedOut,
+      stderr: existsSync(stderrPath) ? readFileSync(stderrPath, "utf8") : "",
+      crash: existsSync(join(fxHome, "diagnostics", "last-crash.jsonl")),
+      gatewayRequests: gateway.requests.length,
+    };
+  }
+
+  function expectBounded(run: Awaited<ReturnType<typeof runBoundedPty>>, label: string) {
+    const limit = OUTPUT_MULTIPLIER * run.inputBytes + OUTPUT_OVERHEAD_BYTES;
+    const detail = `${label} in=${run.inputBytes}B pty=${run.ptyBytes}B limit=${limit}B tabs=${run.tabCount} stderr=${JSON.stringify(run.stderr)}`;
+    expect(run.timedOut, detail).toBe(false);
+    expect(run.exitCode, detail).toBe(0);
+    expect(run.signal, detail).toBeNull();
+    expect(run.crash, detail).toBe(false);
+    expect(run.stderr, detail).toBe("");
+    expect(run.gatewayRequests, detail).toBe(1);
+    expect(run.ptyBytes, detail).toBeLessThanOrEqual(limit);
+  }
+
+  function stripChrome(text: string): string {
+    return withoutWhitespace(text).replace(/[│─]/g, "");
+  }
+
+  test("cols=1 and cols=2 tabbed code and blockquote stay bounded and keep markers", async () => {
+    const tabbed = `\`\`\`\n${"\t".repeat(20)}${" ".repeat(4)}${"a".repeat(200)}NARROW_CODE_END\n\`\`\`\n\nDONE\n`;
+    const quote = `${"> ".repeat(10)}${"b".repeat(200)}NARROW_QUOTE_END\n\nDONE\n`;
+    for (const cols of [1, 2]) {
+      const codeRun = await runBoundedPty(tabbed, cols);
+      expectBounded(codeRun, `code@${cols}`);
+      expect(codeRun.tabCount).toBeLessThanOrEqual(20);
+      expect(stripChrome(codeRun.stripped)).toContain("NARROW_CODE_END");
+
+      const quoteRun = await runBoundedPty(quote, cols);
+      expectBounded(quoteRun, `quote@${cols}`);
+      expect(stripChrome(quoteRun.stripped)).toContain("NARROW_QUOTE_END");
+    }
+  }, TIMEOUT * 2);
+
+  test("lazy16, 3000sp indented quote, 77sp, and 9t+5sp code stay bounded", async () => {
+    const lazy16 = `${"> ".repeat(16)}x\n${"a\n".repeat(400)}LAZY16_END\n`;
+    const ind3000 = `p\n${" ".repeat(3_000)}> x\n${"a\n".repeat(200)}IND3000_END\n`;
+    const sp77 = `\`\`\`\n${" ".repeat(77)}${"a".repeat(2_000)}SP77_END\n\`\`\`\n`;
+    const tab9 = `\`\`\`\n${"\t".repeat(9)}${" ".repeat(5)}${"a".repeat(2_000)}TAB9_END\n\`\`\`\n`;
+
+    const rLazy16 = await runBoundedPty(lazy16, 80);
+    expectBounded(rLazy16, "lazy16");
+    expect(stripChrome(rLazy16.stripped)).toContain("LAZY16_END");
+
+    const rInd3000 = await runBoundedPty(ind3000, 80);
+    expectBounded(rInd3000, "3000sp>x");
+    expect(stripChrome(rInd3000.stripped)).toContain("IND3000_END");
+    expect((rInd3000.stripped.match(/│/g) ?? []).length).toBe(1);
+
+    const rSp77 = await runBoundedPty(sp77, 80);
+    expectBounded(rSp77, "77sp");
+    expect(stripChrome(rSp77.stripped)).toContain("SP77_END");
+
+    const rTab9 = await runBoundedPty(tab9, 80);
+    expectBounded(rTab9, "9t+5sp");
+    expect(rTab9.tabCount).toBeLessThanOrEqual(9);
+    expect(stripChrome(rTab9.stripped)).toContain("TAB9_END");
+  }, TIMEOUT * 2);
+
+  test("quote deeper than 16 levels preserves all excess markers and payload text", async () => {
+    const reply = `${"> ".repeat(20)}DEEP_START_TOKEN middle-alpha-7890-omega DEEP_END_TOKEN\n\nDEEP_DONE\n`;
+    const run = await runBoundedPty(reply, 80);
+    expectBounded(run, "deep20");
+    expect(run.stripped).toContain(`${"│ ".repeat(16)}> > > >`);
+    expect(run.stripped).not.toContain("│ ".repeat(17));
+    expect((run.stripped.match(/│/g) ?? []).length).toBeLessThanOrEqual(32);
+    const normalized = stripChrome(run.stripped);
+    expect(normalized).toContain(">>>>DEEP_START_TOKENmiddle-alpha-7890-omegaDEEP_END_TOKEN");
+    expect(normalized).toContain("DEEP_DONE");
+  }, TIMEOUT);
+});

@@ -130,6 +130,7 @@
     {"name": "inline_open_end", "module": "fx", "test": "inline open end matches committed text when no open-end rule applies", "iterations": 200000},
     {"name": "decided_open_length", "module": "fx", "test": "the decided part of an open line shows as the line does when it ends there", "iterations": 100000},
     {"name": "provisional_previews", "module": "fx", "test": "provisional previews keep committed output for fuzzed splits", "iterations": 30000},
+    {"name": "markdown_code_blockquote_bounds", "module": "fx", "test": "markdown code blocks and blockquotes stay bounded in width and bytes on fuzzed bytes", "iterations": 5000},
     {"name": "url_policy", "module": "fx", "test": "url policy admits only URLs it reads back the same way", "iterations": 770000},
     {"name": "url_reader", "module": "fx", "test": "url_reader shows no marked secret and only the host fx fetches, on fuzzed URLs", "iterations": 200000},
     {"name": "http_response", "module": "fx", "test": "web_fetch response parser reads a response the same however it is split", "iterations": 520000},

@@ -482,6 +482,7 @@ pub const MarkdownProcessor = struct {
     in_pipe_block: bool = false,
     pipe_last_line_has_lf: bool = false,
     active_blockquote: ?bp.BlockquotePrefix = null,
+    lazy_blockquote_credit_bytes: usize = ansi.max_lazy_blockquote_credit_bytes,
     active_definition: bool = false,
     footnotes: std.ArrayList(Footnote) = .empty,
     active_footnote: ?ActiveFootnote = null,
@@ -527,6 +528,7 @@ pub const MarkdownProcessor = struct {
         self.in_pipe_block = false;
         self.pipe_last_line_has_lf = false;
         self.active_blockquote = null;
+        self.lazy_blockquote_credit_bytes = ansi.max_lazy_blockquote_credit_bytes;
         self.active_definition = false;
         self.active_footnote = null;
         self.next_footnote_number = 0;
@@ -545,6 +547,7 @@ pub const MarkdownProcessor = struct {
             .in_pipe_block = self.in_pipe_block,
             .pipe_last_line_has_lf = self.pipe_last_line_has_lf,
             .active_blockquote = self.active_blockquote,
+            .lazy_blockquote_credit_bytes = self.lazy_blockquote_credit_bytes,
             .active_definition = self.active_definition,
             .active_footnote = self.active_footnote,
             .next_footnote_number = self.next_footnote_number,
@@ -916,6 +919,7 @@ pub const MarkdownProcessor = struct {
         completions: payload.MarkdownCompletions,
     ) !void {
         defer self.active_blockquote = null;
+        defer self.lazy_blockquote_credit_bytes = ansi.max_lazy_blockquote_credit_bytes;
         defer self.active_definition = false;
         defer self.active_footnote = null;
         defer self.open_ordered_items.clearRetainingCapacity();
@@ -952,6 +956,11 @@ pub const MarkdownProcessor = struct {
         out: *std.ArrayList(u8),
         completions: payload.MarkdownCompletions,
     ) !void {
+        // Refill after handling a complete line so `.decided` truncation matches commit (`tests/tla/assistant_stream/StreamTail.tla` NoUnfinalCell).
+        defer if (line_has_lf) {
+            const gain = (line.len +| 1) *| ansi.max_lazy_blockquote_prefix_multiplier;
+            self.lazy_blockquote_credit_bytes = @min(ansi.max_lazy_blockquote_credit_bytes, self.lazy_blockquote_credit_bytes +| gain);
+        };
         self.safe_line.clearRetainingCapacity();
         try text_utils.appendTerminalSafeText(alloc, &self.safe_line, line);
         try self.handleLine(alloc, self.safe_line.items, line_has_lf, out, completions);
@@ -1055,9 +1064,13 @@ pub const MarkdownProcessor = struct {
         if (self.active_blockquote) |blockquote| {
             self.active_definition = false;
             if (bp.isLazyBlockquoteContinuation(line)) {
-                try block_render.writeBlockquoteLine(alloc, blockquote, line, line_has_lf, out, &fs, self.link_ids, self.inlineMode(line_has_lf));
-                try out.append(alloc, '\n');
-                return;
+                const prefix_bytes = block_render.blockquotePrefixBytes(blockquote);
+                if (prefix_bytes <= self.lazy_blockquote_credit_bytes) {
+                    self.lazy_blockquote_credit_bytes -= prefix_bytes;
+                    try block_render.writeBlockquoteLine(alloc, blockquote, line, line_has_lf, out, &fs, self.link_ids, self.inlineMode(line_has_lf));
+                    try out.append(alloc, '\n');
+                    return;
+                }
             }
             self.active_blockquote = null;
         }
@@ -4124,6 +4137,200 @@ test "lazy blockquote continuations retain inline links" {
     try std.testing.expect(std.mem.find(u8, out.items, "https://example.com/lazy") != null);
 }
 
+test "bounded code tab and blockquote lazy credit bucket, themes, preview parity, and >16 text" {
+    const alloc = std.testing.allocator;
+    const rail = ansi.vertical_rule_prefix;
+
+    // lazy8: 512 cap, 8*13=104/line -> header + 5 lazy lines = 48 rails; all text kept.
+    {
+        var input: std.ArrayList(u8) = .empty;
+        defer input.deinit(alloc);
+        for (0..8) |_| try input.appendSlice(alloc, "> ");
+        try input.appendSlice(alloc, "x\n");
+        for (0..200) |_| try input.appendSlice(alloc, "a\n");
+        try input.appendSlice(alloc, "TAIL_END\n");
+        var p = MarkdownProcessor{};
+        defer p.deinit(alloc);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(alloc);
+        try p.push(alloc, input.items, &out);
+        try p.flush(alloc, &out);
+        try std.testing.expectEqual(@as(usize, 6 * 8), std.mem.count(u8, out.items, rail));
+        const plain = try stripEscapes(alloc, out.items);
+        defer alloc.free(plain);
+        try std.testing.expectEqual(@as(usize, 200), std.mem.count(u8, plain, "a\n"));
+        try std.testing.expect(std.mem.find(u8, plain, "TAIL_END") != null);
+    }
+
+    // lazy16: 16*13=208/line -> header + 2 lazy lines = 48 rails.
+    {
+        var input: std.ArrayList(u8) = .empty;
+        defer input.deinit(alloc);
+        for (0..16) |_| try input.appendSlice(alloc, "> ");
+        try input.appendSlice(alloc, "x\n");
+        for (0..100) |_| try input.appendSlice(alloc, "a\n");
+        var p = MarkdownProcessor{};
+        defer p.deinit(alloc);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(alloc);
+        try p.push(alloc, input.items, &out);
+        try p.flush(alloc, &out);
+        try std.testing.expectEqual(@as(usize, 3 * 16), std.mem.count(u8, out.items, rail));
+    }
+
+    // lazy32/300/2000: capped at 16, excess '>' blocks lazy continuation -> only 16 rails total.
+    for ([_]usize{ 32, 300, 2000 }) |depth| {
+        var input: std.ArrayList(u8) = .empty;
+        defer input.deinit(alloc);
+        for (0..depth) |_| try input.appendSlice(alloc, "> ");
+        try input.appendSlice(alloc, "x\n");
+        for (0..30) |_| try input.appendSlice(alloc, "a\n");
+        var p = MarkdownProcessor{};
+        defer p.deinit(alloc);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(alloc);
+        try p.push(alloc, input.items, &out);
+        try p.flush(alloc, &out);
+        try std.testing.expectEqual(@as(usize, 16), std.mem.count(u8, out.items, rail));
+        const plain = try stripEscapes(alloc, out.items);
+        defer alloc.free(plain);
+        try std.testing.expectEqual(@as(usize, 30), std.mem.count(u8, plain, "a\n"));
+    }
+
+    // 500sp and 3000sp blockquote.indent: 0 lazy lines (500+13=513 > 512).
+    for ([_]usize{ 500, 3000 }) |spaces| {
+        var input: std.ArrayList(u8) = .empty;
+        defer input.deinit(alloc);
+        try input.appendSlice(alloc, "p\n");
+        try input.appendNTimes(alloc, ' ', spaces);
+        try input.appendSlice(alloc, "> x\n");
+        for (0..20) |_| try input.appendSlice(alloc, "a\n");
+        var p = MarkdownProcessor{};
+        defer p.deinit(alloc);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(alloc);
+        try p.push(alloc, input.items, &out);
+        try p.flush(alloc, &out);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.items, rail));
+        try std.testing.expect(out.items.len < spaces + 256);
+    }
+
+    // RGB theme (28B/rail): depth=8 costs 224B/line -> header + 2 lazy lines = 24 rails.
+    {
+        var theme = shared_theme.fx_dark;
+        theme.quote_open = "\x1b[38;2;240;120;60m";
+        shared_theme.activate(theme);
+        defer shared_theme.activate(shared_theme.fx_dark);
+        var input: std.ArrayList(u8) = .empty;
+        defer input.deinit(alloc);
+        for (0..8) |_| try input.appendSlice(alloc, "> ");
+        try input.appendSlice(alloc, "x\n");
+        for (0..20) |_| try input.appendSlice(alloc, "a\n");
+        var p = MarkdownProcessor{};
+        defer p.deinit(alloc);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(alloc);
+        try p.push(alloc, input.items, &out);
+        try p.flush(alloc, &out);
+        try std.testing.expectEqual(@as(usize, 3 * 8), std.mem.count(u8, out.items, rail));
+    }
+
+    // cloneForPreview / .decided parity: post-check refill keeps truncated preview and commit equal.
+    {
+        var p = MarkdownProcessor{};
+        defer p.deinit(alloc);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(alloc);
+        for (0..16) |_| try p.push(alloc, "> ", &out);
+        try p.push(alloc, "x\na\na\n", &out);
+        out.clearRetainingCapacity();
+
+        try p.push(alloc, "hello ", &out);
+        var tail_word: std.ArrayList(u8) = .empty;
+        defer tail_word.deinit(alloc);
+        try tail_word.appendNTimes(alloc, 'x', 300);
+        try p.push(alloc, tail_word.items, &out);
+
+        const before = try heldState(alloc, &p);
+        defer alloc.free(before);
+        var events: std.ArrayList(Event) = .empty;
+        defer deinitEvents(alloc, &events);
+        _ = try p.renderProvisionalWithPolicy(alloc, &events, .decided);
+        const after = try heldState(alloc, &p);
+        defer alloc.free(after);
+        try std.testing.expectEqualSlices(u8, before, after);
+
+        var preview_text: std.ArrayList(u8) = .empty;
+        defer preview_text.deinit(alloc);
+        for (events.items) |ev| switch (ev) {
+            .text => |t| try preview_text.appendSlice(alloc, t),
+            else => {},
+        };
+        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, preview_text.items, rail));
+
+        try p.push(alloc, "\n", &out);
+        try p.flush(alloc, &out);
+        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, out.items, rail));
+        try std.testing.expect(std.mem.find(u8, out.items, "hello ") != null);
+    }
+
+    // reset and flushWithCompletions restore the lazy credit bucket.
+    {
+        var p = MarkdownProcessor{};
+        defer p.deinit(alloc);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(alloc);
+        var header_16: std.ArrayList(u8) = .empty;
+        defer header_16.deinit(alloc);
+        for (0..16) |_| try header_16.appendSlice(alloc, "> ");
+        try header_16.appendSlice(alloc, "x\n");
+
+        // Exhaust credit down to 104 via 2 lazy lines, then break with blank line.
+        try p.push(alloc, header_16.items, &out);
+        try p.push(alloc, "a\na\n\n", &out);
+        out.clearRetainingCapacity();
+        try p.push(alloc, header_16.items, &out);
+        try p.push(alloc, "a\n", &out);
+        try std.testing.expectEqual(@as(usize, 16), std.mem.count(u8, out.items, rail));
+
+        // reset restores 512 credit.
+        p.reset(alloc);
+        out.clearRetainingCapacity();
+        try p.push(alloc, header_16.items, &out);
+        try p.push(alloc, "a\n", &out);
+        try std.testing.expectEqual(@as(usize, 32), std.mem.count(u8, out.items, rail));
+
+        // Exhaust again, then flushWithCompletions restores 512 credit.
+        try p.push(alloc, "a\n", &out);
+        try p.flushWithCompletions(alloc, &out, .{});
+        out.clearRetainingCapacity();
+        try p.push(alloc, header_16.items, &out);
+        try p.push(alloc, "a\n", &out);
+        try std.testing.expectEqual(@as(usize, 32), std.mem.count(u8, out.items, rail));
+    }
+
+    // >16-level quote keeps ALL text: 16 rails + exact excess '>' markers + prefix/middle/suffix.
+    {
+        var input: std.ArrayList(u8) = .empty;
+        defer input.deinit(alloc);
+        for (0..20) |_| try input.appendSlice(alloc, "> ");
+        try input.appendSlice(alloc, "START-MARK middle-payload-123 END-MARK\n");
+        var p = MarkdownProcessor{};
+        defer p.deinit(alloc);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(alloc);
+        try p.push(alloc, input.items, &out);
+        try p.flush(alloc, &out);
+        const plain = try stripEscapes(alloc, out.items);
+        defer alloc.free(plain);
+        var expected: std.ArrayList(u8) = .empty;
+        defer expected.deinit(alloc);
+        for (0..16) |_| try expected.appendSlice(alloc, rail);
+        try expected.appendSlice(alloc, "> > > > START-MARK middle-payload-123 END-MARK\n");
+        try std.testing.expectEqualStrings(expected.items, plain);
+    }
+}
+
 test "lazy blockquotes stop before structural rows and preserve EOF backslashes" {
     const alloc = std.testing.allocator;
     const RuleCapture = struct {
@@ -5547,6 +5754,7 @@ fn heldState(alloc: Allocator, p: *const MarkdownProcessor) ![]u8 {
     try buf.append(alloc, @intFromBool(p.in_code_block));
     try buf.append(alloc, @intFromBool(p.in_pipe_block));
     try buf.append(alloc, @intFromBool(p.active_definition));
+    try buf.appendSlice(alloc, std.mem.asBytes(&p.lazy_blockquote_credit_bytes));
     try buf.append(alloc, @intFromBool(p.previous_line_was_blank));
     const footnote_count = p.footnotes.items.len;
     try buf.appendSlice(alloc, std.mem.asBytes(&footnote_count));

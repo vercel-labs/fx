@@ -217,6 +217,8 @@ const ParsedBlockquote = struct {
     content: []const u8,
 };
 
+const max_blockquote_depth: usize = 16;
+
 pub const BlockquotePrefix = struct {
     indent: usize,
     depth: usize,
@@ -233,7 +235,7 @@ pub fn parseBlockquote(line: []const u8) ?ParsedBlockquote {
     i += 1;
 
     var depth: usize = 1;
-    while (i < line.len and line[i] == '>') {
+    while (depth < max_blockquote_depth and i < line.len and line[i] == '>') {
         const after_marker = i + 1;
         if (after_marker < line.len and line[after_marker] != ' ') break;
         depth += 1;
@@ -375,4 +377,39 @@ pub fn isValidTable(buf: []const u8) bool {
         start = end + 1;
     }
     return line_count >= 2 and saw_separator;
+}
+
+test "bounded code tab and blockquote caps parseBlockquote depth at 16 and preserves all text" {
+    const alloc = std.testing.allocator;
+    const Case = struct { depth: usize, suffix: []const u8, expect_depth: usize, excess: usize };
+    for ([_]Case{
+        .{ .depth = 16, .suffix = "keep", .expect_depth = 16, .excess = 0 },
+        .{ .depth = 17, .suffix = "PREFIX middle SUFFIX", .expect_depth = 16, .excess = 1 },
+        .{ .depth = 2000, .suffix = "ALPHA-START body-mid OMEGA-END", .expect_depth = 16, .excess = 1984 },
+    }) |case| {
+        var line: std.ArrayList(u8) = .empty;
+        defer line.deinit(alloc);
+        for (0..case.depth) |_| try line.appendSlice(alloc, "> ");
+        try line.appendSlice(alloc, case.suffix);
+        var expected: std.ArrayList(u8) = .empty;
+        defer expected.deinit(alloc);
+        for (0..case.excess) |_| try expected.appendSlice(alloc, "> ");
+        try expected.appendSlice(alloc, case.suffix);
+
+        const parsed = parseBlockquote(line.items) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(case.expect_depth, parsed.depth);
+        try std.testing.expectEqualStrings(expected.items, parsed.content);
+        if (case.excess > 0) {
+            try std.testing.expect(!isBlockquoteParagraph(parsed.content));
+        }
+    }
+
+    var bare_17: std.ArrayList(u8) = .empty;
+    defer bare_17.deinit(alloc);
+    for (0..16) |_| try bare_17.appendSlice(alloc, "> ");
+    try bare_17.append(alloc, '>');
+    const parsed_bare = parseBlockquote(bare_17.items) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 16), parsed_bare.depth);
+    try std.testing.expectEqualStrings(">", parsed_bare.content);
+    try std.testing.expect(!isBlockquoteParagraph(parsed_bare.content));
 }

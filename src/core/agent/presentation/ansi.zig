@@ -66,6 +66,8 @@ pub const max_pipe_buffer_bytes: usize = 32 * 1024;
 pub const horizontal_rule_width: usize = 60;
 /// OSC 8 links longer than this fall back to literal rendering.
 pub const max_link_url_bytes: usize = 2083;
+pub const max_lazy_blockquote_credit_bytes: usize = 512;
+pub const max_lazy_blockquote_prefix_multiplier: usize = 2;
 
 pub fn writeDim(alloc: Allocator, out: *std.ArrayList(u8), bytes: []const u8) !void {
     try out.appendSlice(alloc, dim_open);
