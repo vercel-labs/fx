@@ -1557,7 +1557,12 @@ pub fn suspendTerminalForJobControl(
         .mouse_tracking = terminal.alternate_mouse_tracking_active,
     };
     leaveAlternateScreens(terminal, shell, metrics);
-    const suspend_cleanup: transcript_runtime.SuspendPrimaryCleanup = if (primaryScreenCleanupAnchorValid(shell))
+    const can_erase_provisional = primaryScreenCleanupAnchorValid(shell) or
+        (comptime builtin.target.os.tag != .wasi) and
+            shell.provisional_launch != null and
+            shell.provisional_launch.?.band_rows > 0 and
+            primaryScreenGeometryValid(shell);
+    const suspend_cleanup: transcript_runtime.SuspendPrimaryCleanup = if (can_erase_provisional)
         shell.captureResumeCommittedHistory()
     else blk: {
         _ = shell.captureResumeCommittedHistory();
@@ -1643,6 +1648,44 @@ fn finishLeavingInteractiveModeForSuspend(
         _ = writeLifecycleTerminalBytes(shell, metrics, "\x1b[?2026l") catch {};
     }
     _ = writeLifecycleTerminalBytes(shell, metrics, "\x1b[?7h\x1b[0m") catch {};
+    if (comptime builtin.target.os.tag != .wasi) {
+        if (shell.provisional_launch) |state| {
+            // While provisional (terminal did not answer CPR), `restoreTerminalModesOnLeave`
+            // kept the terminal cursor at `state.cursor_rel_row` inside the relative band.
+            // Move relatively to `erase_top -| 1` and erase uncommitted rows line-by-line
+            // with `EL 2` so committed rows above stay readable and tmux never pushes
+            // erased rows into scrollback (`RULES.md` R1.8).
+            if (state.band_rows > 0 and primaryScreenGeometryValid(shell)) {
+                var rel_buf: [32]u8 = undefined;
+                const target_rel: u16 = erase_top -| 1;
+                if (state.cursor_rel_row > target_rel) {
+                    const move = std.mem.print(&rel_buf, "\x1b[{d}A\r", .{state.cursor_rel_row - target_rel}) catch "\r";
+                    _ = writeLifecycleTerminalBytes(shell, metrics, move) catch {};
+                } else if (target_rel > state.cursor_rel_row) {
+                    const move = std.mem.print(&rel_buf, "\x1b[{d}B\r", .{target_rel - state.cursor_rel_row}) catch "\r";
+                    _ = writeLifecycleTerminalBytes(shell, metrics, move) catch {};
+                } else {
+                    _ = writeLifecycleTerminalBytes(shell, metrics, "\r") catch {};
+                }
+                const clear_rows: u16 = @max(state.band_rows, target_rel +| 1) -| target_rel;
+                var i: u16 = 0;
+                while (i < clear_rows) : (i += 1) {
+                    _ = writeLifecycleTerminalBytes(shell, metrics, "\x1b[2K") catch {};
+                    if (i + 1 < clear_rows) {
+                        _ = writeLifecycleTerminalBytes(shell, metrics, "\x1b[1B\r") catch {};
+                    }
+                }
+                if (clear_rows > 1) {
+                    const back = std.mem.print(&rel_buf, "\x1b[{d}A\r", .{clear_rows - 1}) catch "\r";
+                    _ = writeLifecycleTerminalBytes(shell, metrics, back) catch {};
+                } else {
+                    _ = writeLifecycleTerminalBytes(shell, metrics, "\r") catch {};
+                }
+                _ = writeLifecycleTerminalBytes(shell, metrics, "\x1b[?25h") catch {};
+                return;
+            }
+        }
+    }
     // Erase only uncommitted primary rows (`erase_top..rows`: provisional live
     // tail or an out-of-order mid-drain preview) line-by-line with `EL 2`
     // (`\x1b[2K`) instead of `ED 0` from `(1,1)` (which tmux treats like `ED 2`
