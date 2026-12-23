@@ -1,5 +1,6 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
+const app_agents_runtime = @import("app_agents_runtime.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const paste_blocks = @import("../input/pasted_blocks.zig");
@@ -1152,7 +1153,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             const own_turn = if (comptime @hasDecl(App, "prepareSubagentOnScreen"))
                 app.prepareSubagentOnScreen(agents.screenAgentOf(app)) catch |err| {
                     debug_trace.logf("host", "own turn refused agent={s} reason={s}", .{ app.screenAgentId(), @errorName(err) });
-                    var name_buf: [32]u8 = undefined;
+                    var name_buf: [app_agents_runtime.max_instance_label_bytes]u8 = undefined;
                     var body_buf: [160]u8 = undefined;
                     const home = homeHint(app, &name_buf);
                     try app.writeDomainNotice(.{
@@ -1342,7 +1343,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             // The composer is cleared first, so the key the notice names is
             // the one the footer shows after it: ↓ once the composer is idle.
             try clearComposerKeepingImagePrefix(app, agent, image_prefix);
-            var name_buf: [32]u8 = undefined;
+            var name_buf: [app_agents_runtime.max_instance_label_bytes]u8 = undefined;
             var body_buf: [192]u8 = undefined;
             const home = homeHint(app, &name_buf);
             const body = std.mem.print(&body_buf, "{s} works on {s}'s screen. Press {s} and pick {s} to go back.", .{ app.slashRegistry().commandText(command.*), home.name, home.key, home.name }) catch

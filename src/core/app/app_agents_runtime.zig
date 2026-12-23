@@ -5,6 +5,8 @@
 //! paints.
 
 const std = @import("std");
+const experiment_build = @import("../config/experiment_build.zig");
+const intercom = @import("../intercom/intercom.zig");
 const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const builtin = @import("builtin");
 const agents = @import("../agents/agents.zig");
@@ -356,8 +358,9 @@ pub const AgentsMenu = struct {
     };
 };
 
-/// Room for an instance's name in the agent list, such as "fx 12".
-const instance_name_bytes = 24;
+/// Room for an instance's formatted label, including a disambiguated session
+/// handle (`adj-noun.ffff`, 22 bytes) and multi-instance position (` 64/64`).
+pub const max_instance_label_bytes = agents.max_instance_label_bytes;
 /// Room for a subagent row's state with the time its turn has run, such
 /// as "working 59m59s".
 const activity_bytes = 32;
@@ -2578,15 +2581,51 @@ pub fn Runtime(comptime App: type) type {
         /// Whether agent `target`'s name, title, or purpose has `search` in
         /// it, case aside.
         fn matchesSearch(app: *App, target: ?*ChildAgent, search: []const u8) bool {
-            var buf: [instance_name_bytes]u8 = undefined;
+            var buf: [max_instance_label_bytes]u8 = undefined;
             return matchesSearchText(noteName(app, target, &buf), targetAgent(app, target).session_title.items, purposeOf(target), search);
+        }
+
+        inline fn walkieTalkieOn(app: *App) bool {
+            if (comptime !experiment_build.native or !intercom.supported) return false;
+            if (comptime !@hasField(App, "intercom")) return false;
+            if (comptime @FieldType(App, "intercom") == void) return false;
+            return app.intercom.enabled;
+        }
+
+        fn instanceHandle(app: *App, child: ?*ChildAgent, buf: []u8) ?[]const u8 {
+            if (comptime !experiment_build.native or !intercom.supported) return null;
+            if (!walkieTalkieOn(app)) return null;
+            if (child) |value| if (value.agent.role == .subagent) return null;
+            const agent = targetAgent(app, child);
+            const id = app_session_runtime.Runtime(App).activeSessionId(agent) orelse return null;
+            if (id.len == 0) return null;
+            var collides = false;
+            if (child != null and firstOpen(app)) {
+                if (app_session_runtime.Runtime(App).activeSessionId(&app.main_agent)) |other_id| {
+                    if (!std.mem.eql(u8, id, other_id) and intercom.sameBaseHandle(id, other_id)) collides = true;
+                }
+            }
+            if (!collides) {
+                for (app.child_agents.items) |other| {
+                    if (other == child or other.agent.role != .instance) continue;
+                    const other_id = app_session_runtime.Runtime(App).activeSessionId(&other.agent) orelse continue;
+                    if (!std.mem.eql(u8, id, other_id) and intercom.sameBaseHandle(id, other_id)) {
+                        collides = true;
+                        break;
+                    }
+                }
+            }
+            return intercom.formatHandle(id, collides, buf);
         }
 
         /// How the waiting note names agent `child`, null for the first
         /// instance: an instance by its place, "fx 3", while several are
-        /// open, else "main"; a subagent by its own name. May use `buf`.
+        /// open, else "main" (or its deterministic session handle when
+        /// `experimental.walkie_talkie` is active); a subagent by its own name.
+        /// May use `buf`.
         pub fn noteName(app: *App, child: ?*ChildAgent, buf: []u8) []const u8 {
             if (child) |value| if (value.agent.role == .subagent) return value.displayName();
+            if (instanceHandle(app, child, buf)) |handle| return handle;
             if (openInstanceCount(app) <= 1) return "main";
             const number = instanceNumber(app, child) orelse return "fx";
             return std.mem.print(buf, "fx {d}", .{number}) catch "fx";
@@ -2676,7 +2715,7 @@ pub fn Runtime(comptime App: type) type {
             }
             if (!found) return finishedNote(app, buf);
             if (count > 1) return std.mem.print(buf, "{d} agents require attention", .{count}) catch "";
-            var name_buf: [32]u8 = undefined;
+            var name_buf: [max_instance_label_bytes]u8 = undefined;
             return std.mem.print(buf, "{s} {s}", .{ noteName(app, first, &name_buf), state.label() }) catch "";
         }
 
@@ -2959,7 +2998,7 @@ pub fn Runtime(comptime App: type) type {
         /// stays owed in its parent's log and comes again after the restart.
         pub fn logHeldWork(app: *App) void {
             if (!debug_trace.isScopeEnabled("upgrade")) return;
-            var name_buf: [32]u8 = undefined;
+            var name_buf: [max_instance_label_bytes]u8 = undefined;
             const main_queued = app.main_agent.worker.queuedPromptCount();
             if (firstOpen(app) and main_queued > 0) {
                 debug_trace.logf("upgrade", "event=held_work_dropped agent={s} prompts={d} reason=upgrade_restart", .{ noteName(app, null, &name_buf), main_queued });
@@ -3278,7 +3317,7 @@ pub fn Runtime(comptime App: type) type {
                 count += 1;
             }
             if (!found) return "";
-            var name_buf: [32]u8 = undefined;
+            var name_buf: [max_instance_label_bytes]u8 = undefined;
             const name = noteName(app, first, &name_buf);
             return if (count > 1)
                 std.mem.print(buf, "{s} and {d} more finished", .{ name, count - 1 }) catch ""
@@ -3581,7 +3620,7 @@ pub fn Runtime(comptime App: type) type {
             menu.rows.clearRetainingCapacity();
             menu.rows.ensureTotalCapacity(app.alloc, total) catch return .{};
             menu.names.clearRetainingCapacity();
-            menu.names.ensureTotalCapacity(app.alloc, list.agents.items.len * instance_name_bytes) catch return .{};
+            menu.names.ensureTotalCapacity(app.alloc, list.agents.items.len * max_instance_label_bytes) catch return .{};
             menu.activities.clearRetainingCapacity();
             menu.activities.ensureTotalCapacity(app.alloc, list.agents.items.len * activity_bytes) catch return .{};
             menu.monitor_summaries.clearRetainingCapacity();
@@ -3593,7 +3632,7 @@ pub fn Runtime(comptime App: type) type {
                 const subagent: ?*ChildAgent = if (target) |child| (if (child.agent.role == .subagent) child else null) else null;
                 const model = provider_runtime.modelOf(app, agent);
                 const state = stateOf(app, target);
-                const name = noteName(app, target, menu.names.addManyAsArrayAssumeCapacity(instance_name_bytes));
+                const name = noteName(app, target, menu.names.addManyAsArrayAssumeCapacity(max_instance_label_bytes));
                 const activity_state = rowActivityState(subagent, state, now_ms, menu.activities.addManyAsArrayAssumeCapacity(activity_bytes));
                 menu.rows.appendAssumeCapacity(.{
                     .kind = .agent,
@@ -4114,8 +4153,14 @@ pub fn Runtime(comptime App: type) type {
         /// shows its own label. A single instance shows "main" when the
         /// picker offers subagents or monitors. Valid until the next call.
         pub fn footerIndicator(app: *App) []const u8 {
-            if (openAgentCount(app) <= 1 and !hasActiveMonitors(app)) return "";
-            var name_buf: [32]u8 = undefined;
+            if (openAgentCount(app) <= 1 and !hasActiveMonitors(app)) {
+                var handle_buf: [max_instance_label_bytes]u8 = undefined;
+                if (instanceHandle(app, app.agent_on_screen, &handle_buf)) |handle| {
+                    return std.mem.print(&app.instances.label_buf, "@{s}", .{handle}) catch "";
+                }
+                return "";
+            }
+            var name_buf: [max_instance_label_bytes]u8 = undefined;
             const name = footerName(app, &name_buf);
             const key = switchKey(app);
             const separator = if (composerIdle(app)) " " else " · ";
@@ -4128,6 +4173,12 @@ pub fn Runtime(comptime App: type) type {
         fn footerName(app: *App, buf: []u8) []const u8 {
             if (app.agent_on_screen) |child| if (child.agent.role == .subagent) return child.footerLabel();
             const total = openInstanceCount(app);
+            var handle_buf: [intercom.max_handle_bytes]u8 = undefined;
+            if (instanceHandle(app, app.agent_on_screen, &handle_buf)) |handle| {
+                if (total <= 1) return std.mem.print(buf, "{s}", .{handle}) catch "fx";
+                const position = instanceNumber(app, app.agent_on_screen) orelse 1;
+                return std.mem.print(buf, "{s} {d}/{d}", .{ handle, position, total }) catch "fx";
+            }
             if (total <= 1) return "main";
             const position = instanceNumber(app, app.agent_on_screen) orelse 1;
             return std.mem.print(buf, "fx {d}/{d}", .{ position, total }) catch "fx";

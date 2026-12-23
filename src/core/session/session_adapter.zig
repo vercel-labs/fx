@@ -3368,7 +3368,7 @@ pub const Session = struct {
             self.language = owned;
         }
         if (derived_title != null) self.titled = true;
-        self.fresh = false;
+        if (!openingAuthor(turn).framedBySender()) self.fresh = false;
     }
 
     /// Whether the open turn belongs to another capture token than `owner`,
@@ -5727,7 +5727,11 @@ pub const Session = struct {
         if (self.first_title) |value| self.alloc.free(value);
         self.first_title = null;
         if (self.root and state.title == null) {
-            if (try deriveTitle(sa, restored.history)) |title| self.first_title = try self.alloc.dupe(u8, title);
+            if (try deriveTitle(sa, restored.history)) |title| {
+                self.first_title = try self.alloc.dupe(u8, title);
+            } else if (restored.history.len > 0 and !session_display_metadata.hasNonPeerTurn(restored.history)) {
+                self.fresh = true;
+            }
         }
         if (state.language != null) {
             const owned = try self.alloc.dupe(u8, restored.language.view());

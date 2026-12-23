@@ -5978,7 +5978,7 @@ pub fn Runtime(comptime App: type) type {
                 .setting_enabled = app.session_title_generation,
                 .provider_supports_titles = title_model != null,
                 .session_untitled = agent.session_title.items.len == 0 and
-                    agent.session.agent.history.items.len == 0,
+                    !session_display_metadata.hasNonPeerTurn(agent.session.agent.history.items),
                 .recovery_replay = false,
                 .task_running = agent.session_persistence.title_generation.task != null,
                 .title_started = agent.session_persistence.title_generation.startedFor(session_id),

@@ -275,7 +275,7 @@ pub fn Runtime(comptime App: type) type {
             if (upgradeUnavailableNotice(app, agent) != null) return false;
             if (hasDeferredSessionInput(app)) return false;
             if (menuOrPickerActive(app, agent)) return false;
-            var name_buf: [32]u8 = undefined;
+            var name_buf: [app_agents_runtime.max_instance_label_bytes]u8 = undefined;
             if (comptime @hasDecl(App, "needsUserElsewhere")) {
                 if (app.needsUserElsewhere(&name_buf) != null) return false;
             }
@@ -315,7 +315,7 @@ pub fn Runtime(comptime App: type) type {
                 return true;
             }
             if (comptime @hasDecl(App, "needsUserElsewhere")) {
-                var name_buf: [32]u8 = undefined;
+                var name_buf: [app_agents_runtime.max_instance_label_bytes]u8 = undefined;
                 if (app.needsUserElsewhere(&name_buf)) |busy| {
                     const notice = try app.alloc.print("update is unavailable while {s} {s}", .{ busy.name, busyPhrase(busy.doing) });
                     defer app.alloc.free(notice);
@@ -324,7 +324,7 @@ pub fn Runtime(comptime App: type) type {
                 }
             }
             if (comptime @hasDecl(App, "queuedWorkElsewhere")) {
-                var queue_name_buf: [32]u8 = undefined;
+                var queue_name_buf: [app_agents_runtime.max_instance_label_bytes]u8 = undefined;
                 if (app.queuedWorkElsewhere(&queue_name_buf)) |name| {
                     const notice = try app.alloc.print("update unavailable · {s} has queued prompts", .{name});
                     defer app.alloc.free(notice);
