@@ -202,13 +202,18 @@ async function withHost(
   options: {
     args?: string;
     instances?: number;
-    // A value of undefined removes the variable, such as FX_MODEL.
-    env?: Record<string, string | undefined>;
+    // A value of undefined removes the variable, such as FX_MODEL. Callers that
+    // need the fake gateway URLs pass a callback instead of widening the default env.
+    env?:
+      | Record<string, string | undefined>
+      | ((gateway: { baseUrl: string; chatUrl: string }) => Record<string, string | undefined>);
     // The fake gateway's model catalog.
     models?: unknown[];
     // Filled with every request the fake gateway received, headers included.
     requests?: Array<{ body: string; headers: Headers }>;
     remainOnExit?: boolean;
+    // Optional path capturing fx stderr for callers inspecting crash output.
+    stderrPath?: string;
     // Reuse a profile and workspace across runs; the caller removes them.
     reuse?: { home: string; workspace: string };
     // Settings beside `sandbox`, written to the profile before fx starts.
@@ -237,11 +242,14 @@ async function withHost(
         FX_AUTO_UPGRADE: "0",
         FX_SOUND: "0",
         ...(options.instances ? { FX_TEST_INSTANCES: String(options.instances) } : {}),
-        ...options.env,
+        ...(typeof options.env === "function"
+          ? options.env({ baseUrl: gateway.baseUrl, chatUrl: gateway.chatUrl })
+          : options.env),
       },
       width: 120,
       height: 40,
       remainOnExit: options.remainOnExit ?? false,
+      stderrPath: options.stderrPath,
     });
     await session.waitForComposer(30_000);
     await run({ home, workspace, session, classifierRequests: gateway.classifierRequests });
@@ -5515,6 +5523,333 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
           expect(all).not.toContain("outer-parent");
         },
       );
+    },
+    TIMEOUT,
+  );
+
+  const FULL_TRANSCRIPT_FOOTER = "esc close · pgup/pgdn scroll";
+  const TRANSCRIPT_BLOB_LINES = 400;
+  const TRANSCRIPT_EXTRA_LINES = 100;
+  const TRANSCRIPT_LINE_PAD = 60;
+  const TRANSCRIPT_WAIT_MS = 30_000;
+  const TRANSCRIPT_EXIT_WAIT_MS = 15_000;
+
+  function transcriptLine(tag: "A" | "B" | "C", index: number): string {
+    return `INST_${tag}_LINE_${String(index).padStart(4, "0")}`;
+  }
+
+  function writeTranscriptFile(workspace: string, tag: "A" | "B" | "C", lineCount: number) {
+    const pad = "x".repeat(TRANSCRIPT_LINE_PAD);
+    const body = Array.from({ length: lineCount }, (_, i) => `${transcriptLine(tag, i + 1)} ${pad}`).join("\n");
+    writeFileSync(join(workspace, `file_${tag}.txt`), `${body}\n`);
+  }
+
+  function savedBlobCount(fxHome: string): number {
+    const root = join(fxHome, "sessions", "v2");
+    if (!existsSync(root)) return 0;
+    let total = 0;
+    for (const id of readdirSync(root)) {
+      if (id.startsWith(".")) continue;
+      const blobsDir = join(root, id, "blobs");
+      if (existsSync(blobsDir) && statSync(blobsDir).isDirectory()) {
+        total += readdirSync(blobsDir).length;
+      }
+    }
+    return total;
+  }
+
+  // Calls `read_file` once per instance and ends with a bare stop finish (no
+  // `text-delta`) so streaming-pacer ticks cannot shift transcript revisions.
+  function readBlobRespond(extraForB = false): (body: string) => Response {
+    const stop = () => fakeGatewaySse([{ type: "finish", finishReason: { unified: "stop", raw: "stop" } }]);
+    return (body: string) => {
+      const letter = letterOf(body);
+      if (extraForB && letter === "B") {
+        if (!body.includes('"toolCallId":"read_B_1"')) {
+          return fakeGatewayToolCall("read_B_1", "read_file", { path: "file_B.txt", line_count: TRANSCRIPT_BLOB_LINES + 50 });
+        }
+        if (!body.includes('"toolCallId":"read_B_2"')) {
+          return fakeGatewayToolCall("read_B_2", "read_file", { path: "file_C.txt", line_count: TRANSCRIPT_EXTRA_LINES + 50 });
+        }
+        return stop();
+      }
+      if (body.includes(`"toolCallId":"read_${letter}"`)) return stop();
+      return fakeGatewayToolCall(`read_${letter}`, "read_file", {
+        path: `file_${letter}.txt`,
+        line_count: TRANSCRIPT_BLOB_LINES + 50,
+      });
+    };
+  }
+
+  async function runReadBlobTurn(session: TmuxSession, tag: "A" | "B", expectedFiles: number) {
+    const explored = `Explored ${expectedFiles} ${expectedFiles === 1 ? "file" : "files"}`;
+    await session.sendText(`HOST_${tag} read`);
+    await session.waitForPane(
+      (pane) => pane.includes(`file_${tag}.txt`) && pane.includes(explored) && turnSettled(pane) && hasEmptyComposer(pane),
+      TRANSCRIPT_WAIT_MS,
+    );
+  }
+
+  async function waitForTranscriptOrExit(
+    session: TmuxSession,
+    ready: (pane: string) => boolean,
+    timeoutMs = TRANSCRIPT_EXIT_WAIT_MS,
+  ): Promise<{ pane: string; status: { dead: boolean; status: number | null } }> {
+    const pane = await session.waitForPane((value) => session.paneStatus().dead || ready(value), timeoutMs);
+    return { pane, status: session.paneStatus() };
+  }
+
+  function readStderrTail(stderrPath: string): string {
+    if (!existsSync(stderrPath)) return "";
+    const text = readFileSync(stderrPath, "utf8");
+    return text.length > 2000 ? text.slice(-2000) : text;
+  }
+
+  async function withTranscriptHost(
+    respond: (body: string) => Response,
+    run: (ctx: { session: TmuxSession; workspace: string; fxHome: string; crashPath: string }) => Promise<void>,
+  ) {
+    let home: string | null = null;
+    let workspace: string | null = null;
+    let stderrPath: string | null = null;
+    try {
+      home = createIsolatedTestHome();
+      const fxHome = join(home, ".fx");
+      workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-transcript-")));
+      stderrPath = join(home, "stderr.log");
+      const crashPath = join(fxHome, "diagnostics", "last-crash.jsonl");
+      await withHost(
+        respond,
+        {
+          instances: 2,
+          remainOnExit: true,
+          reuse: { home, workspace },
+          stderrPath,
+          env: ({ baseUrl, chatUrl }) => ({
+            FX_HOME: fxHome,
+            FX_GATEWAY_BASE_URL: baseUrl,
+            FX_GATEWAY_CHAT_URL: chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: chatUrl,
+            FX_TEST_GEMINI_BASE_URL: baseUrl,
+            FX_AUTO_UPGRADE: "0",
+            FX_SOUND: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+          }),
+        },
+        async ({ session }) => {
+          await run({ session, workspace: workspace!, fxHome, crashPath });
+        },
+      );
+    } catch (err) {
+      if (stderrPath) {
+        const stderr = readStderrTail(stderrPath).trim();
+        if (stderr && err instanceof Error) err.message = `${err.message}\nfx stderr:\n${stderr}`;
+      }
+      throw err;
+    } finally {
+      if (home) cleanupIsolatedTestHome(home);
+      if (workspace) rmSync(workspace, { recursive: true, force: true });
+    }
+  }
+
+  async function setupMatchedTranscriptInstances(session: TmuxSession, workspace: string, fxHome: string) {
+    writeTranscriptFile(workspace, "A", TRANSCRIPT_BLOB_LINES);
+    writeTranscriptFile(workspace, "B", TRANSCRIPT_BLOB_LINES);
+    await session.waitForPane((pane) => pane.includes("fx 1/2"), TRANSCRIPT_EXIT_WAIT_MS);
+    await runReadBlobTurn(session, "A", 1);
+
+    await switchAgent(session, 2);
+    await session.waitForPane((pane) => pane.includes("fx 2/2") && hasEmptyComposer(pane), TRANSCRIPT_EXIT_WAIT_MS);
+    // One notice on fx 2 aligns its transcript revision with fx 1's initial banner.
+    await session.sendText("/version");
+    await session.waitForPane((pane) => pane.includes("version:") && hasEmptyComposer(pane), TRANSCRIPT_EXIT_WAIT_MS);
+    await runReadBlobTurn(session, "B", 1);
+
+    expect(await waitForCondition(() => savedBlobCount(fxHome) >= 2, TRANSCRIPT_WAIT_MS)).toBe(true);
+
+    await session.sendKeys("C-o");
+    const paneB = await session.waitForPane(
+      (pane) => pane.includes(FULL_TRANSCRIPT_FOOTER) && pane.includes(transcriptLine("B", TRANSCRIPT_BLOB_LINES)),
+      TRANSCRIPT_EXIT_WAIT_MS,
+    );
+    expect(paneB).not.toContain("INST_A_LINE_");
+    await session.sendKeys("Escape");
+    await session.waitForPane((pane) => !pane.includes(FULL_TRANSCRIPT_FOOTER), TRANSCRIPT_EXIT_WAIT_MS);
+  }
+
+  test(
+    "full transcript stays isolated across instances: control opens and scrolls fx 1 alone with mismatched sizes",
+    async () => {
+      await withTranscriptHost(readBlobRespond(true), async ({ session, workspace, crashPath }) => {
+        writeTranscriptFile(workspace, "A", TRANSCRIPT_BLOB_LINES);
+        writeTranscriptFile(workspace, "B", TRANSCRIPT_BLOB_LINES);
+        writeTranscriptFile(workspace, "C", TRANSCRIPT_EXTRA_LINES);
+        await session.waitForPane((pane) => pane.includes("fx 1/2"), TRANSCRIPT_EXIT_WAIT_MS);
+        await runReadBlobTurn(session, "A", 1);
+
+        await switchAgent(session, 2);
+        await session.waitForPane((pane) => pane.includes("fx 2/2") && hasEmptyComposer(pane), TRANSCRIPT_EXIT_WAIT_MS);
+        await runReadBlobTurn(session, "B", 2);
+
+        await switchAgent(session, 1);
+        await session.waitForPane(
+          (pane) => pane.includes("fx 1/2") && pane.includes("file_A.txt") && hasEmptyComposer(pane),
+          TRANSCRIPT_EXIT_WAIT_MS,
+        );
+
+        await session.sendKeys("C-o");
+        const opened = await session.waitForPane(
+          (pane) => pane.includes(FULL_TRANSCRIPT_FOOTER) && pane.includes(transcriptLine("A", TRANSCRIPT_BLOB_LINES)),
+          TRANSCRIPT_EXIT_WAIT_MS,
+        );
+        expect(opened).not.toContain("INST_B_LINE_");
+
+        await session.sendKeys("Home");
+        const top = await session.waitForPane(
+          (pane) => pane.includes(FULL_TRANSCRIPT_FOOTER) && pane.includes(transcriptLine("A", 1)),
+          TRANSCRIPT_EXIT_WAIT_MS,
+        );
+        expect(top).not.toContain("INST_B_LINE_");
+
+        await session.sendKeys("End");
+        const bottom = await session.waitForPane(
+          (pane) => pane.includes(FULL_TRANSCRIPT_FOOTER) && pane.includes(transcriptLine("A", TRANSCRIPT_BLOB_LINES)),
+          TRANSCRIPT_EXIT_WAIT_MS,
+        );
+        expect(bottom).not.toContain("INST_B_LINE_");
+
+        await session.sendKeys("Escape");
+        await session.waitForPane((pane) => !pane.includes(FULL_TRANSCRIPT_FOOTER), TRANSCRIPT_EXIT_WAIT_MS);
+        await quitWith(session, "/quit");
+        expect(session.paneStatus()).toEqual({ dead: true, status: 0 });
+        expect(existsSync(crashPath)).toBe(false);
+      });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "full transcript stays isolated across instances: switching from fx 2 to fx 1 with matched revision shows fx 1",
+    async () => {
+      await withTranscriptHost(readBlobRespond(false), async ({ session, workspace, fxHome, crashPath }) => {
+        await setupMatchedTranscriptInstances(session, workspace, fxHome);
+
+        await switchAgent(session, 1);
+        await session.waitForPane(
+          (pane) => pane.includes("fx 1/2") && pane.includes("file_A.txt") && hasEmptyComposer(pane),
+          TRANSCRIPT_EXIT_WAIT_MS,
+        );
+
+        await session.sendKeys("C-o");
+        const opened = await waitForTranscriptOrExit(
+          session,
+          (pane) =>
+            pane.includes(FULL_TRANSCRIPT_FOOTER) &&
+            (pane.includes("INST_A_LINE_") || pane.includes("INST_B_LINE_")),
+        );
+
+        let home = opened;
+        if (!opened.status.dead) {
+          await session.sendKeys("Home");
+          home = await waitForTranscriptOrExit(
+            session,
+            (pane) => pane.includes(transcriptLine("A", 1)) || pane.includes(transcriptLine("B", 1)),
+          );
+        }
+
+        const diagnostic = `opened pane:\n${opened.pane.trimEnd()}\n\nhome pane:\n${home.pane.trimEnd()}`;
+        expect(
+          {
+            dead: home.status.dead,
+            status: home.status.status,
+            crash: existsSync(crashPath),
+            openHasA: opened.pane.includes(transcriptLine("A", TRANSCRIPT_BLOB_LINES)),
+            openHasB: opened.pane.includes("INST_B_LINE_"),
+            homeHasA: home.pane.includes(transcriptLine("A", 1)),
+            homeHasB: home.pane.includes("INST_B_LINE_"),
+          },
+          diagnostic,
+        ).toEqual({
+          dead: false,
+          status: null,
+          crash: false,
+          openHasA: true,
+          openHasB: false,
+          homeHasA: true,
+          homeHasB: false,
+        });
+
+        await session.sendKeys("Escape");
+        await session.waitForPane((pane) => !pane.includes(FULL_TRANSCRIPT_FOOTER), TRANSCRIPT_EXIT_WAIT_MS);
+        await quitWith(session, "/quit");
+        expect(session.paneStatus()).toEqual({ dead: true, status: 0 });
+        expect(existsSync(crashPath)).toBe(false);
+      });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "full transcript stays isolated across instances: closing fx 2 and scrolling fx 1 to Home stays alive and shows fx 1",
+    async () => {
+      await withTranscriptHost(readBlobRespond(false), async ({ session, workspace, fxHome, crashPath }) => {
+        await setupMatchedTranscriptInstances(session, workspace, fxHome);
+
+        await session.sendText("/close");
+        await session.waitForPane(
+          (pane) =>
+            !pane.includes("fx 2/2") &&
+            pane.includes("file_A.txt") &&
+            !pane.includes("file_B.txt") &&
+            hasEmptyComposer(pane),
+          TRANSCRIPT_EXIT_WAIT_MS,
+        );
+
+        await session.sendKeys("C-o");
+        const opened = await waitForTranscriptOrExit(
+          session,
+          (pane) =>
+            pane.includes(FULL_TRANSCRIPT_FOOTER) &&
+            (pane.includes("INST_A_LINE_") || pane.includes("INST_B_LINE_")),
+        );
+
+        let home = opened;
+        if (!opened.status.dead) {
+          await session.sendKeys("Home");
+          home = await waitForTranscriptOrExit(
+            session,
+            (pane) => pane.includes(transcriptLine("A", 1)) || pane.includes(transcriptLine("B", 1)),
+          );
+        }
+
+        const diagnostic = `opened pane:\n${opened.pane.trimEnd()}\n\nhome pane:\n${home.pane.trimEnd()}`;
+        expect(
+          {
+            dead: home.status.dead,
+            status: home.status.status,
+            crash: existsSync(crashPath),
+            openHasA: opened.pane.includes(transcriptLine("A", TRANSCRIPT_BLOB_LINES)),
+            openHasB: opened.pane.includes("INST_B_LINE_"),
+            homeHasA: home.pane.includes(transcriptLine("A", 1)),
+            homeHasB: home.pane.includes("INST_B_LINE_"),
+          },
+          diagnostic,
+        ).toEqual({
+          dead: false,
+          status: null,
+          crash: false,
+          openHasA: true,
+          openHasB: false,
+          homeHasA: true,
+          homeHasB: false,
+        });
+
+        await session.sendKeys("Escape");
+        await session.waitForPane((pane) => !pane.includes(FULL_TRANSCRIPT_FOOTER), TRANSCRIPT_EXIT_WAIT_MS);
+        await quitWith(session, "/quit");
+        expect(session.paneStatus()).toEqual({ dead: true, status: 0 });
+        expect(existsSync(crashPath)).toBe(false);
+      });
     },
     TIMEOUT,
   );

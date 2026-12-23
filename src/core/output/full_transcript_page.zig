@@ -17,6 +17,7 @@ const Archive = struct {
 };
 
 pub const Request = struct {
+    screen_epoch: u64 = 0,
     content_revision: u64,
     cols: u16,
     anchor: Anchor,
@@ -116,13 +117,14 @@ fn clampedCost(entries: anytype, index: usize) usize {
 }
 
 pub fn sameRequest(lhs: Request, rhs: Request) bool {
-    return lhs.content_revision == rhs.content_revision and
+    return lhs.screen_epoch == rhs.screen_epoch and
+        lhs.content_revision == rhs.content_revision and
         lhs.cols == rhs.cols and
         std.meta.eql(lhs.anchor, rhs.anchor);
 }
 
 pub fn sameSurface(lhs: Request, rhs: Request) bool {
-    return lhs.cols == rhs.cols and std.meta.eql(lhs.anchor, rhs.anchor);
+    return lhs.screen_epoch == rhs.screen_epoch and lhs.cols == rhs.cols and std.meta.eql(lhs.anchor, rhs.anchor);
 }
 
 pub fn previousAnchor(range: SourceRange) ?Anchor {
@@ -350,4 +352,14 @@ test "an archive page ranges over its own cycle's entries" {
     const range = sourceRange(middle, 1000);
     try std.testing.expect(range.start <= 500 and 500 < range.end);
     try std.testing.expect(!sameRequest(request, middle));
+}
+
+test "full transcript screen isolation: screen_epoch mismatch splits sameRequest and sameSurface" {
+    const first = Request{ .screen_epoch = 1, .content_revision = 19, .cols = 80, .anchor = .tail };
+    const same = Request{ .screen_epoch = 1, .content_revision = 19, .cols = 80, .anchor = .tail };
+    const other_epoch = Request{ .screen_epoch = 2, .content_revision = 19, .cols = 80, .anchor = .tail };
+    try std.testing.expect(sameRequest(first, same));
+    try std.testing.expect(sameSurface(first, same));
+    try std.testing.expect(!sameRequest(first, other_epoch));
+    try std.testing.expect(!sameSurface(first, other_epoch));
 }
