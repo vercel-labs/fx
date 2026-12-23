@@ -1,6 +1,6 @@
-"""Tests for the lane check step in .github/workflows/ci.yml (FXC-4772).
+"""Tests for the lane check step in .github/workflows/pr.yml (FXC-4772).
 
-The step runs in a job that the required Build & Test check needs, so a pull
+The step runs in a job that the required CI check needs, so a pull
 request without the `architecture` label that creates src/host/ cannot merge.
 These tests read the step from the CI inventory and run its script the way
 GitHub does: in a shallow checkout of a planted pull request's merge commit,
@@ -29,7 +29,7 @@ ALWAYS_PASSES = "import sys\nsys.exit(0)\n"
 def lane_step() -> dict:
     steps = [step for step in ci_check_inventory.inventory(ci_check_inventory.CI.read_text(encoding="utf-8"))["steps"] if step["step"] == STEP]
     if len(steps) != 1:
-        raise AssertionError(f"ci.yml has {len(steps)} steps named {STEP!r}, not 1")
+        raise AssertionError(f"pr.yml has {len(steps)} steps named {STEP!r}, not 1")
     return steps[0]
 
 

@@ -396,6 +396,16 @@ pub fn isControlSequenceDiscardStage(stage: u8) bool {
     return baseEscapeStage(stage) == control_sequence_discard_stage;
 }
 
+/// Whether the unfinished sequence is inside a CSI sequence (`ESC [` and its
+/// parameter, intermediate, or discard stages, excluding bare `ESC`, SS3,
+/// mouse reports, and control strings).
+pub fn isCsiStage(stage: u8) bool {
+    return switch (baseEscapeStage(stage)) {
+        2, 3, 5, 6, control_sequence_discard_stage, kitty_escape_event_type_stage => true,
+        else => false,
+    };
+}
+
 pub fn isControlStringStage(stage: u8) bool {
     return switch (baseEscapeStage(stage)) {
         osc_string_stage,
@@ -449,6 +459,15 @@ pub fn pasteStartMarkerNextIndex(stage: u8, param: u16, digit_count: u16) ?u8 {
         else
             null,
         else => null,
+    };
+}
+
+/// Whether the unfinished sequence is any incomplete CSI (`ESC [` with zero or
+/// more parameter/intermediate bytes and no final byte yet).
+pub fn isIncompleteCsiStage(stage: u8) bool {
+    return switch (baseEscapeStage(stage)) {
+        2, 3, 5, 6, control_sequence_discard_stage, kitty_escape_event_type_stage => true,
+        else => false,
     };
 }
 
