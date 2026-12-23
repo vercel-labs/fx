@@ -5393,6 +5393,7 @@ pub fn Runtime(comptime App: type) type {
                     try agent.session.appendHistoryEntry(app.alloc, prepared);
                 }
                 if (snapshot_file_ownership) |ownership| ownership.transfer();
+                // Best-effort title cache refresh; the session turn is already persisted.
                 ensureCachedSessionTitle(app, agent) catch {};
                 commitJsHostSnapshot(app, agent, "history_turn", .clear);
                 return null;
@@ -5411,6 +5412,7 @@ pub fn Runtime(comptime App: type) type {
                     try agent.session.appendHistoryEntry(app.alloc, prepared);
                 }
                 if (snapshot_file_ownership) |ownership| ownership.transfer();
+                // Best-effort title cache refresh; the underlying save failure is returned below.
                 ensureCachedSessionTitle(app, agent) catch {};
                 return save_failure;
             }
@@ -5422,6 +5424,7 @@ pub fn Runtime(comptime App: type) type {
                 try agent.session.appendHistoryEntry(app.alloc, prepared);
             }
             if (snapshot_file_ownership) |ownership| ownership.transfer();
+            // Best-effort title cache refresh; the session turn is already persisted.
             ensureCachedSessionTitle(app, agent) catch {};
             commitJsHostSnapshot(app, agent, "history_turn", .clear);
             return null;
@@ -5601,12 +5604,14 @@ pub fn Runtime(comptime App: type) type {
                 if (patch.model == null and isLaterInstance(app, agent)) {
                     without_run_model = withSavedModel(app.alloc, v2, preferences) catch |err| {
                         result.session_error = err;
+                        // Best-effort warning; the underlying error is returned in `result.session_error`.
                         warnDegraded(app, agent, err) catch {};
                         return result;
                     };
                 }
                 v2.setPreferences(without_run_model orelse preferences) catch |err| {
                     result.session_error = err;
+                    // Best-effort warning; the underlying error is returned in `result.session_error`.
                     warnDegraded(app, agent, err) catch {};
                 };
                 return result;
@@ -8136,7 +8141,10 @@ pub fn Runtime(comptime App: type) type {
             );
             const context_deferred = types.isContextDeferredToolResult(result);
             const deferred = types.isDeferredToolResult(result);
-            const permission_denial_reason = tool_result_errors.toolPermissionDenialReason(result.output);
+            const permission_denial_reason = if (result.status == .failure)
+                tool_result_errors.toolPermissionDenialReason(result.output)
+            else
+                null;
 
             var action_arena = std.heap.ArenaAllocator.init(app.alloc);
             defer mem_utils.deinit_arena(action_arena);
@@ -8767,7 +8775,7 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
-        fn writeAssistantHistoryMarkdown(app: *App, text: []const u8) !void {
+        pub fn writeAssistantHistoryMarkdown(app: *App, text: []const u8) !void {
             var sink = LiveHistorySink(App){ .app = app };
             return writeAssistantHistoryMarkdownToSink(app, &sink, null, text);
         }
@@ -17665,36 +17673,52 @@ fn waitForPickerCancellation(task: *SessionPickerLoad.Task) void {
     task.done.store(true, .release);
 }
 
+fn waitForPickerTaskEnd(seen: u32, deadline_ms: i64) bool {
+    const left_ms = deadline_ms - io_mod.awakeMilliTimestamp();
+    if (left_ms <= 0) return false;
+    @import("../session/hand_off.zig").waitForTaskEnd(seen, .{ .duration = .{
+        .clock = .awake,
+        .raw = .fromMilliseconds(left_ms),
+    } });
+    return true;
+}
+
 fn waitForSessionPickerLoad(app: *TestApp) !void {
-    const deadline_ms = io_mod.milliTimestamp() + 5_000;
-    while (io_mod.milliTimestamp() < deadline_ms) {
+    const hand_off = @import("../session/hand_off.zig");
+    const deadline_ms = io_mod.awakeMilliTimestamp() + 5_000;
+    while (true) {
+        const seen = hand_off.tasksEnded();
         try Runtime(TestApp).pollSessionPicker(app, app.agent());
         const picker = &app.agent().session_persistence.session_picker;
         if (!picker.isLoading() and !picker.loading_more) return;
-        io_mod.sleep(std.time.ns_per_ms);
+        if (!waitForPickerTaskEnd(seen, deadline_ms)) return error.TestExpectedEqual;
     }
-    return error.TestExpectedEqual;
 }
 
 fn waitForSessionPickerOpen(app: *TestApp) !void {
-    const deadline_ms = io_mod.milliTimestamp() + 5_000;
-    while (io_mod.milliTimestamp() < deadline_ms) {
+    const hand_off = @import("../session/hand_off.zig");
+    const deadline_ms = io_mod.awakeMilliTimestamp() + 5_000;
+    while (true) {
+        const seen = hand_off.tasksEnded();
         try Runtime(TestApp).pollSessionPickerOpen(app, app.agent());
-        if (!app.agent().session_persistence.session_picker_open.busy()) return;
-        io_mod.sleep(std.time.ns_per_ms);
+        const open = &app.agent().session_persistence.session_picker_open;
+        if (!open.busy()) return;
+        if (io_mod.awakeMilliTimestamp() >= deadline_ms) return error.TestSessionOpenTimedOut;
+        if (open.replaying() != null) continue;
+        if (!waitForPickerTaskEnd(seen, deadline_ms)) return error.TestSessionOpenTimedOut;
     }
-    return error.TestSessionOpenTimedOut;
 }
 
 fn waitForSessionPickerPrewarm(app: *TestApp) !void {
-    const deadline_ms = io_mod.milliTimestamp() + 5_000;
-    while (io_mod.milliTimestamp() < deadline_ms) {
+    const hand_off = @import("../session/hand_off.zig");
+    const deadline_ms = io_mod.awakeMilliTimestamp() + 5_000;
+    while (true) {
+        const seen = hand_off.tasksEnded();
         try Runtime(TestApp).pollSessionPicker(app, app.agent());
         const loader = &app.agent().session_persistence.session_picker_load;
         if (loader.task == null and loader.pending == null) return;
-        io_mod.sleep(std.time.ns_per_ms);
+        if (!waitForPickerTaskEnd(seen, deadline_ms)) return error.TestExpectedEqual;
     }
-    return error.TestExpectedEqual;
 }
 
 test "new session releases the old writer and replaces the subagent host" {
@@ -17921,12 +17945,10 @@ fn initTitleTestSession(app: *TitleGenerationFakeApp, alloc: Allocator, root: []
 }
 
 fn awaitTitleTask(app: *TitleGenerationFakeApp) !void {
-    var waited_ms: i64 = 0;
-    while (app.agent().session_persistence.title_generation.task != null) {
-        if (waited_ms > 10_000) return error.TitleGenerationTimedOut;
-        io_mod.sleep(10 * std.time.ns_per_ms);
-        waited_ms += 10;
+    while (app.agent().session_persistence.title_generation.task) |task| {
+        task.join();
         _ = try Runtime(TitleGenerationFakeApp).pollSessionTitleGeneration(app, app.agent());
+        try std.testing.expect(app.agent().session_persistence.title_generation.task != task);
     }
 }
 

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { fxChildEnv, runFx } from "../evals/eval-helpers";
 import { bunSpawnFx } from "./fx-spawn";
 import {
   fakeGatewayFinalText,

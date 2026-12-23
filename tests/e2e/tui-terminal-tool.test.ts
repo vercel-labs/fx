@@ -14,6 +14,7 @@ import {
 import { join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
 import { rootSessionIds } from "./saved-sessions";
+import { parseToolResultJson } from "./tool-result-json";
 import {
   buildChannel,
   FAKE_GATEWAY_MODEL,
@@ -113,7 +114,7 @@ function findSessionId(value: unknown): string | null {
   if (typeof value === "string") {
     if (!value.includes("session_id")) return null;
     try {
-      return findSessionId(JSON.parse(value));
+      return findSessionId(parseToolResultJson(value));
     } catch {
       return null;
     }
@@ -871,7 +872,7 @@ test.skipIf(!tmuxAvailable())(
     await session.waitForComposer(TIMEOUT);
     await session.sendText("Run and observe the session.");
     await session.waitForReplyAndTurnEnd("WIDTH_FLOW_DONE", TIMEOUT);
-    await Bun.sleep(300);
+    await session.waitForStableComposer(TIMEOUT);
 
     // The 126-column activity cap used to freeze these phrases with trailing
     // marks; at 160 columns the full launch command fits and must render
@@ -944,7 +945,7 @@ test.skipIf(!tmuxAvailable())(
     await session.waitForComposer(TIMEOUT);
     await session.sendText("Run and observe the session.");
     await session.waitForReplyAndTurnEnd("FULL_WIDTH_FLOW_DONE", TIMEOUT);
-    await Bun.sleep(300);
+    await session.waitForStableComposer(TIMEOUT);
 
     // The main view shows the launch command's steps in short form. The
     // run, the session's input, and its stop share one row, whose note stays.

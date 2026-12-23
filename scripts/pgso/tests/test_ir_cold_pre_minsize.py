@@ -717,9 +717,10 @@ actions_path = {actions_repr}
 if actions_path:
     with pathlib.Path(actions_path).open("a") as f:
         f.write("opt " + " ".join(sys.argv[1:]) + "\\n")
-out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
-out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
-if {hash_warning!r} and any(a.startswith("-profile-file=") and "cold-pre-minsize" in a for a in sys.argv):
+if "-o" in sys.argv:
+    out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+    out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
+if {hash_warning!r} and any(a.startswith(("-profile-file=", "-pgo-test-profile-file=")) and "cold-pre-minsize" in a for a in sys.argv):
     sys.stderr.write("warning: mod.bc: Function control flow change detected (hash mismatch) hot_a Hash = 42\\n")
 """,
         )
@@ -1059,8 +1060,9 @@ elif cmd == "rename-profile":
         opt = self._write_exec(
             "fake-opt-profhot",
             """import pathlib, sys
-out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
-out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
+if "-o" in sys.argv:
+    out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+    out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
 """,
         )
         profdata = self._write_exec(
@@ -1260,8 +1262,9 @@ elif cmd == "inspect":
         opt = self._write_exec(
             "fake-opt-hot-extra",
             """import pathlib, sys
-out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
-out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
+if "-o" in sys.argv:
+    out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+    out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
 """,
         )
         profdata = self._write_exec(
@@ -1412,9 +1415,10 @@ elif cmd == "inspect":
             "fake-opt-osc",
             f"""import json, pathlib, sys
 state_path = pathlib.Path({str(state_file)!r})
-out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
-out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
-if any(a.startswith("-profile-file=") and "cold-pre-minsize" in a for a in sys.argv):
+if "-o" in sys.argv:
+    out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+    out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
+if any(a.startswith(("-profile-file=", "-pgo-test-profile-file=")) and "cold-pre-minsize" in a for a in sys.argv):
     marked = set(json.loads(state_path.read_text())["marked"])
     # After cold_widen is unmarked, if its 2-hop large callee cold_h2 is still marked,
     # cold_widen emits a hash warning; unmarking must expand its cone instead of re-marking cold_widen.
@@ -1575,8 +1579,9 @@ elif cmd == "inspect":
         opt = self._write_exec(
             "fake-opt-missing",
             """import pathlib, sys
-out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
-out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
+if "-o" in sys.argv:
+    out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+    out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
 """,
         )
         profdata = self._write_exec(
@@ -1722,8 +1727,9 @@ elif cmd == "inspect":
         opt = self._write_exec(
             "fake-opt-startup-cold",
             """import pathlib, sys
-out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
-out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
+if "-o" in sys.argv:
+    out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+    out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
 """,
         )
         profdata = self._write_exec(
@@ -1856,9 +1862,10 @@ elif cmd == "inspect":
             "fake-opt-fc",
             f"""import json, pathlib, sys
 state_path = pathlib.Path({str(state_file)!r})
-out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
-out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
-if any(a.startswith("-profile-file=") and "cold-pre-minsize" in a for a in sys.argv):
+if "-o" in sys.argv:
+    out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+    out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
+if any(a.startswith(("-profile-file=", "-pgo-test-profile-file=")) and "cold-pre-minsize" in a for a in sys.argv):
     marked = set(json.loads(state_path.read_text())["marked"])
     # Unmarking cold_warn always produces a hash mismatch even when it has no marked callees.
     if "cold_warn" not in marked:
@@ -2017,9 +2024,10 @@ elif cmd == "inspect":
             "fake-opt-2hop",
             f"""import json, pathlib, sys
 state_path = pathlib.Path({str(state_file)!r})
-out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
-out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
-if any(a.startswith("-profile-file=") and "cold-pre-minsize" in a for a in sys.argv):
+if "-o" in sys.argv:
+    out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+    out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
+if any(a.startswith(("-profile-file=", "-pgo-test-profile-file=")) and "cold-pre-minsize" in a for a in sys.argv):
     marked = set(json.loads(state_path.read_text())["marked"])
     # Round 1: cold_mid & cold_leaf marked -> start_a warns -> unmarks cold_mid (hops=1).
     # Round 2: cold_mid unmarked, cold_leaf still marked -> cold_mid warns -> else adds cold_mid to force_cold_warned.
@@ -2153,9 +2161,10 @@ elif cmd == "inspect":
             "fake-opt-shared",
             f"""import json, pathlib, sys
 state_path = pathlib.Path({str(state_file)!r})
-out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
-out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
-if any(a.startswith("-profile-file=") and "cold-pre-minsize" in a for a in sys.argv):
+if "-o" in sys.argv:
+    out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+    out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
+if any(a.startswith(("-profile-file=", "-pgo-test-profile-file=")) and "cold-pre-minsize" in a for a in sys.argv):
     marked = set(json.loads(state_path.read_text())["marked"])
     # After round 1 unmarks cold_p (putting it in pinned_unmarked), both aaa_hot (sorts BEFORE cold_p!)
     # and cold_p warn in round 2 due to their shared 2-hop marked callee shared_leaf.
@@ -2318,8 +2327,9 @@ elif cmd == "inspect":
         opt = self._write_exec(
             "fake-opt-sib",
             """import pathlib, sys
-out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
-out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
+if "-o" in sys.argv:
+    out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+    out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
 """,
         )
         profdata = self._write_exec(
@@ -2466,8 +2476,9 @@ elif cmd == "inspect":
         opt = self._write_exec(
             "fake-opt-prot",
             """import pathlib, sys
-out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
-out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
+if "-o" in sys.argv:
+    out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+    out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
 """,
         )
         profdata = self._write_exec(
@@ -2617,8 +2628,9 @@ elif cmd == "inspect":
         opt = self._write_exec(
             "fake-opt-anc",
             """import pathlib, sys
-out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
-out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
+if "-o" in sys.argv:
+    out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+    out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
 """,
         )
         profdata = self._write_exec(
@@ -2773,8 +2785,9 @@ elif cmd == "inspect":
             opt = self._write_exec(
                 f"fake-opt-{selector}-{in_profile}-{demoted}",
                 """import pathlib, sys
-out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
-out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
+if "-o" in sys.argv:
+    out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+    out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
 """,
             )
             profdata = self._write_exec(
@@ -2982,6 +2995,9 @@ class ColdPreMinsizeFallbackAndSummaryTests(unittest.TestCase):
             opt = self._write_exec(
                 f"opt-{case}-{subdir}",
                 f"""import pathlib, sys
+if "-disable-output" in sys.argv and any(a.startswith("-pgo-test-profile-file=") for a in sys.argv):
+    sys.stderr.write({opt_err!r})
+    sys.exit(0)
 out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
 if "cold-pre-minsize" in str(out) and out.name == "candidate.bc":
     out.write_bytes(b"BC\\xc0\\xde" + b"MUTATED-CANDIDATE")
@@ -3539,6 +3555,393 @@ elif cmd == "inspect":
         self.assertEqual([True, False], seen_fail)
 
 
+class ColdPreMinsizeFastWarningProbeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = pathlib.Path(self.tmp.name)
+
+    def _write_exec(self, name: str, body: str) -> pathlib.Path:
+        path = self.root / name
+        path.write_text("#!/usr/bin/env python3\n" + body, encoding="utf-8")
+        path.chmod(0o755)
+        return path
+
+    def test_extract_pgo_use_pipeline_prefix_and_mismatch_detection(self) -> None:
+        from scripts.pgso.pipeline import (
+            COLD_PRE_MINSIZE_WARNING_PROBE_PASSES,
+            extract_pgo_use_pipeline_prefix,
+        )
+
+        printed = COLD_PRE_MINSIZE_WARNING_PROBE_PASSES + ",require<profile-summary>,pgo-icall-prom,mergefunc"
+        self.assertEqual(COLD_PRE_MINSIZE_WARNING_PROBE_PASSES, extract_pgo_use_pipeline_prefix(printed))
+        with self.assertRaisesRegex(PgsoError, "pgo-instr-use"):
+            extract_pgo_use_pipeline_prefix("globaldce,mergefunc")
+
+    def test_pinned_warning_probe_prefix_matches_real_llvm_default_o2(self) -> None:
+        from scripts.pgso import platforms
+        from scripts.pgso.pipeline import (
+            COLD_PRE_MINSIZE_WARNING_PROBE_PASSES,
+            verify_warning_probe_pipeline_prefix,
+        )
+        from scripts.pgso.toolchain import Toolchain
+
+        tools = _find_llvm_tools()
+        if tools is None:
+            self.skipTest("LLVM 22 with libLLVM is not available")
+        opt, _llvm_as, profdata, libllvm = tools
+        dummy = self._write_exec("dummy-prefix", "import sys; sys.exit(0)\n")
+        tc = Toolchain(
+            zig=dummy,
+            llvm_bin=opt.parent,
+            opt=opt,
+            llc=dummy,
+            llvm_profdata=profdata,
+            llvm_ar=dummy,
+            llvm_nm=dummy,
+            llvm_link=dummy,
+            llvm_split=dummy,
+            clang=dummy,
+            libllvm=libllvm,
+            ir_size=dummy,
+            platform=platforms.for_target("aarch64-macos"),
+            tools=None,
+            profile_runtime=self.root / "rt.a",
+            zig_version="0.17.1",
+            llvm_version="22.1.8",
+            target="aarch64-macos",
+            host_arch="arm64",
+        )
+        verify_warning_probe_pipeline_prefix(tc, self.root / "prefix-check")
+
+        # Verify a drifted pinned constant fails loudly.
+        with mock.patch(
+            "scripts.pgso.pipeline.COLD_PRE_MINSIZE_WARNING_PROBE_PASSES",
+            COLD_PRE_MINSIZE_WARNING_PROBE_PASSES + ",drifted-pass",
+        ):
+            with self.assertRaisesRegex(PgsoError, "drifted|mismatch"):
+                verify_warning_probe_pipeline_prefix(tc, self.root / "prefix-drift")
+
+    def _build_probe_test_toolchain(
+        self,
+        *,
+        probe_warns_round_1: bool = False,
+        full_opt_missed_warning: str | None = None,
+    ) -> tuple[Any, pathlib.Path, pathlib.Path]:
+        from scripts.pgso import platforms
+        from scripts.pgso.toolchain import Toolchain
+
+        opt_calls = self.root / "opt-calls.jsonl"
+        mark_state = self.root / "mark-state.json"
+        opt = self._write_exec(
+            "fake-opt-probe",
+            f"""import json, pathlib, sys
+calls_path = pathlib.Path({str(opt_calls)!r})
+state_path = pathlib.Path({str(mark_state)!r})
+argv = sys.argv[1:]
+is_probe = "-disable-output" in argv and any(a.startswith("-pgo-test-profile-file=") for a in argv)
+is_full_round = any(a.startswith("-profile-file=") and "cold-pre-minsize" in a for a in argv)
+with calls_path.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"is_probe": is_probe, "is_full_round": is_full_round, "argv": argv}}) + "\\n")
+if "-o" in argv:
+    out = pathlib.Path(argv[argv.index("-o") + 1])
+    out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
+if is_probe and {probe_warns_round_1!r}:
+    marked = set(json.loads(state_path.read_text())["marked"])
+    if "cold_a" in marked:
+        sys.stderr.write("warning: mod.bc: function control flow change detected (hash mismatch) hot_a Hash = 42\\n")
+if is_full_round and {full_opt_missed_warning!r}:
+    sys.stderr.write({full_opt_missed_warning!r} + "\\n")
+""",
+        )
+        profdata = self._write_exec(
+            "fake-profdata-probe",
+            """import pathlib, sys
+if sys.argv[1] == "merge" and "--text" in sys.argv:
+    pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_text(
+        ":ir\\n\\nhot_a\\n# Func Hash:\\n1\\n# Num Counters:\\n1\\n# Counter Values:\\n1000\\n\\n"
+        "cold_a\\n# Func Hash:\\n2\\n# Num Counters:\\n1\\n# Counter Values:\\n0\\n\\n"
+    )
+elif sys.argv[1] == "merge":
+    pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"prof-renamed")
+elif sys.argv[1] == "show":
+    if "--all-functions" in sys.argv:
+        pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_text(
+            "  fx;start_a:\\n    Hash: 0x1\\n    Counters: 1\\n    Block counts: [1]\\n"
+        )
+    else:
+        print("Total functions: 2\\nTotal count: 1000")
+elif sys.argv[1] == "order":
+    pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_text("start_a\\n")
+""",
+        )
+        nm = self._write_exec("fake-nm-probe", 'print("_main T ---------------- 0")\n')
+        ir_size = self._write_exec(
+            "fake-ir-size-probe",
+            """import json, pathlib, sys
+if "dropped-outputs" in sys.argv:
+    print('{"callers": [], "instances": [], "outlined_functions": 0}')
+    sys.exit(0)
+if "check-outlined" in sys.argv:
+    print('{"checked": 0}')
+    sys.exit(0)
+if "minsize-functions" in sys.argv:
+    pathlib.Path(sys.argv[-1]).write_text(json.dumps({"defined": ["hot_a", "start_a", "cold_a"], "minsize": ["cold_a"]}))
+    print('{"pass": "minsize-functions"}')
+    sys.exit(0)
+pathlib.Path(sys.argv[-1]).write_bytes(b"BC\\xc0\\xde" + b"staged")
+print("{}")
+""",
+        )
+        ir_merge = self._write_exec(
+            "fake-ir-merge-probe",
+            'import pathlib, sys\npathlib.Path(sys.argv[-1]).write_bytes(b"BC\\xc0\\xde" + b"merged")\nprint(\'{"pass": "merge-similar-cold"}\')\n',
+        )
+        ir_cold = self._write_exec(
+            "fake-ir-cold-probe",
+            f"""import json, pathlib, sys
+state_path = pathlib.Path({str(mark_state)!r})
+cmd = next(a for a in sys.argv[1:] if a in ("inspect", "mark-cold", "rename-profile"))
+if cmd == "inspect":
+    payload = {{
+        "hot": ["hot_a"],
+        "optsize": [],
+        "minsize": ["cold_a", "cold_b"],
+        "cold": ["cold_a", "cold_b"],
+        "all_defined": ["cold_a", "cold_b", "hot_a"],
+        "callees": {{"hot_a": ["cold_a"], "cold_a": [], "cold_b": []}},
+        "insns": {{"hot_a": 500, "cold_a": 500, "cold_b": 500}},
+    }}
+    if "--output" in sys.argv:
+        pathlib.Path(sys.argv[sys.argv.index("--output") + 1]).write_text(json.dumps(payload))
+    print(json.dumps({{"defined": 3, "hot": 1}}))
+elif cmd == "mark-cold":
+    fn_list = pathlib.Path(sys.argv[sys.argv.index("--functions") + 1]).read_text().splitlines()
+    state_path.write_text(json.dumps({{"marked": [x for x in fn_list if x.strip()]}}))
+    pathlib.Path(sys.argv[-1]).write_bytes(b"BC\\xc0\\xde" + b"marked")
+    print(json.dumps({{"marked": len(fn_list)}}))
+elif cmd == "rename-profile":
+    pathlib.Path(sys.argv[-1]).write_text(":ir\\n")
+    print(json.dumps({{"kept": 1, "renamed": 1}}))
+""",
+        )
+        dummy = self._write_exec("dummy-p", "import sys; sys.exit(0)\n")
+        tc = Toolchain(
+            zig=dummy,
+            llvm_bin=self.root,
+            opt=opt,
+            llc=dummy,
+            llvm_profdata=profdata,
+            llvm_ar=dummy,
+            llvm_nm=nm,
+            llvm_link=dummy,
+            llvm_split=dummy,
+            clang=dummy,
+            libllvm=self.root / "libLLVM.so",
+            ir_size=ir_size,
+            platform=platforms.for_target("aarch64-linux"),
+            tools=None,
+            profile_runtime=self.root / "rt.a",
+            zig_version="0.17.1",
+            llvm_version="22.1.8",
+            target="aarch64-linux",
+            host_arch="aarch64",
+            ir_merge_similar=ir_merge,
+            ir_cold_pre_minsize=ir_cold,
+        )
+        return tc, opt_calls, mark_state
+
+    def test_warning_rounds_use_fast_probe_and_skip_full_opt_until_clear(self) -> None:
+        from scripts.pgso.pipeline import COLD_PRE_MINSIZE_WARNING_PROBE_PASSES, apply_profile
+
+        tc, opt_calls, mark_state = self._build_probe_test_toolchain(probe_warns_round_1=True)
+        paths = PipelinePaths.create(self.root / "fast-probe", selector="file_index")
+        paths.bitcode.write_bytes(b"BC\xc0\xde" + b"seed")
+        paths.merged_profile.write_bytes(b"prof")
+
+        apply_profile(tc, paths, sha256_file(paths.bitcode), production_flags=True)
+
+        calls = [json.loads(line) for line in opt_calls.read_text().splitlines()]
+        probe_calls = [c for c in calls if c["is_probe"]]
+        full_round_calls = [c for c in calls if c["is_full_round"]]
+        # Round 1 warned via fast probe only; round 2 cleared via fast probe then ran 1 full default<O2> round.
+        self.assertEqual(2, len(probe_calls))
+        self.assertEqual(1, len(full_round_calls))
+        self.assertTrue(any(f"-passes={COLD_PRE_MINSIZE_WARNING_PROBE_PASSES}" in a for a in probe_calls[0]["argv"]))
+        summary = json.loads((paths.logs / "cold-pre-minsize.json").read_text())
+        self.assertTrue(summary["applied"])
+        self.assertEqual(2, summary["attempts"])
+        self.assertEqual(["cold_b"], json.loads(mark_state.read_text())["marked"])
+
+    def test_planted_missed_warning_in_full_opt_fails_loudly_never_passes_silently(self) -> None:
+        from scripts.pgso.pipeline import apply_profile
+
+        for label, warning in (
+            ("hash_mismatch", "warning: mod.bc: function control flow change detected (hash mismatch) hot_a Hash = 99"),
+            ("return_path", "warning: mod.bc: Profile in hot_a partially ignored, possibly due to the lack of a return path."),
+        ):
+            with self.subTest(case=label):
+                case_root = self.root / f"missed-{label}"
+                case_root.mkdir()
+                tc, _opt_calls, _mark_state = self._build_probe_test_toolchain(
+                    probe_warns_round_1=False,
+                    full_opt_missed_warning=warning,
+                )
+                paths = PipelinePaths.create(case_root / "run", selector="file_index")
+                paths.bitcode.write_bytes(b"BC\xc0\xde" + b"seed")
+                paths.merged_profile.write_bytes(b"prof")
+
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    apply_profile(tc, paths, sha256_file(paths.bitcode), production_flags=True)
+
+                out = buf.getvalue()
+                summary = json.loads((paths.logs / "cold-pre-minsize.json").read_text())
+                self.assertTrue(summary["fallback"])
+                self.assertFalse(summary["applied"])
+                self.assertIn("fast warning probe missed", str(summary["fallback_reason"]))
+                self.assertIn("fast warning probe missed", out)
+                self.assertIn("cold pre-minsize fallback", out)
+
+    def test_profile_prep_bitcode_is_reused_across_startup_probe_base_use_and_cold_pre_minsize(self) -> None:
+        from scripts.pgso.pipeline import (
+            PROFILE_PREPARATION_PASSES,
+            apply_profile,
+            exempt_cold_startup_functions,
+        )
+
+        tc, opt_calls, _ = self._build_probe_test_toolchain(probe_warns_round_1=False)
+        paths = PipelinePaths.create(self.root / "prep-reuse", selector="file_index")
+        paths.bitcode.write_bytes(b"BC\xc0\xde" + b"seed-v1")
+        paths.merged_profile.write_bytes(b"prof")
+        paths.startup_profiles.mkdir(parents=True, exist_ok=True)
+        (paths.startup_profiles / "direct-help.profdata").write_bytes(b"sp")
+        seed_sha = sha256_file(paths.bitcode)
+
+        exempt_cold_startup_functions(tc, paths, seed_sha, ("direct-help",), ())
+        apply_profile(tc, paths, seed_sha, production_flags=True)
+
+        calls = [json.loads(line) for line in opt_calls.read_text().splitlines()]
+        prep_calls = [
+            c for c in calls
+            if any(PROFILE_PREPARATION_PASSES in a for a in c["argv"])
+        ]
+        # PROFILE_PREPARATION_PASSES must run ONLY ONCE across startup-probe + base profile-use + cold-pre-minsize.
+        self.assertEqual(1, len(prep_calls), f"expected 1 prep call, got {len(prep_calls)}: {prep_calls}")
+
+        # Changing seed bitcode invalidates the cached prep bitcode and re-runs prep once.
+        paths.bitcode.write_bytes(b"BC\xc0\xde" + b"seed-v2")
+        apply_profile(tc, paths, sha256_file(paths.bitcode), production_flags=True)
+        calls_after = [json.loads(line) for line in opt_calls.read_text().splitlines()]
+        prep_calls_after = [
+            c for c in calls_after
+            if any(PROFILE_PREPARATION_PASSES in a for a in c["argv"])
+        ]
+        self.assertEqual(2, len(prep_calls_after))
+
+    def test_profile_prep_cache_regenerates_on_truncated_or_tampered_valid_header_bitcode(self) -> None:
+        from scripts.pgso.pipeline import PROFILE_PREPARATION_PASSES, _ensure_profile_prep_bitcode
+
+        tc, opt_calls, _ = self._build_probe_test_toolchain(probe_warns_round_1=False)
+        paths = PipelinePaths.create(self.root / "prep-tamper", selector="file_index")
+        paths.bitcode.write_bytes(b"BC\xc0\xde" + b"seed-v1")
+        seed_sha = sha256_file(paths.bitcode)
+
+        def prep_call_count() -> int:
+            calls = [json.loads(line) for line in opt_calls.read_text().splitlines()]
+            return sum(1 for c in calls if any(PROFILE_PREPARATION_PASSES in a for a in c["argv"]))
+
+        prep_bc = _ensure_profile_prep_bitcode(tc, paths, paths.bitcode, seed_sha)
+        original_bytes = prep_bc.read_bytes()
+        self.assertEqual(1, prep_call_count())
+
+        # Unmodified cache with matching seed + prep digests is reused.
+        self.assertEqual(prep_bc, _ensure_profile_prep_bitcode(tc, paths, paths.bitcode, seed_sha))
+        self.assertEqual(1, prep_call_count())
+
+        # Truncated file that still starts with valid BC\xc0\xde magic must regenerate.
+        prep_bc.write_bytes(b"BC\xc0\xde")
+        self.assertEqual(prep_bc, _ensure_profile_prep_bitcode(tc, paths, paths.bitcode, seed_sha))
+        self.assertEqual(2, prep_call_count())
+        self.assertEqual(original_bytes, prep_bc.read_bytes())
+
+        # Overwriting with a different valid-header bitcode must also regenerate.
+        prep_bc.write_bytes(b"BC\xc0\xde" + b"different-valid-bitcode")
+        self.assertEqual(prep_bc, _ensure_profile_prep_bitcode(tc, paths, paths.bitcode, seed_sha))
+        self.assertEqual(3, prep_call_count())
+        self.assertEqual(original_bytes, prep_bc.read_bytes())
+
+    def test_warning_probe_captures_stderr_past_default_limit_without_truncating(self) -> None:
+        import dataclasses
+        from scripts.pgso import runner
+        from scripts.pgso.pipeline import _run_cold_pre_minsize_warning_probe
+
+        tc, _, _ = self._build_probe_test_toolchain(probe_warns_round_1=False)
+        paths = PipelinePaths.create(self.root / "probe-large-stderr", selector="file_index")
+        marked_input = paths.logs / "marked-1.bc"
+        marked_input.write_bytes(b"BC\xc0\xde" + b"marked")
+        renamed_profdata = paths.logs / "renamed-1.profdata"
+        renamed_profdata.write_bytes(b"prof")
+
+        warning_count = (runner.MAX_CAPTURED_OUTPUT_CHARS // 90) + 128
+        opt = self._write_exec(
+            "opt-large-stderr",
+            f"""import sys
+for i in range({warning_count}):
+    sys.stderr.write(
+        f"warning: marked.bc: no profile data available for function "
+        f"core.probe.long_function_name_padding_{{i:05d}}__func_{{i}}\\n"
+    )
+""",
+        )
+        tc = dataclasses.replace(tc, opt=opt)
+
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            stderr = _run_cold_pre_minsize_warning_probe(tc, paths, renamed_profdata, marked_input, attempt=1)
+        log = json.loads((paths.logs / "cold-pre-minsize-probe-1.json").read_text(encoding="utf-8"))
+        self.assertGreater(log["stderr_total_chars"], runner.MAX_CAPTURED_OUTPUT_CHARS)
+        self.assertFalse(log["stderr_truncated"])
+        self.assertIn("core.probe.long_function_name_padding_00000__func_0", stderr)
+        self.assertIn(
+            f"core.probe.long_function_name_padding_{warning_count - 1:05d}__func_{warning_count - 1}",
+            stderr,
+        )
+
+    def test_warning_probe_raises_when_stderr_is_truncated(self) -> None:
+        from scripts.pgso import pipeline as pipe, runner
+
+        tc, _, _ = self._build_probe_test_toolchain(probe_warns_round_1=False)
+        paths = PipelinePaths.create(self.root / "probe-truncated-stderr", selector="file_index")
+        marked_input = paths.logs / "marked-1.bc"
+        marked_input.write_bytes(b"BC\xc0\xde" + b"marked")
+        renamed_profdata = paths.logs / "renamed-1.profdata"
+        renamed_profdata.write_bytes(b"prof")
+
+        captured_kwargs: dict[str, object] = {}
+
+        def fake_run_checked(argv, **kwargs):
+            captured_kwargs.update(kwargs)
+            return runner.CommandResult(
+                argv=tuple(argv),
+                returncode=0,
+                stdout="",
+                stderr="truncated",
+                elapsed_seconds=0.1,
+                stdout_total_chars=0,
+                stderr_total_chars=runner.LARGE_OUTPUT_CHARS + 42,
+                stdout_truncated=False,
+                stderr_truncated=True,
+            )
+
+        with mock.patch.object(pipe, "run_checked", side_effect=fake_run_checked):
+            with self.assertRaises(PgsoError) as caught:
+                pipe._run_cold_pre_minsize_warning_probe(tc, paths, renamed_profdata, marked_input, attempt=1)
+        self.assertEqual(runner.LARGE_OUTPUT_CHARS, captured_kwargs.get("max_capture_chars"))
+        self.assertIn(str(runner.LARGE_OUTPUT_CHARS), str(caught.exception))
+        self.assertIn(str(runner.LARGE_OUTPUT_CHARS + 42), str(caught.exception))
+
+
+
 class ColdPreMinsizeKRootsProtectionTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(prefix="fx-pgso-kroots-")
@@ -3692,9 +4095,10 @@ print('{"pass": "merge-similar-cold"}')
 
         opt_body = f"""import json, pathlib, sys
 state_path = pathlib.Path({str(state_file)!r})
-out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
-out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
-if any(a.startswith("-profile-file=") and "cold-pre-minsize" in a for a in sys.argv):
+if "-o" in sys.argv:
+    out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+    out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
+if any(a.startswith(("-profile-file=", "-pgo-test-profile-file=")) and "cold-pre-minsize" in a for a in sys.argv):
     state = json.loads(state_path.read_text())
     marked = set(state["runs"][-1])
     round_num = len(state["runs"])
@@ -3823,9 +4227,10 @@ elif cmd == "inspect":
 
         opt_body = f"""import json, pathlib, sys
 state_path = pathlib.Path({str(state_file)!r})
-out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
-out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
-if any(a.startswith("-profile-file=") and "cold-pre-minsize" in a for a in sys.argv):
+if "-o" in sys.argv:
+    out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+    out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
+if any(a.startswith(("-profile-file=", "-pgo-test-profile-file=")) and "cold-pre-minsize" in a for a in sys.argv):
     state = json.loads(state_path.read_text())
     marked = set(state["runs"][-1])
     # parseLaunchFlags keeps warning unless force-marked cold (which must never happen).
@@ -3899,8 +4304,9 @@ elif cmd == "inspect":
         other_prefix_fns = [prefix + "keep" for prefix in mod.RESUME_FULL_TRANSCRIPT_KEEP_PREFIXES[1:]]
 
         opt_body = """import pathlib, sys
-out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
-out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
+if "-o" in sys.argv:
+    out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+    out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
 """
         profdata_body = """import pathlib, sys
 if sys.argv[1] == "merge" and "--text" in sys.argv:
@@ -3985,9 +4391,10 @@ elif cmd == "inspect":
         # cold and appendDetail warns again in an infinite ping-pong cycle.
         opt_body = f"""import json, pathlib, sys
 state_path = pathlib.Path({str(state_file)!r})
-out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
-out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
-if any(a.startswith("-profile-file=") and "cold-pre-minsize" in a for a in sys.argv):
+if "-o" in sys.argv:
+    out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+    out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
+if any(a.startswith(("-profile-file=", "-pgo-test-profile-file=")) and "cold-pre-minsize" in a for a in sys.argv):
     state = json.loads(state_path.read_text())
     marked = set(state["runs"][-1])
     if "parse_int" in marked:
@@ -4086,8 +4493,9 @@ elif cmd == "inspect":
         no_merge_file.write_text("parseLaunchFlags\n", encoding="utf-8")
         prefix_fns = [prefix + "keep" for prefix in mod.RESUME_FULL_TRANSCRIPT_KEEP_PREFIXES]
         opt_body = """import pathlib, sys
-out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
-out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
+if "-o" in sys.argv:
+    out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+    out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
 """
         profdata_body = """import pathlib, sys
 if sys.argv[1] == "merge" and "--text" in sys.argv:
