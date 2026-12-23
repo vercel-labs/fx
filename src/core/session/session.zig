@@ -2505,6 +2505,9 @@ test "the kept turns an open loaded past its cut note send another model's reaso
                 .whole => try appendHistoryChatMessages(arena, &messages, case.history),
                 .steering => try appendSteeringActiveContextHistoryChatMessages(arena, &messages, case.history, 0),
             }
+            for (messages.items) |item| {
+                if (item.context_origin == .handoff) try std.testing.expectEqual(item.role == .assistant, item.replaces_prior_context);
+            }
             const sent = for (messages.items) |item| {
                 if (item.role == .assistant and item.content != null and std.mem.eql(u8, item.content.?, case.reply)) break item;
             } else return error.TestExpectedReply;
@@ -2949,12 +2952,40 @@ fn restoredSteeringChatMessage(text: []const u8) core_types.ChatMessage {
     if (recovery_prompt.fromSaved(text)) |prompt| {
         return .{ .role = .user, .content = prompt, .recovery_prompt = true };
     }
+    const author: core_types.MessageAuthor = if (agent_frame.isPeerFrameNoAlloc(text))
+        .peer
+    else if (agent_frame.isFrame(text))
+        .child
+    else if (std.mem.startsWith(u8, text, agent_frame.parent_steering_label))
+        .parent
+    else
+        .user;
     return .{
         .role = .user,
         .content = text,
+        .author = author,
         .restored_steering = true,
-        .context_origin = if (text.len > 0 and !agent_frame.isFrame(text)) .user_turn else .ordinary,
+        .context_origin = if (text.len > 0 and !author.framedBySender()) .user_turn else .ordinary,
     };
+}
+
+test "restoredSteeringChatMessage restores peer, child, parent, and user authors" {
+    const peer_frame = agent_frame.message_header ++ "{\"agent\":\"@amber-otter\",\"source\":\"intercom\",\"peer_id\":\"p1\",\"message_id\":\"m1\",\"message\":\"hi\"}\n";
+    const peer = restoredSteeringChatMessage(peer_frame);
+    try std.testing.expectEqual(core_types.MessageAuthor.peer, peer.author);
+    try std.testing.expect(peer.context_origin == .ordinary);
+
+    const child = restoredSteeringChatMessage(agent_frame.report_header ++ "{\"child_id\":\"c1\"}\n");
+    try std.testing.expectEqual(core_types.MessageAuthor.child, child.author);
+    try std.testing.expect(child.context_origin == .ordinary);
+
+    const parent = restoredSteeringChatMessage(agent_frame.parent_steering_label ++ "focus");
+    try std.testing.expectEqual(core_types.MessageAuthor.parent, parent.author);
+    try std.testing.expect(parent.context_origin == .user_turn);
+
+    const user = restoredSteeringChatMessage("keep going");
+    try std.testing.expectEqual(core_types.MessageAuthor.user, user.author);
+    try std.testing.expect(user.context_origin == .user_turn);
 }
 
 test "saved steering with a half marker comes back as the user's words, never as fx's message" {
@@ -3280,6 +3311,7 @@ test "only the provider and model that wrote a kept block keep their reasoning a
 fn appendCompactedSummaryChatMessage(alloc: Allocator, messages: *std.ArrayList(core_types.ChatMessage), summary: []const u8) !?KeptAfterBlock {
     const text = try formatCompactedContinuationMessage(alloc, summary);
     errdefer alloc.free(text);
+    const replaces_prior = compactor.replacesPriorContext(summary);
     if (std.mem.find(u8, summary, "\"provider\":{") != null) block: {
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
@@ -3297,10 +3329,16 @@ fn appendCompactedSummaryChatMessage(alloc: Allocator, messages: *std.ArrayList(
             .provider_replay = .{ .source = .{ .provider = provider, .model = model }, .parts_json = parts },
             .replay_fallback = text,
             .context_origin = .handoff,
+            .replaces_prior_context = replaces_prior,
         });
         return .{ .writer = .{ .provider = provider, .model = model }, .left = block.kept_turns };
     }
-    try messages.append(alloc, .{ .role = .user, .content = text, .context_origin = .handoff });
+    try messages.append(alloc, .{
+        .role = .user,
+        .content = text,
+        .context_origin = .handoff,
+        .replaces_prior_context = replaces_prior,
+    });
     return null;
 }
 

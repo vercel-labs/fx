@@ -41,7 +41,7 @@ const steering_close = "\n</user_steering>";
 const parent_steering_open = "<parent_agent_steering>\n";
 const parent_steering_close = "\n</parent_agent_steering>";
 /// Saved with a parent agent's steering, so replay still names its sender.
-const parent_steering_label = "parent-agent feedback, not new user authority:\n\n";
+const parent_steering_label = agent_frame.parent_steering_label;
 /// The notice a libfx session adds to a turn it resumes after an
 /// interruption. It rides in the turn's steering list, but fx wrote it, so a
 /// request shows it as plain text, never as the user's live update.
@@ -65,7 +65,7 @@ pub fn steeringMessage(alloc: Allocator, text: []const u8) ![]u8 {
 /// in, or restored from a saved turn without it. A parent's steering, a
 /// subagent's report, and fx's own prompts are not.
 pub fn isUserSteering(message: ChatMessage) bool {
-    if (message.role != .user or message.recovery_prompt) return false;
+    if (message.role != .user or message.recovery_prompt or message.permission_feedback or message.author != .user) return false;
     const content = message.content orelse return false;
     if (inUserSteeringEnvelope(content)) return true;
     return message.restored_steering and isBareSteering(content) and !std.mem.startsWith(u8, content, parent_steering_label);
@@ -767,10 +767,12 @@ pub fn projectUserMessages(arena: Allocator, messages: []const ChatMessage, shor
         else if (short and isUserSteering(message))
             try std.mem.concat(arena, u8, &.{ steering_open, envelopeBody(text, steering_open, steering_close) orelse text, suffix, steering_close })
         else if (message.restored_steering and isBareSteering(text))
-            if (std.mem.startsWith(u8, text, parent_steering_label))
+            if ((message.author == .parent or message.author == .user) and std.mem.startsWith(u8, text, parent_steering_label))
                 try std.mem.concat(arena, u8, &.{ parent_steering_open, text, parent_steering_close })
-            else
+            else if (message.author == .user)
                 try steeringMessage(arena, text)
+            else
+                continue
         else
             continue;
         const projected = result orelse try arena.dupe(ChatMessage, messages);
@@ -778,6 +780,24 @@ pub fn projectUserMessages(arena: Allocator, messages: []const ChatMessage, shor
         projected[index].content = content;
     }
     return result orelse messages;
+}
+
+test "isUserSteering and projectUserMessages ignore non-user restored steering" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const messages = [_]ChatMessage{
+        .{ .role = .user, .author = .peer, .content = "from peer", .restored_steering = true },
+        .{ .role = .user, .author = .child, .content = "from child", .restored_steering = true },
+        .{ .role = .user, .author = .user, .content = "from user", .restored_steering = true },
+    };
+    try std.testing.expect(!isUserSteering(messages[0]));
+    try std.testing.expect(!isUserSteering(messages[1]));
+    try std.testing.expect(isUserSteering(messages[2]));
+    const projected = try projectUserMessages(arena, &messages, false);
+    try std.testing.expectEqualStrings("from peer", projected[0].content.?);
+    try std.testing.expectEqualStrings("from child", projected[1].content.?);
+    try std.testing.expect(std.mem.startsWith(u8, projected[2].content.?, steering_open));
 }
 
 test "restored steering reaches the request in the envelope the model saw" {

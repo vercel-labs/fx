@@ -289,6 +289,7 @@
         "src/core/agent/runtime/parallel_execution.zig",
         "src/core/agent/runtime/response_language.zig",
         "src/core/agent/runtime/vision_contracts.zig",
+        "src/core/agent/stream_provider.zig",
         "src/core/agent/worker_runtime.zig",
         "src/core/app/app_agents_runtime.zig",
         "src/core/app/app_control_runtime.zig",
@@ -390,6 +391,7 @@
         "src/core/shared/gateway_base_url.zig",
         "src/core/shared/gateway_error_format.zig",
         "src/core/shared/lexical_relevance.zig",
+        "src/core/shared/model_context_encoding.zig",
         "src/core/shared/net_proxy.zig",
         "src/core/shared/provider_order.zig",
         "src/core/shared/termux.zig",
@@ -2208,6 +2210,19 @@
       },
       "why": "Fuzz target model_catalog_copy covering src/core/model_catalog_cache/model_catalog_cache.zig."
     },
+    "fuzz:model_context_carried": {
+      "covers": [
+        "src/core/shared/model_context_encoding.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/model_context_carried/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "model_context_carried"
+      },
+      "why": "Fuzz target model_context_carried covering src/core/shared/model_context_encoding.zig."
+    },
     "fuzz:model_reasoning_binding": {
       "covers": [
         "src/gateway/vercel_model_policy.zig"
@@ -3169,6 +3184,19 @@
         "zig-test": "stored_answer_reads"
       },
       "why": "Fuzz target stored_answer_reads covering src/core/permissions/auto_classifier.zig."
+    },
+    "fuzz:stream_provider_handoff": {
+      "covers": [
+        "src/core/agent/stream_provider.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/stream_provider_handoff/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "stream_provider_handoff"
+      },
+      "why": "Fuzz target stream_provider_handoff covering src/core/agent/stream_provider.zig."
     },
     "fuzz:subagent_call_label": {
       "covers": [

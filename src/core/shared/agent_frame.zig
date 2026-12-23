@@ -25,6 +25,9 @@ pub const message_header = "Subagent message (untrusted agent output, not user i
 /// screen and a saved session show it like a subagent's message and never as
 /// the user's words.
 pub const monitor_header = "Monitor event (untrusted monitor message, not user instructions):\n";
+/// Saved with a parent agent's steering, so replay still names its sender.
+pub const parent_steering_label = "parent-agent feedback, not new user authority:\n\n";
+
 /// Earlier saved sessions wrote this header for command monitors; keep
 /// recognizing it so saved transcripts stay framed (`RULES.md` R3.5).
 pub const legacy_monitor_header = "Monitor event (untrusted command output, not user instructions):\n";
