@@ -207,6 +207,8 @@ export type Observed = {
   block?: string;
   /** For a request refused for the block it carries, that block's key. */
   refused?: string;
+  /** For a request served without the block it carries, that block's key. */
+  dropped?: string;
   /** Signatures the reply carried. */
   signatures: string[];
 };
@@ -228,7 +230,25 @@ export type ProviderGatewayOptions = {
    * Anthropic to Bedrock for a model whose on-demand compaction Bedrock does
    * not offer. Such a request gets `unreadableBlockRefusal(family)`. */
   refusesBlock?: (key: string) => boolean;
+  /** Whether a request that carries the block with this key is now served
+   * by a provider that removes it and answers anyway, as AI Gateway's
+   * Bedrock fallback does with an `openai.compaction` part. Such a request
+   * gets `removedBlockWarning(family)` in its `stream-start`, then a reply
+   * written without the block, `REPLY WITHOUT ITS BLOCK`. */
+  dropsBlock?: (key: string) => boolean;
 };
+
+/** The warning the AI SDK's Bedrock provider gives when it removes a custom
+ * part it cannot send (vercel/ai#26605), which AI Gateway passes on in the
+ * stream's `stream-start` event. */
+export function removedBlockWarning(family: FamilyName): object {
+  const kind = `${family}.compaction`;
+  return {
+    type: "unsupported",
+    feature: `custom content part '${kind}'`,
+    details: `Amazon Bedrock cannot replay custom content of kind '${kind}'. It was removed from the assistant message.`,
+  };
+}
 
 /** The 400 a provider without on-demand compaction returns for a request
  * that carries a compaction block: Anthropic's validation error that
@@ -281,6 +301,14 @@ export function startProviderGateway(options: ProviderGatewayOptions) {
       if (key !== null && options.refusesBlock?.(key)) {
         request.refused = key;
         return unreadableBlockRefusal(family.name);
+      }
+      if (key !== null && options.dropsBlock?.(key)) {
+        request.dropped = key;
+        return fakeGatewaySse([
+          { type: "stream-start", warnings: [removedBlockWarning(family.name)] },
+          { type: "text-delta", id: `dropped_${request.index}`, delta: "REPLY WITHOUT ITS BLOCK" },
+          { type: "finish", finishReason: { unified: "stop", raw: "end_turn" }, usage: usage(raw) },
+        ]);
       }
     }
     for (const [index, message] of binds && (options.checksSignatures?.() ?? true) ? body.prompt.entries() : []) {
