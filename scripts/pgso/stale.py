@@ -61,6 +61,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import datetime
 import hashlib
 import json
 import os
@@ -72,31 +73,70 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from scripts import release_dry_run
 from scripts.clean_git import clean_git_environment, git_command
 from scripts.pgso import platforms
-from scripts.pgso.model import PgsoError, copy_file, move_file, read_sha256, read_text, remove_file, text_lines, write_text
+from scripts.pgso.corpus import load_corpus, run_corpus
+from scripts.pgso.model import (
+    PgsoError,
+    copy_file,
+    entry_present,
+    generic_base,
+    is_renumbered_generic,
+    move_file,
+    read_sha256,
+    read_text,
+    remove_file,
+    resolve_executable,
+    text_lines,
+    write_text,
+)
 from scripts.pgso.pipeline import (
     ArtifactSpec,
     PipelinePaths,
     apply_profile,
     build_control,
+    build_instrumented,
     check_profile_use_stderr,
+    collect_cold_rodata_exclude_functions,
+    collect_no_merge_functions,
     emit_bitcode,
+    exempt_cold_startup_functions,
     GENERATION_FLAGS,
     instrumentation_argv,
     link_candidate,
+    merge_profile_batch,
     profile_use_argv,
     run_with_outliner_suffix_fallback,
     verify_candidate,
     zeroext_i16_evidence,
 )
-from scripts.pgso.runner import PipelineCancelled, emit_progress, run_checked
+from scripts.pgso.runner import LARGE_OUTPUT_CHARS, PipelineCancelled, emit_progress, run_checked
 from scripts.pgso.toolchain import Toolchain
 from scripts.zig_imports import show_error
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+DEFAULT_CORPUS = REPO_ROOT / "scripts" / "pgso" / "corpus.json"
+
+# Dedicated exit code (POSIX EX_TEMPFAIL) when the stale profile is missing or
+# drifted past MAX_STALE_MISMATCH_SHARE. Never overlaps with argparse usage
+# errors (exit 2) or real PGSO failures (exit 1).
+EXIT_PROFILE_STALE = 75
+PROFILE_STALE_STATUS = "profile_stale"
+NIGHT_CANDIDATE_STAGE = "candidate-complete"
+STALE_PROFILE_STAGE = "stale-profile-refresh"
+NIGHT_MARKER_PREFIX = "<!-- pgso-stale-night:"
+
+# Refresh the stale-only profile once the newest available profile is older
+# than 36 hours: one 24h nightly cycle plus a 12h buffer for normal 2-5h dry
+# runs so healthy nights never refresh while one missed night self-heals the
+# next afternoon.
+MAX_STALE_PROFILE_AGE_HOURS = 36
 
 # The words of the error when too many functions drifted. The PGSO bisect
 # reads them in a probe's build log to call the probe skip, not bad.
 DRIFT_MESSAGE = "profiled functions drifted from the night's profile"
+
+
+class ProfileTooOldError(PgsoError):
+    """Raised when the stale profile is missing or drifted past MAX_STALE_MISMATCH_SHARE."""
 
 # The most functions of this commit whose code drifted from the night's
 # profile, as a share of the profile's functions: a record whose hash no longer
@@ -109,13 +149,6 @@ DRIFT_MESSAGE = "profiled functions drifted from the night's profile"
 # Dec 11: main's head against the Dec 11 profile had 207 mismatched, 2,826
 # renumbered generics, and 144 other functions with no record.
 MAX_STALE_MISMATCH_SHARE = 0.10
-
-# A Zig generic's instance name, which Zig numbers anew as other code changes.
-_RENUMBERED_GENERIC = re.compile(r"__func_\d+")
-
-
-def is_renumbered_generic(function: str) -> bool:
-    return _RENUMBERED_GENERIC.search(function) is not None
 
 # How close the stale candidate built on a night's own source commit, with that
 # night's profile, must come to the size of the candidate the night built.
@@ -136,6 +169,9 @@ class StaleTarget:
     candidate_job: str
     report_job: str
     issue_title: str
+    refresh_job: str
+    refresh_artifact_name: str
+    stale_issue_title: str
 
 
 TARGETS = {
@@ -146,6 +182,9 @@ TARGETS = {
         candidate_job="Stale-profile PGSO candidate (Linux arm64)",
         report_job="Report stale-profile PGSO result (Linux arm64)",
         issue_title="Stale-profile PGSO check failed",
+        refresh_job="Refresh stale PGSO profile (Linux arm64)",
+        refresh_artifact_name="pgso-stale-profile-linux-arm64",
+        stale_issue_title="Stale-profile PGSO profile too old",
     ),
     "aarch64-macos": StaleTarget(
         aggregate_job="build-macos-arm64 / Aggregate release eligibility",
@@ -154,10 +193,14 @@ TARGETS = {
         candidate_job="Stale-profile PGSO candidate (macOS arm64)",
         report_job="Report stale-profile PGSO result (macOS arm64)",
         issue_title="Stale-profile PGSO check failed on macOS arm64",
+        refresh_job="Refresh stale PGSO profile (macOS arm64)",
+        refresh_artifact_name="pgso-stale-profile-macos-arm64",
+        stale_issue_title="Stale-profile PGSO profile too old on macOS arm64",
     ),
 }
 NIGHTLY_WORKFLOW = "release-dry-run.yml"
 NIGHTLY_RUNS_SEARCHED = 20
+REFRESH_ARTIFACTS_SEARCHED = 20
 STALE_REPORT_JOB = "Report stale-profile PGSO result (Linux arm64)"
 
 # The lists the night's candidate build wrote, which its profile goes with. A
@@ -265,7 +308,7 @@ class StaleRecords:
             f" {len(self.drifted)} drifted of {profiled_functions} profiled functions ({share:.1%})"
         )
         if share > MAX_STALE_MISMATCH_SHARE:
-            raise PgsoError(
+            raise ProfileTooOldError(
                 f"{len(self.drifted)} of {profiled_functions} {DRIFT_MESSAGE}"
                 f" ({share:.1%}, limit {MAX_STALE_MISMATCH_SHARE:.0%}; {len(self.renumbered)} renumbered generics not counted)"
             )
@@ -285,9 +328,15 @@ def probe_profile_use(toolchain: Toolchain, paths: PipelinePaths, exempt: frozen
             env=os.environ.copy(),
             timeout_s=900,
             log_path=paths.logs / "stale-profile-probe.json",
+            max_capture_chars=LARGE_OUTPUT_CHARS,
         )
     finally:
         remove_file(probe, "stale profile probe bitcode", missing_ok=True)
+    if getattr(result, "stderr_truncated", False):
+        raise PgsoError(
+            f"stale profile probe stderr exceeded the {LARGE_OUTPUT_CHARS} character capture limit "
+            f"({result.stderr_total_chars} characters)"
+        )
     return StaleRecords.from_probe(result.stderr, exempt)
 
 
@@ -382,11 +431,6 @@ def night_records(lines: Sequence[str]) -> dict[str, NightRecord]:
     if not records:
         raise PgsoError("the night's text profile holds no function record")
     return records
-
-
-def generic_base(name: str) -> str:
-    """A Zig generic's name without the numbers Zig gives its instances."""
-    return _RENUMBERED_GENERIC.sub("__func_", name)
 
 
 # How a renumbered generic with no record got its counts: from the one night
@@ -549,16 +593,19 @@ class NightProfile:
     source_sha: str
     update_channel: str
     profile_sha256: str
+    source: str = "nightly"
 
 
 def load_night_profile(directory: pathlib.Path, target: str) -> NightProfile:
-    """The night's candidate artifact, checked against its own manifest."""
+    """The night's candidate artifact (or a stale-only refreshed profile),
+    checked against its own manifest."""
     manifest_path = directory / "manifest.json"
     try:
         manifest = json.loads(read_text(manifest_path, "night's candidate manifest"))
     except json.JSONDecodeError as error:
         raise PgsoError(f"the night's candidate manifest is not JSON: {error.msg}") from None
-    if not isinstance(manifest, dict) or manifest.get("status") != "passed" or manifest.get("stage") != "candidate-complete":
+    stage = manifest.get("stage") if isinstance(manifest, dict) else None
+    if not isinstance(manifest, dict) or manifest.get("status") != "passed" or stage not in (NIGHT_CANDIDATE_STAGE, STALE_PROFILE_STAGE):
         raise PgsoError("the night's candidate build did not pass")
     evidence = manifest.get("evidence")
     identity = evidence.get("identity") if isinstance(evidence, dict) else None
@@ -571,14 +618,24 @@ def load_night_profile(directory: pathlib.Path, target: str) -> NightProfile:
     profile_sha256 = read_sha256(profile, "night's profile")
     if profile_sha256 != profile_record.get("sha256"):
         raise PgsoError("the night's profile does not match its manifest")
-    lists = {name: directory / "logs" / name for name in night_lists(target)}
+    expected_lists = night_lists(target)
+    if (
+        target == "aarch64-macos"
+        and "startup_exemption" not in profile_record
+        and not any(entry_present(directory / "logs" / name) for name in STARTUP_LISTS)
+    ):
+        expected_lists = NIGHT_LISTS
+    lists = {name: directory / "logs" / name for name in expected_lists}
     for name, path in lists.items():
-        read_text(path, f"night's {name}")
+        content = read_text(path, f"night's {name}")
+        if name == "startup-order.txt" and not content.strip():
+            raise PgsoError("night's startup-order.txt is empty")
     source_sha = identity.get("source_sha")
     update_channel = identity.get("update_channel")
     if not isinstance(source_sha, str) or not isinstance(update_channel, str):
         raise PgsoError("the night's identity has no source commit or update channel")
-    return NightProfile(profile, lists, source_sha, update_channel, profile_sha256)
+    source = "refresh" if stage == STALE_PROFILE_STAGE else "nightly"
+    return NightProfile(profile, lists, source_sha, update_channel, profile_sha256, source=source)
 
 
 def checkout_sha(log_dir: pathlib.Path) -> str:
@@ -608,14 +665,50 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
         copy_file(path, paths.logs / name, f"night's {name}", f"stale candidate {name}")
     profiled_functions = profiled_function_count(toolchain, paths.merged_profile, paths.logs)
     # The same lists the nightly's candidate build passes for this target.
-    startup = has_startup_lists(arguments.target)
+    startup = "startup-exempt.txt" in night.lists
     exempt = (
         frozenset(line.strip() for line in read_text(paths.startup_exempt, "night's startup-exempt.txt").splitlines() if line.strip())
         if startup
         else frozenset()
     )
     records = probe_profile_use(toolchain, paths, exempt)
-    share = records.check_share(profiled_functions)
+    try:
+        share = records.check_share(profiled_functions)
+    except ProfileTooOldError:
+        drift_share = len(records.drifted) / profiled_functions if profiled_functions > 0 else 0.0
+        drift_payload = {
+            "schema_version": 1,
+            "status": PROFILE_STALE_STATUS,
+            "stage": "stale-candidate-drift",
+            "eligible": False,
+            "evidence": {
+                "bitcode_sha256": bitcode_sha256,
+                "source_sha": checkout_sha(paths.logs),
+                "night": {
+                    "source_sha": night.source_sha,
+                    "profile_sha256": night.profile_sha256,
+                    "source": getattr(night, "source", "nightly"),
+                },
+                "profile_use": {
+                    "profiled_functions": profiled_functions,
+                    "mismatched_functions": len(records.mismatched - records.exempt),
+                    "missing_functions": len(records.missing - records.exempt),
+                    "renumbered_generics": len(records.renumbered),
+                    "drifted_functions": len(records.drifted),
+                    "unusable_functions": len(records.unusable),
+                    "share": drift_share,
+                    "limit_share": MAX_STALE_MISMATCH_SHARE,
+                    "mismatched": sorted(records.mismatched - records.exempt),
+                    "missing": sorted(records.missing - records.exempt),
+                },
+            },
+        }
+        write_text(
+            paths.root / "manifest.json",
+            json.dumps(drift_payload, indent=2, sort_keys=True) + "\n",
+            "stale candidate drift manifest",
+        )
+        raise
     added, unknown, generics = add_zero_records(toolchain, paths, records)
     apply_profile(
         toolchain,
@@ -675,6 +768,101 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
     }
     manifest = paths.root / "manifest.json"
     write_text(manifest, json.dumps(payload, indent=2, sort_keys=True) + "\n", "stale candidate manifest")
+    return manifest
+
+
+def run_refresh(arguments: argparse.Namespace) -> pathlib.Path:
+    """Build a corpus-workloads-only refreshed profile strictly for stale checks.
+
+    Never qualifies a release: writes `eligible: false`, `stage: "stale-profile-refresh"`,
+    and skips the 89 verification E2E files, heavy benchmark pairs, and measurements.
+    """
+    paths = PipelinePaths.create(arguments.output_dir)
+    toolchain = Toolchain.discover(arguments.zig, arguments.llvm_bin, arguments.target)
+    bun = resolve_executable(arguments.bun, "runtime executable", "Bun")
+    corpus = load_corpus(arguments.corpus)
+    spec = ArtifactSpec(repo_root=REPO_ROOT, target=arguments.target, update_channel="stable")
+
+    control = build_control(toolchain, spec, paths)
+    control_identity = toolchain.platform.read_control_identity(toolchain, control, paths.logs / "control-load-commands.json")
+    bitcode_sha256 = emit_bitcode(toolchain, spec, paths)
+
+    smoke_profiles = build_instrumented(toolchain, paths, control_identity)
+    merge_profile_batch(
+        toolchain,
+        smoke_profiles,
+        paths.merged_profile,
+        paths.logs / "merge-instrumented-smoke.json",
+    )
+
+    startup_scenarios = toolchain.platform.STARTUP_SCENARIOS
+    raw_exclude = getattr(toolchain.platform, "STARTUP_EXCLUDE_SCENARIOS", None)
+    startup_exclude_scenarios = (
+        raw_exclude if isinstance(raw_exclude, tuple) else startup_scenarios
+    )
+    training_result = run_corpus(
+        corpus,
+        paths.instrumented_binary,
+        paths.raw_profiles,
+        paths.merged_profile,
+        toolchain=toolchain,
+        bun=bun,
+        startup_scenarios=startup_exclude_scenarios,
+        startup_profile_dir=paths.startup_profiles,
+    )
+    if startup_scenarios:
+        exempt_cold_startup_functions(
+            toolchain,
+            paths,
+            bitcode_sha256,
+            startup_scenarios,
+            benchmark_profiles=(),
+        )
+    no_merge_functions = collect_no_merge_functions(
+        toolchain,
+        paths,
+        benchmark_profiles=(),
+        startup_scenarios=startup_exclude_scenarios,
+    )
+    collect_cold_rodata_exclude_functions(
+        toolchain,
+        paths,
+        no_merge_functions=no_merge_functions,
+        instrumented_binary=paths.instrumented_binary,
+        repo_root=REPO_ROOT,
+    )
+
+    created_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    training_evidence = (
+        dataclasses.asdict(training_result)
+        if dataclasses.is_dataclass(training_result)
+        else {
+            "scenarios": getattr(training_result, "scenarios", 0),
+            "merged_raw_profiles": getattr(training_result, "merged_raw_profiles", 0),
+        }
+    )
+    payload = {
+        "schema_version": 1,
+        "status": "passed",
+        "stage": STALE_PROFILE_STAGE,
+        # A workloads-only refreshed profile is strictly for stale checks, never releases.
+        "eligible": False,
+        "profile_source": "stale-refresh",
+        "created_at": created_at,
+        "evidence": {
+            "identity": {
+                "target": arguments.target,
+                "source_sha": checkout_sha(paths.logs),
+                "update_channel": "stable",
+            },
+            "profile": {
+                "sha256": read_sha256(paths.merged_profile, "refreshed stale profile"),
+            },
+            "training_corpus": training_evidence,
+        },
+    }
+    manifest = paths.root / "manifest.json"
+    write_text(manifest, json.dumps(payload, indent=2, sort_keys=True) + "\n", "stale refreshed profile manifest")
     return manifest
 
 
@@ -745,40 +933,281 @@ def _gh_api(path: str, *, key: str | None = None) -> object:
     return {key: [item for page in answer for item in page[key]]}
 
 
+def _parse_iso_utc(timestamp: str) -> datetime.datetime | None:
+    if not timestamp:
+        return None
+    try:
+        parsed = datetime.datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=datetime.timezone.utc)
+    return parsed.astimezone(datetime.timezone.utc)
+
+
+TRUSTED_WORKFLOW_EVENTS = ("schedule", "workflow_dispatch")
+
+
+def _is_trusted_workflow_run(
+    run: object,
+    repo: str,
+    workflow: str,
+    *,
+    events: Sequence[str] = TRUSTED_WORKFLOW_EVENTS,
+) -> bool:
+    """Whether a GitHub Actions workflow-run object is an authentic run of
+    `.github/workflows/<workflow>` on `main` from `repo` itself triggered by
+    one of `events`, never a fork or pull_request run from a branch named
+    `main`."""
+    if not isinstance(run, Mapping):
+        return False
+    head_repo = run.get("head_repository")
+    return (
+        run.get("path") == f".github/workflows/{workflow}"
+        and run.get("event") in events
+        and run.get("head_branch") == "main"
+        and isinstance(head_repo, Mapping)
+        and head_repo.get("full_name") == repo
+    )
+
+
+def _is_trusted_nightly_run(run: object, repo: str, check: StaleTarget) -> bool:
+    return _is_trusted_workflow_run(run, repo, check.workflow)
+
+
+def _active_refresh_exists(
+    repo: str,
+    check: StaleTarget,
+    api: GhApi,
+    *,
+    current_run_id: int | None,
+) -> bool:
+    """Whether another active or queued trusted `nightly.yml` run on main
+    already has `check.refresh_job` running or queued."""
+    for status in ("in_progress", "queued"):
+        runs = api(f"repos/{repo}/actions/workflows/{check.workflow}/runs?branch=main&status={status}&per_page=10")
+        for run in runs.get("workflow_runs", []):
+            if not _is_trusted_nightly_run(run, repo, check):
+                continue
+            if current_run_id is not None and run.get("id") == current_run_id:
+                continue
+            jobs = api(f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100", key="jobs").get("jobs", [])
+            if any(
+                job.get("name") == check.refresh_job and job.get("status") in ("queued", "in_progress")
+                for job in jobs
+            ):
+                return True
+    return False
+
+
+def _newest_artifact(
+    runs: Sequence[Mapping[str, object]],
+    *,
+    repo: str,
+    workflow: str,
+    job_name: str,
+    artifact_prefix: str,
+    api: GhApi,
+    record_failing: bool = False,
+) -> tuple[dict[str, object] | None, str | None]:
+    failing_url: str | None = None
+    for run in runs:
+        if not _is_trusted_workflow_run(run, repo, workflow):
+            continue
+        jobs = api(f"repos/{repo}/actions/runs/{run['id']}/jobs?filter=latest&per_page=100", key="jobs")["jobs"]
+        matched = [job for job in jobs if job.get("name") == job_name]
+        if not any(job.get("conclusion") == "success" for job in matched):
+            if record_failing and failing_url is None and any(
+                job.get("conclusion") in ("failure", "cancelled", "timed_out") for job in matched
+            ):
+                url = run.get("html_url")
+                if isinstance(url, str) and url:
+                    failing_url = url
+            continue
+        artifacts = api(f"repos/{repo}/actions/runs/{run['id']}/artifacts?per_page=100", key="artifacts")["artifacts"]
+        candidates = sorted(
+            (artifact for artifact in artifacts if artifact["name"].startswith(artifact_prefix) and not artifact["expired"]),
+            key=lambda artifact: artifact.get("created_at", ""),
+        )
+        if candidates:
+            newest = candidates[-1]
+            return (
+                {
+                    "run_id": run["id"],
+                    "head_sha": run["head_sha"],
+                    "artifact": newest["name"],
+                    "created_at": newest.get("created_at", ""),
+                },
+                failing_url,
+            )
+    return None, failing_url
+
+
 def find_night_profile(repo: str, target: str, api: GhApi = _gh_api) -> dict[str, object]:
     """The newest release dry run on main whose qualification of `target`
     passed, and the name of its newest candidate artifact that has not
     expired. A release dry run has more jobs than one page lists, so its jobs
     and artifacts are read page by page."""
     nightly = stale_target(target)
-    aggregate_job, artifact_prefix = nightly.aggregate_job, nightly.artifact_prefix
     runs = api(f"repos/{repo}/actions/workflows/{NIGHTLY_WORKFLOW}/runs?branch=main&status=completed&per_page={NIGHTLY_RUNS_SEARCHED}")
-    for run in runs["workflow_runs"]:
-        jobs = api(f"repos/{repo}/actions/runs/{run['id']}/jobs?filter=latest&per_page=100", key="jobs")["jobs"]
-        if not any(job["name"] == aggregate_job and job["conclusion"] == "success" for job in jobs):
-            continue
-        artifacts = api(f"repos/{repo}/actions/runs/{run['id']}/artifacts?per_page=100", key="artifacts")["artifacts"]
-        candidates = sorted(
-            (artifact for artifact in artifacts if artifact["name"].startswith(artifact_prefix) and not artifact["expired"]),
-            key=lambda artifact: artifact["created_at"],
-        )
-        if candidates:
-            return {"run_id": run["id"], "head_sha": run["head_sha"], "artifact": candidates[-1]["name"]}
+    found, _ = _newest_artifact(
+        runs["workflow_runs"],
+        repo=repo,
+        workflow=NIGHTLY_WORKFLOW,
+        job_name=nightly.aggregate_job,
+        artifact_prefix=nightly.artifact_prefix,
+        api=api,
+    )
+    if found is not None:
+        return {"run_id": found["run_id"], "head_sha": found["head_sha"], "artifact": found["artifact"]}
     raise PgsoError(f"no qualified nightly profile for {target} in the last {NIGHTLY_RUNS_SEARCHED} release dry runs")
+
+
+def _newest_refresh_artifact(
+    repo: str,
+    check: StaleTarget,
+    api: GhApi,
+) -> dict[str, object] | None:
+    """Newest non-expired stale-only refreshed profile artifact from a passed
+    `check.refresh_job` run on main. Queries repository artifacts by exact
+    artifact name so refreshes stay visible across their full retention window
+    (> 36h) in one listing call instead of fanning out over `nightly.yml` runs,
+    then authenticates the producer workflow run (same repository, expected
+    workflow path, schedule/workflow_dispatch event, and main head branch)
+    before trusting its artifact."""
+    artifacts = api(
+        f"repos/{repo}/actions/artifacts?name={check.refresh_artifact_name}&per_page={REFRESH_ARTIFACTS_SEARCHED}"
+    ).get("artifacts", [])
+    candidates = sorted(
+        (
+            artifact
+            for artifact in artifacts
+            if artifact.get("name") == check.refresh_artifact_name
+            and not artifact.get("expired")
+            and isinstance(artifact.get("workflow_run"), Mapping)
+            and artifact["workflow_run"].get("head_branch") == "main"
+            and artifact["workflow_run"].get("id") is not None
+            and artifact["workflow_run"].get("repository_id") is not None
+            and artifact["workflow_run"].get("head_repository_id") is not None
+            and artifact["workflow_run"].get("head_repository_id") == artifact["workflow_run"].get("repository_id")
+        ),
+        key=lambda artifact: str(artifact.get("created_at", "")),
+        reverse=True,
+    )
+    for artifact in candidates:
+        workflow_run = artifact["workflow_run"]
+        run_id = workflow_run["id"]
+        run = api(f"repos/{repo}/actions/runs/{run_id}")
+        if not _is_trusted_nightly_run(run, repo, check):
+            continue
+        jobs = api(f"repos/{repo}/actions/runs/{run_id}/jobs?filter=latest&per_page=100", key="jobs")["jobs"]
+        if any(job.get("name") == check.refresh_job and job.get("conclusion") == "success" for job in jobs):
+            return {
+                "run_id": run_id,
+                "head_sha": run.get("head_sha") or workflow_run.get("head_sha", ""),
+                "artifact": artifact["name"],
+                "created_at": artifact.get("created_at", ""),
+            }
+    return None
+
+
+def find_stale_profile(
+    repo: str,
+    target: str,
+    api: GhApi = _gh_api,
+    *,
+    now: datetime.datetime | None = None,
+    current_run_id: int | None = None,
+) -> dict[str, object]:
+    """Find the newest usable stale profile for `target`: the newer of the last
+    qualified `release-dry-run.yml` candidate artifact and the last `nightly.yml`
+    stale-only refreshed artifact. Never used by releases."""
+    check = stale_target(target)
+    current_time = datetime.datetime.now(datetime.timezone.utc) if now is None else now
+
+    nightly_runs = api(
+        f"repos/{repo}/actions/workflows/{NIGHTLY_WORKFLOW}/runs?branch=main&status=completed&per_page={NIGHTLY_RUNS_SEARCHED}"
+    )["workflow_runs"]
+    nightly_found, failing_nightly_url = _newest_artifact(
+        nightly_runs,
+        repo=repo,
+        workflow=NIGHTLY_WORKFLOW,
+        job_name=check.aggregate_job,
+        artifact_prefix=check.artifact_prefix,
+        api=api,
+        record_failing=True,
+    )
+
+    refresh_found = _newest_refresh_artifact(repo, check, api)
+
+    chosen: dict[str, object] | None = None
+    source = "none"
+    if nightly_found is not None and refresh_found is not None:
+        nightly_ts = _parse_iso_utc(str(nightly_found.get("created_at", "")))
+        refresh_ts = _parse_iso_utc(str(refresh_found.get("created_at", "")))
+        if refresh_ts is not None and (nightly_ts is None or refresh_ts > nightly_ts):
+            chosen, source = refresh_found, "refresh"
+        else:
+            chosen, source = nightly_found, "nightly"
+    elif nightly_found is not None:
+        chosen, source = nightly_found, "nightly"
+    elif refresh_found is not None:
+        chosen, source = refresh_found, "refresh"
+
+    refresh_in_progress = _active_refresh_exists(repo, check, api, current_run_id=current_run_id)
+
+    if chosen is None:
+        return {
+            "status": PROFILE_STALE_STATUS,
+            "run_id": None,
+            "head_sha": "",
+            "artifact": "",
+            "source": "none",
+            "created_at": "",
+            "age_hours": None,
+            "needs_refresh": not refresh_in_progress,
+            "refresh_in_progress": refresh_in_progress,
+            "failing_nightly_url": failing_nightly_url,
+        }
+
+    created_at = str(chosen.get("created_at", ""))
+    created_ts = _parse_iso_utc(created_at)
+    age_hours = (
+        round(max((current_time - created_ts).total_seconds(), 0.0) / 3600.0, 2)
+        if created_ts is not None
+        else 0.0
+    )
+    needs_refresh = age_hours > MAX_STALE_PROFILE_AGE_HOURS and not refresh_in_progress
+    return {
+        "status": "ok",
+        "run_id": chosen["run_id"],
+        "head_sha": chosen["head_sha"],
+        "artifact": chosen["artifact"],
+        "source": source,
+        "created_at": created_at,
+        "age_hours": age_hours,
+        "needs_refresh": needs_refresh,
+        "refresh_in_progress": refresh_in_progress,
+        "failing_nightly_url": failing_nightly_url,
+    }
 
 
 def already_checked(repo: str, sha: str, run_id: int, target: str, api: GhApi = _gh_api) -> bool:
     """Whether an earlier scheduled check of `sha` built the candidate and
-    reported its result. A run that ended before that, such as one whose
-    decision or report failed, does not count, and an answer that cannot be
-    read counts as no check, so the commit is checked again."""
+    reported its result. A run that ended before that, or only refreshed the
+    stale profile, does not count, and an answer that cannot be read counts as
+    no check, so the commit is checked again."""
     check = stale_target(target)
     try:
         runs = api(f"repos/{repo}/actions/workflows/{check.workflow}/runs?event=schedule&head_sha={sha}&status=completed&per_page=20")
         for run in runs["workflow_runs"]:
+            if not _is_trusted_workflow_run(run, repo, check.workflow, events=("schedule",)):
+                continue
             if run["id"] == run_id:
                 continue
             jobs = {job["name"]: job["conclusion"] for job in api(f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100", key="jobs")["jobs"]}
+            if jobs.get(check.refresh_job) not in (None, "skipped"):
+                continue
             if jobs.get(check.candidate_job) in ("success", "failure") and jobs.get(check.report_job) == "success":
                 return True
     except (PgsoError, KeyError, TypeError) as error:
@@ -786,12 +1215,76 @@ def already_checked(repo: str, sha: str, run_id: int, target: str, api: GhApi = 
     return False
 
 
+def _issue_contains_marker(repo: str, number: int, marker: str, gh: release_dry_run.GhRunner) -> bool:
+    raw = gh(["issue", "view", str(number), "--repo", repo, "--json", "body,comments"], None)
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    body = parsed.get("body")
+    if isinstance(body, str) and marker in body:
+        return True
+    comments = parsed.get("comments")
+    if isinstance(comments, list):
+        for item in comments:
+            if isinstance(item, dict) and isinstance(item.get("body"), str) and marker in item["body"]:
+                return True
+    return False
+
+
 def report(
-    result: str, *, repo: str, run_url: str, commit: str, target: str, gh: release_dry_run.GhRunner = release_dry_run.run_gh
+    result: str,
+    *,
+    repo: str,
+    run_url: str,
+    commit: str,
+    target: str,
+    night_sha: str = "",
+    failing_nightly_url: str = "",
+    drift_summary: str = "",
+    gh: release_dry_run.GhRunner = release_dry_run.run_gh,
 ) -> str:
-    """Opens or comments on the target's issue after a failure on main, and
-    closes it after a pass."""
-    title = stale_target(target).issue_title
+    """Opens or comments on the target's issue after a failure or profile-stale
+    outcome on main, and closes open stale issues after a pass.
+
+    Marker deduplication for `profile_stale` (`<!-- pgso-stale-night:<sha> -->`)
+    is best-effort at the CLI level because GitHub Issues has no compare-and-swap;
+    `nightly.yml` serializes `report` jobs per target with a concurrency group.
+    """
+    check = stale_target(target)
+    if result == PROFILE_STALE_STATUS:
+        stale_numbers = release_dry_run.open_issue_numbers(repo, gh, title=check.stale_issue_title)
+        night_tag = night_sha.strip() or "none"
+        marker = f"{NIGHT_MARKER_PREFIX}{night_tag} -->"
+        if stale_numbers and _issue_contains_marker(repo, stale_numbers[0], marker, gh):
+            return f"already noted night {night_tag} on #{stale_numbers[0]}"
+        lines = [
+            f"The stale PGSO profile for `{target}` is too old or drifted past the {MAX_STALE_MISMATCH_SHARE:.0%} cap.",
+            "",
+            f"- Profile source commit: `{night_tag}`",
+            f"- Stale check run: {run_url}",
+        ]
+        if failing_nightly_url.strip():
+            lines.append(f"- Failing nightly dry run: {failing_nightly_url.strip()}")
+        if drift_summary.strip():
+            lines.append(f"- Drift: {drift_summary.strip()}")
+        lines.extend([
+            "",
+            "This is a profile freshness problem, not a failure of the latest main commit. "
+            "A workload-only stale profile refresh runs automatically while the nightly dry run recovers.",
+            "",
+            marker,
+        ])
+        body = "\n".join(lines)
+        if not stale_numbers:
+            gh(["issue", "create", "--repo", repo, "--title", check.stale_issue_title, "--body-file", "-"], body)
+            return "opened a profile-stale issue"
+        gh(["issue", "comment", str(stale_numbers[0]), "--repo", repo, "--body-file", "-"], body)
+        return f"commented on #{stale_numbers[0]}"
+
+    title = check.issue_title
     numbers = release_dry_run.open_issue_numbers(repo, gh, title=title)
     if result == "failure":
         body = (
@@ -805,24 +1298,35 @@ def report(
             return "opened an issue"
         gh(["issue", "comment", str(numbers[0]), "--repo", repo, "--body-file", "-"], body)
         return f"commented on #{numbers[0]}"
-    for number in numbers:
+
+    stale_numbers = release_dry_run.open_issue_numbers(repo, gh, title=check.stale_issue_title)
+    all_numbers = sorted(set(numbers) | set(stale_numbers))
+    for number in all_numbers:
         gh(["issue", "comment", str(number), "--repo", repo, "--body-file", "-"], f"The stale-profile PGSO check passed on `{commit}`.\n\nRun: {run_url}")
         gh(["issue", "close", str(number), "--repo", repo], None)
-    return "closed " + ", ".join(f"#{number}" for number in numbers) if numbers else "nothing to report"
+    return "closed " + ", ".join(f"#{number}" for number in all_numbers) if all_numbers else "nothing to report"
 
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python3 -m scripts.pgso.stale")
     commands = parser.add_subparsers(dest="command", required=True)
-    find = commands.add_parser("find-profile", help="name the last qualified night's candidate artifact")
+    find = commands.add_parser("find-profile", help="name the newest qualified nightly or refreshed stale profile artifact")
     find.add_argument("--repo", required=True)
     find.add_argument("--target", default="aarch64-linux")
+    find.add_argument("--current-run-id", type=int, default=None)
     candidate = commands.add_parser("candidate", help="build a candidate from the night's profile")
     candidate.add_argument("--profile-dir", required=True, type=pathlib.Path)
     candidate.add_argument("--output-dir", required=True, type=pathlib.Path)
     candidate.add_argument("--llvm-bin", required=True)
     candidate.add_argument("--target", default="aarch64-linux")
     candidate.add_argument("--zig", default="zig")
+    refresher = commands.add_parser("refresh", help="build a workloads-only refreshed profile strictly for stale checks")
+    refresher.add_argument("--output-dir", required=True, type=pathlib.Path)
+    refresher.add_argument("--llvm-bin", required=True)
+    refresher.add_argument("--target", default="aarch64-linux")
+    refresher.add_argument("--zig", default="zig")
+    refresher.add_argument("--bun", default="bun")
+    refresher.add_argument("--corpus", type=pathlib.Path, default=DEFAULT_CORPUS)
     checked = commands.add_parser("already-checked", help="print true when a scheduled check of the commit already reported")
     checked.add_argument("--repo", required=True)
     checked.add_argument("--sha", required=True)
@@ -833,10 +1337,13 @@ def _parser() -> argparse.ArgumentParser:
     fidelity.add_argument("--night-dir", required=True, type=pathlib.Path)
     reporter = commands.add_parser("report", help="open, update, or close the stale-profile issue")
     reporter.add_argument("--repo", required=True)
-    reporter.add_argument("--result", required=True, choices=("success", "failure"))
+    reporter.add_argument("--result", required=True, choices=("success", "failure", PROFILE_STALE_STATUS))
     reporter.add_argument("--run-url", required=True)
     reporter.add_argument("--commit", required=True)
     reporter.add_argument("--target", default="aarch64-linux")
+    reporter.add_argument("--night-sha", default="")
+    reporter.add_argument("--failing-nightly-url", default="")
+    reporter.add_argument("--drift-summary", default="")
     return parser
 
 
@@ -844,15 +1351,40 @@ def main(argv: Sequence[str] | None = None) -> int:
     arguments = _parser().parse_args(argv)
     try:
         if arguments.command == "find-profile":
-            print(json.dumps(find_night_profile(arguments.repo, arguments.target)))
+            found = find_stale_profile(
+                arguments.repo,
+                arguments.target,
+                api=_gh_api,
+                current_run_id=arguments.current_run_id,
+            )
+            print(json.dumps(found))
+            if found.get("status") == PROFILE_STALE_STATUS:
+                return EXIT_PROFILE_STALE
         elif arguments.command == "candidate":
             print(run_candidate(arguments))
+        elif arguments.command == "refresh":
+            print(run_refresh(arguments))
         elif arguments.command == "fidelity":
             print(check_fidelity(arguments.stale_manifest, arguments.night_dir))
         elif arguments.command == "already-checked":
             print("true" if already_checked(arguments.repo, arguments.sha, arguments.run_id, arguments.target) else "false")
         else:
-            print(report(arguments.result, repo=arguments.repo, run_url=arguments.run_url, commit=arguments.commit, target=arguments.target))
+            report_kwargs: dict[str, object] = {
+                "repo": arguments.repo,
+                "run_url": arguments.run_url,
+                "commit": arguments.commit,
+                "target": arguments.target,
+            }
+            if arguments.night_sha:
+                report_kwargs["night_sha"] = arguments.night_sha
+            if arguments.failing_nightly_url:
+                report_kwargs["failing_nightly_url"] = arguments.failing_nightly_url
+            if arguments.drift_summary:
+                report_kwargs["drift_summary"] = arguments.drift_summary
+            print(report(arguments.result, **report_kwargs))
+    except ProfileTooOldError as error:
+        show_error("pgso stale", error)
+        return EXIT_PROFILE_STALE
     except (PgsoError, PipelineCancelled, release_dry_run.ReleaseDryRunError) as error:
         show_error("pgso stale", error)
         return 1

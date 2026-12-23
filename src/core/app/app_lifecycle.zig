@@ -15,6 +15,7 @@ const profile_paths = @import("../shared/profile_paths.zig");
 const shared_theme = @import("../shared/theme.zig");
 const signal_disposition = @import("../shared/signal_disposition.zig");
 const job_stop = @import("../shared/job_stop.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const themes = @import("../themes/themes.zig");
 const record_tape = @import("../workspace/record_tape.zig");
 const types = @import("../shared/types.zig");
@@ -1143,6 +1144,7 @@ pub const ShutdownStageTrace = struct {
     pub const max_recorded_stages = 24;
     // Includes the final prompt saves, child sessions, and main session.
     const max_close_steps = 64;
+    const max_session_id_bytes = 128;
     const CloseStep = struct { stage: usize, name: []const u8, step_ms: i64 };
 
     pub const Stage = struct {
@@ -1161,6 +1163,18 @@ pub const ShutdownStageTrace = struct {
     close_len: usize = 0,
     close_current: ?usize = null,
     close_since_ms: i64 = 0,
+    session_id_buf: [max_session_id_bytes]u8 = @splat(0),
+    session_id_len: u8 = 0,
+
+    pub fn setSessionId(self: *ShutdownStageTrace, id: []const u8) void {
+        const kept = text_utils.utf8PrefixByBytes(id, self.session_id_buf.len);
+        @memcpy(self.session_id_buf[0..kept.len], kept);
+        self.session_id_len = @intCast(kept.len);
+    }
+
+    pub fn sessionId(self: *const ShutdownStageTrace) []const u8 {
+        return self.session_id_buf[0..self.session_id_len];
+    }
 
     pub fn traceSessionClose(self: *ShutdownStageTrace) CloseTrace.Scope {
         return CloseTrace.start(.{ .context = self, .begin_fn = beginCloseStep });
@@ -1284,6 +1298,15 @@ fn writeLastShutdownReportInner(alloc: Allocator, trace: *const ShutdownStageTra
     try out.writer.print("{d}", .{io_mod.milliTimestamp()});
     try out.writer.writeAll(",\"total_ms\":");
     try out.writer.print("{d}", .{trace.totalMs()});
+    if (comptime builtin.target.os.tag != .wasi and builtin.target.os.tag != .windows and builtin.target.os.tag != .freestanding) {
+        try out.writer.writeAll(",\"pid\":");
+        try out.writer.print("{d}", .{std.c.getpid()});
+    }
+    const session_id = trace.sessionId();
+    if (session_id.len > 0) {
+        try out.writer.writeAll(",\"session_id\":");
+        try text_utils.writeJsonCompact(session_id, &out.writer);
+    }
     try out.writer.writeAll(",\"stages\":[");
     for (trace.recordedStages(), 0..) |stage, index| {
         if (index > 0) try out.writer.writeByte(',');
@@ -1464,6 +1487,7 @@ test "the last shutdown report write is traced when it starts and ends, and save
     try debug_trace.configureForTestWithScopes(alloc, trace_path, "shutdown");
 
     var trace = ShutdownStageTrace.init();
+    trace.setSessionId("sess-shutdown-1");
     trace.begin("session_close");
     writeLastShutdownReport(alloc, &trace);
 
@@ -1486,6 +1510,12 @@ test "the last shutdown report write is traced when it starts and ends, and save
     };
     defer alloc.free(report);
     try std.testing.expect(std.mem.startsWith(u8, report, "{\"version\":1,\"recorded_at_ms\":"));
+    try std.testing.expect(std.mem.find(u8, report, "\"session_id\":\"sess-shutdown-1\"") != null);
+    if (comptime builtin.target.os.tag != .wasi and builtin.target.os.tag != .windows and builtin.target.os.tag != .freestanding) {
+        var pid_buf: [32]u8 = undefined;
+        const pid_field = try std.mem.print(&pid_buf, "\"pid\":{d}", .{std.c.getpid()});
+        try std.testing.expect(std.mem.find(u8, report, pid_field) != null);
+    }
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, report, "\"name\":"));
     try std.testing.expect(std.mem.find(u8, report, "\"name\":\"session_close\"") != null);
 }
@@ -1547,7 +1577,7 @@ const SuspendedAlternateScreen = struct {
 /// shutdown, but keeps signal handlers, title, and recording so resume can
 /// continue the same session. Returns the alternate screen that was active so
 /// `resumeTerminalAfterJobControl` can restore the exact view (R1.6).
-fn suspendTerminalForJobControl(
+pub fn suspendTerminalForJobControl(
     terminal: *TerminalState,
     shell: *TranscriptRuntime,
     metrics: *Metrics,
@@ -1557,12 +1587,23 @@ fn suspendTerminalForJobControl(
         .mouse_tracking = terminal.alternate_mouse_tracking_active,
     };
     leaveAlternateScreens(terminal, shell, metrics);
+    const can_erase_provisional = primaryScreenCleanupAnchorValid(shell) or
+        (comptime builtin.target.os.tag != .wasi) and
+            shell.provisional_launch != null and
+            shell.provisional_launch.?.band_rows > 0 and
+            primaryScreenGeometryValid(shell);
+    const suspend_cleanup: transcript_runtime.SuspendPrimaryCleanup = if (can_erase_provisional)
+        shell.captureResumeCommittedHistory()
+    else blk: {
+        _ = shell.captureResumeCommittedHistory();
+        break :blk .keep_committed;
+    };
     restoreTerminalModesOnLeave(
         shell,
         metrics,
         normalExitRestoreSequenceWithProgress(io_mod.getenv("TMUX"), terminal_progress.supported()),
     );
-    finishLeavingInteractiveMode(terminal, shell, metrics);
+    finishLeavingInteractiveModeForSuspend(terminal, shell, metrics, suspend_cleanup);
     return suspended;
 }
 
@@ -1616,6 +1657,84 @@ fn finishLeavingInteractiveMode(terminal: *TerminalState, shell: *TranscriptRunt
     shell.footer_viewport.eraseCurrentFrame(shell, metrics) catch {};
     terminal.disableRawMode();
     emitShutdownCleanupAndResume(shell, metrics);
+}
+
+fn finishLeavingInteractiveModeForSuspend(
+    terminal: *TerminalState,
+    shell: *TranscriptRuntime,
+    metrics: *Metrics,
+    suspend_cleanup: transcript_runtime.SuspendPrimaryCleanup,
+) void {
+    const erase_top = switch (suspend_cleanup) {
+        .keep_committed => {
+            finishLeavingInteractiveMode(terminal, shell, metrics);
+            return;
+        },
+        .erase_from_row => |row| row,
+    };
+    shell.footer_viewport.eraseCurrentFrame(shell, metrics) catch {};
+    terminal.disableRawMode();
+    if (shell.sync_updates_enabled) {
+        _ = writeLifecycleTerminalBytes(shell, metrics, "\x1b[?2026l") catch {};
+    }
+    _ = writeLifecycleTerminalBytes(shell, metrics, "\x1b[?7h\x1b[0m") catch {};
+    if (comptime builtin.target.os.tag != .wasi) {
+        if (shell.provisional_launch) |state| {
+            // While provisional (terminal did not answer CPR), `restoreTerminalModesOnLeave`
+            // kept the terminal cursor at `state.cursor_rel_row` inside the relative band.
+            // Move relatively to `erase_top -| 1` and erase uncommitted rows line-by-line
+            // with `EL 2` so committed rows above stay readable and tmux never pushes
+            // erased rows into scrollback (`RULES.md` R1.8).
+            if (state.band_rows > 0 and primaryScreenGeometryValid(shell)) {
+                var rel_buf: [32]u8 = undefined;
+                const target_rel: u16 = erase_top -| 1;
+                if (state.cursor_rel_row > target_rel) {
+                    const move = std.mem.print(&rel_buf, "\x1b[{d}A\r", .{state.cursor_rel_row - target_rel}) catch "\r";
+                    _ = writeLifecycleTerminalBytes(shell, metrics, move) catch {};
+                } else if (target_rel > state.cursor_rel_row) {
+                    const move = std.mem.print(&rel_buf, "\x1b[{d}B\r", .{target_rel - state.cursor_rel_row}) catch "\r";
+                    _ = writeLifecycleTerminalBytes(shell, metrics, move) catch {};
+                } else {
+                    _ = writeLifecycleTerminalBytes(shell, metrics, "\r") catch {};
+                }
+                const clear_rows: u16 = @max(state.band_rows, target_rel +| 1) -| target_rel;
+                var i: u16 = 0;
+                while (i < clear_rows) : (i += 1) {
+                    _ = writeLifecycleTerminalBytes(shell, metrics, "\x1b[2K") catch {};
+                    if (i + 1 < clear_rows) {
+                        _ = writeLifecycleTerminalBytes(shell, metrics, "\x1b[1B\r") catch {};
+                    }
+                }
+                if (clear_rows > 1) {
+                    const back = std.mem.print(&rel_buf, "\x1b[{d}A\r", .{clear_rows - 1}) catch "\r";
+                    _ = writeLifecycleTerminalBytes(shell, metrics, back) catch {};
+                } else {
+                    _ = writeLifecycleTerminalBytes(shell, metrics, "\r") catch {};
+                }
+                _ = writeLifecycleTerminalBytes(shell, metrics, "\x1b[?25h") catch {};
+                return;
+            }
+        }
+    }
+    // Erase only uncommitted primary rows (`erase_top..rows`: provisional live
+    // tail or an out-of-order mid-drain preview) line-by-line with `EL 2`
+    // (`\x1b[2K`) instead of `ED 0` from `(1,1)` (which tmux treats like `ED 2`
+    // and pushes into scrollback), leaving every committed row above `erase_top`
+    // readable in the shell (`RULES.md` R1.8).
+    var cursor_buf: [32]u8 = undefined;
+    const top_row = @max(erase_top, 1);
+    const bottom_row = @max(shell.layout.rows, top_row);
+    var row: u16 = top_row;
+    while (row <= bottom_row) : (row += 1) {
+        if (ui_terminal.moveCursorSequence(&cursor_buf, row, 1)) |cursor| {
+            _ = writeLifecycleTerminalBytes(shell, metrics, cursor) catch {};
+            _ = writeLifecycleTerminalBytes(shell, metrics, "\x1b[2K") catch {};
+        } else |_| {}
+    }
+    if (ui_terminal.moveCursorSequence(&cursor_buf, top_row, 1)) |cursor| {
+        _ = writeLifecycleTerminalBytes(shell, metrics, cursor) catch {};
+    } else |_| {}
+    _ = writeLifecycleTerminalBytes(shell, metrics, "\x1b[?25h") catch {};
 }
 
 /// Re-arm raw mode after a job-control continue, re-query layout in case the

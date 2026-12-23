@@ -2585,9 +2585,9 @@ test "safe git capture store ends a running git when its cancel flag is set" {
         }
     };
     const setter = try std.Thread.spawn(.{}, Setter.run, .{&cancel});
+    defer setter.join();
     const started = io_mod.milliTimestamp();
     const outcome = try fixture.run(.{ .add_remove = &.{"a.txt"} }, .{ .safe = system }, .{ .timeout_ms = 10_000, .cancel = &cancel });
-    setter.join();
     try expectFailure(.cancelled, outcome);
     try std.testing.expect(io_mod.milliTimestamp() - started < 2000);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.openFileAbsolute(std.testing.io, try repo.path("capture-index.lock"), .{}));

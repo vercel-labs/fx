@@ -31,7 +31,7 @@
       "required_by": [
         "CI"
       ],
-      "run": "if [ \"$EVENT_NAME\" = \"push\" ]; then\n  python3 -m scripts.select_checks --all > \"$RUNNER_TEMP/plan.json\"\nelse\n  base=\"$BASE_SHA\"\n  head=\"$HEAD_SHA\"\n  labels=\"$PR_LABELS\"\n  if [ \"$EVENT_NAME\" = \"pull_request\" ] && [ -n \"$PR_NUMBER\" ]; then\n    # Read labels live so a manual re-run sees labels added or removed\n    # after the original event payload was recorded.\n    raw_labels=\"$(gh api --paginate \"repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/labels\" --jq '.[].name')\"\n    labels=\"$(printf '%s\\n' \"$raw_labels\" | sed '/^$/d' | paste -sd, -)\"\n  elif [ \"$EVENT_NAME\" = \"merge_group\" ]; then\n    base=\"$(scripts/ci-diff-base.sh)\"\n    head=\"HEAD\"\n  fi\n  python3 -m scripts.select_checks \"$base\" \"$head\" --map \"$RUNNER_TEMP/map/coverage-map.json\" --labels \"$labels\" > \"$RUNNER_TEMP/plan.json\"\nfi\npython3 - \"$RUNNER_TEMP/plan.json\" <<'EOF' >> \"$GITHUB_OUTPUT\"\nimport json, sys\nplan = json.load(open(sys.argv[1]))\nshards = plan[\"shards\"]\njobs = [{\"index\": i, \"label\": f\"{i + 1}/{len(shards)}\", \"units\": \" \".join(units)} for i, units in enumerate(shards)]\nprint(\"e2e=\" + json.dumps(jobs))\nprint(f\"e2e_count={len(jobs)}\")\nprint(\"groups=\" + json.dumps(sorted(plan[\"groups\"])))\nEOF\npython3 - \"$RUNNER_TEMP/plan.json\" <<'EOF' >> \"$GITHUB_STEP_SUMMARY\"\nimport json, sys\nplan = json.load(open(sys.argv[1]))\nprint(f\"## Plan\\n\\nEvery end-to-end file: {plan['all']}. Chosen files: {len(plan['checks'])}, in {len(plan['shards'])} jobs. Chosen groups: {len(plan['groups'])}.\\n\")\nif plan[\"groups\"]:\n    for name, reasons in sorted(plan[\"groups\"].items()):\n        print(f\"- group `{name}`: {'; '.join(reasons)}\")\n    print()\nif not plan[\"all\"]:\n    for check in plan[\"checks\"]:\n        print(f\"- `{check}`: {'; '.join(plan['reasons'][check])}\")\nEOF"
+      "run": "if [ \"$EVENT_NAME\" = \"push\" ]; then\n  python3 -m scripts.select_checks --all --exclude-group macos-e2e > \"$RUNNER_TEMP/plan.json\"\nelse\n  base=\"$BASE_SHA\"\n  head=\"$HEAD_SHA\"\n  labels=\"$PR_LABELS\"\n  if [ \"$EVENT_NAME\" = \"pull_request\" ] && [ -n \"$PR_NUMBER\" ]; then\n    # Read labels live so a manual re-run sees labels added or removed\n    # after the original event payload was recorded.\n    raw_labels=\"$(gh api --paginate \"repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/labels\" --jq '.[].name')\"\n    labels=\"$(printf '%s\\n' \"$raw_labels\" | sed '/^$/d' | paste -sd, -)\"\n  elif [ \"$EVENT_NAME\" = \"merge_group\" ]; then\n    base=\"$(scripts/ci-diff-base.sh)\"\n    head=\"HEAD\"\n  fi\n  python3 -m scripts.select_checks \"$base\" \"$head\" --map \"$RUNNER_TEMP/map/coverage-map.json\" --labels \"$labels\" > \"$RUNNER_TEMP/plan.json\"\nfi\npython3 - \"$RUNNER_TEMP/plan.json\" <<'EOF' >> \"$GITHUB_OUTPUT\"\nimport json, sys\nplan = json.load(open(sys.argv[1]))\nshards = plan[\"shards\"]\njobs = [{\"index\": i, \"label\": f\"{i + 1}/{len(shards)}\", \"units\": \" \".join(units)} for i, units in enumerate(shards)]\nprint(\"e2e=\" + json.dumps(jobs))\nprint(f\"e2e_count={len(jobs)}\")\nprint(\"groups=\" + json.dumps(sorted(plan[\"groups\"])))\nEOF\npython3 - \"$RUNNER_TEMP/plan.json\" <<'EOF' >> \"$GITHUB_STEP_SUMMARY\"\nimport json, sys\nplan = json.load(open(sys.argv[1]))\nprint(f\"## Plan\\n\\nEvery end-to-end file: {plan['all']}. Chosen files: {len(plan['checks'])}, in {len(plan['shards'])} jobs. Chosen groups: {len(plan['groups'])}.\\n\")\nif plan[\"groups\"]:\n    for name, reasons in sorted(plan[\"groups\"].items()):\n        print(f\"- group `{name}`: {'; '.join(reasons)}\")\n    print()\nif not plan[\"all\"]:\n    for check in plan[\"checks\"]:\n        print(f\"- `{check}`: {'; '.join(plan['reasons'][check])}\")\nEOF"
     },
     {
       "job": "shellcheck",
@@ -3640,6 +3640,34 @@
       "run": "started_at=$SECONDS\nelapsed() { printf 'Unit tests elapsed: %ss\\n' \"$((SECONDS - started_at))\"; }\ntrap elapsed EXIT\nif [ \"$UNIT_SHARD\" = other ]; then\n  printf 'Unit test builds besides fx'\"'\"'s own: zig build test-other\\n'\n  timeout \"${TEST_TIMEOUT_SECONDS}s\" zig build test-other -Doptimize=ReleaseSafe --summary all --test-timeout 300s\n  exit 0\nfi\npython3 -m scripts.unit_test_shards imports > src/unit_test_files.zig\nfilters_file=\"$RUNNER_TEMP/unit-test-filters\"\npython3 -m scripts.unit_test_shards filters \"$UNIT_SHARD\" \"$UNIT_SHARD_COUNT\" > \"$filters_file\"\nmapfile -t filters < \"$filters_file\"\ntest \"${#filters[@]}\" -gt 0\nstep=\"test-fx\"\nprintf 'Unit test shard %s/%s: zig build %s with %s filters\\n' \"$((UNIT_SHARD + 1))\" \"$UNIT_SHARD_COUNT\" \"$step\" \"${#filters[@]}\"\ntimeout \"${TEST_TIMEOUT_SECONDS}s\" zig build \"$step\" -Doptimize=ReleaseSafe \"${filters[@]}\" --summary all --test-timeout 300s"
     },
     {
+      "job": "macos-unit-build",
+      "step": "Cross-compile macOS arm64 unit test shard",
+      "job_if": "contains(fromJSON(needs.plan.outputs.groups), 'macos')",
+      "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
+      "required_by": [
+        "CI"
+      ],
+      "run": "python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig\nfilters_file=\"$RUNNER_TEMP/unit-test-filters\"\npython3 -m scripts.ci_unit_bundle build-filters --shard \"$UNIT_SHARD\" --count \"$UNIT_SHARD_COUNT\" > \"$filters_file\"\nmapfile -t filters < \"$filters_file\"\ntest \"${#filters[@]}\" -gt 0\nif [ \"$UNIT_SHARD\" = 0 ]; then\n  zig build install-test-bundle -Dtarget=aarch64-macos -Doptimize=ReleaseSafe -Dportable-test-paths=true \"${filters[@]}\" --summary all\nelse\n  zig build install-test-bundle-fx -Dtarget=aarch64-macos -Doptimize=ReleaseSafe -Dportable-test-paths=true \"${filters[@]}\" --summary all\nfi\nmkdir -p zig-out/test-bundle/shards\nmv zig-out/test-bundle/fx-test \"zig-out/test-bundle/shards/fx-test-${UNIT_SHARD}\""
+    },
+    {
+      "job": "macos-unit",
+      "step": "Restore executable bits and verify Mach-O signatures",
+      "job_if": "contains(fromJSON(needs.plan.outputs.groups), 'macos')",
+      "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
+      "required_by": [
+        "CI"
+      ],
+      "run": "chmod +x zig-out/bin/fx zig-out/test-bundle/other/* zig-out/test-bundle/shards/*\ncodesign --verify zig-out/bin/fx zig-out/test-bundle/other/* zig-out/test-bundle/shards/*"
+    },
+    {
       "job": "macos-unit",
       "step": "Test signing and release routing",
       "job_if": "contains(fromJSON(needs.plan.outputs.groups), 'macos')",
@@ -3665,7 +3693,7 @@
       "required_by": [
         "CI"
       ],
-      "run": "started_at=$SECONDS\nelapsed() { printf 'Unit tests elapsed: %ss\\n' \"$((SECONDS - started_at))\"; }\ntrap elapsed EXIT\npython3 -m scripts.unit_test_shards imports > src/unit_test_files.zig\nfilters_file=\"$RUNNER_TEMP/unit-test-filters\"\npython3 -m scripts.unit_test_shards filters \"$UNIT_SHARD\" \"$UNIT_SHARD_COUNT\" > \"$filters_file\"\n# macOS has bash 3.2, which has no mapfile.\nfilters=()\nwhile IFS= read -r filter; do\n  filters+=(\"$filter\")\ndone < \"$filters_file\"\ntest \"${#filters[@]}\" -gt 0\nstep=\"test-fx\"\nif [ \"$UNIT_SHARD\" = 0 ]; then\n  step=\"test\"\nfi\nprintf 'Unit test shard %s/%s: zig build %s with %s filters\\n' \"$((UNIT_SHARD + 1))\" \"$UNIT_SHARD_COUNT\" \"$step\" \"${#filters[@]}\"\nzig build \"$step\" -Doptimize=ReleaseSafe \"${filters[@]}\" --summary all --test-timeout 10m"
+      "run": "started_at=$SECONDS\nelapsed() { printf 'Unit tests elapsed: %ss\\n' \"$((SECONDS - started_at))\"; }\ntrap elapsed EXIT\npython3 -m scripts.ci_unit_bundle run-sharded \\\n  --bundle zig-out/test-bundle \\\n  --build-count 8 \\\n  --run-shard \"$UNIT_SHARD\" \\\n  --run-count \"$UNIT_SHARD_COUNT\" \\\n  --timeout 600"
     },
     {
       "job": "macos-build",
@@ -3712,7 +3740,7 @@
     {
       "job": "macos-e2e",
       "step": "Restore the executable bit",
-      "job_if": "contains(fromJSON(needs.plan.outputs.groups), 'macos')",
+      "job_if": "contains(fromJSON(needs.plan.outputs.groups), 'macos-e2e')",
       "if": "",
       "job_continue_on_error": "",
       "continue_on_error": "",
@@ -3726,7 +3754,7 @@
     {
       "job": "macos-e2e",
       "step": "Install E2E system dependencies",
-      "job_if": "contains(fromJSON(needs.plan.outputs.groups), 'macos')",
+      "job_if": "contains(fromJSON(needs.plan.outputs.groups), 'macos-e2e')",
       "if": "",
       "job_continue_on_error": "",
       "continue_on_error": "",
@@ -3740,7 +3768,7 @@
     {
       "job": "macos-e2e",
       "step": "Install E2E dependencies",
-      "job_if": "contains(fromJSON(needs.plan.outputs.groups), 'macos')",
+      "job_if": "contains(fromJSON(needs.plan.outputs.groups), 'macos-e2e')",
       "if": "",
       "job_continue_on_error": "",
       "continue_on_error": "",
@@ -3754,7 +3782,7 @@
     {
       "job": "macos-e2e",
       "step": "Install the GNU tools the runner E2E files need",
-      "job_if": "contains(fromJSON(needs.plan.outputs.groups), 'macos')",
+      "job_if": "contains(fromJSON(needs.plan.outputs.groups), 'macos-e2e')",
       "if": "",
       "job_continue_on_error": "",
       "continue_on_error": "",
@@ -3768,7 +3796,7 @@
     {
       "job": "macos-e2e",
       "step": "Run this shard of the macOS platform E2E files",
-      "job_if": "contains(fromJSON(needs.plan.outputs.groups), 'macos')",
+      "job_if": "contains(fromJSON(needs.plan.outputs.groups), 'macos-e2e')",
       "if": "",
       "job_continue_on_error": "",
       "continue_on_error": "",
@@ -3929,13 +3957,13 @@
       "required_by": [
         "CI"
       ],
-      "run": "night=$(python3 -m scripts.pgso.stale find-profile --repo \"$GITHUB_REPOSITORY\" --target aarch64-linux)\nprintf '%s\\n' \"$night\"\nprintf 'run-id=%s\\n' \"$(jq -r .run_id <<<\"$night\")\" >> \"$GITHUB_OUTPUT\"\nprintf 'artifact=%s\\n' \"$(jq -r .artifact <<<\"$night\")\" >> \"$GITHUB_OUTPUT\""
+      "run": "set +e\nnight=$(python3 -m scripts.pgso.stale find-profile --repo \"$GITHUB_REPOSITORY\" --target aarch64-linux)\nrc=$?\nset -e\nprintf '%s\\n' \"$night\"\nif [ \"$rc\" -eq 75 ]; then\n  status=$(jq -r '.status // empty' <<<\"$night\")\n  if [ \"$status\" != \"profile_stale\" ]; then\n    echo \"::error::find-profile exited 75 without status=profile_stale\"\n    exit 75\n  fi\n  echo \"::notice::No fresh PGSO stale profile is available yet; skipping PR stale check until the profile refreshes.\"\n  printf 'outcome=profile_stale\\n' >> \"$GITHUB_OUTPUT\"\n  exit 0\nelif [ \"$rc\" -ne 0 ]; then\n  exit \"$rc\"\nfi\n{\n  printf 'outcome=ok\\n'\n  printf 'run-id=%s\\n' \"$(jq -r .run_id <<<\"$night\")\"\n  printf 'artifact=%s\\n' \"$(jq -r .artifact <<<\"$night\")\"\n  printf 'head-sha=%s\\n' \"$(jq -r .head_sha <<<\"$night\")\"\n} >> \"$GITHUB_OUTPUT\""
     },
     {
       "job": "pgso-stale-linux-arm64",
       "step": "Download the night's candidate artifact",
       "job_if": "contains(fromJSON(needs.plan.outputs.groups), 'pgso-stale')",
-      "if": "",
+      "if": "steps.night.outputs.outcome == 'ok'",
       "job_continue_on_error": "",
       "continue_on_error": "",
       "working_directory": "",
@@ -3949,7 +3977,7 @@
       "job": "pgso-stale-linux-arm64",
       "step": "Build the candidate from the night's profile",
       "job_if": "contains(fromJSON(needs.plan.outputs.groups), 'pgso-stale')",
-      "if": "",
+      "if": "steps.night.outputs.outcome == 'ok'",
       "job_continue_on_error": "",
       "continue_on_error": "",
       "working_directory": "",
@@ -3957,13 +3985,13 @@
       "required_by": [
         "CI"
       ],
-      "run": "python3 -m scripts.pgso.stale candidate \\\n  --profile-dir \"$RUNNER_TEMP/fx-pgso-night\" \\\n  --output-dir \"$RUNNER_TEMP/fx-pgso-stale\" \\\n  --llvm-bin \"${{ steps.setup.outputs.llvm-bin }}\" \\\n  --target aarch64-linux"
+      "run": "set +e\npython3 -m scripts.pgso.stale candidate \\\n  --profile-dir \"$RUNNER_TEMP/fx-pgso-night\" \\\n  --output-dir \"$RUNNER_TEMP/fx-pgso-stale\" \\\n  --llvm-bin \"${{ steps.setup.outputs.llvm-bin }}\" \\\n  --target aarch64-linux\nrc=$?\nset -e\nif [ \"$rc\" -eq 75 ]; then\n  manifest=\"$RUNNER_TEMP/fx-pgso-stale/manifest.json\"\n  if [ ! -f \"$manifest\" ] || [ \"$(jq -r '.status // empty' \"$manifest\")\" != \"profile_stale\" ]; then\n    echo \"::error::stale candidate exited 75 without a status=profile_stale manifest\"\n    exit 75\n  fi\n  echo \"::notice::PGSO profile (${{ steps.night.outputs.head-sha }}) drifted past the 10% cap; skipping PR failure until the profile refreshes.\"\n  printf 'outcome=profile_stale\\n' >> \"$GITHUB_OUTPUT\"\n  exit 0\nelif [ \"$rc\" -ne 0 ]; then\n  exit \"$rc\"\nfi\nprintf 'outcome=success\\n' >> \"$GITHUB_OUTPUT\""
     },
     {
       "job": "pgso-stale-linux-arm64",
       "step": "Smoke test the candidate",
       "job_if": "contains(fromJSON(needs.plan.outputs.groups), 'pgso-stale')",
-      "if": "",
+      "if": "steps.build.outputs.outcome == 'success'",
       "job_continue_on_error": "",
       "continue_on_error": "",
       "working_directory": "",

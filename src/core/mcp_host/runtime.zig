@@ -1109,6 +1109,99 @@ pub const Runtime = struct {
         };
     }
 
+    /// The tools of every server in `names`, queued concurrently before
+    /// waiting on any so a fast server's listing resolves its waiter without
+    /// being re-listed while a slower sibling finishes. Pass an arena as
+    /// `alloc` (the same contract as `tools`); the caller must not use `alloc`
+    /// while this call waits. Results are parallel to `names` and owned by
+    /// `alloc`.
+    pub fn toolsBatch(
+        r: *Runtime,
+        alloc: Allocator,
+        names: []const []const u8,
+        cancel: ?*const std.atomic.Value(bool),
+    ) Error![]ToolsResult {
+        if (cancel) |flag| if (flag.load(.acquire)) return error.Cancelled;
+        if (names.len == 0) return &.{};
+        input_loop_guard.noteBlockingWork(.mcp_owner_request);
+        // Pin `r.active` before allocating from `r.gpa` so LIFO defers free the
+        // scratch slices before `r.active` can drop to 0 for `teardown()`.
+        _ = r.active.fetchAdd(1, .acq_rel);
+        defer _ = r.active.fetchSub(1, .acq_rel);
+        const results = try alloc.alloc(ToolsResult, names.len);
+        errdefer alloc.free(results);
+        const reqs = try r.gpa.alloc(Request, names.len);
+        defer r.gpa.free(reqs);
+        const cancel_reqs = try r.gpa.alloc(Request, names.len);
+        defer r.gpa.free(cancel_reqs);
+        const cancel_tried = try r.gpa.alloc(bool, names.len);
+        defer r.gpa.free(cancel_tried);
+        const cancel_sent = try r.gpa.alloc(bool, names.len);
+        defer r.gpa.free(cancel_sent);
+        for (names, reqs, cancel_reqs, cancel_tried, cancel_sent) |server, *req, *creq, *tried, *sent| {
+            req.* = .{ .kind = .{ .tools = server }, .alloc = alloc };
+            creq.* = .{ .kind = .{ .cancel = req }, .alloc = r.gpa };
+            tried.* = false;
+            sent.* = false;
+        }
+        const io = r.io;
+        var posted: usize = 0;
+        var post_err: ?Error = null;
+        for (reqs) |*req| {
+            r.post(req) catch |err| {
+                post_err = err;
+                break;
+            };
+            posted += 1;
+        }
+        // Only the owner ends a posted request, so a caller cancel or a
+        // mid-batch `post` failure must still await every posted request and
+        // cancel request before freeing `reqs` and `cancel_reqs` (RULES.md R3.9).
+        var canceled = false;
+        const cancel_poll_ms: u32 = 100;
+        while (true) {
+            const want_cancel = post_err != null or if (cancel) |flag| flag.load(.acquire) else false;
+            if (want_cancel) {
+                for (0..posted) |k| {
+                    if (reqs[k].done.isSet() or cancel_tried[k]) continue;
+                    cancel_tried[k] = true;
+                    // When stopping, the owner ends the request itself.
+                    cancel_sent[k] = if (r.post(&cancel_reqs[k])) |_| true else |err| blk: {
+                        if (err != error.Stopped) debug_trace.logf("mcp", "MCP cancel not sent server={s} reason={s}", .{ reqs[k].kind.starts() orelse "none", dropReason(err) });
+                        break :blk false;
+                    };
+                }
+            }
+            const next_pending: ?usize = for (0..posted) |k| {
+                if (!reqs[k].done.isSet()) break k;
+            } else null;
+            const idx = next_pending orelse break;
+            reqs[idx].done.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(cancel_poll_ms), .clock = .awake } }) catch |err| switch (err) {
+                error.Canceled => {
+                    canceled = true;
+                    if (builtin.is_test) noteSubmitCancel();
+                },
+                error.Timeout => {},
+            };
+        }
+        if (canceled) io.recancel();
+        for (0..posted) |k| {
+            if (cancel_sent[k]) cancel_reqs[k].done.waitUncancelable(io);
+        }
+        var first_err: ?Error = post_err;
+        for (0..posted) |k| {
+            switch (reqs[k].result) {
+                .tools => |t| results[k] = t,
+                .failed => |err| if (first_err == null or (post_err == null and err == error.Cancelled)) {
+                    first_err = err;
+                },
+                else => unreachable,
+            }
+        }
+        if (first_err) |err| return err;
+        return results;
+    }
+
     /// Reads, on the owner thread and without waiting, whether each stdio
     /// server's command names a program fx can find, so the status line
     /// names one that would fail before anything starts it
@@ -1633,6 +1726,10 @@ pub const Runtime = struct {
                     r.finish(req, .{ .failed = error.Stopped });
                     continue;
                 }
+                // Drain already-buffered engine events around each request so
+                // large batches (such as `toolsBatch` with 57+ idle-kept servers)
+                // cannot overflow the fixed-size `Engine.events` buffer.
+                r.drainEngineEvents();
                 r.handle(req) catch |err| {
                     debug_trace.logf("mcp", "MCP request failed kind={s} err={s}", .{ @tagName(req.kind), @errorName(err) });
                     r.finish(req, .{ .failed = switch (err) {
@@ -1641,8 +1738,17 @@ pub const Runtime = struct {
                         else => error.Failed,
                     } });
                 };
+                r.drainEngineEvents();
             }
             if (stopping or !after_reload) return stopping;
+        }
+    }
+
+    fn drainEngineEvents(r: *Runtime) void {
+        while (r.engine.pending()) |event| {
+            r.onEvent(event) catch |err| {
+                debug_trace.logf("mcp", "MCP event handling failed server={s} err={s}", .{ event.server, @errorName(err) });
+            };
         }
     }
 
@@ -3558,7 +3664,11 @@ pub const Runtime = struct {
                     continue;
                 },
             }
-            try out.append(alloc, .{ .name = try alloc.dupe(u8, tool.name), .raw = try alloc.dupe(u8, tool.raw) });
+            const tool_name = try alloc.dupe(u8, tool.name);
+            errdefer alloc.free(tool_name);
+            const tool_raw = try alloc.dupe(u8, tool.raw);
+            errdefer alloc.free(tool_raw);
+            try out.append(alloc, .{ .name = tool_name, .raw = tool_raw });
         }
         return out.items;
     }
@@ -4619,20 +4729,30 @@ fn lostCallLine(buf: []u8, server: []const u8, transport: []const u8, why: []con
 fn copyCall(scratch: Allocator, alloc: Allocator, c: anytype) Allocator.Error!CallResult {
     const answer = c.answer orelse return .{ .ended = .{ .outcome = c.outcome, .maybe_ran = c.maybe_ran, .timed_out = c.timed_out } };
     return switch (answer) {
-        .result => |res| .{ .result = .{
-            .content = try alloc.dupe(u8, res.content),
-            .structured = if (res.structured) |s| try alloc.dupe(u8, s) else null,
-            .is_error = res.is_error,
-        } },
-        .failure => |f| .{
-            .failure = .{
-                .code = f.code,
-                .message = try alloc.dupe(u8, f.message),
-                // A -32042 lists URLs for the user to answer, through the questions the engine hands
-                // the host while it holds the call (`tests/tla/mcp_host/UrlRetry.tla`): the model
-                // gets that answer's words as before. A null data says nothing.
-                .data = if (f.code == url_elicitation_required) null else if (f.data) |data| try boundErrorData(scratch, alloc, data) else null,
-            },
+        .result => |res| blk: {
+            const content = try alloc.dupe(u8, res.content);
+            errdefer alloc.free(content);
+            const structured = if (res.structured) |s| try alloc.dupe(u8, s) else null;
+            break :blk .{ .result = .{
+                .content = content,
+                .structured = structured,
+                .is_error = res.is_error,
+            } };
+        },
+        .failure => |f| blk: {
+            const message = try alloc.dupe(u8, f.message);
+            errdefer alloc.free(message);
+            // A -32042 lists URLs for the user to answer, through the questions the engine hands
+            // the host while it holds the call (`tests/tla/mcp_host/UrlRetry.tla`): the model
+            // gets that answer's words as before. A null data says nothing.
+            const data = if (f.code == url_elicitation_required) null else if (f.data) |raw| try boundErrorData(scratch, alloc, raw) else null;
+            break :blk .{
+                .failure = .{
+                    .code = f.code,
+                    .message = message,
+                    .data = data,
+                },
+            };
         },
         // An answer that isn't a result ended the call: say how the engine ended it.
         .input_required, .invalid => .{ .ended = .{
@@ -4679,6 +4799,22 @@ fn serveOwner(io: std.Io, gpa: Allocator, home: []const u8, stop: *std.atomic.Va
     // An owner that ends with an error is what a test's stop asks for; the
     // test fails on the state it checks, not on this thread.
     owner.serve(io, gpa, home, stop, owner.test_client_version) catch {};
+}
+
+/// Whether `event` is set within `ms` on `testing.io` (RULES.md R7.3).
+fn eventSetWithin(event: *std.Io.Event, ms: u32) bool {
+    event.waitTimeout(testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(ms) } }) catch return false;
+    return true;
+}
+
+/// Waits until the fake server process records at least `want` "slow" calls.
+/// Kept sleep: the fake server is a separate `sh` process that appends to a file.
+fn waitForSlowCalls(f: *const Fixture, want: usize) !void {
+    const deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + 10_000;
+    while (f.slowCalls() < want) {
+        if (std.Io.Clock.awake.now(testing.io).toMilliseconds() > deadline) return error.CallNeverReachedServer;
+        testing.io.sleep(.fromMilliseconds(10), .awake) catch {};
+    }
 }
 
 /// Waits until an owner answers on `home`'s socket.
@@ -5072,29 +5208,40 @@ test "a cancelled call ends, and stopping ends a call that never answers" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const Canceller = struct {
-        fn run(flag: *std.atomic.Value(bool)) void {
-            std.Io.sleep(testing.io, .fromMilliseconds(300), .awake) catch {};
-            flag.store(true, .release);
+        fn run(fixture: *const Fixture, flag: *std.atomic.Value(bool)) void {
+            defer flag.store(true, .release);
+            // Wait until the slow call reaches the fake server before cancelling.
+            waitForSlowCalls(fixture, 1) catch {};
         }
     };
     var cancel: std.atomic.Value(bool) = .init(false);
-    const canceller = try std.Thread.spawn(.{}, Canceller.run, .{&cancel});
-    const cancelled = try r.call(arena.allocator(), "fake", "echo", "{\"text\":\"slow\"}", &cancel, null);
+    const canceller = try std.Thread.spawn(.{}, Canceller.run, .{ &f, &cancel });
+    const cancelled = r.call(arena.allocator(), "fake", "echo", "{\"text\":\"slow\"}", &cancel, null) catch |err| {
+        canceller.join();
+        return err;
+    };
     canceller.join();
     try testing.expectEqual(engine.Outcome.cancelled, cancelled.ended.outcome);
 
     const Waiter = struct {
-        fn run(runtime: *Runtime, got: *?Error) void {
+        fn run(runtime: *Runtime, stop_flag: *std.atomic.Value(bool), got: *?Error) void {
             var a: std.heap.ArenaAllocator = .init(testing.allocator);
             defer a.deinit();
-            _ = runtime.call(a.allocator(), "fake", "echo", "{\"text\":\"slow\"}", null, null) catch |err| {
+            _ = runtime.call(a.allocator(), "fake", "echo", "{\"text\":\"slow\"}", stop_flag, null) catch |err| {
                 got.* = err;
             };
         }
     };
+    var waiter_cancel: std.atomic.Value(bool) = .init(false);
     var got: ?Error = null;
-    const waiter = try std.Thread.spawn(.{}, Waiter.run, .{ &r, &got });
-    std.Io.sleep(testing.io, .fromMilliseconds(300), .awake) catch {};
+    const waiter = try std.Thread.spawn(.{}, Waiter.run, .{ &r, &waiter_cancel, &got });
+    {
+        errdefer {
+            waiter_cancel.store(true, .release);
+            waiter.join();
+        }
+        try waitForSlowCalls(&f, 2);
+    }
     r.deinit();
     stopped = true;
     waiter.join();
@@ -5324,39 +5471,57 @@ test "while a retired host's servers stop, nothing starts a server, and a cancel
             const result = runtime.call(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", cancel, null) catch return;
             if (result == .ended) out.* = result.ended.outcome;
         }
-        fn list(runtime: *Runtime, done: *std.atomic.Value(bool)) void {
+        fn list(runtime: *Runtime, done: *std.Io.Event) void {
             var la: std.heap.ArenaAllocator = .init(testing.allocator);
             defer la.deinit();
             const listed = runtime.tools(la.allocator(), "late", null) catch return;
-            if (listed == .tools and listed.tools.len == 1) done.store(true, .release);
+            if (listed == .tools and listed.tools.len == 1) done.set(testing.io);
         }
     };
     var cancel: std.atomic.Value(bool) = .init(false);
     var outcome: ?engine.Outcome = null;
     const caller = try std.Thread.spawn(.{}, Caller.call, .{ &r, &cancel, &outcome });
-    std.Io.sleep(testing.io, .fromMilliseconds(200), .awake) catch {};
+    {
+        errdefer {
+            cancel.store(true, .release);
+            caller.join();
+        }
+        try waitForSlowCalls(&f, 1);
+    }
 
     retireStarted();
     var holding = true;
     defer if (holding) retireEnded();
-    var listed: std.atomic.Value(bool) = .init(false);
+    var listed: std.Io.Event = .unset;
     const lister = try std.Thread.spawn(.{}, Caller.list, .{ &r, &listed });
     // A cancel can't start a server, so it isn't held.
     cancel.store(true, .release);
     caller.join();
+    var lister_joined = false;
+    defer if (!lister_joined) {
+        if (holding) {
+            retireEnded();
+            holding = false;
+        }
+        lister.join();
+    };
     try testing.expectEqual(@as(?engine.Outcome, .cancelled), outcome);
-    std.Io.sleep(testing.io, .fromMilliseconds(300), .awake) catch {};
-    try testing.expect(!listed.load(.acquire));
+    try testing.expect(!eventSetWithin(&listed, 300));
     try testing.expectEqual(State.idle, (try r.statuses(a))[1].state);
 
     retireEnded();
     holding = false;
     const ended_ms = std.Io.Clock.awake.now(testing.io).toMilliseconds();
-    while ((try r.statuses(a))[1].state == .idle) std.Io.sleep(testing.io, .fromMilliseconds(5), .awake) catch {};
+    while ((try r.statuses(a))[1].state == .idle) {
+        if (std.Io.Clock.awake.now(testing.io).toMilliseconds() - ended_ms > 10_000) return error.ServerNeverStarted;
+        // Kept sleep: polls `r.statuses` for the `late` server to leave `.idle`.
+        std.Io.sleep(testing.io, .fromMilliseconds(5), .awake) catch {};
+    }
     // Looked at again within 50 ms, not at the next idle wake a second later.
     try testing.expect(std.Io.Clock.awake.now(testing.io).toMilliseconds() - ended_ms < 500);
     lister.join();
-    try testing.expect(listed.load(.acquire));
+    lister_joined = true;
+    try testing.expect(listed.isSet());
 }
 
 /// A runtime without an owner thread and a request on its queue that waits for a retired runtime and starts no server.
@@ -5424,8 +5589,8 @@ test "a call held while a retired host's servers stop ends when cancelled, and i
     defer arena.deinit();
 
     const Caller = struct {
-        fn call(runtime: *Runtime, cancel: *std.atomic.Value(bool), out: *?engine.Outcome, done: *std.atomic.Value(bool)) void {
-            defer done.store(true, .release);
+        fn call(runtime: *Runtime, cancel: *std.atomic.Value(bool), out: *?engine.Outcome, done: *std.Io.Event) void {
+            defer done.set(testing.io);
             var ca: std.heap.ArenaAllocator = .init(testing.allocator);
             defer ca.deinit();
             const result = runtime.call(ca.allocator(), "fake", "echo", "{\"text\":\"late\"}", cancel, null) catch return;
@@ -5437,24 +5602,20 @@ test "a call held while a retired host's servers stop ends when cancelled, and i
     defer if (holding) retireEnded();
     var cancel: std.atomic.Value(bool) = .init(false);
     var outcome: ?engine.Outcome = null;
-    var done: std.atomic.Value(bool) = .init(false);
+    var done: std.Io.Event = .unset;
     const caller = try std.Thread.spawn(.{}, Caller.call, .{ &r, &cancel, &outcome, &done });
     // Nothing may start a server yet, so the call waits in the queue.
-    std.Io.sleep(testing.io, .fromMilliseconds(200), .awake) catch {};
-    const waited = !done.load(.acquire);
+    const waited = !eventSetWithin(&done, 200);
     cancel.store(true, .release);
-    const deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + 2_000;
-    while (!done.load(.acquire) and std.Io.Clock.awake.now(testing.io).toMilliseconds() < deadline) {
-        std.Io.sleep(testing.io, .fromMilliseconds(5), .awake) catch {};
-    }
     // Ended by the cancel, while the retired host's servers still stop.
-    const ended_while_held = done.load(.acquire);
+    const ended_while_held = eventSetWithin(&done, 2_000);
     retireEnded();
     holding = false;
     caller.join();
     try testing.expect(waited);
     try testing.expect(ended_while_held);
     try testing.expectEqual(@as(?engine.Outcome, .cancelled), outcome);
+    // Kept sleep: confirms the cancelled server stays idle (no event announces no-start).
     std.Io.sleep(testing.io, .fromMilliseconds(200), .awake) catch {};
     try testing.expectEqual(State.idle, (try r.statuses(arena.allocator()))[0].state);
 }
@@ -5481,23 +5642,31 @@ test "a replaced runtime still in use serves its calls, and holds the others unt
     try testing.expectEqual(@as(usize, 1), (try old.tools(a, "fake", null)).tools.len);
 
     const Lister = struct {
-        fn run(runtime: *Runtime, done: *std.atomic.Value(bool)) void {
+        fn run(runtime: *Runtime, done: *std.Io.Event) void {
             var la: std.heap.ArenaAllocator = .init(testing.allocator);
             defer la.deinit();
             const listed = runtime.tools(la.allocator(), "fake", null) catch return;
-            if (listed == .tools and listed.tools.len == 1) done.store(true, .release);
+            if (listed == .tools and listed.tools.len == 1) done.set(testing.io);
         }
     };
-    var done: std.atomic.Value(bool) = .init(false);
+    var done: std.Io.Event = .unset;
     const lister = try std.Thread.spawn(.{}, Lister.run, .{ &next, &done });
-    std.Io.sleep(testing.io, .fromMilliseconds(300), .awake) catch {};
-    try testing.expect(!done.load(.acquire));
+    var lister_joined = false;
+    defer if (!lister_joined) {
+        if (old_up) {
+            old.deinit();
+            old_up = false;
+        }
+        lister.join();
+    };
+    try testing.expect(!eventSetWithin(&done, 300));
     try testing.expectEqual(State.idle, (try next.statuses(a))[0].state);
 
     old.deinit();
     old_up = false;
     lister.join();
-    try testing.expect(done.load(.acquire));
+    lister_joined = true;
+    try testing.expect(done.isSet());
 }
 
 /// Server `name`'s process id, as the fake server says it.
@@ -5639,6 +5808,12 @@ test "a call in flight keeps an idle server up" {
     var cancel: std.atomic.Value(bool) = .init(false);
     var outcome: ?engine.Outcome = null;
     const caller = try std.Thread.spawn(.{}, Caller.run, .{ &r, &cancel, &outcome });
+    var caller_joined = false;
+    defer if (!caller_joined) {
+        cancel.store(true, .release);
+        caller.join();
+    };
+    try waitForSlowCalls(&f, 1);
     // Well past the idle limit, with the call in flight the whole time. A
     // fixed window is the point: the test proves the server did NOT stop in
     // it, which no event announces.
@@ -5648,6 +5823,7 @@ test "a call in flight keeps an idle server up" {
 
     cancel.store(true, .release);
     caller.join();
+    caller_joined = true;
     try testing.expectEqual(@as(?engine.Outcome, .cancelled), outcome);
 }
 
@@ -5896,13 +6072,13 @@ test "a reload ends a call on a server it drops, and a call on a server it keeps
     const Caller = struct {
         server: []const u8,
         cancel: std.atomic.Value(bool) = .init(false),
-        done: std.atomic.Value(bool) = .init(false),
+        done: std.Io.Event = .unset,
         ended: ?@FieldType(CallResult, "ended") = null,
         why: [128]u8 = undefined,
         why_len: usize = 0,
 
         fn run(c: *@This(), runtime: *Runtime) void {
-            defer c.done.store(true, .release);
+            defer c.done.set(testing.io);
             var ca: std.heap.ArenaAllocator = .init(testing.allocator);
             defer ca.deinit();
             const result = runtime.call(ca.allocator(), c.server, "echo", "{\"text\":\"slow\"}", &c.cancel, null) catch return;
@@ -5917,21 +6093,32 @@ test "a reload ends a call on a server it drops, and a call on a server it keeps
     var kept: Caller = .{ .server = "kept" };
     var gone: Caller = .{ .server = "gone" };
     const kept_thread = try std.Thread.spawn(.{}, Caller.run, .{ &kept, &r });
+    var kept_joined = false;
+    defer if (!kept_joined) {
+        kept.cancel.store(true, .release);
+        kept_thread.join();
+    };
     const gone_thread = try std.Thread.spawn(.{}, Caller.run, .{ &gone, &r });
-    std.Io.sleep(testing.io, .fromMilliseconds(300), .awake) catch {};
+    var gone_joined = false;
+    defer if (!gone_joined) {
+        gone.cancel.store(true, .release);
+        gone_thread.join();
+    };
+    try waitForSlowCalls(&f, 2);
 
     const after = [_]mcp_contract.McpServerConfig{.{ .name = "kept", .command = f.server }};
     _ = try r.reload(&after, &f.inherited);
     gone_thread.join();
+    gone_joined = true;
     try testing.expectEqual(engine.Outcome.cancelled, gone.ended.?.outcome);
     // It reached the server, so it may have run there.
     try testing.expect(gone.ended.?.maybe_ran);
     try testing.expectEqualStrings("the MCP config changed, and fx stopped the server", gone.why[0..gone.why_len]);
     // The kept server's call is still out; only its cancel ends it.
-    std.Io.sleep(testing.io, .fromMilliseconds(200), .awake) catch {};
-    try testing.expect(!kept.done.load(.acquire));
+    try testing.expect(!eventSetWithin(&kept.done, 200));
     kept.cancel.store(true, .release);
     kept_thread.join();
+    kept_joined = true;
     try testing.expectEqual(engine.Outcome.cancelled, kept.ended.?.outcome);
     try testing.expectEqual(@as(usize, 0), kept.why_len);
 }
@@ -8207,21 +8394,26 @@ test "a reload that changes a shared server's env ends this session's call on it
     try testing.expectEqual(@as(usize, 1), (try r.tools(a, "fake", null)).tools.len);
 
     const Caller = struct {
-        fn run(runtime: *Runtime, out: *?CallResult) void {
+        fn run(runtime: *Runtime, cancel: *std.atomic.Value(bool), out: *?CallResult) void {
             var ca: std.heap.ArenaAllocator = .init(testing.allocator);
             defer ca.deinit();
-            out.* = runtime.call(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", null, null) catch null;
+            out.* = runtime.call(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", cancel, null) catch null;
         }
     };
+    var cancel: std.atomic.Value(bool) = .init(false);
     var first: ?CallResult = null;
-    const caller = try std.Thread.spawn(.{}, Caller.run, .{ &r, &first });
-    // The owner has the call: it went out after the listing. A fixed window is
-    // needed because nothing tells the session its call reached the owner.
-    try testing.io.sleep(.fromMilliseconds(300), .awake);
+    const caller = try std.Thread.spawn(.{}, Caller.run, .{ &r, &cancel, &first });
+    var caller_joined = false;
+    defer if (!caller_joined) {
+        cancel.store(true, .release);
+        caller.join();
+    };
+    try waitForSlowCalls(&f, 1);
 
     const after = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server, .env = &two }};
     const done = try r.reload(&after, &f.inherited);
     caller.join();
+    caller_joined = true;
     const ended = first orelse return error.NoCallResult;
     try testing.expect(ended == .ended and ended.ended.outcome == .cancelled);
     try testing.expect(!done.kept[0]);
@@ -8258,20 +8450,25 @@ test "a reload that removes a shared server ends this session's call on it, and 
     try testing.expectEqual(@as(usize, 1), (try r.tools(a, "fake", null)).tools.len);
 
     const Caller = struct {
-        fn run(runtime: *Runtime, out: *?CallResult) void {
+        fn run(runtime: *Runtime, cancel: *std.atomic.Value(bool), out: *?CallResult) void {
             var ca: std.heap.ArenaAllocator = .init(testing.allocator);
             defer ca.deinit();
-            out.* = runtime.call(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", null, null) catch null;
+            out.* = runtime.call(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", cancel, null) catch null;
         }
     };
+    var cancel: std.atomic.Value(bool) = .init(false);
     var first: ?CallResult = null;
-    const caller = try std.Thread.spawn(.{}, Caller.run, .{ &r, &first });
-    // The owner has the call: it went out after the listing. A fixed window is
-    // needed because nothing tells the session its call reached the owner.
-    try testing.io.sleep(.fromMilliseconds(300), .awake);
+    const caller = try std.Thread.spawn(.{}, Caller.run, .{ &r, &cancel, &first });
+    var caller_joined = false;
+    defer if (!caller_joined) {
+        cancel.store(true, .release);
+        caller.join();
+    };
+    try waitForSlowCalls(&f, 1);
 
     const done = try r.reload(&.{}, &f.inherited);
     caller.join();
+    caller_joined = true;
     const ended = first orelse return error.NoCallResult;
     try testing.expect(ended == .ended and ended.ended.outcome == .cancelled);
     // A subagent's view from before must stop matching, so the catalog bumps.
@@ -8384,9 +8581,12 @@ test "two runtimes share one server through one owner, and one leaving keeps the
     var cancel = std.atomic.Value(bool).init(false);
     var outcome: ?engine.Outcome = null;
     const caller = try std.Thread.spawn(.{}, Caller.run, .{ &second, &cancel, &outcome });
-    // The second session's call must be in flight before the first leaves; a
-    // fixed window is needed because nothing tells the session that it is.
-    try testing.io.sleep(.fromMilliseconds(300), .awake);
+    var caller_joined = false;
+    defer if (!caller_joined) {
+        cancel.store(true, .release);
+        caller.join();
+    };
+    try waitForSlowCalls(&f, 1);
 
     // The second session hears where the server already is when it joins.
     try waitReady(&second, a);
@@ -8398,6 +8598,7 @@ test "two runtimes share one server through one owner, and one leaving keeps the
 
     cancel.store(true, .release);
     caller.join();
+    caller_joined = true;
     try testing.expectEqual(@as(?engine.Outcome, .cancelled), outcome);
     try testing.expect(try running(pid));
 }
@@ -8428,17 +8629,22 @@ test "an owner that dies ends a call in flight as lost, and the next call starts
     const first_pid = try pidOf(&r, a, "fake");
 
     const Caller = struct {
-        fn run(runtime: *Runtime, out: *?CallResult) void {
+        fn run(runtime: *Runtime, cancel: *std.atomic.Value(bool), out: *?CallResult) void {
             var ca: std.heap.ArenaAllocator = .init(testing.allocator);
             defer ca.deinit();
-            out.* = runtime.call(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", null, null) catch null;
+            out.* = runtime.call(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", cancel, null) catch null;
         }
     };
+    var cancel: std.atomic.Value(bool) = .init(false);
     var in_flight: ?CallResult = null;
-    const caller = try std.Thread.spawn(.{}, Caller.run, .{ &r, &in_flight });
-    // The call must be in flight when the owner dies; a fixed window is needed
-    // because nothing tells the session that the owner took it.
-    try testing.io.sleep(.fromMilliseconds(300), .awake);
+    const caller = try std.Thread.spawn(.{}, Caller.run, .{ &r, &cancel, &in_flight });
+    {
+        errdefer {
+            cancel.store(true, .release);
+            caller.join();
+        }
+        try waitForSlowCalls(&f, 1);
+    }
 
     // The owner dies under the call: what it was running may have run.
     stop.store(true, .release);
@@ -8482,22 +8688,27 @@ test "deinit while a shared call waits ends it and returns" {
     _ = try pidOf(&r, arena.allocator(), "fake");
 
     const Waiter = struct {
-        fn run(runtime: *Runtime, err_out: *?Error, outcome: *?engine.Outcome) void {
+        fn run(runtime: *Runtime, cancel: *std.atomic.Value(bool), err_out: *?Error, outcome: *?engine.Outcome) void {
             var ca: std.heap.ArenaAllocator = .init(testing.allocator);
             defer ca.deinit();
-            const result = runtime.call(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", null, null) catch |err| {
+            const result = runtime.call(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", cancel, null) catch |err| {
                 err_out.* = err;
                 return;
             };
             if (result == .ended) outcome.* = result.ended.outcome;
         }
     };
+    var cancel: std.atomic.Value(bool) = .init(false);
     var err_out: ?Error = null;
     var outcome: ?engine.Outcome = null;
-    const waiter = try std.Thread.spawn(.{}, Waiter.run, .{ &r, &err_out, &outcome });
-    // The call must be waiting when the runtime is torn down; a fixed window
-    // is needed because nothing tells the session that the owner took it.
-    try testing.io.sleep(.fromMilliseconds(300), .awake);
+    const waiter = try std.Thread.spawn(.{}, Waiter.run, .{ &r, &cancel, &err_out, &outcome });
+    {
+        errdefer {
+            cancel.store(true, .release);
+            waiter.join();
+        }
+        try waitForSlowCalls(&f, 1);
+    }
 
     const started = std.Io.Clock.awake.now(testing.io).toMilliseconds();
     r.deinit();
@@ -8552,4 +8763,175 @@ test "a cancel of a task that waits on the owner for its request stays requested
     const still_requested = calling.cancel(testing.io);
     try testing.expect(ending.await(testing.io));
     try testing.expect(still_requested);
+}
+
+test "toolsBatch cancels cleanly mid-flight when one server hangs" {
+    const hang_script =
+        \\#!/bin/sh
+        \\while IFS= read -r line; do
+        \\  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+        \\  case "$line" in
+        \\    *'"method":"server/discover"'*) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"Method not found"}}\n' "$id" ;;
+        \\    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"hang","version":"1"}}}\n' "$id" ;;
+        \\    *'"method":"tools/list"'*) printf x > "$1" ;;
+        \\  esac
+        \\done
+        \\
+    ;
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "hang", .data = hang_script, .flags = .{ .permissions = .executable_file } });
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const hang = try std.Io.Dir.path.join(a, &.{ f.home, "hang" });
+    const seen = try std.Io.Dir.path.join(a, &.{ f.home, "hang.seen" });
+    const configs = [_]mcp_contract.McpServerConfig{
+        .{ .name = "fast1", .command = f.server },
+        .{ .name = "hang", .command = hang, .args = &.{seen} },
+        .{ .name = "fast2", .command = f.server },
+    };
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+
+    var cancel = std.atomic.Value(bool).init(true);
+    try testing.expectEqual(@as(usize, 0), (try r.toolsBatch(a, &.{}, null)).len);
+    try testing.expectError(error.Cancelled, r.toolsBatch(a, &.{ "fast1", "hang" }, &cancel));
+
+    cancel.store(false, .release);
+    const Runner = struct {
+        fn run(runtime: *Runtime, flag: *std.atomic.Value(bool)) Error!void {
+            var local: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer local.deinit();
+            _ = try runtime.toolsBatch(local.allocator(), &.{ "fast1", "hang", "fast2" }, flag);
+        }
+    };
+    var task = try testing.io.concurrent(Runner.run, .{ &r, &cancel });
+    errdefer {
+        cancel.store(true, .release);
+        _ = task.cancel(testing.io) catch {};
+    }
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true });
+    defer _ = std.c.close(pipe[0]);
+    defer _ = std.c.close(pipe[1]);
+    const deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + 10_000;
+    while (true) {
+        if (f.tmp.dir.statFile(testing.io, "hang.seen", .{})) |_| break else |_| {}
+        if (std.Io.Clock.awake.now(testing.io).toMilliseconds() >= deadline) return error.Timeout;
+        var fds = [_]std.posix.pollfd{.{ .fd = pipe[0], .events = std.posix.POLL.IN, .revents = 0 }};
+        _ = std.posix.poll(&fds, 20) catch 0;
+    }
+    cancel.store(true, .release);
+    try testing.expectError(error.Cancelled, task.await(testing.io));
+}
+
+test "toolsBatch holds active count across its r.gpa allocations and frees" {
+    const CheckActive = struct {
+        child: Allocator,
+        active: *const std.atomic.Value(u32),
+        allocs: usize = 0,
+        frees: usize = 0,
+        saw_zero: bool = false,
+
+        const vtable: Allocator.VTable = .{
+            .alloc = allocFn,
+            .resize = resizeFn,
+            .remap = remapFn,
+            .free = freeFn,
+        };
+
+        fn allocator(self: *@This()) Allocator {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.allocs += 1;
+            if (self.active.load(.acquire) == 0) self.saw_zero = true;
+            return self.child.rawAlloc(len, alignment, ret_addr);
+        }
+
+        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.active.load(.acquire) == 0) self.saw_zero = true;
+            return self.child.rawResize(memory, alignment, new_len, ret_addr);
+        }
+
+        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.active.load(.acquire) == 0) self.saw_zero = true;
+            return self.child.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.frees += 1;
+            if (self.active.load(.acquire) == 0) self.saw_zero = true;
+            self.child.rawFree(memory, alignment, ret_addr);
+        }
+    };
+
+    var r: Runtime = undefined;
+    r.io = testing.io;
+    r.mutex = .init;
+    r.stopping = true;
+    r.active = .init(0);
+    var check: CheckActive = .{ .child = testing.allocator, .active = &r.active };
+    r.gpa = check.allocator();
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectError(error.Stopped, r.toolsBatch(arena.allocator(), &.{"alpha"}, null));
+    try testing.expectEqual(@as(usize, 4), check.allocs);
+    try testing.expectEqual(@as(usize, 4), check.frees);
+    try testing.expect(!check.saw_zero);
+    try testing.expectEqual(@as(u32, 0), r.active.load(.acquire));
+}
+
+test "drain and toolsBatch resolve more than 56 idle-kept non-shared servers without dropping events" {
+    const server_count = 64;
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var configs: [server_count]mcp_contract.McpServerConfig = undefined;
+    var names: [server_count][]const u8 = undefined;
+    for (0..server_count) |k| {
+        const name = try fmt_rt.allocPrint(a, "s{d}", .{k});
+        names[k] = name;
+        configs[k] = .{ .name = name, .command = f.server };
+    }
+    var opts = f.options();
+    opts.share = null;
+    var r: Runtime = undefined;
+    try r.startOwner(testing.allocator, testing.io, &configs, &f.inherited, opts, false);
+    defer r.deinit();
+    try testing.expectEqual(@as(usize, server_count), r.engine.slots.items.len);
+    for (r.engine.slots.items) |slot| slot.gate.kept = true;
+    for (r.flags) |*flag| flag.attempts.ready = true;
+
+    // Single `drain` pass with all 64 requests queued exceeds `Engine.events` (56).
+    var reqs: [server_count]Request = undefined;
+    for (names, &reqs) |name, *req| {
+        req.* = .{ .kind = .{ .tools = name }, .alloc = a };
+        try r.post(req);
+    }
+    try testing.expect(!r.drain());
+    r.flush();
+    try testing.expectEqual(@as(usize, 0), r.tool_waiters.items.len);
+    for (&reqs) |*req| {
+        try testing.expect(req.done.isSet());
+        try testing.expect(req.result == .tools);
+    }
+
+    // End-to-end `toolsBatch` with the owner thread running resolves all 64.
+    r.thread = try std.Thread.spawn(.{}, Runtime.run, .{&r});
+    const results = try r.toolsBatch(a, &names, null);
+    try testing.expectEqual(@as(usize, server_count), results.len);
+    for (results) |result| try testing.expect(result == .tools);
 }

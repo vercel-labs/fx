@@ -11,7 +11,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { waitForCondition, waitForPath } from "./fixtures/shared-helpers";
+import { waitForPath } from "./fixtures/shared-helpers";
 import { fxChildEnv, runFx } from "../evals/eval-helpers";
 import { LineQueue } from "./line-queue";
 import { savedText } from "./saved-sessions";

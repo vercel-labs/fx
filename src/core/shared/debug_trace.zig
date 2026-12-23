@@ -9,6 +9,13 @@ const Allocator = std.mem.Allocator;
 /// environment holds no `FX_TRACE*`, and the log's formatting is not built.
 const trace_compiled_in = build_options.trace_log;
 
+/// Whether this artifact includes `/trace` (`core/app/trace_report.zig`) and
+/// should keep in-memory diagnostic rings. Headless `libfx_kernel` artifacts
+/// (`fx-core.wasm`, `libfx-napi`) never import `core/app/`, so gating collection
+/// out here drops ~640 KiB of write-only `.bss` ring buffers from `fx-core.wasm`
+/// (`RULES.md` R1.8, R6.2).
+pub const local_diagnostics_enabled = !build_options.libfx_kernel;
+
 const State = struct {
     configured: bool = false,
     enabled: bool = false,
@@ -37,6 +44,10 @@ pub const TraceContext = struct {
     /// line counts tries (`RequestRecovery.tryNumber`); 0 for a request that
     /// is not a turn's own.
     try_number: u16 = 0,
+    /// Recovery backoff step for this send (`recovery.State.backoff_step`); 0 when unset.
+    backoff_step: u8 = 0,
+    /// Recovery offline probe step for this send (`recovery.State.offline_step`); 0 when unset.
+    offline_step: u8 = 0,
 };
 
 var state_mutex: std.Io.Mutex = .init;
@@ -51,6 +62,7 @@ pub fn configureFromEnv(alloc: Allocator, workspace_root: []const u8) void {
     const options = loadOptionsFromEnv(alloc, workspace_root) catch return;
     defer if (options.file_path) |path| alloc.free(path);
     if (options.file_path == null and !options.stderr_enabled) return;
+    // Env tracing is optional; keep running if the trace sink cannot open.
     configure(options) catch {};
 }
 

@@ -11,8 +11,11 @@ import stat
 import struct
 import subprocess
 import sys
+import contextlib
+import io
 import tempfile
 import textwrap
+import types
 import time
 import unittest
 import warnings
@@ -1065,6 +1068,54 @@ class AddonInputTests(unittest.TestCase):
                     else:
                         with self.assertRaisesRegex(PgsoError, "requires LLVM 22.1.8"):
                             require_llvm_version(tool, "opt")
+
+    def test_apply_profile_uses_large_cap_and_fails_closed_on_truncation(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = pathlib.Path(folder)
+            paths = addon.AddonPaths(root)
+            paths.logs.mkdir(parents=True)
+            paths.bitcode.write_bytes(b"BC\xc0\xde")
+            profile = root / "merged.profdata"
+            profile.write_bytes(b"prof")
+            warnings_file = root / "addon-warnings.txt"
+            warnings_file.write_text(
+                "warning: /tmp/addon.bc: function control flow change detected (hash mismatch) func_one\n"
+                "warning: /tmp/addon.bc: function control flow change detected (hash mismatch) func_two\n",
+                encoding="utf-8",
+            )
+            fake_opt = root / "opt"
+            fake_opt.write_text(
+                "#!/usr/bin/env python3\n"
+                "import pathlib, sys\n"
+                f"sys.stderr.write(pathlib.Path({str(warnings_file)!r}).read_text(encoding='utf-8'))\n"
+                "out = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])\n"
+                "out.parent.mkdir(parents=True, exist_ok=True)\n"
+                "out.write_bytes(b'BC\\xc0\\xde')\n",
+                encoding="utf-8",
+            )
+            fake_opt.chmod(0o755)
+            tools = types.SimpleNamespace(llvm=lambda name: fake_opt)
+            with (
+                mock.patch.object(addon, "LARGE_OUTPUT_CHARS", 128),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+                self.assertRaisesRegex(
+                    PgsoError, "addon profile use stderr exceeded the 128 character capture limit"
+                ),
+            ):
+                addon.apply_profile(tools, paths, profile)
+
+            # Verify >1 MiB hash-mismatch stderr is captured in full when under LARGE_OUTPUT_CHARS.
+            line = "warning: /tmp/addon.bc: function control flow change detected (hash mismatch) core.addon.func_{:05d}\n"
+            warnings_file.write_text("".join(line.format(i) for i in range(12_000)), encoding="utf-8")
+            with (
+                mock.patch.object(addon, "SIZE_PASSES", ()),
+                mock.patch.object(addon, "_run", side_effect=lambda _t, argv, _p, _l: pathlib.Path(argv[-1]).write_bytes(b"BC\xc0\xde")),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                _final, mismatched = addon.apply_profile(tools, paths, profile)
+            self.assertEqual(12_000, len(mismatched))
 
 
 if __name__ == "__main__":

@@ -204,7 +204,7 @@ fn streamCompletion(
 
 fn requestDeadlineExpired(request: stream_provider.ModelRequest) bool {
     const deadline = request.deadline orelse return false;
-    const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
+    const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), deadline.clock);
     return !std.Io.Clock.Timestamp.compare(now, .lt, deadline);
 }
 
@@ -308,8 +308,9 @@ pub fn streamPrepared(
         .session_id = request.session_id,
     });
 
+    const connect_clock: std.Io.Clock = if (request.deadline) |deadline| deadline.clock else .awake;
     var connect_deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
-        .clock = .awake,
+        .clock = connect_clock,
         .raw = .fromMilliseconds(connect_timeout_ms),
     });
     if (request.deadline) |deadline| {
@@ -766,6 +767,7 @@ const TestResponseFixture = struct {
     thread: ?std.Thread = null,
     server_open: bool = true,
     stopping: std.atomic.Value(bool) = .init(false),
+    stop_event: std.Io.Event = .unset,
     reached_stage: std.atomic.Value(bool) = .init(false),
     failure: ?anyerror = null,
 
@@ -786,6 +788,7 @@ const TestResponseFixture = struct {
     fn deinit(self: *@This()) void {
         if (!self.server_open) return;
         self.stopping.store(true, .seq_cst);
+        self.stop_event.set(io_mod.getIo());
         if (self.thread) |thread| {
             thread.join();
             self.thread = null;
@@ -840,10 +843,7 @@ const TestResponseFixture = struct {
             },
         }
         self.reached_stage.store(true, .seq_cst);
-        while (!self.stopping.load(.seq_cst)) {
-            var sleep_io: std.Io.Threaded = .init_single_threaded;
-            sleep_io.io().sleep(.fromMilliseconds(5), .real) catch {};
-        }
+        self.stop_event.waitUncancelable(io_mod.getIo());
     }
 };
 
