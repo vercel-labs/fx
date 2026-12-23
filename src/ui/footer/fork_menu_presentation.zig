@@ -276,7 +276,10 @@ fn questionText(buf: *[64]u8, count: usize) []const u8 {
 }
 
 fn composeHeaderRow(alloc: Allocator, detail: []const u8, width: u16) !std.ArrayList(u8) {
-    return menu_header.compose(alloc, .{ .title = "fork", .detail = detail }, width);
+    const title = "fork";
+    // A sentence cut in its middle says nothing, so it shows whole or not at all.
+    const fits = title.len + 2 + detail.len <= width;
+    return menu_header.compose(alloc, .{ .title = title, .detail = if (fits) detail else "" }, width);
 }
 
 fn composeStyledLayoutRow(
@@ -482,7 +485,7 @@ test "fork menu shows each prompt in at most three lines, ending a cut one with 
     // Width 20: indent 2, gutter 3 ("1  "), right margin 1 -> 14 text cols.
     try std.testing.expectEqual(@as(u16, 11), menuRowCount(projection, 20, max_inline_rows));
     const expected = [_][]const u8{
-        "Fork 2",
+        "fork",
         "",
         "  1  one two three",
         "     four five six",
@@ -498,7 +501,7 @@ test "fork menu shows each prompt in at most three lines, ending a cut one with 
         const row = try testRow(projection, @intCast(row_index), 20, max_inline_rows);
         defer std.testing.allocator.free(row.text);
         try std.testing.expectEqualStrings(text, row.text);
-        try std.testing.expectEqual(row_index == 0 or row_index == 6 or row_index == 7, row.selected);
+        try std.testing.expectEqual(row_index == 6 or row_index == 7, row.selected);
     }
 }
 
@@ -512,7 +515,7 @@ test "fork menu lists prompts oldest first and opens on the row below the newest
     // window past the end.
     var projection: ForkMenuProjection = .{ .points = &points, .selected = points.len, .window_start = std.math.maxInt(usize) };
     const full = [_][]const u8{
-        "Fork 3  Select a prompt to fork before",
+        "fork  Select a prompt to fork before",
         "",
         "  1  first",
         "",
@@ -526,7 +529,7 @@ test "fork menu lists prompts oldest first and opens on the row below the newest
         const row = try testRow(projection, @intCast(row_index), 40, 9);
         defer std.testing.allocator.free(row.text);
         try std.testing.expectEqualStrings(text, row.text);
-        try std.testing.expectEqual(row_index == 0 or row_index == 8, row.selected);
+        try std.testing.expectEqual(row_index == 8, row.selected);
     }
 
     // Five rows give header, gap, and three body rows: two rows and the gap
@@ -563,7 +566,7 @@ test "fork menu asks once about the subagents under the chosen prompt" {
     try std.testing.expectEqual(@as(u16, 5), menuRowCount(projection, 40, max_inline_rows));
     const header = try testRow(projection, 0, 40, max_inline_rows);
     defer std.testing.allocator.free(header.text);
-    try std.testing.expectEqualStrings("Fork", header.text);
+    try std.testing.expectEqualStrings("fork", header.text);
     const prompt = try testRow(projection, 2, 40, max_inline_rows);
     defer std.testing.allocator.free(prompt.text);
     try std.testing.expectEqualStrings("  first", prompt.text);
@@ -633,7 +636,7 @@ test "fork menu draws header, count, gap, and aligned prompt numbers on the VT g
     defer wide.deinit();
     try std.testing.expectEqual(@as(u16, 10), menuRowCount(projection, 80, max_inline_rows));
     const expected_wide = [_][]const u8{
-        "Fork 3  Select a prompt to fork before",
+        "fork  Select a prompt to fork before",
         "",
         "  1  Fix login bug",
         "",
@@ -655,13 +658,13 @@ test "fork menu draws header, count, gap, and aligned prompt numbers on the VT g
     defer narrow.deinit();
     const narrow_header = try gridRow(narrow, alloc, 0);
     defer alloc.free(narrow_header);
-    try std.testing.expectEqualStrings("Fork 3", narrow_header);
+    try std.testing.expectEqualStrings("fork", narrow_header);
 
     // Tiny vertical budget drops gap at 2 rows and header at 1 row.
     try std.testing.expectEqual(@as(u16, 2), menuRowCount(projection, 80, 2));
     const two_row_header = try testRow(projection, 0, 80, 2);
     defer alloc.free(two_row_header.text);
-    try std.testing.expectEqualStrings("Fork 3  Select a prompt to fork before", two_row_header.text);
+    try std.testing.expectEqualStrings("fork  Select a prompt to fork before", two_row_header.text);
     const two_row_item = try testRow(projection, 1, 80, 2);
     defer alloc.free(two_row_item.text);
     try std.testing.expectEqualStrings("  3  Update readme", two_row_item.text);
@@ -685,7 +688,7 @@ test "fork menu skips blank lines and labels empty prompts" {
     defer grid.deinit();
     try std.testing.expectEqual(@as(u16, 8), menuRowCount(projection, 40, max_inline_rows));
     const expected = [_][]const u8{
-        "Fork 2  Select a prompt to fork before",
+        "fork  Select a prompt to fork before",
         "",
         "  1  Line one",
         "     Line four after blanks",
@@ -815,7 +818,7 @@ test "fork subagent question separates prompt, keeps prompt start when tight, an
     defer wide.deinit();
     try std.testing.expectEqual(@as(u16, 6), menuRowCount(projection, 80, max_inline_rows));
     const expected_wide = [_][]const u8{
-        "Fork",
+        "fork",
         "",
         "  Second prompt with some extra words to see how it renders above the subagent",
         "  question",
