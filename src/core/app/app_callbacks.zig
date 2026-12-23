@@ -546,6 +546,8 @@ pub fn Bindings(comptime App: type) type {
                 .propagate_grant = agentPropagateGrant,
                 .push_event = agentPushEvent,
                 .push_text = agentPushText,
+                .note_held_language_chunk = agentNoteHeldLanguageChunk,
+                .clear_held_language_text = agentClearHeldLanguageText,
                 .push_tool_lifecycle = agentPushToolLifecycle,
                 .early_tool_request_notices = true,
                 .pending_tool_headers = true,
@@ -791,6 +793,7 @@ pub fn Bindings(comptime App: type) type {
                 .write_user_prompt = workerBridgeWriteUserPrompt,
                 .write_user_prompt_with_skill_bindings = workerBridgeWriteUserPromptWithSkillBindings,
                 .append_text = workerBridgeAppendText,
+                .append_restart_notice = workerBridgeAppendRestartNotice,
                 .append_table = workerBridgeAppendTable,
                 .append_code_block = workerBridgeAppendCodeBlock,
                 .append_thematic_rule = workerBridgeAppendThematicRule,
@@ -1004,12 +1007,14 @@ pub fn Bindings(comptime App: type) type {
         pub fn onWebSearchProgress(ctx: *anyopaque, call_id: []const u8, progress: types.WebSearchProgress) void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
+            // Best-effort progress update; this void callback cannot propagate errors.
             app_worker_runtime.Runtime(App).pushWebSearchProgress(app, agent, call_id, progress) catch {};
         }
 
         pub fn onWebFetchProgress(ctx: *anyopaque, call_id: []const u8, progress: types.WebFetchProgress) void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
+            // Best-effort progress update; this void callback cannot propagate errors.
             app_worker_runtime.Runtime(App).pushWebFetchProgress(app, agent, call_id, progress) catch {};
         }
 
@@ -1655,6 +1660,20 @@ pub fn Bindings(comptime App: type) type {
             try app_worker_runtime.Runtime(App).pushEvent(app, agent, owned_event);
         }
 
+        fn agentNoteHeldLanguageChunk(ctx: *anyopaque, expected: ?@import("../shared/language_script.zig").Script, chunk: []const u8) void {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            if (comptime @hasDecl(@TypeOf(agent.worker), "appendHeldLanguageChunk")) {
+                agent.worker.appendHeldLanguageChunk(std.heap.c_allocator, expected, chunk);
+            }
+        }
+
+        fn agentClearHeldLanguageText(ctx: *anyopaque) void {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            if (comptime @hasDecl(@TypeOf(agent.worker), "clearHeldLanguageText")) {
+                agent.worker.clearHeldLanguageText();
+            }
+        }
+
         fn agentPushText(ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
@@ -1997,6 +2016,17 @@ pub fn Bindings(comptime App: type) type {
         fn workerBridgeAppendText(ctx: *anyopaque, text: []const u8) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
+            try app.pacer.enqueue(app.alloc, text);
+        }
+
+        fn workerBridgeAppendRestartNotice(ctx: *anyopaque, text: []const u8) !void {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            const app = appOf(agent);
+            app.pacer.dropTail();
+            if (comptime @hasDecl(@TypeOf(app.shell), "appendAssistantRestartNotice")) {
+                _ = try app.shell.appendAssistantRestartNotice(app.alloc, text);
+                return;
+            }
             try app.pacer.enqueue(app.alloc, text);
         }
 
@@ -2348,7 +2378,7 @@ const FakeWorker = struct {
             switch (event) {
                 .assistant_presentation => |presentation| switch (presentation) {
                     .table, .code_block => return error.TestSemanticPresentationPublicationFailure,
-                    .text, .thematic_rule, .attempt_start, .operational_text_shown, .attempt_restart, .assistant_tail, .staged_assistant_tail => {},
+                    .text, .thematic_rule, .attempt_start, .operational_text_shown, .cancelled_held_begin, .cancelled_held_end, .attempt_restart, .assistant_tail, .staged_assistant_tail => {},
                 },
                 else => {},
             }

@@ -206,6 +206,13 @@ pub const Capabilities = struct {
     supports_web_search: bool = false,
     supports_explicit_caching: bool = false,
     supports_implicit_caching: bool = false,
+    /// True for AI Gateway models verified to accept the higher long-decode
+    /// full-window output bound when `max_output_tokens >= context_window` and
+    /// `context_window >= full_window_long_decode_min_context_tokens`. Set by
+    /// `vercel_model_policy.capabilitiesForModel`; `max_output_tokens` stays raw.
+    /// A future change rendering `requestOutputTokens` in `/model` must pass
+    /// `fallbackModelCapabilities` into `appendMenuItem` so this flag reaches it.
+    full_window_long_decode: bool = false,
     parallel_tool_calls: ?bool = null,
     context_window: ?u32 = null,
     max_output_tokens: ?u32 = null,
@@ -287,6 +294,8 @@ pub fn resolveForApp(comptime App: type, app: *App, model: []const u8) Capabilit
 // A catalog output limit that fills the whole context window cannot bound a real request, and
 // omitting the limit lets some providers stop replies at a few thousand tokens.
 const full_window_output_tokens: u32 = 65_536;
+const full_window_long_decode_output_tokens: u32 = 125_000;
+const full_window_long_decode_min_context_tokens: u32 = 1_000_000;
 const full_window_output_divisor: u32 = 8;
 
 /// The output limit for the one retry of a reply the provider cut short before
@@ -331,60 +340,16 @@ test "a cut reply raises only an unset limit" {
     }
 }
 
-/// The effort for the one resend of a reply that spent its whole output limit
-/// with nothing usable: `low` when the model offers it below the effort the
-/// request used, so the resend reasons less; null resends at the same effort.
-/// An effort the model does not list ran at its fitted level
-/// (`effectiveEffort`), or at the model's default when nothing fits.
-pub fn lengthResendEffort(capabilities: Capabilities, current: types.ReasoningEffort) ?types.ReasoningEffort {
-    const low = types.ReasoningEffort.literal("low");
-    // Only a model that lists `low` itself resends at it.
-    if (!listsEffort(capabilities.reasoning_efforts.slice(), low)) return null;
-    const low_index = reasoningEffortIndex(capabilities, low);
-    const current_index = reasoningEffortIndex(capabilities, current);
-    return if (current_index == 0 or low_index < current_index) low else null;
-}
-
-test "length resend lowers effort to low only when that reasons less" {
-    const efforts = [_]types.ReasoningEffort{
-        types.ReasoningEffort.literal("none"),
-        types.ReasoningEffort.literal("minimal"),
-        types.ReasoningEffort.literal("low"),
-        types.ReasoningEffort.literal("high"),
-    };
-    const caps = Capabilities{ .reasoning_efforts = .fromSlice(&efforts) };
-    const low = types.ReasoningEffort.literal("low");
-    const cases = [_]struct { current: types.ReasoningEffort, expected: ?types.ReasoningEffort }{
-        .{ .current = .auto, .expected = low },
-        .{ .current = types.ReasoningEffort.literal("high"), .expected = low },
-        .{ .current = types.ReasoningEffort.literal("unlisted"), .expected = low },
-        .{ .current = low, .expected = null },
-        .{ .current = types.ReasoningEffort.literal("minimal"), .expected = null },
-        .{ .current = types.ReasoningEffort.literal("none"), .expected = null },
-    };
-    for (cases) |case| {
-        const got = lengthResendEffort(caps, case.current);
-        if (case.expected) |expected| {
-            try std.testing.expect(got != null and got.?.eql(expected));
-        } else {
-            try std.testing.expectEqual(@as(?types.ReasoningEffort, null), got);
-        }
-    }
-
-    const without_low = [_]types.ReasoningEffort{
-        types.ReasoningEffort.literal("medium"),
-        types.ReasoningEffort.literal("high"),
-    };
-    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), lengthResendEffort(.{ .reasoning_efforts = .fromSlice(&without_low) }, .auto));
-    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), lengthResendEffort(.{}, .auto));
-}
-
 /// Output tokens to request and reserve for one model call, or null to leave the limit unset.
 pub fn requestOutputTokens(capabilities: Capabilities) ?u32 {
     const advertised = capabilities.max_output_tokens orelse return null;
     const window = capabilities.context_window orelse return advertised;
     if (advertised < window) return advertised;
-    return @min(full_window_output_tokens, window / full_window_output_divisor);
+    const cap = if (capabilities.full_window_long_decode and window >= full_window_long_decode_min_context_tokens)
+        full_window_long_decode_output_tokens
+    else
+        full_window_output_tokens;
+    return @min(cap, window / full_window_output_divisor);
 }
 
 test "request output limit bounds full-window catalog limits" {
@@ -415,6 +380,43 @@ test "full-window output fallback allows 65536 tokens while staying inside one e
     try std.testing.expectEqual(@as(?u32, 65_536), cutReplyOutputTokens(.{}));
     try std.testing.expectEqual(@as(?u32, 65_536), cutReplyOutputTokens(.{ .context_window = 1_000_000 }));
     try std.testing.expectEqual(@as(?u32, null), cutReplyOutputTokens(.{ .context_window = 1_000_000, .max_output_tokens = 1_000_000 }));
+}
+
+test "request output limit raises full-window bound to 125000 only with full_window_long_decode at or above 1M" {
+    const cases = [_]struct {
+        capabilities: Capabilities,
+        expected: ?u32,
+    }{
+        // Default flag stays bounded at 65,536 even at 1M+.
+        .{ .capabilities = .{ .context_window = 1_000_000, .max_output_tokens = 1_000_000 }, .expected = 65_536 },
+        .{ .capabilities = .{ .context_window = 1_048_576, .max_output_tokens = 1_048_576 }, .expected = 65_536 },
+        // Long-decode flag applies strictly at context_window >= 1,000,000 and stays capped at 125,000.
+        .{ .capabilities = .{ .context_window = 1_000_000, .max_output_tokens = 1_000_000, .full_window_long_decode = true }, .expected = 125_000 },
+        .{ .capabilities = .{ .context_window = 1_000_000, .max_output_tokens = 2_000_000, .full_window_long_decode = true }, .expected = 125_000 },
+        .{ .capabilities = .{ .context_window = 1_048_576, .max_output_tokens = 1_048_576, .full_window_long_decode = true }, .expected = 125_000 },
+        .{ .capabilities = .{ .context_window = 2_000_000, .max_output_tokens = 2_000_000, .full_window_long_decode = true }, .expected = 125_000 },
+        .{ .capabilities = .{ .context_window = std.math.maxInt(u32), .max_output_tokens = std.math.maxInt(u32), .full_window_long_decode = true }, .expected = 125_000 },
+        // Below 1,000,000 keeps the standard 65,536 ceiling / window / 8 bound.
+        .{ .capabilities = .{ .context_window = 999_999, .max_output_tokens = 999_999, .full_window_long_decode = true }, .expected = 65_536 },
+        .{ .capabilities = .{ .context_window = 600_000, .max_output_tokens = 600_000, .full_window_long_decode = true }, .expected = 65_536 },
+        .{ .capabilities = .{ .context_window = 524_288, .max_output_tokens = 524_288, .full_window_long_decode = true }, .expected = 65_536 },
+        .{ .capabilities = .{ .context_window = 100_000, .max_output_tokens = 100_000, .full_window_long_decode = true }, .expected = 12_500 },
+        .{ .capabilities = .{ .context_window = 7, .max_output_tokens = 7, .full_window_long_decode = true }, .expected = 0 },
+        // Missing window or explicit limits below context_window pass through unchanged.
+        .{ .capabilities = .{ .context_window = null, .max_output_tokens = 1_000_000, .full_window_long_decode = true }, .expected = 1_000_000 },
+        .{ .capabilities = .{ .context_window = 1_000_000, .max_output_tokens = null, .full_window_long_decode = true }, .expected = null },
+        .{ .capabilities = .{ .context_window = 1_000_000, .max_output_tokens = 0, .full_window_long_decode = true }, .expected = 0 },
+        .{ .capabilities = .{ .context_window = 1_000_000, .max_output_tokens = 60_000, .full_window_long_decode = true }, .expected = 60_000 },
+        .{ .capabilities = .{ .context_window = 1_000_000, .max_output_tokens = 65_536, .full_window_long_decode = true }, .expected = 65_536 },
+        .{ .capabilities = .{ .context_window = 1_000_000, .max_output_tokens = 200_000, .full_window_long_decode = true }, .expected = 200_000 },
+        .{ .capabilities = .{ .context_window = 1_000_000, .max_output_tokens = 999_999, .full_window_long_decode = true }, .expected = 999_999 },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(case.expected, requestOutputTokens(case.capabilities));
+    }
+    // Cut-reply retries without an advertised limit remain bounded at 65,536.
+    try std.testing.expectEqual(@as(?u32, 65_536), cutReplyOutputTokens(.{ .context_window = 1_000_000, .full_window_long_decode = true }));
+    try std.testing.expectEqual(@as(?u32, null), cutReplyOutputTokens(.{ .context_window = 1_000_000, .max_output_tokens = 1_000_000, .full_window_long_decode = true }));
 }
 
 /// Whether a model's levels can refuse `effort`. The default effort names no

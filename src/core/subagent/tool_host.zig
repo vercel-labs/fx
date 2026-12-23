@@ -1010,7 +1010,10 @@ pub const Runtime = struct {
         const from_root = std.mem.eql(u8, options.caller_id, self.root_id);
 
         switch (request.*) {
-            .wait => return self.waitForMail(alloc, options),
+            .wait => {
+                if (!from_root) return self.refuse(alloc, .{ .caller_unavailable = .not_owner });
+                return self.waitForMail(alloc, options);
+            },
             .status => {
                 if (!from_root) return self.refuse(alloc, .{ .caller_unavailable = .not_owner });
                 return self.statusOf(alloc, request.status.agent);
@@ -1526,15 +1529,27 @@ pub const Runtime = struct {
     /// only noted approvals left for this owner to answer. While mail is on its
     /// way, or a child's approval is registered but not yet marked noted, it
     /// looks again every `handoff_recheck_ms`.
-    fn awaitPost(self: *Runtime, worker: *worker_runtime.WorkerRuntime) WaitOutcome {
+    /// A set `cancel` returns `.stopped`, polled every `cancel_poll` if external.
+    fn awaitPost(
+        self: *Runtime,
+        worker: *worker_runtime.WorkerRuntime,
+        cancel: ?*const std.atomic.Value(bool),
+    ) WaitOutcome {
         const recheck: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(handoff_recheck_ms), .clock = .awake } };
+        const external_cancel = cancel != null and cancel != &worker.worker_cancel_requested;
         while (self.mailOnTheWay() or (self.onlyApprovalWaits() and !self.approvals.allPendingNoted(self.root_id))) {
+            if (cancel) |flag| if (flag.load(.seq_cst)) return .{ .wake = .stopped };
             if (worker.waitForPostOrNudgeTimeout(recheck)) |wake| return .{ .wake = wake };
         }
+        if (cancel) |flag| if (flag.load(.seq_cst)) return .{ .wake = .stopped };
         if (self.nothingCanArrive(worker)) return .quiet;
         if (self.onlyNotedApprovalsRemain(worker)) return .approvals_waiting;
         end_test_controls.noteWaitBlocking();
-        return .{ .wake = worker.waitForPostOrNudge() };
+        if (!external_cancel) return .{ .wake = worker.waitForPostOrNudge() };
+        while (true) {
+            if (cancel.?.load(.seq_cst)) return .{ .wake = .stopped };
+            if (worker.waitForPostOrNudgeTimeout(cancel_poll)) |wake| return .{ .wake = wake };
+        }
     }
 
     pub const TreeWake = enum { mail, quiet, stopped, approvals_unanswered };
@@ -3039,6 +3054,7 @@ pub const Runtime = struct {
     /// caller is stopped. Returns at once when nothing can still arrive.
     fn waitForMail(self: *Runtime, alloc: Allocator, options: ExecuteOptions) !ManagedExecutionResult {
         const worker = options.caller_worker orelse return self.refuse(alloc, .wait_unavailable);
+        if (options.cancel_flag) |flag| if (flag.load(.seq_cst)) return error.Cancelled;
         if (try self.holdForUserAnswer(options)) {
             debug_trace.eventf("mailbox", "wait_skipped", .{}, "agent={s} reason=user_answer_owed", .{self.ownerName()});
             return self.encodeManaged(alloc, .{ .ok = true, .result = answer_owed });
@@ -3060,7 +3076,7 @@ pub const Runtime = struct {
         defer roster_arena.deinit();
         const waited_for = try self.roster(roster_arena.allocator(), true);
         debug_trace.eventf("mailbox", "wait_begin", .{}, "agent={s}", .{self.ownerName()});
-        const wake = switch (self.awaitPost(worker)) {
+        var wake = switch (self.awaitPost(worker, options.cancel_flag)) {
             .quiet => {
                 debug_trace.eventf("mailbox", "wait_end", .{}, "agent={s} reason=quiet", .{self.ownerName()});
                 return self.encodeManaged(alloc, .{ .ok = true, .result = nothing_can_arrive, .subagents = waited_for });
@@ -3071,6 +3087,9 @@ pub const Runtime = struct {
             },
             .wake => |value| value,
         };
+        if (options.cancel_flag) |flag| {
+            if (flag.load(.seq_cst)) wake = .stopped;
+        }
         // Mail joins the owner's running turn only where the host marks its
         // turns; elsewhere, as in ACP, it starts the next one, and the owner
         // must end this turn to read it (`tests/tla/subagent/MainMail.tla`
@@ -3352,12 +3371,12 @@ pub const Runtime = struct {
         // The open subagents a status that names none reports on, named in
         // its result for its row.
         var open: std.ArrayList([]const u8) = .empty;
-        // Read before the locks below: the owner takes the registry's lock
-        // under its own mutex.
-        const calls = try self.managed.currentCalls(a);
-        const now_ms = io_mod.awakeMilliTimestamp();
         self.admission_mutex.lockUncancelable(io_mod.getIo());
         defer self.admission_mutex.unlock(io_mod.getIo());
+        // Read before the state-store lock below: the owner takes the
+        // registry's lock under its own mutex.
+        const calls = try self.managed.currentCalls(a);
+        const now_ms = io_mod.awakeMilliTimestamp();
         const waits = try self.userWaitsLocked(a);
         var lock = self.managed.state_store.acquireLock();
         defer lock.release();
@@ -3372,13 +3391,18 @@ pub const Runtime = struct {
                 if (std.mem.eql(u8, item.child_id, child.id)) waiting += 1;
             }
             if (listed > 0) out.writer.writeByte('\n') catch return error.OutOfMemory;
-            out.writer.print("{s}: {s}", .{ name, self.childStateLocked(child, waits).label() }) catch return error.OutOfMemory;
+            const state = self.childStateLocked(child, waits);
+            out.writer.print("{s}: {s}", .{ name, state.label() }) catch return error.OutOfMemory;
+            var showed_call = false;
             if (self.isBusyLocked(child.id)) for (calls) |entry| {
                 if (!std.mem.eql(u8, entry.child_id, child.id)) continue;
-                out.writer.print(", in {s} for ", .{entry.call.label()}) catch return error.OutOfMemory;
-                activity_status.writeElapsed(&out.writer, @intCast(entry.call.runningMs(now_ms) / std.time.ms_per_s)) catch return error.OutOfMemory;
+                const active_call = entry.call orelse break;
+                out.writer.print(", in {s} for ", .{active_call.label()}) catch return error.OutOfMemory;
+                activity_status.writeElapsed(&out.writer, @intCast(active_call.runningMs(now_ms) / std.time.ms_per_s)) catch return error.OutOfMemory;
+                showed_call = true;
                 break;
             };
+            if (state == .working) try writeChildActivity(&out.writer, calls, child.id, showed_call, now_ms);
             if (waiting > 0) out.writer.print(", {d} waiting message{s}", .{ waiting, if (waiting == 1) "" else "s" }) catch return error.OutOfMemory;
             if (child.last_outcome) |outcome| out.writer.print(", last work {s}", .{@tagName(outcome)}) catch return error.OutOfMemory;
             out.writer.print(", reports {s}", .{@tagName(child.report_rule)}) catch return error.OutOfMemory;
@@ -4109,8 +4133,8 @@ pub const Runtime = struct {
     /// registry binding goes with it: main's later answer finds nothing and
     /// reads that the request is no longer waiting
     /// (`tests/tla/subagent/TuiParentApproval.tla` AnswerOnce).
-    pub fn withdrawAnsweredApproval(self: *Runtime, child_id: []const u8) usize {
-        return self.approvals.withdrawChild(child_id);
+    pub fn withdrawAnsweredApproval(self: *Runtime, child_id: []const u8, request_id: u64) usize {
+        return self.approvals.withdrawChild(child_id, request_id);
     }
 
     /// Whether `child_id`'s worker request `request_id` waits on this host's
@@ -4212,6 +4236,12 @@ pub const Runtime = struct {
     /// reach the app instead of the turn.
     pub fn noteChildCall(self: *Runtime, child_id: []const u8, call_id: []const u8, label: ?[]const u8) void {
         self.managed.noteCall(child_id, call_id, label, io_mod.awakeMilliTimestamp());
+    }
+
+    /// Records the latest turn phase in child `child_id`'s running turn, for
+    /// status, for hosted children whose events reach the interactive app.
+    pub fn noteChildPhase(self: *Runtime, child_id: []const u8, step_id: u64, phase: types.TurnPhase) void {
+        self.managed.notePhase(child_id, step_id, phase, io_mod.awakeMilliTimestamp());
     }
 
     const ChildProfile = union(enum) {
@@ -4712,6 +4742,36 @@ pub const Runtime = struct {
         return .{ .success = false, .body = try why.body(alloc) };
     }
 };
+
+fn writeChildActivity(writer: *std.Io.Writer, entries: anytype, child_id: []const u8, showed_call: bool, now_ms: i64) Allocator.Error!void {
+    for (entries) |entry| {
+        if (!std.mem.eql(u8, entry.child_id, child_id)) continue;
+        const act = entry.activity orelse return;
+        var printed_step = false;
+        if (!showed_call) if (act.phase) |phase| switch (phase) {
+            .thinking => {
+                writer.writeAll(", thinking for ") catch return error.OutOfMemory;
+                activity_status.writeElapsed(writer, @intCast(act.phaseMs(now_ms) / std.time.ms_per_s)) catch return error.OutOfMemory;
+            },
+            .generating => {
+                writer.writeAll(", responding for ") catch return error.OutOfMemory;
+                activity_status.writeElapsed(writer, @intCast(act.phaseMs(now_ms) / std.time.ms_per_s)) catch return error.OutOfMemory;
+            },
+            .waiting_for_subagent => {
+                writer.writeAll(", waiting for subagent for ") catch return error.OutOfMemory;
+                activity_status.writeElapsed(writer, @intCast(act.phaseMs(now_ms) / std.time.ms_per_s)) catch return error.OutOfMemory;
+            },
+            .working, .running => if (act.step_count > 0) {
+                writer.print(", step {d} for ", .{act.step_count}) catch return error.OutOfMemory;
+                activity_status.writeElapsed(writer, @intCast(act.stepMs(now_ms) / std.time.ms_per_s)) catch return error.OutOfMemory;
+                printed_step = true;
+            },
+        };
+        if (act.step_count > 0 and !printed_step) writer.print(", step {d}", .{act.step_count}) catch return error.OutOfMemory;
+        if (act.tool_count > 0) writer.print(", {d} tool call{s}", .{ act.tool_count, if (act.tool_count == 1) "" else "s" }) catch return error.OutOfMemory;
+        return;
+    }
+}
 
 fn operationIdAlloc(
     alloc: Allocator,
@@ -10368,6 +10428,99 @@ test "a wait that the restart's nudge ended says so even when the restart is put
     try waitUntilQuiet(runtime);
 }
 
+fn runWaitWithCancel(
+    runtime: *Runtime,
+    arena: Allocator,
+    invocation_id: []const u8,
+    worker: *worker_runtime.WorkerRuntime,
+    cancel: *std.atomic.Value(bool),
+) !ManagedExecutionResult {
+    var request = try model_contract.validateRequest(std.testing.allocator, .wait);
+    defer request.deinit(std.testing.allocator);
+    return runtime.executeManaged(arena, &request, .{
+        .caller_id = runtime.root_id,
+        .invocation_id = invocation_id,
+        .defaults = .{ .provider = .gateway, .model = "test", .effort = .auto, .conversation_language = session.ConversationLanguage.literal("en") },
+        .max_result_bytes = 4096,
+        .timestamp_ms = 1,
+        .cancel_flag = cancel,
+        .caller_worker = worker,
+    });
+}
+
+fn expectBlockedWaitCancelledByExternalFlag(nudge: bool) !void {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var worker = worker_runtime.WorkerRuntime{};
+    defer worker.deinit(alloc);
+    var fixture = MailboxFixture{ .hold = true, .worker = &worker };
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "working" } }, "call-1", &worker);
+    try waitForRuns(&fixture, 1);
+    defer {
+        fixture.release.set(io_mod.getIo());
+        // Cleanup-only in defer; defer cannot propagate errors.
+        waitUntilQuiet(runtime) catch {};
+    }
+
+    const CancelWait = struct {
+        runtime: *Runtime,
+        worker: *worker_runtime.WorkerRuntime,
+        cancel: *std.atomic.Value(bool),
+        err: ?anyerror = null,
+        body: ?[]u8 = null,
+        done: std.Io.Event = .unset,
+
+        fn run(self: *@This()) void {
+            defer self.done.set(io_mod.getIo());
+            var wait_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer wait_arena.deinit();
+            if (runWaitWithCancel(self.runtime, wait_arena.allocator(), "call-2", self.worker, self.cancel)) |result| {
+                self.body = std.testing.allocator.dupe(u8, result.body) catch null;
+            } else |e| {
+                self.err = e;
+            }
+        }
+    };
+
+    var cancel = std.atomic.Value(bool).init(false);
+    var waiting = CancelWait{
+        .runtime = runtime,
+        .worker = &worker,
+        .cancel = &cancel,
+    };
+    defer if (waiting.body) |b| alloc.free(b);
+    WaitBlocking.arm();
+    defer WaitBlocking.disarm();
+    var thread = try TestThread.start(.with(&worker, worker_runtime.WorkerRuntime.requestCancel), CancelWait.run, .{&waiting});
+    defer thread.end();
+    WaitBlocking.blocked.waitTimeout(io_mod.getIo(), test_wait_limit) catch return waitRanOut(error.WaitNeverBlocked, "the wait was about to block");
+    cancel.store(true, .seq_cst);
+    if (nudge) worker.nudgeWaiter();
+    waiting.done.waitTimeout(io_mod.getIo(), test_wait_limit) catch return waitRanOut(error.WaitIgnoredCancel, "wait to return after external cancel_flag was set");
+    thread.join();
+    if (waiting.body) |b| try std.testing.expectEqualStrings("", b);
+    try std.testing.expectEqual(@as(?anyerror, error.Cancelled), waiting.err);
+    try std.testing.expect(!worker.worker_cancel_requested.load(.seq_cst));
+    try std.testing.expectError(error.Cancelled, runWaitWithCancel(runtime, arena, "call-3", &worker, &cancel));
+}
+
+test "wait returns error.Cancelled when an external cancel_flag is set without waking worker" {
+    try expectBlockedWaitCancelledByExternalFlag(false);
+}
+
+test "wait returns error.Cancelled when nudgeWaiter follows an external cancel_flag" {
+    try expectBlockedWaitCancelledByExternalFlag(true);
+}
+
 /// A report sink that keeps each report in a hand-off until the test gives
 /// it to the caller's worker, as the app's does until its main loop runs
 /// (`deliverReports` in src/core/app/app_agents_runtime.zig).
@@ -10376,6 +10529,8 @@ const HandOffSink = struct {
     held: std.atomic.Value(bool) = .init(false),
     /// Set once a report is held, for the test to wait on.
     posted: std.Io.Event = .unset,
+    /// Set once `wait` observes the held report, so `handOver` delivers after it.
+    checked: std.Io.Event = .unset,
 
     fn post(raw: ?*anyopaque, _: *Runtime, _: Delivery) PostReportError!void {
         const self: *HandOffSink = @ptrCast(@alignCast(raw.?));
@@ -10385,14 +10540,16 @@ const HandOffSink = struct {
 
     fn waiting(raw: ?*anyopaque, _: *Runtime) bool {
         const self: *HandOffSink = @ptrCast(@alignCast(raw.?));
-        return self.held.load(.seq_cst);
+        const held = self.held.load(.seq_cst);
+        if (held) self.checked.set(io_mod.getIo());
+        return held;
     }
 
-    /// After `delay_ms`, gives the held report to the worker, or with
-    /// `drop` lets it go without posting it, as the app does for an agent
+    /// Once `wait` has observed the held report, gives it to the worker, or
+    /// with `drop` lets it go without posting it, as the app does for an agent
     /// that is gone. The mail leaves the hand-off only once the worker has it.
-    fn handOver(self: *HandOffSink, delay_ms: u64, drop: bool) void {
-        io_mod.sleep(delay_ms * std.time.ns_per_ms);
+    fn handOver(self: *HandOffSink, drop: bool) void {
+        _ = testing_event.setInTime(&self.checked);
         defer self.held.store(false, .seq_cst);
         if (drop) return;
         const text = std.testing.allocator.dupe(u8, "reviewer report") catch return;
@@ -10441,8 +10598,9 @@ test "wait waits for a report its runtime still holds after the subagent went id
         };
         try std.testing.expect(hand_off.held.load(.seq_cst));
         hand_off.posted.reset();
+        hand_off.checked.reset();
         fixture.release.reset();
-        var hand_over = try TestThread.start(.none, HandOffSink.handOver, .{ &hand_off, 100, drop });
+        var hand_over = try TestThread.start(.event(&hand_off.checked), HandOffSink.handOver, .{ &hand_off, drop });
         defer hand_over.end();
         const result = try callTool(runtime, arena, .wait, if (drop) "wait-dropped" else "wait-delivered", &worker);
         hand_over.join();
@@ -18114,4 +18272,193 @@ test "subagent start wait and status elapsed time ignore wall clock jumps" {
     const status = try runtime.statusOf(alloc, null);
     defer alloc.free(status.body);
     try expectBodyHas(status.body, ", in read_file for 5s");
+}
+
+test "statusOf includes tool call counts while working and after a call ends" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{ .hold = true };
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "work" } }, "call-1", null);
+    try waitForRuns(&fixture, 1);
+    defer {
+        fixture.release.set(io_mod.getIo());
+        // Cleanup-only wait in defer; assertions above already failed on early return.
+        waitUntilQuiet(runtime) catch {};
+    }
+    const child_id = try reviewerId(runtime, arena);
+
+    const initial = try runtime.statusOf(alloc, "reviewer");
+    defer alloc.free(initial.body);
+    try expectBodyHas(initial.body, "reviewer: working, reports final");
+
+    const now_ms = io_mod.awakeMilliTimestamp();
+    runtime.managed.noteCall(child_id, "tc-1", "read_file", now_ms - 5 * std.time.ms_per_s);
+    const during = try runtime.statusOf(alloc, "reviewer");
+    defer alloc.free(during.body);
+    try expectBodyHas(during.body, ", in read_file for ");
+    try expectBodyHas(during.body, ", 1 tool call, reports final");
+
+    runtime.managed.noteCall(child_id, "tc-1", null, now_ms);
+    const after_one = try runtime.statusOf(alloc, "reviewer");
+    defer alloc.free(after_one.body);
+    try expectBodyHas(after_one.body, "reviewer: working, 1 tool call, reports final");
+
+    runtime.managed.noteCall(child_id, "tc-2", "grep_files", now_ms);
+    const during_two = try runtime.statusOf(alloc, "reviewer");
+    defer alloc.free(during_two.body);
+    try expectBodyHas(during_two.body, ", in grep_files for ");
+    try expectBodyHas(during_two.body, ", 2 tool calls, reports final");
+}
+
+test "statusOf reports live turn phase, step elapsed, and hides activity while awaiting approval" {
+    const NowClock = struct {
+        previous: ?std.Io,
+        var vtable: std.Io.VTable = undefined;
+        var base: std.Io = undefined;
+        var real_ms: std.atomic.Value(i64) = .init(0);
+        var awake_ms: std.atomic.Value(i64) = .init(0);
+        var virtual_now: std.atomic.Value(bool) = .init(false);
+
+        fn install() @This() {
+            base = io_mod.getIo();
+            vtable = base.vtable.*;
+            vtable.now = now;
+            real_ms.store(1_700_000_000_000, .seq_cst);
+            awake_ms.store(0, .seq_cst);
+            virtual_now.store(false, .seq_cst);
+            return .{ .previous = io_mod.replaceIoForTest(.{ .userdata = base.userdata, .vtable = &vtable }) };
+        }
+
+        fn deinit(self: *@This()) void {
+            io_mod.restoreIoForTest(self.previous);
+        }
+
+        fn now(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            if (!virtual_now.load(.seq_cst)) return base.vtable.now(userdata, clock);
+            return switch (clock) {
+                .awake => .fromNanoseconds(@as(i96, awake_ms.load(.seq_cst)) * std.time.ns_per_ms),
+                .real => .fromNanoseconds(@as(i96, real_ms.load(.seq_cst)) * std.time.ns_per_ms),
+                else => base.vtable.now(userdata, clock),
+            };
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    {
+        var clock = NowClock.install();
+        defer clock.deinit();
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var parent: child_state.TestParent = undefined;
+        try parent.init(alloc);
+        defer parent.deinit();
+        var fixture = MailboxFixture{ .hold = true };
+        defer fixture.deinit();
+        const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+        defer runtime.deinit();
+
+        _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "work" } }, "call-1", null);
+        try waitForRuns(&fixture, 1);
+        defer {
+            NowClock.virtual_now.store(false, .seq_cst);
+            fixture.release.set(io_mod.getIo());
+            // Cleanup-only wait in defer; assertions above already failed on early return.
+            waitUntilQuiet(runtime) catch {};
+        }
+        const child_id = try reviewerId(runtime, arena);
+        NowClock.virtual_now.store(true, .seq_cst);
+
+        runtime.noteChildPhase(child_id, 1, .working);
+        NowClock.real_ms.store(1_700_000_090_000, .seq_cst);
+        NowClock.awake_ms.store(12_000, .seq_cst);
+        const working = try runtime.statusOf(alloc, "reviewer");
+        defer alloc.free(working.body);
+        try expectBodyHas(working.body, "reviewer: working, step 1 for 12s, reports final");
+
+        runtime.noteChildPhase(child_id, 1, .thinking);
+        NowClock.awake_ms.store(19_000, .seq_cst);
+        const thinking = try runtime.statusOf(alloc, "reviewer");
+        defer alloc.free(thinking.body);
+        try expectBodyHas(thinking.body, "reviewer: working, thinking for 7s, step 1, reports final");
+
+        runtime.noteChildPhase(child_id, 1, .generating);
+        NowClock.awake_ms.store(23_000, .seq_cst);
+        const generating = try runtime.statusOf(alloc, "reviewer");
+        defer alloc.free(generating.body);
+        try expectBodyHas(generating.body, "reviewer: working, responding for 4s, step 1, reports final");
+
+        runtime.noteChildPhase(child_id, 1, .waiting_for_subagent);
+        NowClock.awake_ms.store(25_000, .seq_cst);
+        const waiting = try runtime.statusOf(alloc, "reviewer");
+        defer alloc.free(waiting.body);
+        try expectBodyHas(waiting.body, "reviewer: working, waiting for subagent for 2s, step 1, reports final");
+
+        runtime.noteChildPhase(child_id, 2, .running);
+        NowClock.awake_ms.store(28_000, .seq_cst);
+        const running = try runtime.statusOf(alloc, "reviewer");
+        defer alloc.free(running.body);
+        try expectBodyHas(running.body, "reviewer: working, step 2 for 3s, reports final");
+
+        runtime.noteChildCall(child_id, "tc-1", "read_file");
+        NowClock.awake_ms.store(33_000, .seq_cst);
+        const in_call = try runtime.statusOf(alloc, "reviewer");
+        defer alloc.free(in_call.body);
+        try expectBodyHas(in_call.body, "reviewer: working, in read_file for 5s, step 2, 1 tool call, reports final");
+    }
+
+    var host: HostedAskHost = undefined;
+    try host.init(.permission);
+    defer host.deinit();
+    _ = try callTool(host.runtime, host.arena(), .{ .message = .{ .agent = "reviewer", .message = "ask" } }, "call-1", null);
+    try waitForBlockedOnUser(&host.hosted);
+    const child_id = try reviewerId(host.runtime, host.arena());
+    host.runtime.noteChildPhase(child_id, 1, .thinking);
+    const approval = try host.runtime.statusOf(alloc, "reviewer");
+    defer alloc.free(approval.body);
+    try expectBodyHas(approval.body, "reviewer: waiting for an approval, reports final");
+}
+
+test "non-root caller calling subagent wait is refused as not_owner without overwriting root waiter" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{};
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    var root_worker: worker_runtime.WorkerRuntime = .{};
+    defer root_worker.deinit(alloc);
+    var child_worker: worker_runtime.WorkerRuntime = .{};
+    defer child_worker.deinit(alloc);
+    runtime.setWaiter(&root_worker);
+    defer runtime.setWaiter(null);
+
+    var request = try model_contract.validateRequest(alloc, .wait);
+    defer request.deinit(alloc);
+    const result = try runtime.executeManaged(arena, &request, .{
+        .caller_id = "some-child",
+        .invocation_id = "call-child-wait",
+        .defaults = .{ .provider = .gateway, .model = "test", .effort = .auto, .conversation_language = session.ConversationLanguage.literal("en") },
+        .max_result_bytes = 4096,
+        .timestamp_ms = 1,
+        .caller_worker = &child_worker,
+    });
+    try expectBodyHas(result.body, "\"caller_unavailable\"");
+    try expectBodyHas(result.body, "Only the agent that started the subagents");
+    try std.testing.expectEqual(@as(?*worker_runtime.WorkerRuntime, &root_worker), runtime.waiter);
 }

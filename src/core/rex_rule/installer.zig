@@ -5,6 +5,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const testing_event = @import("../shared/testing_event.zig");
 const apply = @import("apply.zig");
 const gate = @import("gate.zig");
 const rex_cli = @import("rex_cli.zig");
@@ -102,6 +103,7 @@ const Job = struct {
     pid: u32,
     cancel: std.atomic.Value(bool) = .init(false),
     finished: std.atomic.Value(bool) = .init(false),
+    finished_event: if (builtin.is_test) std.Io.Event else void = if (builtin.is_test) .unset else {},
     outcome: apply.Outcome = .none,
 
     /// Null when the environment check fails. No task runs then.
@@ -141,6 +143,7 @@ const Job = struct {
     fn run(job: *Job) void {
         job.outcome = job.attempt();
         job.finished.store(true, .release);
+        if (builtin.is_test) job.finished_event.set(io_mod.getIo());
     }
 
     fn attempt(job: *Job) apply.Outcome {
@@ -161,8 +164,6 @@ const Job = struct {
 
 const testing = std.testing;
 const test_pid: u32 = 4242;
-const wait_deadline_ms: i64 = 5000;
-const poll_step_ms: u64 = 20;
 
 /// The start args for a passing environment, with every path under `root`.
 fn passingArgs(a: std.mem.Allocator, root: []const u8) !StartArgs {
@@ -185,13 +186,10 @@ fn passingArgs(a: std.mem.Allocator, root: []const u8) !StartArgs {
 }
 
 fn waitOutcome(installer: *Installer) !apply.Outcome {
-    const started = io_mod.awakeMilliTimestamp();
-    while (true) {
-        if (installer.takeOutcome()) |outcome| return outcome;
-        if (io_mod.awakeMilliTimestamp() - started > wait_deadline_ms) return error.InstallerTimedOut;
-        // The outcome is an atomic with no event to block on, so the test polls it under a deadline.
-        io_mod.sleep(poll_step_ms * std.time.ns_per_ms);
-    }
+    if (installer.takeOutcome()) |outcome| return outcome;
+    const job = installer.job orelse return error.InstallerTimedOut;
+    if (!testing_event.setInTime(&job.finished_event)) return error.InstallerTimedOut;
+    return installer.takeOutcome() orelse error.InstallerTimedOut;
 }
 
 test "rex resume installer with a failed environment check starts no thread and reports none" {

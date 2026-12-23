@@ -1770,6 +1770,9 @@ pub const TitleGenerationLoad = struct {
     /// AtMostOneTitleRequest).
     started_session_buf: [LastResult.max_session_bytes]u8 = undefined,
     started_session_len: u8 = 0,
+    /// True once turn 1 of the started session finished cleanly, so cancelling
+    /// a later turn does not drop turn 1's generated title.
+    first_turn_completed: bool = false,
 
     /// Final state of the most recent attempt, retained for diagnostics after
     /// the task itself is destroyed. `detail` is a static string borrowed from
@@ -1837,6 +1840,18 @@ pub const TitleGenerationLoad = struct {
         task.destroy();
     }
 
+    pub fn markFirstTurnCompleted(self: *TitleGenerationLoad) void {
+        self.first_turn_completed = true;
+    }
+
+    /// Cancels turn 1's title task when turn 1 is cancelled, even if its thread
+    /// has already finished (`applyGeneratedTitle` drops it on `isCancelled()`).
+    /// Leaves turn 1's title untouched once turn 1 has completed cleanly.
+    pub fn cancelForTurn(self: *TitleGenerationLoad) void {
+        if (self.first_turn_completed) return;
+        if (self.task) |task| task.cancel();
+    }
+
     pub fn requestStop(self: *TitleGenerationLoad) void {
         if (self.task) |task| task.cancel();
         if (self.rename_task) |task| task.cancel();
@@ -1871,6 +1886,7 @@ pub const TitleGenerationLoad = struct {
             dropTask(old);
         }
         self.task = task;
+        self.first_turn_completed = false;
         self.recordStarted(task.session_id);
     }
 
@@ -3346,12 +3362,17 @@ const ArchiveReadTestHome = struct {
     }
 };
 
+const test_task_timeout_ms: i64 = 5_000;
+
 fn waitForArchiveRead(read: *TranscriptArchiveRead) !*TranscriptArchiveRead.Task {
-    for (0..5000) |_| {
+    const deadline_ms = io_mod.awakeMilliTimestamp() + test_task_timeout_ms;
+    while (true) {
+        const seen = hand_off.tasksEnded();
         if (read.completed()) |task| return task;
-        io_mod.sleep(std.time.ns_per_ms);
+        const left_ms = deadline_ms - io_mod.awakeMilliTimestamp();
+        if (left_ms <= 0) return error.TestArchiveReadTimedOut;
+        hand_off.waitForTaskEnd(seen, .{ .duration = .{ .raw = .fromMilliseconds(left_ms), .clock = .awake } });
     }
-    return error.TestArchiveReadTimedOut;
 }
 
 test "a finished Ctrl+O archive read at an older generation is dropped, and one at the current generation stays" {
@@ -4034,11 +4055,14 @@ const OpenTestHome = struct {
 };
 
 fn waitForOpenStage(open: *SessionPickerOpen) !*SessionPickerOpen.Task {
-    for (0..5000) |_| {
+    const deadline_ms = io_mod.awakeMilliTimestamp() + test_task_timeout_ms;
+    while (true) {
+        const seen = hand_off.tasksEnded();
         if (open.completed()) |task| return task;
-        io_mod.sleep(std.time.ns_per_ms);
+        const left_ms = deadline_ms - io_mod.awakeMilliTimestamp();
+        if (left_ms <= 0) return error.TestSessionOpenTimedOut;
+        hand_off.waitForTaskEnd(seen, .{ .duration = .{ .raw = .fromMilliseconds(left_ms), .clock = .awake } });
     }
-    return error.TestSessionOpenTimedOut;
 }
 
 /// A replay that counts its finalize and its free.
@@ -4433,16 +4457,17 @@ test "a theme change waits while the UI replays or the worker finalizes an open,
     try std.testing.expect(!open.holdsTheme());
 
     const HeldReplay = struct {
-        release: std.atomic.Value(bool) = .init(false),
+        release: std.Io.Event = .unset,
 
         fn finalize(state: *anyopaque) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(state));
-            while (!self.release.load(.acquire)) io_mod.sleep(std.time.ns_per_ms);
+            self.release.waitUncancelable(io_mod.getIo());
         }
 
         fn free(_: *anyopaque) void {}
     };
     var held: HeldReplay = .{};
+    defer held.release.set(io_mod.getIo());
     open.beginReplay().replay = .{ .state = &held, .finalize_fn = HeldReplay.finalize, .deinit_fn = HeldReplay.free };
     try std.testing.expect(open.holdsTheme());
     try open.startFinalize();
@@ -4451,7 +4476,7 @@ test "a theme change waits while the UI replays or the worker finalizes an open,
     // until it ends and the poll frees it.
     open.cancel("test");
     try std.testing.expect(open.holdsTheme());
-    held.release.store(true, .release);
+    held.release.set(io_mod.getIo());
     _ = try waitForOpenStage(&open);
     // Its worker ended, and it never installs: the theme is free before any
     // poll, which an open on a hidden instance never gets.
@@ -5061,4 +5086,39 @@ test "applySessionPickerCatalogPage clears enter_while_loading when the list bec
     try std.testing.expectEqual(session_catalog.LoadState.ready, picker.load_state);
     try std.testing.expect(!picker.enter_while_loading);
     try std.testing.expectEqual(@as(usize, 1), picker.summaries.items.len);
+}
+
+test "title generation cancel drops an already-done turn 1 task, keeps attempted, and spares turn 2" {
+    var titles: TitleGenerationLoad = .{};
+    defer titles.deinit();
+
+    const first = try session_title_generation.Task.create(.{
+        .session_id = "session-1",
+        .model = "test/title",
+        .prompt_excerpt = "first prompt",
+        .stream_provider = .{ .stream_fn = CloseTestHold.heldTitleStream },
+    });
+    first.done.store(true, .release);
+    titles.start(first);
+    titles.cancelForTurn();
+    try std.testing.expect(first.isCancelled());
+    try std.testing.expect(titles.startedFor("session-1"));
+    const taken_first = titles.takeCompleted().?;
+    defer taken_first.destroy();
+    try std.testing.expect(taken_first.isCancelled());
+
+    const second = try session_title_generation.Task.create(.{
+        .session_id = "session-2",
+        .model = "test/title",
+        .prompt_excerpt = "first prompt",
+        .stream_provider = .{ .stream_fn = CloseTestHold.heldTitleStream },
+    });
+    second.done.store(true, .release);
+    titles.start(second);
+    titles.markFirstTurnCompleted();
+    titles.cancelForTurn();
+    try std.testing.expect(!second.isCancelled());
+    // Shutdown (`requestStop`) still cancels unconditionally (RULES.md R3.9).
+    titles.requestStop();
+    try std.testing.expect(second.isCancelled());
 }

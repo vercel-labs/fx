@@ -385,6 +385,17 @@ pub fn isBareEscapeStage(stage: u8) bool {
     return baseEscapeStage(stage) == 1;
 }
 
+/// Bytes that introduce a multi-byte escape sequence after a bare Escape
+/// (`CSI`, `SS3`, `OSC`, `DCS`, `APC`, `PM`, `SOS`). Any other byte after
+/// `0x1b` is a legacy Alt/Meta chord or a second Escape, never a split
+/// terminal reply, arrow key, or bracketed-paste start marker.
+pub fn isEscapeSequenceIntroducerByte(byte: u8) bool {
+    return switch (byte) {
+        '[', 'O', ']', 'P', '_', '^', 'X' => true,
+        else => false,
+    };
+}
+
 /// True when two raw Escape bytes arrived back-to-back (`\x1b\x1b`), which may
 /// either prefix an Option+arrow sequence (`\x1b\x1b[D`) or represent a rapid
 /// double-Esc press if nothing follows before timeout.
@@ -394,6 +405,16 @@ pub fn isDoubleBareEscapeStage(stage: u8) bool {
 
 pub fn isControlSequenceDiscardStage(stage: u8) bool {
     return baseEscapeStage(stage) == control_sequence_discard_stage;
+}
+
+/// Whether the unfinished sequence is inside a CSI sequence (`ESC [` and its
+/// parameter, intermediate, or discard stages, excluding bare `ESC`, SS3,
+/// mouse reports, and control strings).
+pub fn isCsiStage(stage: u8) bool {
+    return switch (baseEscapeStage(stage)) {
+        2, 3, 5, 6, control_sequence_discard_stage, kitty_escape_event_type_stage => true,
+        else => false,
+    };
 }
 
 pub fn isControlStringStage(stage: u8) bool {
@@ -432,19 +453,37 @@ pub fn holdsPasteStartMarkerDigits(stage: u8, param: u16, digit_count: u16) bool
     return baseEscapeStage(stage) == 3 and startsPasteStartMarker(stage, param, digit_count);
 }
 
-/// Whether the unfinished sequence is `ESC [` with nothing after it.
-pub fn isControlSequenceIntroducerStage(stage: u8) bool {
-    return baseEscapeStage(stage) == 2;
+/// Index in `"[200~"` of the next byte needed to finish a partial bracketed
+/// paste start marker, or null when the unfinished sequence cannot start one:
+/// `ESC` -> 0 (`"[200~"`), `ESC [` -> 1 (`"200~"`), `ESC [ 2` -> 2 (`"00~"`),
+/// `ESC [ 20` -> 3 (`"0~"`), `ESC [ 200` -> 4 (`"~"`).
+pub fn pasteStartMarkerNextIndex(stage: u8, param: u16, digit_count: u16) ?u8 {
+    return switch (baseEscapeStage(stage)) {
+        1 => 0,
+        2 => 1,
+        3 => if (digit_count == 1 and param == 2)
+            2
+        else if (digit_count == 2 and param == 20)
+            3
+        else if (digit_count == 3 and param == 200)
+            4
+        else
+            null,
+        else => null,
+    };
+}
+
+/// Whether the unfinished sequence is any incomplete CSI (`ESC [` with zero or
+/// more parameter/intermediate bytes and no final byte yet).
+pub fn isIncompleteCsiStage(stage: u8) bool {
+    return switch (baseEscapeStage(stage)) {
+        2, 3, 5, 6, control_sequence_discard_stage, kitty_escape_event_type_stage => true,
+        else => false,
+    };
 }
 
 pub fn startsPasteStartMarker(stage: u8, param: u16, digit_count: u16) bool {
-    return switch (baseEscapeStage(stage)) {
-        1, 2 => true,
-        3 => (digit_count == 1 and param == 2) or
-            (digit_count == 2 and param == 20) or
-            (digit_count == 3 and param == 200),
-        else => false,
-    };
+    return pasteStartMarkerNextIndex(stage, param, digit_count) != null;
 }
 
 fn resetMouseEscapeDecode(stage: *u8, param: *u16, param2: *u16, mouse: *MouseInput) void {
