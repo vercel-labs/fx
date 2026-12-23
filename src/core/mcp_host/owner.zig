@@ -1014,12 +1014,34 @@ fn startKey(event: *const ShellEvent) ?core.Key {
     };
 }
 
+/// Whether `event` may wait for a stopping server: it has no client, or the
+/// route table still knows its client. A client whose leave has stepped must
+/// not wait under an id the next connection can be given.
+fn clientStillKnown(state: *const core.State, event: ShellEvent) bool {
+    const client = Owner.clientOf(event) orelse return true;
+    return core.hasClient(state, client);
+}
+
+/// The kind a trace names for `event`: the route table event's own kind for
+/// one that carries it, such as `cancel` or `need`.
+fn eventKindName(event: ShellEvent) []const u8 {
+    return switch (event) {
+        .core => |inner| @tagName(std.meta.activeTag(inner)),
+        else => @tagName(std.meta.activeTag(event)),
+    };
+}
+
 /// Steps one shell event: the route table, the config it may carry, and the
 /// effects. False when it must wait — a server this owner dropped under its
 /// key is still stopping, and running it now could start a second copy of that
 /// name (`runtime.zig` holds the same requests for the same reason).
 fn stepShellEvent(owner: *Owner, state: *core.State, engine_value: *engine.Engine, scratch: *std.heap.ArenaAllocator, shell_event: *ShellEvent) bool {
-    if (startKey(shell_event)) |key| if (engine_value.stopping(&key)) return false;
+    // Only a client the route table still knows waits: one whose leave has
+    // stepped would wait under an id the next connection can be given, so its
+    // event steps now and the route table refuses it.
+    if (startKey(shell_event)) |key| if (engine_value.stopping(&key)) {
+        if (clientStillKnown(state, shell_event.*)) return false;
+    };
     const event = shell_event.event();
     // The route table applied this client's leave: its id can be used again
     // once its tasks have ended too.
@@ -1079,24 +1101,45 @@ fn dropHeldOf(owner: *Owner, held: *std.ArrayList(ShellEvent), client: core.Clie
             continue;
         }
         var dropped = held.orderedRemove(index);
-        debug_trace.logf("mcp-owner", "owner event dropped reason=client left while it waited client={d} kind={s}", .{ @backingInt(client), @tagName(std.meta.activeTag(dropped)) });
+        debug_trace.logf("mcp-owner", "owner event dropped reason=client left while it waited client={d} kind={s}", .{ @backingInt(client), eventKindName(dropped) });
         dropped.deinit(owner.gpa);
     }
 }
 
-/// Keeps an event for a later pass, taking it from its caller. A full list
-/// drops it, as the event list itself does, and says so.
+/// Keeps an event for a later pass, taking it from its caller. An event with
+/// no room, a full list or out of memory, takes its client's connection
+/// (`cutClient`), as the event list does at its cap.
 fn holdEvent(owner: *Owner, held: *std.ArrayList(ShellEvent), event: ShellEvent) void {
-    var dropped = event;
     if (held.items.len < max_pending_events) {
-        held.append(owner.gpa, event) catch |err| {
-            dropped.deinit(owner.gpa);
-            debug_trace.logf("mcp-owner", "owner event dropped reason=out of memory waiting={d} err={s}", .{ held.items.len, @errorName(err) });
-        };
+        held.append(owner.gpa, event) catch return cutClient(owner, held, event, "out of memory");
         return;
     }
+    cutClient(owner, held, event, "pending events at their cap");
+}
+
+/// Drops `event`, which has no room to wait, and ends its client's
+/// connection with the client's other waiting events. Dropping the event
+/// alone would break the client's order: a call it cancelled could still
+/// start, and a call it made would never be answered. A cancel waits only
+/// behind an earlier waiting event of its client, which goes too, so no call
+/// starts after its cancel; the client's later events in this pass step or are
+/// refused, and its leave cancels what they start. A cut connection's session
+/// ends its calls as lost and joins again when it next needs a server
+/// (`shared_servers.zig`).
+fn cutClient(owner: *Owner, held: *std.ArrayList(ShellEvent), event: ShellEvent, reason: []const u8) void {
+    var dropped = event;
+    const client = Owner.clientOf(dropped);
+    const kind = eventKindName(dropped);
     dropped.deinit(owner.gpa);
-    debug_trace.logf("mcp-owner", "owner event dropped reason=pending events at their cap waiting={d}", .{held.items.len});
+    debug_trace.logf("mcp-owner", "owner event dropped reason={s} waiting={d} kind={s} client={d}", .{
+        reason,
+        held.items.len,
+        kind,
+        if (client) |id| @backingInt(id) else 0,
+    });
+    const id = client orelse return;
+    dropHeldOf(owner, held, id);
+    if (owner.connectionOf(id)) |conn| owner.disconnect(conn);
 }
 
 fn ownerLoop(owner: *Owner) void {
@@ -1953,12 +1996,12 @@ test "cancelling a connection's reader ends it without closing the socket" {
 
     const Attempt = struct {
         err: ?anyerror = null,
-        in_read: std.atomic.Value(bool) = .init(false),
+        started: std.Io.Event = .unset,
 
         fn run(s: std.Io.net.Stream, attempt: *@This()) void {
             var buffer: [64]u8 = undefined;
             var data = [_][]u8{buffer[0..]};
-            attempt.in_read.store(true, .release);
+            attempt.started.set(testing.io);
             _ = s.readWithControl(testing.io, &data, &.{}) catch |err| {
                 attempt.err = err;
                 return;
@@ -1970,11 +2013,8 @@ test "cancelling a connection's reader ends it without closing the socket" {
     // The task borrows `attempt` and the stream: a test that fails before the
     // cancel below leaves nothing running against them.
     errdefer task.cancel(io);
-    const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 5_000;
-    while (!attempt.in_read.load(.acquire)) {
-        if (std.Io.Clock.awake.now(io).toMilliseconds() > deadline) return error.ReaderNeverStarted;
-        try io.sleep(.fromMilliseconds(5), .awake);
-    }
+    attempt.started.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } }) catch return error.ReaderNeverStarted;
+    // Kept sleep: no hook announces once the task enters the blocking `readWithControl` syscall.
     try io.sleep(.fromMilliseconds(100), .awake);
     const started = std.Io.Clock.awake.now(io).toMilliseconds();
     task.cancel(io);
@@ -2183,6 +2223,70 @@ test "the event list's cap drops the frame and still takes the connection's leav
     try testing.expect(owner.connections[0] == null);
 }
 
+test "only an event of a client the route table knows waits for a stopping server" {
+    var state: core.State = undefined;
+    state.init();
+    var output: core.Output = undefined;
+    const client: core.ClientId = @fromBackingInt(1);
+    const call: ShellEvent = .{ .core = .{ .hello = client } };
+    // Before its hello, and after its leave, its id could be another connection's.
+    try testing.expect(!clientStillKnown(&state, call));
+    output.reset();
+    core.step(&state, .{ .hello = client }, &output);
+    try testing.expect(clientStillKnown(&state, call));
+    output.reset();
+    core.step(&state, .{ .gone = client }, &output);
+    try testing.expect(!clientStillKnown(&state, call));
+    output.reset();
+    core.step(&state, .{ .hello = client }, &output);
+    output.reset();
+    core.step(&state, .{ .bye = client }, &output);
+    try testing.expect(!clientStillKnown(&state, call));
+}
+
+test "an event with no room to wait takes its client's connection and the client's other waiting events" {
+    const alloc = testing.allocator;
+    var stop = std.atomic.Value(bool).init(false);
+    var owner: Owner = .{ .io = testing.io, .gpa = alloc, .wiping = .init(alloc), .stop = &stop, .client_version = test_client_version };
+    defer owner.deinit();
+    const pair_a = try testSocketPair("held-a");
+    defer pair_a.peer.close(testing.io);
+    const pair_b = try testSocketPair("held-b");
+    defer pair_b.peer.close(testing.io);
+    const a = try alloc.create(Connection);
+    a.* = .{ .owner = &owner, .id = @fromBackingInt(1), .stream = pair_a.server };
+    owner.connections[0] = a;
+    const b = try alloc.create(Connection);
+    b.* = .{ .owner = &owner, .id = @fromBackingInt(2), .stream = pair_b.server };
+    owner.connections[1] = b;
+
+    var held: std.ArrayList(ShellEvent) = .empty;
+    defer {
+        for (held.items) |*event| event.deinit(alloc);
+        held.deinit(alloc);
+    }
+    // A waits behind a stopping server, such as for a call it then cancels; B fills the rest of the room.
+    try held.append(alloc, .{ .core = .{ .hello = a.id } });
+    while (held.items.len < max_pending_events) try held.append(alloc, .{ .core = .{ .hello = b.id } });
+
+    // A's next event, such as that cancel, has no room. Dropping it alone would leave A's earlier event to step
+    // later, and A's session waiting for an answer that never comes: A's connection goes instead, so its session
+    // ends its calls, and A's other waiting events go with it.
+    holdEvent(&owner, &held, .{ .core = .{ .hello = a.id } });
+    try testing.expect(a.gone and a.closed);
+    try testing.expect(!holdsClient(held.items, a.id));
+    try testing.expectEqual(max_pending_events - 1, held.items.len);
+    try testing.expect(!b.gone);
+
+    for ([_]*Connection{ a, b }) |conn| {
+        owner.disconnect(conn);
+        owner.markLeft(conn.id);
+        conn.running.store(0, .release);
+    }
+    owner.reapConnections();
+    try testing.expect(owner.connections[0] == null and owner.connections[1] == null);
+}
+
 test "a connection whose reader cannot start is reaped, not freed under the table" {
     const alloc = testing.allocator;
     var stop = std.atomic.Value(bool).init(false);
@@ -2339,6 +2443,26 @@ fn testKey(n: usize) core.Key {
     return key;
 }
 
+/// Polls the owner loop's atomic `held_configs` counter until it equals `want`.
+/// Kept sleep: `owner_test_controls.held_configs` has no wake event.
+fn waitForHeld(held: *const std.atomic.Value(usize), want: usize, err: anyerror) !void {
+    const deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + 10_000;
+    while (held.load(.acquire) != want) {
+        if (std.Io.Clock.awake.now(testing.io).toMilliseconds() > deadline) return err;
+        testing.io.sleep(.fromMilliseconds(10), .awake) catch {};
+    }
+}
+
+/// Waits until the fake server process records at least `want` "slow" calls.
+/// Kept sleep: the fake server is a separate `sh` process that appends to a file.
+fn waitForSlowCalls(fixture: *const fake_server.Fixture, want: usize) !void {
+    const deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + 10_000;
+    while (fixture.slowCalls() < want) {
+        if (std.Io.Clock.awake.now(testing.io).toMilliseconds() > deadline) return error.CallNeverReachedServer;
+        testing.io.sleep(.fromMilliseconds(10), .awake) catch {};
+    }
+}
+
 test "every key a session leaves is free for the next one, past the slot limit" {
     const alloc = testing.allocator;
     const home = try shortHome(alloc);
@@ -2364,7 +2488,7 @@ test "every key a session leaves is free for the next one, past the slot limit" 
     var client = try TestClient.connect(path);
     defer client.close();
     try client.send(.{ .hello = .{ .pid = 1 } });
-    // One key past every slot the owner has: each is registered and then left,
+    // Past every slot the owner has (300 > 256): each is registered and then left,
     // so none is still held when the next arrives.
     const count = core.max_keys + 44;
     for (0..count - 1) |n| {
@@ -2375,12 +2499,7 @@ test "every key a session leaves is free for the next one, past the slot limit" 
     }
     // Every key this session left took its engine config with it, so the
     // owner's list holds nothing for them.
-    const drained = std.Io.Clock.awake.now(testing.io).toMilliseconds() + 10_000;
-    while (held.load(.acquire) != 0) {
-        if (std.Io.Clock.awake.now(testing.io).toMilliseconds() > drained) return error.ConfigsNeverLeft;
-        // Polls the owner loop's report, a bounded wait.
-        testing.io.sleep(.fromMilliseconds(10), .awake) catch {};
-    }
+    try waitForHeld(&held, 0, error.ConfigsNeverLeft);
     // The last key registers: asking for its server reaches the engine, which
     // starts it, so a phase frame about that key arrives. A refused
     // registration would answer `refused` for it instead.
@@ -2412,13 +2531,8 @@ test "every key a session leaves is free for the next one, past the slot limit" 
         break;
     }
     try testing.expect(seen);
-    // The list holds the one key in use, and nothing of the 300 before it.
-    const grew = std.Io.Clock.awake.now(testing.io).toMilliseconds() + 10_000;
-    while (held.load(.acquire) != 1) {
-        if (std.Io.Clock.awake.now(testing.io).toMilliseconds() > grew) return error.NewConfigNotHeld;
-        // Polls the owner loop's report, a bounded wait.
-        testing.io.sleep(.fromMilliseconds(10), .awake) catch {};
-    }
+    // The list holds the one key in use, and nothing of the earlier ones.
+    try waitForHeld(&held, 1, error.NewConfigNotHeld);
 }
 
 test "a key's config goes when its last client leaves, and its engine slot stays" {
@@ -2675,6 +2789,8 @@ test "a client that leaves during a slow call does not end the other client's ca
     var caller = try TestClient.connect(path);
     defer caller.close();
     var leaving = try TestClient.connect(path);
+    var leaving_closed = false;
+    defer if (!leaving_closed) leaving.close();
     try registerFor(&caller, fixture.server);
     try registerFor(&leaving, fixture.server);
     // Both registrations must reach the owner before a call goes out; a
@@ -2682,17 +2798,14 @@ test "a client that leaves during a slow call does not end the other client's ca
     testing.io.sleep(.fromMilliseconds(100), .awake) catch {};
     // The fake never answers a call that mentions "slow".
     try caller.send(.{ .call = .{ .key = test_key, .id = 1, .tool = "echo", .arguments = "{\"text\":\"slow\"}" } });
-    // The call must be in flight when the other client leaves, and the owner
-    // tells the session nothing when it takes the call.
-    testing.io.sleep(.fromMilliseconds(200), .awake) catch {};
+    // Wait until the call reaches the fake server before the other client leaves.
+    try waitForSlowCalls(&fixture, 1);
     leaving.close();
+    leaving_closed = true;
     var arena: std.heap.ArenaAllocator = .init(alloc);
     defer arena.deinit();
     // Nothing ended the caller's call.
-    _ = caller.called(arena.allocator(), 1, 400) catch |err| switch (err) {
-        error.Timeout => {},
-        else => return err,
-    };
+    try testing.expectError(error.Timeout, caller.called(arena.allocator(), 1, 400));
     // It ends when its own caller cancels it.
     try caller.send(.{ .cancel = .{ .id = 1 } });
     const ended = try caller.called(arena.allocator(), 1, 5_000);

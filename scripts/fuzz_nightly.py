@@ -1,8 +1,8 @@
-"""Nightly fuzzing driver for `.github/workflows/fuzz.yml`.
+"""Nightly and PR fuzzing driver for `.github/workflows/nightly.yml` and `pr.yml`.
 
 `matrix` prints the job matrix from `tests/fuzz/targets.json`: the targets in
-groups of at most `MAX_MATRIX_JOBS`, one for each call of
-`.github/workflows/fuzz-targets.yml`.
+groups of at most `MAX_MATRIX_JOBS`, one for each parallel fuzz group job in
+`.github/workflows/nightly.yml`.
 
 `run` builds one target's instrumented test binary with a single iteration,
 then fuzzes it in rounds of `zig build fuzz --fuzz=<iterations>` until its
@@ -20,7 +20,7 @@ already open.
 
 `check` runs one Debug fuzz search (`zig build fuzz --fuzz=<iterations>`,
 without `-Doptimize=`) and verifies the registered `Fuzz test:` and a
-non-zero `Coverage:` line, used by `.github/workflows/fuzz-debug-search.yml`.
+non-zero `Coverage:` line, used by `pr.yml`'s `fuzz-debug-search` job.
 
 Two Zig 0.17 behaviors shape this script. `zig build --fuzz` exits 0 even
 when it finds a failure, so a round is judged by its `error: test` line. The
@@ -67,7 +67,7 @@ TEST_START_COMMAND = re.compile(r"^.* --seed=0x[0-9a-f]+ --listen=-$")
 # GitHub refuses a matrix of more than 256 jobs and then runs none of them
 # (https://docs.github.com/en/actions/reference/limits), so `matrix` splits
 # the targets into groups of at most this many, and each group is a matrix of
-# its own in .github/workflows/fuzz-targets.yml.
+# its own in .github/workflows/nightly.yml.
 MAX_MATRIX_JOBS = 256
 
 DEFAULT_BUDGET_SECONDS = 20 * 60
@@ -166,9 +166,9 @@ def matrix_groups(names: Sequence[str], limit: int = MAX_MATRIX_JOBS) -> list[li
 
 
 def matrix_output(names: Sequence[str]) -> str:
-    """The `matrix` GitHub output line for fuzz.yml: one entry for each group
+    """The `matrix` GitHub output line for nightly.yml: one entry for each group
     of `matrix_groups`, with its number and its names as a JSON list in a
-    string, which fuzz-targets.yml reads back with fromJSON."""
+    string, which the fuzz group jobs read back with fromJSON."""
     include = [{"group": number, "targets": json.dumps(group)} for number, group in enumerate(matrix_groups(names), 1)]
     return f"matrix={json.dumps({'include': include})}"
 

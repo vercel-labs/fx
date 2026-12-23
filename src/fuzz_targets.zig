@@ -33,8 +33,6 @@ test {
     _ = @import("core/auth/login_store.zig");
     _ = @import("core/auth/login_flow.zig");
     _ = @import("core/auth/command_helper.zig");
-    _ = @import("core/mods/manifest.zig");
-    _ = @import("core/mods/source.zig");
     _ = @import("core/agent/runtime/execution_memory.zig");
     _ = @import("core/agent/runtime/journal.zig");
     _ = @import("core/agent/runtime/orchestrator.zig");
@@ -139,6 +137,7 @@ test {
     _ = @import("core/tooling/file_mutation.zig");
     _ = @import("core/workspace/capture_retention.zig");
     _ = @import("core/workspace/file_index.zig");
+    _ = @import("core/workspace/glob_pattern.zig");
     _ = @import("core/workspace/tool_call_metrics.zig");
     _ = @import("core/workspace/tool_files.zig");
     _ = @import("gateway/chat_completions_protocol.zig");
@@ -157,11 +156,13 @@ test {
     _ = @import("main.zig");
     _ = @import("tools/agent/ask_user_question.zig");
     _ = @import("tools/capabilities/toolbox.zig");
+    _ = @import("tools/filesystem/grep_files.zig");
     _ = @import("tools/session/read_tool_result.zig");
     _ = @import("tools/web/http_fetch.zig");
     _ = @import("tools/web/url_policy.zig");
     _ = @import("ui/assistant/pacer.zig");
     _ = @import("ui/footer/mcp_host_menu_presentation.zig");
+    _ = @import("ui/input/terminal_action_decoder.zig");
     _ = @import("ui/render_engine/assistant_wrap.zig");
     _ = @import("ui/render_engine/transcript_blocks.zig");
     _ = @import("ui/resize_tests.zig");

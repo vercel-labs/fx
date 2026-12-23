@@ -161,6 +161,7 @@ pub const agent_stream_provider = agent_stream_provider_contract.Provider{
     .project_replay_fn = vercel_protocol.selectReplayParts,
     .split_terminal_replay_fn = vercel_protocol.splitTerminalReplay,
     .provider_compaction_fn = vercel_model_policy.providerCompaction,
+    .keeps_turns_after_block_fn = vercel_model_policy.keepsTurnsAfterBlock,
     .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
     .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
     .holds_compaction_block_fn = vercel_protocol.holdsCompactionBlock,
@@ -1957,11 +1958,15 @@ fn normalizeGatewayCompletion(
                             try content.append(alloc, .{ .error_text = try alloc.print("provider search result decode failed: {s}", .{@errorName(err)}) });
                             break :map_result;
                         };
-                        errdefer deinitHits(alloc, hits);
-                        try content.append(alloc, .{ .search = .{
-                            .tool_use_id = try alloc.dupe(u8, call.id),
-                            .content = hits,
-                        } });
+                        {
+                            errdefer deinitHits(alloc, hits);
+                            const tool_use_id = try alloc.dupe(u8, call.id);
+                            errdefer alloc.free(tool_use_id);
+                            try content.append(alloc, .{ .search = .{
+                                .tool_use_id = tool_use_id,
+                                .content = hits,
+                            } });
+                        }
                         if (on_progress) |progress| progress(progress_ctx orelse return error.MissingProgressContext, .{
                             .results_received = .{
                                 .query = request.query,
@@ -1979,15 +1984,23 @@ fn normalizeGatewayCompletion(
     }
 
     if (completion.finish_reason == null) {
+        const stop_reason = try alloc.dupe(u8, "missing_provider_finish");
+        errdefer alloc.free(stop_reason);
+        const message = try alloc.dupe(u8, "private web search worker stopped before completion");
+        errdefer alloc.free(message);
         try content.append(alloc, .{ .terminal_incomplete = .{
-            .stop_reason = try alloc.dupe(u8, "missing_provider_finish"),
-            .message = try alloc.dupe(u8, "private web search worker stopped before completion"),
+            .stop_reason = stop_reason,
+            .message = message,
         } });
     } else if (completion.finish_reason == .provider_error or completion.finish_reason == .content_filter) {
         const reason = completion.finish_reason.?;
+        const stop_reason = try alloc.dupe(u8, reason.label());
+        errdefer alloc.free(stop_reason);
+        const message = try alloc.dupe(u8, "private web search worker reported an unsuccessful completion");
+        errdefer alloc.free(message);
         try content.append(alloc, .{ .terminal_incomplete = .{
-            .stop_reason = try alloc.dupe(u8, reason.label()),
-            .message = try alloc.dupe(u8, "private web search worker reported an unsuccessful completion"),
+            .stop_reason = stop_reason,
+            .message = message,
         } });
     }
 

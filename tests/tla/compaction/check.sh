@@ -114,12 +114,11 @@
 # CompactionHold.tla is one turn's automatic compactions and what fx does
 # after one that made no progress (`window.Headway`): it holds automatic
 # compaction until the request grows, stops the turn after three such
-# compactions (progress is measured against the last request sent), and never holds an overflow recovery, a manual /compact or a
+# compactions (progress is measured against the last request sent), and never holds an overflow recovery or a
 # refold. compaction-hold.cfg is the design and must pass.
 #
 #   compaction-hold-today                  fx before it: compacts whenever
 #                                          due                           NoCompactionLoop
-#   compaction-hold-mutation-holds-manual  holds a manual /compact       ForcedRuns
 #   compaction-hold-mutation-holds-overflow
 #                                          holds an overflow recovery    ForcedRuns
 #   compaction-hold-mutation-holds-refold  holds a refold                ForcedRuns
@@ -185,7 +184,6 @@ OpenTurnParts open-turn-parts-older-fork-marker - -deadlock
 OpenTurnParts open-turn-parts-older-fork-no-marker SavedTurnExactOrLabeled -deadlock
 CompactionHold compaction-hold - -deadlock
 CompactionHold compaction-hold-today NoCompactionLoop -deadlock
-CompactionHold compaction-hold-mutation-holds-manual ForcedRuns -deadlock
 CompactionHold compaction-hold-mutation-holds-overflow ForcedRuns -deadlock
 CompactionHold compaction-hold-mutation-holds-refold ForcedRuns -deadlock
 CompactionHold compaction-hold-mutation-no-cap BoundedNoProgress -deadlock
