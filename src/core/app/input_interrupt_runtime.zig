@@ -201,7 +201,10 @@ pub fn InterruptRuntime(comptime App: type) type {
                     if (mark_due)
                         line_entry = try shell_runtime.writeTurnCancelling(app.alloc, &app.shell, &app.metrics, question)
                     else
-                        try shell_runtime.writeTurnCancellation(app.alloc, &app.shell, &app.metrics, true, question);
+                        line_entry = try shell_runtime.writeTurnCancellationReturningEntryId(app.alloc, &app.shell, &app.metrics, true, question);
+                    if (comptime @hasField(AppAgent, "cancel_line_entry_id")) {
+                        agent.cancel_line_entry_id = line_entry;
+                    }
                 }
             }
             if (comptime @hasField(AppAgent, "cancel_notice")) {
