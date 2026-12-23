@@ -22076,8 +22076,6 @@ test "a toolbox run cancelled during unselected MCP lookup persists an interrupt
         deps.resolve_unselected_mcp_tool = Resolver.cancel;
         var agent: runtime_agent.Agent = .{};
         defer agent.deinit(alloc);
-        fake_deps.pending_compaction = &agent;
-        defer fake_deps.pending_compaction = null;
 
         const outcome = processAgentPrompt(
             &agent,
