@@ -1101,6 +1101,7 @@ fn readPayload(
 }
 
 const testing = std.testing;
+const testing_event = @import("../shared/testing_event.zig");
 
 fn testPayload(alloc: Allocator, nonce: []const u8, chatter: []const u8) ![]u8 {
     return std.mem.concat(alloc, u8, &.{
@@ -1187,18 +1188,27 @@ test "snapshot payload parsing rejects truncated or malformed payloads" {
 
 const FakeCapture = struct {
     var calls: std.atomic.Value(u32) = .init(0);
-    var delay_ms: u64 = 0;
+    var hold: bool = false;
+    var entered: std.Io.Event = .unset;
+    var release: std.Io.Event = .unset;
     var fail: bool = false;
 
-    fn reset(delay: u64, should_fail: bool) void {
+    fn reset(should_hold: bool, should_fail: bool) void {
         calls.store(0, .seq_cst);
-        delay_ms = delay;
+        hold = should_hold;
+        entered = .unset;
+        release = .unset;
         fail = should_fail;
+    }
+
+    fn unblock() void {
+        release.set(io_mod.getIo());
     }
 
     fn capture(request: CaptureRequest) CaptureOutcome {
         _ = calls.fetchAdd(1, .seq_cst);
-        if (delay_ms != 0) io_mod.sleep(delay_ms * std.time.ns_per_ms);
+        entered.set(io_mod.getIo());
+        if (hold) _ = testing_event.setInTime(&release);
         if (fail) return .{ .failed = .timed_out };
         const generation = Generation.create() catch return .{ .failed = .out_of_memory };
         generation.shell_path = generation.arena.allocator().dupe(u8, request.shell_path) catch {
@@ -1212,7 +1222,7 @@ const FakeCapture = struct {
 };
 
 test "snapshot owner captures once for concurrent first commands" {
-    FakeCapture.reset(50, false);
+    FakeCapture.reset(true, false);
     var owner: Owner = .{ .capture_fn = FakeCapture.capture };
     defer owner.deinit();
 
@@ -1235,10 +1245,12 @@ test "snapshot owner captures once for concurrent first commands" {
         // owner and the ids they point at go away.
         var started: usize = 0;
         defer for (threads[0..started]) |thread| thread.join();
+        defer FakeCapture.unblock();
         for (&threads, &ids) |*thread, *id| {
             thread.* = try std.Thread.spawn(.{}, Worker.run, .{ &owner, id });
             started += 1;
         }
+        try testing.expect(testing_event.setInTime(&FakeCapture.entered));
     }
 
     try testing.expectEqual(@as(u32, 1), FakeCapture.calls.load(.seq_cst));
@@ -1246,7 +1258,7 @@ test "snapshot owner captures once for concurrent first commands" {
 }
 
 test "snapshot owner keeps a leased generation alive across a refresh" {
-    FakeCapture.reset(0, false);
+    FakeCapture.reset(false, false);
     var owner: Owner = .{ .capture_fn = FakeCapture.capture };
     defer owner.deinit();
 
@@ -1270,7 +1282,7 @@ test "snapshot owner keeps a leased generation alive across a refresh" {
 }
 
 test "snapshot owner moves the approval epoch on refresh, once per pending refresh" {
-    FakeCapture.reset(0, false);
+    FakeCapture.reset(false, false);
     var owner: Owner = .{ .capture_fn = FakeCapture.capture };
     defer owner.deinit();
 
@@ -1282,7 +1294,7 @@ test "snapshot owner moves the approval epoch on refresh, once per pending refre
 }
 
 test "a name check waits for the first capture, so the first command sees the startup files' names" {
-    FakeCapture.reset(20, false);
+    FakeCapture.reset(false, false);
     var owner: Owner = .{ .capture_fn = FakeCapture.capture };
     defer owner.deinit();
 
@@ -1299,7 +1311,7 @@ test "a name check waits for the first capture, so the first command sees the st
 }
 
 test "a name check reads a word as the shell does, with its quotes and backslashes removed" {
-    FakeCapture.reset(0, false);
+    FakeCapture.reset(false, false);
     var owner: Owner = .{ .capture_fn = FakeCapture.capture };
     defer owner.deinit();
 
@@ -1317,20 +1329,21 @@ test "a name check reads a word as the shell does, with its quotes and backslash
 }
 
 test "a name check cannot tell after a failed capture or a cancelled wait" {
-    FakeCapture.reset(0, true);
+    FakeCapture.reset(false, true);
     var failed: Owner = .{ .capture_fn = FakeCapture.capture };
     defer failed.deinit();
     try testing.expect(failed.checkNames("/bin/zsh", "/tmp", .{}, "ls -l") == .unknown);
 
-    FakeCapture.reset(200, false);
+    FakeCapture.reset(true, false);
     var slow: Owner = .{ .capture_fn = FakeCapture.capture };
     defer slow.deinit();
+    defer FakeCapture.unblock();
     var cancel: std.atomic.Value(bool) = .init(true);
     try testing.expect(slow.checkNames("/bin/zsh", "/tmp", .{ .cancel_flag = &cancel }, "ls -l") == .unknown);
 }
 
 test "a name check after a refresh checks the new snapshot's names under its new epoch" {
-    FakeCapture.reset(0, false);
+    FakeCapture.reset(false, false);
     var owner: Owner = .{ .capture_fn = FakeCapture.capture };
     defer owner.deinit();
 
@@ -1429,7 +1442,7 @@ test "the trace view keeps no part of a secret its alias target cut splits" {
 }
 
 test "snapshot trace view says why the capture failed" {
-    FakeCapture.reset(0, true);
+    FakeCapture.reset(false, true);
     var owner: Owner = .{ .capture_fn = FakeCapture.capture };
     defer owner.deinit();
 
@@ -1553,7 +1566,7 @@ fn fuzzNameWords(_: void, smith: *std.testing.Smith) !void {
 }
 
 test "snapshot owner falls back with one notice and recovers after reload" {
-    FakeCapture.reset(0, true);
+    FakeCapture.reset(false, true);
     var owner: Owner = .{ .capture_fn = FakeCapture.capture };
     defer owner.deinit();
 
@@ -1578,22 +1591,25 @@ test "snapshot owner falls back with one notice and recovers after reload" {
 }
 
 test "snapshot owner waiters stop on cancellation without cancelling the capture" {
-    FakeCapture.reset(150, false);
+    FakeCapture.reset(true, false);
     var owner: Owner = .{ .capture_fn = FakeCapture.capture };
     defer owner.deinit();
+    defer FakeCapture.unblock();
 
     var cancel = std.atomic.Value(bool).init(true);
     try testing.expectError(
         error.Cancelled,
         owner.acquire("/bin/zsh", "/tmp", .{ .cancel_flag = &cancel }),
     );
+    try testing.expect(testing_event.setInTime(&FakeCapture.entered));
+    FakeCapture.unblock();
     const lease = (try owner.acquire("/bin/zsh", "/tmp", .{})).snapshot;
     lease.release();
     try testing.expectEqual(@as(u32, 1), FakeCapture.calls.load(.seq_cst));
 }
 
 test "snapshot owner fails the active generation after a replay failure" {
-    FakeCapture.reset(0, false);
+    FakeCapture.reset(false, false);
     var owner: Owner = .{ .capture_fn = FakeCapture.capture };
     defer owner.deinit();
 

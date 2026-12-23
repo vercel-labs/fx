@@ -14,6 +14,7 @@ const types = @import("../../core/shared/types.zig");
 const clipboard_protocol = @import("../terminal/clipboard_protocol.zig");
 const cursor_probe = @import("../terminal/cursor_probe.zig");
 const launch_cursor = @import("../terminal/launch_cursor.zig");
+const owed_replies = @import("../terminal/owed_replies.zig");
 const mode_rearm = @import("../terminal/mode_rearm.zig");
 const ui_terminal = @import("../terminal/terminal.zig");
 const theme_monitor = @import("../terminal/theme_monitor.zig");
@@ -138,11 +139,14 @@ fn withApprovalInput(
         .action => |decoded| input_action.TerminalInputEvent{ .action = .{
             .action = decoded.action,
             .composer_shortcut = decoded.composer_shortcut,
-            .approval_focused_edit = if (decoded.composer_shortcut) |shortcut|
+            .approval_focused_edit = if (decoded.from_control_string_replay)
+                null
+            else if (decoded.composer_shortcut) |shortcut|
                 approvalDraftActionFromShortcut(shortcut)
             else
                 null,
             .cancel_pending = decoded.cancel_pending,
+            .from_control_string_replay = decoded.from_control_string_replay,
         } },
         .paste_byte => event,
     };
@@ -265,12 +269,16 @@ fn withQuestionInput(
             .action = decoded.action,
             .composer_shortcut = decoded.composer_shortcut,
             .approval_focused_edit = decoded.approval_focused_edit,
-            .question_action = questionActionFromDecoded(
-                decoded.action,
-                decoded.composer_shortcut,
-                freeform_selected,
-            ),
+            .question_action = if (decoded.from_control_string_replay)
+                null
+            else
+                questionActionFromDecoded(
+                    decoded.action,
+                    decoded.composer_shortcut,
+                    freeform_selected,
+                ),
             .cancel_pending = decoded.cancel_pending,
+            .from_control_string_replay = decoded.from_control_string_replay,
         } },
         .paste_byte => event,
     };
@@ -617,6 +625,8 @@ pub const Runtime = struct {
     /// The launch cursor answer, and the bytes read at launch that were not
     /// part of it (`launch_cursor.zig`).
     terminal_launch_cursor: launch_cursor.LaunchCursor = .{},
+    /// Strips late/unsolicited terminal protocol replies arriving mid-paste.
+    paste_reply_filter: owed_replies.PasteReplyFilter = .{},
     terminal_theme_monitor: theme_monitor.Monitor = .{},
     /// When fx next turns bracketed paste (DEC mode 2004) on again. Without
     /// it, the terminal sends a paste as typed keys, and each line break in
@@ -633,6 +643,20 @@ pub const Runtime = struct {
     /// True while the footer shows the orphan control-string recovery hint on a
     /// decision or auth surface so bytes are never dropped silently (R3.8).
     orphan_discard_hint_shown: bool = false,
+    /// True once the currently visible decision/auth surface has committed its
+    /// frame-attached DA1 fence (either via `.disable` or `.fence_only`).
+    decision_cpr_fence_committed: bool = false,
+    /// True after a CPR byte was dropped by the active CPR drain fence on a
+    /// decision/auth surface; cleared on arrow key, DA1 fence completion, or
+    /// surface close (`RULES.md` R3.8, R4.1).
+    cpr_fence_hint_active: bool = false,
+    /// Sticky dropped-input guard set when a decision surface discards a byte
+    /// via orphan CSI, abrupt orphan control string (`BEL`/`CAN`/`SUB`), bare
+    /// C1, or non-fence replay give-back (`RULES.md` R3.8, R4.1). Blocks
+    /// affirmative submissions and displays the recovery hint; cleared ONLY on
+    /// explicit trusted arrow navigation or decision-surface closure, never on
+    /// DA1 response-fence completion or orphan exit.
+    decision_dropped_input_guard: bool = false,
     /// Set once the terminal has sent a paste-event listing, which proves it
     /// has mode 5522 on. Ctrl+V on a local Linux session asks the terminal
     /// for an image only after this is set.
@@ -651,6 +675,12 @@ pub const Runtime = struct {
     deferred_session_input_index: usize = 0,
     deferred_session_completed_end: usize = 0,
     native_clear_probe: native_clear_probe_runtime.Runtime = .{},
+    /// Set while dispatching bytes released from an expected-reply hold
+    /// (`cursor_probe`, `theme_monitor`) so `decodeTerminalByte` /
+    /// `decodeReplayedTerminalByte` mark `context.from_reply_hold = true`
+    /// and released bytes can never authorize a decision or auth surface
+    /// (`RULES.md` R1.8, R4.1).
+    reply_hold_replay_active: bool = false,
     terminal_action_decoder: terminal_action_decoder.Decoder = .{},
     /// One-shot flag set when a quiet escape timeout flushes a user action
     /// inside `collect_facts`, so `loopPollTimeoutMs` paints the resulting
@@ -670,19 +700,41 @@ pub const Runtime = struct {
         return self.paste_events_enabled and !self.decision_paste_events_desired_suppressed;
     }
 
-    /// Computes the frame-attached DEC mode 5522 transition needed to reconcile
-    /// the terminal's committed suppression state with the desired state (R1.8).
+    pub fn cursorProbePendingSinceFence(self: *const Runtime) bool {
+        return self.terminal_theme_monitor.hasUnfencedCursorProbes(self.terminal_cursor_probe.probes_started);
+    }
+
+    pub fn syncAfterResponseFence(self: *Runtime) void {
+        if (!self.terminal_theme_monitor.cprFencePending()) {
+            self.cpr_fence_hint_active = false;
+        }
+    }
+
+    /// Computes the frame-attached DEC mode 5522 / DA1 decision-fence
+    /// transition needed to reconcile the terminal's committed state with the
+    /// desired decision/auth suppression state (R1.8, R4.1).
     pub fn pendingPasteEventsTransition(
         self: *const Runtime,
         tmux: ?[]const u8,
     ) ui_terminal.PasteEventsTransition {
         if (comptime builtin.target.os.tag == .wasi) return .none;
-        if (tmux != null or !self.paste_events_enabled) return .none;
-        if (self.decision_paste_events_desired_suppressed and !self.paste_events_suppressed_for_decision) {
-            return .disable;
+        if (tmux == null and self.paste_events_enabled) {
+            if (self.decision_paste_events_desired_suppressed and !self.paste_events_suppressed_for_decision) {
+                return .disable;
+            }
+            if (!self.decision_paste_events_desired_suppressed and self.paste_events_suppressed_for_decision) {
+                return .enable;
+            }
+            return .none;
         }
-        if (!self.decision_paste_events_desired_suppressed and self.paste_events_suppressed_for_decision) {
-            return .enable;
+        // Under tmux or when DEC mode 5522 is not enabled, attach a lightweight
+        // standalone DA1 (`CSI c`) CPR drain fence to the decision surface's
+        // first frame whenever a cursor probe was issued (`RULES.md` R4.1).
+        if (self.decision_paste_events_desired_suppressed and
+            !self.decision_cpr_fence_committed and
+            self.cursorProbePendingSinceFence())
+        {
+            return .fence_only;
         }
         return .none;
     }
@@ -696,11 +748,24 @@ pub const Runtime = struct {
             .none => {},
             .disable => {
                 self.paste_events_suppressed_for_decision = true;
-                self.terminal_theme_monitor.beginDecisionFence();
+                self.decision_cpr_fence_committed = true;
+                const probes = self.terminal_cursor_probe.probes_started;
+                const needs_cpr_fence = self.cursorProbePendingSinceFence();
+                self.terminal_theme_monitor.beginDecisionFenceWithProbes(probes);
+                if (needs_cpr_fence) {
+                    self.terminal_theme_monitor.armCprFenceAtCurrentDa1();
+                }
                 debug_trace.logf("clipboard", "decision_paste_events_suppressed active=true", .{});
+            },
+            .fence_only => {
+                self.decision_cpr_fence_committed = true;
+                self.terminal_theme_monitor.beginCprOnlyDecisionFenceWithProbes(self.terminal_cursor_probe.probes_started);
             },
             .enable => {
                 self.paste_events_suppressed_for_decision = false;
+                self.decision_cpr_fence_committed = false;
+                self.cpr_fence_hint_active = false;
+                self.decision_dropped_input_guard = false;
                 self.terminal_theme_monitor.clearDecisionFence();
                 debug_trace.logf("clipboard", "decision_paste_events_suppressed active=false", .{});
             },
@@ -713,6 +778,7 @@ pub const Runtime = struct {
         self.deferred_session_input.deinit(alloc);
         self.native_clear_probe.deinit(alloc);
         self.terminal_clipboard_reader.deinit(alloc);
+        self.terminal_theme_monitor.deinit();
     }
 
     pub fn hasDeferredSessionInput(self: *const Runtime) bool {
@@ -797,19 +863,29 @@ pub const Runtime = struct {
         context: input_action.TerminalDecodeContext,
     ) input_action.TerminalInputIngress {
         if (context.paste_active) return terminal_action_decoder.pasteByteIngress(byte);
-        return withTerminalInputEnrichment(self.terminal_action_decoder.feed(byte, context), context);
+        var effective_context = context;
+        if (self.reply_hold_replay_active) effective_context.from_reply_hold = true;
+        return withTerminalInputEnrichment(
+            self.terminal_action_decoder.feed(byte, effective_context),
+            effective_context,
+        );
     }
 
     /// Decodes a byte that core replays after routing a `remapped_byte`. It takes
     /// the same approval and question enrichment as `decodeTerminalByte`, and it
     /// names no chord, because the report that produced the byte already did.
+    /// Callers pass each replayed byte's own `context.from_reply_hold` bit so
+    /// per-byte provenance is preserved without tainting earlier trusted bytes.
     pub fn decodeReplayedTerminalByte(
         self: *Runtime,
         byte: u8,
         context: input_action.TerminalDecodeContext,
     ) input_action.TerminalInputIngress {
         if (context.paste_active) return terminal_action_decoder.pasteByteIngress(byte);
-        return withTerminalInputEnrichment(self.terminal_action_decoder.feedReplay(byte, context), context);
+        return withTerminalInputEnrichment(
+            self.terminal_action_decoder.feedReplay(byte, context),
+            context,
+        );
     }
 
     pub fn nextTerminalActionWakeMs(
@@ -818,7 +894,16 @@ pub const Runtime = struct {
         timeout_ms: i64,
         paste_marker_no_idle_timeout: bool,
     ) ?i32 {
-        return self.terminal_action_decoder.nextFlushWakeMsWithPolicy(now_ms, timeout_ms, paste_marker_no_idle_timeout);
+        const decoder_wake = self.terminal_action_decoder.nextFlushWakeMsWithPolicy(
+            now_ms,
+            timeout_ms,
+            paste_marker_no_idle_timeout,
+        );
+        const theme_wake = self.terminal_theme_monitor.nextInputWakeMs(now_ms);
+        return if (decoder_wake) |dw|
+            if (theme_wake) |tw| @min(dw, tw) else dw
+        else
+            theme_wake;
     }
 
     pub fn terminalActionFlushDue(
@@ -861,6 +946,27 @@ pub const Runtime = struct {
         );
     }
 
+    pub fn flushTerminalActionWithOrphanCsi(
+        self: *Runtime,
+        now_ms: i64,
+        timeout_ms: i64,
+        paste_active: bool,
+        enter_orphan_control_string: bool,
+        enter_orphan_csi: bool,
+        cpr_fence_active: bool,
+        paste_marker_no_idle_timeout: bool,
+    ) input_action.TerminalInputIngress {
+        return self.terminal_action_decoder.flushWithOrphans(
+            now_ms,
+            timeout_ms,
+            paste_active,
+            enter_orphan_control_string,
+            enter_orphan_csi,
+            cpr_fence_active,
+            paste_marker_no_idle_timeout,
+        );
+    }
+
     /// Whether fx has an outstanding terminal query whose reply arrives as a
     /// control string (an active OSC 11 background query or OSC 5522 clipboard
     /// read). When false, unclosed control strings settle at read end with no
@@ -892,7 +998,20 @@ pub const Runtime = struct {
     }
 
     pub fn orphanDiscardHintActive(self: *const Runtime) bool {
-        return self.terminal_action_decoder.orphanDiscardHintActive();
+        return self.terminal_action_decoder.orphanDiscardHintActive() or
+            self.cpr_fence_hint_active or
+            self.decision_dropped_input_guard;
+    }
+
+    /// Sticky affirmative-submission gate for decision surfaces (`RULES.md`
+    /// R4.1). Intentionally excludes the DA1-clearable `cpr_fence_hint_active`:
+    /// any dropped byte on a decision surface (CPR fence, orphan CSI, abrupt
+    /// orphan control string, bare C1, or replay give-back) latches
+    /// `decision_dropped_input_guard`, which clears ONLY on explicit trusted
+    /// arrow navigation or decision-surface closure.
+    pub fn decisionAffirmativeInputBlocked(self: *const Runtime) bool {
+        return self.terminal_action_decoder.orphanDiscardHintActive() or
+            self.decision_dropped_input_guard;
     }
 
     pub fn flushPendingControlString(
@@ -943,6 +1062,10 @@ pub const Runtime = struct {
     /// end in it any more (`owed_replies.zig`).
     pub fn noteDeliverySettled(self: *Runtime) void {
         if (self.terminal_launch_cursor.heldBytes().len == 0) self.terminal_launch_cursor.owed.end();
+        self.terminal_theme_monitor.noteDeliveryEnd();
+        self.terminal_launch_cursor.noteDeliveryEnd();
+        self.terminal_cursor_probe.noteDeliveryEnd();
+        self.terminal_action_decoder.noteDeliveryEnd();
     }
 
     pub fn takeDeferredThemeMonitorByte(self: *Runtime) ?u8 {
@@ -5433,4 +5556,294 @@ test "resetEscapeDecoder zeroes only terminal decoder state" {
     try std.testing.expect(!terminal.hasPendingTerminalInput());
     try std.testing.expect(input.gestures.ctrlCExitArmed());
     try std.testing.expect(input.gestures.escapeClearArmed());
+}
+
+test "per-byte decoder provenance property: untrusted bytes never produce approval or question actions while trusted keys and pastes stay intact" {
+    const drainAndCheck = struct {
+        fn run(
+            rt: *Runtime,
+            first: input_action.TerminalInputIngress,
+            now_ms: i64,
+            freeform: bool,
+            require_all_untrusted: bool,
+        ) !void {
+            var ingress = first;
+            var steps: usize = 0;
+            while (true) {
+                steps += 1;
+                try std.testing.expect(steps <= 512);
+                var next_byte: ?u8 = ingress.replay_byte_after_routing;
+                var next_untrusted: bool = ingress.replay_byte_untrusted;
+                if (ingress.event) |event| {
+                    switch (event) {
+                        .raw => |raw| {
+                            if (require_all_untrusted) {
+                                try std.testing.expect(raw.from_control_string_replay);
+                            }
+                            if (raw.from_control_string_replay) {
+                                try std.testing.expect(raw.approval_action == null);
+                                try std.testing.expect(raw.question_action == null);
+                                try std.testing.expect(ingress.chord == null);
+                            }
+                        },
+                        .action => |decoded| {
+                            if (require_all_untrusted and decoded.action != .ignore) {
+                                try std.testing.expect(decoded.from_control_string_replay);
+                            }
+                            if (decoded.from_control_string_replay) {
+                                try std.testing.expect(decoded.approval_focused_edit == null);
+                                try std.testing.expect(decoded.question_action == null);
+                                try std.testing.expect(ingress.chord == null);
+                            }
+                            if (decoded.action == .remapped_byte) {
+                                std.debug.assert(next_byte == null);
+                                next_byte = decoded.action.remapped_byte;
+                                next_untrusted = decoded.from_control_string_replay;
+                            }
+                        },
+                        .paste_byte => {},
+                    }
+                }
+                const replay_byte = next_byte orelse return;
+                ingress = rt.decodeReplayedTerminalByte(replay_byte, .{
+                    .now_ms = now_ms,
+                    .paste_active = false,
+                    .cancel_pending = false,
+                    .question_freeform_selected = freeform,
+                    .from_reply_hold = next_untrusted,
+                });
+            }
+        }
+    }.run;
+
+    const untrusted_chunks = [_][]const u8{
+        "\x1b[",
+        "21;1R",
+        "201;1R",
+        "200;1R",
+        "1",
+        "2",
+        "3",
+        "y",
+        "n",
+        "\r",
+        "\x1b[49u",
+        "\x1b[13u",
+        "\x1b[121u",
+        "\x1b]11;123",
+        "\x1bP123",
+        "\x1b\x1b",
+        "\x1b[M \x1b1",
+        "\x1b[B",
+        ";1R",
+        "\x9b14;1R",
+        "\x9b14;2R",
+        "\x9b21;1R",
+        "\x9b",
+        "\x9d11;123",
+        "\x90123",
+    };
+    const trusted_chunks = [_][]const u8{
+        "1",
+        "2",
+        "3",
+        "y",
+        "n",
+        "\r",
+        "a",
+        "0",
+        "~",
+        "\x1b",
+        "\x1b[49u",
+        "\x1b[200~",
+        "\x1b[201~",
+        "\x1b[B",
+    };
+    const time_steps = [_]i64{ 0, 5, 15, 35, 120, 450, 2_000 };
+
+    // 1. Pure untrusted fuzz sweep: 256 seeded random sequences with random splits
+    //    and quiet timeouts across LateMarker, AltStringReplay, CSI/Kitty/X10/double-Esc.
+    var prng = std.Random.DefaultPrng.init(0x00319_7267_4242);
+    const rand = prng.random();
+    for (0..256) |trial| {
+        var rt: Runtime = .{};
+        var now_ms: i64 = 1_000;
+        const freeform = (trial & 1) != 0;
+        for (0..32) |_| {
+            now_ms += time_steps[rand.uintLessThan(usize, time_steps.len)];
+            if (rand.uintLessThan(u8, 4) == 0) {
+                const flushed = rt.flushTerminalAction(now_ms, 30, false, false, false);
+                try drainAndCheck(&rt, flushed, now_ms, freeform, true);
+            }
+            if (rand.uintLessThan(u8, 6) == 0) {
+                const settled = rt.flushPendingControlString(now_ms, freeform, false);
+                try drainAndCheck(&rt, settled, now_ms, freeform, true);
+            }
+            if (rand.uintLessThan(u8, 5) == 0) {
+                const b = rand.uintLessThan(u8, 0x80);
+                const ing = rt.decodeTerminalByte(b, .{
+                    .now_ms = now_ms,
+                    .paste_active = false,
+                    .cancel_pending = false,
+                    .question_freeform_selected = freeform,
+                    .from_reply_hold = true,
+                });
+                try drainAndCheck(&rt, ing, now_ms, freeform, true);
+            } else {
+                const chunk = untrusted_chunks[rand.uintLessThan(usize, untrusted_chunks.len)];
+                for (chunk) |b| {
+                    const ing = rt.decodeTerminalByte(b, .{
+                        .now_ms = now_ms,
+                        .paste_active = false,
+                        .cancel_pending = false,
+                        .question_freeform_selected = freeform,
+                        .from_reply_hold = true,
+                    });
+                    try drainAndCheck(&rt, ing, now_ms, freeform, true);
+                }
+            }
+        }
+        now_ms += 2_000;
+        try drainAndCheck(&rt, rt.flushTerminalAction(now_ms, 30, false, false, false), now_ms, freeform, true);
+    }
+
+    // 2. Interleaved trusted + untrusted fuzz sweep: 256 trials checking that no
+    //    untrusted emission ever gets approval/question enrichment or a chord.
+    for (0..256) |trial| {
+        var rt: Runtime = .{};
+        var now_ms: i64 = 10_000;
+        const freeform = (trial & 1) != 0;
+        for (0..32) |_| {
+            now_ms += time_steps[rand.uintLessThan(usize, time_steps.len)];
+            if (rand.uintLessThan(u8, 4) == 0) {
+                try drainAndCheck(&rt, rt.flushTerminalAction(now_ms, 30, false, false, false), now_ms, freeform, false);
+            }
+            const is_untrusted = rand.boolean();
+            const chunk = if (is_untrusted)
+                untrusted_chunks[rand.uintLessThan(usize, untrusted_chunks.len)]
+            else
+                trusted_chunks[rand.uintLessThan(usize, trusted_chunks.len)];
+            for (chunk) |b| {
+                const ing = rt.decodeTerminalByte(b, .{
+                    .now_ms = now_ms,
+                    .paste_active = false,
+                    .cancel_pending = false,
+                    .question_freeform_selected = freeform,
+                    .from_reply_hold = is_untrusted,
+                });
+                try drainAndCheck(&rt, ing, now_ms, freeform, false);
+            }
+        }
+        now_ms += 2_000;
+        try drainAndCheck(&rt, rt.flushTerminalAction(now_ms, 30, false, false, false), now_ms, freeform, false);
+    }
+
+    // 3. Exact per-byte LateMarker interleaving:
+    //    (a) untrusted '2' + trusted '1' -> '2' untrusted (no approval), '1' trusted (approves).
+    //    (b) trusted '2' + untrusted '1' -> '2' trusted, '1' untrusted (no approval).
+    {
+        var rt: Runtime = .{};
+        for ("\x1b[") |b| _ = rt.decodeTerminalByte(b, .{ .now_ms = 100, .paste_active = false, .cancel_pending = false, .from_reply_hold = true });
+        _ = rt.flushTerminalAction(135, 30, false, false, false);
+        const hold_2 = rt.decodeTerminalByte('2', .{ .now_ms = 140, .paste_active = false, .cancel_pending = false, .from_reply_hold = true });
+        try std.testing.expect(hold_2.event == null);
+        const give_2 = rt.decodeTerminalByte('1', .{ .now_ms = 141, .paste_active = false, .cancel_pending = false, .from_reply_hold = false });
+        try std.testing.expectEqual(@as(u8, '2'), give_2.event.?.raw.byte);
+        try std.testing.expect(give_2.event.?.raw.from_control_string_replay);
+        try std.testing.expect(give_2.event.?.raw.approval_action == null);
+        try std.testing.expectEqual(@as(?u8, '1'), give_2.replay_byte_after_routing);
+        try std.testing.expect(!give_2.replay_byte_untrusted);
+        const replayed_1 = rt.decodeReplayedTerminalByte('1', .{ .now_ms = 141, .paste_active = false, .cancel_pending = false, .from_reply_hold = give_2.replay_byte_untrusted });
+        try std.testing.expectEqual(@as(u8, '1'), replayed_1.event.?.raw.byte);
+        try std.testing.expect(!replayed_1.event.?.raw.from_control_string_replay);
+        try std.testing.expect(replayed_1.event.?.raw.approval_action != null);
+    }
+    {
+        var rt: Runtime = .{};
+        for ("\x1b[") |b| _ = rt.decodeTerminalByte(b, .{ .now_ms = 100, .paste_active = false, .cancel_pending = false });
+        _ = rt.flushTerminalAction(135, 30, false, false, false);
+        _ = rt.decodeTerminalByte('2', .{ .now_ms = 140, .paste_active = false, .cancel_pending = false, .from_reply_hold = false });
+        const give_2 = rt.decodeTerminalByte('1', .{ .now_ms = 141, .paste_active = false, .cancel_pending = false, .from_reply_hold = true });
+        try std.testing.expectEqual(@as(u8, '2'), give_2.event.?.raw.byte);
+        try std.testing.expect(!give_2.event.?.raw.from_control_string_replay);
+        try std.testing.expect(give_2.event.?.raw.approval_action != null);
+        try std.testing.expectEqual(@as(?u8, '1'), give_2.replay_byte_after_routing);
+        try std.testing.expect(give_2.replay_byte_untrusted);
+        const replayed_1 = rt.decodeReplayedTerminalByte('1', .{ .now_ms = 141, .paste_active = false, .cancel_pending = false, .from_reply_hold = give_2.replay_byte_untrusted });
+        try std.testing.expectEqual(@as(u8, '1'), replayed_1.event.?.raw.byte);
+        try std.testing.expect(replayed_1.event.?.raw.from_control_string_replay);
+        try std.testing.expect(replayed_1.event.?.raw.approval_action == null);
+    }
+
+    // 4. Trusted single keys & bracketed paste invariance:
+    //    every single trusted ASCII byte still maps identically, Kitty CSI-u
+    //    remapped '1' still produces approval/question actions, and bracketed
+    //    paste (`ESC[200~`) still produces `.paste_start` even when `ESC[200`
+    //    was held/released by a cursor probe.
+    for (0..0x80) |raw_u| {
+        const b: u8 = @intCast(raw_u);
+        if (b == 0x1b) continue;
+        var rt: Runtime = .{};
+        const ing = rt.decodeTerminalByte(b, .{ .now_ms = 500, .paste_active = false, .cancel_pending = false });
+        if (ing.event) |ev| switch (ev) {
+            .raw => |raw| {
+                try std.testing.expect(!raw.from_control_string_replay);
+                try std.testing.expectEqual(approvalActionFromRawByte(b), raw.approval_action);
+                try std.testing.expectEqual(questionActionFromRawByte(b, false), raw.question_action);
+            },
+            .action => |dec| try std.testing.expect(!dec.from_control_string_replay),
+            .paste_byte => {},
+        };
+    }
+    {
+        var rt: Runtime = .{};
+        var last: input_action.TerminalInputIngress = .{};
+        // Kitty CSI-u Ctrl+C (`ESC[99;5u`) decodes to `.remapped_byte = 3`.
+        for ("\x1b[99;5u") |b| last = rt.decodeTerminalByte(b, .{ .now_ms = 600, .paste_active = false, .cancel_pending = false });
+        try std.testing.expectEqual(input_action.Action{ .remapped_byte = 3 }, last.event.?.action.action);
+        try std.testing.expect(!last.event.?.action.from_control_string_replay);
+        try std.testing.expect(last.event.?.action.question_action != null);
+
+        // Same Kitty CSI-u from an untrusted source must carry untrusted provenance
+        // and strip question_action (and approval_action on recursive replay).
+        for ("\x1b[99;5u") |b| last = rt.decodeTerminalByte(b, .{ .now_ms = 605, .paste_active = false, .cancel_pending = false, .from_reply_hold = true });
+        try std.testing.expectEqual(input_action.Action{ .remapped_byte = 3 }, last.event.?.action.action);
+        try std.testing.expect(last.event.?.action.from_control_string_replay);
+        try std.testing.expect(last.event.?.action.question_action == null);
+        const replayed = rt.decodeReplayedTerminalByte(3, .{ .now_ms = 605, .paste_active = false, .cancel_pending = false, .from_reply_hold = last.event.?.action.from_control_string_replay });
+        try std.testing.expect(replayed.event.?.raw.from_control_string_replay);
+        try std.testing.expect(replayed.event.?.raw.approval_action == null);
+        try std.testing.expect(replayed.event.?.raw.question_action == null);
+
+        // Bracketed paste whose `ESC[200` came through a cursor probe still decodes `.paste_start`.
+        for ("\x1b[200") |b| _ = rt.decodeTerminalByte(b, .{ .now_ms = 610, .paste_active = false, .cancel_pending = false, .from_reply_hold = true });
+        const paste = rt.decodeTerminalByte('~', .{ .now_ms = 610, .paste_active = false, .cancel_pending = false, .from_reply_hold = false });
+        try std.testing.expectEqual(input_action.Action.paste_start, paste.event.?.action.action);
+
+        // Bare 8-bit C1 CSI (`0x9B 14;2R`) on a decision surface enters orphan_csi
+        // and drops every parameter + final byte even when `from_reply_hold = false`,
+        // while valid UTF-8 with `0x80..0x9F` continuations (`中国ěé—😀`) stays trusted.
+        var c1_rt: Runtime = .{};
+        for ("\x9b14;2R") |b| {
+            const ing = c1_rt.decodeTerminalByte(b, .{
+                .now_ms = 700,
+                .paste_active = false,
+                .cancel_pending = false,
+                .decision_surface_focused = true,
+            });
+            try std.testing.expect(ing.event != null);
+            try std.testing.expectEqual(input_action.Action.ignore, ing.event.?.action.action);
+            try std.testing.expect(ing.event.?.action.from_control_string_replay);
+        }
+        for ("中国ěé—😀") |b| {
+            const ing = c1_rt.decodeTerminalByte(b, .{
+                .now_ms = 705,
+                .paste_active = false,
+                .cancel_pending = false,
+                .decision_surface_focused = true,
+            });
+            try std.testing.expectEqual(b, ing.event.?.raw.byte);
+            try std.testing.expect(!ing.event.?.raw.from_control_string_replay);
+        }
+    }
 }

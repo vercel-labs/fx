@@ -10,7 +10,7 @@
 // after `npm ci --prefix sdk/durable`: the World libfx bundles.
 import { strict as assert } from "node:assert";
 import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -108,8 +108,14 @@ function defineAgent(port, onSend) {
   });
 }
 
+const tempDirs = [];
+const makeTempDir = () => {
+  const dir = mkdtempSync(join(tmpdir(), "libfx-world-"));
+  tempDirs.push(dir);
+  return dir;
+};
 const freshWorld = async () => {
-  const world = createWorld({ dataDir: mkdtempSync(join(tmpdir(), "libfx-world-")), recoverActiveRuns: false });
+  const world = createWorld({ dataDir: makeTempDir(), recoverActiveRuns: false });
   await world.start?.();
   return world;
 };
@@ -250,7 +256,7 @@ test("a second process on the session fences the first, and its late write is no
 });
 
 test("a killed process's session resumes in a new process, which answers the call it left running", async () => {
-  const data = mkdtempSync(join(tmpdir(), "libfx-world-"));
+  const data = makeTempDir();
   const effects = join(data, "effects.log");
   const execArgs = backend === "wasm" && !process.versions.bun ? ["--experimental-wasm-jspi"] : [];
   const worker = spawn(process.execPath, [...execArgs, fileURLToPath(import.meta.url), "--child",
@@ -340,4 +346,5 @@ try {
 } finally {
   gateway.server.closeAllConnections();
   await new Promise((resolveClose) => gateway.server.close(resolveClose));
+  for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
 }

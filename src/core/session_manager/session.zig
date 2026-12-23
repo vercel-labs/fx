@@ -520,7 +520,7 @@ pub const Session = struct {
                 try session.maybeSnapshot(live, bodies, ts);
                 // `writeBodies` already folded `bodies`, so `open_turn` reflects them:
                 // in-turn `set.usage` rides the next durability point, while
-                // between-turn `set.usage` syncs at once (D125).
+                // between-turn `set.usage` syncs at once (D126).
                 if (needsSync(bodies) or (session.state.open_turn == null and hasUsageSet(bodies))) sync_through.* = session.state.last_seq;
             },
             .failed, .closed => unreachable,
@@ -850,10 +850,11 @@ pub const Session = struct {
         const tmp_name = ".pending.".* ++ std.fmt.bytesToHex(suffix, .lower) ++ ".tmp".*;
         const name: []const u8 = &tmp_name;
         const file = s.createReadOnlyFile(dir, name) catch |io_err| return storage.ioFault(io_err);
+        var renamed = false;
+        // Best-effort cleanup of the pending temp file on failure.
+        defer if (!renamed) s.deleteFile(dir, name) catch {};
         var file_open = true;
         defer if (file_open) s.closeFile(file);
-        var renamed = false;
-        defer if (!renamed) s.deleteFile(dir, name) catch {};
         const hash = switch (source) {
             .bytes => |bytes| blk: {
                 s.writeAt(file, bytes, 0) catch |io_err| return storage.ioFault(io_err);
@@ -861,10 +862,16 @@ pub const Session = struct {
             },
             .file => |from| try copyBlobFrom(env, file, from.file, from.len),
         };
+        if (known == null) if (s.stat(dir, &hash)) |_| {
+            // The temp copy is discarded unpublished; close without counting it
+            // as an unsynced durable write, then the defer deletes it (R3.1).
+            s.closeDerived(file);
+            file_open = false;
+            return hash;
+        } else |_| {};
         s.sync(file) catch |io_err| return storage.ioFault(io_err);
         s.closeFile(file);
         file_open = false;
-        if (known == null) if (s.stat(dir, &hash)) |_| return hash else |_| {};
         s.rename(dir, name, dir, &hash) catch |io_err| return storage.ioFault(io_err);
         renamed = true;
         s.syncDir(dir) catch |io_err| return storage.ioFault(io_err);
@@ -1514,13 +1521,13 @@ fn hasTurnStart(bodies: []const schema.Body) bool {
 fn needsSync(bodies: []const schema.Body) bool {
     for (bodies) |body| switch (body) {
         // A cancel mark is synced before fx says the turn is cancelled (D108).
-        // `compacted` is synced directly rather than riding a later `set.usage` (D125).
+        // `compacted` is synced directly rather than riding a later `set.usage` (D126).
         .turn_committed, .turn_interrupted, .turn_cancelling, .compacted, .child_spawned, .child_finished => return true,
         // fx removes the side folder only once the move is durable (D47).
         // Compactor records need no sync of their own: the compaction line
         // that cites them comes later in the log, which keeps a prefix (D50).
         // In-turn `set.usage` stays unsynced; between-turn `set.usage` syncs
-        // in `appendLocked` once `open_turn == null` (D125).
+        // in `appendLocked` once `open_turn == null` (D126).
         .set => |s| switch (s.key) {
             .permissions, .moved_files => return true,
             .prefs, .title, .usage, .workspace, .language, .client_prompt, .tool_identities, .compaction_records, .v1_source => {},
@@ -2563,6 +2570,7 @@ pub fn openForkWithChildren(env: *const Env, options: ForkOptions, children: []c
         const published = if (s.stat(env.root, session.identity.id)) |_| true else |_| false;
         for (copies[0..made]) |copy| {
             if (published) {
+                // Best-effort close on error unwind; the published fork keeps the copy.
                 copy.close() catch {};
                 copy.destroy();
             } else discardCopy(env, copy);
@@ -2665,9 +2673,11 @@ fn discardCopy(env: *const Env, copy: *Session) void {
     var id_buffer: [schema.new_id_len]u8 = undefined;
     const id_ = id_buffer[0..copy.identity.id.len];
     @memcpy(id_, copy.identity.id);
+    // Best-effort close and cleanup; the unreferenced copy is being discarded.
     copy.close() catch {};
     copy.destroy();
     trashSession(env, id_) catch return;
+    // Best-effort purge; an entry left in trash is cleaned up later.
     purgeTrashed(env, id_) catch {};
 }
 
@@ -5607,7 +5617,7 @@ const session_tests = struct {
         return s.synced_seq;
     }
 
-    test "in-turn set usage skips sync; between-turn set usage, compacted, and close sync (D125)" {
+    test "in-turn set usage skips sync; between-turn set usage, compacted, and close sync (D126)" {
         try testing.expect(!session_mod.needsSync(&.{.{ .set = .{ .key = .usage, .value = "{\"n\":1}" } }}));
         try testing.expect(session_mod.needsSync(&.{.{ .compacted = .{ .turn = 1, .data = "{}" } }}));
 
@@ -5940,6 +5950,45 @@ const session_tests = struct {
     /// `refs` must outlive the event: the caller owns the array.
     fn itemWith(refs: []const []const u8) fold.Event {
         return .{ .item = .{ .type = "tool_result", .data = "{\"tool\":\"read\"}", .blobs = refs } };
+    }
+
+    test "putBlobFile deduplicates before syncing and removes its temporary file" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const s = try newRoot(&t);
+        defer closeAndDestroy(s) catch {};
+        _ = try s.append(&.{.turn_started});
+
+        var spool_dir = testing.tmpDir(.{});
+        defer spool_dir.cleanup();
+        const body = "duplicate-blob-from-spool";
+        try spool_dir.dir.writeFile(io, .{ .sub_path = "spool", .data = body });
+        var spool = try spool_dir.dir.openFile(io, "spool", .{});
+        defer spool.close(io);
+
+        const first = try s.putBlobFile(spool, body.len);
+        if (hooks) t.fault.fail_next_sync = true;
+        const second = try s.putBlobFile(spool, body.len);
+        if (hooks) {
+            // `fail_next_sync` remains armed because dedup returned before `s.sync`.
+            try testing.expect(t.fault.fail_next_sync);
+            t.fault.fail_next_sync = false;
+            try testing.expectEqual(@as(usize, 0), t.fault.closed_unsynced);
+        }
+        try testing.expectEqualSlices(u8, &first, &second);
+
+        var session_dir = try t.tmp.dir.openDir(io, s.id(), .{});
+        defer session_dir.close(io);
+        var blobs = try session_dir.openDir(io, "blobs", .{ .iterate = true });
+        defer blobs.close(io);
+        var it = blobs.iterate();
+        var count: usize = 0;
+        while (try it.next(io)) |entry| {
+            try testing.expectEqualStrings(&first, entry.name);
+            count += 1;
+        }
+        try testing.expectEqual(@as(usize, 1), count);
     }
 
     test "blobs: stored once, checked on read, required before a line refers to them" {

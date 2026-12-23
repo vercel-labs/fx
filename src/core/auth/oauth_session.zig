@@ -200,7 +200,10 @@ pub fn presence() host_contract.SecretStorePresence {
     // stays unavailable: a read refuses it.
     const old_file = oldRecordFilePresence();
     if (old_file != .missing) return old_file;
-    if (oldRecordPresent()) return .present;
+    if (storageBackend() == .macos_keychain) {
+        const present = keychainBackend().presence() catch .missing;
+        if (present == .present) return .present;
+    }
     var store = (LoginStore.open(false) catch return .unavailable) orelse return .missing;
     defer store.close();
     var key: login_store.KeyBuffer = .{};
@@ -2868,16 +2871,19 @@ fn openExistingPrivateDir(parent: *io_mod.VerifiedDir, name: []const u8) !io_mod
 
     const initial_stat = try dir.stat(io_mod.getIo());
     if (initial_stat.kind != .directory) return error.DurablePathUnsafe;
-    if (initial_stat.permissions.toMode() & 0o200 == 0) {
+    const initial_mode = initial_stat.permissions.toMode() & 0o7777;
+    if (initial_mode & 0o200 == 0) {
         return error.PrivateStatePermissionsUnsupported;
     }
-    dir.setPermissions(io_mod.getIo(), std.Io.File.Permissions.fromMode(0o700)) catch {
-        return error.PrivateStatePermissionsUnsupported;
-    };
-    const stat = try dir.stat(io_mod.getIo());
-    if (stat.kind != .directory) return error.DurablePathUnsafe;
-    if (stat.permissions.toMode() & 0o777 != 0o700) {
-        return error.PrivateStatePermissionsUnsupported;
+    if (initial_mode != 0o700) {
+        dir.setPermissions(io_mod.getIo(), std.Io.File.Permissions.fromMode(0o700)) catch {
+            return error.PrivateStatePermissionsUnsupported;
+        };
+        const stat = try dir.stat(io_mod.getIo());
+        if (stat.kind != .directory) return error.DurablePathUnsafe;
+        if (stat.permissions.toMode() & 0o777 != 0o700) {
+            return error.PrivateStatePermissionsUnsupported;
+        }
     }
     return .{ .dir = dir };
 }
@@ -5641,4 +5647,31 @@ test "a chat whose process learned one account and whose team was picked for ano
     var session = (try mutation.load(alloc)).?;
     defer session.deinit(alloc);
     try std.testing.expectEqual(OldLoginUse.changed, mutation.oldLoginCheck(session).use);
+}
+
+test "openExistingPrivateDir strips sticky and setgid mode bits back to 0o700" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var parent = io_mod.VerifiedDir{
+        .dir = try tmp.dir.openDir(io, ".", .{ .iterate = true, .follow_symlinks = false }),
+    };
+    defer parent.close();
+
+    for ([_]std.posix.mode_t{ 0o1700, 0o2700 }) |mode| {
+        const name = if (mode == 0o1700) "sticky" else "setgid";
+        try parent.dir.createDirPath(io, name);
+        {
+            var raw = try parent.dir.openDir(io, name, .{ .iterate = true, .follow_symlinks = false });
+            defer raw.close(io);
+            raw.setPermissions(io, std.Io.File.Permissions.fromMode(mode)) catch return error.SkipZigTest;
+            const before = try raw.stat(io);
+            if ((before.permissions.toMode() & 0o7777) != mode) continue;
+        }
+        var verified = try openExistingPrivateDir(&parent, name);
+        defer verified.close();
+        const after = try verified.dir.stat(io);
+        try std.testing.expectEqual(@as(std.posix.mode_t, 0o700), after.permissions.toMode() & 0o7777);
+    }
 }

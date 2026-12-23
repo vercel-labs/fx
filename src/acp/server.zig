@@ -1404,13 +1404,212 @@ const ReportCall = struct {
     }
 };
 
-/// What the oldest queued report answers, owned by the caller. Null when
-/// the queue holds none.
-pub fn takeReportCall(state: *ServerState) ?ReportCall {
+/// One queued ACP report paired with the subagent call it answers. Both fields
+/// are owned by the caller and freed with `std.heap.c_allocator`.
+pub const QueuedReport = struct {
+    prompt: worker_runtime.QueuedPrompt,
+    call: ?ReportCall,
+
+    pub fn deinit(self: *QueuedReport, alloc: Allocator) void {
+        worker_runtime.freeQueuedPrompt(alloc, self.prompt);
+        if (self.call) |*call| call.deinit(alloc);
+    }
+};
+
+/// Fixed-capacity batch of trailing queued ACP reports returned by
+/// `takeQueuedReportContinuations` without heap allocation, so popping after
+/// copying can never fail mid-batch (`RULES.md` R3.8).
+pub const QueuedReportBatch = struct {
+    items: [worker_runtime.max_absorbed_continuations]QueuedReport = undefined,
+    len: usize = 0,
+
+    pub fn slice(self: *const QueuedReportBatch) []const QueuedReport {
+        return self.items[0..self.len];
+    }
+
+    pub fn deinit(self: *QueuedReportBatch, alloc: Allocator) void {
+        for (self.items[0..self.len]) |*entry| entry.deinit(alloc);
+        self.len = 0;
+    }
+};
+
+/// Trailing matching `.report` continuations copied into the turn's arena for
+/// step-0 steering alongside their popped queue entries (released via
+/// `batch.deinit(std.heap.c_allocator)`).
+pub const DrainedReportContinuations = struct {
+    messages: []worker_runtime.SteeringMessage = &.{},
+    batch: QueuedReportBatch = .{},
+};
+
+/// Takes the oldest queued entry paired with its `ReportCall` atomically under
+/// `state.report_mutex` (matching `postAcpReport`'s lock order
+/// `report_mutex -> worker_mutex`). Returns null when no prompt waits.
+/// Infallible: the caller owns the entry's fields and releases them via
+/// `deinit(std.heap.c_allocator)`.
+pub fn takeQueuedReport(state: *ServerState) ?QueuedReport {
+    const prompt_alloc = std.heap.c_allocator;
     state.report_mutex.lockUncancelable(io_mod.getIo());
     defer state.report_mutex.unlock(io_mod.getIo());
-    if (state.report_calls.items.len == 0) return null;
-    return state.report_calls.orderedRemove(0);
+    const lead = state.worker.takeQueuedPrompt(prompt_alloc) orelse return null;
+    const lead_call: ?ReportCall = if (state.report_calls.items.len > 0) state.report_calls.orderedRemove(0) else null;
+    return .{ .prompt = lead, .call = lead_call };
+}
+
+/// Copies up to `worker_runtime.max_absorbed_continuations` contiguous trailing
+/// `.continuation` `.report` entries matching `lead_author` (within
+/// `worker_runtime.max_absorbed_bytes`) into `arena`, then pops them together
+/// with their `ReportCall` entries atomically under `state.report_mutex`
+/// (matching `postAcpReport`'s lock order `report_mutex -> worker_mutex`).
+/// Queued `.message` entries never coalesce with `.report` entries so each
+/// message keeps its own ACP turn. An allocation failure in `arena` leaves both
+/// the worker queue and `report_calls` untouched (`RULES.md` R3.8).
+pub fn takeQueuedReportContinuations(
+    state: *ServerState,
+    arena: Allocator,
+    lead_author: worker_runtime.MessageAuthor,
+) Allocator.Error!DrainedReportContinuations {
+    const prompt_alloc = std.heap.c_allocator;
+    state.report_mutex.lockUncancelable(io_mod.getIo());
+    defer state.report_mutex.unlock(io_mod.getIo());
+    var popped: [worker_runtime.max_absorbed_continuations]worker_runtime.QueuedPrompt = undefined;
+    const messages = try state.worker.takeMatchingContinuations(
+        prompt_alloc,
+        arena,
+        lead_author,
+        .report,
+        worker_runtime.max_absorbed_bytes,
+        &popped,
+    );
+    // Avoid default-initializing `DrainedReportContinuations` /
+    // `QueuedReportBatch` with `.{}` so Zig does not emit a ~41.5 KiB (wasm32)
+    // zeroed `.rodata` template or copy an extra `batch` on the stack.
+    var drained: DrainedReportContinuations = undefined;
+    drained.messages = messages;
+    drained.batch.len = messages.len;
+    for (popped[0..messages.len], 0..) |prompt, i| {
+        const call: ?ReportCall = if (state.report_calls.items.len > 0) state.report_calls.orderedRemove(0) else null;
+        drained.batch.items[i] = .{ .prompt = prompt, .call = call };
+    }
+    return drained;
+}
+
+test "takeQueuedReport and takeQueuedReportContinuations pair atomically, honor caps, and preserve queue on OOM" {
+    const agent_frame = @import("../core/shared/agent_frame.zig");
+    const alloc = std.testing.allocator;
+    const prompt_alloc = std.heap.c_allocator;
+    var state: ServerState = undefined;
+    state.worker = .{};
+    state.report_calls = .empty;
+    state.report_mutex = .init;
+    state.turn_settings = .{};
+    defer {
+        state.worker.deinit(prompt_alloc);
+        for (state.report_calls.items) |*call| call.deinit(prompt_alloc);
+        state.report_calls.deinit(prompt_alloc);
+    }
+    var host: subagent_tool_host.Runtime = undefined;
+
+    try std.testing.expect(takeQueuedReport(&state) == null);
+
+    const call_ids = [_][]const u8{ "call-1", "call-2", "call-3" };
+    for (call_ids) |cid| {
+        try postAcpReport(&state, &host, .{ .report = .{ .agent = "reviewer", .child_id = "c1", .work_id = cid, .call_id = cid, .outcome = .completed, .output = cid } });
+    }
+    var lead = takeQueuedReport(&state) orelse return error.TestExpectedQueuedReport;
+    defer lead.deinit(prompt_alloc);
+    try std.testing.expectEqualStrings("call-1", lead.call.?.call_id);
+    try std.testing.expectEqual(@as(usize, 2), state.worker.queuedPromptCount());
+    try std.testing.expectEqual(@as(usize, 2), state.report_calls.items.len);
+
+    // Allocation failures while copying trailing reports must leave both queues untouched.
+    for ([_]usize{ 0, 1, 2 }) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        try std.testing.expectError(error.OutOfMemory, takeQueuedReportContinuations(&state, failing.allocator(), lead.prompt.author));
+        try std.testing.expectEqual(@as(usize, 2), state.worker.queuedPromptCount());
+        try std.testing.expectEqual(@as(usize, 2), state.report_calls.items.len);
+        try std.testing.expectEqualStrings("call-2", state.report_calls.items[0].call_id);
+        try std.testing.expectEqualStrings("call-3", state.report_calls.items[1].call_id);
+    }
+
+    var drained = try takeQueuedReportContinuations(&state, alloc, lead.prompt.author);
+    defer worker_runtime.freeSteeringMessages(alloc, drained.messages);
+    defer drained.batch.deinit(prompt_alloc);
+    const entries = drained.batch.slice();
+    try std.testing.expectEqual(@as(usize, 2), entries.len);
+    try std.testing.expectEqual(@as(usize, 2), drained.messages.len);
+    for (call_ids[1..], 0..) |cid, i| {
+        try std.testing.expectEqualStrings(cid, entries[i].call.?.call_id);
+        const sender = (try agent_frame.reportSender(alloc, drained.messages[i].text)) orelse return error.TestExpectedReportSender;
+        defer sender.deinit();
+        try std.testing.expectEqualStrings("c1", sender.value.child_id);
+        try std.testing.expectEqualStrings(cid, sender.value.work_id);
+    }
+    const joined = try std.mem.join(alloc, "\n\n", &.{ lead.prompt.prompt, drained.messages[0].text });
+    defer alloc.free(joined);
+    try std.testing.expect((try agent_frame.reportSender(alloc, joined)) == null);
+    try std.testing.expectEqual(@as(usize, 0), state.worker.queuedPromptCount());
+    try std.testing.expectEqual(@as(usize, 0), state.report_calls.items.len);
+    try std.testing.expect(!state.worker.isProcessing());
+
+    const total = worker_runtime.max_absorbed_continuations + 5;
+    for (0..total) |i| {
+        var buf: [16]u8 = undefined;
+        const cid = try std.mem.print(&buf, "burst-{d}", .{i});
+        try postAcpReport(&state, &host, .{ .report = .{ .agent = "reviewer", .child_id = "c1", .work_id = cid, .call_id = cid, .outcome = .completed, .output = "ok" } });
+    }
+    var burst_lead = takeQueuedReport(&state) orelse return error.TestExpectedQueuedReport;
+    defer burst_lead.deinit(prompt_alloc);
+    var capped = try takeQueuedReportContinuations(&state, alloc, burst_lead.prompt.author);
+    defer worker_runtime.freeSteeringMessages(alloc, capped.messages);
+    defer capped.batch.deinit(prompt_alloc);
+    try std.testing.expectEqual(worker_runtime.max_absorbed_continuations, capped.batch.slice().len);
+    try std.testing.expectEqual(@as(usize, 4), state.worker.queuedPromptCount());
+    try std.testing.expectEqual(@as(usize, 4), state.report_calls.items.len);
+    try std.testing.expectEqualStrings("burst-33", state.report_calls.items[0].call_id);
+}
+
+test "takeQueuedReportContinuations keeps queued child messages separate from reports while coalescing reports" {
+    const alloc = std.testing.allocator;
+    const prompt_alloc = std.heap.c_allocator;
+    var state: ServerState = undefined;
+    state.worker = .{};
+    state.report_calls = .empty;
+    state.report_mutex = .init;
+    state.turn_settings = .{};
+    defer {
+        state.worker.deinit(prompt_alloc);
+        for (state.report_calls.items) |*call| call.deinit(prompt_alloc);
+        state.report_calls.deinit(prompt_alloc);
+    }
+    var host: subagent_tool_host.Runtime = undefined;
+
+    try postAcpReport(&state, &host, .{ .message = .{ .to = .owner, .agent = "mailer", .child_id = "c1", .text = "note-1" } });
+    try postAcpReport(&state, &host, .{ .report = .{ .agent = "mailer", .child_id = "c1", .work_id = "w1", .call_id = "call-1", .outcome = .completed, .output = "done-1" } });
+    try postAcpReport(&state, &host, .{ .report = .{ .agent = "mailer", .child_id = "c1", .work_id = "w2", .call_id = "call-2", .outcome = .completed, .output = "done-2" } });
+    try postAcpReport(&state, &host, .{ .message = .{ .to = .owner, .agent = "mailer", .child_id = "c1", .text = "note-2" } });
+
+    var first = takeQueuedReport(&state) orelse return error.TestExpectedQueuedReport;
+    defer first.deinit(prompt_alloc);
+    try std.testing.expect(first.prompt.mail == .message);
+    try std.testing.expectEqualStrings("", first.call.?.call_id);
+    try std.testing.expect(first.call.?.outcome == null);
+
+    var second = takeQueuedReport(&state) orelse return error.TestExpectedQueuedReport;
+    defer second.deinit(prompt_alloc);
+    try std.testing.expect(second.prompt.mail == .report);
+    try std.testing.expectEqualStrings("call-1", second.call.?.call_id);
+    var second_tail = try takeQueuedReportContinuations(&state, alloc, second.prompt.author);
+    defer worker_runtime.freeSteeringMessages(alloc, second_tail.messages);
+    defer second_tail.batch.deinit(prompt_alloc);
+    try std.testing.expectEqual(@as(usize, 1), second_tail.batch.slice().len);
+    try std.testing.expect(second_tail.batch.slice()[0].prompt.mail == .report);
+    try std.testing.expectEqualStrings("call-2", second_tail.batch.slice()[0].call.?.call_id);
+
+    var third = takeQueuedReport(&state) orelse return error.TestExpectedQueuedReport;
+    defer third.deinit(prompt_alloc);
+    try std.testing.expect(third.prompt.mail == .message);
+    try std.testing.expectEqual(@as(usize, 0), state.worker.queuedPromptCount());
+    try std.testing.expectEqual(@as(usize, 0), state.report_calls.items.len);
 }
 
 /// The permission mode session `session_id` runs in now, as its client last
@@ -1598,6 +1797,7 @@ fn serve(
         }
 
         if (!shouldRespondToMessage(&msg)) {
+            // JSON-RPC notifications have no id to reply to; ignore dispatch errors.
             dispatchNotification(&state, alloc, &msg) catch {};
             if (state.terminate_connection) break;
             continue;
@@ -2085,6 +2285,7 @@ fn publishLegacyUrlCompletion(state: *ServerState, id: []u8) void {
     params.writer.writeAll("{\"elicitationId\":") catch return;
     text_utils.writeJsonCompact(id, &params.writer) catch return;
     params.writer.writeByte('}') catch return;
+    // Best-effort completion notification on a void callback.
     state.writer.writeNotification(
         state.alloc,
         "elicitation/complete",
@@ -3435,7 +3636,10 @@ fn startPromptWithInputId(
         jsonrpc.freeMessage(active.alloc, &active.msg);
         active.alloc.destroy(active);
     } else {
-        active.thread = try std.Thread.spawn(.{}, promptWorkerMain, .{active});
+        active.thread = std.Thread.spawn(.{}, promptWorkerMain, .{active}) catch |err| {
+            if (accepts_steering) session.steering.close(state.alloc, "spawn_failed");
+            return err;
+        };
         unused_v2_input_id = null;
         state.active_prompt = active;
     }
@@ -3566,6 +3770,7 @@ fn promptWorkerMain(active: *ActivePrompt) void {
     } else null;
     defer if (finished_steering) |finished| finished.deinit(active.alloc);
     active.reapable.store(true, .seq_cst);
+    // The turn is already reapable; a write error means the client transport is gone.
     publishPromptOutcome(active, outcome) catch {};
     if (finished_steering) |finished| publishSteeringOutcomes(active, outcome, finished) catch {};
     catalog_update.wakeReader(active.state);
@@ -3963,14 +4168,28 @@ pub fn awaitTokenPassForSessionStart(state: *ServerState, start_model: bool, cre
     // follow the catalog (`catalog_update`).
     if (state.client_config_option_updates and !start_model) return settleTokenPassAnswer(state, .take);
     try awaitFirstCatalogLoad(state, credential);
-    settleTokenPassAnswer(state, if (start_model) .wait else .take);
+    if (start_model) {
+        if (state.token_pass_run) |*check| {
+            var watch = inputWatch(state);
+            watch.start();
+            defer watch.stop();
+            check.awaitAnswer(state.alloc, &watch.cancelled);
+            try stopWatchAfterWait(&watch);
+        }
+    }
+    settleTokenPassAnswer(state, .take);
 }
 
 fn settleTokenPassAnswer(state: *ServerState, need: TokenPassNeed) void {
     const check = if (state.token_pass_run) |*value| value else return;
     switch (need) {
         .take => check.takeAnswer(state.alloc),
-        .wait => check.awaitAnswer(state.alloc, null),
+        .wait => {
+            var watch = inputWatch(state);
+            watch.start();
+            defer watch.stop();
+            check.awaitAnswer(state.alloc, &watch.cancelled);
+        },
     }
     // A prompt's thread can take the answer too; new sessions follow it here.
     const start = state.token_pass_start orelse return;
@@ -5691,18 +5910,15 @@ test "ultrafastOverrideRejection accepts only Gateway models with the catalog ca
 
 test "ACP answers an ultrafast override without waiting out a model catalog that cannot connect" {
     // A Gateway catalog on a dead network: its request never connects, and
-    // it fails only when cancelled or once a stalled DNS lookup would give up.
+    // it fails only when released at teardown or once a stalled DNS lookup would give up.
     const UnconnectableCatalog = struct {
-        give_up_ms: i64 = 6_000,
+        give_up_ms: u32 = 6_000,
+        release: std.Io.Event = .unset,
 
-        fn fetch(raw: ?*anyopaque, _: Allocator, input: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
+        fn fetch(raw: ?*anyopaque, _: Allocator, _: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
-            const started_ms = model_catalog.clockMs();
-            while (model_catalog.clockMs() - started_ms < self.give_up_ms) {
-                if (input.cancel_flag) |flag| if (flag.load(.seq_cst)) {
-                    return .{ .failure = .{ .category = .cancellation } };
-                };
-                io_mod.sleep(std.time.ns_per_ms);
+            if (@import("../core/shared/testing_event.zig").setWithin(&self.release, self.give_up_ms)) {
+                return .{ .failure = .{ .category = .cancellation } };
             }
             return .{ .failure = .{ .category = .transport } };
         }
@@ -5727,6 +5943,8 @@ test "ACP answers an ultrafast override without waiting out a model catalog that
         .selected_model = &model,
     };
     defer state.capability_resolver.deinit(state.alloc);
+    // Unblock `fetch` before `capability_resolver.deinit` joins its abandoned thread.
+    defer catalog.release.set(io_mod.getIo());
     state.cfg.auth_mode = .host_managed;
     state.cfg.gateway_models_path = "/v1/models";
     state.cfg.provider_set = @import("../core/gateway/provider_set.zig").gateway_only(.{
@@ -5747,11 +5965,12 @@ test "ACP answers an ultrafast override without waiting out a model catalog that
 
 test "ACP keeps its model catalog when a due refresh cannot connect" {
     // A Gateway catalog that answers, then goes behind a dead network: its
-    // request never connects, and it fails only when cancelled or once a
-    // stalled DNS lookup would give up.
+    // request never connects, and it fails only when released at teardown or
+    // once a stalled DNS lookup would give up.
     const RefreshingCatalog = struct {
         answers: std.atomic.Value(bool) = .init(true),
-        give_up_ms: i64 = 6_000,
+        give_up_ms: u32 = 6_000,
+        release: std.Io.Event = .unset,
 
         fn fetch(raw: ?*anyopaque, alloc: Allocator, input: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
@@ -5766,12 +5985,8 @@ test "ACP keeps its model catalog when a due refresh cannot connect" {
                 try entries.append(alloc, .{ .id = id, .model_type = model_type });
                 return .{ .catalog = entries };
             }
-            const started_ms = model_catalog.clockMs();
-            while (model_catalog.clockMs() - started_ms < self.give_up_ms) {
-                if (input.cancel_flag) |flag| if (flag.load(.seq_cst)) {
-                    return .{ .failure = .{ .category = .cancellation } };
-                };
-                io_mod.sleep(std.time.ns_per_ms);
+            if (@import("../core/shared/testing_event.zig").setWithin(&self.release, self.give_up_ms)) {
+                return .{ .failure = .{ .category = .cancellation } };
             }
             return .{ .failure = .{ .category = .transport } };
         }
@@ -5785,6 +6000,8 @@ test "ACP keeps its model catalog when a due refresh cannot connect" {
         .selected_model = &model,
     };
     defer state.capability_resolver.deinit(state.alloc);
+    // Unblock `fetch` before `capability_resolver.deinit` joins its abandoned thread.
+    defer catalog.release.set(io_mod.getIo());
     state.cfg.minimal_kernel = false;
     state.cfg.auth_mode = .host_managed;
     state.cfg.gateway_models_path = "/v1/models";
@@ -7876,17 +8093,19 @@ test "a catalog load that ends between the ACP loop's send and its wait still wa
     try fixture.request(new_session_line_2);
     try fixture.expectResultReply(2);
     fixture.awaitReadEnded();
-    // The loop's wait read the read's wake, and its take starts the load
-    // the catalog holds.
-    catalog_update.drainWakeForTest(&fixture.state);
+    // `takeEndedStartupRead` joins the startup read worker so its wake byte
+    // has already landed before we drain the pipe while the catalog is held.
     takeEndedStartupRead(&fixture.state);
+    catalog_update.drainWakeForTest(&fixture.state);
     try std.testing.expect(fixture.state.capability_resolver.loadRunning());
     catalog_update.sendLanded(&fixture.state, std.testing.allocator);
 
     // The load ends now, before the loop decides how to wait: its wake byte
     // shows it ended.
-    catalog.released.set(io);
     var wake = [_]std.posix.pollfd{.{ .fd = fixture.state.catalog_wake.fds[0], .events = std.posix.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 0), try std.posix.poll(&wake, 0));
+    catalog.released.set(io);
+    wake[0].revents = 0;
     try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&wake, @intCast(HeldKeychainFixture.oauth_session.FakeOAuthKeychain.hold_limit_ms)));
     try std.testing.expect(fixture.state.capability_resolver.loadEnded());
     // Its byte is gone, as when the loop's last wait read it.
@@ -8058,9 +8277,9 @@ test "a catalog update that waits for working subagents goes out when they go qu
         try fixture.request(new_session_line_2);
         try fixture.expectResultReply(2);
         fixture.awaitReadEnded();
-        catalog_update.drainWakeForTest(&fixture.state);
         // The loop takes the read, which starts the load the catalog holds.
         takeEndedStartupRead(&fixture.state);
+        catalog_update.drainWakeForTest(&fixture.state);
 
         // A subagent works, as after its parent's prompt ended.
         var held: subagent_test_host.HeldWorksForTest = undefined;
@@ -8132,9 +8351,9 @@ test "a catalog update that waits for working subagents goes out when they go qu
         try fixture.request(new_session_line_2);
         try fixture.expectResultReply(2);
         fixture.awaitReadEnded();
-        catalog_update.drainWakeForTest(&fixture.state);
         // The loop takes the read, which starts the load the catalog holds.
         takeEndedStartupRead(&fixture.state);
+        catalog_update.drainWakeForTest(&fixture.state);
 
         // A subagent works, so the prompt sent now skips the catalog wait.
         var held: subagent_test_host.HeldWorksForTest = undefined;
@@ -8218,9 +8437,9 @@ test "a session/load while subagents work keeps the catalog update for a load th
     const session_id = try fixture.sessionIdOf(2);
     defer alloc.free(session_id);
     fixture.awaitReadEnded();
-    catalog_update.drainWakeForTest(&fixture.state);
     // The loop takes the read, which starts the load the catalog holds.
     takeEndedStartupRead(&fixture.state);
+    catalog_update.drainWakeForTest(&fixture.state);
 
     var held: subagent_test_host.HeldWorksForTest = undefined;
     try held.init(false);

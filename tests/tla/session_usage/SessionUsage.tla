@@ -14,7 +14,7 @@
 (* In-turn `set usage` skips its own fsync and rides the next durability   *)
 (* point (before a model request, before a tool step, on `compacted`, on   *)
 (* turn end, on `markClosing`, on between-turn `set usage`, or on `close`, *)
-(* D125); a sudden power loss or OS crash mid-turn can drop unsynced       *)
+(* D126); a sudden power loss or OS crash mid-turn can drop unsynced       *)
 (* in-turn lines, whereas `Crash` below models SIGKILL. A resume reads the *)
 (* newest line back. The ledger keeps at most MaxOpen (16, fixed for       *)
 (* release compatibility) named requests open; the oldest then settles,    *)
@@ -156,7 +156,7 @@ SaveTotals ==
 
 (* A process kill (SIGKILL) at any point between two writes; written bytes *)
 (* stay in the kernel page cache. Power loss of unsynced in-turn lines is  *)
-(* not modeled here (D125).                                                *)
+(* not modeled here (D126).                                                *)
 Crash ==
     /\ up /\ crashes < MaxCrashes
     /\ up' = FALSE

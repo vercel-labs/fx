@@ -2348,6 +2348,11 @@ test("fxChildEnv drops every name on the unset list and keeps the caller's own",
   expect(fxChildEnv({ FX_TEST_RECOVERY_RETRY_BUDGET_MS: "1500" }, { inherited }).FX_TEST_RECOVERY_RETRY_BUDGET_MS).toBe("1500");
   // A developer's routing and reviewer model stay out of a test's fx.
   expect(DEFAULT_UNSET_ENV_KEYS).toEqual(expect.arrayContaining(["FX_PROVIDER_ORDER", "FX_PROVIDER_STRICT", "FX_REVIEW_MODEL"]));
+  // SSH session variables stay out unless a test sets them on purpose.
+  expect(DEFAULT_UNSET_ENV_KEYS).toEqual(expect.arrayContaining(["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]));
+  expect(
+    fxChildEnv({ SSH_CONNECTION: "203.0.113.7 52144 198.51.100.9 22" }, { inherited }).SSH_CONNECTION,
+  ).toBe("203.0.113.7 52144 198.51.100.9 22");
   expect(inherited.FX_TEST_SHELL_YIELD_HELD).toBe("stale-fx_test_shell_yield_held");
 });
 
@@ -4807,4 +4812,66 @@ test("terminalModeWithoutPendin clears only Darwin PENDIN (0x20000000) and keeps
   const linux = "4500:5:bf:8a3b:3:1c:7f:15:4:0:1:0:11:13:1a:0:12:f:17:16:0:0:0:0:0:0:0:0:0:0:0:0:0:0:0:0";
   expect(terminalModeWithoutPendin(linux)).toBe(linux);
   expect(terminalModeWithoutPendin("4500:5:bf:200005cf:3")).toBe("4500:5:bf:200005cf:3");
+});
+
+test("sendInterruptEscapePair does not send a third Escape when the confirm repaint takes 350ms", async () => {
+  const sent: string[] = [];
+  let secondSentAt = 0;
+  const fake = {
+    async sendKeys(keys: string) {
+      sent.push(keys);
+      if (sent.length === 2) secondSentAt = Date.now();
+    },
+    async waitForText() {
+      return "esc again to interrupt";
+    },
+    async waitForPane(predicate: (pane: string) => boolean) {
+      const pane = await this.capturePane();
+      if (!predicate(pane)) throw new Error("unexpected pane state");
+      return pane;
+    },
+    async capturePane() {
+      return secondSentAt > 0 && Date.now() - secondSentAt >= 350
+        ? "Cancelled"
+        : "esc again to interrupt";
+    },
+  };
+  await TmuxSession.prototype.sendInterruptEscapePair.call(fake as unknown as TmuxSession, 2_000);
+  expect(sent).toEqual(["Escape", "Escape"]);
+});
+
+test("sendInterruptEscapePair retries once when the second Escape re-arms and waits for the hint to clear", async () => {
+  const sent: string[] = [];
+  let pollsAfterThird = 0;
+  let cleared = false;
+  const fake = {
+    async sendKeys(keys: string) {
+      sent.push(keys);
+    },
+    async waitForText() {
+      return "esc again to interrupt";
+    },
+    async waitForPane(predicate: (pane: string) => boolean) {
+      for (let attempt = 0; attempt < 10; attempt += 1) {
+        const pane = await this.capturePane();
+        if (predicate(pane)) return pane;
+        await Promise.resolve();
+      }
+      throw new Error("timed out waiting for pane");
+    },
+    async capturePane() {
+      if (sent.length >= 3) {
+        pollsAfterThird += 1;
+        if (pollsAfterThird >= 3) {
+          cleared = true;
+          return "Cancelled";
+        }
+      }
+      return "esc again to interrupt";
+    },
+  };
+  await TmuxSession.prototype.sendInterruptEscapePair.call(fake as unknown as TmuxSession, 2_000);
+  expect(sent).toEqual(["Escape", "Escape", "Escape"]);
+  expect(pollsAfterThird).toBe(3);
+  expect(cleared).toBe(true);
 });
