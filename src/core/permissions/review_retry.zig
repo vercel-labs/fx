@@ -111,6 +111,9 @@ pub const Failure = struct {
     /// rather than 403 forbidden, quota/account-change refusal, or a separate
     /// direct API key such as `TYPESAFE_API_KEY`.
     authentication_rejected: bool = false,
+    /// True when the send failed because the connection's local address left
+    /// the machine (`error.LocalAddressGone`).
+    network_changed: bool = false,
 
     pub const Kind = enum {
         /// No path to the server; nothing was sent.
@@ -199,7 +202,11 @@ pub const Failure = struct {
             .connectivity_lost => .offline,
             .transport_interrupted, .stream_stalled, .unreadable_reply, .unnamed_os_error => .dropped,
         } else .rejected;
-        return .{ .kind = kind, .error_name = @errorName(err) };
+        return .{
+            .kind = kind,
+            .error_name = @errorName(err),
+            .network_changed = err == error.LocalAddressGone,
+        };
     }
 };
 
@@ -224,7 +231,7 @@ fn recoveryKind(kind: Failure.Kind) ?recovery.Failure.Kind {
 
 /// What the status line names in place of the failure, so a review's wait
 /// reads as the main chat's does, with the review in its place:
-/// `Waiting for safety review · retrying in 3s (try 2)`, then
+/// `Waiting for safety review · in 3s (try 2)`, then
 /// `Waiting for safety review · retrying (try 2)` while it sends again.
 const review_cause = "Waiting for safety review";
 
@@ -278,6 +285,7 @@ pub const Retry = struct {
             .retry_after_ms = failure.retry_after_ms,
             .resend_waits_ms = failure.resend_waits_ms,
             .cause_text = review_cause,
+            .network_changed = failure.network_changed,
         } }, now_ms);
         // A temporary failure either waits or, past the budget, finishes.
         if (plan.finish != null or plan.send != null) return .stop;
@@ -332,26 +340,30 @@ fn waitEnds(retry: *Retry, from_ms: u64) u64 {
     return now;
 }
 
-test "offline sends wait 1, 2, then 5 seconds, and the review stops past two minutes" {
+test "offline sends back off from 1 to 30 seconds with jitter, and the review stops past two minutes" {
     var retry: Retry = .{};
     const offline: Failure = .{ .kind = .offline, .error_name = "ConnectionRefused" };
     var now: u64 = 1_000_000;
-    const expected = [_]u64{ 1_000, 2_000, 5_000, 5_000 };
-    for (expected) |wait_ms| {
+    const expected = [_]u64{ 1_000, 2_000, 5_000, 10_000, 15_000, 30_000 };
+    for (expected) |base| {
         try testing.expectEqual(Retry.Next.wait, retry.failed(offline, now));
         const ended = waitEnds(&retry, now);
-        try testing.expectEqual(now + wait_ms, ended);
+        const waited = ended - now;
+        try testing.expect(waited <= base + 100);
+        try testing.expect(waited >= base * 80 / 100);
         now = ended;
     }
     var sends: usize = expected.len;
     while (retry.failed(offline, now) == .wait) {
-        now = waitEnds(&retry, now);
+        const ended = waitEnds(&retry, now);
+        try testing.expect(ended - now <= 30_000);
+        now = ended;
         sends += 1;
     }
-    // 1 + 2 + 5 * 23 = 118 seconds of waits; the next 5 would pass 120.
-    try testing.expectEqual(@as(usize, 25), sends);
+    // Jittered 1, 2, 5, 10, 15, 30, 30... fits 7 or 8 waits in two minutes.
+    try testing.expect(sends == 7 or sends == 8);
     try testing.expect(now - 1_000_000 <= default_budget_ms);
-    try testing.expect(now - 1_000_000 + 5_000 > default_budget_ms);
+    try testing.expect(now - 1_000_000 + 30_000 > default_budget_ms);
 }
 
 test "server failures back off from 1 to 30 seconds and keep at least 80 percent of each wait" {
@@ -414,6 +426,8 @@ test "transport errors map to the failure kinds the main chat uses" {
     try testing.expectEqual(Failure.Kind.dropped, Failure.ofError(error.ConnectionResetByPeer, .transport_interrupted).kind);
     try testing.expectEqual(Failure.Kind.dropped, Failure.ofError(error.StreamStalled, .stream_stalled).kind);
     try testing.expectEqualStrings("ConnectionSetupTimedOut", Failure.ofError(error.ConnectionSetupTimedOut, .connectivity_lost).error_name);
+    try testing.expect(Failure.ofError(error.LocalAddressGone, .transport_interrupted).network_changed);
+    try testing.expect(!Failure.ofError(error.ConnectionResetByPeer, .transport_interrupted).network_changed);
     try testing.expectEqual(Failure.Kind.dropped, Failure.ofHttpStatus(408, null).kind);
     try testing.expectEqual(@as(u16, 503), Failure.ofHttpStatus(503, 3).http_status);
     try testing.expectEqual(@as(?u32, 3_000), Failure.ofHttpStatus(503, 3).retry_after_ms);
@@ -482,7 +496,7 @@ test "a review's wait counts down to its next try, then names the try it sends, 
     // The wait for try 2 comes after one send.
     const waiting = retry.takeStatus().?;
     try testing.expectEqual(Status.Kind.waiting, waiting.status.kind);
-    try testing.expectEqualStrings("Waiting for safety review · retrying in 3s (try 2)", waiting.status.text.slice());
+    try testing.expectEqualStrings("Waiting for safety review · in 3s (try 2)", waiting.status.text.slice());
     try testing.expectEqual(@as(u16, 1), waiting.attempt);
     try testing.expectEqual(@as(?u16, 2), retry.nextTry());
     // Each second of the wait plans the next count; the same second plans
@@ -490,8 +504,8 @@ test "a review's wait counts down to its next try, then names the try it sends, 
     try testing.expect(!retry.due(500));
     try testing.expectEqual(@as(?Retry.Planned, null), retry.takeStatus());
     const expected = [_][]const u8{
-        "Waiting for safety review · retrying in 2s (try 2)",
-        "Waiting for safety review · retrying in 1s (try 2)",
+        "Waiting for safety review · in 2s (try 2)",
+        "Waiting for safety review · in 1s (try 2)",
     };
     for (expected, 1..) |text, second| {
         try testing.expect(!retry.due(second * 1_000));
@@ -512,7 +526,7 @@ test "a review's wait counts down to its next try, then names the try it sends, 
     // failed.
     try testing.expectEqual(Retry.Next.wait, retry.failed(.{ .kind = .offline, .error_name = "ConnectionRefused" }, 3_500));
     const again = retry.takeStatus().?;
-    try testing.expectEqualStrings("Waiting for safety review · retrying in 1s (try 3)", again.status.text.slice());
+    try testing.expectEqualStrings("Waiting for safety review · in 1s (try 3)", again.status.text.slice());
     try testing.expectEqual(@as(u16, 2), again.attempt);
     try testing.expectEqual(@as(?u16, 3), retry.nextTry());
 }

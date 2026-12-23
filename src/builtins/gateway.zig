@@ -14,6 +14,7 @@ const collections = @import("../core/shared/collections.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const gateway_error_format = @import("../core/shared/gateway_error_format.zig");
 const http_pool = @import("../core/shared/http_pool.zig");
+const os_errors = @import("../core/shared/os_errors.zig");
 const gateway_client = @import("../gateway/client.zig");
 const gateway_base_url = @import("../core/shared/gateway_base_url.zig");
 const gateway_endpoint = @import("../core/gateway_endpoint/gateway_endpoint.zig");
@@ -837,7 +838,24 @@ fn streamAgentCompletion(
         .shared_pool = if (pools) |pair| (if (is_side) &pair.side_call else &pair.foreground) else null,
         .pool_drain_budget_ms = if (is_side) gateway_client.side_call_pool_drain_budget_ms else gateway_client.default_pool_drain_budget_ms,
         .stopped_receipt = &request.attempt_evidence.stopped_receipt,
+        .stage = request.stage,
+        .attempt_evidence = request.attempt_evidence,
     };
+    request.attempt_evidence.request_bytes = @intCast(@min(payload.len, std.math.maxInt(u32)));
+    if (std.Uri.parse(stream_request.chat_url)) |parsed_uri| {
+        if (parsed_uri.host) |host_component| {
+            request.attempt_evidence.setHost(switch (host_component) {
+                .raw => |raw| raw,
+                .percent_encoded => |enc| enc,
+            });
+        }
+    } else |_| {
+        // An unparseable URL fails immediately inside the gateway client; leave host empty.
+    }
+    const open_started_boot_ms: i64 = @intCast(@divFloor(
+        std.Io.Clock.Timestamp.now(io_mod.getIo(), .boot).raw.nanoseconds,
+        std.time.ns_per_ms,
+    ));
     const result = (if (request.deadline) |deadline|
         gateway_client.streamGatewayCompletionBounded(
             alloc,
@@ -859,6 +877,14 @@ fn streamAgentCompletion(
         )) catch |err| {
         const network_failure = gateway_client.networkFailureEvidence(err, request.delivery.load());
         request.attempt_evidence.network_failure = network_failure;
+        if (request.attempt_evidence.dnsError().len == 0 and gateway_client.isDnsLookupError(err)) {
+            const host = request.attempt_evidence.host();
+            if (host.len > 0) {
+                if (os_errors.lastDnsErrorNameForHost(io_mod.getIo(), host, open_started_boot_ms)) |name| {
+                    request.attempt_evidence.setDnsError(name);
+                }
+            }
+        }
         if (network_failure) |evidence| if (evidence.cause == .connectivity_lost) {
             request.attempt_evidence.unreachable_text = gateway_endpoint.unreachableText(stream_request.chat_url);
         };
