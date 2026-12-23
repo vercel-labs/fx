@@ -13705,6 +13705,171 @@ test "steering yield defers remaining sequential and parallel batch calls withou
     }
 }
 
+test "parallel hook execution forwards credential, root user evidence complete, and authorized image catalog" {
+    const alloc = std.testing.allocator;
+    const Observed = struct {
+        is_host_managed: bool = false,
+        secret: ?[]u8 = null,
+        source: ?types.CredentialSource = null,
+        account_id: ?[]u8 = null,
+        tenant: ?[]u8 = null,
+        root_user_evidence_complete: bool = false,
+        catalog_len: usize = 0,
+        catalog_id: usize = 0,
+        catalog_path: ?[]u8 = null,
+
+        fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
+            if (self.secret) |value| allocator.free(value);
+            if (self.account_id) |value| allocator.free(value);
+            if (self.tenant) |value| allocator.free(value);
+            if (self.catalog_path) |value| allocator.free(value);
+        }
+    };
+    const Capture = struct {
+        alloc: std.mem.Allocator,
+        mutex: std.Io.Mutex = .init,
+        count: usize = 0,
+        items: [2]Observed = .{ .{}, .{} },
+
+        fn deinit(self: *@This()) void {
+            for (self.items[0..self.count]) |*item| item.deinit(self.alloc);
+        }
+
+        fn run(raw: *anyopaque, request: runtime_tool_contracts.ToolExecutionRequest) !runtime_tool_contracts.ToolExecutionResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.mutex.lockUncancelable(io_mod.getIo());
+            defer self.mutex.unlock(io_mod.getIo());
+
+            const idx = self.count;
+            std.debug.assert(idx < self.items.len);
+            var obs: Observed = .{
+                .is_host_managed = request.credential == .host_managed,
+                .source = request.credential.credentialSource(),
+                .root_user_evidence_complete = request.root_user_evidence_complete,
+                .catalog_len = request.authorized_image_catalog.len,
+            };
+            errdefer obs.deinit(self.alloc);
+            if (request.credential.secret()) |value| obs.secret = try self.alloc.dupe(u8, value);
+            if (request.credential.accountId()) |value| obs.account_id = try self.alloc.dupe(u8, value);
+            if (request.credential.tenant()) |value| obs.tenant = try self.alloc.dupe(u8, value);
+            if (request.authorized_image_catalog.len > 0) {
+                obs.catalog_id = request.authorized_image_catalog[0].id;
+                obs.catalog_path = try self.alloc.dupe(u8, request.authorized_image_catalog[0].path);
+            }
+            self.items[idx] = obs;
+            self.count += 1;
+            return .{ .model_output = "ok" };
+        }
+    };
+
+    var path_buf = "screenshot.png".*;
+    var media_buf = "image/png".*;
+    var catalog = [_]types.ImageAttachment{.{
+        .id = 7,
+        .path = &path_buf,
+        .media_type = &media_buf,
+    }};
+    var api_key = "turn-secret".*;
+    var account_id = "acct-123".*;
+    var team = "team-abc".*;
+    const calls = [_]ToolCall{
+        toolCall("p1", "read_file", "{\"path\":\"a.txt\"}"),
+        toolCall("p2", "read_file", "{\"path\":\"b.txt\"}"),
+    };
+
+    {
+        var capture: Capture = .{ .alloc = alloc };
+        defer capture.deinit();
+        var gateway = FakeGateway.init(alloc, &.{
+            .{ .tool_calls = &calls },
+            .{ .content = "Done" },
+        });
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.tool_execution_override = .{ .context = &capture, .execute_fn = Capture.run };
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.permission_mode = .auto;
+        job.api_key = &api_key;
+        job.credential_source = .fx_login;
+        job.account_id = &account_id;
+        job.gateway_team = &team;
+        job.authorized_image_catalog = &catalog;
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+        try std.testing.expectEqual(@as(usize, 2), capture.count);
+        for (capture.items) |obs| {
+            try std.testing.expect(!obs.is_host_managed);
+            try std.testing.expectEqualStrings("turn-secret", obs.secret orelse "");
+            try std.testing.expectEqual(@as(?types.CredentialSource, .fx_login), obs.source);
+            try std.testing.expectEqualStrings("acct-123", obs.account_id orelse "");
+            try std.testing.expectEqualStrings("team-abc", obs.tenant orelse "");
+            try std.testing.expect(obs.root_user_evidence_complete);
+            try std.testing.expectEqual(@as(usize, 1), obs.catalog_len);
+            try std.testing.expectEqual(@as(usize, 7), obs.catalog_id);
+            try std.testing.expectEqualStrings("screenshot.png", obs.catalog_path orelse "");
+        }
+    }
+
+    {
+        var empty_key: [0]u8 = .{};
+        var capture: Capture = .{ .alloc = alloc };
+        defer capture.deinit();
+        var gateway = FakeGateway.init(alloc, &.{
+            .{ .tool_calls = &calls },
+            .{ .content = "Done" },
+        });
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.tool_execution_override = .{ .context = &capture, .execute_fn = Capture.run };
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.permission_mode = .auto;
+        job.api_key = &empty_key;
+        job.credential_source = .host_managed;
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+        try std.testing.expectEqual(@as(usize, 2), capture.count);
+        for (capture.items) |obs| {
+            try std.testing.expect(obs.is_host_managed);
+            try std.testing.expect(obs.secret == null);
+            try std.testing.expectEqual(@as(?types.CredentialSource, .host_managed), obs.source);
+            try std.testing.expect(obs.root_user_evidence_complete);
+            try std.testing.expectEqual(@as(usize, 0), obs.catalog_len);
+        }
+    }
+
+    {
+        var capture: Capture = .{ .alloc = alloc };
+        defer capture.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.tool_execution_override = .{ .context = &capture, .execute_fn = Capture.run };
+        const deps = hooks.deps();
+        var exec_ctx: runtime_parallel_execution.ParallelHookExecContext = .{
+            .hooks = &deps,
+            .turn_id = 1,
+            .root_user_intent_context = "",
+            .current_turn_messages = &.{},
+            .session_grants = &.{},
+            .permission_mode = .auto,
+            .advertised_dynamic_tool_names = &.{},
+            .agent_settings = .{},
+        };
+        _ = try runtime_parallel_execution.parallelHookExecute(&exec_ctx, alloc, calls[0], 0);
+        try std.testing.expectEqual(@as(usize, 1), capture.count);
+        try std.testing.expect(!capture.items[0].is_host_managed);
+        try std.testing.expect(capture.items[0].secret == null);
+        try std.testing.expect(capture.items[0].source == null);
+        try std.testing.expect(!capture.items[0].root_user_evidence_complete);
+        try std.testing.expectEqual(@as(usize, 0), capture.items[0].catalog_len);
+    }
+}
+
 test "disarmCacheWarming records ping usage before syncBefore(.send) across holdForRestart .go_on and .stop" {
     const cache_warmer = @import("../cache_warmer.zig");
     const alloc = std.testing.allocator;

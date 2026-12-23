@@ -1,6 +1,7 @@
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const types = @import("../shared/types.zig");
 
 /// The most bytes of a call's label that status keeps.
 pub const max_label_bytes = 160;
@@ -22,6 +23,7 @@ pub const LiveMetrics = struct {
     input_tokens: std.atomic.Value(u64) = .init(0),
     call_mutex: std.Io.Mutex = .init,
     call: Call = .{},
+    activity: Activity = .{},
 
     pub fn snapshot(self: *const LiveMetrics) Snapshot {
         return .{ .input_tokens = self.input_tokens.load(.monotonic) };
@@ -30,9 +32,15 @@ pub const LiveMetrics = struct {
     /// Clears the counts and the call for the slot's next work.
     pub fn reset(self: *LiveMetrics) void {
         self.input_tokens.store(0, .monotonic);
+        self.clearActivity();
+    }
+
+    /// Clears the current call and turn activity without touching `input_tokens`.
+    pub fn clearActivity(self: *LiveMetrics) void {
         self.call_mutex.lockUncancelable(io_mod.getIo());
         defer self.call_mutex.unlock(io_mod.getIo());
         self.call = .{};
+        self.activity = .{};
     }
 
     /// Records call `call_id` as the subagent's current call, with its
@@ -46,6 +54,24 @@ pub const LiveMetrics = struct {
         self.call_mutex.lockUncancelable(io_mod.getIo());
         defer self.call_mutex.unlock(io_mod.getIo());
         self.call = next;
+        self.activity.tool_count +|= 1;
+    }
+
+    /// Records the turn's latest phase and step start time under `call_mutex`.
+    pub fn notePhase(self: *LiveMetrics, step_id: u64, phase: types.TurnPhase, now_ms: i64) void {
+        self.call_mutex.lockUncancelable(io_mod.getIo());
+        defer self.call_mutex.unlock(io_mod.getIo());
+        if (step_id != 0 and step_id < self.activity.last_step_id) return;
+        const step_changed = step_id != 0 and step_id != self.activity.last_step_id;
+        if (step_changed) {
+            self.activity.last_step_id = step_id;
+            self.activity.step_count +|= 1;
+            self.activity.step_started_ms = now_ms;
+        }
+        if (step_changed or self.activity.phase != phase) {
+            self.activity.phase = phase;
+            self.activity.phase_started_ms = now_ms;
+        }
     }
 
     /// Ends call `call_id` if it is the current one. A call that started
@@ -62,6 +88,42 @@ pub const LiveMetrics = struct {
         self.call_mutex.lockUncancelable(io_mod.getIo());
         defer self.call_mutex.unlock(io_mod.getIo());
         return if (self.call.active) self.call else null;
+    }
+
+    /// The current call and turn activity read together under `call_mutex`.
+    pub fn currentStatus(self: *LiveMetrics) ?Status {
+        self.call_mutex.lockUncancelable(io_mod.getIo());
+        defer self.call_mutex.unlock(io_mod.getIo());
+        const call: ?Call = if (self.call.active) self.call else null;
+        const activity: ?Activity = if (self.activity.any()) self.activity else null;
+        if (call == null and activity == null) return null;
+        return .{ .call = call, .activity = activity };
+    }
+};
+
+pub const Status = struct {
+    call: ?Call = null,
+    activity: ?Activity = null,
+};
+
+pub const Activity = struct {
+    last_step_id: u64 = 0,
+    step_count: u32 = 0,
+    tool_count: u32 = 0,
+    phase: ?types.TurnPhase = null,
+    phase_started_ms: i64 = 0,
+    step_started_ms: i64 = 0,
+
+    pub fn phaseMs(self: Activity, now_ms: i64) u64 {
+        return if (now_ms > self.phase_started_ms) @intCast(now_ms - self.phase_started_ms) else 0;
+    }
+
+    pub fn stepMs(self: Activity, now_ms: i64) u64 {
+        return if (now_ms > self.step_started_ms) @intCast(now_ms - self.step_started_ms) else 0;
+    }
+
+    pub fn any(self: Activity) bool {
+        return self.step_count > 0 or self.tool_count > 0 or self.phase != null;
     }
 };
 
@@ -174,6 +236,87 @@ test "a call ends only itself, and a later call stays current" {
     metrics.callStarted("call-3", "Running c", 3_000);
     metrics.reset();
     try std.testing.expect(metrics.currentCall() == null);
+}
+
+test "activity tracks steps, phases, tool counts, and clears on reset" {
+    var metrics: LiveMetrics = .{};
+    try std.testing.expect(metrics.currentStatus() == null);
+
+    metrics.notePhase(0, .working, 1_000);
+    const step0 = metrics.currentStatus().?.activity.?;
+    try std.testing.expectEqual(@as(u32, 0), step0.step_count);
+    try std.testing.expectEqual(@as(?types.TurnPhase, .working), step0.phase);
+    try std.testing.expect(step0.any());
+
+    metrics.notePhase(1, .working, 2_000);
+    metrics.notePhase(1, .thinking, 5_000);
+    metrics.notePhase(1, .thinking, 8_000);
+    const step1 = metrics.currentStatus().?.activity.?;
+    try std.testing.expectEqual(@as(u32, 1), step1.step_count);
+    try std.testing.expectEqual(@as(u64, 8_000), step1.stepMs(10_000));
+    try std.testing.expectEqual(@as(u64, 5_000), step1.phaseMs(10_000));
+    try std.testing.expectEqual(@as(u64, 0), step1.phaseMs(1_000));
+    try std.testing.expectEqual(@as(u64, 0), step1.stepMs(1_000));
+
+    metrics.notePhase(2, .thinking, 10_000);
+    const step2 = metrics.currentStatus().?.activity.?;
+    try std.testing.expectEqual(@as(u32, 2), step2.step_count);
+    try std.testing.expectEqual(@as(u64, 0), step2.stepMs(10_000));
+    try std.testing.expectEqual(@as(u64, 0), step2.phaseMs(10_000));
+
+    metrics.callStarted("call-1", "read_file", 11_000);
+    metrics.callEnded("call-1");
+    const after_call = metrics.currentStatus().?;
+    try std.testing.expect(after_call.call == null);
+    try std.testing.expectEqual(@as(u32, 1), after_call.activity.?.tool_count);
+
+    metrics.activity.step_count = std.math.maxInt(u32);
+    metrics.activity.tool_count = std.math.maxInt(u32);
+    metrics.notePhase(3, .generating, 12_000);
+    metrics.callStarted("call-2", "grep_files", 12_000);
+    const saturated = metrics.currentStatus().?.activity.?;
+    try std.testing.expectEqual(std.math.maxInt(u32), saturated.step_count);
+    try std.testing.expectEqual(std.math.maxInt(u32), saturated.tool_count);
+
+    metrics.reset();
+    try std.testing.expect(metrics.currentStatus() == null);
+}
+
+test "clearActivity clears call and activity while keeping input_tokens" {
+    var metrics: LiveMetrics = .{};
+    metrics.input_tokens.store(42, .monotonic);
+    metrics.notePhase(2, .thinking, 1_000);
+    metrics.callStarted("call-1", "read_file", 2_000);
+    try std.testing.expect(metrics.currentStatus() != null);
+
+    metrics.clearActivity();
+    try std.testing.expect(metrics.currentCall() == null);
+    try std.testing.expect(metrics.currentStatus() == null);
+    try std.testing.expectEqual(@as(u64, 42), metrics.snapshot().input_tokens);
+
+    metrics.notePhase(1, .working, 3_000);
+    const next = metrics.currentStatus().?.activity.?;
+    try std.testing.expectEqual(@as(u64, 1), next.last_step_id);
+    try std.testing.expectEqual(@as(u32, 1), next.step_count);
+}
+
+test "notePhase ignores a regressed nonzero step_id" {
+    var metrics: LiveMetrics = .{};
+    metrics.notePhase(3, .generating, 5_000);
+    metrics.notePhase(2, .thinking, 9_000);
+    const act = metrics.currentStatus().?.activity.?;
+    try std.testing.expectEqual(@as(u64, 3), act.last_step_id);
+    try std.testing.expectEqual(@as(u32, 1), act.step_count);
+    try std.testing.expectEqual(@as(?types.TurnPhase, .generating), act.phase);
+    try std.testing.expectEqual(@as(i64, 5_000), act.step_started_ms);
+    try std.testing.expectEqual(@as(i64, 5_000), act.phase_started_ms);
+
+    metrics.notePhase(0, .thinking, 10_000);
+    const updated = metrics.currentStatus().?.activity.?;
+    try std.testing.expectEqual(@as(u64, 3), updated.last_step_id);
+    try std.testing.expectEqual(@as(u32, 1), updated.step_count);
+    try std.testing.expectEqual(@as(?types.TurnPhase, .thinking), updated.phase);
+    try std.testing.expectEqual(@as(i64, 10_000), updated.phase_started_ms);
 }
 
 test "a subagent's call label stays bounded, one line, and terminal-safe on fuzzed bytes" {

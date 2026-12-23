@@ -392,6 +392,31 @@ function acpPromptText(body: string): string {
     .join("\n");
 }
 
+/**
+ * The runtime context active for `body`: the latest `<fx-context-update>`
+ * block fx appended to a user message or tool result, or the initial system
+ * messages when none was appended (`src/builtins/system_prompt.md`).
+ */
+function acpLatestRuntimeContext(body: string): string {
+  const messages = acpGatewayRequest(body).prompt;
+  const pattern = /<fx-context-update>[\s\S]*?<\/fx-context-update>/g;
+  let latest: string | undefined;
+  for (const message of messages) {
+    const parts = Array.isArray(message.content) ? message.content : [message.content];
+    for (const part of parts) {
+      const text = part && typeof part === "object" && (part as Record<string, unknown>).type === "tool-result"
+        ? acpContentText((part as Record<string, unknown>).output)
+        : acpContentText(part);
+      for (const match of text.matchAll(pattern)) latest = match[0];
+    }
+  }
+  if (latest !== undefined) return latest;
+  return messages
+    .filter((message) => message.role === "system")
+    .map((message) => acpContentText(message.content))
+    .join("\n");
+}
+
 function acpLatestPromptText(body: string): string {
   const prompt = acpGatewayRequest(body).prompt;
   return acpContentText(prompt.at(-1)?.content);
@@ -25947,8 +25972,8 @@ describe("acp: model-independent", () => {
         const second = await runPrompt(client, "Ask the waiter again.", TIMEOUT);
         expect(second.promptResult.result.stopReason).toBe("end_turn");
         const bodies = gateway.requests.slice(base).map((request) => request.body);
-        // The turn's list of subagents still names the waiter, idle.
-        expect(acpPromptText(bodies[0]!)).toContain("- waiter: idle");
+        // The turn's active runtime context still names the waiter, idle.
+        expect(acpLatestRuntimeContext(bodies[0]!)).toContain("- waiter: idle");
         // The waiter answers its second message with its first exchange in its conversation.
         const childBody = bodies.find((body) => !body.includes('"name":"subagent"') && body.includes("RELOAD_SECOND_TASK"));
         expect(childBody).toBeDefined();
