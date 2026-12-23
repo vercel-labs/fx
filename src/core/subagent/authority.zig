@@ -27,7 +27,7 @@ fn permissionRank(mode: types.PermissionMode) u2 {
 
 /// The mode a child that asks for `requested` runs in: never above `parent`, the mode of the session it works
 /// for, whoever wrote the profile that asks (`RULES.md` R4.3).
-fn capChildMode(parent: types.PermissionMode, requested: types.PermissionMode) types.PermissionMode {
+pub fn capChildMode(parent: types.PermissionMode, requested: types.PermissionMode) types.PermissionMode {
     return if (permissionRank(requested) > permissionRank(parent)) parent else requested;
 }
 
@@ -433,10 +433,39 @@ pub const Resolver = struct {
         child_id: []const u8,
         permission_mode: types.PermissionMode,
     ) Error!Snapshot {
-        return self.resolveWith(alloc, child_id, .{ .user = permission_mode });
+        return self.resolveWith(alloc, child_id, .{ .user = .{ .mode = permission_mode } });
     }
 
-    const Basis = union(enum) { work, user: types.PermissionMode };
+    /// As `resolveForUser`, carrying whether the non-in-flight turn is
+    /// peer-tainted so capping and `resolveBase` exclusion apply without
+    /// requiring `child.active != null`.
+    pub fn resolveForUserWithTaint(
+        self: *Resolver,
+        alloc: Allocator,
+        child_id: []const u8,
+        permission_mode: types.PermissionMode,
+        peer_tainted: bool,
+    ) Error!Snapshot {
+        return self.resolveWith(alloc, child_id, .{ .user = .{ .mode = permission_mode, .peer_tainted = peer_tainted } });
+    }
+
+    /// Resolves `child_id` as the host authority of its own nested subagents:
+    /// falls back to `ask` when idle while keeping active or persisted peer
+    /// taint so grandchildren cannot widen tools or MCP servers via `resolveBase`.
+    pub fn resolveForNestedHost(
+        self: *Resolver,
+        alloc: Allocator,
+        child_id: []const u8,
+    ) Error!Snapshot {
+        return self.resolveWith(alloc, child_id, .nested_host);
+    }
+
+    const UserBasis = struct {
+        mode: types.PermissionMode,
+        peer_tainted: bool = false,
+    };
+
+    const Basis = union(enum) { work, user: UserBasis, nested_host };
 
     /// The permission mode child `child_id` works in now, whatever its work
     /// was sent under: the mode chosen on its own screen, else its
@@ -459,6 +488,16 @@ pub const Resolver = struct {
         child_id: []const u8,
         user_mode: ?types.PermissionMode,
     ) Error!types.PermissionMode {
+        return self.liveModeWithTaint(alloc, child_id, user_mode, false);
+    }
+
+    pub fn liveModeWithTaint(
+        self: *Resolver,
+        alloc: Allocator,
+        child_id: []const u8,
+        user_mode: ?types.PermissionMode,
+        user_peer_tainted: bool,
+    ) Error!types.PermissionMode {
         domain.validateId(child_id) catch return error.ChildNotAttached;
         domain.validateId(self.root_id) catch return error.ChildNotAttached;
         const parent_mode = self.host.parentPermissionMode(alloc, self.root_id);
@@ -474,7 +513,10 @@ pub const Resolver = struct {
         const sent: types.PermissionMode = user_mode orelse if (child.active) |work| work.permission_mode else .ask;
         // When no active work is recorded, fail closed for inherited peer-taint
         // capping so a nested grandchild cannot escalate past the parent while idle.
-        const peer_tainted = user_mode == null and if (child.active) |work| work.peer_tainted else child.last_admission != null and child.last_admission.?.peer_tainted;
+        const peer_tainted = if (user_mode != null)
+            user_peer_tainted or (if (child.active) |work| work.started_by != .user and work.peer_tainted else false)
+        else
+            child.isPeerTainted();
         // A read for the screen and the tool checks: it traces nothing (`RULES.md` R1.8), so a frame that asks for
         // the mode writes no line; the resolve that works the mode out does (`resolveWith`).
         return self.modeFor(child_id, try self.profileOf(child_id, child.*), parent_mode orelse sent, peer_tainted).mode;
@@ -564,9 +606,10 @@ pub const Resolver = struct {
             };
             defer registry.deinit(alloc);
             const child = registry.findById(child_id) orelse return error.ChildNotAttached;
-            const sent = switch (basis) {
+            const sent: types.PermissionMode = switch (basis) {
                 .work => (child.active orelse return error.ChildNotAttached).permission_mode,
-                .user => |value| value,
+                .user => |value| value.mode,
+                .nested_host => .ask,
             };
             // Work replaced since the first read is no longer this run's. A
             // user's turn belongs to no work.
@@ -575,7 +618,11 @@ pub const Resolver = struct {
             // It follows its parent's current mode, and keeps the one its
             // work was sent under only where the host can't say it.
             const inherited = parent_mode orelse sent;
-            const peer_tainted = basis == .work and if (child.active) |work| work.peer_tainted else false;
+            const peer_tainted = switch (basis) {
+                .work => if (child.active) |work| work.peer_tainted else false,
+                .user => |value| value.peer_tainted or (if (child.active) |work| work.started_by != .user and work.peer_tainted else false),
+                .nested_host => child.isPeerTainted(),
+            };
             break :blk .{
                 .inherited = inherited,
                 .decision = self.modeFor(child_id, profile, inherited, peer_tainted),

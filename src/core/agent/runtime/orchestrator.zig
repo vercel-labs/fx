@@ -702,6 +702,7 @@ fn append_steering_guidance(
             .role = .user,
             .content = try framedMessage(arena, message.author, message.text),
             .author = message.author,
+            .peer_tainted = message.peer_tainted,
             .input_id = message.input_id,
         });
         if (message.author == .child) subagent_reports.traceTaken(arena, .{}, message.text);
@@ -1603,6 +1604,7 @@ fn askStoppedQuestionsAgain(
             .permission_mode = job.permission_mode,
             .authorized_image_catalog = job.authorized_image_catalog,
             .current_turn_messages = within_turn_suffix.items,
+            .peer_tainted = config.peer_tainted or job.author == .peer or hasPeerMessage(within_turn_suffix.items),
             .session_grants = &.{},
             .advertised_dynamic_tool_names = &.{},
             .agent_settings = job.agent_settings,
@@ -8770,7 +8772,7 @@ fn waitForUser(
             // The request keeps waiting while the provider picker is open:
             // a switch ends it, and closing the picker leaves Enter and Esc.
             .switch_provider => {
-                try deps.push_event(deps.ctx, .open_provider_picker);
+                try deps.push_event(deps.ctx, .{ .open_provider_picker = .{} });
                 return waitForAnswer(request_recovery);
             },
             .cancel => .cancelled,
@@ -8785,7 +8787,7 @@ fn waitForUser(
             // As for credits: the request waits while the provider picker is
             // open, and a switch ends it with the prompt back.
             .switch_provider => {
-                try deps.push_event(deps.ctx, .open_provider_picker);
+                try deps.push_event(deps.ctx, .{ .open_provider_picker = .{} });
                 return waitForAnswer(request_recovery);
             },
             .cancel => .cancelled,
@@ -10435,6 +10437,7 @@ pub fn processAgentPrompt(
         effective_job.turn_id = debug_trace.nextTurnId();
     }
     var effective_config = config;
+    if (effective_job.peer_tainted) effective_config.peer_tainted = true;
     if (effective_config.origin == .subagent and effective_config.subagent_id == 0) {
         effective_config.subagent_id = debug_trace.nextSubagentId();
     }
@@ -11842,7 +11845,7 @@ fn containsImageId(image_ids: []const usize, candidate: usize) bool {
 
 fn hasPeerMessage(messages: []const ChatMessage) bool {
     for (messages) |message| {
-        if (message.role == .user and message.author == .peer) return true;
+        if (message.role == .user and (message.author == .peer or message.peer_tainted)) return true;
     }
     return false;
 }
@@ -13794,7 +13797,13 @@ fn processQueuedPromptLoop(
         };
         defer step_scope.release();
         errdefer step_scope.on_error = true;
-        const step_ctx: TraceContext = .{ .turn_id = turn_id, .step_id = debug_trace.nextStepId(), .subagent_id = config.subagent_id, .chat = config.trace_chat };
+        var step_ctx: TraceContext = .{
+            .turn_id = turn_id,
+            .step_id = debug_trace.nextStepId(),
+            .subagent_id = config.subagent_id,
+            .chat = config.trace_chat,
+            .peer_tainted = config.peer_tainted or job.author == .peer or hasPeerMessage(within_turn_suffix.items),
+        };
         const presentation_group_id = runtime_tool_presentation.presentationGroupForStep(
             active_presentation_group_id,
             turn_id,
@@ -13842,6 +13851,7 @@ fn processQueuedPromptLoop(
         }
         const earlier_run_waited = earlier_run.waits();
         const steering_action = try earlier_run.observeSteering(deps, semantic_presentation, arena, overlay_arena, &within_turn_suffix, finalization, turn_id, step_ctx.step_id);
+        step_ctx.peer_tainted = step_ctx.peer_tainted or hasPeerMessage(within_turn_suffix.items);
         if (steering_action == .handoff) {
             // A resumed turn's first step keeps the text its earlier run
             // wrote, as a cancel before it does.
@@ -16000,7 +16010,7 @@ fn processQueuedPromptLoop(
                             // as the draft and the user can send it again on
                             // the new model.
                             _ = prompt_return.giveBack(job, step_cancel.answeredNothing(&stream_ctx), .failure);
-                            try deps.push_event(deps.ctx, .open_model_picker);
+                            try deps.push_event(deps.ctx, .{ .open_model_picker = .{} });
                             // A subagent has no composer to send from again:
                             // its wait stays open across the picker, and the
                             // person's choice continues this request with the
@@ -16020,7 +16030,7 @@ fn processQueuedPromptLoop(
                         },
                         .use_gemini_api_key => {
                             _ = prompt_return.giveBack(job, step_cancel.answeredNothing(&stream_ctx), .failure);
-                            try deps.push_event(deps.ctx, .open_google_api_key_picker);
+                            try deps.push_event(deps.ctx, .{ .open_google_api_key_picker = .{} });
                         },
                         // The request was built for the provider the person
                         // left, so it ends on its failure and an unanswered
@@ -17849,6 +17859,7 @@ fn processQueuedPromptLoop(
                 provider_replay,
         );
         try appendRunningToolCalls(deps, finalization, job, within_turn_suffix.items, effective_tool_calls);
+        step_ctx.peer_tainted = step_ctx.peer_tainted or hasPeerMessage(within_turn_suffix.items);
         if (effective_tool_calls.len > 0) try syncBefore(deps, step_ctx, .tools);
 
         const step_has_content = !terminal_provider_completion and completion.content != null and completion.content.?.len > 0;

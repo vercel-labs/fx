@@ -1385,6 +1385,8 @@ pub fn Bindings(comptime App: type) type {
                 .name = call.name,
                 .arguments_json = call.arguments_json,
                 .model_output = model_output,
+                .omit_arguments = trace.peer_tainted,
+                .omit_model_output = trace.peer_tainted,
                 .outcome = .rejected,
                 .started_at_ms = io_mod.milliTimestamp(),
                 .subagent_id = trace.subagent_id,
@@ -1412,6 +1414,8 @@ pub fn Bindings(comptime App: type) type {
                 .name = call.name,
                 .arguments_json = call.arguments_json,
                 .model_output = model_output,
+                .omit_arguments = trace.peer_tainted,
+                .omit_model_output = trace.peer_tainted,
                 .outcome = .tool_failed,
                 .started_at_ms = io_mod.milliTimestamp(),
                 .subagent_id = trace.subagent_id,
@@ -2176,19 +2180,6 @@ pub fn Bindings(comptime App: type) type {
         /// it already serves that agent's worker, and no other's, also while
         /// a hidden agent's events run in its visit.
         fn workerPickerStaysOut(app: *App, agent: *AppAgent) bool {
-            // An off-screen sibling instance running a peer-initiated turn must
-            // not steal the active screen's composer; user-initiated hidden
-            // instances and subagents keep their existing routing contracts.
-            if (comptime agents.hasAgentField(App, "role") and @hasField(AppAgent, "worker")) {
-                if (comptime @hasDecl(@TypeOf(agent.worker), "activeTurnIsPeer")) {
-                    if (agent.role == .instance and
-                        agent != input_completion_runtime.CompletionRuntime(App).composerAgentOf(app) and
-                        agent.worker.activeTurnIsPeer())
-                    {
-                        return true;
-                    }
-                }
-            }
             const InputRuntime = @TypeOf(app.input_runtime);
             if (comptime !@hasField(InputRuntime, "model_picker_draft")) return false;
             const picker = app.input_runtime.modelPickerHoldingDraft() orelse return false;

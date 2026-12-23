@@ -370,9 +370,12 @@ pub fn Runtime(comptime App: type) type {
         /// permission engine, in the mode chosen on its own screen if any.
         fn childToolAuthority(app: *App, agent: *AppAgent) ?ToolAuthorityView {
             const run = childRun(agent) orelse return null;
+            const mode = if (app_permission_runtime.Runtime(App).screenModeOf(app, agent)) |own|
+                if (run.peer_tainted) subagent_authority.capChildMode(run.admission.permission_mode, own) else own
+            else
+                run.admission.permission_mode;
             return .{
-                .mode = app_permission_runtime.Runtime(App).screenModeOf(app, agent) orelse
-                    run.admission.permission_mode,
+                .mode = mode,
                 .grants = run.admission.grants,
                 .rules = run.admission.rules,
             };
@@ -437,7 +440,7 @@ pub fn Runtime(comptime App: type) type {
 
         fn childLivePermissionMode(raw: *anyopaque, alloc: Allocator) anyerror!types.PermissionMode {
             const run: *agents.ChildRun = @ptrCast(@alignCast(raw));
-            return subagent_execution.livePermissionModeFor(run.authority_resolver, run.child_id, userPermissionMode(run), alloc);
+            return subagent_execution.livePermissionModeWithTaint(run.authority_resolver, run.child_id, userPermissionMode(run), run.peer_tainted, alloc);
         }
 
         /// The permission mode a turn on the child decides its tools with when
@@ -446,7 +449,7 @@ pub fn Runtime(comptime App: type) type {
         /// flight, whose own work decides. The admission's mode already went
         /// through the child's profile, which gives the same mode again.
         fn userPermissionMode(run: *const agents.ChildRun) ?types.PermissionMode {
-            return if (run.inFlight() or run.peer_tainted) null else run.admission.permission_mode;
+            return if (run.inFlight()) null else run.admission.permission_mode;
         }
 
         fn resolveChildLiveToolAction(
@@ -458,10 +461,11 @@ pub fn Runtime(comptime App: type) type {
             target_kind: tool_dispatch.PermissionTargetKind,
         ) !runtime_deps.ResolvedLiveToolAuthority {
             const run: *agents.ChildRun = @ptrCast(@alignCast(raw));
-            return subagent_execution.resolveLiveToolActionFor(
+            return subagent_execution.resolveLiveToolActionWithTaint(
                 run.authority_resolver,
                 run.child_id,
                 userPermissionMode(run),
+                run.peer_tainted,
                 alloc,
                 call,
                 workspace_root,
@@ -2399,7 +2403,7 @@ pub fn Runtime(comptime App: type) type {
             const run = child_run orelse return null;
             if (!run.startedByParent()) return null;
             if (job.work_id) |work_id| {
-                if (std.mem.eql(u8, work_id, run.work_id)) return run;
+                return if (std.mem.eql(u8, work_id, run.work_id)) run else null;
             }
             // A grandchild report waking a peer-tainted subagent carries no
             // work_id; keep the subagent origin and peer taint instead of
@@ -2469,7 +2473,7 @@ pub fn Runtime(comptime App: type) type {
                 .root_user_intent_context = if (parent_run) |run| run.root_user_intent_context else "",
                 .root_user_messages = if (parent_run) |run| run.root_user_messages else &.{},
                 .root_user_evidence_complete = if (parent_run) |run| run.root_user_evidence_complete else false,
-                .peer_tainted = if (parent_run) |run| run.peer_tainted else false,
+                .peer_tainted = job.peer_tainted or (if (parent_run) |run| run.peer_tainted else false),
                 .subagent_id = if (parent_run) |run| run.subagent_id else 0,
                 .trace_chat = traceChat(app, agent),
             };

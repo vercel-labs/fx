@@ -2505,6 +2505,9 @@ test "the kept turns an open loaded past its cut note send another model's reaso
                 .whole => try appendHistoryChatMessages(arena, &messages, case.history),
                 .steering => try appendSteeringActiveContextHistoryChatMessages(arena, &messages, case.history, 0),
             }
+            for (messages.items) |item| {
+                if (item.context_origin == .handoff) try std.testing.expectEqual(item.role == .assistant, item.replaces_prior_context);
+            }
             const sent = for (messages.items) |item| {
                 if (item.role == .assistant and item.content != null and std.mem.eql(u8, item.content.?, case.reply)) break item;
             } else return error.TestExpectedReply;
@@ -3308,6 +3311,7 @@ test "only the provider and model that wrote a kept block keep their reasoning a
 fn appendCompactedSummaryChatMessage(alloc: Allocator, messages: *std.ArrayList(core_types.ChatMessage), summary: []const u8) !?KeptAfterBlock {
     const text = try formatCompactedContinuationMessage(alloc, summary);
     errdefer alloc.free(text);
+    const replaces_prior = compactor.replacesPriorContext(summary);
     if (std.mem.find(u8, summary, "\"provider\":{") != null) block: {
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
@@ -3325,10 +3329,16 @@ fn appendCompactedSummaryChatMessage(alloc: Allocator, messages: *std.ArrayList(
             .provider_replay = .{ .source = .{ .provider = provider, .model = model }, .parts_json = parts },
             .replay_fallback = text,
             .context_origin = .handoff,
+            .replaces_prior_context = replaces_prior,
         });
         return .{ .writer = .{ .provider = provider, .model = model }, .left = block.kept_turns };
     }
-    try messages.append(alloc, .{ .role = .user, .content = text, .context_origin = .handoff });
+    try messages.append(alloc, .{
+        .role = .user,
+        .content = text,
+        .context_origin = .handoff,
+        .replaces_prior_context = replaces_prior,
+    });
     return null;
 }
 

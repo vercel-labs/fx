@@ -535,7 +535,8 @@ fn normalizeCanonicalStatus(
     }
     const owned = try out.toOwnedSlice();
     var phrase = std.mem.trim(u8, owned, status_blank_bytes);
-    if (std.mem.endsWith(u8, phrase, cancellation_follow_up)) {
+    const is_cancelled_marker = std.mem.eql(u8, marker, "▪") or std.mem.eql(u8, marker, "■");
+    if (is_cancelled_marker and std.mem.endsWith(u8, phrase, cancellation_follow_up)) {
         phrase = std.mem.trimEnd(u8, phrase[0 .. phrase.len - cancellation_follow_up.len], status_blank_bytes);
     }
     return if (phrase.len == 0) null else phrase;
@@ -3970,7 +3971,15 @@ fn subagentRowPhraseParts(scratch: std.mem.Allocator, phrase: []const u8, record
     }
     if (record.subagent_report and record.update_source == .peer) {
         if (phrase.len == 0) return null;
-        return rewordSubagentLead(phrase, &peer_report_rewordings) orelse .{ .before = phrase };
+        if (rewordSubagentLead(phrase, &peer_report_rewordings)) |matched| {
+            return if (std.mem.trim(u8, matched.names, status_blank_bytes).len == 0)
+                .{ .before = matched.before, .names = "another session", .after = matched.after }
+            else
+                matched;
+        }
+        if (std.mem.eql(u8, phrase, "from")) return .{ .before = "Message received from ", .names = "another session" };
+        if (std.mem.eql(u8, phrase, "denied from")) return .{ .before = "Message denied from ", .names = "another session" };
+        return .{ .before = phrase };
     }
     const lead = if (std.mem.find(u8, phrase, " · ")) |at| phrase[0..at] else phrase;
     if (lead.len == 0) return null;
@@ -17440,6 +17449,19 @@ test "a peer session's messages read as session messages, single and batched, li
                 "└ Message received from @amber-otter",
         );
     }
+    // Blank peer sender names fall back to "another session", and a trailing
+    // cancellation follow-up inside a peer sender name is preserved.
+    {
+        const details = [_]ToolDetailRecord{peerMessageDetailForTest(1)};
+        try expectLiveAndResumedRowsForTest(alloc, &.{waitChainEntryForTest(1, "from   ")}, &details, "● Message received from another session");
+        try expectLiveAndResumedRowsForTest(alloc, &.{waitChainEntryForTest(1, "denied from   ")}, &details, "● Message denied from another session");
+        try expectLiveAndResumedRowsForTest(
+            alloc,
+            &.{waitChainEntryForTest(1, "from @alice" ++ cancellation_follow_up)},
+            &details,
+            "● Message received from @alice" ++ cancellation_follow_up,
+        );
+    }
 }
 
 test "a monitor's messages read as monitor updates, never as subagent updates, live and resumed" {
@@ -18845,6 +18867,281 @@ test "story rows fit the width and stay plain text for fuzzed arguments and outp
 
 test "every saved input of the tool_story_rows fuzz target starts with the length of the bytes it holds, within its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").tool_story_rows, tool_story_rows_buffer_bytes);
+}
+
+/// Strict ECMA-48 SGR skipper: accepts only parameter bytes `0x30..0x3f` and
+/// intermediate bytes `0x20..0x2f` before final `'m'`, rejecting embedded C0,
+/// ESC, DEL, C1, bidi, and non-SGR sequences (unlike loose `skipSgrSequence`).
+fn skipStrictSgrSequence(text: []const u8, index: *usize) bool {
+    if (index.* + 2 > text.len or text[index.*] != 0x1b or text[index.* + 1] != '[') return false;
+    var end = index.* + 2;
+    while (end < text.len and text[end] >= 0x30 and text[end] <= 0x3f) : (end += 1) {}
+    while (end < text.len and text[end] >= 0x20 and text[end] <= 0x2f) : (end += 1) {}
+    if (end == text.len or text[end] != 'm') return false;
+    index.* = end + 1;
+    return true;
+}
+
+fn stripStrictSgrAndLinks(arena: std.mem.Allocator, line: []const u8) ![]u8 {
+    var plain: std.Io.Writer.Allocating = .init(arena);
+    var index: usize = 0;
+    var link_open = false;
+    while (index < line.len) {
+        if (skipStrictSgrSequence(line, &index)) continue;
+        switch (skipFileLink(line, &index)) {
+            .none => {},
+            .open => {
+                try std.testing.expect(!link_open);
+                link_open = true;
+                continue;
+            },
+            .close => {
+                link_open = false;
+                continue;
+            },
+        }
+        try plain.writer.writeByte(line[index]);
+        index += 1;
+    }
+    try std.testing.expect(!link_open);
+    return plain.toOwnedSlice();
+}
+
+fn expectStrictTerminalSafeLines(arena: std.mem.Allocator, bytes: []const u8, max_cols: ?u16) !void {
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    while (lines.next()) |line| {
+        if (max_cols) |cols| try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= cols);
+        const plain = try stripStrictSgrAndLinks(arena, line);
+        try std.testing.expect(text_utils.isTerminalSafe(plain));
+    }
+}
+
+/// The most bytes of a raw phrase the `peer_tool_group_projection` fuzz target
+/// reads first.
+const fuzz_peer_projection_bytes = 256;
+
+fn fuzzPeerProjection(_: void, smith: *std.testing.Smith) !void {
+    const alloc = std.testing.allocator;
+    const fuzz_seed = @import("fuzz_seed");
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var raw_phrase_buf: [fuzz_peer_projection_bytes]u8 = undefined;
+    const raw_phrase = raw_phrase_buf[0..smith.slice(&raw_phrase_buf)];
+    var name_a_buf: [128]u8 = undefined;
+    const name_a = name_a_buf[0..smith.slice(&name_a_buf)];
+    var name_b_buf: [128]u8 = undefined;
+    const name_b = name_b_buf[0..smith.slice(&name_b_buf)];
+    var body_buf: [256]u8 = undefined;
+    const body = body_buf[0..smith.slice(&body_buf)];
+    var raw_entry_buf: [256]u8 = undefined;
+    const raw_entry = raw_entry_buf[0..smith.slice(&raw_entry_buf)];
+    const cols: u16 = 1 + @as(u16, smith.valueRangeAtMost(u8, 0, 159));
+    const group_kind = smith.index(6);
+    const denied_prefix = smith.value(bool);
+    const colored_theme = smith.value(bool);
+    const styled_summary = smith.value(bool);
+    const outcomes = [_]?types.ToolOutcomeKind{ null, .completed, .failed, .denied, .cancelled, .deferred };
+    const outcome = outcomes[smith.index(outcomes.len)];
+
+    const prev_theme = shared_theme.current();
+    defer shared_theme.activate(prev_theme);
+
+    // 1. Direct `subagentRowPhraseParts`, `SubagentRowParts.plain`/`styled`,
+    //    and `expandedStatusPhrase` on arbitrary raw phrase bytes.
+    const base_peer = peerMessageDetailForTest(1);
+    shared_theme.activate(shared_theme.fx_dark);
+    if (try subagentRowPhraseParts(arena, raw_phrase, &base_peer, false)) |parts| {
+        try std.testing.expect(raw_phrase.len > 0);
+        const plain = try parts.plain(arena);
+        try std.testing.expect(text_utils.isTerminalSafe(plain));
+        try fuzz_seed.expectEqualEscaped(plain, try terminalSafeOrSame(arena, plain));
+
+        const uncolored = try parts.styled(arena, "\x1b[2m");
+        try fuzz_seed.expectEqualEscaped(plain, uncolored);
+
+        shared_theme.activate(agentColorThemeForTest());
+        const colored = try parts.styled(arena, "\x1b[2m");
+        try fuzz_seed.expectEqualEscaped(plain, try stripStrictSgrAndLinks(arena, colored));
+
+        const expanded_phrase = try expandedStatusPhrase(arena, raw_phrase, &base_peer);
+        try fuzz_seed.expectEqualEscaped(plain, expanded_phrase);
+
+        if (std.mem.startsWith(u8, raw_phrase, "from ")) {
+            try std.testing.expect(std.mem.startsWith(u8, plain, "Message received from "));
+            try std.testing.expect(plain.len > "Message received from ".len);
+        } else if (std.mem.startsWith(u8, raw_phrase, "denied from ")) {
+            try std.testing.expect(std.mem.startsWith(u8, plain, "Message denied from "));
+            try std.testing.expect(plain.len > "Message denied from ".len);
+        }
+    } else {
+        try std.testing.expectEqual(@as(usize, 0), raw_phrase.len);
+    }
+
+    if (colored_theme) shared_theme.activate(agentColorThemeForTest()) else shared_theme.activate(shared_theme.fx_dark);
+    const style: SummaryStyle = if (styled_summary)
+        .{ .marker_style = "\x1b[32m", .text_style = "\x1b[2m", .reset_style = "\x1b[0m", .failure_style = "\x1b[31m" }
+    else
+        .{};
+
+    // 2. Compact and expanded group projections over peerRow-shaped entries.
+    const enc_a = (try text_utils.encodeTerminalSafeInline(arena, name_a, 64)).bytes;
+    const enc_b = (try text_utils.encodeTerminalSafeInline(arena, name_b, 64)).bytes;
+    const label_a = if (enc_a.len == 0 or std.mem.eql(u8, enc_a, "@")) "another session" else enc_a;
+    const label_b = if (enc_b.len == 0 or std.mem.eql(u8, enc_b, "@")) "another session" else enc_b;
+    const prefix: []const u8 = if (denied_prefix) "denied from " else "from ";
+    const reword_prefix: []const u8 = if (denied_prefix) "Message denied from " else "Message received from ";
+
+    const entry_a = TranscriptEntry{ .raw_bytes = .{ .id = 1, .bytes = try arena.print("● {s}{s}\n", .{ prefix, label_a }), .class = .tool_status } };
+    const entry_b = TranscriptEntry{ .raw_bytes = .{ .id = 2, .bytes = try arena.print("● from {s}\n", .{label_b}), .class = .tool_status } };
+    var detail_a = peerMessageDetailForTest(1);
+    detail_a.outcome = outcome;
+    detail_a.result = if (body.len == 0) null else body;
+    var detail_b = peerMessageDetailForTest(2);
+    detail_b.outcome = outcome;
+    detail_b.result = if (body.len == 0) null else body;
+
+    var entries_buf: [3]TranscriptEntry = undefined;
+    var details_buf: [3]ToolDetailRecord = undefined;
+    const len: usize = switch (group_kind) {
+        0 => blk: {
+            entries_buf[0] = entry_a;
+            details_buf[0] = detail_a;
+            break :blk 1;
+        },
+        1 => blk: {
+            entries_buf[0] = entry_a;
+            entries_buf[1] = entry_b;
+            details_buf[0] = detail_a;
+            details_buf[1] = detail_b;
+            break :blk 2;
+        },
+        2 => blk: {
+            entries_buf[0] = .{ .raw_bytes = .{ .id = 1, .bytes = "● reviewer completed · Reviewed.\n", .class = .tool_status } };
+            entries_buf[1] = entry_b;
+            details_buf[0] = reportDetailForTest(1);
+            details_buf[1] = detail_b;
+            break :blk 2;
+        },
+        3 => blk: {
+            entries_buf[0] = .{ .raw_bytes = .{ .id = 1, .bytes = "● from ci · build ok\n", .class = .tool_status } };
+            entries_buf[1] = entry_b;
+            details_buf[0] = monitorEventDetailForTest(1);
+            details_buf[1] = detail_b;
+            break :blk 2;
+        },
+        4 => blk: {
+            entries_buf[0] = .{ .raw_bytes = .{ .id = 1, .bytes = "● reviewer completed · Reviewed.\n", .class = .tool_status } };
+            entries_buf[1] = .{ .raw_bytes = .{ .id = 2, .bytes = "● from ci · build ok\n", .class = .tool_status } };
+            entries_buf[2] = .{ .raw_bytes = .{ .id = 3, .bytes = try arena.print("● from {s}\n", .{label_a}), .class = .tool_status } };
+            details_buf[0] = reportDetailForTest(1);
+            details_buf[1] = monitorEventDetailForTest(2);
+            var d3 = peerMessageDetailForTest(3);
+            d3.outcome = outcome;
+            details_buf[2] = d3;
+            break :blk 3;
+        },
+        else => blk: {
+            entries_buf[0] = entry_a;
+            entries_buf[1] = .{ .raw_bytes = .{ .id = 2, .bytes = "● Read a.zig\n", .class = .tool_status } };
+            details_buf[0] = detail_a;
+            details_buf[1] = .{ .entry_id = 2, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"a.zig\"}"), .outcome = .completed };
+            break :blk 2;
+        },
+    };
+
+    const entries = entries_buf[0..len];
+    const details = details_buf[0..len];
+    var compact = try buildStyled(alloc, entries, details, cols, style, .{});
+    defer compact.deinit(alloc);
+    for (compact.entry_actions.items) |action| {
+        if (action == .override) try expectStrictTerminalSafeLines(arena, action.override.bytes, cols);
+    }
+
+    if (outcome == .completed) {
+        const first_override = compact.entry_actions.items[0].override.bytes;
+        const first_line = first_override[0 .. std.mem.findScalar(u8, first_override, '\n') orelse first_override.len];
+        const plain_header = try stripStrictSgrAndLinks(arena, first_line);
+        switch (group_kind) {
+            0 => {
+                const want = try arena.print("● {s}{s}", .{ reword_prefix, label_a });
+                if (display_width.visibleWidthIgnoringAnsi(want) <= cols) {
+                    try fuzz_seed.expectEqualEscaped(want, plain_header);
+                }
+                // Completed peer row is strictly body-free.
+                var no_body_detail = detail_a;
+                no_body_detail.result = null;
+                var without_body = try buildStyled(alloc, &.{entry_a}, &.{no_body_detail}, cols, style, .{});
+                defer without_body.deinit(alloc);
+                try fuzz_seed.expectEqualEscaped(without_body.entry_actions.items[0].override.bytes, first_override);
+            },
+            1 => if (cols >= 27) try fuzz_seed.expectEqualEscaped("● Received session messages", plain_header),
+            2, 3, 4 => if (cols >= 13) try fuzz_seed.expectEqualEscaped("● Got updates", plain_header),
+            else => {
+                const recap = try computeTurnRecap(alloc, entries, details);
+                defer if (recap == .text) alloc.free(recap.text);
+                try std.testing.expect(recap == .text and std.mem.startsWith(u8, recap.text, "Explored 1 file"));
+            },
+        }
+    }
+
+    var expanded = try buildExpandedStyledInterruptible(alloc, entries, details, cols, null);
+    defer expanded.deinit(alloc);
+    for (expanded.entry_actions.items) |action| {
+        if (action == .override) try expectStrictTerminalSafeLines(arena, action.override.bytes, null);
+    }
+
+    // 3. Crash and leak coverage on arbitrary unsanitized `.tool_status`
+    //    `raw_bytes`. Strict terminal-safety assertions wait on pre-existing
+    //    `skipSgrSequence` and `subagentStatusContinuation` hardening.
+    const raw_transcript = TranscriptEntry{ .raw_bytes = .{ .id = 9, .bytes = raw_entry, .class = .tool_status } };
+    const raw_detail = peerMessageDetailForTest(9);
+    const raw_expanded = try formatExpandedChild(alloc, raw_transcript, &raw_detail);
+    defer alloc.free(raw_expanded);
+    try std.testing.expect(raw_expanded.len > 0);
+
+    var raw_compact = try buildStyled(alloc, &.{raw_transcript}, &.{raw_detail}, cols, style, .{});
+    defer raw_compact.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), raw_compact.entry_actions.items.len);
+}
+
+const fuzz_peer_projection_seeds = seeds: {
+    const seed = @import("fuzz_seed");
+    const yes = seed.value(bool, true);
+    const no = seed.value(bool, false);
+    break :seeds [_][]const u8{
+        seed.encode(&.{ .{ .bytes = "from @amber-otter" }, .{ .bytes = "@amber-otter" }, .{ .bytes = "@slate-pike.a1b2" }, .{ .bytes = "secret" }, .{ .bytes = "● from @amber-otter\n" }, .{ .int = 79 }, .{ .int = 1 }, no, yes, yes, .{ .int = 1 } }),
+        seed.encode(&.{ .{ .bytes = "denied from @slate-pike.a1b2" }, .{ .bytes = "@alice · What can fx do differently?" }, .{ .bytes = "b" }, .{ .bytes = "" }, .{ .bytes = "● from @a\n" }, .{ .int = 119 }, .{ .int = 0 }, yes, yes, yes, .{ .int = 1 } }),
+        seed.encode(&.{ .{ .bytes = "from " }, .{ .bytes = "@a, @b" }, .{ .bytes = "   " }, .{ .bytes = "body" }, .{ .bytes = "●\x1b[\x07\x7f\u{009b}\u{202e}m from @a\n" }, .{ .int = 40 }, .{ .int = 2 }, no, no, no, .{ .int = 2 } }),
+        seed.encode(&.{ .{ .bytes = "denied from " }, .{ .bytes = "@a" }, .{ .bytes = "@b" }, .{ .bytes = "x" }, .{ .bytes = "● from @a\n\x1b]2;title\x07\n" }, .{ .int = 0 }, .{ .int = 4 }, no, yes, yes, .{ .int = 4 } }),
+        seed.encode(&.{ .{ .bytes = "from @a\x1b[31m\u{009b}2J\u{202e}\xff" }, .{ .bytes = "@a" }, .{ .bytes = "@b" }, .{ .bytes = "x" }, .{ .bytes = "\x1b[\x1b(0m● from @a\n" }, .{ .int = 79 }, .{ .int = 5 }, no, no, no, .{ .int = 1 } }),
+    };
+};
+
+test "peer session rows stay terminal-safe, bounded, and attributed on fuzzed inputs" {
+    try std.testing.fuzz({}, fuzzPeerProjection, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "from ",
+            "denied from ",
+            "from @amber-otter",
+            "from @slate-pike.a1b2",
+            "from @a, @b",
+            "from @a · keep-suffix",
+            "from @a\x1b]2;x\x07\x7f\u{009b}2J\u{202e}\xff",
+            "from @a\\x1b\\u{009b}",
+            "arbitrary unprefixed \u{202e}text",
+        }) ++ fuzz_peer_projection_seeds ++ @import("fuzz_corpus").peer_tool_group_projection.*),
+    });
+}
+
+test "every saved input of the peer_tool_group_projection fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").peer_tool_group_projection, fuzz_peer_projection_bytes);
+}
+
+test "every seed of the peer_tool_group_projection fuzz target is read to its last byte" {
+    try @import("fuzz_seed").expectSeedsReadWhole({}, fuzzPeerProjection, &fuzz_peer_projection_seeds);
 }
 
 test "a session's input joins the run that started it, though the run's record keeps no session id" {

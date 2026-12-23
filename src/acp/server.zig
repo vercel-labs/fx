@@ -1355,6 +1355,7 @@ fn postAcpReport(
         .grants = &.{},
         .author = .child,
         .mail = if (delivery == .report) .report else .message,
+        .peer_tainted = delivery.isPeerTainted(),
     }) catch |err| {
         var dropped = state.report_calls.pop().?;
         dropped.deinit(alloc);

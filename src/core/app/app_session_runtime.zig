@@ -8043,7 +8043,10 @@ pub fn Runtime(comptime App: type) type {
         /// took, which draws as its card. Every sink copies the text, so the
         /// turn borrows `text`.
         fn savedSteeringTurn(alloc: Allocator, text: []u8) !types.UserTurn {
-            if (agent_frame.isFrame(text)) return .{ .text = text, .author = if (try agent_frame.isPeerFrame(alloc, text)) .peer else .child };
+            if (agent_frame.isFrame(text)) {
+                const is_peer = (try agent_frame.isPeerFrame(alloc, text)) or agent_frame.hasPeerSource(text);
+                return .{ .text = text, .author = if (is_peer) .peer else .child };
+            }
             // The parent's words are the end of `text`, past its label, so the
             // turn keeps the same `[]u8` slice of the saved text.
             if (runtime_execution_memory.parentSteeringText(text)) |own| {
@@ -9082,7 +9085,7 @@ pub fn Runtime(comptime App: type) type {
             parent: *subagent_authority.Resolver,
             root_id: []const u8,
         ) subagent_authority.HostResolveError!subagent_authority.HostAuthority {
-            var snapshot = parent.resolveForUser(alloc, root_id, .ask) catch |err| return switch (err) {
+            var snapshot = parent.resolveForNestedHost(alloc, root_id) catch |err| return switch (err) {
                 error.OutOfMemory => error.OutOfMemory,
                 else => error.HostAuthorityUnavailable,
             };
