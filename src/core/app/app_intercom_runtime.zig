@@ -18,7 +18,7 @@
 //! record; with Intercom off, nothing here runs at all.
 
 const std = @import("std");
-const cli_surface = @import("../cli/cli_surface.zig");
+const agents = @import("../agents/agents.zig");
 const intercom = @import("../intercom/intercom.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
@@ -248,7 +248,7 @@ pub fn Runtime(comptime App: type) type {
 
 /// The most chats one process offers. A host runs a handful of instances;
 /// past this, the rest are not offered.
-const max_chats = cli_surface.max_instances;
+const max_chats = agents.max_instances;
 
 /// Leaf-locked snapshot of the currently offered session IDs so the close-hook
 /// path (`closer.setRemoveFiles`) can unlink `<id>.json` and `<id>.lock`

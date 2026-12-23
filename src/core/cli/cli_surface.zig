@@ -2,7 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 /// Maximum interactive instances one fx process allows via `--instances`.
-pub const max_instances: usize = 64;
+const max_instances: usize = @import("../agents/agents.zig").max_instances;
 const experiment_build = @import("../config/experiment_build.zig");
 const io_mod = @import("../shared/io.zig");
 const mcp_call_client = @import("../mcp_host/mcp_call_client.zig");
@@ -3839,6 +3839,7 @@ fn runLoginCommand(alloc: Allocator, cfg: Config, deps: RunDeps, rest: []const [
         try writeHostManagedAuthResult(deps);
         return .handled_success;
     }
+    configureCommandTrace(alloc);
     const login_provider = try loginProvider(alloc, deps, login_args) orelse {
         try writeStderr(deps, "fx login: no provider selected\n");
         return .handled_failure;
@@ -3860,7 +3861,6 @@ fn runLoginCommand(alloc: Allocator, cfg: Config, deps: RunDeps, rest: []const [
     // oldest unrevoked. The trace starts before them, so it keeps
     // their failures.
     try failIfLoginTerminalHungUp();
-    configureCommandTrace(alloc);
     try retryKeptSignOutsWatched(alloc, cfg, deps, login_provider);
     if (login_provider == .google) {
         return runGooglePlanLogin(alloc, cfg, deps);

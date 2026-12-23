@@ -823,7 +823,7 @@ fn append_pending_steering_after_assistant(
     // A reply with no text and nothing to replay adds no assistant message, as
     // after a cancel (append_immediate_steering_after_cancel). The text is
     // copied: a caller may pass the step's streamed text, which the step frees
-    // before the next request reads the message (`tests/gateway_flow.zig`
+    // before the next request reads the message (`src/core/agent/runtime/tests/gateway_flow.zig`
     // "steering after a reply that follows a provider-run tool keeps the
     // reply's text").
     if (assistant_text.len > 0 or provider_replay != null) {
@@ -1097,6 +1097,7 @@ const StepCancel = struct {
     ) ![]const u8 {
         try request_recovery.cancel();
         try stream_ctx.provisional_statuses.finishTrackedCancelled(self.deps, stream_ctx.alloc, self.arena, self.turn_id);
+        try stream_ctx.resolveHeldResponseLanguageOnCancel();
         const partial_assistant = stream_ctx.interruption_source_or("");
         try runtime_assistant_stream.flushAssistantStream(stream_ctx);
         return partial_assistant;
@@ -1159,6 +1160,7 @@ const StepCancel = struct {
     fn steerInStep(self: *const StepCancel, stream_ctx: *runtime_assistant_stream.StreamChunkContext) !bool {
         runtime_telemetry.traceCancelObserved(self.step_ctx, false);
         try stream_ctx.provisional_statuses.finishTrackedCancelled(self.deps, stream_ctx.alloc, self.arena, self.turn_id);
+        try stream_ctx.resolveHeldResponseLanguageOnCancel();
         try runtime_assistant_stream.flushAssistantStream(stream_ctx);
         if (!try self.joinSteering(stream_ctx.interruption_source_or(""))) return false;
         stream_ctx.forgetInterruptedSource();
@@ -1183,6 +1185,7 @@ const StepCancel = struct {
             .none, .interrupt => return .none,
         };
         try stream_ctx.provisional_statuses.finishTrackedCancelled(self.deps, stream_ctx.alloc, self.arena, self.turn_id);
+        try stream_ctx.resolveHeldResponseLanguageOnCancel();
         try runtime_assistant_stream.flushAssistantStream(stream_ctx);
         const partial_assistant = stream_ctx.interruption_source_or("");
         if (partial_assistant.len > 0) {
@@ -11836,6 +11839,13 @@ fn containsImageId(image_ids: []const usize, candidate: usize) bool {
     return false;
 }
 
+fn hasPeerMessage(messages: []const ChatMessage) bool {
+    for (messages) |message| {
+        if (message.role == .user and message.author == .peer) return true;
+    }
+    return false;
+}
+
 fn buildReviewTurnContext(
     config: Config,
     model: []const u8,
@@ -11846,18 +11856,10 @@ fn buildReviewTurnContext(
     target_call_id: []const u8,
     review_attempt_available: bool,
 ) permission_auto_classifier.ReviewTurnContext {
-    const trusted_root_context = auto_classifier_context.rootUserRequestContext(
+    const peer_tainted = config.peer_tainted or hasPeerMessage(current_turn_messages);
+    const trusted_root_context = if (peer_tainted) "" else auto_classifier_context.rootUserRequestContext(
         root_user_intent_context,
     ) orelse "";
-    var peer_tainted = config.peer_tainted;
-    if (!peer_tainted) {
-        for (current_turn_messages) |message| {
-            if (message.role == .user and message.author == .peer) {
-                peer_tainted = true;
-                break;
-            }
-        }
-    }
     return .{
         .model = model,
         .pending_assistant = pending_assistant,
@@ -12477,6 +12479,20 @@ test "a /compact takes the calibration its history saved for its own provider an
     defer fresh.deinit(std.testing.allocator);
     const sized = try manualCompactionSize(arena, &fresh, &poisoned_history, .{}, 80, .gateway, "fixture/model");
     try std.testing.expectEqual(@as(usize, 90), sized.correction.?.measured);
+
+    // A continued reply saves both summed input_tokens and initial_input_tokens; /compact calibrates from initial_input_tokens.
+    var continued = [_]types.ModelCallRecord{
+        .{ .at_ms = 1, .provider = "gateway", .model = "fixture/model", .finish = "stop", .initial_input_tokens = 13_600, .input_tokens = 91_394, .request_estimate = runtime_prompt_context.estimateOf(measured) },
+    };
+    const continued_history = [_]types.HistoryTurn{.{ .assistant = .{
+        .user = .{ .text = @constCast("question") },
+        .assistant = @constCast("answer"),
+        .execution = .{ .model_calls = &continued },
+    } }};
+    var resumed: runtime_agent.Agent = .{};
+    defer resumed.deinit(std.testing.allocator);
+    const continued_sized = try manualCompactionSize(arena, &resumed, &continued_history, .{}, 80, .gateway, "fixture/model");
+    try std.testing.expectEqual(@as(usize, 13_600), continued_sized.correction.?.measured);
 }
 
 test "compaction stays below a learned context window only where the catalog gives none" {
@@ -12597,10 +12613,12 @@ fn compactWithProgress(
 }
 
 /// What the person reads when the provider writes no compaction block for
-/// this compaction: fx's own summary of every turn follows, which takes
-/// longer than the block.
-fn ownSummaryNotice(reason: compactor.OwnSummaryReason) []const u8 {
-    const after = "so fx is writing its own summary of every turn. This can take a few minutes.";
+/// this compaction: fx's own summary follows, which takes longer than the
+/// block. Null for a compaction with no request to hand the provider: only a
+/// typed `/compact` has none, and it asked the person first
+/// (`compaction_note.local_compaction_question`).
+fn ownSummaryNotice(reason: compactor.OwnSummaryReason) ?[]const u8 {
+    const after = "so fx is writing its own summary. This can take a few minutes.";
     const too_long = "The conversation is too long for the provider to compact, " ++ after;
     return switch (reason) {
         .block_failed => |failure| switch (failure) {
@@ -12612,7 +12630,7 @@ fn ownSummaryNotice(reason: compactor.OwnSummaryReason) []const u8 {
             .truncated => "The provider's compaction reply was not valid text, " ++ after,
         },
         .overflow_recovery => too_long,
-        .no_request => "The provider compacts only right before a request, " ++ after,
+        .no_request => null,
     };
 }
 
@@ -12632,7 +12650,8 @@ const CompactionProgress = struct {
 
     fn ownSummary(context: *anyopaque, reason: compactor.OwnSummaryReason) void {
         const self: *CompactionProgress = @ptrCast(@alignCast(context));
-        self.deps.pushWarningNotice(ownSummaryNotice(reason)) catch |err| {
+        const notice = ownSummaryNotice(reason) orelse return;
+        self.deps.pushWarningNotice(notice) catch |err| {
             debug_trace.logf("compaction", "own summary notice dropped: {s}", .{@errorName(err)});
         };
     }
@@ -13042,7 +13061,7 @@ test "compaction activity transaction settles only after publication and preserv
         // A tool call leaves work to summarize, so the model is asked. Its
         // output is larger than the kept budget, so the turn is compacted,
         // while its user message still fits word for word.
-        const notes = text_utils.repeat("recorded notes ", 400);
+        const notes = text_utils.repeat("recorded notes ", 1000);
         const calls = [_]types.ToolCall{.{ .id = "record-1", .name = "read_file", .arguments_json = "{\"path\":\"notes.md\"}" }};
         const results = [_]types.PersistedToolResult{.{
             .tool_call_id = @constCast("record-1"),
@@ -13207,6 +13226,7 @@ const LoopResultScope = struct {
 /// down: the parent's context, or the user's verified requests. Returns
 /// `config` memory or memory in `arena`.
 fn turnRootUserContext(arena: Allocator, config: Config, job: QueuedPrompt) ![]const u8 {
+    if (config.peer_tainted or job.author == .peer) return "";
     return switch (config.origin) {
         .subagent => if (config.root_user_intent_context.len > 0)
             config.root_user_intent_context
@@ -13477,6 +13497,10 @@ fn processQueuedPromptLoop(
     // the route binds compacts them all before its first request
     // (`tests/tla/compaction/ProviderCompaction.tla` Refold).
     var refold_kept = try keptReasoningToRefold(arena, deps.agent_stream_provider, compaction_history);
+    // A request of this turn stored the calibration, and no compaction has
+    // cleared it since: a later count of the turn is checked against it
+    // (`Agent.calibrateFromTurnRequest`).
+    var calibrated_in_turn = false;
     // What this turn's automatic compactions achieved, which holds or stops
     // the next one after compactions that made no progress
     // (`tests/tla/compaction/CompactionHold.tla`).
@@ -14623,13 +14647,13 @@ fn processQueuedPromptLoop(
                 }
                 const usable_tokens = size.usable_tokens;
                 const compact_at_tokens = size.compact_at_tokens;
-                const next_compaction = compaction_headway.next(size, measured_request_cost.estimated_input_tokens, overflow_pending or agent.requested_compaction != null or refold_kept != null);
+                const next_compaction = compaction_headway.next(size, measured_request_cost.estimated_input_tokens, overflow_pending or refold_kept != null);
                 if (has_new_compactable_context) switch (next_compaction) {
                     .send => {},
                     .hold => compactor.traceLog(false, "automatic compaction held: the last one made no progress estimated_tokens={d} hold_until_tokens={any} no_progress={d}", .{ measured_request_cost.estimated_input_tokens, compaction_headway.hold_until_tokens, compaction_headway.no_progress }),
                     .compact => if (compaction_headway.hold_until_tokens) |until| {
-                        if (overflow_pending or agent.requested_compaction != null or refold_kept != null)
-                            compactor.traceLog(false, "compaction runs while automatic compaction is held overflow={} manual={} refold={} estimated_tokens={d} hold_until_tokens={d}", .{ overflow_pending, agent.requested_compaction != null, refold_kept != null, measured_request_cost.estimated_input_tokens, until })
+                        if (overflow_pending or refold_kept != null)
+                            compactor.traceLog(false, "compaction runs while automatic compaction is held overflow={} refold={} estimated_tokens={d} hold_until_tokens={d}", .{ overflow_pending, refold_kept != null, measured_request_cost.estimated_input_tokens, until })
                         else
                             compactor.traceLog(false, "automatic compaction hold released estimated_tokens={d} hold_until_tokens={d}", .{ measured_request_cost.estimated_input_tokens, until });
                     },
@@ -14673,10 +14697,8 @@ fn processQueuedPromptLoop(
                         return error.ContextCapacityExceeded;
                     };
                 } else {
-                    const requested_compaction = agent.requested_compaction;
-                    agent.requested_compaction = null;
                     // Only this one counts toward the hold and the stop.
-                    const automatic_compaction = !overflow_pending and requested_compaction == null and refold_kept == null;
+                    const automatic_compaction = !overflow_pending and refold_kept == null;
                     // The pending user is source too, even before the first tool.
                     const active_prefix: types.AssistantHistoryTurn = .{
                         .user = .{ .text = job.prompt, .images = job.images, .work_id = job.work_id, .author = job.author, .input_id = job.input_id },
@@ -14714,7 +14736,7 @@ fn processQueuedPromptLoop(
                         .gateway_team = job.gateway_team,
                         .session_id = lifecycle.scope.session_id,
                         .agent_trace = lifecycle.agentTrace(),
-                        .starts_user_turn = step == 0 and config.origin == .root and job.author != .peer,
+                        .starts_user_turn = step == 0 and config.origin == .root and job.author == .user,
                         .retry_count = config.gateway_retry_count,
                         .provider_options = request_data.provider_options,
                         .max_output_tokens = request_data.max_output_tokens,
@@ -14722,9 +14744,11 @@ fn processQueuedPromptLoop(
                         .capabilities_fn = deps.available_model_capabilities,
                         // The request just built starts like the one sent
                         // before it, so the provider has most of it cached.
-                        // After an overflow it no longer fits, and before a
-                        // refold it holds the reasoning the provider refuses.
-                        .conversation = if (overflow_pending or refold_kept != null) null else compaction_request: {
+                        // After an overflow the provider still compacts the
+                        // part an earlier request carried (`compactor.compact`).
+                        // Before a refold it holds the reasoning the provider
+                        // refuses.
+                        .conversation = if (refold_kept != null) null else compaction_request: {
                             var anchored = request_data;
                             anchored.provider_options = compactionRequestOptions(request_capabilities, request_data.provider_options, effort_anchor, takes_effort_updates, request_recovery.send.no_effort_updates);
                             break :compaction_request anchored;
@@ -14808,10 +14832,7 @@ fn processQueuedPromptLoop(
                             // image or `$skill` steer that the boundary reports
                             // as `.interrupt`, ends the turn as a cancelled
                             // compaction.
-                            if (try step_cancel.steerInStep(&stream_ctx)) {
-                                if (requested_compaction) |requested| agent.requested_compaction = requested;
-                                continue;
-                            }
+                            if (try step_cancel.steerInStep(&stream_ctx)) continue;
                             try step_cancel.interrupt(try step_cancel.stopRequest(&request_recovery, &stream_ctx), .compaction);
                             return;
                         }
@@ -14827,6 +14848,13 @@ fn processQueuedPromptLoop(
                             .steering = outcome.cut.steering,
                         } else .{};
                         compacted_suffix_len += try runtime_execution_memory.retainedMessageOffset(within_turn_suffix.items[compacted_suffix_len..], active_cut);
+                        // The steps of this turn that fx's own summary kept go
+                        // without their reasoning, as its kept turns do
+                        // (`compactor.withoutReasoning`); the turn's history
+                        // is built from these messages when it ends.
+                        if (outcome.checkpoint.kept_without_reasoning) {
+                            for (within_turn_suffix.items[compacted_suffix_len..]) |*message| message.provider_replay = null;
+                        }
                         explicit_note_index = try keepExplicitSkillNote(arena, &within_turn_suffix, skills.explicit, explicit_note_index, compacted_suffix_len);
                         const next_history = try arena.alloc(HistoryTurn, outcome.retained_history.len + 1);
                         next_history[0] = .{ .compacted_summary = outcome.checkpoint };
@@ -14914,6 +14942,7 @@ fn processQueuedPromptLoop(
                         );
                         if (automatic_compaction) compaction_headway = compaction_headway.compacted(measured_request_cost.estimated_input_tokens);
                         agent.request_token_calibration = null;
+                        calibrated_in_turn = false;
                         skip_next_preflight_refresh = true;
                         // A message queued while the compaction ran must ride the
                         // rebuilt request, not wait for the reply after it.
@@ -15093,7 +15122,7 @@ fn processQueuedPromptLoop(
             gateway_delivery.gate = .{ .context = &provider_admission, .may_send_fn = ProviderAdmission.mayDeliver, .withdraw_fn = ProviderAdmission.withdraw, .confirm_fn = ProviderAdmission.confirm };
             var model_request = agent_stream_provider.ModelRequest{
                 .observer = deps.observer,
-                .starts_user_turn = step == 0 and config.origin == .root and job.author != .peer,
+                .starts_user_turn = step == 0 and config.origin == .root and job.author == .user,
                 .credential = if (job.credential_source == .host_managed)
                     .host_managed
                 else
@@ -16031,6 +16060,7 @@ fn processQueuedPromptLoop(
                     attempt_completion.tool_calls,
                     advertised_dynamic_tool_names,
                 );
+                try stream_ctx.resolveHeldResponseLanguageOnCancel();
                 // Steering after a reply starts the next step, so it joins
                 // only when another step is allowed. A request that failed,
                 // or whose reply failed or was cut off, gave none: the cancel
@@ -16108,10 +16138,9 @@ fn processQueuedPromptLoop(
                         if (can_retry) {
                             if (!completionRanProviderTools(attempt_completion, stream_ctx.saw_provider_tool_start)) {
                                 if (deps.report_usage) |report_fn| {
-                                    if (attempt_completion.usage.input_tokens != null or
-                                        attempt_completion.usage.output_tokens != null)
-                                    {
-                                        report_fn(deps.ctx, attempt_completion.usage);
+                                    const context_usage = attempt_completion.contextUsage();
+                                    if (context_usage.input_tokens != null or context_usage.output_tokens != null) {
+                                        report_fn(deps.ctx, context_usage);
                                     }
                                 }
                             }
@@ -16514,17 +16543,17 @@ fn processQueuedPromptLoop(
             break :replay .{ .source = .{ .provider = job.provider, .model = gateway_model }, .parts_json = parts };
         } else null;
         if (successful_request_cost) |request_cost| {
-            if (completion.usage.input_tokens) |exact_input_tokens| {
+            if (completion.calibrationInputTokens()) |exact_input_tokens| {
                 if (trace_count_after_compaction) compactor.traceLog(false, "request after compaction exact_input_tokens={d} estimated_tokens={d}", .{ exact_input_tokens, request_cost.estimated_input_tokens });
                 trace_count_after_compaction = false;
                 if (!ran_provider_tools) {
-                    agent.storeRequestTokenCalibration(try model_provider.routeKey(arena, job.provider, successful_gateway_model), .{
+                    if (agent.calibrateFromTurnRequest(try model_provider.routeKey(arena, job.provider, successful_gateway_model), .{
                         .request = request_cost,
                         .exact_input_tokens = @intCast(@min(
                             exact_input_tokens,
                             std.math.maxInt(usize),
                         )),
-                    });
+                    }, calibrated_in_turn)) calibrated_in_turn = true;
                 }
             }
         }
@@ -16759,8 +16788,9 @@ fn processQueuedPromptLoop(
         // provider sub-rounds, so skip updating the context meter (`report_usage`).
         if (!ran_provider_tools) {
             if (deps.report_usage) |report_fn| {
-                if (completion.usage.input_tokens != null or completion.usage.output_tokens != null) {
-                    report_fn(deps.ctx, completion.usage);
+                const context_usage = completion.contextUsage();
+                if (context_usage.input_tokens != null or context_usage.output_tokens != null) {
+                    report_fn(deps.ctx, context_usage);
                 }
             }
         }
@@ -18051,7 +18081,10 @@ fn processQueuedPromptLoop(
                         parallel_call.id,
                         parallel_review_attempt_available,
                     );
-                    parallel_review_context.peer_tainted = parallel_review_context.peer_tainted or job.author == .peer;
+                    if (job.author == .peer) {
+                        parallel_review_context.peer_tainted = true;
+                        parallel_review_context.opening_peer_message = job.prompt;
+                    }
                     parallel_review_context.hook_permission = hook_permissions[tool_call_index + group_index];
                     parallel_review_context.permission_request_hook = user_hooks.permissionRequestHook();
                     parallel_review_context.wait_status = review_wait_line.status();
@@ -18268,7 +18301,7 @@ fn processQueuedPromptLoop(
                         .root_user_evidence_complete = true,
                         .authorized_image_catalog = job.authorized_image_catalog,
                         .current_turn_messages = within_turn_suffix.items,
-                        .peer_tainted = config.peer_tainted or job.author == .peer,
+                        .peer_tainted = config.peer_tainted or job.author == .peer or hasPeerMessage(within_turn_suffix.items),
                         .session_grants = local_grants.items,
                         .permission_mode = root_action_permission_mode,
                         .advertised_dynamic_tool_names = advertised_dynamic_tool_names,
@@ -19157,7 +19190,10 @@ fn processQueuedPromptLoop(
                 execution_call.id,
                 review_attempt_available,
             );
-            review_context.peer_tainted = review_context.peer_tainted or job.author == .peer;
+            if (job.author == .peer) {
+                review_context.peer_tainted = true;
+                review_context.opening_peer_message = job.prompt;
+            }
             review_context.hook_permission = hook_permissions[tool_call_index];
             review_context.permission_request_hook = user_hooks.permissionRequestHook();
             review_context.wait_status = review_wait_line.status();
@@ -19745,7 +19781,7 @@ fn processQueuedPromptLoop(
                 .root_user_evidence_complete = true,
                 .authorized_image_catalog = job.authorized_image_catalog,
                 .current_turn_messages = within_turn_suffix.items,
-                .peer_tainted = config.peer_tainted or job.author == .peer,
+                .peer_tainted = config.peer_tainted or job.author == .peer or hasPeerMessage(within_turn_suffix.items),
                 .session_grants = execution_grants,
                 .live_authority = if (live_authority) |resolved| resolved.authority else null,
                 .advertised_dynamic_tool_names = advertised_dynamic_tool_names,

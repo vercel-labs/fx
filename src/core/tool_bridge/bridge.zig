@@ -116,6 +116,8 @@ pub const Facts = struct {
     /// Whether the session has MCP tools, so `call`, `list`, `search`, and
     /// `help` can find one.
     mcp_tools: bool = false,
+    /// Whether the turn that started the command observed a peer session message.
+    peer_tainted: bool = false,
 };
 
 /// One running command, registered as an owner. It ends when the command
@@ -1306,6 +1308,7 @@ fn showStatus(io: std.Io, arena: Allocator, stream: std.Io.net.Stream, registrat
         .agent_id = registration.agent.id,
         .row = row,
         .root_user_intent_context = registration.root_user_intent_context,
+        .peer_tainted = registration.facts.peer_tainted,
     }) catch |err| {
         debug_trace.logf("mcp-call", "status of owner={d} not shown: its agent opened no capability err={s} dropped=status bytes={d}", .{ owner, @errorName(err), text.len });
         _ = writeReply(stream, .failed, null, if (err == error.AgentEnded)
@@ -1629,6 +1632,7 @@ const Check = struct {
             .agent_id = registration.agent.id,
             .row = row,
             .root_user_intent_context = registration.root_user_intent_context,
+            .peer_tainted = registration.facts.peer_tainted,
             .cancel = cancel,
         }) catch |err| return .{
             .capability = null,
@@ -1813,10 +1817,20 @@ const FakeTool = struct {
     fn authorize(raw: *anyopaque, arena: Allocator, request_id: []const u8, tool: []const u8, arguments_json: []const u8) anyerror!capability_mod.Authorization {
         _ = .{ arena, request_id, tool, arguments_json };
         const self: *FakeTool = @ptrCast(@alignCast(raw));
-        self.authorizing.store(true, .release);
-        while (self.gate.load(.acquire)) {
-            if (self.check_cancel.load(.acquire)) |cancel| if (cancel.load(.acquire)) return error.Cancelled;
-            io_mod.sleep(5 * std.time.ns_per_ms);
+        {
+            const io = io_mod.getIo();
+            bridge.mutex.lockUncancelable(io);
+            defer bridge.mutex.unlock(io);
+            self.authorizing.store(true, .release);
+            bridge.changed.broadcast(io);
+            // `releaseGate` and a cancel each wake this wait (`applyLocked`).
+            while (self.gate.load(.acquire)) {
+                if (self.check_cancel.load(.acquire)) |cancel| if (cancel.load(.acquire)) return error.Cancelled;
+                bridge.changed.waitTimeout(io, &bridge.mutex, .{ .duration = .{ .raw = .fromMilliseconds(wake_safety_poll_ms), .clock = .awake } }) catch |err| switch (err) {
+                    error.Timeout => {},
+                    error.Canceled => return err,
+                };
+            }
         }
         _ = self.checks.fetchAdd(1, .acq_rel);
         if (self.fail) return error.PermissionCheckFailed;
@@ -1876,11 +1890,11 @@ const FakeTool = struct {
 };
 
 fn waitFor(flag: *const std.atomic.Value(bool)) !void {
-    var waited: u32 = 0;
-    while (!flag.load(.acquire)) : (waited += 1) {
-        if (waited > 1000) return error.TestTimedOut;
-        io_mod.sleep(5 * std.time.ns_per_ms);
-    }
+    try waitOnBridge(flag, struct {
+        fn done(value: *const std.atomic.Value(bool)) bool {
+            return value.load(.acquire);
+        }
+    }.done);
 }
 
 const client = @import("../mcp_host/mcp_call_client.zig");
@@ -2066,7 +2080,7 @@ test "a lookup answers without a permission check, and a forged token gets none"
     // A permission check would wait forever, and would deny.
     var tool: FakeTool = .{ .allow = false };
     tool.gate.store(true, .release);
-    defer tool.gate.store(false, .release);
+    defer releaseGate(&tool);
     const registration = try register(tool.agentCapability(), null, "", .{});
     defer endCommandAndUnfollow(registration);
     const variables = registration.environment(untold);
@@ -2090,7 +2104,7 @@ test "hello and info answer at once for the token's own command, with no check, 
     // A permission check would wait forever, and would deny.
     var tool: FakeTool = .{ .allow = false };
     tool.gate.store(true, .release);
-    defer tool.gate.store(false, .release);
+    defer releaseGate(&tool);
     const main_chat = try register(tool.agentCapability(), null, "", .{ .chat = "chat-a", .workspace_root = "/w/a", .fx_version = "9.9.9", .mcp_tools = true });
     defer endCommandAndUnfollow(main_chat);
     const subagent = try register(tool.agentCapability(), null, "", .{ .chat = "chat-b", .agent = "reviewer", .fx_version = "9.9.9" });
@@ -2132,7 +2146,7 @@ test "a status shows, cleaned, on the row of the shell call that follows its com
     // A permission check would wait forever, and would deny.
     var tool: FakeTool = .{ .allow = false };
     tool.gate.store(true, .release);
-    defer tool.gate.store(false, .release);
+    defer releaseGate(&tool);
     // Another command keeps the bridge open after this one ends.
     const other = try register(tool.agentCapability(), null, "", .{ .chat = "chat-a" });
     defer endCommandAndUnfollow(other);
@@ -2342,9 +2356,12 @@ test "a command that leaves while its call waits for permission runs nothing" {
     try writer.interface.flush();
     try waitFor(&tool.authorizing);
     stream.close(io);
-    // The watcher notices within its poll interval; the prompt stays.
-    io_mod.sleep(4 * poll_ms * std.time.ns_per_ms);
-    tool.gate.store(false, .release);
+    // The watcher marks the authorization abandoned; the prompt stays.
+    {
+        errdefer releaseGate(&tool);
+        try waitForEntriesIn(.abandoned_auth, 1);
+    }
+    releaseGate(&tool);
     endCommandAndUnfollow(registration);
     try std.testing.expectEqual(@as(u32, 0), tool.calls.load(.acquire));
 }
@@ -2814,7 +2831,7 @@ test "a command that ends while its request is in its check returns at once, and
     var ender: CommandEnder = .{ .id = id };
     const thread = try std.Thread.spawn(.{}, CommandEnder.run, .{&ender});
     const returned_at_once = waitOnBridge(&ender, CommandEnder.hasReturned);
-    tool.gate.store(false, .release);
+    releaseGate(&tool);
     thread.join();
     try returned_at_once;
     try settle();
@@ -2875,7 +2892,7 @@ test "a shell call that stops following an ended command returns at once while t
     var unfollower: Unfollower = .{ .registration = registration };
     const thread = try std.Thread.spawn(.{}, Unfollower.run, .{&unfollower});
     const returned_at_once = waitOnBridge(&unfollower, unfollowerReturned);
-    tool.gate.store(false, .release);
+    releaseGate(&tool);
     thread.join();
     try returned_at_once;
     try settle();
@@ -2931,7 +2948,7 @@ test "an agent that ends while a request of its ended command is in its check re
     const thread = try std.Thread.spawn(.{}, AgentEnder.run, .{&ender});
     const seen = waitOnBridge(&ender, AgentEnder.returnedOrWaits);
     const returned_early = ender.returned.load(.acquire);
-    tool.gate.store(false, .release);
+    releaseGate(&tool);
     const returned = ender.awaitReturn();
     if (returned) thread.join();
     unfollow(registration);
@@ -2962,7 +2979,7 @@ test "an agent that ends while its command's request waits in its review stops t
     // The gate stays shut, as a review that no answer ends: only the cancel
     // ends the check.
     const returned = ender.awaitReturn();
-    tool.gate.store(false, .release);
+    releaseGate(&tool);
     thread.join();
     try std.testing.expect(returned);
     try settle();
@@ -3001,7 +3018,7 @@ test "an agent that ends while a shell call follows its command waits for the co
                 return !value.followed;
             }
         }.done);
-        tool.gate.store(false, .release);
+        releaseGate(&tool);
         const returned = ender.awaitReturn();
         leaving.join();
         if (!returned) return error.TestUnexpectedResult;
@@ -3095,6 +3112,15 @@ fn releaseLinger(tool: *FakeTool) void {
     bridge.mutex.lockUncancelable(io);
     defer bridge.mutex.unlock(io);
     tool.linger.store(false, .release);
+    bridge.changed.broadcast(io);
+}
+
+/// Ends the permission gate on `tool`'s calls and wakes them.
+fn releaseGate(tool: *FakeTool) void {
+    const io = io_mod.getIo();
+    bridge.mutex.lockUncancelable(io);
+    defer bridge.mutex.unlock(io);
+    tool.gate.store(false, .release);
     bridge.changed.broadcast(io);
 }
 

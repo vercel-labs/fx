@@ -1428,6 +1428,10 @@ test "concurrent calls in the same repo ask once" {
 
     var first: Runner = .{ .host = &env.host, .call = env.call(arena_a.allocator(), env.repo_a, .{}, "session-a", 5, true, true) };
     const thread_a = try std.Thread.spawn(.{}, Runner.run, .{&first});
+    errdefer {
+        gate.set(io_mod.getIo());
+        thread_a.join();
+    }
     try asked.waitTimeout(io_mod.getIo(), .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
 
     var second: Runner = .{ .host = &env.host, .call = env.call(arena_b.allocator(), env.repo_a, .{}, "session-b", 5, true, true) };

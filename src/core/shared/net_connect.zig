@@ -827,6 +827,7 @@ test "waiting for a connect ends promptly when its task is canceled" {
 
 /// The descriptor of the socket the last stand-in start call was given.
 var started_fd: std.atomic.Value(posix.fd_t) = .init(-1);
+var started_event: std.Io.Event = .unset;
 
 /// Starts the real connect and remembers the descriptor.
 fn recordingStart(fd: posix.fd_t, address: *const posix.sockaddr, length: posix.socklen_t) posix.E {
@@ -844,6 +845,7 @@ fn failAtOnceStart(fd: posix.fd_t, _: *const posix.sockaddr, _: posix.socklen_t)
 /// macOS and on Linux, so the wait goes on until a cancel.
 fn holdStart(fd: posix.fd_t, _: *const posix.sockaddr, _: posix.socklen_t) posix.E {
     started_fd.store(fd, .release);
+    started_event.set(testing.io);
     _ = posix.system.listen(fd, 1);
     return .INPROGRESS;
 }
@@ -900,19 +902,24 @@ test "a cancel while a connect waits closes its socket and ends within 100 ms" {
     const io = testing.io;
     // A cancel that landed before `holdStart` ran would otherwise check the descriptor of an earlier test.
     started_fd.store(-1, .release);
+    started_event = .unset;
     var task = try io.concurrent(holdConnect, .{ io, loopback(9) });
     // A test that fails before its cancel leaves nothing running on its stack.
     errdefer _ = task.cancel(io) catch {};
-    // `holdStart` records the descriptor when the connect begins, so the cancel is ordered after the start by that
-    // signal and not by a sleep. The wait is bounded, so a connect that never starts fails the test instead of hanging it.
-    var polls: u32 = 0;
-    while (started_fd.load(.acquire) < 0 and polls < 5_000) : (polls += 1) try io.sleep(.fromMilliseconds(1), .awake);
+    // `holdStart` records the descriptor and sets `started_event` when the connect begins, so the cancel is ordered
+    // after the start by that signal and not by a sleep. The wait is bounded, so a connect that never starts fails the
+    // test instead of hanging it.
+    const start_wait_ms = 5_000;
+    started_event.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(start_wait_ms) } }) catch |err| switch (err) {
+        error.Timeout => {},
+        error.Canceled => return err,
+    };
     const started = std.Io.Clock.Timestamp.now(io, .awake);
     const result = task.cancel(io);
     const waited = started.untilNow(io);
 
     if (started_fd.load(.acquire) < 0) {
-        std.debug.print("the connect did not start within {d} ms of the test asking for it\n", .{polls});
+        std.debug.print("the connect did not start within {d} ms of the test asking for it\n", .{start_wait_ms});
         return error.ConnectNeverStarted;
     }
     try testing.expectError(error.Canceled, result);

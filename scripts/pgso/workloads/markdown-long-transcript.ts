@@ -11,6 +11,8 @@ import {
   assert,
   assertEqual,
   assertIncludes,
+  recordTuiExit,
+  recordTuiPane,
   runWorkload,
   tmuxFxCommand,
   workloadEnv,
@@ -173,6 +175,7 @@ await runWorkload("markdown-long-transcript", async (ctx) => {
 
   await session.sendText("/quit");
   assert(await session.waitForSessionEnd(15_000), "TUI session did not exit after /quit");
+  recordTuiExit("markdown-primary", session.recordedExitStatus());
   assertEqual(session.recordedExitStatus(), 0, "TUI exit status after /quit");
 
   // Resume the saved multi-turn session in a fresh TUI to exercise resume transcript projection.
@@ -189,7 +192,9 @@ await runWorkload("markdown-long-transcript", async (ctx) => {
   await resumed.waitForText("MD_TURN_3_OK", 20_000);
   await resumed.sendText("Continue resumed markdown session.");
   await resumed.waitForReplyAndTurnEnd("MD_RESUME_TURN_4_OK", 30_000);
+  await recordTuiPane("markdown-long-transcript", "after-resume-turn-4", resumed);
   await resumed.sendText("/quit");
   assert(await resumed.waitForSessionEnd(15_000), "Resumed TUI session did not exit after /quit");
+  recordTuiExit("markdown-resumed", resumed.recordedExitStatus());
   assertEqual(resumed.recordedExitStatus(), 0, "Resumed TUI exit status after /quit");
 });
