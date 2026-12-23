@@ -472,14 +472,18 @@ async function waitForTraceAfter(
 /// Waits for the resumed fill to write its last owed row after `startByte`:
 /// a stable commit whose history offset reached its viewport offset. Each
 /// frame that writes rows asks for the next, so the fill ends with no key.
-async function waitForResumedFillDone(tracePath: string, startByte: number): Promise<void> {
+async function waitForResumedFillDone(
+  tracePath: string,
+  startByte: number,
+  minVisualOffset = 0,
+): Promise<void> {
   const commit = /transcript_transition_commit state=stable [^\n]* visual_offset=(\d+) history_visual_offset=(\d+)/g;
   const deadline = Date.now() + TIMEOUT * 2;
   let last = "none";
   while (Date.now() < deadline) {
     const appended = readFileSync(tracePath).subarray(startByte).toString("utf8");
     for (const match of appended.matchAll(commit)) {
-      if (match[1] === match[2]) return;
+      if (Number(match[1]) >= minVisualOffset && match[1] === match[2]) return;
       last = match[0];
     }
     await sleep(25);
@@ -1658,8 +1662,13 @@ test.skipIf(!tmuxAvailable())(
         minimumHistoryLines: 50_000,
       });
       await session.waitForComposer(TIMEOUT);
+      const replyStart = traceSize(paths.tracePath);
       await session.sendText("Return the prepared long response.");
       await session.waitForText("ROW4000", TIMEOUT);
+      // Wait for paced history catch-up slices above the viewport to finish
+      // before typing DRAFT so waitForMode guarantees tmux has ingested every
+      // slice from the PTY before completeHistory captures scrollback.
+      await waitForResumedFillDone(paths.tracePath, replyStart, 1);
       await session.waitForStableComposer(TIMEOUT);
       await session.sendLiteralText(DRAFT);
       await waitForMode(session, "main", DRAFT);
