@@ -373,6 +373,16 @@ fn write_assistant(
     }
 }
 
+/// The image types Google takes inside a function result
+/// (aistudio.google.com/docs/function-calling, "Multimodal function responses").
+pub const tool_image_types = [_][]const u8{ "image/png", "image/jpeg", "image/webp" };
+
+/// Google's limit for a request with inline images, prompt included
+/// (aistudio.google.com/docs/image-understanding).
+pub const max_request_bytes: usize = 20 * 1000 * 1000;
+
+/// A tool's retained images ride inside its result, after its text, except on
+/// a permission denial.
 fn write_tool_result(
     writer: *std.Io.Writer,
     first: *bool,
@@ -387,8 +397,27 @@ fn write_tool_result(
     try write_comma(writer, first);
     try write_json_string(writer, "{\"type\":\"function_result\",\"call_id\":", projection.resolve(call_id));
     try write_json_string(writer, ",\"name\":", name);
-    try write_json_string(writer, ",\"result\":{\"content\":", message.content.?);
-    try writer.writeAll("},\"is_error\":");
+    const retained: []const types.ToolImage = if (message.tool_result_memory) |memory| memory.tool_images else &.{};
+    const images = if (function_tools.toolResultDenied(message)) &.{} else retained;
+    if (images.len == 0) {
+        try write_json_string(writer, ",\"result\":{\"content\":", message.content.?);
+        try writer.writeByte('}');
+    } else {
+        try writer.writeAll(",\"result\":[");
+        var first_part = true;
+        if (non_empty(message.content)) |text| {
+            try write_comma(writer, &first_part);
+            try write_text_block(writer, text);
+        }
+        for (images) |image| {
+            try write_comma(writer, &first_part);
+            try write_json_string(writer, "{\"type\":\"image\",\"mime_type\":", image.mime_type);
+            try write_json_string(writer, ",\"data\":", image.data);
+            try writer.writeByte('}');
+        }
+        try writer.writeByte(']');
+    }
+    try writer.writeAll(",\"is_error\":");
     try writer.writeAll(if (is_error) "true" else "false");
     try writer.writeByte('}');
 }
@@ -1450,6 +1479,42 @@ test "gemini interactions serializes replay thoughts, model_output, function_cal
     try std.testing.expectEqualStrings("shell", steps[6].object.get("name").?.string);
     try std.testing.expectEqualStrings("boom", steps[6].object.get("result").?.object.get("content").?.string);
     try std.testing.expect(steps[6].object.get("is_error").?.bool);
+}
+
+test "gemini interactions puts a tool's images in its result, after the text, unless the call was denied" {
+    const alloc = std.testing.allocator;
+    const images = [_]types.ToolImage{
+        .{ .data = @constCast("aGVsbG8="), .mime_type = @constCast("image/png") },
+        .{ .data = @constCast("d29ybGQ="), .mime_type = @constCast("image/webp") },
+    };
+    const denial = "{\"error\":{\"type\":\"tool_permission_denied\",\"reason\":\"user_denied\"}}";
+    var request = test_tool_request();
+    request.messages = &.{
+        .{ .role = .user, .content = "read them" },
+        .{ .role = .assistant, .tool_calls = &.{
+            .{ .id = "call_1", .name = "read_file", .arguments_json = "{}" },
+            .{ .id = "call_2", .name = "read_file", .arguments_json = "{}" },
+            .{ .id = "call_3", .name = "read_file", .arguments_json = "{}" },
+        } },
+        .{ .role = .tool, .tool_call_id = "call_1", .tool_name = "read_file", .content = "two images", .tool_result_status = .success, .tool_result_memory = .{ .tool_images = &images } },
+        .{ .role = .tool, .tool_call_id = "call_2", .tool_name = "read_file", .content = "", .tool_result_status = .success, .tool_result_memory = .{ .tool_images = images[0..1] } },
+        .{ .role = .tool, .tool_call_id = "call_3", .tool_name = "read_file", .content = denial, .tool_result_status = .failure, .tool_result_memory = .{ .tool_images = &images } },
+    };
+    var body = try build_parsed(alloc, request, .{ .provider = .google });
+    defer body.deinit();
+    const steps = body.parsed.value.object.get("input").?.array.items;
+    const results = steps[steps.len - 3 ..];
+    const parts = results[0].object.get("result").?.array.items;
+    try std.testing.expectEqual(@as(usize, 3), parts.len);
+    try std.testing.expectEqualStrings("two images", parts[0].object.get("text").?.string);
+    for (images, parts[1..]) |image, part| {
+        try expect_keys(part.object, &.{ "type", "mime_type", "data" });
+        try std.testing.expectEqualStrings("image", part.object.get("type").?.string);
+        try std.testing.expectEqualStrings(image.mime_type, part.object.get("mime_type").?.string);
+        try std.testing.expectEqualStrings(image.data, part.object.get("data").?.string);
+    }
+    try std.testing.expectEqual(@as(usize, 1), results[1].object.get("result").?.array.items.len);
+    try std.testing.expectEqualStrings(denial, results[2].object.get("result").?.object.get("content").?.string);
 }
 
 test "gemini interactions serializes user images and verified snapshots" {

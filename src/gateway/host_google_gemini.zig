@@ -33,6 +33,8 @@ pub fn provider(context: *Context) stream_provider.Provider {
         .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
         .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
         .fixed_efforts_fn = google_gemini.fixedEfforts,
+        .max_request_bytes = gemini_interactions_protocol.max_request_bytes,
+        .tool_image_types = &gemini_interactions_protocol.tool_image_types,
     };
 }
 

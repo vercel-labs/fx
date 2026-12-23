@@ -192,6 +192,7 @@ const CostMessage = struct {
     type: []const u8 = "",
     content: MessageContent = .{},
     output: MessageContent = .{},
+    result: MessageContent = .{},
 };
 
 const CostRequest = struct {
@@ -252,13 +253,16 @@ pub fn measureProviderRequest(alloc: Allocator, body: []const u8, request: strea
         // input-style bodies: the responses protocol writes them as
         // input_image parts inside function_call_output items, which carry no
         // role. Scan both carriers. Gemini Interactions user turns are
-        // role-less user_input items; its function results carry no images.
+        // role-less user_input items, and its function_result items hold
+        // image parts in `result`.
         const parts = if (std.mem.eql(u8, message.role, "user"))
             message.content.parts
         else if (parsed.value.input != null and std.mem.eql(u8, message.type, "user_input"))
             message.content.parts
         else if (parsed.value.input != null and std.mem.eql(u8, message.type, "function_call_output"))
             message.output.parts
+        else if (parsed.value.input != null and std.mem.eql(u8, message.type, "function_result"))
+            message.result.parts
         else
             continue;
         for (parts) |part| {
@@ -649,6 +653,25 @@ test "provider request measurement excludes responses-protocol tool image payloa
         \\{"input":[{"type":"function_call_output","call_id":"call_1","output":[{"type":"input_text","text":"capture"},{"type":"input_image","image_url":""}]},{"role":"user","content":[{"type":"input_text","text":"next"}]}]}
     ;
     try std.testing.expectEqual(textTokens(without_image_payload), measured.text_tokens);
+}
+
+test "provider request measurement reads images in a Gemini function result as images, and its text as text" {
+    var request = measurement_test_request(false);
+    request.messages = &.{.{
+        .role = .tool,
+        .content = "capture",
+        .tool_result_memory = .{ .tool_images = &.{.{ .data = @constCast("AAAABBBBCCCCDDDD"), .mime_type = @constCast("image/png") }} },
+    }};
+    const body =
+        \\{"input":[{"type":"function_result","call_id":"call_1","result":[{"type":"text","text":"capture"},{"type":"image","mime_type":"image/png","data":"AAAABBBBCCCCDDDD"}]},{"type":"function_result","call_id":"call_2","result":{"content":"plain"}}]}
+    ;
+    const measured = try measureProviderRequest(std.testing.allocator, body, request);
+    try std.testing.expect(measured.image_identity != null);
+    try std.testing.expectEqual(body.len, measured.serialized_bytes);
+    const without_payload =
+        \\{"input":[{"type":"function_result","call_id":"call_1","result":[{"type":"text","text":"capture"},{"type":"image","mime_type":"image/png","data":""}]},{"type":"function_result","call_id":"call_2","result":{"content":"plain"}}]}
+    ;
+    try std.testing.expectEqual(textTokens(without_payload), measured.text_tokens);
 }
 
 test "provider request measurement excludes chat-completions image payloads" {

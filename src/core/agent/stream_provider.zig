@@ -1264,9 +1264,12 @@ pub const Provider = struct {
     /// Pure provider-owned slicing when one reply becomes separate history units.
     project_replay_fn: ?*const fn (Allocator, ?types.ProviderReplay, []const types.ToolCall, bool, bool) anyerror!?types.ProviderReplay = null,
     split_terminal_replay_fn: ?*const fn (Allocator, types.ProviderReplay, []const u8) anyerror!?TerminalReplay = null,
-    /// The largest request body this provider's transport can carry, when it
-    /// has its own limit below any provider's.
+    /// The largest request body this provider or its transport takes, when it
+    /// has its own limit.
     max_request_bytes: ?usize = null,
+    /// The image types the provider takes inside a tool result; null when it
+    /// takes every type fx sends. Static data.
+    tool_image_types: ?[]const []const u8 = null,
     /// Whose own on-demand compaction writes `model`'s compaction block
     /// through this provider; null when none does. The only answer to
     /// whether a compaction asks the provider for its block: callers ask

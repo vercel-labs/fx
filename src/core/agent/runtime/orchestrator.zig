@@ -14616,6 +14616,13 @@ fn processQueuedPromptLoop(
             };
             // What this conversation learned for this provider and model.
             const attempt_route = try model_provider.routeKey(arena, job.provider, gateway_model);
+            if (deps.agent_stream_provider.tool_image_types) |taken| {
+                const typed = try request_image_budget.withholdToolImageTypes(attempt_arena, request_data.messages, taken, job.agent_settings.max_tool_result_bytes);
+                if (typed.withheld > 0) {
+                    debug_trace.eventf("images", "tool_image_types_withheld", step_ctx, "withheld={d}", .{typed.withheld});
+                    request_data.messages = typed.messages;
+                }
+            }
             // Images a provider refused stay out of every later request.
             const refused = try request_image_budget.withholdRefused(
                 attempt_arena,

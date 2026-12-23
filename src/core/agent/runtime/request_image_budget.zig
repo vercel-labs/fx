@@ -300,6 +300,62 @@ pub const ImageRefusals = struct {
     }
 };
 
+/// Leaves out of `messages` every tool image whose type is not in `types`,
+/// each result with a note. Returned messages are `messages` itself when
+/// nothing is left out, otherwise a copy allocated in `arena`.
+pub fn withholdToolImageTypes(
+    arena: Allocator,
+    messages: []const ChatMessage,
+    taken: []const []const u8,
+    tool_text_limit: usize,
+) Allocator.Error!Projection {
+    var projected: ?[]ChatMessage = null;
+    var withheld: usize = 0;
+    for (messages, 0..) |message, index| {
+        const memory = message.tool_result_memory orelse continue;
+        var kept: std.ArrayList(types.ToolImage) = .empty;
+        var left: ?types.ToolImage = null;
+        for (memory.tool_images) |image| {
+            for (taken) |mime_type| {
+                if (std.ascii.eqlIgnoreCase(mime_type, image.mime_type)) break try kept.append(arena, image);
+            } else left = image;
+        }
+        const first_left = left orelse continue;
+        const copy = projected orelse try arena.dupe(ChatMessage, messages);
+        projected = copy;
+        const count = memory.tool_images.len - kept.items.len;
+        const notice = try arena.print("[{d} {s} image{s} named in this result not sent: this provider takes only {s} from a tool. To see it, save it as PNG and read that file.]\n", .{
+            count, first_left.mime_type, if (count == 1) "" else "s", try std.mem.join(arena, ", ", taken),
+        });
+        copy[index].tool_result_memory.?.tool_images = kept.items;
+        copy[index].content = try prependNotice(arena, notice, message.content orelse "", tool_text_limit);
+        withheld += count;
+    }
+    return .{ .messages = projected orelse messages, .withheld = withheld };
+}
+
+test "a tool image of a type the provider does not take leaves the request with a note" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const images = [_]types.ToolImage{
+        .{ .data = @constCast("R0lGODlh"), .mime_type = @constCast("image/gif") },
+        .{ .data = @constCast("iVBORw0K"), .mime_type = @constCast("image/PNG") },
+    };
+    const messages = [_]ChatMessage{
+        .{ .role = .tool, .content = "two images", .tool_result_memory = .{ .tool_images = &images } },
+        .{ .role = .tool, .content = "one image", .tool_result_memory = .{ .tool_images = images[1..] } },
+    };
+    const projection = try withholdToolImageTypes(arena, &messages, &.{ "image/png", "image/jpeg" }, 1000);
+    try std.testing.expectEqual(@as(usize, 1), projection.withheld);
+    try std.testing.expectEqualStrings("image/PNG", projection.messages[0].tool_result_memory.?.tool_images[0].mime_type);
+    try std.testing.expectEqualStrings("[1 image/gif image named in this result not sent: this provider takes only image/png, image/jpeg from a tool. To see it, save it as PNG and read that file.]\ntwo images", projection.messages[0].content.?);
+    try std.testing.expectEqualStrings("one image", projection.messages[1].content.?);
+    // Nothing to leave out returns the messages themselves, and history is never changed.
+    try std.testing.expectEqual(@as([*]const ChatMessage, messages[1..]), (try withholdToolImageTypes(arena, messages[1..], &.{"image/png"}, 1000)).messages.ptr);
+    try std.testing.expectEqual(@as(usize, 2), messages[0].tool_result_memory.?.tool_images.len);
+}
+
 /// Why images leave a request: the provider refused them, or refused their
 /// request without saying why.
 pub const LeftOut = enum { refused, unclear };

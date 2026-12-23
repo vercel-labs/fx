@@ -478,6 +478,126 @@ describe("Google provider (Gemini API key)", () => {
     expect(user.content).toContainEqual({ type: "image", mime_type: "image/png", data: png.toString("base64") });
   }, TIMEOUT);
 
+  describe("images from a tool", () => {
+    const LOGO = readFileSync(join(import.meta.dir, "fixtures/placeholder-logo.png"));
+    const GIF = Buffer.from("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", "base64");
+    const imagePart = (bytes: Buffer) => ({ type: "image", mime_type: "image/png", data: bytes.toString("base64") });
+    const reads = (...paths: string[]) => sseResponse([
+      ["interaction.created", { event_type: "interaction.created", interaction: { id: "int_reads", status: "in_progress", object: "interaction", model: MODEL } }],
+      ["step.start", { event_type: "step.start", index: 0, step: { type: "thought", signature: "sig-reads" } }],
+      ["step.stop", { event_type: "step.stop", index: 0 }],
+      ...paths.flatMap((path, at): SseEvent[] => [
+        ["step.start", { event_type: "step.start", index: at + 1, step: { type: "function_call", id: `read_${at}`, name: "read_file", arguments: { path } } }],
+        ["step.stop", { event_type: "step.stop", index: at + 1 }],
+      ]),
+      ["interaction.completed", { event_type: "interaction.completed", interaction: { id: "int_reads", status: "requires_action", usage: { total_input_tokens: 20, total_output_tokens: 5 } } }],
+      ["done", "[DONE]"],
+    ]);
+    const results = (request: RecordedRequest | undefined) => request!.body.input.filter((step: any) => step.type === "function_result");
+    const ask = (f: ReturnType<typeof createGeminiFixture>, args: string[]) =>
+      runFx(["ask", "--provider", "google", "--model", MODEL, "--permission-mode", "full-access", ...args], { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT });
+
+    test("reach the model in the next step, and again after a resume", async () => {
+      const f = createGeminiFixture((_request, index) => index === 0 ? reads("one.png", "two.png") : textTurnResponse(`SEEN_${index}`));
+      const other = Buffer.concat([LOGO, Buffer.from([0])]);
+      writeFileSync(join(f.workspace, "one.png"), LOGO);
+      writeFileSync(join(f.workspace, "two.png"), other);
+      const first = await ask(f, ["--json", "What is in the images?"]);
+      if (first.code !== 0) throw new Error(first.stdout + first.stderr);
+      const live = results(f.requests[1]);
+      expect(live.map((step: any) => step.call_id)).toEqual(["read_0", "read_1"]);
+      expect(live.map((step: any) => step.result.slice(1))).toEqual([[imagePart(LOGO)], [imagePart(other)]]);
+      for (const step of live) expect(step.result[0]).toEqual({ type: "text", text: expect.stringContaining("image attached (image/png") });
+
+      const resumed = await ask(f, ["--json", "--resume", JSON.parse(first.stdout).session_id, "And the colors?"]);
+      if (resumed.code !== 0) throw new Error(resumed.stdout + resumed.stderr);
+      const again = results(f.requests[2]);
+      expect(again.map((step: any) => step.result.slice(1))).toEqual(live.map((step: any) => step.result.slice(1)));
+      for (const step of again) expect(step.result[0].text).toContain("image attached (image/png");
+    }, TIMEOUT);
+
+    test("of a type Google does not take in a tool result stay out, and the note says so", async () => {
+      const f = createGeminiFixture((_request, index) => index === 0 ? reads("anim.gif") : textTurnResponse("GIF_NOTED"));
+      writeFileSync(join(f.workspace, "anim.gif"), GIF);
+      const result = await ask(f, ["--no-save", "What is in the GIF?"]);
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(f.requests).toHaveLength(2);
+      expect(f.requests[1]!.rawBody).not.toContain('"type":"image"');
+      expect(results(f.requests[1])[0].result.content).toStartWith(
+        "[1 image/gif image named in this result not sent: this provider takes only image/png, image/jpeg, image/webp from a tool.",
+      );
+    }, TIMEOUT);
+
+    test("that Google refuses leave the next try, and the turn goes on", async () => {
+      const f = createGeminiFixture((request, index) => {
+        if (index === 0) return reads("one.png");
+        if (request.rawBody.includes('"type":"image"')) {
+          return Response.json({ error: { code: "invalid_request", message: "Unable to process input image." } }, { status: 400 });
+        }
+        return textTurnResponse("WENT_ON");
+      });
+      writeFileSync(join(f.workspace, "one.png"), LOGO);
+      const result = await ask(f, ["--no-save", "What is in the image?"]);
+      expect(result.code).toBe(0);
+      expect(result.stdout).toContain("WENT_ON");
+      expect(f.requests.map((request) => request.rawBody.includes('"type":"image"'))).toEqual([false, true, false]);
+      expect(results(f.requests[2])[0].result.content).toContain("[1 image from this result not sent: the provider refused a request that carried it.]");
+    }, TIMEOUT);
+
+    test("keep a request under Google's 20 MB, oldest images first", async () => {
+      const f = createGeminiFixture((_request, index) => index === 0 ? reads("0.png", "1.png", "2.png", "3.png", "4.png", "5.png") : textTurnResponse("FITS"));
+      // A PNG may carry any ancillary chunk, so 3.6 MB of one makes a valid small picture large.
+      const big = (fill: number) => {
+        const body = Buffer.concat([Buffer.from("teSt"), Buffer.alloc(3_600_000, fill)]);
+        const length = Buffer.alloc(4);
+        length.writeUInt32BE(body.length - 4);
+        const crc = Buffer.alloc(4);
+        crc.writeUInt32BE(Bun.hash.crc32(body));
+        return Buffer.concat([LOGO.subarray(0, 33), length, body, crc, LOGO.subarray(33)]);
+      };
+      for (let at = 0; at < 6; at += 1) writeFileSync(join(f.workspace, `${at}.png`), big(65 + at));
+      const result = await ask(f, ["--no-save", "Compare the images."]);
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(f.requests).toHaveLength(2);
+      expect(Buffer.byteLength(f.requests[1]!.rawBody)).toBeLessThan(20_000_000);
+      const sent = results(f.requests[1]).map((step: any) => Array.isArray(step.result));
+      expect(sent.at(-1)).toBe(true);
+      expect(sent[0]).toBe(false);
+      expect(sent).toEqual([...sent].sort());
+      expect(results(f.requests[1])[0].result.content).toContain("size limit");
+    }, TIMEOUT);
+
+    test.skipIf(!tmuxAvailable())("reach a subagent's model too", async () => {
+      const child: RecordedRequest[] = [];
+      let main = 0;
+      const f = createGeminiFixture((request) => {
+        if (request.rawBody.includes("You are the subagent") && request.rawBody.includes("viewer")) {
+          child.push(request);
+          return child.length === 1 ? reads("one.png") : textTurnResponse("CHILD_SAW_IT");
+        }
+        main += 1;
+        if (main > 1) return textTurnResponse(`MAIN_${main}`);
+        return functionCallReply({
+          model: MODEL, id: "int_spawn", callId: "call_viewer", name: "subagent", signature: "sig-spawn",
+          args: { request: { action: "message", agent: "viewer", message: "Look at one.png" } },
+        });
+      });
+      writeFileSync(join(f.workspace, "one.png"), LOGO);
+      const session = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN), cwd: f.workspace, width: 120, height: 40,
+        env: { ...f.env, FX_PROVIDER: "google", FX_MODEL: MODEL, FX_PERMISSION_MODE: "full-access" },
+      });
+      try {
+        await session.waitForComposer(TIMEOUT);
+        await session.sendText("Ask a subagent about one.png.");
+        await session.waitForText("MAIN_3", TIMEOUT);
+        expect(results(child[1])[0].result.at(-1)).toEqual(imagePart(LOGO));
+      } finally {
+        await session.kill();
+      }
+    }, TIMEOUT);
+  });
+
   describe("a refused request with a new image", () => {
     const refused = (code: string, message: string, status = 400) => () => Response.json({ error: { code, message } }, { status });
     const streamed = (event: Record<string, unknown>) => () => sseResponse([
