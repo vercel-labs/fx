@@ -10,6 +10,7 @@ import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runTeardown, r
 import { bunSpawnFxSync } from "./fx-spawn";
 import { infoPanel, panelReports, showsPanel, type InfoPanel, type PanelReport, type PanelTitle } from "./info-panel";
 import { parseCompleteJsonlLines } from "./saved-sessions";
+import { resumeHandoffIds } from "./tui-render-assertions";
 import { FAKE_GATEWAY_MODEL, fakeGatewayFinalText, heldFakeGatewayFinalText, shellQuote, startDynamicFakeGateway, TmuxSession } from "./tmux-helpers";
 
 const TIMEOUT = 30_000;
@@ -359,10 +360,10 @@ export class Shell {
     await this.session.sendKeys("C-u");
     await this.session.sendText("/quit");
     await this.waitUntil(() => this.session.paneStatus().dead, "fx to exit");
-    const text = await this.session.captureFullScrollback();
-    const named = [...text.matchAll(/^Resume this session with:\nfx --resume (\S+)$/gm)].map((match) => match[1]!);
+    const text = await this.session.captureFullScrollback({ joinWrapped: true });
+    const named = resumeHandoffIds(text);
     if (named.length > 1) throw new Error(`the exit lines named ${named.length} sessions: ${named}`);
-    if (named.length === 0 && text.includes("Resume this session with:")) throw new Error(`an exit hint fx printed did not parse:\n${text}`);
+    if (named.length === 0 && /^Resume (?:this session with:|")/m.test(text)) throw new Error(`an exit hint fx printed did not parse:\n${text}`);
     return named[0] ?? null;
   }
 

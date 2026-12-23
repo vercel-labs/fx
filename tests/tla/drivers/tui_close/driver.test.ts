@@ -452,7 +452,7 @@ async function realRun(helpers: any, saved: any, how: How, phase: Phase): Promis
       elapsedMs: begun === null ? null : Math.round(endedAt - begun),
       child,
       ttyText,
-      resumeLines: scrollback.split("Resume this session with:\nfx --resume ").length - 1,
+      resumeLines: [...scrollback.matchAll(/Resume (?:this session|"[^\n]*") with:\nfx --resume /g)].length,
     };
   } finally {
     await session.kill();
@@ -589,7 +589,7 @@ test.skipIf(!isTmux())("an idle upgrade cut before the first turn reaches a TuiR
     expect(await waitForCondition(() => pane.paneStatus().dead || existsSync(argv), TIMEOUT)).toBe(true);
     expect(readFileSync(trace, "utf8")).toContain("exit_cut reason=deadline");
     const execs = existsSync(argv) ? readFileSync(argv, "utf8").trim().split("\n").length : 0;
-    const lines = (await pane.captureFullScrollback()).split("Resume this session with:").length - 1;
+    const lines = [...(await pane.captureFullScrollback()).matchAll(/Resume (?:this session|"[^\n]*") with:/g)].length;
     const res = pane.paneStatus().dead ? "failed" : "ok";
     expect(ends.some(s => s.execs === execs && s.lines === lines && s.res === res)).toBe(true);
     expect(res).toBe("ok");

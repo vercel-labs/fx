@@ -583,9 +583,11 @@ test "a replayed turn that fx stopped says so, and only a cancelled one says Can
 /// Owns `session_id`; callers must release it with `deinit`.
 pub const ResumeHandoff = struct {
     session_id: []u8,
+    title: ?[]u8 = null,
 
     pub fn deinit(self: *ResumeHandoff, alloc: Allocator) void {
         alloc.free(self.session_id);
+        if (self.title) |title| alloc.free(title);
         self.* = undefined;
     }
 };
@@ -5806,6 +5808,7 @@ pub fn Runtime(comptime App: type) type {
         /// Replaces the cached footer title. App owns the copy.
         pub fn setCachedSessionTitle(app: *App, agent: *AppAgent, title: []const u8) !void {
             if (comptime !agents.hasAgentField(App, "session_title")) return;
+            if (comptime agents.hasAgentField(App, "session_persistence")) agent.session_persistence.title_entered_in_this_process = false;
             agent.session_title.clearRetainingCapacity();
             try appendTitleWithoutControlBytes(app, agent, title);
             syncTerminalTitle(app, agent);
@@ -5861,6 +5864,7 @@ pub fn Runtime(comptime App: type) type {
 
         pub fn clearCachedSessionTitle(app: *App, agent: *AppAgent) void {
             if (comptime !agents.hasAgentField(App, "session_title")) return;
+            if (comptime agents.hasAgentField(App, "session_persistence")) agent.session_persistence.title_entered_in_this_process = false;
             agent.session_title.clearRetainingCapacity();
             syncTerminalTitle(app, agent);
         }
@@ -6129,7 +6133,7 @@ pub fn Runtime(comptime App: type) type {
                 return false;
             };
             defer std.heap.c_allocator.free(title);
-            renameActiveSession(app, agent, title) catch |err| switch (err) {
+            renameSessionTitle(app, agent, title, .generated) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.EmptyTitle, error.TitleTooLong, error.InvalidTitle, error.MultilineTitle => {
                     try writeTitleRenameKept(app, agent, .unsanitizable, "");
@@ -6263,6 +6267,10 @@ pub fn Runtime(comptime App: type) type {
 
         /// Renames the active session in memory and in session metadata.
         pub fn renameActiveSession(app: *App, agent: *AppAgent, raw: []const u8) !void {
+            try renameSessionTitle(app, agent, raw, .entered);
+        }
+
+        fn renameSessionTitle(app: *App, agent: *AppAgent, raw: []const u8, source: enum { entered, generated }) !void {
             const title = try session_display_metadata.validateTitle(raw);
             if (comptime !agents.hasAgentField(App, "session_persistence")) return error.NoActiveSession;
             const v2 = agent.session_persistence.v2 orelse return error.NoActiveSession;
@@ -6275,6 +6283,7 @@ pub fn Runtime(comptime App: type) type {
             agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
             defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
             try v2.rename(title);
+            agent.session_persistence.title_entered_in_this_process = source == .entered;
             invalidateSessionPickerCaches(agent);
         }
 
@@ -6376,6 +6385,13 @@ pub fn Runtime(comptime App: type) type {
                 .is_pristine = !v2.saved(),
             })) return null;
             return v2.id();
+        }
+
+        /// Saved titles do not record their source. Only repeat a title entered in this process.
+        pub fn exitResumeSessionTitle(agent: *AppAgent) ?[]const u8 {
+            if (comptime !agents.hasAgentField(App, "session_persistence")) return null;
+            if (!agent.session_persistence.title_entered_in_this_process) return null;
+            return cachedSessionTitle(agent);
         }
 
         pub fn requestResumeHandoff(agent: *AppAgent) void {
@@ -8831,6 +8847,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn closeWritableSessionWithResumeHandoff(app: *App, agent: *AppAgent) ?ResumeHandoff {
+            defer agent.session_persistence.title_entered_in_this_process = false;
             app_lifecycle.CloseTrace.begin("detach_hooks");
             // A bare `/rename` belongs to the session it names: it ends with
             // it, so the next session can ask for its own.
@@ -8868,7 +8885,14 @@ pub fn Runtime(comptime App: type) type {
                     debug_trace.logf("session", "resume handoff unavailable session={s} err={s}", .{ v2.id(), @errorName(err) });
                     break :blk null;
                 };
-                break :blk .{ .session_id = session_id };
+                const title = if (exitResumeSessionTitle(agent)) |cached|
+                    app.alloc.dupe(u8, cached) catch |err| title: {
+                        debug_trace.logf("session", "resume handoff title unavailable err={s}", .{@errorName(err)});
+                        break :title null;
+                    }
+                else
+                    null;
+                break :blk .{ .session_id = session_id, .title = title };
             } else null;
             if (comptime @hasDecl(@TypeOf(agent.session), "clearWebFetchArtifacts")) {
                 agent.session.clearWebFetchArtifacts();
@@ -12008,6 +12032,7 @@ test "resume handoff owns the exact non-pristine session id" {
     defer handoff.deinit(alloc);
 
     try std.testing.expectEqualStrings(expected_id, handoff.session_id);
+    try std.testing.expectEqual(@as(?[]u8, null), handoff.title);
     try std.testing.expect(app.agent().session_persistence.v2 == null);
 }
 
@@ -17790,9 +17815,12 @@ test "renameActiveSession saves the title with the session" {
     // The tab shows the renamed title.
     try std.testing.expectEqualStrings("deploy pipeline fix", app.terminalTitleLabelText());
 
+    try std.testing.expectEqualStrings("deploy pipeline fix", Runtime(TestApp).exitResumeSessionTitle(app.agent()).?);
     var saved = try reopenSaved(&app);
     defer saved.deinit(alloc);
     try std.testing.expectEqualStrings("deploy pipeline fix", saved.title.?);
+    try Runtime(TestApp).setCachedSessionTitle(&app, app.agent(), saved.title.?);
+    try std.testing.expectEqual(@as(?[]const u8, null), Runtime(TestApp).exitResumeSessionTitle(app.agent()));
 }
 
 test "ensureCachedSessionTitle derives from the first prompt and then freezes" {
@@ -17970,6 +17998,7 @@ test "a bare /rename names the session again from its recent messages and keeps 
     try std.testing.expectEqual(R.TitleRenameStart.already_running, try R.startTitleRename(&app, app.agent()));
     try awaitTitleRename(&app);
     try std.testing.expectEqualStrings("Release checklist", R.cachedSessionTitle(app.agent()).?);
+    try std.testing.expectEqual(@as(?[]const u8, null), R.exitResumeSessionTitle(app.agent()));
     // The title is the person's own now: a generated first title never replaces it.
     try std.testing.expect(!try app.agent().session_persistence.v2.?.installGeneratedTitle(app.agent().session.agent.history.items, "Slack thread"));
     var saved = try reopenSaved(&app);
@@ -18072,6 +18101,7 @@ test "session title generation installs the model title for a fresh session" {
         "Refactor the renderer loop",
         Runtime(TitleGenerationFakeApp).cachedSessionTitle((&app).agent()).?,
     );
+    try std.testing.expectEqual(@as(?[]const u8, null), Runtime(TitleGenerationFakeApp).exitResumeSessionTitle(app.agent()));
     const session_id = try alloc.dupe(u8, app.agent().session_persistence.v2.?.id());
     defer alloc.free(session_id);
     var saved = try reopenSaved(&app);

@@ -962,24 +962,64 @@ fn exitLineStyle(dim: []const u8) struct { open: []const u8, close: []const u8 }
 
 /// The command gets a line to itself, so selecting that line copies only the
 /// command.
-pub fn formatResumeHandoff(buffer: []u8, session_id: []const u8) ![]const u8 {
+pub fn formatResumeHandoff(buffer: []u8, session_id: []const u8, title: ?[]const u8) ![]const u8 {
     const style = exitLineStyle(dim_style);
-    return std.mem.print(
-        buffer,
-        "{s}Resume this session with:\nfx --resume {s}{s}\n",
-        .{ style.open, session_id, style.close },
-    );
+    return formatResumeHandoffWithStyle(buffer, session_id, title, style.open, style.close);
 }
 
 /// The resume line in fx's own theme for the terminal's mode, as the exit
 /// prints it once it released a named theme: for the line a cut of the exit
 /// writes, kept before that release.
-pub fn formatOwnResumeHandoff(buffer: []u8, session_id: []const u8) ![]const u8 {
+pub fn formatOwnResumeHandoff(buffer: []u8, session_id: []const u8, title: ?[]const u8) ![]const u8 {
     const style = exitLineStyle(shared_theme.builtin(is_light).dim_style);
-    return std.mem.print(
-        buffer,
-        "{s}Resume this session with:\nfx --resume {s}{s}\n",
-        .{ style.open, session_id, style.close },
+    return formatResumeHandoffWithStyle(buffer, session_id, title, style.open, style.close);
+}
+
+pub fn formatPlainResumeHandoff(buffer: []u8, session_id: []const u8, title: ?[]const u8) ![]const u8 {
+    return formatResumeHandoffWithStyle(buffer, session_id, title, "", "");
+}
+
+const max_resume_title_display_bytes: usize = 256;
+
+fn formatResumeHandoffWithStyle(buffer: []u8, session_id: []const u8, title: ?[]const u8, open: []const u8, close: []const u8) ![]const u8 {
+    if (title) |raw| if (raw.len != 0) {
+        var title_buffer: [max_resume_title_display_bytes]u8 = undefined;
+        const safe_title = std.mem.print(&title_buffer, "{f}", .{text_utils.terminalSafe(raw)}) catch truncated: {
+            const marker = "…";
+            const prefix = text_utils.writeTerminalSafePrefix(title_buffer[0 .. title_buffer.len - marker.len], raw);
+            @memcpy(title_buffer[prefix.len..][0..marker.len], marker);
+            break :truncated title_buffer[0 .. prefix.len + marker.len];
+        };
+        return std.mem.print(buffer, "{s}Resume \"{s}\" with:\nfx --resume {s}{s}\n", .{ open, safe_title, session_id, close });
+    };
+    return std.mem.print(buffer, "{s}Resume this session with:\nfx --resume {s}{s}\n", .{ open, session_id, close });
+}
+
+test "resume handoff names the session without changing the command or style" {
+    initTheme(false, null);
+    const old_colors = vt_emulator.colors_enabled;
+    defer vt_emulator.colors_enabled = old_colors;
+    var buffer: [512]u8 = undefined;
+    const expected = "Resume \"Fix resize flicker\" with:\nfx --resume session-123";
+    vt_emulator.colors_enabled = false;
+    try std.testing.expectEqualStrings(expected ++ "\n", try formatResumeHandoff(&buffer, "session-123", "Fix resize flicker"));
+    try std.testing.expectEqualStrings(expected ++ "\n", try formatOwnResumeHandoff(&buffer, "session-123", "Fix resize flicker"));
+    vt_emulator.colors_enabled = true;
+    try std.testing.expectEqualStrings(shared_theme.fx_dark.dim_style ++ expected ++ reset_style ++ "\n", try formatResumeHandoff(&buffer, "session-123", "Fix resize flicker"));
+    try std.testing.expectEqualStrings(expected ++ "\n", try formatPlainResumeHandoff(&buffer, "session-123", "Fix resize flicker"));
+    try std.testing.expectEqualStrings("Resume this session with:\nfx --resume session-123\n", try formatPlainResumeHandoff(&buffer, "session-123", ""));
+}
+
+test "resume handoff keeps hostile titles on the label line" {
+    var buffer: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "Resume \"café\\x1b]0;title\\x07\\x0a\\x0d\\u{009b}\\u{202e}\\xff\" with:\nfx --resume session-123\n",
+        try formatPlainResumeHandoff(&buffer, "session-123", "café\x1b]0;title\x07\n\r\u{009b}\u{202e}\xff"),
+    );
+    const prefix = text_utils.repeat("é", 126);
+    try std.testing.expectEqualStrings(
+        "Resume \"" ++ prefix ++ "…\" with:\nfx --resume session-123\n",
+        try formatPlainResumeHandoff(&buffer, "session-123", prefix ++ "é\x1b"),
     );
 }
 
@@ -989,8 +1029,8 @@ test "with NO_COLOR the resume line is plain text" {
     for ([_]bool{ true, false }) |colors| {
         vt_emulator.colors_enabled = colors;
         const lines = [_][]const u8{
-            try formatResumeHandoff(buffer[0..128], "session-123"),
-            try formatOwnResumeHandoff(buffer[128..], "session-123"),
+            try formatResumeHandoff(buffer[0..128], "session-123", null),
+            try formatOwnResumeHandoff(buffer[128..], "session-123", null),
         };
         for (lines) |line| {
             try std.testing.expectEqual(colors, std.mem.find(u8, line, "\x1b") != null);
@@ -1057,7 +1097,7 @@ test "resume handoff puts the command alone on the line under its label" {
     defer initTheme(false, null);
 
     var buffer: [128]u8 = undefined;
-    const message = try formatResumeHandoff(&buffer, "session-123");
+    const message = try formatResumeHandoff(&buffer, "session-123", null);
     try std.testing.expectEqualStrings(
         shared_theme.fx_dark.dim_style ++ "Resume this session with:\nfx --resume session-123\x1b[0m\n",
         message,
@@ -1069,7 +1109,7 @@ test "resume handoff follows the active muted theme shade" {
     defer initTheme(false, null);
 
     var buffer: [128]u8 = undefined;
-    const message = try formatResumeHandoff(&buffer, "session-123");
+    const message = try formatResumeHandoff(&buffer, "session-123", null);
     try std.testing.expectEqualStrings(
         "\x1b[38;5;247mResume this session with:\nfx --resume session-123\x1b[0m\n",
         message,

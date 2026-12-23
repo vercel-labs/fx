@@ -1794,11 +1794,13 @@ export class TmuxSession {
     }
   }
 
-  async captureFullScrollback(): Promise<string> {
+  async captureFullScrollback(options: { joinWrapped?: boolean } = {}): Promise<string> {
+    const args = ["capture-pane", "-t", this.name, "-p", "-S", "-"];
+    if (options.joinWrapped) args.push("-J");
     try {
       return execFileSync(
         "tmux",
-        this.tmuxArgs(["capture-pane", "-t", this.name, "-p", "-S", "-"]),
+        this.tmuxArgs(args),
         {
           stdio: "pipe",
           encoding: "utf-8",
