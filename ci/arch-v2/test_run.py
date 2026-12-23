@@ -1425,7 +1425,7 @@ class SizeTests(unittest.TestCase):
         return self.BASE_SHA if sha == self.MERGE_SHA else "x" * 40
 
     def test_planted_report_after_main_moved_is_unknown(self) -> None:
-        # binary-size.yml compares the merge commit with the PR's recorded
+        # The binary-size job compares the merge commit with the PR's recorded
         # base; once main moves, its delta holds main's own changes too.
         size = size_report.read_report("x86_64-linux", self.report(100, 90, -10), lambda sha: "c" * 40)
         self.assertIsNone(size.delta_bytes)
@@ -1763,6 +1763,7 @@ class BaseRunnerTests(RepoTestCase):
                 "RUNNER_TEMP": runner_temp,
             }
             env.pop("GITHUB_STEP_SUMMARY", None)
+            env.pop("PR_NUMBER", None)
             script = workflow_step_script("Run the arch-v2 checks")
             done = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script], cwd=repo.root, env=env, capture_output=True, text=True)
         self.assertEqual(1, done.returncode, done.stdout + done.stderr)
@@ -1836,9 +1837,13 @@ class WiringTests(unittest.TestCase):
 
     def test_the_workflow_runs_the_runner_on_every_open_pull_request(self) -> None:
         workflow = WORKFLOW.read_text(encoding="utf-8")
+        hint = (REPO_ROOT / ".github" / "workflows" / "pr-retrigger-hint.yml").read_text(encoding="utf-8")
         job = workflow.split("\n  arch-v2:\n", 1)[1].split("\n  macos-compile:\n", 1)[0]
         self.assertIn("    name: arch-v2\n", job)
-        self.assertIn("types: [opened, synchronize, reopened, edited, labeled, unlabeled]", workflow)
+        self.assertIn("branches: [main]", workflow)
+        self.assertIn("types: [opened, synchronize, reopened]", workflow)
+        self.assertIn("types: [labeled, unlabeled, edited]", hint)
+        self.assertIn('gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER"', job)
         self.assertIn("if: github.event_name == 'pull_request' && github.event.pull_request.state == 'open'\n", job)
         self.assertIn('python3 "$runner/ci/arch-v2/run.py" ci', job)
         self.assertIn('--tree "$GITHUB_WORKSPACE"', job)

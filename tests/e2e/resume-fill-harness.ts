@@ -317,7 +317,9 @@ while True:
         try: out = os.read(master, 65536)
         except OSError: out = b""
         if not out: break
-        os.write(1, out)
+        view = memoryview(out)
+        while view:
+            view = view[os.write(1, view):]
 status = fx.wait()
 exit_file = os.path.join(folder, "exit")
 with open(exit_file + ".tmp", "w") as f: f.write(str(status))
@@ -347,10 +349,48 @@ function cpuSeconds(pid: number): number {
 }
 
 /// Frames a busy terminal could not take in one write, from fx's trace.
+/// Every refused whole frame (`accepted_bytes=0 ... err=WouldBlock`) must enter
+/// `state=recovering` instead of committing `state=stable` (`dropped_refused_whole_frames === 0`)
+/// and must later reach a `state=stable` commit once POLLOUT clears `would_block`
+/// (`retried_refused_whole_frames === refused_whole_frames`).
 export function partialFrames(trace: string) {
+  let refusedWholeFrames = 0;
+  let droppedRefusedWholeFrames = 0;
+  let retriedRefusedWholeFrames = 0;
+  let awaitingRecoverCommit = false;
+  let recoveringRefusals = 0;
+  for (const line of trace.split("\n")) {
+    if (/wire_frame bytes=\d+ accepted_bytes=0 .*err=WouldBlock/.test(line)) {
+      if (awaitingRecoverCommit) droppedRefusedWholeFrames++;
+      refusedWholeFrames++;
+      awaitingRecoverCommit = true;
+    } else if (line.includes("wire_frame bytes=")) {
+      if (awaitingRecoverCommit) {
+        droppedRefusedWholeFrames++;
+        awaitingRecoverCommit = false;
+      }
+    } else if (line.includes("transcript_transition_commit state=recovering")) {
+      if (awaitingRecoverCommit) {
+        awaitingRecoverCommit = false;
+        recoveringRefusals++;
+      }
+    } else if (line.includes("transcript_transition_commit state=")) {
+      if (awaitingRecoverCommit) {
+        droppedRefusedWholeFrames++;
+        awaitingRecoverCommit = false;
+      } else if (recoveringRefusals > 0) {
+        retriedRefusedWholeFrames += recoveringRefusals;
+        recoveringRefusals = 0;
+      }
+    }
+  }
+  if (awaitingRecoverCommit) droppedRefusedWholeFrames++;
   return {
     would_block: (trace.match(/wire_frame bytes=\d+ accepted_bytes=\d+ .*err=WouldBlock/g) ?? []).length,
     owed_frames: trace.split("[terminal] frame owed bytes=").length - 1,
+    refused_whole_frames: refusedWholeFrames,
+    dropped_refused_whole_frames: droppedRefusedWholeFrames,
+    retried_refused_whole_frames: retriedRefusedWholeFrames,
     owed_bytes_sent: trace.split("[terminal] owed bytes sent ").length - 1,
     owed_drained: trace.split("[terminal] owed bytes drained").length - 1,
     recovering_commits: trace.split("transcript_transition_commit state=recovering").length - 1,
@@ -440,25 +480,56 @@ export function paintedRead(read: string, before: string, after: string, shows: 
   return !owesTerminal(before) && !owedAnywhere(after.slice(before.length)) && shows(read);
 }
 
+/// Whether a scrollback capture from tmux is settled: fx had written every
+/// history row (`historyWritten(before)`), owed nothing and committed no new
+/// frame while tmux answered, and tmux showed the cursor (`cursorVisible`):
+/// synchronized frames begin with `\x1b[?2026h\x1b[?25l` and inline-composer
+/// frames restore the cursor with `\x1b[?25h` at the end, so `#{cursor_flag}`
+/// is `0` while tmux is mid-frame inside a catch-up scroll that temporarily
+/// erases top viewport rows before repainting them. Views that intentionally
+/// hide the cursor (such as the transcript viewer or a modal) keep
+/// `#{cursor_flag}` at `0` even between frames, so this check applies only to
+/// scenarios that end at the inline composer.
+export function settledScrollbackRead(before: string, after: string, cursorVisible: boolean): boolean {
+  const delta = after.slice(before.length);
+  return cursorVisible &&
+    historyWritten(before) &&
+    !owedAnywhere(delta) &&
+    !delta.includes("transcript_transition_commit state=");
+}
+
 /// Every read of tmux that a check compares goes through here. It reads
 /// only while fx owes the terminal nothing, and reads again until the read
-/// is `paintedRead`, returning both the read and the settled trace snapshot.
+/// is `paintedRead` and `settled` returns null, returning both the read and
+/// the settled trace snapshot.
 async function readPainted(
   trace: () => string,
   what: string,
   read: () => Promise<string>,
   shows?: (read: string) => boolean,
   timeout = TIMEOUT * 2,
+  settled?: (before: string, after: string) => string | null,
 ): Promise<{ value: string; trace: string }> {
   const deadline = Date.now() + timeout;
+  let lastReason = "fx still owed the terminal bytes";
   for (;;) {
     const before = trace();
-    if (!owesTerminal(before)) {
+    if (owesTerminal(before)) {
+      lastReason = "fx still owed the terminal bytes";
+    } else {
       const value = await read();
       const after = trace();
-      if (paintedRead(value, before, after, shows)) return { value, trace: after };
+      if (!paintedRead(value, before, after, shows)) {
+        lastReason = owedAnywhere(after.slice(before.length))
+          ? "fx owed the terminal bytes while tmux answered"
+          : "tmux did not show the expected content";
+      } else {
+        const unsettled = settled?.(before, after) ?? null;
+        if (unsettled === null) return { value, trace: after };
+        lastReason = unsettled;
+      }
     }
-    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}, read while fx owed the terminal nothing.`);
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what} (${lastReason}).`);
     await Bun.sleep(25);
   }
 }
@@ -1038,7 +1109,29 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
         key_shown: await readPainted(trace, "the key after the clear in the composer", () => session.capturePane(), (pane) => composerContains(pane, "y"), TIMEOUT).then(() => true, () => false),
       };
     }
-    const { value: scrollback, trace: settledTrace } = await readPainted(trace, "the scrollback", () => session.captureFullScrollback());
+    const cursorVisible = () =>
+      session.run(["display-message", "-p", "-t", session.name, "#{cursor_flag}"], { encoding: "utf8" }).trim() === "1";
+    let cursorVisibleBefore = false;
+    let cursorVisibleAfter = false;
+    const { value: scrollback, trace: settledTrace } = await readPainted(
+      trace,
+      "the scrollback",
+      async () => {
+        cursorVisibleBefore = cursorVisible();
+        const value = await session.captureFullScrollback();
+        cursorVisibleAfter = cursorVisible();
+        return value;
+      },
+      undefined,
+      TIMEOUT * 2,
+      (before, after) => {
+        const visible = cursorVisibleBefore && cursorVisibleAfter;
+        if (settledScrollbackRead(before, after, visible)) return null;
+        if (!historyWritten(before)) return "fx still had history catch-up pending";
+        if (after.slice(before.length).includes("transcript_transition_commit state=")) return "a new frame committed while tmux answered";
+        return `tmux cursor stayed hidden (cursor_flag before=${cursorVisibleBefore ? 1 : 0} after=${cursorVisibleAfter ? 1 : 0})`;
+      },
+    );
     if (process.env.FX_RESUME_FILL_KEEP) writeFileSync(join(root, "scrollback.txt"), scrollback);
     await terminal.kill();
     terminal = undefined;
