@@ -3270,6 +3270,19 @@
       },
       "why": "Fuzz target teams_page covering src/core/auth/login_flow.zig."
     },
+    "fuzz:login_picker_keys": {
+      "covers": [
+        "src/core/auth/login_flow.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/login_picker_keys/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "login_picker_keys"
+      },
+      "why": "Fuzz target login_picker_keys covering src/core/auth/login_flow.zig."
+    },
     "fuzz:terminal_clipboard_reply": {
       "covers": [
         "src/ui/terminal/clipboard_protocol.zig"
