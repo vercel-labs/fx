@@ -14189,13 +14189,16 @@ test "the label of a command that never started has no command color in any cell
             const group = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
             try applyCompletedReadForGroupFinalityResizeTest(&h, 1, "read", group);
             const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "never-started" };
-            _ = try h.shell.applyToolLifecycle(alloc, .{ .provisional = .{
-                .id = id,
-                .presentation_group_id = group,
-                .tool_name = "shell",
-                .activity_kind = .command,
-                .arguments_json = if (case.outcome == null) null else "{\"action\":\"run\",\"command\":\"cd src\"}",
-            } });
+            _ = try h.shell.applyToolLifecycle(alloc, .{
+                .provisional = .{
+                    .id = id,
+                    .presentation_group_id = group,
+                    .tool_name = "shell",
+                    .activity_kind = .command,
+                    // A command with only a folder change names no program to show.
+                    .arguments_json = "{\"action\":\"run\",\"command\":\"cd src\"}",
+                },
+            });
             if (case.outcome) |kind| {
                 // A held call keeps its row only when the screen showed it.
                 _ = try h.shell.applyToolLifecycle(alloc, .{ .progress = .{ .id = id, .text = "● Writing a command" } });

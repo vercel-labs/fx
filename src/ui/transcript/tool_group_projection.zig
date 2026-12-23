@@ -10400,7 +10400,9 @@ const known_command_labels = [_][]const u8{
     types.context_deferred_tool_status_label,
     types.deferred_tool_result_output,
     "Denied by auto agent",
+    "Denied by parent",
     "Denied",
+    "Parent did not answer",
     "Review evidence incomplete",
     "Permission required",
     safety_caution_label,
@@ -15223,6 +15225,7 @@ test "prose-prefixed command rows highlight only the trailing stored command" {
 }
 
 test "a command's label is never colored as its command" {
+    const tool_admission = @import("../../core/agent/runtime/tool_admission.zig");
     const previous = shared_theme.current();
     defer shared_theme.activate(previous);
     shared_theme.activate(shared_theme.fx_dark);
@@ -15259,6 +15262,12 @@ test "a command's label is never colored as its command" {
             const want = try arena.print("{s} {s}cd\x1b[39m src", .{ lead, function });
             try std.testing.expectEqualStrings(want, try shownStatusPhrase(arena, phrase, &record, ""));
         }
+    }
+
+    for (std.enums.values(types.ToolPermissionDenialReason)) |reason| {
+        const label = tool_admission.permissionDeniedStatusLabel(reason);
+        const phrase = try arena.print("{s} cd src", .{label});
+        try std.testing.expectEqual(@as(?usize, label.len), knownLabelEnd(phrase));
     }
 
     // A phrase that names no command, or whose label is not known, stays plain.
@@ -21295,8 +21304,9 @@ test "compact tool group spec: queued call is either a visible row or counted in
     {
         var capped = try buildStyled(alloc, &entries, &details, 120, .{ .live_rows = 3 }, .{});
         defer capped.deinit(alloc);
+        const function = shared_theme.fx_dark.syntax.function_style;
         try std.testing.expectEqualStrings(
-            "● Ran commands · preparing 1 call\n├ Ran ./tst110-fast.sh\n└ Running ./tst110-stream.sh",
+            "● Ran commands · preparing 1 call\n├ Ran " ++ function ++ "./tst110-fast.sh\x1b[39m\n└ Running " ++ function ++ "./tst110-stream.sh\x1b[39m",
             std.mem.trim(u8, capped.entry_actions.items[0].override.bytes, "\n"),
         );
     }
