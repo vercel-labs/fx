@@ -19,7 +19,7 @@ const Allocator = std.mem.Allocator;
 
 /// A draft read back from disk, waiting for the box to take it. Owns both
 /// slices (`deinit`).
-pub const Offered = struct {
+const Offered = struct {
     text: []u8,
     pastes: []entity_spans.ByteRange,
 

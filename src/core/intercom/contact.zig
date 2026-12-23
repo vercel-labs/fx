@@ -21,12 +21,16 @@ pub const max_record_bytes = 16 * 1024;
 /// pass the 255-byte limit of most file systems.
 pub const max_id_bytes = 128;
 pub const max_title_bytes = 1024;
-pub const max_folder_bytes = 4096;
+const max_folder_bytes = 4096;
 const max_mode_bytes = 32;
 /// The longest host name a record holds, as POSIX's HOST_NAME_MAX.
 pub const max_host_bytes = 255;
+const max_launch_id_bytes = 64;
+/// Maximum POSIX `AF_UNIX` `sun_path` length excluding trailing NUL.
+const max_doorbell_bytes = 103;
 
 pub const State = enum { working, idle };
+pub const Blocked = enum { permission, question, hold };
 
 /// A chat as its record describes it. Every slice is borrowed: from the
 /// caller when it writes a record, from the decode's allocator when it reads.
@@ -49,6 +53,12 @@ pub const Contact = struct {
     /// computers share holds both computers' records; a reader lists only
     /// its own computer's.
     host: []const u8,
+    /// Why a session is currently blocked waiting on the user, if any.
+    blocked: ?Blocked = null,
+    /// Optional per-launch opaque identifier.
+    launch_id: ?[]const u8 = null,
+    /// Optional local Unix datagram doorbell socket path.
+    doorbell: ?[]const u8 = null,
 };
 
 pub const DecodeError = error{ Invalid, Incompatible, OutOfMemory };
@@ -65,17 +75,44 @@ pub fn validId(id: []const u8) bool {
 
 /// Whether `contact` is one a record can hold, as `decode` checks it.
 pub fn valid(contact: Contact) bool {
+    const launch_ok = if (contact.launch_id) |lid| validSafeToken(lid, max_launch_id_bytes) else true;
+    const doorbell_ok = if (contact.doorbell) |db| printable(db, max_doorbell_bytes, false) and std.Io.Dir.path.isAbsolutePosix(db) else true;
     return validId(contact.id) and
         printable(contact.title, max_title_bytes, true) and
         printable(contact.folder, max_folder_bytes, false) and std.Io.Dir.path.isAbsolutePosix(contact.folder) and
         validMode(contact.mode) and
         printable(contact.host, max_host_bytes, false) and
-        contact.activity_ms >= 0 and contact.started_ms >= 0 and contact.pid > 0;
+        contact.activity_ms >= 0 and contact.started_ms >= 0 and contact.pid > 0 and
+        launch_ok and doorbell_ok;
+}
+
+/// `raw` sanitized for a contact's host field, falling back to `"unknown"` when
+/// empty after sanitization.
+pub fn recordHost(raw: []const u8, buf: *[max_host_bytes]u8) []const u8 {
+    var len: usize = 0;
+    var index: usize = 0;
+    while (index < raw.len) {
+        const width = std.unicode.utf8ByteSequenceLength(raw[index]) catch break;
+        if (index + width > raw.len) break;
+        const cp = decodeOne(raw[index..][0..width]) catch break;
+        if (isControl(cp)) {
+            if (len + 1 > buf.len) break;
+            buf[len] = ' ';
+            len += 1;
+        } else {
+            if (len + width > buf.len) break;
+            @memcpy(buf[len..][0..width], raw[index..][0..width]);
+            len += width;
+        }
+        index += width;
+    }
+    const trimmed = std.mem.trim(u8, buf[0..len], " ");
+    return if (trimmed.len > 0) trimmed else "unknown";
 }
 
 /// `raw` as a record's title: each control character as a space, cut at a
 /// character boundary to `max_title_bytes`, and invalid UTF-8 dropped from
-/// the first bad byte. Borrows `buf` or `raw`.
+/// the first bad byte. Borrows `buf`.
 pub fn recordTitle(raw: []const u8, buf: *[max_title_bytes]u8) []const u8 {
     var len: usize = 0;
     var index: usize = 0;
@@ -83,11 +120,12 @@ pub fn recordTitle(raw: []const u8, buf: *[max_title_bytes]u8) []const u8 {
         const width = std.unicode.utf8ByteSequenceLength(raw[index]) catch break;
         if (index + width > raw.len) break;
         const cp = decodeOne(raw[index..][0..width]) catch break;
-        if (len + width > buf.len) break;
-        if (cp < 0x20 or (cp >= 0x7f and cp < 0xa0)) {
+        if (isControl(cp)) {
+            if (len + 1 > buf.len) break;
             buf[len] = ' ';
             len += 1;
         } else {
+            if (len + width > buf.len) break;
             @memcpy(buf[len..][0..width], raw[index..][0..width]);
             len += width;
         }
@@ -110,7 +148,7 @@ fn decodeOne(bytes: []const u8) !u21 {
 /// be read back, such as a title over `max_title_bytes`.
 pub fn encode(contact: Contact, writer: *std.Io.Writer) (std.Io.Writer.Error || error{Invalid})!void {
     if (!valid(contact)) return error.Invalid;
-    try std.json.Stringify.value(Wire{
+    try std.json.Stringify.value(WireEncode{
         .version = version,
         .id = contact.id,
         .title = contact.title,
@@ -121,22 +159,48 @@ pub fn encode(contact: Contact, writer: *std.Io.Writer) (std.Io.Writer.Error || 
         .pid = contact.pid,
         .started_ms = contact.started_ms,
         .host = contact.host,
-    }, .{}, writer);
+        .blocked = if (contact.blocked) |b| @tagName(b) else null,
+        .launch_id = contact.launch_id,
+        .doorbell = contact.doorbell,
+    }, .{ .emit_null_optional_fields = false }, writer);
 }
 
-/// Reads one record. Strings are allocated in `arena`, which the caller
-/// frees; on an error it may hold partial work.
+/// Reads one record. Strings are always allocated in `arena` (never aliasing
+/// `bytes`), which the caller frees; on an error it may hold partial work.
 pub fn decode(arena: std.mem.Allocator, bytes: []const u8) DecodeError!Contact {
     if (bytes.len > max_record_bytes) return error.Invalid;
     if (!std.unicode.utf8ValidateSlice(bytes)) return error.Invalid;
-    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .max_value_len = max_record_bytes };
+    const options: std.json.ParseOptions = .{
+        .ignore_unknown_fields = true,
+        .max_value_len = max_record_bytes,
+        .allocate = .alloc_always,
+        .duplicate_field_behavior = .@"error",
+    };
     // The version first, so a later format can change any other field.
     const Versioned = struct { version: ?i64 = null };
-    const head = std.json.parseFromSliceLeaky(Versioned, arena, bytes, options) catch |err| return parseError(err);
+    const head = std.json.parseFromSliceLeaky(Versioned, arena, bytes, .{
+        .ignore_unknown_fields = true,
+        .max_value_len = max_record_bytes,
+        .duplicate_field_behavior = .@"error",
+    }) catch |err| return parseError(err);
     const found = head.version orelse return error.Invalid;
     if (found != version) return error.Incompatible;
-    const wire = std.json.parseFromSliceLeaky(Wire, arena, bytes, options) catch |err| return parseError(err);
+    const wire = std.json.parseFromSliceLeaky(WireDecode, arena, bytes, options) catch |err| return parseError(err);
     const state = std.meta.stringToEnum(State, wire.state) orelse return error.Invalid;
+    // Lenient optional decoding so newer fx releases can add blocked reasons or
+    // optional metadata formats without dropping an otherwise valid contact.
+    const blocked: ?Blocked = switch (wire.blocked) {
+        .string => |s| std.meta.stringToEnum(Blocked, s),
+        else => null,
+    };
+    const launch_id: ?[]const u8 = switch (wire.launch_id) {
+        .string => |s| if (validSafeToken(s, max_launch_id_bytes)) s else null,
+        else => null,
+    };
+    const doorbell: ?[]const u8 = switch (wire.doorbell) {
+        .string => |s| if (printable(s, max_doorbell_bytes, false) and std.Io.Dir.path.isAbsolutePosix(s)) s else null,
+        else => null,
+    };
     const contact: Contact = .{
         .id = wire.id,
         .title = wire.title,
@@ -147,12 +211,15 @@ pub fn decode(arena: std.mem.Allocator, bytes: []const u8) DecodeError!Contact {
         .pid = wire.pid,
         .started_ms = wire.started_ms,
         .host = wire.host,
+        .blocked = blocked,
+        .launch_id = launch_id,
+        .doorbell = doorbell,
     };
     if (!valid(contact)) return error.Invalid;
     return contact;
 }
 
-const Wire = struct {
+const WireEncode = struct {
     version: i64,
     id: []const u8,
     title: []const u8,
@@ -163,10 +230,41 @@ const Wire = struct {
     pid: i32,
     started_ms: i64,
     host: []const u8,
+    blocked: ?[]const u8 = null,
+    launch_id: ?[]const u8 = null,
+    doorbell: ?[]const u8 = null,
+};
+
+const WireDecode = struct {
+    version: i64,
+    id: []const u8,
+    title: []const u8,
+    folder: []const u8,
+    mode: []const u8,
+    state: []const u8,
+    activity_ms: i64,
+    pid: i32,
+    started_ms: i64,
+    host: []const u8,
+    blocked: std.json.Value = .null,
+    launch_id: std.json.Value = .null,
+    doorbell: std.json.Value = .null,
 };
 
 fn parseError(err: anyerror) DecodeError {
     return if (err == error.OutOfMemory) error.OutOfMemory else error.Invalid;
+}
+
+fn isControl(cp: u21) bool {
+    return cp < 0x20 or (cp >= 0x7f and cp < 0xa0);
+}
+
+fn validSafeToken(text: []const u8, max: usize) bool {
+    if (text.len == 0 or text.len > max or text[0] == '.') return false;
+    for (text) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '.' and c != '_' and c != '-') return false;
+    }
+    return true;
 }
 
 /// Whether `text` is valid UTF-8 of at most `max` bytes with no control
@@ -176,7 +274,7 @@ fn printable(text: []const u8, max: usize, allow_empty: bool) bool {
     if (text.len > max or (text.len == 0 and !allow_empty)) return false;
     var it = (std.unicode.Utf8View.init(text) catch return false).iterator();
     while (it.nextCodepoint()) |cp| {
-        if (cp < 0x20 or (cp >= 0x7f and cp < 0xa0)) return false;
+        if (isControl(cp)) return false;
     }
     return true;
 }
@@ -212,17 +310,27 @@ test "a record reads back as the contact it was written from" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    for ([_]Contact{ sample(), blk: {
-        var untitled = sample();
-        untitled.title = "";
-        untitled.state = .working;
-        untitled.title = "ünïcode 名前 \u{1F600}";
-        break :blk untitled;
-    } }) |contact| {
+    var untitled = sample();
+    untitled.title = "";
+    var unicode_working = sample();
+    unicode_working.state = .working;
+    unicode_working.title = "ünïcode 名前 \u{1F600}";
+    unicode_working.blocked = .hold;
+    unicode_working.launch_id = "launch-1";
+    unicode_working.doorbell = "/tmp/fx-doorbell.sock";
+    for ([_]Contact{ sample(), untitled, unicode_working }) |contact| {
         const bytes = try encoded(a, contact);
-        const back = try decode(a, bytes);
+        const mutable = try a.dupe(u8, bytes);
+        const back = try decode(a, mutable);
+        // Verify `.alloc_always`: clobbering the input buffer does not corrupt `back`.
+        @memset(mutable, ' ');
         try std.testing.expectEqualDeep(contact, back);
     }
+    // Optional null fields are omitted from JSON output.
+    const plain = try encoded(a, sample());
+    try std.testing.expect(std.mem.find(u8, plain, "\"blocked\"") == null);
+    try std.testing.expect(std.mem.find(u8, plain, "\"launch_id\"") == null);
+    try std.testing.expect(std.mem.find(u8, plain, "\"doorbell\"") == null);
 }
 
 test "a record of another version is incompatible, whatever else it holds" {
@@ -273,20 +381,37 @@ test "decode refuses every field it cannot check" {
         .{ .field = "host", .value = "\"\"" },
         .{ .field = "title", .value = "null" },
     };
+    // Duplicate keys and individual bad fields are both rejected.
     for (cases) |case| {
-        var record: std.Io.Writer.Allocating = .init(a);
+        var dup_record: std.Io.Writer.Allocating = .init(a);
         const s = sample();
-        try record.writer.print(
+        try dup_record.writer.print(
             "{{\"version\":1,\"id\":\"{s}\",\"title\":\"{s}\",\"folder\":\"{s}\",\"mode\":\"{s}\",\"state\":\"idle\",\"activity_ms\":1,\"pid\":2,\"started_ms\":3,\"host\":\"{s}\",\"{s}\":{s}}}",
             .{ s.id, s.title, s.folder, s.mode, s.host, case.field, case.value },
         );
-        // A repeated key: the later value is the one std.json keeps, or it
-        // refuses the record; either way the bad value never reads as valid.
-        const result = decode(a, record.written());
-        if (result) |contact| {
-            std.debug.print("accepted bad {s}={s}: {any}\n", .{ case.field, case.value, contact });
-            return error.TestUnexpectedResult;
-        } else |err| try std.testing.expectEqual(error.Invalid, err);
+        try std.testing.expectError(error.Invalid, decode(a, dup_record.written()));
+
+        var single: std.Io.Writer.Allocating = .init(a);
+        try single.writer.writeAll("{");
+        const fields = [_]struct { k: []const u8, v: []const u8 }{
+            .{ .k = "version", .v = "1" },
+            .{ .k = "id", .v = "\"x7Qm2Kd9Bt4R\"" },
+            .{ .k = "title", .v = "\"backend\"" },
+            .{ .k = "folder", .v = "\"/Users/example/shop/api\"" },
+            .{ .k = "mode", .v = "\"auto\"" },
+            .{ .k = "state", .v = "\"idle\"" },
+            .{ .k = "activity_ms", .v = "1" },
+            .{ .k = "pid", .v = "2" },
+            .{ .k = "started_ms", .v = "3" },
+            .{ .k = "host", .v = "\"studio\"" },
+        };
+        for (fields, 0..) |f, idx| {
+            if (idx > 0) try single.writer.writeByte(',');
+            const val = if (std.mem.eql(u8, f.k, case.field)) case.value else f.v;
+            try single.writer.print("\"{s}\":{s}", .{ f.k, val });
+        }
+        try single.writer.writeByte('}');
+        try std.testing.expectError(error.Invalid, decode(a, single.written()));
     }
     try std.testing.expectError(error.Invalid, decode(a, "{\"version\":1,\"id\":\"\xff\"}"));
     try std.testing.expectError(error.Invalid, decode(a, "not json"));
@@ -315,6 +440,24 @@ test "recordTitle makes any title one a record holds" {
     var contact = sample();
     contact.title = recordTitle(&odd, &buf);
     try std.testing.expect(valid(contact));
+    // A 2-byte C1 control char at the last slot expands to a 1-byte space and fits.
+    var trailing_c1: [max_title_bytes + 1]u8 = undefined;
+    @memset(trailing_c1[0 .. max_title_bytes - 1], 'a');
+    trailing_c1[max_title_bytes - 1] = 0xc2;
+    trailing_c1[max_title_bytes] = 0x9b;
+    const fitted = recordTitle(&trailing_c1, &buf);
+    try std.testing.expectEqual(@as(usize, max_title_bytes), fitted.len);
+    try std.testing.expectEqual(@as(u8, ' '), fitted[max_title_bytes - 1]);
+    // recordHost falls back to "unknown" when empty or only control chars.
+    var host_buf: [max_host_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings("unknown", recordHost("", &host_buf));
+    try std.testing.expectEqualStrings("unknown", recordHost("\x07\x1b", &host_buf));
+    try std.testing.expectEqualStrings("studio", recordHost("studio", &host_buf));
+    // Unknown blocked value decodes leniently to null.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const unknown_blocked = try decode(arena.allocator(), "{\"version\":1,\"id\":\"a\",\"title\":\"\",\"folder\":\"/\",\"mode\":\"ask\",\"state\":\"idle\",\"activity_ms\":0,\"pid\":1,\"started_ms\":0,\"host\":\"h\",\"blocked\":\"future_reason\"}");
+    try std.testing.expect(unknown_blocked.blocked == null);
 }
 
 test "encode refuses a contact decode would refuse" {

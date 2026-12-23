@@ -1,21 +1,14 @@
 //! Intercom discovery in the terminal app: while `experimental.walkie_talkie` is
-//! on, each chat this process has open, the first instance and every other
-//! one, is offered in the profile's contacts folder, so another fx of the
-//! same profile on this computer finds it before it holds a turn
-//! (`src/core/intercom/intercom.zig`).
+//! on, each open instance chat (never a subagent) is offered under
+//! `<fx home>/intercom/v2/<scope>/<id>.<nonce16>.{lock,json}` after the first
+//! frame (`tests/tla/intercom/IntercomDiscovery.tla`).
 //!
-//! `sync` runs on the main loop after the first frame, never before it
-//! (`tests/tla/intercom/IntercomDiscovery.tla` PaintFirst). It brings the
-//! records in line with what is open: a chat that closed, as `/new` or
-//! `/resume` leave one, has its record withdrawn; a chat that opened has one
-//! written; a rename, a mode change, or a turn's start or end rewrites it.
-//! It touches the disk only when one of those changed. A chat another
-//! process still offers, as right after it let the chat go, is tried again
-//! once a second. `withdrawAll` removes every record at exit, before the
-//! sessions close.
-//!
-//! Nothing here saves a chat, starts a turn, or reads another process's
-//! record; with Intercom off, nothing here runs at all.
+//! Steady-state `sync` ticks perform zero heap allocations: active offers live
+//! in a lazily allocated `*[max_chats]OfferSlot` slab, each slot tracks a
+//! `RecordState` dirty bit and per-chat retry timestamp on `awakeMilliTimestamp`,
+//! and `Offer.write` encodes into a fixed stack buffer. `CloseSnapshot` keeps
+//! the `<id>.<nonce16>` stems behind a leaf mutex so `removeFilesForClose`
+//! unlinks only this launch's files on signal/hang-up without allocating.
 
 const std = @import("std");
 const cli_surface = @import("../cli/cli_surface.zig");
@@ -29,50 +22,42 @@ const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// How long a chat waits before it tries again to take a record that
-/// another process holds, or after a write failed.
-const retry_after_ms = 1000;
+pub const supported = intercom.supported;
 
-/// Owned by this runtime; `App.intercom` holds it.
+/// Retry interval (awake clock) after a busy lock, write error, or failed open.
+const retry_after_ms = 1000;
+const max_folder_backoff_ms = 30_000;
+const max_chats = cli_surface.max_instances;
+
+/// Owned by this runtime; `App.intercom` holds it (compiled to `void` when
+/// `!experiment_build.native or !supported`).
 pub const State = struct {
     /// `experimental.walkie_talkie`, read once at startup.
     enabled: bool = false,
-    folder: Folder = .unopened,
+    folder: ?std.Io.Dir = null,
+    folder_retry_at_ms: i64 = 0,
+    folder_backoff_ms: i64 = retry_after_ms,
     host_buf: [intercom.max_host_bytes]u8 = undefined,
     host_len: usize = 0,
+    scope_buf: [intercom.max_scope_bytes]u8 = undefined,
+    scope_len: usize = 0,
     started_ms: i64 = 0,
-    offers: std.ArrayList(Offered) = .empty,
-    /// No record is taken or written again before this time, after one was
-    /// busy or failed.
-    retry_at_ms: i64 = 0,
+    /// Lazily allocated on the first offered chat; freed in `withdrawAll`.
+    slots: ?*[max_chats]OfferSlot = null,
 
     fn host(self: *const State) []const u8 {
         return self.host_buf[0..self.host_len];
     }
 };
 
-const Folder = union(enum) {
-    unopened,
-    open: std.Io.Dir,
-    /// The folder could not be made or opened; nothing is offered this run.
-    failed,
+const OfferSlot = struct {
+    active: bool = false,
+    offer: intercom.Offer = undefined,
+    record: intercom.RecordState = .{},
+    retry_at_ms: i64 = 0,
 };
 
-/// One chat this process offers, and what its record last said.
-const Offered = struct {
-    offer: intercom.Offer,
-    title: std.ArrayList(u8) = .empty,
-    mode: []const u8,
-    state: intercom.State,
-    activity_ms: i64,
-
-    fn deinit(self: *Offered, alloc: Allocator, dir: std.Io.Dir) void {
-        self.offer.withdraw(alloc, io_mod.getIo(), dir);
-        self.title.deinit(alloc);
-    }
-};
-
-/// A chat as it is now on this process's screen.
+/// A chat currently open in this process.
 const Chat = struct {
     id: []const u8,
     title: []const u8,
@@ -85,101 +70,115 @@ pub fn Runtime(comptime App: type) type {
         const AgentsRuntime = app_agents_runtime.Runtime(App);
         const SessionRuntime = app_session_runtime.Runtime(App);
 
-        /// One main loop pass. See the file comment.
+        /// One main-loop pass. Runs after `.first_frame` only.
         pub fn sync(app: *App) void {
             const state = &app.intercom;
             if (!state.enabled) return;
             if (app.shell.render_requests.hasReason(.first_frame)) return;
-            const dir = folder(app) orelse return;
-            const now = io_mod.milliTimestamp();
             const awake_now = io_mod.awakeMilliTimestamp();
+            const dir = openFolderIfReady(app, awake_now) orelse return;
+            const now = io_mod.milliTimestamp();
+            const io = io_mod.getIo();
 
             var chats_buf: [max_chats]Chat = undefined;
             const chats = openChats(app, &chats_buf);
-            var index: usize = 0;
             var snapshot_dirty = false;
-            while (index < state.offers.items.len) {
-                if (findChat(chats, state.offers.items[index].offer.chatId()) != null) {
-                    index += 1;
-                    continue;
+
+            if (state.slots) |slots| {
+                for (slots) |*slot| {
+                    if (!slot.active) continue;
+                    if (findChat(chats, slot.offer.chatId()) != null) continue;
+                    debug_trace.logf("intercom", "event=withdrawn session={s}", .{slot.offer.chatId()});
+                    slot.offer.withdraw(io, dir);
+                    slot.active = false;
+                    snapshot_dirty = true;
                 }
-                var gone = state.offers.orderedRemove(index);
-                debug_trace.logf("intercom", "event=withdrawn session={s}", .{gone.offer.chatId()});
-                gone.deinit(app.alloc, dir);
-                snapshot_dirty = true;
             }
-            for (chats) |chat| {
-                const before_len = state.offers.items.len;
-                const offered = offeredFor(app, dir, chat, now, awake_now) orelse continue;
-                if (state.offers.items.len != before_len) snapshot_dirty = true;
-                if (changed(offered, chat)) {
-                    offered.title.clearRetainingCapacity();
-                    offered.title.appendSlice(app.alloc, chat.title) catch |err| {
-                        fail(state, awake_now, chat.id, err);
+
+            if (chats.len > 0) {
+                const slots = ensureSlots(app.alloc, state, awake_now) orelse {
+                    if (snapshot_dirty) publishCloseSnapshot(dir, state.slots);
+                    return;
+                };
+                for (chats) |chat| {
+                    var created = false;
+                    const slot = slotFor(slots, io, dir, chat.id, awake_now, &created) orelse continue;
+                    if (created) snapshot_dirty = true;
+
+                    var title_buf: [intercom.max_title_bytes]u8 = undefined;
+                    const clean_title = intercom.recordTitle(chat.title, &title_buf);
+                    slot.record.update(clean_title, chat.mode, chat.state, null, now);
+                    if (!slot.record.dirty) continue;
+                    if (awake_now < slot.retry_at_ms) continue;
+
+                    slot.offer.write(io, dir, .{
+                        .id = chat.id,
+                        .title = clean_title,
+                        .folder = app.workspace_root,
+                        .mode = chat.mode,
+                        .state = chat.state,
+                        .activity_ms = slot.record.activity_ms,
+                        .pid = intercom.processId(),
+                        .started_ms = state.started_ms,
+                        .host = state.host(),
+                    }) catch |err| {
+                        slot.retry_at_ms = awake_now + retry_after_ms;
+                        debug_trace.logf("intercom", "event=offer_failed session={s} err={s}", .{ chat.id, @errorName(err) });
                         continue;
                     };
-                    offered.mode = chat.mode;
-                    offered.state = chat.state;
-                    offered.activity_ms = now;
+                    slot.record.dirty = false;
                 }
-                if (awake_now < state.retry_at_ms) continue;
-                var title_buf: [intercom.max_title_bytes]u8 = undefined;
-                offered.offer.write(app.alloc, io_mod.getIo(), dir, .{
-                    .id = chat.id,
-                    .title = intercom.recordTitle(offered.title.items, &title_buf),
-                    .folder = app.workspace_root,
-                    .mode = offered.mode,
-                    .state = offered.state,
-                    .activity_ms = offered.activity_ms,
-                    .pid = processId(),
-                    .started_ms = state.started_ms,
-                    .host = state.host(),
-                }) catch |err| fail(state, awake_now, chat.id, err);
             }
-            if (snapshot_dirty) publishCloseSnapshot(dir, state.offers.items);
+
+            if (snapshot_dirty) publishCloseSnapshot(dir, state.slots);
         }
 
         /// Withdraws a single offered session synchronously before a session
         /// switch or instance tree close (`RULES.md` R3.9).
         pub fn withdrawSession(app: *App, session_id: []const u8) void {
             const state = &app.intercom;
-            const dir = switch (state.folder) {
-                .open => |dir| dir,
-                .unopened, .failed => return,
-            };
-            for (state.offers.items, 0..) |offered, index| {
-                if (!std.mem.eql(u8, offered.offer.chatId(), session_id)) continue;
-                var gone = state.offers.orderedRemove(index);
-                debug_trace.logf("intercom", "event=withdrawn session={s} by=switch", .{gone.offer.chatId()});
-                gone.deinit(app.alloc, dir);
-                publishCloseSnapshot(dir, state.offers.items);
+            const dir = state.folder orelse return;
+            const slots = state.slots orelse return;
+            const io = io_mod.getIo();
+            for (slots) |*slot| {
+                if (!slot.active) continue;
+                if (!std.mem.eql(u8, slot.offer.chatId(), session_id)) continue;
+                debug_trace.logf("intercom", "event=withdrawn session={s} by=switch", .{slot.offer.chatId()});
+                slot.offer.withdraw(io, dir);
+                slot.active = false;
+                publishCloseSnapshot(dir, slots);
                 return;
             }
         }
 
-        /// Removes every record this process wrote. At exit, before the
-        /// sessions close, so no record outlives its chat's writer lock.
+        /// Removes every record this process wrote and releases the slab and
+        /// directory descriptor. Called before sessions close on exit.
         pub fn withdrawAll(app: *App) void {
             const state = &app.intercom;
-            const dir = switch (state.folder) {
-                .open => |dir| dir,
-                .unopened, .failed => return,
-            };
+            const io = io_mod.getIo();
+            const dir_opt = state.folder;
             // Clear the close snapshot before closing `dir` so `removeFilesForClose`
             // on another thread never accesses a closed directory descriptor.
-            publishCloseSnapshot(null, &.{});
-            for (state.offers.items) |*offered| {
-                debug_trace.logf("intercom", "event=withdrawn session={s} by=exit", .{offered.offer.chatId()});
-                offered.deinit(app.alloc, dir);
+            publishCloseSnapshot(null, null);
+            if (state.slots) |slots| {
+                if (dir_opt) |dir| {
+                    for (slots) |*slot| {
+                        if (!slot.active) continue;
+                        debug_trace.logf("intercom", "event=withdrawn session={s} by=exit", .{slot.offer.chatId()});
+                        slot.offer.withdraw(io, dir);
+                        slot.active = false;
+                    }
+                }
+                app.alloc.destroy(slots);
+                state.slots = null;
             }
-            state.offers.clearAndFree(app.alloc);
-            dir.close(io_mod.getIo());
-            state.folder = .failed;
+            if (dir_opt) |dir| {
+                dir.close(io);
+                state.folder = null;
+            }
+            state.enabled = false;
         }
 
-        /// The open chats: the first instance while it is open, and every
-        /// other instance, never a subagent. A chat whose id no record can
-        /// name is left out.
         fn openChats(app: *App, buf: *[max_chats]Chat) []const Chat {
             var count: usize = 0;
             if (AgentsRuntime.firstOpen(app)) addChat(app, buf, &count, &app.main_agent, null);
@@ -204,85 +203,103 @@ pub fn Runtime(comptime App: type) type {
             count.* += 1;
         }
 
-        /// The record of `chat`, taken now if it is new; null while another
-        /// process holds it, or when it could not be taken.
-        fn offeredFor(app: *App, dir: std.Io.Dir, chat: Chat, now: i64, awake_now: i64) ?*Offered {
+        fn openFolderIfReady(app: *App, awake_now: i64) ?std.Io.Dir {
             const state = &app.intercom;
-            if (findOffered(state.offers.items, chat.id)) |found| return found;
-            if (awake_now < state.retry_at_ms) return null;
-            const offer = intercom.Offer.take(io_mod.getIo(), dir, chat.id) catch |err| {
-                fail(state, awake_now, chat.id, err);
-                return null;
-            };
-            // Its fields differ from the chat's, so the pass fills them in.
-            state.offers.append(app.alloc, .{ .offer = offer, .mode = "", .state = chat.state, .activity_ms = now }) catch |err| {
-                var dropped = offer;
-                dropped.withdraw(app.alloc, io_mod.getIo(), dir);
-                fail(state, awake_now, chat.id, err);
-                return null;
-            };
-            const offered = &state.offers.items[state.offers.items.len - 1];
-            debug_trace.logf("intercom", "event=offered session={s}", .{chat.id});
-            return offered;
-        }
-
-        fn folder(app: *App) ?std.Io.Dir {
-            const state = &app.intercom;
-            switch (state.folder) {
-                .open => |dir| return dir,
-                .failed => return null,
-                .unopened => {},
+            if (state.folder) |dir| return dir;
+            if (awake_now < state.folder_retry_at_ms) return null;
+            if (state.scope_len == 0) {
+                const scope = intercom.scopeId(&state.scope_buf) orelse {
+                    scheduleFolderRetry(state, awake_now, "NoScope");
+                    return null;
+                };
+                state.scope_len = scope.len;
             }
-            state.folder = .failed;
-            const dir = openFolder(app.alloc) catch |err| {
-                debug_trace.logf("intercom", "event=folder_failed err={s}", .{@errorName(err)});
+            const dir = openScopeFolder(app.alloc, state.scope_buf[0..state.scope_len]) catch |err| {
+                scheduleFolderRetry(state, awake_now, @errorName(err));
                 return null;
             };
             state.host_len = intercom.hostName(&state.host_buf).len;
             state.started_ms = io_mod.milliTimestamp();
-            state.folder = .{ .open = dir };
+            state.folder = dir;
+            state.folder_backoff_ms = retry_after_ms;
             return dir;
         }
     };
 }
 
-/// The most chats one process offers. A host runs a handful of instances;
-/// past this, the rest are not offered.
-const max_chats = cli_surface.max_instances;
+fn scheduleFolderRetry(state: *State, awake_now: i64, err_name: []const u8) void {
+    state.folder_retry_at_ms = awake_now + state.folder_backoff_ms;
+    state.folder_backoff_ms = @min(state.folder_backoff_ms * 2, max_folder_backoff_ms);
+    debug_trace.logf("intercom", "event=folder_failed err={s}", .{err_name});
+}
 
-/// Leaf-locked snapshot of the currently offered session IDs so the close-hook
-/// path (`closer.setRemoveFiles`) can unlink `<id>.json` and `<id>.lock`
-/// without allocating or touching `App` state (`RULES.md` R2.5, R3.9).
+fn ensureSlots(alloc: Allocator, state: *State, awake_now: i64) ?*[max_chats]OfferSlot {
+    if (state.slots) |slots| return slots;
+    if (awake_now < state.folder_retry_at_ms) return null;
+    const slots = alloc.create([max_chats]OfferSlot) catch |err| {
+        scheduleFolderRetry(state, awake_now, @errorName(err));
+        return null;
+    };
+    slots.* = @splat(.{});
+    state.slots = slots;
+    return slots;
+}
+
+fn slotFor(slots: *[max_chats]OfferSlot, io: std.Io, dir: std.Io.Dir, id: []const u8, awake_now: i64, created: *bool) ?*OfferSlot {
+    var free_slot: ?*OfferSlot = null;
+    for (slots) |*slot| {
+        if (slot.active) {
+            if (std.mem.eql(u8, slot.offer.chatId(), id)) return slot;
+        } else if (free_slot == null) {
+            free_slot = slot;
+        }
+    }
+    const slot = free_slot orelse return null;
+    if (awake_now < slot.retry_at_ms) return null;
+    const offer = intercom.Offer.take(io, dir, id) catch |err| {
+        slot.retry_at_ms = awake_now + retry_after_ms;
+        debug_trace.logf("intercom", "event=offer_failed session={s} err={s}", .{ id, @errorName(err) });
+        return null;
+    };
+    slot.* = .{ .active = true, .offer = offer, .record = .{}, .retry_at_ms = 0 };
+    created.* = true;
+    debug_trace.logf("intercom", "event=offered session={s}", .{id});
+    return slot;
+}
+
+/// Leaf-locked snapshot of the currently offered `<id>.<nonce16>` stems so
+/// `closer.setRemoveFiles` can unlink only this launch's files without
+/// allocating or touching `App` state (`RULES.md` R2.5, R3.9).
 const CloseSnapshot = struct {
     dir: ?std.Io.Dir = null,
     count: usize = 0,
-    ids: [max_chats][intercom.max_id_bytes]u8 = undefined,
-    id_lens: [max_chats]u8 = @splat(0),
+    stems: [max_chats][intercom.stem_buffer_bytes]u8 = undefined,
+    stem_lens: [max_chats]u8 = @splat(0),
 };
 
 var close_mutex: std.Io.Mutex = .init;
 var close_snapshot: CloseSnapshot = .{};
 
-fn publishCloseSnapshot(dir: ?std.Io.Dir, offers: []const Offered) void {
+fn publishCloseSnapshot(dir: ?std.Io.Dir, slots_opt: ?*const [max_chats]OfferSlot) void {
     const io = io_mod.getIo();
     close_mutex.lockUncancelable(io);
     defer close_mutex.unlock(io);
     close_snapshot.dir = dir;
     var count: usize = 0;
     if (dir != null) {
-        for (offers) |offered| {
-            if (count == max_chats) break;
-            const id = offered.offer.chatId();
-            if (id.len == 0 or id.len > intercom.max_id_bytes) continue;
-            @memcpy(close_snapshot.ids[count][0..id.len], id);
-            close_snapshot.id_lens[count] = @intCast(id.len);
-            count += 1;
+        if (slots_opt) |slots| {
+            for (slots) |*slot| {
+                if (!slot.active or count == max_chats) continue;
+                const stem = slot.offer.stem(&close_snapshot.stems[count]);
+                close_snapshot.stem_lens[count] = @intCast(stem.len);
+                count += 1;
+            }
         }
     }
     close_snapshot.count = count;
 }
 
-/// Removes every offered `<id>.json` and `<id>.lock` snapshot on exit, close
+/// Removes every snapshotted `<id>.<nonce16>.{json,lock}` pair on exit, close
 /// signal, or hang-up (`closer.setRemoveFiles`). Allocation-free and safe from
 /// any thread.
 pub fn removeFilesForClose() void {
@@ -290,11 +307,11 @@ pub fn removeFilesForClose() void {
     close_mutex.lockUncancelable(io);
     defer close_mutex.unlock(io);
     const dir = close_snapshot.dir orelse return;
-    var name_buf: [intercom.max_id_bytes + 5]u8 = undefined;
+    var name_buf: [intercom.stem_buffer_bytes + 5]u8 = undefined;
     for (0..close_snapshot.count) |i| {
-        const id = close_snapshot.ids[i][0..close_snapshot.id_lens[i]];
+        const stem = close_snapshot.stems[i][0..close_snapshot.stem_lens[i]];
         for ([_][]const u8{ ".json", ".lock" }) |ext| {
-            const name = std.mem.print(&name_buf, "{s}{s}", .{ id, ext }) catch continue;
+            const name = std.mem.print(&name_buf, "{s}{s}", .{ stem, ext }) catch continue;
             // Best-effort exit cleanup; the OS releases flock on process exit.
             dir.deleteFile(io, name) catch {};
         }
@@ -302,34 +319,15 @@ pub fn removeFilesForClose() void {
     close_snapshot.count = 0;
 }
 
-fn openFolder(alloc: Allocator) !std.Io.Dir {
-    const home = io_mod.homeDir() orelse return error.NoHome;
-    const root_path = try profile_paths.rootDir(alloc, home);
+fn openScopeFolder(alloc: Allocator, scope: []const u8) !std.Io.Dir {
+    // Prefer `fxHomeParent()` so `$FX_HOME` works even when `HOME` is unset.
+    const parent = profile_paths.fxHomeParent() orelse io_mod.homeDir() orelse return error.NoHome;
+    const root_path = try profile_paths.rootDir(alloc, parent);
     defer alloc.free(root_path);
     const io = io_mod.getIo();
     var root = try std.Io.Dir.cwd().createDirPathOpen(io, root_path, .{ .permissions = .fromMode(0o700) });
     defer root.close(io);
-    return intercom.openFolder(io, root);
-}
-
-fn fail(state: *State, now: i64, id: []const u8, err: anyerror) void {
-    state.retry_at_ms = now + retry_after_ms;
-    debug_trace.logf("intercom", "event=offer_failed session={s} err={s}", .{ id, @errorName(err) });
-}
-
-fn changed(offered: *const Offered, chat: Chat) bool {
-    return offered.state != chat.state or
-        !std.mem.eql(u8, offered.mode, chat.mode) or
-        !std.mem.eql(u8, offered.title.items, chat.title);
-}
-
-fn processId() i32 {
-    return @intCast(std.c.getpid());
-}
-
-fn findOffered(items: []Offered, id: []const u8) ?*Offered {
-    for (items) |*item| if (std.mem.eql(u8, item.offer.chatId(), id)) return item;
-    return null;
+    return intercom.openScopeFolder(io, root, scope);
 }
 
 fn findChat(chats: []const Chat, id: []const u8) ?Chat {
@@ -337,22 +335,23 @@ fn findChat(chats: []const Chat, id: []const u8) ?Chat {
     return null;
 }
 
-test "removeFilesForClose unlinks snapshotted offers without allocating" {
+test "removeFilesForClose unlinks snapshotted nonced offers without allocating" {
     const io = io_mod.getIo();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "sess-a.json", .data = "{}" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "sess-a.lock", .data = "" });
-    defer publishCloseSnapshot(null, &.{});
+    const stem = "sess-a.0123456789abcdef";
+    try tmp.dir.writeFile(io, .{ .sub_path = stem ++ ".json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = stem ++ ".lock", .data = "" });
+    defer publishCloseSnapshot(null, null);
     {
         close_mutex.lockUncancelable(io);
         defer close_mutex.unlock(io);
         close_snapshot.dir = tmp.dir;
         close_snapshot.count = 1;
-        @memcpy(close_snapshot.ids[0][0.."sess-a".len], "sess-a");
-        close_snapshot.id_lens[0] = "sess-a".len;
+        @memcpy(close_snapshot.stems[0][0..stem.len], stem);
+        close_snapshot.stem_lens[0] = stem.len;
     }
     removeFilesForClose();
-    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "sess-a.json", .{}));
-    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "sess-a.lock", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, stem ++ ".json", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, stem ++ ".lock", .{}));
 }
