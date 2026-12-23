@@ -5,7 +5,7 @@ import { createServer, connect as netConnect, type AddressInfo, type Socket } fr
 import { createServer as createTlsServer, type TLSSocket } from "node:tls";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, fxChildEnv, REPO_ROOT, runFx } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, fxChildEnv, REPO_ROOT, runFx } from "../evals/eval-helpers";
 import { completion, neverAnswers, stallsAfterFirstChunk, toolCompletion, createConfiguredProviderFixture as fixture } from "./fixtures/chat-completions";
 import * as messagesFake from "./fixtures/anthropic-messages";
 import * as responsesFake from "./fixtures/responses";
@@ -4236,4 +4236,787 @@ describe("a custom connection as a run's choice", () => {
       expect(f.requests).toHaveLength(0);
     } finally { f.close(); }
   }, 60_000);
+});
+
+describe("sse keepalive stall handling", () => {
+  type StreamProtocol = "openai-chat-completions" | "openai-responses" | "anthropic-messages";
+
+  interface AttemptRecord {
+    number: number;
+    path: string;
+    startedAtMs: number;
+    closedAtMs: number | null;
+    closedBy: "client" | "server" | "error";
+    writes: number;
+    closed: Promise<void>;
+  }
+
+  interface RawChunkedWriter {
+    readonly alive: boolean;
+    sendHeaders(): void;
+    write(data: string | Uint8Array): boolean;
+    end(): void;
+    closeRaw(): void;
+  }
+
+  interface StreamPacer {
+    paceLater(ms: number, fn: () => void): void;
+    scheduleTicks(
+      writer: RawChunkedWriter,
+      offsetsMs: readonly number[],
+      emit: (index: number) => void,
+      onDone?: () => void,
+      doneAfterMs?: number,
+    ): void;
+  }
+
+  const STREAM_PATH: Record<StreamProtocol, string> = {
+    "openai-chat-completions": "/v1/chat/completions",
+    "openai-responses": "/v1/responses",
+    "anthropic-messages": "/v1/messages",
+  };
+
+  const UTF8_BOM = Buffer.from([0xef, 0xbb, 0xbf]);
+  const CREATED_AT = 1794248476;
+
+  function sseFrame(event: string, data: unknown): string {
+    return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+  }
+
+  function chatOpenChunk(): string {
+    return `data: ${JSON.stringify({ id: "c-ka", model: "local-model", choices: [{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }] })}\n\n`;
+  }
+
+  function chatFinalNoDone(text: string): string {
+    return (
+      `data: ${JSON.stringify({ id: "c-ka", model: "local-model", choices: [{ index: 0, delta: { content: text }, finish_reason: null }] })}\n\n` +
+      `data: ${JSON.stringify({ id: "c-ka", model: "local-model", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n` +
+      `data: ${JSON.stringify({ id: "c-ka", model: "local-model", choices: [], usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 } })}\n\n`
+    );
+  }
+
+  function chatFinal(text: string): string {
+    return chatFinalNoDone(text) + "data: [DONE]\n\n";
+  }
+
+  function responsesFull(text: string): string {
+    const resp = (status: string, extra: Record<string, unknown> = {}) => ({
+      id: "resp-ka",
+      object: "response",
+      created_at: CREATED_AT,
+      completed_at: null,
+      status,
+      error: null,
+      incomplete_details: null,
+      model: "local-model",
+      output: [],
+      usage: null,
+      ...extra,
+    });
+    const part = { type: "output_text", text, annotations: [] };
+    const item = { id: "msg-ka", type: "message", role: "assistant", status: "completed", content: [part] };
+    const done = resp("completed", {
+      completed_at: CREATED_AT,
+      output: [item],
+      usage: { input_tokens: 10, input_tokens_details: { cached_tokens: 0 }, output_tokens: 2, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 12 },
+    });
+    let seq = 0;
+    return (
+      sseFrame("response.created", { type: "response.created", response: resp("in_progress"), sequence_number: seq++ }) +
+      sseFrame("response.in_progress", { type: "response.in_progress", response: resp("in_progress"), sequence_number: seq++ }) +
+      sseFrame("response.output_item.added", { type: "response.output_item.added", output_index: 0, item: { ...item, status: "in_progress", content: [] }, sequence_number: seq++ }) +
+      sseFrame("response.content_part.added", { type: "response.content_part.added", item_id: "msg-ka", output_index: 0, content_index: 0, part: { ...part, text: "" }, sequence_number: seq++ }) +
+      sseFrame("response.output_text.delta", { type: "response.output_text.delta", item_id: "msg-ka", output_index: 0, content_index: 0, delta: text, sequence_number: seq++ }) +
+      sseFrame("response.output_text.done", { type: "response.output_text.done", item_id: "msg-ka", output_index: 0, content_index: 0, text, sequence_number: seq++ }) +
+      sseFrame("response.content_part.done", { type: "response.content_part.done", item_id: "msg-ka", output_index: 0, content_index: 0, part, sequence_number: seq++ }) +
+      sseFrame("response.output_item.done", { type: "response.output_item.done", output_index: 0, item, sequence_number: seq++ }) +
+      sseFrame("response.completed", { type: "response.completed", response: done, sequence_number: seq++ })
+    );
+  }
+
+  function anthropicFull(text: string): string {
+    return (
+      sseFrame("message_start", { type: "message_start", message: { id: "msg-ka", type: "message", role: "assistant", model: "local-model", content: [], usage: { input_tokens: 10, output_tokens: 0 } } }) +
+      sseFrame("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }) +
+      sseFrame("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } }) +
+      sseFrame("content_block_stop", { type: "content_block_stop", index: 0 }) +
+      sseFrame("message_delta", { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { input_tokens: 10, cache_read_input_tokens: 0, output_tokens: 2 } }) +
+      sseFrame("message_stop", { type: "message_stop" })
+    );
+  }
+
+  function fullReply(protocol: StreamProtocol, text: string): string {
+    if (protocol === "openai-chat-completions") return chatFinal(text);
+    if (protocol === "openai-responses") return responsesFull(text);
+    return anthropicFull(text);
+  }
+
+  function parseRequestPath(buf: Buffer): string | null {
+    const headerEnd = buf.indexOf("\r\n\r\n");
+    if (headerEnd < 0) return null;
+    const head = buf.subarray(0, headerEnd).toString("latin1");
+    const lines = head.split("\r\n");
+    const path = (lines[0]?.split(" ")[1] ?? "").split("?")[0] ?? "";
+    const headers: Record<string, string> = {};
+    for (let i = 1; i < lines.length; i += 1) {
+      const colon = lines[i]!.indexOf(":");
+      if (colon > 0) headers[lines[i]!.slice(0, colon).trim().toLowerCase()] = lines[i]!.slice(colon + 1).trim();
+    }
+    const body = buf.subarray(headerEnd + 4);
+    if ((headers["transfer-encoding"] ?? "").toLowerCase().includes("chunked")) {
+      let pos = 0;
+      while (true) {
+        const lineEnd = body.indexOf("\r\n", pos);
+        if (lineEnd < 0) return null;
+        const size = Number.parseInt(body.subarray(pos, lineEnd).toString("ascii").split(";")[0] ?? "", 16);
+        if (Number.isNaN(size)) return null;
+        pos = lineEnd + 2;
+        if (size === 0) return body.length >= pos + 2 ? path : null;
+        if (body.length < pos + size + 2) return null;
+        pos += size + 2;
+      }
+    }
+    const length = headers["content-length"] ? Number.parseInt(headers["content-length"], 10) : 0;
+    return body.length >= length ? path : null;
+  }
+
+  // Raw node:net server with TCP_NODELAY so HTTP 200 headers (including the
+  // terminating CRLFCRLF) reach fx immediately with zero body bytes. Bun.serve
+  // withholds the header terminator until the first non-empty body chunk, which
+  // would keep fx inside first_response_ms instead of timeouts.stall_ms.
+  async function createRawSseFixture(
+    protocol: StreamProtocol,
+    stallMs: number,
+    onAttempt: (writer: RawChunkedWriter, attempt: AttemptRecord, pace: StreamPacer) => void | Promise<void>,
+  ) {
+    const home = createIsolatedTestHome();
+    let server: ReturnType<typeof createServer> | undefined;
+    try {
+    const workspace = join(home, "workspace");
+    mkdirSync(workspace);
+    mkdirSync(join(home, ".fx"), { mode: 0o700 });
+
+    const requests: AttemptRecord[] = [];
+    const unexpectedPaths: string[] = [];
+    const sockets = new Set<Socket>();
+    const timers = new Set<ReturnType<typeof setTimeout>>();
+
+    const paceLater = (ms: number, fn: () => void) => {
+      const id = setTimeout(() => {
+        timers.delete(id);
+        fn();
+      }, ms);
+      timers.add(id);
+    };
+
+    const scheduleTicks: StreamPacer["scheduleTicks"] = (writer, offsetsMs, emit, onDone, doneAfterMs = 100) => {
+      for (let i = 0; i < offsetsMs.length; i += 1) {
+        const delay = offsetsMs[i]!;
+        const idx = i;
+        paceLater(delay, () => {
+          if (writer.alive) emit(idx);
+        });
+      }
+      if (onDone && offsetsMs.length > 0) {
+        paceLater(offsetsMs.at(-1)! + doneAfterMs, () => {
+          if (writer.alive) onDone();
+        });
+      }
+    };
+
+    const pace: StreamPacer = { paceLater, scheduleTicks };
+
+    const activeServer = createServer((socket) => {
+      socket.setNoDelay(true);
+      sockets.add(socket);
+      let buf = Buffer.alloc(0);
+      let handled = false;
+      socket.on("close", () => sockets.delete(socket));
+      socket.on("error", () => {});
+      socket.on("data", (chunk) => {
+        if (handled) return;
+        buf = Buffer.concat([buf, chunk]);
+        const path = parseRequestPath(buf);
+        if (path === null) return;
+        handled = true;
+        if (path !== STREAM_PATH[protocol]) {
+          unexpectedPaths.push(path);
+          socket.end("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 10\r\nConnection: close\r\n\r\nunexpected");
+          return;
+        }
+        const startedAtMs = performance.now();
+        let resolveClosed!: () => void;
+        const closed = new Promise<void>((resolve) => { resolveClosed = resolve; });
+        const record: AttemptRecord = {
+          number: requests.length + 1,
+          path,
+          startedAtMs,
+          closedAtMs: null,
+          closedBy: "client",
+          writes: 0,
+          closed,
+        };
+        requests.push(record);
+        let ended = false;
+        socket.on("close", () => {
+          ended = true;
+          if (record.closedAtMs === null) record.closedAtMs = performance.now() - startedAtMs;
+          resolveClosed();
+        });
+        socket.on("error", () => {
+          if (record.closedAtMs === null && record.closedBy === "client") record.closedBy = "error";
+        });
+        const writer: RawChunkedWriter = {
+          get alive() {
+            return !ended && !socket.destroyed && socket.writable;
+          },
+          sendHeaders() {
+            if (!writer.alive) return;
+            socket.write(
+              "HTTP/1.1 200 OK\r\n" +
+              "content-type: text/event-stream\r\n" +
+              "cache-control: no-cache\r\n" +
+              "transfer-encoding: chunked\r\n" +
+              "connection: close\r\n\r\n",
+            );
+          },
+          write(data) {
+            if (!writer.alive) return false;
+            const payload = typeof data === "string" ? Buffer.from(data, "utf8") : data;
+            if (payload.length === 0) return true;
+            try {
+              socket.write(Buffer.concat([
+                Buffer.from(`${payload.length.toString(16)}\r\n`, "ascii"),
+                payload,
+                Buffer.from("\r\n", "ascii"),
+              ]));
+              record.writes += 1;
+              return true;
+            } catch {
+              return false;
+            }
+          },
+          end() {
+            if (ended || socket.destroyed || record.closedAtMs !== null) return;
+            ended = true;
+            record.closedBy = "server";
+            try { socket.end("0\r\n\r\n"); } catch {}
+          },
+          closeRaw() {
+            if (ended || socket.destroyed || record.closedAtMs !== null) return;
+            ended = true;
+            record.closedBy = "server";
+            try { socket.end(); } catch {}
+          },
+        };
+        Promise.resolve(onAttempt(writer, record, pace)).catch(() => writer.end());
+      });
+    });
+
+    server = activeServer;
+    await new Promise<void>((resolve, reject) => {
+      activeServer.once("error", reject);
+      activeServer.listen(0, "127.0.0.1", resolve);
+    });
+    const base = `http://127.0.0.1:${(activeServer.address() as AddressInfo).port}`;
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({
+      provider: "local",
+      auto_upgrade: false,
+      permission_mode: "ask",
+      providers: {
+        local: {
+          protocol,
+          base_url: `${base}/v1`,
+          auth: { type: "none" },
+          timeouts: { stall_ms: stallMs },
+          model_metadata: {
+            "local-model": { context_window: 262144, max_output_tokens: 8192, supports_tool_use: true },
+          },
+        },
+      },
+      models: { local: "local-model" },
+    }), { mode: 0o600 });
+
+    const env: Record<string, string | undefined> = {
+      HOME: home,
+      FX_HOME: join(home, ".fx"),
+      NO_COLOR: "1",
+      FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_TEST_SKIP_ONBOARDING: "1",
+      FX_PROVIDER: undefined,
+      FX_MODEL: undefined,
+      FX_AUTH_MODE: undefined,
+      AI_GATEWAY_API_KEY: undefined,
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_GATEWAY_BASE_URL: `${base}/unexpected-gateway`,
+      FX_GATEWAY_CHAT_URL: `${base}/unexpected-gateway/v4/ai/language-model`,
+      FX_TEST_GATEWAY_CHAT_URL: `${base}/unexpected-gateway/v4/ai/language-model`,
+      FX_TEST_GATEWAY_MODELS_URL: `${base}/unexpected-gateway/coding-agent/v1/models`,
+      FX_TEST_GATEWAY_CREDITS_URL: `${base}/unexpected-gateway/coding-agent/v1/credits`,
+      FX_TEST_GEMINI_BASE_URL: `${base}/unexpected-gemini`,
+      FX_TEST_OPENAI_CODEX_RESPONSES_URL: `${base}/unexpected-gateway`,
+      FX_TEST_XAI_GROK_RESPONSES_URL: `${base}/unexpected-gateway`,
+    };
+
+    return {
+      home,
+      workspace,
+      env,
+      requests,
+      unexpectedPaths,
+      async close() {
+        for (const id of timers) clearTimeout(id);
+        timers.clear();
+        for (const socket of sockets) socket.destroy();
+        if (activeServer.listening) await new Promise<void>((resolve) => activeServer.close(() => resolve()));
+        cleanupIsolatedTestHome(home);
+      },
+    };
+    } catch (err) {
+      if (server?.listening) server.close();
+      cleanupIsolatedTestHome(home);
+      throw err;
+    }
+  }
+
+  function periodicOffsets(count: number, stepMs: number, startMs = 0): number[] {
+    return Array.from({ length: count }, (_, i) => startMs + i * stepMs);
+  }
+
+  test.each<StreamProtocol>([
+    "openai-chat-completions",
+    "openai-responses",
+    "anthropic-messages",
+  ])("comment keepalives before first data keep %s alive past stall_ms", async (protocol) => {
+    const f = await createRawSseFixture(protocol, 500, (w, attempt, pace) => {
+      w.sendHeaders();
+      if (attempt.number >= 2) {
+        w.write(fullReply(protocol, "UNEXPECTED_RETRY"));
+        w.end();
+        return;
+      }
+      // 11 pings at 0..1000 ms, then final reply at 1100 ms (> 2x stall_ms).
+      pace.scheduleTicks(
+        w,
+        periodicOffsets(11, 100),
+        () => { w.write(": keep-alive\n\n"); },
+        () => {
+          w.write(fullReply(protocol, "KEEPALIVE_BEFORE_DATA_OK"));
+          w.end();
+        },
+      );
+    });
+    try {
+      const result = await runFx(["ask", "--json", "--no-save", "say hello"], {
+        cwd: f.workspace,
+        env: f.env,
+        timeoutMs: 15_000,
+      });
+      expect(f.unexpectedPaths).toEqual([]);
+      expect(result.code, result.stderr).toBe(0);
+      expect(f.requests).toHaveLength(1);
+      expect(JSON.parse(result.stdout).final_output).toBe("KEEPALIVE_BEFORE_DATA_OK");
+    } finally {
+      await f.close();
+    }
+  }, 20_000);
+
+  test.each<readonly [string, number, (pace: StreamPacer, w: RawChunkedWriter, tag: string) => void]>([
+    [
+      "ping LF",
+      500,
+      (pace, w, tag) => {
+        w.write(chatOpenChunk());
+        pace.scheduleTicks(w, periodicOffsets(11, 100), () => { w.write(": ping\n"); }, () => { w.write(chatFinal(tag)); w.end(); });
+      },
+    ],
+    [
+      "empty comment LF",
+      500,
+      (pace, w, tag) => {
+        w.write(chatOpenChunk());
+        pace.scheduleTicks(w, periodicOffsets(11, 100), () => { w.write(":\n"); }, () => { w.write(chatFinal(tag)); w.end(); });
+      },
+    ],
+    [
+      "ping CRLF",
+      500,
+      (pace, w, tag) => {
+        w.write(chatOpenChunk());
+        pace.scheduleTicks(w, periodicOffsets(11, 100), () => { w.write(": ping\r\n"); }, () => { w.write(chatFinal(tag)); w.end(); });
+      },
+    ],
+    [
+      "ping bare CR",
+      500,
+      (pace, w, tag) => {
+        w.write(chatOpenChunk());
+        pace.scheduleTicks(w, periodicOffsets(11, 100), () => { w.write(": ping\r"); }, () => { w.write(chatFinal(tag)); w.end(); });
+      },
+    ],
+    [
+      "leading UTF-8 BOM comment",
+      1_000,
+      (pace, w, tag) => {
+        // Place the BOM-prefixed first comment at 500 ms and the next comment at
+        // 1,250 ms (final reply at 2,200 ms) so a missing BOM strip on line 1
+        // stalls at 1,000 ms while a valid reset keeps 250 ms headroom (750 < 1,000).
+        const bomPing = Buffer.concat([UTF8_BOM, Buffer.from(": ping\n", "utf8")]);
+        pace.scheduleTicks(
+          w,
+          [500, 1_250, 1_650, 1_950],
+          (i) => { w.write(i === 0 ? bomPing : ": ping\n"); },
+          () => { w.write(chatFinal(tag)); w.end(); },
+          250,
+        );
+      },
+    ],
+    [
+      "comment split across two TCP writes",
+      500,
+      (pace, w, tag) => {
+        w.write(chatOpenChunk());
+        // Chain each half and schedule the final reply strictly after the last
+        // line terminator so timer jitter cannot merge chatFinal onto ":".
+        const total = 11;
+        const sendSplit = (index: number) => {
+          if (!w.alive) return;
+          w.write(":");
+          pace.paceLater(40, () => {
+            if (!w.alive) return;
+            w.write(" ping\n");
+            if (index + 1 < total) {
+              pace.paceLater(60, () => sendSplit(index + 1));
+            } else {
+              pace.paceLater(200, () => {
+                if (!w.alive) return;
+                w.write(chatFinal(tag));
+                w.end();
+              });
+            }
+          });
+        };
+        sendSplit(0);
+      },
+    ],
+    [
+      "comment between multi-line data lines",
+      500,
+      (pace, w, tag) => {
+        w.write('data: {"id":"c-ka","model":"local-model","choices":[{"index":0,\n');
+        pace.scheduleTicks(w, periodicOffsets(11, 100), () => { w.write(": ping\n"); }, () => {
+          w.write(`data: "delta":{"content":${JSON.stringify(tag)}},"finish_reason":null}]}\n\n`);
+          w.write(`data: ${JSON.stringify({ id: "c-ka", model: "local-model", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`);
+          w.end();
+        });
+      },
+    ],
+    [
+      "comment before data: [DONE]",
+      500,
+      (pace, w, tag) => {
+        w.write(chatFinalNoDone(tag));
+        pace.scheduleTicks(w, periodicOffsets(11, 100), () => { w.write(": ping\n"); }, () => { w.write("data: [DONE]\n\n"); w.end(); });
+      },
+    ],
+  ])("comment framing variant (%s) keeps chat-completions stream alive", async (label, stallMs, drive) => {
+    const tag = `VARIANT_OK_${label.replaceAll(/[^A-Za-z0-9]+/g, "_")}`;
+    const f = await createRawSseFixture("openai-chat-completions", stallMs, (w, attempt, pace) => {
+      w.sendHeaders();
+      if (attempt.number >= 2) {
+        w.write(chatFinal("UNEXPECTED_RETRY"));
+        w.end();
+        return;
+      }
+      drive(pace, w, tag);
+    });
+    try {
+      const result = await runFx(["ask", "--json", "--no-save", "say hello"], {
+        cwd: f.workspace,
+        env: f.env,
+        timeoutMs: 15_000,
+      });
+      expect(f.unexpectedPaths).toEqual([]);
+      expect(result.code, result.stderr).toBe(0);
+      expect(f.requests).toHaveLength(1);
+      expect(JSON.parse(result.stdout).final_output).toBe(tag);
+    } finally {
+      await f.close();
+    }
+  }, 20_000);
+
+  test("stalls after keepalive comments stop instead of at the initial window", async () => {
+    let lastPingAtMs: number | null = null;
+    const f = await createRawSseFixture("openai-chat-completions", 500, (w, attempt, pace) => {
+      w.sendHeaders();
+      // Emit keepalives through 400 ms, then leave the socket open and silent.
+      pace.scheduleTicks(w, [0, 100, 200, 300, 400], (i) => {
+        if (w.write(": keep-alive\n\n") && i === 4) {
+          lastPingAtMs = performance.now() - attempt.startedAtMs;
+        }
+      });
+    });
+    try {
+      const result = await runFx(["ask", "--json", "--no-save", "say hello"], {
+        cwd: f.workspace,
+        env: { ...f.env, FX_TEST_RECOVERY_RETRY_BUDGET_MS: "100" },
+        timeoutMs: 15_000,
+      });
+      expect(f.unexpectedPaths).toEqual([]);
+      expect(f.requests).toHaveLength(1);
+      await f.requests[0]!.closed;
+      const closedAtMs = f.requests[0]!.closedAtMs!;
+      expect(closedAtMs).toBeGreaterThanOrEqual(880);
+      expect(lastPingAtMs).not.toBeNull();
+      expect(closedAtMs - lastPingAtMs!).toBeGreaterThanOrEqual(490);
+      expect(closedAtMs).toBeLessThan(2_500);
+      expect(result.code).toBe(1);
+      expect(JSON.parse(result.stdout).error).toBe("StreamStalled");
+    } finally {
+      await f.close();
+    }
+  }, 20_000);
+
+  test("zero bytes after HTTP 200 headers stalls and retries", async () => {
+    const f = await createRawSseFixture("openai-chat-completions", 400, (w, attempt) => {
+      w.sendHeaders();
+      if (attempt.number >= 2) {
+        w.write(chatFinal("SILENCE_RETRY_OK"));
+        w.end();
+      }
+    });
+    try {
+      const result = await runFx(["ask", "--json", "--no-save", "say hello"], {
+        cwd: f.workspace,
+        env: f.env,
+        timeoutMs: 15_000,
+      });
+      expect(f.unexpectedPaths).toEqual([]);
+      expect(result.code, result.stderr).toBe(0);
+      expect(f.requests).toHaveLength(2);
+      expect(f.requests[0]!.writes).toBe(0);
+      await f.requests[0]!.closed;
+      expect(f.requests[0]!.closedAtMs!).toBeGreaterThanOrEqual(380);
+      expect(f.requests[0]!.closedAtMs!).toBeLessThan(1_500);
+      expect(JSON.parse(result.stdout).final_output).toBe("SILENCE_RETRY_OK");
+    } finally {
+      await f.close();
+    }
+  }, 20_000);
+
+  interface NegativeSignalCase {
+    label: string;
+    stallMs: number;
+    offsetsMs: number[];
+    maxCloseMs: number;
+    finishOnDone: boolean;
+    frameAt: (index: number) => string | Uint8Array;
+  }
+
+  test.each<NegativeSignalCase>([
+    { label: "bare LF", stallMs: 400, offsetsMs: periodicOffsets(12, 100), maxCloseMs: 1_500, finishOnDone: true, frameAt: () => "\n" },
+    // Single-shot mid-window write at 400 ms: a buggy reset pushes the 800 ms deadline to ~1,200 ms.
+    { label: "BOM-only blank line", stallMs: 800, offsetsMs: [400], maxCloseMs: 1_050, finishOnDone: false, frameAt: () => Buffer.concat([UTF8_BOM, Buffer.from("\n", "utf8")]) },
+    { label: "data-less event line", stallMs: 400, offsetsMs: periodicOffsets(12, 100), maxCloseMs: 1_500, finishOnDone: true, frameAt: () => "event: ping\n\n" },
+    { label: "unterminated comment", stallMs: 800, offsetsMs: [400], maxCloseMs: 1_050, finishOnDone: false, frameAt: () => ": partial" },
+  ])("non-comment signal ($label) does not reset stall_ms", async ({ stallMs, offsetsMs, maxCloseMs, finishOnDone, frameAt }) => {
+    const f = await createRawSseFixture("openai-chat-completions", stallMs, (w, attempt, pace) => {
+      w.sendHeaders();
+      if (attempt.number >= 2) {
+        w.write(chatFinal("NEGATIVE_RETRY_OK"));
+        w.end();
+        return;
+      }
+      pace.scheduleTicks(
+        w,
+        offsetsMs,
+        (i) => { w.write(frameAt(i)); },
+        finishOnDone
+          ? () => {
+              w.write(chatFinal("SHOULD_HAVE_STALLED"));
+              w.end();
+            }
+          : undefined,
+      );
+    });
+    try {
+      const result = await runFx(["ask", "--json", "--no-save", "say hello"], {
+        cwd: f.workspace,
+        env: f.env,
+        timeoutMs: 15_000,
+      });
+      expect(f.unexpectedPaths).toEqual([]);
+      expect(result.code, result.stderr).toBe(0);
+      expect(f.requests).toHaveLength(2);
+      expect(f.requests[0]!.writes).toBeGreaterThanOrEqual(1);
+      await f.requests[0]!.closed;
+      expect(f.requests[0]!.closedAtMs!).toBeGreaterThanOrEqual(stallMs - 20);
+      expect(f.requests[0]!.closedAtMs!).toBeLessThan(maxCloseMs);
+      expect(JSON.parse(result.stdout).final_output).toBe("NEGATIVE_RETRY_OK");
+    } finally {
+      await f.close();
+    }
+  }, 20_000);
+
+  test("comments stay out of reply output and count toward the 1 MiB event cap", async () => {
+    const isolated = await createRawSseFixture("openai-chat-completions", 2_000, (w) => {
+      w.sendHeaders();
+      w.write(': data: {"fake":true}\n\n');
+      w.write(chatOpenChunk());
+      w.write(": ignored-mid-stream\n");
+      w.write(chatFinal("CLEAN_REPLY_ONLY"));
+      w.end();
+    });
+    try {
+      const ok = await runFx(["ask", "--json", "--no-save", "say hello"], {
+        cwd: isolated.workspace,
+        env: isolated.env,
+        timeoutMs: 15_000,
+      });
+      expect(isolated.unexpectedPaths).toEqual([]);
+      expect(ok.code, ok.stderr).toBe(0);
+      expect(isolated.requests).toHaveLength(1);
+      expect(ok.stdout).not.toContain("fake");
+      expect(ok.stdout).not.toContain("ignored-mid-stream");
+      const json = JSON.parse(ok.stdout);
+      expect(json.final_output).toBe("CLEAN_REPLY_ONLY");
+      expect(json.output).toBe("CLEAN_REPLY_ONLY");
+    } finally {
+      await isolated.close();
+    }
+
+    // 80,650 * 13 B = 1,048,450 B of comments (126 B under 1 MiB), pushed over
+    // the 1 MiB (1,048,576 B) combined cap by the following data event.
+    const commentLine = ": keep-alive\n";
+    const commentLines = 80_650;
+    const commentBytes = commentLine.length * commentLines;
+    const tailEvent = chatFinal("OVER_CAP_" + "x".repeat(80));
+    expect(commentBytes).toBe(1_048_450);
+    expect(commentBytes + Buffer.byteLength(tailEvent, "utf8")).toBeGreaterThan(1_048_576);
+
+    const capped = await createRawSseFixture("openai-chat-completions", 5_000, (w) => {
+      w.sendHeaders();
+      const batch = commentLine.repeat(1_000);
+      let remaining = commentLines;
+      while (remaining > 0 && w.alive) {
+        const count = Math.min(remaining, 1_000);
+        w.write(count === 1_000 ? batch : commentLine.repeat(count));
+        remaining -= count;
+      }
+      w.write(tailEvent);
+      w.end();
+    });
+    try {
+      const fail = await runFx(["ask", "--json", "--no-save", "say hello"], {
+        cwd: capped.workspace,
+        env: capped.env,
+        timeoutMs: 15_000,
+      });
+      expect(capped.unexpectedPaths).toEqual([]);
+      expect(capped.requests).toHaveLength(1);
+      expect(fail.code).toBe(1);
+      expect(JSON.parse(fail.stdout).error).toBe("EventTooLarge");
+    } finally {
+      await capped.close();
+    }
+  }, 25_000);
+
+  test("SIGINT cancels a keepalive-in-flight stream promptly and closes the socket", async () => {
+    let resolveFirstPing!: () => void;
+    const firstPingSent = new Promise<void>((resolve) => { resolveFirstPing = resolve; });
+    const f = await createRawSseFixture("openai-chat-completions", 5_000, (w, _attempt, pace) => {
+      w.sendHeaders();
+      w.write(": keep-alive\n\n");
+      resolveFirstPing();
+      pace.scheduleTicks(w, periodicOffsets(50, 100, 100), () => { w.write(": keep-alive\n\n"); });
+    });
+    const proc = bunSpawnFx(["ask", "--json", "--no-save", "say hello"], {
+      cwd: f.workspace,
+      env: fxChildEnv(f.env),
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const stdoutDone = new Response(proc.stdout).text();
+    const stderrDone = new Response(proc.stderr).text();
+    try {
+      const ready = await Promise.race([
+        firstPingSent.then(() => "ping" as const),
+        proc.exited.then(() => "exited" as const),
+      ]);
+      if (ready !== "ping") {
+        const [, stderr] = await Promise.all([stdoutDone, stderrDone]);
+        throw new Error(`fx exited before first keepalive (code=${proc.exitCode}, signal=${proc.signalCode}): ${stderr}`);
+      }
+      const sentAt = performance.now();
+      proc.kill("SIGINT");
+      const code = await proc.exited;
+      await f.requests[0]!.closed;
+      const elapsedMs = performance.now() - sentAt;
+      await Promise.all([stdoutDone, stderrDone]);
+      expect(elapsedMs).toBeLessThan(2_000);
+      expect(code === 130 || proc.signalCode === "SIGINT").toBe(true);
+      expect(f.requests).toHaveLength(1);
+      expect(f.requests[0]!.closedAtMs).not.toBeNull();
+      expect(f.unexpectedPaths).toEqual([]);
+    } finally {
+      if (proc.exitCode === null && proc.signalCode === null) {
+        proc.kill("SIGKILL");
+        await proc.exited;
+      }
+      await Promise.allSettled([stdoutDone, stderrDone]);
+      await f.close();
+    }
+  }, 15_000);
+
+  test("premature FIN after a keepalive retries promptly without waiting for stall_ms", async () => {
+    const f = await createRawSseFixture("openai-chat-completions", 10_000, (w, attempt, pace) => {
+      w.sendHeaders();
+      if (attempt.number >= 2) {
+        w.write(chatFinal("FIN_RETRY_OK"));
+        w.end();
+        return;
+      }
+      w.write(": keep-alive\n\n");
+      pace.paceLater(100, () => { w.closeRaw(); });
+    });
+    try {
+      const startedAt = performance.now();
+      const result = await runFx(["ask", "--json", "--no-save", "say hello"], {
+        cwd: f.workspace,
+        env: f.env,
+        timeoutMs: 15_000,
+      });
+      const elapsedMs = performance.now() - startedAt;
+      expect(f.unexpectedPaths).toEqual([]);
+      expect(result.code, result.stderr).toBe(0);
+      expect(f.requests).toHaveLength(2);
+      expect(elapsedMs).toBeLessThan(4_000);
+      expect(JSON.parse(result.stdout).final_output).toBe("FIN_RETRY_OK");
+    } finally {
+      await f.close();
+    }
+  }, 15_000);
+
+  test("retry budget anchored at first failure stops after the second stall", async () => {
+    const f = await createRawSseFixture("openai-chat-completions", 1_200, (w) => {
+      w.sendHeaders();
+    });
+    try {
+      const result = await runFx(["ask", "--json", "--no-save", "say hello"], {
+        cwd: f.workspace,
+        env: { ...f.env, FX_TEST_RECOVERY_RETRY_BUDGET_MS: "1100" },
+        timeoutMs: 15_000,
+      });
+      expect(f.unexpectedPaths).toEqual([]);
+      expect(f.requests).toHaveLength(2);
+      expect(result.code).toBe(1);
+      expect(JSON.parse(result.stdout).error).toBe("StreamStalled");
+      expect(result.stderr).toMatch(/· in 1s \(try 2\)/);
+    } finally {
+      await f.close();
+    }
+  }, 20_000);
 });
