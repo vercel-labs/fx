@@ -108,7 +108,7 @@ class PgsoCliTests(unittest.TestCase):
             self.assertNotIn("Traceback", cli.stderr)
             self.assertIn("invalid --shard", cli.stderr)
             self.assertLess(len(cli.stderr), 512)
-        for target in (None, "aarch64-macos"):
+        for target in (None, "x86_64-macos"):
             with self.subTest(target=target), self.assertRaises(SystemExit):
                 parse_args([*self.required_arguments("unit-tests"), *(("--target", target) if target else ())])
 
@@ -391,6 +391,9 @@ class PgsoCliTests(unittest.TestCase):
             verify_candidate=mock.Mock(return_value=candidate),
             profile_linked_benchmark_evidence=mock.Mock(return_value={}),
             run_behavior_corpus=mock.Mock(return_value=CorpusResult()),
+            run_differential_corpus=mock.Mock(
+                return_value=mock.Mock(status="passed", passed=1, failed=0, results=())
+            ),
             measure_startup=mock.Mock(return_value=()),
             measure_heavy_workloads=mock.Mock(side_effect=capture_heavy),
         ) as mocks, mock.patch.object(

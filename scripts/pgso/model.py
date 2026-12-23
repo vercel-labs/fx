@@ -15,6 +15,17 @@ from scripts.zig_imports import display
 
 
 SCENARIO_NAME = re.compile(r"[a-z0-9][a-z0-9-]*")
+# A Zig generic's instance name, which Zig numbers anew as other code changes.
+_RENUMBERED_GENERIC = re.compile(r"__func_\d+")
+
+
+def is_renumbered_generic(function: str) -> bool:
+    return _RENUMBERED_GENERIC.search(function) is not None
+
+
+def generic_base(name: str) -> str:
+    """A Zig generic's name without the numbers Zig gives its instances."""
+    return _RENUMBERED_GENERIC.sub("__func_", name)
 
 
 def is_scenario_name(name: object) -> bool:

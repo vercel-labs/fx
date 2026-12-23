@@ -161,6 +161,7 @@ pub const agent_stream_provider = agent_stream_provider_contract.Provider{
     .project_replay_fn = vercel_protocol.selectReplayParts,
     .split_terminal_replay_fn = vercel_protocol.splitTerminalReplay,
     .provider_compaction_fn = vercel_model_policy.providerCompaction,
+    .keeps_turns_after_block_fn = vercel_model_policy.keepsTurnsAfterBlock,
     .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
     .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
     .holds_compaction_block_fn = vercel_protocol.holdsCompactionBlock,
@@ -4947,6 +4948,7 @@ test "an OAuth request gives back no block that holds its body, its authorizatio
 
     // Both the OAuth request's own client and its caller give back only wiped
     // blocks: the client's connection block held all three marks.
+    try gateway_client.waitForOwnClientOpenJobs();
     var own: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
     var caller: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
     {

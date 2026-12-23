@@ -78,6 +78,8 @@ from scripts.pgso.model import (
     PgsoError,
     copy_file,
     entry_present,
+    generic_base,
+    is_renumbered_generic,
     move_file,
     read_sha256,
     read_text,
@@ -147,13 +149,6 @@ class ProfileTooOldError(PgsoError):
 # Dec 11: main's head against the Dec 11 profile had 207 mismatched, 2,826
 # renumbered generics, and 144 other functions with no record.
 MAX_STALE_MISMATCH_SHARE = 0.10
-
-# A Zig generic's instance name, which Zig numbers anew as other code changes.
-_RENUMBERED_GENERIC = re.compile(r"__func_\d+")
-
-
-def is_renumbered_generic(function: str) -> bool:
-    return _RENUMBERED_GENERIC.search(function) is not None
 
 # How close the stale candidate built on a night's own source commit, with that
 # night's profile, must come to the size of the candidate the night built.
@@ -436,11 +431,6 @@ def night_records(lines: Sequence[str]) -> dict[str, NightRecord]:
     if not records:
         raise PgsoError("the night's text profile holds no function record")
     return records
-
-
-def generic_base(name: str) -> str:
-    """A Zig generic's name without the numbers Zig gives its instances."""
-    return _RENUMBERED_GENERIC.sub("__func_", name)
 
 
 # How a renumbered generic with no record got its counts: from the one night
