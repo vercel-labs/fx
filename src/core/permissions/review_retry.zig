@@ -23,6 +23,12 @@ const types = @import("../shared/types.zig");
 const default_budget_ms: u64 = 2 * 60 * 1_000;
 /// The shortest budget `FX_TEST_REVIEW_RETRY_BUDGET_MS` may set.
 const min_test_budget_ms: u64 = 100;
+/// Per-attempt whole-request deadlines for retryable safety-review failures,
+/// indexed by transport retry count (0, 1, 2+).
+const attempt_timeout_schedule_ms = [_]u32{ 10_000, 20_000, 30_000 };
+/// Floor when clamping an attempt deadline to the remaining retry budget,
+/// unless the caller's own `max_timeout_ms` is smaller.
+pub const min_attempt_timeout_ms: u32 = 1_000;
 
 /// Returns `default_budget_ms`, or `value` when it is a whole number of
 /// milliseconds from `min_test_budget_ms` to the default.
@@ -31,6 +37,17 @@ pub fn budgetFromValue(value: ?[]const u8) u64 {
     const parsed = std.fmt.parseInt(u64, text, 10) catch return default_budget_ms;
     if (parsed < min_test_budget_ms or parsed > default_budget_ms) return default_budget_ms;
     return parsed;
+}
+
+/// Whole-request deadline for transport retry `retry_index`, bounded by
+/// `max_timeout_ms` and clamped to `@max(min_attempt_timeout_ms, remaining)`
+/// once the review's retry budget has started.
+pub fn attemptTimeoutMs(retry_index: usize, remaining_budget_ms: ?u64, max_timeout_ms: u32) u32 {
+    const scheduled = attempt_timeout_schedule_ms[@min(retry_index, attempt_timeout_schedule_ms.len - 1)];
+    const capped = @min(scheduled, max_timeout_ms);
+    const remaining = remaining_budget_ms orelse return capped;
+    const floor = @min(@as(u64, min_attempt_timeout_ms), @as(u64, max_timeout_ms));
+    return @intCast(@min(@as(u64, capped), @max(floor, remaining)));
 }
 
 /// Bytes kept of AI Gateway's reason for a refused send.
@@ -94,6 +111,9 @@ pub const Failure = struct {
     /// rather than 403 forbidden, quota/account-change refusal, or a separate
     /// direct API key such as `TYPESAFE_API_KEY`.
     authentication_rejected: bool = false,
+    /// True when the send failed because the connection's local address left
+    /// the machine (`error.LocalAddressGone`).
+    network_changed: bool = false,
 
     pub const Kind = enum {
         /// No path to the server; nothing was sent.
@@ -182,7 +202,11 @@ pub const Failure = struct {
             .connectivity_lost => .offline,
             .transport_interrupted, .stream_stalled, .unreadable_reply, .unnamed_os_error => .dropped,
         } else .rejected;
-        return .{ .kind = kind, .error_name = @errorName(err) };
+        return .{
+            .kind = kind,
+            .error_name = @errorName(err),
+            .network_changed = err == error.LocalAddressGone,
+        };
     }
 };
 
@@ -207,7 +231,7 @@ fn recoveryKind(kind: Failure.Kind) ?recovery.Failure.Kind {
 
 /// What the status line names in place of the failure, so a review's wait
 /// reads as the main chat's does, with the review in its place:
-/// `Waiting for safety review · retrying in 3s (try 2)`, then
+/// `Waiting for safety review · in 3s (try 2)`, then
 /// `Waiting for safety review · retrying (try 2)` while it sends again.
 const review_cause = "Waiting for safety review";
 
@@ -224,6 +248,7 @@ pub const Retry = struct {
     budget_ms: u64 = default_budget_ms,
     state: recovery.State = .{},
     started: bool = false,
+    first_failure_ms: u64 = 0,
     /// The module's newest status that no one has taken yet.
     pending: ?Planned = null,
 
@@ -251,6 +276,7 @@ pub const Retry = struct {
     pub fn failed(self: *Retry, failure: Failure, now_ms: u64) Next {
         const kind = recoveryKind(failure.kind) orelse return .stop;
         if (!self.started) {
+            self.first_failure_ms = now_ms;
             _ = recovery.step(&self.state, .{ .start = .{ .retry_budget_ms = self.budget_ms } }, now_ms);
             self.started = true;
         }
@@ -259,6 +285,7 @@ pub const Retry = struct {
             .retry_after_ms = failure.retry_after_ms,
             .resend_waits_ms = failure.resend_waits_ms,
             .cause_text = review_cause,
+            .network_changed = failure.network_changed,
         } }, now_ms);
         // A temporary failure either waits or, past the budget, finishes.
         if (plan.finish != null or plan.send != null) return .stop;
@@ -290,6 +317,13 @@ pub const Retry = struct {
         return recovery.nextAutomaticTry(&self.state);
     }
 
+    /// Milliseconds remaining in the retry budget at `now_ms`, or null before
+    /// the first retryable failure starts the budget.
+    pub fn remainingBudgetMs(self: *const Retry, now_ms: u64) ?u64 {
+        if (!self.started) return null;
+        return self.budget_ms -| (now_ms -| self.first_failure_ms);
+    }
+
     fn note(self: *Retry, plan: recovery.Plan) void {
         const status = plan.status orelse return;
         self.pending = .{ .status = status, .attempt = recovery.currentTry(&self.state) };
@@ -306,26 +340,30 @@ fn waitEnds(retry: *Retry, from_ms: u64) u64 {
     return now;
 }
 
-test "offline sends wait 1, 2, then 5 seconds, and the review stops past two minutes" {
+test "offline sends back off from 1 to 30 seconds with jitter, and the review stops past two minutes" {
     var retry: Retry = .{};
     const offline: Failure = .{ .kind = .offline, .error_name = "ConnectionRefused" };
     var now: u64 = 1_000_000;
-    const expected = [_]u64{ 1_000, 2_000, 5_000, 5_000 };
-    for (expected) |wait_ms| {
+    const expected = [_]u64{ 1_000, 2_000, 5_000, 10_000, 15_000, 30_000 };
+    for (expected) |base| {
         try testing.expectEqual(Retry.Next.wait, retry.failed(offline, now));
         const ended = waitEnds(&retry, now);
-        try testing.expectEqual(now + wait_ms, ended);
+        const waited = ended - now;
+        try testing.expect(waited <= base + 100);
+        try testing.expect(waited >= base * 80 / 100);
         now = ended;
     }
     var sends: usize = expected.len;
     while (retry.failed(offline, now) == .wait) {
-        now = waitEnds(&retry, now);
+        const ended = waitEnds(&retry, now);
+        try testing.expect(ended - now <= 30_000);
+        now = ended;
         sends += 1;
     }
-    // 1 + 2 + 5 * 23 = 118 seconds of waits; the next 5 would pass 120.
-    try testing.expectEqual(@as(usize, 25), sends);
+    // Jittered 1, 2, 5, 10, 15, 30, 30... fits 7 or 8 waits in two minutes.
+    try testing.expect(sends == 7 or sends == 8);
     try testing.expect(now - 1_000_000 <= default_budget_ms);
-    try testing.expect(now - 1_000_000 + 5_000 > default_budget_ms);
+    try testing.expect(now - 1_000_000 + 30_000 > default_budget_ms);
 }
 
 test "server failures back off from 1 to 30 seconds and keep at least 80 percent of each wait" {
@@ -388,6 +426,8 @@ test "transport errors map to the failure kinds the main chat uses" {
     try testing.expectEqual(Failure.Kind.dropped, Failure.ofError(error.ConnectionResetByPeer, .transport_interrupted).kind);
     try testing.expectEqual(Failure.Kind.dropped, Failure.ofError(error.StreamStalled, .stream_stalled).kind);
     try testing.expectEqualStrings("ConnectionSetupTimedOut", Failure.ofError(error.ConnectionSetupTimedOut, .connectivity_lost).error_name);
+    try testing.expect(Failure.ofError(error.LocalAddressGone, .transport_interrupted).network_changed);
+    try testing.expect(!Failure.ofError(error.ConnectionResetByPeer, .transport_interrupted).network_changed);
     try testing.expectEqual(Failure.Kind.dropped, Failure.ofHttpStatus(408, null).kind);
     try testing.expectEqual(@as(u16, 503), Failure.ofHttpStatus(503, 3).http_status);
     try testing.expectEqual(@as(?u32, 3_000), Failure.ofHttpStatus(503, 3).retry_after_ms);
@@ -456,7 +496,7 @@ test "a review's wait counts down to its next try, then names the try it sends, 
     // The wait for try 2 comes after one send.
     const waiting = retry.takeStatus().?;
     try testing.expectEqual(Status.Kind.waiting, waiting.status.kind);
-    try testing.expectEqualStrings("Waiting for safety review · retrying in 3s (try 2)", waiting.status.text.slice());
+    try testing.expectEqualStrings("Waiting for safety review · in 3s (try 2)", waiting.status.text.slice());
     try testing.expectEqual(@as(u16, 1), waiting.attempt);
     try testing.expectEqual(@as(?u16, 2), retry.nextTry());
     // Each second of the wait plans the next count; the same second plans
@@ -464,8 +504,8 @@ test "a review's wait counts down to its next try, then names the try it sends, 
     try testing.expect(!retry.due(500));
     try testing.expectEqual(@as(?Retry.Planned, null), retry.takeStatus());
     const expected = [_][]const u8{
-        "Waiting for safety review · retrying in 2s (try 2)",
-        "Waiting for safety review · retrying in 1s (try 2)",
+        "Waiting for safety review · in 2s (try 2)",
+        "Waiting for safety review · in 1s (try 2)",
     };
     for (expected, 1..) |text, second| {
         try testing.expect(!retry.due(second * 1_000));
@@ -486,7 +526,7 @@ test "a review's wait counts down to its next try, then names the try it sends, 
     // failed.
     try testing.expectEqual(Retry.Next.wait, retry.failed(.{ .kind = .offline, .error_name = "ConnectionRefused" }, 3_500));
     const again = retry.takeStatus().?;
-    try testing.expectEqualStrings("Waiting for safety review · retrying in 1s (try 3)", again.status.text.slice());
+    try testing.expectEqualStrings("Waiting for safety review · in 1s (try 3)", again.status.text.slice());
     try testing.expectEqual(@as(u16, 2), again.attempt);
     try testing.expectEqual(@as(?u16, 3), retry.nextTry());
 }
@@ -516,4 +556,22 @@ test "authentication_rejected distinguishes 401 unauthorized from 403, 400, and 
         .kind = .quota_exhausted,
         .http_status = .unauthorized,
     }).authentication_rejected);
+}
+
+test "attemptTimeoutMs escalates 10s, 20s, 30s and clamps to remaining budget" {
+    try testing.expectEqual(@as(u32, 10_000), attemptTimeoutMs(0, null, 30_000));
+    try testing.expectEqual(@as(u32, 20_000), attemptTimeoutMs(1, null, 30_000));
+    try testing.expectEqual(@as(u32, 30_000), attemptTimeoutMs(2, null, 30_000));
+    try testing.expectEqual(@as(u32, 30_000), attemptTimeoutMs(5, null, 30_000));
+    try testing.expectEqual(@as(u32, 12_000), attemptTimeoutMs(2, 12_000, 30_000));
+    try testing.expectEqual(@as(u32, 1_000), attemptTimeoutMs(2, 400, 30_000));
+    try testing.expectEqual(@as(u32, 50), attemptTimeoutMs(0, 0, 50));
+    try testing.expectEqual(@as(u32, 0), attemptTimeoutMs(0, null, 0));
+
+    var retry: Retry = .{ .budget_ms = 120_000 };
+    try testing.expectEqual(@as(?u64, null), retry.remainingBudgetMs(5_000));
+    try testing.expectEqual(Retry.Next.wait, retry.failed(Failure.ofHttpStatus(503, null), 10_000));
+    try testing.expectEqual(@as(?u64, 120_000), retry.remainingBudgetMs(10_000));
+    try testing.expectEqual(@as(?u64, 15_000), retry.remainingBudgetMs(115_000));
+    try testing.expectEqual(@as(?u64, 0), retry.remainingBudgetMs(200_000));
 }

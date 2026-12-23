@@ -866,6 +866,7 @@ pub fn knownErrorText(raw: []const u8) ?[]const u8 {
         .{ "ConnectionRefused", "connection refused" },
         .{ "ConnectionTimedOut", "connection timed out" },
         .{ "ConnectionSetupTimedOut", "connection took too long to open" },
+        .{ "OpenJobLimitReached", "too many pending connections" },
         .{ "LocalAddressGone", "network changed" },
         .{ "TlsInitializationFailed", "couldn't make a secure connection" },
         .{ "TlsConnectionTruncated", "secure connection ended early" },
@@ -883,7 +884,7 @@ pub fn knownErrorText(raw: []const u8) ?[]const u8 {
         .{ "ProxyConnectFailed", "the proxy refused the connection" },
         .{ "Timeout", "timed out" },
         .{ "StreamStalled", "stream stalled" },
-        .{ "UnknownHostName", "cannot resolve host" },
+        .{ "UnknownHostName", "cannot resolve host (check network)" },
         .{ "NameServerFailure", "DNS lookup failed" },
         .{ "NoAddressReturned", "DNS returned no address" },
         .{ "NetworkUnreachable", "network unreachable" },
@@ -934,7 +935,8 @@ pub fn knownErrorText(raw: []const u8) ?[]const u8 {
 
 test "knownErrorText gives fx's phrase for an error name and null for a name it has none for" {
     try std.testing.expectEqualStrings("DNS lookup failed", knownErrorText("NameServerFailure").?);
-    try std.testing.expectEqualStrings("cannot resolve host", knownErrorText("UnknownHostName").?);
+    try std.testing.expectEqualStrings("cannot resolve host (check network)", knownErrorText("UnknownHostName").?);
+    try std.testing.expectEqualStrings("too many pending connections", knownErrorText("OpenJobLimitReached").?);
     try std.testing.expectEqualStrings("DNS returned no address", knownErrorText("NoAddressReturned").?);
     try std.testing.expectEqualStrings("connection closed", knownErrorText("SocketUnconnected").?);
     try std.testing.expectEqualStrings("network changed", knownErrorText("LocalAddressGone").?);
@@ -3480,6 +3482,10 @@ pub const ProviderFailureCause = enum {
     uncoded_error,
     /// A stream that finished with an error that no error event explained.
     unexplained_error_finish,
+    /// The provider removed the request's compaction block, which it cannot
+    /// send, and said so only in a warning when the stream started
+    /// (vercel/ai#26605). fx stopped reading before any output.
+    removed_compaction_block,
 };
 
 pub const ProviderServiceTier = enum {

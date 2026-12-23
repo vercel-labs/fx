@@ -155,6 +155,8 @@ const ActionWords = struct {
 const action_words = std.StaticStringMap(ActionWords).initComptime(.{
     .{ "close", ActionWords{ .verb = "close", .doing = "closing", .done = "closed" } },
     .{ "stop", ActionWords{ .verb = "stop", .doing = "stopping", .done = "stopped" } },
+    .{ "approve", ActionWords{ .verb = "approve", .doing = "approving", .done = "approved" } },
+    .{ "deny", ActionWords{ .verb = "deny", .doing = "denying", .done = "denied" } },
     .{ "status", ActionWords{ .verb = "check", .doing = "checking", .done = "checked", .no_agent = "subagents" } },
     // A wait takes every report, whatever agent it names.
     .{ "wait", ActionWords{ .verb = "wait for", .doing = "waiting for", .done = "waited for", .target = "subagents" } },
@@ -203,8 +205,8 @@ fn namedTarget(scratch: Allocator, args: std.json.ObjectMap, action: []const u8)
 
 /// The `agent` a `subagent` call of `action` names, or null. The decoder reads
 /// an empty `agent` on a `status` or a `wait` as none, so such a call's row
-/// reads as it does without the key. A `stop`, `close`, or `message` needs an
-/// agent, so for those an empty one stays as written.
+/// reads as it does without the key. A `stop`, `close`, `approve`, `deny`, or
+/// `message` needs an agent, so for those an empty one stays as written.
 fn namedAgent(args: std.json.ObjectMap, action: []const u8) ?[]const u8 {
     const agent = tool_args.optionalStringArg(args, "agent") orelse return null;
     const optional = std.mem.eql(u8, action, "status") or std.mem.eql(u8, action, "wait");
@@ -1396,6 +1398,28 @@ pub fn subagentStatusLine(alloc: Allocator, call: ToolCall, output: []const u8) 
         if (ok != .bool or ok.bool != (delivery != .not_applied)) return null;
         return formatSubagentPlainAction(alloc, call, .{ .feedback = delivery });
     }
+    // `subagent` `approve` and `deny` return `ok: true` even when refused, when
+    // no approval request was waiting, or when it ended before answering
+    // (`src/core/subagent/tool_host.zig`). Allowlist the confirmed outcome
+    // prefixes so live, CLI, ACP, and resumed views never display `Approved` or
+    // `Denied` unless the action actually succeeded.
+    if (result.object.get("ok")) |ok_val| if (ok_val == .bool and ok_val.bool) {
+        if (tool_args.optionalStringArg(result.object, "result")) |msg| {
+            if (try subagentAction(scratch, call, .completed)) |done| {
+                if (std.mem.startsWith(u8, done.label, "approved ")) {
+                    const target = done.label["approved ".len..];
+                    if (std.mem.startsWith(u8, msg, "Allowed ")) return null;
+                    if (std.mem.startsWith(u8, msg, "Refused ")) return try alloc.print("refused {s}", .{target});
+                    return try alloc.print("couldn't approve {s}", .{target});
+                }
+                if (std.mem.startsWith(u8, done.label, "denied ")) {
+                    const target = done.label["denied ".len..];
+                    if (std.mem.startsWith(u8, msg, "Refused ")) return null;
+                    return try alloc.print("couldn't deny {s}", .{target});
+                }
+            }
+        }
+    };
     const pending = result.object.get("pending") orelse return null;
     if (pending != .bool or !pending.bool) return null;
     const ok = result.object.get("ok") orelse return null;
@@ -1446,6 +1470,22 @@ test "subagent pending result does not claim completion" {
     defer alloc.free(line);
     try std.testing.expectEqualStrings("worker still running · work", line);
     try std.testing.expect((try subagentStatusLine(alloc, call, "{\"ok\":true,\"result\":\"done\"}")) == null);
+    const approve_call: ToolCall = .{ .id = "a", .name = "subagent", .arguments_json = "{\"action\":\"approve\",\"agent\":\"worker\"}" };
+    const refused_line = (try subagentStatusLine(alloc, approve_call, "{\"ok\":true,\"result\":\"Refused worker's request: run touch ok.\"}")).?;
+    defer alloc.free(refused_line);
+    try std.testing.expectEqualStrings("refused worker", refused_line);
+    const expired_line = (try subagentStatusLine(alloc, approve_call, "{\"ok\":true,\"result\":\"worker's request: run touch ok is no longer waiting.\"}")).?;
+    defer alloc.free(expired_line);
+    try std.testing.expectEqualStrings("couldn't approve worker", expired_line);
+    try std.testing.expect((try subagentStatusLine(alloc, approve_call, "{\"ok\":true,\"result\":\"Allowed worker's request: run touch ok.\"}")) == null);
+    const none_approve = (try subagentStatusLine(alloc, approve_call, "{\"ok\":true,\"result\":\"worker has no approval request waiting.\"}")).?;
+    defer alloc.free(none_approve);
+    try std.testing.expectEqualStrings("couldn't approve worker", none_approve);
+    const deny_call: ToolCall = .{ .id = "d", .name = "subagent", .arguments_json = "{\"action\":\"deny\",\"agent\":\"worker\"}" };
+    try std.testing.expect((try subagentStatusLine(alloc, deny_call, "{\"ok\":true,\"result\":\"Refused worker's request: run touch ok.\"}")) == null);
+    const none_deny = (try subagentStatusLine(alloc, deny_call, "{\"ok\":true,\"result\":\"worker has no approval request waiting.\"}")).?;
+    defer alloc.free(none_deny);
+    try std.testing.expectEqualStrings("couldn't deny worker", none_deny);
 }
 
 test "subagent rows project request identity state and bounded safe previews" {
@@ -1462,6 +1502,12 @@ test "subagent rows project request identity state and bounded safe previews" {
         .{ .args = "{\"action\":\"close\",\"agent\":\"tester\"}", .state = .{ .stopped = "Failed" }, .label = "couldn't close tester", .detail = "" },
         .{ .args = "{\"action\":\"stop\",\"agent\":\"tester\"}", .state = .active, .label = "stopping tester", .detail = "" },
         .{ .args = "{\"action\":\"stop\",\"agent\":\"tester\"}", .state = .completed, .label = "stopped tester", .detail = "" },
+        .{ .args = "{\"action\":\"approve\",\"agent\":\"worker\"}", .state = .active, .label = "approving worker", .detail = "" },
+        .{ .args = "{\"action\":\"approve\",\"agent\":\"worker\"}", .state = .completed, .label = "approved worker", .detail = "" },
+        .{ .args = "{\"action\":\"approve\",\"agent\":\"worker\"}", .state = .{ .stopped = "Failed" }, .label = "couldn't approve worker", .detail = "" },
+        .{ .args = "{\"action\":\"deny\",\"agent\":\"worker\"}", .state = .active, .label = "denying worker", .detail = "" },
+        .{ .args = "{\"action\":\"deny\",\"agent\":\"worker\"}", .state = .completed, .label = "denied worker", .detail = "" },
+        .{ .args = "{\"action\":\"deny\",\"agent\":\"worker\"}", .state = .{ .stopped = "Failed" }, .label = "couldn't deny worker", .detail = "" },
         .{ .args = "{\"action\":\"wait\"}", .state = .active, .label = "waiting for subagents", .detail = "" },
         .{ .args = "{\"action\":\"wait\"}", .state = .completed, .label = "waited for subagents", .detail = "" },
         .{ .args = "{\"action\":\"wait\"}", .state = .{ .stopped = "Cancelled" }, .label = "Cancelled subagents", .detail = "" },
@@ -1476,7 +1522,7 @@ test "subagent rows project request identity state and bounded safe previews" {
         try std.testing.expectEqualStrings(case.label, action.label);
         try std.testing.expectEqualStrings(case.detail, action.detail);
     }
-    for ([_][]const u8{ "{", "[]", "{\"request\":null}", "{\"request\":\"[1]\"}", "{\"action\":\"inspect\"}", "{\"action\":\"message\",\"message\":\"hello\"}", "{\"action\":\"run\",\"task\":\"gone\"}", "{\"action\":\"stop\"}" }) |args| {
+    for ([_][]const u8{ "{", "[]", "{\"request\":null}", "{\"request\":\"[1]\"}", "{\"action\":\"inspect\"}", "{\"action\":\"message\",\"message\":\"hello\"}", "{\"action\":\"run\",\"task\":\"gone\"}", "{\"action\":\"stop\"}", "{\"action\":\"approve\"}", "{\"action\":\"deny\"}" }) |args| {
         try std.testing.expectEqual(@as(?SubagentAction, null), try subagentAction(alloc, .{ .id = "child", .name = "subagent", .arguments_json = args }, .active));
     }
     const unsafe = (try subagentAction(alloc, .{ .id = "child", .name = "subagent", .arguments_json = "{\"action\":\"message\",\"agent\":\"a\\u001b[2J\",\"message\":\"Check 日本語\\u001b[31m\"}" }, .active)).?;

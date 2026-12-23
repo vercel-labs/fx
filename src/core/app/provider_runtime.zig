@@ -19,20 +19,21 @@ pub const Runtime = struct {
     /// tell when a later one replaced it. A change fx makes on its own, such
     /// as Token Pass's start model, is no choice.
     choice_generation: u64 = 0,
-    /// Process-long pooled HTTP client for gateway chat traffic. Heap-allocated
-    /// so the pointer stays stable when this Runtime is copied by value; null
-    /// when allocation failed (requests then dial per attempt, as before).
-    gateway_http_pool: ?*http_pool.HttpPool = null,
+    /// Process-long paired HTTP pools for gateway traffic (`foreground` and
+    /// `side_call`). Heap-allocated so the pointer stays stable when this
+    /// Runtime is copied by value; null when allocation failed (requests then
+    /// dial per attempt, as before).
+    gateway_http_pool: ?*http_pool.PoolPair = null,
 
     pub fn init(alloc: Allocator) Self {
         return .{ .alloc = alloc };
     }
 
-    /// Creates the gateway pool once. Safe to call repeatedly. Allocation
-    /// failure leaves the pool absent rather than failing the caller.
+    /// Creates the gateway pool pair once. Safe to call repeatedly. Allocation
+    /// failure leaves the pools absent rather than failing the caller.
     pub fn ensureGatewayHttpPool(self: *Self) void {
         if (self.gateway_http_pool != null) return;
-        const pool = self.alloc.create(http_pool.HttpPool) catch return;
+        const pool = self.alloc.create(http_pool.PoolPair) catch return;
         pool.init(self.alloc);
         self.gateway_http_pool = pool;
     }
@@ -372,4 +373,16 @@ test "wait card: a change for the first instance never reaches the subagent on s
     try std.testing.expect(app.selected_provider.eql(.grok));
     try std.testing.expectEqualStrings("shown/model", shown.session_persistence.session_preferences.?.model);
     try std.testing.expect(shown.session_persistence.session_preferences.?.provider.eql(.gateway));
+}
+
+test "ensureGatewayHttpPool allocates one PoolPair once and frees it on deinit" {
+    var runtime = Runtime.init(std.testing.allocator);
+    defer runtime.deinit();
+    try std.testing.expect(runtime.gateway_http_pool == null);
+    runtime.ensureGatewayHttpPool();
+    const first = runtime.gateway_http_pool orelse return error.TestExpectedPoolPair;
+    try std.testing.expectEqual(@as(usize, 0), first.foreground.freeConnectionCount());
+    try std.testing.expectEqual(@as(usize, 0), first.side_call.freeConnectionCount());
+    runtime.ensureGatewayHttpPool();
+    try std.testing.expectEqual(first, runtime.gateway_http_pool.?);
 }

@@ -1109,6 +1109,99 @@ pub const Runtime = struct {
         };
     }
 
+    /// The tools of every server in `names`, queued concurrently before
+    /// waiting on any so a fast server's listing resolves its waiter without
+    /// being re-listed while a slower sibling finishes. Pass an arena as
+    /// `alloc` (the same contract as `tools`); the caller must not use `alloc`
+    /// while this call waits. Results are parallel to `names` and owned by
+    /// `alloc`.
+    pub fn toolsBatch(
+        r: *Runtime,
+        alloc: Allocator,
+        names: []const []const u8,
+        cancel: ?*const std.atomic.Value(bool),
+    ) Error![]ToolsResult {
+        if (cancel) |flag| if (flag.load(.acquire)) return error.Cancelled;
+        if (names.len == 0) return &.{};
+        input_loop_guard.noteBlockingWork(.mcp_owner_request);
+        // Pin `r.active` before allocating from `r.gpa` so LIFO defers free the
+        // scratch slices before `r.active` can drop to 0 for `teardown()`.
+        _ = r.active.fetchAdd(1, .acq_rel);
+        defer _ = r.active.fetchSub(1, .acq_rel);
+        const results = try alloc.alloc(ToolsResult, names.len);
+        errdefer alloc.free(results);
+        const reqs = try r.gpa.alloc(Request, names.len);
+        defer r.gpa.free(reqs);
+        const cancel_reqs = try r.gpa.alloc(Request, names.len);
+        defer r.gpa.free(cancel_reqs);
+        const cancel_tried = try r.gpa.alloc(bool, names.len);
+        defer r.gpa.free(cancel_tried);
+        const cancel_sent = try r.gpa.alloc(bool, names.len);
+        defer r.gpa.free(cancel_sent);
+        for (names, reqs, cancel_reqs, cancel_tried, cancel_sent) |server, *req, *creq, *tried, *sent| {
+            req.* = .{ .kind = .{ .tools = server }, .alloc = alloc };
+            creq.* = .{ .kind = .{ .cancel = req }, .alloc = r.gpa };
+            tried.* = false;
+            sent.* = false;
+        }
+        const io = r.io;
+        var posted: usize = 0;
+        var post_err: ?Error = null;
+        for (reqs) |*req| {
+            r.post(req) catch |err| {
+                post_err = err;
+                break;
+            };
+            posted += 1;
+        }
+        // Only the owner ends a posted request, so a caller cancel or a
+        // mid-batch `post` failure must still await every posted request and
+        // cancel request before freeing `reqs` and `cancel_reqs` (RULES.md R3.9).
+        var canceled = false;
+        const cancel_poll_ms: u32 = 100;
+        while (true) {
+            const want_cancel = post_err != null or if (cancel) |flag| flag.load(.acquire) else false;
+            if (want_cancel) {
+                for (0..posted) |k| {
+                    if (reqs[k].done.isSet() or cancel_tried[k]) continue;
+                    cancel_tried[k] = true;
+                    // When stopping, the owner ends the request itself.
+                    cancel_sent[k] = if (r.post(&cancel_reqs[k])) |_| true else |err| blk: {
+                        if (err != error.Stopped) debug_trace.logf("mcp", "MCP cancel not sent server={s} reason={s}", .{ reqs[k].kind.starts() orelse "none", dropReason(err) });
+                        break :blk false;
+                    };
+                }
+            }
+            const next_pending: ?usize = for (0..posted) |k| {
+                if (!reqs[k].done.isSet()) break k;
+            } else null;
+            const idx = next_pending orelse break;
+            reqs[idx].done.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(cancel_poll_ms), .clock = .awake } }) catch |err| switch (err) {
+                error.Canceled => {
+                    canceled = true;
+                    if (builtin.is_test) noteSubmitCancel();
+                },
+                error.Timeout => {},
+            };
+        }
+        if (canceled) io.recancel();
+        for (0..posted) |k| {
+            if (cancel_sent[k]) cancel_reqs[k].done.waitUncancelable(io);
+        }
+        var first_err: ?Error = post_err;
+        for (0..posted) |k| {
+            switch (reqs[k].result) {
+                .tools => |t| results[k] = t,
+                .failed => |err| if (first_err == null or (post_err == null and err == error.Cancelled)) {
+                    first_err = err;
+                },
+                else => unreachable,
+            }
+        }
+        if (first_err) |err| return err;
+        return results;
+    }
+
     /// Reads, on the owner thread and without waiting, whether each stdio
     /// server's command names a program fx can find, so the status line
     /// names one that would fail before anything starts it
@@ -1633,6 +1726,10 @@ pub const Runtime = struct {
                     r.finish(req, .{ .failed = error.Stopped });
                     continue;
                 }
+                // Drain already-buffered engine events around each request so
+                // large batches (such as `toolsBatch` with 57+ idle-kept servers)
+                // cannot overflow the fixed-size `Engine.events` buffer.
+                r.drainEngineEvents();
                 r.handle(req) catch |err| {
                     debug_trace.logf("mcp", "MCP request failed kind={s} err={s}", .{ @tagName(req.kind), @errorName(err) });
                     r.finish(req, .{ .failed = switch (err) {
@@ -1641,8 +1738,17 @@ pub const Runtime = struct {
                         else => error.Failed,
                     } });
                 };
+                r.drainEngineEvents();
             }
             if (stopping or !after_reload) return stopping;
+        }
+    }
+
+    fn drainEngineEvents(r: *Runtime) void {
+        while (r.engine.pending()) |event| {
+            r.onEvent(event) catch |err| {
+                debug_trace.logf("mcp", "MCP event handling failed server={s} err={s}", .{ event.server, @errorName(err) });
+            };
         }
     }
 
@@ -8657,4 +8763,175 @@ test "a cancel of a task that waits on the owner for its request stays requested
     const still_requested = calling.cancel(testing.io);
     try testing.expect(ending.await(testing.io));
     try testing.expect(still_requested);
+}
+
+test "toolsBatch cancels cleanly mid-flight when one server hangs" {
+    const hang_script =
+        \\#!/bin/sh
+        \\while IFS= read -r line; do
+        \\  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+        \\  case "$line" in
+        \\    *'"method":"server/discover"'*) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"Method not found"}}\n' "$id" ;;
+        \\    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"hang","version":"1"}}}\n' "$id" ;;
+        \\    *'"method":"tools/list"'*) printf x > "$1" ;;
+        \\  esac
+        \\done
+        \\
+    ;
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "hang", .data = hang_script, .flags = .{ .permissions = .executable_file } });
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const hang = try std.Io.Dir.path.join(a, &.{ f.home, "hang" });
+    const seen = try std.Io.Dir.path.join(a, &.{ f.home, "hang.seen" });
+    const configs = [_]mcp_contract.McpServerConfig{
+        .{ .name = "fast1", .command = f.server },
+        .{ .name = "hang", .command = hang, .args = &.{seen} },
+        .{ .name = "fast2", .command = f.server },
+    };
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+
+    var cancel = std.atomic.Value(bool).init(true);
+    try testing.expectEqual(@as(usize, 0), (try r.toolsBatch(a, &.{}, null)).len);
+    try testing.expectError(error.Cancelled, r.toolsBatch(a, &.{ "fast1", "hang" }, &cancel));
+
+    cancel.store(false, .release);
+    const Runner = struct {
+        fn run(runtime: *Runtime, flag: *std.atomic.Value(bool)) Error!void {
+            var local: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer local.deinit();
+            _ = try runtime.toolsBatch(local.allocator(), &.{ "fast1", "hang", "fast2" }, flag);
+        }
+    };
+    var task = try testing.io.concurrent(Runner.run, .{ &r, &cancel });
+    errdefer {
+        cancel.store(true, .release);
+        _ = task.cancel(testing.io) catch {};
+    }
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true });
+    defer _ = std.c.close(pipe[0]);
+    defer _ = std.c.close(pipe[1]);
+    const deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + 10_000;
+    while (true) {
+        if (f.tmp.dir.statFile(testing.io, "hang.seen", .{})) |_| break else |_| {}
+        if (std.Io.Clock.awake.now(testing.io).toMilliseconds() >= deadline) return error.Timeout;
+        var fds = [_]std.posix.pollfd{.{ .fd = pipe[0], .events = std.posix.POLL.IN, .revents = 0 }};
+        _ = std.posix.poll(&fds, 20) catch 0;
+    }
+    cancel.store(true, .release);
+    try testing.expectError(error.Cancelled, task.await(testing.io));
+}
+
+test "toolsBatch holds active count across its r.gpa allocations and frees" {
+    const CheckActive = struct {
+        child: Allocator,
+        active: *const std.atomic.Value(u32),
+        allocs: usize = 0,
+        frees: usize = 0,
+        saw_zero: bool = false,
+
+        const vtable: Allocator.VTable = .{
+            .alloc = allocFn,
+            .resize = resizeFn,
+            .remap = remapFn,
+            .free = freeFn,
+        };
+
+        fn allocator(self: *@This()) Allocator {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.allocs += 1;
+            if (self.active.load(.acquire) == 0) self.saw_zero = true;
+            return self.child.rawAlloc(len, alignment, ret_addr);
+        }
+
+        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.active.load(.acquire) == 0) self.saw_zero = true;
+            return self.child.rawResize(memory, alignment, new_len, ret_addr);
+        }
+
+        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.active.load(.acquire) == 0) self.saw_zero = true;
+            return self.child.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.frees += 1;
+            if (self.active.load(.acquire) == 0) self.saw_zero = true;
+            self.child.rawFree(memory, alignment, ret_addr);
+        }
+    };
+
+    var r: Runtime = undefined;
+    r.io = testing.io;
+    r.mutex = .init;
+    r.stopping = true;
+    r.active = .init(0);
+    var check: CheckActive = .{ .child = testing.allocator, .active = &r.active };
+    r.gpa = check.allocator();
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectError(error.Stopped, r.toolsBatch(arena.allocator(), &.{"alpha"}, null));
+    try testing.expectEqual(@as(usize, 4), check.allocs);
+    try testing.expectEqual(@as(usize, 4), check.frees);
+    try testing.expect(!check.saw_zero);
+    try testing.expectEqual(@as(u32, 0), r.active.load(.acquire));
+}
+
+test "drain and toolsBatch resolve more than 56 idle-kept non-shared servers without dropping events" {
+    const server_count = 64;
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var configs: [server_count]mcp_contract.McpServerConfig = undefined;
+    var names: [server_count][]const u8 = undefined;
+    for (0..server_count) |k| {
+        const name = try fmt_rt.allocPrint(a, "s{d}", .{k});
+        names[k] = name;
+        configs[k] = .{ .name = name, .command = f.server };
+    }
+    var opts = f.options();
+    opts.share = null;
+    var r: Runtime = undefined;
+    try r.startOwner(testing.allocator, testing.io, &configs, &f.inherited, opts, false);
+    defer r.deinit();
+    try testing.expectEqual(@as(usize, server_count), r.engine.slots.items.len);
+    for (r.engine.slots.items) |slot| slot.gate.kept = true;
+    for (r.flags) |*flag| flag.attempts.ready = true;
+
+    // Single `drain` pass with all 64 requests queued exceeds `Engine.events` (56).
+    var reqs: [server_count]Request = undefined;
+    for (names, &reqs) |name, *req| {
+        req.* = .{ .kind = .{ .tools = name }, .alloc = a };
+        try r.post(req);
+    }
+    try testing.expect(!r.drain());
+    r.flush();
+    try testing.expectEqual(@as(usize, 0), r.tool_waiters.items.len);
+    for (&reqs) |*req| {
+        try testing.expect(req.done.isSet());
+        try testing.expect(req.result == .tools);
+    }
+
+    // End-to-end `toolsBatch` with the owner thread running resolves all 64.
+    r.thread = try std.Thread.spawn(.{}, Runtime.run, .{&r});
+    const results = try r.toolsBatch(a, &names, null);
+    try testing.expectEqual(@as(usize, server_count), results.len);
+    for (results) |result| try testing.expect(result == .tools);
 }

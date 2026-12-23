@@ -67,7 +67,10 @@
         "src/core/mcp_host/mcp_call_client.zig",
         "src/core/mcp_host/owner.zig",
         "src/core/mcp_host/owner_client.zig",
+        "src/core/mcp_host/saved_tool_names.zig",
         "src/core/mcp_host/verbs.zig",
+        "src/core/net_steps/net_steps.zig",
+        "src/core/network_watch/network_watch.zig",
         "src/core/notifications/sound.zig",
         "src/core/permissions/direct_command.zig",
         "src/core/permissions/session_permission_state.zig",
@@ -85,6 +88,7 @@
         "src/core/session_manager/storage.zig",
         "src/core/shared/child_wait.zig",
         "src/core/shared/darwin_process_spawn.zig",
+        "src/core/shared/http_pool.zig",
         "src/core/shared/io.zig",
         "src/core/shared/job_stop.zig",
         "src/core/shared/local_address.zig",
@@ -202,6 +206,7 @@
         "ci:macos"
       ],
       "jobs": [
+        "macos-unit-build",
         "macos-unit",
         "macos-build",
         "macos-store-lock"
