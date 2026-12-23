@@ -2232,14 +2232,22 @@ describe.skipIf(SKIP)("tui: resize", () => {
       // A launch starts no server: the first `/mcp` command starts `slow`.
       await session.sendText("/mcp list");
       // Every screen until `slow` answers and fx asks for its tools: no MCP words, the footer once, on the last row.
+      // `sendText` returns before fx processes the queued keys, so early polls may show the empty composer before
+      // typing or the open `/mcp list` completion popup (where `findFooterBlocks` expects the closed composer spacer);
+      // require the single closed footer once `» mcp:` proves `/mcp list` ran and closed the popup.
       let wrong = "";
+      let submitted = false;
       await session.waitForPane((pane) => {
         const rows = pane.replace(/\n$/, "").split("\n");
+        if (!submitted && pane.includes("» mcp:") && !pane.includes("/mcp list") && !pane.includes("configured servers")) {
+          submitted = true;
+        }
         const fine = !/MCP: connecting|Connecting \d+ MCP server/.test(pane) && rows.length === 30 &&
-          rows.at(-1)!.trim() !== "" && findFooterBlocks(rows).length === 1 && pane.includes(markers.at(-1)!);
+          rows.at(-1)!.trim() !== "" && (!submitted || findFooterBlocks(rows).length === 1) && pane.includes(markers.at(-1)!);
         if (!fine && wrong === "") wrong = pane;
         return listed();
       }, 15_000);
+      expect(submitted).toBe(true);
       expect(wrong).toBe("");
       expect(session.isPaneAlive()).toBe(true);
       expectEmptyStderr(stderrPath);
@@ -2443,7 +2451,12 @@ describe.skipIf(SKIP)("tui: resize", () => {
     await session.waitForComposer();
     await session.sendText("Check before and after reading the file.");
     try {
-      const live = await session.waitForPane(pane => existsSync(join(workspace, "running")) && pane.includes("Running sh check.sh"), TIMEOUT);
+      // Wait for Read notes.txt too so the first single-tool "Running sh check.sh"
+      // frame cannot satisfy the predicate after the second command creates `running`.
+      const live = await session.waitForPane(
+        pane => existsSync(join(workspace, "running")) && pane.includes("Read notes.txt") && pane.includes("Running sh check.sh"),
+        TIMEOUT,
+      );
       const children = (pane: string) => pane.split("\n").map(line => line.trim()).filter(line => /^[├└] /.test(line));
       expect(children(live)).toEqual(["├ Ran sh check.sh", "├ Read notes.txt", "└ Running sh check.sh"]);
       writeFileSync(join(workspace, "release"), "");
