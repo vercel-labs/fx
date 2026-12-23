@@ -943,6 +943,7 @@ pub const WorkerEvent = union(enum) {
     tool_lifecycle: *const types.ToolLifecycleEvent,
     turn_token_update: types.TurnTokenProgress,
     turn_phase_update: types.TurnPhaseUpdate,
+    turn_held_block_update: *const types.HeldBlockUpdate,
     diff_block: *const diff_mod.DiffEntryPayload,
     context_compaction: *const ContextCompaction,
     finish_prompt: *const types.FinishedPrompt,
@@ -8567,6 +8568,7 @@ pub fn dupeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) !WorkerEven
         },
         .turn_token_update => |update| .{ .turn_token_update = update },
         .turn_phase_update => |update| .{ .turn_phase_update = update },
+        .turn_held_block_update => |held| .{ .turn_held_block_update = try boxOrFree(alloc, try dupeHeldBlockUpdate(alloc, held.*), freeHeldBlockUpdate) },
         .diff_block => |payload| .{ .diff_block = try boxOrFree(alloc, try dupeDiffEntryPayload(alloc, payload.*), diff_mod.freeDiffEntryPayload) },
         .context_compaction => |value| .{ .context_compaction = try boxOrFree(alloc, try dupeContextCompaction(alloc, value.*), freeContextCompaction) },
         .finish_prompt => |finished| .{ .finish_prompt = try boxOrFree(alloc, try types.dupeFinishedPrompt(alloc, finished.*), types.freeFinishedPrompt) },
@@ -8574,6 +8576,27 @@ pub fn dupeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) !WorkerEven
         .error_text => |notice| .{ .error_text = try boxOrFree(alloc, try types.dupeSemanticNotice(alloc, notice.*), types.freeSemanticNotice) },
         .prompt_given_back => |given| .{ .prompt_given_back = try dupeGivenBackPrompt(alloc, given) },
     };
+}
+
+pub fn dupeHeldBlockUpdate(alloc: std.mem.Allocator, held: types.HeldBlockUpdate) !types.HeldBlockUpdate {
+    const language: []const u8 = if (held.language.len > 0) try alloc.dupe(u8, held.language) else "";
+    errdefer if (language.len > 0) alloc.free(language);
+    const committed_delta: []const u8 = if (held.committed_delta.len > 0) try alloc.dupe(u8, held.committed_delta) else "";
+    errdefer if (committed_delta.len > 0) alloc.free(committed_delta);
+    const open_line: []const u8 = if (held.open_line.len > 0) try alloc.dupe(u8, held.open_line) else "";
+    return .{
+        .progress = held.progress,
+        .reset = held.reset,
+        .language = language,
+        .committed_delta = committed_delta,
+        .open_line = open_line,
+    };
+}
+
+pub fn freeHeldBlockUpdate(alloc: std.mem.Allocator, held: types.HeldBlockUpdate) void {
+    if (held.language.len > 0) alloc.free(held.language);
+    if (held.committed_delta.len > 0) alloc.free(held.committed_delta);
+    if (held.open_line.len > 0) alloc.free(held.open_line);
 }
 
 fn dupeGivenBackPrompt(alloc: std.mem.Allocator, given: GivenBackPrompt) !GivenBackPrompt {
@@ -8626,6 +8649,7 @@ pub fn freeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) void {
             alloc.free(given.text);
             if (given.session_id) |id| alloc.free(id);
         },
+        .turn_held_block_update => |held| freeBox(alloc, held, freeHeldBlockUpdate),
         else => {},
     }
 }
