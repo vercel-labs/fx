@@ -93,7 +93,8 @@
     {"name": "workload-mcp-stdio-http", "argv": ["bun", "run", "./mcp-stdio-http.ts", "{binary}"], "cwd": "scripts/pgso/workloads", "workload_file": "mcp-stdio-http.ts", "profile_runs": 30, "requires_tmux": false, "timeout_seconds": 180},
     {"name": "workload-acp-session", "argv": ["bun", "run", "./acp-session.ts", "{binary}"], "cwd": "scripts/pgso/workloads", "workload_file": "acp-session.ts", "profile_runs": 30, "requires_tmux": false, "timeout_seconds": 180},
     {"name": "workload-tui-render-resize", "argv": ["bun", "run", "./tui-render-resize.ts", "{binary}"], "cwd": "scripts/pgso/workloads", "workload_file": "tui-render-resize.ts", "profile_runs": 10, "requires_tmux": true, "timeout_seconds": 180},
-    {"name": "workload-permissions-prompts", "argv": ["bun", "run", "./permissions-prompts.ts", "{binary}"], "cwd": "scripts/pgso/workloads", "workload_file": "permissions-prompts.ts", "profile_runs": 12, "requires_tmux": true, "timeout_seconds": 180}
+    {"name": "workload-permissions-prompts", "argv": ["bun", "run", "./permissions-prompts.ts", "{binary}"], "cwd": "scripts/pgso/workloads", "workload_file": "permissions-prompts.ts", "profile_runs": 12, "requires_tmux": true, "timeout_seconds": 180},
+    {"name": "direct-tui-first-frame", "argv": ["bun", "run", "./tui-first-frame.ts", "{binary}"], "cwd": "scripts/pgso/workloads", "workload_file": "tui-first-frame.ts", "profile_runs": 3, "requires_tmux": false, "timeout_seconds": 180}
   ],
   "verification_scenarios": [
     {"name": "verify-cli", "argv": ["bun", "test", "--max-concurrency", "1", "./cli.test.ts"], "test_file": "cli.test.ts", "allow_keychain": true},

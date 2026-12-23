@@ -433,12 +433,18 @@ class RunCandidateTests(unittest.TestCase):
         generics: dict | None = None,
         link_candidate: mock.Mock | None = None,
         verify_candidate: mock.Mock | None = None,
+        with_startup_lists: bool = True,
     ):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = pathlib.Path(temp.name)
+        list_names = stale.night_lists(target) if with_startup_lists else stale.NIGHT_LISTS
         night = types.SimpleNamespace(
-            profile=root / "merged.profdata", lists={}, source_sha="a" * 40, update_channel="dev", profile_sha256="c" * 64
+            profile=root / "merged.profdata",
+            lists={name: root / name for name in list_names},
+            source_sha="a" * 40,
+            update_channel="dev",
+            profile_sha256="c" * 64,
         )
         toolchain = types.SimpleNamespace(platform=types.SimpleNamespace(read_control_identity=lambda *_: "control"))
         candidate = types.SimpleNamespace(sha256="e" * 64, artifact=FakeSize(7.79), version_output="fx 0.0.0")
@@ -477,17 +483,20 @@ class RunCandidateTests(unittest.TestCase):
             self.run_candidate(drifted, 100)
 
     def test_only_a_target_with_startup_scenarios_uses_the_startup_lists(self) -> None:
-        # macOS trains no startup scenarios, so its night writes no startup
-        # lists, and its nightly passes none to profile use.
-        _, apply_profile = self.run_candidate(records(missing_names=["f0"]), 100, target="aarch64-macos")
+        # Both macOS and Linux apply startup lists when the night wrote them;
+        # a pre-rollout macOS night without startup lists applies none.
+        _, apply_profile = self.run_candidate(
+            records(missing_names=["f0"]), 100, target="aarch64-macos", with_startup_lists=False,
+        )
         self.assertFalse(self.read_text.called)
         self.assertEqual(frozenset(), self.probe.call_args.args[2])
         self.assertIsNone(apply_profile.call_args.kwargs["opt_size_functions"])
         self.assertIsNone(apply_profile.call_args.kwargs["no_outline_functions"])
-        _, apply_profile = self.run_candidate(records(missing_names=["f0"]), 100, target="aarch64-linux")
-        self.assertEqual(frozenset({"core.startup_cold"}), self.probe.call_args.args[2])
-        self.assertIsNotNone(apply_profile.call_args.kwargs["opt_size_functions"])
-        self.assertIsNotNone(apply_profile.call_args.kwargs["no_outline_functions"])
+        for target in ("aarch64-macos", "aarch64-linux"):
+            _, apply_profile = self.run_candidate(records(missing_names=["f0"]), 100, target=target)
+            self.assertEqual(frozenset({"core.startup_cold"}), self.probe.call_args.args[2])
+            self.assertIsNotNone(apply_profile.call_args.kwargs["opt_size_functions"])
+            self.assertIsNotNone(apply_profile.call_args.kwargs["no_outline_functions"])
 
     def test_the_manifest_counts_zero_records_apart_from_copied_generic_counts(self) -> None:
         found = records(missing_names=["f0", "g__func_1", "g__func_2", "g__func_3", "g__func_4"])
@@ -574,13 +583,29 @@ class LoadNightProfileTests(unittest.TestCase):
         self.assertEqual("stable", night.update_channel)
         self.assertEqual({"startup-exempt.txt", "startup-order.txt", "no-merge-functions.txt", "cold-rodata-exclude.txt"}, set(night.lists))
 
-    def test_a_macos_night_has_no_startup_lists(self) -> None:
-        # macOS trains no startup scenarios, so its night writes no startup
-        # lists, and the nightly applies its profile without them.
+    def test_a_macos_night_uses_startup_lists_and_accepts_pre_rollout_artifacts(self) -> None:
         night = stale.load_night_profile(night_artifact(self.root, target="aarch64-macos"), "aarch64-macos")
-        self.assertEqual({"no-merge-functions.txt", "cold-rodata-exclude.txt"}, set(night.lists))
-        self.assertFalse(stale.has_startup_lists("aarch64-macos"))
+        self.assertEqual({"startup-exempt.txt", "startup-order.txt", "no-merge-functions.txt", "cold-rodata-exclude.txt"}, set(night.lists))
+        self.assertTrue(stale.has_startup_lists("aarch64-macos"))
         self.assertTrue(stale.has_startup_lists("aarch64-linux"))
+
+        # A macOS nightly built before startup exemption rolled out has neither
+        # startup list and no startup_exemption manifest record; stale builds
+        # still load it cleanly during transition.
+        legacy = self.root.parent / "legacy-mac"
+        night_artifact(legacy, target="aarch64-macos")
+        (legacy / "logs" / "startup-exempt.txt").unlink()
+        (legacy / "logs" / "startup-order.txt").unlink()
+        legacy_night = stale.load_night_profile(legacy, "aarch64-macos")
+        self.assertEqual({"no-merge-functions.txt", "cold-rodata-exclude.txt"}, set(legacy_night.lists))
+
+        # Once a macOS manifest records startup_exemption, a missing list fails.
+        manifest_path = legacy / "manifest.json"
+        doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+        doc["evidence"]["profile"]["startup_exemption"] = {"exempt_functions": 1}
+        manifest_path.write_text(json.dumps(doc), encoding="utf-8")
+        with self.assertRaises(PgsoError):
+            stale.load_night_profile(legacy, "aarch64-macos")
 
     def test_another_target_is_refused(self) -> None:
         with self.assertRaisesRegex(PgsoError, "for 'x86_64-linux', not 'aarch64-linux'"):

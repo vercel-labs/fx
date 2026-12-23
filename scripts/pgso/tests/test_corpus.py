@@ -51,6 +51,7 @@ TRAINING_WORKLOADS = (
     "acp-session.ts",
     "tui-render-resize.ts",
     "permissions-prompts.ts",
+    "tui-first-frame.ts",
 )
 
 TRAINING_E2E_TESTS: tuple[str, ...] = ()

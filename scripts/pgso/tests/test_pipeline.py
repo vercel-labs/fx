@@ -245,6 +245,22 @@ class PgsoPipelineTests(unittest.TestCase):
         self.assertIn("\\22", define_lines[0])
         self.assertEqual(original, parse_llvm_function_name(define_lines[0]))
 
+    def test_temporal_order_prepends_startup_order_and_allows_exempted_profile_gaps(self) -> None:
+        ordered, evidence = map_temporal_symbols(
+            "# Ordered 4 functions\n# fx\nbeta\ngamma\n",
+            "_startup_first T 0 0\nl_beta t 8 0\nl_gamma t 10 0\n",
+            startup_order_text="startup_first\nbeta\n",
+        )
+        self.assertEqual(("_startup_first", "l_beta", "l_gamma"), ordered)
+        self.assertEqual(3, evidence["profile_functions"])
+        self.assertEqual([], evidence["unmapped_symbols"])
+        with self.assertRaises(PgsoError):
+            map_temporal_symbols(
+                "# Ordered 1 functions\nbeta\ngamma\n",
+                "l_beta t 8 0\nl_gamma t 10 0\n",
+                startup_order_text="startup_first\n",
+            )
+
     def test_temporal_order_rejects_ambiguous_empty_or_malformed_input(self) -> None:
         for order, symbols in (
             ("# Ordered 1 functions\nalpha\n", "_alpha T 0 0\nl_alpha t 8 0\n"),
@@ -2286,13 +2302,18 @@ print('{{}}')""",
         self.assertEqual(1, len(no_outline_lines))
         self.assertIn(str(self.paths.startup_order), no_outline_lines[0].split())
 
-        # macOS sets STARTUP_SCENARIOS = (), passing neither opt_size_functions nor no_outline_functions.
+        # macOS shares Linux's CLI STARTUP_SCENARIOS, passing both opt_size_functions and no_outline_functions.
         mac_actions = self.root / "mac-actions.log"
         mac_paths = PipelinePaths.create(self.root / "mac-run")
         mac_toolchain = self.profile_use_toolchain(mac_actions)
         mac_paths.bitcode.write_bytes(b"BC\xc0\xdemac bitcode")
         mac_paths.merged_profile.write_bytes(b"profile")
-        self.assertEqual((), macos.STARTUP_SCENARIOS)
+        mac_paths.startup_exempt.write_text("startup.cold\n")
+        mac_paths.startup_order.write_text("startup.shared\n")
+        self.assertEqual(
+            ("direct-help", "direct-version", "direct-status", "direct-sessions"),
+            macos.STARTUP_SCENARIOS,
+        )
 
         apply_profile(
             mac_toolchain,
@@ -2305,8 +2326,12 @@ print('{{}}')""",
         mac_lines = mac_actions.read_text().splitlines()
         self.assertTrue(mac_lines[0].startswith("opt "))
         self.assertIn(str(mac_paths.bitcode), mac_lines[0].split())
-        self.assertFalse(any("opt-size" in line for line in mac_lines))
-        self.assertFalse(any("no-outline" in line for line in mac_lines))
+        mac_opt_size = [line for line in mac_lines if "opt-size" in line.split()]
+        self.assertEqual(1, len(mac_opt_size))
+        self.assertIn(str(mac_paths.startup_exempt), mac_opt_size[0].split())
+        mac_no_outline = [line for line in mac_lines if "no-outline" in line.split()]
+        self.assertEqual(1, len(mac_no_outline))
+        self.assertIn(str(mac_paths.startup_order), mac_no_outline[0].split())
 
     def test_apply_profile_keeps_profile_use_input_unmodified_and_marks_opt_size_after_profile_use(self) -> None:
         from scripts.pgso import pipeline
@@ -3059,9 +3084,12 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
         from scripts.pgso import macos as macos_platform
         from scripts.pgso.pipeline import collect_cold_rodata_exclude_functions
 
-        # macOS keeps STARTUP_SCENARIOS empty (no exempt_cold_startup_functions)
-        # while excluding the 4 direct startup shards via STARTUP_EXCLUDE_SCENARIOS.
-        self.assertEqual((), macos_platform.STARTUP_SCENARIOS)
+        # macOS enables the 4 direct CLI startup scenarios in both STARTUP_SCENARIOS
+        # and STARTUP_EXCLUDE_SCENARIOS, matching Linux.
+        self.assertEqual(
+            ("direct-help", "direct-version", "direct-status", "direct-sessions"),
+            macos_platform.STARTUP_SCENARIOS,
+        )
         self.assertEqual(
             ("direct-help", "direct-version", "direct-status", "direct-sessions"),
             macos_platform.STARTUP_EXCLUDE_SCENARIOS,

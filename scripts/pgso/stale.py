@@ -72,7 +72,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from scripts import release_dry_run
 from scripts.clean_git import clean_git_environment, git_command
 from scripts.pgso import platforms
-from scripts.pgso.model import PgsoError, copy_file, move_file, read_sha256, read_text, remove_file, text_lines, write_text
+from scripts.pgso.model import PgsoError, checked_is_file, copy_file, move_file, read_sha256, read_text, remove_file, text_lines, write_text
 from scripts.pgso.pipeline import (
     ArtifactSpec,
     PipelinePaths,
@@ -571,7 +571,14 @@ def load_night_profile(directory: pathlib.Path, target: str) -> NightProfile:
     profile_sha256 = read_sha256(profile, "night's profile")
     if profile_sha256 != profile_record.get("sha256"):
         raise PgsoError("the night's profile does not match its manifest")
-    lists = {name: directory / "logs" / name for name in night_lists(target)}
+    expected_lists = night_lists(target)
+    if (
+        target == "aarch64-macos"
+        and "startup_exemption" not in profile_record
+        and not any(checked_is_file(directory / "logs" / name) for name in STARTUP_LISTS)
+    ):
+        expected_lists = NIGHT_LISTS
+    lists = {name: directory / "logs" / name for name in expected_lists}
     for name, path in lists.items():
         read_text(path, f"night's {name}")
     source_sha = identity.get("source_sha")
@@ -608,7 +615,7 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
         copy_file(path, paths.logs / name, f"night's {name}", f"stale candidate {name}")
     profiled_functions = profiled_function_count(toolchain, paths.merged_profile, paths.logs)
     # The same lists the nightly's candidate build passes for this target.
-    startup = has_startup_lists(arguments.target)
+    startup = "startup-exempt.txt" in night.lists
     exempt = (
         frozenset(line.strip() for line in read_text(paths.startup_exempt, "night's startup-exempt.txt").splitlines() if line.strip())
         if startup
