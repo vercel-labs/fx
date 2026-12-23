@@ -3052,17 +3052,20 @@ try:
     while time.monotonic() < deadline and "Apply this change?" not in after.decode("utf-8", "replace"):
         after += drain(master, 0.1)
     # after holds the kept cut paint still buffered in the PTY at the bounce,
-    # then what fx wrote after the bounce (the pre-resize cut was already
-    # drained above and may stop before the first marker on a 1 KiB PTY). A
-    # paint that starts again clears the screen and writes the kept paint's
-    # first row again; a resume past the kept start writes only later rows.
+    # then what fx wrote after the bounce (on Linux's larger PTY queue, a
+    # single 4 KiB read above can free room for the kept 236x70 paint before
+    # draining the pre-resize 240x72 cut paint, leaving [39, 41, 41] instead
+    # of [41, 41]; on macOS's 1 KiB PTY the pre-resize cut is already drained).
+    # A paint that starts again clears the screen and writes the kept paint's
+    # first row again (whole[-1] == whole[-2]); a resume past the kept start
+    # writes no second whole paint at the kept row ([41] or [39, 41]).
     end = after.find(b"Apply this change?")
     whole = []
     for m in re.finditer(rb"\x1b\[\?25l\x1b\[H\x1b\[2J", after[:end]):
         row = re.compile(rb"_MARKER_(\d{3})_").search(after, m.end(), end)
         if row and after.find(b"\x1b[2J", m.end(), row.start()) < 0: whole.append(int(row.group(1)))
     print(json.dumps({"whole_paint_first_rows": whole}), file=sys.stderr)
-    print(json.dumps({"repainted_from_kept_start": len(whole) >= 2 and whole[-1] == whole[0], "approval_shown": end >= 0}))
+    print(json.dumps({"repainted_from_kept_start": len(whole) >= 2 and whole[-1] == whole[-2], "approval_shown": end >= 0}))
 finally:
     proc.kill(); proc.wait(timeout=5)
 `;
