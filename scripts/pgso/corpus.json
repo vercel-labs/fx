@@ -1327,6 +1327,17 @@
         "./tui-wait-wakeups.test.ts"
       ],
       "test_file": "tui-wait-wakeups.test.ts"
+    },
+    {
+      "name": "verify-tui-cache-warming-stop",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-cache-warming-stop.test.ts"
+      ],
+      "test_file": "tui-cache-warming-stop.test.ts"
     }
   ]
 }
