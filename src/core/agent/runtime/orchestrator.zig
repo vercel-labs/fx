@@ -7175,6 +7175,7 @@ fn armCacheWarming(deps: *const AgentRuntimeDeps, request: CacheWarmingRequest) 
         .account_id = request.account_id,
         .gateway_team = request.gateway_team,
         .started_ms = request.started_ms,
+        .epoch = deps.cache_warmer_epoch,
     });
 }
 
