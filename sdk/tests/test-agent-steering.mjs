@@ -46,13 +46,14 @@ const server = createServer((request, response) => {
     response.writeHead(200, { "content-type": "text/event-stream" });
     if (modelRequests === 1) {
       response.write('data: {"type":"text-delta","delta":"before"}\n\n');
-      setTimeout(() => {
+      const timer = setTimeout(() => {
         response.end([
           'data: {"type":"finish","finishReason":{"unified":"stop","raw":"stop"},"usage":{"inputTokens":{"total":1},"outputTokens":{"total":1}}}',
           "data: [DONE]",
           "",
         ].join("\n\n"));
       }, 300);
+      response.on("close", () => clearTimeout(timer));
       return;
     }
     if (modelRequests === 2) {

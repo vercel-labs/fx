@@ -1,7 +1,7 @@
 """Checks the job rules of the workflows in .github/workflows.
 
 Every job that runs steps, in every workflow, sets `timeout-minutes`, so a
-hung step stops long before GitHub's 6-hour default. In ci.yml, each job that
+hung step stops long before GitHub's 6-hour default. In pr.yml, each job that
 downloads the `fx-linux-x86_64` build runs on the same runner image as the
 `build` job that makes it, because that fx links the image's glibc.
 """
@@ -242,7 +242,7 @@ class CiJobLimitTests(unittest.TestCase):
         imports = "python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig"
         self.assertTrue(has_line(job, imports))
         self.assertTrue(has_line(job, 'zig build test-compile -Dtarget="$TARGET" -Doptimize=ReleaseSafe --summary all'))
-        unit = workflow_jobs(MACOS.read_text(encoding="utf-8"))["macos-unit"]
+        unit = workflow_jobs(MACOS.read_text(encoding="utf-8"))["macos-unit-build"]
         self.assertTrue(has_line(unit, imports))
         self.assertIn("-Doptimize=ReleaseSafe", unit)
         # The step compiles a twin of every binary that `zig build test` runs.

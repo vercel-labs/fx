@@ -22,6 +22,9 @@ pub const Config = struct {
     system_prompt: []const u8,
     model_prompt_overlay: ?[]const u8 = null,
     host_instructions: []const u8 = "",
+    /// Per-subagent `<subagent_role>` and `<subagent_instructions>` placed after
+    /// the second cache breakpoint so sibling subagents share the cached prefix.
+    subagent_context: []const u8 = "",
     skill_catalog: skill_invocation.Catalog = .{ .skills = &.{} },
     /// The configured MCP servers the toolbox menu lists, by name.
     toolbox_mcp_servers: []const []const u8 = &.{},

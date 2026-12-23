@@ -5262,3 +5262,375 @@ test.skipIf(!tmuxAvailable())(
   },
   TIMEOUT * 3,
 );
+
+test.skipIf(!tmuxAvailable())(
+  "cancelling before all calls run keeps every cancelled and queued row on resume across compact, collapsed, and Ctrl+O views without sending fake tool results",
+  async () => {
+    const tcEvents = (id: string, command: string) => {
+      const input = JSON.stringify({ action: "run", command, yield_time_ms: 15_000 });
+      return [
+        { type: "tool-input-start", id, toolName: "shell" },
+        { type: "tool-input-delta", id, delta: input },
+        { type: "tool-input-end", id },
+        { type: "tool-call", toolCallId: id, toolName: "shell", input },
+      ];
+    };
+    const groupAndCancelLines = (text: string) =>
+      paneLines(text).filter((line) => /^[●├└▪] /.test(line));
+
+    const cases = [
+      {
+        name: "cancel before any call completes (expanded)",
+        collapse: false,
+        permissionMode: "yolo",
+        prose: "Early cancel.",
+        calls: [
+          { id: "p1_c1", command: "sleep 8" },
+          { id: "p1_c2", command: "sleep 9" },
+          { id: "p1_c3", command: "sleep 10" },
+        ],
+        waitFor: "Running sleep 8",
+        cancelBySingleEsc: false,
+        expectRows: [
+          "● 3 tool calls · 3 commands · 3 cancelled",
+          "├ Cancelled sleep 8",
+          "├ Cancelled sleep 9",
+          "└ Cancelled sleep 10",
+          "▪ Cancelled · What can fx do differently?",
+        ],
+        expectCtrlO: ["sleep 8", "sleep 9", "sleep 10"],
+        forbiddenModelIds: ["p1_c2", "p1_c3"],
+      },
+      {
+        name: "cancel mid-group with queued sibling (expanded)",
+        collapse: false,
+        permissionMode: "yolo",
+        prose: "Mid cancel.",
+        calls: [
+          { id: "p2_c1", command: "echo ok" },
+          { id: "p2_c2", command: "sleep 8" },
+          { id: "p2_c3", command: "sleep 9" },
+        ],
+        waitFor: "Running sleep 8",
+        cancelBySingleEsc: false,
+        expectRows: [
+          "● Ran a command ✓ · 2 cancelled",
+          "├ Ran echo ok",
+          "├ Cancelled sleep 8",
+          "└ Cancelled sleep 9",
+          "▪ Cancelled · What can fx do differently?",
+        ],
+        expectCtrlO: ["echo ok", "sleep 8", "sleep 9"],
+        forbiddenModelIds: ["p2_c3"],
+      },
+      {
+        name: "cancel mid-group with queued sibling (collapsed)",
+        collapse: true,
+        permissionMode: "yolo",
+        prose: "Mid collapsed cancel.",
+        calls: [
+          { id: "p2c_c1", command: "echo ok" },
+          { id: "p2c_c2", command: "sleep 8" },
+          { id: "p2c_c3", command: "sleep 9" },
+        ],
+        waitFor: "Running",
+        cancelBySingleEsc: false,
+        expectRows: [
+          "● Ran a command ✓ · 2 cancelled",
+          "▪ Cancelled · What can fx do differently?",
+        ],
+        expectCtrlO: ["echo ok", "sleep 8", "sleep 9"],
+        forbiddenModelIds: ["p2c_c3"],
+      },
+      {
+        name: "cancel during approval prompt",
+        collapse: false,
+        permissionMode: "ask",
+        prose: "Approval cancel.",
+        calls: [
+          { id: "p5_c1", command: "echo approved" },
+          { id: "p5_c2", command: "echo pending" },
+          { id: "p5_c3", command: "sleep 8" },
+        ],
+        waitFor: "echo approved",
+        cancelBySingleEsc: true,
+        expectRows: [
+          "● 3 tool calls · 3 commands · 3 cancelled",
+          "├ Cancelled echo approved",
+          "├ Cancelled echo pending",
+          "└ Cancelled sleep 8",
+          "▪ Cancelled · What can fx do differently?",
+        ],
+        expectCtrlO: ["echo approved", "echo pending", "sleep 8"],
+        forbiddenModelIds: ["p5_c2", "p5_c3"],
+      },
+    ];
+
+    for (const c of cases) {
+      const root = createStoryRoot();
+      roots.push(root);
+      writeFileSync(
+        join(root.home, ".fx", "settings.json"),
+        JSON.stringify({ auto_upgrade: false, collapse_tool_calls: c.collapse }),
+      );
+      const gateway = startFakeGateway([
+        fakeGatewaySse([
+          { type: "text-delta", id: "t1", delta: c.prose },
+          ...c.calls.flatMap((call) => tcEvents(call.id, call.command)),
+          TOOL_CALLS_FINISH,
+        ]),
+        fakeGatewayFinalText("FOLLOWUP_OK"),
+      ]);
+      gateways.push(gateway);
+
+      const env = { ...storyEnv(root, gateway), FX_PERMISSION_MODE: c.permissionMode };
+      const live = await TmuxSession.create({ cwd: root.workspace, env, width: 100, height: 32 });
+      sessions.push(live);
+      await live.waitForComposer(TIMEOUT);
+      await live.sendText(`run ${c.name}`);
+      await live.waitForText(c.waitFor, TIMEOUT);
+      if (c.cancelBySingleEsc) {
+        await live.waitForPane((pane) => pane.includes("Allow") || pane.includes("allow") || pane.includes("esc"), TIMEOUT);
+        await live.sendKeys("Escape");
+      } else {
+        await live.sendInterruptEscapePair(TIMEOUT);
+      }
+      await live.waitForText("▪ Cancelled · What can fx do differently?", TIMEOUT);
+      const liveScrollback = await live.captureFullScrollback();
+      const liveRows = groupAndCancelLines(liveScrollback);
+      if (c.expectRows) {
+        expect(liveRows).toEqual(c.expectRows);
+      }
+      expect(liveScrollback.split(c.prose).length - 1).toBe(1);
+
+      await live.sendText("/quit");
+      expect(await live.waitForSessionEnd(10_000)).toBe(true);
+      await live.kill();
+      sessions.splice(sessions.indexOf(live), 1);
+
+      const resumed = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
+        cwd: root.workspace,
+        env,
+        width: 100,
+        height: 32,
+      });
+      sessions.push(resumed);
+      await resumed.waitForText("▪ Cancelled · What can fx do differently?", TIMEOUT);
+      const resumedScrollback = await resumed.captureFullScrollback();
+      expect(groupAndCancelLines(resumedScrollback)).toEqual(liveRows);
+      expect(resumedScrollback.split(c.prose).length - 1).toBe(1);
+
+      await resumed.sendKeys("C-o");
+      await resumed.waitForText("esc close", TIMEOUT);
+      const resumedFull = await resumed.capturePane();
+      expect(resumedFull.split(c.prose).length - 1).toBe(1);
+      for (const token of c.expectCtrlO) {
+        expect(resumedFull).toContain(token);
+      }
+      await resumed.sendKeys("Escape");
+      await resumed.waitForComposer(TIMEOUT);
+
+      // Follow-up turn must succeed with valid model context (no fake tool results for queued siblings).
+      await resumed.sendText("continue now");
+      await resumed.waitForText("FOLLOWUP_OK", TIMEOUT);
+      const followupBody = gateway.requests[gateway.requests.length - 1]?.body ?? "";
+      for (const forbiddenId of c.forbiddenModelIds) {
+        expect(followupBody).not.toContain(forbiddenId);
+      }
+    }
+  },
+  TIMEOUT * 4,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "held response-language prose never flashes and vanishes before tool calls and stays ahead of tool rows when accepted",
+  async () => {
+    const extractRecordedTranscriptFrames = async (tapePath: string, promptPrefix: string) => {
+      const replay = await runFx(["replay", "--frames", tapePath]);
+      expect(replay.code).toBe(0);
+      const frames: string[][] = [];
+      let curLines: string[] = [];
+      let inFrame = false;
+      const flush = () => {
+        if (!inFrame) return;
+        const rows = curLines.map((l) => l.slice(1, -1).trimEnd());
+        const promptIdx = rows.findIndex((r) => r.startsWith(`┃ ${promptPrefix}`));
+        const composerIdx =
+          promptIdx >= 0 ? rows.findIndex((r, i) => i > promptIdx && r.startsWith("────")) : -1;
+        if (promptIdx >= 0 && composerIdx > promptIdx) {
+          frames.push(rows.slice(promptIdx, composerIdx).filter((r) => r.length > 0 && !r.startsWith("• ")));
+        }
+      };
+      for (const line of replay.stdout.split("\n")) {
+        if (/^--- frame \d+/.test(line)) {
+          flush();
+          curLines = [];
+          inFrame = true;
+        } else if (line.startsWith("|")) {
+          curLines.push(line);
+        }
+      }
+      flush();
+      return frames;
+    };
+
+    const threeShellEvents = () => [
+      { type: "tool-input-start", id: "c1", toolName: "shell" },
+      { type: "tool-input-delta", id: "c1", delta: JSON.stringify({ action: "run", command: "echo ONE" }) },
+      { type: "tool-input-end", id: "c1" },
+      { type: "tool-call", toolCallId: "c1", toolName: "shell", input: JSON.stringify({ action: "run", command: "echo ONE" }) },
+      { type: "tool-input-start", id: "c2", toolName: "shell" },
+      { type: "tool-input-delta", id: "c2", delta: JSON.stringify({ action: "run", command: "echo TWO" }) },
+      { type: "tool-input-end", id: "c2" },
+      { type: "tool-call", toolCallId: "c2", toolName: "shell", input: JSON.stringify({ action: "run", command: "echo TWO" }) },
+      { type: "tool-input-start", id: "c3", toolName: "shell" },
+      { type: "tool-input-delta", id: "c3", delta: JSON.stringify({ action: "run", command: "echo THREE" }) },
+      { type: "tool-input-end", id: "c3" },
+      { type: "tool-call", toolCallId: "c3", toolName: "shell", input: JSON.stringify({ action: "run", command: "echo THREE" }) },
+      TOOL_CALLS_FINISH,
+    ];
+
+    // Case A: mismatched CJK pre-tool prose (accept_without_prose) must NEVER
+    // appear on any frame and transcript row count must never drop (UI-3.6).
+    {
+      const root = createStoryRoot("held-lang-reject");
+      roots.push(root);
+      const tapePath = join(root.root, "reject.fxtape");
+      const gateway = startFakeGateway([
+        fakeGatewaySse([
+          {
+            type: "text-delta",
+            id: "t1",
+            delta: "我现在检查一下仓库里的文件配置和日志信息，确认为什么会出现这个现象。\n",
+          },
+          ...threeShellEvents(),
+        ]),
+        fakeGatewayFinalText("REJECT_CASE_DONE."),
+      ]);
+      gateways.push(gateway);
+
+      const env = { ...storyEnv(root, gateway), FX_PERMISSION_MODE: "yolo" };
+      const live = await TmuxSession.create({
+        cwd: root.workspace,
+        env: { ...env, FX_RECORD: tapePath },
+        width: 120,
+        height: 36,
+      });
+      sessions.push(live);
+      await live.waitForComposer(TIMEOUT);
+      await live.sendText("Please inspect the repository logs and check three commands.");
+      await live.waitForReplyAndTurnEnd("REJECT_CASE_DONE.", TIMEOUT);
+      await live.waitForComposer(TIMEOUT);
+      const livePane = await live.capturePane();
+      await live.sendText("/quit");
+      expect(await live.waitForSessionEnd(10_000)).toBe(true);
+      await live.kill();
+      sessions.splice(sessions.indexOf(live), 1);
+
+      const frames = await extractRecordedTranscriptFrames(tapePath, "Please inspect");
+      expect(frames.length).toBeGreaterThan(0);
+      let maxRows = 0;
+      for (const frame of frames) {
+        expect(frame.some((line) => /[\u4e00-\u9fff]/.test(line))).toBe(false);
+        expect(frame.length).toBeGreaterThanOrEqual(maxRows);
+        maxRows = frame.length;
+      }
+
+      const resumed = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
+        cwd: root.workspace,
+        env,
+        width: 120,
+        height: 36,
+      });
+      sessions.push(resumed);
+      await resumed.waitForText("REJECT_CASE_DONE.", TIMEOUT);
+      const resumedPane = await resumed.waitForComposer(TIMEOUT);
+      const toolLines = (text: string) => paneLines(text).filter((l) => /^[●├└] /.test(l));
+      expect(toolLines(livePane)).toEqual(toolLines(resumedPane));
+    }
+
+    // Case B: valid English pre-tool prose after non-Latin tool output
+    // (hold-until-completion) must resolve at beforeToolRow so live order
+    // keeps Step 1's Read group, Step 2's English prose, and Step 2's shell
+    // group separate and identical to --resume last.
+    {
+      const root = createStoryRoot("held-lang-order");
+      roots.push(root);
+      writeFileSync(
+        join(root.workspace, "foreign.txt"),
+        "这是一段很长的中文日志内容，用来模拟读取包含非拉丁文字的诊断记录文件，确保触发语言延迟检查机制。".repeat(3),
+      );
+      const tapePath = join(root.root, "order.fxtape");
+      const proseLine = "Checking the three workspace commands in pure English.";
+      const gateway = startFakeGateway([
+        fakeGatewaySse([
+          { type: "tool-input-start", id: "r1", toolName: "read_file" },
+          { type: "tool-input-delta", id: "r1", delta: JSON.stringify({ path: "foreign.txt" }) },
+          { type: "tool-input-end", id: "r1" },
+          { type: "tool-call", toolCallId: "r1", toolName: "read_file", input: JSON.stringify({ path: "foreign.txt" }) },
+          TOOL_CALLS_FINISH,
+        ]),
+        fakeGatewaySse([
+          { type: "text-delta", id: "t2", delta: proseLine },
+          ...threeShellEvents(),
+        ]),
+        fakeGatewayFinalText("ORDER_CASE_DONE."),
+      ]);
+      gateways.push(gateway);
+
+      const env = { ...storyEnv(root, gateway), FX_PERMISSION_MODE: "yolo" };
+      const live = await TmuxSession.create({
+        cwd: root.workspace,
+        env: { ...env, FX_RECORD: tapePath },
+        width: 120,
+        height: 40,
+      });
+      sessions.push(live);
+      await live.waitForComposer(TIMEOUT);
+      await live.sendText("Please inspect foreign.txt and then run three checks.");
+      await live.waitForReplyAndTurnEnd("ORDER_CASE_DONE.", TIMEOUT);
+      await live.waitForComposer(TIMEOUT);
+      const livePane = await live.capturePane();
+      await live.sendText("/quit");
+      expect(await live.waitForSessionEnd(10_000)).toBe(true);
+      await live.kill();
+      sessions.splice(sessions.indexOf(live), 1);
+
+      const frames = await extractRecordedTranscriptFrames(tapePath, "Please inspect");
+      expect(frames.length).toBeGreaterThan(0);
+      let maxRows = 0;
+      for (const frame of frames) {
+        expect(frame.length).toBeGreaterThanOrEqual(maxRows);
+        maxRows = frame.length;
+      }
+
+      const expectChronologicalOrder = (text: string) => {
+        const lines = paneLines(text);
+        const readIdx = lines.findIndex((l) => l === "● Read foreign.txt");
+        const proseIdx = lines.findIndex((l) => l.includes(proseLine));
+        const shellHeaderIdx = lines.findIndex((l) => l === "● Ran commands ✓");
+        const doneIdx = lines.findIndex((l) => l.includes("ORDER_CASE_DONE."));
+        expect(readIdx).toBeGreaterThanOrEqual(0);
+        expect(proseIdx).toBeGreaterThan(readIdx);
+        expect(shellHeaderIdx).toBeGreaterThan(proseIdx);
+        expect(doneIdx).toBeGreaterThan(shellHeaderIdx);
+      };
+      expectChronologicalOrder(livePane);
+
+      const resumed = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
+        cwd: root.workspace,
+        env,
+        width: 120,
+        height: 40,
+      });
+      sessions.push(resumed);
+      await resumed.waitForText("ORDER_CASE_DONE.", TIMEOUT);
+      const resumedPane = await resumed.waitForComposer(TIMEOUT);
+      expectChronologicalOrder(resumedPane);
+    }
+  },
+  TIMEOUT * 3,
+);

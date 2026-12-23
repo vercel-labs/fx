@@ -3362,12 +3362,17 @@ const ArchiveReadTestHome = struct {
     }
 };
 
+const test_task_timeout_ms: i64 = 5_000;
+
 fn waitForArchiveRead(read: *TranscriptArchiveRead) !*TranscriptArchiveRead.Task {
-    for (0..5000) |_| {
+    const deadline_ms = io_mod.awakeMilliTimestamp() + test_task_timeout_ms;
+    while (true) {
+        const seen = hand_off.tasksEnded();
         if (read.completed()) |task| return task;
-        io_mod.sleep(std.time.ns_per_ms);
+        const left_ms = deadline_ms - io_mod.awakeMilliTimestamp();
+        if (left_ms <= 0) return error.TestArchiveReadTimedOut;
+        hand_off.waitForTaskEnd(seen, .{ .duration = .{ .raw = .fromMilliseconds(left_ms), .clock = .awake } });
     }
-    return error.TestArchiveReadTimedOut;
 }
 
 test "a finished Ctrl+O archive read at an older generation is dropped, and one at the current generation stays" {
@@ -4050,11 +4055,14 @@ const OpenTestHome = struct {
 };
 
 fn waitForOpenStage(open: *SessionPickerOpen) !*SessionPickerOpen.Task {
-    for (0..5000) |_| {
+    const deadline_ms = io_mod.awakeMilliTimestamp() + test_task_timeout_ms;
+    while (true) {
+        const seen = hand_off.tasksEnded();
         if (open.completed()) |task| return task;
-        io_mod.sleep(std.time.ns_per_ms);
+        const left_ms = deadline_ms - io_mod.awakeMilliTimestamp();
+        if (left_ms <= 0) return error.TestSessionOpenTimedOut;
+        hand_off.waitForTaskEnd(seen, .{ .duration = .{ .raw = .fromMilliseconds(left_ms), .clock = .awake } });
     }
-    return error.TestSessionOpenTimedOut;
 }
 
 /// A replay that counts its finalize and its free.
@@ -4449,16 +4457,17 @@ test "a theme change waits while the UI replays or the worker finalizes an open,
     try std.testing.expect(!open.holdsTheme());
 
     const HeldReplay = struct {
-        release: std.atomic.Value(bool) = .init(false),
+        release: std.Io.Event = .unset,
 
         fn finalize(state: *anyopaque) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(state));
-            while (!self.release.load(.acquire)) io_mod.sleep(std.time.ns_per_ms);
+            self.release.waitUncancelable(io_mod.getIo());
         }
 
         fn free(_: *anyopaque) void {}
     };
     var held: HeldReplay = .{};
+    defer held.release.set(io_mod.getIo());
     open.beginReplay().replay = .{ .state = &held, .finalize_fn = HeldReplay.finalize, .deinit_fn = HeldReplay.free };
     try std.testing.expect(open.holdsTheme());
     try open.startFinalize();
@@ -4467,7 +4476,7 @@ test "a theme change waits while the UI replays or the worker finalizes an open,
     // until it ends and the poll frees it.
     open.cancel("test");
     try std.testing.expect(open.holdsTheme());
-    held.release.store(true, .release);
+    held.release.set(io_mod.getIo());
     _ = try waitForOpenStage(&open);
     // Its worker ended, and it never installs: the theme is free before any
     // poll, which an open on a hidden instance never gets.
