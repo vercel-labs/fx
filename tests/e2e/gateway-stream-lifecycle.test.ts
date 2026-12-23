@@ -8,7 +8,6 @@ import {
   copyFileSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   openSync,
   readdirSync,
   readFileSync,
@@ -20,7 +19,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { userInfo } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { join } from "node:path";
 import { latestTraceReportPath, readTraceReport } from "./trace-report";
 import { FX_BIN, fxChildEnv, makeSkillFixtureRoot, runFx, runTeardownSync } from "../evals/eval-helpers";
 import {
@@ -638,20 +637,6 @@ function gatewayStreamTimeoutResponse(): Response {
   );
 }
 
-function gatewayStreamTimeoutWithFinishResponse(): Response {
-  return sse(
-    `data: ${JSON.stringify({
-      type: "error",
-      error: {
-        code: "gateway_stream_timeout",
-        message: "stream exceeded maximum duration",
-      },
-    })}\n\n` +
-      'data: {"type":"finish","finishReason":{"unified":"error","raw":"gateway_stream_timeout"}}\n\n' +
-      "data: [DONE]\n\n",
-  );
-}
-
 function finishOnlyGatewayStreamTimeoutResponse(): Response {
   return sse(
     'data: {"type":"finish","finishReason":{"unified":"error","raw":"gateway_stream_timeout"}}\n\n',
@@ -1007,12 +992,6 @@ function toolboxSkillSearch(text: string): {
   counts: { skills: number; mcp_tools: number };
 } {
   return JSON.parse(text);
-}
-
-function turnContextWorkspaceRoot(body: string): string {
-  const match = /^workspace_root: (.+)$/m.exec(promptText(body));
-  if (!match) throw new Error("Missing workspace_root in the turn context");
-  return match[1]!;
 }
 
 // A provider's prompt cache covers a request only up to the first message that

@@ -1,4 +1,4 @@
-"""Checks zig-cache-prune.yml, which deletes main's Zig cache entries of old
+"""Checks maintenance.yml, which deletes main's Zig cache entries of old
 build files, and the rule it gives scripts/delete_stale_caches.py.
 
 The rule is tested as a pure function and through the script with the fake

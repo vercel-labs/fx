@@ -2281,6 +2281,15 @@ jobs:
               sys.exit(f"candidate SHA-256 {actual} is not the qualified {expected}")
           EOF
 
+      - name: Guard qualified PGSO candidate
+        run: |
+          python3 -m scripts.release_guard check-candidate \
+            --manifest "$RUNNER_TEMP/fx-pgso/manifest.json" \
+            --binary "$RUNNER_TEMP/fx-pgso/candidate/fx" \
+            --target "${ARCH}-linux" \
+            --commit "$(git rev-parse HEAD)" \
+            --version-file src/version.zig
+
       - name: Check stable feature set
         run: python3 -m scripts.check_stable --run "$RUNNER_TEMP/fx-pgso/candidate/fx"
 
@@ -2387,6 +2396,9 @@ jobs:
           test "$(xcrun lipo -archs "$binary")" = x86_64
           chmod +x "$binary"
 
+      - name: Record Intel pre-sign size
+        run: stat -f%z "$RUNNER_TEMP/fx-macos-x86_64/fx" > "$RUNNER_TEMP/intel-pre-sign-size"
+
       - name: Sign and notarize the Intel binary
         env:
           APPLE_DEVELOPER_ID_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
@@ -2413,6 +2425,25 @@ jobs:
           path: |
             fx-macos-x86_64.tar.gz
             fx-macos-x86_64.tar.gz.sha256
+          if-no-files-found: error
+
+      - name: Record Intel signing proof
+        env:
+          EXPECTED_SHA256: ${{ needs.build-macos-x86_64.outputs.sha256 }}
+        run: |
+          python3 -m scripts.release_guard write-proof \
+            --target x86_64-macos \
+            --pre-sign-sha256 "$EXPECTED_SHA256" \
+            --pre-sign-size "$(cat "$RUNNER_TEMP/intel-pre-sign-size")" \
+            --binary "$RUNNER_TEMP/fx-macos-x86_64/fx" \
+            --archive fx-macos-x86_64.tar.gz \
+            --output "$RUNNER_TEMP/fx-macos-x86_64.release-proof.json"
+
+      - name: Upload Intel signing proof
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-proof-macos-x86_64
+          path: ${{ runner.temp }}/fx-macos-x86_64.release-proof.json
           if-no-files-found: error
 
       # The Intel archive is signed and uploaded first, so a Release run whose
@@ -2449,6 +2480,15 @@ jobs:
           expected=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["evidence"]["artifacts"]["candidate"]["sha256"])' < "$root/manifest.json")
           test "$(shasum -a 256 "$root/candidate/fx" | cut -d' ' -f1)" = "$expected"
           test "$(xcrun lipo -archs "$root/candidate/fx")" = arm64
+
+      - name: Guard qualified PGSO candidate
+        run: |
+          python3 -m scripts.release_guard check-candidate \
+            --manifest "$RUNNER_TEMP/fx-pgso-aggregate/manifest.json" \
+            --binary "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx" \
+            --target aarch64-macos \
+            --commit "$(git rev-parse HEAD)" \
+            --version-file src/version.zig
 
       - name: Sign and notarize stable release candidate
         env:
@@ -2508,6 +2548,26 @@ jobs:
             ${{ runner.temp }}/fx-macos-aarch64.tar.gz.sha256
           if-no-files-found: error
 
+      - name: Record arm64 signing proof
+        run: |
+          root="$RUNNER_TEMP/fx-pgso-aggregate"
+          pre_sha=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["evidence"]["artifacts"]["candidate"]["sha256"])' < "$root/manifest.json")
+          pre_size=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["evidence"]["artifacts"]["candidate"]["size"]["size_bytes"])' < "$root/manifest.json")
+          python3 -m scripts.release_guard write-proof \
+            --target aarch64-macos \
+            --pre-sign-sha256 "$pre_sha" \
+            --pre-sign-size "$pre_size" \
+            --binary "$root/candidate/fx" \
+            --archive "$RUNNER_TEMP/fx-macos-aarch64.tar.gz" \
+            --output "$RUNNER_TEMP/fx-macos-aarch64.release-proof.json"
+
+      - name: Upload arm64 signing proof
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-proof-macos-aarch64
+          path: ${{ runner.temp }}/fx-macos-aarch64.release-proof.json
+          if-no-files-found: error
+
   verify-macos-x86_64:
     needs: [check-version, sign-macos]
     if: ${{ !cancelled() && needs.check-version.outputs.needed == 'true' && needs.sign-macos.result != 'skipped' }}
@@ -2541,13 +2601,74 @@ jobs:
           "$RUNNER_TEMP/fx-macos-x86_64/unpacked/fx" --version
           "$RUNNER_TEMP/fx-macos-x86_64/unpacked/fx" help
 
+  verify-release:
+    needs: [check-version, pgso-linux-arm64-aggregate, pgso-linux-x86_64-aggregate, pgso-macos-arm64-aggregate, build-macos-x86_64, package-linux, sign-macos, verify-macos-x86_64]
+    if: needs.check-version.outputs.needed == 'true'
+    name: Verify release artifacts
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Download release archives
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: fx-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/archives
+
+      - name: Download signing proofs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: release-proof-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/proofs
+
+      - name: Download qualified aarch64-linux manifest
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.pgso-linux-arm64-aggregate.outputs.artifact-id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/manifests/aarch64-linux
+
+      - name: Download qualified x86_64-linux manifest
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.pgso-linux-x86_64-aggregate.outputs.artifact-id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/manifests/x86_64-linux
+
+      - name: Download qualified aarch64-macos manifest
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.pgso-macos-arm64-aggregate.outputs.artifact-id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/manifests/aarch64-macos
+
+      - name: Verify release archives against qualified PGSO manifests
+        env:
+          RELEASE_VERSION: ${{ needs.check-version.outputs.version }}
+          INTEL_SHA256: ${{ needs.build-macos-x86_64.outputs.sha256 }}
+        run: |
+          python3 -m scripts.release_guard check-release \
+            --archives-dir "$RUNNER_TEMP/archives" \
+            --manifests-dir "$RUNNER_TEMP/manifests" \
+            --proofs-dir "$RUNNER_TEMP/proofs" \
+            --intel-sha256 "$INTEL_SHA256" \
+            --commit "$GITHUB_SHA" \
+            --version "$RELEASE_VERSION"
+
   release:
-    needs: [check-version, package-linux, pgso-macos-arm64-aggregate, sign-macos, verify-macos-x86_64]
+    needs: [check-version, pgso-linux-arm64-aggregate, pgso-linux-x86_64-aggregate, pgso-macos-arm64-aggregate, build-macos-x86_64, package-linux, sign-macos, verify-macos-x86_64, verify-release]
     if: needs.check-version.outputs.publish == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.action == 'release' && inputs.validate_only)
     runs-on: ubuntu-latest
     timeout-minutes: 60
     environment: release
     permissions:
+      actions: read
       contents: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -2560,6 +2681,47 @@ jobs:
         with:
           pattern: fx-*
           merge-multiple: true
+
+      - name: Download signing proofs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: release-proof-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/proofs
+
+      - name: Download qualified aarch64-linux manifest
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.pgso-linux-arm64-aggregate.outputs.artifact-id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/manifests/aarch64-linux
+
+      - name: Download qualified x86_64-linux manifest
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.pgso-linux-x86_64-aggregate.outputs.artifact-id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/manifests/x86_64-linux
+
+      - name: Download qualified aarch64-macos manifest
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.pgso-macos-arm64-aggregate.outputs.artifact-id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/manifests/aarch64-macos
+
+      - name: Guard release archives before publishing
+        env:
+          RELEASE_VERSION: ${{ needs.check-version.outputs.version }}
+          INTEL_SHA256: ${{ needs.build-macos-x86_64.outputs.sha256 }}
+        run: |
+          python3 -m scripts.release_guard check-release \
+            --archives-dir . \
+            --manifests-dir "$RUNNER_TEMP/manifests" \
+            --proofs-dir "$RUNNER_TEMP/proofs" \
+            --intel-sha256 "$INTEL_SHA256" \
+            --commit "$GITHUB_SHA" \
+            --version "$RELEASE_VERSION"
 
       - name: Create git tag
         env:
@@ -2707,6 +2869,15 @@ jobs:
             echo "::error::candidate SHA-256 $actual is not the expected $EXPECTED_SHA256"
             exit 1
           fi
+
+      - name: Guard arm64 PGSO binary
+        env:
+          EXPECTED_SHA256: ${{ inputs.expected_sha256 }}
+        run: |
+          python3 -m scripts.release_guard check-binary \
+            --binary "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx" \
+            --target aarch64-macos \
+            --expected-sha256 "$EXPECTED_SHA256"
 
       # Release's validate-only path also signs a 4096-byte page control and
       # its "Verify notarized arm64 binaries" step runs both binaries with

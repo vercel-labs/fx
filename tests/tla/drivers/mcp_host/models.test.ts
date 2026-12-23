@@ -15,7 +15,7 @@ import { checkTrace, type TraceRecord } from "./trace";
 
 // CI checks the catalog in parts beside the drivers job, because SignIn alone
 // is half of the TLC time:
-//   - FX_MCP_HOST_MODELS=SignIn runs full SignIn (nightly and ci.yml);
+//   - FX_MCP_HOST_MODELS=SignIn runs full SignIn (nightly.yml);
 //   - FX_MCP_HOST_MODELS=SignIn:accept|refuse|fail|refuse-unrenewed runs one of
 //     the four disjoint SignIn.stress partitions in pr.yml (SignIn:accept also
 //     runs SignIn's smoke, mutants, findings, repair, and partition proof);
