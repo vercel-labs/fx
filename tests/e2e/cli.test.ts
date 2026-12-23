@@ -20146,6 +20146,7 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
     siblingStarted?: string,
     beforeHangUp?: () => void,
     callHold?: { started: string; release: string },
+    readyText?: string,
   ) {
     const dir = join(home, "pty");
     mkdirSync(dir, { recursive: true });
@@ -20175,6 +20176,12 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
         } else {
           const shown = await holderErr.waitForOutput((output) => plainText(output).includes(question), 20_000);
           expect(shown).toBe(true);
+        }
+        if (readyText) {
+          // Wait for the parent's own pre-hang-up reply to land before snapshotting
+          // `outputAtHangUp` so a fast child question never races it.
+          const ready = await holderErr.waitForOutput((output) => plainText(output).includes(readyText), 20_000);
+          expect(ready).toBe(true);
         }
         if (siblingStarted) {
           // The sibling's shell command must be running when the hang-up tears the tree down.
@@ -20562,7 +20569,18 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
         FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
       });
       // A saved session (no --no-save) has a subagent host: its child's hang-up must end the ask too.
-      const run = await askThenHangUp(home, home, env, MCP_QUESTION, { requests: bodies, stop: () => gateway.stop() }, '"Spawn worker."');
+      const run = await askThenHangUp(
+        home,
+        home,
+        env,
+        MCP_QUESTION,
+        { requests: bodies, stop: () => gateway.stop() },
+        '"Spawn worker."',
+        undefined,
+        undefined,
+        undefined,
+        "PARENT_WAITING",
+      );
       expect(run.afterHangUp).toBe("");
       expect(run.timedOut).toBe(false);
       expect(run.code).toBe(129);
@@ -20650,6 +20668,9 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
         { requests: bodies, stop: () => gateway.stop() },
         '"Spawn the sleeper and the asker."',
         siblingStarted,
+        undefined,
+        undefined,
+        "PARENT_WAITING",
       );
       expect(run.afterHangUp).toBe("");
       expect(run.timedOut).toBe(false);
@@ -20745,6 +20766,8 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
         tickerStarted,
         // The progress starts with the hang-up, so the question is on screen before the flood begins.
         () => writeFileSync(tickerGate, ""),
+        undefined,
+        "PARENT_WAITING",
       );
       expect(run.afterHangUp).toBe("");
       expect(run.timedOut).toBe(false);
