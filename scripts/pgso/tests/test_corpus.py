@@ -156,6 +156,9 @@ PR_CI_ONLY_E2E_TESTS = (
     "gateway-endpoint.test.ts",
     "tui-wait-wakeups.test.ts",
     "tui-cache-warming-stop.test.ts",
+    "imitated-turn.test.ts",
+    "imitated-turn-providers.test.ts",
+    "tui-imitated-turn.test.ts",
 )
 
 EXCLUDED_E2E_TESTS = (
