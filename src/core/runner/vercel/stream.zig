@@ -220,7 +220,7 @@ pub const Stream = struct {
         if (call.send_gate) |gate| {
             if (gate.cmpxchgStrong(gate_open, gate_began, .seq_cst, .seq_cst) != null) return error.Cancelled;
         }
-        self.watch.start(self.cancel, self.total_deadline, connection.stream_writer.stream) catch return error.TransportFailed;
+        self.watch.startConnection(self.cancel, self.total_deadline, connection) catch return error.TransportFailed;
         try self.sendBody(call.body);
         if (call.sent) |flag| flag.store(true, .seq_cst);
         if (self.cancel.load(.seq_cst)) return error.Cancelled;

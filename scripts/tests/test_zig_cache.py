@@ -116,7 +116,7 @@ def zig_cache_problems(workflows: dict[str, str]) -> list[str]:
 # pr.yml runs macOS jobs only for pull requests, so maintenance.yml saves main's
 # entries for its jobs, and must build what they build for the entry to help.
 MACOS = "pr.yml"
-MACOS_JOBS = frozenset({"macos-unit", "macos-build"})
+MACOS_JOBS = frozenset({"macos-build"})
 MACOS_FILL = "maintenance.yml"
 RUN_BLOCK = re.compile(r"(?m)^        run: \|\n((?:(?:          .*)?\n)*)")
 RUN_LINE = re.compile(r"(?m)^(?:        )?run:[ \t]+(?!\|)(.+?)[ \t]*$")
@@ -403,21 +403,14 @@ class ZigCacheTests(unittest.TestCase):
     def test_the_macos_cache_jobs_build_what_macos_yml_builds(self) -> None:
         workflows = {path.name: path.read_text(encoding="utf-8") for path in workflow_files()}
         self.assertEqual([], macos_cache_problems(workflows))
-        # The check reads both jobs that restore a cache, so it cannot pass on none.
-        self.assertIn("cache-key: macos-unit-ReleaseSafe-${{ matrix.shard }}\n", workflows[MACOS])
+        # The check reads macos-build's cache so it cannot pass on none.
         self.assertIn("cache-key: macos-build-ReleaseSafe-baseline\n", workflows[MACOS])
-        self.assertEqual(2, len(SHARDS.findall(workflow_jobs(workflows[MACOS_FILL])["macos-unit"])))
+        self.assertNotIn("cache-key: macos-unit-ReleaseSafe-", workflows[MACOS])
 
     def test_a_macos_cache_job_that_builds_something_else_fails(self) -> None:
         workflows = {path.name: path.read_text(encoding="utf-8") for path in workflow_files()}
-        unit = "macos-unit-ReleaseSafe-${{ matrix.shard }}"
         for old, new, key, job_name in (
             ("zig build -Doptimize=ReleaseSafe -Dcpu=baseline", "zig build -Doptimize=ReleaseSafe", "macos-build-ReleaseSafe-baseline", "macos-build"),
-            ('-Doptimize=ReleaseSafe "${filters[@]}"', '-Doptimize=Debug "${filters[@]}"', unit, "macos-unit"),
-            ('filters "$UNIT_SHARD" "$UNIT_SHARD_COUNT"', 'filters "$UNIT_SHARD" 2', unit, "macos-unit"),
-            ('step="test"\n', 'step="test-fx"\n', unit, "macos-unit"),
-            ('          - shard: 1\n            label: "2/2"\n', "", unit, "macos-unit"),
-            ("      UNIT_SHARD_COUNT: ${{ strategy.job-total }}\n", "      UNIT_SHARD_COUNT: 2\n", unit, "macos-unit"),
         ):
             with self.subTest(new=new or f"no {old.strip()}"):
                 self.assertIn(old, workflows[MACOS_FILL])
@@ -433,7 +426,7 @@ class ZigCacheTests(unittest.TestCase):
     def test_the_macos_cache_workflow_runs_only_on_main(self) -> None:
         workflow = {path.name: path.read_text(encoding="utf-8") for path in workflow_files()}[MACOS_FILL]
         self.assertEqual([], macos_fill_problems(workflow))
-        self.assertEqual(3, workflow.count(MAIN_REF))
+        self.assertEqual(2, workflow.count(MAIN_REF))
         for trigger in ("  push:\n    branches: [main]\n", "  pull_request:\n", "  merge_group:\n"):
             with self.subTest(trigger=trigger):
                 changed = workflow.replace("  workflow_dispatch:\n", "  workflow_dispatch:\n" + trigger, 1)
@@ -483,8 +476,8 @@ class ZigCacheTests(unittest.TestCase):
 
     def test_a_macos_cache_no_job_saves_fails(self) -> None:
         workflows = {path.name: path.read_text(encoding="utf-8") for path in workflow_files()}
-        changed = {**workflows, MACOS: workflows[MACOS].replace("cache-key: macos-unit-ReleaseSafe-${{ matrix.shard }}\n", "cache-key: macos-unit-Debug-${{ matrix.shard }}\n")}
-        self.assertEqual([f"{MACOS_FILL} saves no Zig cache macos-unit-Debug-${{{{ matrix.shard }}}}"], macos_cache_problems(changed))
+        changed = {**workflows, MACOS: workflows[MACOS].replace("cache-key: macos-build-ReleaseSafe-baseline\n", "cache-key: macos-build-Debug-baseline\n")}
+        self.assertEqual([f"{MACOS_FILL} saves no Zig cache macos-build-Debug-baseline"], macos_cache_problems(changed))
 
     def test_no_zig_cache_reaches_a_release_binary(self) -> None:
         files = release_files()

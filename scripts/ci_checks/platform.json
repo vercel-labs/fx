@@ -67,6 +67,7 @@
         "src/core/mcp_host/mcp_call_client.zig",
         "src/core/mcp_host/owner.zig",
         "src/core/mcp_host/owner_client.zig",
+        "src/core/mcp_host/saved_tool_names.zig",
         "src/core/mcp_host/verbs.zig",
         "src/core/notifications/sound.zig",
         "src/core/permissions/direct_command.zig",
@@ -201,6 +202,7 @@
         "ci:macos"
       ],
       "jobs": [
+        "macos-unit-build",
         "macos-unit",
         "macos-build",
         "macos-store-lock"

@@ -55,6 +55,7 @@ TRAINING_WORKLOADS = (
     "auth-providers.ts",
     "gateway-errors-vision.ts",
     "session-recovery-fork.ts",
+    "tui-first-frame.ts",
 )
 
 TRAINING_E2E_TESTS: tuple[str, ...] = ()
@@ -2939,6 +2940,32 @@ class PgsoCorpusListOutputTests(unittest.TestCase):
         expected.append("intentional exclusions:")
         expected += [f"{test_file}\t{reason}" for test_file, reason in corpus.intentional_exclusions]
         self.assertEqual(expected, stdout.getvalue().splitlines())
+
+
+    def test_workload_harness_enforces_loopback_gateway_and_no_network_guard(self) -> None:
+        bun = shutil.which("bun")
+        if bun is None:
+            self.skipTest("bun is not installed")
+        repo = pathlib.Path(__file__).resolve().parents[3]
+        probe = (
+            'import { startNoNetworkGuard, workloadEnv } from "./scripts/pgso/workloads/lib/harness";\n'
+            'const env = workloadEnv("/tmp/fake-home");\n'
+            'for (const key of ["FX_GATEWAY_BASE_URL", "FX_GATEWAY_CHAT_URL", "FX_TEST_GATEWAY_CHAT_URL", "FX_TEST_GATEWAY_MODELS_URL"]) {\n'
+            '  const val = env[key];\n'
+            '  if (!val || !val.startsWith("http://127.0.0.1:")) throw new Error(`missing loopback ${key}: ${val}`);\n'
+            '}\n'
+            'const guard = startNoNetworkGuard();\n'
+            'try {\n'
+            '  guard.assertNoAttempts();\n'
+            '  const url = new URL(guard.proxyUrl);\n'
+            '  await fetch(`http://${url.hostname}:${url.port}/connect-test`, { method: "GET" }).catch(() => {});\n'
+            '  let caught = false;\n'
+            '  try { guard.assertNoAttempts(); } catch (e) { caught = String(e).includes("non-loopback"); }\n'
+            '  if (!caught) throw new Error("expected no-network guard to fail after proxy hit");\n'
+            '} finally { guard.stop(); }\n'
+        )
+        result = subprocess.run([bun, "-e", probe], cwd=repo, capture_output=True, text=True)
+        self.assertEqual(0, result.returncode, result.stderr or result.stdout)
 
 
 if __name__ == "__main__":

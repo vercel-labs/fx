@@ -219,6 +219,7 @@ const loop_timeout = @import("ui/loop_timeout.zig");
 const loop_wake = @import("core/agent/loop_wake.zig");
 const footer_runtime = @import("ui/footer/runtime.zig");
 const ui_input = @import("ui/input/runtime.zig");
+const input_action = @import("core/input/input_action.zig");
 const paste_framing = @import("core/input/paste_framing.zig");
 const registered_entities = @import("core/input/registered_entities.zig");
 const ui_render = @import("ui/render.zig");
@@ -274,7 +275,7 @@ const max_read_file_bytes: usize = 50 * 1024;
 const max_read_file_lines: usize = tool_dispatch.default_max_read_file_lines;
 const max_read_file_line_len: usize = 2000;
 const max_command_output_bytes: usize = 64 * 1024;
-const input_escape_timeout_ms: i64 = 30;
+const input_escape_timeout_ms: i64 = input_action.escape_timeout_ms;
 
 const max_prompt_history: usize = 100;
 
@@ -1110,7 +1111,7 @@ const App = struct {
             app.provider_selection.ensureGatewayHttpPool();
             if (app.provider_selection.selection().provider == .gateway) {
                 if (app.provider_selection.gateway_http_pool) |pool| {
-                    if (gateway_client.resolveChatUrlForWarmup(builtin_gateway.agentChatUrl())) |url| pool.warmAsync(url);
+                    if (gateway_client.resolveChatUrlForWarmup(builtin_gateway.agentChatUrl())) |url| pool.warmForegroundAsync(url);
                 }
             }
         }
@@ -2032,6 +2033,8 @@ const App = struct {
 
     pub fn suspendToJobControl(self: *App) !void {
         try self.flushBeforeBlockingExternalWork();
+        self.suspendNativeClearProbeForJobControl();
+        defer self.resumeNativeClearProbeAfterJobControl();
         // Suspending clears fx's terminal title and status records; report
         // them again on resume.
         self.terminalTitle().clear();
@@ -2043,6 +2046,23 @@ const App = struct {
         // The suspend restore turned theme notifications off, and the theme
         // may have changed while fx was stopped.
         self.terminal_input_runtime.terminal_theme_monitor.requestRearm();
+    }
+
+    fn suspendNativeClearProbeForJobControl(self: *App) void {
+        if (self.terminal_input_runtime.native_clear_probe.suspendForJobControl()) {
+            _ = self.terminal_input_runtime.terminal_cursor_probe.expire(io_mod.milliTimestamp());
+        }
+    }
+
+    fn resumeNativeClearProbeAfterJobControl(self: *App) void {
+        const now_ms = io_mod.milliTimestamp();
+        if (self.terminal_input_runtime.native_clear_probe.awaitingLateResponse()) {
+            self.terminal_input_runtime.terminal_cursor_probe.refreshLateWindow(now_ms);
+            if (!self.terminal_input_runtime.terminal_cursor_probe.interceptsInput()) {
+                self.terminal_input_runtime.native_clear_probe.finishLateResponse();
+            }
+        }
+        self.terminal_input_runtime.native_clear_probe.resumeAfterJobControl();
     }
 
     pub fn ensurePromptCredential(self: *App, agent: *agents.Agent) !bool {
@@ -2343,6 +2363,7 @@ const App = struct {
     /// passes at the active rate, which drew its request, costs one more pass.
     fn anyAgentHasNewWork(self: *App) bool {
         var found = self.main_agent.worker.takePermissionRequestPosted();
+        if (self.child_handoffs.takeDeliveryPosted()) found = true;
         if (self.main_agent.worker.hasPendingEvents()) found = true;
         for (self.child_agents.items) |child| {
             if (child.agent.worker.takePermissionRequestPosted()) found = true;
@@ -3595,7 +3616,7 @@ const App = struct {
         }
         var providers = builtin_providers.native;
         providers.definitions = self.provider_selection.definitions.definitions;
-        if (self.provider_selection.gateway_http_pool) |pool| providers.useGatewayHttpPool(pool);
+        if (self.provider_selection.gateway_http_pool) |pool| providers.useGatewayHttpPools(pool);
         if (comptime !host_profile.tools) {
             providers.gateway.permission_reviewer = null;
             providers.codex.permission_reviewer = null;
@@ -4463,35 +4484,61 @@ const App = struct {
         };
     }
 
-    fn nativeClearProbeEligible(self: *App, agent: *const agents.Agent, byte: u8) bool {
-        if (byte < 32 or byte == 127) return false;
+    fn nativeClearProbeTargetAndExpectedRow(
+        self: *const App,
+        target: @import("ui/input/native_clear_probe.zig").ProbeTarget,
+    ) ?u16 {
+        return switch (target) {
+            .primary => blk: {
+                if (self.terminal.alternate_screen_owner != .none) break :blk null;
+                if (!self.shell.has_committed_frame or
+                    !self.shell.footer_viewport.has_frame or
+                    self.shell.terminal_reset_pending or
+                    !self.shell.terminalHoldsCommittedFrame())
+                {
+                    break :blk null;
+                }
+                const row = self.shell.footer_viewport.cursor.row;
+                break :blk if (row > 0) row else null;
+            },
+            .alt_full_transcript => blk: {
+                if (self.terminal.alternate_screen_owner != .full_transcript) break :blk null;
+                const row = self.terminal.alternate_frame_layout.terminal_rows;
+                break :blk if (row > 0) row else null;
+            },
+        };
+    }
+
+    fn nativeClearProbeCommonEligible(
+        self: *App,
+        agent: *const agents.Agent,
+        target: @import("ui/input/native_clear_probe.zig").ProbeTarget,
+    ) bool {
         if (io_mod.getenv("TMUX") != null) return false;
-        // An alternate-screen surface (full transcript, approval review,
-        // catalog menu) owns the terminal cursor. The probe compares against
-        // the main-grid footer row, so any response from the alternate screen
-        // is a guaranteed false mismatch; never begin while one is active.
-        if (self.terminal.alternate_screen_owner != .none) return false;
-        // Provisional relative frames use virtual row coordinates until CPR settles.
-        if (self.shell.provisional_launch != null) return false;
+        // Only probe when an interactive terminal writer is attached (`shell_runtime.zig`
+        // falls back to raw stdout when `tty_writer == null`, which headless test apps leave unset).
+        if (self.terminal.tty_writer == null) return false;
+        // Never probe before the first frame commits, during provisional launch,
+        // while resumed/paced history catch-up is pending (a CPR reply on stdin
+        // would cause catch-up frames to yield on `input_yield`), or while terminal
+        // output is blocked or owes bytes (`RULES.md` R1.8, R2.1).
+        if (!self.shell.has_committed_frame or
+            self.shell.provisional_launch != null or
+            self.shell.historyCatchupPending() or
+            !self.shell.terminalOutputReadyForProbe())
+        {
+            return false;
+        }
         // Never issue cursor probes while a decision or auth surface owns input (R1.8, R4.1).
         if (InputAppRuntime.decisionOrAuthSurfaceVisible(self)) return false;
-        if (!self.terminal_input_runtime.native_clear_probe.canQueue() or
-            self.input_runtime.paste.active() or
+        if (self.input_runtime.paste.active() or
             // A stalled paste's late rest is dropped, so it types nothing.
             self.input_runtime.late_paste.active() or
             self.terminal_input_runtime.hasPendingTerminalAction() or
             agent.question_prompt.isActive() or
             agent.approval_prompt.isActive() or
             self.auth.apiKeyEntryActive() or
-            !self.shell.has_committed_frame or
-            !self.shell.footer_viewport.has_frame or
-            self.shell.terminal_reset_pending or
             self.shell.sessionScrollbackHandoffPending() or
-            // After a frame a busy terminal cut, its cursor is not where the
-            // footer says until the recovery commits, so a probe would see a
-            // clear that never happened.
-            !self.shell.terminalHoldsCommittedFrame() or
-            self.shell.footer_viewport.cursor.row == 0 or
             self.shell.layout.cols < cursor_probe.confirmation_tag_column or
             !shell_runtime.resizeLifecycleIdle(&self.shell) or
             resize_interlock.resizePending() or
@@ -4499,7 +4546,84 @@ const App = struct {
         {
             return false;
         }
-        return true;
+        return self.nativeClearProbeTargetAndExpectedRow(target) != null;
+    }
+
+    fn activeTurnEntryFloorId(self: *const App, agent: *const agents.Agent) u32 {
+        if (agent.stream.active) {
+            const entries = self.shell.notebook.entries.items;
+            var i = entries.len;
+            while (i > 0) {
+                i -= 1;
+                switch (entries[i]) {
+                    .user_turn => |user| if (!user.inline_hidden) return user.id,
+                    else => {},
+                }
+            }
+        }
+        return self.shell.notebook.next_entry_id;
+    }
+
+    fn issueNativeClearProbe(
+        self: *App,
+        target: @import("ui/input/native_clear_probe.zig").ProbeTarget,
+        trigger: @import("ui/input/native_clear_probe.zig").ProbeTrigger,
+        is_streaming: bool,
+    ) void {
+        const agent = self.screenAgent();
+        const now_ms = io_mod.milliTimestamp();
+        if (!self.terminal_input_runtime.native_clear_probe.shouldProbe(trigger, is_streaming, now_ms)) return;
+        if (!self.nativeClearProbeCommonEligible(agent, target)) return;
+        const expected_row = self.nativeClearProbeTargetAndExpectedRow(target) orelse return;
+        const entry_floor_id = if (target == .primary) self.activeTurnEntryFloorId(agent) else 0;
+
+        self.terminal.requestResizeCursorPosition(.ansi_tagged) catch |err| {
+            const had_pending = self.terminal_input_runtime.native_clear_probe.active();
+            if (had_pending) {
+                _ = self.terminal_input_runtime.terminal_cursor_probe.expire(now_ms);
+            } else {
+                self.terminal_input_runtime.terminal_cursor_probe.cancel();
+            }
+            if (err != error.WouldBlock) {
+                self.terminal_input_runtime.native_clear_probe.disable(had_pending);
+            }
+            debug_trace.logf("native_clear", "native_clear_probe_write_failed err={s}", .{@errorName(err)});
+            return;
+        };
+        self.terminal_input_runtime.terminal_cursor_probe.beginOrQueueWithTimeout(
+            .ansi_tagged,
+            now_ms,
+            cursor_probe.native_clear_idle_timeout_ms,
+        ) catch return;
+        self.terminal_input_runtime.native_clear_probe.begin(.{
+            .expected_row = expected_row,
+            .target = target,
+            .entry_floor_id = entry_floor_id,
+            .sent_at_ms = now_ms,
+        });
+        debug_trace.logf(
+            "native_clear",
+            "native_clear_probe requested target={s} trigger={s} expected_row={d}",
+            .{ @tagName(target), @tagName(trigger), expected_row },
+        );
+    }
+
+    pub fn maybeProbeNativeClearBeforeFrame(
+        self: *App,
+        on_alt_screen: bool,
+        reset_terminal: bool,
+        is_streaming: bool,
+    ) void {
+        if (reset_terminal) return;
+        const target: @import("ui/input/native_clear_probe.zig").ProbeTarget = if (on_alt_screen)
+            (if (self.terminal.alternate_screen_owner == .full_transcript) .alt_full_transcript else return)
+        else
+            .primary;
+        self.issueNativeClearProbe(target, .paint, is_streaming);
+    }
+
+    pub fn maybeProbeNativeClearBeforeAltExit(self: *App) void {
+        self.issueNativeClearProbe(.alt_full_transcript, .alt_exit, false);
     }
 
     pub fn prepareApiKeyInputBoundary(self: *App) void {
@@ -4524,9 +4648,14 @@ const App = struct {
     }
 
     fn handleTerminalInputByte(self: *App, byte: u8) !void {
-        try InputAppRuntime.handleTerminalByteAcrossSessionTransition(
+        try self.handleTerminalInputByteAt(byte, null);
+    }
+
+    fn handleTerminalInputByteAt(self: *App, byte: u8, arrival_ms: ?i64) !void {
+        try InputAppRuntime.handleTerminalByteAcrossSessionTransitionAt(
             self,
             byte,
+            arrival_ms,
             input_limits,
             max_prompt_history,
         );
@@ -4539,38 +4668,36 @@ const App = struct {
         try self.handleTerminalInputByte(byte);
     }
 
+    fn issueFocusInNativeClearProbe(self: *App) void {
+        const target: @import("ui/input/native_clear_probe.zig").ProbeTarget = switch (self.terminal.alternate_screen_owner) {
+            .none => .primary,
+            .full_transcript => .alt_full_transcript,
+            else => return,
+        };
+        self.issueNativeClearProbe(target, .focus, self.screenAgent().stream.active);
+    }
+
     /// Starts a non-blocking external-clear cursor check ahead of the key's
     /// frame without holding the keystroke or any following input (`RULES.md` R2.1).
-    /// Because terminal writes and replies are FIFO, each probe records the
-    /// pre-frame expected row and matches its reply in order even when later
-    /// frames move the cursor.
+    /// Covers both printable and non-printable keys (such as Enter, Backspace,
+    /// and Ctrl+O navigation), DEC focus-in (`\x1b[I`), and active `Ctrl+O`
+    /// alternate screens under Variant 3's FIFO-0 policy.
     fn beginNativeClearProbe(self: *App, byte: u8) void {
-        if (!self.nativeClearProbeEligible(self.screenAgent(), byte)) return;
-
-        const now_ms = io_mod.milliTimestamp();
-        const expected_row = self.shell.footer_viewport.cursor.row;
-        self.terminal.requestResizeCursorPosition(.ansi_tagged) catch |err| {
-            const had_pending = self.terminal_input_runtime.native_clear_probe.active();
-            if (had_pending) {
-                _ = self.terminal_input_runtime.terminal_cursor_probe.expire(now_ms);
-            } else {
-                self.terminal_input_runtime.terminal_cursor_probe.cancel();
-            }
-            self.terminal_input_runtime.native_clear_probe.disable(had_pending);
-            debug_trace.logf("native_clear", "native_clear_probe_write_failed err={s}", .{@errorName(err)});
-            return;
+        // Skip NUL, Ctrl+C, Ctrl+D, Ctrl+L (explicit reset), Ctrl+Z (suspend),
+        // and bare ESC (`0x1b`, which may introduce `\x1b[200~` bracketed paste;
+        // decoded Esc/arrow actions still probe at the frame boundary once
+        // `paste.active() == false`).
+        switch (byte) {
+            0x00, 0x03, 0x04, 0x0c, 0x1a, 0x1b => return,
+            else => {},
+        }
+        const target: @import("ui/input/native_clear_probe.zig").ProbeTarget = switch (self.terminal.alternate_screen_owner) {
+            .none => .primary,
+            .full_transcript => .alt_full_transcript,
+            else => return,
         };
-        self.terminal_input_runtime.terminal_cursor_probe.beginOrQueueWithTimeout(
-            .ansi_tagged,
-            now_ms,
-            cursor_probe.native_clear_idle_timeout_ms,
-        ) catch return;
-        self.terminal_input_runtime.native_clear_probe.begin(expected_row);
-        debug_trace.logf(
-            "native_clear",
-            "native_clear_probe requested expected_row={d}",
-            .{expected_row},
-        );
+        self.terminal_input_runtime.native_clear_probe.noteEventOwed();
+        self.issueNativeClearProbe(target, .input, self.screenAgent().stream.active);
     }
 
     fn handleNativeClearProbeInput(self: *App, byte: u8) !void {
@@ -4580,21 +4707,63 @@ const App = struct {
                 self.terminal_input_runtime.terminal_cursor_probe.noteInputActivity(now_ms);
             },
             .position => |position| {
-                const expected_row = self.terminal_input_runtime.native_clear_probe.takeExpectedRow();
-                // A frame cut while the probe waited leaves the cursor away
-                // from the footer: the report says nothing about a clear.
-                const holds_frame = self.shell.terminalHoldsCommittedFrame();
-                const reset_visual_epoch = position.row != expected_row and holds_frame;
-                debug_trace.logf(
-                    "native_clear",
-                    "native_clear_probe {s} expected_row={d} observed_row={d}",
-                    .{ if (reset_visual_epoch) "mismatch" else if (position.row != expected_row) "ignored_after_cut" else "match", expected_row, position.row },
-                );
-                if (reset_visual_epoch) {
-                    _ = try RenderAppRuntime.resetVisualEpoch(self, .native_clear_probe);
+                const pending = self.terminal_input_runtime.native_clear_probe.takePending(now_ms);
+                const mismatch = position.row != pending.expected_row;
+                switch (pending.target) {
+                    .primary => {
+                        // A frame cut or active history catch-up while the probe waited
+                        // must never trigger a visual-epoch reset that hides resumed history.
+                        const holds_frame = self.shell.terminalHoldsCommittedFrame();
+                        const history_catchup = self.shell.historyCatchupPending();
+                        const reset_visual_epoch = mismatch and holds_frame and !history_catchup;
+                        debug_trace.logf(
+                            "native_clear",
+                            "native_clear_probe {s} target=primary expected_row={d} observed_row={d}",
+                            .{
+                                if (reset_visual_epoch)
+                                    "mismatch"
+                                else if (mismatch and history_catchup)
+                                    "ignored_during_history_catchup"
+                                else if (mismatch)
+                                    "ignored_after_cut"
+                                else
+                                    "match",
+                                pending.expected_row,
+                                position.row,
+                            },
+                        );
+                        if (reset_visual_epoch) {
+                            _ = try RenderAppRuntime.resetVisualEpochBefore(
+                                self,
+                                .native_clear_probe,
+                                pending.entry_floor_id,
+                            );
+                        }
+                    },
+                    .alt_full_transcript => {
+                        debug_trace.logf(
+                            "native_clear",
+                            "native_clear_probe {s} target=alt_full_transcript expected_row={d} observed_row={d}",
+                            .{ if (mismatch) "mismatch" else "match", pending.expected_row, position.row },
+                        );
+                        if (mismatch) {
+                            if (self.terminal.alternate_screen_owner == .full_transcript) {
+                                self.terminal_input_runtime.native_clear_probe.noteClearedOnAlt();
+                                // Suppress a redundant probe on the recovery redraw frame itself.
+                                self.terminal_input_runtime.native_clear_probe.probed_before_frame = true;
+                                app_lifecycle.feedLifecycleShadow(&self.shell, "\x1b[2J\x1b[H");
+                                RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
+                            } else if (!self.shell.historyCatchupPending()) {
+                                _ = try RenderAppRuntime.resetVisualEpoch(self, .native_clear_probe);
+                            }
+                        }
+                    },
                 }
             },
             .late_response => {
+                if (!self.terminal_input_runtime.terminal_cursor_probe.interceptsInput()) {
+                    self.terminal_input_runtime.native_clear_probe.finishLateResponse();
+                }
                 debug_trace.logf("native_clear", "native_clear_probe_late_response_discarded", .{});
             },
             .forward => |forwarded| {
@@ -4612,10 +4781,11 @@ const App = struct {
     }
 
     fn collectNativeClearProbeFacts(self: *App) !void {
-        switch (InputAppRuntime.pollCursorProbe(self, io_mod.milliTimestamp())) {
+        const now_ms = io_mod.milliTimestamp();
+        switch (InputAppRuntime.pollCursorProbe(self, now_ms)) {
             .none => {},
             .probe_timed_out => {
-                self.terminal_input_runtime.native_clear_probe.disable(true);
+                self.terminal_input_runtime.native_clear_probe.noteTimeout(now_ms);
                 debug_trace.logf("native_clear", "native_clear_probe_timeout", .{});
             },
             .late_window_expired => {
@@ -4901,6 +5071,7 @@ const App = struct {
         try self.processNextCooperativePrompt(self.screenAgent());
 
         const cols_before_resize = self.shell.layout.cols;
+        const rows_before_resize = self.shell.layout.rows;
         if (self.terminal_input_runtime.native_clear_probe.active() or
             self.terminal_input_runtime.native_clear_probe.awaitingLateResponse())
         {
@@ -4920,6 +5091,9 @@ const App = struct {
                 // the launch layout; after it, `handleInvalidResize` holds frames.
                 if (!ui_terminal.isInvalidLayoutError(err)) return err;
             };
+        }
+        if (cols_before_resize != self.shell.layout.cols or rows_before_resize != self.shell.layout.rows) {
+            self.terminal_input_runtime.native_clear_probe.noteEventOwed();
         }
         // Terminal width changed with the modal open, so the footer
         // panel needs to re-wrap labels and descriptions.
@@ -5464,6 +5638,10 @@ const App = struct {
     }
 
     fn handleAfterThemeMonitorByte(self: *App, byte: u8) !void {
+        try self.handleAfterThemeMonitorByteAt(byte, null);
+    }
+
+    fn handleAfterThemeMonitorByteAt(self: *App, byte: u8, arrival_ms: ?i64) !void {
         if (comptime !host_target.is_wasm) {
             const launch = &self.terminal_input_runtime.terminal_launch_cursor;
             if (launch.waiting()) {
@@ -5502,7 +5680,7 @@ const App = struct {
                 }
             }
         }
-        try self.handleAfterLaunchCursorByte(byte);
+        try self.handleAfterLaunchCursorByteAt(byte, arrival_ms);
     }
 
     fn handleAfterLaunchCursorByteWithReplay(self: *App, byte: u8, from_reply_hold: bool) !void {
@@ -5513,12 +5691,15 @@ const App = struct {
     }
 
     fn nativeClearProbeExpectsReply(self: *const App) bool {
-        const probe = &self.terminal_input_runtime.native_clear_probe;
-        return (probe.active() or probe.awaitingLateResponse()) and
+        return self.terminal_input_runtime.native_clear_probe.expectsReply() and
             self.terminal_input_runtime.terminal_cursor_probe.interceptsInput();
     }
 
     fn handleAfterLaunchCursorByte(self: *App, byte: u8) !void {
+        try self.handleAfterLaunchCursorByteAt(byte, null);
+    }
+
+    fn handleAfterLaunchCursorByteAt(self: *App, byte: u8, arrival_ms: ?i64) !void {
         if (self.nativeClearProbeExpectsReply()) {
             if (self.terminal_input_runtime.native_clear_probe.active()) {
                 try self.handleNativeClearProbeInput(byte);
@@ -5540,8 +5721,10 @@ const App = struct {
         }
         if (try self.routeActivePasteTransportByte(byte)) return;
         if (!self.terminal_input_runtime.terminal_cursor_probe.interceptsInput()) {
-            self.beginNativeClearProbe(byte);
-            try self.handleTerminalInputByte(byte);
+            const focus_in = self.terminal_input_runtime.native_clear_probe.observeFocusInByte(byte);
+            if (!focus_in) self.beginNativeClearProbe(byte);
+            try self.handleTerminalInputByteAt(byte, arrival_ms);
+            if (focus_in) self.issueFocusInNativeClearProbe();
             return;
         }
 
@@ -5654,7 +5837,10 @@ const App = struct {
                         self.terminal_input_runtime.terminal_cursor_probe.noteDeliveryEnd();
                         self.terminal_input_runtime.terminal_action_decoder.noteDeliveryEnd();
                     }
-                    try self.handleAfterThemeMonitorByte(forwarded_byte);
+                    try self.handleAfterThemeMonitorByteAt(
+                        forwarded_byte,
+                        forwarded.arrivalMsAt(index, now_ms),
+                    );
                     if (self.should_exit) {
                         traceForwardedDropAfterExit("theme monitor", batch.len - index - 1);
                         return;
@@ -5695,7 +5881,8 @@ const App = struct {
                     }
                 },
                 .theme_monitor => {
-                    try self.handleAfterThemeMonitorByte(byte);
+                    const deferred_arrival_ms = self.terminal_input_runtime.terminal_theme_monitor.deferredArrivalMs();
+                    try self.handleAfterThemeMonitorByteAt(byte, deferred_arrival_ms);
                     if (!self.terminal_input_runtime.terminal_theme_monitor.hasPendingInput()) {
                         self.terminal_input_runtime.terminal_launch_cursor.noteDeliveryEnd();
                         self.terminal_input_runtime.terminal_cursor_probe.noteDeliveryEnd();
@@ -6597,8 +6784,136 @@ test "poll timeout stays active 8 ms while theme monitor buffers an escape byte"
     app.terminal_input_runtime.terminal_theme_monitor.start();
     try std.testing.expectEqual(@as(i32, 250), App.loopPollTimeoutMs(&app, 8));
 
-    try std.testing.expectEqual(.pending, app.terminal_input_runtime.terminal_theme_monitor.feed(0x1b, 1_000));
+    const now_ms = io_mod.milliTimestamp();
+    try std.testing.expectEqual(.pending, app.terminal_input_runtime.terminal_theme_monitor.feed(0x1b, now_ms));
     try std.testing.expectEqual(@as(i32, 8), App.loopPollTimeoutMs(&app, 8));
+
+    // Once the buffered Escape is past its 75 ms hold, poll wakes immediately
+    // instead of overshooting by an 8 ms active tick.
+    app.terminal_input_runtime.terminal_theme_monitor.candidate_deadline_ms = now_ms - 1;
+    try std.testing.expectEqual(@as(i32, 0), App.loopPollTimeoutMs(&app, 8));
+}
+
+test "bare Escape held in theme monitor for 35ms executes /quit instead of Meta-/" {
+    // 1. Direct forward path: 0x1b is still held in theme_monitor when "/quit\r" arrives 35 ms later.
+    {
+        var app = App{ .alloc = std.testing.allocator };
+        defer app.deinit();
+        app.terminal_input_runtime.terminal_theme_monitor.start();
+
+        const now_ms = io_mod.milliTimestamp();
+        try std.testing.expectEqual(.pending, app.terminal_input_runtime.terminal_theme_monitor.feed(0x1b, now_ms - 35));
+        for ("/quit\r") |byte| try app.handleThemeMonitorByte(byte);
+        try std.testing.expect(app.should_exit);
+    }
+
+    // 2. Deferred handoff path: theme_monitor.poll hands off 0x1b at 75 ms, then "/quit\r" arrives at 80 ms.
+    {
+        var app = App{ .alloc = std.testing.allocator };
+        defer app.deinit();
+        app.terminal_input_runtime.terminal_theme_monitor.start();
+
+        const now_ms = io_mod.milliTimestamp();
+        try std.testing.expectEqual(.pending, app.terminal_input_runtime.terminal_theme_monitor.feed(0x1b, now_ms - 80));
+        app.terminal_input_runtime.terminal_theme_monitor.poll(now_ms - 5);
+        while (App.loopNextCollectedByte(&app)) |deferred| {
+            try App.loopHandleByte(&app, deferred);
+        }
+        for ("/quit\r") |byte| try app.handleThemeMonitorByte(byte);
+        try std.testing.expect(app.should_exit);
+    }
+}
+
+test "split arrow, SS3, mouse, and DA1 after lone Escape stay intact at 40ms, 60ms, and 100ms" {
+    const InputAppRuntime = App.InputAppRuntime;
+    const input_limits = App.input_limits;
+    // 1. Composer split Left arrow (`\x1b` | `[D`) at 40 ms, 60 ms, and 100 ms:
+    //    never emits spurious .escape or leaks `[D`.
+    for ([_]i64{ 40, 60, 100 }) |gap_ms| {
+        var app = App{ .alloc = std.testing.allocator };
+        defer app.deinit();
+        app.terminal_input_runtime.terminal_theme_monitor.start();
+
+        for ("hello") |byte| try app.handleThemeMonitorByte(byte);
+        const now_ms = io_mod.milliTimestamp();
+        const t0 = now_ms - gap_ms;
+        try std.testing.expectEqual(.pending, app.terminal_input_runtime.terminal_theme_monitor.feed(0x1b, t0));
+
+        // Advance through the gap via theme_monitor.poll, deferred drain, and
+        // routeQuietTerminalAction just as the real event loop does.
+        var tick = t0 + 10;
+        while (tick <= now_ms) : (tick += 10) {
+            app.terminal_input_runtime.terminal_theme_monitor.poll(tick);
+            while (App.loopNextCollectedByte(&app)) |deferred| {
+                try App.loopHandleByte(&app, deferred);
+            }
+            try InputAppRuntime.routeQuietTerminalAction(
+                &app,
+                tick,
+                input_escape_timeout_ms,
+                input_limits,
+                max_prompt_history,
+            );
+        }
+
+        for ("[DX") |byte| try app.handleThemeMonitorByte(byte);
+        try std.testing.expectEqualStrings("hellXo", app.input_runtime.edit_state.input.items);
+    }
+
+    // 2. Composer split SS3 F1 (`\x1b` | `OP`) and split DA1 (`\x1b` | `[?62;22c`) at 40 ms:
+    //    neither leaks its tail into the composer.
+    for ([_][]const u8{ "OP", "[?62;22c" }) |tail| {
+        var app = App{ .alloc = std.testing.allocator };
+        defer app.deinit();
+        app.terminal_input_runtime.terminal_theme_monitor.start();
+
+        const now_ms = io_mod.milliTimestamp();
+        const t0 = now_ms - 40;
+        try std.testing.expectEqual(.pending, app.terminal_input_runtime.terminal_theme_monitor.feed(0x1b, t0));
+        app.terminal_input_runtime.terminal_theme_monitor.poll(now_ms);
+        while (App.loopNextCollectedByte(&app)) |deferred| {
+            try App.loopHandleByte(&app, deferred);
+        }
+        try InputAppRuntime.routeQuietTerminalAction(
+            &app,
+            now_ms,
+            input_escape_timeout_ms,
+            input_limits,
+            max_prompt_history,
+        );
+        for (tail) |byte| try app.handleThemeMonitorByte(byte);
+        try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    }
+
+    // 3. Active approval card: split SGR mouse wheel (`\x1b` | `[<65;79;12M`),
+    //    split Down arrow (`\x1b` | `[B`), and split DA1 (`\x1b` | `[?62;1;2c`)
+    //    at 40 ms keep the approval card open and leak nothing.
+    for ([_][]const u8{ "[<65;79;12M", "[B", "[?62;1;2c" }) |tail| {
+        var app = App{ .alloc = std.testing.allocator };
+        defer app.deinit();
+        app.terminal_input_runtime.terminal_theme_monitor.start();
+        try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(std.testing.allocator, .{
+            .label = "shell.run echo hi",
+        }));
+
+        const now_ms = io_mod.milliTimestamp();
+        const t0 = now_ms - 40;
+        try std.testing.expectEqual(.pending, app.terminal_input_runtime.terminal_theme_monitor.feed(0x1b, t0));
+        app.terminal_input_runtime.terminal_theme_monitor.poll(now_ms);
+        while (App.loopNextCollectedByte(&app)) |deferred| {
+            try App.loopHandleByte(&app, deferred);
+        }
+        try InputAppRuntime.routeQuietTerminalAction(
+            &app,
+            now_ms,
+            input_escape_timeout_ms,
+            input_limits,
+            max_prompt_history,
+        );
+        for (tail) |byte| try app.handleThemeMonitorByte(byte);
+        try std.testing.expect(app.main_agent.approval_prompt.isActive());
+        try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    }
 }
 
 test "inside tmux, a report read right after a frame set fx's background is dropped as fx's own echo" {
@@ -6977,7 +7292,7 @@ test "a switch held by a paste or the probe reads the terminal's background befo
         const probe = &app.terminal_input_runtime.native_clear_probe;
         switch (hold) {
             .paste => app.input_runtime.paste.begin(.composer, 1024),
-            .probe => probe.begin(1),
+            .probe => probe.begin(.{ .expected_row = 1 }),
         }
         // The settings change reaches the loop during the hold, as when the
         // person picks a theme in another window.
@@ -7081,7 +7396,7 @@ test "a frame during a paste or the probe keeps the terminal's background, and t
         const probe = &app.terminal_input_runtime.native_clear_probe;
         switch (hold) {
             .paste => app.input_runtime.paste.begin(.composer, 1024),
-            .probe => probe.begin(1),
+            .probe => probe.begin(.{ .expected_row = 1 }),
         }
         monitor.poll(io_mod.milliTimestamp() + 60_000);
         try app.collectThemeFacts();
@@ -7807,11 +8122,11 @@ fn runAcpServer(_: ?*anyopaque, alloc: Allocator, cfg: acp_runner.Config) anyerr
     // `fx acp` lives as long as its client, as the TUI does, so its gateway chat requests share one pool of
     // keep-alive connections across turns and sessions. The server returns only after its prompts,
     // subagents, title calls, and cache pings have stopped, so nothing uses the pool once it is freed.
-    const pool = try alloc.create(http_pool.HttpPool);
+    const pool = try alloc.create(http_pool.PoolPair);
     pool.init(alloc);
     defer if (pool.deinit() == .destroyed) alloc.destroy(pool);
     var pooled = cfg;
-    pooled.provider_set.useGatewayHttpPool(pool);
+    pooled.provider_set.useGatewayHttpPools(pool);
     return acp_server.run(alloc, pooled);
 }
 
@@ -8482,7 +8797,7 @@ test "external clear while slash or composer menu is open still probes and recov
     app.shell.terminal_reset_pending = false;
     app.shell.footer_viewport.has_frame = true;
     app.shell.footer_viewport.cursor = .{ .row = 22, .col = 3 };
-    app.terminal_input_runtime.native_clear_probe.noteFrameCommitted();
+    app.terminal_input_runtime.native_clear_probe.noteFrameCommitted(io_mod.milliTimestamp());
 
     // 2. Composer menu (`/resume` session picker) open -> clear -> typing probes without holding.
     app.main_agent.session_persistence.session_picker.active = true;
@@ -8495,7 +8810,7 @@ test "external clear while slash or composer menu is open still probes and recov
     app.main_agent.session_persistence.session_picker.active = false;
 }
 
-test "pipelined cursor probes match replies in FIFO order and bound the queue without waiting" {
+test "native clear probes enforce FIFO 0 without waiting or queueing behind an in-flight probe" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -8518,38 +8833,39 @@ test "pipelined cursor probes match replies in FIFO order and bound the queue wi
 
     // Key 1 sends probe 1 (expected_row = 10), then frame 1 commits and moves cursor to row 14.
     try app.handleAfterLaunchCursorByte('a');
-    app.terminal_input_runtime.native_clear_probe.noteFrameCommitted();
+    app.terminal_input_runtime.native_clear_probe.noteFrameCommitted(io_mod.milliTimestamp());
     app.shell.footer_viewport.cursor = .{ .row = 14, .col = 4 };
 
-    // Key 2 arrives before probe 1 answers -> queues probe 2 (expected_row = 14) without waiting.
+    // Variant 3 FIFO 0 (`RULES.md` R1.8, R2.1): key 2 dispatches immediately without waiting,
+    // and never queues a 2nd probe behind probe 1 while probe 1 is still in flight.
     try app.handleAfterLaunchCursorByte('b');
     try std.testing.expectEqualStrings("ab", app.input_runtime.edit_state.input.items);
-    try std.testing.expectEqual(@as(usize, 2), app.terminal_input_runtime.native_clear_probe.pendingCount());
-
-    // Reply 1 matches probe 1 (row 10); probe 2 stays queued.
-    for ("\x1b[10;1R\x1b[10;2R") |byte| try app.handleAfterLaunchCursorByte(byte);
-    try std.testing.expect(!app.shell.terminal_reset_pending);
     try std.testing.expectEqual(@as(usize, 1), app.terminal_input_runtime.native_clear_probe.pendingCount());
 
-    // Reply 2 reports row 1 (external clear before frame 2) -> mismatches probe 2 and resets!
+    // Reply 1 matches probe 1 (row 10) and clears the single slot.
+    for ("\x1b[10;1R\x1b[10;2R") |byte| try app.handleAfterLaunchCursorByte(byte);
+    try std.testing.expect(!app.shell.terminal_reset_pending);
+    try std.testing.expectEqual(@as(usize, 0), app.terminal_input_runtime.native_clear_probe.pendingCount());
+
+    // Next key issues a fresh probe (expected_row = 14); mismatch reply resets cleanly.
+    app.terminal_input_runtime.native_clear_probe.noteFrameCommitted(io_mod.milliTimestamp());
+    try app.handleAfterLaunchCursorByte('c');
+    try std.testing.expectEqual(@as(usize, 1), app.terminal_input_runtime.native_clear_probe.pendingCount());
     for ("\x1b[1;1R\x1b[1;2R") |byte| try app.handleAfterLaunchCursorByte(byte);
     try std.testing.expect(app.shell.terminal_reset_pending);
     try std.testing.expectEqual(@as(usize, 0), app.terminal_input_runtime.native_clear_probe.pendingCount());
-    try std.testing.expectEqualStrings("ab", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("abc", app.input_runtime.edit_state.input.items);
 
-    // Queue cap: sending 12 frame-separated keys with no replies queues at most max_outstanding_probes.
+    // FIFO 0 bound: sending 12 frame-separated keys with no replies keeps at most 1 probe in flight.
     app.shell.terminal_reset_pending = false;
     app.shell.footer_viewport.has_frame = true;
     app.shell.footer_viewport.cursor = .{ .row = 14, .col = 5 };
     for (0..12) |_| {
-        app.terminal_input_runtime.native_clear_probe.noteFrameCommitted();
+        app.terminal_input_runtime.native_clear_probe.noteFrameCommitted(io_mod.milliTimestamp());
         try app.handleAfterLaunchCursorByte('x');
     }
-    try std.testing.expectEqual(
-        @as(usize, cursor_probe.max_outstanding_probes),
-        app.terminal_input_runtime.native_clear_probe.pendingCount(),
-    );
-    try std.testing.expectEqualStrings("abxxxxxxxxxxxx", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 1), app.terminal_input_runtime.native_clear_probe.pendingCount());
+    try std.testing.expectEqualStrings("abcxxxxxxxxxxxx", app.input_runtime.edit_state.input.items);
 }
 
 test "split runtime CPR across reads with 150 ms gaps stays held and keeps SSH clear detection enabled" {
@@ -8597,7 +8913,7 @@ test "split runtime CPR across reads with 150 ms gaps stays held and keeps SSH c
         try std.testing.expectEqualStrings("a", app.input_runtime.edit_state.input.items);
 
         // Also test split CPR inside `/` menu with 300 ms SSH delay before reply.
-        app.terminal_input_runtime.native_clear_probe.noteFrameCommitted();
+        app.terminal_input_runtime.native_clear_probe.noteFrameCommitted(io_mod.milliTimestamp());
         try app.handleAfterLaunchCursorByte('/');
         try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
         const menu_start_ms = probe.deadline_ms - cursor_probe.native_clear_idle_timeout_ms;
@@ -8634,7 +8950,7 @@ test "pre-frame clear probe writes before frame-attached mode 5522 transitions" 
     app.terminal_input_runtime.paste_events_enabled = true;
     app.terminal_input_runtime.paste_events_suppressed_for_decision = true;
     app.terminal_input_runtime.decision_paste_events_desired_suppressed = false;
-    app.terminal_input_runtime.native_clear_probe.noteFrameCommitted();
+    app.terminal_input_runtime.native_clear_probe.noteFrameCommitted(io_mod.milliTimestamp());
 
     // Typing 'a' writes the pre-frame ESC[6n probe, then the frame attaches `?5522h`.
     try app.handleAfterLaunchCursorByte('a');
@@ -8646,6 +8962,324 @@ test "pre-frame clear probe writes before frame-attached mode 5522 transitions" 
     const probe_at = std.mem.find(u8, written, "\x1b[6n") orelse return error.TestExpectedClearProbe;
     const mode5522_at = std.mem.find(u8, written, "\x1b[?5522h") orelse return error.TestExpectedMode5522Enable;
     try std.testing.expect(probe_at < mode5522_at);
+}
+
+test "native clear right before Enter probes before submit frame and recovers" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var written_file = try tmp.dir.createFile(io, "written-a1", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var app = nativeClearProbeExitTestApp(alloc, written_file);
+    defer app.deinit();
+    app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+    try app.shell.initBacking(alloc);
+    app.shell.has_committed_frame = true;
+    app.shell.footer_viewport.has_frame = true;
+    app.shell.footer_viewport.cursor = .{ .row = 22, .col = 3 };
+
+    // Pressing Enter (`\r`) right after a native clear must issue a pre-frame probe.
+    try app.input_runtime.edit_state.setText(alloc, "clearprompt");
+    try app.handleAfterLaunchCursorByte('\r');
+    try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
+
+    var buf: [8192]u8 = undefined;
+    const written = buf[0..try written_file.readPositionalAll(io, &buf, 0)];
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, written, "\x1b[6n"));
+
+    for ("\x1b[1;1R\x1b[1;2R") |byte| try app.handleAfterLaunchCursorByte(byte);
+    try std.testing.expect(app.shell.terminal_reset_pending);
+}
+
+test "native clear during local streaming probes before autonomous frame" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var written_file = try tmp.dir.createFile(io, "written-a2", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var app = nativeClearProbeExitTestApp(alloc, written_file);
+    defer app.deinit();
+    app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    app.shell.render_requests.request(.first_frame);
+    try flushFrameForTest(&app);
+
+    // Seed an active streaming turn and paint an autonomous streaming frame
+    // without any user keystroke.
+    _ = try app.shell.streamAssistantChunk(alloc, &app.metrics, "STR-001\n");
+    app.main_agent.stream.active = true;
+    app.shell.render_requests.request(.transcript);
+    try flushFrameForTest(&app);
+
+    var buf: [64 * 1024]u8 = undefined;
+    const written = buf[0..try written_file.readPositionalAll(io, &buf, 0)];
+    try std.testing.expect(std.mem.count(u8, written, "\x1b[6n") >= 2);
+    try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
+}
+
+test "native clear while Ctrl+O is open probes alt screen on key input" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var written_file = try tmp.dir.createFile(io, "written-a3", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var app = nativeClearProbeExitTestApp(alloc, written_file);
+    defer app.deinit();
+    app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+    try app.shell.initBacking(alloc);
+    app.shell.has_committed_frame = true;
+    app.shell.footer_viewport.has_frame = true;
+    app.shell.footer_viewport.cursor = .{ .row = 22, .col = 3 };
+    app.terminal.alternate_screen_owner = .full_transcript;
+    app.terminal.alternate_frame_layout.terminal_rows = 24;
+    app.terminal.alternate_frame_layout.terminal_cols = 80;
+
+    // Pressing a navigation key (`j`) while Ctrl+O is open must probe the alt screen.
+    try app.handleAfterLaunchCursorByte('j');
+    try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
+}
+
+test "native clear recovers on DEC focus-in without any user keystroke" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var written_file = try tmp.dir.createFile(io, "written-focus", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var app = nativeClearProbeExitTestApp(alloc, written_file);
+    defer app.deinit();
+    app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+    try app.shell.initBacking(alloc);
+    app.shell.has_committed_frame = true;
+    app.shell.footer_viewport.has_frame = true;
+    app.shell.footer_viewport.cursor = .{ .row = 22, .col = 3 };
+
+    for ("\x1b[I") |byte| try app.handleAfterLaunchCursorByte(byte);
+    try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
+
+    for ("\x1b[1;1R\x1b[1;2R") |byte| try app.handleAfterLaunchCursorByte(byte);
+    try std.testing.expect(app.shell.terminal_reset_pending);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+}
+
+test "native clear probes stay off while history catch-up or resume fill is pending" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var written_file = try tmp.dir.createFile(io, "written-catchup", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var app = nativeClearProbeExitTestApp(alloc, written_file);
+    defer app.deinit();
+    app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+    try app.shell.initBacking(alloc);
+    app.shell.has_committed_frame = true;
+    app.shell.footer_viewport.has_frame = true;
+    app.shell.footer_viewport.cursor = .{ .row = 22, .col = 3 };
+    app.shell.transcript_commit_state = .{ .stable = .{
+        .selection = .{
+            .top_row = 1,
+            .bottom_row = 20,
+            .start_line = 25,
+            .partial_skip_rows = 0,
+            .line_count = 20,
+        },
+        .visual_offset = 25,
+        .history_visual_offset = 0,
+        .total_visual_rows = 60,
+        .flow = &.{},
+        .flow_owner = .borrowed,
+        .cursor_row = 22,
+        .cursor_col = 3,
+        .occupied_last_row = 20,
+        .occupied_last_row_blank = false,
+        .layout_id = 1,
+        .normal_buffer_recovery_pending = false,
+        .history_catchup_pending = true,
+    } };
+    app.terminal_input_runtime.native_clear_probe.last_rtt_ms = 2;
+
+    // Neither paint probes (streaming) nor key probes may fire during resume history catch-up.
+    app.maybeProbeNativeClearBeforeFrame(false, false, true);
+    try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.active());
+    app.beginNativeClearProbe('\r');
+    try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.active());
+
+    // Even if a probe had already started before catch-up began, its mismatch
+    // must not trigger a visual-epoch reset that hides resumed history.
+    app.terminal_input_runtime.terminal_cursor_probe.beginOrQueueWithTimeout(
+        .ansi_tagged,
+        io_mod.milliTimestamp(),
+        cursor_probe.native_clear_idle_timeout_ms,
+    ) catch unreachable;
+    app.terminal_input_runtime.native_clear_probe.begin(.{
+        .expected_row = 22,
+        .target = .primary,
+        .entry_floor_id = app.shell.notebook.next_entry_id,
+        .sent_at_ms = io_mod.milliTimestamp(),
+    });
+    for ("\x1b[1;1R\x1b[1;2R") |byte| try app.handleAfterLaunchCursorByte(byte);
+    try std.testing.expect(!app.shell.terminal_reset_pending);
+}
+
+test "native clear probes stay off when terminal output is blocked without mutating would_block" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const fds = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    const reader: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = true } };
+    defer reader.close(io);
+    const writer: std.Io.File = .{ .handle = fds[1], .flags = .{ .nonblocking = true } };
+    defer writer.close(io);
+
+    // Fill the non-blocking pipe so stdout would block (`POLLOUT == 0`).
+    const fill: [4096]u8 = @splat('f');
+    while (true) {
+        _ = writer.writeStreaming(io, &.{}, &.{&fill}, 1) catch |err| switch (err) {
+            error.WouldBlock => break,
+            else => return err,
+        };
+    }
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var app = nativeClearProbeExitTestApp(alloc, writer);
+    defer app.deinit();
+    app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+    try app.shell.initBacking(alloc);
+    app.shell.has_committed_frame = true;
+    app.shell.footer_viewport.has_frame = true;
+    app.shell.footer_viewport.cursor = .{ .row = 22, .col = 3 };
+    app.terminal_input_runtime.native_clear_probe.last_rtt_ms = 2;
+
+    // Probing before a frame on a full/stopped terminal must skip cleanly without
+    // queuing probe bytes or setting `terminal_owed.would_block` ahead of the frame write.
+    app.maybeProbeNativeClearBeforeFrame(false, false, true);
+    try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.active());
+    try std.testing.expect(!app.shell.hasOwedBytes());
+    try std.testing.expect(!app.shell.terminal_owed.would_block);
+
+    app.beginNativeClearProbe('\r');
+    try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.active());
+    try std.testing.expect(!app.shell.hasOwedBytes());
+    try std.testing.expect(!app.shell.terminal_owed.would_block);
+}
+
+test "native clear probe timeout backs off instead of disabling forever after stop and resume" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var written_file = try tmp.dir.createFile(io, "written-timeout-rearm", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var app = nativeClearProbeExitTestApp(alloc, written_file);
+    defer app.deinit();
+    app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+    try app.shell.initBacking(alloc);
+    app.shell.has_committed_frame = true;
+    app.shell.footer_viewport.has_frame = true;
+    app.shell.footer_viewport.cursor = .{ .row = 19, .col = 3 };
+    app.terminal_input_runtime.native_clear_probe.last_rtt_ms = 2;
+
+    // 1. Start a streaming paint probe, then simulate a stop-spanning timeout
+    //    (e.g. external SIGSTOP/SIGCONT lasting > 500 ms) followed by the
+    //    late-response window expiring.
+    app.maybeProbeNativeClearBeforeFrame(false, false, true);
+    try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
+
+    // Push the probe deadline into the past so `collectNativeClearProbeFacts`
+    // observes `.probe_timed_out`, then expires `.discarding_late`.
+    app.terminal_input_runtime.terminal_cursor_probe.deadline_ms = io_mod.milliTimestamp() - 1;
+    try app.collectNativeClearProbeFacts();
+    try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.active());
+    try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.disabled());
+    try std.testing.expect(app.terminal_input_runtime.native_clear_probe.awaitingLateResponse());
+
+    // A late CPR reply arriving during `.discarding_late` must be discarded safely
+    // without leaking bytes into the composer, and must re-arm probing cleanly.
+    for ("\x1b[19;1R\x1b[19;2R") |byte| try app.handleAfterLaunchCursorByte(byte);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.awaitingLateResponse());
+
+    // Focus-in after resume must issue a new probe and recover from a native clear.
+    for ("\x1b[I") |byte| try app.handleAfterLaunchCursorByte(byte);
+    try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
+    for ("\x1b[1;1R\x1b[1;2R") |byte| try app.handleAfterLaunchCursorByte(byte);
+    try std.testing.expect(app.shell.terminal_reset_pending);
+
+    // 2. Also verify job-control suspend/resume (`Ctrl+Z` / `fg`) settles an
+    //    in-flight streaming probe without recording a timeout, discards any
+    //    late pre-suspend reply safely, and keeps clear+key recovery active.
+    app.shell.terminal_reset_pending = false;
+    app.shell.has_committed_frame = true;
+    app.shell.footer_viewport.has_frame = true;
+    app.shell.footer_viewport.cursor = .{ .row = 19, .col = 3 };
+    app.terminal_input_runtime.native_clear_probe.noteFrameCommitted(io_mod.milliTimestamp());
+    app.maybeProbeNativeClearBeforeFrame(false, false, true);
+    try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
+
+    app.suspendNativeClearProbeForJobControl();
+    try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.active());
+    try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.disabled());
+    // Simulate a stop longer than the 400 ms cursor probe deadline before `fg`.
+    app.terminal_input_runtime.terminal_cursor_probe.deadline_ms = io_mod.milliTimestamp() - 600;
+    app.resumeNativeClearProbeAfterJobControl();
+    try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.disabled());
+    // Late window was refreshed on resume so `collectNativeClearProbeFacts` does
+    // not expire before an unread pre-suspend CPR reply is discarded safely.
+    try app.collectNativeClearProbeFacts();
+    try std.testing.expect(app.terminal_input_runtime.native_clear_probe.awaitingLateResponse());
+    for ("\x1b[19;1R\x1b[19;2R") |byte| try app.handleAfterLaunchCursorByte(byte);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.awaitingLateResponse());
+
+    // After `fg`, clear + printable key `'z'` immediately probes and recovers.
+    try app.handleAfterLaunchCursorByte('z');
+    try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
+    for ("\x1b[1;1R\x1b[1;2R") |byte| try app.handleAfterLaunchCursorByte(byte);
+    try std.testing.expect(app.shell.terminal_reset_pending);
 }
 
 test "approval surface visible with split CPR reply consumes CPR without approving, sticking hint, or touching DA1 ledger" {
@@ -10300,6 +10934,48 @@ test "active paste reply: in-flight native clear probe CPR arriving mid-paste se
     try App.loopSettleInputDeliveryEpoch(&app);
 
     try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.active());
+    try std.testing.expectEqualStrings("aMIDEND", app.input_runtime.edit_state.input.items);
+}
+
+test "active paste reply: timed-out native clear probe late CPR arriving mid-paste discards cleanly without leaking" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var app = nativeClearProbeExitTestApp(alloc, sink);
+    defer app.deinit();
+    app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+    try app.shell.initBacking(alloc);
+    app.shell.has_committed_frame = true;
+    app.shell.footer_viewport.has_frame = true;
+    app.shell.footer_viewport.cursor = .{ .row = 12, .col = 3 };
+    app.terminal_input_runtime.terminal_theme_monitor.start();
+
+    // Start a native-clear probe, then expire it into `.discarding_late` + timeout backoff.
+    try App.loopHandleByte(&app, 'a');
+    try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
+    app.terminal_input_runtime.terminal_cursor_probe.deadline_ms = io_mod.milliTimestamp() - 1;
+    try app.collectNativeClearProbeFacts();
+    try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.active());
+    try std.testing.expect(app.terminal_input_runtime.native_clear_probe.expectsReply());
+    try std.testing.expect(app.nativeClearProbeExpectsReply());
+
+    // A bracketed paste starts and the late CPR reply arrives mid-paste: it must
+    // be discarded cleanly once without leaking into pasted text, and settle the
+    // late-response window so future probes re-arm normally.
+    for ("\x1b[200~MID") |byte| try App.loopHandleByte(&app, byte);
+    for ("\x1b[12;1R\x1b[12;2R") |byte| try App.loopHandleByte(&app, byte);
+    for ("END\x1b[201~") |byte| try App.loopHandleByte(&app, byte);
+    while (App.loopNextCollectedByte(&app)) |deferred| try App.loopHandleByte(&app, deferred);
+    try App.loopSettleInputDeliveryEpoch(&app);
+
+    try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.expectsReply());
+    try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.disabled());
     try std.testing.expectEqualStrings("aMIDEND", app.input_runtime.edit_state.input.items);
 }
 

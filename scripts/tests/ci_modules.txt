@@ -15,6 +15,7 @@ scripts.tests.test_ci_check_inventory
 scripts.tests.test_ci_gate
 scripts.tests.test_ci_job_limits
 scripts.tests.test_ci_modules
+scripts.tests.test_ci_unit_bundle
 scripts.tests.test_clean_git
 scripts.tests.test_coverage_map
 scripts.tests.test_delete_older_caches
