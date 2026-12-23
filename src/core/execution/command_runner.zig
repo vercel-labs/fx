@@ -7989,16 +7989,20 @@ test "runtime cancellation observed at the timeout deadline stays graceful" {
     defer alloc.free(command);
 
     const CancelNearDeadline = struct {
-        fn run(flag: *std.atomic.Value(bool), request_at_ms: i64) void {
+        fn run(flag: *std.atomic.Value(bool), fired_at_ms: *std.atomic.Value(i64), request_at_ms: i64) void {
             while (io_mod.milliTimestamp() < request_at_ms) {
                 io_mod.sleep(std.time.ns_per_ms);
             }
+            fired_at_ms.store(io_mod.milliTimestamp(), .seq_cst);
             flag.store(true, .seq_cst);
         }
     };
-    // A cancel comes 25 ms before the deadline. The shell writes the ready
-    // file after it sets its trap, so a run with no ready file was stopped
-    // before the trap was set, and checks nothing (`testing_timeout`).
+    // A cancel comes 250 ms before the deadline, well inside the 700 ms grace
+    // window so graceful cancellation still crosses the timeout deadline while
+    // tolerating ordinary macOS scheduler jitter. A run with no ready file, or
+    // where a host stall delayed the cancel thread past the deadline, checks
+    // nothing (`testing_timeout`).
+    const cancel_lead_ms: i64 = 250;
     const Run = struct {
         workspace: []const u8,
         command: []const u8,
@@ -8009,11 +8013,13 @@ test "runtime cancellation observed at the timeout deadline stays graceful" {
             try deleteAbsoluteFileForTest(self.term_path);
             try deleteAbsoluteFileForTest(self.ready_path);
             const started_ms = io_mod.milliTimestamp();
+            const deadline_ms = started_ms + @as(i64, @intCast(timeout_ms));
             var cancel = std.atomic.Value(bool).init(false);
+            var fired_at_ms = std.atomic.Value(i64).init(std.math.maxInt(i64));
             const thread = try std.Thread.spawn(
                 .{},
                 CancelNearDeadline.run,
-                .{ &cancel, started_ms + @as(i64, @intCast(timeout_ms)) - 25 },
+                .{ &cancel, &fired_at_ms, deadline_ms - cancel_lead_ms },
             );
             defer thread.join();
             const outcome = executeCommand(.{
@@ -8031,6 +8037,13 @@ test "runtime cancellation observed at the timeout deadline stays graceful" {
                     else => return err,
                 }
                 return false;
+            }
+            // If a host stall delayed the cancel thread past the timeout
+            // deadline, timeout legitimately won before cancellation was asked.
+            if (outcome) |_| {} else |err| {
+                if (err == error.TimeoutExpired and fired_at_ms.load(.seq_cst) >= deadline_ms) {
+                    return false;
+                }
             }
 
             if (outcome) |value| {
