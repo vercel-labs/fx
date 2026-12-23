@@ -29,14 +29,74 @@ pub const load_failed_text = "couldn't load trusted certificates";
 /// The system-store scan that `load` runs. `Bundle.rescan` in production.
 pub const Scan = *const fn (*Bundle, std.mem.Allocator, std.Io, std.Io.Timestamp) Bundle.RescanError!void;
 
+const cache_ttl_ms: i64 = 6 * std.time.ms_per_hour;
+/// Process-long allocator for the cached immutable root bundle so clients
+/// backed by `std.testing.allocator` or `secret.Wiping` keep independent
+/// ownership, while single-threaded and WASM targets avoid `smp_allocator`.
+const cache_allocator: std.mem.Allocator = if (builtin.single_threaded or builtin.target.cpu.arch.isWasm())
+    std.heap.page_allocator
+else
+    std.heap.smp_allocator;
+
+const CertFileStat = struct {
+    inode: std.Io.File.INode,
+    mtime_ns: i96,
+    size: u64,
+
+    fn eql(a: CertFileStat, b: CertFileStat) bool {
+        return a.inode == b.inode and a.mtime_ns == b.mtime_ns and a.size == b.size;
+    }
+};
+
+const CachedRoots = struct {
+    is_termux: bool,
+    cert_file_path: ?[]u8,
+    cert_file_stat: ?CertFileStat,
+    loaded_at_ms: i64,
+    bundle: Bundle,
+
+    fn matches(self: *const CachedRoots, is_termux: bool, cert_file_path: ?[]const u8, cert_file_stat: ?CertFileStat) bool {
+        if (self.is_termux != is_termux) return false;
+        const cached_path = self.cert_file_path orelse return cert_file_path == null;
+        const live_path = cert_file_path orelse return false;
+        if (!std.mem.eql(u8, cached_path, live_path)) return false;
+        const cached_stat = self.cert_file_stat orelse return false;
+        const live_stat = cert_file_stat orelse return false;
+        return cached_stat.eql(live_stat);
+    }
+
+    fn deinit(self: *CachedRoots, alloc: std.mem.Allocator) void {
+        self.bundle.deinit(alloc);
+        if (self.cert_file_path) |path| alloc.free(path);
+        self.* = undefined;
+    }
+};
+
+/// Guards `cached`. Never held across filesystem scans or `client.ca_bundle_lock`.
+var cache_mutex: std.Io.Mutex = .init;
+var cached: ?CachedRoots = null;
+
 /// Fills `bundle`, which the caller owns and frees, with the roots for one
 /// connection.
 pub fn load(gpa: std.mem.Allocator, io: std.Io, now: std.Io.Timestamp, bundle: *Bundle) LoadError!void {
-    const cert_file = io_mod.getenv(cert_file_env);
-    if (termux.active()) {
-        return loadOnTermux(gpa, io, now, bundle, cert_file, Bundle.rescan, termux.prefix ++ "/etc/tls/cert.pem");
+    _ = try loadWith(gpa, io, now, bundle, termux.active(), io_mod.getenv(cert_file_env), Bundle.rescan);
+}
+
+/// Returns whether the system roots (or Termux's full CA bundle) loaded; false
+/// when `SSL_CERT_FILE` stood in alone after a failed system scan.
+fn loadWith(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    now: std.Io.Timestamp,
+    bundle: *Bundle,
+    is_termux: bool,
+    cert_file: ?[]const u8,
+    scan: Scan,
+) LoadError!bool {
+    if (is_termux) {
+        return loadOnTermux(gpa, io, now, bundle, cert_file, scan, termux.prefix ++ "/etc/tls/cert.pem");
     }
-    return loadFrom(gpa, io, now, bundle, cert_file, Bundle.rescan);
+    return loadFromStatus(gpa, io, now, bundle, cert_file, scan);
 }
 
 fn loadOnTermux(
@@ -47,10 +107,10 @@ fn loadOnTermux(
     cert_file: ?[]const u8,
     scan: Scan,
     fallback: []const u8,
-) LoadError!void {
-    if (nonEmpty(cert_file) != null) return loadFrom(gpa, io, now, bundle, cert_file, scan);
+) LoadError!bool {
+    if (nonEmpty(cert_file) != null) return loadFromStatus(gpa, io, now, bundle, cert_file, scan);
     if (scan(bundle, gpa, io, now)) {
-        if (bundle.map.count() != 0) return;
+        if (bundle.map.count() != 0) return true;
     } else |err| switch (err) {
         error.FileNotFound, error.AccessDenied, error.PermissionDenied => {},
         else => return err,
@@ -65,6 +125,7 @@ fn loadOnTermux(
     };
     if (roots.map.count() == 0) return error.CertificateBundleLoadFailure;
     std.mem.swap(Bundle, bundle, &roots);
+    return true;
 }
 
 /// `load` with its environment value and system scan passed in, so tests can
@@ -77,7 +138,21 @@ pub fn loadFrom(
     cert_file: ?[]const u8,
     scan: Scan,
 ) LoadError!void {
-    const path = nonEmpty(cert_file) orelse return scan(bundle, gpa, io, now);
+    _ = try loadFromStatus(gpa, io, now, bundle, cert_file, scan);
+}
+
+fn loadFromStatus(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    now: std.Io.Timestamp,
+    bundle: *Bundle,
+    cert_file: ?[]const u8,
+    scan: Scan,
+) LoadError!bool {
+    const path = nonEmpty(cert_file) orelse {
+        try scan(bundle, gpa, io, now);
+        return true;
+    };
     // Read the file once, before the system store, so an unusable file fails
     // closed even when the system store loads.
     var file_roots: Bundle = .empty;
@@ -87,14 +162,16 @@ pub fn loadFrom(
     scan(bundle, gpa, io, now) catch |err| switch (err) {
         error.Canceled, error.OutOfMemory => return err,
         else => {
-            // The system store did not load, so the file's roots stand alone.
+            // The system store did not load, so the file's roots stand alone
+            // for this call without poisoning the process-wide cache.
             bundle.deinit(gpa);
             bundle.* = .empty;
             std.mem.swap(Bundle, bundle, &file_roots);
-            return;
+            return false;
         },
     };
     try addRoots(gpa, bundle, &file_roots, now.toSeconds());
+    return true;
 }
 
 /// Adds the certificates `from` holds to `into` without reading their file
@@ -121,27 +198,146 @@ fn addRoots(gpa: std.mem.Allocator, into: *Bundle, from: *const Bundle, now_sec:
 /// Gives `client` its roots before a request to `uri`. std loads the system
 /// store by itself on a TLS request when none is loaded, so every client that
 /// may reach a TLS server calls this first. A plain-HTTP URI needs no roots.
+/// Parsed bundles are cached process-wide and cloned into `client.allocator` so
+/// `client.deinit()` keeps standard ownership; errors are never cached.
 pub fn prepareClient(client: *std.http.Client, uri: std.Uri) PrepareError!void {
     if (std.http.Client.Protocol.fromUri(uri) != .tls) return;
+    return prepareClientWith(
+        client,
+        termux.active(),
+        io_mod.getenv(cert_file_env),
+        Bundle.rescan,
+        io_mod.awakeMilliTimestamp(),
+    );
+}
+
+fn prepareClientWith(
+    client: *std.http.Client,
+    is_termux: bool,
+    cert_file: ?[]const u8,
+    scan: Scan,
+    now_awake_ms: i64,
+) PrepareError!void {
     const io = client.io;
     {
         try client.ca_bundle_lock.lockShared(io);
         defer client.ca_bundle_lock.unlockShared(io);
         if (client.now != null) return;
     }
+    const cert_file_path = nonEmpty(cert_file);
+    const cert_file_stat = if (cert_file_path) |path| try statCertFile(io, path) else null;
+    const cacheable = cert_file_path == null or cert_file_stat != null;
+
     var bundle: Bundle = .empty;
     defer bundle.deinit(client.allocator);
     const now = std.Io.Clock.real.now(io);
-    load(client.allocator, io, now, &bundle) catch |err| return switch (err) {
-        error.Canceled => error.Canceled,
-        error.SslCertFileUnusable => error.SslCertFileUnusable,
-        else => error.CertificateBundleLoadFailure,
-    };
+    var hit = false;
+    if (cacheable) {
+        cache_mutex.lockUncancelable(io);
+        defer cache_mutex.unlock(io);
+        if (cached) |*entry| {
+            const age_ms: i128 = @as(i128, now_awake_ms) - entry.loaded_at_ms;
+            if (entry.matches(is_termux, cert_file_path, cert_file_stat) and age_ms >= 0 and age_ms <= cache_ttl_ms) {
+                bundle = cloneBundle(client.allocator, &entry.bundle) catch return error.CertificateBundleLoadFailure;
+                hit = true;
+            }
+        }
+    }
+    if (!hit) {
+        const system_roots_loaded = loadWith(client.allocator, io, now, &bundle, is_termux, cert_file, scan) catch |err| return switch (err) {
+            error.Canceled => error.Canceled,
+            error.SslCertFileUnusable => error.SslCertFileUnusable,
+            else => error.CertificateBundleLoadFailure,
+        };
+        if (cacheable and system_roots_loaded) {
+            const unchanged = if (cert_file_path) |path| blk: {
+                const after_stat = try statCertFile(io, path);
+                break :blk cert_file_stat != null and after_stat != null and cert_file_stat.?.eql(after_stat.?);
+            } else true;
+            if (unchanged) {
+                storeCached(io, is_termux, cert_file_path, cert_file_stat, now_awake_ms, &bundle);
+            }
+        }
+    }
     try client.ca_bundle_lock.lock(io);
     defer client.ca_bundle_lock.unlock(io);
     if (client.now != null) return; // a concurrent request loaded it first
     client.now = now;
     std.mem.swap(Bundle, &client.ca_bundle, &bundle);
+}
+
+fn statCertFile(io: std.Io, path: []const u8) error{Canceled}!?CertFileStat {
+    const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        // Missing or unreadable files skip the cache so `load` fails closed.
+        else => return null,
+    };
+    if (stat.kind != .file) return null;
+    return .{ .inode = stat.inode, .mtime_ns = stat.mtime.nanoseconds, .size = stat.size };
+}
+
+fn cloneBundle(alloc: std.mem.Allocator, src: *const Bundle) std.mem.Allocator.Error!Bundle {
+    var out: Bundle = .empty;
+    errdefer out.deinit(alloc);
+    try out.bytes.appendSlice(alloc, src.bytes.items);
+    const count = src.map.count();
+    if (count > 0) {
+        try out.map.ensureTotalCapacityContext(alloc, count, .{ .cb = &out });
+        var it = src.map.iterator();
+        while (it.next()) |entry| {
+            out.map.putAssumeCapacityNoClobberContext(entry.key_ptr.*, entry.value_ptr.*, .{ .cb = &out });
+        }
+    }
+    return out;
+}
+
+fn storeCached(
+    io: std.Io,
+    is_termux: bool,
+    cert_file_path: ?[]const u8,
+    cert_file_stat: ?CertFileStat,
+    loaded_at_ms: i64,
+    bundle: *const Bundle,
+) void {
+    // Callers already own the loaded bundle; skipping cache updates on OOM only
+    // causes a subsequent caller to rescan.
+    var cloned = cloneBundle(cache_allocator, bundle) catch return;
+    const owned_path: ?[]u8 = if (cert_file_path) |path|
+        cache_allocator.dupe(u8, path) catch {
+            cloned.deinit(cache_allocator);
+            return;
+        }
+    else
+        null;
+    const next: CachedRoots = .{
+        .is_termux = is_termux,
+        .cert_file_path = owned_path,
+        .cert_file_stat = cert_file_stat,
+        .loaded_at_ms = loaded_at_ms,
+        .bundle = cloned,
+    };
+    var previous: ?CachedRoots = null;
+    {
+        cache_mutex.lockUncancelable(io);
+        defer cache_mutex.unlock(io);
+        previous = cached;
+        cached = next;
+    }
+    if (previous) |*old| old.deinit(cache_allocator);
+}
+
+/// Test-only: drops any cached process-wide root bundle.
+pub fn resetCacheForTest() void {
+    if (comptime !builtin.is_test) @compileError("resetCacheForTest is test-only");
+    const io = io_mod.getIo();
+    var previous: ?CachedRoots = null;
+    {
+        cache_mutex.lockUncancelable(io);
+        defer cache_mutex.unlock(io);
+        previous = cached;
+        cached = null;
+    }
+    if (previous) |*old| old.deinit(cache_allocator);
 }
 
 /// `prepareClient` as a function pointer, for a host that gives the MCP
@@ -316,7 +512,7 @@ test "Termux loads its CA file when the system store is empty" {
     defer gpa.free(path);
     var bundle: Bundle = .empty;
     defer bundle.deinit(gpa);
-    try loadOnTermux(gpa, std.testing.io, .zero, &bundle, "", emptyScan, path);
+    try std.testing.expect(try loadOnTermux(gpa, std.testing.io, .zero, &bundle, "", emptyScan, path));
     try std.testing.expectEqual(1, bundle.map.count());
 }
 
@@ -329,7 +525,7 @@ test "Termux loads its CA file when the system store is missing or inaccessible"
     for ([_]Scan{ missingScan, failingScan }) |scan| {
         var bundle: Bundle = .empty;
         defer bundle.deinit(gpa);
-        try loadOnTermux(gpa, std.testing.io, .zero, &bundle, null, scan, path);
+        try std.testing.expect(try loadOnTermux(gpa, std.testing.io, .zero, &bundle, null, scan, path));
         try std.testing.expectEqual(1, bundle.map.count());
     }
 }
@@ -346,9 +542,9 @@ test "Termux keeps a nonempty system store and honors SSL_CERT_FILE before fallb
     var bundle: Bundle = .empty;
     defer bundle.deinit(gpa);
     const missing = "/nonexistent/fx-ca.pem";
-    try loadOnTermux(gpa, std.testing.io, .zero, &bundle, null, OneRootScan.scan, missing);
+    try std.testing.expect(try loadOnTermux(gpa, std.testing.io, .zero, &bundle, null, OneRootScan.scan, missing));
     try std.testing.expectEqual(1, bundle.map.count());
-    try loadOnTermux(gpa, std.testing.io, .zero, &bundle, path, OneRootScan.scan, missing);
+    try std.testing.expect(try loadOnTermux(gpa, std.testing.io, .zero, &bundle, path, OneRootScan.scan, missing));
     try std.testing.expectEqual(2, bundle.map.count());
     try std.testing.expectError(error.SslCertFileUnusable, loadOnTermux(gpa, std.testing.io, .zero, &bundle, missing, emptyScan, path));
 }
@@ -650,4 +846,187 @@ test "an MCP request cancelled while it reads SSL_CERT_FILE leaves no roots erro
     // The request waits in its roots load on the FIFO until this cancel ends it.
     c.cancel(1);
     try std.testing.expectEqual(@as(?anyerror, null), c.rootsError());
+}
+
+const CountingScan = struct {
+    var calls: usize = 0;
+    var inner: Scan = OneRootScan.scan;
+
+    fn scan(bundle: *Bundle, gpa: std.mem.Allocator, io: std.Io, now: std.Io.Timestamp) Bundle.RescanError!void {
+        calls += 1;
+        return inner(bundle, gpa, io, now);
+    }
+};
+
+test "prepareClient caches parsed roots across clients and clones for testing and wiping allocators" {
+    const secret = @import("../auth/secret.zig");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    resetCacheForTest();
+    defer resetCacheForTest();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const system_path = try writeTestFile(&tmp, "system.pem", test_ca_pem);
+    defer gpa.free(system_path);
+    OneRootScan.path = system_path;
+    CountingScan.inner = OneRootScan.scan;
+    CountingScan.calls = 0;
+
+    var first: std.http.Client = .{ .allocator = gpa, .io = io };
+    defer first.deinit();
+    try prepareClientWith(&first, false, null, CountingScan.scan, 1_000);
+    try std.testing.expectEqual(@as(usize, 1), CountingScan.calls);
+    try std.testing.expectEqual(@as(usize, 1), first.ca_bundle.map.count());
+    try std.testing.expect(first.now != null);
+
+    var wiping: secret.Wiping = .init(gpa);
+    var second: std.http.Client = .{ .allocator = wiping.allocator(), .io = io };
+    defer second.deinit();
+    try prepareClientWith(&second, false, null, CountingScan.scan, 1_000);
+    try std.testing.expectEqual(@as(usize, 1), CountingScan.calls);
+    try std.testing.expectEqual(@as(usize, 1), second.ca_bundle.map.count());
+    try std.testing.expectEqualSlices(u8, first.ca_bundle.bytes.items, second.ca_bundle.bytes.items);
+    try std.testing.expect(second.now != null);
+}
+
+test "prepareClient invalidates cached roots on TTL expiry, Termux flag, and SSL_CERT_FILE changes" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    resetCacheForTest();
+    defer resetCacheForTest();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cert_path = try writeTestFile(&tmp, "ca.pem", test_ca_pem);
+    defer gpa.free(cert_path);
+    CountingScan.inner = emptyScan;
+    CountingScan.calls = 0;
+
+    const base_ms: i64 = 1_000;
+    {
+        var c: std.http.Client = .{ .allocator = gpa, .io = io };
+        defer c.deinit();
+        try prepareClientWith(&c, false, cert_path, CountingScan.scan, base_ms);
+        try std.testing.expectEqual(@as(usize, 1), CountingScan.calls);
+        try std.testing.expectEqual(@as(usize, 1), c.ca_bundle.map.count());
+    }
+    {
+        var c: std.http.Client = .{ .allocator = gpa, .io = io };
+        defer c.deinit();
+        try prepareClientWith(&c, false, cert_path, CountingScan.scan, base_ms + cache_ttl_ms);
+        try std.testing.expectEqual(@as(usize, 1), CountingScan.calls);
+    }
+    {
+        var c: std.http.Client = .{ .allocator = gpa, .io = io };
+        defer c.deinit();
+        try prepareClientWith(&c, false, cert_path, CountingScan.scan, base_ms + cache_ttl_ms + 1);
+        try std.testing.expectEqual(@as(usize, 2), CountingScan.calls);
+    }
+    {
+        var c: std.http.Client = .{ .allocator = gpa, .io = io };
+        defer c.deinit();
+        try prepareClientWith(&c, true, cert_path, CountingScan.scan, base_ms + cache_ttl_ms + 1);
+        try std.testing.expectEqual(@as(usize, 3), CountingScan.calls);
+    }
+    {
+        var c: std.http.Client = .{ .allocator = gpa, .io = io };
+        defer c.deinit();
+        try prepareClientWith(&c, true, cert_path, CountingScan.scan, base_ms + cache_ttl_ms + 2);
+        try std.testing.expectEqual(@as(usize, 3), CountingScan.calls);
+    }
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "ca.pem", .data = test_ca_pem ++ test_ca2_pem });
+    {
+        var c: std.http.Client = .{ .allocator = gpa, .io = io };
+        defer c.deinit();
+        try prepareClientWith(&c, true, cert_path, CountingScan.scan, base_ms + cache_ttl_ms + 3);
+        try std.testing.expectEqual(@as(usize, 4), CountingScan.calls);
+        try std.testing.expectEqual(@as(usize, 2), c.ca_bundle.map.count());
+    }
+
+    try tmp.dir.deleteFile(io, "ca.pem");
+    {
+        var c: std.http.Client = .{ .allocator = gpa, .io = io };
+        defer c.deinit();
+        try std.testing.expectError(
+            error.SslCertFileUnusable,
+            prepareClientWith(&c, true, cert_path, CountingScan.scan, base_ms + cache_ttl_ms + 4),
+        );
+    }
+}
+
+test "prepareClient never caches load errors" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    resetCacheForTest();
+    defer resetCacheForTest();
+
+    CountingScan.inner = failingScan;
+    CountingScan.calls = 0;
+    for (0..2) |_| {
+        var c: std.http.Client = .{ .allocator = gpa, .io = io };
+        defer c.deinit();
+        try std.testing.expectError(
+            error.CertificateBundleLoadFailure,
+            prepareClientWith(&c, false, null, CountingScan.scan, 1_000),
+        );
+    }
+    try std.testing.expectEqual(@as(usize, 2), CountingScan.calls);
+
+    CountingScan.inner = canceledScan;
+    CountingScan.calls = 0;
+    for (0..2) |_| {
+        var c: std.http.Client = .{ .allocator = gpa, .io = io };
+        defer c.deinit();
+        try std.testing.expectError(
+            error.Canceled,
+            prepareClientWith(&c, false, null, CountingScan.scan, 1_000),
+        );
+    }
+    try std.testing.expectEqual(@as(usize, 2), CountingScan.calls);
+
+    var c: std.http.Client = .{ .allocator = gpa, .io = io };
+    defer c.deinit();
+    try std.testing.expectError(
+        error.SslCertFileUnusable,
+        prepareClientWith(&c, false, "/nonexistent/fx-ca.pem", emptyScan, 1_000),
+    );
+}
+
+test "prepareClient does not cache SSL_CERT_FILE bundle when system scan fails" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    resetCacheForTest();
+    defer resetCacheForTest();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cert_path = try writeTestFile(&tmp, "extra.pem", test_ca_pem);
+    defer gpa.free(cert_path);
+    const system_path = try writeTestFile(&tmp, "system.pem", test_ca2_pem);
+    defer gpa.free(system_path);
+    OneRootScan.path = system_path;
+    CountingScan.inner = failingScan;
+    CountingScan.calls = 0;
+
+    // While the system scan fails, callers still get `SSL_CERT_FILE` alone,
+    // without caching the partial bundle for 6 h.
+    for (1..3) |expected_calls| {
+        var client: std.http.Client = .{ .allocator = gpa, .io = io };
+        defer client.deinit();
+        try prepareClientWith(&client, false, cert_path, CountingScan.scan, 1_000);
+        try std.testing.expectEqual(expected_calls, CountingScan.calls);
+        try std.testing.expectEqual(@as(usize, 1), client.ca_bundle.map.count());
+    }
+
+    // Once the system scan succeeds, the merged bundle is cached and reused.
+    CountingScan.inner = OneRootScan.scan;
+    for (0..2) |_| {
+        var client: std.http.Client = .{ .allocator = gpa, .io = io };
+        defer client.deinit();
+        try prepareClientWith(&client, false, cert_path, CountingScan.scan, 1_000);
+        try std.testing.expectEqual(@as(usize, 3), CountingScan.calls);
+        try std.testing.expectEqual(@as(usize, 2), client.ca_bundle.map.count());
+    }
 }

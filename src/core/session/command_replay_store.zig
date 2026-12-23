@@ -97,7 +97,8 @@ const ReplayFile = union(enum) {
     fn sync(self: *ReplayFile) !void {
         switch (self.*) {
             .saved => |*file| try file.sync(),
-            .ephemeral => |file| try file.sync(io_mod.getIo()),
+            // Already unlinked fd; syncing buys zero crash durability.
+            .ephemeral => {},
             .blob => return error.ReplayReadOnly,
         }
     }
@@ -149,18 +150,33 @@ fn readFileRangeInto(file: std.Io.File, start: u64, out: []u8) !usize {
     return file.readPositionalAll(io_mod.getIo(), out, start);
 }
 
+fn resolveSpoolTempDir() []const u8 {
+    return io_mod.getenvAbsolutePath("TMPDIR") orelse "/tmp";
+}
+
 pub const EphemeralStore = struct {
     alloc: Allocator,
-    temp_dir: []const u8,
+    /// `null` resolves `TMPDIR` (falling back to `"/tmp"`) at spool creation time
+    /// so `init` stays usable in comptime struct field defaults.
+    temp_dir: ?[]const u8 = null,
+    fallback_to_tmp: bool = true,
     files: collections.StringArrayMap(std.Io.File) = .empty,
     mutex: std.Io.Mutex = .init,
 
     pub fn init(alloc: Allocator) EphemeralStore {
-        return .{ .alloc = alloc, .temp_dir = "/tmp" };
+        return .{
+            .alloc = alloc,
+            .temp_dir = null,
+            .fallback_to_tmp = true,
+        };
     }
 
     pub fn initForTesting(alloc: Allocator, temp_dir: []const u8) EphemeralStore {
-        return .{ .alloc = alloc, .temp_dir = temp_dir };
+        return .{
+            .alloc = alloc,
+            .temp_dir = temp_dir,
+            .fallback_to_tmp = false,
+        };
     }
 
     pub fn deinit(self: *EphemeralStore) void {
@@ -183,7 +199,8 @@ pub const EphemeralStore = struct {
         }
         const handle = try fmt_rt.allocPrint(alloc, "{s}.bin", .{stem});
         errdefer alloc.free(handle);
-        var writer_file = try createUnlinkedFile(alloc, self.temp_dir, stem);
+        const temp_dir = self.temp_dir orelse resolveSpoolTempDir();
+        var writer_file = try createUnlinkedFileWithFallback(alloc, temp_dir, stem, self.fallback_to_tmp);
         errdefer writer_file.close(io_mod.getIo());
         const stored_file = try duplicateFile(writer_file);
         errdefer stored_file.close(io_mod.getIo());
@@ -249,9 +266,19 @@ fn createUnlinkedFile(alloc: Allocator, temp_dir: []const u8, stem: []const u8) 
     return file;
 }
 
-/// Where a v2 session's capture spools while its command runs: outside the
-/// session, as the ephemeral store's spools are (D44).
-const blob_spool_dir = "/tmp";
+fn createUnlinkedFileWithFallback(
+    alloc: Allocator,
+    temp_dir: []const u8,
+    stem: []const u8,
+    allow_fallback: bool,
+) !std.Io.File {
+    return createUnlinkedFile(alloc, temp_dir, stem) catch |err| {
+        if (!allow_fallback or err != error.EphemeralReplayUnavailable or std.mem.eql(u8, std.mem.trimEnd(u8, temp_dir, "/"), "/tmp")) {
+            return err;
+        }
+        return createUnlinkedFile(alloc, "/tmp", stem);
+    };
+}
 
 fn duplicateFile(file: std.Io.File) !std.Io.File {
     if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
@@ -914,7 +941,7 @@ fn createSpoolWithStem(
             const handle = try fmt_rt.allocPrint(alloc, "{s}.bin", .{stem});
             errdefer alloc.free(handle);
             break :blk .{
-                .file = .{ .ephemeral = try createUnlinkedFile(alloc, blob_spool_dir, stem) },
+                .file = .{ .ephemeral = try createUnlinkedFileWithFallback(alloc, resolveSpoolTempDir(), stem, true) },
                 .handle = handle,
                 .framed_bytes = 0,
             };
@@ -2847,4 +2874,71 @@ test "agent command replay query bounds total bytes, tail scan, arena scratch, a
         try std.testing.expect(std.mem.find(u8, query, "late-needle") != null);
         try std.testing.expect(parent_arena.queryCapacity() < 1024 * 1024);
     }
+}
+
+test "ephemeral replay sync is a no-op" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
+    // An invalid descriptor would fail fsync if `.ephemeral` still called it.
+    var file: ReplayFile = .{ .ephemeral = .{ .handle = -1, .flags = .{ .nonblocking = false } } };
+    try file.sync();
+}
+
+test "ephemeral replay spool resolves absolute TMPDIR and falls back to /tmp only when allowed" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    const previous_env = io_mod.environMap();
+    defer if (previous_env) |prev| io_mod.setEnvironMap(prev) else io_mod.resetEnvironForTest();
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    try std.testing.expectEqualStrings("/tmp", resolveSpoolTempDir());
+
+    try env.put("TMPDIR", "");
+    try std.testing.expectEqualStrings("/tmp", resolveSpoolTempDir());
+
+    try env.put("TMPDIR", "relative-tmp");
+    try std.testing.expectEqualStrings("/tmp", resolveSpoolTempDir());
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const abs_tmp = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(abs_tmp);
+    try env.put("TMPDIR", abs_tmp);
+    try std.testing.expectEqualStrings(abs_tmp, resolveSpoolTempDir());
+
+    var configured = EphemeralStore.init(alloc);
+    defer configured.deinit();
+    try std.testing.expect(configured.temp_dir == null);
+    try std.testing.expect(configured.fallback_to_tmp);
+
+    // Pre-creating the target temp name proves `TMPDIR` itself is resolved at runtime.
+    const stem = "fx-replay-tmpdir-probe";
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "." ++ stem ++ ".tmp", .data = "" });
+    try std.testing.expectError(
+        error.ReplayNameCollision,
+        createSpoolWithStem(alloc, .{ .ephemeral = &configured }, stem),
+    );
+
+    const missing_dir = try std.Io.Dir.path.join(alloc, &.{ abs_tmp, "missing-spool-dir" });
+    defer alloc.free(missing_dir);
+    try env.put("TMPDIR", missing_dir);
+
+    var fallback_store = EphemeralStore.init(alloc);
+    defer fallback_store.deinit();
+    const fallback_stem = try randomReplayStem(alloc);
+    defer alloc.free(fallback_stem);
+    var spool = try createSpoolWithStem(alloc, .{ .ephemeral = &fallback_store }, fallback_stem);
+    defer {
+        spool.file.deinit();
+        alloc.free(spool.handle);
+    }
+
+    var strict_store = EphemeralStore.initForTesting(alloc, missing_dir);
+    defer strict_store.deinit();
+    try std.testing.expect(!strict_store.fallback_to_tmp);
+    try std.testing.expectError(
+        error.EphemeralReplayUnavailable,
+        createSpoolWithStem(alloc, .{ .ephemeral = &strict_store }, "fx-replay-strict-fail"),
+    );
 }
