@@ -464,6 +464,35 @@ pub const Agent = struct {
         self.request_token_calibration = state;
     }
 
+    /// Calibrates from the provider's count for a turn request to `route`,
+    /// unless the count is wrong: `earlier_in_turn` says a request earlier in
+    /// the same turn stored the calibration, with no compaction since, and
+    /// for the same route the count contradicts it
+    /// (`RequestTokenCalibration.contradictedBy`). Then the calibration stays,
+    /// and one trace line says why. Returns whether it stored the count. The
+    /// live request loop and a resume both calibrate here, so both keep the
+    /// same calibration.
+    pub fn calibrateFromTurnRequest(
+        self: *Agent,
+        route: []const u8,
+        cost: runtime_prompt_context.RequestTokenCalibration,
+        earlier_in_turn: bool,
+    ) bool {
+        if (earlier_in_turn) if (self.request_token_calibration) |*calibration| {
+            if (std.mem.eql(u8, calibration.routeSlice(), route) and calibration.cost.contradictedBy(cost)) {
+                compactor.traceLog(false, "provider count rejected kind=smaller_for_grown_request calibrated_tokens={d} calibrated_bytes={d} reported_tokens={d} request_bytes={d}", .{
+                    calibration.cost.exact_input_tokens,
+                    calibration.cost.request.serialized_bytes,
+                    cost.exact_input_tokens,
+                    cost.request.serialized_bytes,
+                });
+                return false;
+            }
+        };
+        self.storeRequestTokenCalibration(route, cost);
+        return true;
+    }
+
     /// Restores the calibration the conversation saved for `route`, when
     /// this process has none in memory for it: on a resume, and when the
     /// conversation comes back to a provider and model it left. One for
@@ -520,20 +549,32 @@ pub const Agent = struct {
     }
 
     fn restoreCalibrationFromCalls(self: *Agent, execution: types.ExecutionMemory, route: []const u8, place: CallPlace) void {
+        // As in the live loop: whether a request earlier in this turn stored
+        // the calibration that a later count of the turn is checked against.
+        var earlier_in_turn = false;
         for (execution.model_calls) |call| {
             if (call.purpose == .compaction) {
-                if (call.outcome == .completed) self.request_token_calibration = null;
+                if (call.outcome == .completed) {
+                    self.request_token_calibration = null;
+                    earlier_in_turn = false;
+                }
                 continue;
             }
-            if (!liveStoresCalibration(call, execution.tool_steps, route)) continue;
+            if (!liveStoresCalibration(call, execution.tool_steps, route)) {
+                // The live loop stored another route's count here, which a
+                // later count for this route is not checked against.
+                if (liveStoresCalibrationOnItsRoute(call, execution.tool_steps)) earlier_in_turn = false;
+                continue;
+            }
             const exact_input_tokens = call.input_tokens orelse continue;
             const estimate = call.request_estimate orelse continue;
             if (!measuredAfterNewestCompaction(estimate, place)) continue;
             const request = runtime_prompt_context.costOfEstimate(estimate) orelse continue;
-            self.storeRequestTokenCalibration(route, .{
+            const cost: runtime_prompt_context.RequestTokenCalibration = .{
                 .request = request,
                 .exact_input_tokens = std.math.cast(usize, exact_input_tokens) orelse continue,
-            });
+            };
+            if (self.calibrateFromTurnRequest(route, cost, earlier_in_turn)) earlier_in_turn = true;
         }
     }
 
@@ -550,9 +591,14 @@ pub const Agent = struct {
     /// fails the request; the live path stores neither. A reply with only local
     /// tool calls is stored live as well.
     fn liveStoresCalibration(call: types.ModelCallRecord, tool_steps: []const types.ToolExecutionStep, route: []const u8) bool {
+        if (!model_provider.routeKeyMatches(route, call.provider, call.model)) return false;
+        return liveStoresCalibrationOnItsRoute(call, tool_steps);
+    }
+
+    /// Whether the live path stores a calibration for the call's own route.
+    fn liveStoresCalibrationOnItsRoute(call: types.ModelCallRecord, tool_steps: []const types.ToolExecutionStep) bool {
         if (call.purpose != .turn or call.outcome != .completed) return false;
         if (callRanProviderTools(call, tool_steps)) return false;
-        if (!model_provider.routeKeyMatches(route, call.provider, call.model)) return false;
         if (call.input_tokens == null or call.request_estimate == null) return false;
         const reason = std.meta.stringToEnum(types.ProviderFinishReason, call.finish orelse return false) orelse return false;
         return switch (reason) {
@@ -953,6 +999,49 @@ test "a resumed Agent anchors a request that only adds an image to its saved cal
     const added = try runtime_prompt_context.measureProviderRequest(alloc, "{\"prompt\":[{\"role\":\"user\",\"content\":[" ++ image ++ "]},{\"role\":\"user\",\"content\":[" ++ second ++ "]}]}", request);
     const calibrated = runtime_prompt_context.calibrateProviderRequest(added, restored.cost);
     try std.testing.expectEqual(2_000 + (added.text_tokens - saved.text_tokens), calibrated.estimated_input_tokens);
+}
+
+test "a resumed Agent skips a saved count smaller than an earlier one of the same turn, as the live loop did" {
+    const alloc = std.testing.allocator;
+    const first = runtime_prompt_context.RequestCost{ .serialized_bytes = 400_000, .text_tokens = 100_000, .estimated_input_tokens = 100_000 };
+    const grown = runtime_prompt_context.RequestCost{ .serialized_bytes = 500_000, .text_tokens = 125_000, .estimated_input_tokens = 125_000 };
+    const other = runtime_prompt_context.RequestCost{ .serialized_bytes = 450_000, .text_tokens = 110_000, .estimated_input_tokens = 110_000 };
+    // The server counted the second request without the prompt it cached.
+    var undercounted = [_]types.ModelCallRecord{
+        .{ .at_ms = 1, .provider = "gateway", .model = "fixture/model", .finish = "tool_calls", .input_tokens = 100_000, .request_estimate = runtime_prompt_context.estimateOf(first) },
+        .{ .at_ms = 2, .provider = "gateway", .model = "fixture/model", .finish = "stop", .input_tokens = 25_000, .request_estimate = runtime_prompt_context.estimateOf(grown) },
+    };
+    var history = calibratedHistory(&undercounted);
+    var agent: Agent = .{};
+    defer agent.deinit(alloc);
+    agent.restoreRequestTokenCalibration(&history, fixture_route);
+    const kept = agent.request_token_calibration orelse return error.TestExpectedCalibration;
+    try std.testing.expectEqual(@as(usize, 100_000), kept.cost.exact_input_tokens);
+    try std.testing.expectEqual(@as(usize, 400_000), kept.cost.request.serialized_bytes);
+
+    // The next turn's first count is not checked against the last turn's: a
+    // provider may drop the reasoning of earlier turns from its count.
+    var next_turn = [_]types.ModelCallRecord{
+        .{ .at_ms = 3, .provider = "gateway", .model = "fixture/model", .finish = "stop", .input_tokens = 60_000, .request_estimate = runtime_prompt_context.estimateOf(grown) },
+    };
+    const turns = [_]types.HistoryTurn{ history[0], calibratedHistory(&next_turn)[0] };
+    var resumed: Agent = .{};
+    defer resumed.deinit(alloc);
+    resumed.restoreRequestTokenCalibration(&turns, fixture_route);
+    try std.testing.expectEqual(@as(usize, 60_000), (resumed.request_token_calibration orelse return error.TestExpectedCalibration).cost.exact_input_tokens);
+
+    // Another route's count in between replaced the live calibration, so a
+    // later smaller count for this route was not checked and stands.
+    var switched = [_]types.ModelCallRecord{
+        undercounted[0],
+        .{ .at_ms = 2, .provider = "gateway", .model = "other/model", .finish = "tool_calls", .input_tokens = 110_000, .request_estimate = runtime_prompt_context.estimateOf(other) },
+        undercounted[1],
+    };
+    var switched_history = calibratedHistory(&switched);
+    var back: Agent = .{};
+    defer back.deinit(alloc);
+    back.restoreRequestTokenCalibration(&switched_history, fixture_route);
+    try std.testing.expectEqual(@as(usize, 25_000), (back.request_token_calibration orelse return error.TestExpectedCalibration).cost.exact_input_tokens);
 }
 
 test "a compaction after a saved estimate leaves no calibration, and a calibrated Agent keeps its own" {

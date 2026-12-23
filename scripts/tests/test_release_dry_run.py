@@ -19,14 +19,17 @@ from scripts.tests.workflow_text import (
     first_code_line,
     has_line,
     permissions_entries,
+    read_workflow,
     top_level_block,
     workflow_job,
     workflow_jobs,
     workflow_step,
 )
 
+REPO_ROOT = WORKFLOWS.parent.parent
 DRY_RUN_PATH = WORKFLOWS / "release-dry-run.yml"
 RELEASE_PATH = WORKFLOWS / "release.yml"
+RELEASE_DRAFT_PATH = WORKFLOWS.parent / "release-draft" / "release.yml"
 PGSO_WORKFLOWS = ("pgso-linux-arm64.yml", "pgso-linux-x86_64.yml", "pgso-macos-arm64.yml")
 PICKED = "${{ needs.select.outputs.sha }}"
 CHECKOUT = "uses: actions/checkout@"
@@ -215,7 +218,7 @@ class TriggerAndSafetyTests(unittest.TestCase):
         triggers = top_level_triggers(dry_run())
         self.assertEqual({"schedule", "workflow_dispatch"}, set(triggers))
         self.assertRegex(triggers["schedule"], r'^    - cron: "\d{1,2} \d{1,2} \* \* \*"\n$')
-        self.assertRegex(triggers["workflow_dispatch"], r"^    inputs:\n      external_builds:\n        description: .+\n        type: boolean\n        default: false\n$")
+        self.assertEqual("", triggers["workflow_dispatch"].strip())
 
     def test_has_its_own_concurrency_group_and_never_cancels_a_running_night(self) -> None:
         group, cancel = concurrency(dry_run())
@@ -227,25 +230,55 @@ class TriggerAndSafetyTests(unittest.TestCase):
         self.assertEqual("false", cancel)
         self.assertNotIn("queue:", top_level_block(dry_run(), "concurrency"))
 
-    def test_only_staging_jobs_can_write_draft_assets(self) -> None:
+    def test_no_job_can_write_contents_or_use_external_inbox(self) -> None:
         workflow = dry_run()
         self.assertEqual({"contents": "read"}, permissions_entries(workflow, ""))
         for job, body in workflow_jobs(workflow).items():
             with self.subTest(job):
-                if job in {"stage-external", "discard-staging", "receive-linux-x86_64", "receive-macos-arm64"}:
-                    self.assertIn("contents: write", body)
-                    self.assertNotIn("candidate/fx", body)
-                    self.assertNotRegex(body, r"(packages|id-token|deployments|actions): write")
-                else:
-                    self.assertNotIn("environment:", body)
-                    self.assertNotRegex(body, r"(contents|packages|id-token|deployments|actions): write")
+                self.assertNotIn("environment:", body)
+                self.assertNotRegex(body, r"(contents|packages|id-token|deployments|actions): write")
         for forbidden in (
             "secrets.", "embed-google-client-secret", "git push", "git tag", "gh release",
             "action-gh-release", "npm publish", "blob.vercel-storage.com", "sign-and-notarize",
-            "secrets: inherit",
+            "secrets: inherit", "external_builds", "dry-run-inbox", "release-inbox",
+            "receive-pgso", "receive-dry-run", "release_inbox", "release_handoff",
+            "FX_INBOX_SIGNERS", "FX_EXTERNAL_BUILDS",
         ):
             with self.subTest(forbidden):
                 self.assertNotIn(forbidden, workflow)
+
+    def test_no_workflow_retains_external_release_or_dry_run_handoff(self) -> None:
+        for deleted in (
+            WORKFLOWS / "receive-pgso.yml",
+            WORKFLOWS / "receive-release-pgso.yml",
+            REPO_ROOT / "scripts" / "release_inbox.py",
+            REPO_ROOT / "scripts" / "release_handoff.py",
+            REPO_ROOT / "tests" / "tla" / "release_handoff",
+            REPO_ROOT / "tests" / "tla" / "drivers" / "release_handoff",
+        ):
+            with self.subTest(deleted=deleted.relative_to(REPO_ROOT).as_posix()):
+                self.assertFalse(deleted.exists())
+
+        targets = [
+            RELEASE_PATH,
+            DRY_RUN_PATH,
+            WORKFLOWS / "nightly.yml",
+            RELEASE_DRAFT_PATH,
+        ]
+        for path in targets:
+            rel_path = path.relative_to(REPO_ROOT).as_posix()
+            text = path.read_text(encoding="utf-8")
+            with self.subTest(path=rel_path, forbidden="FX_*INBOX*"):
+                self.assertNotRegex(text, r"FX_[A-Z0-9_]*INBOX[A-Z0-9_]*")
+            for forbidden in (
+                "external_builds", "dry-run-inbox", "release-inbox", "receive-pgso",
+                "receive-release-pgso", "receive-dry-run", "release_inbox", "release_handoff",
+                "FX_EXTERNAL_BUILDS", "outputs.external", "release_artifact", "draft-id",
+                "stage-external", "confirm-external", "discard-staging",
+                "receive-linux-x86_64", "receive-macos-arm64",
+            ):
+                with self.subTest(path=rel_path, forbidden=forbidden):
+                    self.assertNotIn(forbidden, text)
 
     def test_only_the_report_job_may_write_issues(self) -> None:
         for job, body in workflow_jobs(dry_run()).items():
@@ -263,15 +296,11 @@ class ReleaseParityTests(unittest.TestCase):
     def test_package_linux_is_releases_job_without_the_version_check(self) -> None:
         ours = workflow_job(dry_run(), "package-linux")
         theirs = workflow_job(release(), "package-linux")
-        self.assertTrue(has_line(ours, "needs: [select, build-linux-aarch64, build-linux-x86_64, receive-linux-x86_64]", "    "))
+        self.assertTrue(has_line(ours, "needs: [select, build-linux-aarch64, build-linux-x86_64]", "    "))
         self.assertTrue(has_line(theirs, "if: needs.check-version.outputs.needed == 'true'", "    "))
-        self.assertTrue(has_line(ours, "if: ${{ !cancelled() && needs.select.result == 'success' && "
-                                 "needs.build-linux-aarch64.result == 'success' && (needs.build-linux-x86_64.result == 'success' "
-                                 "|| needs.receive-linux-x86_64.result == 'success') }}", "    "))
-        # The dry run selects and checks the source before using the release steps.
+        # The dry run checks the artifact ID before using the release steps.
         check = "      - name: Require one evidence artifact\n"
         ours = ours.replace(check + workflow_step(ours, check), "")
-        ours = ours.replace(" || needs.receive-linux-x86_64.outputs.artifact-id", "")
         # A comment above the next job header reads as the end of this body.
         # Ours checks out the picked commit; Release checks out its own.
         self.assertEqual(
@@ -282,13 +311,11 @@ class ReleaseParityTests(unittest.TestCase):
     def test_arm64_check_runs_releases_checks_before_signing(self) -> None:
         ours = workflow_job(dry_run(), "check-macos-arm64")
         theirs = workflow_job(release(), "sign-macos")
-        self.assertTrue(has_line(ours, "if: ${{ !cancelled() && needs.select.result == 'success' && "
-                                 "(needs.build-macos-arm64.result == 'success' || needs.receive-macos-arm64.result == 'success') }}", "    "))
+        self.assertTrue(has_line(ours, "needs: [select, build-macos-arm64]", "    "))
         for name in ("Require native arm64 host", "Download eligible candidate", "Restore executable mode", "Confirm release eligibility"):
             with self.subTest(name):
                 line = f"      - name: {name}\n"
-                actual = workflow_step(ours, line).replace(" || needs.receive-macos-arm64.outputs.artifact-id", "")
-                self.assertEqual(workflow_step(theirs, line), actual)
+                self.assertEqual(workflow_step(theirs, line), workflow_step(ours, line))
         self.assertTrue(has_line(ours, "runs-on: macos-15", "    "))
         self.assertTrue(has_line(theirs, "runs-on: macos-15", "    "))
 
@@ -345,14 +372,14 @@ class ReleaseParityTests(unittest.TestCase):
                 self.assertTrue(has_line(text, f"{binary} --version"))
                 self.assertTrue(has_line(text, f"{binary} help >/dev/null"))
 
-    def test_report_needs_every_nightly_job_and_excludes_external_runs(self) -> None:
+    def test_report_needs_every_nightly_job(self) -> None:
         jobs = workflow_jobs(dry_run())
         body = jobs["report"]
         needs = re.search(r"(?m)^    needs:\n((?:      - .*\n)+)", body)
         self.assertIsNotNone(needs)
         listed = {line.strip()[2:] for line in needs.group(1).splitlines()}
-        self.assertEqual(set(jobs) - {"report", "receive-macos-arm64", "receive-linux-x86_64", "confirm-external", "stage-external", "discard-staging"}, listed)
-        self.assertTrue(has_line(body, "if: always() && github.ref == 'refs/heads/main' && !inputs.external_builds", "    "))
+        self.assertEqual(set(jobs) - {"report"}, listed)
+        self.assertTrue(has_line(body, "if: always() && github.ref == 'refs/heads/main'", "    "))
         self.assertIn("NEEDS: ${{ toJSON(needs) }}", body)
         self.assertIn("python3 -m scripts.release_dry_run report", body)
 
@@ -470,19 +497,6 @@ class GreenCommitTests(unittest.TestCase):
                     outputs = fh.read()
         return result, outputs
 
-    def test_external_dispatch_uses_the_run_commit_and_requires_main(self) -> None:
-        result, outputs = self.pick("refs/heads/main", FAKE_GREEN=GREEN_SHA, EXTERNAL_BUILDS="true", GITHUB_RUN_ATTEMPT="1")
-        self.assertEqual(0, result.returncode, result.stderr)
-        self.assertEqual(f"sha={HEAD_SHA}\n", outputs)
-        result, outputs = self.pick("refs/heads/test", EXTERNAL_BUILDS="true", GITHUB_RUN_ATTEMPT="1")
-        self.assertNotEqual(0, result.returncode)
-        self.assertEqual("", outputs)
-
-    def test_an_external_rerun_cannot_reuse_earlier_inputs(self) -> None:
-        result, outputs = self.pick("refs/heads/main", EXTERNAL_BUILDS="true", GITHUB_RUN_ATTEMPT="2")
-        self.assertNotEqual(0, result.returncode)
-        self.assertEqual("", outputs)
-
     def test_main_builds_the_newest_green_commit(self) -> None:
         result, outputs = self.pick("refs/heads/main", FAKE_GREEN=GREEN_SHA)
         self.assertEqual(0, result.returncode, result.stderr)
@@ -501,6 +515,75 @@ class GreenCommitTests(unittest.TestCase):
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertEqual(f"sha={HEAD_SHA}\n", outputs)
         self.assertNotIn("::warning::", result.stdout)
+
+
+class HostedReleaseWorkflowTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.release_text = RELEASE_PATH.read_text(encoding="utf-8")
+        self.draft_text = RELEASE_DRAFT_PATH.read_text(encoding="utf-8")
+        self.jobs = read_workflow(self.release_text)["jobs"]
+
+    def test_release_workflow_builds_all_targets_on_github_with_no_external_path(self) -> None:
+        self.assertNotIn("external", self.jobs["check-version"]["outputs"])
+        for job_name, pgso_workflow in (
+            ("build-linux-aarch64", "./.github/workflows/pgso-linux-arm64.yml"),
+            ("build-linux-x86_64", "./.github/workflows/pgso-linux-x86_64.yml"),
+            ("build-macos-arm64", "./.github/workflows/pgso-macos-arm64.yml"),
+        ):
+            with self.subTest(job=job_name):
+                job = self.jobs[job_name]
+                self.assertEqual(job["needs"], "check-version")
+                self.assertEqual(job["if"], "needs.check-version.outputs.needed == 'true'")
+                self.assertEqual(job["uses"], pgso_workflow)
+                self.assertEqual(job["with"]["embed-google-client-secret"], "true")
+
+        # Every release archive comes only from a PGSO workflow artifact or the plain Intel build.
+        package_linux = self.jobs["package-linux"]
+        self.assertEqual(package_linux["needs"], ["check-version", "build-linux-aarch64", "build-linux-x86_64"])
+        matrix_sources = {entry["name"]: entry["artifact-id"] for entry in package_linux["strategy"]["matrix"]["include"]}
+        self.assertEqual(
+            matrix_sources,
+            {
+                "linux-aarch64": "${{ needs.build-linux-aarch64.outputs.artifact-id }}",
+                "linux-x86_64": "${{ needs.build-linux-x86_64.outputs.artifact-id }}",
+            },
+        )
+        sign = self.jobs["sign-macos"]
+        self.assertEqual(sign["needs"], ["check-version", "build-macos-arm64", "build-macos-x86_64", "package-linux"])
+        self.assertEqual(sign["environment"], "apple-signing")
+        arm64_download = next(s for s in sign["steps"] if s.get("name") == "Download eligible candidate")
+        self.assertEqual(arm64_download["with"]["artifact-ids"], "${{ needs.build-macos-arm64.outputs.artifact-id }}")
+        intel_download = next(s for s in sign["steps"] if s.get("name") == "Download the unsigned Intel binary")
+        self.assertEqual(intel_download["with"]["name"], "unsigned-macos-x86_64")
+        self.assertEqual(self.jobs["build-macos-x86_64"]["if"], "needs.check-version.outputs.needed == 'true'")
+        self.assertEqual(self.jobs["release"]["environment"], "release")
+
+    def test_release_draft_removes_external_release_path_and_sources_only_pgso_or_intel(self) -> None:
+        package_linux = workflow_job(self.draft_text, "package-linux")
+        self.assertIn("needs: [check-version, pgso-linux-arm64-aggregate, pgso-linux-x86_64-aggregate]", package_linux)
+        self.assertIn("artifact-id: ${{ needs.pgso-linux-arm64-aggregate.outputs.artifact-id }}", package_linux)
+        self.assertIn("artifact-id: ${{ needs.pgso-linux-x86_64-aggregate.outputs.artifact-id }}", package_linux)
+
+        sign_macos = workflow_job(self.draft_text, "sign-macos")
+        self.assertIn("needs: [check-version, pgso-macos-arm64-aggregate, build-macos-x86_64, package-linux]", sign_macos)
+        self.assertIn("artifact-ids: ${{ needs.pgso-macos-arm64-aggregate.outputs.artifact-id }}", sign_macos)
+        self.assertIn("name: unsigned-macos-x86_64", sign_macos)
+
+        release_job = workflow_job(self.draft_text, "release")
+        needs_match = re.search(r"(?m)^    needs:\s*\[([^\]]+)\]", release_job)
+        self.assertIsNotNone(needs_match)
+        release_needs = {item.strip() for item in needs_match.group(1).split(",")}
+        self.assertTrue(
+            {"check-version", "package-linux", "pgso-macos-arm64-aggregate", "sign-macos", "verify-macos-x86_64"}
+            <= release_needs,
+            release_needs,
+        )
+        self.assertNotIn("release_inbox discard", release_job)
+
+        for entry_job in ("pgso-linux-x86_64-unit-tests", "pgso-linux-x86_64-seed", "pgso-macos-arm64-seed"):
+            with self.subTest(job=entry_job):
+                body = workflow_job(self.draft_text, entry_job)
+                self.assertIn("(needs.check-version.result == 'success' && needs.check-version.outputs.needed == 'true')", body)
 
 
 class CiTests(unittest.TestCase):
