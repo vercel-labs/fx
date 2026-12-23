@@ -962,6 +962,7 @@ test {
     _ = @import("ui/transcript/frozen_prefix.zig");
     _ = @import("ui/transcript/frozen_prefix_tests.zig");
     _ = @import("ui/transcript/full_transcript_worker.zig");
+    _ = @import("ui/transcript/history_fill_test_controls.zig");
     _ = @import("ui/transcript/io.zig");
     _ = @import("ui/transcript/painter.zig");
     _ = @import("ui/transcript/resume_projection.zig");

@@ -639,6 +639,148 @@ def _append_diff_step_summary(results: Sequence[ScenarioDiffResult]) -> None:
         show(sys.stderr, f"Differential check could not write step summary: {display(str(error))}\n")
 
 
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_BUN_TEST_RESULT_RE = re.compile(r"^\((pass|skip|fail)\)\s+(.+?)(?:\s+\[[0-9.]+m?s\])?$")
+
+
+def parse_bun_test_results(text: str) -> dict[str, str]:
+    """Parse per-test `(pass|skip|fail) <name>` lines from `bun test` output."""
+    outcomes: dict[str, str] = {}
+    counts: dict[str, int] = {}
+    cleaned = _ANSI_ESCAPE_RE.sub("", text)
+    for raw_line in cleaned.splitlines():
+        line = raw_line.strip()
+        match = _BUN_TEST_RESULT_RE.match(line)
+        if not match:
+            continue
+        status, name = match.group(1), match.group(2).strip()
+        seen = counts.get(name, 0) + 1
+        counts[name] = seen
+        key = name if seen == 1 else f"{name} #{seen}"
+        outcomes[key] = status
+    return outcomes
+
+
+def _run_parity_e2e_file(
+    corpus: Corpus,
+    scenario: Scenario,
+    binary: pathlib.Path,
+    *,
+    side: str,
+    run_root: pathlib.Path,
+    bun: pathlib.Path | str,
+    command_runner: Callable[..., CommandResult],
+) -> tuple[int, str, str, float]:
+    """Execute one headless E2E verification file on `binary` and return (code, stdout, stderr, elapsed_s)."""
+    side_root = run_root / side
+    runtime_home = side_root / "home"
+    log_dir = side_root / "logs"
+    trace_dir = side_root / "traces"
+    make_folder(runtime_home, f"parity {side} home")
+    make_folder(log_dir, f"parity {side} logs")
+    make_folder(trace_dir, f"parity {side} traces")
+
+    scenario_home = runtime_home / scenario.name
+    _prepare_runtime_home(scenario_home, allow_keychain=scenario.allow_keychain)
+    env = _scenario_environment(scenario_home)
+    for key in scenario.env_unset:
+        env.pop(key, None)
+    env.update(dict(scenario.env_set))
+    env["HOME"] = str(scenario_home)
+    env["FX_E2E_DISABLE_DOTENV"] = "1"
+    trace_path = trace_dir / f"{scenario.name}.log"
+    remove_file(trace_path, "parity trace", missing_ok=True)
+    env["FX_TRACE_LOG"] = str(trace_path)
+
+    tmux_dir: pathlib.Path | None = None
+    if scenario.requires_tmux:
+        tmux_dir = _new_tmux_dir()
+        env["TMUX_TMPDIR"] = str(tmux_dir)
+
+    started = time.monotonic()
+    try:
+        with _installed_training_binary(corpus, binary) as active_binary:
+            result = command_runner(
+                _scenario_argv(scenario, active_binary, bun),
+                cwd=_resolve_cwd(corpus.repo_root, scenario.cwd),
+                env=env,
+                timeout_s=scenario.timeout_seconds,
+                log_path=log_dir / f"{scenario.name}.json",
+                allowed_returncodes=(scenario.expected_exit,),
+            )
+        return result.returncode, result.stdout, result.stderr, result.elapsed_seconds
+    except PipelineCancelled:
+        raise
+    except CommandFailed:
+        try:
+            logged = json.loads(read_text(log_dir / f"{scenario.name}.json", "parity command log"))
+        except (PgsoError, OSError, ValueError):
+            logged = {}
+        returncode = int(logged.get("returncode", -1)) if isinstance(logged, dict) else -1
+        stdout = str(logged.get("stdout", "")) if isinstance(logged, dict) else ""
+        stderr = str(logged.get("stderr", "")) if isinstance(logged, dict) else ""
+        elapsed = float(logged.get("elapsed_seconds", time.monotonic() - started)) if isinstance(logged, dict) else time.monotonic() - started
+        return returncode, stdout, stderr, elapsed
+    except (PgsoError, OSError) as error:
+        return -1, "", error_with_notes(error), time.monotonic() - started
+    finally:
+        if tmux_dir is not None:
+            _cleanup_tmux(env, tmux_dir)
+
+
+def _compare_parity_outcomes(
+    scenario: Scenario,
+    ctrl_code: int,
+    ctrl_out: str,
+    ctrl_err: str,
+    cand_code: int,
+    cand_out: str,
+    cand_err: str,
+) -> tuple[dict[str, object], dict[str, object], tuple[Mismatch, ...], str | None]:
+    ctrl_tests = parse_bun_test_results(ctrl_out + "\n" + ctrl_err)
+    cand_tests = parse_bun_test_results(cand_out + "\n" + cand_err)
+    ctrl_snap: dict[str, object] = {
+        "scenario": scenario.name,
+        "kind": "verification_parity",
+        "test_file": scenario.test_file,
+        "exit_code": ctrl_code,
+        "test_count": len(ctrl_tests),
+        "tests": ctrl_tests,
+    }
+    cand_snap: dict[str, object] = {
+        "scenario": scenario.name,
+        "kind": "verification_parity",
+        "test_file": scenario.test_file,
+        "exit_code": cand_code,
+        "test_count": len(cand_tests),
+        "tests": cand_tests,
+    }
+    mismatches = tuple(diff_values(ctrl_snap, cand_snap))
+    if mismatches:
+        first = mismatches[0]
+        return (
+            ctrl_snap,
+            cand_snap,
+            mismatches,
+            f"{scenario.name} diverged ({len(mismatches)} mismatches); first at {first.path}: control={first.control!r} vs candidate={first.candidate!r}",
+        )
+    if ctrl_code != scenario.expected_exit or cand_code != scenario.expected_exit:
+        return (
+            ctrl_snap,
+            cand_snap,
+            mismatches,
+            f"{scenario.name} failed on both binaries: control(exit={ctrl_code}); candidate(exit={cand_code})",
+        )
+    if not ctrl_tests or any(status == "fail" for status in ctrl_tests.values()):
+        return (
+            ctrl_snap,
+            cand_snap,
+            mismatches,
+            f"{scenario.name} produced no passing bun test cases (parsed={len(ctrl_tests)})",
+        )
+    return ctrl_snap, cand_snap, (), None
+
+
 def run_differential_corpus(
     corpus: Corpus,
     control_binary: pathlib.Path,
@@ -648,22 +790,26 @@ def run_differential_corpus(
     bun: pathlib.Path | str = "bun",
     command_runner: Callable[..., CommandResult] = run_checked,
     scenario_names: Sequence[str] | None = None,
+    include_verification: bool = True,
 ) -> DifferentialResult:
-    """Run every training corpus scenario on control and candidate and compare outputs & saved sessions."""
+    """Run corpus differential scenarios and headless verification parity files on control and candidate."""
     if scenario_names is None:
-        selected = corpus.scenarios
+        selected_corpus = corpus.scenarios
+        selected_verification = corpus.verification_scenarios if include_verification else ()
     else:
-        by_name = {s.name: s for s in corpus.scenarios}
-        missing = [name for name in scenario_names if name not in by_name]
+        corpus_by_name = {s.name: s for s in corpus.scenarios}
+        verify_by_name = {s.name: s for s in corpus.verification_scenarios}
+        missing = [name for name in scenario_names if name not in corpus_by_name and name not in verify_by_name]
         if missing:
             raise PgsoError(f"unknown differential scenarios: {', '.join(missing)}")
-        selected = tuple(by_name[name] for name in scenario_names)
+        selected_corpus = tuple(corpus_by_name[name] for name in scenario_names if name in corpus_by_name)
+        selected_verification = tuple(verify_by_name[name] for name in scenario_names if name in verify_by_name)
 
     diff_dir = output_dir / "diff"
     make_folder(diff_dir, "differential output folder")
 
     results: list[ScenarioDiffResult] = []
-    for scenario in selected:
+    for scenario in selected_corpus:
         emit_progress(f"differential scenario: {scenario.name}")
         ctrl_snap, ctrl_elapsed, ctrl_code, ctrl_err = _run_one_side(
             corpus,
@@ -707,6 +853,7 @@ def run_differential_corpus(
         scenario_record = {
             "schema_version": 1,
             "scenario": scenario.name,
+            "kind": scenario.kind,
             "status": status,
             "control_elapsed_seconds": ctrl_elapsed,
             "candidate_elapsed_seconds": cand_elapsed,
@@ -719,6 +866,60 @@ def run_differential_corpus(
             diff_dir / f"{scenario.name}.json",
             json.dumps(scenario_record, indent=2) + "\n",
             f"differential report for {scenario.name}",
+        )
+        results.append(
+            ScenarioDiffResult(
+                name=scenario.name,
+                status=status,
+                control_elapsed_seconds=ctrl_elapsed,
+                candidate_elapsed_seconds=cand_elapsed,
+                mismatches=mismatches,
+                error=err_msg,
+            )
+        )
+
+    for scenario in selected_verification:
+        emit_progress(f"verification parity scenario: {scenario.name}")
+        ctrl_code, ctrl_out, ctrl_err, ctrl_elapsed = _run_parity_e2e_file(
+            corpus,
+            scenario,
+            control_binary,
+            side="control",
+            run_root=output_dir,
+            bun=bun,
+            command_runner=command_runner,
+        )
+        cand_code, cand_out, cand_err, cand_elapsed = _run_parity_e2e_file(
+            corpus,
+            scenario,
+            candidate_binary,
+            side="candidate",
+            run_root=output_dir,
+            bun=bun,
+            command_runner=command_runner,
+        )
+        ctrl_snap, cand_snap, mismatches, err_msg = _compare_parity_outcomes(
+            scenario, ctrl_code, ctrl_out, ctrl_err, cand_code, cand_out, cand_err
+        )
+        status = "passed" if err_msg is None else "failed"
+        if err_msg is not None:
+            show(sys.stderr, f"PGSO parity mismatch: {display(err_msg)}\n")
+        scenario_record = {
+            "schema_version": 1,
+            "scenario": scenario.name,
+            "kind": "verification_parity",
+            "status": status,
+            "control_elapsed_seconds": ctrl_elapsed,
+            "candidate_elapsed_seconds": cand_elapsed,
+            "control": ctrl_snap,
+            "candidate": cand_snap,
+            "mismatches": [dataclasses.asdict(m) for m in mismatches],
+            "error": err_msg,
+        }
+        write_text_replacing(
+            diff_dir / f"{scenario.name}.json",
+            json.dumps(scenario_record, indent=2) + "\n",
+            f"parity report for {scenario.name}",
         )
         results.append(
             ScenarioDiffResult(

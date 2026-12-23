@@ -2281,6 +2281,13 @@ pub const ModelCallRecord = struct {
     /// measure the single request fx sent. Null in records an older fx saved;
     /// a resume then inspects the tool step at `after_tool_step_count`.
     provider_executed_tools: ?bool = null,
+    /// First-request prompt token count when a reply spanned automatic
+    /// continuation hops (such as Gemini 4 long decode), where `input_tokens`
+    /// sums across hops for billing. Stored only when `1 <= initial < input_tokens`
+    /// (`continuedInitialInputTokens`) and used for context-window calibration
+    /// instead of `input_tokens`. Null when absent, equal to `input_tokens`, or
+    /// in records an older fx saved.
+    initial_input_tokens: ?u64 = null,
     input_tokens: ?u64 = null,
     output_tokens: ?u64 = null,
     after_tool_step_count: usize = 0,
@@ -2292,6 +2299,10 @@ pub const ModelCallRecord = struct {
     /// usage so a resumed process calibrates its first request the way the
     /// process that made the call did. Absent in records an older fx wrote.
     request_estimate: ?RequestEstimate = null,
+
+    pub fn calibrationInputTokens(self: ModelCallRecord) ?u64 {
+        return continuedInitialInputTokens(self.initial_input_tokens, self.input_tokens) orelse self.input_tokens;
+    }
 };
 
 pub const model_call_text_max_bytes = 256;
@@ -3502,9 +3513,37 @@ pub const ModelCompletion = struct {
     /// The provider's own reason for `finish_reason`, for notices and traces.
     finish_reason_raw: ProviderFinishRaw = .{},
     usage: Usage = .{},
+    /// Prompt token count of the first request when the provider automatically
+    /// continued one reply across multiple hops (for example Gemini 4 long
+    /// decode via `initialPromptTokenCount`). Kept separate from
+    /// `usage.input_tokens`, which stays the summed billed total.
+    initial_input_tokens: ?u64 = null,
     /// What the reply says the request cost. Only AI Gateway's stream
     /// decoder sets it (`src/gateway/gateway_charge.zig`).
     price: session_usage.Price = .unavailable,
+
+    /// Prompt token count for context-window sizing and calibration: prefers
+    /// `initial_input_tokens` when `continuedInitialInputTokens` accepts it
+    /// (`1 <= initial < usage.input_tokens`), else falls back to
+    /// `usage.input_tokens`.
+    pub fn calibrationInputTokens(self: *const ModelCompletion) ?u64 {
+        return continuedInitialInputTokens(self.initial_input_tokens, self.usage.input_tokens) orelse self.usage.input_tokens;
+    }
+
+    /// Usage projected for the context meter (`deps.report_usage`): replaces
+    /// the summed billed `input_tokens` with `calibrationInputTokens()` so a
+    /// continued reply does not inflate displayed context occupancy, and clears
+    /// `cache_read_tokens` and `cache_write_tokens` when `input_tokens` changes
+    /// so `Usage` keeps its cached-within-input invariant.
+    pub fn contextUsage(self: *const ModelCompletion) Usage {
+        var projected = self.usage;
+        projected.input_tokens = self.calibrationInputTokens();
+        if (projected.input_tokens != self.usage.input_tokens) {
+            projected.cache_read_tokens = null;
+            projected.cache_write_tokens = null;
+        }
+        return projected;
+    }
 
     /// The request as fx records it. A reply whose generation metadata
     /// conflicts is recorded without an id: its first frame can name an
@@ -3516,6 +3555,16 @@ pub const ModelCompletion = struct {
     }
 };
 
+/// Returns `initial` only when both `initial` and `total` are reported and
+/// `1 <= initial < total`. When `initial == total`, the single-hop total
+/// already carries the exact prompt token count.
+pub fn continuedInitialInputTokens(initial: ?u64, total: ?u64) ?u64 {
+    const first = initial orelse return null;
+    const summed = total orelse return null;
+    if (first == 0 or first >= summed) return null;
+    return first;
+}
+
 test "a reply with conflicting generation metadata is recorded without its id" {
     var completion: ModelCompletion = .{ .generation_id = "gen_01ARZ3NDEKTSV4RRFFQ69G5FAV", .usage = .{ .input_tokens = 3 } };
     const trusted = completion.receipt().reply("gateway", .metered);
@@ -3525,6 +3574,49 @@ test "a reply with conflicting generation metadata is recorded without its id" {
     const conflicting = completion.receipt().reply("gateway", .metered);
     try std.testing.expect(conflicting.source.?.request_id == null);
     try std.testing.expectEqual(@as(?u64, 3), conflicting.usage.input_tokens);
+}
+
+test "continued completion calibrates and projects context usage from initial_input_tokens while keeping receipt billed total" {
+    const completion: ModelCompletion = .{
+        .generation_id = "gen_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        .usage = .{
+            .input_tokens = 91_394,
+            .output_tokens = 67_110,
+            .cache_read_tokens = 70_000,
+            .cache_write_tokens = 5_000,
+            .reasoning_tokens = 66_991,
+        },
+        .initial_input_tokens = 13_600,
+    };
+    try std.testing.expectEqual(@as(?u64, 13_600), completion.calibrationInputTokens());
+    const context = completion.contextUsage();
+    try std.testing.expectEqual(@as(?u64, 13_600), context.input_tokens);
+    try std.testing.expectEqual(@as(?u64, 67_110), context.output_tokens);
+    try std.testing.expectEqual(@as(?u64, null), context.cache_read_tokens);
+    try std.testing.expectEqual(@as(?u64, null), context.cache_write_tokens);
+    try std.testing.expectEqual(@as(?u64, 66_991), context.reasoning_tokens);
+    // Billed receipt preserves summed input_tokens and cache counts.
+    const billed = completion.receipt().reply("gateway", .metered).usage;
+    try std.testing.expectEqual(@as(?u64, 91_394), billed.input_tokens);
+    try std.testing.expectEqual(@as(?u64, 70_000), billed.cache_read_tokens);
+    try std.testing.expectEqual(@as(?u64, 5_000), billed.cache_write_tokens);
+
+    // Unchanged input_tokens (single hop or equal initial) preserves cache counts.
+    const unchanged: ModelCompletion = .{
+        .usage = .{ .input_tokens = 13_600, .cache_read_tokens = 10_000, .cache_write_tokens = 500 },
+        .initial_input_tokens = 13_600,
+    };
+    try std.testing.expectEqual(@as(?u64, null), continuedInitialInputTokens(13_600, 13_600));
+    try std.testing.expectEqual(@as(?u64, 13_600), unchanged.calibrationInputTokens());
+    try std.testing.expectEqual(@as(?u64, 10_000), unchanged.contextUsage().cache_read_tokens);
+    try std.testing.expectEqual(@as(?u64, 500), unchanged.contextUsage().cache_write_tokens);
+
+    // Invalid, equal, or unbounded (total == null / total == 0) initial counts fall back to total.
+    try std.testing.expectEqual(@as(?u64, 91_394), (ModelCompletion{ .usage = .{ .input_tokens = 91_394 }, .initial_input_tokens = 0 }).calibrationInputTokens());
+    try std.testing.expectEqual(@as(?u64, 91_394), (ModelCompletion{ .usage = .{ .input_tokens = 91_394 }, .initial_input_tokens = 91_395 }).calibrationInputTokens());
+    try std.testing.expectEqual(@as(?u64, 0), (ModelCompletion{ .usage = .{ .input_tokens = 0 }, .initial_input_tokens = 13_600 }).calibrationInputTokens());
+    try std.testing.expectEqual(@as(?u64, null), (ModelCompletion{ .usage = .{}, .initial_input_tokens = 13_600 }).calibrationInputTokens());
+    try std.testing.expectEqual(@as(?u64, null), (ModelCompletion{ .usage = .{}, .initial_input_tokens = 0 }).calibrationInputTokens());
 }
 
 pub fn validGatewayGenerationId(id: []const u8) bool {
@@ -4182,6 +4274,14 @@ pub const CompactedSummaryHistoryTurn = struct {
     /// log held them before it. The compaction sets it in the session that
     /// ran it, and a restore from the log counts it again; it is never saved.
     kept_turns: usize = 0,
+    /// The kept turns go without their reasoning, as another model's turns
+    /// do: fx's own summary replaced a provider's block or kept a turn whose
+    /// reasoning a provider binds, and that reasoning would follow a summary
+    /// its model never read (`compactor.withoutReasoning`). Set in the
+    /// session that ran the compaction and never saved: a restore gets the
+    /// turns with their reasoning, and fx summarizes them again
+    /// (`compactor.keptReasoningToRefold`).
+    kept_without_reasoning: bool = false,
 };
 
 pub const HistoryTurn = union(enum) {
@@ -4613,6 +4713,7 @@ pub fn dupeHistoryTurn(alloc: std.mem.Allocator, turn: HistoryTurn) !HistoryTurn
                 .permission_feedback = permission_feedback,
                 .permission_feedback_complete = entry.permission_feedback_complete,
                 .kept_turns = entry.kept_turns,
+                .kept_without_reasoning = entry.kept_without_reasoning,
             } };
         },
         .assistant => |entry| blk: {

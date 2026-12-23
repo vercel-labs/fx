@@ -48,7 +48,16 @@ from scripts.pgso.pipeline import (
     run_with_zeroext_i16,
     zeroext_i16_evidence,
 )
-from scripts.pgso.runner import CommandFailed, display_line, entry_text, error_with_notes, run_checked, show
+from scripts.pgso.runner import (
+    CommandFailed,
+    build_workers,
+    display_line,
+    entry_text,
+    error_with_notes,
+    run_build_steps,
+    run_checked,
+    show,
+)
 from scripts.pgso.toolchain import Toolchain
 from scripts.zig_imports import display
 
@@ -191,9 +200,19 @@ def outline_in_parts(
         source.with_name(f"{paths.binary_name}.outlined.{index}.bc")
         for index in range(OUTLINE_PARTS)
     )
-    for index, (part, outlined_part) in enumerate(zip(parts, outlined_parts)):
+    def outline_part(index: int, part: pathlib.Path, outlined_part: pathlib.Path) -> None:
         _require_nonempty_file(part, f"unit test IR partition {index}")
         _outline_and_check(toolchain, paths, part, outlined_part, f"{name}-part-{index}")
+
+    run_build_steps(
+        tuple(
+            lambda index=index, part=part, outlined_part=outlined_part: outline_part(
+                index, part, outlined_part
+            )
+            for index, (part, outlined_part) in enumerate(zip(parts, outlined_parts))
+        ),
+        workers=build_workers(),
+    )
     run_checked(
         link_parts_argv(toolchain, outlined_parts, output),
         cwd=paths.root,
@@ -706,8 +725,13 @@ def transformed_unit_tests(
         test_filters=filters,
     )
     paths = PipelinePaths.create(output_dir, selector=SELECTOR)
-    build_control(toolchain, spec, paths)
-    emit_bitcode(toolchain, spec, paths)
+    run_build_steps(
+        (
+            lambda: build_control(toolchain, spec, paths),
+            lambda: emit_bitcode(toolchain, spec, paths),
+        ),
+        workers=build_workers(),
+    )
     _stage_control_product_exe(paths)
     passes = build_transformed(toolchain, paths)
     control_sha = read_sha256(paths.control_binary, "control unit test executable") if checked_is_file(paths.control_binary) else ""

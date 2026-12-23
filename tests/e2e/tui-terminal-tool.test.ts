@@ -14,6 +14,7 @@ import {
 import { join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
 import { rootSessionIds } from "./saved-sessions";
+import { parseToolResultJson } from "./tool-result-json";
 import {
   buildChannel,
   FAKE_GATEWAY_MODEL,
@@ -113,7 +114,7 @@ function findSessionId(value: unknown): string | null {
   if (typeof value === "string") {
     if (!value.includes("session_id")) return null;
     try {
-      return findSessionId(JSON.parse(value));
+      return findSessionId(parseToolResultJson(value));
     } catch {
       return null;
     }
