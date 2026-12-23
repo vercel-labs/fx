@@ -30513,6 +30513,33 @@ test "a split paste start marker paused past paste_stall_ms neither approves an 
     }
 }
 
+test "a split paste rest after Esc on the composer pastes as text and never submits" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    const rt = Runtime(RoutingFakeApp);
+    const decoder = &app.terminal_input_runtime.terminal_action_decoder;
+
+    try rt.handleByte(&app, 0x1b, RoutingFakeApp.input_byte_limit, 100);
+    try passRoutingEscapeTimeout(&app);
+    decoder.late_marker.until_ms -= 7_000;
+
+    try feedRoutingBytes(&app, "[");
+    decoder.late_marker.until_ms -= 40;
+    try rt.flushPendingEscape(&app, app.agent(), 30);
+    try std.testing.expectEqualStrings("[", app.input_runtime.edit_state.input.items);
+
+    try feedRoutingBytes(&app, "2");
+    decoder.late_marker.until_ms -= 40;
+    try rt.flushPendingEscape(&app, app.agent(), 30);
+    try std.testing.expectEqualStrings("[2", app.input_runtime.edit_state.input.items);
+
+    try feedRoutingBytes(&app, "00~hello\rworld\x1b[201~");
+    try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
+    try std.testing.expect(!app.input_runtime.paste.active());
+    try std.testing.expect(std.mem.endsWith(u8, app.input_runtime.edit_state.input.items, "hello\nworld"));
+}
+
 test "pasteMarkerNoIdleTimeoutActive covers all raw-Enter commit surfaces and excludes plain composer" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
