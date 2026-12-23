@@ -17,6 +17,7 @@ pub const max_scope_bytes = sys.max_scope_bytes;
 pub const scopeId = sys.scopeId;
 pub const processId = sys.processId;
 pub const DirStamp = sys.DirStamp;
+pub const openPrivateDirAt = sys.openPrivateDirAt;
 pub const openOrCreatePrivateDirAt = sys.openOrCreatePrivateDirAt;
 
 pub const RecordState = core.RecordState;
@@ -50,6 +51,7 @@ pub const max_doorbell_bytes = contact.max_doorbell_bytes;
 pub const stem_buffer_bytes = contacts.stem_buffer_bytes;
 pub const ScopeDirs = contacts.ScopeDirs;
 pub const openScopeFolder = contacts.openScopeFolder;
+pub const openScopeFolderReadOnly = contacts.openScopeFolderReadOnly;
 pub const unlinkOfferStem = contacts.unlinkOfferStem;
 pub const hostName = contacts.hostName;
 pub const Offer = contacts.Offer;
