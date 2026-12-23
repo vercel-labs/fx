@@ -85,6 +85,7 @@ const model_provider = @import("../config/model_provider.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const history_range = @import("../shared/history_range.zig");
 const json_decode = @import("../shared/json_decode.zig");
+const json_encode = @import("../shared/json_encode.zig");
 const continuation_rule = @import("../continuation/continuation.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 
@@ -1068,8 +1069,8 @@ fn decodeMapRef(a: Allocator, raw: []const u8) error{ OutOfMemory, InvalidSessio
 /// The names and blob digests a map blob holds, as a moved session's and
 /// the compactor's records keep them, each digest read only from a JSON
 /// string. The caller checks each entry. Strings are in `a` or `bytes`.
-fn decodeBlobMap(a: Allocator, bytes: []const u8) error{ OutOfMemory, InvalidSessionFormat }!std.json.ArrayHashMap(json_decode.Text) {
-    return json_decode.parseFromSliceLeaky(std.json.ArrayHashMap(json_decode.Text), a, bytes, .{}) catch |err| switch (err) {
+fn decodeBlobMap(a: Allocator, bytes: []const u8) error{ OutOfMemory, InvalidSessionFormat }!collections.StringArrayMap(json_decode.Text) {
+    return json_decode.parseFromSliceLeaky(collections.StringArrayMap(json_decode.Text), a, bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidSessionFormat,
     };
@@ -6444,8 +6445,8 @@ pub const Session = struct {
         };
         const map = try decodeBlobMap(sa, bytes);
         const host = self.host;
-        try host.moved.ensureUnusedCapacity(host.alloc, @intCast(map.map.count()));
-        for (map.map.keys(), map.map.values()) |key, value| {
+        try host.moved.ensureUnusedCapacity(host.alloc, @intCast(map.count()));
+        for (map.keys(), map.values()) |key, value| {
             const hash = value.text;
             if (key.len > movedKeyMax or hash.len != artifact_digest.blob_hex_bytes) return error.InvalidSessionFormat;
             if (host.moved.contains(key)) continue;
@@ -6474,8 +6475,8 @@ pub const Session = struct {
         const host = self.host;
         host.mutex.lockUncancelable(io_mod.getIo());
         defer host.mutex.unlock(io_mod.getIo());
-        try host.records.ensureUnusedCapacity(host.alloc, map.map.count());
-        for (map.map.keys(), map.map.values()) |name, value| {
+        try host.records.ensureUnusedCapacity(host.alloc, map.count());
+        for (map.keys(), map.values()) |name, value| {
             const hash = value.text;
             session_child_store.SessionChildCapability.validateManagedName(name) catch return error.InvalidSessionFormat;
             if (hash.len != artifact_digest.blob_hex_bytes) return error.InvalidSessionFormat;
@@ -8884,19 +8885,21 @@ const JoinedTurn = struct {
     held_kept: bool = false,
 };
 
-/// Gives `turn`, a finished turn numbered `number`, its held turn when it
+/// Gives `turn.*`, a finished turn numbered `number`, its held turn when it
 /// continues one: they merge into one turn, numbered as the held turn is
-/// (RULES R1.8), and `held` is cleared. Otherwise `turn` and `number` are
-/// returned as they are.
-fn joinHeld(alloc: Allocator, held: *?HeldTurn, continues_held: *bool, turn: types.HistoryTurn, number: ?u64) !JoinedTurn {
-    if (!continues_held.*) return .{ .turn = turn, .number = number };
+/// (RULES R1.8), and `held` is cleared. Otherwise `turn.*` and `number` are
+/// returned as they are. Takes ownership of `turn.*`.
+fn joinHeld(alloc: Allocator, held: *?HeldTurn, continues_held: *bool, turn: *types.HistoryTurn, number: ?u64) !JoinedTurn {
+    if (!continues_held.*) return .{ .turn = turn.*, .number = number };
     continues_held.* = false;
-    const value = held.* orelse {
-        types.freeHistoryTurn(alloc, turn);
-        return error.InvalidConversationFrame;
-    };
-    held.* = null;
-    return .{ .turn = try mergeContinued(alloc, value.turn, turn), .number = value.number, .held_kept = value.kept };
+    if (held.*) |*value| {
+        const number_held = value.number;
+        const kept_held = value.kept;
+        defer held.* = null;
+        return .{ .turn = try mergeContinued(alloc, &value.turn, turn), .number = number_held, .held_kept = kept_held };
+    }
+    types.freeHistoryTurn(alloc, turn.*);
+    return error.InvalidConversationFrame;
 }
 
 /// What becomes of a turn that stays when it ends.
@@ -8909,26 +8912,26 @@ const StayingEnd = union(enum) {
     held: u64,
 };
 
-/// Ends `turn`, a turn that stays, numbered `number`, in log order, whatever
+/// Ends `turn.*`, a turn that stays, numbered `number`, in log order, whatever
 /// ends it (`tests/tla/session/HistoryReadBack.tla` DetailInLogOrder): a held
 /// turn it does not continue ended first, so it goes to the sink first; the
 /// summaries read while a stopped turn waited come next, since this turn
 /// ends after them; then the turn itself, joined to the held turn it
 /// continues, or, for `.held`, as the new held turn. `kept` says whether the
-/// skipped compaction kept it.
+/// skipped compaction kept it. Takes ownership of `turn.*`.
 fn endStayingTurn(
     alloc: Allocator,
     sink: ReplaySink,
     held: *?HeldTurn,
     waiting: *WaitingSummaries,
     continues_held: *bool,
-    turn: types.HistoryTurn,
+    turn: *types.HistoryTurn,
     number: ?u64,
     kept: bool,
     end: StayingEnd,
 ) !void {
     if (!continues_held.*) sinkHeld(sink, held) catch |err| {
-        types.freeHistoryTurn(alloc, turn);
+        types.freeHistoryTurn(alloc, turn.*);
         return err;
     };
     const joined = try joinHeld(alloc, held, continues_held, turn, number);
@@ -8971,23 +8974,21 @@ fn joinedList(comptime T: type, alloc: Allocator, first: []T, second: []T) ![]T 
     return joined;
 }
 
-/// One turn from `earlier`, the turn that a yield, a crash, or a closed window stopped,
-/// and `later`, the turn that continued it. The user message is `earlier`'s,
+/// One turn from `earlier.*`, the turn that a yield, a crash, or a closed window stopped,
+/// and `later.*`, the turn that continued it. The user message is `earlier`'s,
 /// every other field is `later`'s, and the execution memory is both turns' in
 /// order. `later`'s steering, context notes and call records count their
 /// steps from its own first step, so they move past `earlier`'s steps, and
-/// its call records past `earlier`'s steering too. Takes both turns; on error
-/// it frees both.
-fn mergeContinued(alloc: Allocator, earlier: types.HistoryTurn, later: types.HistoryTurn) !types.HistoryTurn {
-    var first = earlier;
-    var second = later;
+/// its call records past `earlier`'s steering too. Takes ownership of both
+/// turns; on error it frees both.
+noinline fn mergeContinued(alloc: Allocator, earlier: *types.HistoryTurn, later: *types.HistoryTurn) !types.HistoryTurn {
     errdefer {
-        types.freeHistoryTurn(alloc, first);
-        types.freeHistoryTurn(alloc, second);
+        types.freeHistoryTurn(alloc, earlier.*);
+        types.freeHistoryTurn(alloc, later.*);
     }
-    if (std.meta.activeTag(first) != .interrupted) return error.InvalidConversationFrame;
-    const head: *types.InterruptedHistoryTurn = &first.interrupted;
-    const tail: *types.ExecutionMemory = switch (second) {
+    if (std.meta.activeTag(earlier.*) != .interrupted) return error.InvalidConversationFrame;
+    const head: *const types.InterruptedHistoryTurn = &earlier.interrupted;
+    const tail: *types.ExecutionMemory = switch (later.*) {
         .assistant => |*value| &value.execution,
         .interrupted => |*value| &value.execution,
         .compacted_summary => return error.InvalidConversationFrame,
@@ -9063,7 +9064,7 @@ fn mergeContinued(alloc: Allocator, earlier: types.HistoryTurn, later: types.His
     };
 
     var user = head.user;
-    const later_user: *types.UserTurn = switch (second) {
+    const later_user: *types.UserTurn = switch (later.*) {
         .assistant => |*value| &value.user,
         .interrupted => |*value| &value.user,
         .compacted_summary => unreachable,
@@ -9080,8 +9081,8 @@ fn mergeContinued(alloc: Allocator, earlier: types.HistoryTurn, later: types.His
     if (head.cancelled_command) |presentation| types.freeCancelledCommandPresentation(alloc, presentation);
     if (head.cancelled_wait) |presentation| types.freeCancelledWaitPresentation(alloc, presentation);
     types.freeToolCallSlice(alloc, head.cancelled_pending_calls);
-    switch (second) {
-        .assistant => |value| {
+    switch (later.*) {
+        .assistant => |*value| {
             types.freeUserTurn(alloc, value.user);
             return .{ .assistant = .{
                 .user = user,
@@ -9090,7 +9091,7 @@ fn mergeContinued(alloc: Allocator, earlier: types.HistoryTurn, later: types.His
                 .provider_replay = value.provider_replay,
             } };
         },
-        .interrupted => |value| {
+        .interrupted => |*value| {
             types.freeUserTurn(alloc, value.user);
             return .{ .interrupted = .{
                 .user = user,
@@ -9165,6 +9166,41 @@ fn isTurnCompletedEntry(entry: sm.Entry) bool {
     return (pieceKind(piece.type) orelse return false) == .turn_completed;
 }
 
+/// Owned state held for the lifetime of one `replay` call, released together
+/// in reverse declaration order from a single out-of-line `deinit`.
+const ReplayScope = struct {
+    builder: session_log.ConversationTurnBuilder,
+    held: ?HeldTurn = null,
+    waiting: WaitingSummaries,
+    /// The held turn a continuation in the copy format replaces, kept until
+    /// that continuation ends: one superseded, as a failed continuation is
+    /// (`Session.endFailedContinuation`), gives it back.
+    replaced: ?HeldTurn = null,
+    copy_arena: std.heap.ArenaAllocator,
+    piece_arena: std.heap.ArenaAllocator,
+    turn_arena: std.heap.ArenaAllocator,
+
+    fn init(alloc: Allocator) ReplayScope {
+        return .{
+            .builder = session_log.ConversationTurnBuilder.init(alloc),
+            .waiting = WaitingSummaries.init(alloc),
+            .copy_arena = std.heap.ArenaAllocator.init(alloc),
+            .piece_arena = std.heap.ArenaAllocator.init(alloc),
+            .turn_arena = std.heap.ArenaAllocator.init(alloc),
+        };
+    }
+
+    noinline fn deinit(self: *ReplayScope, alloc: Allocator) void {
+        self.turn_arena.deinit();
+        self.piece_arena.deinit();
+        self.copy_arena.deinit();
+        if (self.replaced) |value| types.freeHistoryTurn(alloc, value.turn);
+        self.waiting.deinit();
+        if (self.held) |value| types.freeHistoryTurn(alloc, value.turn);
+        self.builder.deinit();
+    }
+};
+
 /// It reads every page with the store's allocator and frees it before the
 /// next, so a replay over a long log holds one page at a time whatever
 /// `alloc` is. A page owns its arena (`sm.Page`): one more arena around it
@@ -9178,8 +9214,8 @@ noinline fn replay(
     /// and each compaction's stored data where its line sits: `summary(data)`.
     sink: ReplaySink,
 ) !void {
-    var builder = session_log.ConversationTurnBuilder.init(alloc);
-    defer builder.deinit();
+    var scope: ReplayScope = .init(alloc);
+    defer scope.deinit(alloc);
     var interrupted_item = false;
     var steering_handoff = false;
     var superseded = false;
@@ -9188,18 +9224,9 @@ noinline fn replay(
     var yield_item = false;
     var continues = false;
     // Whether the open turn's marker says its held turn's pieces are in
-    // the log before it, and whether its builder continues `held`.
+    // the log before it, and whether its builder continues `scope.held`.
     var extends = false;
     var continues_held = false;
-    var held: ?HeldTurn = null;
-    defer if (held) |value| types.freeHistoryTurn(alloc, value.turn);
-    var waiting = WaitingSummaries.init(alloc);
-    defer waiting.deinit();
-    // The held turn a continuation in the copy format replaces, kept until
-    // that continuation ends: one superseded, as a failed continuation is
-    // (`Session.endFailedContinuation`), gives it back.
-    var replaced: ?HeldTurn = null;
-    defer if (replaced) |value| types.freeHistoryTurn(alloc, value.turn);
     // Whether reading passed the skipped line, the open turn's number, and
     // whether that compaction kept the open turn (`KeptTurns`).
     var passed_skip = false;
@@ -9207,16 +9234,10 @@ noinline fn replay(
     var open_kept = false;
     // The superseded kept turn a fresh copy may repeat, and whether the open
     // turn has its prompt, so the calls it saves decide (`KeptCopy`).
-    var copy_arena = std.heap.ArenaAllocator.init(alloc);
-    defer copy_arena.deinit();
     var kept_copy: ?KeptCopy = null;
     var copy_prompt = false;
-    var piece_arena = std.heap.ArenaAllocator.init(alloc);
-    defer piece_arena.deinit();
     // The open turn's calls saved as running, and the call ids its pieces
     // already answer or hold (D28).
-    var turn_arena = std.heap.ArenaAllocator.init(alloc);
-    defer turn_arena.deinit();
     var running: std.ArrayList(session_event.ConversationToolCall) = .empty;
     var represented: std.ArrayList([]const u8) = .empty;
     // Each streamed prefix starts a new batch of calls. A finished step's
@@ -9228,20 +9249,20 @@ noinline fn replay(
         defer page.deinit();
         for (page.entries) |entry| {
             if (sink.stop_offset) |stop| if (entry.offset >= stop) break :reading;
-            _ = piece_arena.reset(.retain_capacity);
-            const pa = piece_arena.allocator();
+            _ = scope.piece_arena.reset(.retain_capacity);
+            const pa = scope.piece_arena.allocator();
             if (skip_offset) |offset| if (entry.offset == offset) {
                 // A held turn ended before this line, so it stays kept; the
                 // open one counts when it saved a step the compaction kept.
                 passed_skip = true;
                 const running_step = prefixes.items.len != 0 or hasUnfinishedRunning(running.items, represented.items);
-                open_kept = if (sink.kept) |counted| counted.openKept(&builder, open_turn, running_step) else false;
+                open_kept = if (sink.kept) |counted| counted.openKept(&scope.builder, open_turn, running_step) else false;
                 continue;
             };
             const body = entry.body orelse continue;
             switch (body) {
                 .turn_started => |started| {
-                    dropReplaced(alloc, &replaced);
+                    dropReplaced(alloc, &scope.replaced);
                     open_turn = started.turn;
                     open_kept = false;
                     copy_prompt = false;
@@ -9251,7 +9272,7 @@ noinline fn replay(
                     yield_item = false;
                     continues = false;
                     extends = false;
-                    _ = turn_arena.reset(.retain_capacity);
+                    _ = scope.turn_arena.reset(.retain_capacity);
                     running = .empty;
                     represented = .empty;
                     prefixes = .empty;
@@ -9289,7 +9310,7 @@ noinline fn replay(
                     // settled because fx died.
                     if (std.mem.eql(u8, piece.type, own_resend_type)) {
                         if (try parseOwnResend(pa, try src.pieceData(pa, piece))) |resend| {
-                            try builder.noteOwnResend(resend.try_number, resend.cause);
+                            try scope.builder.noteOwnResend(resend.try_number, resend.cause);
                         } else {
                             debug_trace.logf("session", "event=sessions_v2_own_resend_unreadable session={s} dropped=retry_try", .{src.id});
                         }
@@ -9299,7 +9320,7 @@ noinline fn replay(
                     if (std.mem.eql(u8, piece.type, workspace_capture_type)) continue;
                     // A model request's recovery status, for reading the log.
                     if (std.mem.eql(u8, piece.type, model_recovery_type)) continue;
-                    const ta = turn_arena.allocator();
+                    const ta = scope.turn_arena.allocator();
                     if (std.mem.eql(u8, piece.type, running_type)) {
                         // Kept for the whole turn: copies, not views of the page.
                         const decoded = try decodePiece(ta, .tool_call, try src.pieceData(ta, piece), .alloc_always);
@@ -9318,47 +9339,47 @@ noinline fn replay(
                         continue;
                     }
                     if (std.mem.eql(u8, piece.type, file_review_type)) {
-                        try attachFileReview(src, pa, &builder, piece);
+                        try attachFileReview(src, pa, &scope.builder, piece);
                         continue;
                     }
                     if (std.mem.eql(u8, piece.type, bridge_call_type)) {
-                        try attachBridgeCall(src, pa, &builder, piece);
+                        try attachBridgeCall(src, pa, &scope.builder, piece);
                         continue;
                     }
                     if (std.mem.eql(u8, piece.type, cancelled_command_type)) {
-                        try noteCancelledCommand(src, pa, &builder, piece);
+                        try noteCancelledCommand(src, pa, &scope.builder, piece);
                         continue;
                     }
                     if (std.mem.eql(u8, piece.type, cancelled_wait_type)) {
-                        try noteCancelledWait(src, pa, &builder, piece);
+                        try noteCancelledWait(src, pa, &scope.builder, piece);
                         continue;
                     }
                     if (std.mem.eql(u8, piece.type, steering_handoff_type)) {
-                        steering_handoff = steeringHandoffItem(src, &builder, piece);
+                        steering_handoff = steeringHandoffItem(src, &scope.builder, piece);
                         continue;
                     }
                     if (std.mem.eql(u8, piece.type, cancel_question_type)) {
-                        try noteCancelQuestion(src, pa, &builder, piece);
+                        try noteCancelQuestion(src, pa, &scope.builder, piece);
                         continue;
                     }
                     if (std.mem.eql(u8, piece.type, subagent_started_type)) {
-                        try noteSubagentStarted(src, pa, &builder, piece);
+                        try noteSubagentStarted(src, pa, &scope.builder, piece);
                         continue;
                     }
                     if (std.mem.eql(u8, piece.type, opened_record_type)) {
-                        try noteOpenedRecord(src, pa, &builder, piece);
+                        try noteOpenedRecord(src, pa, &scope.builder, piece);
                         continue;
                     }
                     if (std.mem.eql(u8, piece.type, tool_display_output_type)) {
-                        try noteToolDisplayOutput(src, pa, &builder, piece);
+                        try noteToolDisplayOutput(src, pa, &scope.builder, piece);
                         continue;
                     }
                     if (std.mem.eql(u8, piece.type, tool_result_view_cap_type)) {
-                        try noteToolResultViewCap(src, pa, &builder, piece);
+                        try noteToolResultViewCap(src, pa, &scope.builder, piece);
                         continue;
                     }
                     if (std.mem.eql(u8, piece.type, author_type)) {
-                        try builder.setUserAuthor(try decodeAuthor(pa, try src.pieceData(pa, piece)));
+                        try scope.builder.setUserAuthor(try decodeAuthor(pa, try src.pieceData(pa, piece)));
                         continue;
                     }
                     // A mark for `reportLines`, not part of the conversation.
@@ -9373,7 +9394,7 @@ noinline fn replay(
                     if (kind == .user) {
                         const user = try src.withMovedImages(pa, try src.decodeUser(pa, data));
                         var continued_kept = false;
-                        if (held) |value| {
+                        if (scope.held) |value| {
                             if (continues and std.mem.eql(u8, value.turn.interrupted.user.text, user.text)) {
                                 if (extends) {
                                     // Its pieces are the rest of the held turn: it takes its place at its end.
@@ -9382,9 +9403,9 @@ noinline fn replay(
                                 } else {
                                     debug_trace.logf("session", "event=sessions_v2_replay_yielded session={s} turn={d} dropped=yielded_turn reason=continued", .{ src.id, value.number });
                                     continued_kept = value.kept;
-                                    dropReplaced(alloc, &replaced);
-                                    replaced = value;
-                                    held = null;
+                                    dropReplaced(alloc, &scope.replaced);
+                                    scope.replaced = value;
+                                    scope.held = null;
                                 }
                             }
                         }
@@ -9397,18 +9418,18 @@ noinline fn replay(
                         open_kept = continued_kept;
                         if (kept_copy) |copy| {
                             copy_prompt = std.mem.eql(u8, copy.prompt, user.text);
-                            if (!copy_prompt) forgetKeptCopy(&kept_copy, &copy_prompt, &copy_arena);
+                            if (!copy_prompt) forgetKeptCopy(&kept_copy, &copy_prompt, &scope.copy_arena);
                         }
-                        try builder.begin(user);
+                        try scope.builder.begin(user);
                         // Its line says when it was sent, for Ctrl+O.
-                        builder.user.?.sent_at_ms = std.math.cast(i64, entry.ts_ms) orelse 0;
+                        scope.builder.user.?.sent_at_ms = std.math.cast(i64, entry.ts_ms) orelse 0;
                         continue;
                     }
                     // A call record only shows in Ctrl+O, so one fx can't
                     // read costs that record, never the session.
                     if (kind == .model_call) {
                         if (try decodeModelCall(pa, data)) |record| {
-                            try builder.appendModelCall(record);
+                            try scope.builder.appendModelCall(record);
                         } else {
                             debug_trace.logf("session", "event=sessions_v2_model_call_unreadable session={s} dropped=call_record", .{src.id});
                         }
@@ -9421,41 +9442,41 @@ noinline fn replay(
                         .model_call => unreachable,
                         .assistant => |value| {
                             prefixes.clearRetainingCapacity();
-                            try builder.appendAssistant(value);
+                            try scope.builder.appendAssistant(value);
                             if (copy_prompt and value.provider_replay != null) {
                                 const digest = KeptCopy.replyDigest(value.provider_replay.?);
                                 if (containsId(kept_copy.?.replies, &digest)) open_kept = true;
                             }
                         },
                         .tool_call => |value| {
-                            try builder.appendToolCall(value);
+                            try scope.builder.appendToolCall(value);
                             try represented.append(ta, try ta.dupe(u8, value.call_id));
                             if (copy_prompt and containsId(kept_copy.?.call_ids, value.call_id)) open_kept = true;
                         },
                         .tool_result => |value| {
-                            try builder.appendToolResult(value);
+                            try scope.builder.appendToolResult(value);
                             try represented.append(ta, try ta.dupe(u8, value.call_id));
                         },
-                        .steering => |value| try builder.appendSteering(value.text),
-                        .context_note => |value| try builder.appendContextNote(value.text, value.sources),
-                        .runtime_context => |value| try builder.setRuntimeContext(value.messages),
-                        .turn_effort => |value| try builder.setTurnEffort(value.effort, value.update),
-                        .toolbox_menu => |value| try builder.setToolboxMenu(value.text, value.entries_hash),
-                        .toolbox_noted => |value| try builder.setToolboxNoted(value),
-                        .sent_rules => |value| try builder.setSentRules(value),
+                        .steering => |value| try scope.builder.appendSteering(value.text),
+                        .context_note => |value| try scope.builder.appendContextNote(value.text, value.sources),
+                        .runtime_context => |value| try scope.builder.setRuntimeContext(value.messages),
+                        .turn_effort => |value| try scope.builder.setTurnEffort(value.effort, value.update),
+                        .toolbox_menu => |value| try scope.builder.setToolboxMenu(value.text, value.entries_hash),
+                        .toolbox_noted => |value| try scope.builder.setToolboxNoted(value),
+                        .sent_rules => |value| try scope.builder.setSentRules(value),
                         .turn_completed => |value| {
-                            dropReplaced(alloc, &replaced);
-                            const finished = try presentStoredResults(src, alloc, try builder.finishAssistant(value));
-                            forgetKeptCopy(&kept_copy, &copy_prompt, &copy_arena);
+                            dropReplaced(alloc, &scope.replaced);
+                            var finished = try presentStoredResults(src, alloc, try scope.builder.finishAssistant(value));
+                            forgetKeptCopy(&kept_copy, &copy_prompt, &scope.copy_arena);
                             // Numbered as its chain's first turn when it continues one (RULES R1.8).
-                            try endStayingTurn(alloc, sink, &held, &waiting, &continues_held, finished, lastStarted(entry), !passed_skip or open_kept, .final);
+                            try endStayingTurn(alloc, sink, &scope.held, &scope.waiting, &continues_held, &finished, lastStarted(entry), !passed_skip or open_kept, .final);
                         },
                         .interrupted => |value| {
                             interrupted_item = true;
-                            dropReplaced(alloc, &replaced);
+                            dropReplaced(alloc, &scope.replaced);
                             var interruption = value;
                             interruption.steering_handoff = steering_handoff;
-                            var turn = try builder.finishInterrupted(interruption);
+                            var turn = try scope.builder.finishInterrupted(interruption);
                             if (interruption.reason == .cancelled) {
                                 _ = answerRunning(alloc, &turn.interrupted, running.items, represented.items, prefixes.items, .recorded_only) catch |err| {
                                     types.freeHistoryTurn(alloc, turn);
@@ -9471,10 +9492,10 @@ noinline fn replay(
                                     };
                                 }
                             }
-                            const finished = try presentStoredResults(src, alloc, turn);
-                            forgetKeptCopy(&kept_copy, &copy_prompt, &copy_arena);
+                            var finished = try presentStoredResults(src, alloc, turn);
+                            forgetKeptCopy(&kept_copy, &copy_prompt, &scope.copy_arena);
                             // Numbered as its chain's first turn when it continues one (RULES R1.8).
-                            try endStayingTurn(alloc, sink, &held, &waiting, &continues_held, finished, lastStarted(entry), !passed_skip or open_kept, .final);
+                            try endStayingTurn(alloc, sink, &scope.held, &scope.waiting, &continues_held, &finished, lastStarted(entry), !passed_skip or open_kept, .final);
                         },
                         .context_checkpoint => return error.InvalidConversationFrame,
                     }
@@ -9484,25 +9505,25 @@ noinline fn replay(
                         debug_trace.logf("session", "event=sessions_v2_replay_superseded session={s} turn={d} dropped=stale_turn", .{ src.id, ended.turn });
                         // A kept turn's fresh copy follows it; any other
                         // superseded turn leaves nothing a copy keeps.
-                        forgetKeptCopy(&kept_copy, &copy_prompt, &copy_arena);
-                        if (open_kept) kept_copy = try KeptCopy.of(copy_arena.allocator(), &builder, running.items);
-                        builder.deinit();
-                        builder = session_log.ConversationTurnBuilder.init(alloc);
+                        forgetKeptCopy(&kept_copy, &copy_prompt, &scope.copy_arena);
+                        if (open_kept) kept_copy = try KeptCopy.of(scope.copy_arena.allocator(), &scope.builder, running.items);
+                        scope.builder.deinit();
+                        scope.builder = session_log.ConversationTurnBuilder.init(alloc);
                         continues_held = false;
                         superseded = false;
                         // The held turn this copy replaced stands again.
-                        if (replaced) |value| {
-                            replaced = null;
-                            if (held == null) {
+                        if (scope.replaced) |value| {
+                            scope.replaced = null;
+                            if (scope.held == null) {
                                 debug_trace.logf("session", "event=sessions_v2_replay_continuation_superseded session={s} turn={d} kept=held_turn", .{ src.id, value.number });
-                                held = value;
+                                scope.held = value;
                             } else types.freeHistoryTurn(alloc, value.turn);
                         }
                         continue;
                     }
-                    dropReplaced(alloc, &replaced);
-                    if (interrupted_item or builder.isIdle()) continue;
-                    var turn = try builder.finishInterrupted(.{ .reason = switch (ended.reason) {
+                    dropReplaced(alloc, &scope.replaced);
+                    if (interrupted_item or scope.builder.isIdle()) continue;
+                    var turn = try scope.builder.finishInterrupted(.{ .reason = switch (ended.reason) {
                         .cancel, .closed => .cancelled,
                         .failed, .crash => .failed,
                     } });
@@ -9516,7 +9537,7 @@ noinline fn replay(
                     };
                     if (answered > 0) debug_trace.logf("session", "event=sessions_v2_replay_unfinished_tools session={s} turn={d} calls={d}", .{ src.id, ended.turn, answered });
                     var shown = try presentStoredResults(src, alloc, turn);
-                    forgetKeptCopy(&kept_copy, &copy_prompt, &copy_arena);
+                    forgetKeptCopy(&kept_copy, &copy_prompt, &scope.copy_arena);
                     // A turn that a yield, a crash, or a closed window stopped
                     // waits for the next turn, which may continue it: one that
                     // continues it repeats its pieces. If none does, it shows as
@@ -9524,7 +9545,7 @@ noinline fn replay(
                     const stopped = ended.reason == .closed or ended.reason == .crash;
                     if (stopped) shown.interrupted.yielded = yield_item;
                     // Numbered, or held, under its chain's first turn number when it continues one (RULES R1.8).
-                    try endStayingTurn(alloc, sink, &held, &waiting, &continues_held, shown, ended.turn, !passed_skip or open_kept, if (stopped) .{ .held = ended.turn } else .final);
+                    try endStayingTurn(alloc, sink, &scope.held, &scope.waiting, &continues_held, &shown, ended.turn, !passed_skip or open_kept, if (stopped) .{ .held = ended.turn } else .final);
                 },
                 .compacted => |line| {
                     // A compaction inside a continuation leaves it going: its
@@ -9533,8 +9554,8 @@ noinline fn replay(
                     // continuation, or while that continuation runs, waits with
                     // it: a later continuation still joins the stopped turn, and
                     // one fx gives up leaves the stopped turn before the summary.
-                    if (waiting.waits() or held != null or replaced != null) {
-                        try waiting.add(line.data);
+                    if (scope.waiting.waits() or scope.held != null or scope.replaced != null) {
+                        try scope.waiting.add(line.data);
                     } else try sink.summary(line.data);
                 },
                 // A cancel mark decides nothing here: the turn's own end, or
@@ -9554,9 +9575,9 @@ noinline fn replay(
         }
         from = .{ .at = page.next orelse break };
     }
-    abandonContinuation(alloc, src.id, "end_of_log", &builder, &continues_held);
-    try releaseHeld(sink, &held, &waiting);
-    if (!builder.isIdle()) debug_trace.logf("session", "event=sessions_v2_replay_open_turn session={s} dropped=unfinished_pieces", .{src.id});
+    abandonContinuation(alloc, src.id, "end_of_log", &scope.builder, &continues_held);
+    try releaseHeld(sink, &scope.held, &scope.waiting);
+    if (!scope.builder.isIdle()) debug_trace.logf("session", "event=sessions_v2_replay_open_turn session={s} dropped=unfinished_pieces", .{src.id});
 }
 
 /// `turn` with each stored result shown as v1 showed it: one the model saw
@@ -11301,10 +11322,10 @@ fn encodePiece(alloc: Allocator, event: Event) ![]u8 {
         .user => |user| {
             var scratch = std.heap.ArenaAllocator.init(alloc);
             defer scratch.deinit();
-            try std.json.Stringify.value(try WireUser.of(scratch.allocator(), user), .{}, &out.writer);
+            try json_encode.write(&out.writer, try WireUser.of(scratch.allocator(), user));
         },
-        .steering => |steering| try std.json.Stringify.value(session_event.ConversationText{ .text = steering.text }, .{}, &out.writer),
-        inline else => |payload| try std.json.Stringify.value(payload, .{}, &out.writer),
+        .steering => |steering| try json_encode.write(&out.writer, session_event.ConversationText{ .text = steering.text }),
+        inline else => |payload| try json_encode.write(&out.writer, payload),
     }
     return out.toOwnedSlice();
 }
@@ -11721,7 +11742,7 @@ fn fuzzSessionSetting(_: void, smith: *std.testing.Smith) !void {
         try std.testing.expect(std.unicode.utf8ValidateSlice(hash));
     } else |err| if (err == error.OutOfMemory) return err;
     if (decodeBlobMap(a, data)) |map| {
-        for (map.map.values()) |hash| try std.testing.expect(std.unicode.utf8ValidateSlice(hash.text));
+        for (map.values()) |hash| try std.testing.expect(std.unicode.utf8ValidateSlice(hash.text));
     } else |err| if (err == error.OutOfMemory) return err;
     // A converted session's v1 source keeps its files or names its fingerprint.
     if (try parseV1Source(a, data)) |source| {
@@ -13435,7 +13456,7 @@ test "a session's usage, compaction and map values read as fx writes them" {
     try testing.expectEqualStrings(hash, try decodeMapRef(a, "{\"map\":\"" ++ hash ++ "\",\"future\":1}"));
     try testing.expectError(error.InvalidSessionFormat, decodeMapRef(a, "{\"mop\":1}"));
     const map = try decodeBlobMap(a, "{\"a.txt\":\"" ++ hash ++ "\"}");
-    try testing.expectEqualStrings(hash, map.map.get("a.txt").?.text);
+    try testing.expectEqualStrings(hash, map.get("a.txt").?.text);
     try testing.expectError(error.InvalidSessionFormat, decodeBlobMap(a, "[]"));
 }
 
@@ -17212,7 +17233,12 @@ test "a join moves the continuation's call records past the stopped turn's steps
         .assistant = try a.dupe(u8, "done"),
         .execution = .{ .tool_steps = steps[2..3], .model_calls = &calls },
     } };
-    const joined = try mergeContinued(testing.allocator, try types.dupeHistoryTurn(testing.allocator, stopped), try types.dupeHistoryTurn(testing.allocator, continued));
+    var earlier = try types.dupeHistoryTurn(testing.allocator, stopped);
+    var later = types.dupeHistoryTurn(testing.allocator, continued) catch |err| {
+        types.freeHistoryTurn(testing.allocator, earlier);
+        return err;
+    };
+    const joined = try mergeContinued(testing.allocator, &earlier, &later);
     defer types.freeHistoryTurn(testing.allocator, joined);
     const record = joined.assistant.execution.model_calls[0];
     try testing.expectEqual(@as(usize, 3), record.after_tool_step_count);

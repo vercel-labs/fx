@@ -5749,3 +5749,561 @@ class ColdArm64SchedulingTests(LlvmCase):
         self.assertEqual(1, utf8_res.returncode)
         self.assertIn("is not UTF-8:", utf8_res.stderr)
 
+
+@unittest.skipUnless(AVAILABLE, "pinned LLVM 22 with libLLVM is not installed")
+class PgsoAuditImprovementsTests(LlvmCase):
+    INFLATE_RO_STUB = (
+        "define void @__pgso_inflate_once_ro(ptr %s, ptr %d, i64 %dl, i64 %ml, ptr %src, i64 %sl, ptr %pf, ptr %pc) {\n"
+        "  ret void\n}\n"
+    )
+    PATCH_PTRS_STUB = (
+        "define void @__pgso_patch_ptrs(ptr %d, i64 %dl, ptr %ctx) {\n"
+        "  ret void\n}\n"
+    )
+
+    def _assemble_raw(self, name: str, ir: str) -> pathlib.Path:
+        source = self.root / f"{name}.ll"
+        source.write_text(ir, encoding="utf-8")
+        output = self.root / f"{name}.bc"
+        subprocess.run([str(LLVM_BIN / "llvm-as"), str(source), "-o", str(output)], check=True)
+        return output
+
+    def _dis_verified(self, bc: pathlib.Path) -> str:
+        subprocess.run([str(LLVM_BIN / "opt"), "-passes=verify", "-disable-output", str(bc)], check=True)
+        return subprocess.check_output([str(LLVM_BIN / "llvm-dis"), str(bc), "-o", "-"], text=True)
+
+    @staticmethod
+    def _fn_attrs_map(dis: str) -> dict[str, str]:
+        groups: dict[str, str] = {}
+        for line in dis.splitlines():
+            if line.startswith("attributes #"):
+                head, body = line.split(" = {", 1)
+                groups[head.split()[1]] = body
+        out: dict[str, str] = {}
+        for line in dis.splitlines():
+            if line.startswith("define "):
+                name = line.split("@", 1)[1].split("(", 1)[0].strip('"')
+                tail = line.rsplit(")", 1)[1].rsplit("{", 1)[0]
+                out[name] = ""
+                for tok in tail.split():
+                    if tok.startswith("#") and tok in groups:
+                        out[name] = groups[tok]
+                        break
+        return out
+
+    def _compressible_cstr(self, name: str, token: str, repeats: int = 16) -> str:
+        payload = (token + "_") * repeats
+        return f'@{name} = internal unnamed_addr constant [{len(payload) + 1} x i8] c"{payload}\\00", align 1\n'
+
+    def test_cold_frame_pointer_default_and_all_and_cli_checks(self) -> None:
+        source = self.assemble(
+            "cold_fp",
+            'declare void @ext_decl()\n'
+            'define internal void @cold_replace() minsize "frame-pointer"="all" { ret void }\n'
+            'define internal void @cold_add() minsize { ret void }\n'
+            'define internal void @hot_keep() "frame-pointer"="all" { ret void }\n'
+            'define internal void @optsize_keep() optsize { ret void }\n',
+        )
+        out_default = self.root / "cold_fp_def.bc"
+        res_def = subprocess.run(
+            [sys.executable, str(IR_SIZE_SCRIPT), "--libllvm", str(LIBLLVM), "cold-frame-pointer", str(source), str(out_default)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(0, res_def.returncode, res_def.stderr)
+        self.assertEqual(
+            {"pass": "cold-frame-pointer", "mode": "non-leaf", "updated_functions": 2, "skipped_non_minsize": 2},
+            json.loads(res_def.stdout),
+        )
+        attrs_def = self._fn_attrs_map(self._dis_verified(out_default))
+        self.assertIn('"frame-pointer"="non-leaf"', attrs_def["cold_replace"])
+        self.assertNotIn('"frame-pointer"="all"', attrs_def["cold_replace"])
+        self.assertIn('"frame-pointer"="non-leaf"', attrs_def["cold_add"])
+        self.assertIn('"frame-pointer"="all"', attrs_def["hot_keep"])
+        self.assertNotIn("frame-pointer", attrs_def["optsize_keep"])
+
+        out_all = self.root / "cold_fp_all.bc"
+        res_all = subprocess.run(
+            [
+                sys.executable,
+                str(IR_SIZE_SCRIPT),
+                "--libllvm",
+                str(LIBLLVM),
+                "cold-frame-pointer",
+                "--mode",
+                "all",
+                str(out_default),
+                str(out_all),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(0, res_all.returncode, res_all.stderr)
+        self.assertEqual(
+            {"pass": "cold-frame-pointer", "mode": "all", "updated_functions": 2, "skipped_non_minsize": 2},
+            json.loads(res_all.stdout),
+        )
+        attrs_all = self._fn_attrs_map(self._dis_verified(out_all))
+        self.assertIn('"frame-pointer"="all"', attrs_all["cold_replace"])
+        self.assertIn('"frame-pointer"="all"', attrs_all["cold_add"])
+
+        bad = subprocess.run(
+            [sys.executable, str(IR_SIZE_SCRIPT), "--libllvm", str(LIBLLVM), "name-functions", "--mode", "all", str(source), str(out_all)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(0, bad.returncode)
+        self.assertIn("--mode goes only with cold-frame-pointer", bad.stderr)
+
+    def test_zeroext_i16_allow_hot_keeps_abi_guards(self) -> None:
+        source = self._assemble_raw(
+            "zeroext_hot",
+            TARGET
+            + "define internal fastcc i16 @hot_leaf() { ret i16 3 }\n"
+            + "define internal fastcc i16 @cold_called_by_hot() minsize { ret i16 4 }\n"
+            + "define internal fastcc i16 @hot_naked() naked { ret i16 5 }\n"
+            + "define internal i16 @hot_ccc() { ret i16 6 }\n"
+            + "define i16 @hot_caller() {\n"
+            + "  %a = call fastcc i16 @hot_leaf()\n"
+            + "  %b = call fastcc i16 @cold_called_by_hot()\n"
+            + "  %c = call fastcc i16 @hot_naked()\n"
+            + "  %d = call i16 @hot_ccc()\n"
+            + "  %s1 = add i16 %a, %b\n"
+            + "  %s2 = add i16 %s1, %c\n"
+            + "  %s3 = add i16 %s2, %d\n"
+            + "  ret i16 %s3\n"
+            + "}\n",
+        )
+        res_def, out_def = self.run_pass("zeroext-i16", source)
+        self.assertEqual(0, res_def.returncode, res_def.stderr)
+        self.assertEqual({"pass": "zeroext-i16", "functions": 0, "calls": 0}, json.loads(res_def.stdout))
+        self.assertNotIn("zeroext i16", self._dis_verified(out_def))
+
+        res_hot, out_hot = self.run_pass("zeroext-i16", source, extra_args=["--allow-hot"])
+        self.assertEqual(0, res_hot.returncode, res_hot.stderr)
+        self.assertEqual({"pass": "zeroext-i16", "functions": 2, "calls": 2}, json.loads(res_hot.stdout))
+        dis = self._dis_verified(out_hot)
+        self.assertIn("define internal fastcc zeroext i16 @hot_leaf()", dis)
+        self.assertIn("define internal fastcc zeroext i16 @cold_called_by_hot()", dis)
+        self.assertIn("call fastcc zeroext i16 @hot_leaf()", dis)
+        self.assertIn("call fastcc zeroext i16 @cold_called_by_hot()", dis)
+        self.assertNotIn("zeroext i16 @hot_naked", dis)
+        self.assertNotIn("zeroext i16 @hot_ccc", dis)
+
+        bad = self.run_pass("name-functions", source, extra_args=["--allow-hot"])[0]
+        self.assertNotEqual(0, bad.returncode)
+        self.assertIn("--allow-hot goes only with zeroext-i16", bad.stderr)
+
+    def test_cold_rodata_elf_x86_64_page_align_and_guard_cc(self) -> None:
+        from scripts.pgso import ir_size
+
+        self.assertEqual(65536, ir_size.COLD_RODATA_PAGE_ALIGN_ELF)
+        self.assertEqual(4096, ir_size.COLD_RODATA_PAGE_ALIGN_ELF_X86_64)
+        body = (
+            self.INFLATE_RO_STUB
+            + self._compressible_cstr("s_msg", "cold_page_align_payload")
+            + "declare void @sink(ptr)\n"
+            + "define internal void @cold_reader() minsize {\n"
+            + "  call void @sink(ptr @s_msg)\n"
+            + "  ret void\n}\n"
+        )
+        for triple, dl, expected_align, guard_cc in (
+            ("x86_64-unknown-linux-musl", "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128", 4096, "preserve_allcc"),
+            ("aarch64-unknown-linux-musl", "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128", 65536, "preserve_mostcc"),
+            ("x86_64-apple-macosx15.0.0", "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128", 16384, "default"),
+        ):
+            with self.subTest(triple=triple, guard_cc=guard_cc):
+                src = self._assemble_raw(
+                    f"ro_{triple}_{guard_cc}",
+                    f'target datalayout = "{dl}"\ntarget triple = "{triple}"\n' + body,
+                )
+                extra = [] if guard_cc == "default" else ["--guard-cc", guard_cc]
+                res, out = self.run_pass("compress-cold-rodata", src, extra_args=extra)
+                self.assertEqual(0, res.returncode, res.stderr)
+                summary = json.loads(res.stdout)
+                self.assertEqual(expected_align, summary["mapped_bss_bytes"], summary)
+                dis = self._dis_verified(out)
+                buf_line = next(l for l in dis.splitlines() if l.startswith("@pgso.cold_rodata.0 ="))
+                self.assertIn(f"align {expected_align}", buf_line)
+                if guard_cc == "default":
+                    self.assertIn("define internal void @pgso.ensure_cold_rodata.0()", dis)
+                    self.assertIn("call void @pgso.ensure_cold_rodata.0()", dis)
+                else:
+                    self.assertIn(f"define internal {guard_cc} void @pgso.ensure_cold_rodata.0()", dis)
+                    self.assertIn(f"call {guard_cc} void @pgso.ensure_cold_rodata.0()", dis)
+
+        bad_src = self.assemble("ro_bad_cc", body)
+        bad = self.run_pass("name-functions", bad_src, extra_args=["--guard-cc", "preserve_allcc"])[0]
+        self.assertNotEqual(0, bad.returncode)
+        self.assertIn("--guard-cc goes only with compress-cold-rodata", bad.stderr)
+
+    def test_debug_trace_sink_split_isolates_auto_reachable_callers(self) -> None:
+        ir = (
+            self.INFLATE_RO_STUB
+            + self._compressible_cstr("s_normal_4", "normal_packed_log_four")
+            + self._compressible_cstr("s_normal_0", "normal_packed_log_zero")
+            + self._compressible_cstr("s_sig_4", "signal_packed_log_four")
+            + self._compressible_cstr("s_shared", "shared_packed_log_both")
+            + "declare void @sink(ptr)\n"
+            + "declare i32 @signal(i32, ptr)\n"
+            + "define internal fastcc void @core.shared.debug_trace.emitPackedLogWords(ptr %t, ptr %w) minsize {\n"
+            + "  call void @sink(ptr %t)\n"
+            + "  ret void\n}\n"
+            + "define internal fastcc void @core.shared.debug_trace.emitPackedLog0(ptr %t) minsize {\n"
+            + "  call fastcc void @core.shared.debug_trace.emitPackedLogWords(ptr %t, ptr null)\n"
+            + "  ret void\n}\n"
+            + "define internal fastcc void @core.shared.debug_trace.emitPackedLog4(ptr %t, i64 %a, i64 %b, i64 %c, i64 %d) minsize {\n"
+            + "  call fastcc void @core.shared.debug_trace.emitPackedLogWords(ptr %t, ptr null)\n"
+            + "  ret void\n}\n"
+            + "define internal void @on_sig(i32 %sig) {\n"
+            + "  call fastcc void @core.shared.debug_trace.emitPackedLog4(ptr @s_sig_4, i64 1, i64 2, i64 3, i64 4)\n"
+            + "  call fastcc void @core.shared.debug_trace.emitPackedLog4(ptr @s_shared, i64 1, i64 2, i64 3, i64 4)\n"
+            + "  ret void\n}\n"
+            + "define void @normal_caller() {\n"
+            + "  call fastcc void @core.shared.debug_trace.emitPackedLog4(ptr @s_normal_4, i64 1, i64 2, i64 3, i64 4)\n"
+            + "  call fastcc void @core.shared.debug_trace.emitPackedLog0(ptr @s_normal_0)\n"
+            + "  call fastcc void @core.shared.debug_trace.emitPackedLog0(ptr @s_shared)\n"
+            + "  ret void\n}\n"
+            + "define i32 @main() {\n"
+            + "  %r = call i32 @signal(i32 2, ptr @on_sig)\n"
+            + "  call void @normal_caller()\n"
+            + "  ret i32 %r\n}\n"
+        )
+        src = self.assemble("trace_split", ir)
+        res, out = self.run_pass("compress-cold-rodata", src, extra_args=["--guard-cc", "preserve_allcc"])
+        self.assertEqual(0, res.returncode, res.stderr)
+        summary = json.loads(res.stdout)
+        self.assertEqual(2, summary["items"], summary)
+        self.assertEqual(1, summary["guard_calls"], summary)
+        self.assertEqual(2, summary["skipped_sink_auto_reachable"], summary)
+
+        cleaned = self.cleaned_ir(out)
+        self.assertNotIn("@s_normal_4 =", cleaned)
+        self.assertNotIn("@s_normal_0 =", cleaned)
+        self.assertIn("@s_sig_4 =", cleaned)
+        self.assertIn("@s_shared =", cleaned)
+
+        orig_sink = cleaned.split("define internal fastcc void @core.shared.debug_trace.emitPackedLogWords(", 1)[1].split("\n}\n", 1)[0]
+        self.assertNotIn("pgso.ensure_cold_rodata", orig_sink)
+        disp_body = cleaned.split("define internal fastcc void @core.shared.debug_trace.emitPackedLogWords.pgso_dispatch(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("call preserve_allcc void @pgso.ensure_cold_rodata.0()", disp_body)
+        sig_body = cleaned.split("define internal void @on_sig(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("@core.shared.debug_trace.emitPackedLog4.pgso_raw(", sig_body)
+        self.assertNotIn("@core.shared.debug_trace.emitPackedLog4(", sig_body)
+        w4_body = cleaned.split("define internal fastcc void @core.shared.debug_trace.emitPackedLog4(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("@core.shared.debug_trace.emitPackedLog4.pgso_impl(", w4_body)
+        self.assertIn("i1 true)", w4_body)
+        raw4_body = cleaned.split("define internal fastcc void @core.shared.debug_trace.emitPackedLog4.pgso_raw(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("@core.shared.debug_trace.emitPackedLog4.pgso_impl(", raw4_body)
+        self.assertIn("i1 false)", raw4_body)
+        w0_body = cleaned.split("define internal fastcc void @core.shared.debug_trace.emitPackedLog0(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("@core.shared.debug_trace.emitPackedLogWords.pgso_dispatch(", w0_body)
+        self.assertIn("i1 true)", w0_body)
+
+    def test_debug_trace_sink_split_refuses_address_taken_sink(self) -> None:
+        ir = (
+            self.INFLATE_RO_STUB
+            + self._compressible_cstr("s_normal", "normal_addr_taken_sink_tmpl")
+            + "declare void @sink(ptr)\n"
+            + "declare i32 @signal(i32, ptr)\n"
+            + "@sink_slot = global ptr @core.shared.debug_trace.emitPackedLogWords\n"
+            + "define internal void @core.shared.debug_trace.emitPackedLogWords(ptr %t, ptr %w) minsize {\n"
+            + "  call void @sink(ptr %t)\n"
+            + "  ret void\n}\n"
+            + "define internal void @core.shared.debug_trace.emitPackedLog0(ptr %t) minsize {\n"
+            + "  call void @core.shared.debug_trace.emitPackedLogWords(ptr %t, ptr null)\n"
+            + "  ret void\n}\n"
+            + "define internal void @on_sig(i32 %sig) {\n"
+            + "  call void @core.shared.debug_trace.emitPackedLogWords(ptr null, ptr null)\n"
+            + "  ret void\n}\n"
+            + "define i32 @main() {\n"
+            + "  %r = call i32 @signal(i32 2, ptr @on_sig)\n"
+            + "  call void @core.shared.debug_trace.emitPackedLog0(ptr @s_normal)\n"
+            + "  ret i32 %r\n}\n"
+        )
+        src = self.assemble("trace_split_addr_taken", ir)
+        res, out = self.run_pass("compress-cold-rodata", src)
+        self.assertEqual(0, res.returncode, res.stderr)
+        summary = json.loads(res.stdout)
+        self.assertEqual(0, summary["items"], summary)
+        self.assertEqual(1, summary["skipped_sink_auto_reachable"], summary)
+        cleaned = self.cleaned_ir(out)
+        self.assertIn("@s_normal =", cleaned)
+        self.assertNotIn("pgso_dispatch", cleaned)
+
+    def test_cold_rodata_alignment_and_const_ptr_addend_soundness(self) -> None:
+        import struct
+        import zlib
+        from scripts.pgso import ir_size
+
+        pad = ", ".join(["i64 0"] * 32)
+        ir = (
+            self.INFLATE_RO_STUB
+            + self.PATCH_PTRS_STUB
+            + '@target = external global i8\n'
+            + '@target_def = internal constant [8 x i8] c"ABCDEFGH", align 1\n'
+            + f'@omitted_align = internal constant {{ ptr, [32 x i64] }} {{ ptr @target_def, [32 x i64] [{pad}] }}\n'
+            + f'@under_aligned = internal constant <{{ ptr, [32 x i64] }}> <{{ ptr @target_def, [32 x i64] [{pad}] }}>, align 1\n'
+            + f'@addend_tbl = internal constant {{ ptr, ptr, [32 x i64] }} {{ ptr getelementptr (i8, ptr null, i64 24), ptr getelementptr (i8, ptr inttoptr (i64 4096 to ptr), i64 16), [32 x i64] [{pad}] }}, align 8\n'
+            + self._compressible_cstr("s_odd", "odd_align_pad_string_for_rodata")
+            + "declare void @sink(ptr)\n"
+            + "define void @cold_u() minsize {\n"
+            + "  call void @sink(ptr @omitted_align)\n"
+            + "  call void @sink(ptr @under_aligned)\n"
+            + "  call void @sink(ptr @addend_tbl)\n"
+            + "  call void @sink(ptr @s_odd)\n"
+            + "  ret void\n}\n"
+        )
+        src = self.assemble("ro_soundness", ir)
+        res, out = self.run_pass("compress-cold-rodata", src)
+        self.assertEqual(0, res.returncode, res.stderr)
+        summary = json.loads(res.stdout)
+        self.assertEqual(1, summary["data_pointer_tables"], summary)
+        self.assertEqual(1, summary["relocations"], summary)
+        cleaned = self.cleaned_ir(out)
+        self.assertNotIn("@omitted_align =", cleaned)
+        self.assertIn("@under_aligned =", cleaned)
+        self.assertNotIn("@addend_tbl =", cleaned)
+
+        # Decompress chunk 0 and confirm GEP(null, 24) and GEP(inttoptr(4096), 16) kept their addends.
+        llvm = ir_size.Llvm(LIBLLVM)
+        _, mod = llvm.load(out)
+        import ctypes as C
+
+        z_glob = llvm.GetNamedGlobal(mod, b"pgso.cold_rodata.0.z")
+        n = C.c_size_t()
+        z_raw = C.string_at(llvm.GetAsString(llvm.GetInitializer(z_glob), C.byref(n)), n.value)
+        plain = zlib.decompress(z_raw, -15)
+        qwords = {struct.unpack_from("<Q", plain, off)[0] for off in range(0, len(plain) - 7, 8)}
+        self.assertIn(24, qwords)
+        self.assertIn(4112, qwords)
+
+    def test_compact_error_names_skips_auto_roots_and_marks_helper_cold(self) -> None:
+        base = (
+            '@n1 = private unnamed_addr constant [4 x i8] c"Foo\\00", align 1\n'
+            '@__zig_error_name_table = internal constant [2 x { ptr, i64 }] [{ ptr, i64 } undef, { ptr, i64 } { ptr @n1, i64 3 }], align 8\n'
+            "define internal i64 @debug.defaultPanic(i64 %e) {\n"
+            "  %slot = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+            "  %lp = getelementptr inbounds nuw i8, ptr %slot, i64 8\n"
+            "  %len = load i64, ptr %lp, align 8\n"
+            "  ret i64 %len\n}\n"
+            "define internal i64 @normal_err(i64 %e) {\n"
+            "  %slot = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+            "  %lp = getelementptr inbounds nuw i8, ptr %slot, i64 8\n"
+            "  %len = load i64, ptr %lp, align 8\n"
+            "  ret i64 %len\n}\n"
+            "define i64 @main(i64 %e) {\n"
+            "  %a = call i64 @debug.defaultPanic(i64 %e)\n"
+            "  %b = call i64 @normal_err(i64 %e)\n"
+            "  %s = add i64 %a, %b\n"
+            "  ret i64 %s\n}\n"
+        )
+        src = self.assemble("err_roots", base)
+        res, out = self.run_pass("compact-error-names", src)
+        self.assertEqual(0, res.returncode, res.stderr)
+        summary = json.loads(res.stdout)
+        self.assertEqual(1, summary["rewritten_reads"], summary)
+        self.assertEqual(1, summary["skipped_auto_root_reads"], summary)
+        cleaned = self.cleaned_ir(out)
+        self.assertIn("@__zig_error_name_table =", cleaned)
+        panic_body = cleaned.split("define internal i64 @debug.defaultPanic(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("@__zig_error_name_table", panic_body)
+        self.assertNotIn("pgso.error_name", panic_body)
+        norm_body = cleaned.split("define internal i64 @normal_err(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("call { ptr, i64 } @pgso.error_name(", norm_body)
+        attrs = self._fn_attrs_map(cleaned)
+        self.assertIn("cold", attrs["pgso.error_name"])
+
+        only_root = (
+            '@n1 = private unnamed_addr constant [4 x i8] c"Foo\\00", align 1\n'
+            '@__zig_error_name_table = internal constant [2 x { ptr, i64 }] [{ ptr, i64 } undef, { ptr, i64 } { ptr @n1, i64 3 }], align 8\n'
+            "define internal i64 @debug.defaultPanic(i64 %e) {\n"
+            "  %slot = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+            "  %lp = getelementptr inbounds nuw i8, ptr %slot, i64 8\n"
+            "  %len = load i64, ptr %lp, align 8\n"
+            "  ret i64 %len\n}\n"
+        )
+        src_only = self.assemble("err_only_root", only_root)
+        res_only, out_only = self.run_pass("compact-error-names", src_only)
+        self.assertEqual(0, res_only.returncode, res_only.stderr)
+        s_only = json.loads(res_only.stdout)
+        self.assertEqual(0, s_only["rewritten_reads"], s_only)
+        self.assertEqual(1, s_only["skipped_auto_root_reads"], s_only)
+        self.assertNotIn("skipped", s_only)
+        self.assertNotIn("pgso.error_name", self._dis_verified(out_only))
+
+    def test_cold_memops_x86_64_fixed_helpers_align_1(self) -> None:
+        decl = (
+            "declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)\n"
+            "define void @cold_copy(ptr %d, ptr %s) minsize {\n"
+            "  call void @llvm.memcpy.p0.p0.i64(ptr %d, ptr %s, i64 32, i1 false)\n"
+            "  call void @llvm.memcpy.p0.p0.i64(ptr %d, ptr %s, i64 32, i1 false)\n"
+            "  ret void\n}\n"
+        )
+        x_src = self._assemble_raw("cm_x64", 'target triple = "x86_64-unknown-linux-musl"\n' + decl)
+        res_x, out_x = self.run_pass("cold-memops", x_src, extra_args=["--fixed-helpers", "--min-helper-uses", "2"])
+        self.assertEqual(0, res_x.returncode, res_x.stderr)
+        x_dis = self._dis_verified(out_x)
+        x_line = next(l for l in x_dis.splitlines() if l.startswith("define internal preserve_allcc void @__pgso_cold_memcpy_32("))
+        self.assertIn("align 1", x_line)
+
+        a_src = self._assemble_raw("cm_a64", 'target triple = "aarch64-unknown-linux-musl"\n' + decl)
+        res_a, out_a = self.run_pass("cold-memops", a_src, extra_args=["--fixed-helpers", "--min-helper-uses", "2"])
+        self.assertEqual(0, res_a.returncode, res_a.stderr)
+        a_dis = self._dis_verified(out_a)
+        a_line = next(l for l in a_dis.splitlines() if l.startswith("define internal preserve_allcc void @__pgso_cold_memcpy_32("))
+        self.assertNotIn("align 1", a_line)
+
+    def test_cold_rodata_zstd_single_chunk_and_auto_fallback_and_inflate_roots(self) -> None:
+        import ctypes as C
+        from unittest import mock
+        from scripts.pgso import ir_size
+
+        if not ir_size._zstd_available():
+            self.skipTest("neither Python compression.zstd nor zstd CLI is available")
+
+        big_a = ("mod_alpha_shared_phrase_0123456789_" * 1200)
+        big_b = ("mod_bravo_shared_phrase_0123456789_" * 1200)
+        self.assertGreater(len(big_a) + len(big_b), 65536)
+        zstd_stub = (
+            "define void @__pgso_zstd_once_ro(ptr %s, ptr %d, i64 %dl, i64 %ml, ptr %src, i64 %sl, ptr %pf, ptr %pc) {\n"
+            "  ret void\n}\n"
+        )
+        pad = ", ".join(["i64 0"] * 16)
+        common = (
+            self.PATCH_PTRS_STUB
+            + f'@s_a = internal unnamed_addr constant [{len(big_a) + 1} x i8] c"{big_a}\\00", align 1\n'
+            + f'@s_b = internal unnamed_addr constant [{len(big_b) + 1} x i8] c"{big_b}\\00", align 1\n'
+            + self._compressible_cstr("s_in_zstd", "zstd_internal_diag_msg")
+            + f'@ptr_tbl = internal constant {{ ptr, [16 x i64] }} {{ ptr @s_b, [16 x i64] [{pad}] }}, align 8\n'
+            + "declare void @sink(ptr)\n"
+            + "define void @zstd_decompress.decode() minsize {\n"
+            + "  call void @sink(ptr @s_in_zstd)\n"
+            + "  ret void\n}\n"
+            + "define void @mod_a.fn() minsize {\n"
+            + "  call void @sink(ptr @s_a)\n"
+            + "  ret void\n}\n"
+            + "define void @mod_b.fn() minsize {\n"
+            + "  call void @sink(ptr @ptr_tbl)\n"
+            + "  ret void\n}\n"
+        )
+
+        # Explicit --codec zstd (without __pgso_inflate_once_ro) produces a single chunk > 64 KiB.
+        src_z = self.assemble("ro_zstd", zstd_stub + common)
+        res_z, out_z = self.run_pass("compress-cold-rodata", src_z, extra_args=["--codec", "zstd"])
+        self.assertEqual(0, res_z.returncode, res_z.stderr)
+        sum_z = json.loads(res_z.stdout)
+        self.assertEqual("zstd", sum_z["codec"], sum_z)
+        self.assertEqual(1, sum_z["chunks"], sum_z)
+        self.assertGreater(sum_z["raw_bytes"], 65536, sum_z)
+        self.assertEqual(1, sum_z["data_pointer_tables"], sum_z)
+        self.assertGreaterEqual(sum_z["excluded_auto_inflate"], 3, sum_z)
+
+        cleaned_z = self.cleaned_ir(out_z)
+        self.assertIn("@s_in_zstd =", cleaned_z)
+        self.assertNotIn("@s_a =", cleaned_z)
+        self.assertNotIn("@s_b =", cleaned_z)
+        self.assertNotIn("@ptr_tbl =", cleaned_z)
+        self.assertIn("call void @__pgso_zstd_once_ro(", cleaned_z)
+        self.assertNotIn("pgso.ensure_cold_rodata.1", cleaned_z)
+        self.assertIn("cold", self._fn_attrs_map(cleaned_z)["__pgso_zstd_once_ro"])
+
+        # Verify single-segment, checksum-free zstd frame header.
+        llvm = ir_size.Llvm(LIBLLVM)
+        _, mod = llvm.load(out_z)
+        z_glob = llvm.GetNamedGlobal(mod, b"pgso.cold_rodata.0.z")
+        n = C.c_size_t()
+        z_raw = C.string_at(llvm.GetAsString(llvm.GetInitializer(z_glob), C.byref(n)), n.value)
+        self.assertEqual(b"\x28\xb5\x2f\xfd", z_raw[:4])
+        fhd = z_raw[4]
+        self.assertNotEqual(0, fhd & 0x20, f"expected Single_Segment_Flag=1, fhd=0x{fhd:02x}")
+        self.assertEqual(0, fhd & 0x04, f"expected checksum_flag=0, fhd=0x{fhd:02x}")
+
+        # --codec auto picks zstd when __pgso_zstd_once_ro is defined.
+        res_az, _ = self.run_pass("compress-cold-rodata", src_z, extra_args=["--codec", "auto"])
+        self.assertEqual(0, res_az.returncode, res_az.stderr)
+        self.assertEqual("zstd", json.loads(res_az.stdout)["codec"])
+
+        # --codec auto falls back to deflate when __pgso_zstd_once_ro is absent.
+        src_d = self.assemble("ro_auto_deflate", self.INFLATE_RO_STUB + common)
+        res_ad, out_ad = self.run_pass("compress-cold-rodata", src_d, extra_args=["--codec", "auto"])
+        self.assertEqual(0, res_ad.returncode, res_ad.stderr)
+        sum_ad = json.loads(res_ad.stdout)
+        self.assertEqual("deflate", sum_ad["codec"], sum_ad)
+        self.assertGreaterEqual(sum_ad["chunks"], 2, sum_ad)
+        self.assertIn("call void @__pgso_inflate_once_ro(", self.cleaned_ir(out_ad))
+
+        # Explicit --codec zstd skips cleanly when __pgso_zstd_once_ro is absent.
+        res_skip, _ = self.run_pass("compress-cold-rodata", src_d, extra_args=["--codec", "zstd"])
+        self.assertEqual(0, res_skip.returncode, res_skip.stderr)
+        self.assertEqual("no __pgso_zstd_once_ro", json.loads(res_skip.stdout).get("skipped"))
+
+        # Explicit --codec zstd raises PassError when no zstd backend is available.
+        with mock.patch.object(ir_size, "_zstd_available", return_value=False):
+            with self.assertRaisesRegex(ir_size.PassError, "--codec zstd"):
+                ir_size.compress_cold_rodata(llvm, src_z, self.root / "unused.bc", codec="zstd")
+
+        # --codec rejected on unrelated subcommands.
+        bad = self.run_pass("name-functions", src_z, extra_args=["--codec", "zstd"])[0]
+        self.assertNotEqual(0, bad.returncode)
+        self.assertIn("--codec goes only with compress-cold-rodata", bad.stderr)
+
+    def test_compact_error_names_runtime_index_and_legacy_fallback(self) -> None:
+        decls = []
+        entries = ["{ ptr, i64 } undef"]
+        for i in range(1, 25):
+            text = f"SessionStoreUnavailableError_{i:02d}"
+            decls.append(f'@e{i} = internal unnamed_addr constant [{len(text) + 1} x i8] c"{text}\\00", align 1\n')
+            entries.append(f"{{ ptr, i64 }} {{ ptr @e{i}, i64 {len(text)} }}")
+        table = (
+            "".join(decls)
+            + f"@__zig_error_name_table = internal constant [25 x {{ ptr, i64 }}] [{', '.join(entries)}], align 8\n"
+            + "define i64 @main(i64 %idx) {\n"
+            + "  %slot = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %idx\n"
+            + "  %lp = getelementptr inbounds nuw i8, ptr %slot, i64 8\n"
+            + "  %len = load i64, ptr %lp, align 8\n"
+            + "  ret i64 %len\n}\n"
+        )
+        inflate_once = (
+            "define void @__pgso_inflate_once(ptr %s, ptr %d, i64 %dl, ptr %src, i64 %sl) {\n"
+            "  ret void\n}\n"
+        )
+        index_stub = (
+            "define void @__pgso_index_cstrings(ptr %d, i64 %dl, ptr %ctx) {\n"
+            "  ret void\n}\n"
+        )
+
+        # With __pgso_inflate_once_ro + __pgso_index_cstrings: zero-initialized .bss offset table + ctx struct.
+        src_idx = self.assemble("err_idx", inflate_once + self.INFLATE_RO_STUB + index_stub + table)
+        res_idx, out_idx = self.run_pass("compact-error-names", src_idx)
+        self.assertEqual(0, res_idx.returncode, res_idx.stderr)
+        sum_idx = json.loads(res_idx.stdout)
+        self.assertTrue(sum_idx["compressed"], sum_idx)
+        self.assertTrue(sum_idx["indexed_at_runtime"], sum_idx)
+        self.assertEqual(26 * 2, sum_idx["saved_offset_table_bytes"], sum_idx)
+        cleaned_idx = self.cleaned_ir(out_idx)
+        self.assertIn("@pgso.error_name_offsets = internal global [26 x i16] zeroinitializer, align 2", cleaned_idx)
+        self.assertIn(
+            "@pgso.error_name_index_ctx = internal constant { ptr, i64, i64 } { ptr @pgso.error_name_offsets, i64 25, i64 2 }, align 8",
+            cleaned_idx,
+        )
+        fn_body = cleaned_idx.split("define internal { ptr, i64 } @pgso.error_name(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("call void @__pgso_inflate_once_ro(", fn_body)
+        self.assertIn(", i64 0, ptr @pgso.error_names.z,", fn_body)
+        self.assertIn(", ptr @__pgso_index_cstrings, ptr @pgso.error_name_index_ctx)", fn_body)
+        self.assertIn("cold", self._fn_attrs_map(cleaned_idx)["__pgso_index_cstrings"])
+
+        # Without __pgso_index_cstrings: legacy constant array + __pgso_inflate_once.
+        src_leg = self.assemble("err_leg", inflate_once + self.INFLATE_RO_STUB + table)
+        res_leg, out_leg = self.run_pass("compact-error-names", src_leg)
+        self.assertEqual(0, res_leg.returncode, res_leg.stderr)
+        sum_leg = json.loads(res_leg.stdout)
+        self.assertTrue(sum_leg["compressed"], sum_leg)
+        self.assertFalse(sum_leg["indexed_at_runtime"], sum_leg)
+        self.assertEqual(0, sum_leg["saved_offset_table_bytes"], sum_leg)
+        cleaned_leg = self.cleaned_ir(out_leg)
+        self.assertIn("@pgso.error_name_offsets = internal unnamed_addr constant [26 x i16] [", cleaned_leg)
+        self.assertNotIn("@pgso.error_name_index_ctx", cleaned_leg)
+        leg_body = cleaned_leg.split("define internal { ptr, i64 } @pgso.error_name(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("call void @__pgso_inflate_once(", leg_body)
+

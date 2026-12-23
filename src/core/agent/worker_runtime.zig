@@ -1169,8 +1169,8 @@ pub const TurnStop = enum {
 const StoppedTurn = struct { turn_id: u64, keep: CancelKeep };
 
 pub const WorkerRuntime = struct {
-    worker_mutex: std.Io.Mutex = .init,
-    worker_cond: std.Io.Condition = .init,
+    worker_mutex: std.Io.Mutex align(std.atomic.cache_line) = .init,
+    worker_cond: std.Io.Condition align(std.atomic.cache_line) = .init,
     /// Agent name for `host` trace lines. Only the app's main agent sets
     /// it; other workers log nothing.
     trace_agent: ?[]const u8 = null,
@@ -1193,7 +1193,7 @@ pub const WorkerRuntime = struct {
     /// streaming. Never painted until accepted; taken only by the exit-flush
     /// owner (`RenderAppRuntime.flushOwedTranscriptForExit`) so process exit
     /// resolves held text identically to cancel.
-    held_language_text: std.ArrayList(u8) = .empty,
+    held_language_text: std.ArrayList(u8) align(std.atomic.cache_line) = .empty,
     held_language_expected: ?language_script.Script = null,
     /// How far the drain that gave the head events back scanned their
     /// segment; the next take hands it over. Guarded by `worker_mutex`.
@@ -1234,7 +1234,7 @@ pub const WorkerRuntime = struct {
     tool_phase_step_id: ?u64 = null,
     worker_stop_requested: bool = false,
     finalization_failure: ?FinalizationFailure = null,
-    worker_cancel_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    worker_cancel_requested: std.atomic.Value(bool) align(std.atomic.cache_line) = std.atomic.Value(bool).init(false),
     /// Set with `worker_cancel_requested` only by a cancel that stops the
     /// turn: the user's, an approval turn's, a running compaction's, or a
     /// failed finalization. A steer or a subagent's report that interrupts
@@ -1494,7 +1494,9 @@ pub const WorkerRuntime = struct {
     preserve_prompt_snapshot_turn_id: ?u64 = null,
 
     /// Presentation metadata only; all access is protected by worker_mutex.
-    compaction_presentation: compaction_activity.State = .{},
+    /// Aligned to close `worker_cancel_requested`'s cache line so the
+    /// remaining lock-guarded fields start on the next line.
+    compaction_presentation: compaction_activity.State align(std.atomic.cache_line) = .{},
 
     pub fn beginCompactionActivity(self: *WorkerRuntime, origin: compaction_activity.Origin, turn_id: ?u64) compaction_activity.OperationId {
         self.worker_mutex.lockUncancelable(io_mod.getIo());

@@ -2001,8 +2001,10 @@ pub fn Runtime(comptime App: type) type {
             var interrupted_segment = segmentInterrupted(batch.segment.state, taken.cancelled_turn_id);
             var first_event = true;
 
-            var local_costs: EventCosts = .{};
-            const costs: *EventCosts = if (comptime @hasField(App, "drain_costs")) &app.drain_costs else &local_costs;
+            const has_drain_costs = comptime @hasField(App, "drain_costs");
+            var local_costs: if (has_drain_costs) void else EventCosts = if (has_drain_costs) {} else .{};
+            _ = &local_costs;
+            const costs: *EventCosts = if (has_drain_costs) &app.drain_costs else &local_costs;
 
             events: while (batch.claim()) |event| {
                 const event_kind = std.meta.activeTag(event);

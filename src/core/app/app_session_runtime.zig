@@ -7984,26 +7984,26 @@ pub fn Runtime(comptime App: type) type {
                 }
                 try writeModelCallNotices(sink, calls, .after);
 
-                for (step.tool_calls) |call| {
+                for (step.tool_calls) |*call| {
                     if (findPersistedToolResult(step.tool_results, call.id)) |result| {
-                        try writeCompletedToolResult(app, agent, sink, call, result, labels);
+                        try writeCompletedToolResult(app, agent, sink, call.*, result, labels);
                         try writeBridgeCallRows(app, sink, execution.bridge_calls, call.id);
                     } else {
                         var shown_arena = std.heap.ArenaAllocator.init(app.alloc);
                         defer shown_arena.deinit();
-                        try writeUnreportedToolStatus(app, sink, try shownHistoricalCall(app, agent, shown_arena.allocator(), call));
+                        try writeUnreportedToolStatus(app, sink, try shownHistoricalCall(app, agent, shown_arena.allocator(), call.*));
                         try writeBridgeCallRows(app, sink, execution.bridge_calls, call.id);
                     }
                 }
 
-                for (step.tool_results) |result| {
+                for (step.tool_results) |*result| {
                     if (!hasPersistedToolCall(step.tool_calls, result.tool_call_id)) {
                         try writeUnpairedToolResult(app, sink, result);
                     }
                 }
                 // A feedback card ends the group. Keep it after the whole step,
                 // in the same order as the live turn and the resumed messages.
-                for (step.tool_results) |result| {
+                for (step.tool_results) |*result| {
                     try writePermissionFeedback(sink, result.permission_feedback);
                 }
             }
@@ -8665,7 +8665,7 @@ pub fn Runtime(comptime App: type) type {
         fn writeUnpairedToolResult(
             app: *App,
             sink: anytype,
-            result: types.PersistedToolResult,
+            result: *const types.PersistedToolResult,
         ) !void {
             const status = try app.alloc.print(
                 "● {s} tool result: {s}",

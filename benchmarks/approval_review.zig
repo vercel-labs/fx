@@ -5,6 +5,8 @@
 const std = @import("std");
 const fx = @import("benchmark_exports");
 
+pub const panic = @import("simple_panic.zig").panic;
+
 const approval_prompt = fx.approval_prompt;
 const approval_screen = fx.approval_screen;
 const diff_mod = fx.diff;

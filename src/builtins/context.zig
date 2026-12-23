@@ -1,5 +1,6 @@
 const std = @import("std");
 const build_options = @import("build_options");
+const cold_blob = @import("../core/shared/cold_blob.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const host = @import("../core/hosts/host.zig");
@@ -33,7 +34,9 @@ const workspace_access = @import("../core/workspace/workspace_access.zig");
 const sort_utils = @import("../core/shared/sort_utils.zig");
 const shell_resolver = @import("../core/terminal/shell_resolver.zig");
 
-const gateway_system_prompt = @embedFile("system_prompt.md");
+pub fn systemPrompt() []const u8 {
+    return cold_blob.system_prompt.get();
+}
 
 const terminal_identity = "You are fx, a local coding CLI assistant with tool access.";
 const embedded_identity = "You are fx, a coding agent with tool access. A client application hosts this conversation and displays your replies; do not describe yourself as running in a terminal.";
@@ -55,31 +58,31 @@ fn findOnce(comptime haystack: []const u8, comptime needle: []const u8) usize {
     return index;
 }
 
-const embedded_prompt_patches = blk: {
+const embedded_prompt_meta = blk: {
     @setEvalBranchQuota(4_000_000);
+    const source = @embedFile("system_prompt.md");
     const p0 = PromptReplacement{
-        .start = findOnce(gateway_system_prompt, terminal_identity),
+        .start = findOnce(source, terminal_identity),
         .old_len = terminal_identity.len,
         .replacement = embedded_identity,
     };
     const p1 = PromptReplacement{
-        .start = findOnce(gateway_system_prompt, terminal_rendering),
+        .start = findOnce(source, terminal_rendering),
         .old_len = terminal_rendering.len,
         .replacement = embedded_rendering,
     };
     if (p0.start + p0.old_len > p1.start) {
         @compileError("embedded system prompt replacement spans must stay ordered and disjoint");
     }
-    break :blk [_]PromptReplacement{ p0, p1 };
-};
-
-const embedded_prompt_len: usize = blk: {
-    var len: usize = gateway_system_prompt.len;
-    for (embedded_prompt_patches) |patch| {
+    const patches = [_]PromptReplacement{ p0, p1 };
+    var len: usize = source.len;
+    for (patches) |patch| {
         len = len - patch.old_len + patch.replacement.len;
     }
-    break :blk len;
+    break :blk .{ .patches = patches, .len = len };
 };
+const embedded_prompt_patches = embedded_prompt_meta.patches;
+const embedded_prompt_len: usize = embedded_prompt_meta.len;
 
 var embedded_prompt_mutex: std.Io.Mutex = .init;
 var embedded_prompt_ready: std.atomic.Value(bool) = .init(false);
@@ -87,7 +90,7 @@ var embedded_prompt_buf: [embedded_prompt_len]u8 = undefined;
 
 /// The base prompt for hosts that present fx inside another application
 /// rather than a terminal. Built lazily into `.bss` storage from
-/// `gateway_system_prompt` so the binary ships one copy of the shared text.
+/// `systemPrompt()` so the binary ships one compressed copy of the shared text.
 fn embeddedSystemPrompt() []const u8 {
     if (embedded_prompt_ready.load(.acquire)) return &embedded_prompt_buf;
     const io = io_mod.getIo();
@@ -95,17 +98,18 @@ fn embeddedSystemPrompt() []const u8 {
     defer embedded_prompt_mutex.unlock(io);
     if (embedded_prompt_ready.load(.monotonic)) return &embedded_prompt_buf;
 
+    const base = systemPrompt();
     var src_pos: usize = 0;
     var dst_pos: usize = 0;
     inline for (embedded_prompt_patches) |patch| {
-        const keep = gateway_system_prompt[src_pos..patch.start];
+        const keep = base[src_pos..patch.start];
         @memcpy(embedded_prompt_buf[dst_pos..][0..keep.len], keep);
         dst_pos += keep.len;
         @memcpy(embedded_prompt_buf[dst_pos..][0..patch.replacement.len], patch.replacement);
         dst_pos += patch.replacement.len;
         src_pos = patch.start + patch.old_len;
     }
-    const tail = gateway_system_prompt[src_pos..];
+    const tail = base[src_pos..];
     @memcpy(embedded_prompt_buf[dst_pos..][0..tail.len], tail);
     embedded_prompt_ready.store(true, .release);
     return &embedded_prompt_buf;
@@ -117,7 +121,7 @@ fn modelPromptOverlay(model: []const u8) ?[]const u8 {
 }
 
 pub const prompt_policy = prompt_policy_contract.Policy{
-    .system_prompt = gateway_system_prompt,
+    .system_prompt_fn = systemPrompt,
     .embedded_system_prompt_fn = embeddedSystemPrompt,
     .model_prompt_overlay_fn = modelPromptOverlay,
 };
@@ -966,7 +970,7 @@ fn selectRuleUpdatesWithHome(
     };
     defer batch.out.deinit();
     var current_root_digest = input.active_root_digest;
-    inline for (.{ false, true }) |reused_pass| {
+    for ([_]bool{ false, true }) |reused_pass| {
         for (input.held) |held| {
             const is_reused = held.root_ref != .none;
             if (is_reused != reused_pass) continue;
@@ -6101,14 +6105,21 @@ test "runtime context lists active added roots without treating them as instruct
 }
 
 fn expectDefaultPromptContains(needle: []const u8) !void {
-    try std.testing.expect(std.mem.find(u8, gateway_system_prompt, needle) != null);
+    try std.testing.expect(std.mem.find(u8, systemPrompt(), needle) != null);
 }
 
 fn expectDefaultPromptDoesNotContain(needle: []const u8) !void {
-    try std.testing.expect(std.mem.find(u8, gateway_system_prompt, needle) == null);
+    try std.testing.expect(std.mem.find(u8, systemPrompt(), needle) == null);
+}
+
+test "gateway_system_prompt: inflates byte for byte from cold_blob" {
+    const raw = @embedFile("system_prompt.md");
+    try std.testing.expectEqualStrings(raw, systemPrompt());
+    try std.testing.expectEqualStrings(raw, prompt_policy.systemPrompt());
 }
 
 test "gateway_system_prompt: compact ordered sections" {
+    const prompt = systemPrompt();
     const sections = [_][]const u8{
         "# Identity and context",
         "# Working on a task",
@@ -6119,7 +6130,7 @@ test "gateway_system_prompt: compact ordered sections" {
 
     var previous_index: ?usize = null;
     for (sections) |heading| {
-        const found_index = std.mem.find(u8, gateway_system_prompt, heading) orelse {
+        const found_index = std.mem.find(u8, prompt, heading) orelse {
             std.debug.print("missing system prompt section: {s}\n", .{heading});
             return error.TestExpectedEqual;
         };
@@ -6127,7 +6138,7 @@ test "gateway_system_prompt: compact ordered sections" {
         previous_index = found_index;
     }
 
-    try std.testing.expect(gateway_system_prompt.len < 4 * 1024);
+    try std.testing.expect(prompt.len < 4 * 1024);
 }
 
 test "gateway_system_prompt: the user's task sets the scope on both hosts" {
@@ -6262,12 +6273,13 @@ test "embedded system prompt drops only terminal identity and rendering claims" 
     // Every other section is shared with the terminal prompt.
     try std.testing.expect(std.mem.find(u8, embedded_system_prompt, "# Safety") != null);
     try std.testing.expect(std.mem.find(u8, embedded_system_prompt, "# Tools and verification") != null);
+    const base_prompt = systemPrompt();
     try std.testing.expectEqual(
-        std.mem.count(u8, gateway_system_prompt, "\n"),
+        std.mem.count(u8, base_prompt, "\n"),
         std.mem.count(u8, embedded_system_prompt, "\n"),
     );
     try std.testing.expectEqualStrings(embedded_system_prompt, prompt_policy.systemPromptFor(false));
-    try std.testing.expectEqualStrings(gateway_system_prompt, prompt_policy.systemPromptFor(true));
+    try std.testing.expectEqualStrings(base_prompt, prompt_policy.systemPromptFor(true));
 }
 
 test "model prompt overlay is opt-in and transient guidance stays out of the base prompt" {

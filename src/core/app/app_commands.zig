@@ -658,29 +658,29 @@ pub fn Handlers(comptime App: type) type {
             try write_trace_notice(app, tone, body);
         }
 
-        fn commandQuit(ctx: *anyopaque) !void {
+        noinline fn commandQuit(ctx: *anyopaque) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             requestResumeExit(app);
         }
 
-        fn commandClearScreen(ctx: *anyopaque) !void {
+        noinline fn commandClearScreen(ctx: *anyopaque) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             try clearSessionForClearCommand(app);
         }
 
-        fn commandResetSession(ctx: *anyopaque) !void {
+        noinline fn commandResetSession(ctx: *anyopaque) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             try app.resetSession(agents.screenAgentOf(app));
         }
 
-        fn commandNewSession(ctx: *anyopaque) !void {
+        noinline fn commandNewSession(ctx: *anyopaque) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             try app.newSession(agents.screenAgentOf(app));
         }
 
         /// `/launch [profile]` starts another instance on the host with a
         /// fresh session, in `profile` or the launch profile, and shows it.
-        fn commandLaunchInstance(ctx: *anyopaque, rest: []const u8) !void {
+        noinline fn commandLaunchInstance(ctx: *anyopaque, rest: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             if (comptime !@hasDecl(App, "launchInstance")) return;
             const name = std.mem.trim(u8, rest, " \t\r\n");
@@ -689,7 +689,7 @@ pub fn Handlers(comptime App: type) type {
 
         /// `/close` closes the instance on screen; closing the last one ends
         /// fx.
-        fn commandCloseInstance(ctx: *anyopaque) !void {
+        noinline fn commandCloseInstance(ctx: *anyopaque) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             if (comptime !@hasDecl(App, "closeInstanceOnScreen")) return;
             try app.closeInstanceOnScreen();
@@ -697,13 +697,13 @@ pub fn Handlers(comptime App: type) type {
 
         /// `/agents` lists the open instances to switch to one; with one
         /// open it says how to start another.
-        fn commandShowAgents(ctx: *anyopaque) !void {
+        noinline fn commandShowAgents(ctx: *anyopaque) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             if (comptime !@hasDecl(App, "openAgentsMenu")) return;
             try app.openAgentsMenu();
         }
 
-        fn commandResumeSession(ctx: *anyopaque) !void {
+        noinline fn commandResumeSession(ctx: *anyopaque) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             if (comptime !runtime_profile.allows(App, .durable_sessions)) {
                 try app.writeDomainNotice(.{
@@ -722,7 +722,7 @@ pub fn Handlers(comptime App: type) type {
             try app_session_runtime.Runtime(App).openSessionPicker(app, agents.screenAgentOf(app));
         }
 
-        fn commandForkSession(ctx: *anyopaque) !void {
+        noinline fn commandForkSession(ctx: *anyopaque) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             if (comptime !runtime_profile.allows(App, .durable_sessions)) {
                 try app.writeDomainNotice(.{
@@ -736,12 +736,12 @@ pub fn Handlers(comptime App: type) type {
             try app_session_runtime.Runtime(App).openForkMenu(app, agents.screenAgentOf(app));
         }
 
-        fn commandRenameSession(ctx: *anyopaque, rest: []const u8) !void {
+        noinline fn commandRenameSession(ctx: *anyopaque, rest: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             try handleRenameCommand(app, rest);
         }
 
-        fn commandShowHelp(ctx: *anyopaque) !void {
+        noinline fn commandShowHelp(ctx: *anyopaque) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             closeFooterMenus(app);
             // A shortcut bound to `/help` runs it over the draft; the menu
@@ -754,7 +754,7 @@ pub fn Handlers(comptime App: type) type {
             app.shell.render_requests.request(.footer);
         }
 
-        fn commandLogin(ctx: *anyopaque) !void {
+        noinline fn commandLogin(ctx: *anyopaque) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             if (comptime @hasDecl(App, "runLoginCommand")) {
                 try app.runLoginCommand(agents.screenAgentOf(app));
@@ -767,7 +767,7 @@ pub fn Handlers(comptime App: type) type {
             }
         }
 
-        fn commandLogout(ctx: *anyopaque, rest: []const u8) !void {
+        noinline fn commandLogout(ctx: *anyopaque, rest: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             if (comptime @hasDecl(App, "runLogoutCommand")) {
                 try app.runLogoutCommand(agents.screenAgentOf(app), rest);
@@ -780,7 +780,7 @@ pub fn Handlers(comptime App: type) type {
             }
         }
 
-        fn commandProvider(ctx: *anyopaque) !void {
+        noinline fn commandProvider(ctx: *anyopaque) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             if (comptime @hasDecl(App, "runProviderCommand")) {
                 try app.runProviderCommand(agents.screenAgentOf(app));
@@ -795,7 +795,7 @@ pub fn Handlers(comptime App: type) type {
 
         /// `/status` opens its panel in the footer, like `/usage`, and
         /// writes nothing to the transcript.
-        fn commandShowStatus(ctx: *anyopaque) !void {
+        noinline fn commandShowStatus(ctx: *anyopaque) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             openInfoPanel(app, try session_commands.Commands(App).openStatusSnapshot(app, agents.screenAgentOf(app)));
         }
@@ -845,24 +845,24 @@ pub fn Handlers(comptime App: type) type {
             return true;
         }
 
-        fn commandAttachImage(ctx: *anyopaque, path: []const u8) !void {
+        noinline fn commandAttachImage(ctx: *anyopaque, path: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             try image_commands.Commands(App).attachPath(app, path);
         }
 
-        fn commandManageImages(ctx: *anyopaque, rest: []const u8) !void {
+        noinline fn commandManageImages(ctx: *anyopaque, rest: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             try image_commands.Commands(App).managePending(app, agents.screenAgentOf(app), rest);
         }
 
-        fn commandHandleModel(ctx: *anyopaque, query: []const u8) !void {
+        noinline fn commandHandleModel(ctx: *anyopaque, query: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             try session_commands.Commands(App).handleModel(app, agents.screenAgentOf(app), query);
         }
 
         /// Bare `/effort` opens the menu of the current model's reasoning
         /// effort levels; `/effort <level>` applies one.
-        fn commandHandleEffort(ctx: *anyopaque, rest: []const u8) !void {
+        noinline fn commandHandleEffort(ctx: *anyopaque, rest: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             // `/effort` sets the agent on screen's effort, as `/model` sets its model.
             const agent = agents.screenAgentOf(app);
@@ -878,7 +878,7 @@ pub fn Handlers(comptime App: type) type {
 
         /// Bare `/permissions` opens its panel and writes nothing to the
         /// transcript; a subcommand changes the mode or a saved-session rule.
-        fn commandHandlePermissions(ctx: *anyopaque, rest: []const u8) !void {
+        noinline fn commandHandlePermissions(ctx: *anyopaque, rest: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             const agent = agents.screenAgentOf(app);
             if (std.mem.trim(u8, rest, " \t").len == 0) {
@@ -1135,12 +1135,12 @@ pub fn Handlers(comptime App: type) type {
             }, true);
         }
 
-        fn commandHandleAllowlist(ctx: *anyopaque, rest: []const u8) !void {
+        noinline fn commandHandleAllowlist(ctx: *anyopaque, rest: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             try session_commands.Commands(App).handleAllowlist(app, agents.screenAgentOf(app), rest);
         }
 
-        fn commandShowStats(ctx: *anyopaque) !void {
+        noinline fn commandShowStats(ctx: *anyopaque) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             var buf: [256]u8 = undefined;
             const body = try std.mem.print(
@@ -1155,7 +1155,7 @@ pub fn Handlers(comptime App: type) type {
             }, true);
         }
 
-        pub fn commandShowUsage(ctx: *anyopaque) !void {
+        pub noinline fn commandShowUsage(ctx: *anyopaque) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             if (comptime !@hasField(App, "usage_dashboard")) {
                 try app.writeDomainNotice(.{
@@ -1243,7 +1243,7 @@ pub fn Handlers(comptime App: type) type {
             app.shell.render_requests.request(.footer);
         }
 
-        fn commandUndoLast(ctx: *anyopaque) !void {
+        noinline fn commandUndoLast(ctx: *anyopaque) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             const result = agents.screenAgentOf(app).change_tracker.undoLast(std.heap.c_allocator);
             const msg = switch (result) {
@@ -1293,7 +1293,7 @@ pub fn Handlers(comptime App: type) type {
             }, true);
         }
 
-        fn commandHandleMonitor(ctx: *anyopaque, rest: []const u8) !void {
+        noinline fn commandHandleMonitor(ctx: *anyopaque, rest: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             const enabled = if (comptime monitor.supported and @hasField(App, "monitor_enabled")) app.monitor_enabled else false;
             if (!enabled) {
@@ -1330,7 +1330,7 @@ pub fn Handlers(comptime App: type) type {
             }
         }
 
-        fn commandHandleHook(ctx: *anyopaque, rest: []const u8) !void {
+        noinline fn commandHandleHook(ctx: *anyopaque, rest: []const u8) !void {
             if (comptime !@hasField(App, "user_hooks")) return;
             const app: *App = @ptrCast(@alignCast(ctx));
             if (comptime !runtime_profile.allows(App, .hooks)) {
@@ -1401,7 +1401,7 @@ pub fn Handlers(comptime App: type) type {
             }
         }
 
-        fn commandHandleMcp(ctx: *anyopaque, rest: []const u8) !void {
+        noinline fn commandHandleMcp(ctx: *anyopaque, rest: []const u8) !void {
             if (comptime !@hasDecl(App, "runMcpVerbs")) return;
             const app: *App = @ptrCast(@alignCast(ctx));
             if (comptime !runtime_profile.allows(App, .mcp)) {
@@ -1427,7 +1427,7 @@ pub fn Handlers(comptime App: type) type {
             try app_monitor_runtime.Runtime(App).openMenu(app);
         }
 
-        fn commandTrustFolder(ctx: *anyopaque, rest: []const u8) !void {
+        noinline fn commandTrustFolder(ctx: *anyopaque, rest: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             if (comptime !runtime_profile.allows(App, .mcp)) {
                 try app.writeDomainNotice(.{
@@ -2036,7 +2036,7 @@ pub fn Handlers(comptime App: type) type {
             });
         }
 
-        fn commandCopyLast(ctx: *anyopaque, target: []const u8) !void {
+        noinline fn commandCopyLast(ctx: *anyopaque, target: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             var buffer: [picker_state.max_copy_replies][]const u8 = undefined;
             const replies = agents.screenAgentOf(app).session.copyReplies(&buffer);
@@ -2061,17 +2061,17 @@ pub fn Handlers(comptime App: type) type {
             });
         }
 
-        fn commandSubmitFeedback(ctx: *anyopaque) !void {
+        noinline fn commandSubmitFeedback(ctx: *anyopaque) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             try handleFeedback(app);
         }
 
-        fn commandCreateTrace(ctx: *anyopaque) !void {
+        noinline fn commandCreateTrace(ctx: *anyopaque) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             try handleTraceReport(app);
         }
 
-        fn commandCompactHistory(ctx: *anyopaque) !void {
+        noinline fn commandCompactHistory(ctx: *anyopaque) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             if (comptime @hasDecl(App, "request_context_compaction")) {
                 return app.request_context_compaction(agents.screenAgentOf(app));
@@ -2083,7 +2083,7 @@ pub fn Handlers(comptime App: type) type {
             }, true);
         }
 
-        fn commandHandleSettings(ctx: *anyopaque, rest: []const u8) !void {
+        noinline fn commandHandleSettings(ctx: *anyopaque, rest: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             if (std.mem.trim(u8, rest, " \t").len == 0) {
                 // A settings file that does not load gets the text status, which names the error.
@@ -2101,7 +2101,7 @@ pub fn Handlers(comptime App: type) type {
             app.input_runtime.settings_menu.open();
         }
 
-        fn commandShowCredits(ctx: *anyopaque) !void {
+        noinline fn commandShowCredits(ctx: *anyopaque) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             // The lookup runs in a `std.Io` task so a slow Gateway or issuer
             // never holds the input loop; `collectCreditsFacts` writes its result.
@@ -2232,22 +2232,22 @@ pub fn Handlers(comptime App: type) type {
             }
         }
 
-        fn commandPasteClipboard(ctx: *anyopaque) !void {
+        noinline fn commandPasteClipboard(ctx: *anyopaque) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             try image_commands.Commands(App).attachClipboard(app);
         }
 
-        fn commandHandleFast(ctx: *anyopaque, rest: []const u8) !void {
+        noinline fn commandHandleFast(ctx: *anyopaque, rest: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             try session_commands.Commands(App).handleFast(app, agents.screenAgentOf(app), rest);
         }
 
-        fn commandHandleUltrafast(ctx: *anyopaque, rest: []const u8) !void {
+        noinline fn commandHandleUltrafast(ctx: *anyopaque, rest: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             try session_commands.Commands(App).handleUltrafast(app, agents.screenAgentOf(app), rest);
         }
 
-        fn commandHandleStatusline(ctx: *anyopaque, rest: []const u8) !void {
+        noinline fn commandHandleStatusline(ctx: *anyopaque, rest: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             if (std.mem.trim(u8, rest, " \t").len == 0) {
                 closeFooterMenus(app);
@@ -2258,27 +2258,27 @@ pub fn Handlers(comptime App: type) type {
             try handleStatuslineCommand(app, rest);
         }
 
-        fn commandHandleNotifications(ctx: *anyopaque, rest: []const u8) !void {
+        noinline fn commandHandleNotifications(ctx: *anyopaque, rest: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             try handleNotificationsCommand(app, rest);
         }
 
-        fn commandHandleTheme(ctx: *anyopaque, rest: []const u8) !void {
+        noinline fn commandHandleTheme(ctx: *anyopaque, rest: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             try handleThemeCommand(app, rest);
         }
 
-        fn commandHandleShell(ctx: *anyopaque, rest: []const u8) !void {
+        noinline fn commandHandleShell(ctx: *anyopaque, rest: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             try handleShellCommand(app, rest);
         }
 
-        fn commandHandleSandbox(ctx: *anyopaque, rest: []const u8) !void {
+        noinline fn commandHandleSandbox(ctx: *anyopaque, rest: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             try handleSandboxCommand(app, rest);
         }
 
-        fn commandHandleWorkspace(ctx: *anyopaque, rest: []const u8) !void {
+        noinline fn commandHandleWorkspace(ctx: *anyopaque, rest: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             if (comptime !@hasDecl(App, "workspaceAccess")) {
                 try app.writeDomainNotice(.{
@@ -2308,7 +2308,7 @@ pub fn Handlers(comptime App: type) type {
             try handleWorkspaceCommand(app, rest);
         }
 
-        fn commandShowVersion(ctx: *anyopaque) !void {
+        noinline fn commandShowVersion(ctx: *anyopaque) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             var label_buf: [update_target.max_version_label_bytes]u8 = undefined;
             const build: update_target.CurrentBuild = .{
@@ -2324,7 +2324,7 @@ pub fn Handlers(comptime App: type) type {
             }, true);
         }
 
-        fn commandUnknown(ctx: *anyopaque, cmd: []const u8) !void {
+        noinline fn commandUnknown(ctx: *anyopaque, cmd: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             try app.writeDomainNotice(.{
                 .topic = "command",

@@ -25,13 +25,15 @@ The Linux platforms, `aarch64-linux` and `x86_64-linux`, run on a Linux host of 
 
 Profile use compiles the functions it judges cold for size, which slows Linux's short commands such as `fx help`. So training keeps a profile for each of the startup scenarios `direct-help`, `direct-version`, `direct-status`, and `direct-sessions`. `direct-doctor` (`fx doctor --all --json`) still trains, but it is not a startup scenario: it waits on doctor's network checks. Before profile use, a first pass applies the production profile to find the startup functions marked `minsize`, and their records are removed from the production profile. Startup functions that stay hot, those the build inlines away, and those any heavy benchmark runs keep their records: the benchmarks build from the production profile, so removing a record they rely on would slow them. Every startup function is also marked `nooutline`, so neither outliner moves its code into shared helpers far from the rest of the startup code. The candidate link places the startup functions first, in the order they first run. lld orders by symbol, and Zig emits every function private, which leaves it no symbol in the object, so before code generation `ir_size.py name-functions` gives the fx candidate's private functions internal linkage: the same code, plus a local symbol that the final link strips. The link fails if any fx function section still has no symbol. In a distributed build, the training shard that runs a startup scenario keeps that scenario's profile and records its hash, and the candidate job collects every startup profile from the shards before it applies the exemption. The candidate job also replays the seed control's recorded link, which names the C runtime, libc, and compiler runtime in the seed's Zig cache by absolute path, so the seed artifact carries those files and the candidate job downloads it to the path the seed job built it in. The link checks each file's hash. `.github/workflows/pgso-linux-arm64.yml` runs the distributed DAG described below for `aarch64-linux` on GitHub-hosted arm64 runners, and runs the driver tests and the unit tests on transformed code in a separate job that the aggregate job waits for. The stable release calls it and ships the aggregate's candidate as the Linux arm64 binary once the binary's SHA-256 matches the qualified candidate in the manifest. `.github/workflows/pgso-linux-x86_64.yml` does the same for `x86_64-linux` on GitHub-hosted x86_64 runners, and differs from the arm64 workflow only in those architecture values. The stable release ships its candidate as the Linux x86_64 binary the same way. By default the release runs every PGSO workflow in one run. In both cases each Linux artifact name starts with `pgso-linux-arm64-` or `pgso-linux-x86_64-`.
 
-Without another check, the behavior corpus is the only test of code after the IR passes and outliners, so a miscompile in code it doesn't reach goes unnoticed. On Linux, `python3 -m scripts.pgso unit-tests --llvm-bin <path> --output-dir <path> --target <target> [--shard <index>/<count>]` runs fx's Zig unit tests on code built through the candidate's transforms. The Linux PGSO workflows on GitHub use three transformed unit test shards. The first shard also runs the driver tests. The parallel runner on a dedicated Linux host runs the driver separately and uses five transformed unit test shards (`--shard 1/5` through `5/5`). `scripts/unit_test_shards.py` balances the assignments with `scripts/unit_test_weights.json`. The aggregate job requires the driver tests and every shard to pass. Before running `--shard` manually, regenerate the unit test import index with `python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig`. It builds the unit test executable with `zig build install-test`, records that link, and emits the executable's bitcode with `outline-helpers` applied (serializing the `fx` binary build ahead of the unit test bitcode compile). It then marks every function `minsize` and `cold` and runs the candidate's profile-use passes without a profile, so the size-only paths, the AArch64 homogeneous prologue and epilogue, and both outliners reach as much code as they can. One outliner run over the whole module needs more memory than a Linux runner has, so it splits the module into four parts with `llvm-split` and applies the candidate's outlining chain to each part on its own, including the outliner guards and retry rounds described below. `llvm-link` then joins the parts, and the step applies the candidate's cleanup and size passes and compiles with the candidate's code generation flags. Finally it relinks the result with the recorded link and `--icf=safe` and runs it from the repository root with an open stdin, as `zig build test` does. When a test fails or the run aborts, the step runs the executable once more, as CI retries a failed E2E file once, and passes only if that run passes. The logs directory keeps both runs' complete output in `unit-tests.json` and `unit-tests-retry.json`. A pass on the retry prints a warning and keeps the first run's failed tests in the step's summary, so a test that passes only on retry stays visible. A failed build or link is never retried. The step also fails when `zero-fill-globals`, `compact-error-names`, `tail-merge-strings`, `cold-memops`, `merge-similar-cold`, or `compress-cold-rodata` skips the module, so none of those passes drops out of the check unnoticed. A test there defines the wasm host's `extern "fx"` functions itself, and Zig rejects such an extern in a static executable that is not position independent. So the test executable is a static PIE and its object adds `-relocation-model=pic`. Both Linux PGSO workflows run this step after the driver tests and upload its `logs` as their own artifact, so the evidence artifact keeps `candidate/fx` and `manifest.json` at its root, where the release reads them.
+Without another check, the behavior corpus is the only test of code after the IR passes and outliners, so a miscompile in code it doesn't reach goes unnoticed. On Linux, `python3 -m scripts.pgso unit-tests --llvm-bin <path> --output-dir <path> --target <target> [--shard <index>/<count>]` runs fx's Zig unit tests on code built through the candidate's transforms. The Linux PGSO workflows on GitHub use three transformed unit test shards. The first shard also runs the driver tests. The parallel runner on a dedicated Linux host runs the driver separately and uses five transformed unit test shards (`--shard 1/5` through `5/5`). `scripts/unit_test_shards.py` balances the assignments with `scripts/unit_test_weights.json`. The aggregate job requires the driver tests and every shard to pass. Before running `--shard` manually, regenerate the unit test import index with `python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig`. It builds the unit test executable with `zig build install-test`, records that link, and emits the executable's bitcode with `outline-helpers` applied (serializing the `fx` binary build ahead of the unit test bitcode compile). It then marks every function `minsize` and `cold` and runs the candidate's profile-use passes without a profile, so the size-only paths, the AArch64 homogeneous prologue and epilogue, and both outliners reach as much code as they can. One outliner run over the whole module needs more memory than a Linux runner has, so it splits the module into four parts with `llvm-split` and applies the candidate's outlining chain to each part on its own, including the outliner guards and retry rounds described below. `llvm-link` then joins the parts, and the step applies the candidate's cleanup and size passes and compiles with the candidate's code generation flags. Finally it relinks the result with the recorded link and `--icf=safe` and runs it from the repository root with an open stdin, as `zig build test` does. When a test fails or the run aborts, the step runs the executable once more, as CI retries a failed E2E file once, and passes only if that run passes. The logs directory keeps both runs' complete output in `unit-tests.json` and `unit-tests-retry.json`. A pass on the retry prints a warning and keeps the first run's failed tests in the step's summary, so a test that passes only on retry stays visible. A failed build or link is never retried. The step also fails when `sparse-constants`, `overlay-constants`, `zero-fill-globals`, `compact-error-names`, `tail-merge-strings`, `cold-memops`, `merge-similar-cold`, `compress-cold-rodata`, `overlay-pointer-constants`, `cold-frame-pointer`, `sret-error-tag`, or `insert-lifetime` skips the module, so none of those passes drops out of the check unnoticed. On `aarch64-linux`, it also enforces `cold-arm64-scheduling` via `TARGET_REQUIRED_PASSES`. A test there defines the wasm host's `extern "fx"` functions itself, and Zig rejects such an extern in a static executable that is not position independent. So the test executable is a static PIE and its object adds `-relocation-model=pic`. Both Linux PGSO workflows run this step after the driver tests and upload its `logs` as their own artifact, so the evidence artifact keeps `candidate/fx` and `manifest.json` at its root, where the release reads them.
 
 Training records execution counts and first-use function timestamps in the same
 continuous profiles. Counter supplements preserve the temporal traces. The
 main PGSO executable uses LLVM's temporal function order through the native
 Apple linker; benchmark and other native release links keep their existing
-paths. Identical-code folding stays disabled. The function-starts table is
+paths. Identical-code folding is enabled on the candidate link (Apple `ld`
+`-deduplicate` on macOS, falling back to `-no_deduplicate` if the link map
+violates the temporal order, and `--icf=safe` on Linux). The function-starts table is
 omitted, matching the existing stripped Zig link. The exact optimized Zig
 runtime object and bundled system-library stub remain the link inputs; the
 selected Xcode SDK supplies re-export stubs. Compatibility and sysroot SDK
@@ -196,8 +198,10 @@ described below. On AArch64, code generation also enables LLVM's homogeneous
 prologue and epilogue. Each function that profile use compiled for size then
 saves and restores its callee-saved registers by calling one of a few dozen
 shared frame helpers instead of repeating those loads and stores inline.
-Functions compiled for speed keep inline prologues. fx builds without frame
-pointers or unwind tables, so the helpers change no stack walking. The measured
+Functions compiled for speed keep inline prologues. fx builds without unwind
+tables, omitting frame pointers on hot functions while `cold-frame-pointer`
+sets `"frame-pointer"="non-leaf"` on cold `minsize` functions, so the helpers
+preserve the expected stack-walking contract. The measured
 heavy benchmark candidates use the same profile-use flags and code generation
 as the fx candidate, so the heavy gates measure the code fx ships. A benchmark
 trained on its own workload keeps the default code generation and a higher cold
@@ -205,11 +209,13 @@ cutoff, because its profile-use IR only selects the functions to transfer into
 the production profile.
 
 LLVM runs the machine outliner by default only on AArch64, where it outlines
-the functions profile use compiled for size. Linux x86_64 asks for it with
-`-enable-machine-outliner=conservative-pgo` on every candidate object, fx and
-benchmark alike, so it outlines only code the profile marks cold. Code without
-profile data counts as hot, and the startup functions are `nooutline`, so
-neither moves into shared helpers.
+the functions profile use compiled for size. On Linux x86_64, production
+candidate objects (`fx`, transformed unit tests, and measured benchmarks) use
+`-enable-machine-outliner=always` (via `FX_X86_64_CODEGEN_FLAGS`, replacing the
+platform default `-enable-machine-outliner=conservative-pgo` used by
+non-production benchmark builds): hot and startup functions are marked
+`nooutline` before code generation, so only cold functions and unprofiled
+IR-outlined helpers move into shared helpers.
 
 LLVM's IR outliner does not compare constants nested inside a constant
 expression. Two regions that differ only in an instruction's constant can share
@@ -268,14 +274,15 @@ them. `zig build` can't pass that flag to one step, so `emit_bitcode` runs
 `pgso-ir` with `--verbose` and then runs the compile it printed again, with the
 flag and `-fno-emit-bin`, which stops before LLVM's passes. The step fails
 unless Zig's own writer wrote the file: LLVM's writer wraps Darwin bitcode, and
-Zig's never does. Two compiles of one commit are not byte-identical, because the
-debug info records the path of the `builtin.zig` Zig generates, and that path
-changes on every fresh compile. A later emit in the same run must match the
-first, so `emit_bitcode` keeps the module under the hash of the optimized one
-`pgso-ir` installed, and reuses it when a `zig build` cache hit installs that
-same file again.
+Zig's never does. Two fresh compiles of one commit are not guaranteed to be byte-identical (for
+example, Zig 0.17 can number anonymous symbols differently across compiles;
+`fx` builds with `-fstrip` and emits no DWARF debug info in `fx.bc`). A later
+emit in the same run must match the first, so `emit_bitcode` keeps the module
+under the hash of the optimized one `pgso-ir` installed, and reuses it when a
+`zig build` cache hit installs that same file again.
 
-Four size passes in [`ir_size.py`](ir_size.py) run through the pinned LLVM C
+The IR size passes in [`ir_size.py`](ir_size.py) and
+[`ir_merge_similar.py`](ir_merge_similar.py) run through the pinned LLVM C
 library. Right after Zig emits bitcode, `outline-helpers` marks small shared
 std helpers `noinline`: the allocator's slice `free`, `remap`, and aligned
 allocation, the writer's `write`, `writeAll`, `writeByte`, and
@@ -317,15 +324,16 @@ folds the stores back into an initializer. `compact-error-names` then reads
 every error name through one function: Zig's `__zig_error_name_table` holds a
 16-byte pointer and length per error, about 26 KB of relocated data, and each
 `@errorName` reads it in place. The function returns the same pointer and
-length from 16-bit offsets into one blob of the same NUL-terminated names.
+length from 16-bit offsets into one blob of the same NUL-terminated names (when
+`__pgso_index_cstrings` is present, rebuilding the offset table once at runtime
+by scanning the NUL-terminated blob instead of storing it in read-only data).
 Where a scalar `select`, a non-clobbering PHI, or a read-only call carries an
 entry or its `+8` length field, the pair goes to a stack slot laid out and
 aligned like the entry, and valid instruction-only constant GEPs into the table
 are lowered to entry reads first. Any entry or use the pass does not recognize
 leaves the table unchanged and records the skip reason, function, and user
 kind; unexpected skips in `zero-fill-globals` or `compact-error-names` fail the
-shipped `fx` build and log a warning while continuing on non-`fx` artifacts. For
-the `fx` candidate and transformed `unit_tests`, `cold-memops` then rewrites
+shipped `fx` build and log a warning while continuing on non-`fx` artifacts. For the `fx` candidate and transformed `unit_tests`, `cold-memops` then rewrites
 non-volatile, constant-length (`> 16` bytes) `llvm.memcpy`, `llvm.memmove`, and
 `llvm.memset` intrinsics inside `minsize` functions into `nobuiltin` libc calls,
 leaving hot functions inline. On `x86_64-linux`, both run it with
@@ -333,9 +341,59 @@ leaving hot functions inline. On `x86_64-linux`, both run it with
 constant byte, of at most 128 bytes that appears at least 24 times instead
 calls one internal `preserve_allcc` helper made of fixed moves, so the caller
 passes no length and keeps its registers live across the call.
-`globaldce,verify` then drops the dead constants.
-Benchmark artifacts receive the other size passes (excluding `cold-memops`) so
-their candidates keep the production code shape. The macOS candidate link passes
+`merge-similar-cold` ([`ir_merge_similar.py`](ir_merge_similar.py)) then merges
+structurally identical local (`internal` or `private`, non-comdat) `minsize`
+functions that differ in up to `max_k` (default 32) scalar integer constants,
+global pointers, or direct callees into a parameterized `_pgso.merged.<id>`
+helper called through thin thunks (replacing non-address-taken zero-difference
+duplicates directly), preserving distinct symbols for address-taken members and
+skipping functions in `logs/no-merge-functions.txt` (executed by benchmark and
+startup profiles). `compress-cold-rodata` then packs cold-only strings,
+non-relocated constants, and (when `__pgso_patch_ptrs` is defined) data-pointer
+tables into compressed chunks inflated lazily once into page-aligned zero-fill
+`.bss` pages that are patched and `mprotect`ed read-only before publishing
+ready state: with `--codec auto`, it selects a single-chunk `zstd -22` payload
+via `__pgso_zstd_once_ro` when available and smaller, falling back to
+raw-deflate chunks via `__pgso_inflate_once_ro` (on `x86_64-linux`, passing
+`--guard-cc preserve_allcc`). It excludes non-`minsize` functions,
+`naked` functions, functions with `catchswitch`, `logs/cold-rodata-exclude.txt`
+(`no-merge-functions.txt` plus functions run by the same-build CLI and TUI
+exclusion probes), and the transitive call graph of crash/panic handlers,
+signal/`atexit` handlers, post-fork pre-exec paths, and the inflater/patcher
+itself; unexpected skips fail the shipped `fx` build and warn on non-`fx`
+artifacts. `tail-merge-strings` then runs after `compress-cold-rodata` (so
+cold-only strings compress before suffix sharing merges them with hot strings),
+folding internal or private `unnamed_addr`, `align 1` byte-string constants that
+are exact suffixes of longer constants into constant GEPs into the superstring
+(NUL-terminated C-strings into longer C-strings; non-NUL byte arrays into longer
+byte arrays or the non-NUL body of surviving C-strings), skipping globals with
+address comparisons, `ptrtoint`, aliases, explicit sections, or `llvm.used`
+entries. `overlay-pointer-constants` then packs remaining cold
+(`minsize`-only) read-only `unnamed_addr` constants holding relocated pointers
+into one shared constant struct by overlaying `undef` holes and filling leftover
+holes with small dense pointer constants without growing the blob. On
+`aarch64-linux` only, `cold-arm64-scheduling` then sets `-use-postra-scheduler`
+and `+disable-latency-sched-heuristic` in `target-features` on `minsize`
+functions so instruction sequences stay canonical for the machine outliner,
+leaving hot `-O2`, `optsize`, and `logs/startup-order.txt` functions unchanged.
+`sret-error-tag` ([`ir_sret_error.py`](ir_sret_error.py)) then rewrites eligible
+local `fastcc` `void` functions with a Zig-style `sret` error-union struct
+parameter (and all direct call sites, defaulting to non-speed-optimized
+functions) to return the `i16` tag as `zeroext i16` in the return register and
+replace matching same-block caller tag loads while leaving the `sret` slot
+writes intact. `insert-lifetime` ([`ir_lifetime.py`](ir_lifetime.py)) then runs
+with `--min-bytes 32` (CLI default 64 bytes) to insert
+`@llvm.lifetime.start.p0` and `@llvm.lifetime.end.p0` intrinsics around static
+`addrspace(0)` entry-block allocas whose uses are proven non-escaping and
+confined to a single reachable basic block, enabling `StackSlotColoring` to
+reuse stack slots across disjoint scopes. `cold-frame-pointer` then runs with
+`--mode non-leaf` after all helper-emitting passes so cold `minsize` functions
+and helpers get `"frame-pointer"="non-leaf"` while hot functions stay `"none"`.
+`globaldce` then drops the dead constants (`opt` verifies input and output by
+default without a trailing `verify` pass). Benchmark artifacts receive
+`sparse-constants`, `overlay-constants`, `zero-fill-globals`,
+`compact-error-names`, and `globaldce` (skipping the `fx` and `unit_tests`
+passes from `cold-memops` through `cold-frame-pointer`). The macOS candidate link passes
 `-deduplicate` for Apple `ld` identical-code folding and `-no_compact_unwind`:
 fx builds without unwind tables, and newer Apple linkers otherwise emit about
 160 KB of compact unwind data. If the link map accounts for all ordered symbols
@@ -347,8 +405,10 @@ and `--addrsig` on objects and link with `--icf=safe`.
 
 Before arm64 code generation, `zeroext-i16` lets callers test a 16-bit return
 value without masking off the upper bits. It changes a private or internal
-`fastcc` definition and all its calls together. It leaves hot functions and
-their direct callees alone, and skips a function if its address escapes, a
+`fastcc` definition and all its calls together. Production arm64 builds pass
+`--allow-hot` so hot functions and their direct callees (such as
+`Io.Writer.writeAll`, which already zero-extends `w0`) participate too; it skips
+a function if its address escapes, a
 call has a different signature, or a return attribute or `musttail` call
 prevents the change. This runs on fx, measured benchmarks, and transformed
 unit tests. If the pass, verification, or link fails, the build retries with
@@ -356,6 +416,20 @@ the original bitcode. `logs/zeroext-i16.json` and the candidate manifest's
 `zeroext_i16` entry record the reason. If the summary file isn't writable,
 `logs/zeroext-i16-fallback.json` takes precedence until the next successful
 summary write.
+
+During AArch64 code generation, when the target linker accepts direct branches
+to `symbol+offset` (`fx`, transformed `unit_tests`, and measured benchmarks on
+`aarch64-linux`; `fx` and transformed `unit_tests` on `aarch64-macos`, where
+`zig cc` rejects branch addends on benchmarks), `emit_candidate_object` runs
+`llc -filetype=asm`, passes the assembly through
+[`outliner_suffix.py`](outliner_suffix.py), and assembles the result with
+`llvm-mc`. That pass redirects direct `b` and `bl` calls from small
+`OUTLINED_FUNCTION_*` helpers whose entire body matches the tail of a longer
+helper to `<big>+<offset>` so the linker dead-strips the smaller helper (and
+verifies Mach-O `N_COLD_FUNC` metadata on macOS). On any error, when no helper
+is eligible, or when a downstream link or verification fails after it applies,
+the pipeline falls back to unmodified `llc -filetype=obj` and records the
+outcome in `logs/outliner-suffix.json`.
 
 `python3 -m scripts.pgso.distributed plan` emits deterministic, non-empty
 GitHub Actions matrices. The remaining distributed subcommands are workflow
@@ -374,7 +448,7 @@ release. Overwrite applies only to an identical attempt-qualified name.
 
 ## Corpus
 
-[`corpus.json`](corpus.json) defines three scenario kinds: direct CLI commands, repeatable training workloads under [`workloads/`](workloads/), and deterministic E2E suites under `tests/e2e/`. Training runs five direct CLI commands (`direct-help`, `direct-version`, `direct-status`, `direct-doctor`, `direct-sessions`) plus eight repeatable workloads covering streaming and tool turns, file search and edits, markdown and long transcripts, session save/resume and compaction, stdio and HTTP MCP dispatch, ACP sessions, TUI rendering and resize, and permission prompts. Each workload runs the real instrumented `fx` binary against local scripted fixtures with isolated homes, isolated tmux sockets where needed, no live credentials, no network, no sound, and no Keychain access, and verifies its own completion before profile merge. A bounded `profile_runs` count (1 to 100, default 1) can weight a direct training command or a training workload without duplicating manifest entries or final behavior checks; repeated workload runs each receive a fresh scenario home. The remaining deterministic E2E files verify the final candidate without influencing LLVM's hot and cold classification.
+[`corpus.json`](corpus.json) defines three scenario kinds: direct CLI commands, repeatable training workloads under [`workloads/`](workloads/), and deterministic E2E suites under `tests/e2e/`. Training runs five direct CLI commands (`direct-help`, `direct-version`, `direct-status`, `direct-doctor`, `direct-sessions`) plus 13 repeatable workloads (12 named `workload-*` plus `direct-tui-first-frame`) covering streaming and tool turns, file search and edits, markdown and long transcripts, session save/resume and compaction, stdio and HTTP MCP dispatch, ACP sessions, TUI rendering and resize, permission prompts, CLI config errors, auth providers, gateway errors and vision, session recovery and fork, and TUI first-frame bootstrap. Each workload runs the real instrumented `fx` binary against local scripted fixtures with isolated homes, isolated tmux sockets where needed, no live credentials, no network, no sound, and no Keychain access, and verifies its own completion before profile merge. A bounded `profile_runs` count (1 to 100, default 1) can weight a direct training command or a training workload without duplicating manifest entries or final behavior checks; repeated workload runs each receive a fresh scenario home. The remaining deterministic E2E files verify the final candidate without influencing LLVM's hot and cold classification.
 
 Every root `tests/e2e/*.test.ts` file must be classified as training, verification-only, or intentionally excluded, and every root `scripts/pgso/workloads/*.ts` file must be registered as a training workload. The corpus loader fails on missing, duplicate, stale, or unclassified files, so a new E2E owner or workload cannot silently bypass release qualification. New tests added to an already classified E2E file inherit that file's classification.
 
@@ -494,7 +568,7 @@ Where a library differs from an executable, the addon build differs from the fx 
 - On Linux, Zig links the instrumented addon too, with the profile runtime. On Darwin, Zig's Mach-O linker drops the profile records under dead stripping and resolves their relative references to the counters wrongly, so `clang` links it with Apple's linker and profile sections aligned to the host's page, as for the fx candidate, taking the minimum macOS version and Zig's compiler runtime from Zig's own link of the object. On both, each process keeps its counts in its file as it runs (`%c`): a process that writes them at exit while an addon thread still runs crashes.
 - After profile use come `sparse-constants`, `overlay-constants`, `compact-error-names`, and `cold-memops`. `zero-fill-globals` needs a `main` and does not run.
 - The candidate has no IR outliner and no machine outliner. On the addon, `check-outlined` rejected an outlined function whose constant expression the outliner had rebuilt from a parameter. On AArch64, where LLVM runs the machine outliner on size-compiled code by default, it made the small-chunk stream up to 10% slower and took about 40% of the frame-record setups out of their functions, which crash reports and profilers walk; the candidate's code generation passes `-enable-machine-outliner=never` on every target. The ReleaseSafe control, which Publish libfx ships for Intel macOS, keeps Zig's own code generation.
-- The candidate must export what the control exports, hold no profile or unwind sections, set up at least as many frame records as the control, and show ReleaseSafe's checks in its IR.
+- The candidate must export what the control exports, hold no profile or unwind sections, set up at least `MIN_FRAME_RECORDS` (1000) frame records (matching `sdk/tests/test-package-size.mjs`), and show ReleaseSafe's checks in its IR.
 - The speed gate times both addons once a round, in alternating order, over 40 rounds: the warm prompt's first text and completion and each stream case of `bench-runtime.mjs`, and the run time of `bench-capacity.mjs`. It fails when, in the median round, the candidate's p50 or p95 is more than 10% above the control's in that round. Each p50 and p95 is the nearest-rank percentile that the fx candidate's gate reads (`qualify.py` `percentile`), so it is the time of one sample. Each round has 100 warm prompts and 100 samples of each stream, so five samples lie above each p95 and one slow sample does not set it. A slow moment of a shared runner lands in a few rounds: in one CI run it made the control's warm p95 over all samples 11% slower than the candidate's, while the median round was 1% slower. One measurement decides, and a failure is not measured again, though the fx candidate's gate measures a speed failure once more. The median of paired rounds already leaves out a runner's slow moments: in four runs on Linux x86_64 and Intel macOS, a second ReleaseSafe addon measured against the control stayed within 3.6% of it in every metric. A second measurement that could overrule the first would pass a candidate that either of two measurements passes, which makes the limit looser than 10%. A failed gate stops the job before the addon ships, and a person can run the job again.
 - Publish libfx builds the Intel macOS addon without a profile. There the 16 x 64 KiB stream came out 14% to 19% slower in every variant measured: the shipped settings, code generation at `-O=3`, without the size passes, without `outline-helpers`, and with the cold cutoff at 990000. A `default<O3>` build through the same `opt` and `llc`, with no profile, matched Zig's own build when `llc` ran at `-O=3`, so the slowdown comes with profile use.
 - Publish libfx builds the Apple silicon addon without a profile too, because the speed gate cannot hold the limit on its `macos-15` runner. There the gate measured the ReleaseSafe addon against a copy of itself more than 10% apart in every A/A run: 18% and 19% on the warm prompt's first text and completion p95 with 100 warm prompts a round, and 13% on the 1000 x 1 B stream's p95 and 19% on the 1 x 1 B stream's p95 with 1000 warm prompts and 100 stream samples a round. Each other way of combining the rounds that was tried on those samples, the p95 over every sample, over pairs of rounds, and a trimmed mean of the rounds, also moved by more than 10% in one of the runs. On Linux x86_64 an A/A run stayed within 2%. `addon.py` still builds and measures the addon on Apple silicon.
@@ -504,7 +578,7 @@ Where a library differs from an executable, the addon build differs from the fx 
 
 The nightly qualification builds every candidate from fresh profiles and checks every identity strictly, so a change that breaks the pipeline shows up only the next night. The `pgso-stale-linux-arm64` job in `.github/workflows/nightly.yml` and `.github/workflows/pr.yml` finds such a break within hours. Every two hours `nightly.yml` checks main's newest commit, unless an earlier scheduled check built and reported that commit, and `pr.yml` runs the `pgso-stale` group (`scripts/ci_checks/platform.json`) on pull requests that change `scripts/pgso/`, a script it imports (`scripts/child_process.py`, `scripts/clean_git.py`, `scripts/release_dry_run.py`, `scripts/zig_imports.py`, or `scripts/zig_verbose.py`) or the package file `scripts/__init__.py`, the smoke test it runs on the candidate (`scripts/smoke-binary.sh`), or `build.zig`. The `pgso-stale-macos-arm64` job in `.github/workflows/nightly.yml` runs the same check for macOS arm64 every six hours on main's newest commit, with the same skip rule, in one macos-15 job; macOS runners are scarce, so pull requests do not run it. Neither qualifies a release, and the nightly and release qualifications never call them.
 
-`python3 -m scripts.pgso.stale find-profile` picks the newer of the last qualified `release-dry-run.yml` candidate artifact on main and the last `nightly.yml` stale-only refreshed artifact (`pgso-stale-profile-linux-arm64` or `pgso-stale-profile-macos-arm64`, listed directly by exact artifact name so refreshes stay visible across their 7-day retention window without fanning out across `nightly.yml` runs); `TARGETS` in `stale.py` names each target's jobs, artifacts, workflow, and issues. When a newer nightly qualification passes, `find-profile` switches back to it automatically. That artifact is the one source of the profile: `profiles/merged.profdata`, the production profile after the benchmark supplements and the startup exemption (or the workloads-only refreshed profile), and the no-merge and cold-rodata lists in its `logs/`, with the startup exemption and startup order lists on a target that trains startup scenarios (Linux, not macOS). `python3 -m scripts.pgso.stale candidate` rebuilds the control and the bitcode from the checkout, applies that profile with those lists, outlines, runs the `ir_size.py` passes, links, and runs the candidate gates: the binary layout against the control, the release-safe IR evidence, the target's size ceiling and preferred headroom, and the candidate's `help` and `--version`. The workflow then smoke-tests the candidate.
+`python3 -m scripts.pgso.stale find-profile` picks the newer of the last qualified `release-dry-run.yml` candidate artifact on main and the last `nightly.yml` stale-only refreshed artifact (`pgso-stale-profile-linux-arm64` or `pgso-stale-profile-macos-arm64`, listed directly by exact artifact name so refreshes stay visible across their 7-day retention window without fanning out across `nightly.yml` runs); `TARGETS` in `stale.py` names each target's jobs, artifacts, workflow, and issues. When a newer nightly qualification passes, `find-profile` switches back to it automatically. That artifact is the one source of the profile: `profiles/merged.profdata`, the production profile after the benchmark supplements and the startup exemption (or the workloads-only refreshed profile), and the no-merge and cold-rodata lists in its `logs/`, with the startup exemption and startup order lists on both Linux and macOS (both train startup scenarios, and the macOS stale refresh uploads `startup-exempt.txt` and `startup-order.txt` alongside them). `python3 -m scripts.pgso.stale candidate` rebuilds the control and the bitcode from the checkout, applies that profile with those lists, outlines, runs the `ir_size.py` passes, links, and runs the candidate gates: the binary layout against the control, the release-safe IR evidence, the target's size ceiling and preferred headroom, and the candidate's `help` and `--version`. The workflow then smoke-tests the candidate.
 
 When no profile exists or the checkout has drifted past `MAX_STALE_MISMATCH_SHARE` (10%), `find-profile` and `candidate` exit with code `75` (`EXIT_PROFILE_STALE`, distinct from `1` for real PGSO failures and `2` for CLI usage errors) and emit `status: "profile_stale"` in their JSON output or `manifest.json`. Both `pr.yml` and `nightly.yml` treat exit `75` as a profile freshness notice only when `status == "profile_stale"` is present, so a stale profile does not fail pull requests or blame main while real PGSO failures still fail.
 

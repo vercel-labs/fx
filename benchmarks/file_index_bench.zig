@@ -13,6 +13,8 @@
 const std = @import("std");
 const file_index = @import("file_index");
 
+pub const panic = @import("simple_panic.zig").panic;
+
 const default_path_count: usize = file_index.max_indexed_files;
 const default_iters_per_query: usize = 500;
 const max_iters_per_query: usize = default_iters_per_query * 10;

@@ -29,6 +29,8 @@ pub fn addModule(b: *std.Build) *std.Build.Module {
     emitThemesPack(b, wf, w);
     emitSingleFile(b, wf, w, "review_policy", "src/core/permissions/review_policy_template.txt");
     emitSingleFile(b, wf, w, "bring_back", "src/core/runner/vercel/bring_back_script.txt");
+    emitSingleFile(b, wf, w, "system_prompt", "src/builtins/system_prompt.md");
+    emitSingleFile(b, wf, w, "click_caf", "src/core/notifications/click.caf");
     emitPack(b, wf, w, "shell_capture", &.{
         "src/core/terminal/capture_zsh_script.txt",
         "src/core/terminal/capture_bash_script.txt",

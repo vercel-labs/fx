@@ -1577,7 +1577,7 @@ const compact_mapping_count: usize = blk: {
             continue;
         }
         const run = best_run(index);
-        index += if (run.len >= 3) run.len else 1;
+        index += if (run.len >= 2) run.len else 1;
         count += 1;
     }
     break :blk count;
@@ -1595,7 +1595,7 @@ const compact_mappings: [compact_mapping_count]CompactMapping = blk: {
             continue;
         }
         const run = best_run(index);
-        const len = if (run.len >= 3) run.len else 1;
+        const len = if (run.len >= 2) run.len else 1;
         const last = mappings[index + len - 1];
         const delta = @as(i22, @intCast(first.to)) -
             @as(i22, @intCast(first.from));
@@ -1603,7 +1603,7 @@ const compact_mappings: [compact_mapping_count]CompactMapping = blk: {
             .first = first.from,
             .last = last.from,
             .delta = @intCast(delta),
-            .step_two = run.step_two and len >= 3,
+            .step_two = run.step_two and len >= 2,
         };
         result_index += 1;
         index += len;
@@ -1668,7 +1668,7 @@ test "Unicode simple fold matches the reference for every codepoint" {
 }
 
 test "Unicode simple fold runtime data stays within budget" {
-    try std.testing.expect(runtime_mapping_bytes <= 1_840);
+    try std.testing.expect(runtime_mapping_bytes <= 1_664);
 }
 
 test "Unicode simple fold covers representative C and S mappings" {

@@ -991,6 +991,22 @@ pub const Runtime = struct {
         return std.mem.readInt(u64, digest[0..8], .little) | 1;
     }
 
+    const ManagedExecutionScope = struct {
+        runtime: *Runtime,
+        alloc: Allocator,
+        operation_id: []const u8,
+        profile_arena: std.heap.ArenaAllocator,
+        admission_arena: std.heap.ArenaAllocator,
+        remembered_call: bool = false,
+
+        noinline fn deinit(self: *ManagedExecutionScope) void {
+            self.admission_arena.deinit();
+            if (self.remembered_call) self.runtime.forgetCall(self.operation_id);
+            self.profile_arena.deinit();
+            self.alloc.free(self.operation_id);
+        }
+    };
+
     pub fn executeManaged(
         self: *Runtime,
         alloc: Allocator,
@@ -1006,53 +1022,41 @@ pub const Runtime = struct {
             options.invocation_id,
             identity_epoch,
         );
-        defer alloc.free(operation_id);
+        var scope: ManagedExecutionScope = .{
+            .runtime = self,
+            .alloc = alloc,
+            .operation_id = operation_id,
+            .profile_arena = std.heap.ArenaAllocator.init(alloc),
+            .admission_arena = std.heap.ArenaAllocator.init(self.alloc),
+        };
+        defer scope.deinit();
         const from_root = std.mem.eql(u8, options.caller_id, self.root_id);
 
-        switch (request.*) {
-            .wait => {
-                if (!from_root) return self.refuse(alloc, .{ .caller_unavailable = .not_owner });
-                return self.waitForMail(alloc, options);
-            },
-            .status => {
-                if (!from_root) return self.refuse(alloc, .{ .caller_unavailable = .not_owner });
-                return self.statusOf(alloc, request.status.agent);
-            },
-            .stop => {
-                if (!from_root) return self.refuse(alloc, .{ .caller_unavailable = .not_owner });
-                return self.stopChild(alloc, request.stop.agent);
-            },
-            .close => {
-                if (!from_root) return self.refuse(alloc, .{ .caller_unavailable = .not_owner });
-                return switch (request.close) {
-                    .one => |agent| self.closeNamed(alloc, agent),
-                    .many => |agents_list| self.closeMany(alloc, agents_list),
-                };
-            },
-            .approve => {
-                if (!from_root) return self.refuse(alloc, .{ .caller_unavailable = .not_owner });
-                return self.answerApproval(alloc, request.approve.agent, .once, null, options.approval_check);
-            },
-            .deny => {
-                if (!from_root) return self.refuse(alloc, .{ .caller_unavailable = .not_owner });
-                return self.answerApproval(alloc, request.deny.agent, .deny, request.deny.message, null);
-            },
-            .message => {},
-        }
         if (request.toParent()) return self.messageParent(alloc, request.message.message, options, from_root);
         if (!from_root) return self.refuse(alloc, .{ .caller_unavailable = .not_owner });
+
+        switch (request.*) {
+            .wait => return self.waitForMail(alloc, options),
+            .status => return self.statusOf(alloc, request.status.agent),
+            .stop => return self.stopChild(alloc, request.stop.agent),
+            .close => return switch (request.close) {
+                .one => |agent| self.closeNamed(alloc, agent),
+                .many => |agents_list| self.closeMany(alloc, agents_list),
+            },
+            .approve => return self.answerApproval(alloc, request.approve.agent, .once, null, options.approval_check),
+            .deny => return self.answerApproval(alloc, request.deny.agent, .deny, request.deny.message, null),
+            .message => {},
+        }
 
         // A new child's profile sets its model and effort unless the
         // request names them. Loading it here refuses an unknown profile, or
         // one that would nest subagents, before any child exists.
-        var profile_arena = std.heap.ArenaAllocator.init(alloc);
-        defer profile_arena.deinit();
         var profiled = options;
         var model_override = request.override();
         // What the profile set, which a new child keeps (`child_state.Child`).
         var started_with: ?started_with_mod.StartedWith = null;
         if (model_override.profile) |name| {
-            const profile = switch (try loadChildProfile(profile_arena.allocator(), self.profile_cache.?.roots, name)) {
+            const profile = switch (try loadChildProfile(scope.profile_arena.allocator(), self.profile_cache.?.roots, name)) {
                 .rejected => |failure| return self.encodeManaged(alloc, failure),
                 .loaded => |value| value,
             };
@@ -1081,11 +1085,8 @@ pub const Runtime = struct {
         // Remembered before admission, which can start the work and see it
         // end before returning. Only a started or waiting work keeps it.
         try self.rememberCall(operation_id, options.invocation_id);
-        var keep_call = false;
-        defer if (!keep_call) self.forgetCall(operation_id);
-        var admission_arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer admission_arena.deinit();
-        const admission_alloc = admission_arena.allocator();
+        scope.remembered_call = true;
+        const admission_alloc = scope.admission_arena.allocator();
         const agent = request.message.agent;
         // A second pass runs only when the child went idle while this
         // message waited for the admission lock (the `.feedback` arm).
@@ -1095,8 +1096,9 @@ pub const Runtime = struct {
             switch (admitted) {
                 .feedback => |target| {
                     const delivery = steer: {
-                        self.admission_mutex.lockUncancelable(io_mod.getIo());
-                        defer self.admission_mutex.unlock(io_mod.getIo());
+                        const io = io_mod.getIo();
+                        self.admission_mutex.lockUncancelable(io);
+                        defer self.admission_mutex.unlock(io);
                         // Older messages for this child wait their turn; a new one
                         // never joins the running turn past them. A turn the user
                         // started has no slot to join, so they wait for it too.
@@ -1145,9 +1147,9 @@ pub const Runtime = struct {
                                         break;
                                     }
                                     const wait_ms = if (rechecks) @min(deadline - now, start_wait_recheck_ms) else deadline - now;
-                                    self.admission_mutex.unlock(io_mod.getIo());
+                                    self.admission_mutex.unlock(io);
                                     self.managed.awaitStartChange(seen, .{ .duration = .{ .raw = .fromMilliseconds(wait_ms), .clock = .awake } });
-                                    self.admission_mutex.lockUncancelable(io_mod.getIo());
+                                    self.admission_mutex.lockUncancelable(io);
                                     seen = self.managed.startChanges();
                                     // Main's turn was cancelled, or fx is quitting.
                                     if (options.cancel_flag) |cancel| if (cancel.load(.seq_cst)) return error.Cancelled;
@@ -1199,7 +1201,7 @@ pub const Runtime = struct {
                             error.ReceiverRestarting => return self.refuse(alloc, .child_restarting),
                             else => |other| return other,
                         };
-                        keep_call = true;
+                        scope.remembered_call = false;
                         if (options.observer) |observer| observer.emit(.{ .delegation = .{ .call_id = options.invocation_id, .child_id = target.child_id, .work_id = operation_id, .phase = .dispatched } });
                         var buf: [sent_result_bytes]u8 = undefined;
                         const rule = self.waitingRuleLocked(target.child_id) orelse self.reportRuleOf(agent);
@@ -1221,7 +1223,7 @@ pub const Runtime = struct {
                 },
                 .rejected => |failure| return self.refuse(alloc, failure.refusal),
                 .ready => |ready| {
-                    keep_call = true;
+                    scope.remembered_call = false;
                     if (options.observer) |observer| observer.emit(.{ .delegation = .{ .call_id = options.invocation_id, .child_id = ready.child_id, .work_id = operation_id, .phase = .dispatched } });
                     var buf: [sent_result_bytes]u8 = undefined;
                     const sent = sentResult(&buf, agent, self.owner_has_parent, self.reportRuleOf(agent));
@@ -3052,7 +3054,7 @@ pub const Runtime = struct {
     /// `wait`: blocks on the caller's own worker until a report or message
     /// is queued for it, a child's work ends with nothing to post, or the
     /// caller is stopped. Returns at once when nothing can still arrive.
-    fn waitForMail(self: *Runtime, alloc: Allocator, options: ExecuteOptions) !ManagedExecutionResult {
+    noinline fn waitForMail(self: *Runtime, alloc: Allocator, options: ExecuteOptions) !ManagedExecutionResult {
         const worker = options.caller_worker orelse return self.refuse(alloc, .wait_unavailable);
         if (options.cancel_flag) |flag| if (flag.load(.seq_cst)) return error.Cancelled;
         if (try self.holdForUserAnswer(options)) {
@@ -3362,7 +3364,7 @@ pub const Runtime = struct {
     }
 
     /// `status`: each subagent, or the one named, with what it is doing.
-    fn statusOf(self: *Runtime, alloc: Allocator, agent: ?[]const u8) !ManagedExecutionResult {
+    noinline fn statusOf(self: *Runtime, alloc: Allocator, agent: ?[]const u8) !ManagedExecutionResult {
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         const a = arena.allocator();
@@ -3427,7 +3429,7 @@ pub const Runtime = struct {
 
     /// `stop`: ends the named child's running turn, which then owes no
     /// report, and drops the messages waiting for it.
-    fn stopChild(self: *Runtime, alloc: Allocator, agent: []const u8) !ManagedExecutionResult {
+    noinline fn stopChild(self: *Runtime, alloc: Allocator, agent: []const u8) !ManagedExecutionResult {
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         const a = arena.allocator();
@@ -3473,7 +3475,7 @@ pub const Runtime = struct {
     /// and a check that refuses, fails, or cannot be made refuses the request
     /// (R4.2). `deny` only refuses, so it needs no check. The request is
     /// allowed once, or refused with the reason the child reads.
-    fn answerApproval(
+    noinline fn answerApproval(
         self: *Runtime,
         alloc: Allocator,
         agent: []const u8,
@@ -3723,7 +3725,7 @@ pub const Runtime = struct {
     }
 
     /// `close`: closes the named child for good (`closeChild`).
-    fn closeNamed(self: *Runtime, alloc: Allocator, agent: []const u8) !ManagedExecutionResult {
+    noinline fn closeNamed(self: *Runtime, alloc: Allocator, agent: []const u8) !ManagedExecutionResult {
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         const a = arena.allocator();
@@ -3848,7 +3850,7 @@ pub const Runtime = struct {
 
     /// `close` with `agents`: closes each unique name in order, reporting one
     /// line per name and ending with the reopen note.
-    fn closeMany(self: *Runtime, alloc: Allocator, agents_list: []const []const u8) !ManagedExecutionResult {
+    noinline fn closeMany(self: *Runtime, alloc: Allocator, agents_list: []const []const u8) !ManagedExecutionResult {
         return self.closeManyWith(alloc, agents_list, callCloseChild);
     }
 
@@ -4071,7 +4073,7 @@ pub const Runtime = struct {
     /// `message{agent: "parent"}`: a child of this host writes to the
     /// host's owner, and the owner, when it is a subagent, writes to its
     /// own parent. The message arrives framed as the subagent's.
-    fn messageParent(self: *Runtime, alloc: Allocator, text: []const u8, options: ExecuteOptions, from_root: bool) !ManagedExecutionResult {
+    noinline fn messageParent(self: *Runtime, alloc: Allocator, text: []const u8, options: ExecuteOptions, from_root: bool) !ManagedExecutionResult {
         if (from_root and !self.owner_has_parent) return self.refuse(alloc, .{ .no_parent = .none });
         const sink = self.report_sink orelse return self.refuse(alloc, .{ .no_parent = .unreachable_now });
         var arena = std.heap.ArenaAllocator.init(alloc);

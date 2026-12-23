@@ -1,4 +1,5 @@
 const std = @import("std");
+const sort_utils = @import("../shared/sort_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -297,7 +298,7 @@ pub fn migrateV1ToV2(alloc: Allocator, state: State) !State {
         try mergeMigrationCandidate(alloc, &migrated, rule, key);
     }
 
-    std.mem.sortUnstable(Rule, migrated.rules.items, {}, ruleIdLessThan);
+    sort_utils.sort(Rule, migrated.rules.items, {}, ruleIdLessThan);
     try validateSchema(migrated, schema_version);
     return migrated;
 }

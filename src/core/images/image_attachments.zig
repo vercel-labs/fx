@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const file_links = @import("../file_links/file_links.zig");
 const collections = @import("../shared/collections.zig");
 const agents = @import("../agents/agents.zig");
@@ -364,7 +365,7 @@ pub const TooLargeImage = struct {
 
 fn writeImageSubject(writer: *std.Io.Writer, id: ?usize, name: ?[]const u8) std.Io.Writer.Error!void {
     if (id) |number| {
-        try writer.print("Image #{d}", .{number});
+        try fmt_rt.print(writer, "Image #{d}", .{number});
         if (name) |file_name| try writer.print(" ({f})", .{text_utils.terminalSafe(file_name)});
     } else if (name) |file_name| {
         try writer.print("{f}", .{text_utils.terminalSafe(file_name)});
@@ -377,7 +378,7 @@ fn writeImageSubject(writer: *std.Io.Writer, id: ?usize, name: ?[]const u8) std.
 fn writeByteSize(writer: *std.Io.Writer, bytes: u64) std.Io.Writer.Error!void {
     const kib: u64 = 1024;
     const mib: u64 = 1024 * kib;
-    if (bytes < mib) return writer.print("{d} KiB", .{@max(1, (bytes + kib / 2) / kib)});
+    if (bytes < mib) return fmt_rt.print(writer, "{d} KiB", .{@max(1, (bytes + kib / 2) / kib)});
     // A sparse file's size can fill the u64, so the tenths need more bits.
     const tenths = (@as(u128, bytes) * 10 + mib / 2) / mib;
     try writer.print("{d}.{d} MiB", .{ tenths / 10, tenths % 10 });
@@ -388,7 +389,7 @@ fn writeByteSize(writer: *std.Io.Writer, bytes: u64) std.Io.Writer.Error!void {
 fn writeTooLargeNotice(writer: *std.Io.Writer, image: TooLargeImage) std.Io.Writer.Error!void {
     try writeImageSubject(writer, image.id, image.name);
     const size = image.size_bytes orelse {
-        try writer.print(" is more than the {d} MiB fx reads", .{max_source_image_bytes / (1024 * 1024)});
+        try fmt_rt.print(writer, " is more than the {d} MiB fx reads", .{max_source_image_bytes / (1024 * 1024)});
         return writer.writeAll(", so fx did not attach it. Attach a smaller copy.");
     };
     // Smaller files are refused only when they change while fx reads them.
@@ -396,11 +397,11 @@ fn writeTooLargeNotice(writer: *std.Io.Writer, image: TooLargeImage) std.Io.Writ
     try writer.writeAll(" is ");
     try writeByteSize(writer, size);
     if (size > max_source_image_bytes) {
-        try writer.print(", more than the {d} MiB fx reads", .{max_source_image_bytes / (1024 * 1024)});
+        try fmt_rt.print(writer, ", more than the {d} MiB fx reads", .{max_source_image_bytes / (1024 * 1024)});
     } else if (image.is_png) {
         try writer.writeAll(", more than a model takes, and fx could not read this PNG to make a smaller copy");
     } else {
-        try writer.print(", more than the {d} MiB fx keeps of an image it cannot shrink (fx shrinks only PNG images)", .{max_image_bytes / (1024 * 1024)});
+        try fmt_rt.print(writer, ", more than the {d} MiB fx keeps of an image it cannot shrink (fx shrinks only PNG images)", .{max_image_bytes / (1024 * 1024)});
     }
     try writer.writeAll(", so fx did not attach it. Attach a smaller copy.");
 }
@@ -416,9 +417,9 @@ pub fn tooLargeNotice(alloc: std.mem.Allocator, image: TooLargeImage) std.mem.Al
 /// Says that fx stored a smaller copy of an image, and why.
 fn writeFittedNotice(writer: *std.Io.Writer, attachment: types.ImageAttachment, fit: types.ImageFit) std.Io.Writer.Error!void {
     try writeImageSubject(writer, attachment.id, std.Io.Dir.path.basename(attachment.path));
-    try writer.print(" is a {d}×{d} PNG of ", .{ fit.original_width, fit.original_height });
+    try fmt_rt.print(writer, " is a {d}×{d} PNG of ", .{ fit.original_width, fit.original_height });
     try writeByteSize(writer, fit.original_bytes);
-    try writer.print(", more than a model takes ({d} MiB encoded and {d} pixels per side), so fx attached a {d}×{d} JPEG copy of ", .{
+    try fmt_rt.print(writer, ", more than a model takes ({d} MiB encoded and {d} pixels per side), so fx attached a {d}×{d} JPEG copy of ", .{
         image_data.max_encoded_image_bytes / (1024 * 1024),
         image_data.max_single_image_dimension,
         fit.copy_width,
@@ -757,7 +758,7 @@ pub fn captureInlineImageBytesInMemory(
     if (!image_data.fitsEncodedImageLimit(bytes.len)) return error.ImageTooLarge;
     const owned_bytes = try alloc.dupe(u8, bytes);
     errdefer alloc.free(owned_bytes);
-    const owned_path = try alloc.print(inline_image_path_prefix ++ "{d}", .{image_id});
+    const owned_path = try fmt_rt.allocPrint(alloc, inline_image_path_prefix ++ "{d}", .{image_id});
     errdefer alloc.free(owned_path);
     const owned_media_type = try alloc.dupe(u8, declared_media_type);
     errdefer alloc.free(owned_media_type);
@@ -821,7 +822,8 @@ fn captureImageSnapshotFromOpenFileWithBudget(
     const media_type = try alloc.dupe(u8, metadata.media_type);
     errdefer alloc.free(media_type);
 
-    const final_name = try alloc.print(
+    const final_name = try fmt_rt.allocPrint(
+        alloc,
         "image-{d}-{s}.bin",
         .{ attachment.id, metadata.digest_hex[0..16] },
     );
@@ -991,7 +993,7 @@ fn fittedCopyFor(
 /// every request: at most `image_data.max_image_dimension` per side, the
 /// limit with over 20 images, and 5 MiB encoded. Null when fx cannot read
 /// the PNG.
-fn writeFittedCopy(
+noinline fn writeFittedCopy(
     alloc: std.mem.Allocator,
     dir: std.Io.Dir,
     source_name: []const u8,
@@ -1158,7 +1160,7 @@ pub fn withholdDroppedImages(arena: std.mem.Allocator, messages: []const types.C
                 const notice = if (dropped_tools == 1)
                     "[1 image from this result is no longer in this session, which keeps only its newest images.]\n"
                 else
-                    try arena.print("[{d} images from this result are no longer in this session, which keeps only its newest images.]\n", .{dropped_tools});
+                    try fmt_rt.allocPrint(arena, "[{d} images from this result are no longer in this session, which keeps only its newest images.]\n", .{dropped_tools});
                 projected[index].content = try std.mem.concat(arena, u8, &.{ notice, message.content orelse "" });
             }
         }
@@ -1174,7 +1176,7 @@ pub fn withholdDroppedImages(arena: std.mem.Allocator, messages: []const types.C
         var next: usize = 0;
         for (message.images) |image| {
             if (image.droppedFromSession()) {
-                notice.writer.print("[Image #{d} is no longer in this session, which keeps only its newest images.]\n", .{image.id}) catch return error.OutOfMemory;
+                fmt_rt.print(&notice.writer, "[Image #{d} is no longer in this session, which keeps only its newest images.]\n", .{image.id}) catch return error.OutOfMemory;
             } else {
                 kept[next] = image;
                 next += 1;
@@ -1223,7 +1225,7 @@ pub fn withholdEarlierImages(
                 next += 1;
                 continue;
             }
-            notice.writer.print("[Image #{d} was not sent with this request: {s}]\n", .{ image.id, reason }) catch return error.OutOfMemory;
+            fmt_rt.print(&notice.writer, "[Image #{d} was not sent with this request: {s}]\n", .{ image.id, reason }) catch return error.OutOfMemory;
         }
         projected[index].images = dropped;
         projected[index].content = try std.mem.concat(arena, u8, &.{ notice.written(), message.content orelse "" });
@@ -1238,22 +1240,22 @@ fn writeWithheldAttachmentNotice(
     max_dimension: u32,
 ) std.Io.Writer.Error!void {
     if (dimensions) |size| {
-        try writer.print("[Image #{d} not sent: {s} is {d}x{d} pixels. This request permits at most {d} per side and 5 MiB encoded per image. ", .{ attachment.id, attachment.media_type, size.width, size.height, max_dimension });
+        try fmt_rt.print(writer, "[Image #{d} not sent: {s} is {d}x{d} pixels. This request permits at most {d} per side and 5 MiB encoded per image. ", .{ attachment.id, attachment.media_type, size.width, size.height, max_dimension });
     } else if (attachment.source_ref != null and attachment.inline_data == null and imageFile(attachment) == null) {
-        try writer.print("[Image #{d} not sent: only a host source reference was supplied. This request permits at most {d} per side and 5 MiB encoded per image. ", .{ attachment.id, max_dimension });
+        try fmt_rt.print(writer, "[Image #{d} not sent: only a host source reference was supplied. This request permits at most {d} per side and 5 MiB encoded per image. ", .{ attachment.id, max_dimension });
     } else {
-        try writer.print("[Image #{d} not sent: its dimensions could not be verified. ", .{attachment.id});
+        try fmt_rt.print(writer, "[Image #{d} not sent: its dimensions could not be verified. ", .{attachment.id});
     }
     if (attachment.source_ref) |source_ref| {
         try image_data.writeHostImageRecoveryNotice(writer, source_ref, max_dimension);
         return;
     }
     if (attachment.savedPath()) |path| {
-        try writer.print("The original is saved at {s}. Use an available image tool to save a smaller copy to a new file", .{path});
+        try fmt_rt.print(writer, "The original is saved at {s}. Use an available image tool to save a smaller copy to a new file", .{path});
         // Saved files are named .bin or by their hash, which hides the type
         // from tools that choose a decoder by file name.
         if (mediaTypeExtension(attachment.media_type)) |extension| {
-            try writer.print(" ending in {s}", .{extension});
+            try fmt_rt.print(writer, " ending in {s}", .{extension});
         }
         try writer.writeAll(", then read_file the copy. If no image tool is available, ask the user before installing one.]\n");
         return;
@@ -1343,7 +1345,7 @@ pub fn noteAttachmentLocations(arena: std.mem.Allocator, messages: []const types
 
 fn writeSavedImageNote(writer: *std.Io.Writer, image: types.ImageAttachment, path: []const u8) std.Io.Writer.Error!void {
     // Quoted, because a home folder can hold spaces or brackets.
-    try writer.print("[Image #{d} ({s}) is saved at ", .{ image.id, image.media_type });
+    try fmt_rt.print(writer, "[Image #{d} ({s}) is saved at ", .{ image.id, image.media_type });
     try text_utils.writeJsonCompact(path, writer);
     try writer.writeAll(".]");
 }
@@ -1930,7 +1932,8 @@ fn copyVerifiedImageAttachmentToDir(
     const digest = try alloc.dupe(u8, source_digest);
     errdefer alloc.free(digest);
 
-    const final_name = try alloc.print(
+    const final_name = try fmt_rt.allocPrint(
+        alloc,
         "image-{d}-{s}.bin",
         .{ new_id, source_digest[0..16] },
     );
@@ -2094,10 +2097,10 @@ pub fn writeImageBadgeClipped(writer: *std.Io.Writer, image_id: usize, abs_path:
 
 fn writeImageBadgeLabel(writer: *std.Io.Writer, image_id: usize, abs_path: []const u8, max_cells: usize) !void {
     var label_buf: [64]u8 = undefined;
-    const label = try std.mem.print(&label_buf, "[Image {d}]", .{image_id});
+    const label = try fmt_rt.bufPrint(&label_buf, "[Image {d}]", .{image_id});
     var address_buf: [vt_emulator.max_string_bytes]u8 = undefined;
     const address = file_links.address(&address_buf, abs_path);
-    if (address) |linked| try writer.print("\x1b]8;;{s}\x1b\\", .{linked});
+    if (address) |linked| try fmt_rt.print(writer, "\x1b]8;;{s}\x1b\\", .{linked});
     try writer.writeAll(display_width.prefixByWidth(label, max_cells));
     if (address != null) try writer.writeAll("\x1b]8;;\x1b\\");
 }
@@ -2125,7 +2128,7 @@ const ImagePlaceholderMatch = struct { id: usize, length: usize };
 const image_placeholder_prefix = "[Image #";
 
 pub fn writeImagePlaceholder(writer: *std.Io.Writer, id: usize) std.Io.Writer.Error!void {
-    return writer.print("{s}{d}]", .{ image_placeholder_prefix, id });
+    return fmt_rt.print(writer, "{s}{d}]", .{ image_placeholder_prefix, id });
 }
 
 pub fn formatImagePlaceholder(buf: []u8, id: usize) error{NoSpaceLeft}![]const u8 {
@@ -2348,7 +2351,7 @@ fn expandPlaceholdersWithBadgeMode(
                     if (linked) {
                         try writeImageBadge(&badge_buf.writer, img.id, img.path);
                     } else {
-                        try badge_buf.writer.print("[Image {d}]", .{img.id});
+                        try fmt_rt.print(&badge_buf.writer, "[Image {d}]", .{img.id});
                     }
                     const badge_bytes = badge_buf.written();
                     try writer.writeAll(badge_bytes);
@@ -2555,7 +2558,8 @@ pub fn loadClipboardImageAttachment(alloc: std.mem.Allocator, budget: CaptureBud
     const temp_path = try std.Io.Dir.path.join(alloc, &.{ source_dir, "clipboard.png" });
     defer alloc.free(temp_path);
 
-    const write_script = try alloc.print(
+    const write_script = try fmt_rt.allocPrint(
+        alloc,
         "set outFile to POSIX file \"{s}\"\n" ++
             "set pngData to the clipboard as «class PNGf»\n" ++
             "set fileRef to open for access outFile with write permission\n" ++

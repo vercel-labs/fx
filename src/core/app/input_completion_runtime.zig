@@ -1224,6 +1224,14 @@ pub fn CompletionRuntime(comptime App: type) type {
                 }
             }
             if (!state.needsLookup(source)) return;
+            prepareFilePickerLookup(app, source);
+        }
+
+        /// Keeps the large lookup scratch buffers off `prepareFilePicker`'s
+        /// stack frame when no lookup runs.
+        noinline fn prepareFilePickerLookup(app: *App, source: file_index.ReadableRevision) void {
+            const picker = &app.input_runtime.picker;
+            const state = &picker.draft.file_completion;
             const query = picker.activeFilePickerQuery(&app.input_runtime.edit_state) orelse return;
             var decoded_storage: [file_index.max_path_len]u8 = undefined;
             const decoded = query.decoded_query(&decoded_storage) catch {

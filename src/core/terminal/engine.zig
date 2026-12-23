@@ -695,6 +695,41 @@ pub const Grid = struct {
                         i += 1;
                         continue;
                     }
+                    if (b >= 0x20 and b <= 0x7e and !self.pending_wrap and !self.insert_mode and
+                        self.cursor_row >= 1 and self.cursor_row <= self.rows and
+                        self.cursor_col >= 1 and self.cursor_col < self.cols)
+                    {
+                        const row_base = self.rowBase(self.cursor_row);
+                        const style = self.current_style;
+                        var col: usize = @as(usize, self.cursor_col) - 1;
+                        const limit: usize = @as(usize, self.cols) - 1;
+                        const run_start = i;
+                        while (i < bytes.len and col < limit) {
+                            const c = bytes[i];
+                            if (c < 0x20 or c > 0x7e) break;
+                            // Leave ASCII followed by a non-ASCII byte to `writeByte`
+                            // so keycap suffixes (VS16 / U+20E3) stay handled there.
+                            if (i + 1 < bytes.len and bytes[i + 1] >= 0x80) break;
+                            const idx = row_base + col;
+                            if (self.cells[idx].width != 1) {
+                                self.clearWideGlyphAt(self.cursor_row, @intCast(col + 1));
+                            }
+                            self.cells[idx] = .{
+                                .codepoint = c,
+                                .width = 1,
+                                .style = style,
+                            };
+                            col += 1;
+                            i += 1;
+                        }
+                        if (i > run_start) {
+                            self.markTouchedRow(self.cursor_row);
+                            self.cursor_col = @intCast(col + 1);
+                            self.last_printable_idx = row_base + col - 1;
+                            self.last_column_write = null;
+                            continue;
+                        }
+                    }
                     const expected = std.unicode.utf8ByteSequenceLength(b) catch 1;
                     // Keep only a sequence the next read can still complete;
                     // anything else is written now, so no text after it waits.
@@ -708,7 +743,12 @@ pub const Grid = struct {
                     i += try self.writeByte(bytes, i);
                 },
                 .escape => {
-                    try self.dispatchEscape(b);
+                    if (b == '[') {
+                        self.resetCsi();
+                        self.state = .csi;
+                    } else {
+                        try self.dispatchEscape(b);
+                    }
                     i += 1;
                 },
                 .escape_intermediate => {
@@ -765,7 +805,11 @@ pub const Grid = struct {
                     if (self.csi_has_digit or self.csi_param_count > 0) {
                         self.csi_param_count += 1;
                     }
-                    try self.dispatchCsi(b);
+                    if (b == 'm' and self.csi_private == 0) {
+                        try self.applySgr();
+                    } else {
+                        try self.dispatchCsi(b);
+                    }
                     self.state = .normal;
                     i += 1;
                     if (stop_on_sync_start and self.sync_active) return i;
@@ -805,7 +849,7 @@ pub const Grid = struct {
         return i;
     }
 
-    fn dispatchEscape(self: *Grid, byte: u8) !void {
+    noinline fn dispatchEscape(self: *Grid, byte: u8) !void {
         switch (byte) {
             '[' => {
                 self.resetCsi();
@@ -878,7 +922,7 @@ pub const Grid = struct {
         self.csi_intermediate_count = 0;
     }
 
-    fn completePendingUtf8(self: *Grid, bytes: []const u8) !usize {
+    noinline fn completePendingUtf8(self: *Grid, bytes: []const u8) !usize {
         if (bytes.len == 0) return 0;
         // Only continuation bytes extend the sequence. Any other byte, such
         // as the ESC of a following escape sequence, interrupts it.
@@ -897,7 +941,7 @@ pub const Grid = struct {
     /// Writes the pending bytes as they would be written had they arrived in
     /// one read: a valid sequence as its character, and a broken or
     /// interrupted one as one replacement character per byte.
-    fn writePendingUtf8(self: *Grid) !void {
+    noinline fn writePendingUtf8(self: *Grid) !void {
         var pending: @TypeOf(self.utf8_buffer) = undefined;
         const len = self.utf8_len;
         @memcpy(pending[0..len], self.utf8_buffer[0..len]);
@@ -907,7 +951,7 @@ pub const Grid = struct {
         while (index < len) index += try self.writeByte(pending[0..len], index);
     }
 
-    fn dispatchDcsAndFinish(self: *Grid) !void {
+    noinline fn dispatchDcsAndFinish(self: *Grid) !void {
         defer self.cancelControlSequence();
         if (self.string_dropped) return;
         const payload = self.dcs_buffer.items;
@@ -953,7 +997,7 @@ pub const Grid = struct {
         self.string_dropped = false;
     }
 
-    fn dispatchOscAndFinish(self: *Grid) !void {
+    noinline fn dispatchOscAndFinish(self: *Grid) !void {
         defer self.cancelControlSequence();
         if (self.string_dropped) {
             // An OSC 8 too long to keep, an opener or a close with long
@@ -1368,7 +1412,7 @@ pub const Grid = struct {
             if (self.insert_mode) self.insertCells(width);
             self.markTouchedRow(self.cursor_row);
             const idx = self.cellIndex(self.cursor_row, self.cursor_col);
-            self.clearWideGlyphAt(self.cursor_row, self.cursor_col);
+            if (self.cells[idx].width != 1) self.clearWideGlyphAt(self.cursor_row, self.cursor_col);
             if (width == 2) self.clearWideGlyphAt(self.cursor_row, self.cursor_col + 1);
             self.cells[idx] = .{
                 .codepoint = codepoint,
@@ -1572,7 +1616,7 @@ pub const Grid = struct {
         return self.csi_params[index];
     }
 
-    fn dispatchCsi(self: *Grid, final: u8) !void {
+    noinline fn dispatchCsi(self: *Grid, final: u8) !void {
         switch (final) {
             'H', 'f' => self.positionCursor(
                 self.param(0, 1),
@@ -1712,7 +1756,7 @@ pub const Grid = struct {
         self.origin_mode = saved.origin_mode;
     }
 
-    fn setScrollRegion(self: *Grid) void {
+    noinline fn setScrollRegion(self: *Grid) void {
         if (self.csi_private != 0) return;
         const top = clamp(self.param(0, 1), 1, self.rows);
         const bottom = clamp(self.param(1, self.rows), 1, self.rows);
@@ -1810,7 +1854,7 @@ pub const Grid = struct {
         }
     }
 
-    fn deviceStatusReport(self: *Grid) !void {
+    noinline fn deviceStatusReport(self: *Grid) !void {
         const report = self.paramRaw(0, 0);
         if (report == 5 and self.csi_private == 0) {
             try self.appendReply("\x1b[0n");
@@ -1830,7 +1874,7 @@ pub const Grid = struct {
         try self.appendReply(reply);
     }
 
-    fn deviceAttributes(self: *Grid) !void {
+    noinline fn deviceAttributes(self: *Grid) !void {
         if (self.csi_private == '>') {
             try self.appendReply("\x1b[>0;0;0c");
         } else if (self.csi_private == 0) {
@@ -1838,7 +1882,7 @@ pub const Grid = struct {
         }
     }
 
-    fn windowQuery(self: *Grid) !void {
+    noinline fn windowQuery(self: *Grid) !void {
         var buffer: [64]u8 = undefined;
         const reply = switch (self.paramRaw(0, 0)) {
             14 => "\x1b[4;0;0t",
@@ -1858,7 +1902,7 @@ pub const Grid = struct {
         try self.appendReply(reply);
     }
 
-    fn setCursorStyle(self: *Grid, value: u16) void {
+    noinline fn setCursorStyle(self: *Grid, value: u16) void {
         switch (value) {
             0, 1 => {
                 self.cursor_shape = .block;
@@ -1904,8 +1948,10 @@ pub const Grid = struct {
     fn clearWideGlyphAt(self: *Grid, row: u16, col: u16) void {
         if (row == 0 or row > self.rows or col == 0 or col > self.cols) return;
         const idx = self.cellIndex(row, col);
+        const cell_width = self.cells[idx].width;
+        if (cell_width != 0 and cell_width != 2) return;
         const blank = self.blankCell();
-        switch (self.cells[idx].width) {
+        switch (cell_width) {
             0 => {
                 if (col > 1 and self.cells[idx - 1].width == 2) {
                     self.cells[idx - 1] = blank;
@@ -1951,7 +1997,7 @@ pub const Grid = struct {
         }
     }
 
-    fn eraseDisplay(self: *Grid, mode: u16) !void {
+    noinline fn eraseDisplay(self: *Grid, mode: u16) !void {
         const total: usize = @as(usize, self.rows) * @as(usize, self.cols);
         switch (mode) {
             0 => {
@@ -2094,7 +2140,7 @@ pub const Grid = struct {
         }
     }
 
-    fn decSetReset(self: *Grid, set: bool) !void {
+    noinline fn decSetReset(self: *Grid, set: bool) !void {
         if (self.csi_private == 0) {
             var standard_index: usize = 0;
             while (standard_index < self.csi_param_count) : (standard_index += 1) {
@@ -2141,7 +2187,7 @@ pub const Grid = struct {
         }
     }
 
-    fn resetTerminal(self: *Grid) void {
+    noinline fn resetTerminal(self: *Grid) void {
         if (self.saved_normal_screen != null) self.leaveAlternateScreen();
         @memset(self.cells, .{});
         self.row_origin = 0;

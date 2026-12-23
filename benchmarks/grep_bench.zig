@@ -9,6 +9,8 @@
 const std = @import("std");
 const benchmark_exports = @import("benchmark_exports");
 
+pub const panic = @import("simple_panic.zig").panic;
+
 const Allocator = std.mem.Allocator;
 
 const default_file_count: usize = 20_000;

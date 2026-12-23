@@ -641,7 +641,9 @@ pub const FileIndex = struct {
     /// `max_recent_candidates`. An empty query lists them first, then
     /// `agent_file_paths`, then the index in order. A typed query ranks a recent
     /// path whose name matches above every other match but an exact one.
-    pub fn searchAtRevision(
+    /// Kept out of line so single-caller inlining in `fx` matches the two-site
+    /// call shape in `file-index-bench` during PGSO profile instrumentation.
+    pub noinline fn searchAtRevision(
         self: *const FileIndex,
         revision: ReadableRevision,
         query: []const u8,
@@ -1218,7 +1220,9 @@ fn countAndSize(source: CandidateSource) RawTotals {
 }
 
 /// Returns an a-z presence bitmap. Non-ASCII input cannot cause false rejection.
-fn alphaMask(bytes: []const u8) u32 {
+/// Kept out of line because `fx` adds `NameQuery` call sites that
+/// `file-index-bench` omits; called once per search outside `rankTopN`'s loop.
+noinline fn alphaMask(bytes: []const u8) u32 {
     var m: u32 = 0;
     for (bytes) |b| {
         const lower = asciiToLower(b);
@@ -1441,7 +1445,10 @@ const TopN = struct {
     exact_count: usize,
 };
 
-fn rankTopN(generation: *const Generation, total: usize, query: PreparedQuery, out: []u32, align_scratch: *AlignScratch) TopN {
+/// Kept out of line so `PreInliner` preserves `rankTopN` as a distinct profile
+/// unit across `fx` and `file-index-bench` and keeps its scratch buffers off
+/// `searchAtRevision`'s empty-query stack frame.
+noinline fn rankTopN(generation: *const Generation, total: usize, query: PreparedQuery, out: []u32, align_scratch: *AlignScratch) TopN {
     const top_cap = @min(out.len, max_search_results);
     if (top_cap == 0) return .{ .count = 0, .exact_count = 0 };
 
@@ -2038,7 +2045,9 @@ fn maxCrossingQuality(comptime T: type, query: []const T) i32 {
 /// The highest score a non-exact match can reach: the query as a run at the
 /// start of the name, right after its `/`, plus `name_bonus`. Its first
 /// position is 0, because only the first letter of a name follows a `/`.
-fn maxNameQuality(query_len: usize) i32 {
+/// Kept out of line so its checked-arithmetic branches stay outside `rankTopN`'s
+/// CFG during PGSO profile instrumentation; called once per search.
+noinline fn maxNameQuality(query_len: usize) i32 {
     const m: i32 = @intCast(query_len);
     return score_match * m + bonus_boundary_delimiter * (m + 1) + name_bonus;
 }
@@ -2228,7 +2237,10 @@ fn sortRanked(generation: *const Generation, ranked: []RankedCandidate) void {
     }
 }
 
-fn reconstructMatchSpans(
+/// Kept out of line so `file-index-bench` (which omits `NameQuery.match_spans`)
+/// does not single-caller-inline it into `searchAtRevision` and diverge from
+/// `fx` during PGSO profile instrumentation; runs only on the kept top results.
+noinline fn reconstructMatchSpans(
     path: []const u8,
     basename_byte_start: u32,
     query: []const u21,

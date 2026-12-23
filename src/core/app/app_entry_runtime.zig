@@ -142,8 +142,9 @@ fn runWithDeps(comptime App: type, alloc: Allocator, args: []const [:0]const u8,
         .exit => |code| return .{ .exit = code },
     }
 
-    var app: App = undefined;
-    return runInteractiveWithDeps(App, false, &app, alloc, &launch, cfg.auth_mode, deps);
+    const app = try alloc.create(App);
+    defer alloc.destroy(app);
+    return runInteractiveWithDeps(App, false, app, alloc, &launch, cfg.auth_mode, deps);
 }
 
 /// Arms the crash record for an interactive run before any of its setup runs, so
@@ -160,7 +161,7 @@ pub fn runBeforeInteractive(alloc: Allocator, args: []const [:0]const u8, cfg: C
         else => return commandFailure(.{}, err),
     };
 
-    return beforeInteractiveResultFromRunResult(alloc, run_result, benchEnabled());
+    return beforeInteractiveResultFromRunResult(alloc, run_result, if (run_result == .interactive) benchEnabled() else false);
 }
 
 fn runBeforeInteractiveWithDeps(alloc: Allocator, args: []const [:0]const u8, cfg: Config, deps: RunDeps) !BeforeInteractiveResult {
@@ -205,8 +206,9 @@ pub fn runInteractive(comptime App: type, app: *App, alloc: Allocator, launch: *
 /// Runs the interactive product without native CLI dispatch, process replacement,
 /// or a worker thread. Single-threaded hosts must arrange cooperative prompt work.
 pub fn runInteractiveCooperative(comptime App: type, alloc: Allocator, launch: *cli_surface.InteractiveLaunch, auth_mode: credentials.AuthMode) !RunOutcome {
-    var app: App = undefined;
-    return runInteractiveWithDeps(App, true, &app, alloc, launch, auth_mode, .{});
+    const app = try alloc.create(App);
+    defer alloc.destroy(app);
+    return runInteractiveWithDeps(App, true, app, alloc, launch, auth_mode, .{});
 }
 
 fn unavailableCliDispatch(_: ?*anyopaque, _: Allocator, _: []const [:0]const u8, _: cli_surface.Config) anyerror!cli_surface.RunResult {
@@ -331,6 +333,20 @@ fn firstFrameCommitted(comptime App: type, app: *const App) bool {
     return true;
 }
 
+fn initAppInto(
+    comptime App: type,
+    app: *App,
+    alloc: Allocator,
+    launch: *cli_surface.InteractiveLaunch,
+    auth_mode: credentials.AuthMode,
+) !void {
+    if (comptime @hasDecl(App, "initInto")) {
+        try app.initInto(alloc, launch, auth_mode);
+    } else {
+        app.* = try App.init(alloc, launch, auth_mode);
+    }
+}
+
 fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *App, alloc: Allocator, launch: *cli_surface.InteractiveLaunch, auth_mode: credentials.AuthMode, deps: RunDeps) !RunOutcome {
     var resume_requested = launch.requested_resume != null;
     // NO_COLOR keeps the session and removes its colors. Set before
@@ -339,7 +355,7 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
     if (comptime @hasDecl(App, "readControlKeyInput")) {
         App.readControlKeyInput(alloc, &launch.modifiers) catch |err| return initFailure(deps, launch, alloc, err);
     }
-    app.* = App.init(alloc, launch, auth_mode) catch |first_err| fresh: {
+    initAppInto(App, app, alloc, launch, auth_mode) catch |first_err| {
         // An update relaunched a session that had no turn, which v2 never
         // saved (D2): the new build opens a fresh session instead (D81).
         if (first_err == error.SessionNotFound and launch.upgrade_relaunch != null) {
@@ -347,12 +363,13 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
             if (launch.requested_resume) |*target| target.deinit(alloc);
             launch.requested_resume = null;
             resume_requested = false;
-            if (App.init(alloc, launch, auth_mode)) |started| break :fresh started else |err| return initFailure(deps, launch, alloc, err);
+            initAppInto(App, app, alloc, launch, auth_mode) catch |err| return initFailure(deps, launch, alloc, err);
+        } else {
+            return initFailure(deps, launch, alloc, first_err);
         }
-        return initFailure(deps, launch, alloc, first_err);
     };
-    // `App.init` built the app in a local and copied it here: whatever holds
-    // a pointer to the app needs this address instead.
+    // Wire pointers that wait for the app's final address (and rebind any
+    // references copied when an `App` uses value-returning `init`).
     if (@hasDecl(App, "rebindAfterInit")) app.rebindAfterInit(&app.main_agent);
     var app_needs_deinit = true;
     defer if (app_needs_deinit) {
@@ -1413,6 +1430,10 @@ const TestApp = struct {
     main_agent: struct {} = .{},
     requested_resume: ?cli_surface.ResumeTarget = null,
     terminal_released: bool = false,
+
+    fn initInto(self: *TestApp, alloc: Allocator, launch: *cli_surface.InteractiveLaunch, auth_mode: credentials.AuthMode) !void {
+        self.* = try init(alloc, launch, auth_mode);
+    }
 
     fn init(_: Allocator, launch: *cli_surface.InteractiveLaunch, _: credentials.AuthMode) !TestApp {
         appendInitEvent(launch);
