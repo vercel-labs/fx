@@ -1194,6 +1194,7 @@ def _load_single_benchmark_seed(
         merged_raw_profiles=merged_raw_profiles,
         merged_profile=pair_paths.merged_profile,
         profile_use_ir=pair_paths.profile_use_ir,
+        bitcode=pair_paths.bitcode,
     )
     return pair, pair_paths
 
@@ -1738,6 +1739,17 @@ def run_benchmark_relink(arguments: argparse.Namespace) -> pathlib.Path:
     raw_names = cand_entry.get("supplement_function_names")
     if not isinstance(raw_names, list) or not raw_names or not all(isinstance(n, str) for n in raw_names):
         raise PgsoError(f"{plan.selector} candidate manifest is missing supplement_function_names")
+    raw_source_names = cand_entry.get("supplement_source_function_names")
+    if raw_source_names is not None:
+        if (
+            not isinstance(raw_source_names, list)
+            or len(raw_source_names) != len(raw_names)
+            or not all(isinstance(n, str) for n in raw_source_names)
+        ):
+            raise PgsoError(f"{plan.selector} candidate manifest has invalid supplement_source_function_names")
+        source_function_names = tuple(raw_source_names)
+    else:
+        source_function_names = ()
     raw_total = cand_entry.get("normalized_counter_total")
     if isinstance(raw_total, bool) or not isinstance(raw_total, int) or raw_total <= 0:
         raise PgsoError(f"{plan.selector} candidate manifest has invalid normalized_counter_total")
@@ -1759,12 +1771,14 @@ def run_benchmark_relink(arguments: argparse.Namespace) -> pathlib.Path:
             merged_raw_profiles=seed_pair.merged_raw_profiles,
             merged_profile=pair_paths.merged_profile,
             profile_use_ir=pair_paths.profile_use_ir,
+            bitcode=pair_paths.bitcode,
         ),
         supplement_path=supplement_path,
         supplement=ProfileSupplement(
             text=read_text(supplement_path, "profile supplement"),
             function_names=tuple(raw_names),
             total_counter_value=raw_total,
+            source_function_names=source_function_names,
         ),
     )
     relinked = relink_profile_linked_benchmark(
@@ -1773,6 +1787,7 @@ def run_benchmark_relink(arguments: argparse.Namespace) -> pathlib.Path:
         plan,
         linked_in,
         pair_root=pair_paths.root,
+        require_production_bitcode=False,
     )
     relinked_pair = relinked.pair
     if (
@@ -1783,7 +1798,7 @@ def run_benchmark_relink(arguments: argparse.Namespace) -> pathlib.Path:
     ):
         raise PgsoError(f"benchmark relink evidence is incomplete: {plan.selector}")
 
-    benchmark_profile_names = tuple(
+    benchmark_profile_names = relinked.supplement.source_function_names or tuple(
         f"{plan.profile_module};{name.removeprefix('fx;')}"
         for name in relinked.supplement.function_names
     )

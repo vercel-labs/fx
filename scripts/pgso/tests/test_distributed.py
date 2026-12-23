@@ -2040,7 +2040,16 @@ class DistributedBenchmarkSplitTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            def fake_relink_one(_tc, _prod_paths, plan, linked_in, *, pair_root):
+            def fake_relink_one(
+                _tc,
+                _prod_paths,
+                plan,
+                linked_in,
+                *,
+                pair_root,
+                require_production_bitcode=True,
+            ):
+                self.assertFalse(require_production_bitcode)
                 pp = PipelinePaths.open(pair_root, selector=plan.selector)
                 pp.candidate_binary.write_bytes(f"relinked-{plan.selector}".encode())
                 pp.candidate_binary.chmod(0o755)

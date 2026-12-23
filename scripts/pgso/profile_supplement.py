@@ -24,10 +24,14 @@ from scripts.pgso.model import (
     remove_left_file,
     write_text,
 )
-from scripts.pgso.pipeline import parse_llvm_function_name
+from scripts.pgso.pipeline import (
+    LLVM_FUNCTION_NAME,
+    find_llvm_function_at,
+    parse_llvm_function_name,
+)
 from scripts.pgso.runner import run_checked
 from scripts.pgso.toolchain import Toolchain
-from scripts.zig_imports import display
+from scripts.zig_imports import display, show_error
 
 
 BENCHMARK_PROFILE_SUMMARY_CUTOFF_COLD = 990_000
@@ -260,9 +264,12 @@ _IR_LINKAGE_RE = re.compile(
     r"\b(?:private|internal|external|linkonce_odr|weak_odr|dso_local|fastcc|ccc|coldcc|tailcc|unnamed_addr|local_unnamed_addr)\b"
 )
 _IR_SSA_NAME_RE = re.compile(r"\s+%[0-9]+\b")
+_IR_ALIGN_ONE_RE = re.compile(r"\balign\s+1\b")
+_IR_SPACE_BEFORE_COMMA_RE = re.compile(r"\s+,")
 _IR_STRUCT_NUM_RE = re.compile(r"__struct_[0-9]+")
 _IR_ANON_NUM_RE = re.compile(r"__anon_[0-9]+")
-_IR_ALLOCA_RE = re.compile(r"^(?:%\S+\s*=\s*)?alloca\s+([^,!]+?)(?:,\s*(align\s+\d+))?(?:,|\s*$)")
+_IR_ALLOCA_PREFIX_RE = re.compile(r"^(?:%\S+\s*=\s*)?alloca\s+")
+_IR_ALIGN_CLAUSE_RE = re.compile(r"^align\s+(\d+)$")
 _IR_LOAD_RE = re.compile(r"^(?:%\S+\s*=\s*)?load\s+(?:volatile\s+)?(.+?),\s*ptr\b.*?(align\s+\d+)?")
 _IR_STORE_RE = re.compile(r"^store\s+(?:volatile\s+)?(.+?)\s+[^,\s]+,\s*ptr\b.*?(align\s+\d+)?")
 _IR_GEP_RE = re.compile(r"^(?:%\S+\s*=\s*)?getelementptr\s+(?:inbounds\s+)?(?:nuw\s+)?(?:nsw\s+)?(.+?),\s*ptr\b")
@@ -272,21 +279,73 @@ def _normalize_ir_type(text: str) -> str:
     text = _IR_SSA_NAME_RE.sub("", text)
     text = _IR_STRIP_CALL_ATTRS_RE.sub("", text)
     text = _IR_STRIP_ATTRS_RE.sub("", text)
+    text = _IR_ALIGN_ONE_RE.sub("", text)
     text = _IR_STRUCT_NUM_RE.sub("__struct_", text)
     text = _IR_ANON_NUM_RE.sub("__anon_", text)
-    return " ".join(text.split())
+    collapsed = " ".join(text.split())
+    return _IR_SPACE_BEFORE_COMMA_RE.sub(",", collapsed)
+
+
+def _normalize_align(align: str | None) -> str:
+    if not align:
+        return ""
+    collapsed = " ".join(align.split())
+    return "" if collapsed == "align 1" else collapsed
+
+
+def _split_top_level_commas(text: str) -> list[str]:
+    parts: list[str] = []
+    depth = 0
+    in_quotes = False
+    escaped = False
+    start = 0
+    for index, ch in enumerate(text):
+        if in_quotes:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_quotes = False
+            continue
+        if ch == '"':
+            in_quotes = True
+        elif ch in "{[<(":
+            depth += 1
+        elif ch in "}]>)" and depth > 0:
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.append(text[start:index].strip())
+            start = index + 1
+    parts.append(text[start:].strip())
+    return parts
+
+
+def _parse_alloca(stripped: str) -> tuple[str, str] | None:
+    prefix = _IR_ALLOCA_PREFIX_RE.match(stripped)
+    if prefix is None:
+        return None
+    clauses = _split_top_level_commas(stripped[prefix.end() :])
+    if not clauses or not clauses[0]:
+        return None
+    align = ""
+    for clause in clauses[1:]:
+        align_match = _IR_ALIGN_CLAUSE_RE.match(clause)
+        if align_match is not None:
+            align = _normalize_align(f"align {align_match.group(1)}")
+            break
+    return clauses[0], align
 
 
 def _normalize_function_block(lines: Sequence[str]) -> str:
     header = lines[0]
-    at = header.find("@")
-    if at < 0:
+    at = find_llvm_function_at(header)
+    name_match = LLVM_FUNCTION_NAME.match(header, at)
+    if name_match is None:
         raise PgsoError("could not parse LLVM function definition header")
     ret_part = _IR_LINKAGE_RE.sub("", re.sub(r"^define\s+", "", header[:at]))
     ret_norm = _normalize_ir_type(ret_part)
-    open_paren = header.find("(", at)
-    if open_paren < 0:
-        raise PgsoError("could not parse LLVM function parameter list")
+    open_paren = name_match.end() - 1
     depth = 0
     close_paren = open_paren
     for index in range(open_paren, len(header)):
@@ -302,15 +361,19 @@ def _normalize_function_block(lines: Sequence[str]) -> str:
     mem_types: set[str] = set()
     for raw_line in lines[1:-1]:
         stripped = raw_line.strip()
+        alloca_parsed = _parse_alloca(stripped)
+        if alloca_parsed is not None:
+            alloca_type, alloca_align = alloca_parsed
+            mem_types.add(f"alloca:{_normalize_ir_type(alloca_type)}:{alloca_align}")
+            continue
         for kind, pattern in (
-            ("alloca", _IR_ALLOCA_RE),
             ("load", _IR_LOAD_RE),
             ("store", _IR_STORE_RE),
             ("gep", _IR_GEP_RE),
         ):
             match = pattern.match(stripped)
             if match is not None:
-                align = match.group(2) if pattern.groups >= 2 and match.group(2) else ""
+                align = _normalize_align(match.group(2) if pattern.groups >= 2 else None)
                 mem_types.add(f"{kind}:{_normalize_ir_type(match.group(1))}:{align}")
                 break
     return f"{ret_norm}({params_norm})|{';'.join(sorted(mem_types))}"
@@ -513,7 +576,19 @@ def _bitcode_signature_pair(
     destination_bitcode: pathlib.Path | None,
     log_dir: pathlib.Path,
 ) -> tuple[dict[str, str] | None, dict[str, str] | None]:
-    if source_bitcode is None or destination_bitcode is None or not allowed_prefixes:
+    if (source_bitcode is None) != (destination_bitcode is None):
+        raise PgsoError(
+            "both source and destination bitcode are required for generic signature verification"
+        )
+    if source_bitcode is None or destination_bitcode is None:
+        return None, None
+    for path, label in (
+        (source_bitcode, "source bitcode"),
+        (destination_bitcode, "destination bitcode"),
+    ):
+        if missing_or_empty(path, label):
+            raise PgsoError(f"{label} is missing or empty: {path}")
+    if not allowed_prefixes:
         return None, None
     src_names, dst_names = _collect_unmatched_generic_names(
         _parse_profile(source_text),
@@ -691,6 +766,7 @@ def map_production_profile(
     destination_module: str,
     allowed_fallback_prefixes: Sequence[str] = (),
     allowed_fallback_functions: Collection[str] | None = None,
+    verified_renames: Mapping[str, str] | None = None,
     source_ir_text: str | None = None,
     destination_ir_text: str | None = None,
     source_signatures: Mapping[str, str] | None = None,
@@ -729,7 +805,25 @@ def map_production_profile(
                 compatible.append(function_name)
                 blocks.append("\n".join((destination_name, *record.lines[1:])))
                 continue
-            if (
+            if verified_renames is not None:
+                renamed_fn = verified_renames.get(function_name)
+                if (
+                    renamed_fn is not None
+                    and allowed_fallback_prefixes
+                    and (allowed_fn_set is None or function_name in allowed_fn_set)
+                    and any(renamed_fn.startswith(prefix) for prefix in allowed_fallback_prefixes)
+                ):
+                    renamed_dest_name = destination_prefix + renamed_fn
+                    renamed_dest = benchmark_by_name.get(renamed_dest_name)
+                    if (
+                        renamed_dest is not None
+                        and renamed_dest.function_hash == record.function_hash
+                        and len(renamed_dest.counters) == len(record.counters)
+                    ):
+                        compatible.append(renamed_fn)
+                        blocks.append("\n".join((renamed_dest_name, *record.lines[1:])))
+                        continue
+            elif (
                 allowed_fallback_prefixes
                 and (allowed_fn_set is None or function_name in allowed_fn_set)
                 and any(function_name.startswith(prefix) for prefix in allowed_fallback_prefixes)
@@ -1017,6 +1111,7 @@ def create_mapped_benchmark_profile(
     log_dir: pathlib.Path,
     allowed_fallback_prefixes: Sequence[str] = (),
     allowed_fallback_functions: Collection[str] | None = None,
+    verified_renames: Mapping[str, str] | None = None,
     production_bitcode: pathlib.Path | None = None,
     benchmark_bitcode: pathlib.Path | None = None,
 ) -> MappedProfile:
@@ -1071,6 +1166,7 @@ def create_mapped_benchmark_profile(
             destination_module=destination_module,
             allowed_fallback_prefixes=allowed_fallback_prefixes,
             allowed_fallback_functions=allowed_fallback_functions,
+            verified_renames=verified_renames,
             source_signatures=src_sigs,
             destination_signatures=dst_sigs,
         )
@@ -1141,7 +1237,11 @@ def merge_profile_supplement(
 
 def _dump_bitcode_functions(libllvm_path: str, bitcode_path: str, names_path: str) -> int:
     """Print LLVM IR definitions for selected functions from a bitcode file."""
-    names = [line.strip() for line in pathlib.Path(names_path).read_text(encoding="utf-8").splitlines() if line.strip()]
+    names = [
+        line.strip()
+        for line in read_text(pathlib.Path(names_path), "generic function list").splitlines()
+        if line.strip()
+    ]
     if not names:
         return 0
     lib = ctypes.CDLL(libllvm_path)
@@ -1200,12 +1300,20 @@ def _dump_bitcode_functions(libllvm_path: str, bitcode_path: str, names_path: st
     return 0
 
 
-if __name__ == "__main__":
+def main(argv: Sequence[str] | None = None) -> int:
     import argparse
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--libllvm", required=True)
     parser.add_argument("--bitcode", required=True)
     parser.add_argument("--names-file", required=True)
-    ns = parser.parse_args()
-    raise SystemExit(_dump_bitcode_functions(ns.libllvm, ns.bitcode, ns.names_file))
+    ns = parser.parse_args(argv)
+    try:
+        return _dump_bitcode_functions(ns.libllvm, ns.bitcode, ns.names_file)
+    except (PgsoError, OSError) as error:
+        show_error("profile_supplement", error)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

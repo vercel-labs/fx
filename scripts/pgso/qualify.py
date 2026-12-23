@@ -22,6 +22,7 @@ from scripts.pgso.model import (
     write_text_replacing,
 )
 from scripts.pgso.pipeline import (
+    ARTIFACT_LAYOUTS,
     ArtifactSpec,
     PipelinePaths,
     apply_profile,
@@ -98,6 +99,7 @@ class BenchmarkPair:
     merged_profile: pathlib.Path | None = None
     profile_use_ir: pathlib.Path | None = None
     candidate_profile: pathlib.Path | None = None
+    bitcode: pathlib.Path | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -853,6 +855,25 @@ def build_benchmark_pair(
         merged_raw_profiles=merged_count,
         merged_profile=paths.merged_profile,
         profile_use_ir=paths.profile_use_ir,
+        bitcode=paths.bitcode,
+    )
+
+
+def _pair_bitcode_path(
+    production_paths: PipelinePaths,
+    plan: BenchmarkPlan,
+    pair: BenchmarkPair,
+) -> pathlib.Path:
+    bitcode = getattr(pair, "bitcode", None)
+    if bitcode is not None:
+        return bitcode
+    return (
+        production_paths.root
+        / "heavy"
+        / plan.selector
+        / "ir"
+        / "pgso"
+        / ARTIFACT_LAYOUTS[plan.selector][2]
     )
 
 
@@ -886,6 +907,8 @@ def _create_and_merge_supplements(
             log_dir=(
                 production_paths.logs / "supplements" / plan.selector
             ),
+            production_bitcode=production_paths.bitcode,
+            benchmark_bitcode=_pair_bitcode_path(production_paths, plan, pair),
         )
         return ProfileLinkedBenchmark(
             pair=pair,
@@ -944,13 +967,6 @@ def build_profile_linked_benchmarks(
                 f"benchmark profile evidence is incomplete: {plan.selector}"
             )
         supplement_path = supplement_dir / f"{plan.selector}.proftext"
-        pair_root = production_paths.root / "heavy" / plan.selector
-        supplement_kwargs: dict[str, object] = {}
-        if pair_root.is_dir() and production_paths.bitcode.is_file():
-            pair_paths = PipelinePaths.open(pair_root, selector=plan.selector)
-            if pair_paths.bitcode.is_file():
-                supplement_kwargs["production_bitcode"] = production_paths.bitcode
-                supplement_kwargs["benchmark_bitcode"] = pair_paths.bitcode
         supplement = create_profile_supplement(
             toolchain,
             production_profile=production_paths.merged_profile,
@@ -963,7 +979,8 @@ def build_profile_linked_benchmarks(
             log_dir=(
                 production_paths.logs / "supplements" / plan.selector
             ),
-            **supplement_kwargs,
+            production_bitcode=production_paths.bitcode,
+            benchmark_bitcode=_pair_bitcode_path(production_paths, plan, pair),
         )
         return ProfileLinkedBenchmark(
             pair=pair,
@@ -1000,6 +1017,7 @@ def relink_profile_linked_benchmark(
     linked: ProfileLinkedBenchmark,
     *,
     pair_root: pathlib.Path | None = None,
+    require_production_bitcode: bool = True,
 ) -> ProfileLinkedBenchmark:
     """Relink one profile-linked benchmark using the finalized production profile."""
     pair = linked.pair
@@ -1013,15 +1031,30 @@ def relink_profile_linked_benchmark(
     )
     mapped_text = pair_paths.profiles / "production.proftext"
     mapped_profile_path = pair_paths.profiles / "production.profdata"
+    benchmark_profile_names = linked.supplement.source_function_names or tuple(
+        f"{plan.profile_module};{name.removeprefix('fx;')}"
+        for name in linked.supplement.function_names
+    )
     map_kwargs: dict[str, object] = {
         "allowed_fallback_prefixes": plan.function_prefixes,
         "allowed_fallback_functions": tuple(
             name.removeprefix("fx;") for name in linked.supplement.function_names
         ),
     }
-    if production_paths.bitcode.is_file() and pair_paths.bitcode.is_file():
+    if require_production_bitcode:
         map_kwargs["production_bitcode"] = production_paths.bitcode
         map_kwargs["benchmark_bitcode"] = pair_paths.bitcode
+    else:
+        map_kwargs["verified_renames"] = {
+            fx_fn: bench_fn
+            for fx_name, bench_name in zip(
+                linked.supplement.function_names,
+                benchmark_profile_names,
+                strict=True,
+            )
+            if (fx_fn := fx_name.removeprefix("fx;"))
+            != (bench_fn := bench_name.removeprefix(f"{plan.profile_module};"))
+        }
     mapped = create_mapped_benchmark_profile(
         toolchain,
         production_profile=production_paths.merged_profile,
@@ -1032,10 +1065,6 @@ def relink_profile_linked_benchmark(
         destination_module=plan.profile_module,
         log_dir=pair_paths.logs / "production-profile-map",
         **map_kwargs,
-    )
-    benchmark_profile_names = linked.supplement.source_function_names or tuple(
-        f"{plan.profile_module};{name.removeprefix('fx;')}"
-        for name in linked.supplement.function_names
     )
     supplemented_functions = {
         name.removeprefix(f"{plan.profile_module};")
@@ -1145,6 +1174,7 @@ def profile_linked_benchmark_fx_evidence(
             "normalized_counter_total": linked.supplement.total_counter_value,
             "functions": function_modes,
             "supplement_function_names": list(linked.supplement.function_names),
+            "supplement_source_function_names": list(linked.supplement.source_function_names),
         }
     return evidence
 
