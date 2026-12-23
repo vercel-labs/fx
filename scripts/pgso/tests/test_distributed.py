@@ -2045,7 +2045,16 @@ class DistributedBenchmarkSplitTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            def fake_relink_one(_tc, _prod_paths, plan, linked_in, *, pair_root):
+            def fake_relink_one(
+                _tc,
+                _prod_paths,
+                plan,
+                linked_in,
+                *,
+                pair_root,
+                require_production_bitcode=True,
+            ):
+                self.assertFalse(require_production_bitcode)
                 pp = PipelinePaths.open(pair_root, selector=plan.selector)
                 pp.candidate_binary.write_bytes(f"relinked-{plan.selector}".encode())
                 pp.candidate_binary.chmod(0o755)
@@ -2168,6 +2177,222 @@ class DistributedBenchmarkSplitTests(unittest.TestCase):
             )
             self.assertFalse(agg_cpm["any_fallback"])
             self.assertEqual([], agg_cpm["fallbacks"])
+
+    def test_renumbered_generic_supplement_passes_relink_merge_and_load_end_to_end(self) -> None:
+        from unittest import mock
+        from scripts.pgso import distributed as distributed_module
+        from scripts.pgso.model import BuildIdentity, PgsoError
+        from scripts.pgso.pipeline import PipelinePaths
+        from scripts.pgso.profile_supplement import MappedProfile
+        from scripts.pgso.qualify import BENCHMARK_PLANS
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            source_sha = "b" * 40
+            identity = BuildIdentity(
+                source_sha=source_sha,
+                target="x86_64-linux",
+                host_arch="x86_64",
+                update_channel="stable",
+                zig_version="0.17.1",
+                llvm_version="22.1.8",
+                corpus_sha256="c" * 64,
+                bitcode_sha256="d" * 64,
+                generation_flags=(),
+            )
+            fake_tc = mock.Mock(
+                zig_version=identity.zig_version,
+                llvm_version=identity.llvm_version,
+                target=identity.target,
+                host_arch=identity.host_arch,
+            )
+            cand_dir = root / "candidate"
+            cand_paths = PipelinePaths.create(cand_dir)
+            cand_paths.control_binary.parent.mkdir(parents=True, exist_ok=True)
+            cand_paths.control_binary.write_bytes(b"fx-ctrl")
+            cand_paths.control_binary.chmod(0o755)
+            cand_paths.candidate_binary.write_bytes(b"fx-cand")
+            cand_paths.candidate_binary.chmod(0o755)
+            cand_paths.merged_profile.write_bytes(b"fx-merged-prof")
+            (cand_paths.profiles / "supplements").mkdir(parents=True, exist_ok=True)
+            cand_hash = hashlib.sha256(b"fx-cand").hexdigest()
+            prod_prof_hash = hashlib.sha256(b"fx-merged-prof").hexdigest()
+
+            seeds_root = root / "seeds"
+            cand_supplements = {}
+            expected_bench_fns: dict[str, str] = {}
+            for plan in BENCHMARK_PLANS:
+                art_dir = seeds_root / f"pgso-linux-x86_64-benchmark-seed-{source_sha}-{plan.selector}-attempt-1"
+                pp = PipelinePaths.create(art_dir / "heavy" / plan.selector, selector=plan.selector)
+                pp.bitcode.write_bytes(f"bc-{plan.selector}".encode())
+                ctrl = pp.root / "external-control" / plan.profile_module
+                ctrl.parent.mkdir(parents=True, exist_ok=True)
+                ctrl.write_bytes(f"ctrl-{plan.selector}".encode())
+                ctrl.chmod(0o755)
+                pp.merged_profile.write_bytes(f"prof-{plan.selector}".encode())
+                pp.profile_use_ir.write_text(f"; ir {plan.selector}\n", encoding="utf-8")
+                (art_dir / "manifest.json").write_text(
+                    json.dumps({
+                        "schema_version": 1,
+                        "status": "passed",
+                        "stage": "benchmark-seed-complete",
+                        "selector": plan.selector,
+                        "profile_module": plan.profile_module,
+                        "identity": dataclasses.asdict(identity),
+                        "bitcode_sha256": hashlib.sha256(pp.bitcode.read_bytes()).hexdigest(),
+                        "control_sha256": hashlib.sha256(ctrl.read_bytes()).hexdigest(),
+                        "benchmark_profile_sha256": hashlib.sha256(pp.merged_profile.read_bytes()).hexdigest(),
+                        "profile_use_ir_sha256": hashlib.sha256(pp.profile_use_ir.read_bytes()).hexdigest(),
+                        "merged_raw_profiles": 2,
+                    }),
+                    encoding="utf-8",
+                )
+                supp_file = cand_paths.profiles / "supplements" / f"{plan.selector}.proftext"
+                supp_file.write_text(":ir\n", encoding="utf-8")
+                if plan.selector == "file_index":
+                    fx_fn = "core.workspace.file_index.alignBest__func_7227"
+                    bench_fn = "core.workspace.file_index.alignBest__func_822"
+                else:
+                    fx_fn = f"hot.{plan.selector}"
+                    bench_fn = f"hot.{plan.selector}"
+                expected_bench_fns[plan.selector] = bench_fn
+                cand_supplements[plan.selector] = {
+                    "profile_module": plan.profile_module,
+                    "bitcode_sha256": hashlib.sha256(pp.bitcode.read_bytes()).hexdigest(),
+                    "merged_raw_profiles": 2,
+                    "benchmark_profile_sha256": hashlib.sha256(pp.merged_profile.read_bytes()).hexdigest(),
+                    "control_sha256": hashlib.sha256(ctrl.read_bytes()).hexdigest(),
+                    "supplement_sha256": hashlib.sha256(b":ir\n").hexdigest(),
+                    "normalized_counter_total": 1000,
+                    "functions": {fx_fn: "speed"},
+                    "supplement_function_names": [f"fx;{fx_fn}"],
+                    "supplement_source_function_names": [f"{plan.profile_module};{bench_fn}"],
+                }
+            cand_evidence = {
+                "identity": dataclasses.asdict(identity),
+                "artifacts": {
+                    "control": {"sha256": hashlib.sha256(b"fx-ctrl").hexdigest()},
+                    "candidate": {"sha256": cand_hash},
+                },
+                "profile": {
+                    "sha256": prod_prof_hash,
+                    "supplements": cand_supplements,
+                },
+            }
+            (cand_dir / "manifest.json").write_text(
+                json.dumps({"schema_version": 1, "status": "passed", "stage": "candidate-complete", "evidence": cand_evidence}),
+                encoding="utf-8",
+            )
+
+            def fake_relink_one(_tc, _prod_paths, plan, linked_in, *, pair_root, require_production_bitcode=True):
+                self.assertFalse(require_production_bitcode)
+                pp = PipelinePaths.open(pair_root, selector=plan.selector)
+                pp.candidate_binary.write_bytes(f"relinked-{plan.selector}".encode())
+                pp.candidate_binary.chmod(0o755)
+                pp.profile_use_ir.write_text(f"; relinked ir {plan.selector}\n", encoding="utf-8")
+                mtxt = pp.profiles / "production.proftext"
+                mprof = pp.profiles / "production.profdata"
+                mtxt.write_text(":ir\n", encoding="utf-8")
+                mprof.write_bytes(f"mapped-{plan.selector}".encode())
+                return dataclasses.replace(
+                    linked_in,
+                    pair=dataclasses.replace(
+                        linked_in.pair,
+                        candidate_binary=pp.candidate_binary,
+                        profile_use_ir=pp.profile_use_ir,
+                        candidate_profile=mprof,
+                    ),
+                    mapped_profile_text=mtxt,
+                    mapped_profile=MappedProfile(
+                        text=":ir\n",
+                        compatible_function_names=(expected_bench_fns[plan.selector],),
+                        total_counter_value=5000,
+                    ),
+                )
+
+            relinks_root = root / "relinks"
+            fake_corpus = mock.Mock(
+                scenarios=(),
+                candidate_scenarios=(),
+                intentional_exclusions=(),
+                manifest_sha256=identity.corpus_sha256,
+            )
+            with (
+                mock.patch.object(distributed_module, "load_corpus", return_value=fake_corpus),
+                mock.patch.object(distributed_module, "_load_candidate", return_value=(cand_paths, cand_evidence, identity, cand_hash)),
+                mock.patch.object(distributed_module.Toolchain, "discover", return_value=fake_tc),
+                mock.patch.object(distributed_module, "_validate_checkout"),
+                mock.patch.object(distributed_module, "relink_profile_linked_benchmark", side_effect=fake_relink_one),
+                mock.patch.object(
+                    distributed_module,
+                    "verify_supplement_functions",
+                    side_effect=lambda _ir, names, **_kw: {n.split(";", 1)[1]: "speed" for n in names},
+                ),
+            ):
+                for plan in BENCHMARK_PLANS:
+                    art = relinks_root / f"pgso-linux-x86_64-benchmark-relink-{source_sha}-{plan.selector}-attempt-1"
+                    args = distributed_module._parser().parse_args([
+                        "benchmark-relink",
+                        "--selector", plan.selector,
+                        "--benchmark-dir", str(seeds_root),
+                        "--candidate-dir", str(cand_dir),
+                        "--output-dir", str(art),
+                        "--llvm-bin", "/tmp/llvm/bin",
+                    ])
+                    distributed_module.run_benchmark_relink(args)
+
+            loaded_seeds = distributed_module._load_benchmark_seeds(seeds_root, identity)
+            for plan in BENCHMARK_PLANS:
+                self.assertIsNotNone(loaded_seeds[plan.selector].bitcode)
+                self.assertTrue(loaded_seeds[plan.selector].bitcode.is_file())
+
+            merged, _cpm = distributed_module._merge_relinked_benchmark_supplements(
+                cand_supplements,
+                relinks_root,
+                expected_identity=identity,
+                expected_candidate_sha256=cand_hash,
+                expected_production_profile_sha256=prod_prof_hash,
+            )
+            self.assertEqual(
+                {"core.workspace.file_index.alignBest__func_7227": "speed"},
+                merged["file_index"]["functions"],
+            )
+            self.assertEqual(
+                {"core.workspace.file_index.alignBest__func_822": "speed"},
+                merged["file_index"]["benchmark_functions"],
+            )
+            self.assertEqual(
+                ["fx;core.workspace.file_index.alignBest__func_7227"],
+                merged["file_index"]["supplement_function_names"],
+            )
+            self.assertEqual(
+                ["file-index-bench;core.workspace.file_index.alignBest__func_822"],
+                merged["file_index"]["supplement_source_function_names"],
+            )
+
+            pairs, loaded_supp = distributed_module._load_prebuilt_benchmark_pairs(
+                cand_paths,
+                cand_evidence,
+                benchmarks_dir=relinks_root,
+                expected_identity=identity,
+                expected_candidate_sha256=cand_hash,
+            )
+            self.assertEqual(sorted(p.selector for p in BENCHMARK_PLANS), sorted(pairs))
+            self.assertEqual(merged["file_index"], loaded_supp["file_index"])
+
+            # Tampered benchmark function name must still fail closed.
+            fi_manifest = relinks_root / f"pgso-linux-x86_64-benchmark-relink-{source_sha}-file_index-attempt-1" / "manifest.json"
+            fi_doc = json.loads(fi_manifest.read_text(encoding="utf-8"))
+            fi_doc["benchmark_functions"] = {"core.workspace.file_index.alignBest__func_999": "speed"}
+            fi_manifest.write_text(json.dumps(fi_doc), encoding="utf-8")
+            with self.assertRaisesRegex(PgsoError, "benchmark candidate functions are invalid: file_index"):
+                distributed_module._merge_relinked_benchmark_supplements(
+                    cand_supplements,
+                    relinks_root,
+                    expected_identity=identity,
+                    expected_candidate_sha256=cand_hash,
+                    expected_production_profile_sha256=prod_prof_hash,
+                )
 
 
 if __name__ == "__main__":
