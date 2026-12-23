@@ -100,7 +100,7 @@ from scripts.pgso.pipeline import (
     verify_candidate,
     zeroext_i16_evidence,
 )
-from scripts.pgso.runner import emit_progress, run_checked
+from scripts.pgso.runner import PipelineCancelled, emit_progress, run_checked
 from scripts.pgso.toolchain import Toolchain
 from scripts.zig_imports import show_error
 
@@ -853,7 +853,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print("true" if already_checked(arguments.repo, arguments.sha, arguments.run_id, arguments.target) else "false")
         else:
             print(report(arguments.result, repo=arguments.repo, run_url=arguments.run_url, commit=arguments.commit, target=arguments.target))
-    except (PgsoError, release_dry_run.ReleaseDryRunError) as error:
+    except (PgsoError, PipelineCancelled, release_dry_run.ReleaseDryRunError) as error:
         show_error("pgso stale", error)
         return 1
     return 0

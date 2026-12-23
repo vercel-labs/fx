@@ -957,6 +957,135 @@ const FlowOffsetProjection = struct {
     exact: bool,
 };
 
+/// Counts visible non-whitespace bytes in `bytes`, skipping ANSI CSI/OSC/ESC
+/// sequences and ASCII whitespace (`' '`, `'\t'`, `'\r'`, `'\n'`). This count
+/// is invariant across width rewrapping where soft line breaks, indentation,
+/// and SGR/OSC continuation sequences are inserted or removed (`RULES.md` R1.8).
+pub fn countVisibleNonSpaceBytes(bytes: []const u8) usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const b = bytes[i];
+        if (b == 0x1b) {
+            i = skipAnsiEscapeSequence(bytes, i);
+            continue;
+        }
+        if (b != ' ' and b != '\t' and b != '\r' and b != '\n') {
+            count += 1;
+        }
+        i += 1;
+    }
+    return count;
+}
+
+fn skipAnsiEscapeSequence(bytes: []const u8, start: usize) usize {
+    if (start + 1 >= bytes.len) return bytes.len;
+    switch (bytes[start + 1]) {
+        '[' => {
+            var i = start + 2;
+            while (i < bytes.len) : (i += 1) {
+                if (bytes[i] >= 0x40 and bytes[i] <= 0x7e) return i + 1;
+            }
+            return bytes.len;
+        },
+        ']' => {
+            var i = start + 2;
+            while (i < bytes.len) : (i += 1) {
+                if (bytes[i] == 0x07) return i + 1;
+                if (bytes[i] == 0x1b and i + 1 < bytes.len and bytes[i + 1] == '\\') return i + 2;
+            }
+            return bytes.len;
+        },
+        else => return @min(start + 2, bytes.len),
+    }
+}
+
+/// Counts total visual rows occupied by `\n`-delimited `bytes` at width `cols`.
+pub fn visualRowsInBytes(bytes: []const u8, cols: u16) u32 {
+    if (bytes.len == 0 or cols == 0) return 0;
+    var total: u32 = 0;
+    var line_start: usize = 0;
+    while (line_start < bytes.len) {
+        const nl = std.mem.findScalarPos(u8, bytes, line_start, '\n');
+        const line_end = nl orelse bytes.len;
+        total += visualRowsForLine(bytes[line_start..line_end], cols);
+        line_start = if (nl) |pos| pos + 1 else bytes.len;
+    }
+    return total;
+}
+
+/// Maps a committed visible-non-whitespace byte count onto the starting visual
+/// row in `flow` at width `cols` so the resume floor stays exact even when a
+/// width change while stopped rewraps lines and inserts indentation (`RULES.md` R1.8).
+pub fn visualOffsetAfterVisibleNonSpaceBytesInFlow(
+    flow: []const u8,
+    cols: u16,
+    target_non_space: usize,
+) u32 {
+    if (target_non_space == 0 or cols == 0 or flow.len == 0) return 0;
+    var seen: usize = 0;
+    var visual_offset: u32 = 0;
+    var line_start: usize = 0;
+    while (line_start < flow.len) {
+        const nl = std.mem.findScalarPos(u8, flow, line_start, '\n');
+        const line_end = nl orelse flow.len;
+        const line = flow[line_start..line_end];
+        const rows = visualRowsForLine(line, cols);
+        const line_count = countVisibleNonSpaceBytes(line);
+        if (seen + line_count < target_non_space) {
+            seen += line_count;
+            visual_offset += rows;
+            line_start = if (nl) |pos| pos + 1 else flow.len;
+            continue;
+        }
+        if (seen + line_count == target_non_space) {
+            return visual_offset + rows;
+        }
+        // Boundary falls inside a single wrapped line: advance to the first
+        // visual row whose cumulative visible non-space bytes cover `target_non_space`.
+        var row: u16 = 0;
+        var prev_off: usize = 0;
+        while (row < rows) : (row += 1) {
+            const next_off = if (row + 1 < rows)
+                skipVisualRowsInLine(line, cols, row + 1)
+            else
+                line.len;
+            const seg = line[prev_off..@min(next_off, line.len)];
+            seen += countVisibleNonSpaceBytes(seg);
+            prev_off = @min(next_off, line.len);
+            if (seen >= target_non_space) return visual_offset + row + 1;
+        }
+        return visual_offset + rows;
+    }
+    return visual_offset;
+}
+
+/// Returns the byte offset in `bytes` where visual row `target_visual_offset`
+/// starts at width `cols`, using the same wrapping measurement as the painter
+/// (`RULES.md` R1.8).
+pub fn flowOffsetForVisualOffsetInBytes(
+    bytes: []const u8,
+    cols: u16,
+    target_visual_offset: u32,
+) usize {
+    if (target_visual_offset == 0 or cols == 0 or bytes.len == 0) return 0;
+    var remaining = target_visual_offset;
+    var line_start: usize = 0;
+    while (line_start < bytes.len) {
+        const nl = std.mem.findScalarPos(u8, bytes, line_start, '\n');
+        const line_end = nl orelse bytes.len;
+        const line = bytes[line_start..line_end];
+        const rows = visualRowsForLine(line, cols);
+        if (remaining < rows) {
+            return line_start + skipVisualRowsInLine(line, cols, @intCast(remaining));
+        }
+        remaining -= rows;
+        line_start = if (nl) |pos| pos + 1 else bytes.len;
+        if (remaining == 0) return line_start;
+    }
+    return bytes.len;
+}
+
 fn visualProjectionForFlowOffset(
     batch: VisibleTranscriptBatch,
     line_visual_rows: []const u16,
