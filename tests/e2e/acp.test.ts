@@ -4,6 +4,7 @@ import { writeFile } from "node:fs/promises";
 import { EventEmitter } from "node:events";
 import { afterEach, describe, expect, test } from "bun:test";
 import { processAlive, processGroupAlive } from "./process-alive";
+import { parseToolResultJson } from "./tool-result-json";
 import { createConfiguredProviderFixture, completion as configuredCompletion, neverAnswers, toolCompletion as configuredToolCompletion } from "./fixtures/chat-completions";
 import { execFileSync, spawn as nodeSpawn, type ChildProcess } from "node:child_process";
 import {
@@ -14229,7 +14230,7 @@ describe("acp: model-independent", () => {
           if (message.role !== "tool" || !Array.isArray(message.content)) continue;
           for (const part of message.content) {
             if (part.toolCallId !== callId) continue;
-            const page = JSON.parse(part.output.value) as { mcp_tools: Array<{ name: string; description: string }> };
+            const page = parseToolResultJson<{ mcp_tools: Array<{ name: string; description: string }> }>(part.output);
             return Object.fromEntries(page.mcp_tools.map((row) => [/^The (.+) tool of the listed-tools fixture$/.exec(row.description)![1]!, row.name]));
           }
         }
@@ -27092,7 +27093,7 @@ describe("acp: model-independent", () => {
         const reason = "the session's MCP servers changed after it began. Work that starts later sees the current servers.";
         expect(reloadMcpResult(gateway, "child_open_tool")).toBe(staleMcpRefusal(MCP_TOOL_NAME));
         expect(reloadMcpResult(gateway, "child_open_server")).toBe(`MCP server fixture is not available to this work: ${reason}`);
-        const search = JSON.parse(reloadMcpResult(gateway, "child_search"));
+        const search = parseToolResultJson(reloadMcpResult(gateway, "child_search"));
         expect(search.mcp_state).toBe("servers_changed");
         expect(search.mcp_error).toBe(`MCP search is not available to this work: ${reason}`);
         expect(reloadMcpResult(gateway, "child_run_bash")).toBe("No tool named bash is in the toolbox. Use toolbox search to find it.");

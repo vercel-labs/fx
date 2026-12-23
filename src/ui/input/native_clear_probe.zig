@@ -1,78 +1,74 @@
 const std = @import("std");
+const cursor_probe = @import("../terminal/cursor_probe.zig");
 
 const Allocator = std.mem.Allocator;
-const max_input_bytes = 4096;
+
+/// Bounded FIFO of outstanding non-blocking external-clear cursor probes,
+/// sharing its cap with `cursor_probe.Parser` (`RULES.md` R1.8, R2.1, R3.7).
+const max_outstanding_probes: usize = cursor_probe.max_outstanding_probes;
 
 pub const Runtime = struct {
-    expected_terminal_row: u16 = 0,
-    input: std.ArrayList(u8) = .empty,
-    is_active: bool = false,
+    expected_rows: [max_outstanding_probes]u16 = @splat(0),
+    head: u8 = 0,
+    len: u8 = 0,
+    probed_before_frame: bool = false,
     is_disabled: bool = false,
     late_response_pending: bool = false,
 
-    pub fn deinit(self: *Runtime, alloc: Allocator) void {
-        self.input.deinit(alloc);
-    }
+    pub fn deinit(_: *Runtime, _: Allocator) void {}
 
     pub fn active(self: Runtime) bool {
-        return self.is_active;
+        return self.len > 0;
     }
 
     pub fn disabled(self: Runtime) bool {
         return self.is_disabled;
     }
 
-    pub fn expectedRow(self: Runtime) u16 {
-        std.debug.assert(self.is_active);
-        return self.expected_terminal_row;
+    pub fn pendingCount(self: Runtime) usize {
+        return self.len;
     }
 
-    pub fn retainedInput(self: Runtime) []const u8 {
-        return self.input.items;
+    /// Whether a new probe can be written ahead of the next frame: disabled
+    /// terminals stop asking, multiple bytes before one frame coalesce into
+    /// one pre-frame probe, and pipelined probes stay bounded.
+    pub fn canQueue(self: Runtime) bool {
+        return !self.is_disabled and !self.probed_before_frame and self.len < max_outstanding_probes;
     }
 
-    pub fn begin(
-        self: *Runtime,
-        alloc: Allocator,
-        expected_row: u16,
-        first_byte: u8,
-    ) !void {
-        std.debug.assert(!self.is_active);
+    pub fn begin(self: *Runtime, expected_row: u16) void {
+        std.debug.assert(self.len < max_outstanding_probes);
         std.debug.assert(expected_row > 0);
-        self.input.clearRetainingCapacity();
-        try self.input.append(alloc, first_byte);
-        self.expected_terminal_row = expected_row;
-        self.is_active = true;
+        const tail = (@as(usize, self.head) + self.len) % max_outstanding_probes;
+        self.expected_rows[tail] = expected_row;
+        self.len += 1;
+        self.probed_before_frame = true;
         self.late_response_pending = false;
     }
 
-    pub fn canRetainBytes(self: Runtime, byte_len: usize) bool {
-        return byte_len <= max_input_bytes -| self.input.items.len;
+    pub fn takeExpectedRow(self: *Runtime) u16 {
+        std.debug.assert(self.len > 0);
+        const row = self.expected_rows[self.head];
+        self.head = @intCast((@as(usize, self.head) + 1) % max_outstanding_probes);
+        self.len -= 1;
+        if (self.len == 0) self.probed_before_frame = false;
+        return row;
     }
 
-    pub fn retainBytes(
-        self: *Runtime,
-        alloc: Allocator,
-        bytes: []const u8,
-    ) !void {
-        std.debug.assert(self.is_active);
-        if (!self.canRetainBytes(bytes.len)) return error.NativeClearProbeInputOverflow;
-        try self.input.appendSlice(alloc, bytes);
+    pub fn noteFrameCommitted(self: *Runtime) void {
+        self.probed_before_frame = false;
     }
 
-    pub fn settle(self: *Runtime) []const u8 {
-        std.debug.assert(self.is_active);
-        self.is_active = false;
-        self.expected_terminal_row = 0;
-        return self.input.items;
-    }
-
-    pub fn clearSettledInput(self: *Runtime) void {
-        std.debug.assert(!self.is_active);
-        self.input.clearRetainingCapacity();
+    pub fn settle(self: *Runtime) void {
+        self.head = 0;
+        self.len = 0;
+        self.probed_before_frame = false;
     }
 
     pub fn disable(self: *Runtime, await_late_response: bool) void {
+        self.head = 0;
+        self.len = 0;
+        self.probed_before_frame = false;
         self.is_disabled = true;
         self.late_response_pending = await_late_response;
     }
@@ -86,37 +82,44 @@ pub const Runtime = struct {
     }
 };
 
-test "native clear probe retains input until it settles" {
+test "native clear probe queues expected rows in FIFO order and coalesces before a frame" {
     var runtime = Runtime{};
     defer runtime.deinit(std.testing.allocator);
 
-    try runtime.begin(std.testing.allocator, 17, 'a');
-    try runtime.retainBytes(std.testing.allocator, "bc");
-
+    try std.testing.expect(runtime.canQueue());
+    runtime.begin(17);
     try std.testing.expect(runtime.active());
-    try std.testing.expectEqualStrings("abc", runtime.retainedInput());
+    // Additional bytes in the same burst before the frame commits coalesce.
+    try std.testing.expect(!runtime.canQueue());
 
-    const retained = runtime.settle();
-    try std.testing.expectEqualStrings("abc", retained);
+    // Once the frame commits, the next key may queue a second pre-frame probe.
+    runtime.noteFrameCommitted();
+    try std.testing.expect(runtime.canQueue());
+    runtime.begin(21);
+    try std.testing.expectEqual(@as(usize, 2), runtime.pendingCount());
+
+    try std.testing.expectEqual(@as(u16, 17), runtime.takeExpectedRow());
+    try std.testing.expect(runtime.active());
+    try std.testing.expectEqual(@as(u16, 21), runtime.takeExpectedRow());
     try std.testing.expect(!runtime.active());
+    try std.testing.expect(runtime.canQueue());
 }
 
-test "native clear probe bounds held input" {
-    const alloc = std.testing.allocator;
+test "native clear probe bounds pipelined probes" {
     var runtime = Runtime{};
-    defer runtime.deinit(alloc);
+    for (0..max_outstanding_probes) |i| {
+        try std.testing.expect(runtime.canQueue());
+        runtime.begin(@intCast(10 + i));
+        runtime.noteFrameCommitted();
+    }
+    try std.testing.expect(!runtime.canQueue());
+    try std.testing.expectEqual(max_outstanding_probes, runtime.pendingCount());
 
-    try runtime.begin(alloc, 17, 'a');
-    const fill = try alloc.alloc(u8, max_input_bytes - 1);
-    defer alloc.free(fill);
-    @memset(fill, 'b');
-    try runtime.retainBytes(alloc, fill);
-
-    try std.testing.expect(!runtime.canRetainBytes(1));
-    try std.testing.expectError(
-        error.NativeClearProbeInputOverflow,
-        runtime.retainBytes(alloc, "c"),
-    );
+    for (0..max_outstanding_probes) |i| {
+        try std.testing.expectEqual(@as(u16, @intCast(10 + i)), runtime.takeExpectedRow());
+    }
+    try std.testing.expect(!runtime.active());
+    try std.testing.expect(runtime.canQueue());
 }
 
 test "native clear probe records disabled late-response window" {
@@ -125,7 +128,10 @@ test "native clear probe records disabled late-response window" {
     try std.testing.expect(!runtime.disabled());
     try std.testing.expect(!runtime.awaitingLateResponse());
 
+    runtime.begin(17);
     runtime.disable(true);
+    try std.testing.expect(!runtime.active());
+    try std.testing.expect(!runtime.canQueue());
     try std.testing.expect(runtime.disabled());
     try std.testing.expect(runtime.awaitingLateResponse());
 

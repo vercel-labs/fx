@@ -1129,6 +1129,7 @@ def _load_benchmark_seeds(
             merged_raw_profiles=merged_raw_profiles,
             merged_profile=pair_paths.merged_profile,
             profile_use_ir=pair_paths.profile_use_ir,
+            bitcode=pair_paths.bitcode,
         )
     missing = [plan.selector for plan in BENCHMARK_PLANS if plan.selector not in pairs]
     if missing:
@@ -1195,6 +1196,7 @@ def _load_single_benchmark_seed(
         merged_raw_profiles=merged_raw_profiles,
         merged_profile=pair_paths.merged_profile,
         profile_use_ir=pair_paths.profile_use_ir,
+        bitcode=pair_paths.bitcode,
     )
     return pair, pair_paths
 
@@ -1219,6 +1221,28 @@ def _load_relinked_benchmark_documents(
     if missing:
         raise PgsoError(f"missing benchmark relink manifest(s): {', '.join(missing)}")
     return loaded
+
+
+def _expected_benchmark_function_names(
+    evidence: Mapping[str, object],
+    plan: BenchmarkPlan,
+    function_modes: Mapping[str, object],
+) -> set[str]:
+    """Return the expected benchmark-side function names for `plan`."""
+    raw_source_names = evidence.get("supplement_source_function_names")
+    if raw_source_names is not None:
+        if not isinstance(raw_source_names, list):
+            raise PgsoError(f"benchmark candidate functions are invalid: {plan.selector}")
+        if raw_source_names:
+            if len(raw_source_names) != len(function_modes) or not all(
+                isinstance(n, str) and n for n in raw_source_names
+            ):
+                raise PgsoError(f"benchmark candidate functions are invalid: {plan.selector}")
+            prefix = f"{plan.profile_module};"
+            if any(not n.startswith(prefix) for n in raw_source_names):
+                raise PgsoError(f"benchmark candidate functions are invalid: {plan.selector}")
+            return {n[len(prefix) :] for n in raw_source_names}
+    return set(function_modes)
 
 
 def _merge_relinked_benchmark_supplements(
@@ -1267,7 +1291,12 @@ def _merge_relinked_benchmark_supplements(
             mode not in ("speed", "optimized_away") for mode in function_modes.values()
         ):
             raise PgsoError(f"benchmark profile functions are invalid: {plan.selector}")
-        if set(benchmark_modes) != set(function_modes) or any(
+        expected_benchmark_names = _expected_benchmark_function_names(
+            cand_entry,
+            plan,
+            function_modes,
+        )
+        if set(benchmark_modes) != expected_benchmark_names or any(
             mode not in ("speed", "optimized_away") for mode in benchmark_modes.values()
         ):
             raise PgsoError(f"benchmark candidate functions are invalid: {plan.selector}")
@@ -1287,6 +1316,10 @@ def _merge_relinked_benchmark_supplements(
             "functions": dict(function_modes),
             "benchmark_functions": dict(benchmark_modes),
         }
+        for names_key in ("supplement_function_names", "supplement_source_function_names"):
+            raw_list = cand_entry.get(names_key)
+            if isinstance(raw_list, list):
+                entry[names_key] = list(raw_list)
         for hash_key in ("candidate_profile_sha256", "mapped_profile_sha256", "candidate_sha256"):
             val = entry[hash_key]
             if not isinstance(val, str) or not val:
@@ -1357,7 +1390,12 @@ def _load_prebuilt_benchmark_pairs(
             evidence.get("benchmark_functions"),
             f"{plan.selector} benchmark function modes",
         )
-        if set(benchmark_modes) != set(function_modes) or any(
+        expected_benchmark_names = _expected_benchmark_function_names(
+            evidence,
+            plan,
+            function_modes,
+        )
+        if set(benchmark_modes) != expected_benchmark_names or any(
             mode not in ("speed", "optimized_away")
             for mode in benchmark_modes.values()
         ):
@@ -1739,6 +1777,17 @@ def run_benchmark_relink(arguments: argparse.Namespace) -> pathlib.Path:
     raw_names = cand_entry.get("supplement_function_names")
     if not isinstance(raw_names, list) or not raw_names or not all(isinstance(n, str) for n in raw_names):
         raise PgsoError(f"{plan.selector} candidate manifest is missing supplement_function_names")
+    raw_source_names = cand_entry.get("supplement_source_function_names")
+    if raw_source_names is not None:
+        if (
+            not isinstance(raw_source_names, list)
+            or len(raw_source_names) != len(raw_names)
+            or not all(isinstance(n, str) for n in raw_source_names)
+        ):
+            raise PgsoError(f"{plan.selector} candidate manifest has invalid supplement_source_function_names")
+        source_function_names = tuple(raw_source_names)
+    else:
+        source_function_names = ()
     raw_total = cand_entry.get("normalized_counter_total")
     if isinstance(raw_total, bool) or not isinstance(raw_total, int) or raw_total <= 0:
         raise PgsoError(f"{plan.selector} candidate manifest has invalid normalized_counter_total")
@@ -1760,12 +1809,14 @@ def run_benchmark_relink(arguments: argparse.Namespace) -> pathlib.Path:
             merged_raw_profiles=seed_pair.merged_raw_profiles,
             merged_profile=pair_paths.merged_profile,
             profile_use_ir=pair_paths.profile_use_ir,
+            bitcode=pair_paths.bitcode,
         ),
         supplement_path=supplement_path,
         supplement=ProfileSupplement(
             text=read_text(supplement_path, "profile supplement"),
             function_names=tuple(raw_names),
             total_counter_value=raw_total,
+            source_function_names=source_function_names,
         ),
     )
     relinked = relink_profile_linked_benchmark(
@@ -1774,6 +1825,7 @@ def run_benchmark_relink(arguments: argparse.Namespace) -> pathlib.Path:
         plan,
         linked_in,
         pair_root=pair_paths.root,
+        require_production_bitcode=False,
     )
     relinked_pair = relinked.pair
     if (
@@ -1784,7 +1836,7 @@ def run_benchmark_relink(arguments: argparse.Namespace) -> pathlib.Path:
     ):
         raise PgsoError(f"benchmark relink evidence is incomplete: {plan.selector}")
 
-    benchmark_profile_names = tuple(
+    benchmark_profile_names = relinked.supplement.source_function_names or tuple(
         f"{plan.profile_module};{name.removeprefix('fx;')}"
         for name in relinked.supplement.function_names
     )
@@ -1881,6 +1933,12 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
 
     _copy_seed_control_link(seed_paths.logs, paths.logs)
 
+    # Zig 0.17 can number anonymous symbols differently on another runner, so
+    # rebuilding the same commit is not byte-identical. Profile the seed's
+    # verified bitcode, which the training profiles were collected from.
+    copy_file(seed_paths.bitcode, paths.bitcode, "seed bitcode", "candidate bitcode")
+    _require_hash(paths.bitcode, identity.bitcode_sha256, "candidate bitcode")
+
     benchmarks_dir = getattr(arguments, "benchmarks_dir", None)
     if benchmarks_dir is not None:
         prebuilt_pairs = _load_benchmark_seeds(benchmarks_dir, identity)
@@ -1895,12 +1953,6 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
             REPO_ROOT,
             paths,
         )
-
-    # Zig 0.17 can number anonymous symbols differently on another runner, so
-    # rebuilding the same commit is not byte-identical. Profile the seed's
-    # verified bitcode, which the training profiles were collected from.
-    copy_file(seed_paths.bitcode, paths.bitcode, "seed bitcode", "candidate bitcode")
-    _require_hash(paths.bitcode, identity.bitcode_sha256, "candidate bitcode")
     startup_exemption = None
     benchmark_profiles = [linked.pair.merged_profile for linked in linked_benchmarks.values()]
     if not benchmark_profiles or any(profile is None for profile in benchmark_profiles):

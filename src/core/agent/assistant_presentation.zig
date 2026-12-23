@@ -46,6 +46,11 @@ pub const Event = union(enum) {
     /// empty-reply nudge, not the model's. It waits for that text to show,
     /// so the host can mark the entry that holds it.
     operational_text_shown,
+    /// Held response-language prose was accepted at user cancel and is being
+    /// flushed before the pinned "Cancelling…" / "Cancelled" line.
+    cancelled_held_begin,
+    /// Ends a `cancelled_held_begin` release.
+    cancelled_held_end,
     /// The attempt broke off and the answer starts over. The host replaces
     /// what it showed of the attempt when it still can, and otherwise shows
     /// this line after it.
@@ -65,6 +70,8 @@ pub const Event = union(enum) {
             .thematic_rule => .thematic_rule,
             .attempt_start => .attempt_start,
             .operational_text_shown => .operational_text_shown,
+            .cancelled_held_begin => .cancelled_held_begin,
+            .cancelled_held_end => .cancelled_held_end,
             .attempt_restart => |text| .{ .attempt_restart = try alloc.dupe(u8, text) },
             .assistant_tail => |tail| .{ .assistant_tail = .{
                 .events = try cloneEventSlice(alloc, tail.events),
@@ -98,7 +105,7 @@ pub const Event = union(enum) {
 
     pub fn requiresTextDrain(self: Event) bool {
         return switch (self) {
-            .text, .attempt_restart, .assistant_tail, .staged_assistant_tail => false,
+            .text, .attempt_restart, .assistant_tail, .staged_assistant_tail, .cancelled_held_begin, .cancelled_held_end => false,
             .table, .code_block, .thematic_rule, .attempt_start, .operational_text_shown => true,
         };
     }
@@ -115,7 +122,7 @@ pub const Event = union(enum) {
                 break :blk total;
             },
             .code_block => |block| block.language.len +| block.code.len,
-            .thematic_rule, .attempt_start, .operational_text_shown => 1,
+            .thematic_rule, .attempt_start, .operational_text_shown, .cancelled_held_begin, .cancelled_held_end => 1,
             .attempt_restart => |text| text.len,
             .assistant_tail => |tail| blk: {
                 var total: usize = 0;
@@ -135,7 +142,7 @@ pub const Event = union(enum) {
             .text => |text| alloc.free(text),
             .table => |*table| table.deinit(alloc),
             .code_block => |*block| block.deinit(alloc),
-            .thematic_rule, .attempt_start, .operational_text_shown => {},
+            .thematic_rule, .attempt_start, .operational_text_shown, .cancelled_held_begin, .cancelled_held_end => {},
             .attempt_restart => |text| alloc.free(text),
             .assistant_tail => |tail| freeEventSlice(alloc, tail.events),
             .staged_assistant_tail => |staged| {
@@ -212,7 +219,7 @@ fn eventWordCount(event: Event) usize {
     return switch (event) {
         .text, .attempt_restart => |text| textWordCount(text),
         .table, .code_block, .thematic_rule => 1,
-        .attempt_start, .operational_text_shown, .assistant_tail, .staged_assistant_tail => 0,
+        .attempt_start, .operational_text_shown, .cancelled_held_begin, .cancelled_held_end, .assistant_tail, .staged_assistant_tail => 0,
     };
 }
 
@@ -5409,7 +5416,7 @@ fn appendEventDisplay(alloc: Allocator, event: Event, out: *std.ArrayList(u8)) !
         .table => |table| try renderTablePayload(alloc, table, out),
         .code_block => |block| try renderCodeBlockPayload(alloc, block, out),
         .thematic_rule => try writeHorizontalRule(alloc, out),
-        .attempt_start, .operational_text_shown, .assistant_tail, .staged_assistant_tail => {},
+        .attempt_start, .operational_text_shown, .cancelled_held_begin, .cancelled_held_end, .assistant_tail, .staged_assistant_tail => {},
     }
 }
 
