@@ -61,6 +61,10 @@ const ThemeUpdate = struct {
 pub const ForwardBytes = struct {
     storage: [max_candidate_bytes + 1]u8 = undefined,
     len: u8 = 0,
+    /// Number of leading bytes in `storage` that were held in `candidate` from
+    /// an earlier read (`buffered_started_ms`), before the current incoming byte.
+    buffered_len: u8 = 0,
+    buffered_started_ms: i64 = 0,
     /// Number of leading bytes in `storage[0..len]` that were held across a
     /// read boundary or >= 30 ms gap before a rejecting byte triggered
     /// forwarding (`RULES.md` R3.8, R4.1).
@@ -75,6 +79,10 @@ pub const ForwardBytes = struct {
 
     pub fn slice(self: *const ForwardBytes) []const u8 {
         return self.storage[0..self.len];
+    }
+
+    pub fn arrivalMsAt(self: *const ForwardBytes, index: usize, now_ms: i64) i64 {
+        return if (index < self.buffered_len) self.buffered_started_ms else now_ms;
     }
 };
 
@@ -131,12 +139,13 @@ pub const Monitor = struct {
     enabled: bool = false,
     candidate: [max_candidate_bytes]u8 = undefined,
     candidate_len: u8 = 0,
-    candidate_deadline_ms: i64 = 0,
     candidate_started_ms: i64 = 0,
+    candidate_deadline_ms: i64 = 0,
     candidate_held_across_gap: bool = false,
     deferred: [max_candidate_bytes]u8 = undefined,
     deferred_start: u8 = 0,
     deferred_len: u8 = 0,
+    deferred_started_ms: i64 = 0,
     deferred_input_in_flight: bool = false,
     deferred_from_reply_hold: bool = false,
     deferred_in_flight_from_reply_hold: bool = false,
@@ -242,6 +251,13 @@ pub const Monitor = struct {
     /// arriving at ledger 0 never underflow).
     da1_sent: u64 = 0,
     da1_received: u64 = 0,
+    /// Session's canonical DA1 reply learned outside decision/auth surfaces
+    /// (e.g. `\x1b[?62;22c` at launch). On a focused decision/auth surface, any
+    /// DA1 that spans a read boundary/gap OR deviates from this baseline (or
+    /// arrives before a baseline is known) latches the sticky guard (`RULES.md`
+    /// R3.8, R4.1).
+    canonical_da1: [32]u8 = undefined,
+    canonical_da1_len: u8 = 0,
     /// Wall-clock expiry timestamp recorded by `recordDa1SentWithProbeSnapshot`
     /// (for callers like `beginDecisionFence()` that do not take an injected
     /// `now_ms`) so `hasOutstandingDa1` stays accurate without polluting
@@ -585,6 +601,10 @@ pub const Monitor = struct {
         };
     }
 
+    pub fn canonicalDa1(self: *const Monitor) []const u8 {
+        return self.canonical_da1[0..self.canonical_da1_len];
+    }
+
     /// Whether an unanswered OSC 11 background query is still within its
     /// response window (`RULES.md` R1.8, R3.8). Shares one source of truth
     /// (`osc11_unanswered` + `expected_osc11_deadline_ms`) with split-reply holding.
@@ -670,10 +690,13 @@ pub const Monitor = struct {
         };
     }
 
-    /// Deadline for holding a lone `0x1b` candidate: while an OSC 11 background
-    /// query is outstanding, anchor the hold absolutely from when the query was
-    /// sent (never extended per Escape byte) so stale queries cannot impose a
-    /// fresh 75 ms hold on user Esc presses.
+    /// Deadline for holding a lone `0x1b` candidate: keeps `response_idle_timeout_ms`
+    /// (75 ms) so fragmented mouse, arrow, function, DA1/DECRPM/CPR, and OSC 11
+    /// introducers pair cleanly, while an active OSC 11 background query still
+    /// anchors the hold absolutely from when the query was sent so stale queries
+    /// cannot extend a user Esc press. Original arrival timestamps are preserved
+    /// across handoffs so `terminal_action_decoder` enforces the 30 ms
+    /// non-introducer pairing cutoff independently of this quiet hold (R1.8).
     fn loneEscapeCandidateDeadlineMs(self: *const Monitor, now_ms: i64) i64 {
         const relative = io_mod.addMillis(now_ms, response_idle_timeout_ms);
         return switch (self.query_state) {
@@ -683,6 +706,21 @@ pub const Monitor = struct {
             ),
             else => relative,
         };
+    }
+
+    /// Milliseconds until buffered candidate/deferred bytes need the input loop
+    /// to wake and poll, or null when no timed candidate hold is active.
+    pub fn nextInputWakeMs(self: *const Monitor, now_ms: i64) ?i32 {
+        if (self.deferred_start < self.deferred_len) return 0;
+        if (self.candidate_len == 0 or self.holdsDecisionFenceCsiCandidate()) return null;
+        const remaining = self.candidate_deadline_ms - now_ms;
+        if (remaining <= 0) return 0;
+        return @intCast(@min(remaining, std.math.maxInt(i32)));
+    }
+
+    /// Original arrival timestamp of the bytes currently queued in `deferred`.
+    pub fn deferredArrivalMs(self: *const Monitor) i64 {
+        return self.deferred_started_ms;
     }
 
     /// The image query went out (`image_protocol.query`): its answer is
@@ -1034,8 +1072,11 @@ pub const Monitor = struct {
         }
         if (self.candidate_len == 1 and byte == 0x1b) {
             self.decision_fence_decrpm_confirmed = false;
+            const prior_started_ms = self.candidate_started_ms;
+            self.candidate_started_ms = now_ms;
+            self.candidate_held_across_gap = false;
             self.candidate_deadline_ms = self.loneEscapeCandidateDeadlineMs(now_ms);
-            return forwardByte(byte);
+            return forwardBufferedByte(byte, prior_started_ms);
         }
         // While an expected/late OSC 11 reply (`\x1b]1...` through `\x1b]11;rgb:...`)
         // is split across reads:
@@ -1208,13 +1249,21 @@ pub const Monitor = struct {
         switch (theme_protocol.classifyPrimaryDeviceAttributes(candidate)) {
             .pending => return .pending,
             .complete => {
-                // Any DA1 reply that spanned a read boundary or >= 30 ms gap on
-                // a focused decision/auth surface could have absorbed a user key
-                // and still look canonical (e.g. `\x1b[?62;` + '2' + `2c` ->
-                // `\x1b[?62;22c`): latch the sticky guard unconditionally on
-                // completion (`RULES.md` R3.8, R4.1).
-                if (decision_surface_focused and self.candidate_held_across_gap) {
-                    self.osc11_filter_sticky_drop = true;
+                // Record the session's canonical DA1 reply outside decision
+                // surfaces. On a focused decision/auth surface, latch the
+                // sticky guard if the DA1 spanned a read boundary/gap (even if
+                // canonical) OR if it deviates from the session baseline (or no
+                // baseline was observed yet), including single-read coalesced
+                // replies (`RULES.md` R3.8, R4.1).
+                if (!decision_surface_focused and self.canonical_da1_len == 0 and candidate.len <= self.canonical_da1.len) {
+                    @memcpy(self.canonical_da1[0..candidate.len], candidate);
+                    self.canonical_da1_len = @intCast(candidate.len);
+                } else if (decision_surface_focused) {
+                    const matches_baseline = self.canonical_da1_len > 0 and
+                        std.mem.eql(u8, candidate, self.canonical_da1[0..self.canonical_da1_len]);
+                    if (self.candidate_held_across_gap or !matches_baseline) {
+                        self.osc11_filter_sticky_drop = true;
+                    }
                 }
                 self.clearCandidate();
                 self.noteReplyStreamProgress(now_ms);
@@ -1280,7 +1329,8 @@ pub const Monitor = struct {
                 self.noteAbandonedControlString(candidate[0 .. candidate.len - 2]);
                 self.candidate[0] = 0x1b;
                 self.candidate_len = 1;
-                self.candidate_deadline_ms = io_mod.addMillis(now_ms, response_idle_timeout_ms);
+                self.candidate_started_ms = now_ms;
+                self.candidate_deadline_ms = self.loneEscapeCandidateDeadlineMs(now_ms);
                 return self.feed(byte, now_ms);
             }
             if (!std.mem.endsWith(u8, candidate, "\x07") and
@@ -1826,6 +1876,7 @@ pub const Monitor = struct {
             @memcpy(self.deferred[0..len], self.candidate[begin..self.candidate_len]);
             self.deferred_start = 0;
             self.deferred_len = len;
+            self.deferred_started_ms = self.candidate_started_ms;
             // Any reply-shaped candidate (`candidate_len >= 3`, e.g. `\x1b[?`,
             // `\x1b]1`) that timed out in `theme_monitor` was held as a
             // potential reply prefix (except a synthetic post-lone-ESC `]` at
@@ -1843,6 +1894,8 @@ pub const Monitor = struct {
         const len = self.candidate_len - begin;
         @memcpy(forwarded.storage[0..len], self.candidate[begin..self.candidate_len]);
         forwarded.len = len;
+        forwarded.buffered_len = len -| 1;
+        forwarded.buffered_started_ms = self.candidate_started_ms;
         forwarded.held_prefix_len = if (len > 1) len - 1 else 0;
         forwarded.held_across_gap = self.candidate_held_across_gap;
         // Bytes before the disproving final byte (`len - 1`) are untrusted
@@ -1892,6 +1945,8 @@ pub const Monitor = struct {
         var forwarded = ForwardBytes{};
         @memcpy(forwarded.storage[0..prefix_len], self.candidate[begin .. self.candidate_len - 1]);
         forwarded.len = prefix_len;
+        forwarded.buffered_len = prefix_len;
+        forwarded.buffered_started_ms = self.candidate_started_ms;
         forwarded.held_prefix_len = prefix_len;
         forwarded.held_across_gap = true;
         const was_reply_prefix = self.candidate_held_for_expected_reply or
@@ -1931,6 +1986,8 @@ pub const Monitor = struct {
         @memcpy(forwarded.storage[0..held_len], self.candidate[begin..self.candidate_len]);
         forwarded.storage[held_len] = byte;
         forwarded.len = held_len + 1;
+        forwarded.buffered_len = held_len;
+        forwarded.buffered_started_ms = self.candidate_started_ms;
         forwarded.held_prefix_len = held_len;
         forwarded.held_across_gap = self.candidate_held_across_gap;
         forwarded.replay_prefix_len = if (was_held) held_len else 0;
@@ -2152,6 +2209,15 @@ fn forwardByte(byte: u8) FeedResult {
     return .{ .forward = forwarded };
 }
 
+fn forwardBufferedByte(byte: u8, started_ms: i64) FeedResult {
+    var forwarded = ForwardBytes{};
+    forwarded.storage[0] = byte;
+    forwarded.len = 1;
+    forwarded.buffered_len = 1;
+    forwarded.buffered_started_ms = started_ms;
+    return .{ .forward = forwarded };
+}
+
 fn beginBackgroundSampleForTest(monitor: *Monitor, now_ms: i64) !void {
     try std.testing.expectEqual(QueryRequest.response_fence, monitor.takeQueryRequest(now_ms).?);
     for (response_fence) |byte| _ = monitor.feed(byte, now_ms + 1);
@@ -2162,13 +2228,56 @@ test "theme monitor is due when a held reply start reaches its deadline" {
     var monitor = Monitor{};
     monitor.start();
     try std.testing.expect(!monitor.due(std.math.maxInt(i64)));
+    try std.testing.expectEqual(@as(?i32, null), monitor.nextInputWakeMs(0));
+
+    // A lone `0x1b` keeps `response_idle_timeout_ms` (75 ms) so split CSI/SS3/mouse/reply
+    // introducers still pair, while preserving its original arrival timestamp for handoff.
     _ = monitor.feed(0x1b, 0);
+    try std.testing.expectEqual(@as(?i32, @intCast(response_idle_timeout_ms)), monitor.nextInputWakeMs(0));
+    try std.testing.expectEqual(@as(?i32, 1), monitor.nextInputWakeMs(response_idle_timeout_ms - 1));
     try std.testing.expect(!monitor.due(response_idle_timeout_ms - 1));
     monitor.poll(response_idle_timeout_ms - 1);
     try std.testing.expectEqual(@as(usize, 1), monitor.candidate_len);
+    try std.testing.expectEqual(@as(?i32, 0), monitor.nextInputWakeMs(response_idle_timeout_ms));
     try std.testing.expect(monitor.due(response_idle_timeout_ms));
     monitor.poll(response_idle_timeout_ms);
     try std.testing.expectEqual(@as(usize, 0), monitor.candidate_len);
+    try std.testing.expectEqual(@as(i64, 0), monitor.deferredArrivalMs());
+    try std.testing.expectEqual(@as(?i32, 0), monitor.nextInputWakeMs(response_idle_timeout_ms));
+    try std.testing.expectEqual(@as(?u8, 0x1b), monitor.takeDeferredByte());
+    try std.testing.expect(monitor.consumeDeferredInputDispatch());
+
+    // A multi-byte reply prefix (`ESC [`) also keeps `response_idle_timeout_ms` (75 ms).
+    try std.testing.expectEqual(FeedResult.pending, monitor.feed(0x1b, 100));
+    try std.testing.expectEqual(FeedResult.pending, monitor.feed('[', 100));
+    try std.testing.expect(!monitor.due(100 + response_idle_timeout_ms - 1));
+    try std.testing.expect(monitor.due(100 + response_idle_timeout_ms));
+    monitor.poll(100 + response_idle_timeout_ms);
+    try std.testing.expectEqual(@as(usize, 0), monitor.candidate_len);
+    try std.testing.expectEqual(@as(i64, 100), monitor.deferredArrivalMs());
+}
+
+test "theme monitor preserves buffered Escape arrival timestamp across forward and double-Esc" {
+    var monitor = Monitor{};
+    monitor.start();
+
+    // Lone Esc at t=1_000 followed by '/' at t=1_035: forwarded batch keeps
+    // 1_000 for the buffered 0x1b and 1_035 for the incoming '/'.
+    try std.testing.expectEqual(FeedResult.pending, monitor.feed(0x1b, 1_000));
+    const slash = monitor.feed('/', 1_035);
+    try std.testing.expect(slash == .forward);
+    try std.testing.expectEqualStrings("\x1b/", slash.forward.slice());
+    try std.testing.expectEqual(@as(i64, 1_000), slash.forward.arrivalMsAt(0, 1_035));
+    try std.testing.expectEqual(@as(i64, 1_035), slash.forward.arrivalMsAt(1, 1_035));
+
+    // Double Esc: first Esc arrived at t=2_000, second at t=2_040 -> forwarded
+    // first Esc preserves 2_000 while candidate holds the second Esc at 2_040.
+    try std.testing.expectEqual(FeedResult.pending, monitor.feed(0x1b, 2_000));
+    const second = monitor.feed(0x1b, 2_040);
+    try std.testing.expect(second == .forward);
+    try std.testing.expectEqualStrings("\x1b", second.forward.slice());
+    try std.testing.expectEqual(@as(i64, 2_000), second.forward.arrivalMsAt(0, 2_040));
+    try std.testing.expectEqual(@as(i64, 2_040), monitor.candidate_started_ms);
 }
 
 test "theme monitor queues a fenced background sample for a theme notification" {

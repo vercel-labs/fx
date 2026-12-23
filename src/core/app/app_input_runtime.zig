@@ -1123,6 +1123,7 @@ pub fn Runtime(comptime App: type) type {
             app: *App,
             agent: *AppAgent,
             paste_active: bool,
+            arrival_ms: ?i64,
         ) input_action.TerminalDecodeContext {
             if (paste_active) {
                 return .{
@@ -1144,8 +1145,11 @@ pub fn Runtime(comptime App: type) type {
                     (orphanControlStringSurfaceActive(app, agent) and
                         app.terminal_input_runtime.terminal_action_decoder.orphan_control_string.active),
                 .decision_surface_focused = orphanControlStringSurfaceActive(app, agent),
+                .canonical_da1 = app.terminal_input_runtime.terminal_theme_monitor.canonicalDa1(),
                 .cpr_fence_active = cprFenceActive(app, agent),
                 .paste_marker_no_idle_timeout = pasteMarkerNoIdleTimeoutActive(app, agent),
+                .escape_timeout_ms = terminalActionTimeoutMs(app, input_action.escape_timeout_ms),
+                .escape_arrival_ms = arrival_ms,
             };
         }
 
@@ -1164,10 +1168,14 @@ pub fn Runtime(comptime App: type) type {
             return activeCompactCommandMenu(app) == null;
         }
 
-        pub fn prepareTerminalDecode(app: *App, agent: *AppAgent) !?input_action.TerminalDecodeContext {
+        pub fn prepareTerminalDecodeAt(
+            app: *App,
+            agent: *AppAgent,
+            arrival_ms: ?i64,
+        ) !?input_action.TerminalDecodeContext {
             if (!try app_worker_runtime.Runtime(App).authorizeInteractiveAdmission(app, agent)) return null;
             const paste_active = terminalPasteActive(app);
-            return terminalDecodeContext(app, agent, paste_active);
+            return terminalDecodeContext(app, agent, paste_active, arrival_ms);
         }
 
         fn ingressIgnored(ingress: input_action.TerminalInputIngress) bool {
@@ -1189,6 +1197,7 @@ pub fn Runtime(comptime App: type) type {
         pub const ReplayByte = struct {
             byte: u8,
             untrusted: bool = false,
+            arrival_ms: ?i64 = null,
         };
 
         fn replayByteFromIngress(ingress: input_action.TerminalInputIngress) ?ReplayByte {
@@ -1196,6 +1205,7 @@ pub fn Runtime(comptime App: type) type {
             return .{
                 .byte = byte,
                 .untrusted = ingress.replay_byte_untrusted,
+                .arrival_ms = ingress.replay_byte_arrival_ms,
             };
         }
 
@@ -1715,7 +1725,7 @@ pub fn Runtime(comptime App: type) type {
                     input_limits,
                     max_prompt_history,
                 ) orelse return;
-                var context = try prepareTerminalDecode(app, agents.screenAgentOf(app)) orelse return;
+                var context = try prepareTerminalDecodeAt(app, agents.screenAgentOf(app), replay.arrival_ms) orelse return;
                 context.from_reply_hold = replay.untrusted;
                 ingress = app.terminal_input_runtime.decodeReplayedTerminalByte(replay.byte, context);
             }
@@ -1724,6 +1734,16 @@ pub fn Runtime(comptime App: type) type {
         pub fn handleTerminalByteAcrossSessionTransition(
             app: *App,
             byte: u8,
+            input_limits: paste_framing.InputLimits,
+            max_prompt_history: usize,
+        ) !void {
+            return handleTerminalByteAcrossSessionTransitionAt(app, byte, null, input_limits, max_prompt_history);
+        }
+
+        pub fn handleTerminalByteAcrossSessionTransitionAt(
+            app: *App,
+            byte: u8,
+            arrival_ms: ?i64,
             input_limits: paste_framing.InputLimits,
             max_prompt_history: usize,
         ) !void {
@@ -1748,7 +1768,7 @@ pub fn Runtime(comptime App: type) type {
                 if (agents.screenAgentOf(app).session_persistence.pending_live_session_policy == null and
                     !app.terminal_input_runtime.hasDeferredSessionInput()) break;
             }
-            try handleTerminalByteWithLimits(app, byte, input_limits, max_prompt_history);
+            try handleTerminalByteWithLimitsAt(app, byte, arrival_ms, input_limits, max_prompt_history);
         }
 
         pub fn flushDeferredSessionInput(
@@ -1787,7 +1807,17 @@ pub fn Runtime(comptime App: type) type {
             input_limits: paste_framing.InputLimits,
             max_prompt_history: usize,
         ) !void {
-            const context = try prepareTerminalDecode(app, agents.screenAgentOf(app)) orelse return;
+            return handleTerminalByteWithLimitsAt(app, byte, null, input_limits, max_prompt_history);
+        }
+
+        pub fn handleTerminalByteWithLimitsAt(
+            app: *App,
+            byte: u8,
+            arrival_ms: ?i64,
+            input_limits: paste_framing.InputLimits,
+            max_prompt_history: usize,
+        ) !void {
+            const context = try prepareTerminalDecodeAt(app, agents.screenAgentOf(app), arrival_ms) orelse return;
             // Only a byte that admission let in is the late rest's.
             if (app.input_runtime.late_paste.active()) app.input_runtime.late_paste.noteByte(io_mod.milliTimestamp());
             if (context.paste_active) {
@@ -6467,6 +6497,8 @@ const RoutingWorker = struct {
 
 const RoutingPacer = struct {
     pub fn clear(_: *RoutingPacer, _: std.mem.Allocator) void {}
+
+    pub fn discardDeferredPresentationForVisualEpoch(_: *RoutingPacer, _: std.mem.Allocator) void {}
 
     pub fn takeDeferredSaveFailure(_: *RoutingPacer) ?anyerror {
         return null;
@@ -31899,6 +31931,80 @@ test "coalesced single-read malformed private CSI absorbing Deny digit latches s
     }
 }
 
+test "coalesced single-read noncanonical DA1 absorbing Deny digit latches sticky guard before Enter across approvals and questions" {
+    const alloc = std.testing.allocator;
+    const Surface = enum { command_approval, file_approval, question };
+    // 1. With a session DA1 baseline learned on composer (`\x1b[?62;22c`), a
+    //    single-read DA1 matching the baseline leaves NO guard/hint, while a
+    //    single-read noncanonical DA1 (absorbing Deny '3' -> `\x1b[?62;322c` or
+    //    `\x1b[?62;232c`) MUST latch the sticky guard and block Enter.
+    for ([_]Surface{ .command_approval, .file_approval, .question }) |surface| {
+        for ([_][]const u8{ "\x1b[?62;32c\r", "\x1b[?62;232c\r", "\x1b[?632;22c\r", "\x1b[?62;322c\r" }) |coalesced| {
+            var app = try RoutingFakeApp.init(alloc);
+            defer app.deinit();
+            const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+            monitor.start();
+            monitor.noteLaunchBackgroundQuerySent(false, 0);
+            try feedThroughThemeMonitorAt(&app, "\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[?62;22c", 10);
+
+            switch (surface) {
+                .command_approval => {
+                    try installRoutingCommandApproval(&app);
+                    showRoutingApproval(&app);
+                },
+                .file_approval => try installReadyRoutingFileApproval(&app),
+                .question => {
+                    const opts = [_]types.QuestionOption{
+                        .{ .label = "Yes", .description = null },
+                        .{ .label = "No", .description = null },
+                    };
+                    const entries = [_]types.QuestionBatchEntry{
+                        .{ .question = "Proceed?", .options = &opts },
+                    };
+                    try app.agent().question_prompt.syncFrom(alloc, &entries);
+                    app.agent().question_prompt.entries.items[0].choice_index = 0;
+                },
+            }
+            Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+
+            // Baseline-matching single-read DA1 leaves no guard.
+            try feedThroughThemeMonitorAt(&app, "\x1b[?62;22c", 40);
+            try std.testing.expect(!app.terminal_input_runtime.decision_dropped_input_guard);
+            try std.testing.expect(!app.terminal_input_runtime.orphanDiscardHintActive());
+
+            // Noncanonical single-read DA1 + Enter MUST latch guard and block submit.
+            try feedThroughThemeMonitorAt(&app, coalesced, 50);
+            try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+            try std.testing.expect(app.terminal_input_runtime.orphanDiscardHintActive());
+            switch (surface) {
+                .command_approval, .file_approval => {
+                    try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+                    try std.testing.expect(app.agent().approval_prompt.isActive());
+                },
+                .question => {
+                    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.submitted_question_answer_len);
+                    try std.testing.expect(app.agent().question_prompt.isActive());
+                },
+            }
+        }
+    }
+
+    // 2. When NO session DA1 baseline was observed yet, even a single-read DA1
+    //    on a focused decision surface cannot be validated and MUST latch.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.terminal_input_runtime.terminal_theme_monitor.start();
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+
+        try feedThroughThemeMonitorAt(&app, "\x1b[?62;22c\r", 50);
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+    }
+}
+
 test "split canonical-looking private CSI and OSC 11 replies absorbing user digits still latch sticky guard before Enter" {
     const alloc = std.testing.allocator;
     const Shape = struct { prefix: []const u8, user: []const u8, tail: []const u8 };
@@ -31986,6 +32092,8 @@ test "property: 10000 seeds of interleaved split terminal replies, user keys, an
             while (monitor.takeDeferredByte()) |_| {
                 _ = monitor.consumeDeferredInputDispatch();
             }
+            // Record the session's canonical DA1 baseline on composer (as on launch).
+            try feedThroughThemeMonitorAt(&app, "\x1b[?62;22c", 80);
             try installRoutingCommandApproval(&app);
             showRoutingApproval(&app);
 
@@ -32057,14 +32165,15 @@ test "property: 10000 seeds of interleaved split terminal replies, user keys, an
                 try feedThroughThemeMonitorAt(&da1_app, "\x1b[B\x1b[B\r", 150);
                 try std.testing.expectEqual(@as(?ToolPermissionDecision, .deny), da1_app.agent().worker.submitted_permission);
             }
-            // Coalesced single-read malformed private CSI + Enter:
-            {
+            // Coalesced single-read malformed private CSI + noncanonical DA1 + Enter:
+            for ([_][]const u8{ "\x1b[?997;31n\r", "\x1b[?62;32c\r", "\x1b[?62;232c\r", "\x1b[?632;22c\r", "\x1b[?62;322c\r" }) |coal| {
                 var coal_app = try RoutingFakeApp.init(alloc);
                 defer coal_app.deinit();
                 coal_app.terminal_input_runtime.terminal_theme_monitor.start();
+                try feedThroughThemeMonitorAt(&coal_app, "\x1b[?62;22c", 10);
                 try installRoutingCommandApproval(&coal_app);
                 showRoutingApproval(&coal_app);
-                try feedThroughThemeMonitorAt(&coal_app, "\x1b[?997;31n\r", 50);
+                try feedThroughThemeMonitorAt(&coal_app, coal, 50);
                 try std.testing.expectEqual(@as(?ToolPermissionDecision, null), coal_app.agent().worker.submitted_permission);
                 try std.testing.expect(coal_app.terminal_input_runtime.decision_dropped_input_guard);
             }

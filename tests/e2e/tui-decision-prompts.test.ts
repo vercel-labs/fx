@@ -13,6 +13,7 @@ import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { parseToolResultJson } from "./tool-result-json";
 import { endPending, untilStopped } from "./fixtures/held-replies";
 import { createHeldSseStream, sseData } from "./fixtures/tool-stream-parity";
 import {
@@ -1451,7 +1452,7 @@ function requestContainsExactString(body: string, expected: string) {
       if (seen.has(value)) return false;
       seen.add(value);
       try {
-        return visit(JSON.parse(value));
+        return visit(parseToolResultJson(value));
       } catch {
         return false;
       }
@@ -4079,9 +4080,9 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       await ctx.session.waitForText(finalMarker, TIMEOUT);
 
       expect(ctx.gateway.requests).toHaveLength(3);
-      const answers = JSON.parse(
+      const answers = parseToolResultJson<Array<{ question: string; answer: string }>>(
         toolResultText(ctx.gateway.requests[2]!.body, "question_batch_full"),
-      ) as Array<{ question: string; answer: string }>;
+      );
       expect(answers).toEqual(
         Array.from({ length: FULL_QUESTION_BATCH }, (_, index) => ({
           question: batchQuestionText(index),
@@ -4549,7 +4550,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       const cardText = answered.slice(card, card + 11).join("\n");
       for (const syntax of ["**", "`", "- "]) expect(cardText).not.toContain(syntax);
 
-      const result = JSON.parse(
+      const result = parseToolResultJson(
         toolResultText(ctx.gateway.requests[1]!.body, "markdown_question_outer_1"),
       );
       expect(result).toEqual([{ question: MARKDOWN_QUESTION, answer: "Online" }]);
