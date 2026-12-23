@@ -7,6 +7,7 @@ const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const json_decode = @import("../shared/json_decode.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
+const sort_utils = @import("../shared/sort_utils.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 const model_catalog = @import("../gateway/model_catalog.zig");
@@ -20,6 +21,12 @@ pub const max_file_bytes: usize = 4 * 1024 * 1024;
 const max_entries: usize = 10_000;
 const max_text_bytes: usize = 1024;
 const format_version: u32 = 1;
+/// Copies older than this are never served (`read` returns null).
+pub const default_ttl_ms: i64 = 24 * std.time.ms_per_hour;
+/// Copies whose `mtime` is further ahead of the wall clock than this are ignored.
+const max_future_skew_ms: i64 = 60_000;
+/// Maximum `.json` catalog copies retained in `<fx folder>/model-catalog/` (RULES.md R3.7).
+const max_cached_catalogs: usize = 64;
 
 pub const ReadError = error{InvalidCopy};
 pub const WriteError = error{NotStorable};
@@ -224,9 +231,17 @@ pub fn read(alloc: Allocator, home: []const u8, name: []const u8) !?std.ArrayLis
     defer file.close(io);
     const stat = try file.stat(io);
     if (stat.kind != .file or stat.nlink != 1 or (stat.permissions.toMode() & 0o077) != 0 or stat.size > max_file_bytes) return error.InvalidCopy;
+    if (!isFresh(stat.mtime.nanoseconds, std.Io.Clock.real.now(io).nanoseconds)) return null;
     const bytes = try io_mod.readFileToEnd(alloc, &file, max_file_bytes);
     defer alloc.free(bytes);
     return try decode(alloc, bytes);
+}
+
+fn isFresh(mtime_ns: i96, now_ns: i96) bool {
+    const max_age_ns: i96 = @as(i96, default_ttl_ms) * std.time.ns_per_ms;
+    const max_skew_ns: i96 = @as(i96, max_future_skew_ms) * std.time.ns_per_ms;
+    if (mtime_ns > now_ns) return (mtime_ns -| now_ns) <= max_skew_ns;
+    return (now_ns -| mtime_ns) <= max_age_ns;
 }
 
 /// `entries` as the bytes of a copy, owned by the caller, or
@@ -253,15 +268,77 @@ pub fn write(alloc: Allocator, home: []const u8, name: []const u8, entries: []co
 /// file into place, so a crash leaves the old copy or the new one, never part
 /// of one (`RULES.md` R3.4).
 pub fn writeBytes(alloc: Allocator, home: []const u8, name: []const u8, bytes: []const u8) !void {
+    const io = io_mod.getIo();
     // `.iterate` matters on Linux: without it the descriptor is O_PATH and
     // the fsync of a folder this creates fails with EBADF.
-    var home_dir: io_mod.VerifiedDir = .{ .dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), profile_paths.rootParent(home), .{ .iterate = true }) };
+    var home_dir: io_mod.VerifiedDir = .{ .dir = try std.Io.Dir.openDirAbsolute(io, profile_paths.rootParent(home), .{ .iterate = true }) };
     defer home_dir.close();
     var fx_dir = try io_mod.openOrCreateVerifiedPrivateDir(&home_dir, profile_paths.rootName());
     defer fx_dir.close();
     var copies = try io_mod.openOrCreateVerifiedPrivateDir(&fx_dir, profile_paths.model_catalog_dir_name);
     defer copies.close();
+    if (try refreshIfUnchanged(alloc, io, copies.dir, name, bytes)) return;
     try io_mod.durableReplaceVerified(alloc, &copies, name, bytes);
+    pruneExcessCatalogs(alloc, io, copies.dir, name);
+}
+
+fn refreshIfUnchanged(alloc: Allocator, io: std.Io, dir: std.Io.Dir, name: []const u8, bytes: []const u8) Allocator.Error!bool {
+    var existing = io_mod.openExistingReadOnlyRegularFile(dir, name, .no_follow) catch return false;
+    defer existing.close(io);
+    const stat = existing.stat(io) catch return false;
+    if (stat.kind != .file or stat.nlink != 1 or (stat.permissions.toMode() & 0o077) != 0 or stat.size != bytes.len) return false;
+    const current = io_mod.readFileToEnd(alloc, &existing, max_file_bytes) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    defer alloc.free(current);
+    if (!std.mem.eql(u8, current, bytes)) return false;
+    // Best-effort mtime refresh on the verified open file; if updating fails,
+    // the identical copy stays intact and is rewritten once its TTL expires.
+    existing.setTimestamps(io, .{ .modify_timestamp = .{ .new = std.Io.Clock.real.now(io) } }) catch {};
+    return true;
+}
+
+const CachedFile = struct {
+    name: []u8,
+    mtime_ns: i96,
+
+    fn lessThan(_: void, a: CachedFile, b: CachedFile) bool {
+        if (a.mtime_ns != b.mtime_ns) return a.mtime_ns < b.mtime_ns;
+        return std.mem.order(u8, a.name, b.name) == .lt;
+    }
+};
+
+fn pruneExcessCatalogs(alloc: Allocator, io: std.Io, dir: std.Io.Dir, keep_name: []const u8) void {
+    var files: std.ArrayList(CachedFile) = .empty;
+    defer {
+        for (files.items) |item| alloc.free(item.name);
+        files.deinit(alloc);
+    }
+    var it = dir.iterate();
+    while (it.next(io) catch return) |entry| {
+        if (std.mem.startsWith(u8, entry.name, ".") or !std.mem.endsWith(u8, entry.name, file_extension)) continue;
+        const stat = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue;
+        if (stat.kind != .file) continue;
+        const owned_name = alloc.dupe(u8, entry.name) catch return;
+        files.append(alloc, .{ .name = owned_name, .mtime_ns = stat.mtime.nanoseconds }) catch {
+            alloc.free(owned_name);
+            return;
+        };
+    }
+    if (files.items.len <= max_cached_catalogs) return;
+    sort_utils.sort(CachedFile, files.items, {}, CachedFile.lessThan);
+    const excess = files.items.len - max_cached_catalogs;
+    var removed: usize = 0;
+    for (files.items) |item| {
+        if (removed >= excess) break;
+        if (std.mem.eql(u8, item.name, keep_name)) continue;
+        dir.deleteFile(io, item.name) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => continue,
+        };
+        removed += 1;
+    }
 }
 
 const testing = std.testing;
@@ -519,6 +596,56 @@ test "a catalog copy with a second link, or larger than a copy can be, is refuse
     try file.setLength(io, max_file_bytes + 1);
     file.close(io);
     try testing.expectError(error.InvalidCopy, read(alloc, home.path, TestHome.copy_name));
+}
+
+test "a catalog copy rejects expired or future-skewed mtime, skips unchanged rewrite, and prunes past max_cached_catalogs" {
+    const alloc = testing.allocator;
+    const io = io_mod.getIo();
+    var home = try TestHome.init(alloc);
+    defer home.deinit(alloc);
+
+    const bytes = "{\"version\":1,\"models\":[{\"id\":\"lab/model-a\",\"model_type\":\"language\"}]}";
+    try writeBytes(alloc, home.path, TestHome.copy_name, bytes);
+    const before = try home.tmp.dir.statFile(io, ".fx/model-catalog/copy.json", .{ .follow_symlinks = false });
+
+    const now_ns = std.Io.Clock.real.now(io).nanoseconds;
+    const two_hours_ago: std.Io.Timestamp = .{ .nanoseconds = now_ns - @as(i96, 2 * std.time.ms_per_hour) * std.time.ns_per_ms };
+    try home.tmp.dir.setTimestamps(io, ".fx/model-catalog/copy.json", .{ .modify_timestamp = .{ .new = two_hours_ago } });
+    // Identical bytes refresh mtime without replacing the file inode.
+    try writeBytes(alloc, home.path, TestHome.copy_name, bytes);
+    const after = try home.tmp.dir.statFile(io, ".fx/model-catalog/copy.json", .{ .follow_symlinks = false });
+    try testing.expectEqual(before.inode, after.inode);
+    try testing.expect(after.mtime.nanoseconds > two_hours_ago.nanoseconds);
+
+    const expired: std.Io.Timestamp = .{ .nanoseconds = now_ns - @as(i96, default_ttl_ms + 60_000) * std.time.ns_per_ms };
+    try home.tmp.dir.setTimestamps(io, ".fx/model-catalog/copy.json", .{ .modify_timestamp = .{ .new = expired } });
+    try testing.expect((try read(alloc, home.path, TestHome.copy_name)) == null);
+
+    const future: std.Io.Timestamp = .{ .nanoseconds = now_ns + @as(i96, max_future_skew_ms + 60_000) * std.time.ns_per_ms };
+    try home.tmp.dir.setTimestamps(io, ".fx/model-catalog/copy.json", .{ .modify_timestamp = .{ .new = future } });
+    try testing.expect((try read(alloc, home.path, TestHome.copy_name)) == null);
+
+    try home.tmp.dir.deleteFile(io, ".fx/model-catalog/copy.json");
+    const total = max_cached_catalogs + 3;
+    for (0..total) |idx| {
+        const fname = try alloc.print("entry-{d:0>3}.json", .{idx});
+        defer alloc.free(fname);
+        try writeBytes(alloc, home.path, fname, bytes);
+        const rel = try alloc.print(".fx/model-catalog/{s}", .{fname});
+        defer alloc.free(rel);
+        const ts: std.Io.Timestamp = .{ .nanoseconds = now_ns - @as(i96, @intCast(total - idx)) * std.time.ns_per_s };
+        try home.tmp.dir.setTimestamps(io, rel, .{ .modify_timestamp = .{ .new = ts } });
+    }
+    var dir = try home.tmp.dir.openDir(io, ".fx/model-catalog", .{ .iterate = true });
+    defer dir.close(io);
+    var count: usize = 0;
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (std.mem.endsWith(u8, entry.name, ".json")) count += 1;
+    }
+    try testing.expectEqual(max_cached_catalogs, count);
+    try testing.expectError(error.FileNotFound, home.tmp.dir.statFile(io, ".fx/model-catalog/entry-000.json", .{}));
+    _ = try home.tmp.dir.statFile(io, ".fx/model-catalog/entry-066.json", .{});
 }
 
 const fuzz_buffer_bytes = 4096;
