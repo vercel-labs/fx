@@ -680,7 +680,7 @@ fn getFollowingRedirects(
             abandon(control, req);
             return error.Cancelled;
         }
-        const response = sendAndReceiveHead(req) catch {
+        var response = sendAndReceiveHead(req) catch {
             abandon(control, req);
             // A cancel shuts the socket down, and its head read ends as a
             // failure; it is still the user's cancel.
@@ -691,6 +691,7 @@ fn getFollowingRedirects(
             // The callers read the bytes as sent, so an answer in another
             // encoding is refused here rather than given to them.
             if (response.head.content_encoding != .identity) {
+                http_response.finishIfBodiless(&response);
                 abandon(control, req);
                 return error.Failed;
             }

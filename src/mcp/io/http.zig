@@ -928,6 +928,9 @@ fn responseBodyReader(response: *std.http.Client.Response, transfer_buffer: []u8
         status == .no_content or
         status == .not_modified)
     {
+        if (status.class() == .informational or response.request.payload_pending) {
+            if (response.request.connection) |conn| conn.closing = true;
+        }
         response.request.response_transfer_encoding = .none;
         response.request.response_content_length = 0;
         response.request.reader.state = .ready;

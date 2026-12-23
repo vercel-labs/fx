@@ -1249,7 +1249,7 @@ test "endPooledRequest wipes spent authorization before release and wipes closin
     const conn = first.request.connection.?;
     try first.request.sendBodiless();
     var first_response = try first.request.receiveHead(&.{});
-    _ = try first_response.reader(&.{}).discardRemaining();
+    _ = try @import("http_response.zig").bodyReader(&first_response, &.{}).discardRemaining();
     try std.testing.expect(held_scan.holding() > 0);
 
     // Hold `connection_pool.mutex` while another thread calls `endPooledRequest`

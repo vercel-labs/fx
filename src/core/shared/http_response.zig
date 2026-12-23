@@ -7,10 +7,8 @@
 //! Zig 0.17.1's `std.http.Client.Response.reader` only checks `HEAD` (and
 //! `Request.deinit` discards unread bodies via `bodyReader` using
 //! `response_content_length`), so an RFC-compliant `204`/`304` without
-//! `Content-Length` on a keep-alive connection blocks until EOF or timeout.
-//! Fixed upstream after 0.17.1 in Zig commit
-//! `310a579efcaa4d7826276f07ca6cae501d841444` (ziglang/zig#25181,
-//! codeberg#36830).
+//! `Content-Length` on a keep-alive connection blocks until EOF or timeout
+//! (tracked upstream in ziglang/zig#25181 and codeberg#36830).
 
 const std = @import("std");
 
@@ -25,9 +23,17 @@ pub fn isBodiless(response: *const std.http.Client.Response) bool {
 
 /// Marks a bodiless response complete on its request so `Request.deinit` does
 /// not attempt to discard a body until EOF and can reuse the keep-alive
-/// connection cleanly. No-op for responses that may carry a body.
+/// connection cleanly. For `1xx` informational responses (where a final
+/// response is still on the wire unless the caller calls `receiveHead` again)
+/// or requests with an unsent payload (`payload_pending`), marks the
+/// connection closing so `Request.deinit` cannot return a desynced socket to
+/// the pool; a looping caller's next `receiveHead` overwrites `closing`.
+/// No-op for responses that may carry a body.
 pub fn finishIfBodiless(response: *std.http.Client.Response) void {
     if (!isBodiless(response)) return;
+    if (response.head.status.class() == .informational or response.request.payload_pending) {
+        if (response.request.connection) |conn| conn.closing = true;
+    }
     response.request.response_transfer_encoding = .none;
     response.request.response_content_length = 0;
     response.request.reader.state = .ready;
@@ -56,6 +62,7 @@ const KeepAliveTestServer = struct {
     server: std.Io.net.Server = undefined,
     stopping: std.atomic.Value(bool) = .init(false),
     exchanges: []const Exchange,
+    accept_count: std.atomic.Value(usize) = .init(0),
     requests_served: std.atomic.Value(usize) = .init(0),
     failure: ?anyerror = null,
 
@@ -67,31 +74,48 @@ const KeepAliveTestServer = struct {
 
     fn serve(self: *@This()) !void {
         const zio = self.io_backend.io();
-        var stream = (try testing_listener.acceptUnlessStopping(&self.server, zio, &self.stopping)) orelse return;
-        defer stream.close(zio);
-        var read_buf: [4096]u8 = undefined;
-        var reader = stream.reader(zio, &read_buf);
-        var write_buf: [4096]u8 = undefined;
-        var writer = stream.writer(zio, &write_buf);
+        var next_exchange: usize = 0;
+        while (next_exchange < self.exchanges.len) {
+            var stream = (try testing_listener.acceptUnlessStopping(&self.server, zio, &self.stopping)) orelse return;
+            defer stream.close(zio);
+            _ = self.accept_count.fetchAdd(1, .seq_cst);
+            var read_buf: [4096]u8 = undefined;
+            var reader = stream.reader(zio, &read_buf);
+            var write_buf: [4096]u8 = undefined;
+            var writer = stream.writer(zio, &write_buf);
 
-        for (self.exchanges) |exchange| {
-            var head: [8192]u8 = undefined;
-            var len: usize = 0;
-            while (len < head.len) {
-                head[len] = reader.interface.takeByte() catch |err| switch (err) {
-                    error.EndOfStream => return,
-                    else => return err,
-                };
-                len += 1;
-                if (std.mem.endsWith(u8, head[0..len], "\r\n\r\n")) break;
+            var close_now = false;
+            while (next_exchange < self.exchanges.len) {
+                var head: [8192]u8 = undefined;
+                var len: usize = 0;
+                var saw_eof = false;
+                while (len < head.len) {
+                    head[len] = reader.interface.takeByte() catch |err| switch (err) {
+                        error.EndOfStream => {
+                            saw_eof = true;
+                            break;
+                        },
+                        else => return err,
+                    };
+                    len += 1;
+                    if (std.mem.endsWith(u8, head[0..len], "\r\n\r\n")) break;
+                }
+                if (saw_eof) break;
+                const exchange = self.exchanges[next_exchange];
+                next_exchange += 1;
+                _ = self.requests_served.fetchAdd(1, .seq_cst);
+                try writer.interface.writeAll(exchange.raw_response);
+                try writer.interface.flush();
+                if (exchange.close_after) {
+                    close_now = true;
+                    break;
+                }
             }
-            _ = self.requests_served.fetchAdd(1, .seq_cst);
-            try writer.interface.writeAll(exchange.raw_response);
-            try writer.interface.flush();
-            if (exchange.close_after) return;
+            if (!close_now and next_exchange >= self.exchanges.len) {
+                // Keep the final connection open until the client closes it (no sleep).
+                _ = reader.interface.discardRemaining() catch {};
+            }
         }
-        // Keep the connection open until the client closes it (no sleep).
-        _ = reader.interface.discardRemaining() catch {};
     }
 };
 
@@ -264,4 +288,98 @@ test "bodiless HTTP 200 with Connection close and no Content-Length still reads 
         try std.testing.expectEqualStrings("hello-chunk", res.body);
         if (srv.failure) |err| return err;
     }
+}
+
+test "bodiless HTTP 103 Early Hints without a second receiveHead closes connection instead of poisoning pool" {
+    const alloc = std.testing.allocator;
+    const exchanges = [_]KeepAliveTestServer.Exchange{
+        .{ .raw_response = "HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nstale-200" },
+        .{ .raw_response = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nfresh-200" },
+    };
+    var srv: KeepAliveTestServer = .{ .exchanges = &exchanges };
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    srv.server = try addr.listen(srv.io_backend.io(), .{ .reuse_address = true });
+    defer srv.server.deinit(srv.io_backend.io());
+    const thread = try std.Thread.spawn(.{}, KeepAliveTestServer.run, .{&srv});
+    defer {
+        srv.stopping.store(true, .seq_cst);
+        thread.join();
+    }
+
+    const url = try alloc.print("http://127.0.0.1:{d}/hints", .{srv.server.socket.address.getPort()});
+    defer alloc.free(url);
+
+    var client: std.http.Client = .{ .allocator = alloc, .io = std.testing.io };
+    defer client.deinit();
+
+    // First caller stops after 103 without calling receiveHead() again:
+    // the connection must close on deinit so stale-200 cannot leak into the pool.
+    const first = try runClientExchange(alloc, &client, .GET, url);
+    defer alloc.free(first.body);
+    try std.testing.expectEqual(std.http.Status.early_hints, first.status);
+    try std.testing.expectEqualStrings("", first.body);
+
+    const second = try runClientExchange(alloc, &client, .GET, url);
+    defer alloc.free(second.body);
+    try std.testing.expectEqual(std.http.Status.ok, second.status);
+    try std.testing.expectEqualStrings("fresh-200", second.body);
+    try std.testing.expectEqual(@as(usize, 2), srv.accept_count.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 2), srv.requests_served.load(.seq_cst));
+    if (srv.failure) |err| return err;
+}
+
+test "bodiless HTTP 103 Early Hints followed by a second receiveHead still reuses the keep-alive connection" {
+    const alloc = std.testing.allocator;
+    const exchanges = [_]KeepAliveTestServer.Exchange{
+        .{ .raw_response = "HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nafter103" },
+        .{ .raw_response = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nnext" },
+    };
+    var srv: KeepAliveTestServer = .{ .exchanges = &exchanges };
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    srv.server = try addr.listen(srv.io_backend.io(), .{ .reuse_address = true });
+    defer srv.server.deinit(srv.io_backend.io());
+    const thread = try std.Thread.spawn(.{}, KeepAliveTestServer.run, .{&srv});
+    defer {
+        srv.stopping.store(true, .seq_cst);
+        thread.join();
+    }
+
+    const url = try alloc.print("http://127.0.0.1:{d}/hints-loop", .{srv.server.socket.address.getPort()});
+    defer alloc.free(url);
+
+    var client: std.http.Client = .{ .allocator = alloc, .io = std.testing.io };
+    defer client.deinit();
+
+    {
+        var req = try net_proxy.open(&client, .GET, try std.Uri.parse(url), .{
+            .redirect_behavior = .unhandled,
+            .keep_alive = true,
+            .headers = .{ .accept_encoding = .omit },
+        });
+        defer req.deinit();
+        if (req.connection) |conn| setSocketReadTimeoutMs(conn.stream_reader.stream, 500);
+        try req.sendBodiless();
+
+        var first_head = try req.receiveHead(&.{});
+        try std.testing.expectEqual(std.http.Status.early_hints, first_head.head.status);
+        var transfer: [1024]u8 = undefined;
+        const hint_body = try bodyReader(&first_head, &transfer).allocRemaining(alloc, .limited(64 * 1024));
+        defer alloc.free(hint_body);
+        try std.testing.expectEqualStrings("", hint_body);
+
+        // Looping caller reads the final 200 OK; receiveHead clears connection.closing.
+        var final_head = try req.receiveHead(&.{});
+        try std.testing.expectEqual(std.http.Status.ok, final_head.head.status);
+        const final_body = try bodyReader(&final_head, &transfer).allocRemaining(alloc, .limited(64 * 1024));
+        defer alloc.free(final_body);
+        try std.testing.expectEqualStrings("after103", final_body);
+    }
+
+    const second = try runClientExchange(alloc, &client, .GET, url);
+    defer alloc.free(second.body);
+    try std.testing.expectEqual(std.http.Status.ok, second.status);
+    try std.testing.expectEqualStrings("next", second.body);
+    try std.testing.expectEqual(@as(usize, 1), srv.accept_count.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 2), srv.requests_served.load(.seq_cst));
+    if (srv.failure) |err| return err;
 }
