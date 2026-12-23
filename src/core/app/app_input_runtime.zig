@@ -2244,6 +2244,10 @@ pub fn Runtime(comptime App: type) type {
                     debug_trace.logf("input", "dropped replayed control-string byte surface=decision_prompt", .{});
                     return;
                 }
+                if (app.terminal_input_runtime.reply_hold_replay_active) {
+                    debug_trace.logf("input", "dropped untrusted reply-hold byte surface=composer", .{});
+                    return;
+                }
             }
 
             // Ctrl-Z arrives as raw byte 26 (ISIG disabled); kitty remaps here too.
@@ -31249,4 +31253,38 @@ test "DEC mode 5522 paste events disable on decision and auth surfaces, nest wit
         monitor.query_state = .idle;
         try std.testing.expect(!Runtime(RoutingFakeApp).strictControlStringWindowActiveWithTmux(&app, app.agent(), "/tmp/tmux,1,0"));
     }
+}
+
+test "composer drops untrusted reply-hold bytes with trace while keeping normal typing" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "composer-reply-hold.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "input");
+
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+
+    // Untrusted released reply-hold bytes must never be inserted into the composer.
+    app.terminal_input_runtime.reply_hold_replay_active = true;
+    try feedRoutingBytes(&app, "11;rgb:");
+    app.terminal_input_runtime.reply_hold_replay_active = false;
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+
+    // Trusted user bytes still insert cleanly into the composer.
+    try feedRoutingBytes(&app, "az");
+    try std.testing.expectEqualStrings("az", app.input_runtime.edit_state.input.items);
+
+    debug_trace.shutdown();
+    var file = try std.Io.Dir.openFileAbsolute(std.testing.io, trace_path, .{});
+    defer file.close(std.testing.io);
+    const trace = try io_mod.readFileToEnd(alloc, &file, 64 * 1024);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "dropped untrusted reply-hold byte surface=composer") != null);
 }
