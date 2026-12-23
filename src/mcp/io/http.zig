@@ -1303,6 +1303,7 @@ pub const HeldScan = struct {
     lock: std.atomic.Value(bool) = .init(false),
     blocks: [max_blocks][]u8 = undefined,
     len: usize = 0,
+    frees: usize = 0,
 
     const max_blocks = 256;
 
@@ -1336,6 +1337,7 @@ pub const HeldScan = struct {
     fn free(ctx: *anyopaque, memory: []u8, a: std.mem.Alignment, ra: usize) void {
         const s: *HeldScan = @ptrCast(@alignCast(ctx));
         s.take();
+        s.frees += 1;
         for (s.blocks[0..s.len], 0..) |b, i| if (b.ptr == memory.ptr) {
             s.blocks[i] = s.blocks[s.len - 1];
             s.len -= 1;
@@ -1345,7 +1347,15 @@ pub const HeldScan = struct {
         testing.allocator.rawFree(memory, a, ra);
     }
 
-    /// How many blocks still held hold `needle`.
+    pub fn freesCount(s: *HeldScan) usize {
+        s.take();
+        defer s.give();
+        return s.frees;
+    }
+
+    /// How many blocks still held hold `needle`. Callers must only invoke this
+    /// when no background task is mutating allocated blocks (otherwise scanning
+    /// every live block's bytes races with active writes).
     pub fn holding(s: *HeldScan) usize {
         s.take();
         defer s.give();
@@ -1408,7 +1418,9 @@ test "a request's copies of its credential go once it ends, not kept for its slo
 
 /// Sends two requests, one slot apart, to a server that never answers, and
 /// cancels the one `which` names, the only one whose header holds the
-/// credential: no block still held may hold it once `cancel` returns.
+/// credential: its blocks go back inside `cancel`, and once the peer request is
+/// stopped (so no task writes to `c.http` buffers while `HeldScan` reads every
+/// live block) no block still held by `c` holds the credential.
 fn expectCancelGivesBack(which: enum { running, waiting }) !void {
     const token = "SECRET_MARK-mcp-token";
     var silent: Silent = undefined;
@@ -1424,8 +1436,22 @@ fn expectCancelGivesBack(which: enum { running, waiting }) !void {
     try c.send(1, .post, body, if (which == .running) with_token else without);
     try silent.reading.wait(testing.io);
     try c.send(2, .post, body, if (which == .waiting) with_token else without);
-    try testing.expect(scan.holding() > 0);
-    c.cancel(if (which == .running) 1 else 2);
+    const target_key: u64 = if (which == .running) 1 else 2;
+    const other_key: u64 = if (which == .running) 2 else 1;
+    // The target slot's copied headers are immutable once `send` returns; confirm
+    // the credential copy exists before `cancel` without reading live HTTP buffers.
+    const slot_has_token = for (c.slots) |s| {
+        if (s.state != .free and s.key == target_key) {
+            break s.headers.len > 0 and std.mem.find(u8, s.headers[0].value, token) != null;
+        }
+    } else false;
+    try testing.expect(slot_has_token);
+    const frees_before = scan.freesCount();
+    c.cancel(target_key);
+    try testing.expect(scan.freesCount() > frees_before);
+    // Stop the token-less peer before scanning every live block's bytes so TSan
+    // sees no concurrent HTTP writes while `c` itself (pool, slots, arenas) stays live.
+    c.cancel(other_key);
     try testing.expectEqual(@as(usize, 0), scan.holding());
 }
 
@@ -2477,6 +2503,7 @@ test "Kept.stop returns promptly when a keep-alive connection is still open" {
     var c: Client = undefined;
     var kept: Kept = undefined;
     try kept.start(.keep);
+    errdefer kept.stop();
     try c.init(testing.io, testing.allocator, .{ .url = kept.url });
     defer c.deinit();
     try c.send(1, .post, "{}", &.{});
