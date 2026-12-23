@@ -267,6 +267,124 @@ test "Claude 4.6 and later and GPT-6 and later compact through their provider" {
     try std.testing.expect(bindsReasoningAnyForm("openai/gpt-6.1-sol"));
 }
 
+/// Every Anthropic and OpenAI language model in the AI Gateway catalog
+/// (`/v1/models`, December 2026), with the path its provider's published
+/// support gives it. `providerCompaction` must match it, so a change to the
+/// version cutoffs, or an id the version parser reads differently, is a
+/// deliberate edit of this table.
+///
+/// Anthropic: on-demand compaction lists Claude Fable 5 to 5.2, Mythos 5 to
+/// 5.2 and Mythos Preview, Opus 4.6 to 5.5, Sonnet 4.6 to 5.5 and Haiku 5.5,
+/// and not Haiku 4.5, Opus 4.5 or Sonnet 4.5
+/// (https://platform.claude.com/docs/en/build-with-claude/compaction-on-demand,
+/// "Availability", December 2026). Threshold compaction lists Haiku 4.5 only
+/// for Managed Agents, not the Messages API that AI Gateway calls
+/// (https://platform.claude.com/docs/en/build-with-claude/compaction-threshold,
+/// December 2026).
+///
+/// OpenAI publishes no list of the models that take `compaction_trigger`
+/// (https://developers.openai.com/api/docs/guides/compaction, December 2026;
+/// its examples use gpt-6.3-astra). GPT-6 and later write a block in fx's
+/// recorded fixtures (`tests/e2e/fixtures/provider-compaction/`). Whether
+/// GPT-5.x does is unverified, so it keeps fx's summary.
+const PublishedPath = struct { id: []const u8, compaction: ?ProviderCompaction };
+const published_paths = [_]PublishedPath{
+    .{ .id = "anthropic/claude-fable-5.2", .compaction = .anthropic },
+    .{ .id = "anthropic/claude-fable-5.2-fast", .compaction = .anthropic },
+    .{ .id = "anthropic/claude-fable-5.1", .compaction = .anthropic },
+    .{ .id = "anthropic/claude-fable-5", .compaction = .anthropic },
+    .{ .id = "anthropic/claude-opus-5.5", .compaction = .anthropic },
+    .{ .id = "anthropic/claude-opus-5.5-fast", .compaction = .anthropic },
+    .{ .id = "anthropic/claude-opus-5", .compaction = .anthropic },
+    .{ .id = "anthropic/claude-opus-5-fast", .compaction = .anthropic },
+    .{ .id = "anthropic/claude-opus-4.8", .compaction = .anthropic },
+    .{ .id = "anthropic/claude-opus-4.8-fast", .compaction = .anthropic },
+    .{ .id = "anthropic/claude-opus-4.7", .compaction = .anthropic },
+    .{ .id = "anthropic/claude-opus-4.6", .compaction = .anthropic },
+    .{ .id = "anthropic/claude-sonnet-5.5", .compaction = .anthropic },
+    .{ .id = "anthropic/claude-sonnet-5", .compaction = .anthropic },
+    .{ .id = "anthropic/claude-sonnet-4.6", .compaction = .anthropic },
+    .{ .id = "anthropic/claude-haiku-5.5", .compaction = .anthropic },
+    .{ .id = "anthropic/claude-haiku-4.5", .compaction = null },
+    .{ .id = "anthropic/claude-opus-4.5", .compaction = null },
+    .{ .id = "anthropic/claude-sonnet-4.5", .compaction = null },
+    .{ .id = "openai/gpt-6.3-astra", .compaction = .openai },
+    .{ .id = "openai/gpt-6.3-astra-fast", .compaction = .openai },
+    .{ .id = "openai/gpt-6.2-astra", .compaction = .openai },
+    .{ .id = "openai/gpt-6.2-astra-fast", .compaction = .openai },
+    .{ .id = "openai/gpt-6.2-sol", .compaction = .openai },
+    .{ .id = "openai/gpt-6.2-sol-fast", .compaction = .openai },
+    .{ .id = "openai/gpt-6.1-terra", .compaction = .openai },
+    .{ .id = "openai/gpt-6.1-terra-fast", .compaction = .openai },
+    .{ .id = "openai/gpt-6.1-sol", .compaction = .openai },
+    .{ .id = "openai/gpt-6.1-sol-fast", .compaction = .openai },
+    .{ .id = "openai/gpt-6-luna", .compaction = .openai },
+    .{ .id = "openai/gpt-6-luna-fast", .compaction = .openai },
+    .{ .id = "openai/gpt-6-sol", .compaction = .openai },
+    .{ .id = "openai/gpt-6-sol-fast", .compaction = .openai },
+    .{ .id = "openai/gpt-6-astra", .compaction = .openai },
+    .{ .id = "openai/gpt-6-astra-fast", .compaction = .openai },
+    .{ .id = "openai/gpt-5.6-luna", .compaction = null },
+    .{ .id = "openai/gpt-5.6-luna-fast", .compaction = null },
+    .{ .id = "openai/gpt-5.6-sol", .compaction = null },
+    .{ .id = "openai/gpt-5.6-sol-fast", .compaction = null },
+    .{ .id = "openai/gpt-5.6-terra", .compaction = null },
+    .{ .id = "openai/gpt-5.6-terra-fast", .compaction = null },
+    .{ .id = "openai/gpt-5.5", .compaction = null },
+    .{ .id = "openai/gpt-5.5-fast", .compaction = null },
+    .{ .id = "openai/gpt-5.5-pro", .compaction = null },
+    .{ .id = "openai/gpt-5.4", .compaction = null },
+    .{ .id = "openai/gpt-5.4-fast", .compaction = null },
+    .{ .id = "openai/gpt-5.4-pro", .compaction = null },
+    .{ .id = "openai/gpt-5.4-mini", .compaction = null },
+    .{ .id = "openai/gpt-5.4-mini-fast", .compaction = null },
+    .{ .id = "openai/gpt-5.4-nano", .compaction = null },
+    .{ .id = "openai/gpt-5.3-codex", .compaction = null },
+    .{ .id = "openai/gpt-5.3-codex-fast", .compaction = null },
+    .{ .id = "openai/gpt-5.2", .compaction = null },
+    .{ .id = "openai/gpt-5.2-fast", .compaction = null },
+    .{ .id = "openai/gpt-5.2-pro", .compaction = null },
+    .{ .id = "openai/gpt-5.2-codex", .compaction = null },
+    .{ .id = "openai/gpt-5.1-codex", .compaction = null },
+    .{ .id = "openai/gpt-5.1-codex-max", .compaction = null },
+    .{ .id = "openai/gpt-5.1-codex-mini", .compaction = null },
+    .{ .id = "openai/gpt-5.1-thinking", .compaction = null },
+    .{ .id = "openai/gpt-5.1-thinking-fast", .compaction = null },
+    .{ .id = "openai/gpt-5", .compaction = null },
+    .{ .id = "openai/gpt-5-codex", .compaction = null },
+    .{ .id = "openai/gpt-5-mini", .compaction = null },
+    .{ .id = "openai/gpt-5-nano", .compaction = null },
+    .{ .id = "openai/gpt-oss-120b", .compaction = null },
+    .{ .id = "openai/gpt-oss-20b", .compaction = null },
+    .{ .id = "openai/gpt-oss-safeguard-120b", .compaction = null },
+    .{ .id = "openai/gpt-oss-safeguard-20b", .compaction = null },
+    .{ .id = "openai/gpt-4.1", .compaction = null },
+    .{ .id = "openai/gpt-4.1-fast", .compaction = null },
+    .{ .id = "openai/gpt-4.1-mini", .compaction = null },
+    .{ .id = "openai/gpt-4.1-mini-fast", .compaction = null },
+    .{ .id = "openai/gpt-4.1-nano", .compaction = null },
+    .{ .id = "openai/gpt-4o", .compaction = null },
+    .{ .id = "openai/gpt-4o-fast", .compaction = null },
+    .{ .id = "openai/gpt-4o-mini", .compaction = null },
+    .{ .id = "openai/gpt-4o-mini-fast", .compaction = null },
+    .{ .id = "openai/o3-mini", .compaction = null },
+};
+
+test "every Claude and GPT model in the AI Gateway catalog compacts through its provider exactly as the provider publishes" {
+    for (published_paths) |entry| {
+        errdefer std.debug.print("failed case: {s}\n", .{entry.id});
+        try std.testing.expectEqual(entry.compaction, providerCompaction(entry.id));
+        // fx's own summary keeps no turn of a model whose provider compacts,
+        // and keeps the newest turns of any other.
+        try std.testing.expectEqual(entry.compaction != null, bindsReasoningAnyForm(entry.id));
+    }
+    // A published model whose id names no version reads as none, so it keeps
+    // fx's summary until the policy names it: Anthropic lists Claude Mythos
+    // Preview for on-demand compaction, and AI Gateway does not list it
+    // (December 2026).
+    try std.testing.expectEqual(@as(?ProviderCompaction, null), providerCompaction("anthropic/claude-mythos-preview"));
+}
+
 test "every OpenAI and Anthropic model is theirs, at any version and in any form a route names it" {
     for ([_][]const u8{
         "anthropic/claude-fable-5.2",   "anthropic/claude-opus-5.5",     "anthropic/claude-sonnet-4.5", "anthropic/claude-3-haiku",
