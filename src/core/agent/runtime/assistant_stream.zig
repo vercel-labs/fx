@@ -487,13 +487,20 @@ pub fn onStreamContentChunk(ctx: *anyopaque, chunk: []const u8) void {
     }
 }
 
-/// Streams the text still held as a possible imitated message: a tool call
-/// or the reply's end came instead, so the text is the model's own.
+/// Streams the text still held as a possible imitated message: the reply
+/// ended, so the text is the model's own.
 pub fn finishStreamContent(stream_ctx: *StreamChunkContext) void {
     stream_ctx.own_reply.finish(OwnTextSink{ .stream_ctx = stream_ctx });
 }
 
-const OwnTextSink = struct {
+/// Ends the kept text at `own`, for a message that only the whole reply shows.
+pub fn keepOwnText(stream_ctx: *StreamChunkContext, own: []const u8) !void {
+    stream_ctx.own_reply.cut = true;
+    stream_ctx.raw_text.clearRetainingCapacity();
+    try stream_ctx.raw_text.appendSlice(stream_ctx.alloc, own);
+}
+
+pub const OwnTextSink = struct {
     stream_ctx: *StreamChunkContext,
 
     pub fn write(self: OwnTextSink, text: []const u8) void {

@@ -9701,7 +9701,7 @@ fn onProviderEvent(raw: *anyopaque, event: agent_stream_provider.Event) void {
         .content_delta, .reasoning_delta, .reasoning_started => {},
         .tool_input_delta, .tool_input_progress, .tool_started, .provider_tool_result => {
             if (ctx.stream.own_reply.cut) return;
-            runtime_assistant_stream.finishStreamContent(ctx.stream);
+            ctx.stream.own_reply.toolStarted(runtime_assistant_stream.OwnTextSink{ .stream_ctx = ctx.stream });
         },
     }
     switch (event) {
@@ -15591,7 +15591,10 @@ fn processQueuedPromptLoop(
                 break :send;
             }
             switch (stream_result) {
-                .completed => |*completed| stream_ctx.own_reply.cut = try keepOwnReply(arena, deps.agent_stream_provider, .{ .provider = job.provider, .model = gateway_model }, completed, stream_ctx.own_reply.cut),
+                .completed => |*completed| {
+                    const cut = try keepOwnReply(arena, deps.agent_stream_provider, .{ .provider = job.provider, .model = gateway_model }, completed, stream_ctx.own_reply.cut);
+                    if (cut and !stream_ctx.own_reply.cut) try runtime_assistant_stream.keepOwnText(&stream_ctx, completed.completion.content orelse "");
+                },
                 .failed => {},
             }
             if (stream_ctx.own_reply.cut) debug_trace.eventf("agent", "imitated_message_removed", step_ctx, "model={s} own_bytes={d}", .{ gateway_model, stream_ctx.raw_text.items.len });

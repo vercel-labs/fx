@@ -16,7 +16,7 @@ const text_utils = @import("../../shared/text_utils.zig");
 const Allocator = std.mem.Allocator;
 
 /// Blank lines in a row a reply keeps outside a fenced code block.
-pub const max_blank_lines: usize = 10;
+const max_blank_lines: usize = 10;
 /// Imitating replies in a row that fx answers with a note. The next one ends
 /// the turn with the text the model wrote itself.
 const max_notes_in_a_row: usize = 2;
@@ -103,6 +103,12 @@ pub const Filter = struct {
     role_seen: bool = false,
     /// The current line passes as it comes.
     passing: bool = false,
+    /// `held` starts inside a line. A provider can end one text part and start
+    /// the next with no line break, so `user` can end a line of joined text.
+    mid_line: bool = false,
+    last_passed: u8 = 0,
+    /// The passing line has only blanks so far.
+    passing_blank: bool = false,
     blank_lines: usize = 0,
     fence: ?Fence = null,
     scan: FenceScan = .{},
@@ -114,9 +120,13 @@ pub const Filter = struct {
         var from: usize = 0;
         for (chunk, 1..) |byte, end| {
             if (self.cut) return;
-            if (self.passing or self.fence != null) {
+            if (self.fence != null or (self.passing and !self.mayJoin(byte))) {
                 self.passLineByte(byte);
                 continue;
+            }
+            if (self.passing) {
+                self.passing = false;
+                self.mid_line = true;
             }
             if (self.held_len == self.held.len) {
                 self.passHeldLine(sink);
@@ -149,10 +159,30 @@ pub const Filter = struct {
         if (self.held_len > self.line_start) self.passHeldLine(sink) else self.release(sink);
     }
 
+    /// A tool call came in the reply. The end of a word shows before it; a
+    /// message that has started stays held, since its rest may follow.
+    pub fn toolStarted(self: *Filter, sink: anytype) void {
+        if (self.mid_line) self.passHeldLine(sink);
+    }
+
+    /// Whether `byte` may start fx's own line right after joined text.
+    fn mayJoin(self: *const Filter, byte: u8) bool {
+        if (byte != role_line[0] and byte != context_line[0]) return false;
+        return self.scan.len < 3 and self.last_passed != ' ' and self.last_passed != '\t';
+    }
+
     const Step = enum { hold, release, pass, drop_line, drop_before_line, cut };
 
     fn passLineByte(self: *Filter, byte: u8) void {
-        if (byte != '\n') return self.scan.take(byte);
+        self.last_passed = byte;
+        if (byte != '\n') {
+            if (byte != ' ' and byte != '\t' and byte != '\r') {
+                self.passing_blank = false;
+                self.blank_lines = 0;
+            }
+            return self.scan.take(byte);
+        }
+        if (self.passing_blank) self.blank_lines += 1;
         self.fence = self.scan.after(self.fence);
         self.scan = .{};
         self.passing = false;
@@ -174,6 +204,8 @@ pub const Filter = struct {
     }
 
     fn holdLine(self: *Filter) Step {
+        self.mid_line = false;
+        self.scan = .{};
         const text = std.mem.trim(u8, self.held[self.line_start..self.held_len], " \t\r\n");
         if (text.len == 0) {
             self.blank_lines += 1;
@@ -215,10 +247,14 @@ pub const Filter = struct {
     }
 
     fn passHeldLine(self: *Filter, sink: anytype) void {
-        for (self.held[self.line_start..self.held_len]) |byte| self.scan.take(byte);
+        const line = self.held[self.line_start..self.held_len];
+        for (line) |byte| self.scan.take(byte);
+        self.last_passed = self.held[self.held_len - 1];
+        self.passing_blank = std.mem.trim(u8, line, " \t\r").len == 0;
+        if (!self.passing_blank) self.blank_lines = 0;
         self.release(sink);
         self.passing = true;
-        self.blank_lines = 0;
+        self.mid_line = false;
     }
 
     fn release(self: *Filter, sink: anytype) void {
@@ -293,6 +329,10 @@ test "an imitated message ends the reply at its user line, for every frame fx wr
     try expectOwn("Waiting.\n\n" ++ context_line ++ "\nmodel: x\n", "Waiting.\n\n", true);
     try expectOwn("```\ncode\n```\nuser\n" ++ frame, "```\ncode\n```\n", true);
     try expectOwn("```inline``` text\nuser\n" ++ frame, "```inline``` text\n", true);
+    // Text parts joined with no line break between them.
+    try expectOwn("Let me check.user\n" ++ frame, "Let me check.", true);
+    try expectOwn("Let me checkuser\n\n" ++ frame, "Let me check", true);
+    try expectOwn("Let me check." ++ context_line ++ "\nmodel: x", "Let me check.", true);
 }
 
 test "text that only looks like an imitated message stays as it is" {
@@ -303,6 +343,10 @@ test "text that only looks like an imitated message stays as it is" {
         "user\n",
         "user\nis the default role.",
         "users\n" ++ frame,
+        "Tell the user\n" ++ frame,
+        "Open the menu, then use sudo as superuser\nand run it.",
+        "a <b>u</b> us use.us\nmenu",
+        "```text.user\n" ++ frame ++ "\n```",
         frame ++ "\nis the header fx writes.",
         "The log says \"" ++ frame ++ "\".",
         "user\nThe header \"" ++ frame ++ "\" is what fx adds.",
@@ -326,6 +370,8 @@ test "a long run of blank lines is kept short outside code, with the text after 
     try expectOwn("a\n" ++ many, "a\n" ++ kept, false);
     try expectOwn("```\n" ++ many ++ "b\n```", "```\n" ++ many ++ "b\n```", false);
     try expectOwn("a\n" ++ many ++ "user\n" ++ frame_lines[0], "a\n\n", true);
+    const wide = text_utils.repeat(" ", 40) ++ "\n";
+    try expectOwn("a\n" ++ text_utils.repeat(wide, 30) ++ "b", "a\n" ++ text_utils.repeat(wide, max_blank_lines) ++ "b", false);
 }
 
 test "a chunk of the model's own text passes whole, with no copy" {
@@ -343,6 +389,29 @@ test "a chunk of the model's own text passes whole, with no copy" {
     filter.push(chunk, &count);
     try std.testing.expectEqual(@as(usize, 1), count.writes);
     try std.testing.expect(count.last.ptr == chunk.ptr and count.last.len == chunk.len);
+}
+
+test "a tool call shows the end of a word and keeps a started message held" {
+    const alloc = std.testing.allocator;
+    const Case = struct { before: []const u8, shown: []const u8, after: []const u8, all: []const u8, cut: bool };
+    for ([_]Case{
+        .{ .before = "Become superuser", .shown = "Become superuser", .after = "Done.", .all = "Become superuserDone.", .cut = false },
+        .{ .before = "Wait.\nuser\n", .shown = "Wait.\n", .after = frame_lines[0], .all = "Wait.\n", .cut = true },
+        .{ .before = "Wait.\nus", .shown = "Wait.\n", .after = "er\n" ++ frame_lines[0], .all = "Wait.\n", .cut = true },
+        .{ .before = "Wait.\nuser", .shown = "Wait.\n", .after = "", .all = "Wait.\nuser", .cut = false },
+    }) |case| {
+        var filter: Filter = .{};
+        var out: std.ArrayList(u8) = try .initCapacity(alloc, 256);
+        defer out.deinit(alloc);
+        const sink: ListSink = .{ .list = &out };
+        filter.push(case.before, sink);
+        filter.toolStarted(sink);
+        try std.testing.expectEqualStrings(case.shown, out.items);
+        filter.push(case.after, sink);
+        filter.finish(sink);
+        try std.testing.expectEqualStrings(case.all, out.items);
+        try std.testing.expectEqual(case.cut, filter.cut);
+    }
 }
 
 test "a model that imitates in a row gets two notes, then the turn ends" {

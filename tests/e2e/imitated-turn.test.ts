@@ -250,6 +250,31 @@ function truncatedReply(text: string): Response {
   });
 }
 
+const USER_LINE = "user\n";
+
+// A provider ends a text part at a tool call, with no line break of its own.
+test.each([
+  { name: "starts right after a tool call", before: GOOD_TEXT, after: imitatedMessage() },
+  { name: "has a tool call after its user line", before: `${GOOD_TEXT}\n${USER_LINE}`, after: imitatedMessage().slice(USER_LINE.length) },
+  { name: "has a tool call inside its user line", before: `${GOOD_TEXT}\nus`, after: imitatedMessage().slice(2) },
+])("fx ask stops a reply at an imitated message that $name", async ({ before, after }) => {
+  const f = fixture([() => fakeGatewaySse([
+    { type: "text-delta", id: "answer_1", delta: before },
+    { type: "tool-call", toolCallId: "imitated_call", toolName: "shell", input: { request: { action: "run", command: "touch imitated-ran", yield_time_ms: 30_000 } } },
+    { type: "text-delta", id: "answer_2", delta: after },
+    { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" }, usage: { inputTokens: { total: 3 }, outputTokens: { total: 5 } } },
+  ])]);
+  try {
+    const result = await f.ask("--json", "Watch the pull request.");
+    expect(result.code).toBe(0);
+    expect(existsSync(join(f.workspace, "imitated-ran"))).toBe(false);
+    const turn = await expectCleanTurn(f, result, { json: true, goodText: GOOD_TEXT });
+    expect(turn.shown).toContain(AFTER_SENTINEL);
+  } finally {
+    f.close();
+  }
+}, TIMEOUT);
+
 /// Whether the latest user message of a request is a subagent's report.
 function latestUserHasReport(body: string): boolean {
   const prompt = JSON.parse(body).prompt as Array<{ role: string; content: unknown }>;
