@@ -5476,6 +5476,13 @@ const App = struct {
                     .forward => |forwarded| {
                         const batch = forwarded.slice();
                         for (batch, 0..) |forwarded_byte, index| {
+                            if (forwarded.held_across_gap and
+                                forwarded.gap_prefix_len > 0 and
+                                index == forwarded.gap_prefix_len)
+                            {
+                                self.terminal_input_runtime.terminal_cursor_probe.noteDeliveryEnd();
+                                self.terminal_input_runtime.terminal_action_decoder.noteDeliveryEnd();
+                            }
                             try self.handleAfterLaunchCursorByteWithReplay(
                                 forwarded_byte,
                                 index < forwarded.held_prefix_len,
@@ -5484,6 +5491,10 @@ const App = struct {
                                 traceForwardedDropAfterExit("launch cursor", batch.len - index - 1);
                                 return;
                             }
+                        }
+                        if (forwarded.held_across_gap and forwarded.gap_prefix_len == batch.len) {
+                            self.terminal_input_runtime.terminal_cursor_probe.noteDeliveryEnd();
+                            self.terminal_input_runtime.terminal_action_decoder.noteDeliveryEnd();
                         }
                         return;
                     },
@@ -5539,11 +5550,20 @@ const App = struct {
     fn handleForwardedProbeBatch(self: *App, forwarded: cursor_probe.ForwardBytes) !void {
         const batch = forwarded.slice();
         for (batch, 0..) |byte, index| {
+            if (forwarded.held_across_gap and
+                forwarded.gap_prefix_len > 0 and
+                index == forwarded.gap_prefix_len)
+            {
+                self.terminal_input_runtime.terminal_action_decoder.noteDeliveryEnd();
+            }
             try self.handleTerminalInputByteWithReplay(byte, index < forwarded.held_prefix_len);
             if (self.should_exit) {
                 traceForwardedDropAfterExit("cursor probe", batch.len - index - 1);
                 return;
             }
+        }
+        if (forwarded.held_across_gap and forwarded.gap_prefix_len == batch.len) {
+            self.terminal_input_runtime.terminal_action_decoder.noteDeliveryEnd();
         }
     }
 
@@ -5600,11 +5620,24 @@ const App = struct {
                     InputAppRuntime.adoptAbandonedControlString(self, now_ms);
                 }
                 for (batch, 0..) |forwarded_byte, index| {
+                    if (forwarded.held_across_gap and
+                        forwarded.held_prefix_len > 0 and
+                        index == forwarded.held_prefix_len)
+                    {
+                        self.terminal_input_runtime.terminal_launch_cursor.noteDeliveryEnd();
+                        self.terminal_input_runtime.terminal_cursor_probe.noteDeliveryEnd();
+                        self.terminal_input_runtime.terminal_action_decoder.noteDeliveryEnd();
+                    }
                     try self.handleAfterThemeMonitorByte(forwarded_byte);
                     if (self.should_exit) {
                         traceForwardedDropAfterExit("theme monitor", batch.len - index - 1);
                         return;
                     }
+                }
+                if (forwarded.held_across_gap and forwarded.held_prefix_len == batch.len) {
+                    self.terminal_input_runtime.terminal_launch_cursor.noteDeliveryEnd();
+                    self.terminal_input_runtime.terminal_cursor_probe.noteDeliveryEnd();
+                    self.terminal_input_runtime.terminal_action_decoder.noteDeliveryEnd();
                 }
             },
         }
@@ -5621,10 +5654,13 @@ const App = struct {
                 .cursor_probe => {
                     if (try self.routeActivePasteTransportByte(byte)) return;
                     try self.handleCursorDeferredInputByte(byte);
+                    self.terminal_input_runtime.terminal_action_decoder.noteDeliveryEnd();
                 },
                 .launch_cursor => {
                     try self.handleAfterLaunchCursorByteWithReplay(byte, true);
                     if (!self.terminal_input_runtime.terminal_launch_cursor.hasPendingCandidate()) {
+                        self.terminal_input_runtime.terminal_cursor_probe.noteDeliveryEnd();
+                        self.terminal_input_runtime.terminal_action_decoder.noteDeliveryEnd();
                         try InputAppRuntime.settlePendingControlStringAtDeliveryEnd(
                             self,
                             input_limits,
@@ -5635,6 +5671,9 @@ const App = struct {
                 .theme_monitor => {
                     try self.handleAfterThemeMonitorByte(byte);
                     if (!self.terminal_input_runtime.terminal_theme_monitor.hasPendingInput()) {
+                        self.terminal_input_runtime.terminal_launch_cursor.noteDeliveryEnd();
+                        self.terminal_input_runtime.terminal_cursor_probe.noteDeliveryEnd();
+                        self.terminal_input_runtime.terminal_action_decoder.noteDeliveryEnd();
                         try InputAppRuntime.settlePendingControlStringAtDeliveryEnd(
                             self,
                             input_limits,
@@ -10690,12 +10729,15 @@ test "held incomplete CSI completed by non-reply letter latches sticky guard whi
                 app.shell.render_requests.request(.modal);
                 try flushFrameForTest(&app);
 
-                // Read 1: incomplete CSI prefix held across delivery end.
-                for (prefix) |byte| try app.handleTerminalInputByte(byte);
+                // Read 1: incomplete CSI prefix held across delivery end through the
+                // full `theme_monitor -> launch_cursor -> cursor_probe -> decoder`
+                // pipeline (reproducing private CSI `ESC[?` / `ESC[?1;2` held in
+                // `theme_monitor` during its 75 ms candidate window).
+                for (prefix) |byte| try app.handleThemeMonitorByte(byte);
                 try App.loopSettleInputDeliveryEpoch(&app);
 
                 // Read 2: user types 'n' (completing CSI into unrecognized .ignore).
-                try app.handleTerminalInputByte('n');
+                try app.handleThemeMonitorByte('n');
                 try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
                 try std.testing.expect(app.terminal_input_runtime.orphanDiscardHintActive());
 
@@ -10705,10 +10747,11 @@ test "held incomplete CSI completed by non-reply letter latches sticky guard whi
                 }
 
                 // Enter must be blocked by the sticky guard.
-                try app.handleTerminalInputByte('\r');
+                try app.handleThemeMonitorByte('\r');
                 const trace = try trace_log.read(alloc);
                 defer alloc.free(trace);
                 try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "approval response submitted"));
+                try std.testing.expect(std.mem.find(u8, trace, "held csi completed by non-reply byte") != null);
                 try std.testing.expect(std.mem.find(u8, trace, "reason=dropped_input_before_enter") != null);
                 switch (surface) {
                     .command_approval, .file_approval => try std.testing.expect(app.main_agent.approval_prompt.isActive()),
@@ -10716,7 +10759,7 @@ test "held incomplete CSI completed by non-reply letter latches sticky guard whi
                 }
 
                 // Trusted arrow clears the sticky guard cleanly.
-                for ("\x1b[B") |byte| try app.handleTerminalInputByte(byte);
+                for ("\x1b[B") |byte| try app.handleThemeMonitorByte(byte);
                 try std.testing.expect(!app.terminal_input_runtime.decision_dropped_input_guard);
                 try std.testing.expect(!app.terminal_input_runtime.orphanDiscardHintActive());
             }
@@ -10797,6 +10840,147 @@ test "held incomplete CSI completed by non-reply letter latches sticky guard whi
         try App.loopSettleInputDeliveryEpoch(&app);
         try std.testing.expect(!app.terminal_input_runtime.decision_dropped_input_guard);
         try std.testing.expect(!app.terminal_input_runtime.orphanDiscardHintActive());
+    }
+}
+
+test "theme monitor 75 ms timeout deferred drain preserves held_across_gap at 70/75/78/80/85 ms for ESC[? and ESC[?1;2" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var written_file = try tmp.dir.createFile(io, "written", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    const idle_stdin = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (idle_stdin) |fd| {
+        _ = std.c.close(fd);
+    };
+
+    const Surface = enum { command_approval, file_approval, question };
+    const prefixes = [_][]const u8{ "\x1b[?", "\x1b[?1;2" };
+    const gaps_ms = [_]i64{ 70, 75, 78, 80, 85 };
+
+    for ([_]Surface{ .command_approval, .file_approval, .question }) |surface| {
+        for (prefixes) |prefix| {
+            for (gaps_ms) |gap_ms| {
+                for ([_]bool{ false, true }) |with_da1| {
+                    errdefer std.debug.print(
+                        "timeout drain fail surface={} prefix={s} gap_ms={d} with_da1={}\n",
+                        .{ surface, prefix, gap_ms, with_da1 },
+                    );
+                    var trace_log = try ExitDropTrace.start(alloc, "input,permission,theme");
+                    defer trace_log.deinit(alloc);
+
+                    var app = nativeClearProbeExitTestApp(alloc, written_file);
+                    defer app.deinit();
+                    app.terminal.stdin_fd = idle_stdin[0];
+                    app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+                    try app.shell.initBacking(alloc);
+                    try app.shell.enableShadowVt(alloc);
+                    app.shell.has_committed_frame = true;
+                    app.shell.footer_viewport.has_frame = true;
+                    app.shell.footer_viewport.cursor = .{ .row = 12, .col = 3 };
+                    app.terminal_input_runtime.terminal_theme_monitor.start();
+                    app.terminal_input_runtime.terminal_theme_monitor.noteDa1Sent();
+
+                    switch (surface) {
+                        .command_approval => try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{
+                            .label = "shell.run echo hi",
+                        })),
+                        .file_approval => try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{
+                            .label = "edit src/main.zig",
+                            .file = .{
+                                .kind = .edit,
+                                .intent = .mutation,
+                                .preview = .{
+                                    .path = "note.txt",
+                                    .lines = &.{.{ .op = .addition, .new_line = 1, .text = "after" }},
+                                    .additions = 1,
+                                    .deletions = 0,
+                                    .truncated = false,
+                                },
+                                .scope = .workspace_files,
+                            },
+                        })),
+                        .question => {
+                            const options = [_]types.QuestionOption{
+                                .{ .label = "Yes", .description = "" },
+                                .{ .label = "No", .description = "" },
+                            };
+                            const entries = [_]types.QuestionBatchEntry{
+                                .{ .question = "Proceed?", .options = &options },
+                            };
+                            try app.main_agent.question_prompt.syncFrom(alloc, &entries);
+                        },
+                    }
+                    app.shell.render_requests.request(.modal);
+                    try flushFrameForTest(&app);
+
+                    const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+                    const t0: i64 = 10_000;
+                    for (prefix) |byte| {
+                        try std.testing.expect(monitor.feed(byte, t0) == .pending);
+                    }
+                    // Simulate injected clock advancing to `t0 + gap_ms`: at >= 75 ms,
+                    // `monitor.poll` expires the 75 ms candidate window and defers
+                    // the held prefix, which drains through `App.loopHandleByte`
+                    // right before `'n'` arrives (0 ms after drain).
+                    _ = monitor.poll(t0 + gap_ms);
+                    while (app.terminal_input_runtime.takeDeferredTerminalInputByte()) |deferred| {
+                        try App.loopHandleByte(&app, deferred);
+                    }
+
+                    // Deliver `'n'` at `t0 + gap_ms` through `theme_monitor` (at 70 ms
+                    // `theme_monitor` still holds the prefix and forwards it; at >= 75 ms
+                    // `theme_monitor` forwards `'n'` straight into the decoder's pending CSI).
+                    switch (monitor.feed('n', t0 + gap_ms)) {
+                        .forward => |forwarded| {
+                            const batch = forwarded.slice();
+                            for (batch, 0..) |forwarded_byte, index| {
+                                if (forwarded.held_across_gap and
+                                    forwarded.held_prefix_len > 0 and
+                                    index == forwarded.held_prefix_len)
+                                {
+                                    app.terminal_input_runtime.terminal_launch_cursor.noteDeliveryEnd();
+                                    app.terminal_input_runtime.terminal_cursor_probe.noteDeliveryEnd();
+                                    app.terminal_input_runtime.terminal_action_decoder.noteDeliveryEnd();
+                                }
+                                try app.handleAfterThemeMonitorByte(forwarded_byte);
+                            }
+                        },
+                        else => return error.TestUnexpectedResult,
+                    }
+
+                    try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+                    try std.testing.expect(app.terminal_input_runtime.orphanDiscardHintActive());
+
+                    if (with_da1) {
+                        for ("\x1b[?62;22c") |byte| try app.handleThemeMonitorByte(byte);
+                        try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+                    }
+
+                    try app.handleThemeMonitorByte('\r');
+                    const trace = try trace_log.read(alloc);
+                    defer alloc.free(trace);
+                    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "approval response submitted"));
+                    try std.testing.expect(std.mem.find(u8, trace, "held csi completed by non-reply byte") != null);
+                    try std.testing.expect(std.mem.find(u8, trace, "reason=dropped_input_before_enter") != null);
+                    switch (surface) {
+                        .command_approval, .file_approval => try std.testing.expect(app.main_agent.approval_prompt.isActive()),
+                        .question => try std.testing.expect(app.main_agent.question_prompt.isActive()),
+                    }
+
+                    for ("\x1b[B") |byte| try app.handleThemeMonitorByte(byte);
+                    try std.testing.expect(!app.terminal_input_runtime.decision_dropped_input_guard);
+                    try std.testing.expect(!app.terminal_input_runtime.orphanDiscardHintActive());
+                }
+            }
+        }
     }
 }
 
