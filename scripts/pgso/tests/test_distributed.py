@@ -214,8 +214,8 @@ COLLECT_STEP = "      - name: Collect fx crash reports\n"
 # The pgso-macos-arm64.yml jobs that run fx, each with its evidence folder and
 # the step that uploads it.
 CRASH_REPORT_JOBS = (
-    ("train", "fx-pgso-training", "      - name: Upload training evidence\n"),
-    ("behavior", "fx-pgso-behavior", "      - name: Upload behavior evidence\n"),
+    ("train", "fx-pgso-training-${{ matrix.id }}", "      - name: Upload training evidence\n"),
+    ("differential", "fx-pgso-differential", "      - name: Upload differential evidence\n"),
 )
 UPLOAD_ARTIFACT = re.compile(r"(?m)^        uses: actions/upload-artifact@")
 
@@ -228,7 +228,7 @@ def crash_report_problems(workflow: str) -> list[str]:
     found = []
     for job, output, upload_line in CRASH_REPORT_JOBS:
         job_text = workflow_job(workflow, job)
-        folder = f"{output}-${{{{ matrix.id }}}}/crash-reports"
+        folder = f"{output}/crash-reports"
         collect = step_or_empty(job_text, COLLECT_STEP)
         upload = step_or_empty(job_text, upload_line)
         upload_start = step_start(job_text, upload_line)
@@ -261,9 +261,9 @@ class WorkflowContractTests(unittest.TestCase):
     workflows = pathlib.Path(__file__).resolve().parents[3] / ".github/workflows"
 
     def test_producer_uploads_scope_overwrite_to_the_run_attempt(self) -> None:
-        jobs = ("benchmark-seed", "seed", "train", "candidate", "benchmark-relink", "behavior", "measure", "aggregate")
+        jobs = ("benchmark-seed", "seed", "train", "candidate", "benchmark-relink", "differential", "measure", "aggregate")
         for name, extra in (
-            ("pgso-macos-arm64.yml", ()),
+            ("pgso-macos-arm64.yml", ("unit-tests",)),
             ("pgso-linux-arm64.yml", ("unit-tests",)),
             ("pgso-linux-x86_64.yml", ("unit-tests",)),
         ):
@@ -296,24 +296,29 @@ class WorkflowContractTests(unittest.TestCase):
                 for artifact in names:
                     self.assertTrue(artifact.startswith(prefix), artifact)
 
-    def test_linux_unit_tests_are_sharded_three_ways_and_gated_by_aggregate(self) -> None:
+    def test_linux_unit_tests_are_sharded_seven_ways_with_parallel_driver_tests(self) -> None:
         for name, prefix in (
             ("pgso-linux-arm64.yml", "pgso-linux-arm64-"),
             ("pgso-linux-x86_64.yml", "pgso-linux-x86_64-"),
         ):
             workflow = (self.workflows / name).read_text()
+            driver_job = _job(workflow, "driver-tests")
             unit_job = _job(workflow, "unit-tests")
             aggregate = _job(workflow, "aggregate")
             with self.subTest(workflow=name):
-                self.assertIn("shard: [1, 2, 3]\n", unit_job)
+                self.assertIn("python3 -m unittest discover -s scripts/pgso/tests -v", driver_job)
+                self.assertIn("FX_PGSO_LLVM_BIN: ${{ steps.setup.outputs.llvm-bin }}", driver_job)
+                self.assertNotIn("unittest discover", unit_job)
+                self.assertIn("shard: [1, 2, 3, 4, 5, 6, 7]\n", unit_job)
                 self.assertIn("fail-fast: false\n", unit_job)
+                self.assertIn('PGSO_BUILD_WORKERS: "2"\n', unit_job)
                 self.assertIn("python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig\n", unit_job)
-                self.assertIn('--shard "${{ matrix.shard }}/3"', unit_job)
+                self.assertIn('--shard "${{ matrix.shard }}/7"', unit_job)
                 self.assertIn(
                     f"name: {prefix}unit-tests-${{{{ github.sha }}}}-shard-${{{{ matrix.shard }}}}-attempt-${{{{ github.run_attempt }}}}",
                     unit_job,
                 )
-                self.assertIn("needs: [unit-tests, candidate, benchmark-relink, behavior, measure]", aggregate)
+                self.assertIn("needs: [driver-tests, unit-tests, candidate, benchmark-relink, differential, measure]", aggregate)
 
     def test_macos_driver_tests_run_beside_seed_and_gate_aggregate(self) -> None:
         setup_action = (REPO_ROOT / ".github/actions/setup-pgso/action.yml").read_text()
@@ -334,7 +339,7 @@ class WorkflowContractTests(unittest.TestCase):
         test_step = workflow_step(driver_tests, "      - name: Test the PGSO driver\n")
         self.assertIn("python3 -m unittest discover -s scripts/pgso/tests -v", test_step)
         self.assertIn("FX_PGSO_LLVM_BIN: ${{ steps.setup.outputs.llvm-bin }}", test_step)
-        self.assertIn("needs: [driver-tests, candidate, benchmark-relink, behavior, measure]", aggregate)
+        self.assertIn("needs: [driver-tests, unit-tests, candidate, benchmark-relink, differential, measure]", aggregate)
 
         release_draft = (REPO_ROOT / ".github/release-draft/release.yml").read_text()
         draft_driver_tests = _job(release_draft, "pgso-macos-arm64-driver-tests")
@@ -350,7 +355,7 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("python3 -m unittest discover -s scripts/pgso/tests -v", draft_test_step)
         self.assertIn("FX_PGSO_LLVM_BIN: ${{ steps.setup.outputs.llvm-bin }}", draft_test_step)
         self.assertIn(
-            "needs: [pgso-macos-arm64-driver-tests, pgso-macos-arm64-candidate, pgso-macos-arm64-benchmark-relink, pgso-macos-arm64-behavior, pgso-macos-arm64-measure]",
+            "needs: [pgso-macos-arm64-driver-tests, pgso-macos-arm64-unit-tests, pgso-macos-arm64-candidate, pgso-macos-arm64-benchmark-relink, pgso-macos-arm64-differential, pgso-macos-arm64-measure]",
             draft_aggregate,
         )
 
@@ -386,16 +391,16 @@ class WorkflowContractTests(unittest.TestCase):
     def test_benchmarks_seed_beside_seed_and_relink_off_candidate_on_all_workflows(self) -> None:
         release_draft = (self.workflows.parent / "release-draft" / "release.yml").read_text()
         for name, prefix, target_prefix, extra_agg in (
-            ("pgso-linux-arm64.yml", "pgso-linux-arm64-", "", "unit-tests"),
-            ("pgso-linux-x86_64.yml", "pgso-linux-x86_64-", "", "unit-tests"),
-            ("pgso-macos-arm64.yml", "pgso-", "", "driver-tests"),
+            ("pgso-linux-arm64.yml", "pgso-linux-arm64-", "", "driver-tests, unit-tests"),
+            ("pgso-linux-x86_64.yml", "pgso-linux-x86_64-", "", "driver-tests, unit-tests"),
+            ("pgso-macos-arm64.yml", "pgso-", "", "driver-tests, unit-tests"),
         ):
             workflow = (self.workflows / name).read_text()
             with self.subTest(workflow=name):
                 bench_seed = _job(workflow, "benchmark-seed")
                 bench_relink = _job(workflow, "benchmark-relink")
                 cand = _job(workflow, "candidate")
-                behavior = _job(workflow, "behavior")
+                differential = _job(workflow, "differential")
                 measure = _job(workflow, "measure")
                 aggregate = _job(workflow, "aggregate")
 
@@ -422,13 +427,13 @@ class WorkflowContractTests(unittest.TestCase):
                     bench_relink,
                 )
 
-                self.assertIn("needs: [seed, candidate]", behavior)
+                self.assertIn("needs: candidate", differential)
                 self.assertIn("needs: [seed, candidate, benchmark-relink]", measure)
                 self.assertIn(f"pattern: {prefix}benchmark-relink-${{{{ github.sha }}}}-*", measure)
                 self.assertIn('--benchmarks-dir "$RUNNER_TEMP/fx-pgso-benchmark-relinks"', measure)
 
                 self.assertIn(
-                    f"needs: [{extra_agg}, candidate, benchmark-relink, behavior, measure]",
+                    f"needs: [{extra_agg}, candidate, benchmark-relink, differential, measure]",
                     aggregate,
                 )
                 self.assertIn(f"pattern: {prefix}benchmark-relink-${{{{ github.sha }}}}-*", aggregate)
@@ -503,7 +508,7 @@ class WorkflowContractTests(unittest.TestCase):
         # A missing or renamed upload step also reports a collection after
         # the upload.
         for job, output, upload_line in CRASH_REPORT_JOBS:
-            folder = f"{output}-${{{{ matrix.id }}}}/crash-reports"
+            folder = f"{output}/crash-reports"
             upload = upload_line + workflow_step(workflow, upload_line)
             no_upload = {
                 "missing": workflow.replace(upload, "", 1),
@@ -710,13 +715,13 @@ class WorkflowContractTests(unittest.TestCase):
                         recorded.splitlines(),
                     )
 
-    def test_behavior_workers_install_pinned_zig_without_llvm(self) -> None:
+    def test_differential_workers_install_bun_without_llvm(self) -> None:
         repo_root = pathlib.Path(__file__).resolve().parents[3]
         action = (repo_root / ".github/actions/setup-pgso/action.yml").read_text()
         workflow = (
             repo_root / ".github/workflows/pgso-macos-arm64.yml"
         ).read_text()
-        behavior_job = _job(workflow, "behavior")
+        diff_job = _job(workflow, "differential")
 
         self.assertIn("  zig:\n", action)
         for runner_os in ("macOS", "Linux"):
@@ -724,8 +729,8 @@ class WorkflowContractTests(unittest.TestCase):
                 f"if: runner.os == '{runner_os}' && (inputs.zig == 'true' || inputs.llvm == 'true')",
                 action,
             )
-        self.assertIn('          zig: "true"', behavior_job)
-        self.assertNotIn('          llvm: "true"', behavior_job)
+        self.assertIn('          bun: "true"', diff_job)
+        self.assertNotIn('          llvm: "true"', diff_job)
 
     def test_measure_workers_measure_candidate_built_profile_pairs(self) -> None:
         repo_root = pathlib.Path(__file__).resolve().parents[3]
@@ -752,16 +757,15 @@ class WorkflowContractTests(unittest.TestCase):
             with self.subTest(workflow=name):
                 seed = _job(workflow, "seed")
                 self.assertIn(f"--target {target} \\\n", seed)
-                for phase in SHARD_PHASES:
+                for phase in ("training", "measure"):
                     self.assertIn(
                         f'{phase}="$(python3 -m scripts.pgso.distributed plan --phase {phase} --target {target})"\n',
                         seed,
                     )
                 self.assertNotIn("--maximum-shards", workflow)
                 self.assertIn("fromJSON(needs.seed.outputs.training)", _job(workflow, "train"))
-                self.assertIn("fromJSON(needs.seed.outputs.behavior)", _job(workflow, "behavior"))
                 self.assertIn("fromJSON(needs.seed.outputs.measure)", _job(workflow, "measure"))
-                for job in ("startup", "heavy"):
+                for job in ("behavior", "startup", "heavy"):
                     self.assertNotIn(f"\n  {job}:\n", workflow)
 
     def test_measure_jobs_upload_each_kind_where_the_aggregate_reads_it(self) -> None:
@@ -788,7 +792,7 @@ class WorkflowContractTests(unittest.TestCase):
                         measure,
                     )
                     self.assertIn(f"pattern: {prefix}{kind}-${{{{ github.sha }}}}-*\n", aggregate)
-                self.assertIn("candidate, benchmark-relink, behavior, measure]", aggregate)
+                self.assertIn("candidate, benchmark-relink, differential, measure]", aggregate)
 
 
 def item_weights(*pairs: tuple[str, float]) -> tuple[tuple[str, float], ...]:
@@ -804,7 +808,7 @@ class ShardPlanningTests(unittest.TestCase):
 
         require_exact_weights(
             weights.scenarios,
-            [scenario.name for scenario in corpus.candidate_scenarios],
+            [scenario.name for scenario in (*corpus.candidate_scenarios, *corpus.pr_ci_only_scenarios)],
             "scenario",
             DEFAULT_WEIGHTS,
         )
@@ -1199,15 +1203,16 @@ class BehaviorControlCheckTests(unittest.TestCase):
         self.assertEqual("behavior-01: behavior corpus scenario failed: a: a failed", str(caught.exception))
         self.assertEqual(("failed", CONTROL_FAILED), (caught.exception.control_check.status, caught.exception.control_check.verdict))
 
-    def test_every_behavior_job_uploads_the_control_runs_logs_and_traces(self) -> None:
+    def test_every_differential_job_uploads_the_control_and_candidate_logs_and_traces(self) -> None:
         workflows = pathlib.Path(__file__).resolve().parents[3] / ".github/workflows"
         for name in ("pgso-macos-arm64.yml", "pgso-linux-arm64.yml", "pgso-linux-x86_64.yml"):
-            behavior = _job((workflows / name).read_text(), "behavior")
-            upload = first_upload_step(behavior)
+            diff_job = _job((workflows / name).read_text(), "differential")
+            upload = first_upload_step(diff_job)
             with self.subTest(workflow=name):
-                self.assertIn('"$RUNNER_TEMP/fx-pgso-candidate/control/bin/fx"', behavior)
-                for folder in ("logs", "traces"):
-                    self.assertIn(f"fx-pgso-behavior-${{{{ matrix.id }}}}/behavior/control-check/{folder}\n", upload)
+                self.assertIn('"$RUNNER_TEMP/fx-pgso-candidate/control/bin/fx"', diff_job)
+                for side in ("control", "candidate"):
+                    for folder in ("logs", "traces"):
+                        self.assertIn(f"fx-pgso-differential/differential/{side}/{folder}\n", upload)
 
 
 class ShardTimeLimitTests(unittest.TestCase):

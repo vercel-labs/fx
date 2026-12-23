@@ -16412,12 +16412,15 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
         await run.tmuxSession.sendLiteral("KEEP_EXISTING_DRAFT");
         await run.tmuxSession.waitForPane((pane) => lastComposerLine(pane)?.includes("KEEP_EXISTING_DRAFT") ?? false, TIMEOUT);
         await run.tmuxSession.sendKeys("Escape");
+        // The transcript echoes the rejected prompt with the composer glyph and
+        // still shows "Cancelled" from the previous cancel, so wait until the
+        // given-back prompt actually lands on the live composer's last row.
         const afterDraftEsc = await run.tmuxSession.waitForPane(
           (pane) =>
             !pane.includes("The provider rejected this request · press Esc") &&
             pane.includes("Cancelled") &&
             composerContains(pane, "KEEP_EXISTING_DRAFT") &&
-            composerContains(pane, "MREC_B_DRAFT_REJECTED"),
+            (lastComposerLine(pane)?.includes("MREC_B_DRAFT_REJECTED") ?? false),
           TIMEOUT,
         );
         // The transcript shows the rejected prompt above; the composer's rows are the last ones.
