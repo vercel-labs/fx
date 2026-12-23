@@ -713,10 +713,15 @@ pub fn captureInlineImageBytes(
 
     const source_path = try std.Io.Dir.path.join(alloc, &.{ snapshot_dir, source_name });
     defer alloc.free(source_path);
-    var attachment = types.ImageAttachment{
-        .id = image_id,
-        .path = try alloc.dupe(u8, source_path),
-        .media_type = try alloc.dupe(u8, declared_media_type),
+    var attachment = blk: {
+        const path = try alloc.dupe(u8, source_path);
+        errdefer alloc.free(path);
+        const media_type = try alloc.dupe(u8, declared_media_type);
+        break :blk types.ImageAttachment{
+            .id = image_id,
+            .path = path,
+            .media_type = media_type,
+        };
     };
     errdefer discardImageAttachment(alloc, attachment);
     try captureImageSnapshot(alloc, &attachment, snapshot_dir);

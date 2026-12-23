@@ -784,6 +784,7 @@ pub fn Runtime(comptime App: type) type {
                 .command_output,
                 .turn_token_update,
                 .turn_phase_update,
+                .turn_held_block_update,
                 .diff_block,
                 => .drop,
                 .route_recovery_status => .drop,
@@ -2207,7 +2208,7 @@ pub fn Runtime(comptime App: type) type {
                                         agent,
                                         agent.worker.activeTurnId(),
                                         switch (question_snapshot.source) {
-                                            .agent_question, .mcp_elicitation => .question,
+                                            .agent_question, .mcp_elicitation, .compaction => .question,
                                             .route_recovery => .route_recovery,
                                         },
                                     );
@@ -2362,6 +2363,9 @@ pub fn Runtime(comptime App: type) type {
                     },
                     .turn_phase_update => |update| {
                         applyTurnPhase(app, agent, update);
+                    },
+                    .turn_held_block_update => |held| {
+                        applyTurnHeldBlock(app, agent, held.*);
                     },
                     .diff_block => |payload| {
                         // The handler takes the payload; the box is the drain's.
@@ -2756,6 +2760,9 @@ pub fn Runtime(comptime App: type) type {
 
         fn resetStream(app: *App, agent: *AppAgent, clear_route_recovery: bool) void {
             agent.stream = .{};
+            if (comptime @hasDecl(@TypeOf(app.shell), "clearHeldBlockBuffer")) {
+                if (!isSubagent(app, agent)) app.shell.clearHeldBlockBuffer();
+            }
             if (clear_route_recovery) {
                 if (comptime @hasDecl(@TypeOf(agent.worker), "noteRecoveryStatusShown")) agent.worker.noteRecoveryStatusShown();
                 if (app.shell.worker_status_state().clear()) {
@@ -2809,10 +2816,23 @@ pub fn Runtime(comptime App: type) type {
             }
             agent.stream.phase = activity_status.shownTurnPhase(agent.stream.phase, update.phase);
             agent.stream.phase_step_id = update.step_id;
+            if (agent.stream.phase != .generating) agent.stream.held_block = null;
             // Also when the phase stays: its first update comes as the turn's
             // first step begins, which ends the turn's wait to start, so the
             // row shows the turn's word at once.
             app.shell.render_requests.request(.footer);
+        }
+
+        fn applyTurnHeldBlock(app: *App, agent: *AppAgent, held: types.HeldBlockUpdate) void {
+            if (!agent.stream.active) return;
+            const changed = !std.meta.eql(agent.stream.held_block, held.progress);
+            agent.stream.held_block = held.progress;
+            if (comptime @hasDecl(@TypeOf(app.shell), "applyHeldBlockUpdate")) {
+                if (!isSubagent(app, agent)) {
+                    app.shell.applyHeldBlockUpdate(app.alloc, held) catch {};
+                }
+            }
+            if (changed) app.shell.render_requests.request(.footer);
         }
     };
 }
@@ -5657,6 +5677,7 @@ test "core.app_worker_runtime emits question and route recovery attention only f
     }{
         .{ .source = .agent_question, .expected = .question },
         .{ .source = .mcp_elicitation, .expected = .question },
+        .{ .source = .compaction, .expected = .question },
         .{ .source = .route_recovery, .expected = .route_recovery },
     };
 

@@ -3,10 +3,12 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import platform
 import random
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import types
 import unittest
@@ -1211,6 +1213,315 @@ class OutlinerSuffixPipelineFollowUpTests(unittest.TestCase):
                 tc, paths, require_release_safe_evidence=False, production_flags=True, enable_outliner_suffix=False,
             )
             self.assertEqual([("staged", False)], calls)
+
+
+class OutlinerSuffixQuotedSymbolTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="fx-pgso-osfx-quote-")
+        self.root = pathlib.Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def rewrite(self, asm: str, *, is_macos: bool, **kwargs: object) -> tuple[dict[str, object], str]:
+        in_asm = self.root / "in.s"
+        out_asm = self.root / "out.s"
+        in_asm.write_text(asm, encoding="utf-8")
+        summary = outliner_suffix.rewrite_assembly(in_asm, out_asm, is_macos=is_macos, **kwargs)
+        return summary, out_asm.read_text(encoding="utf-8")
+
+    def test_quoted_symbols_with_slashes_semicolons_or_spaces_never_collide(self) -> None:
+        for is_macos in (True, False):
+            prefix = "_" if is_macos else ""
+            page = "@PAGE" if is_macos else ""
+            pageoff = "@PAGEOFF" if is_macos else ":lo12:"
+            end_marker = "\t; -- End function" if is_macos else "\t// -- End function"
+            section = (
+                "\t.section __TEXT,__text,regular,pure_instructions"
+                if is_macos
+                else '\t.section .text,"ax",@progbits'
+            )
+            asm = f"""\
+{section}
+{prefix}caller:
+\tbl {prefix}OUTLINED_FUNCTION_1
+\tbl {prefix}OUTLINED_FUNCTION_3
+\tbl {prefix}OUTLINED_FUNCTION_5
+\tret
+{prefix}OUTLINED_FUNCTION_0:
+\tadd x1, x1, #1
+\tadrp x0, "l_mod.LazyBlob(//themes.state)"{page}
+\tadd x0, x0, {pageoff}"l_mod.LazyBlob(//themes.state)"
+\tret
+{end_marker}
+{prefix}OUTLINED_FUNCTION_1:
+\tadrp x0, "l_mod.LazyBlob(//themes.storage)"{page}
+\tadd x0, x0, {pageoff}"l_mod.LazyBlob(//themes.storage)"
+\tret
+{end_marker}
+{prefix}OUTLINED_FUNCTION_2:
+\tadd x1, x1, #2
+\tadrp x0, "l_mod.LazyBlob(review;state)"{page}
+\tadd x0, x0, {pageoff}"l_mod.LazyBlob(review;state)"
+\tret
+{end_marker}
+{prefix}OUTLINED_FUNCTION_3:
+\tadrp x0, "l_mod.LazyBlob(review;storage)"{page}
+\tadd x0, x0, {pageoff}"l_mod.LazyBlob(review;storage)"
+\tret
+{end_marker}
+{prefix}OUTLINED_FUNCTION_4:
+\tadd x1, x1, #3
+\tadrp x0, "l_mod.LazyBlob(a  b)"{page}
+\tadd x0, x0, {pageoff}"l_mod.LazyBlob(a  b)"
+\tret
+{end_marker}
+{prefix}OUTLINED_FUNCTION_5:
+\tadrp x0, "l_mod.LazyBlob(a b)"{page}
+\tadd x0, x0, {pageoff}"l_mod.LazyBlob(a b)"
+\tret
+{end_marker}
+"""
+            with self.subTest(is_macos=is_macos):
+                summary, rewritten = self.rewrite(asm, is_macos=is_macos)
+                self.assertEqual(0, summary["rewritten_helpers"])
+                for idx in (1, 3, 5):
+                    self.assertIn(f"\tbl {prefix}OUTLINED_FUNCTION_{idx}\n", rewritten)
+
+    def test_identical_quoted_symbols_with_comment_chars_and_escapes_still_share(self) -> None:
+        for is_macos in (True, False):
+            prefix = "_" if is_macos else ""
+            comment_char = ";" if is_macos else "//"
+            asm = f"""\
+{prefix}caller:
+\tbl {prefix}OUTLINED_FUNCTION_1
+\tbl {prefix}OUTLINED_FUNCTION_3
+\tbl {prefix}OUTLINED_FUNCTION_5
+\tret
+{prefix}OUTLINED_FUNCTION_0:
+\tadd x1, x1, #1
+\tadrp x0, "l_mod.LazyBlob(//a;b)"@PAGE {comment_char} host comment
+\tadd x0, x0, "l_mod.LazyBlob(//a;b)"@PAGEOFF // another comment
+\tret
+{prefix}OUTLINED_FUNCTION_1:
+\tadrp x0, "l_mod.LazyBlob(//a;b)"@PAGE {comment_char} small comment
+\tadd x0, x0, "l_mod.LazyBlob(//a;b)"@PAGEOFF
+\tret
+{prefix}OUTLINED_FUNCTION_2:
+\tadd x1, x1, #2
+\tadrp x0, "l_mod.\\\\"@PAGE // ends after escaped backslash
+\tadd x0, x0, "l_mod.\\\\"@PAGEOFF
+\tret
+{prefix}OUTLINED_FUNCTION_3:
+\tadrp x0, "l_mod.\\\\"@PAGE
+\tadd x0, x0, "l_mod.\\\\"@PAGEOFF
+\tret
+{prefix}OUTLINED_FUNCTION_4:
+\tadd x1, x1, #3
+\tadrp x0, "l_mod.\\"//\\".state"@PAGE
+\tadd x0, x0, "l_mod.\\"//\\".state"@PAGEOFF
+\tret
+{prefix}OUTLINED_FUNCTION_5:
+\tadrp x0, "l_mod.\\"//\\".storage"@PAGE
+\tadd x0, x0, "l_mod.\\"//\\".storage"@PAGEOFF
+\tret
+"""
+            with self.subTest(is_macos=is_macos):
+                summary, rewritten = self.rewrite(asm, is_macos=is_macos)
+                self.assertEqual(2, summary["rewritten_helpers"])
+                self.assertIn(f"\tbl {prefix}OUTLINED_FUNCTION_0+4\n", rewritten)
+                self.assertIn(f"\tbl {prefix}OUTLINED_FUNCTION_2+4\n", rewritten)
+                self.assertIn(f"\tbl {prefix}OUTLINED_FUNCTION_5\n", rewritten)
+
+    def test_quoted_aliases_and_references_with_comment_chars_are_not_truncated(self) -> None:
+        ir_path = self.root / "alias_comment.ll"
+        ir_path.write_text(
+            'define private void @"mod.Target(//c;d)"() #0 {\n  ret void\n}\nattributes #0 = { cold }\n',
+            encoding="utf-8",
+        )
+        asm = """\
+\t.section __TEXT,__text,regular,pure_instructions
+"l_mod.Target(//c;d)":
+\tret
+.set "l_mod.Alias(//a;b)", "l_mod.Target(//c;d)" ; trailing comment
+"l_mod.Eq(//a;b)" = "l_mod.Target(//c;d)" // trailing comment
+_caller:
+\tbl _OUTLINED_FUNCTION_1
+\tbl _OUTLINED_FUNCTION_3
+\tret
+_OUTLINED_FUNCTION_0:
+\tadd x0, x0, #1
+\tmov x1, #5
+\tret
+_OUTLINED_FUNCTION_1:
+\tmov x1, #5
+\tret
+_OUTLINED_FUNCTION_2:
+\tadd x0, x0, #2
+\tmov x1, #6
+\tret
+_OUTLINED_FUNCTION_3:
+\tmov x1, #6
+\tret
+.set "l_mod.Ref(//x)", _OUTLINED_FUNCTION_1
+.set "l_mod.Ref(x;y)", _OUTLINED_FUNCTION_3
+.subsections_via_symbols
+"""
+        summary, rewritten = self.rewrite(asm, is_macos=True, ir_path=ir_path)
+        self.assertEqual(
+            ["l_mod.Alias(//a;b)", "l_mod.Eq(//a;b)", "l_mod.Target(//c;d)"],
+            summary["expected_cold_symbols"],
+        )
+        self.assertEqual(0, summary["rewritten_helpers"])
+        self.assertIn("\tbl _OUTLINED_FUNCTION_1\n", rewritten)
+        self.assertIn("\tbl _OUTLINED_FUNCTION_3\n", rewritten)
+
+    def test_quoted_end_marker_literal_bracket_and_unclosed_quote_fail_closed(self) -> None:
+        asm = """\
+\t.section __TEXT,__text,regular,pure_instructions
+_caller:
+\tbl _OUTLINED_FUNCTION_1
+\tbl _OUTLINED_FUNCTION_3
+\tbl _OUTLINED_FUNCTION_5
+\tret
+_OUTLINED_FUNCTION_0:
+\tadrp x0, "l_mod.Tag(-- End function)"@PAGE
+\tmov x1, #7
+\tret
+\tunknown_bad_op
+\t; -- End function
+_OUTLINED_FUNCTION_1:
+\tmov x1, #7
+\tret
+\t; -- End function
+_OUTLINED_FUNCTION_2:
+\tadd x1, x1, #1
+\tldr x0, "l_mod.Literal[0]"
+\tret
+\t; -- End function
+_OUTLINED_FUNCTION_3:
+\tldr x0, "l_mod.Literal[0]"
+\tret
+\t; -- End function
+_OUTLINED_FUNCTION_4:
+\tadd x1, x1, #2
+\tmov x2, #9
+\tret
+\t; -- End function
+_OUTLINED_FUNCTION_5:
+\tmov x2, #9
+\tret
+\t; -- End function
+\t.quad "unclosed _OUTLINED_FUNCTION_5
+.subsections_via_symbols
+"""
+        summary, rewritten = self.rewrite(asm, is_macos=True)
+        self.assertEqual(0, summary["rewritten_helpers"])
+        for idx in (1, 3, 5):
+            self.assertIn(f"\tbl _OUTLINED_FUNCTION_{idx}\n", rewritten)
+
+    @unittest.skipUnless(
+        LLVM_BIN is not None and sys.platform == "darwin" and platform.machine() == "arm64",
+        "arm64 macOS with LLVM 22 llvm-mc is required",
+    )
+    def test_macos_quoted_slash_and_semicolon_symbols_execute_correct_target(self) -> None:
+        cc = shutil.which("cc")
+        if cc is None:
+            self.skipTest("cc linker not installed")
+        for label, bad_sym, good_sym in (
+            ("slash", "l_mod.LazyBlob(//themes.state)", "l_mod.LazyBlob(//themes.storage)"),
+            ("semicolon", "l_mod.LazyBlob(review;state)", "l_mod.LazyBlob(review;storage)"),
+        ):
+            with self.subTest(label=label):
+                ir = (
+                    'target triple = "aarch64-apple-macosx15.0.0-unknown"\n'
+                    'define internal void @cold_helper() #0 {\n  ret void\n}\n'
+                    'attributes #0 = { cold minsize "target-cpu"="apple-m1" }\n'
+                )
+                asm = f"""\
+\t.section __TEXT,__text,regular,pure_instructions
+\t.globl _main
+_main:
+\tstp x29, x30, [sp, #-16]!
+\tbl _OUTLINED_FUNCTION_1
+\tldp x29, x30, [sp], #16
+\tret
+_cold_helper:
+\tret
+_OUTLINED_FUNCTION_0:
+\tadd x1, x1, #1
+\tadrp x0, "{bad_sym}"@PAGE
+\tadd x0, x0, "{bad_sym}"@PAGEOFF
+\tldr w0, [x0]
+\tret
+\t; -- End function
+_OUTLINED_FUNCTION_1:
+\tadrp x0, "{good_sym}"@PAGE
+\tadd x0, x0, "{good_sym}"@PAGEOFF
+\tldr w0, [x0]
+\tret
+\t; -- End function
+\t.section __DATA,__data
+\t.p2align 2
+"{bad_sym}":
+\t.long 99
+"{good_sym}":
+\t.long 11
+.subsections_via_symbols
+"""
+                ir_path = self.root / f"{label}.ll"
+                in_asm = self.root / f"{label}_in.s"
+                out_asm = self.root / f"{label}_out.s"
+                out_obj = self.root / f"{label}.o"
+                out_bin = self.root / f"{label}_bin"
+                ir_path.write_text(ir, encoding="utf-8")
+                in_asm.write_text(asm, encoding="utf-8")
+
+                summary = outliner_suffix.rewrite_assembly(in_asm, out_asm, is_macos=True, ir_path=ir_path)
+                subprocess.run(
+                    [
+                        str(LLVM_BIN / "llvm-mc"),
+                        "-triple=aarch64-apple-macosx15.0.0",
+                        "-mcpu=apple-m1",
+                        "-filetype=obj",
+                        str(out_asm),
+                        "-o",
+                        str(out_obj),
+                    ],
+                    check=True,
+                    capture_output=True,
+                )
+                outliner_suffix.verify_macho_cold_symbols(out_obj, expected=set(summary["expected_cold_symbols"]))
+                subprocess.run([cc, "-arch", "arm64", str(out_obj), "-o", str(out_bin)], check=True, capture_output=True)
+                result = subprocess.run([str(out_bin)], capture_output=True)
+                self.assertEqual(11, result.returncode)
+                self.assertEqual(0, summary["rewritten_helpers"])
+
+    def test_quote_free_fast_paths_match_quoted_scanner_edge_cases(self) -> None:
+        self.assertEqual(
+            outliner_suffix._split_comment("  add x0, x0, #1 // c1 ; c2", is_macos=True),
+            ("add x0, x0, #1", "// c1 ; c2", False),
+        )
+        self.assertEqual(
+            outliner_suffix._split_comment("  add x0, x0, #1 ; c1 // c2", is_macos=True),
+            ("add x0, x0, #1", "; c1 // c2", False),
+        )
+        self.assertEqual(
+            outliner_suffix._split_comment("  add x0, x0, #1 ; ret // c", is_macos=False),
+            ("add x0, x0, #1 ; ret", "// c", False),
+        )
+        self.assertEqual(
+            outliner_suffix._split_comment("  mov x0, #0\n", is_macos=True),
+            ("mov x0, #0", "", False),
+        )
+        self.assertTrue(outliner_suffix._contains_outside_quotes("ldr x0, [x1]", "["))
+        self.assertFalse(outliner_suffix._contains_outside_quotes("add x0, x1, #1", "["))
+        self.assertEqual(outliner_suffix._split_outside_quotes("  a , b  ", ","), ("a", "b"))
+        self.assertIsNone(outliner_suffix._split_outside_quotes("no separator", ","))
+        self.assertEqual(outliner_suffix._normalize_ws_outside_quotes("x0,\t  x1,   #4"), "x0, x1, #4")
+        self.assertIsNone(outliner_suffix._parse_alias("\tadd\tx0, x0, #1\n"))
+        self.assertEqual(outliner_suffix._parse_alias("\t.set\t_a, _b ; comment\n"), ("_a", "_b"))
+        self.assertEqual(outliner_suffix._parse_alias("_a = _b // comment\n"), ("_a", "_b"))
 
 
 if __name__ == "__main__":

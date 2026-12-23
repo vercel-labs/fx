@@ -89,10 +89,21 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TARGET: ${{ inputs.target }}
         run: |
+          set +e
           night=$(python3 -m scripts.pgso.stale find-profile --repo "$GITHUB_REPOSITORY" --target "$TARGET")
+          rc=$?
+          set -e
           printf '%s\n' "$night"
-          printf 'run-id=%s\n' "$(jq -r .run_id <<<"$night")" >> "$GITHUB_OUTPUT"
-          printf 'artifact=%s\n' "$(jq -r .artifact <<<"$night")" >> "$GITHUB_OUTPUT"
+          if [ "$rc" -eq 75 ]; then
+            echo "::error::No fresh PGSO stale profile is available for $TARGET; run or wait for a nightly dry run or stale profile refresh."
+            exit 75
+          elif [ "$rc" -ne 0 ]; then
+            exit "$rc"
+          fi
+          {
+            printf 'run-id=%s\n' "$(jq -r .run_id <<<"$night")"
+            printf 'artifact=%s\n' "$(jq -r .artifact <<<"$night")"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Upload the range
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

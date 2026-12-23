@@ -113,7 +113,7 @@ def zig_cache_problems(workflows: dict[str, str]) -> list[str]:
     return found
 
 
-# macos.yml runs only for pull requests, so macos-zig-cache.yml saves main's
+# pr.yml runs macOS jobs only for pull requests, so maintenance.yml saves main's
 # entries for its jobs, and must build what they build for the entry to help.
 MACOS = "pr.yml"
 MACOS_JOBS = frozenset({"macos-unit", "macos-build"})
@@ -507,8 +507,8 @@ class ZigCacheTests(unittest.TestCase):
         problems = release_cache_problems(files)
         self.assertEqual(
             [
-                f"{name}:40 installs Zig without with:, its version, and use-cache: false on the next lines",
-                f"{name}:43 names a cache: cache-key: pgso-macos-arm64",
+                f"{name}:44 installs Zig without with:, its version, and use-cache: false on the next lines",
+                f"{name}:47 names a cache: cache-key: pgso-macos-arm64",
             ],
             problems,
         )

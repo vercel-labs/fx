@@ -471,14 +471,44 @@ pub const Monitor = struct {
 
     /// Clears the active decision-surface fence target when the surface closes.
     /// Does NOT alter `da1_sent` or `da1_received`, so any still-unconsumed DA1
-    /// from this surface remains accounted for by future surfaces.
+    /// from this surface remains accounted for by future surfaces. Drops any
+    /// held decision-fence CSI candidate cleanly so composer typing resumes
+    /// without leaking partial reply bytes (R4.1, R3.8).
+    /// Clears the pending decision-fence hold when the decision/auth surface
+    /// closes, dropping any held private CSI reply prefix (`ESC [ ?...`) that
+    /// cannot start a bracketed paste while preserving bare `ESC [`
+    /// (`candidate_len == 2`) so the normal handoff to `terminal_action_decoder`
+    /// keeps split `\x1b[200~` pastes intact.
     pub fn clearDecisionFence(self: *Monitor) void {
+        if (self.holdsDecisionFenceCsiCandidate() and self.candidate_len >= 3) {
+            debug_trace.logf(
+                "theme",
+                "decision_fence_csi_candidate_dropped bytes={d} reason=surface_closed",
+                .{self.candidate_len},
+            );
+            self.candidate_len = 0;
+            self.candidate_deadline_ms = 0;
+            self.candidate_holds_clipboard = false;
+        }
         self.decision_fence_target = null;
         self.decision_fence_decrpm_confirmed = false;
     }
 
     pub fn decisionFencePending(self: *const Monitor) bool {
         return self.decision_fence_target != null;
+    }
+
+    /// Whether `candidate` holds an incomplete CSI reply prefix (`ESC [`,
+    /// `ESC [ ?`, `ESC [ ? 5522 ; ...`, `ESC [ ? 62 ; ...`, etc.) while a
+    /// decision-surface fence is pending. Retaining ownership prevents 75 ms /
+    /// 1 s expiry from forwarding or dropping the prefix so fragmented DECRPM
+    /// and DA1 replies complete cleanly and never leak digits onto a decision
+    /// surface (R4.1, R3.8).
+    fn holdsDecisionFenceCsiCandidate(self: *const Monitor) bool {
+        return self.decisionFencePending() and
+            self.candidate_len >= 2 and
+            self.candidate[0] == 0x1b and
+            self.candidate[1] == '[';
     }
 
     pub fn feed(self: *Monitor, byte: u8, now_ms: i64) FeedResult {
@@ -491,6 +521,18 @@ pub const Monitor = struct {
             self.decision_fence_decrpm_confirmed = false;
             self.candidate_deadline_ms = self.loneEscapeCandidateDeadlineMs(now_ms);
             return forwardByte(byte);
+        }
+        if (self.holdsDecisionFenceCsiCandidate() and (byte == 0x1b or byte == 0x03)) {
+            debug_trace.logf(
+                "theme",
+                "decision_fence_csi_candidate_dropped bytes={d} reason={s}",
+                .{ self.candidate_len, if (byte == 0x1b) "escape" else "ctrl_c" },
+            );
+            self.decision_fence_decrpm_confirmed = false;
+            self.candidate_len = 0;
+            self.candidate_deadline_ms = 0;
+            self.candidate_holds_clipboard = false;
+            return self.feed(byte, now_ms);
         }
         if (self.candidate_len == self.candidate.len) {
             self.decision_fence_decrpm_confirmed = false;
@@ -670,7 +712,7 @@ pub const Monitor = struct {
     /// Whether `poll` acts at `now_ms`: a held reply start or a query has
     /// reached its deadline.
     pub fn due(self: *const Monitor, now_ms: i64) bool {
-        if (self.candidate_len > 0 and now_ms >= self.candidate_deadline_ms) return true;
+        if (self.candidate_len > 0 and !self.holdsDecisionFenceCsiCandidate() and now_ms >= self.candidate_deadline_ms) return true;
         return switch (self.query_state) {
             .awaiting_response_fence, .awaiting_report => |deadline_ms| now_ms >= deadline_ms,
             .awaiting_background => |query| now_ms >= query.deadline_ms,
@@ -680,7 +722,7 @@ pub const Monitor = struct {
 
     pub fn poll(self: *Monitor, now_ms: i64) void {
         if (!self.due(now_ms)) return;
-        if (self.candidate_len > 0 and now_ms >= self.candidate_deadline_ms) {
+        if (self.candidate_len > 0 and !self.holdsDecisionFenceCsiCandidate() and now_ms >= self.candidate_deadline_ms) {
             const candidate = self.candidate[0..self.candidate_len];
             if (std.mem.startsWith(u8, candidate, osc11_prefix)) {
                 debug_trace.logf(
@@ -2546,6 +2588,208 @@ test "theme monitor retains lone Escape across split OSC 5522 packets and anchor
     try std.testing.expect(monitor.feed(0x1b, 460) == .pending);
     try std.testing.expect(!monitor.due(410 + response_idle_timeout_ms - 1));
     try std.testing.expect(monitor.due(410 + response_idle_timeout_ms));
+}
+
+test "decision fence retains ownership of incomplete CSI reply prefixes across stalls and clears fence on completion" {
+    const decrpm = "\x1b[?5522;2$y";
+    const da1 = "\x1b[?62;22c";
+
+    // Every split point from the bare CSI introducer (`ESC [`) through the penultimate
+    // byte of DECRPM and DA1 stays owned by theme_monitor past 75 ms and 1000 ms stalls.
+    for (2..decrpm.len) |decrpm_split| {
+        for (2..da1.len) |da1_split| {
+            var monitor = Monitor{};
+            monitor.start();
+            monitor.beginDecisionFence();
+
+            var now_ms: i64 = 1_000;
+            for (decrpm[0..decrpm_split]) |byte| {
+                try std.testing.expectEqual(FeedResult.pending, monitor.feed(byte, now_ms));
+            }
+            now_ms += 2_000;
+            try std.testing.expect(!monitor.due(now_ms));
+            monitor.poll(now_ms);
+            try std.testing.expectEqual(@as(?u8, null), monitor.takeDeferredByte());
+            try std.testing.expectEqual(@as(?clipboard_protocol.DroppedStart, null), monitor.takeDroppedClipboardStart());
+
+            for (decrpm[decrpm_split .. decrpm.len - 1]) |byte| {
+                try std.testing.expectEqual(FeedResult.pending, monitor.feed(byte, now_ms));
+            }
+            const decrpm_res = monitor.feed(decrpm[decrpm.len - 1], now_ms);
+            try std.testing.expect(decrpm_res == .clipboard_mode);
+            try std.testing.expect(monitor.decisionFencePending());
+
+            for (da1[0..da1_split]) |byte| {
+                try std.testing.expectEqual(FeedResult.pending, monitor.feed(byte, now_ms));
+            }
+            now_ms += 2_000;
+            try std.testing.expect(!monitor.due(now_ms));
+            monitor.poll(now_ms);
+            try std.testing.expectEqual(@as(?u8, null), monitor.takeDeferredByte());
+
+            for (da1[da1_split .. da1.len - 1]) |byte| {
+                try std.testing.expectEqual(FeedResult.pending, monitor.feed(byte, now_ms));
+            }
+            try std.testing.expectEqual(FeedResult.consumed, monitor.feed(da1[da1.len - 1], now_ms));
+            try std.testing.expect(!monitor.decisionFencePending());
+            try std.testing.expect(!monitor.hasPendingInput());
+        }
+    }
+
+    // Normal keys still forward immediately while a decision fence is pending:
+    // arrow keys, Shift+Tab, Kitty CSI-u, plain keys, and bare Esc (75 ms).
+    var monitor = Monitor{};
+    monitor.start();
+    monitor.beginDecisionFence();
+    for ([_][]const u8{ "\x1b[A", "\x1b[B", "\x1b[Z", "\x1b[13u" }) |seq| {
+        var out: [16]u8 = undefined;
+        var out_len: usize = 0;
+        for (seq) |byte| {
+            switch (monitor.feed(byte, 5_000)) {
+                .pending => {},
+                .forward => |forwarded| {
+                    @memcpy(out[out_len..][0..forwarded.len], forwarded.slice());
+                    out_len += forwarded.len;
+                },
+                else => return error.TestExpectedForward,
+            }
+        }
+        try std.testing.expectEqualStrings(seq, out[0..out_len]);
+    }
+    try std.testing.expectEqual(FeedResult.pending, monitor.feed(0x1b, 6_000));
+    try std.testing.expect(monitor.due(6_000 + response_idle_timeout_ms));
+    monitor.poll(6_000 + response_idle_timeout_ms);
+    try std.testing.expectEqual(@as(?u8, 0x1b), monitor.takeDeferredByte());
+    try std.testing.expect(monitor.consumeDeferredInputDispatch());
+}
+
+test "decision fence CSI candidate drops cleanly with debug_trace on Escape, Ctrl+C, and surface close" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "theme-fence-drop.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "theme");
+
+    // 1. Escape interrupts a stalled CSI candidate and allows a fresh arrow key.
+    {
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.beginDecisionFence();
+        for ("\x1b[?62;") |byte| try std.testing.expectEqual(FeedResult.pending, monitor.feed(byte, 100));
+        try std.testing.expectEqual(FeedResult.pending, monitor.feed(0x1b, 400));
+        try std.testing.expectEqual(FeedResult.pending, monitor.feed('[', 400));
+        const res = monitor.feed('B', 400);
+        try std.testing.expect(res == .forward);
+        try std.testing.expectEqualStrings("\x1b[B", res.forward.slice());
+    }
+
+    // 2. Ctrl+C drops a stalled CSI candidate and forwards 0x03 immediately.
+    {
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.beginDecisionFence();
+        for ("\x1b[?5522;") |byte| try std.testing.expectEqual(FeedResult.pending, monitor.feed(byte, 100));
+        const res = monitor.feed(0x03, 400);
+        try std.testing.expect(res == .forward);
+        try std.testing.expectEqualSlices(u8, &.{0x03}, res.forward.slice());
+    }
+
+    // 3. Closing the decision surface drops held CSI bytes cleanly so composer input resumes.
+    {
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.beginDecisionFence();
+        for ("\x1b[?") |byte| try std.testing.expectEqual(FeedResult.pending, monitor.feed(byte, 100));
+        monitor.clearDecisionFence();
+        try std.testing.expect(!monitor.hasPendingInput());
+        const res = monitor.feed('a', 400);
+        try std.testing.expect(res == .forward);
+        try std.testing.expectEqualSlices(u8, "a", res.forward.slice());
+    }
+
+    debug_trace.shutdown();
+    var file = try std.Io.Dir.openFileAbsolute(std.testing.io, trace_path, .{});
+    defer file.close(std.testing.io);
+    const trace = try io_mod.readFileToEnd(alloc, &file, 64 * 1024);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "decision_fence_csi_candidate_dropped bytes=6 reason=escape") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "decision_fence_csi_candidate_dropped bytes=8 reason=ctrl_c") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "decision_fence_csi_candidate_dropped bytes=3 reason=surface_closed") != null);
+}
+
+test "clearDecisionFence preserves bare CSI introducer for paste handoff while dropping private CSI prefixes" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "theme-fence-bare-csi.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "theme");
+
+    // 1. Bare `ESC [` held on a pending decision fence survives `clearDecisionFence`
+    //    so a following `'2'` (from `\x1b[200~`) forwards `ESC [ 2` intact.
+    {
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.beginDecisionFence();
+        for ("\x1b[") |byte| try std.testing.expectEqual(FeedResult.pending, monitor.feed(byte, 100));
+        try std.testing.expect(!monitor.due(500));
+        monitor.clearDecisionFence();
+        try std.testing.expect(!monitor.decisionFencePending());
+        try std.testing.expect(monitor.hasPendingInput());
+        const res = monitor.feed('2', 500);
+        try std.testing.expect(res == .forward);
+        try std.testing.expectEqualStrings("\x1b[2", res.forward.slice());
+    }
+
+    // 2. Bare `ESC [` preserved across `clearDecisionFence` hands off via `poll`
+    //    (`deferCandidate` -> `takeDeferredByte`) when no byte arrives immediately.
+    {
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.beginDecisionFence();
+        for ("\x1b[") |byte| try std.testing.expectEqual(FeedResult.pending, monitor.feed(byte, 100));
+        monitor.clearDecisionFence();
+        try std.testing.expect(monitor.due(100 + response_idle_timeout_ms));
+        monitor.poll(100 + response_idle_timeout_ms);
+        try std.testing.expectEqual(@as(?u8, 0x1b), monitor.takeDeferredByte());
+        try std.testing.expect(monitor.consumeDeferredInputDispatch());
+        try std.testing.expectEqual(@as(?u8, '['), monitor.takeDeferredByte());
+        try std.testing.expect(monitor.consumeDeferredInputDispatch());
+        try std.testing.expectEqual(@as(?u8, null), monitor.takeDeferredByte());
+    }
+
+    // 3. `ESC [ ?` (`candidate_len >= 3`, already distinguishable from `\x1b[200~`)
+    //    is still dropped cleanly on `clearDecisionFence` with `debug_trace`.
+    {
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.beginDecisionFence();
+        for ("\x1b[?") |byte| try std.testing.expectEqual(FeedResult.pending, monitor.feed(byte, 100));
+        monitor.clearDecisionFence();
+        try std.testing.expect(!monitor.hasPendingInput());
+        const res = monitor.feed('a', 500);
+        try std.testing.expect(res == .forward);
+        try std.testing.expectEqualSlices(u8, "a", res.forward.slice());
+    }
+
+    debug_trace.shutdown();
+    var file = try std.Io.Dir.openFileAbsolute(std.testing.io, trace_path, .{});
+    defer file.close(std.testing.io);
+    const trace = try io_mod.readFileToEnd(alloc, &file, 64 * 1024);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "decision_fence_csi_candidate_dropped bytes=2") == null);
+    try std.testing.expect(std.mem.find(u8, trace, "decision_fence_csi_candidate_dropped bytes=3 reason=surface_closed") != null);
 }
 
 test "macos appearance watcher gate and refresh request" {

@@ -59,7 +59,7 @@ const Line = union(enum) {
     codex_plan_header,
     codex_plan_row,
     codex_limit_header,
-    /// One window of one limit, in `codexWindows` order.
+    /// One window of one limit, in `codexWindowAt` order.
     codex_limit_row: usize,
     codex_tokens_header,
     codex_tokens_row: CodexSpan,
