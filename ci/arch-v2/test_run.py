@@ -1425,7 +1425,7 @@ class SizeTests(unittest.TestCase):
         return self.BASE_SHA if sha == self.MERGE_SHA else "x" * 40
 
     def test_planted_report_after_main_moved_is_unknown(self) -> None:
-        # binary-size.yml compares the merge commit with the PR's recorded
+        # The binary-size job compares the merge commit with the PR's recorded
         # base; once main moves, its delta holds main's own changes too.
         size = size_report.read_report("x86_64-linux", self.report(100, 90, -10), lambda sha: "c" * 40)
         self.assertIsNone(size.delta_bytes)

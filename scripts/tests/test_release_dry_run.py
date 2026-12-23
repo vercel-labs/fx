@@ -389,7 +389,7 @@ BENCH_PATH = WORKFLOWS / "nightly.yml"
 
 @unittest.skipIf(shutil.which("jq") is None, "jq is not installed")
 class BenchControlTests(unittest.TestCase):
-    """bench.yml's PGSO comparison takes a main control from the PGSO workflow,
+    """nightly.yml's PGSO comparison takes a main control from the PGSO workflow,
     Release, or the dry run, which is now the PGSO workflows' nightly run."""
 
     def accepts(self, lane: str, run: dict[str, object]) -> bool:
@@ -491,7 +491,10 @@ class GreenCommitTests(unittest.TestCase):
                 },
                 capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
             )
-            outputs = open(output, encoding="utf-8").read() if os.path.exists(output) else ""
+            outputs = ""
+            if os.path.exists(output):
+                with open(output, encoding="utf-8") as fh:
+                    outputs = fh.read()
         return result, outputs
 
     def test_main_builds_the_newest_green_commit(self) -> None:
@@ -585,7 +588,7 @@ class HostedReleaseWorkflowTests(unittest.TestCase):
 
 class CiTests(unittest.TestCase):
     def test_ci_runs_this_test(self) -> None:
-        self.assertTrue(ci_runs_module("scripts.tests.test_release_dry_run"), "ci.yml must run this test")
+        self.assertTrue(ci_runs_module("scripts.tests.test_release_dry_run"), "pr.yml must run this test")
 
 
 if __name__ == "__main__":

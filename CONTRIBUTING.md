@@ -132,7 +132,7 @@ zig build fuzz -Dfuzz-target=sse_framing -Dfuzz-extra-input=/tmp/input   # and o
 
 When the search finds a failure, Zig 0.17 prints `error: test '...'` but still exits with status 0, so read the output. Without a limit, `--fuzz` runs until you stop it and opens Zig's web interface.
 
-The Fuzz workflow fuzzes each target on `main` every night for about 20 minutes, and for two minutes on a pull request that changes the fuzzing setup. When the nightly run finds a failure, it uploads the failing input as an artifact and opens an issue titled `Nightly fuzz failure: <target>`, or comments on that issue if it is already open. To fix the failure, copy the input into `tests/fuzz/corpus/<target>/` and run `zig build fuzz -Dfuzz-target=<target>` to reproduce it. That build uses Debug by default, which adds allocation stack traces to leak reports. Keep the input file in the fix's pull request, so `zig build test` replays it on every pull request after that.
+The `fuzz` suite in `.github/workflows/nightly.yml` fuzzes each target on `main` every night for about 20 minutes, and `.github/workflows/pr.yml` runs a short search on pull requests that change affected decoders or the fuzzing setup. When the nightly run finds a failure, it uploads the failing input as an artifact and opens an issue titled `Nightly fuzz failure: <target>`, or comments on that issue if it is already open. To fix the failure, copy the input into `tests/fuzz/corpus/<target>/` and run `zig build fuzz -Dfuzz-target=<target>` to reproduce it. That build uses Debug by default, which adds allocation stack traces to leak reports. Keep the input file in the fix's pull request, so `zig build test` replays it on every pull request after that.
 
 A saved input holds the values the test reads from its `std.testing.Smith`, in order. For example, a test that calls `smith.slice` reads a 4-byte little-endian length and then that many bytes. Inputs that the fuzzer saves are already in this form. Inline seeds go through `@import("fuzz_seed").slices`, which writes each one in this form for a test whose first read is `smith.slice`. A seed written as a plain string would lose its first four bytes to the length. A target whose first read is `smith.slice` names the size of the buffer that slice reads into once, as a constant, and checks its saved files in a test next to its fuzz test, with `try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").<target>, <buffer_bytes>);`. Smith reads a saved length past the buffer as an empty slice, so that check refuses it. A session manager target uses `testing_corpus.expectSavedSlicesWithin` in the same way.
 
@@ -146,7 +146,7 @@ To add a target, write the fuzz test in the file it covers and add an entry to `
 TSAN_OPTIONS=halt_on_error=0:abort_on_error=0 zig build test -Dsanitize-thread=true -p /tmp/fx-tsan
 ```
 
-Without those options, the sanitizer aborts a test binary once it has reported a race, so that binary's later tests don't run. The Thread Sanitizer workflow runs the unit tests this way on `main` every night and lists each race in its job summary. It reports races without failing. A sanitized suite runs slower, so a few tests that depend on timing fail in it, such as the `command_runner` tests of output read after a command exits. Those failures aren't races.
+Without those options, the sanitizer aborts a test binary once it has reported a race, so that binary's later tests don't run. The `tsan` suite in `.github/workflows/nightly.yml` runs the unit tests this way on `main` every night and lists each race in its job summary. It reports races without failing. A sanitized suite runs slower, so a few tests that depend on timing fail in it, such as the `command_runner` tests of output read after a command exits. Those failures aren't races.
 
 ### Check startup performance
 
@@ -364,8 +364,6 @@ For example:
 Maintainers prepare each release in a pull request that bumps `pub const version` in `src/version.zig` and adds the new entry to `CHANGELOG.md`. When that pull request merges, the release workflow finds no tag for the new version, builds the binaries for every platform, creates the tag, and publishes the GitHub Release along with the binaries that the install script and `fx upgrade` download. Later pushes to `main` under the same version don't start a release. If a release fails and needs a fix, merge the fix, then run **Actions > Release** on `main` with `validate_only` off. Never create a version tag by hand. The [Releasing](AGENTS.md#releasing) section of AGENTS.md describes the changelog format and release markers.
 
 Releases always build all four targets on GitHub-hosted runners.
-
-For v0.0.21 only, use **Actions > Recover v0.0.21** on `main` after the original Release run ends without publishing. This workflow requires both Mac jobs to have succeeded. It checks the original binaries against pinned hashes and builds only Linux arm64 and x86_64 with `ReleaseSafe`. It runs no new PGSO builds. The Apple and release approvals still apply. It tags the original version commit, not the workflow commit. After publication, run **Publish libfx** with channel `stable` and tag `v0.0.21`.
 
 To rehearse without signing or publishing, use **Actions > Release dry run**. Both manual dispatches and the nightly run build all four targets on GitHub-hosted runners.
 

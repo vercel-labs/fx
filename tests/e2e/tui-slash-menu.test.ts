@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
-  appendFileSync,
   chmodSync,
   copyFileSync,
   existsSync,
@@ -24,7 +23,6 @@ import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   fakeGatewayRoutedFinalText,
-  fakeGatewaySse,
   fakeGatewayToolCall,
   fakeShellRun,
   hasEmptyComposer,
@@ -92,13 +90,6 @@ test("slash menu selection index ignores the welcome header help hint", () => {
 
 function capturePaneHistory(session: TmuxSession, start = -120): string {
   return session.run(["capture-pane", "-t", session.name, "-p", "-S", String(start)], {
-    stdio: "pipe",
-    encoding: "utf-8",
-  });
-}
-
-function captureViewportEscapes(session: TmuxSession): string {
-  return session.run(["capture-pane", "-t", session.name, "-e", "-p"], {
     stdio: "pipe",
     encoding: "utf-8",
   });
@@ -2921,7 +2912,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         (pane) => !pane.includes("esc interrupt") && turnSettled(pane),
         5_000,
       );
-      await Bun.sleep(300);
+      await session.waitForComposer(5_000);
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(10_000)).toBe(true);
       await session.kill();
