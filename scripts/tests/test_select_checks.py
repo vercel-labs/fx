@@ -571,6 +571,7 @@ class MacosCoverageSelfCheckTests(unittest.TestCase):
         "src/core/session/session_adapter.zig": "Test-only SIGXFSZ ignore around RLIMIT_FSIZE; storage/flock/fsync live in covered session_manager/storage.zig and session_layout.zig.",
         "src/core/shared/name_fold.zig": "Pure Unicode/APFS case-folding table (deterministic on Linux and macOS).",
         "src/core/subagent/tool_host.zig": "Test-only std.posix.poll on a local wakeup pipe.",
+        "src/core/tooling/tool_admission.zig": "Test-only os.tag skip for captured non-TTY shell session test (POSIX macOS/Linux only).",
         "src/core/workspace/turn_capture.zig": "Only switches os.tag against .wasi/.freestanding (macOS and Linux share else).",
         "src/coverage_runtime.zig": "Linux-only LLVM coverage runtime (skipped on macOS).",
         "src/main.zig": "Only switches os.tag against .windows/.wasi/.freestanding (macOS and Linux share else).",
