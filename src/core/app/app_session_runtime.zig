@@ -3805,6 +3805,10 @@ pub fn Runtime(comptime App: type) type {
         /// kept draft that the box has not taken yet stays with it, after
         /// that text, as `restoreDraft` would have put it.
         pub fn flushDraftForExit(app: *App, agent: *AppAgent) void {
+            flushDraftForExitBefore(app, agent, null);
+        }
+
+        pub fn flushDraftForExitBefore(app: *App, agent: *AppAgent, handover_ms: ?i64) void {
             if (comptime !keepsDrafts()) return;
             const saver = &agent.session_persistence.draft;
             defer saver.deinit();
@@ -3823,7 +3827,7 @@ pub fn Runtime(comptime App: type) type {
                 return;
             };
             defer last.deinit(app.alloc);
-            saver.flushForExit(last.text, last.pastes, heldInputs(agent, v2), App.input_limits.composer_bytes, io_mod.milliTimestamp());
+            saver.flushForExitBefore(last.text, last.pastes, heldInputs(agent, v2), App.input_limits.composer_bytes, io_mod.milliTimestamp(), handover_ms);
             withdrawHeldInputs(agent, v2, .kept);
         }
 
@@ -5073,6 +5077,20 @@ pub fn Runtime(comptime App: type) type {
             // close writes the cancel's mark itself (`Session.markClosing`).
             end_saved = save_failure == null;
             committed = turn;
+            if (comptime agents.hasAgentField(App, "session_persistence")) {
+                switch (turn) {
+                    .assistant => agent.session_persistence.title_generation.markFirstTurnCompleted(),
+                    .interrupted => |entry| if (entry.terminal_reason == .cancelled and !entry.steering_handoff) {
+                        agent.session_persistence.title_generation.cancelForTurn();
+                    } else {
+                        agent.session_persistence.title_generation.markFirstTurnCompleted();
+                    },
+                    .compacted_summary => {},
+                }
+                _ = applyGeneratedTitle(app, agent) catch |err| {
+                    debug_trace.logf("session", "event=title_generation_apply result=failed err={s}", .{@errorName(err)});
+                };
+            }
             if (comptime agents.hasAgentField(App, "child_run")) {
                 @import("app_agents_runtime.zig").Runtime(App).commitChildTurn(app, agent, finished);
             }
@@ -6212,6 +6230,11 @@ pub fn Runtime(comptime App: type) type {
             const task = agent.session_persistence.title_generation.takeCompleted() orelse return false;
             defer task.destroy();
             agent.session_persistence.title_generation.recordFinished(task);
+            if (task.isCancelled()) {
+                debug_trace.logf("session", "event=title_generation_apply result=dropped reason=cancelled session={s}", .{task.session_id});
+                agent.session_persistence.title_generation.recordDropped(.cancelled, "");
+                return false;
+            }
             const title = task.takeTitle() orelse {
                 debug_trace.logf("session", "event=title_generation_apply result=unavailable session={s}", .{task.session_id});
                 return false;
@@ -6488,6 +6511,7 @@ pub fn Runtime(comptime App: type) type {
             agent.session_persistence.session_picker_load.requestStop();
             agent.session_persistence.session_picker_open.cancel("shutdown");
             agent.session_persistence.title_generation.requestStop();
+            agent.session_persistence.draft.requestStop();
             if (comptime runtime_profile.allows(App, .durable_sessions)) {
                 agent.session_persistence.pending_input_restore.onSessionClosed();
             }
@@ -7290,9 +7314,9 @@ pub fn Runtime(comptime App: type) type {
                 .labels = &replay.labels,
             };
             const slice_started_ns = io_mod.nanoTimestamp();
-            // The notice stands before the turns it explains; a read with
-            // none is an empty cycle, which the page skips below.
-            if (task.cut and !replay.cut_noted and task.turns.items.len > 0) {
+            // The notice stands before the cycle's turns, or alone when a hard
+            // raw-scan cap leaves no complete turn to replay.
+            if (task.cut and !replay.cut_noted) {
                 try sink.appendNotice(.{ .topic = "session", .tone = .information, .body = session_adapter.open_cut_notice });
                 replay.cut_noted = true;
             }
@@ -14681,6 +14705,61 @@ test "an open that cut its cycle leaves Ctrl+O no older cycle to read" {
     try std.testing.expect(app.agent().session_persistence.resumed_archive_boundary == null);
 }
 
+test "advanceTranscriptArchiveReplay installs open_cut_notice for an empty raw-capped cycle" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    defer app.shell.discardTranscriptArchive();
+    app.shell.full_transcript.depth = .full;
+    try std.testing.expect(app.shell.fullTranscriptOpenOrOpening());
+
+    // Both `start != null` (older cycle exists) and `start == null` (oldest
+    // cycle) install the notice instead of skipping or blanking the page.
+    const starts = [_]?session_adapter.LogCursor{ .{ .offset = 128, .seq = 2 }, null };
+    for (starts) |start| {
+        app.shell.discardTranscriptArchive();
+        app.shell.transcript_archive_request = 1;
+        var task: session_persistence.TranscriptArchiveRead.Task = .{
+            .reader = undefined,
+            .request = .{ .back = 1, .start = start, .generation = 0 },
+            .started_ns = 0,
+            .cut = true,
+        };
+        defer if (task.replay) |held| held.deinit_fn(held.state);
+
+        const outcome = try Runtime(TestApp).advanceTranscriptArchiveReplay(&app, app.agent(), &task);
+        try std.testing.expectEqual(Runtime(TestApp).ArchiveReplayOutcome.installed, outcome);
+        const archive = app.shell.transcript_archive orelse return error.TestExpectedTranscriptArchive;
+        try std.testing.expectEqual(start != null, archive.has_older);
+        const entries = archive.runtime.notebook.entries.items;
+        try std.testing.expectEqual(@as(usize, 1), entries.len);
+        try std.testing.expect(entries[0] == .semantic_notice);
+        try std.testing.expectEqualStrings(session_adapter.open_cut_notice, entries[0].semantic_notice.body);
+    }
+
+    // An uncut empty cycle with `start != null` still enters the skip path.
+    var uncut: session_persistence.TranscriptArchiveRead.Task = .{
+        .reader = undefined,
+        .request = .{ .back = 1, .start = .{ .offset = 128, .seq = 2 }, .generation = 0 },
+        .started_ns = 0,
+        .cut = false,
+    };
+    defer if (uncut.replay) |held| held.deinit_fn(held.state);
+    try std.testing.expectError(
+        error.SessionPersistenceUnavailable,
+        Runtime(TestApp).advanceTranscriptArchiveReplay(&app, app.agent(), &uncut),
+    );
+}
+
 test "a failed open shows on its row while that row is selected, and in a notice once the selection moved" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -18306,6 +18385,40 @@ test "title generation load retains spawn failures and apply-time drops" {
     load.recordDropped(.user_title_present, "");
     try std.testing.expectEqual(TitleGenerationLoad.Status.dropped, load.last.status);
     try std.testing.expectEqual(session_title_generation.FailureReason.user_title_present, load.last.reason.?);
+}
+
+test "applyGeneratedTitle drops a finished title task that was cancelled and keeps startedFor" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TitleGenerationFakeApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try initTitleTestSession(&app, alloc, paths.workspace);
+
+    Runtime(TitleGenerationFakeApp).maybeStartSessionTitleGeneration(&app, (&app).agent(), "refactor the renderer loop");
+    const task = app.agent().session_persistence.title_generation.task orelse return error.TestExpectedTitleTask;
+    task.join();
+    try std.testing.expect(task.isDone());
+    // Cancel arrives before polling drains the already-finished title task.
+    app.agent().session_persistence.title_generation.cancelForTurn();
+    try std.testing.expect(task.isCancelled());
+
+    const changed = try Runtime(TitleGenerationFakeApp).pollSessionTitleGeneration(&app, (&app).agent());
+    try std.testing.expect(!changed);
+    try std.testing.expect(app.agent().session_persistence.title_generation.task == null);
+    try std.testing.expect(Runtime(TitleGenerationFakeApp).cachedSessionTitle((&app).agent()) == null);
+    const last = &app.agent().session_persistence.title_generation.last;
+    try std.testing.expectEqual(TitleGenerationLoad.Status.dropped, last.status);
+    try std.testing.expectEqual(session_title_generation.FailureReason.cancelled, last.reason.?);
+    try std.testing.expect(app.agent().session_persistence.title_generation.startedFor(app.agent().session_persistence.v2.?.id()));
 }
 
 test "terminal title shows the session title once cached and falls back to build and workspace" {
