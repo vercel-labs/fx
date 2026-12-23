@@ -1422,6 +1422,35 @@ pub fn Runtime(comptime App: type) type {
             app.shell.render_requests.request(.footer);
         }
 
+        /// Whether a focused decision or auth surface is currently active so
+        /// `cursor_probe` fails closed and never passes interleaved bytes
+        /// around an unfinished probe candidate (`RULES.md` R1.8, R4.1).
+        pub fn decisionOrAuthSurfaceActiveForCursorProbe(app: *App) bool {
+            const screen_agent = agents.screenAgentOf(app);
+            if (decisionSurfaceActiveForReplayGuard(app, screen_agent)) return true;
+            if (comptime runtime_profile.allows(App, .native_auth)) {
+                if (authPickerShows(app, screen_agent)) return true;
+            }
+            return false;
+        }
+
+        /// Latches the sticky dropped-input guard when a split CPR reply
+        /// completes across a read delivery boundary while a decision or auth
+        /// surface is focused (`RULES.md` R4.1, R3.8), so an interleaved Deny
+        /// digit swallowed into the split CPR can never let a following Enter
+        /// approve the default choice.
+        pub fn latchDecisionGuardForHeldCpr(app: *App) void {
+            const screen_agent = agents.screenAgentOf(app);
+            if (!decisionSurfaceActiveForReplayGuard(app, screen_agent)) return;
+            const rt = &app.terminal_input_runtime;
+            if (cprFenceActive(app, screen_agent)) {
+                rt.cpr_fence_hint_active = true;
+            }
+            rt.decision_dropped_input_guard = true;
+            syncOrphanDiscardHint(app);
+            debug_trace.logf("input", "held cpr completed across gap on decision surface", .{});
+        }
+
         /// Protocol-bound CPR drain fence on a focused decision or auth
         /// surface (`RULES.md` R4.1). True whenever earlier cursor probes could
         /// still have unread replies in flight: the surface's DA1 fence frame
