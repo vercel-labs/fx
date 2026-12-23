@@ -8,7 +8,28 @@ pub fn capabilitiesForModel(model: []const u8) model_capabilities.Capabilities {
         capabilities.parallel_tool_calls = true;
     }
     capabilities.context_window = contextWindowSize(model);
+    capabilities.full_window_long_decode = isLongDecodeFullWindowModel(model);
     return capabilities;
+}
+
+/// Temporary allowlist until AI Gateway exposes a separate long-decode limit or
+/// clamps `maxOutputTokens` instead of rejecting requests. AI Gateway lists
+/// `max_tokens` equal to `context_window` for these verified Gemini 4 models
+/// because outputs past 65,536 tokens use long decode; explicit catalog limits
+/// below `context_window` pass through unchanged.
+const gateway_long_decode_output_models = [_][]const u8{
+    "google/gemini-4-neon",
+    "google/gemini-4-neon-fast",
+    "google/gemini-4-hydrogen",
+    "google/gemini-4-carbon",
+    "google/gemini-4-argon",
+};
+
+fn isLongDecodeFullWindowModel(model: []const u8) bool {
+    for (gateway_long_decode_output_models) |candidate| {
+        if (std.mem.eql(u8, model, candidate)) return true;
+    }
+    return false;
 }
 
 /// The cache markers fx sends for `model`. AI Gateway's automatic caching
@@ -738,6 +759,51 @@ test "Vercel fallback policy owns vendor model heuristics" {
     try std.testing.expect(!capabilitiesForModel("moonshotai/kimi-k3-fast").supports_fast_mode);
     try std.testing.expectEqual(@as(?u32, 1_000_000), contextWindowSize("anthropic/claude-opus-4.8"));
     try std.testing.expectEqual(@as(?bool, true), capabilitiesForModel("xai/grok-4").parallel_tool_calls);
+}
+
+test "Vercel fallback policy marks only verified Gemini 4 models for full-window long decode" {
+    for (gateway_long_decode_output_models) |model| {
+        const fallback = capabilitiesForModel(model);
+        try std.testing.expect(fallback.full_window_long_decode);
+        try std.testing.expectEqual(@as(?u32, 1_000_000), fallback.context_window);
+
+        // Full-window catalog entry (with or without explicit context_window) gets 125,000 while keeping raw max_output_tokens.
+        for ([_]?u32{ 1_000_000, null }) |catalog_window| {
+            const merged = model_capabilities.mergeCapabilities(fallback, .{
+                .context_window = catalog_window,
+                .max_output_tokens = 1_000_000,
+            });
+            try std.testing.expectEqual(@as(?u32, 1_000_000), merged.max_output_tokens);
+            try std.testing.expectEqual(@as(?u32, 125_000), model_capabilities.requestOutputTokens(merged));
+        }
+
+        // Explicit catalog limit below context_window passes through unchanged.
+        const explicit = model_capabilities.mergeCapabilities(fallback, .{
+            .context_window = 1_000_000,
+            .max_output_tokens = 60_000,
+        });
+        try std.testing.expectEqual(@as(?u32, 60_000), model_capabilities.requestOutputTokens(explicit));
+    }
+
+    for ([_][]const u8{
+        "",
+        "amazon/nova-2-lite",
+        "stepfun/step-5-preview",
+        "deepseek/deepseek-v4-pro",
+        "google/gemini-3.5-flash",
+        "gemini-4-neon",
+        "google/gemini-4-neon-unknown",
+        "google/gemini-4-neon ",
+        "GOOGLE/GEMINI-4-NEON",
+    }) |model| {
+        const fallback = capabilitiesForModel(model);
+        try std.testing.expect(!fallback.full_window_long_decode);
+        const merged = model_capabilities.mergeCapabilities(fallback, .{
+            .context_window = 1_000_000,
+            .max_output_tokens = 1_000_000,
+        });
+        try std.testing.expectEqual(@as(?u32, 65_536), model_capabilities.requestOutputTokens(merged));
+    }
 }
 
 test "an OpenAI o-series fallback context window needs o1, o3, or o4 as a word of the id" {

@@ -14,6 +14,7 @@ const types = @import("../../core/shared/types.zig");
 const clipboard_protocol = @import("../terminal/clipboard_protocol.zig");
 const cursor_probe = @import("../terminal/cursor_probe.zig");
 const launch_cursor = @import("../terminal/launch_cursor.zig");
+const owed_replies = @import("../terminal/owed_replies.zig");
 const mode_rearm = @import("../terminal/mode_rearm.zig");
 const ui_terminal = @import("../terminal/terminal.zig");
 const theme_monitor = @import("../terminal/theme_monitor.zig");
@@ -624,6 +625,8 @@ pub const Runtime = struct {
     /// The launch cursor answer, and the bytes read at launch that were not
     /// part of it (`launch_cursor.zig`).
     terminal_launch_cursor: launch_cursor.LaunchCursor = .{},
+    /// Strips late/unsolicited terminal protocol replies arriving mid-paste.
+    paste_reply_filter: owed_replies.PasteReplyFilter = .{},
     terminal_theme_monitor: theme_monitor.Monitor = .{},
     /// When fx next turns bracketed paste (DEC mode 2004) on again. Without
     /// it, the terminal sends a paste as typed keys, and each line break in
@@ -1050,6 +1053,9 @@ pub const Runtime = struct {
     /// end in it any more (`owed_replies.zig`).
     pub fn noteDeliverySettled(self: *Runtime) void {
         if (self.terminal_launch_cursor.heldBytes().len == 0) self.terminal_launch_cursor.owed.end();
+        self.terminal_theme_monitor.noteDeliveryEnd();
+        self.terminal_launch_cursor.noteDeliveryEnd();
+        self.terminal_cursor_probe.noteDeliveryEnd();
         self.terminal_action_decoder.noteDeliveryEnd();
     }
 

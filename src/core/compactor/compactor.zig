@@ -295,26 +295,32 @@ pub fn compact(alloc: Allocator, work: Allocator, request: Request) !?Result {
     }
     try Progress.report(request.progress, .summarizing);
     const correction: [2]?usize = if (request.size.correction) |value| .{ value.estimated, value.measured } else .{ null, null };
-    trace.log(false, "room after compaction after_tokens={d} fixed_tokens={any} estimated_tokens={any} measured_tokens={any} kept_tokens={d} kept_used={d} compacted_tokens={d}", .{ request.size.afterTokens(), request.size.fixed_tokens, correction[0], correction[1], chosen.kept_tokens, chosen.kept_used, request.size.compactedTokens(chosen.kept_used) });
+    trace.log(false, "room after compaction after_tokens={d} fixed_tokens={any} estimated_tokens={any} measured_tokens={any} kept_tokens={d} kept_used={d} compacted_tokens={d}", .{ request.size.afterTokens(), request.size.fixed_tokens, correction[0], correction[1], chosen.kept_tokens, chosen.kept_used, request.size.compactedTokens() });
 
     var chosen_window = chosen;
     var earlier = try earlierFrom(out, request.records, chosen.earlier);
     var turns = try turnsFrom(out, chosen.older, request.append_messages);
     if (turns.len == 0) return error.NothingToCompact;
     if (caller.bindsReasoning() and !request.fold_every_turn) {
-        if (caller.compactsWithProvider()) {
-            // A model that drops the reasoning of what follows its block
-            // gets a block of everything, and no turn stays after it.
-            const provider_window = if (caller.keeps_turns_after_block)
-                try window.atTurnStart(out, request.history, request.active, chosen)
-            else
-                try window.chooseEverything(out, request.history, request.active, request.size, route) orelse return error.NothingToCompact;
-            const provider_turns = try turnsFrom(out, provider_window.older, request.append_messages);
-            if (try compactWithProvider(work, request, arena, provider_window, earlier, provider_turns)) |result| return result;
+        // A model that drops the reasoning of what follows its block gets a
+        // block of everything, and no turn stays after it.
+        const provider_window = if (!caller.compactsWithProvider())
+            null
+        else if (caller.keeps_turns_after_block)
+            try window.atTurnStart(out, request.history, request.active, chosen)
+        else
+            try window.chooseEverything(out, request.history, request.active, request.size, route) orelse return error.NothingToCompact;
+        // After the provider refused the request for its size, it reads only
+        // the part before the kept turns, which earlier requests carried; the
+        // whole request no longer fits, so fx's own summary follows instead.
+        if (provider_window != null and !(request.size.overflow and provider_window.?.splitsLastTurn())) {
+            const provider_turns = try turnsFrom(out, provider_window.?.older, request.append_messages);
+            if (try compactWithProvider(work, request, arena, provider_window.?, earlier, provider_turns)) |result| return result;
             if (request.cancel_flag.load(.seq_cst)) return error.Cancelled;
         } else {
-            // Overflow recovery and a compaction outside a turn have no
-            // request the provider could compact.
+            // A compaction outside a turn has no request the provider could
+            // compact, and after an overflow the turn in progress alone is
+            // too long for it.
             trace.failure(trace_ctx, .provider_block_failed, "model={s} reason=no_request overflow={}; fx writes its own summary and keeps no turns", .{ caller.model, request.size.overflow });
             Progress.ownSummary(request.progress, if (request.size.overflow) .overflow_recovery else .no_request);
         }
@@ -356,7 +362,7 @@ pub fn compact(alloc: Allocator, work: Allocator, request: Request) !?Result {
         .kept = try turnsFrom(out, chosen_fx.kept, request.append_messages),
         .max_prompt_tokens = request.size.summaryRequestTokens(),
         .conversation_room = if (caller.sends_after_conversation) request.size.roomAfterConversation() else null,
-        .max_text_tokens = request.size.compactedTokens(chosen_fx.kept_used),
+        .max_text_tokens = request.size.compactedTokens(),
         .counter = if (counts) &counter else null,
         .toolbox_name = request.toolbox_name,
         .toolbox_opened = request.toolbox_opened,
@@ -486,7 +492,7 @@ fn compactWithProvider(
         .turns = turns,
         .last_turn_open = chosen.splitsLastTurn(),
         .kept = try turnsFrom(out, chosen.kept, request.append_messages),
-        .max_text_tokens = request.size.compactedTokens(chosen.kept_used),
+        .max_text_tokens = request.size.compactedTokens(),
         .notes = false,
         .toolbox_name = request.toolbox_name,
         .toolbox_opened = request.toolbox_opened,
@@ -1060,7 +1066,7 @@ test "a provider's block over a text past its room folds fx's text into its ledg
     try std.testing.expect(std.mem.find(u8, second.model_text, "ASK_0 ") == null);
     try std.testing.expect(std.mem.find(u8, second.model_text, "Earlier compactions are saved whole as L1") != null);
     for (payload.turns) |turn| try std.testing.expect(turn.number > first_payload.turn_count);
-    try std.testing.expect(token_estimate.textTokens(second.model_text) <= size.compactedTokens(0));
+    try std.testing.expect(token_estimate.textTokens(second.model_text) <= size.compactedTokens());
     // No model wrote any of it.
     try std.testing.expectEqual(@as(usize, 0), Provider.sends);
     try std.testing.expectEqual(@as(usize, 2), Provider.blocks);
@@ -1102,6 +1108,9 @@ test "a compaction that gets no provider block says why before fx writes its own
         .{ .sends_after_conversation = false, .overflow = true, .expected = .overflow_recovery },
         // The provider was asked and refused the compaction as too long.
         .{ .sends_after_conversation = true, .overflow = false, .expected = .{ .block_failed = .overflow } },
+        // After an overflow the provider is asked first, for the finished
+        // turns an earlier request carried, and refuses them too.
+        .{ .sends_after_conversation = true, .overflow = true, .expected = .{ .block_failed = .overflow } },
     };
     var unused: u8 = 0;
     var cancel = std.atomic.Value(bool).init(false);
@@ -1140,6 +1149,80 @@ test "a compaction that gets no provider block says why before fx writes its own
         try std.testing.expectEqual(@as(usize, 1), told.count);
         try std.testing.expectEqualDeep(@as(?OwnSummaryReason, case.expected), told.reasons[0]);
     }
+}
+
+test "after an overflow the turn in progress alone goes to fx's own summary, and the provider never gets the request it refused" {
+    const Provider = struct {
+        var asked: usize = 0;
+
+        fn capabilities(_: *anyopaque, _: []const u8) @import("../config/model_capabilities.zig").Capabilities {
+            return .{};
+        }
+
+        fn send(_: *anyopaque, alloc: Allocator, _: Call) CallError!Reply {
+            return .{ .failed = .{ .reason = .provider, .detail = try alloc.dupe(u8, "kind=bad_request") } };
+        }
+
+        fn writeBlock(_: *anyopaque, alloc: Allocator, _: ProviderCall) CallError!ProviderReply {
+            asked += 1;
+            return .{ .block = .{ .provider = try alloc.dupe(u8, "gateway"), .text = try alloc.dupe(u8, "provider summary"), .parts_json = try alloc.dupe(u8, "[]") } };
+        }
+
+        fn appendNothing(_: Allocator, _: *std.ArrayList(types.ChatMessage), _: []const types.HistoryTurn) AppendMessagesError!void {}
+    };
+    const Told = struct {
+        reason: ?OwnSummaryReason = null,
+
+        fn report(_: *anyopaque, _: Step) anyerror!void {}
+
+        fn ownSummary(context: *anyopaque, reason: OwnSummaryReason) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.reason = reason;
+        }
+    };
+    var unused: u8 = 0;
+    var cancel = std.atomic.Value(bool).init(false);
+    const output = text_utils.repeat("result ", 2_000);
+    var calls: [3][1]types.ToolCall = undefined;
+    var results: [3][1]types.PersistedToolResult = undefined;
+    var steps: [3]types.ToolExecutionStep = undefined;
+    for (0..3) |index| {
+        calls[index] = .{.{ .id = "call", .name = "read_file", .arguments_json = "{}" }};
+        results[index] = .{.{ .tool_call_id = @constCast("call"), .tool_name = @constCast("read_file"), .status = .success, .output = @constCast(output), .output_bytes = output.len, .stored_output_bytes = output.len }};
+        steps[index] = .{ .tool_calls = &calls[index], .tool_results = &results[index] };
+    }
+    var told: Told = .{};
+    const outcome = compact(std.testing.allocator, std.testing.allocator, .{
+        .history = &.{},
+        .append_messages = Provider.appendNothing,
+        .active = .{ .user = .{ .text = @constCast("the only turn") }, .assistant = @constCast(""), .execution = .{ .tool_steps = &steps } },
+        .toolbox_name = null,
+        .toolbox_opened = null,
+        .size = .{ .compact_at_tokens = 100_000, .usable_tokens = 120_000, .overflow = true, .request_tokens = 130_000 },
+        .caller = .{
+            .context = &unused,
+            .vtable = &.{ .capabilities = Provider.capabilities, .send = Provider.send, .compact_with_provider = Provider.writeBlock },
+            .model = "anthropic/claude-fable-5.2",
+            .provider = .gateway,
+            .credential_source = .ai_gateway_api_key,
+            .sends_after_conversation = true,
+            .provider_compaction = .anthropic,
+        },
+        .progress = .{ .context = &told, .report_fn = Told.report, .own_summary_fn = Told.ownSummary },
+        .records = null,
+        .cancel_flag = &cancel,
+        .trace_ctx = .{},
+    });
+    // fx's own summary then fails here, since `send` refuses it; only the
+    // path matters.
+    if (outcome) |maybe| {
+        if (maybe) |result| {
+            var kept = result;
+            kept.deinit();
+        }
+    } else |_| {}
+    try std.testing.expectEqual(@as(usize, 0), Provider.asked);
+    try std.testing.expectEqualDeep(@as(?OwnSummaryReason, .overflow_recovery), told.reason);
 }
 
 test "a question's result gives the user's answers, not the questions" {

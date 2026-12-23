@@ -253,6 +253,13 @@ pub const Runtime = struct {
         return self.late_response_pending;
     }
 
+    /// Single predicate for whether a native-clear probe CPR reply is still
+    /// expected — either actively pending or inside the post-timeout /
+    /// post-suspend late-response discard window (`RULES.md` R1.8, R2.1).
+    pub fn expectsReply(self: Runtime) bool {
+        return self.pending != null or self.late_response_pending;
+    }
+
     pub fn finishLateResponse(self: *Runtime) void {
         self.late_response_pending = false;
     }

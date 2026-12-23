@@ -36,6 +36,11 @@ pub const ForwardBytes = struct {
     /// Leading bytes in `storage[0..len]` that were held as a partial CPR
     /// candidate or orphaned late CPR tail before release (`RULES.md` R4.1).
     held_prefix_len: u8 = 0,
+    /// Leading bytes in `storage[0..len]` that were held across a read
+    /// delivery boundary before a rejecting byte triggered forwarding
+    /// (`RULES.md` R3.8, R4.1).
+    gap_prefix_len: u8 = 0,
+    held_across_gap: bool = false,
 
     pub fn slice(self: *const ForwardBytes) []const u8 {
         return self.storage[0..self.len];
@@ -92,6 +97,7 @@ pub const Parser = struct {
     utf8_continuations_remaining: u8 = 0,
     candidate: [max_candidate_bytes]u8 = undefined,
     candidate_len: u8 = 0,
+    candidate_held_across_gap: bool = false,
     pending_response: [max_response_bytes]u8 = undefined,
     pending_response_len: u8 = 0,
     pending_position: ?Position = null,
@@ -176,6 +182,12 @@ pub const Parser = struct {
             self.pending_response_len > 0 or
             self.deferred_start < self.deferred_len or
             self.deferred_input_in_flight;
+    }
+
+    pub fn noteDeliveryEnd(self: *Parser) void {
+        if (self.candidate_len > 0) {
+            self.candidate_held_across_gap = true;
+        }
     }
 
     pub fn noteInputActivity(self: *Parser, now_ms: i64) void {
@@ -506,6 +518,11 @@ pub const Parser = struct {
             forwarded.len
         else
             prior_pending_len;
+        forwarded.held_across_gap = self.candidate_held_across_gap;
+        forwarded.gap_prefix_len = if (self.candidate_held_across_gap and forward_len > 1)
+            @intCast(prior_pending_len + forward_len - 1)
+        else
+            0;
 
         if (suffix_start) |start| {
             const retained_len = bytes.len - start;
@@ -514,10 +531,12 @@ pub const Parser = struct {
                 bytes[start..],
             );
             self.candidate_len = @intCast(retained_len);
+            self.candidate_held_across_gap = false;
             self.utf8_continuations_remaining = 0;
         } else {
             self.utf8_continuations_remaining = if (bytes.len > 0) utf8ExpectedContinuations(bytes[bytes.len - 1]) else 0;
             self.candidate_len = 0;
+            self.candidate_held_across_gap = false;
         }
 
         return .{ .forward = forwarded };

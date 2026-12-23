@@ -25,6 +25,7 @@ const footer_viewport_runtime = @import("../footer/viewport.zig");
 const footer_row_text = @import("../footer/row_text.zig");
 const render_request = @import("../render_request.zig");
 const command_output_runtime = @import("command_output_runtime.zig");
+const history_fill_test_controls = @import("history_fill_test_controls.zig");
 const input_visual_layout = @import("../input/visual_layout.zig");
 const render_engine = @import("../render_engine.zig");
 const build_checkpoint = @import("../render_engine/build_checkpoint.zig");
@@ -6713,87 +6714,6 @@ const proof_feed_bytes_with_input: usize = 16 * 1024;
 /// The smallest per-frame history budget `FX_TEST_HISTORY_SLICE_BYTES` may set.
 const min_test_history_bytes_per_frame: usize = 256;
 const history_slice_bytes_env = "FX_TEST_HISTORY_SLICE_BYTES";
-const history_fill_release_env = "FX_TEST_HISTORY_FILL_RELEASE";
-const history_fill_isolated_gateway_env = "FX_TEST_GATEWAY_CHAT_URL";
-const history_fill_max_hold_ms: i64 = 60_000;
-
-/// Non-blocking test-only gate for history catch-up slices
-/// (`FX_TEST_HISTORY_FILL_RELEASE`). When both `FX_TEST_GATEWAY_CHAT_URL` and
-/// an absolute release path are set, history catch-up pauses cleanly after the
-/// resumed view paints without blocking input, turns, or renders until the
-/// release file appears (or `history_fill_max_hold_ms` elapses), then
-/// permanently disables itself. Normal runs perform zero filesystem I/O.
-const HistoryFillHold = struct {
-    state: State = .uninitialized,
-    deadline_ms: i64 = 0,
-
-    const State = enum { uninitialized, disabled, active };
-
-    fn init(self: *HistoryFillHold) void {
-        if (comptime @import("builtin").target.os.tag == .wasi or @import("builtin").is_test) {
-            self.state = .disabled;
-            return;
-        }
-        if (self.state != .uninitialized) return;
-        _ = self.isHeldWith(
-            io_mod.getenvAbsolutePath(history_fill_release_env),
-            hasIsolatedTestGateway(),
-            io_mod.milliTimestamp(),
-            releasePathExists,
-        );
-    }
-
-    fn isActive(self: *const HistoryFillHold) bool {
-        return self.state == .active;
-    }
-
-    fn pollReleased(self: *HistoryFillHold) bool {
-        if (self.state != .active) return false;
-        return !self.isHeldWith(
-            io_mod.getenvAbsolutePath(history_fill_release_env),
-            hasIsolatedTestGateway(),
-            io_mod.milliTimestamp(),
-            releasePathExists,
-        );
-    }
-
-    fn isHeldWith(
-        self: *HistoryFillHold,
-        release_path: ?[]const u8,
-        has_test_gateway: bool,
-        now_ms: i64,
-        existsFn: *const fn ([]const u8) bool,
-    ) bool {
-        if (self.state == .disabled) return false;
-        const path = if (has_test_gateway) release_path orelse {
-            self.state = .disabled;
-            return false;
-        } else {
-            self.state = .disabled;
-            return false;
-        };
-        if (self.state == .uninitialized) {
-            self.state = .active;
-            self.deadline_ms = now_ms + history_fill_max_hold_ms;
-        }
-        if (now_ms >= self.deadline_ms or existsFn(path)) {
-            self.state = .disabled;
-            return false;
-        }
-        return true;
-    }
-
-    fn hasIsolatedTestGateway() bool {
-        const url = io_mod.getenv(history_fill_isolated_gateway_env) orelse return false;
-        return url.len > 0;
-    }
-
-    fn releasePathExists(path: []const u8) bool {
-        std.Io.Dir.accessAbsolute(io_mod.getIo(), path, .{}) catch return false;
-        return true;
-    }
-};
-
 /// Returns `history_bytes_per_frame`, or `value` parsed as base-10 bytes
 /// and clamped to `[min_test_history_bytes_per_frame, history_bytes_per_frame]`.
 /// Unset or non-integer values keep the default.
@@ -7622,7 +7542,7 @@ pub const TranscriptRuntime = struct {
     /// `history_bytes_per_frame`. Tests may assign it directly so a short
     /// history takes many slices.
     history_slice_bytes: ?usize = null,
-    history_fill_hold: HistoryFillHold = .{},
+    history_fill_hold: history_fill_test_controls.Hold = .{},
     inline_burst_defer_bytes: usize = default_inline_burst_defer_bytes,
     footer_viewport: footer_viewport_runtime.FooterViewport = .{},
     extra_input_rows: u16 = 0,
@@ -8228,6 +8148,11 @@ pub const TranscriptRuntime = struct {
     fn flowStartsUnwritten(self: *const TranscriptRuntime) bool {
         if (!self.flow_unwritten) return false;
         return self.terminal_reset_pending or self.transcript_commit_state != .stable;
+    }
+
+    fn deferResetHistoryReplay(self: *const TranscriptRuntime) bool {
+        return self.flowStartsUnwritten() or
+            (self.terminal_reset_pending and self.history_fill_hold.isHeld());
     }
 
     pub fn committedRowProvenance(
@@ -12068,7 +11993,7 @@ pub const TranscriptRuntime = struct {
         if (self.history_slice_bytes == null) {
             self.history_slice_bytes = historySliceBytesFromValue(io_mod.getenv(history_slice_bytes_env));
         }
-        self.history_fill_hold.init();
+        self.history_fill_hold.armFromEnv();
         // A viewport that starts on this terminal has written none of the flow.
         self.flow_unwritten = true;
         return transcript_viewport_runtime.initViewportWithReservedRows(self, metrics, requested_start_row, min_body_rows);
@@ -12785,16 +12710,6 @@ pub const TranscriptRuntime = struct {
             .stable => |anchor| anchor.normal_buffer_recovery_pending,
             .recovering => |receipt| receipt.normal_buffer_recovery_pending,
         };
-    }
-
-    pub fn historyFillHoldActive(self: *const TranscriptRuntime) bool {
-        return self.history_fill_hold.isActive();
-    }
-
-    pub fn pollHistoryFillHoldRelease(self: *TranscriptRuntime) void {
-        if (self.history_fill_hold.pollReleased() and self.historyCatchupPending()) {
-            self.render_requests.request(.transcript);
-        }
     }
 
     pub fn historyCatchupPending(self: *const TranscriptRuntime) bool {
@@ -13881,9 +13796,8 @@ pub const TranscriptRuntime = struct {
             !anchor.normal_buffer_recovery_pending and
             self.full_transcript_open_request != null and
             !self.fullTranscriptActive();
-        const fill_paused_for_test = history_behind_viewport and
-            !anchor.normal_buffer_recovery_pending and
-            self.history_fill_hold.isActive();
+        const fill_paused_for_test = (history_behind_viewport or anchor.normal_buffer_recovery_pending) and
+            self.history_fill_hold.isHeld();
         // A frame that shows input fx just read writes none of them either,
         // so a key never waits behind a slice; the next frame goes on with
         // the fill (`tests/tla/flow_ledger/FlowLedger.tla` KeyBeforeSlices).
@@ -14124,7 +14038,7 @@ pub const TranscriptRuntime = struct {
                 semantic_rows,
                 semantic_rows,
             );
-        const debt_held_empty_view = empty_view_replay and !fill_paused_for_open and !fill_yields_to_input;
+        const debt_held_empty_view = empty_view_replay and !fill_paused_for_open and !fill_paused_for_test and !fill_yields_to_input;
         const debt_held_non_geometry = !geometry_rebase and
             (recovery_rebase or anchor.history_catchup_pending or unshown_view_hold);
         if (semantic_rows == 0 and releasable_advance > 0 and
@@ -14143,7 +14057,12 @@ pub const TranscriptRuntime = struct {
                     if (anchor.normal_buffer_recovery_pending) "true" else "false",
                     if (geometry_rebase) "true" else "false",
                     if (empty_view_replay) "true" else "false",
-                    if (unshown_view_hold) "unshown_view_hold" else "no_history_replay",
+                    if (fill_paused_for_test)
+                        "test_history_fill_held"
+                    else if (unshown_view_hold)
+                        "unshown_view_hold"
+                    else
+                        "no_history_replay",
                 },
             );
         }
@@ -14876,7 +14795,7 @@ pub const TranscriptRuntime = struct {
                 );
             },
         };
-        if (self.flowStartsUnwritten()) {
+        if (self.deferResetHistoryReplay()) {
             const resume_floor = self.resumeCommittedFloor(prepared.bytes, target.total_visual_rows);
             if (resume_floor > 0) {
                 if (target.visual_offset < resume_floor and !projection_area.isEmpty()) {
@@ -16526,7 +16445,7 @@ pub const TranscriptRuntime = struct {
         errdefer if (document_append_bytes.len > 0) {
             alloc.free(document_append_bytes);
         };
-        if (plan.reset_terminal and !self.flowStartsUnwritten()) {
+        if (plan.reset_terminal and !self.deferResetHistoryReplay()) {
             // The replay's last row lands where the frame paints the view's
             // last row; the cursor may stay on that row (the area's last), so
             // it does not say how far the replay moves down.
@@ -16755,9 +16674,24 @@ pub const TranscriptRuntime = struct {
         // model empty-view replay, layout_id mismatch, or same-width height changes.
         const history_settle_reason: ?[]const u8 = settle: {
             if (self.fullTranscriptActive()) break :settle null;
+            if (self.history_fill_hold.isHeld()) {
+                if ((target.history_catchup_pending or target.visual_offset > target.history_visual_offset) and
+                    self.history_fill_hold.claimHoldTrace())
+                {
+                    debug_trace.logf(
+                        "scroll",
+                        "transcript_history_fill_hold state=held reason=test_history_fill_held owed_rows={d} history={d} viewport={d}",
+                        .{
+                            target.visual_offset -| target.history_visual_offset,
+                            target.history_visual_offset,
+                            target.visual_offset,
+                        },
+                    );
+                }
+                break :settle null;
+            }
             const catchup_unpaused = target.history_catchup_pending and
-                self.full_transcript_open_request == null and
-                !self.history_fill_hold.isActive();
+                self.full_transcript_open_request == null;
             if (catchup_unpaused) {
                 // Rows are still owed above the live view: the next frame
                 // writes the next slice. Only a frame that moved history,
@@ -17420,6 +17354,48 @@ pub const TranscriptRuntime = struct {
         return true;
     }
 
+    pub fn insertAssistantTextBeforePinnedLine(self: *TranscriptRuntime, alloc: Allocator, before_entry_id: u32, text: []const u8) !bool {
+        if (before_entry_id == 0) return false;
+        if (!try transcript_store.insertAssistantTextBeforePinnedLineAtomic(self, alloc, before_entry_id, text)) return false;
+        try self.syncTranscriptWindow(alloc);
+        return true;
+    }
+
+    pub fn insertAssistantTableBeforePinnedLine(self: *TranscriptRuntime, alloc: Allocator, before_entry_id: u32, table: assistant_presentation.TablePayload) !bool {
+        if (before_entry_id == 0) return false;
+        const entry: TranscriptEntry = .{ .assistant_table = .{
+            .id = 0,
+            .created_at_ms = io_mod.milliTimestamp(),
+            .table = table,
+        } };
+        if (!try transcript_store.insertAssistantBlockBeforePinnedLineAtomic(self, alloc, before_entry_id, entry)) return false;
+        try self.syncTranscriptWindow(alloc);
+        return true;
+    }
+
+    pub fn insertAssistantCodeBlockBeforePinnedLine(self: *TranscriptRuntime, alloc: Allocator, before_entry_id: u32, block: assistant_presentation.CodeBlockPayload) !bool {
+        if (before_entry_id == 0) return false;
+        const entry: TranscriptEntry = .{ .assistant_code_block = .{
+            .id = 0,
+            .created_at_ms = io_mod.milliTimestamp(),
+            .block = block,
+        } };
+        if (!try transcript_store.insertAssistantBlockBeforePinnedLineAtomic(self, alloc, before_entry_id, entry)) return false;
+        try self.syncTranscriptWindow(alloc);
+        return true;
+    }
+
+    pub fn insertAssistantThematicRuleBeforePinnedLine(self: *TranscriptRuntime, alloc: Allocator, before_entry_id: u32) !bool {
+        if (before_entry_id == 0) return false;
+        const entry: TranscriptEntry = .{ .assistant_thematic_rule = .{
+            .id = 0,
+            .created_at_ms = io_mod.milliTimestamp(),
+        } };
+        if (!try transcript_store.insertAssistantBlockBeforePinnedLineAtomic(self, alloc, before_entry_id, entry)) return false;
+        try self.syncTranscriptWindow(alloc);
+        return true;
+    }
+
     /// Releases the pin of line `entry_id`, for a notice that will never
     /// settle it, and keeps its text.
     pub fn releasePinnedLine(self: *TranscriptRuntime, alloc: Allocator, entry_id: u32) !void {
@@ -17486,9 +17462,19 @@ pub const TranscriptRuntime = struct {
         record: bool,
         question: CancelQuestion,
     ) !void {
+        _ = try self.writeTurnCancellationReturningEntryId(alloc, metrics, record, question);
+    }
+
+    pub fn writeTurnCancellationReturningEntryId(
+        self: *TranscriptRuntime,
+        alloc: Allocator,
+        metrics: *Metrics,
+        record: bool,
+        question: CancelQuestion,
+    ) !u32 {
         const line = try lifecycleTerminalLineAsking(alloc, .cancelled, "Cancelled", question == .ask);
         defer alloc.free(line);
-        try transcript_writer.writeTranscriptClassified(
+        return transcript_writer.writeTranscriptReturningEntryIdClassified(
             self,
             alloc,
             metrics,
@@ -18479,6 +18465,40 @@ pub const TranscriptRuntime = struct {
         self.full_transcript_open_request = null;
         if (self.historyCatchupPending() and !self.fullTranscriptOpenOrOpening()) {
             self.render_requests.request(.transcript);
+        }
+    }
+
+    /// Whether a test-only `FX_TEST_HISTORY_FILL_RELEASE` gate currently holds
+    /// resumed-history catch-up slices.
+    pub fn historyFillHeld(self: *const TranscriptRuntime) bool {
+        return self.history_fill_hold.isHeld();
+    }
+
+    /// Polls `FX_TEST_HISTORY_FILL_RELEASE` and requests a transcript frame
+    /// once the hold releases so owed history slices resume immediately.
+    pub fn pollHistoryFillHold(self: *TranscriptRuntime) void {
+        const reason = self.history_fill_hold.pollReleased() orelse return;
+        debug_trace.logf(
+            "scroll",
+            "transcript_history_fill_hold state=released reason={s} catchup={s}",
+            .{ @tagName(reason), if (self.historyCatchupPending()) "true" else "false" },
+        );
+        if (self.historyCatchupPending() and !self.fullTranscriptOpenOrOpening()) {
+            self.render_requests.request(.transcript);
+        }
+    }
+
+    /// Permanently releases any active history-fill test hold (for example on exit).
+    pub fn releaseHistoryFillHold(self: *TranscriptRuntime) void {
+        if (self.history_fill_hold.release()) {
+            debug_trace.logf(
+                "scroll",
+                "transcript_history_fill_hold state=released reason={s} catchup={s}",
+                .{
+                    @tagName(history_fill_test_controls.ReleaseReason.exit),
+                    if (self.historyCatchupPending()) "true" else "false",
+                },
+            );
         }
     }
 
@@ -23305,44 +23325,6 @@ test "initViewport resolves FX_TEST_HISTORY_SLICE_BYTES once and preserves expli
     explicit.history_slice_bytes = 1024;
     try explicit.initViewport(&metrics, 1);
     try std.testing.expectEqual(@as(?usize, 1024), explicit.history_slice_bytes);
-}
-
-test "HistoryFillHold requires isolated test gateway, holds until release or deadline, and disables permanently" {
-    const State = struct {
-        var present: bool = false;
-        fn exists(_: []const u8) bool {
-            return present;
-        }
-    };
-    State.present = false;
-
-    // Disabled without isolated test gateway or without release path.
-    var no_gw = HistoryFillHold{};
-    try std.testing.expect(!no_gw.isHeldWith("/tmp/release", false, 1000, State.exists));
-    try std.testing.expect(!no_gw.isActive());
-
-    var no_path = HistoryFillHold{};
-    try std.testing.expect(!no_path.isHeldWith(null, true, 1000, State.exists));
-    try std.testing.expect(!no_path.isActive());
-
-    // Holds while release file is absent, then disables permanently once present.
-    var hold = HistoryFillHold{};
-    try std.testing.expect(hold.isHeldWith("/tmp/release", true, 1000, State.exists));
-    try std.testing.expect(hold.isActive());
-    try std.testing.expect(hold.isHeldWith("/tmp/release", true, 2000, State.exists));
-    State.present = true;
-    try std.testing.expect(!hold.isHeldWith("/tmp/release", true, 2500, State.exists));
-    try std.testing.expect(!hold.isActive());
-    State.present = false;
-    // Once disabled, never re-arms even if the release file disappears.
-    try std.testing.expect(!hold.isHeldWith("/tmp/release", true, 3000, State.exists));
-
-    // Expires at max_hold_ms if release file never arrives.
-    var timed = HistoryFillHold{};
-    try std.testing.expect(timed.isHeldWith("/tmp/release", true, 1000, State.exists));
-    try std.testing.expect(timed.isHeldWith("/tmp/release", true, 1000 + history_fill_max_hold_ms - 1, State.exists));
-    try std.testing.expect(!timed.isHeldWith("/tmp/release", true, 1000 + history_fill_max_hold_ms, State.exists));
-    try std.testing.expect(!timed.isActive());
 }
 
 fn testScreenPaint(alloc: Allocator, first_row: []const u8) ![]u8 {

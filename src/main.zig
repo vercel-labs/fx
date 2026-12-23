@@ -2259,8 +2259,8 @@ const App = struct {
 
     fn historyCatchupReadyForPoll(self: *App) bool {
         if (!self.shell.render_requests.hasPending()) return false;
-        if (self.shell.historyFillHoldActive()) return false;
         if (self.shell.fullTranscriptActive() or self.shell.full_transcript_open_request != null) return false;
+        if (self.shell.historyFillHeld()) return false;
         if (self.shell.render_requests.attempt_active or self.input_runtime.picker.draft.file_completion.active) return false;
         if (self.terminal_input_runtime.native_clear_probe.active() or self.shell.sessionScrollbackHandoffPending()) return false;
         if (self.shell.terminal_dimensions_invalid or self.shell.layout.rows == 0 or self.shell.layout.cols == 0) return false;
@@ -2306,7 +2306,7 @@ const App = struct {
                 InputAppRuntime.terminalPasteActive(self),
             .gesture_armed = self.anyInputGestureArmed(),
             .resize_pending = resize_interlock.resizePending() or !shell_runtime.resizeLifecycleIdle(&self.shell),
-            .open_ui_waiting = self.openUiWaitingForBackground() or self.shell.historyFillHoldActive(),
+            .open_ui_waiting = self.openUiWaitingForBackground() or self.shell.historyFillHeld(),
             .wait_row_wake_ms = self.shell.render_requests.waitRowWakeMs(io_mod.milliTimestamp()),
             .status_note_wake_ms = self.status_note.wakeMs(io_mod.milliTimestamp()),
             .draft_wake_ms = if (comptime host_profile.durable_sessions)
@@ -4522,7 +4522,6 @@ const App = struct {
         if (!self.shell.has_committed_frame or
             self.shell.provisional_launch != null or
             self.shell.historyCatchupPending() or
-            self.shell.historyFillHoldActive() or
             !self.shell.terminalOutputReadyForProbe())
         {
             return false;
@@ -4707,7 +4706,7 @@ const App = struct {
                         // A frame cut or active history catch-up while the probe waited
                         // must never trigger a visual-epoch reset that hides resumed history.
                         const holds_frame = self.shell.terminalHoldsCommittedFrame();
-                        const history_catchup = self.shell.historyCatchupPending() or self.shell.historyFillHoldActive();
+                        const history_catchup = self.shell.historyCatchupPending();
                         const reset_visual_epoch = mismatch and holds_frame and !history_catchup;
                         debug_trace.logf(
                             "native_clear",
@@ -4746,7 +4745,7 @@ const App = struct {
                                 self.terminal_input_runtime.native_clear_probe.probed_before_frame = true;
                                 app_lifecycle.feedLifecycleShadow(&self.shell, "\x1b[2J\x1b[H");
                                 RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
-                            } else if (!self.shell.historyCatchupPending() and !self.shell.historyFillHoldActive()) {
+                            } else if (!self.shell.historyCatchupPending()) {
                                 _ = try RenderAppRuntime.resetVisualEpoch(self, .native_clear_probe);
                             }
                         }
@@ -4950,11 +4949,11 @@ const App = struct {
 
     pub fn loopCollectFacts(ctx: *anyopaque) !void {
         const self: *App = @ptrCast(@alignCast(ctx));
+        self.shell.pollHistoryFillHold();
         defer InputAppRuntime.observeComposerClipboardCovers(self);
         if (!try WorkerAppRuntime.authorizeInteractiveAdmission(self, self.screenAgent())) return;
 
         if (comptime !host_target.is_wasm) {
-            self.shell.pollHistoryFillHoldRelease();
             if (self.file_index.joinThreadIfDone(std.heap.c_allocator)) {
                 self.shell.render_requests.request(.footer);
             }
@@ -5631,7 +5630,6 @@ const App = struct {
     }
 
     fn handleAfterThemeMonitorByte(self: *App, byte: u8) !void {
-        if (try self.routeActivePasteTransportByte(byte)) return;
         if (comptime !host_target.is_wasm) {
             const launch = &self.terminal_input_runtime.terminal_launch_cursor;
             if (launch.waiting()) {
@@ -5644,6 +5642,13 @@ const App = struct {
                     .forward => |forwarded| {
                         const batch = forwarded.slice();
                         for (batch, 0..) |forwarded_byte, index| {
+                            if (forwarded.held_across_gap and
+                                forwarded.gap_prefix_len > 0 and
+                                index == forwarded.gap_prefix_len)
+                            {
+                                self.terminal_input_runtime.terminal_cursor_probe.noteDeliveryEnd();
+                                self.terminal_input_runtime.terminal_action_decoder.noteDeliveryEnd();
+                            }
                             try self.handleAfterLaunchCursorByteWithReplay(
                                 forwarded_byte,
                                 index < forwarded.held_prefix_len,
@@ -5652,6 +5657,10 @@ const App = struct {
                                 traceForwardedDropAfterExit("launch cursor", batch.len - index - 1);
                                 return;
                             }
+                        }
+                        if (forwarded.held_across_gap and forwarded.gap_prefix_len == batch.len) {
+                            self.terminal_input_runtime.terminal_cursor_probe.noteDeliveryEnd();
+                            self.terminal_input_runtime.terminal_action_decoder.noteDeliveryEnd();
                         }
                         return;
                     },
@@ -5669,7 +5678,31 @@ const App = struct {
         try self.handleAfterLaunchCursorByte(byte);
     }
 
+    fn nativeClearProbeExpectsReply(self: *const App) bool {
+        return self.terminal_input_runtime.native_clear_probe.expectsReply() and
+            self.terminal_input_runtime.terminal_cursor_probe.interceptsInput();
+    }
+
     fn handleAfterLaunchCursorByte(self: *App, byte: u8) !void {
+        if (self.nativeClearProbeExpectsReply()) {
+            if (self.terminal_input_runtime.native_clear_probe.active()) {
+                try self.handleNativeClearProbeInput(byte);
+                return;
+            }
+            self.terminal_input_runtime.terminal_cursor_probe.noteInputActivity(io_mod.milliTimestamp());
+            switch (self.terminal_input_runtime.terminal_cursor_probe.feed(byte)) {
+                .pending => {},
+                .position => {},
+                .late_response => {
+                    if (!self.terminal_input_runtime.terminal_cursor_probe.interceptsInput()) {
+                        self.terminal_input_runtime.native_clear_probe.finishLateResponse();
+                    }
+                    debug_trace.logf("native_clear", "native_clear_probe_late_response_discarded", .{});
+                },
+                .forward => |forwarded| try self.handleForwardedProbeBatch(forwarded),
+            }
+            return;
+        }
         if (try self.routeActivePasteTransportByte(byte)) return;
         if (!self.terminal_input_runtime.terminal_cursor_probe.interceptsInput()) {
             const focus_in = self.terminal_input_runtime.native_clear_probe.observeFocusInByte(byte);
@@ -5709,11 +5742,21 @@ const App = struct {
     fn handleForwardedProbeBatch(self: *App, forwarded: cursor_probe.ForwardBytes) !void {
         const batch = forwarded.slice();
         for (batch, 0..) |byte, index| {
+            if (forwarded.held_across_gap and
+                forwarded.gap_prefix_len > 0 and
+                index == forwarded.gap_prefix_len)
+            {
+                self.terminal_input_runtime.terminal_action_decoder.noteDeliveryEnd();
+            }
+            if (try self.routeActivePasteTransportByte(byte)) continue;
             try self.handleTerminalInputByteWithReplay(byte, index < forwarded.held_prefix_len);
             if (self.should_exit) {
                 traceForwardedDropAfterExit("cursor probe", batch.len - index - 1);
                 return;
             }
+        }
+        if (forwarded.held_across_gap and forwarded.gap_prefix_len == batch.len) {
+            self.terminal_input_runtime.terminal_action_decoder.noteDeliveryEnd();
         }
     }
 
@@ -5770,11 +5813,24 @@ const App = struct {
                     InputAppRuntime.adoptAbandonedControlString(self, now_ms);
                 }
                 for (batch, 0..) |forwarded_byte, index| {
+                    if (forwarded.held_across_gap and
+                        forwarded.held_prefix_len > 0 and
+                        index == forwarded.held_prefix_len)
+                    {
+                        self.terminal_input_runtime.terminal_launch_cursor.noteDeliveryEnd();
+                        self.terminal_input_runtime.terminal_cursor_probe.noteDeliveryEnd();
+                        self.terminal_input_runtime.terminal_action_decoder.noteDeliveryEnd();
+                    }
                     try self.handleAfterThemeMonitorByte(forwarded_byte);
                     if (self.should_exit) {
                         traceForwardedDropAfterExit("theme monitor", batch.len - index - 1);
                         return;
                     }
+                }
+                if (forwarded.held_across_gap and forwarded.held_prefix_len == batch.len) {
+                    self.terminal_input_runtime.terminal_launch_cursor.noteDeliveryEnd();
+                    self.terminal_input_runtime.terminal_cursor_probe.noteDeliveryEnd();
+                    self.terminal_input_runtime.terminal_action_decoder.noteDeliveryEnd();
                 }
             },
         }
@@ -5791,10 +5847,13 @@ const App = struct {
                 .cursor_probe => {
                     if (try self.routeActivePasteTransportByte(byte)) return;
                     try self.handleCursorDeferredInputByte(byte);
+                    self.terminal_input_runtime.terminal_action_decoder.noteDeliveryEnd();
                 },
                 .launch_cursor => {
                     try self.handleAfterLaunchCursorByteWithReplay(byte, true);
                     if (!self.terminal_input_runtime.terminal_launch_cursor.hasPendingCandidate()) {
+                        self.terminal_input_runtime.terminal_cursor_probe.noteDeliveryEnd();
+                        self.terminal_input_runtime.terminal_action_decoder.noteDeliveryEnd();
                         try InputAppRuntime.settlePendingControlStringAtDeliveryEnd(
                             self,
                             input_limits,
@@ -5805,6 +5864,9 @@ const App = struct {
                 .theme_monitor => {
                     try self.handleAfterThemeMonitorByte(byte);
                     if (!self.terminal_input_runtime.terminal_theme_monitor.hasPendingInput()) {
+                        self.terminal_input_runtime.terminal_launch_cursor.noteDeliveryEnd();
+                        self.terminal_input_runtime.terminal_cursor_probe.noteDeliveryEnd();
+                        self.terminal_input_runtime.terminal_action_decoder.noteDeliveryEnd();
                         try InputAppRuntime.settlePendingControlStringAtDeliveryEnd(
                             self,
                             input_limits,
@@ -5839,6 +5901,14 @@ const App = struct {
                 return;
             },
             .paste => {
+                const launch_waiting = if (comptime !host_target.is_wasm)
+                    self.terminal_input_runtime.terminal_launch_cursor.waiting()
+                else
+                    false;
+                if (launch_waiting or self.nativeClearProbeExpectsReply()) {
+                    try self.handleAfterThemeMonitorByte(byte);
+                    return;
+                }
                 const routed = try self.routeActivePasteTransportByte(byte);
                 std.debug.assert(routed);
                 return;
@@ -10655,6 +10725,187 @@ test "launch cursor fence drains held candidate bytes in wire order before keys 
     try std.testing.expectEqual(@as(usize, "hello ".len), app.input_runtime.edit_state.cursor);
 }
 
+test "active paste reply: launch CPR OSC11 and DA1 arriving mid-paste never leak into composer" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = nativeClearProbeExitTestApp(alloc, sink);
+    defer app.deinit();
+    app.terminal_input_runtime.terminal_theme_monitor.start();
+    app.terminal_input_runtime.terminal_theme_monitor.noteLaunchBackgroundQuerySent(null, io_mod.milliTimestamp());
+    app.terminal_input_runtime.terminal_launch_cursor.noteAsked(io_mod.milliTimestamp());
+
+    // Bracketed paste starts before the launch replies arrive.
+    for ("\x1b[200~P3MARK-L1\rL2\r") |byte| try App.loopHandleByte(&app, byte);
+    while (App.loopNextCollectedByte(&app)) |deferred| try App.loopHandleByte(&app, deferred);
+    try App.loopSettleInputDeliveryEpoch(&app);
+
+    // Launch CPR pair, OSC 11 background reply, and DA1 arrive while paste is active.
+    for ("\x1b[6;1R\x1b[6;2R\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[?62;22c") |byte| try App.loopHandleByte(&app, byte);
+    while (App.loopNextCollectedByte(&app)) |deferred| try App.loopHandleByte(&app, deferred);
+    try App.loopSettleInputDeliveryEpoch(&app);
+
+    // Paste finishes.
+    for ("L3\x1b[201~") |byte| try App.loopHandleByte(&app, byte);
+    while (App.loopNextCollectedByte(&app)) |deferred| try App.loopHandleByte(&app, deferred);
+    try App.loopSettleInputDeliveryEpoch(&app);
+
+    try std.testing.expect(!app.terminal_input_runtime.terminal_launch_cursor.waiting());
+    try std.testing.expectEqualStrings("P3MARK-L1\nL2\nL3", app.input_runtime.edit_state.input.items);
+}
+
+test "active paste reply: in-flight native clear probe CPR arriving mid-paste settles without leaking" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var app = nativeClearProbeExitTestApp(alloc, sink);
+    defer app.deinit();
+    app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+    try app.shell.initBacking(alloc);
+    app.shell.has_committed_frame = true;
+    app.shell.footer_viewport.has_frame = true;
+    app.shell.footer_viewport.cursor = .{ .row = 12, .col = 3 };
+    app.terminal_input_runtime.terminal_theme_monitor.start();
+
+    // Typing 'a' queues a non-blocking native-clear probe.
+    try App.loopHandleByte(&app, 'a');
+    try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
+
+    // Paste starts while the native-clear CPR reply is still in flight.
+    for ("\x1b[200~MID") |byte| try App.loopHandleByte(&app, byte);
+    for ("\x1b[12;1R\x1b[12;2R") |byte| try App.loopHandleByte(&app, byte);
+    for ("END\x1b[201~") |byte| try App.loopHandleByte(&app, byte);
+    while (App.loopNextCollectedByte(&app)) |deferred| try App.loopHandleByte(&app, deferred);
+    try App.loopSettleInputDeliveryEpoch(&app);
+
+    try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.active());
+    try std.testing.expectEqualStrings("aMIDEND", app.input_runtime.edit_state.input.items);
+}
+
+test "active paste reply: timed-out native clear probe late CPR arriving mid-paste discards cleanly without leaking" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var app = nativeClearProbeExitTestApp(alloc, sink);
+    defer app.deinit();
+    app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+    try app.shell.initBacking(alloc);
+    app.shell.has_committed_frame = true;
+    app.shell.footer_viewport.has_frame = true;
+    app.shell.footer_viewport.cursor = .{ .row = 12, .col = 3 };
+    app.terminal_input_runtime.terminal_theme_monitor.start();
+
+    // Start a native-clear probe, then expire it into `.discarding_late` + timeout backoff.
+    try App.loopHandleByte(&app, 'a');
+    try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
+    app.terminal_input_runtime.terminal_cursor_probe.deadline_ms = io_mod.milliTimestamp() - 1;
+    try app.collectNativeClearProbeFacts();
+    try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.active());
+    try std.testing.expect(app.terminal_input_runtime.native_clear_probe.expectsReply());
+    try std.testing.expect(app.nativeClearProbeExpectsReply());
+
+    // A bracketed paste starts and the late CPR reply arrives mid-paste: it must
+    // be discarded cleanly once without leaking into pasted text, and settle the
+    // late-response window so future probes re-arm normally.
+    for ("\x1b[200~MID") |byte| try App.loopHandleByte(&app, byte);
+    for ("\x1b[12;1R\x1b[12;2R") |byte| try App.loopHandleByte(&app, byte);
+    for ("END\x1b[201~") |byte| try App.loopHandleByte(&app, byte);
+    while (App.loopNextCollectedByte(&app)) |deferred| try App.loopHandleByte(&app, deferred);
+    try App.loopSettleInputDeliveryEpoch(&app);
+
+    try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.expectsReply());
+    try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.disabled());
+    try std.testing.expectEqualStrings("aMIDEND", app.input_runtime.edit_state.input.items);
+}
+
+test "active paste reply: bounded stripping consumes only outstanding unexpired replies and preserves extras" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = nativeClearProbeExitTestApp(alloc, sink);
+    defer app.deinit();
+    const now_ms = io_mod.milliTimestamp();
+    app.terminal_input_runtime.terminal_theme_monitor.start();
+    // Simulate out-of-order launch where OSC 11 + DA1 were sent, DA1 answered
+    // early, and the one outstanding OSC 11 reply arrives mid-paste alongside
+    // a second literal OSC 11 pasted by the user.
+    app.terminal_input_runtime.terminal_theme_monitor.noteLaunchBackgroundQuerySent(null, now_ms);
+    for ("\x1b[?62;22c") |byte| try App.loopHandleByte(&app, byte);
+    try std.testing.expect(!app.terminal_input_runtime.terminal_theme_monitor.ownsInput());
+    try std.testing.expect(app.terminal_input_runtime.terminal_theme_monitor.hasOutstandingOsc11(now_ms));
+
+    for ("\x1b[200~A\x1b]11;rgb:0000/0000/0000\x1b\\B\x1b]11;rgb:ffff/ffff/ffff\x1b\\C\x1b[201~") |byte| {
+        try App.loopHandleByte(&app, byte);
+    }
+    while (App.loopNextCollectedByte(&app)) |deferred| try App.loopHandleByte(&app, deferred);
+    try App.loopSettleInputDeliveryEpoch(&app);
+    // Only the 1 outstanding OSC 11 was stripped; the 2nd literal OSC 11 stays intact.
+    try std.testing.expectEqualStrings("AB]11;rgb:ffff/ffff/ffff\\C", app.input_runtime.edit_state.input.items);
+
+    // Once the query deadline has expired, even the first literal OSC 11 / DA1 stays intact.
+    app.input_runtime.edit_state.input.clearRetainingCapacity();
+    app.input_runtime.edit_state.cursor = 0;
+    app.terminal_input_runtime.terminal_theme_monitor.noteLaunchBackgroundQuerySent(null, now_ms - 10_000);
+    app.terminal_input_runtime.terminal_theme_monitor.da1_outstanding_deadline_ms = now_ms - 1;
+    app.terminal_input_runtime.terminal_theme_monitor.poll(now_ms);
+    for ("\x1b[200~X\x1b]11;rgb:0000/0000/0000\x1b\\Y\x1b[?62;22cZ\x1b[201~") |byte| {
+        try App.loopHandleByte(&app, byte);
+    }
+    while (App.loopNextCollectedByte(&app)) |deferred| try App.loopHandleByte(&app, deferred);
+    try App.loopSettleInputDeliveryEpoch(&app);
+    try std.testing.expectEqualStrings("X]11;rgb:0000/0000/0000\\Y[?62;22cZ", app.input_runtime.edit_state.input.items);
+}
+
+test "active paste reply: settled session preserves literal CPR pair OSC11 DA1 and DEC2031 pastes" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = nativeClearProbeExitTestApp(alloc, sink);
+    defer app.deinit();
+    app.terminal_input_runtime.terminal_theme_monitor.start();
+
+    // Settled session: zero queries outstanding. Pasting a terminal-log fixture
+    // containing literal CPR pair, OSC 11 (ST and BEL), DA1, and DEC-2031 must
+    // preserve every non-ESC character verbatim (`RULES.md` R3.8).
+    for ("\x1b[200~BEGIN \x1b[6;1R\x1b[6;2R \x1b]11;rgb:0000/0000/0000\x1b\\ \x1b]11;rgb:ffff/ffff/ffff\x07 \x1b[?62;22c \x1b[?997;1n END\x1b[201~") |byte| {
+        try App.loopHandleByte(&app, byte);
+    }
+    while (App.loopNextCollectedByte(&app)) |deferred| try App.loopHandleByte(&app, deferred);
+    try App.loopSettleInputDeliveryEpoch(&app);
+    try std.testing.expectEqualStrings(
+        "BEGIN [6;1R[6;2R ]11;rgb:0000/0000/0000\\ ]11;rgb:ffff/ffff/ffff [?62;22c [?997;1n END",
+        app.input_runtime.edit_state.input.items,
+    );
+
+    // Pasting ONLY an OSC 11 reply in a settled session must not collapse to an empty paste.
+    app.input_runtime.edit_state.input.clearRetainingCapacity();
+    app.input_runtime.edit_state.cursor = 0;
+    for ("\x1b[200~\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[201~") |byte| {
+        try App.loopHandleByte(&app, byte);
+    }
+    while (App.loopNextCollectedByte(&app)) |deferred| try App.loopHandleByte(&app, deferred);
+    try App.loopSettleInputDeliveryEpoch(&app);
+    try std.testing.expectEqualStrings(
+        "]11;rgb:0000/0000/0000\\",
+        app.input_runtime.edit_state.input.items,
+    );
+}
+
 test "launch cursor fence draining held CPR bytes on an open approval or question at launch never approves or cancels" {
     if (comptime host_target.is_wasm) return error.SkipZigTest;
     const InputAppRuntime = App.InputAppRuntime;
@@ -11179,12 +11430,15 @@ test "held incomplete CSI completed by non-reply letter latches sticky guard whi
                 app.shell.render_requests.request(.modal);
                 try flushFrameForTest(&app);
 
-                // Read 1: incomplete CSI prefix held across delivery end.
-                for (prefix) |byte| try app.handleTerminalInputByte(byte);
+                // Read 1: incomplete CSI prefix held across delivery end through the
+                // full `theme_monitor -> launch_cursor -> cursor_probe -> decoder`
+                // pipeline (reproducing private CSI `ESC[?` / `ESC[?1;2` held in
+                // `theme_monitor` during its 75 ms candidate window).
+                for (prefix) |byte| try app.handleThemeMonitorByte(byte);
                 try App.loopSettleInputDeliveryEpoch(&app);
 
                 // Read 2: user types 'n' (completing CSI into unrecognized .ignore).
-                try app.handleTerminalInputByte('n');
+                try app.handleThemeMonitorByte('n');
                 try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
                 try std.testing.expect(app.terminal_input_runtime.orphanDiscardHintActive());
 
@@ -11194,10 +11448,11 @@ test "held incomplete CSI completed by non-reply letter latches sticky guard whi
                 }
 
                 // Enter must be blocked by the sticky guard.
-                try app.handleTerminalInputByte('\r');
+                try app.handleThemeMonitorByte('\r');
                 const trace = try trace_log.read(alloc);
                 defer alloc.free(trace);
                 try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "approval response submitted"));
+                try std.testing.expect(std.mem.find(u8, trace, "held csi completed by non-reply byte") != null);
                 try std.testing.expect(std.mem.find(u8, trace, "reason=dropped_input_before_enter") != null);
                 switch (surface) {
                     .command_approval, .file_approval => try std.testing.expect(app.main_agent.approval_prompt.isActive()),
@@ -11205,7 +11460,7 @@ test "held incomplete CSI completed by non-reply letter latches sticky guard whi
                 }
 
                 // Trusted arrow clears the sticky guard cleanly.
-                for ("\x1b[B") |byte| try app.handleTerminalInputByte(byte);
+                for ("\x1b[B") |byte| try app.handleThemeMonitorByte(byte);
                 try std.testing.expect(!app.terminal_input_runtime.decision_dropped_input_guard);
                 try std.testing.expect(!app.terminal_input_runtime.orphanDiscardHintActive());
             }
@@ -11284,6 +11539,314 @@ test "held incomplete CSI completed by non-reply letter latches sticky guard whi
         try App.loopSettleInputDeliveryEpoch(&app);
         for ("1c") |byte| try app.handleTerminalInputByte(byte);
         try App.loopSettleInputDeliveryEpoch(&app);
+        try std.testing.expect(!app.terminal_input_runtime.decision_dropped_input_guard);
+        try std.testing.expect(!app.terminal_input_runtime.orphanDiscardHintActive());
+    }
+}
+
+test "theme monitor 75 ms timeout deferred drain preserves held_across_gap at 70/75/78/80/85 ms for ESC[? and ESC[?1;2" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var written_file = try tmp.dir.createFile(io, "written", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    const idle_stdin = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (idle_stdin) |fd| {
+        _ = std.c.close(fd);
+    };
+
+    const Surface = enum { command_approval, file_approval, question };
+    const prefixes = [_][]const u8{ "\x1b[?", "\x1b[?1;2" };
+    const gaps_ms = [_]i64{ 70, 75, 78, 80, 85 };
+
+    for ([_]Surface{ .command_approval, .file_approval, .question }) |surface| {
+        for (prefixes) |prefix| {
+            for (gaps_ms) |gap_ms| {
+                for ([_]bool{ false, true }) |with_da1| {
+                    errdefer std.debug.print(
+                        "timeout drain fail surface={} prefix={s} gap_ms={d} with_da1={}\n",
+                        .{ surface, prefix, gap_ms, with_da1 },
+                    );
+                    var trace_log = try ExitDropTrace.start(alloc, "input,permission,theme");
+                    defer trace_log.deinit(alloc);
+
+                    var app = nativeClearProbeExitTestApp(alloc, written_file);
+                    defer app.deinit();
+                    app.terminal.stdin_fd = idle_stdin[0];
+                    app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+                    try app.shell.initBacking(alloc);
+                    try app.shell.enableShadowVt(alloc);
+                    app.shell.has_committed_frame = true;
+                    app.shell.footer_viewport.has_frame = true;
+                    app.shell.footer_viewport.cursor = .{ .row = 12, .col = 3 };
+                    app.terminal_input_runtime.terminal_theme_monitor.start();
+                    app.terminal_input_runtime.terminal_theme_monitor.noteDa1Sent();
+
+                    switch (surface) {
+                        .command_approval => try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{
+                            .label = "shell.run echo hi",
+                        })),
+                        .file_approval => try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{
+                            .label = "edit src/main.zig",
+                            .file = .{
+                                .kind = .edit,
+                                .intent = .mutation,
+                                .preview = .{
+                                    .path = "note.txt",
+                                    .lines = &.{.{ .op = .addition, .new_line = 1, .text = "after" }},
+                                    .additions = 1,
+                                    .deletions = 0,
+                                    .truncated = false,
+                                },
+                                .scope = .workspace_files,
+                            },
+                        })),
+                        .question => {
+                            const options = [_]types.QuestionOption{
+                                .{ .label = "Yes", .description = "" },
+                                .{ .label = "No", .description = "" },
+                            };
+                            const entries = [_]types.QuestionBatchEntry{
+                                .{ .question = "Proceed?", .options = &options },
+                            };
+                            try app.main_agent.question_prompt.syncFrom(alloc, &entries);
+                        },
+                    }
+                    app.shell.render_requests.request(.modal);
+                    try flushFrameForTest(&app);
+
+                    const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+                    const t0: i64 = 10_000;
+                    for (prefix) |byte| {
+                        try std.testing.expect(monitor.feed(byte, t0) == .pending);
+                    }
+                    // Simulate injected clock advancing to `t0 + gap_ms`: at >= 75 ms,
+                    // `monitor.poll` expires the 75 ms candidate window and defers
+                    // the held prefix, which drains through `App.loopHandleByte`
+                    // right before `'n'` arrives (0 ms after drain).
+                    _ = monitor.poll(t0 + gap_ms);
+                    while (app.terminal_input_runtime.takeDeferredTerminalInputByte()) |deferred| {
+                        try App.loopHandleByte(&app, deferred);
+                    }
+
+                    // Deliver `'n'` at `t0 + gap_ms` through `theme_monitor` (at 70 ms
+                    // `theme_monitor` still holds the prefix and forwards it; at >= 75 ms
+                    // `theme_monitor` forwards `'n'` straight into the decoder's pending CSI).
+                    switch (monitor.feed('n', t0 + gap_ms)) {
+                        .forward => |forwarded| {
+                            const batch = forwarded.slice();
+                            for (batch, 0..) |forwarded_byte, index| {
+                                if (forwarded.held_across_gap and
+                                    forwarded.held_prefix_len > 0 and
+                                    index == forwarded.held_prefix_len)
+                                {
+                                    app.terminal_input_runtime.terminal_launch_cursor.noteDeliveryEnd();
+                                    app.terminal_input_runtime.terminal_cursor_probe.noteDeliveryEnd();
+                                    app.terminal_input_runtime.terminal_action_decoder.noteDeliveryEnd();
+                                }
+                                try app.handleAfterThemeMonitorByte(forwarded_byte);
+                            }
+                        },
+                        else => return error.TestUnexpectedResult,
+                    }
+
+                    try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+                    try std.testing.expect(app.terminal_input_runtime.orphanDiscardHintActive());
+
+                    if (with_da1) {
+                        for ("\x1b[?62;22c") |byte| try app.handleThemeMonitorByte(byte);
+                        try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+                    }
+
+                    try app.handleThemeMonitorByte('\r');
+                    const trace = try trace_log.read(alloc);
+                    defer alloc.free(trace);
+                    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "approval response submitted"));
+                    try std.testing.expect(std.mem.find(u8, trace, "held csi completed by non-reply byte") != null);
+                    try std.testing.expect(std.mem.find(u8, trace, "reason=dropped_input_before_enter") != null);
+                    switch (surface) {
+                        .command_approval, .file_approval => try std.testing.expect(app.main_agent.approval_prompt.isActive()),
+                        .question => try std.testing.expect(app.main_agent.question_prompt.isActive()),
+                    }
+
+                    for ("\x1b[B") |byte| try app.handleThemeMonitorByte(byte);
+                    try std.testing.expect(!app.terminal_input_runtime.decision_dropped_input_guard);
+                    try std.testing.expect(!app.terminal_input_runtime.orphanDiscardHintActive());
+                }
+            }
+        }
+    }
+}
+
+test "decision fence clearing mid-CSI before CPR fence clears latches sticky guard so following n and Enter never approve" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var written_file = try tmp.dir.createFile(io, "written", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    const idle_stdin = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (idle_stdin) |fd| {
+        _ = std.c.close(fd);
+    };
+
+    const Surface = enum { command_approval, file_approval, question };
+    const Ordering = enum { decision_fence_drops_csi_then_n_then_cpr_clear, same_read_da1_aborts_csi_then_n };
+    const prefixes = [_][]const u8{ "\x1b[?", "\x1b[?1;2" };
+
+    for ([_]Surface{ .command_approval, .file_approval, .question }) |surface| {
+        for (prefixes) |prefix| {
+            for ([_]Ordering{ .decision_fence_drops_csi_then_n_then_cpr_clear, .same_read_da1_aborts_csi_then_n }) |ordering| {
+                errdefer std.debug.print(
+                    "fence overlap fail surface={} prefix={s} ordering={}\n",
+                    .{ surface, prefix, ordering },
+                );
+                var trace_log = try ExitDropTrace.start(alloc, "input,permission,theme");
+                defer trace_log.deinit(alloc);
+
+                var app = nativeClearProbeExitTestApp(alloc, written_file);
+                defer app.deinit();
+                app.terminal.stdin_fd = idle_stdin[0];
+                app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+                try app.shell.initBacking(alloc);
+                try app.shell.enableShadowVt(alloc);
+                app.shell.has_committed_frame = true;
+                app.shell.footer_viewport.has_frame = true;
+                app.shell.footer_viewport.cursor = .{ .row = 12, .col = 3 };
+                app.terminal_input_runtime.terminal_theme_monitor.start();
+
+                switch (surface) {
+                    .command_approval => try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{
+                        .label = "shell.run echo hi",
+                    })),
+                    .file_approval => try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{
+                        .label = "edit src/main.zig",
+                        .file = .{
+                            .kind = .edit,
+                            .intent = .mutation,
+                            .preview = .{
+                                .path = "note.txt",
+                                .lines = &.{.{ .op = .addition, .new_line = 1, .text = "after" }},
+                                .additions = 1,
+                                .deletions = 0,
+                                .truncated = false,
+                            },
+                            .scope = .workspace_files,
+                        },
+                    })),
+                    .question => {
+                        const options = [_]types.QuestionOption{
+                            .{ .label = "Yes", .description = "" },
+                            .{ .label = "No", .description = "" },
+                        };
+                        const entries = [_]types.QuestionBatchEntry{
+                            .{ .question = "Proceed?", .options = &options },
+                        };
+                        try app.main_agent.question_prompt.syncFrom(alloc, &entries);
+                    },
+                }
+                app.shell.render_requests.request(.modal);
+                try flushFrameForTest(&app);
+
+                const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+                switch (ordering) {
+                    .decision_fence_drops_csi_then_n_then_cpr_clear => {
+                        // Decision fence at DA1 #1, CPR fence armed at DA1 #2.
+                        monitor.beginDecisionFenceWithProbes(0);
+                        monitor.beginCprOnlyDecisionFenceWithProbes(1);
+                        try std.testing.expect(monitor.decisionFencePending());
+                        try std.testing.expect(monitor.cprFencePending());
+
+                        // Held private CSI arrives while decision fence is pending.
+                        for (prefix) |byte| try app.handleThemeMonitorByte(byte);
+                        try App.loopSettleInputDeliveryEpoch(&app);
+
+                        // DECRPM 5522 + DA1 #1 arrive and clear decision_fence_target
+                        // while cpr_fence_target is still pending.
+                        for ("\x1b[?5522;2$y\x1b[?62;22c") |byte| try app.handleThemeMonitorByte(byte);
+                        try App.loopSettleInputDeliveryEpoch(&app);
+                        try std.testing.expect(!monitor.decisionFencePending());
+                        try std.testing.expect(monitor.cprFencePending());
+
+                        // User 'n' arrives between decision_fence_cleared and cpr_fence_cleared,
+                        // then DA1 #2 clears cpr_fence_target, then Enter arrives.
+                        try app.handleThemeMonitorByte('n');
+                        try App.loopSettleInputDeliveryEpoch(&app);
+                        for ("\x1b[?62;22c") |byte| try app.handleThemeMonitorByte(byte);
+                        try std.testing.expect(!monitor.cprFencePending());
+                        try app.handleThemeMonitorByte('\r');
+                    },
+                    .same_read_da1_aborts_csi_then_n => {
+                        // Decision fence already cleared; CPR fence pending at DA1 #1.
+                        monitor.beginCprOnlyDecisionFenceWithProbes(1);
+                        try std.testing.expect(!monitor.decisionFencePending());
+                        try std.testing.expect(monitor.cprFencePending());
+
+                        // Held private CSI immediately aborted by DA1 in the SAME read
+                        // (0 ms gap, no delivery end), then 'n', then Enter.
+                        for (prefix) |byte| try app.handleThemeMonitorByte(byte);
+                        for ("\x1b[?62;22c") |byte| try app.handleThemeMonitorByte(byte);
+                        try std.testing.expect(!monitor.cprFencePending());
+                        try app.handleThemeMonitorByte('n');
+                        try app.handleThemeMonitorByte('\r');
+                    },
+                }
+
+                try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+                try std.testing.expect(app.terminal_input_runtime.orphanDiscardHintActive());
+                const trace = try trace_log.read(alloc);
+                defer alloc.free(trace);
+                try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "approval response submitted"));
+                try std.testing.expect(std.mem.find(u8, trace, "reason=dropped_input_before_enter") != null);
+                switch (surface) {
+                    .command_approval, .file_approval => try std.testing.expect(app.main_agent.approval_prompt.isActive()),
+                    .question => try std.testing.expect(app.main_agent.question_prompt.isActive()),
+                }
+
+                // Trusted arrow clears the sticky guard cleanly.
+                for ("\x1b[B") |byte| try app.handleThemeMonitorByte(byte);
+                try std.testing.expect(!app.terminal_input_runtime.decision_dropped_input_guard);
+                try std.testing.expect(!app.terminal_input_runtime.orphanDiscardHintActive());
+            }
+        }
+    }
+
+    // Normal fence completion (DECRPM 5522 + DA1 #1 + DA1 #2 with no interrupted CSI)
+    // must never latch the sticky guard or hint.
+    {
+        var app = nativeClearProbeExitTestApp(alloc, written_file);
+        defer app.deinit();
+        app.terminal.stdin_fd = idle_stdin[0];
+        app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+        try app.shell.initBacking(alloc);
+        try app.shell.enableShadowVt(alloc);
+        app.shell.has_committed_frame = true;
+        app.shell.footer_viewport.has_frame = true;
+        app.shell.footer_viewport.cursor = .{ .row = 12, .col = 3 };
+        app.terminal_input_runtime.terminal_theme_monitor.start();
+        try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{ .label = "shell.run echo hi" }));
+        app.shell.render_requests.request(.modal);
+        try flushFrameForTest(&app);
+
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.beginDecisionFenceWithProbes(0);
+        monitor.beginCprOnlyDecisionFenceWithProbes(1);
+        for ("\x1b[?5522;2$y\x1b[?62;22c\x1b[?62;22c") |byte| try app.handleThemeMonitorByte(byte);
+        try std.testing.expect(!monitor.decisionFencePending());
+        try std.testing.expect(!monitor.cprFencePending());
         try std.testing.expect(!app.terminal_input_runtime.decision_dropped_input_guard);
         try std.testing.expect(!app.terminal_input_runtime.orphanDiscardHintActive());
     }

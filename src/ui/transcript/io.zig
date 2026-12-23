@@ -650,7 +650,10 @@ pub fn terminalOutputReadyForProbe(shell: anytype) bool {
         .revents = 0,
     }};
     const ready = std.posix.poll(&fds, 0) catch return true;
-    return ready > 0 and (fds[0].revents & std.posix.POLL.OUT) != 0;
+    // Match `terminalHasRoom`: on macOS `poll(2)` on `/dev/null` returns
+    // `ready == 1` with `POLLNVAL` rather than `POLL.OUT`, whereas a full
+    // non-blocking pipe or stopped PTY returns `ready == 0`.
+    return ready > 0;
 }
 
 /// The terminal to watch for room while a busy one holds back owed bytes or a
