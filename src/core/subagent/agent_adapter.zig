@@ -87,6 +87,10 @@ pub const Config = struct {
     /// When the parent's credential in `tool_context` is due for a refresh;
     /// null when never. Only `route_credential` reads it.
     credential_refresh_after_ms: ?i64 = null,
+    /// Per-request retry budget in milliseconds from a request's first failure.
+    /// `fx ask` passes its own budget; ACP and libfx pass null to retry
+    /// transient failures without a time cap.
+    recovery_retry_budget_ms: ?u64,
 };
 
 pub const RouteCredentialError = auth_runtime.CredentialPreparationError || error{ProviderCredentialUnavailable};
@@ -530,6 +534,7 @@ pub fn run(
             .custom_tool_guidance = config.custom_tool_guidance,
             .agent_step_limit = config.tool_context.agent_step_limit,
             .cancel_flag = cancel,
+            .recovery_retry_budget_ms = config.recovery_retry_budget_ms,
             .workspace_root = config.tool_context.workspace_root,
             .access_scope = config.tool_context.access_scope,
             .origin = .subagent,
@@ -862,6 +867,7 @@ test "child runtime capability callbacks preserve fallback and child cancellatio
             .system_prompt = "",
             .context_registry = registry,
             .context_enabled = false,
+            .recovery_retry_budget_ms = null,
         },
         .turn = &turn,
         .admission = admission,
@@ -1703,6 +1709,7 @@ test "a yielded command that prints after its subagent's run returns never reach
         .advertised_tool_names = &.{"shell"},
         .context_registry = registry,
         .context_enabled = false,
+        .recovery_retry_budget_ms = null,
     };
     const message: domain.QueuedMessage = .{
         .id = @constCast("yield-message"),
@@ -1819,6 +1826,7 @@ test "a cancel during a child's expired Codex login refresh ends the run as a ca
         .advertised_tool_names = &.{"shell"},
         .context_registry = registry,
         .context_enabled = false,
+        .recovery_retry_budget_ms = null,
     };
     const message: domain.QueuedMessage = .{
         .id = @constCast("cancel-message"),
@@ -1917,6 +1925,7 @@ test "a cancel during a mid-turn Codex login refresh ends the refresh as a cance
         .advertised_tool_names = &.{"shell"},
         .context_registry = registry,
         .context_enabled = false,
+        .recovery_retry_budget_ms = null,
     };
     var context: Context = .{
         .config = config,
@@ -2262,6 +2271,7 @@ fn runRoutedChildForTest(case: RoutedChildCase) !RoutedChildForTest {
         .context_enabled = false,
         .route_credential = case.rule orelse if (case.host_rule) host_rule.rule() else null,
         .credential_refresh_after_ms = case.credential_refresh_after_ms,
+        .recovery_retry_budget_ms = null,
     };
     const message: domain.QueuedMessage = .{
         .id = @constCast("routed-message"),
@@ -2527,6 +2537,7 @@ test "noteCallActivity records live call start time on the awake clock" {
             .system_prompt = "",
             .context_registry = registry,
             .context_enabled = false,
+            .recovery_retry_budget_ms = null,
         },
         .turn = &turn,
         .admission = admission,
@@ -2623,6 +2634,7 @@ const CancelMarkTest = struct {
             .system_prompt = "",
             .context_registry = registry,
             .context_enabled = false,
+            .recovery_retry_budget_ms = null,
         };
     }
 
@@ -2803,4 +2815,86 @@ test "plain subagent run releases cancel marker watch when beginTurn fails" {
     session_adapter.stopCancelMarker();
     try std.testing.expect(!cancel_marker.runningForTest());
     try std.testing.expectEqual(@as(u32, 0), cancel_marker.markersRunningForTest());
+}
+
+test "recovery_retry_budget_ms is required on both Configs and exhausted stays off agent_adapter" {
+    inline for (.{ Config, agent_runtime.Config }) |T| {
+        const info = @typeInfo(T).@"struct";
+        comptime var found = false;
+        inline for (info.field_names, info.field_types, info.field_attrs) |name, Field, attrs| {
+            if (comptime std.mem.eql(u8, name, "recovery_retry_budget_ms")) {
+                found = true;
+                try std.testing.expect(Field == ?u64);
+                try std.testing.expect(attrs.default_value_ptr == null);
+            }
+        }
+        try std.testing.expect(found);
+    }
+    try std.testing.expect(!@hasField(Config, "recovery_retry_budget_exhausted"));
+}
+
+test "agent_adapter forwards recovery_retry_budget_ms on transient 503 and dropped streams" {
+    const Mode = enum { http_503, dropped, retry_then_ok };
+    const Stub = struct {
+        mode: Mode,
+        calls: usize = 0,
+        fn stream(raw: ?*anyopaque, _: Allocator, request: CancelMarkTest.agent_stream.ModelRequest) anyerror!CancelMarkTest.agent_stream.Result {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            if (!request.delivery.beginDelivery()) return error.Cancelled;
+            self.calls += 1;
+            return switch (self.mode) {
+                .http_503 => .{ .failed = .{ .kind = .unavailable, .http_status = .service_unavailable, .retry_after_seconds = 1 } },
+                .dropped => {
+                    request.attempt_evidence.network_failure = .{ .cause = .transport_interrupted, .delivery = .possibly_sent };
+                    return error.ReadFailed;
+                },
+                .retry_then_ok => if (self.calls == 1)
+                    .{ .failed = .{ .kind = .unavailable, .http_status = .service_unavailable, .retry_after_seconds = 1 } }
+                else
+                    .{ .completed = .{ .completion = .{ .content = "ok", .finish_reason = .stop } } },
+            };
+        }
+    };
+    const cases = [_]struct { mode: Mode, budget_ms: ?u64, fail: bool, calls: usize }{
+        .{ .mode = .http_503, .budget_ms = 100, .fail = true, .calls = 1 },
+        .{ .mode = .dropped, .budget_ms = 100, .fail = true, .calls = 1 },
+        .{ .mode = .retry_then_ok, .budget_ms = null, .fail = false, .calls = 2 },
+        .{ .mode = .retry_then_ok, .budget_ms = 300_000, .fail = false, .calls = 2 },
+    };
+    const alloc = std.testing.allocator;
+    for (cases) |case| {
+        var parent: child_state.TestParent = undefined;
+        try parent.init(alloc);
+        defer parent.deinit();
+        const host = try tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = CancelMarkTest.resolve }, .{});
+        defer host.deinit();
+        const child = try CancelMarkTest.session_adapter.Session.openChild(alloc, &parent.store, parent.parent.id(), "budget-child", parent.home, parent.seed(""));
+        defer child.close();
+        var turn = try execution.TurnContext.init(alloc, child, 0);
+        defer turn.deinit();
+        turn.active_work_id = "budget-work";
+        var admission = try domain.captureAdmission(alloc, .{
+            .parent_id = parent.parent.id(),
+            .source_id = parent.parent.id(),
+            .model = "parent-model",
+            .effort = .auto,
+            .permission_mode = .yolo,
+            .provider = .gateway,
+        });
+        defer admission.deinit(alloc);
+        var cancel = std.atomic.Value(bool).init(false);
+        var parent_cancel = std.atomic.Value(bool).init(false);
+        var stub: Stub = .{ .mode = case.mode };
+        var cfg = CancelMarkTest.config(host, &turn, parent.home, &parent_cancel, .{ .context = &stub, .stream_fn = Stub.stream });
+        cfg.recovery_retry_budget_ms = case.budget_ms;
+        const result = run(cfg, &turn, CancelMarkTest.message(), admission, &cancel);
+        if (case.fail) {
+            try std.testing.expectError(error.ProviderFailed, result);
+            try std.testing.expect(turn.failure_diagnostic != null);
+        } else {
+            try std.testing.expectEqual(execution.RunOutcome.completed, try result);
+        }
+        try std.testing.expectEqual(case.calls, stub.calls);
+    }
 }

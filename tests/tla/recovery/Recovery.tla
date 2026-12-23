@@ -24,7 +24,7 @@
 (* FilterResends times in a row, and the next block needs the user         *)
 (* (FilterBounded). The interactive app then waits for the user            *)
 (* (AskingHostWaits). A host that cannot ask (`unattended`), such as       *)
-(* `fx ask`, ACP, a subagent, or libfx, has nobody to answer, so fx ends   *)
+(* `fx ask`, ACP, their subagents, or libfx (TUI subagents ask): fx ends   *)
 (* the turn on its own error (HostEnds, CannotAskEnds). `fx acp` keeps the *)
 (* record, so a death there counts when the session opens in the           *)
 (* interactive app, and libfx keeps its own journal; but a client's        *)
@@ -43,9 +43,9 @@
 (* before decoding, saving, or sending (CrashLoopStops). Otherwise fx      *)
 (* stops on its own only after the third unreadable reply, or the third OS *)
 (* error that Zig has no name for, in one request (ending the turn without *)
-(* reporting it to the module), or when a budgeted host (`fx ask`) spends  *)
+(* reporting it), or a budgeted host (`fx ask` and its subagents) spends   *)
 (* its retry budget (`BudgetEnds`, ending with done_failed). Non-budgeted  *)
-(* hosts (TUI, ACP, subagents, libfx) add no time cap. A provider can name *)
+(* hosts (TUI, ACP, their subagents, libfx) add no cap. A provider can set *)
 (* its own waits for its 5xx failures, as the Google AI Ultra plan does    *)
 (* for a 503 or 504 (`capped`): the module waits exactly those, and the    *)
 (* failure after the last one ends the request with done_failed on every  *)
@@ -98,7 +98,7 @@ ASSUME /\ MaxFaults \in Nat /\ Ladder \in 1..4 /\ Bug \in Bugs
 Min(a, b) == IF a < b THEN a ELSE b
 
 \* done_failed: fx ended the turn on its own error, because the request
-\* needs the user on a host that cannot ask, or a budgeted host (fx ask)
+\* needs the user on an unattended host, or a budgeted host (fx ask/subagent)
 \* ended the turn because its retry budget ran out.
 \* done_crash_loop: a start found the turn at CrashLoopAfter abrupt deaths.
 Phases   == {"working", "waiting", "need_user", "done_ok", "done_cancel",
@@ -112,7 +112,7 @@ Alarms   == {"waiting", "retrying", "need_user", "stopped", "failed"}
 MaxAttempt == 3   \* attempts saturate here; status only distinguishes 1 from >1
 FilterResends == 3   \* recovery.zig content_filter_resends
 CrashLoopAfter == 3   \* recovery.zig crash_loop_after
-Budget == 2          \* transient failures before a budgeted host (`fx ask`) ends
+Budget == 2          \* transient failures before a budgeted host (`fx ask` or subagent) ends
 Schedule == 2        \* a capped request's own waits (google_gemini.zig plan_unavailable_resend_waits_ms)
 
 VARIABLES
@@ -137,7 +137,7 @@ VARIABLES
     askedSignIn,    \* the module waits for a sign-in, so it resends now and then
     polling,        \* the send on the wire is such a resend (SignInPoll)
     unattended,     \* the host cannot ask the user (request_recovery.zig canAskUser)
-    budgeted,       \* the host bounds transient retries (`fx ask`)
+    budgeted,       \* the host bounds transient retries (`fx ask` and its subagents)
     budgetUsed,     \* transient failures counted toward `Budget`
     capped,         \* the provider names its own waits for its 5xx (the Google AI Ultra plan)
     capUsed,        \* a capped request's 5xx failures in this process
@@ -208,7 +208,7 @@ TypeOK ==
     /\ (picked => polling /\ inflight)
 
 \* start(null): the plan is save, send .{}. Three host kinds: asking,
-\* unattended without budget, and unattended with budget (`fx ask`).
+\* unattended without budget, and unattended with budget (`fx ask` and its subagents).
 Init ==
     /\ phase = "working"
     /\ status = "clear"
@@ -334,7 +334,7 @@ OnFail(kind) ==
                           /\ savedInflight' = FALSE
                           /\ UNCHANGED <<attempt, lastSendWaited>>
                   ELSE IF (budgeted \/ Bug = "budget_on_unbudgeted") /\ Bug # "budget_never_ends" /\ nextBudget >= Budget
-                     \* A budgeted host (`fx ask`) ends with done_failed once its
+                     \* A budgeted host (`fx ask` or subagent) ends with done_failed once its
                      \* retry budget is spent. Planted defects:
                      \* budget_on_unbudgeted ends a non-budgeted host;
                      \* budget_never_ends keeps waiting forever.
