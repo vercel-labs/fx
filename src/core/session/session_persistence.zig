@@ -5084,10 +5084,14 @@ test "a handed-off draft save task keeps draft.lock until it ends so another win
         try resumed.rebind(1, place, 64 * 1024, 3_000);
 
         CloseTestHold.letGo();
-        const settled = resumed.settleForExit() orelse return error.TestUnexpectedResult;
+        while (resumed.busy()) {
+            resumed.collect();
+            std.atomic.spinLoopHint();
+        }
         try std.testing.expect(resumed.ready);
-        try std.testing.expectEqualStrings("stale from closed", settled.text);
-        if (resumed.takeOffered()) |kept| kept.deinit(alloc);
+        const kept = resumed.takeOffered() orelse return error.TestUnexpectedResult;
+        defer kept.deinit(alloc);
+        try std.testing.expectEqualStrings("stale from closed", kept.text);
 
         // Even before reapHandedOffTasks, the resumed window saves new work without overwrite.
         resumed.flushForExit("new window draft", &.{}, &.{}, 64 * 1024, 4_000);

@@ -69,6 +69,16 @@ pub const Place = struct {
 /// disk I/O with a bounded worker-thread wait for `.saved_session` (R3.6, R2.1).
 const lock_name = "draft.lock";
 const saved_session_lock_wait_ms: u64 = 5_000;
+/// Upper bound on synchronous `draft.lock` waits during process exit so exit
+/// stays inside `closer.exitHandoverMs()`'s reserve (R2.5).
+const exit_lock_wait_ms: u64 = 250;
+
+fn exitLockWaitMs(handover_ms: ?i64, now_awake_ms: i64) u64 {
+    const deadline = handover_ms orelse return exit_lock_wait_ms;
+    const remaining = deadline - now_awake_ms;
+    if (remaining <= 0) return 0;
+    return @min(@as(u64, @intCast(remaining)), exit_lock_wait_ms);
+}
 
 /// Tests only: runs right after `save` acquires `draft.lock` and before
 /// `draft_file.store`, so tests can hold an active `.saved_session` write.
@@ -78,6 +88,9 @@ pub const Task = struct {
     alloc: Allocator,
     future: ?std.Io.Future(void) = null,
     done: std.atomic.Value(bool) = .init(false),
+    /// Set on shutdown or `settleForExit` so a `.saved_session` lock wait exits
+    /// promptly instead of stalling exit for `saved_session_lock_wait_ms` (R2.5).
+    cancel_lock: std.atomic.Value(bool) = .init(false),
     /// Set once an ended owner handed the running task off (`handed_off`).
     hand_off: hand_off.HandOff = undefined,
     job: Job,
@@ -171,7 +184,7 @@ pub const Task = struct {
         }
         if (comptime builtin.is_test) if (test_before_run) |hook| hook();
         switch (self.job) {
-            .save => |write| save(self.alloc, write.place, write.locked, &self.lock, .{ .text = write.text, .pastes = write.pastes, .inputs = write.inputs }, self.max_bytes, self.now_ms) catch |err| {
+            .save => |write| save(self.alloc, write.place, write.locked, &self.lock, .{ .text = write.text, .pastes = write.pastes, .inputs = write.inputs }, self.max_bytes, self.now_ms, saved_session_lock_wait_ms, &self.cancel_lock) catch |err| {
                 self.failure = err;
             },
             .open => |*open| self.openFolder(open) catch |err| {
@@ -188,7 +201,7 @@ pub const Task = struct {
             // Only a folder this process wrote, so it holds its lock, is removed from.
             if (old.remove) {
                 var taken: ?io_mod.TimedAdvisoryLock = null;
-                save(self.alloc, old.place, old.lock != null, &taken, .{ .text = "" }, self.max_bytes, self.now_ms) catch |err| {
+                save(self.alloc, old.place, old.lock != null, &taken, .{ .text = "" }, self.max_bytes, self.now_ms, saved_session_lock_wait_ms, &self.cancel_lock) catch |err| {
                     debug_trace.logf("draft", "event=old_remove_failed err={s}", .{@errorName(err)});
                 };
                 if (taken) |*lock| lock.release();
@@ -207,7 +220,7 @@ pub const Task = struct {
                 self.lock = try io_mod.acquireTimedAdvisoryLock(&dir, lock_name, 0);
             },
             .saved_session => {
-                io_lock = try io_mod.acquireTimedAdvisoryLock(&dir, lock_name, saved_session_lock_wait_ms);
+                io_lock = try acquireSavedSessionLock(&dir, saved_session_lock_wait_ms, &self.cancel_lock);
             },
         }
         self.loaded = try load(self.alloc, &dir, self.max_bytes, self.now_ms);
@@ -243,11 +256,40 @@ fn samePlace(a: Place, b: Place) bool {
     return a.kind == b.kind and std.mem.eql(u8, a.folder, b.folder);
 }
 
+fn acquireSavedSessionLock(
+    dir: *io_mod.VerifiedDir,
+    wait_ms: u64,
+    cancel_lock: ?*const std.atomic.Value(bool),
+) !io_mod.TimedAdvisoryLock {
+    // Try once non-blockingly first: an uncontended open/save that races with
+    // exit cancellation still completes without waiting, while a contended
+    // lock respects `cancel_lock` and `wait_ms` (R2.5).
+    return io_mod.acquireTimedAdvisoryLock(dir, lock_name, 0) catch |err| switch (err) {
+        error.LockBusy => if (wait_ms == 0)
+            return error.LockBusy
+        else if (cancel_lock) |flag|
+            return io_mod.acquireTimedAdvisoryLockCancellable(dir, lock_name, wait_ms, flag)
+        else
+            return io_mod.acquireTimedAdvisoryLock(dir, lock_name, wait_ms),
+        else => return err,
+    };
+}
+
 /// Writes `draft` in `place`, or removes the draft there when it holds no
 /// text and names no input. A new session's folder is written only under
 /// its lock: when not `locked`, this takes it into `taken`, and fails with
 /// `error.LockBusy` while another process keeps the folder.
-fn save(alloc: Allocator, place: Place, locked: bool, taken: *?io_mod.TimedAdvisoryLock, draft: draft_file.Draft, max_bytes: usize, now_ms: i64) !void {
+fn save(
+    alloc: Allocator,
+    place: Place,
+    locked: bool,
+    taken: *?io_mod.TimedAdvisoryLock,
+    draft: draft_file.Draft,
+    max_bytes: usize,
+    now_ms: i64,
+    saved_session_wait_ms: u64,
+    cancel_lock: ?*const std.atomic.Value(bool),
+) !void {
     const mode: OpenMode = if (draft.text.len == 0 and draft.inputs.len == 0) .existing else .create;
     // A folder that does not exist holds no draft to remove.
     var dir = (try openPlace(place, mode)) orelse return;
@@ -259,7 +301,7 @@ fn save(alloc: Allocator, place: Place, locked: bool, taken: *?io_mod.TimedAdvis
             taken.* = try io_mod.acquireTimedAdvisoryLock(&dir, lock_name, 0);
         },
         .saved_session => if (!locked) {
-            io_lock = try io_mod.acquireTimedAdvisoryLock(&dir, lock_name, saved_session_lock_wait_ms);
+            io_lock = try acquireSavedSessionLock(&dir, saved_session_wait_ms, cancel_lock);
         },
     }
     if (comptime builtin.is_test) if (test_before_store) |hook| hook();
@@ -556,12 +598,19 @@ pub const DraftSaver = struct {
         return self.kept_inputs.items;
     }
 
-    /// For the exit: takes a task that runs, waiting for it, and returns
-    /// the kept draft the box has not taken yet, which an open that ends
-    /// only now can have read. The exit keeps it after the person's own
-    /// text, as the box shows both (`flushForExit`). Borrowed from the saver
-    /// until `flushForExit` or `deinit`.
+    /// Cancels any in-flight `.saved_session` lock wait so shutdown never stalls
+    /// on a contended `draft.lock` (R2.5).
+    pub fn requestStop(self: *DraftSaver) void {
+        if (self.task) |task| task.cancel_lock.store(true, .release);
+    }
+
+    /// For the exit: cancels any pending lock wait, takes a task that runs,
+    /// waiting for it, and returns the kept draft the box has not taken yet,
+    /// which an open that ends only now can have read. The exit keeps it after
+    /// the person's own text, as the box shows both (`flushForExit`). Borrowed
+    /// from the saver until `flushForExit` or `deinit`.
     pub fn settleForExit(self: *DraftSaver) ?OfferedView {
+        self.requestStop();
         if (self.task) |task| self.finish(task);
         const offered = self.offered orelse return null;
         return .{ .text = offered.text, .pastes = offered.pastes };
@@ -573,11 +622,28 @@ pub const DraftSaver = struct {
     /// kept draft the box has not taken belongs in `text` (`settleForExit`):
     /// what this keeps replaces it.
     pub fn flushForExit(self: *DraftSaver, text: ?[]const u8, pastes: []const entity_spans.ByteRange, inputs: []const u64, max_bytes: usize, now_ms: i64) void {
+        self.flushForExitBefore(text, pastes, inputs, max_bytes, now_ms, null);
+    }
+
+    /// Same as `flushForExit`, additionally clamping any `.saved_session` lock
+    /// wait to the remaining time before `handover_ms` on the awake clock (and
+    /// never more than `exit_lock_wait_ms`, R2.5).
+    pub fn flushForExitBefore(
+        self: *DraftSaver,
+        text: ?[]const u8,
+        pastes: []const entity_spans.ByteRange,
+        inputs: []const u64,
+        max_bytes: usize,
+        now_ms: i64,
+        handover_ms: ?i64,
+    ) void {
+        self.requestStop();
         if (self.task) |task| self.finish(task);
         const last = text orelse return;
         const place = self.place orelse return;
         if (!self.ready or hashOf(last, pastes, inputs) == self.kept_hash) return;
-        save(self.alloc, place, self.lock != null, &self.lock, .{ .text = last, .pastes = pastes, .inputs = inputs }, max_bytes, now_ms) catch |err| {
+        const wait_ms = exitLockWaitMs(handover_ms, io_mod.awakeMilliTimestamp());
+        save(self.alloc, place, self.lock != null, &self.lock, .{ .text = last, .pastes = pastes, .inputs = inputs }, max_bytes, now_ms, wait_ms, null) catch |err| {
             debug_trace.logf("draft", "event=exit_save_failed bytes={d} inputs={d} err={s}", .{ last.len, inputs.len, @errorName(err) });
             self.kept_inputs.clearRetainingCapacity();
             return;
@@ -824,7 +890,7 @@ fn readDraft(place: Place) !?draft_file.Kept {
 /// Writes a draft into a saved session's folder, as an earlier run did.
 fn saveForTest(place: Place, draft: draft_file.Draft) !void {
     var taken: ?io_mod.TimedAdvisoryLock = null;
-    try save(testing.allocator, place, true, &taken, draft, test_max_bytes, 0);
+    try save(testing.allocator, place, true, &taken, draft, test_max_bytes, 0, 0, null);
 }
 
 fn expectDraft(expected: ?[]const u8, place: Place) !void {
@@ -1430,4 +1496,91 @@ test "takeRunningTaskForHandOff finishes an already-ended task without waiting a
     try testing.expect(saver.lock != null);
     saver.deinit();
     try expectDraft("updated draft", place);
+}
+
+test "flushForExit finishes within the exit handover budget when saved-session draft.lock is held (R2.5, R3.8)" {
+    var root = try TestRoot.init();
+    defer root.deinit();
+    const folder = try root.sessionFolder("session");
+    defer testing.allocator.free(folder);
+    const place: Place = .{ .folder = folder, .kind = .saved_session };
+
+    const trace_path = try root.join(&.{"draft-exit.trace"});
+    defer testing.allocator.free(trace_path);
+    try debug_trace.configureForTestWithScopes(testing.allocator, trace_path, "draft");
+    defer debug_trace.resetForTest();
+
+    var saver: DraftSaver = .{ .alloc = testing.allocator };
+    defer saver.deinit();
+    try saver.rebind(1, place, test_max_bytes, 1_000);
+    settle(&saver);
+    try testing.expect(saver.ready);
+
+    // Hold draft.lock from outside so the exit save cannot take it.
+    var dir = (try openPlace(place, .existing)).?;
+    defer dir.close();
+    var held_lock = try io_mod.acquireTimedAdvisoryLock(&dir, lock_name, 0);
+    defer held_lock.release();
+
+    const started_ms = io_mod.awakeMilliTimestamp();
+    saver.flushForExit("last typed words", &.{}, &.{}, test_max_bytes, 2_000);
+    const elapsed_ms = io_mod.awakeMilliTimestamp() - started_ms;
+
+    // Must return well within the 500 ms exit handover reserve (never 5,000 ms).
+    try testing.expect(elapsed_ms < 500);
+
+    // When handover_ms is already reached, flushForExitBefore does not wait at all.
+    const past_started_ms = io_mod.awakeMilliTimestamp();
+    saver.flushForExitBefore("past deadline", &.{}, &.{}, test_max_bytes, 2_100, past_started_ms);
+    const past_elapsed_ms = io_mod.awakeMilliTimestamp() - past_started_ms;
+    try testing.expect(past_elapsed_ms < 100);
+    try testing.expectEqual(@as(u64, 0), exitLockWaitMs(1_000, 1_000));
+    try testing.expectEqual(@as(u64, 80), exitLockWaitMs(1_080, 1_000));
+    try testing.expectEqual(exit_lock_wait_ms, exitLockWaitMs(5_000, 1_000));
+    try testing.expectEqual(exit_lock_wait_ms, exitLockWaitMs(null, 1_000));
+
+    // Dropping the exit draft must log a content-free trace naming bytes and reason (R3.8).
+    debug_trace.shutdown();
+    const trace = try root.tmp.dir.readFileAlloc(testing.io, "draft-exit.trace", testing.allocator, .limited(64 * 1024));
+    defer testing.allocator.free(trace);
+    try testing.expect(std.mem.find(u8, trace, "event=exit_save_failed bytes=16 inputs=0 err=LockBusy") != null);
+    try testing.expect(std.mem.find(u8, trace, "last typed words") == null);
+}
+
+test "settleForExit cancels an in-flight saved-session lock wait promptly on exit (R2.5)" {
+    if (comptime builtin.single_threaded or builtin.target.cpu.arch.isWasm()) return error.SkipZigTest;
+    var root = try TestRoot.init();
+    defer root.deinit();
+    const folder = try root.sessionFolder("session");
+    defer testing.allocator.free(folder);
+    const place: Place = .{ .folder = folder, .kind = .saved_session };
+
+    // Hold draft.lock before rebind so Task.openFolder enters its lock wait.
+    var dir = (try openPlace(place, .existing)).?;
+    defer dir.close();
+    var held_lock = try io_mod.acquireTimedAdvisoryLock(&dir, lock_name, 0);
+    defer held_lock.release();
+
+    const Entered = struct {
+        var entered: std.atomic.Value(bool) = .init(false);
+        fn mark() void {
+            entered.store(true, .release);
+        }
+    };
+    Entered.entered.store(false, .release);
+    test_before_run = Entered.mark;
+    defer test_before_run = null;
+
+    var saver: DraftSaver = .{ .alloc = testing.allocator };
+    defer saver.deinit();
+    try saver.rebind(1, place, test_max_bytes, 1_000);
+    while (!Entered.entered.load(.acquire)) std.atomic.spinLoopHint();
+
+    const started_ms = io_mod.awakeMilliTimestamp();
+    _ = saver.settleForExit();
+    const elapsed_ms = io_mod.awakeMilliTimestamp() - started_ms;
+
+    // Must cancel the lock wait promptly (never block for 5,000 ms).
+    try testing.expect(elapsed_ms < 500);
+    try testing.expect(saver.task == null);
 }

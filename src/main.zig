@@ -1681,7 +1681,7 @@ const App = struct {
         // Children close first: they borrow main's session store.
         AgentsAppRuntime.shutdownChildren(self);
         shutdown_trace.beginCloseStage("session_close", "draft_flush");
-        SessionAppRuntime.flushDraftForExit(self, main_agent);
+        SessionAppRuntime.flushDraftForExitBefore(self, main_agent, handover_ms);
         // The resume command is the first instance's, or the launched
         // instance's the user quit from, which its teardown kept.
         const resume_handoff = SessionAppRuntime.finalizePersistenceWithResumeHandoff(self, main_agent) orelse
