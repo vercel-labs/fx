@@ -1196,12 +1196,12 @@ class RenumberedGenericMatchingTests(unittest.TestCase):
             benchmark,
             source_module="fx",
             destination_module="file-index-bench",
+            allowed_fallback_prefixes=("core.workspace.file_index.",),
         )
         self.assertEqual(
             (
                 "core.workspace.file_index.scoreAsciiMatchWith",
                 "core.workspace.file_index.isSubsequence__func_765",
-                "mem.eql__func_119",
                 "core.workspace.file_index.swapped__func_2",
                 "core.workspace.file_index.swapped__func_1",
             ),
@@ -1209,9 +1209,157 @@ class RenumberedGenericMatchingTests(unittest.TestCase):
         )
         self.assertEqual(5_790, mapped.total_counter_value)
         self.assertIn("file-index-bench;core.workspace.file_index.isSubsequence__func_765\n", mapped.text)
-        self.assertIn("file-index-bench;mem.eql__func_119\n", mapped.text)
+        # Stdlib generic outside allowed_fallback_prefixes must NOT be fallback-matched.
+        self.assertNotIn("file-index-bench;mem.eql__func_119\n", mapped.text)
+        self.assertIn("file-index-bench;__fx_profile_summary.2.33\n", mapped.text)
         self.assertIn("file-index-bench;__fx_profile_summary.3.44\n", mapped.text)
         self.assertIn("file-index-bench;__fx_profile_summary.6.55\n", mapped.text)
         # Parsed text must have no duplicate names.
         parsed = profile_supplement._parse_profile(mapped.text)
         self.assertEqual(7, len(parsed))
+
+    def test_map_production_profile_disables_generic_fallback_without_allowed_prefixes(self) -> None:
+        production = profile_text(
+            ("fx;core.workspace.file_index.scoreAsciiMatchWith", 11, (500, 200)),
+            ("fx;core.workspace.file_index.isSubsequence__func_7155", 22, (900, 400, 100)),
+            ("fx;Io.Writer.printValue__func_13699", 844982800017510662, (50, 10, 10, 10, 10)),
+        )
+        benchmark = profile_text(
+            ("file-index-bench;core.workspace.file_index.scoreAsciiMatchWith", 11, (1, 1)),
+            ("file-index-bench;core.workspace.file_index.isSubsequence__func_765", 22, (1, 1, 1)),
+            ("file-index-bench;Io.Writer.printValue__func_728", 844982800017510662, (1, 1, 1, 1, 1)),
+        )
+        mapped = map_production_profile(
+            production,
+            benchmark,
+            source_module="fx",
+            destination_module="file-index-bench",
+        )
+        self.assertEqual(
+            ("core.workspace.file_index.scoreAsciiMatchWith",),
+            mapped.compatible_function_names,
+        )
+        self.assertNotIn("file-index-bench;Io.Writer.printValue__func_728\n", mapped.text)
+        self.assertNotIn("file-index-bench;core.workspace.file_index.isSubsequence__func_765\n", mapped.text)
+
+    def test_normalized_ir_signature_rejects_real_collision_shapes_and_accepts_same_instantiation(self) -> None:
+        # Four real collision shapes observed on fx vs file-index-bench IR,
+        # plus two genuine same-instantiation matches (including renumbered
+        # __struct_<N> and differing panic handlers).
+        production = profile_text(
+            ("fx;Io.Writer.printValue__func_13699", 844982800017510662, (100, 10, 10, 10, 10)),
+            ("fx;fmt.parseIntWithGenericCharacter__func_385", 764657763440208608, (200,) * 17),
+            ("fx;mem.reverse__func_7465", 236859847272336150, (300,) * 20),
+            ("fx;mem.eql__func_256", 238984481941143025, (400, 10, 10)),
+            ("fx;core.workspace.file_index.alignBest__func_7180", 9001, (500, 50)),
+            ("fx;core.workspace.file_index.isSubsequence__func_7193", 9002, (600, 60)),
+        )
+        benchmark = profile_text(
+            ("file-index-bench;Io.Writer.printValue__func_728", 844982800017510662, (1, 1, 1, 1, 1)),
+            ("file-index-bench;fmt.parseIntWithGenericCharacter__func_351", 764657763440208608, (1,) * 17),
+            ("file-index-bench;mem.reverse__func_820", 236859847272336150, (1,) * 20),
+            ("file-index-bench;mem.eql__func_984", 238984481941143025, (1, 1, 1)),
+            ("file-index-bench;core.workspace.file_index.alignBest__func_747", 9001, (1, 1)),
+            ("file-index-bench;core.workspace.file_index.isSubsequence__func_765", 9002, (1, 1)),
+        )
+        production_ir = """
+define private fastcc i16 @Io.Writer.printValue__func_13699(ptr nonnull align 8 %0, ptr noundef nonnull readonly align 8 %1, ptr noundef nonnull readonly align 8 %2, i64 %3) unnamed_addr #0 {
+  %4 = alloca %core.auth.credentials.FxLoginRefreshMode, align 8
+  ret i16 0
+}
+define private fastcc void @fmt.parseIntWithGenericCharacter__func_385(ptr noalias writeonly sret({ i16, i16 }) align 2 %0, ptr nonnull readonly align 1 %1, i64 %2) unnamed_addr #0 {
+  ret void
+}
+define private fastcc void @mem.reverse__func_7465(ptr nonnull align 8 %0, i64 %1) unnamed_addr #0 {
+  %2 = alloca [8 x i8], align 8
+  %3 = load { i64, ptr, { ptr, i64 } }, ptr %0, align 8
+  ret void
+}
+define private fastcc i1 @mem.eql__func_256(ptr nonnull readonly %0, i64 %1, ptr nonnull readonly %2, i64 %3) unnamed_addr #0 {
+  ret i1 true
+}
+define private fastcc void @core.workspace.file_index.alignBest__func_7180(ptr dead_on_unwind noalias writeonly sret({ %core.workspace.file_index.Alignment, i8 }) align 8 %0, ptr nonnull readonly align 4 %1, i64 %2) unnamed_addr #0 {
+  %3 = alloca %core.workspace.file_index.consecutiveBonus__struct_7182, align 4
+  call fastcc void @"core.app.crash_panic.SimplePanic((function 'handle')).outOfBounds"()
+  ret void
+}
+define private fastcc i1 @core.workspace.file_index.isSubsequence__func_7193(ptr nonnull readonly align 1 %0, i64 %1, ptr nonnull readonly align 1 %2, i64 %3) unnamed_addr #0 {
+  ret i1 true
+}
+"""
+        benchmark_ir = """
+define internal fastcc i16 @Io.Writer.printValue__func_728(ptr nonnull align 8 %0, ptr noundef nonnull readonly align 8 %1, i2 %2, i64 %3) unnamed_addr #0 {
+  %4 = alloca i8, align 1
+  ret i16 0
+}
+define internal fastcc void @fmt.parseIntWithGenericCharacter__func_351(ptr noalias writeonly sret({ i32, i16, [2 x i8] }) align 4 %0, ptr nonnull readonly align 1 %1, i64 %2) unnamed_addr #0 {
+  ret void
+}
+define internal fastcc void @mem.reverse__func_820(ptr nonnull align 8 %0, i64 %1) unnamed_addr #0 {
+  %2 = alloca [8 x i8], align 8
+  %3 = load { i64, { ptr, i64 } }, ptr %0, align 8
+  ret void
+}
+define internal fastcc i1 @mem.eql__func_984(ptr nonnull readonly align 4 %0, i64 %1, ptr nonnull readonly align 4 %2, i64 %3) unnamed_addr #0 {
+  ret i1 true
+}
+define internal fastcc void @core.workspace.file_index.alignBest__func_747(ptr dead_on_unwind noalias writeonly sret({ %core.workspace.file_index.Alignment, i8 }) align 8 %0, ptr nonnull readonly align 4 %1, i64 %2) unnamed_addr #0 {
+  %3 = alloca %core.workspace.file_index.consecutiveBonus__struct_750, align 4
+  call fastcc void @"debug.FullPanic((function 'defaultPanic')).outOfBounds"()
+  ret void
+}
+define internal fastcc i1 @core.workspace.file_index.isSubsequence__func_765(ptr nonnull readonly align 1 %0, i64 %1, ptr nonnull readonly align 1 %2, i64 %3) unnamed_addr #0 {
+  ret i1 true
+}
+"""
+        # Even if all prefixes are allowed, normalized IR signatures must reject
+        # all 4 cross-instantiation collisions and accept only the 2 genuine matches.
+        all_prefixes = ("Io.Writer.", "fmt.", "mem.", "core.workspace.file_index.")
+        mapped = map_production_profile(
+            production,
+            benchmark,
+            source_module="fx",
+            destination_module="file-index-bench",
+            allowed_fallback_prefixes=all_prefixes,
+            source_ir_text=production_ir,
+            destination_ir_text=benchmark_ir,
+        )
+        self.assertEqual(
+            (
+                "core.workspace.file_index.alignBest__func_747",
+                "core.workspace.file_index.isSubsequence__func_765",
+            ),
+            mapped.compatible_function_names,
+        )
+        # Same check in the reverse direction (extract_compatible_profile).
+        supplement = extract_compatible_profile(
+            production,
+            benchmark,
+            source_module="file-index-bench",
+            destination_module="fx",
+            allowed_prefixes=all_prefixes,
+            speed_functions=(
+                "Io.Writer.printValue__func_728",
+                "fmt.parseIntWithGenericCharacter__func_351",
+                "mem.reverse__func_820",
+                "mem.eql__func_984",
+                "core.workspace.file_index.alignBest__func_747",
+                "core.workspace.file_index.isSubsequence__func_765",
+            ),
+            source_ir_text=benchmark_ir,
+            destination_ir_text=production_ir,
+        )
+        self.assertEqual(
+            (
+                "fx;core.workspace.file_index.alignBest__func_7180",
+                "fx;core.workspace.file_index.isSubsequence__func_7193",
+            ),
+            supplement.function_names,
+        )
+        self.assertEqual(
+            (
+                "file-index-bench;core.workspace.file_index.alignBest__func_747",
+                "file-index-bench;core.workspace.file_index.isSubsequence__func_765",
+            ),
+            supplement.source_function_names,
+        )

@@ -1430,17 +1430,17 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
 
     _copy_seed_control_link(seed_paths.logs, paths.logs)
 
-    linked_benchmarks = build_profile_linked_benchmarks(
-        toolchain,
-        REPO_ROOT,
-        paths,
-    )
-
     # Zig 0.17 can number anonymous symbols differently on another runner, so
     # rebuilding the same commit is not byte-identical. Profile the seed's
     # verified bitcode, which the training profiles were collected from.
     copy_file(seed_paths.bitcode, paths.bitcode, "seed bitcode", "candidate bitcode")
     _require_hash(paths.bitcode, identity.bitcode_sha256, "candidate bitcode")
+
+    linked_benchmarks = build_profile_linked_benchmarks(
+        toolchain,
+        REPO_ROOT,
+        paths,
+    )
     startup_exemption = None
     benchmark_profiles = [linked.pair.merged_profile for linked in linked_benchmarks.values()]
     if not benchmark_profiles or any(profile is None for profile in benchmark_profiles):

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import dataclasses
 import os
 import pathlib
 import re
+import sys
 import uuid
-from collections.abc import Sequence
+from collections.abc import Collection, Mapping, Sequence
 
 from scripts.pgso.ir_cold_pre_minsize import PROFILE_SUMMARY_CUTOFF_COLD
 from scripts.pgso.model import (
@@ -248,29 +250,187 @@ def _normalized_record_lines(
     return lines, sum(counters)
 
 
-def _build_compatible_map(
+_IR_STRIP_ATTRS_RE = re.compile(
+    r"\b(?:noundef|nonnull|readonly|writeonly|noalias|nocapture|dead_on_unwind|returned|nofree|nosync|willreturn)\b"
+)
+_IR_STRIP_CALL_ATTRS_RE = re.compile(
+    r"\b(?:captures|range|dereferenceable|dereferenceable_or_null)\([^)]*\)"
+)
+_IR_LINKAGE_RE = re.compile(
+    r"\b(?:private|internal|external|linkonce_odr|weak_odr|dso_local|fastcc|ccc|coldcc|tailcc|unnamed_addr|local_unnamed_addr)\b"
+)
+_IR_SSA_NAME_RE = re.compile(r"\s+%[0-9]+\b")
+_IR_STRUCT_NUM_RE = re.compile(r"__struct_[0-9]+")
+_IR_ANON_NUM_RE = re.compile(r"__anon_[0-9]+")
+_IR_ALLOCA_RE = re.compile(r"^(?:%\S+\s*=\s*)?alloca\s+([^,!]+?)(?:,\s*(align\s+\d+))?(?:,|\s*$)")
+_IR_LOAD_RE = re.compile(r"^(?:%\S+\s*=\s*)?load\s+(?:volatile\s+)?(.+?),\s*ptr\b.*?(align\s+\d+)?")
+_IR_STORE_RE = re.compile(r"^store\s+(?:volatile\s+)?(.+?)\s+[^,\s]+,\s*ptr\b.*?(align\s+\d+)?")
+_IR_GEP_RE = re.compile(r"^(?:%\S+\s*=\s*)?getelementptr\s+(?:inbounds\s+)?(?:nuw\s+)?(?:nsw\s+)?(.+?),\s*ptr\b")
+
+
+def _normalize_ir_type(text: str) -> str:
+    text = _IR_SSA_NAME_RE.sub("", text)
+    text = _IR_STRIP_CALL_ATTRS_RE.sub("", text)
+    text = _IR_STRIP_ATTRS_RE.sub("", text)
+    text = _IR_STRUCT_NUM_RE.sub("__struct_", text)
+    text = _IR_ANON_NUM_RE.sub("__anon_", text)
+    return " ".join(text.split())
+
+
+def _normalize_function_block(lines: Sequence[str]) -> str:
+    header = lines[0]
+    at = header.find("@")
+    if at < 0:
+        raise PgsoError("could not parse LLVM function definition header")
+    ret_part = _IR_LINKAGE_RE.sub("", re.sub(r"^define\s+", "", header[:at]))
+    ret_norm = _normalize_ir_type(ret_part)
+    open_paren = header.find("(", at)
+    if open_paren < 0:
+        raise PgsoError("could not parse LLVM function parameter list")
+    depth = 0
+    close_paren = open_paren
+    for index in range(open_paren, len(header)):
+        ch = header[index]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                close_paren = index
+                break
+    params_norm = _normalize_ir_type(header[open_paren + 1 : close_paren])
+    mem_types: set[str] = set()
+    for raw_line in lines[1:-1]:
+        stripped = raw_line.strip()
+        for kind, pattern in (
+            ("alloca", _IR_ALLOCA_RE),
+            ("load", _IR_LOAD_RE),
+            ("store", _IR_STORE_RE),
+            ("gep", _IR_GEP_RE),
+        ):
+            match = pattern.match(stripped)
+            if match is not None:
+                align = match.group(2) if pattern.groups >= 2 and match.group(2) else ""
+                mem_types.add(f"{kind}:{_normalize_ir_type(match.group(1))}:{align}")
+                break
+    return f"{ret_norm}({params_norm})|{';'.join(sorted(mem_types))}"
+
+
+def extract_normalized_ir_signatures(
+    ir_text: str,
+    candidate_names: Collection[str],
+) -> dict[str, str]:
+    """Return normalized LLVM IR signatures for `candidate_names` defined in `ir_text`."""
+    if not candidate_names:
+        return {}
+    wanted = set(candidate_names)
+    signatures: dict[str, str] = {}
+    current_name: str | None = None
+    block: list[str] = []
+    for line in ir_text.splitlines():
+        if current_name is None:
+            if not line.startswith("define "):
+                continue
+            name = parse_llvm_function_name(line)
+            if name in wanted:
+                current_name = name
+                block = [line]
+        else:
+            block.append(line)
+            if line == "}":
+                signatures[current_name] = _normalize_function_block(block)
+                current_name = None
+                if len(signatures) == len(wanted):
+                    break
+    return signatures
+
+
+def _match_renumbered_generics(
+    unmatched_sources: Sequence[tuple[ProfileRecord, str]],
+    destination_records: Sequence[ProfileRecord],
+    *,
+    destination_prefix: str,
+    claimed_destinations: Collection[str],
+    allowed_prefixes: Sequence[str],
+    source_signatures: Mapping[str, str] | None = None,
+    destination_signatures: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Match remaining renumbered `__func_<N>` generics uniquely by
+    `(generic_base, function_hash, len(counters), normalized_signature)`."""
+    if not unmatched_sources or not allowed_prefixes:
+        return {}
+    require_signatures = (
+        source_signatures is not None or destination_signatures is not None
+    )
+    src_sigs = source_signatures or {}
+    dst_sigs = destination_signatures or {}
+    allowed_bases = {generic_base(function_name) for _, function_name in unmatched_sources}
+    prefix_len = len(destination_prefix)
+
+    dest_by_sig: dict[tuple[str, int, int, str], list[str]] = {}
+    for record in destination_records:
+        if record.name in claimed_destinations or not record.name.startswith(destination_prefix):
+            continue
+        dest_fn = record.name[prefix_len:]
+        if not is_renumbered_generic(dest_fn):
+            continue
+        base = generic_base(dest_fn)
+        if base not in allowed_bases:
+            continue
+        if not any(dest_fn.startswith(prefix) for prefix in allowed_prefixes):
+            continue
+        ir_sig = ""
+        if require_signatures:
+            found_sig = dst_sigs.get(dest_fn)
+            if found_sig is None:
+                continue
+            ir_sig = found_sig
+        key = (base, record.function_hash, len(record.counters), ir_sig)
+        dest_by_sig.setdefault(key, []).append(record.name)
+
+    if not dest_by_sig:
+        return {}
+
+    src_by_sig: dict[tuple[str, int, int, str], list[str]] = {}
+    for record, function_name in unmatched_sources:
+        ir_sig = ""
+        if require_signatures:
+            found_sig = src_sigs.get(function_name)
+            if found_sig is None:
+                continue
+            ir_sig = found_sig
+        key = (generic_base(function_name), record.function_hash, len(record.counters), ir_sig)
+        src_by_sig.setdefault(key, []).append(record.name)
+
+    matched: dict[str, str] = {}
+    for key, src_names in src_by_sig.items():
+        dest_names = dest_by_sig.get(key, ())
+        if len(src_names) == 1 and len(dest_names) == 1:
+            matched[src_names[0]] = dest_names[0]
+    return matched
+
+
+def _collect_unmatched_generic_names(
     source_records: Sequence[ProfileRecord],
     destination_records: Sequence[ProfileRecord],
     *,
     source_prefix: str,
     destination_prefix: str,
-) -> dict[str, str]:
-    """Map source profile record names to compatible destination record names.
-
-    Matches exact function names with equal CFG hash and counter count first.
-    For remaining Zig generics (`__func_<N>`), matches uniquely by
-    `(generic_base(name), function_hash, len(counters))` so renumbered generic
-    instantiations between a benchmark binary and `fx` still transfer cleanly.
-    """
+    allowed_prefixes: Sequence[str],
+    allowed_source_functions: Collection[str] | None = None,
+) -> tuple[set[str], set[str]]:
+    """Return `(source_fn_names, dest_fn_names)` of renumbered generics needing IR signature checks."""
+    if not allowed_prefixes:
+        return set(), set()
     destination_by_name = {record.name: record for record in destination_records}
-    matched: dict[str, str] = {}
-    claimed_destinations: set[str] = set()
-    unmatched_sources: list[tuple[ProfileRecord, str]] = []
-
+    src_len = len(source_prefix)
+    dst_len = len(destination_prefix)
+    unmatched_sources: list[str] = []
+    claimed: set[str] = set()
     for record in source_records:
         if not record.name.startswith(source_prefix):
             continue
-        function_name = record.name[len(source_prefix) :]
+        function_name = record.name[src_len:]
         destination_name = destination_prefix + function_name
         destination = destination_by_name.get(destination_name)
         if (
@@ -278,35 +438,97 @@ def _build_compatible_map(
             and destination.function_hash == record.function_hash
             and len(destination.counters) == len(record.counters)
         ):
-            matched[record.name] = destination_name
-            claimed_destinations.add(destination_name)
-        elif is_renumbered_generic(function_name):
-            unmatched_sources.append((record, function_name))
-
+            claimed.add(destination_name)
+            continue
+        if allowed_source_functions is not None and function_name not in allowed_source_functions:
+            continue
+        if any(function_name.startswith(prefix) for prefix in allowed_prefixes) and is_renumbered_generic(function_name):
+            unmatched_sources.append(function_name)
     if not unmatched_sources:
-        return matched
-
-    dest_by_sig: dict[tuple[str, int, int], list[str]] = {}
+        return set(), set()
+    allowed_bases = {generic_base(name) for name in unmatched_sources}
+    dest_candidates: set[str] = set()
     for record in destination_records:
-        if record.name in claimed_destinations or not record.name.startswith(destination_prefix):
+        if record.name in claimed or not record.name.startswith(destination_prefix):
             continue
-        dest_fn = record.name[len(destination_prefix) :]
-        if not is_renumbered_generic(dest_fn):
-            continue
-        sig = (generic_base(dest_fn), record.function_hash, len(record.counters))
-        dest_by_sig.setdefault(sig, []).append(record.name)
+        dest_fn = record.name[dst_len:]
+        if (
+            is_renumbered_generic(dest_fn)
+            and generic_base(dest_fn) in allowed_bases
+            and any(dest_fn.startswith(prefix) for prefix in allowed_prefixes)
+        ):
+            dest_candidates.add(dest_fn)
+    if not dest_candidates:
+        return set(), set()
+    return set(unmatched_sources), dest_candidates
 
-    src_by_sig: dict[tuple[str, int, int], list[str]] = {}
-    for record, function_name in unmatched_sources:
-        sig = (generic_base(function_name), record.function_hash, len(record.counters))
-        src_by_sig.setdefault(sig, []).append(record.name)
 
-    for sig, src_names in src_by_sig.items():
-        dest_names = dest_by_sig.get(sig, ())
-        if len(src_names) == 1 and len(dest_names) == 1:
-            matched[src_names[0]] = dest_names[0]
+def _signatures_from_bitcode(
+    toolchain: Toolchain,
+    bitcode: pathlib.Path,
+    candidate_names: Collection[str],
+    *,
+    log_dir: pathlib.Path,
+    label: str,
+) -> dict[str, str]:
+    if not candidate_names:
+        return {}
+    names_file = log_dir / f"{label}-generic-candidates.txt"
+    write_text(names_file, "\n".join(sorted(candidate_names)) + "\n", f"{label} generic candidate list")
+    try:
+        result = run_checked(
+            (
+                sys.executable,
+                "-m",
+                "scripts.pgso.profile_supplement",
+                "--libllvm",
+                str(toolchain.libllvm),
+                "--bitcode",
+                str(bitcode),
+                "--names-file",
+                str(names_file),
+            ),
+            cwd=pathlib.Path(__file__).resolve().parents[2],
+            env=os.environ.copy(),
+            timeout_s=120,
+            log_path=log_dir / f"{label}-generic-signatures.json",
+            require_empty_stderr=True,
+        )
+    finally:
+        with contextlib.suppress(OSError):
+            names_file.unlink(missing_ok=True)
+    return extract_normalized_ir_signatures(result.stdout, candidate_names)
 
-    return matched
+
+def _bitcode_signature_pair(
+    toolchain: Toolchain,
+    *,
+    source_text: str,
+    destination_text: str,
+    source_module: str,
+    destination_module: str,
+    allowed_prefixes: Sequence[str],
+    allowed_source_functions: Collection[str] | None,
+    source_bitcode: pathlib.Path | None,
+    destination_bitcode: pathlib.Path | None,
+    log_dir: pathlib.Path,
+) -> tuple[dict[str, str] | None, dict[str, str] | None]:
+    if source_bitcode is None or destination_bitcode is None or not allowed_prefixes:
+        return None, None
+    src_names, dst_names = _collect_unmatched_generic_names(
+        _parse_profile(source_text),
+        _parse_profile(destination_text),
+        source_prefix=f"{source_module};",
+        destination_prefix=f"{destination_module};",
+        allowed_prefixes=allowed_prefixes,
+        allowed_source_functions=allowed_source_functions,
+    )
+    if not src_names or not dst_names:
+        return None, None
+    return (
+        _signatures_from_bitcode(toolchain, source_bitcode, src_names, log_dir=log_dir, label="source"),
+        _signatures_from_bitcode(toolchain, destination_bitcode, dst_names, log_dir=log_dir, label="destination"),
+    )
 
 
 def extract_compatible_profile(
@@ -317,6 +539,10 @@ def extract_compatible_profile(
     destination_module: str,
     allowed_prefixes: Sequence[str],
     speed_functions: Sequence[str],
+    source_ir_text: str | None = None,
+    destination_ir_text: str | None = None,
+    source_signatures: Mapping[str, str] | None = None,
+    destination_signatures: Mapping[str, str] | None = None,
 ) -> ProfileSupplement:
     if not source_module or ";" in source_module:
         raise PgsoError("invalid benchmark profile module name")
@@ -336,8 +562,11 @@ def extract_compatible_profile(
     )
     source_prefix = f"{source_module};"
     destination_prefix = f"{destination_module};"
+    src_len = len(source_prefix)
+    dst_len = len(destination_prefix)
+    production_by_name = {record.name: record for record in production_records}
     production_functions = tuple(
-        record.name[len(destination_prefix) :]
+        record.name[dst_len:]
         for record in production_records
         if record.name.startswith(destination_prefix)
     )
@@ -351,23 +580,69 @@ def extract_compatible_profile(
             "profile supplement prefix matched no production functions: "
             + ", ".join(display(prefix) for prefix in unmatched_prefixes)
         )
-    compatible_map = _build_compatible_map(
-        benchmark_records,
-        production_records,
-        source_prefix=source_prefix,
-        destination_prefix=destination_prefix,
-    )
-    selected: list[tuple[ProfileRecord, str, str]] = []
-    total_counter_value = 0
+
+    candidates: list[tuple[ProfileRecord, str, str | None]] = []
+    unmatched_generics: list[tuple[ProfileRecord, str]] = []
     for record in benchmark_records:
         if not record.name.startswith(source_prefix):
             continue
-        function_name = record.name[len(source_prefix) :]
-        if not any(function_name.startswith(prefix) for prefix in allowed_prefixes):
-            continue
+        function_name = record.name[src_len:]
         if function_name not in speed_function_set:
             continue
-        destination_name = compatible_map.get(record.name)
+        if not any(function_name.startswith(prefix) for prefix in allowed_prefixes):
+            continue
+        destination_name = destination_prefix + function_name
+        destination = production_by_name.get(destination_name)
+        if (
+            destination is not None
+            and destination.function_hash == record.function_hash
+            and len(destination.counters) == len(record.counters)
+        ):
+            candidates.append((record, function_name, destination_name))
+        elif is_renumbered_generic(function_name):
+            candidates.append((record, function_name, None))
+            unmatched_generics.append((record, function_name))
+
+    fallback_map: dict[str, str] = {}
+    if unmatched_generics:
+        claimed_destinations = {
+            destination_prefix + record.name[src_len:]
+            for record in benchmark_records
+            if record.name.startswith(source_prefix)
+            and (dst := production_by_name.get(destination_prefix + record.name[src_len:])) is not None
+            and dst.function_hash == record.function_hash
+            and len(dst.counters) == len(record.counters)
+        }
+        src_sigs = source_signatures
+        dst_sigs = destination_signatures
+        if source_ir_text is not None or destination_ir_text is not None:
+            wanted_src = {fn for _, fn in unmatched_generics}
+            allowed_bases = {generic_base(fn) for fn in wanted_src}
+            wanted_dst = {
+                record.name[dst_len:]
+                for record in production_records
+                if record.name not in claimed_destinations
+                and record.name.startswith(destination_prefix)
+                and is_renumbered_generic(record.name[dst_len:])
+                and generic_base(record.name[dst_len:]) in allowed_bases
+                and any(record.name[dst_len:].startswith(prefix) for prefix in allowed_prefixes)
+            }
+            src_sigs = extract_normalized_ir_signatures(source_ir_text or "", wanted_src)
+            dst_sigs = extract_normalized_ir_signatures(destination_ir_text or "", wanted_dst)
+        fallback_map = _match_renumbered_generics(
+            unmatched_generics,
+            production_records,
+            destination_prefix=destination_prefix,
+            claimed_destinations=claimed_destinations,
+            allowed_prefixes=allowed_prefixes,
+            source_signatures=src_sigs,
+            destination_signatures=dst_sigs,
+        )
+
+    selected: list[tuple[ProfileRecord, str, str]] = []
+    total_counter_value = 0
+    for record, _function_name, exact_destination in candidates:
+        destination_name = exact_destination or fallback_map.get(record.name)
         if destination_name is None:
             continue
         normalized_lines, counter_value = _normalized_record_lines(
@@ -414,6 +689,12 @@ def map_production_profile(
     *,
     source_module: str,
     destination_module: str,
+    allowed_fallback_prefixes: Sequence[str] = (),
+    allowed_fallback_functions: Collection[str] | None = None,
+    source_ir_text: str | None = None,
+    destination_ir_text: str | None = None,
+    source_signatures: Mapping[str, str] | None = None,
+    destination_signatures: Mapping[str, str] | None = None,
 ) -> MappedProfile:
     if not source_module or ";" in source_module:
         raise PgsoError("invalid production profile module name")
@@ -423,25 +704,92 @@ def map_production_profile(
     benchmark_records = _parse_profile(benchmark_text)
     source_prefix = f"{source_module};"
     destination_prefix = f"{destination_module};"
-    compatible_map = _build_compatible_map(
-        production_records,
-        benchmark_records,
-        source_prefix=source_prefix,
-        destination_prefix=destination_prefix,
+    src_len = len(source_prefix)
+    dst_len = len(destination_prefix)
+    benchmark_by_name = {record.name: record for record in benchmark_records}
+    allowed_fn_set = (
+        set(allowed_fallback_functions) if allowed_fallback_functions is not None else None
     )
+
     compatible: list[str] = []
     blocks: list[str] = []
+    fallback_slots: list[tuple[int, ProfileRecord, str]] = []
+    total_counter_value = 0
     for index, record in enumerate(production_records):
-        mapped_name = compatible_map.get(record.name)
-        if mapped_name is not None:
-            destination_name = mapped_name
-            compatible.append(mapped_name[len(destination_prefix) :])
-        else:
-            destination_name = (
-                f"{destination_prefix}__fx_profile_summary."
-                f"{index}.{record.function_hash}"
-            )
-        blocks.append("\n".join((destination_name, *record.lines[1:])))
+        total_counter_value += sum(record.counters)
+        if record.name.startswith(source_prefix):
+            function_name = record.name[src_len:]
+            destination_name = destination_prefix + function_name
+            destination = benchmark_by_name.get(destination_name)
+            if (
+                destination is not None
+                and destination.function_hash == record.function_hash
+                and len(destination.counters) == len(record.counters)
+            ):
+                compatible.append(function_name)
+                blocks.append("\n".join((destination_name, *record.lines[1:])))
+                continue
+            if (
+                allowed_fallback_prefixes
+                and (allowed_fn_set is None or function_name in allowed_fn_set)
+                and any(function_name.startswith(prefix) for prefix in allowed_fallback_prefixes)
+                and is_renumbered_generic(function_name)
+            ):
+                fallback_slots.append((index, record, function_name))
+        summary_name = (
+            f"{destination_prefix}__fx_profile_summary."
+            f"{index}.{record.function_hash}"
+        )
+        blocks.append("\n".join((summary_name, *record.lines[1:])))
+
+    if fallback_slots:
+        claimed_destinations = {destination_prefix + name for name in compatible}
+        unmatched_sources = [(record, fn) for _, record, fn in fallback_slots]
+        src_sigs = source_signatures
+        dst_sigs = destination_signatures
+        if source_ir_text is not None or destination_ir_text is not None:
+            wanted_src = {fn for _, fn in unmatched_sources}
+            allowed_bases = {generic_base(fn) for fn in wanted_src}
+            wanted_dst = {
+                record.name[dst_len:]
+                for record in benchmark_records
+                if record.name not in claimed_destinations
+                and record.name.startswith(destination_prefix)
+                and is_renumbered_generic(record.name[dst_len:])
+                and generic_base(record.name[dst_len:]) in allowed_bases
+                and any(record.name[dst_len:].startswith(prefix) for prefix in allowed_fallback_prefixes)
+            }
+            src_sigs = extract_normalized_ir_signatures(source_ir_text or "", wanted_src)
+            dst_sigs = extract_normalized_ir_signatures(destination_ir_text or "", wanted_dst)
+        fallback_map = _match_renumbered_generics(
+            unmatched_sources,
+            benchmark_records,
+            destination_prefix=destination_prefix,
+            claimed_destinations=claimed_destinations,
+            allowed_prefixes=allowed_fallback_prefixes,
+            source_signatures=src_sigs,
+            destination_signatures=dst_sigs,
+        )
+        if fallback_map:
+            compatible_ordered: list[str] = []
+            exact_by_index = {
+                index: record.name[src_len:]
+                for index, record in enumerate(production_records)
+                if record.name.startswith(source_prefix)
+                and (destination_prefix + record.name[src_len:]) in claimed_destinations
+            }
+            fallback_by_index: dict[int, str] = {}
+            for index, record, _fn in fallback_slots:
+                mapped_name = fallback_map.get(record.name)
+                if mapped_name is not None:
+                    blocks[index] = "\n".join((mapped_name, *record.lines[1:]))
+                    fallback_by_index[index] = mapped_name[dst_len:]
+            for index in range(len(production_records)):
+                name = exact_by_index.get(index) or fallback_by_index.get(index)
+                if name is not None:
+                    compatible_ordered.append(name)
+            compatible = compatible_ordered
+
     return MappedProfile(
         text=(
             "# IR level Instrumentation Flag\n:ir\n"
@@ -449,9 +797,7 @@ def map_production_profile(
             + "\n"
         ),
         compatible_function_names=tuple(compatible),
-        total_counter_value=sum(
-            sum(record.counters) for record in production_records
-        ),
+        total_counter_value=total_counter_value,
     )
 
 
@@ -557,6 +903,51 @@ def _replace(temporary: pathlib.Path, destination: pathlib.Path, what: str) -> N
         raise PgsoError(f"could not write {what}: {display(str(destination))}: {error.strerror or error}") from error
 
 
+def _build_supplement_from_texts(
+    toolchain: Toolchain,
+    *,
+    production_text: pathlib.Path,
+    benchmark_text: pathlib.Path,
+    benchmark_ir: pathlib.Path,
+    source_module: str,
+    destination_module: str,
+    allowed_prefixes: Sequence[str],
+    production_bitcode: pathlib.Path | None,
+    benchmark_bitcode: pathlib.Path | None,
+    log_dir: pathlib.Path,
+) -> ProfileSupplement:
+    production_profile_text = read_text(production_text, "production text profile")
+    benchmark_profile_text = read_text(benchmark_text, "benchmark text profile")
+    speed_functions = speed_shaped_functions(
+        read_text(benchmark_ir, "benchmark profile-use IR", errors="replace"),
+        allowed_prefixes,
+        benchmark_text=benchmark_profile_text,
+        source_module=source_module,
+    )
+    src_sigs, dst_sigs = _bitcode_signature_pair(
+        toolchain,
+        source_text=benchmark_profile_text,
+        destination_text=production_profile_text,
+        source_module=source_module,
+        destination_module=destination_module,
+        allowed_prefixes=allowed_prefixes,
+        allowed_source_functions=speed_functions,
+        source_bitcode=benchmark_bitcode,
+        destination_bitcode=production_bitcode,
+        log_dir=log_dir,
+    )
+    return extract_compatible_profile(
+        production_profile_text,
+        benchmark_profile_text,
+        source_module=source_module,
+        destination_module=destination_module,
+        allowed_prefixes=allowed_prefixes,
+        speed_functions=speed_functions,
+        source_signatures=src_sigs,
+        destination_signatures=dst_sigs,
+    )
+
+
 def create_profile_supplement(
     toolchain: Toolchain,
     *,
@@ -568,6 +959,8 @@ def create_profile_supplement(
     destination_module: str,
     allowed_prefixes: Sequence[str],
     log_dir: pathlib.Path,
+    production_bitcode: pathlib.Path | None = None,
+    benchmark_bitcode: pathlib.Path | None = None,
 ) -> ProfileSupplement:
     for path, label in (
         (production_profile, "production profile"),
@@ -580,8 +973,6 @@ def create_profile_supplement(
     make_folder(log_dir, "profile supplement log folder")
     production_text = output_text.with_suffix(".production.txt")
     benchmark_text = output_text.with_suffix(".benchmark.txt")
-    # Each temporary is removed after any failure from here on, a failed
-    # dump of the second text profile too.
     temporaries = ((production_text, "production text profile"), (benchmark_text, "benchmark text profile"))
     progress = _TemporaryProgress()
     try:
@@ -594,20 +985,17 @@ def create_profile_supplement(
             log_dir=log_dir,
             progress=progress,
         )
-        benchmark_profile_text = read_text(benchmark_text, "benchmark text profile")
-        speed_functions = speed_shaped_functions(
-            read_text(benchmark_ir, "benchmark profile-use IR", errors="replace"),
-            allowed_prefixes,
-            benchmark_text=benchmark_profile_text,
-            source_module=source_module,
-        )
-        supplement = extract_compatible_profile(
-            read_text(production_text, "production text profile"),
-            benchmark_profile_text,
+        supplement = _build_supplement_from_texts(
+            toolchain,
+            production_text=production_text,
+            benchmark_text=benchmark_text,
+            benchmark_ir=benchmark_ir,
             source_module=source_module,
             destination_module=destination_module,
             allowed_prefixes=allowed_prefixes,
-            speed_functions=speed_functions,
+            production_bitcode=production_bitcode,
+            benchmark_bitcode=benchmark_bitcode,
+            log_dir=log_dir,
         )
         write_text(output_text, supplement.text, "profile supplement")
     except BaseException as error:
@@ -627,6 +1015,10 @@ def create_mapped_benchmark_profile(
     source_module: str,
     destination_module: str,
     log_dir: pathlib.Path,
+    allowed_fallback_prefixes: Sequence[str] = (),
+    allowed_fallback_functions: Collection[str] | None = None,
+    production_bitcode: pathlib.Path | None = None,
+    benchmark_bitcode: pathlib.Path | None = None,
 ) -> MappedProfile:
     for path, label in (
         (production_profile, "production profile"),
@@ -658,11 +1050,29 @@ def create_mapped_benchmark_profile(
             log_dir=log_dir,
             progress=progress,
         )
-        mapped = map_production_profile(
-            read_text(production_text, "production text profile"),
-            read_text(benchmark_text, "benchmark text profile"),
+        production_profile_text = read_text(production_text, "production text profile")
+        benchmark_profile_text = read_text(benchmark_text, "benchmark text profile")
+        src_sigs, dst_sigs = _bitcode_signature_pair(
+            toolchain,
+            source_text=production_profile_text,
+            destination_text=benchmark_profile_text,
             source_module=source_module,
             destination_module=destination_module,
+            allowed_prefixes=allowed_fallback_prefixes,
+            allowed_source_functions=allowed_fallback_functions,
+            source_bitcode=production_bitcode,
+            destination_bitcode=benchmark_bitcode,
+            log_dir=log_dir,
+        )
+        mapped = map_production_profile(
+            production_profile_text,
+            benchmark_profile_text,
+            source_module=source_module,
+            destination_module=destination_module,
+            allowed_fallback_prefixes=allowed_fallback_prefixes,
+            allowed_fallback_functions=allowed_fallback_functions,
+            source_signatures=src_sigs,
+            destination_signatures=dst_sigs,
         )
         write_text(output_text, mapped.text, "mapped benchmark text profile")
         progress.started.add(temporary)
@@ -727,3 +1137,75 @@ def merge_profile_supplement(
     except BaseException as error:
         _note_temporaries_left(error, ((temporary, "merged production profile"),), progress)
         raise
+
+
+def _dump_bitcode_functions(libllvm_path: str, bitcode_path: str, names_path: str) -> int:
+    """Print LLVM IR definitions for selected functions from a bitcode file."""
+    names = [line.strip() for line in pathlib.Path(names_path).read_text(encoding="utf-8").splitlines() if line.strip()]
+    if not names:
+        return 0
+    lib = ctypes.CDLL(libllvm_path)
+    lib.LLVMContextCreate.restype = ctypes.c_void_p
+    lib.LLVMContextDispose.argtypes = [ctypes.c_void_p]
+    lib.LLVMCreateMemoryBufferWithContentsOfFile.argtypes = [
+        ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_char_p),
+    ]
+    lib.LLVMCreateMemoryBufferWithContentsOfFile.restype = ctypes.c_int
+    lib.LLVMDisposeMemoryBuffer.argtypes = [ctypes.c_void_p]
+    lib.LLVMParseBitcodeInContext2.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    lib.LLVMParseBitcodeInContext2.restype = ctypes.c_int
+    lib.LLVMDisposeModule.argtypes = [ctypes.c_void_p]
+    lib.LLVMGetNamedFunction.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    lib.LLVMGetNamedFunction.restype = ctypes.c_void_p
+    lib.LLVMPrintValueToString.argtypes = [ctypes.c_void_p]
+    lib.LLVMPrintValueToString.restype = ctypes.c_void_p
+    lib.LLVMDisposeMessage.argtypes = [ctypes.c_void_p]
+
+    ctx = lib.LLVMContextCreate()
+    buf = ctypes.c_void_p()
+    err = ctypes.c_char_p()
+    mod = ctypes.c_void_p()
+    try:
+        if lib.LLVMCreateMemoryBufferWithContentsOfFile(os.fsencode(bitcode_path), ctypes.byref(buf), ctypes.byref(err)):
+            msg = err.value.decode("utf-8", "replace") if err.value else "cannot read bitcode"
+            raise PgsoError(f"failed to open bitcode {bitcode_path}: {msg}")
+        if lib.LLVMParseBitcodeInContext2(ctx, buf, ctypes.byref(mod)):
+            raise PgsoError(f"failed to parse bitcode {bitcode_path}")
+        for name in names:
+            fn = lib.LLVMGetNamedFunction(mod, name.encode("utf-8"))
+            if not fn:
+                continue
+            raw_ptr = lib.LLVMPrintValueToString(fn)
+            if raw_ptr:
+                try:
+                    text = ctypes.cast(raw_ptr, ctypes.c_char_p).value
+                    if text:
+                        sys.stdout.write(text.decode("utf-8", "replace"))
+                        sys.stdout.write("\n")
+                finally:
+                    lib.LLVMDisposeMessage(raw_ptr)
+    finally:
+        if mod:
+            lib.LLVMDisposeModule(mod)
+        if buf:
+            lib.LLVMDisposeMemoryBuffer(buf)
+        if ctx:
+            lib.LLVMContextDispose(ctx)
+    return 0
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--libllvm", required=True)
+    parser.add_argument("--bitcode", required=True)
+    parser.add_argument("--names-file", required=True)
+    ns = parser.parse_args()
+    raise SystemExit(_dump_bitcode_functions(ns.libllvm, ns.bitcode, ns.names_file))

@@ -876,6 +876,13 @@ def build_profile_linked_benchmarks(
                 f"benchmark profile evidence is incomplete: {plan.selector}"
             )
         supplement_path = supplement_dir / f"{plan.selector}.proftext"
+        pair_root = production_paths.root / "heavy" / plan.selector
+        supplement_kwargs: dict[str, object] = {}
+        if pair_root.is_dir() and production_paths.bitcode.is_file():
+            pair_paths = PipelinePaths.open(pair_root, selector=plan.selector)
+            if pair_paths.bitcode.is_file():
+                supplement_kwargs["production_bitcode"] = production_paths.bitcode
+                supplement_kwargs["benchmark_bitcode"] = pair_paths.bitcode
         supplement = create_profile_supplement(
             toolchain,
             production_profile=production_paths.merged_profile,
@@ -888,6 +895,7 @@ def build_profile_linked_benchmarks(
             log_dir=(
                 production_paths.logs / "supplements" / plan.selector
             ),
+            **supplement_kwargs,
         )
         return ProfileLinkedBenchmark(
             pair=pair,
@@ -939,6 +947,15 @@ def relink_profile_linked_benchmarks(
         )
         mapped_text = pair_paths.profiles / "production.proftext"
         mapped_profile_path = pair_paths.profiles / "production.profdata"
+        map_kwargs: dict[str, object] = {
+            "allowed_fallback_prefixes": plan.function_prefixes,
+            "allowed_fallback_functions": tuple(
+                name.removeprefix("fx;") for name in linked.supplement.function_names
+            ),
+        }
+        if production_paths.bitcode.is_file() and pair_paths.bitcode.is_file():
+            map_kwargs["production_bitcode"] = production_paths.bitcode
+            map_kwargs["benchmark_bitcode"] = pair_paths.bitcode
         mapped = create_mapped_benchmark_profile(
             toolchain,
             production_profile=production_paths.merged_profile,
@@ -948,6 +965,7 @@ def relink_profile_linked_benchmarks(
             source_module="fx",
             destination_module=plan.profile_module,
             log_dir=pair_paths.logs / "production-profile-map",
+            **map_kwargs,
         )
         benchmark_profile_names = linked.supplement.source_function_names or tuple(
             f"{plan.profile_module};{name.removeprefix('fx;')}"
