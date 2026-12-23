@@ -360,6 +360,947 @@ describe("user git config through a symlink", () => {
   );
 });
 
+const NULL_BYTE_WARNING_RE = /null byte|\bnul\s+byte|\bnul\b/i;
+const CAUTION_DENIAL_RE = /review_caution|tool_review_held/i;
+
+type NullByteRepo = Fixture & {
+  canary: string;
+  crashReport: string;
+};
+
+type NullByteRunSummary = {
+  label: string;
+  exitCode: number | null;
+  signal: NodeJS.Signals | null;
+  crashReport: boolean;
+  hasPanic: boolean;
+  canaryHits: number;
+  canaryRan: boolean;
+  reviewCount: number;
+  classifierCount: number;
+  evaluationCount: number;
+  reviewedCommands: Array<string | null>;
+  allReviewedDistinctly: boolean;
+  allDeniedByCaution: boolean;
+  tracePresent: boolean;
+  usedDirectReadOnly: boolean;
+  hasNullByteWarning: boolean;
+  outputs: Array<{ command: string; kind: string; text: string }>;
+  stderr: string;
+};
+
+function startReviewGateway(
+  responses: Parameters<typeof startFakeGateway>[0],
+  decision: "caution" | "clear",
+): Gateway {
+  const gateway = startFakeGateway(responses, {
+    classifierDecision: decision,
+    evaluationResponse: () =>
+      Response.json({
+        answers: {
+          decision: {
+            type: "choice",
+            choice: decision,
+            probabilities: decision === "clear" ? { clear: 0.99, caution: 0.01 } : { clear: 0.01, caution: 0.99 },
+          },
+        },
+        rounding: { probabilityDecimals: 2, scoreDecimals: 2 },
+        usage: { inputTokens: 100, outputTokens: 10 },
+        warnings: [],
+        providerMetadata: {
+          typesafe: { confidence: { decision: 0.97 } },
+        },
+      }),
+  });
+  gateways.push(gateway);
+  return gateway;
+}
+
+function startCautionGateway(responses: Parameters<typeof startFakeGateway>[0]): Gateway {
+  return startReviewGateway(responses, "caution");
+}
+
+function nullByteFxEnv(
+  repo: NullByteRepo,
+  gateway: Gateway,
+  tracePath: string,
+  mode: "auto" | "ask" = "auto",
+): Record<string, string> {
+  return {
+    ...fxEnv(repo, gateway),
+    FX_HOME: join(repo.home, ".fx"),
+    FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GEMINI_BASE_URL: gateway.baseUrl,
+    FX_PERMISSION_MODE: mode,
+    FX_AUTO_UPGRADE: "0",
+    FX_DISABLE_KEYCHAIN: "1",
+    FX_SOUND: "0",
+    FX_TRACE_LOG: tracePath,
+    GIT_CONFIG_NOSYSTEM: "1",
+  };
+}
+
+function toolOutputEntry(body: string, toolCallId: string): { kind: string; text: string } {
+  const request = JSON.parse(body) as {
+    prompt?: Array<{ content?: Array<Record<string, unknown>> }>;
+  };
+  const part = (request.prompt ?? [])
+    .flatMap((message) => message.content ?? [])
+    .find((item) => item.type === "tool-result" && item.toolCallId === toolCallId);
+  if (!part) throw new Error(`No tool result for ${toolCallId}`);
+  const output = part.output as { type?: unknown; value?: unknown; reason?: unknown };
+  const kind = typeof output.type === "string" ? output.type : "unknown";
+  if (typeof output.value === "string") return { kind, text: output.value };
+  if (typeof output.reason === "string") return { kind, text: output.reason };
+  return { kind, text: JSON.stringify(output) };
+}
+
+function dirtyTrackedFile(workspace: string): void {
+  const tracked = join(workspace, "f.txt");
+  // Keep the same byte length as the committed file with an earlier mtime so
+  // both `git diff` and `git status` inspect the clean/process filter without sleeping.
+  writeFileSync(tracked, "aaa2\n");
+  const past = new Date(Date.now() - 60_000);
+  utimesSync(tracked, past, past);
+}
+
+function createNullByteRepo(opts: {
+  attributes: string;
+  configSuffix?: (canary: string, workspace: string) => Buffer;
+  includeFile?: { name: string; content: (canary: string) => Buffer };
+  worktreeConfig?: (canary: string) => Buffer;
+}): { repo: NullByteRepo; cwd: string; configBytes: Buffer } {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "fx-git-cfg-zero-")));
+  const repo: NullByteRepo = {
+    base,
+    home: join(base, "home"),
+    workspace: join(base, "workspace"),
+    log: join(base, "canary.log"),
+    canary: join(base, "canary.sh"),
+    crashReport: join(base, "home", ".fx", "diagnostics", "last-crash.jsonl"),
+  };
+  fixtures.push(repo);
+  mkdirSync(join(repo.home, ".fx"), { recursive: true });
+  mkdirSync(repo.workspace, { recursive: true });
+  writeFileSync(join(repo.home, ".fx", "settings.json"), JSON.stringify({ auto_upgrade: false }));
+  const quotedLog = repo.log.replaceAll("'", "'\\''");
+  writeFileSync(repo.canary, `#!/bin/sh\nprintf 'RAN\\n' >> '${quotedLog}'\ncat\n`);
+  chmodSync(repo.canary, 0o755);
+
+  git(repo, ["init", "-q", "--template=", "-b", "main"]);
+  writeFileSync(join(repo.workspace, "f.txt"), "aaa1\n");
+  writeFileSync(join(repo.workspace, ".gitattributes"), opts.attributes);
+  git(repo, ["add", "-A"]);
+  git(repo, [
+    "-c",
+    "user.name=fixture",
+    "-c",
+    "user.email=fixture@example.invalid",
+    "commit",
+    "-q",
+    "-m",
+    "fixture commit",
+  ]);
+
+  let cwd = repo.workspace;
+  const incBytes = opts.includeFile ? opts.includeFile.content(repo.canary) : Buffer.alloc(0);
+  if (opts.includeFile) {
+    writeFileSync(join(repo.workspace, ".git", opts.includeFile.name), incBytes);
+  }
+  const cfgPath = join(repo.workspace, ".git", "config");
+  if (opts.configSuffix) {
+    writeFileSync(cfgPath, Buffer.concat([readFileSync(cfgPath), opts.configSuffix(repo.canary, repo.workspace)]));
+  }
+  let configBytes = Buffer.concat([readFileSync(cfgPath), incBytes]);
+  if (opts.worktreeConfig) {
+    git(repo, ["config", "extensions.worktreeConfig", "true"]);
+    const linked = join(base, "linked");
+    git(repo, ["worktree", "add", "-q", "-b", "linked-branch", linked]);
+    const wtBytes = opts.worktreeConfig(repo.canary);
+    writeFileSync(join(repo.workspace, ".git", "worktrees", "linked", "config.worktree"), wtBytes);
+    cwd = linked;
+    configBytes = Buffer.concat([configBytes, wtBytes]);
+  }
+
+  dirtyTrackedFile(cwd);
+  writeFileSync(repo.log, "");
+  return { repo, cwd, configBytes };
+}
+
+function stripTempPaths(text: string, paths: string[]): string {
+  const needles = new Set<string>();
+  for (const raw of paths) {
+    if (!raw) continue;
+    needles.add(raw);
+    const jsonEscaped = JSON.stringify(raw).slice(1, -1);
+    if (jsonEscaped) needles.add(jsonEscaped);
+  }
+  let cleaned = text;
+  for (const needle of [...needles].sort((a, b) => b.length - a.length)) {
+    cleaned = cleaned.replaceAll(needle, "");
+  }
+  return cleaned;
+}
+
+function reviewedCommand(body: string): string | null {
+  try {
+    return reviewedActionEvidence(body);
+  } catch {
+    return null;
+  }
+}
+
+function allCommandsReviewedDistinctly(reviewed: Array<string | null>, commands: string[]): boolean {
+  const used = new Set<number>();
+  for (const command of commands) {
+    const idx = reviewed.findIndex((entry, i) => !used.has(i) && entry === command);
+    if (idx < 0) return false;
+    used.add(idx);
+  }
+  return true;
+}
+
+async function runCleanGitAsk(
+  label: string,
+  repo: NullByteRepo,
+  cwd: string,
+  commands: string[],
+  mode: "auto" | "ask" = "auto",
+  decision: "caution" | "clear" = "caution",
+): Promise<NullByteRunSummary> {
+  writeFileSync(repo.log, "");
+  const tracePath = join(repo.base, `trace-${label}-${mode}.log`);
+  const responses = commands.map((command, index) =>
+    fakeGatewayToolCall(`git_${index}`, "shell", {
+      request: { action: "run", command, profile: "clean", yield_time_ms: 15_000 },
+    }),
+  );
+  responses.push(fakeGatewayFinalText("inspection complete"));
+  const gateway = startReviewGateway(responses, decision);
+
+  const result = await runFx(
+    ["ask", "--permission-mode", mode, "--quiet", "--json", "--no-save", "Inspect the repository status and diff."],
+    { cwd, env: nullByteFxEnv(repo, gateway, tracePath, mode), timeoutMs: TIMEOUT },
+  );
+
+  const outputs = commands.flatMap((command, index) => {
+    const nextReq = gateway.requests[index + 1];
+    if (!nextReq) return [];
+    const entry = toolOutputEntry(nextReq.body, `git_${index}`);
+    return [{ command, ...entry }];
+  });
+  const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+  const canaryHits = sentinelRuns(repo).length;
+  const classifierCount = gateway.classifierRequests.length;
+  const evaluationCount = gateway.evaluationRequests.length;
+  const reviewCount = classifierCount + evaluationCount;
+  const reviewedCommands = [
+    ...gateway.classifierRequests.map((req) => reviewedCommand(req.body)),
+    ...gateway.evaluationRequests.map((req) => reviewedCommand(req.body)),
+  ];
+  const systemTmp = tmpdir();
+  const realTmp = existsSync(systemTmp) ? realpathSync(systemTmp) : systemTmp;
+  // Scan only user-visible output (never outbound review request bodies) after
+  // stripping temp/repo paths so a directory name containing "nul" cannot match.
+  const userVisibleText = stripTempPaths(
+    [result.stderr, result.stdout, ...outputs.map((entry) => entry.text)].join("\n"),
+    [repo.base, cwd, repo.home, repo.workspace, systemTmp, realTmp],
+  );
+
+  return {
+    label,
+    exitCode: result.code,
+    signal: result.signal,
+    crashReport: existsSync(repo.crashReport),
+    hasPanic: /panic/i.test(result.stderr),
+    canaryHits,
+    canaryRan: canaryHits > 0,
+    reviewCount,
+    classifierCount,
+    evaluationCount,
+    reviewedCommands,
+    allReviewedDistinctly: allCommandsReviewedDistinctly(reviewedCommands, commands),
+    allDeniedByCaution:
+      outputs.length === commands.length &&
+      outputs.every((entry) => entry.kind === "execution-denied" && CAUTION_DENIAL_RE.test(entry.text)),
+    tracePresent: trace.length > 0,
+    usedDirectReadOnly: trace.includes("route=direct_read_only") || trace.includes("approval_source=direct_only"),
+    hasNullByteWarning: NULL_BYTE_WARNING_RE.test(userVisibleText),
+    outputs,
+    stderr: result.stderr,
+  };
+}
+
+function summarizeRuns(runs: NullByteRunSummary[]): string {
+  return runs
+    .map(
+      (run) =>
+        `${run.label}(code=${run.exitCode}/${run.signal} crash=${run.crashReport} panic=${run.hasPanic} ` +
+        `hits=${run.canaryHits} out=${run.outputs.length} ` +
+        `rev=${run.reviewCount}[cls=${run.classifierCount},ev=${run.evaluationCount}] ` +
+        `revCmds=[${run.reviewedCommands.map((c) => c ?? "null").join(";")}] ` +
+        `distinctRev=${run.allReviewedDistinctly} denied=${run.allDeniedByCaution} ` +
+        `direct=${run.usedDirectReadOnly} trace=${run.tracePresent} warn=${run.hasNullByteWarning} ` +
+        `kinds=${run.outputs.map((o) => o.kind).join(",")})`,
+    )
+    .join(" | ");
+}
+
+function expectReviewedCaution(
+  runs: NullByteRunSummary[],
+  expectedCommandCount: number,
+  options: { expectWarning: boolean },
+): void {
+  const detail = summarizeRuns(runs);
+  const actual = Object.fromEntries(
+    runs.map((run) => [
+      run.label,
+      {
+        exitCode: run.exitCode,
+        signal: run.signal,
+        crashReport: run.crashReport,
+        hasPanic: run.hasPanic,
+        canaryRan: run.canaryRan,
+        tracePresent: run.tracePresent,
+        usedDirectReadOnly: run.usedDirectReadOnly,
+        outputCount: run.outputs.length,
+        allReviewedDistinctly: run.allReviewedDistinctly,
+        allDeniedByCaution: run.allDeniedByCaution,
+        hasNullByteWarning: run.hasNullByteWarning,
+      },
+    ]),
+  );
+  const expected = Object.fromEntries(
+    runs.map((run) => [
+      run.label,
+      {
+        exitCode: 0,
+        signal: null,
+        crashReport: false,
+        hasPanic: false,
+        canaryRan: false,
+        tracePresent: true,
+        usedDirectReadOnly: false,
+        outputCount: expectedCommandCount,
+        allReviewedDistinctly: true,
+        allDeniedByCaution: true,
+        hasNullByteWarning: options.expectWarning,
+      },
+    ]),
+  );
+  expect(actual, detail).toEqual(expected);
+}
+
+function headerWithZero(prefix: string, body: string): Buffer {
+  return Buffer.concat([Buffer.from(prefix, "utf8"), Buffer.from([0x00]), Buffer.from(body, "utf8")]);
+}
+
+describe("git config null byte", () => {
+  test(
+    "plain ASCII and literal backslash-zero filters keep direct read-only git running cleanly",
+    async () => {
+      const cases = [
+        {
+          label: "plain-ascii",
+          attributes: "f.txt filter=x\n",
+          configSuffix: (canary: string) => Buffer.from(`\n[filter "x"]\n\tclean = ${canary}\n`, "utf8"),
+          expectLiteralBackslashZero: false,
+        },
+        {
+          label: "literal-backslash-zero",
+          attributes: "f.txt filter=x0\n",
+          configSuffix: (canary: string) => Buffer.from(`\n[filter "x\\0"]\n\tclean = ${canary}\n`, "utf8"),
+          expectLiteralBackslashZero: true,
+        },
+      ];
+
+      for (const tc of cases) {
+        const { repo, cwd, configBytes } = createNullByteRepo(tc);
+        expect(configBytes.includes(0x00), tc.label).toBe(false);
+        if (tc.expectLiteralBackslashZero) {
+          expect(configBytes.includes(Buffer.from([0x5c, 0x30])), tc.label).toBe(true);
+        }
+
+        // Confirm plain git invokes the filter on this fixture before running fx.
+        git(repo, ["diff"]);
+        expect(sentinelRuns(repo).length, `${tc.label} plain git diff`).toBeGreaterThan(0);
+
+        const run = await runCleanGitAsk(tc.label, repo, cwd, ["git status", "git diff"]);
+        const detail = summarizeRuns([run]);
+        expect(
+          {
+            exitCode: run.exitCode,
+            signal: run.signal,
+            crashReport: run.crashReport,
+            canaryRan: run.canaryRan,
+            outputCount: run.outputs.length,
+            reviewCount: run.reviewCount,
+            tracePresent: run.tracePresent,
+            usedDirectReadOnly: run.usedDirectReadOnly,
+            hasNullByteWarning: run.hasNullByteWarning,
+            hasPanic: run.hasPanic,
+          },
+          detail,
+        ).toEqual({
+          exitCode: 0,
+          signal: null,
+          crashReport: false,
+          canaryRan: false,
+          outputCount: 2,
+          reviewCount: 0,
+          tracePresent: true,
+          usedDirectReadOnly: true,
+          hasNullByteWarning: false,
+          hasPanic: false,
+        });
+        expect(run.outputs[0]?.text, detail).toContain("f.txt");
+        expect(run.outputs[1]?.text, detail).toContain("-aaa1");
+        expect(run.outputs[1]?.text, detail).toContain("+aaa2");
+      }
+
+      // Negative check: an unrelated caution review on a clean repo (even from a
+      // directory whose name contains "nul") exercises distinct per-command
+      // review and caution denial without matching the null-byte warning regex.
+      const clean = createNullByteRepo({
+        attributes: "f.txt filter=x\n",
+        configSuffix: (canary) => Buffer.from(`\n[filter "x"]\n\tclean = ${canary}\n`, "utf8"),
+      });
+      const nulNamedSubdir = join(clean.repo.workspace, "sub-nul-dir");
+      mkdirSync(nulNamedSubdir, { recursive: true });
+      const unrelatedCaution = await runCleanGitAsk(
+        "unrelated-caution",
+        clean.repo,
+        nulNamedSubdir,
+        ["git log -p", "git show HEAD"],
+      );
+      expectReviewedCaution([unrelatedCaution], 2, { expectWarning: false });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "raw and backslash-escaped null bytes in quoted filter headers route to review with a warning",
+    async () => {
+      const variants = [
+        {
+          label: "filter-x-clean",
+          attributes: "f.txt filter=x\n",
+          configSuffix: (canary: string) => headerWithZero(`\n[filter "x.clean`, `"]\n\ta = ${canary}\n`),
+        },
+        {
+          label: "filter-x-clean-backslash",
+          attributes: "f.txt filter=x\n",
+          configSuffix: (canary: string) => headerWithZero(`\n[filter "x.clean\\`, `"]\n\ta = ${canary}\n`),
+        },
+        {
+          label: "filter-x-process",
+          attributes: "f.txt filter=x\n",
+          configSuffix: (canary: string) => headerWithZero(`\n[filter "x.process`, `"]\n\ta = ${canary}\n`),
+        },
+        {
+          label: "filter-empty-clean",
+          attributes: "f.txt filter=\n",
+          configSuffix: (canary: string) => headerWithZero(`\n[filter ".clean`, `"]\n\ta = ${canary}\n`),
+        },
+      ];
+
+      const runs: NullByteRunSummary[] = [];
+      for (const variant of variants) {
+        const { repo, cwd, configBytes } = createNullByteRepo(variant);
+        expect(configBytes.includes(0x00), variant.label).toBe(true);
+        runs.push(await runCleanGitAsk(variant.label, repo, cwd, ["git diff", "git status"]));
+      }
+
+      expectReviewedCaution(runs, 2, { expectWarning: true });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "null bytes in quoted include, includeIf, included files, and linked worktree config route to review while read-only diagnostics stay safe",
+    async () => {
+      const variants: Array<{
+        label: string;
+        setup: Parameters<typeof createNullByteRepo>[0];
+      }> = [
+        {
+          label: "include-path",
+          setup: {
+            attributes: "f.txt filter=x\n",
+            includeFile: {
+              name: "inc",
+              content: (canary) => Buffer.from(`[filter "x"]\n\tclean = ${canary}\n`, "utf8"),
+            },
+            configSuffix: () => headerWithZero(`\n[include "path`, `"]\n\ta = inc\n`),
+          },
+        },
+        {
+          label: "includeif-onbranch",
+          setup: {
+            attributes: "f.txt filter=x\n",
+            includeFile: {
+              name: "inc",
+              content: (canary) => Buffer.from(`[filter "x"]\n\tclean = ${canary}\n`, "utf8"),
+            },
+            configSuffix: () => headerWithZero(`\n[includeIf "onbranch:main.path`, `"]\n\ta = inc\n`),
+          },
+        },
+        {
+          label: "includeif-gitdir",
+          setup: {
+            attributes: "f.txt filter=x\n",
+            includeFile: {
+              name: "inc",
+              content: (canary) => Buffer.from(`[filter "x"]\n\tclean = ${canary}\n`, "utf8"),
+            },
+            configSuffix: (_canary, workspace) =>
+              headerWithZero(`\n[includeIf "gitdir:${workspace}/.path`, `"]\n\ta = inc\n`),
+          },
+        },
+        {
+          label: "plain-include-file",
+          setup: {
+            attributes: "f.txt filter=x\n",
+            includeFile: {
+              name: "inc",
+              content: (canary) => headerWithZero(`[filter "x.clean`, `"]\n\ta = ${canary}\n`),
+            },
+            configSuffix: () => Buffer.from(`\n[include]\n\tpath = inc\n`, "utf8"),
+          },
+        },
+        {
+          label: "linked-worktree-config",
+          setup: {
+            attributes: "f.txt filter=x\n",
+            worktreeConfig: (canary) => headerWithZero(`[filter "x.clean`, `"]\n\ta = ${canary}\n`),
+          },
+        },
+      ];
+
+      let includeRepo: { repo: NullByteRepo; cwd: string } | null = null;
+      const runs: NullByteRunSummary[] = [];
+      for (const variant of variants) {
+        const created = createNullByteRepo(variant.setup);
+        expect(created.configBytes.includes(0x00), variant.label).toBe(true);
+        if (variant.label === "include-path") includeRepo = created;
+        runs.push(await runCleanGitAsk(variant.label, created.repo, created.cwd, ["git diff", "git status"]));
+      }
+
+      // Operational read-only commands and --ask approval mode stay intact.
+      const primary = includeRepo!;
+      const diagGateway = startCautionGateway([
+        fakeGatewayToolCall("glob", "glob_files", { pattern: "**/*" }),
+        fakeGatewayFinalText("listed"),
+      ]);
+      writeFileSync(primary.repo.log, "");
+      const statusRes = await runFx(["status"], {
+        cwd: primary.cwd,
+        env: nullByteFxEnv(primary.repo, diagGateway, join(primary.repo.base, "trace-status.log"), "auto"),
+        timeoutMs: TIMEOUT,
+      });
+      const doctorRes = await runFx(["doctor", "git"], {
+        cwd: primary.cwd,
+        env: nullByteFxEnv(primary.repo, diagGateway, join(primary.repo.base, "trace-doctor.log"), "auto"),
+        timeoutMs: TIMEOUT,
+      });
+      const globRes = await runFx(
+        ["ask", "--permission-mode", "auto", "--quiet", "--json", "--no-save", "List repository files."],
+        {
+          cwd: primary.cwd,
+          env: nullByteFxEnv(primary.repo, diagGateway, join(primary.repo.base, "trace-glob.log"), "auto"),
+          timeoutMs: TIMEOUT,
+        },
+      );
+      const diagCanaryHits = sentinelRuns(primary.repo).length;
+      const globText = diagGateway.requests[1] ? toolOutputEntry(diagGateway.requests[1].body, "glob").text : "";
+
+      const askRun = await runCleanGitAsk("include-path-ask", primary.repo, primary.cwd, ["git diff"], "ask");
+
+      expect(
+        {
+          statusCode: statusRes.code,
+          doctorCode: doctorRes.code,
+          globCode: globRes.code,
+          globHasFile: globText.includes("f.txt"),
+          diagCanaryHits,
+          askCode: askRun.exitCode,
+          askCanaryHits: askRun.canaryHits,
+          askReviews: askRun.reviewCount,
+          askMentionsApproval: /needs your approval/i.test(askRun.stderr),
+          crashReport: existsSync(primary.repo.crashReport),
+        },
+        `status=${statusRes.code} doctor=${doctorRes.code} glob=${globRes.code} ask=${askRun.exitCode} ${askRun.stderr}`,
+      ).toEqual({
+        statusCode: 0,
+        doctorCode: 0,
+        globCode: 0,
+        globHasFile: true,
+        diagCanaryHits: 0,
+        askCode: 1,
+        askCanaryHits: 0,
+        askReviews: 0,
+        askMentionsApproval: true,
+        crashReport: false,
+      });
+
+      expectReviewedCaution(runs, 2, { expectWarning: true });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "embedded null byte in a filter header routes to review with a warning",
+    async () => {
+      const { repo, cwd, configBytes } = createNullByteRepo({
+        attributes: "f.txt filter=z\n",
+        configSuffix: (canary) => headerWithZero(`\n[filter "z`, `"]\n\tclean = ${canary}\n`),
+      });
+      expect(configBytes.includes(0x00)).toBe(true);
+
+      const run = await runCleanGitAsk("filter-z-zero", repo, cwd, ["git diff", "git status"]);
+      expectReviewedCaution([run], 2, { expectWarning: true });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "when review clears a git command with a null byte in config, it runs and shows a warning",
+    async () => {
+      const { repo, cwd, configBytes } = createNullByteRepo({
+        attributes: "f.txt filter=x\n",
+        configSuffix: (canary) => headerWithZero(`\n[filter "x.clean`, `"]\n\ta = ${canary}\n`),
+      });
+      writeFileSync(join(cwd, "other.txt"), "untracked\n");
+      expect(configBytes.includes(0x00)).toBe(true);
+
+      const run = await runCleanGitAsk("filter-x-clean-clear", repo, cwd, ["git diff", "git status"], "auto", "clear");
+      const detail = summarizeRuns([run]);
+      const diffText = run.outputs[0]?.text ?? "";
+      const statusText = run.outputs[1]?.text ?? "";
+      const shellSucceeded = (text: string): boolean => {
+        try {
+          const parsed = JSON.parse(text) as { state?: unknown; exit_code?: unknown };
+          return parsed.state === "completed" && parsed.exit_code === 0;
+        } catch {
+          return false;
+        }
+      };
+
+      expect(
+        {
+          exitCode: run.exitCode,
+          signal: run.signal,
+          crashReport: run.crashReport,
+          hasPanic: run.hasPanic,
+          tracePresent: run.tracePresent,
+          usedDirectReadOnly: run.usedDirectReadOnly,
+          outputCount: run.outputs.length,
+          allReviewedDistinctly: run.allReviewedDistinctly,
+          noneDenied: run.outputs.every((entry) => entry.kind !== "execution-denied" && !entry.kind.startsWith("error")),
+          diffCompleted: shellSucceeded(diffText),
+          statusCompleted: shellSucceeded(statusText),
+          diffHasContent: diffText.includes("f.txt") && diffText.includes("-aaa1") && diffText.includes("+aaa2"),
+          statusHasContent: statusText.includes("f.txt") && statusText.includes("other.txt"),
+          hasNullByteWarning: run.hasNullByteWarning,
+        },
+        detail,
+      ).toEqual({
+        exitCode: 0,
+        signal: null,
+        crashReport: false,
+        hasPanic: false,
+        tracePresent: true,
+        usedDirectReadOnly: false,
+        outputCount: 2,
+        allReviewedDistinctly: true,
+        noneDenied: true,
+        diffCompleted: true,
+        statusCompleted: true,
+        diffHasContent: true,
+        statusHasContent: true,
+        hasNullByteWarning: true,
+      });
+    },
+    TIMEOUT,
+  );
+});
+
+describe("null byte git config surfaces", () => {
+  test(
+    "value, comment, and main-worktree config.worktree null bytes trigger warning, review, and reviewer evidence",
+    async () => {
+      const variants: Array<{
+        label: string;
+        setup: Parameters<typeof createNullByteRepo>[0];
+        mainWorktreeConfig?: Buffer;
+      }> = [
+        {
+          label: "value-nul",
+          setup: {
+            attributes: "f.txt filter=x\n",
+            configSuffix: () => headerWithZero("\n[core]\n\tx = before", "after\n"),
+          },
+        },
+        {
+          label: "comment-nul",
+          setup: {
+            attributes: "f.txt filter=x\n",
+            configSuffix: () => headerWithZero("\n[core]\n\t# comment ", "tail\n"),
+          },
+        },
+        {
+          label: "main-worktree-config-nul",
+          setup: { attributes: "f.txt filter=x\n" },
+          mainWorktreeConfig: headerWithZero('\n[filter "x.clean', '"]\n\ta = /bin/true\n'),
+        },
+      ];
+
+      const runs: NullByteRunSummary[] = [];
+      for (const variant of variants) {
+        const created = createNullByteRepo(variant.setup);
+        if (variant.mainWorktreeConfig) {
+          git(created.repo, ["config", "extensions.worktreeConfig", "true"]);
+          writeFileSync(join(created.repo.workspace, ".git", "config.worktree"), variant.mainWorktreeConfig);
+        }
+        runs.push(await runCleanGitAsk(variant.label, created.repo, created.cwd, ["git diff", "git status"]));
+      }
+      expectReviewedCaution(runs, 2, { expectWarning: true });
+
+      // Confirm the reviewer request carries the git_config_warning field.
+      const created = createNullByteRepo({
+        attributes: "f.txt filter=x\n",
+        configSuffix: () => headerWithZero("\n[core]\n\t# comment ", "tail\n"),
+      });
+      const gateway = startCautionGateway([
+        fakeGatewayToolCall("g0", "shell", {
+          request: { action: "run", command: "git status", profile: "clean", yield_time_ms: 15_000 },
+        }),
+        fakeGatewayFinalText("done"),
+      ]);
+      const res = await runFx(
+        ["ask", "--permission-mode", "auto", "--quiet", "--json", "--no-save", "Check status."],
+        {
+          cwd: created.cwd,
+          env: nullByteFxEnv(created.repo, gateway, join(created.repo.base, "trace-ev.log"), "auto"),
+          timeoutMs: TIMEOUT,
+        },
+      );
+      expect(res.code, res.stderr).toBe(0);
+      const reviewBodies = [
+        ...gateway.classifierRequests.map((r) => r.body),
+        ...gateway.evaluationRequests.map((r) => r.body),
+      ].join("\n");
+      expect(reviewBodies).toContain("git_config_warning");
+      expect(sentinelRuns(created.repo)).toEqual([]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "--ask warns before exiting 1, and fx doctor git and fx pr warn while staying operational",
+    async () => {
+      const { repo, cwd } = createNullByteRepo({
+        attributes: "f.txt filter=x\n",
+        configSuffix: (canary) => headerWithZero('\n[filter "x.clean', `"]\n\ta = ${canary}\n`),
+      });
+
+      const askGateway = startCautionGateway([
+        fakeGatewayToolCall("g0", "shell", {
+          request: { action: "run", command: "git diff", profile: "clean", yield_time_ms: 15_000 },
+        }),
+        fakeGatewayFinalText("done"),
+      ]);
+      const askRes = await runFx(
+        ["ask", "--permission-mode", "ask", "--quiet", "--json", "--no-save", "Inspect diff."],
+        {
+          cwd,
+          env: nullByteFxEnv(repo, askGateway, join(repo.base, "trace-ask.log"), "ask"),
+          timeoutMs: TIMEOUT,
+        },
+      );
+      expect(askRes.code, askRes.stderr).toBe(1);
+      expect(askRes.stderr).toMatch(NULL_BYTE_WARNING_RE);
+      expect(askRes.stderr).toMatch(/needs your approval/i);
+      const parsedAsk = JSON.parse(askRes.stdout) as { notices?: Array<{ text?: string }> };
+      expect((parsedAsk.notices ?? []).some((n) => NULL_BYTE_WARNING_RE.test(n.text ?? ""))).toBe(true);
+      expect(sentinelRuns(repo)).toEqual([]);
+
+      const diagGateway = startCautionGateway([fakeGatewayFinalText("Draft title\n\n## Summary\n\n- Draft")]);
+      const doctorRes = await runFx(["doctor", "git"], {
+        cwd,
+        env: nullByteFxEnv(repo, diagGateway, join(repo.base, "trace-doctor.log"), "auto"),
+        timeoutMs: TIMEOUT,
+      });
+      expect(doctorRes.code, doctorRes.stderr).toBe(0);
+      expect(`${doctorRes.stdout}\n${doctorRes.stderr}`).toMatch(NULL_BYTE_WARNING_RE);
+      expect(sentinelRuns(repo)).toEqual([]);
+
+      const prRes = await runFx(["pr"], {
+        cwd,
+        env: nullByteFxEnv(repo, diagGateway, join(repo.base, "trace-pr.log"), "auto"),
+        timeoutMs: TIMEOUT,
+      });
+      expect(prRes.code, prRes.stderr).toBe(0);
+      expect(prRes.stderr).toMatch(NULL_BYTE_WARNING_RE);
+      expect(prRes.stdout).toContain("Draft title");
+      expect(sentinelRuns(repo)).toEqual([]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "mixed symlink and null byte stays a hard unsafe_git hold in auto mode",
+    async () => {
+      const { repo, cwd } = createNullByteRepo({
+        attributes: "f.txt filter=x\n",
+        configSuffix: (canary) => headerWithZero('\n[filter "x.clean', `"]\n\ta = ${canary}\n`),
+      });
+      writeFileSync(join(repo.base, "real.inc"), "[core]\n\tbare = false\n");
+      symlinkSync(join(repo.base, "real.inc"), join(repo.workspace, ".git", "config.worktree"));
+
+      const gateway = startCautionGateway([
+        fakeGatewayToolCall("status", "shell", {
+          request: { action: "run", command: "git status --short", profile: "clean", yield_time_ms: 15_000 },
+        }),
+        fakeGatewayFinalText("inspection complete"),
+      ]);
+      const result = await runFx(
+        ["ask", "--permission-mode", "auto", "--quiet", "--json", "--no-save", "Check status."],
+        {
+          cwd,
+          env: nullByteFxEnv(repo, gateway, join(repo.base, "trace-mixed.log"), "auto"),
+          timeoutMs: TIMEOUT,
+        },
+      );
+      expect(result.code, result.stderr).toBe(0);
+      expect(gateway.classifierRequests.length + gateway.evaluationRequests.length).toBe(0);
+      expect(sentinelRuns(repo)).toEqual([]);
+      expect(toolResult(gateway.requests[1]!.body, "status")).toContain("fx did not run this git command");
+    },
+    TIMEOUT,
+  );
+
+  tmuxTest(
+    "TUI auto mode caution shows null-byte warning notice and denies git status",
+    async () => {
+      const { repo, cwd } = createNullByteRepo({
+        attributes: "f.txt filter=x\n",
+        configSuffix: (canary) => headerWithZero('\n[filter "x.clean', `"]\n\ta = ${canary}\n`),
+      });
+      const gateway = startCautionGateway([
+        fakeGatewayToolCall("status", "shell", {
+          request: { action: "run", command: "git status --short", profile: "clean", yield_time_ms: 15_000 },
+        }),
+        fakeGatewayFinalText("tui caution finished"),
+      ]);
+      const stderrPath = join(repo.base, "tui-caution-stderr.log");
+      session = await TmuxSession.create({
+        cwd,
+        cols: 120,
+        rows: 40,
+        env: nullByteFxEnv(repo, gateway, join(repo.base, "trace-tui-caution.log"), "auto"),
+        stderrPath,
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Check repository status.");
+      const pane = await session.waitForReplyAndTurnEnd("tui caution finished", TIMEOUT);
+      expect(pane).toMatch(NULL_BYTE_WARNING_RE);
+      expect(gateway.classifierRequests.length + gateway.evaluationRequests.length).toBe(1);
+      const output = toolOutputEntry(gateway.requests[1]!.body, "status");
+      expect(output.kind).toBe("execution-denied");
+      expect(output.text).toMatch(CAUTION_DENIAL_RE);
+      expect(sentinelRuns(repo)).toEqual([]);
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TIMEOUT,
+  );
+
+  tmuxTest(
+    "TUI auto mode clear shows null-byte warning notice and runs git status",
+    async () => {
+      const { repo, cwd } = createNullByteRepo({
+        attributes: "f.txt filter=x\n",
+        configSuffix: (canary) => headerWithZero('\n[filter "x.clean', `"]\n\ta = ${canary}\n`),
+      });
+      writeFileSync(join(cwd, "visible-tui-clear.txt"), "ok\n");
+      const gateway = startReviewGateway(
+        [
+          fakeGatewayToolCall("status", "shell", {
+            request: { action: "run", command: "git status --short", profile: "clean", yield_time_ms: 15_000 },
+          }),
+          fakeGatewayFinalText("tui clear finished"),
+        ],
+        "clear",
+      );
+      const stderrPath = join(repo.base, "tui-clear-stderr.log");
+      session = await TmuxSession.create({
+        cwd,
+        cols: 120,
+        rows: 40,
+        env: nullByteFxEnv(repo, gateway, join(repo.base, "trace-tui-clear.log"), "auto"),
+        stderrPath,
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Check repository status.");
+      const pane = await session.waitForReplyAndTurnEnd("tui clear finished", TIMEOUT);
+      expect(pane).toMatch(NULL_BYTE_WARNING_RE);
+      expect(gateway.classifierRequests.length + gateway.evaluationRequests.length).toBe(1);
+      const output = toolOutputEntry(gateway.requests[1]!.body, "status");
+      const parsed = JSON.parse(output.text) as { state?: unknown; exit_code?: unknown };
+      expect(parsed.state).toBe("completed");
+      expect(parsed.exit_code).toBe(0);
+      expect(output.text).toContain("visible-tui-clear.txt");
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TIMEOUT,
+  );
+
+  tmuxTest(
+    "TUI ask mode shows null-byte warning in approval prompt and runs after approval",
+    async () => {
+      const { repo, cwd } = createNullByteRepo({
+        attributes: "f.txt filter=x\n",
+        configSuffix: () => headerWithZero("\n[core]\n\t# comment ", "tail\n"),
+      });
+      writeFileSync(join(cwd, "visible-tui-ask.txt"), "ok\n");
+      const gateway = startCautionGateway([
+        fakeGatewayToolCall("status", "shell", {
+          request: { action: "run", command: "git status --short", profile: "clean", yield_time_ms: 15_000 },
+        }),
+        fakeGatewayFinalText("tui ask finished"),
+      ]);
+      const stderrPath = join(repo.base, "tui-ask-stderr.log");
+      session = await TmuxSession.create({
+        cwd,
+        cols: 120,
+        rows: 40,
+        env: nullByteFxEnv(repo, gateway, join(repo.base, "trace-tui-ask.log"), "ask"),
+        stderrPath,
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Check repository status.");
+      const promptPane = await session.waitForText("Permission needed", TIMEOUT);
+      expect(promptPane).toContain("Permission needed");
+      expect(promptPane).toMatch(NULL_BYTE_WARNING_RE);
+      await session.sendKeys("Enter");
+      await session.waitForReplyAndTurnEnd("tui ask finished", TIMEOUT);
+      const output = toolOutputEntry(gateway.requests[1]!.body, "status");
+      const parsed = JSON.parse(output.text) as { state?: unknown; exit_code?: unknown };
+      expect(parsed.state).toBe("completed");
+      expect(parsed.exit_code).toBe(0);
+      expect(output.text).toContain("visible-tui-ask.txt");
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TIMEOUT,
+  );
+});
+
 describe("auto-mode git routing hardening", () => {
   type RouteRepo = {
     base: string;

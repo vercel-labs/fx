@@ -58,6 +58,7 @@ const provider_set = @import("../gateway/provider_set.zig");
 const execution_process_provider = @import("../execution/process_provider.zig");
 const github_publish = @import("../github/github_publish.zig");
 const github_workflows = @import("../github/github_workflows.zig");
+const safe_git = @import("../shell_command/safe_git.zig");
 const host = @import("../hosts/host.zig");
 const login_flow = @import("../auth/login_flow.zig");
 const pending_revocation = @import("../auth/pending_revocation.zig");
@@ -3646,6 +3647,13 @@ fn runGithubWorkflow(
         .issue => try github_workflows.buildPrompt(alloc, workflow, workflowLanguagePlaceholder(), opts.context),
     };
     defer alloc.free(prompt);
+
+    if (io_mod.realpathAlloc(alloc, ".")) |cwd| {
+        defer alloc.free(cwd);
+        if (try safe_git.repoConfigHasNullByte(alloc, cwd)) {
+            try writeStderr(deps, safe_git.repo_config_null_byte_warning ++ "\n");
+        }
+    } else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
 
     const workflow_cfg = workflowConfigWithLaunchModifiers(cfg, launch_modifiers);
     if (!opts.create) {

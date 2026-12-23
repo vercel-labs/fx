@@ -5108,6 +5108,7 @@ fn readSmallFile(arena: Allocator, path: []const u8, max_bytes: usize) ![]const 
 }
 
 fn parseGitHubRepoIdentityFromConfig(arena: Allocator, config: []const u8) !?GitHubRepoIdentity {
+    if (std.mem.findScalar(u8, config, 0) != null) return null;
     var in_origin = false;
     var lines = std.mem.splitScalar(u8, config, '\n');
     while (lines.next()) |line| {
@@ -6708,4 +6709,18 @@ test "rule updates handle nested edits/deletions and materialize reused rules wh
     try std.testing.expect(std.mem.find(u8, root_deleted.content.?, "SHARED_RULES_V1") != null);
     try std.testing.expectEqual(@as(usize, 1), root_deleted.removed.len);
     try std.testing.expectEqualStrings(root_path, root_deleted.removed[0]);
+}
+
+test "git config null byte rejected when parsing GitHub repo identity" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const clean = "[remote \"origin\"]\n\turl = https://github.com/org/repo.git\n";
+    const parsed = (try parseGitHubRepoIdentityFromConfig(arena, clean)).?;
+    try std.testing.expectEqualStrings("org/repo", parsed.repo);
+    try std.testing.expectEqualStrings("repo", parsed.repo_name);
+
+    const with_nul = "[remote \"origin\"]\n\turl = https://github.com/org/repo.git\n# note\x00\n";
+    try std.testing.expectEqual(@as(?GitHubRepoIdentity, null), try parseGitHubRepoIdentityFromConfig(arena, with_nul));
 }

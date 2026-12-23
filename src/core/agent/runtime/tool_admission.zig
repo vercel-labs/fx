@@ -1155,6 +1155,15 @@ pub fn requestToolPermissionTraced(
         return permissionErrorOutcome(arena, call, mode, err, target_class, ctx);
     };
     if (hooks.observer) |observer| observer.emit(.{ .permission_end = .{ .call = call, .decision = outcome.decision } });
+    if (revalidation == null) if (outcome.warning) |warning| {
+        hooks.pushWarningNotice(warning) catch |err| debug_trace.eventf(
+            "permission",
+            "warning_notice_failed",
+            ctx,
+            "call_id={s} name={s} err={s}",
+            .{ call.id, call.name, @errorName(err) },
+        );
+    };
     tracePermissionOutcome(call, mode, local_grants.len, target_class, ctx, outcome);
     return outcome;
 }

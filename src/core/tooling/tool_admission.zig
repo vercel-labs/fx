@@ -1581,7 +1581,11 @@ fn promptUnavailableReview(
         "event=auto_review_unavailable_prompt tool_name={s} fallback_reason={s} call_id={s}",
         .{ call.name, if (hold.auto_review_failure) |failure| @tagName(failure) else "none", call.id },
     );
-    const asked = promptPermissionOutcome(input, arena, call, null, label_override, .approval_required, hold.review_explanation) catch |err| switch (err) {
+    const explanation = if (hold.warning) |w|
+        if (hold.review_explanation) |base| try arena.print("{s} {s}", .{ w, base }) else w
+    else
+        hold.review_explanation;
+    const asked = promptPermissionOutcome(input, arena, call, null, label_override, .approval_required, explanation) catch |err| switch (err) {
         error.OutOfMemory, error.Cancelled => return err,
         // A subagent whose request has no turn to wait in cannot ask.
         else => {
@@ -1590,7 +1594,9 @@ fn promptUnavailableReview(
         },
     };
     if (asked.decision == .permission_required) return hold;
-    return asked;
+    var result = asked;
+    if (result.warning == null) result.warning = hold.warning;
+    return result;
 }
 
 /// Names the call whose prompt about a review with no decision could not
@@ -1644,6 +1650,7 @@ fn automaticReviewOutcome(
     targets: []const permissions.PermissionCallTarget,
     is_dynamic_tool: bool,
     file_authorization: ?file_mutation_contract.FileExecutionAuthorization,
+    git_config_warning: ?[]const u8,
 ) !command_admission.PermissionOutcome {
     if (!input.auto_classifier.enabled()) {
         return reviewerUnavailableOutcome(input, arena, call, .reviewer_unconfigured);
@@ -1673,6 +1680,7 @@ fn automaticReviewOutcome(
         return (try permissionTargetRefusal(arena, call, err)) orelse return err;
     };
     var attempt_log: permission_auto_classifier.AttemptLog = .{};
+    if (request.action == .command) request.action.command.git_config_warning = git_config_warning;
     request.attempt_log = &attempt_log;
     const review = try runAutomaticReview(input, arena, call, request);
     if (try nonAllowAutoReviewOutcome(arena, review, &attempt_log)) |blocked| return blocked;
@@ -1828,6 +1836,8 @@ fn resolveOrdinaryPermissionOutcome(
     permission_mode: PermissionMode,
 ) !command_admission.PermissionOutcome {
     const command_call = if (builtin_tools_built) try isRunCommandCall(input, arena, call) else false;
+    var skip_reversible_auto = false;
+    var warning: ?[]const u8 = null;
     if (command_call) {
         const default_outcome = try defaultRunCommandPermissionOutcome(
             input,
@@ -1836,6 +1846,16 @@ fn resolveOrdinaryPermissionOutcome(
             permission_mode,
         );
         if (default_outcome.execution_authority != null or default_outcome.tool_failure != null) return default_outcome;
+        if (default_outcome.warning) |w| {
+            warning = w;
+            skip_reversible_auto = true;
+        } else if (try runCommandContextOrNull(input, arena, call)) |command| {
+            if (command_effect.startsWithGit(command.command) and
+                try command_effect.repoConfigHasNullByte(arena, command.resolved_cwd))
+            {
+                warning = command_effect.git_config_null_byte_warning;
+            }
+        }
     }
     if (toolApprovalPolicy(input, call.name) == .ask_only) {
         return if (permission_mode == .auto)
@@ -1857,7 +1877,8 @@ fn resolveOrdinaryPermissionOutcome(
     if (permission_mode == .auto) {
         if (command_call) {
             const command = try runCommandContext(input, arena, call);
-            if (command.execution_mode == .captured and
+            if (!skip_reversible_auto and
+                command.execution_mode == .captured and
                 command.monitor_kind != .scheduled and
                 try command_effect.knownReversibleAutoCommand(
                     arena,
@@ -1866,25 +1887,32 @@ fn resolveOrdinaryPermissionOutcome(
                 ))
             {
                 switch (startupNamesForAuto(input, command, try shellCallRequestsReload(arena, call))) {
-                    .clear => |grant_epoch| return withShellGrantEpoch(
-                        shellPermissionOutcome(command, .once, .auto_mode),
-                        grant_epoch,
-                    ),
+                    .clear => |grant_epoch| {
+                        var auto_outcome = withShellGrantEpoch(
+                            shellPermissionOutcome(command, .once, .auto_mode),
+                            grant_epoch,
+                        );
+                        auto_outcome.warning = warning;
+                        return auto_outcome;
+                    },
                     .review => {},
                 }
             }
         }
-        return automaticReviewOutcome(
+        var reviewed = try automaticReviewOutcome(
             input,
             arena,
             call,
             targets,
             is_dynamic_tool,
             null,
+            warning,
         );
+        reviewed.warning = warning;
+        return reviewed;
     }
 
-    return .{ .decision = .permission_required };
+    return .{ .decision = .permission_required, .warning = warning };
 }
 
 fn resolveFileMutationAdmission(
@@ -2017,6 +2045,7 @@ fn resolveFileMutationPreflightAdmission(
                     targets,
                     false,
                     authorization,
+                    null,
                 );
                 if (reviewed.decision != .permission_required) {
                     if (unavailableReviewAsks(input, reviewed)) break :blk .{ .prompt = .{
@@ -2814,18 +2843,17 @@ fn requestPermissionOutcomeResolved(
         blocked.requirement = unavailable_requirement;
         return bindVisionPathExecutionAuthority(blocked, vision_path_authority);
     }
-    return bindVisionPathExecutionAuthority(
-        try promptPermissionOutcome(
-            input,
-            arena,
-            call,
-            resolution.auto_review_result,
-            vision_path_label,
-            unavailable_requirement,
-            null,
-        ),
-        vision_path_authority,
+    var asked = try promptPermissionOutcome(
+        input,
+        arena,
+        call,
+        resolution.auto_review_result,
+        vision_path_label,
+        unavailable_requirement,
+        resolution.warning,
     );
+    if (asked.warning == null) asked.warning = resolution.warning;
+    return bindVisionPathExecutionAuthority(asked, vision_path_authority);
 }
 
 pub fn appendGrants(
@@ -3930,6 +3958,8 @@ fn defaultRunCommandPermissionOutcome(
         // not make safe does not run at all.
         .approval_required => |reason| if (reason == .unsafe_git and permission_mode == .auto)
             .{ .tool_failure = unsafe_git_hold_output }
+        else if (reason == .git_config_null_byte)
+            .{ .decision = .permission_required, .warning = command_effect.git_config_null_byte_warning }
         else
             .{ .decision = .permission_required },
     };
@@ -7401,6 +7431,7 @@ const FakeAutoClassifier = struct {
     proven_current_branch: ?[]const u8 = null,
     action_tag: ?std.meta.Tag(permission_auto_classifier.Action) = null,
     exact_command: ?[]const u8 = null,
+    git_config_warning: ?[]const u8 = null,
     exact_arguments_json: ?[]const u8 = null,
     schema_json: ?[]const u8 = null,
     file_display_path: ?[]const u8 = null,
@@ -7423,7 +7454,10 @@ const FakeAutoClassifier = struct {
         self.action_tag = std.meta.activeTag(request.action);
         switch (request.action) {
             .shell_input => |shell_input| self.exact_arguments_json = shell_input.arguments_json,
-            .command => |command| self.exact_command = command.command,
+            .command => |command| {
+                self.exact_command = command.command;
+                self.git_config_warning = command.git_config_warning;
+            },
             .file_mutation => |file| {
                 self.file_display_path = file.display_path;
                 self.file_additions = file.additions;
@@ -10655,6 +10689,101 @@ test "automatic git that safe git refuses is held instead of running plain git" 
         try std.testing.expectEqual(ToolPermissionDecision.permission_required, asked.decision);
     }
     try std.testing.expectEqual(@as(usize, 0), fake.calls);
+}
+
+test "git config null byte skips reversible auto and routes to review" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace/.git/objects");
+    try tmp.dir.createDirPath(std.testing.io, "workspace/.git/refs");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/.git/HEAD", .data = "ref: refs/heads/main\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/.git/config", .data = "[filter \"x.clean\x00\"]\n\ta = /bin/true\n" });
+
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var fake = FakeAutoClassifier{ .decision = .caution };
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify),
+    );
+    input.workspace_root = try io_mod.dirRealpathAlloc(arena, tmp.dir, "workspace");
+
+    const call: ToolCall = .{ .id = "nul-git-status", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git status\",\"profile\":\"clean\"}" };
+    const caution = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+    try std.testing.expectEqual(ToolPermissionDecision.deny, caution.decision);
+    try std.testing.expect(caution.tool_failure == null);
+    try std.testing.expect(caution.execution_authority == null);
+    try std.testing.expectEqualStrings(command_effect.git_config_null_byte_warning, caution.warning.?);
+    try std.testing.expectEqualStrings(command_effect.git_config_null_byte_warning, fake.git_config_warning.?);
+
+    fake.decision = .clear;
+    const cleared = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+    try std.testing.expectEqual(@as(usize, 2), fake.calls);
+    try std.testing.expectEqual(ToolPermissionDecision.once, cleared.decision);
+    try std.testing.expect(cleared.execution_authority.?.run_command == .shell_allowed);
+    try std.testing.expectEqualStrings(command_effect.git_config_null_byte_warning, cleared.warning.?);
+
+    // Ask mode without a prompter preserves the warning.
+    const ask_no_prompt = try requestPermissionOutcome(input, arena, call, .ask, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.permission_required, ask_no_prompt.decision);
+    try std.testing.expectEqualStrings(command_effect.git_config_null_byte_warning, ask_no_prompt.warning.?);
+
+    // Ask mode and unavailable-review fallback both pass the warning in explanation and preserve it.
+    var recording = RecordingPrompter{ .decision = .once };
+    var prompt_input = input;
+    prompt_input.permission_prompter = recording.personPrompter();
+    const ask_prompted = try requestPermissionOutcome(prompt_input, arena, call, .ask, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.once, ask_prompted.decision);
+    try std.testing.expect(std.mem.find(u8, recording.last_explanation.?, command_effect.git_config_null_byte_warning) != null);
+    try std.testing.expectEqualStrings(command_effect.git_config_null_byte_warning, ask_prompted.warning.?);
+
+    fake.invalid = true;
+    fake.invalid_reason = .transport_call_failed;
+    recording.last_explanation = null;
+    const unavail_prompted = try requestPermissionOutcome(prompt_input, arena, call, .auto, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.once, unavail_prompted.decision);
+    try std.testing.expect(std.mem.find(u8, recording.last_explanation.?, command_effect.git_config_null_byte_warning) != null);
+    try std.testing.expectEqualStrings(command_effect.git_config_null_byte_warning, unavail_prompted.warning.?);
+
+    // User profile preserves existing routing while still attaching the warning.
+    const calls_before_user = fake.calls;
+    const user_call: ToolCall = .{ .id = "nul-git-user", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git status\",\"profile\":\"user\"}" };
+    const user_outcome = try requestPermissionOutcome(input, arena, user_call, .auto, &.{});
+    try std.testing.expectEqual(calls_before_user, fake.calls);
+    try std.testing.expectEqual(ToolPermissionDecision.once, user_outcome.decision);
+    try std.testing.expectEqual(command_admission.ShellAuthorizationSource.auto_mode, user_outcome.execution_authority.?.run_command.shell_allowed.source);
+    try std.testing.expectEqualStrings(command_effect.git_config_null_byte_warning, user_outcome.warning.?);
+
+    // Embedded null byte in a filter header also routes to review with a warning.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/.git/config", .data = "[filter \"z\x00\"]\n\tclean = /bin/true\n" });
+    fake.invalid = false;
+    fake.invalid_reason = null;
+    fake.decision = .caution;
+    const z_outcome = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.deny, z_outcome.decision);
+    try std.testing.expectEqualStrings(command_effect.git_config_null_byte_warning, z_outcome.warning.?);
+
+    // Allocation failures propagate cleanly on null-byte git admission.
+    for ([_]PermissionMode{ .ask, .auto }) |mode| {
+        try std.testing.checkAllAllocationFailures(
+            testing_allocator.no_resize,
+            checkShellAdmissionAllocationFailures,
+            .{ input, call, mode },
+        );
+    }
+
+    // Mixed symlink and null byte stays a hard unsafe_git hold.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "target.inc", .data = "" });
+    try tmp.dir.symLink(std.testing.io, "../../target.inc", "workspace/.git/config.worktree", .{});
+    const calls_before_mixed = fake.calls;
+    const mixed = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+    try std.testing.expectEqual(calls_before_mixed, fake.calls);
+    try std.testing.expectEqualStrings(unsafe_git_hold_output, mixed.tool_failure.?);
 }
 
 test "session deny narrows configured command allow" {

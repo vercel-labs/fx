@@ -840,6 +840,7 @@ fn appendGitCheck(checks: *std.ArrayList(Check), alloc: Allocator, workspace_roo
                 .git_version_unknown => .{ "fx could not read the version of git", "git --version" },
                 .git_too_old => .{ "git is too old for fx", "update git" },
                 .repo_config_unavailable => .{ "fx could not read this repository's git config", "git config --list --show-origin" },
+                .repo_config_null_byte => .{ safe_git.repo_config_null_byte_warning, "remove the null byte from the repository's git config" },
                 .unsupported_filter_name => .{ "this repository's git config names a filter fx cannot turn off, so fx does not run git here", "rename that filter in the repository's git config so its name has no =" },
                 .repository_mismatch => .{ "git would use a different repository than the one fx read here", "check GIT_DIR and GIT_WORK_TREE" },
                 .hook_config_unavailable => .{ "fx could not list the hooks your git config defines", "git config --get-regexp '^hook\\..*\\.command$'" },
@@ -2111,4 +2112,25 @@ test "golden byte-exact doctor_runtime check details and fixes" {
             try std.testing.expectEqual(@as(?[]const u8, null), got.fix);
         }
     }
+}
+
+test "git config null byte warns in doctor git check" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "repo/.git/objects");
+    try tmp.dir.createDirPath(std.testing.io, "repo/.git/refs");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "repo/.git/HEAD", .data = "ref: refs/heads/main\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "repo/.git/config", .data = "[filter \"z\x00\"]\n\tclean = /bin/true\n" });
+    const repo = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "repo");
+    defer alloc.free(repo);
+    var checks: std.ArrayList(Check) = .empty;
+    defer {
+        for (checks.items) |*entry| entry.deinit(alloc);
+        checks.deinit(alloc);
+    }
+    try std.testing.expect(try appendGitCheck(&checks, alloc, repo));
+    try std.testing.expectEqual(@as(usize, 1), checks.items.len);
+    try std.testing.expectEqual(CheckStatus.warn, checks.items[0].status);
+    try std.testing.expect(std.mem.find(u8, checks.items[0].detail, "null byte") != null);
 }

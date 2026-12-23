@@ -18,17 +18,17 @@
 \* reads the repository (GIT_DIR unset), which every capture property catches.
 EXTENDS Naturals, Sequences
 
-CONSTANTS HoldEnabled, CaptureIsolated
+CONSTANTS HoldEnabled, CaptureIsolated, NulRoutesToReview
 
 Callers == {"agent", "capture"}
 Modes == {"auto", "ask"}
 Envs == {"clean", "user"}
 Cmds == {"status", "status_other", "diff", "log"}
-Repos == {"clean", "poisoned", "unreadable", "mismatch", "notrepo"}
+Repos == {"clean", "poisoned", "unreadable", "mismatch", "notrepo", "null_byte"}
 \* Whether the trusted git exists and is new enough for the store route.
 StoreGits == {"supported", "missing"}
 \* Repository states whose own config names a program.
-Poisoned == {"poisoned", "unreadable", "mismatch"}
+Poisoned == {"poisoned", "unreadable", "mismatch", "null_byte"}
 \* Forms the planner sends to safe git (status --short, diff --stat,
 \* log --oneline -n 3); status_other is `git status --ignored`.
 Allowlisted == {"status", "diff", "log"}
@@ -64,6 +64,7 @@ PlanResult ==
     IF caller = "capture" THEN
         IF storeGit = "supported" THEN "capture_store" ELSE "capture_unavailable"
     ELSE IF env = "user" \/ mode # "auto" THEN "dynamic_shell"
+    ELSE IF repo = "null_byte" THEN "git_config_null_byte"
     ELSE IF repo \in Refuses THEN "unsafe_git"
     ELSE IF cmd \notin Allowlisted THEN "unsupported_argument"
     ELSE "direct"
@@ -73,6 +74,7 @@ AdmitResult ==
     ELSE IF plan = "direct" THEN "direct"
     ELSE IF mode = "ask" THEN "prompt"
     ELSE IF plan = "unsafe_git" /\ HoldEnabled THEN "held"
+    ELSE IF plan = "git_config_null_byte" /\ NulRoutesToReview THEN "review"
     ELSE IF cmd \in Reversible THEN "approved_shell"
     ELSE "review"
 
@@ -113,10 +115,12 @@ TypeOK ==
 
 \* G1: in auto mode, a command safe git refused never reaches plain git.
 HoldSafety == (pc = "done" /\ mode = "auto" /\ plan = "unsafe_git") => route # "approved_shell"
+\* In clean environment, a repo config with a null byte never runs unreviewed.
+NulConfigSafety == (caller = "agent" /\ pc = "done" /\ repo = "null_byte" /\ env = "clean") => route \notin {"direct", "approved_shell"}
 \* Safe git never runs a repository program.
 DirectNeverFires == route = "direct" => ~fired
 \* Programs run only on the documented shell path.
-ExposureOnlyDocumented == fired => (route \in {"approved_shell", "review"} /\ (env = "user" \/ cmd \notin Allowlisted))
+ExposureOnlyDocumented == fired => (route \in {"approved_shell", "review"} /\ (env = "user" \/ cmd \notin Allowlisted \/ (route = "review" /\ repo = "null_byte")))
 \* A capture never runs a program its repository configures.
 CaptureNeverFires == route \in CaptureRoutes => ~fired
 \* A capture never writes the user's index.

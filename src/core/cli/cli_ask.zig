@@ -3878,6 +3878,7 @@ fn finishCliPermissionOutcome(
     outcome: command_admission.PermissionOutcome,
 ) !command_admission.PermissionOutcome {
     if (outcome.decision != .permission_required) return outcome;
+    if (outcome.warning) |warning| try pushSystemNotice(@ptrCast(ctx), warning);
     const label = try tool_presentation.formatPlainAction(arena, .{
         .tool_registry = tool_ctx.tool_registry,
         .call = try tool_runtime.withMcpToolName(tool_ctx, arena, call),
@@ -3970,6 +3971,11 @@ fn requestCliPermission(
     _: ?[]const PermissionGrant,
 ) anyerror!permission_request.OwnedPermissionResponse {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
+    if (request.explanation) |explanation| {
+        if (cliContextPermissionPromptAllowed(ctx) and !cliPermissionPromptHungUp(ctx.output_mode, ctx.prompt_permissions, std.Io.File.stdin().handle)) {
+            try pushSystemNotice(raw_ctx, explanation);
+        }
+    }
     return cliPermissionResponse(alloc, try promptCliPermissionApproval(ctx, request.label, null));
 }
 
@@ -9979,6 +9985,47 @@ test "piped fx ask starts a permission prompt on its own line after an unended a
     try std.testing.expectEqual(@as(usize, 1), prompt.calls);
     try std.testing.expectEqualStrings("I'll write hello.txt now.", stdout_capture.bytes.items);
     try std.testing.expectEqualStrings("\nfx wants to run:\n  file_mutation\n\nApprove? [y/N] ", stderr_capture.bytes.items);
+}
+
+test "git config null byte prints explanation on CLI permission prompt" {
+    const alloc = std.testing.allocator;
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var prompt = TestPermissionPrompt{ .result = .deny };
+    var deps = testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup);
+    deps.permission_approval_prompt_ctx = @ptrCast(&prompt);
+    deps.permission_approval_prompt = TestPermissionPrompt.prompt;
+    var ctx = AskContext.init(alloc, testConfig(), deps, "/tmp/workspace");
+    defer ctx.deinit();
+    ctx.output_mode = .raw;
+
+    const call: ToolCall = .{ .id = "c1", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git diff\"}" };
+    var response = try requestCliPermission(@ptrCast(&ctx), alloc, .{
+        .label = "git diff",
+        .command = "git diff",
+        .explanation = "Git config contains a null byte and cannot be verified automatically.",
+    }, call, null, null);
+    defer response.deinit();
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "null byte") != null);
+
+    // Non-interactive permission required emits the warning to stderr and JSON notices before failing.
+    stderr_capture.bytes.clearRetainingCapacity();
+    ctx.output_mode = .json;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const warning = "Git config contains a null byte and cannot be verified automatically.";
+    try std.testing.expectError(
+        error.NonInteractivePermissionRequired,
+        finishCliPermissionOutcome(&ctx, cliAdmissionContext(&ctx, &.{}, null), arena_state.allocator(), call, .ask, .{
+            .decision = .permission_required,
+            .warning = warning,
+        }),
+    );
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, warning) != null);
+    try std.testing.expectEqual(@as(usize, 1), ctx.notice_log.items.items.len);
+    try std.testing.expectEqualStrings(warning, ctx.notice_log.items.items[0].text);
 }
 
 test "a command's request whose cancel came while it waited for an earlier prompt shows no prompt" {
