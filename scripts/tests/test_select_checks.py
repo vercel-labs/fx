@@ -566,6 +566,7 @@ class MacosCoverageSelfCheckTests(unittest.TestCase):
         "src/core/app/app_callbacks.zig": "Linux-only glibc mallinfo2 test (skipped on macOS).",
         "src/core/app/app_render_runtime.zig": "Test-only std.posix.poll on a local wakeup pipe.",
         "src/core/app/app_upgrade_runtime.zig": "Test-only std.posix.poll on a local wakeup pipe.",
+        "src/core/mcp_host/runtime.zig": "Test-only std.posix.poll on a local wakeup pipe.",
         "src/core/permissions/control_file_targets.zig": "Pure path/case-folding table for APFS/HFS+ (deterministic on Linux and macOS).",
         "src/core/permissions/permissions.zig": "Pure path/case-folding policy referencing APFS/HFS+ (deterministic on Linux and macOS).",
         "src/core/session/session_adapter.zig": "Test-only SIGXFSZ ignore around RLIMIT_FSIZE; storage/flock/fsync live in covered session_manager/storage.zig and session_layout.zig.",
