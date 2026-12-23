@@ -1210,7 +1210,7 @@ test("configured provider ACP names a missing first response and its setting in 
     }
     expect(waiting.attempt).toBe(1);
     expect(waiting.cause).toBe("dropped");
-    expect(waiting.message).toMatch(/^local did not send a first response within 500 ms; raise timeouts\.first_response_ms · retrying in \d+s \(try 2\)$/);
+    expect(waiting.message).toMatch(/^local did not send a first response within 500 ms; raise timeouts\.first_response_ms · in \d+s \(try 2\)$/);
     client.send({ jsonrpc: "2.0", method: "session/cancel", params: {} });
     let ended: any = null;
     while (ended === null) {
@@ -6582,7 +6582,7 @@ describe("acp: model-independent", () => {
         // The module's status shape, then a `recovered` that carries the
         // attempt that succeeded and the last failure.
         expect(allUpdates).toMatch(
-          /"modelResponseRecovery":\{"state":"waiting","attempt":1,"cause":"dropped","message":"Response ended early · retrying in 1s \(try 2\)"\}/,
+          /"modelResponseRecovery":\{"state":"waiting","attempt":1,"cause":"dropped","message":"Response ended early · in 1s \(try 2\)"\}/,
         );
         expect(allUpdates).toContain(
           '"modelResponseRecovery":{"state":"recovered","attempt":4,"cause":"server"}',
@@ -8397,7 +8397,8 @@ describe("acp: model-independent", () => {
         // A wait for try N reports N - 1, the sends so far, and try N on the
         // wire reports N, counted across both processes as the text counts.
         const named = reports.map((report) => {
-          const tryNumber = /\(try (\d+)\)$/.exec(report.message ?? "")?.[1];
+          const match = /(?:\(try (\d+)\)|· try (\d+))$/.exec(report.message ?? "");
+          const tryNumber = match?.[1] ?? match?.[2];
           return { state: report.state, attempt: report.attempt, tryNumber: tryNumber === undefined ? null : Number(tryNumber) };
         });
         expect(named[0]).toEqual({ state: "retrying", attempt: 2, tryNumber: 2 });
@@ -19486,7 +19487,7 @@ describe("acp: model-independent", () => {
             const named = Number(/\(try (\d+)\)/.exec(report.message)?.[1]);
             expect(report.attempt, JSON.stringify(reports)).toBe(report.state === "waiting" ? named - 1 : named);
           }
-          expect(reports[0]).toMatchObject({ state: "waiting", attempt: 1, message: "Waiting for safety review · retrying in 1s (try 2)" });
+          expect(reports[0]).toMatchObject({ state: "waiting", attempt: 1, message: "Waiting for safety review · in 1s (try 2)" });
           expect(reports[1]).toMatchObject({ state: "retrying", attempt: 2, message: "Waiting for safety review · retrying (try 2)" });
           expect(client.stderr).toBe("");
         } finally {
