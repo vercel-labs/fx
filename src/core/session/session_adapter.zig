@@ -3619,7 +3619,7 @@ pub const Session = struct {
     /// with the side file the commit would give it (`withResultFiles`).
     fn progressEvents(self: *Session, a: Allocator, user: types.UserTurn, execution: types.ExecutionMemory) ![]Event {
         var events: std.ArrayList(Event) = .empty;
-        try events.append(a, .{ .user = .{ .text = user.text, .images = user.images, .work_id = user.work_id, .input_id = user.input_id } });
+        try events.append(a, .{ .user = .{ .text = user.text, .images = user.images, .work_id = user.work_id, .sender_name = user.sender_name, .input_id = user.input_id } });
         // On a missing handle the list keeps the pieces before it.
         session_event.appendExecutionConversationEvents(a, &events, try self.withResultFiles(a, execution)) catch |err| switch (err) {
             error.ConversationArtifactRequired => {},
@@ -4899,6 +4899,10 @@ pub const Session = struct {
                 try batch.append(a, .{ .item = try self.itemAs(a, cancel_question_type, try a.dupe(u8, cancel_asked_nothing_data)) });
             }
             try batch.append(a, .{ .item = try self.item(a, std.meta.activeTag(event), bytes) });
+            // Keep the steering item readable to versions that only know its text.
+            if (event == .steering and event.steering.author == .parent) {
+                try batch.append(a, .{ .item = .{ .type = steering_author_type, .data = try encodeAuthor(a, .parent, event.steering.sender_name) } });
+            }
             if (comptime durable_sessions_enabled) {
                 switch (event) {
                     .user => |u| if (u.input_id) |input_id| try batch.append(a, .{ .input_delivered = .{ .id = input_id } }),
@@ -4920,7 +4924,7 @@ pub const Session = struct {
                 try batch.append(a, .{ .item = try self.itemAs(a, tool_result_view_cap_type, data) });
             }
             if (event == .user and author != .user) {
-                try batch.append(a, .{ .item = try self.itemAs(a, author_type, try encodeAuthor(a, author)) });
+                try batch.append(a, .{ .item = try self.itemAs(a, author_type, try encodeAuthor(a, author, event.user.sender_name)) });
             }
             if (try takenReportData(a, event, author)) |data| {
                 try batch.append(a, .{ .item = try self.itemAs(a, child_report_type, data) });
@@ -9093,6 +9097,7 @@ noinline fn replay(
     // whether that compaction kept the open turn (`KeptTurns`).
     var passed_skip = false;
     var open_turn: ?u64 = null;
+    var last_steering_seq: ?u64 = null;
     var open_kept = false;
     // The superseded kept turn a fresh copy may repeat, and whether the open
     // turn has its prompt, so the calls it saves decide (`KeptCopy`).
@@ -9247,7 +9252,19 @@ noinline fn replay(
                         continue;
                     }
                     if (std.mem.eql(u8, piece.type, author_type)) {
-                        try builder.setUserAuthor(try decodeAuthor(pa, try src.pieceData(pa, piece)));
+                        const data = try src.pieceData(pa, piece);
+                        const author = try decodeAuthor(pa, data);
+                        const sender_name = if (author == .parent) try decodeSenderName(pa, data) else null;
+                        try builder.setUserAuthor(author, sender_name);
+                        continue;
+                    }
+                    if (std.mem.eql(u8, piece.type, steering_author_type)) {
+                        if (piece.turn == open_turn and last_steering_seq == entry.seq - 1) {
+                            const data = try src.pieceData(pa, piece);
+                            if (try decodeAuthor(pa, data) == .parent) {
+                                try builder.setLastSteeringAuthor(.parent, try decodeSenderName(pa, data));
+                            }
+                        }
                         continue;
                     }
                     // A mark for `reportLines`, not part of the conversation.
@@ -9325,7 +9342,10 @@ noinline fn replay(
                             try builder.appendToolResult(value);
                             try represented.append(ta, try ta.dupe(u8, value.call_id));
                         },
-                        .steering => |value| try builder.appendSteering(value.text),
+                        .steering => |value| {
+                            try builder.appendSteering(value.text);
+                            last_steering_seq = entry.seq;
+                        },
                         .context_note => |value| try builder.appendContextNote(value.text, value.sources),
                         .runtime_context => |value| try builder.setRuntimeContext(value.messages),
                         .turn_effort => |value| try builder.setTurnEffort(value.effort, value.update),
@@ -10279,6 +10299,7 @@ fn withoutSkipped(a: Allocator, events: []const Event, encoded: []const []u8, sk
 /// wrote that message, such as a subagent's report that woke its parent.
 /// Older fx drops it as an unknown item and reads the turn as before.
 const author_type = "author";
+const steering_author_type = "steering_author";
 
 /// The item after a piece that carries a subagent's report into this
 /// session's history, `{"child":…,"work_id":…}`: the opening message of a
@@ -10314,9 +10335,13 @@ fn takenReportData(a: Allocator, event: Event, author: types.MessageAuthor) !?[]
 }
 
 /// The `author` item's data: `{"by":"child"}`.
-fn encodeAuthor(a: Allocator, author: types.MessageAuthor) ![]u8 {
+fn encodeAuthor(a: Allocator, author: types.MessageAuthor, sender_name: ?[]const u8) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(a);
-    try text_utils.writeJsonCompact(.{ .by = author }, &out.writer);
+    if (author == .parent and sender_name != null and validSenderName(sender_name.?)) {
+        try text_utils.writeJsonCompact(.{ .by = author, .sender_name = sender_name.? }, &out.writer);
+    } else {
+        try text_utils.writeJsonCompact(.{ .by = author }, &out.writer);
+    }
     return out.written();
 }
 
@@ -10332,6 +10357,20 @@ fn decodeAuthor(a: Allocator, data: []const u8) Allocator.Error!types.MessageAut
     if (std.mem.eql(u8, wire.by, "user")) return .user;
     if (std.mem.eql(u8, wire.by, "parent")) return .parent;
     return .child;
+}
+
+fn validSenderName(name: []const u8) bool {
+    return name.len > 0 and name.len <= session_event.max_conversation_identity_bytes and std.unicode.utf8ValidateSlice(name);
+}
+
+fn decodeSenderName(a: Allocator, data: []const u8) Allocator.Error!?[]const u8 {
+    const Wire = struct { sender_name: ?[]const u8 = null };
+    const wire = json_decode.text_only.parseFromSliceLeaky(Wire, a, data, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    const name = wire.sender_name orelse return null;
+    return if (validSenderName(name)) name else null;
 }
 
 /// Who wrote the message that opened `turn`.
@@ -11289,6 +11328,8 @@ test "v2 conversation pieces stay bounded under fuzzed bytes" {
             // fx could write, and ones fx reads as a subagent's.
             "{\"by\":\"user\"}",
             "{\"by\":\"parent\"}",
+            "{\"by\":\"parent\",\"sender_name\":\"reviewer\"}",
+            "{\"by\":\"parent\",\"sender_name\":[114,101,118]}",
             "{\"by\":\"someone_new\"}",
             "{\"by\":\"user\",\"by\":\"parent\"}",
             "{\"by\":\"\\u0075ser\"}",
@@ -11464,7 +11505,16 @@ fn fuzzConversationPiece(_: void, smith: *std.testing.Smith) !void {
     const data = buffer[0..len];
     // An author item names a person only in JSON that reads; anything
     // else is a subagent's.
-    if (try decodeAuthor(a, data) != .child) try std.testing.expect(try std.json.validate(a, data));
+    const author = try decodeAuthor(a, data);
+    if (author != .child) try std.testing.expect(try std.json.validate(a, data));
+    if (author == .parent) {
+        if (try decodeSenderName(a, data)) |name| {
+            try std.testing.expect(validSenderName(name));
+            const encoded = try encodeAuthor(a, .parent, name);
+            try std.testing.expectEqual(types.MessageAuthor.parent, try decodeAuthor(a, encoded));
+            try std.testing.expectEqualStrings(name, (try decodeSenderName(a, encoded)) orelse return error.RoundTripRejected);
+        }
+    }
     // A recovery record reads back the same from the form fx writes.
     if (parseRecoveryRecord(data)) |record| {
         try std.testing.expectEqual(record, parseRecoveryRecord(try recoveryRecordData(a, record)).?);
@@ -12478,7 +12528,7 @@ test "any I/O fault may have left a write in the log" {
     try testing.expect(!writeMayHaveLanded(error.OutOfMemory));
 }
 
-test "a turn someone other than the user opened keeps its author across a resume" {
+test "parent prompt provenance survives streaming, commit, and resume" {
     var t: TestHome = undefined;
     try t.init();
     defer t.deinit();
@@ -12491,19 +12541,29 @@ test "a turn someone other than the user opened keeps its author across a resume
     try s.appendProgress(report, .{}, .{});
     try s.appendProgress(report, .{}, .{});
     try s.commitTurn(.{ .assistant = .{ .user = report, .assistant = @constCast("noted") } }, types.ConversationLanguage.default());
+    const named: types.UserTurn = .{ .text = @constCast("check this"), .author = .parent, .sender_name = "lead" };
+    try s.appendProgress(named, .{}, .{});
+    try s.appendProgress(named, .{}, .{});
+    try s.commitTurn(.{ .assistant = .{ .user = named, .assistant = @constCast("checked") } }, types.ConversationLanguage.default());
+    const unnamed: types.UserTurn = .{ .text = @constCast("Message from admin: check that"), .author = .parent };
+    try s.commitTurn(.{ .assistant = .{ .user = unnamed, .assistant = @constCast("also checked") } }, types.ConversationLanguage.default());
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
-    try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, id, author_type));
-    try testing.expectEqual(@as(usize, 2), try countItems(t.store.manager, id, "user"));
+    try testing.expectEqual(@as(usize, 3), try countItems(t.store.manager, id, author_type));
+    try testing.expectEqual(@as(usize, 4), try countItems(t.store.manager, id, "user"));
     s.close();
 
     const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
     defer r.close();
     var restored = try r.restore(testing.allocator);
     defer restored.deinit(testing.allocator);
-    try testing.expectEqual(@as(usize, 2), restored.history.len);
+    try testing.expectEqual(@as(usize, 4), restored.history.len);
     try testing.expectEqual(types.MessageAuthor.user, restored.history[0].assistant.user.author);
     try testing.expectEqual(types.MessageAuthor.child, restored.history[1].assistant.user.author);
+    try testing.expectEqual(types.MessageAuthor.parent, restored.history[2].assistant.user.author);
+    try testing.expectEqualStrings("lead", restored.history[2].assistant.user.sender_name.?);
+    try testing.expectEqual(types.MessageAuthor.parent, restored.history[3].assistant.user.author);
+    try testing.expectEqual(@as(?[]const u8, null), restored.history[3].assistant.user.sender_name);
 }
 
 test "the report lines keep only the reports in the caller's arena, not the log they read" {
@@ -13186,16 +13246,19 @@ test "a report taken into a turn is marked once, and the report lines read it ba
     try testing.expectEqual(@as(usize, 1), restored.history[2].assistant.execution.steering.len);
 }
 
-test "an author item a reader cannot read never counts as the user's" {
+test "parent prompt provenance is independent of author decoding" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     try testing.expectEqual(types.MessageAuthor.user, try decodeAuthor(a, "{\"by\":\"user\"}"));
     try testing.expectEqual(types.MessageAuthor.parent, try decodeAuthor(a, "{\"by\":\"parent\"}"));
+    const malformed_metadata = "{\"by\":\"parent\",\"sender_name\":42}";
+    try testing.expectEqual(types.MessageAuthor.parent, try decodeAuthor(a, malformed_metadata));
+    try testing.expectEqual(@as(?[]const u8, null), try decodeSenderName(a, malformed_metadata));
     try testing.expectEqual(types.MessageAuthor.child, try decodeAuthor(a, "{\"by\":\"child\"}"));
     try testing.expectEqual(types.MessageAuthor.child, try decodeAuthor(a, "{\"by\":\"someone_new\"}"));
     try testing.expectEqual(types.MessageAuthor.child, try decodeAuthor(a, "not json"));
-    try testing.expectEqualStrings("{\"by\":\"child\"}", try encodeAuthor(a, .child));
+    try testing.expectEqualStrings("{\"by\":\"child\"}", try encodeAuthor(a, .child, "not a parent name"));
 }
 
 test "a recovery item and a blob reference read back from the form fx writes, and nothing else" {
@@ -28914,6 +28977,40 @@ test "encodePiece omits input_id from user and steering wire JSON" {
     defer a.free(tagged_steering);
     try testing.expectEqualStrings(plain_steering, tagged_steering);
     try testing.expect(std.mem.find(u8, tagged_steering, "input_id") == null);
+}
+
+test "v2 saved typed parent steering restores without inferring legacy attribution" {
+    const alloc = testing.allocator;
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(alloc, &t.store, "/w", .app, testSeed(&model));
+    const sid = try alloc.dupe(u8, s.id());
+    defer alloc.free(sid);
+    const user: types.UserTurn = .{ .text = @constCast("start") };
+    const text = "parent-agent feedback, not new user authority:\n\nCheck the report.";
+    var steering = [_]types.PersistedSteering{
+        .{ .text = @constCast(text), .after_tool_step_count = 0, .author = .parent, .sender_name = "planner" },
+        .{ .text = @constCast(text), .after_tool_step_count = 0 },
+        .{ .text = @constCast(text), .after_tool_step_count = 0, .author = .parent },
+    };
+    try s.appendProgress(user, .{ .steering = steering[0..2] }, .{});
+    try s.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = .{ .steering = &steering } } }, types.ConversationLanguage.default());
+    s.close();
+
+    const r = try Session.resumeSession(alloc, &t.store, .{ .id = sid }, "/w", .ask);
+    defer r.close();
+    var restored = try r.restore(alloc);
+    defer restored.deinit(alloc);
+    const items = restored.history[0].assistant.execution.steering;
+    try testing.expectEqual(@as(usize, 3), items.len);
+    for (items) |item| try testing.expectEqualStrings(text, item.text);
+    try testing.expectEqual(types.MessageAuthor.parent, items[0].author.?);
+    try testing.expectEqualStrings("planner", items[0].sender_name.?);
+    try testing.expect(items[1].author == null and items[1].sender_name == null);
+    try testing.expectEqual(types.MessageAuthor.parent, items[2].author.?);
+    try testing.expect(items[2].sender_name == null);
 }
 
 test "steering write with input_id emits item steering and input_delivered in one batch with consecutive seq" {

@@ -4235,7 +4235,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         // Main's screen holds the user's prompt; the subagent's opens with
         // main's task as its prompt.
         expect(stayed).toMatch(/^┃ SWITCH_USER_EDGE/m);
-        expect(stayed).not.toMatch(/^┃ EDGE_TASK/m);
+        expect(stayed).not.toMatch(/^┇ EDGE_TASK/m);
         expect(stayed).not.toContain(LIST_HINT);
       });
     },
@@ -4269,7 +4269,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         // main's shows it in the tool call that sent it.
         await session.sendKeys("Down");
         await waitForSelectedRow(session, "reviewer");
-        const preview = await session.waitForPane((pane) => pane.includes("\u2503 EDGE_TASK") && pane.includes(LIST_HINT), 10_000);
+        const preview = await session.waitForPane((pane) => pane.includes("┇ EDGE_TASK") && pane.includes(LIST_HINT), 10_000);
         expect(preview).toContain("EDGE_CHILD_ANSWER");
         expect(preview).not.toContain("EDGE_MAIN_FINAL");
         await session.sendKeys("Up");
@@ -4277,13 +4277,13 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.waitForPane((pane) => pane.includes("EDGE_MAIN_FINAL") && pane.includes(LIST_HINT), 10_000);
         await session.sendKeys("Down");
         await waitForSelectedRow(session, "reviewer");
-        await session.waitForPane((pane) => pane.includes("\u2503 EDGE_TASK") && pane.includes(LIST_HINT), 10_000);
+        await session.waitForPane((pane) => pane.includes("┇ EDGE_TASK") && pane.includes(LIST_HINT), 10_000);
 
         // Esc goes back to main, the agent the list opened on.
         await session.sendKeys("Escape");
         const back = await session.waitForPane((pane) => pane.includes("EDGE_MAIN_FINAL") && !pane.includes(LIST_HINT), 10_000);
         expect(back).toContain("main \u2193");
-        expect(back).not.toContain("\u2503 EDGE_TASK");
+        expect(back).not.toContain("┇ EDGE_TASK");
 
         // Up on main's row, the first, closes the list: nothing is above it.
         await session.sendKeys("Down");
@@ -4297,11 +4297,11 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.waitForText(LIST_HINT, 10_000);
         await session.sendKeys("Down");
         await waitForSelectedRow(session, "reviewer");
-        await session.waitForPane((pane) => pane.includes("\u2503 EDGE_TASK") && pane.includes(LIST_HINT), 10_000);
+        await session.waitForPane((pane) => pane.includes("┇ EDGE_TASK") && pane.includes(LIST_HINT), 10_000);
         await session.sendKeys("Enter");
         const kept = await session.waitForPane((pane) => !pane.includes(LIST_HINT) && pane.includes("reviewer \u00b7 done \u2193"), 10_000);
         expect(kept).toContain("EDGE_CHILD_ANSWER");
-        expect(kept).toContain("\u2503 EDGE_TASK");
+        expect(kept).toContain("┇ EDGE_TASK");
         expect(kept).not.toContain("EDGE_MAIN_FINAL");
       });
     },
@@ -4326,7 +4326,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.sendKeys("Down");
         await waitForSelectedRow(session, "reviewer");
         // The subagent shows at once, with its own composer, not main's draft.
-        const moved = await session.waitForPane((pane) => pane.includes("\u2503 EDGE_TASK") && pane.includes(LIST_HINT), 10_000);
+        const moved = await session.waitForPane((pane) => pane.includes("┇ EDGE_TASK") && pane.includes(LIST_HINT), 10_000);
         expect(moved).not.toContain("EDGE_MAIN_FINAL");
         expect(moved).not.toContain("EDGE_KEEP_ME");
         await session.sendKeys("Enter");
@@ -4359,7 +4359,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         // the highlight moves to reviewer, which shows at once as a move
         // would show it.
         await session.sendLiteral("VIEW");
-        const found = await session.waitForPane((pane) => pane.includes("Agents 1") && composerContains(pane, "VIEW") && pane.includes("\u2503 EDGE_TASK"), 10_000);
+        const found = await session.waitForPane((pane) => pane.includes("Agents 1") && composerContains(pane, "VIEW") && pane.includes("┇ EDGE_TASK"), 10_000);
         expect(found).toMatch(subagentRow("reviewer"));
         expect(found).toContain("esc clear");
         expect(found).not.toContain("delete close");
@@ -4370,7 +4370,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.sendLiteral("q");
         const none = await session.waitForPane((pane) => pane.includes("Agents 0") && composerContains(pane, "VIEWq"), 10_000);
         expect(none).not.toMatch(subagentRow("reviewer"));
-        expect(none).toContain("\u2503 EDGE_TASK");
+        expect(none).toContain("┇ EDGE_TASK");
 
         // With no row, Up has nothing to move to and leaves the list open, so
         // the Backspace after it still edits the search. Backspace edits the
@@ -5258,7 +5258,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           const moved = await waitForSelectedRow(session, "tester");
           expect(moved).toContain("enter switch     delete close     esc back");
           // Each move shows the agent it lands on: tester is on screen now.
-          const onTester = await session.waitForPane((pane) => pane.includes("\u2503 ORDER_TEST_TASK") && pane.includes(LIST_HINT), 10_000);
+          const onTester = await session.waitForPane((pane) => pane.includes("┇ ORDER_TEST_TASK") && pane.includes(LIST_HINT), 10_000);
           expect(onTester).not.toContain("ORDER_MAIN_IDLE");
 
           gates.reviewer.release();
@@ -5271,7 +5271,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           // highlight moves with it; tester stays on screen.
           expectRowOrder(reordered, mainRow(), subagentRow("tester"), subagentRow("reviewer"));
           await waitForSelectedRow(session, "tester");
-          expect(await session.capturePane()).toContain("\u2503 ORDER_TEST_TASK");
+          expect(await session.capturePane()).toContain("┇ ORDER_TEST_TASK");
           gates.tester.release();
           // Reports are disabled, so tester has the newest reply of the two.
           // Its row can read done a moment before the main loop applies its
@@ -5320,7 +5320,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           // and moving back shows main's again.
           await resumed.sendKeys("Down");
           await waitForSelectedRow(resumed, "tester");
-          const savedTester = await resumed.waitForPane((pane) => pane.includes("\u2503 ORDER_TEST_TASK") && pane.includes(LIST_HINT), 15_000);
+          const savedTester = await resumed.waitForPane((pane) => pane.includes("┇ ORDER_TEST_TASK") && pane.includes(LIST_HINT), 15_000);
           expect(savedTester).not.toContain("ORDER_MAIN_NEWEST");
           await resumed.sendKeys("Up");
           await waitForSelectedRow(resumed, "main");
@@ -5396,7 +5396,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await resumed.waitForText("SWITCH_MAIN_TWO", 60_000);
         await until("the follow-up's shell call to be served", () => slowCallServed, 90_000);
         await showAgent(resumed, "reviewer");
-        await resumed.waitForPane((pane) => pane.includes("\u2503 FOLLOW-L01") && !pane.includes(LIST_HINT), 20_000);
+        await resumed.waitForPane((pane) => pane.includes("┇ FOLLOW-L01") && !pane.includes(LIST_HINT), 20_000);
         // The follow-up's answer comes only after its shell call returns. The call
         // waits for a gate file that this test creates after this check, so the
         // pane shows the switch made while the call still ran. The call's command
@@ -5862,7 +5862,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await waitForSelectedRow(session, "tester");
         await session.sendKeys("Down");
         await waitForSelectedRow(session, "reviewer");
-        await session.waitForPane((pane) => pane.includes("\u2503 MIDDLE_REVIEW") && pane.includes("enter switch     delete close     esc back"), 10_000);
+        await session.waitForPane((pane) => pane.includes("┇ MIDDLE_REVIEW") && pane.includes("enter switch     delete close     esc back"), 10_000);
         await session.sendKeys("BSpace");
         await session.waitForText("press delete again to close this subagent", 10_000);
         // Any other key keeps it, and its warning goes at once.
@@ -5876,7 +5876,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         // takes its place on screen and in the highlight, not main.
         await session.waitForPane((pane) => !subagentRow("reviewer").test(pane) && pane.includes("esc back"), 15_000);
         await waitForSelectedRow(session, "tester");
-        const above = await session.waitForPane((pane) => pane.includes("\u2503 MIDDLE_TEST") && pane.includes("delete close"), 10_000);
+        const above = await session.waitForPane((pane) => pane.includes("┇ MIDDLE_TEST") && pane.includes("delete close"), 10_000);
         expect(above).toMatch(subagentRow("tester"));
         // Closing tester then shows main, the row above it.
         await session.sendKeys("BSpace");
@@ -5951,13 +5951,13 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           await session.sendKeys("BSpace");
           await session.waitForPane((pane) => !subagentRow("lead").test(pane) && !/[\u251c\u2514] helper /.test(pane) && pane.includes(LIST_HINT), 15_000);
           await waitForSelectedRow(session, "first");
-          await session.waitForPane((pane) => pane.includes("\u2503 BRANCH_FIRST_TASK") && pane.includes(LIST_HINT), 10_000);
+          await session.waitForPane((pane) => pane.includes("┇ BRANCH_FIRST_TASK") && pane.includes(LIST_HINT), 10_000);
           expect(agentRows(await session.capturePaneEscapes()).map((row) => row.name)).toEqual(["main", "first"]);
 
           // The list opened on lead, which is gone, so Esc keeps first.
           await session.sendKeys("Escape");
           const kept = await session.waitForPane((pane) => !pane.includes(LIST_HINT) && pane.includes("first \u2193"), 10_000);
-          expect(kept).toContain("\u2503 BRANCH_FIRST_TASK");
+          expect(kept).toContain("┇ BRANCH_FIRST_TASK");
         });
       } finally {
         gates.first.release();
@@ -6003,20 +6003,20 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         const task = (name: string) => (name === "tester" ? "EDGE_TEST_TASK" : "EDGE_REVIEW_TASK");
         for (let step = 0; step < rows.length - 1; step += 1) await session.sendKeys("Down");
         await waitForSelectedRow(session, target);
-        await session.waitForPane((pane) => pane.includes(`\u2503 ${task(target)}`) && pane.includes(LIST_HINT), 10_000);
+        await session.waitForPane((pane) => pane.includes(`┇ ${task(target)}`) && pane.includes(LIST_HINT), 10_000);
         closeNow.release();
         // The shown subagent's row goes, and the row above it takes its place
         // on screen and in the highlight, not main; the list stays.
         await session.waitForPane((pane) => !subagentRow(target).test(pane) && pane.includes(LIST_HINT), 30_000);
         await waitForSelectedRow(session, above);
-        await session.waitForPane((pane) => pane.includes(`\u2503 ${task(above)}`) && pane.includes(LIST_HINT), 10_000);
+        await session.waitForPane((pane) => pane.includes(`┇ ${task(above)}`) && pane.includes(LIST_HINT), 10_000);
 
         // A paste closes the list, keeps that subagent on screen, and lands in
         // its composer.
         await session.pasteText("EDGE_PASTED");
         const pasted = await session.waitForPane((pane) => !pane.includes(LIST_HINT) && pane.includes("\u2503 EDGE_PASTED"), 10_000);
         expect(pasted).toContain(`${above} \u00b7 done \u00b7 ctrl+x`);
-        expect(pasted).toContain(`\u2503 ${task(above)}`);
+        expect(pasted).toContain(`┇ ${task(above)}`);
         expect(pasted).not.toContain("main \u00b7 ctrl+x");
         await showAgent(session, "main");
         await session.waitForText("EDGE_CLOSE_DONE", 30_000);
@@ -6053,7 +6053,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
             await session.sendLiteral("HELP_CLOSE_MAIN_DRAFT");
             await session.waitForPane((pane) => composerContains(pane, "HELP_CLOSE_MAIN_DRAFT"), 10_000);
             await showAgent(session, "tester");
-            await session.waitForPane((pane) => pane.includes("\u2503 HELP_CLOSE_TASK"), 10_000);
+            await session.waitForPane((pane) => pane.includes("┇ HELP_CLOSE_TASK"), 10_000);
             // The key bound to /help opens help over tester's draft, and the
             // person types a query.
             await session.sendLiteral("HELP_CLOSE_CHILD_DRAFT");
@@ -6110,7 +6110,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
             await session.sendLiteral("PANEL_CLOSE_MAIN_DRAFT");
             await session.waitForPane((pane) => composerContains(pane, "PANEL_CLOSE_MAIN_DRAFT"), 10_000);
             await showAgent(session, "tester");
-            await session.waitForPane((pane) => pane.includes("\u2503 PANEL_CLOSE_TASK"), 10_000);
+            await session.waitForPane((pane) => pane.includes("┇ PANEL_CLOSE_TASK"), 10_000);
             // The key bound to /status opens its panel in place of tester's
             // composer, whose draft waits under it.
             await session.sendLiteral("PANEL_CLOSE_CHILD_DRAFT");

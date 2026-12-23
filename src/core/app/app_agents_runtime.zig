@@ -4151,6 +4151,14 @@ pub fn Runtime(comptime App: type) type {
             return if (hosted.agent.role == .subagent) hosted else null;
         }
 
+        /// Borrows the display name already assigned to this parent on the main loop.
+        pub fn promptSenderName(app: *App, agent: *const AppAgent) ?[]const u8 {
+            if (agent == &app.main_agent) return profiles.main_name;
+            if (agent.role != .subagent) return null;
+            const hosted = hostedOf(app, agent) orelse return null;
+            return if (hosted.name.len != 0) hosted.name else null;
+        }
+
         /// The agent whose own subagent host is `host`.
         fn ownerOf(app: *App, host: ?*subagent_tool_host.Runtime) ?*AppAgent {
             const wanted = host orelse return null;
@@ -5208,7 +5216,9 @@ pub fn Runtime(comptime App: type) type {
                 }
             }
             // Its parent wrote the message that starts the run.
-            if (!try app.enqueueParentMessage(agent, post.message)) return error.PromptNotAdmitted;
+            const owner = ownerOf(app, hostOf(app, start.child));
+            const sender_name = if (owner) |parent| promptSenderName(app, parent) else null;
+            if (!try app.enqueueParentMessage(agent, post.message, sender_name)) return error.PromptNotAdmitted;
         }
 
         /// Continues the child's turn that fx's restart or close stopped, as

@@ -2130,6 +2130,8 @@ pub const ToolExecutionStep = struct {
 
 pub const PersistedSteering = struct {
     text: []u8,
+    author: ?MessageAuthor = null,
+    sender_name: ?[]const u8 = null,
     assistant_prefix: ?[]u8 = null,
     after_tool_step_count: usize,
     /// In-memory only: links to `input_accepted` so `Session.writePieces`
@@ -2912,6 +2914,8 @@ pub const UserTurn = struct {
     /// Who wrote the message that opened the turn. Only the user's counts as
     /// a request of the user's, for the reviewer and every later turn.
     author: MessageAuthor = .user,
+    /// Optional display name of the parent. Not prompt text or authority.
+    sender_name: ?[]const u8 = null,
     /// When the message was sent, in Unix milliseconds, as a saved session's
     /// line holding it says; 0 when unknown. For display only: nothing saves
     /// it, and the model never sees it.
@@ -2983,6 +2987,8 @@ pub const ChatMessage = struct {
     author: MessageAuthor = .user,
     /// Checkpoint steering text has already had its envelope removed.
     restored_steering: bool = false,
+    steering_author: ?MessageAuthor = null,
+    steering_sender_name: ?[]const u8 = null,
     /// A message fx sent the model on its own, as plain user text: a prompt
     /// to a turn that stopped without a final answer, a tool's notice, or a
     /// Stop hook's message to continue. A save of the turn keeps it in the
@@ -4905,8 +4911,7 @@ fn dupePersistedSteering(
     errdefer alloc.free(copy);
     var copied: usize = 0;
     errdefer for (copy[0..copied]) |item| {
-        alloc.free(item.text);
-        if (item.assistant_prefix) |prefix| alloc.free(prefix);
+        freePersistedSteeringFields(alloc, item);
     };
     for (steering, copy) |item, *dest| {
         const text = try alloc.dupe(u8, item.text);
@@ -4921,6 +4926,8 @@ fn dupePersistedSteering(
             .assistant_prefix = assistant_prefix,
             .after_tool_step_count = item.after_tool_step_count,
             .input_id = item.input_id,
+            .author = item.author,
+            .sender_name = try dupeOptionalText(alloc, item.sender_name),
         };
         copied += 1;
     }
@@ -4929,10 +4936,15 @@ fn dupePersistedSteering(
 
 pub fn freePersistedSteering(alloc: std.mem.Allocator, steering: []PersistedSteering) void {
     for (steering) |item| {
-        alloc.free(item.text);
-        if (item.assistant_prefix) |prefix| alloc.free(prefix);
+        freePersistedSteeringFields(alloc, item);
     }
     if (steering.len > 0) alloc.free(steering);
+}
+
+pub fn freePersistedSteeringFields(alloc: std.mem.Allocator, item: PersistedSteering) void {
+    alloc.free(item.text);
+    if (item.assistant_prefix) |prefix| alloc.free(prefix);
+    if (item.sender_name) |name| alloc.free(name);
 }
 
 pub fn dupeToolExecutionSteps(alloc: std.mem.Allocator, steps: []const ToolExecutionStep) ![]ToolExecutionStep {
@@ -5570,6 +5582,7 @@ pub fn freeUserTurn(alloc: std.mem.Allocator, user: UserTurn) void {
     alloc.free(user.text);
     freeImageAttachmentSlice(alloc, user.images);
     if (user.work_id) |work_id| alloc.free(work_id);
+    if (user.sender_name) |name| alloc.free(name);
 }
 
 pub fn dupeUserTurn(alloc: std.mem.Allocator, user: UserTurn) !UserTurn {
@@ -5580,12 +5593,15 @@ pub fn dupeUserTurn(alloc: std.mem.Allocator, user: UserTurn) !UserTurn {
     errdefer freeImageAttachmentSlice(alloc, images);
 
     const work_id = if (user.work_id) |value| try alloc.dupe(u8, value) else null;
+    errdefer if (work_id) |id| alloc.free(id);
+    const sender_name = if (user.sender_name) |name| try alloc.dupe(u8, name) else null;
 
     return .{
         .text = text,
         .images = images,
         .work_id = work_id,
         .author = user.author,
+        .sender_name = sender_name,
         .sent_at_ms = user.sent_at_ms,
         .input_id = user.input_id,
     };

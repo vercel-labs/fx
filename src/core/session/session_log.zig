@@ -1328,10 +1328,7 @@ pub const ConversationTurnBuilder = struct {
             types.freeToolCallSlice(self.alloc, step.tool_calls);
             types.freePersistedToolResults(self.alloc, step.tool_results);
         }
-        for (self.steering.items) |item| {
-            self.alloc.free(item.text);
-            if (item.assistant_prefix) |text| self.alloc.free(text);
-        }
+        for (self.steering.items) |item| types.freePersistedSteeringFields(self.alloc, item);
         self.steps.deinit(self.alloc);
         self.steering.deinit(self.alloc);
         for (self.context_notes.items) |item| types.freePersistedContextNote(self.alloc, item);
@@ -1472,8 +1469,11 @@ pub const ConversationTurnBuilder = struct {
     }
 
     /// Marks who wrote the message that opened the turn being built.
-    pub fn setUserAuthor(self: *ConversationTurnBuilder, author: types.MessageAuthor) !void {
+    pub fn setUserAuthor(self: *ConversationTurnBuilder, author: types.MessageAuthor, sender_name: ?[]const u8) !void {
         if (self.user) |*user| {
+            const name = if (sender_name) |value| try self.alloc.dupe(u8, value) else null;
+            if (user.sender_name) |old| self.alloc.free(old);
+            user.sender_name = name;
             user.author = author;
         } else return error.InvalidConversationFrame;
     }
@@ -1664,6 +1664,14 @@ pub const ConversationTurnBuilder = struct {
             .after_tool_step_count = self.steps.items.len,
         });
         self.pending_assistant = null;
+    }
+
+    pub fn setLastSteeringAuthor(self: *ConversationTurnBuilder, author: types.MessageAuthor, sender_name: ?[]const u8) !void {
+        if (self.steering.items.len == 0) return error.InvalidConversationFrame;
+        const last = &self.steering.items[self.steering.items.len - 1];
+        if (last.author != null) return error.InvalidConversationFrame;
+        last.sender_name = if (sender_name) |name| try self.alloc.dupe(u8, name) else null;
+        last.author = author;
     }
 
     /// The effort a turn asked for comes right after its user message, once,

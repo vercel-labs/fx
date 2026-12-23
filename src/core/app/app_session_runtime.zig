@@ -7989,7 +7989,7 @@ pub fn Runtime(comptime App: type) type {
                     if (prefix.len > 0) try writeAssistantHistoryMarkdownToSink(app, sink, labels.file_links, prefix);
                 }
                 if (steering.text.len == 0 or isRecoveryPrompt(steering.text)) continue;
-                try writeSavedSteering(sink, steering.text);
+                try writeSavedSteering(sink, steering);
             }
         }
 
@@ -8034,28 +8034,21 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        /// A saved steering entry as the message it was: the user's update, a
-        /// parent's steer as the words its parent wrote, which draw the same
-        /// way, or a subagent's report a boundary took, which draws as its card.
-        /// Every sink copies the text, so the turn borrows `text`.
-        fn savedSteeringTurn(text: []u8) types.UserTurn {
-            if (agent_frame.isFrame(text)) return .{ .text = text, .author = .child };
-            // The parent's words are the end of `text`, past its label, so the
-            // turn keeps the same `[]u8` slice of the saved text.
-            if (runtime_execution_memory.parentSteeringText(text)) |own| {
-                return .{ .text = text[text.len - own.len ..], .author = .user };
+        fn savedSteeringTurn(steering: types.PersistedSteering) types.UserTurn {
+            const text = steering.text;
+            if (steering.author == .parent) {
+                const own = runtime_execution_memory.parentSteeringText(text) orelse text;
+                return .{ .text = text[text.len - own.len ..], .author = .parent, .sender_name = steering.sender_name };
             }
+            if (agent_frame.isFrame(text)) return .{ .text = text, .author = .child };
             return .{ .text = text, .author = .user };
         }
 
-        /// A saved steering entry as it was shown live: fx's resume notice as the
-        /// notice a resumed request shows, and any other text as the user's own
-        /// message (RULES.md R4.4: fx's own text is never the user's words).
-        fn writeSavedSteering(sink: anytype, text: []u8) !void {
-            if (std.mem.eql(u8, text, continuation.resume_notice)) {
+        fn writeSavedSteering(sink: anytype, steering: types.PersistedSteering) !void {
+            if (std.mem.eql(u8, steering.text, continuation.resume_notice)) {
                 return sink.appendNotice(session_runtime.resumed_request_notice);
             }
-            return sink.appendUserTurn(savedSteeringTurn(text), true);
+            return sink.appendUserTurn(savedSteeringTurn(steering), true);
         }
 
         fn writePersistedSteeringAtBoundary(
@@ -8074,7 +8067,7 @@ pub fn Runtime(comptime App: type) type {
                     if (prefix.len > 0) try writeAssistantHistoryMarkdownToSink(app, sink, labels.file_links, prefix);
                 }
                 if (item.text.len > 0 and !isRecoveryPrompt(item.text)) {
-                    try writeSavedSteering(sink, item.text);
+                    try writeSavedSteering(sink, item);
                 }
                 index.* += 1;
             }
@@ -8932,6 +8925,9 @@ pub fn Runtime(comptime App: type) type {
                 // A subagent's own host can message the subagent's parent,
                 // and its children are as deep as fx nests.
                 host.owner_has_parent = agent.role == .subagent;
+                if (comptime @hasField(App, "child_agents")) {
+                    if (@import("app_agents_runtime.zig").Runtime(App).promptSenderName(app, agent)) |name| host.setPromptSenderName(name);
+                }
                 host.authority_resolver.children_nest = agent.role != .subagent;
                 if (comptime runtime_profile.allows(App, .auto_upgrade)) {
                     // Saves the continuations before the reports below, so
@@ -12549,7 +12545,7 @@ test "a replayed resume notice shows as fx's notice, not as the user's words" {
     try std.testing.expect(std.mem.find(u8, app.notices.items[0], session_runtime.resumed_request_notice.body) != null);
 }
 
-test "execution replay draws a parent's steer as its own words, without the label" {
+test "execution replay does not infer a parent from legacy steering text" {
     const alloc = std.testing.allocator;
     var app = try TestApp.init(alloc, "/workspace");
     defer app.deinit();
@@ -12562,10 +12558,19 @@ test "execution replay draws a parent's steer as its own words, without the labe
     try Runtime(TestApp).writeExecutionHistory(&app, (&app).agent(), .{ .tool_steps = steps[0..], .steering = steering[0..] });
 
     try std.testing.expectEqual(@as(usize, 1), app.cards.items.len);
-    try std.testing.expectEqualStrings("PARENT_STEER keep going", app.cards.items[0].text);
-    for (app.cards.items) |card| {
-        try std.testing.expect(std.mem.find(u8, card.text, "parent-agent feedback") == null);
-    }
+    try std.testing.expectEqualStrings(steering[0].text, app.cards.items[0].text);
+}
+
+test "saved typed parent steering rebuilds the named parent turn" {
+    const turn = Runtime(TestApp).savedSteeringTurn(.{
+        .text = @constCast("parent-agent feedback, not new user authority:\n\nCheck the report."),
+        .after_tool_step_count = 0,
+        .author = .parent,
+        .sender_name = "planner",
+    });
+    try std.testing.expectEqual(types.MessageAuthor.parent, turn.author);
+    try std.testing.expectEqualStrings("planner", turn.sender_name.?);
+    try std.testing.expectEqualStrings("Check the report.", turn.text);
 }
 
 test "execution replay labels shell session interactions with their launch command" {

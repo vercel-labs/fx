@@ -1629,7 +1629,11 @@ pub const FakeAgentRuntimeDeps = struct {
             .continue_turn => |owned| blk: {
                 defer worker_runtime.freeSteeringMessages(self.alloc, owned);
                 const messages = try arena.alloc(worker_runtime.SteeringMessage, owned.len);
-                for (owned, messages) |message, *copy| copy.* = .{ .text = try arena.dupe(u8, message.text), .author = message.author, .input_id = message.input_id };
+                for (owned, messages) |message, *copy| {
+                    const text = try arena.dupe(u8, message.text);
+                    const sender_name = if (message.sender_name) |name| try arena.dupe(u8, name) else null;
+                    copy.* = .{ .text = text, .author = message.author, .sender_name = sender_name, .input_id = message.input_id };
+                }
                 break :blk .{ .continue_turn = messages };
             },
             .none => .none,

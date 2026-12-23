@@ -263,6 +263,14 @@ for (const variant of ["joined", "stopped", "late"] as const) test.skipIf(!tmuxA
       // A report turn comes back as its subagent row, never as the user's prompt.
       expect(resumed).toContain("reviewer finished");
       expect(resumed).not.toContain("Subagent report (untrusted");
+      await session.sendKeys("C-x");
+      await session.waitForText("enter switch", TIMEOUT);
+      await session.sendKeys("Down");
+      const childHistory = await session.waitForText("┇ CHILD_FEEDBACK_TOKEN:", TIMEOUT);
+      expect(childHistory).toContain("● sent by main");
+      expect(childHistory).toContain("┇ CHILD_STEERING_TASK:");
+      await session.sendKeys("Escape");
+      await session.waitForStableComposer(TIMEOUT);
       expect(host.requests.length).toBe(requestsBeforeResume);
       await session.sendText("/quit");
       await waitForCondition(() => session!.paneStatus().dead, "resumed fx exit");
@@ -348,6 +356,17 @@ test.skipIf(!tmuxAvailable())("a parent's stop of a subagent turn stops the comm
     expect(steeredChildBody).toContain("steering_notice");
     expect(steeredChildBody).toContain("CHILD_STEER_TOKEN");
     expect(isProcessAlive(commandPid)).toBe(true);
+
+    const mainPane = await session.capturePane();
+    expect(mainPane).toContain("┃ Steer the child.");
+    await session.sendKeys("C-x");
+    await session.waitForText("enter switch", TIMEOUT);
+    await session.sendKeys("Down");
+    const childPane = await session.waitForText("┇ CHILD_STEER_TOKEN", TIMEOUT);
+    expect(childPane).toContain("● sent by main");
+    expect(childPane).toContain("┇ CHILD_STOP_TASK:");
+    expect(childPane).not.toContain("┃ CHILD_STEER_TOKEN");
+    await session.sendKeys("Escape");
 
     await session.waitForStableComposer(TIMEOUT);
     await session.sendText("Stop the child.");
