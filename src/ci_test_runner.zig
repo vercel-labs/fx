@@ -23,6 +23,171 @@ pub const std_options: std.Options = .{
 var log_err_count: usize = 0;
 const runner_threaded_io: Io = Io.Threaded.global_single_threaded.io();
 
+/// Async-signal-safe fatal-signal reporter for POSIX CI test bundles.
+/// Double-buffers the pre-formatted active test line (`" during test [i/N]: <name>\n"`)
+/// so any thread catching SIGSEGV/SIGBUS/SIGABRT/SIGILL writes the running test
+/// name and index to stderr with raw `write(2)` — no allocation, no locks —
+/// before chaining to Zig's handler or restoring `SIG_DFL` and re-raising.
+const FatalSignal = if (builtin.target.os.tag != .windows and builtin.target.os.tag != .wasi) struct {
+    const posix = std.posix;
+    const sigs = [_]posix.SIG{ .SEGV, .BUS, .ABRT, .ILL };
+    const buf_cap = 1024;
+    const idle_slot: u8 = 2;
+
+    var slots: [2][buf_cap]u8 = undefined;
+    var slot_lens: [2]usize = .{ 0, 0 };
+    var active_slot: std.atomic.Value(u8) = .init(idle_slot);
+    var next_slot: u8 = 0;
+
+    var runner_pid: posix.pid_t = 0;
+    var prev_actions: [sigs.len]posix.Sigaction = undefined;
+    var handling: std.atomic.Value(bool) = .init(false);
+    var alt_stack_mem: [32 * 1024]u8 align(16) = undefined;
+
+    fn currentPid() posix.pid_t {
+        return if (builtin.target.os.tag == .linux) std.os.linux.getpid() else std.c.getpid();
+    }
+
+    fn installAltStack() void {
+        if (comptime builtin.target.os.tag == .linux) {
+            const ss: std.os.linux.stack_t = .{
+                .sp = &alt_stack_mem,
+                .flags = 0,
+                .size = alt_stack_mem.len,
+            };
+            _ = std.os.linux.sigaltstack(&ss, null);
+        } else if (comptime @hasDecl(std.c, "sigaltstack") and @hasDecl(std.c, "stack_t")) {
+            const ss: std.c.stack_t = .{
+                .sp = &alt_stack_mem,
+                .flags = 0,
+                .size = alt_stack_mem.len,
+            };
+            _ = std.c.sigaltstack(&ss, null);
+        }
+    }
+
+    fn install() void {
+        runner_pid = currentPid();
+        handling.store(false, .release);
+        active_slot.store(idle_slot, .release);
+        installAltStack();
+        const act: posix.Sigaction = .{
+            .handler = .{ .sigaction = handle },
+            .mask = posix.sigemptyset(),
+            .flags = posix.SA.SIGINFO | posix.SA.ONSTACK,
+        };
+        for (sigs, &prev_actions) |sig, *prev| {
+            posix.sigaction(sig, &act, prev);
+        }
+    }
+
+    fn uninstall() void {
+        active_slot.store(idle_slot, .release);
+        for (sigs, &prev_actions) |sig, *prev| {
+            posix.sigaction(sig, prev, null);
+        }
+    }
+
+    fn setActive(index: usize, total: usize, test_name: []const u8) void {
+        const slot = next_slot;
+        const dst = &slots[slot];
+        const prefix = std.mem.print(dst[0 .. buf_cap - 1], " during test [{d}/{d}]: ", .{ index, total }) catch return;
+        const avail = (buf_cap - 1) - prefix.len;
+        const copy_len = @min(test_name.len, avail);
+        @memcpy(dst[prefix.len .. prefix.len + copy_len], test_name[0..copy_len]);
+        const end = prefix.len + copy_len;
+        dst[end] = '\n';
+        slot_lens[slot] = end + 1;
+        active_slot.store(slot, .release);
+        next_slot = slot ^ 1;
+    }
+
+    fn clearActive() void {
+        active_slot.store(idle_slot, .release);
+    }
+
+    fn writeStderrRaw(bytes: []const u8) void {
+        var off: usize = 0;
+        while (off < bytes.len) {
+            const rc = posix.system.write(posix.STDERR_FILENO, bytes[off..].ptr, bytes.len - off);
+            if (comptime builtin.target.os.tag == .linux) {
+                const signed: isize = @bitCast(rc);
+                if (signed <= 0) {
+                    if (posix.errno(rc) == .INTR) continue;
+                    return;
+                }
+                off += @intCast(signed);
+            } else {
+                if (rc <= 0) {
+                    if (posix.errno(rc) == .INTR) continue;
+                    return;
+                }
+                off += @intCast(rc);
+            }
+        }
+    }
+
+    fn signalLabel(sig: posix.SIG) []const u8 {
+        return switch (sig) {
+            .SEGV => comptime std.fmt.comptimePrint("SIGSEGV ({d})", .{@backingInt(posix.SIG.SEGV)}),
+            .BUS => comptime std.fmt.comptimePrint("SIGBUS ({d})", .{@backingInt(posix.SIG.BUS)}),
+            .ABRT => comptime std.fmt.comptimePrint("SIGABRT ({d})", .{@backingInt(posix.SIG.ABRT)}),
+            .ILL => comptime std.fmt.comptimePrint("SIGILL ({d})", .{@backingInt(posix.SIG.ILL)}),
+            else => "SIGNAL",
+        };
+    }
+
+    fn raiseSignal(sig: posix.SIG) void {
+        if (comptime builtin.target.os.tag == .linux) {
+            _ = std.os.linux.tkill(std.os.linux.gettid(), sig);
+        } else {
+            _ = std.c.raise(sig);
+        }
+    }
+
+    fn handle(sig: posix.SIG, info: *const posix.siginfo_t, ctx: ?*anyopaque) callconv(.c) void {
+        // Only print for the test runner itself, not forked children in
+        // intentional-fault unit tests such as `pgso_inflate`.
+        if (currentPid() == runner_pid and !handling.swap(true, .acq_rel)) {
+            writeStderrRaw("ci_test_runner: fatal signal ");
+            writeStderrRaw(signalLabel(sig));
+            const slot = active_slot.load(.acquire);
+            if (slot < 2) {
+                writeStderrRaw(slots[slot][0..slot_lens[slot]]);
+            } else {
+                writeStderrRaw(" outside test\n");
+            }
+        }
+
+        const dfl: posix.Sigaction = .{
+            .handler = .{ .handler = posix.SIG.DFL },
+            .mask = posix.sigemptyset(),
+            .flags = 0,
+        };
+        posix.sigaction(sig, &dfl, null);
+
+        for (sigs, prev_actions) |each, prev| {
+            if (each != sig) continue;
+            if ((prev.flags & posix.SA.SIGINFO) != 0) {
+                if (prev.handler.sigaction) |prev_fn| {
+                    prev_fn(sig, info, ctx);
+                }
+            }
+            break;
+        }
+
+        var unblock = posix.sigemptyset();
+        posix.sigaddset(&unblock, sig);
+        posix.sigprocmask(posix.SIG.UNBLOCK, &unblock, null);
+        raiseSignal(sig);
+    }
+} else struct {
+    fn install() void {}
+    fn uninstall() void {}
+    fn setActive(_: usize, _: usize, _: []const u8) void {}
+    fn clearActive() void {}
+};
+
 const WatchdogState = struct {
     stop: std.atomic.Value(bool) = .init(false),
     // Monotonic seqlock generation: even = disarmed, odd = armed. Eliminates
@@ -302,6 +467,14 @@ pub fn main(init: std.process.Init.Minimal) void {
         }
     }
 
+    var total_matched: usize = 0;
+    for (builtin.test_functions) |test_fn| {
+        if (shouldRun(test_fn.name, filters.items, &excludes)) total_matched += 1;
+    }
+
+    FatalSignal.install();
+    defer FatalSignal.uninstall();
+
     var results_buf: std.ArrayList(u8) = .empty;
     var matched: usize = 0;
     var passed: usize = 0;
@@ -313,6 +486,7 @@ pub fn main(init: std.process.Init.Minimal) void {
     for (builtin.test_functions) |test_fn| {
         if (!shouldRun(test_fn.name, filters.items, &excludes)) continue;
         matched += 1;
+        FatalSignal.setActive(matched, total_matched, test_fn.name);
 
         testing.allocator_instance = .init(std.heap.page_allocator, .{
             .canary = 0xc3a701ba,
@@ -354,6 +528,7 @@ pub fn main(init: std.process.Init.Minimal) void {
 
         testing.io_instance.deinit();
         const leak_count = testing.allocator_instance.deinit();
+        FatalSignal.clearActive();
         if (leak_count != 0) {
             leaks += 1;
             if (std.mem.eql(u8, test_status, "pass")) {
