@@ -95,6 +95,7 @@ export function encode(e: Emission, sid: string): string {
     case "both_bare": return JSON.stringify({ command: MARK, session_id: sid });
     case "action_command": return JSON.stringify({ action: e.intent === "run_eq" ? EQ : MARK });
     case "action_word": return JSON.stringify({ action: e.intent === "stop" ? "halt" : "pwd" });
+    case "action_corrupted": return JSON.stringify({ action: e.intent === "stop" ? "stop<arg_key>b" : "interact<arg_key>a" });
   }
   throw new Error(`unknown shape ${e.shape}`);
 }
@@ -261,6 +262,10 @@ export function turnSpecs(emits: string[]): TurnSpec[] {
     { name: "no guard after accepted repeats", calls: Array(2).fill({ intent: "run", shape: "flat_action" }) },
     { name: "no guard for different rejected calls",
       calls: [{ intent: "run", shape: "wrapped_broken" }, { intent: "observe", shape: "both_bare" }] },
+    { name: "no guard for two distinct corrupted calls",
+      calls: [{ intent: "run", shape: "action_corrupted" }, { intent: "stop", shape: "action_corrupted" }] },
+    { name: "guard three distinct rejected calls",
+      calls: [{ intent: "run", shape: "action_corrupted" }, { intent: "stop", shape: "action_corrupted" }, { intent: "run", shape: "action_word" }] },
   ];
 }
 

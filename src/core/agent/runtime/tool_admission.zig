@@ -39,6 +39,8 @@ const RetryIdentity = [std.crypto.hash.sha2.Sha256.digest_length]u8;
 const max_turn_review_holds: usize = 64;
 const max_turn_unavailable_reviews: usize = 64;
 const max_consecutive_malformed_argument_batches: usize = 3;
+const max_consecutive_terminal_validation_steps: usize = 3;
+const max_turn_terminal_validation_failures: usize = 64;
 
 const CachedReviewHold = struct {
     exact_id: PermissionActionId,
@@ -290,6 +292,8 @@ pub const TerminalValidationRetryState = struct {
     previous: std.ArrayList(TerminalValidationDigest) = .empty,
     current: std.ArrayList(TerminalValidationDigest) = .empty,
     stop_after_batch: bool = false,
+    consecutive_invalid_steps: usize = 0,
+    turn_invalid_steps: usize = 0,
 
     pub fn deinit(self: *TerminalValidationRetryState, alloc: Allocator) void {
         self.previous.deinit(alloc);
@@ -326,11 +330,21 @@ pub const TerminalValidationRetryState = struct {
 
     /// Ends the step and returns whether the turn should end. The step's
     /// errors become the ones the next step is checked against, also when
-    /// steering goes on past the limit.
+    /// steering goes on past the limit
+    /// (`tests/tla/shell_command/ShellContract.tla` GuardBound).
     pub fn finishBatch(self: *TerminalValidationRetryState) bool {
+        const batch_had_invalid = self.current.items.len > 0;
         std.mem.swap(std.ArrayList(TerminalValidationDigest), &self.previous, &self.current);
         self.current.clearRetainingCapacity();
-        return self.stop_after_batch;
+        if (!batch_had_invalid) {
+            self.consecutive_invalid_steps = 0;
+            return false;
+        }
+        self.consecutive_invalid_steps +|= 1;
+        self.turn_invalid_steps +|= 1;
+        return self.stop_after_batch or
+            self.consecutive_invalid_steps >= max_consecutive_terminal_validation_steps or
+            self.turn_invalid_steps >= max_turn_terminal_validation_failures;
     }
 };
 
@@ -660,12 +674,13 @@ test "a shell validation streak that steering goes on past ends with the step th
     const e2 = "{\"error\":{\"code\":\"invalid_shell_request\",\"executed\":false,\"problems\":[\"E2\"]}}";
     const e3 = "{\"error\":{\"code\":\"invalid_shell_request\",\"executed\":false,\"problems\":[\"E3\"]}}";
     // The second step repeats E1, which reaches the limit, and steering goes
-    // on. It breaks E2's streak and starts E3's, so only E3 in the third
-    // step makes two steps in a row.
-    const Case = struct { third_step: []const u8, limit: ?RetryLimit };
+    // on. It breaks E2's streak and starts E3's, so only E3 triggers the
+    // duplicate flag (`stop_after_batch`), while the third step still stops
+    // both cases via the 3-step consecutive invalid-shell cap.
+    const Case = struct { third_step: []const u8, repeated: bool };
     const cases = [_]Case{
-        .{ .third_step = e2, .limit = null },
-        .{ .third_step = e3, .limit = .terminal_validation },
+        .{ .third_step = e2, .repeated = false },
+        .{ .third_step = e3, .repeated = true },
     };
     for (cases) |case| {
         errdefer std.debug.print("failed case: {s}\n", .{case.third_step});
@@ -675,7 +690,7 @@ test "a shell validation streak that steering goes on past ends with the step th
         var shell_execution_failure: ShellExecutionFailureRetryState = .{};
         defer shell_execution_failure.deinit(alloc);
         const steps = [_][]const []const u8{ &.{ e1, e2 }, &.{ e1, e3 }, &.{case.third_step} };
-        const limits = [_]?RetryLimit{ null, .terminal_validation, case.limit };
+        const limits = [_]?RetryLimit{ null, .terminal_validation, .terminal_validation };
         for (steps, limits) |outputs, limit| {
             malformed_arguments.beginBatch();
             terminal_validation.beginBatch();
@@ -691,6 +706,57 @@ test "a shell validation streak that steering goes on past ends with the step th
                 false,
             ));
         }
+        try std.testing.expectEqual(case.repeated, terminal_validation.stop_after_batch);
+    }
+}
+
+test "shell validation retry state enforces duplicate, consecutive, and per-turn caps" {
+    const alloc = std.testing.allocator;
+    const call: ToolCall = .{ .id = "bad", .name = "shell", .arguments_json = "{}" };
+    const e1 = "{\"error\":{\"code\":\"invalid_shell_request\",\"executed\":false,\"problems\":[\"E1\"]}}";
+    const e2 = "{\"error\":{\"code\":\"invalid_shell_request\",\"executed\":false,\"problems\":[\"E2\"]}}";
+    const e3 = "{\"error\":{\"code\":\"invalid_shell_request\",\"executed\":false,\"problems\":[\"E3\"]}}";
+    const e4 = "{\"error\":{\"code\":\"invalid_shell_request\",\"executed\":false,\"problems\":[\"E4\"]}}";
+
+    // Two identical errors stop on step 2.
+    var dup: TerminalValidationRetryState = .{};
+    defer dup.deinit(alloc);
+    for ([_]bool{ false, true }) |stops| {
+        dup.beginBatch();
+        try dup.observe(alloc, call, e1);
+        try std.testing.expectEqual(stops, dup.finishBatch());
+    }
+
+    // Two distinct errors continue; a third consecutive distinct error stops.
+    var consec: TerminalValidationRetryState = .{};
+    defer consec.deinit(alloc);
+    for ([_][]const u8{ e1, e2, e3 }, [_]bool{ false, false, true }) |err, stops| {
+        consec.beginBatch();
+        try consec.observe(alloc, call, err);
+        try std.testing.expectEqual(stops, consec.finishBatch());
+    }
+
+    // Clean step resets the consecutive streak; multiple invalids in one batch count once.
+    var reset: TerminalValidationRetryState = .{};
+    defer reset.deinit(alloc);
+    for ([_][]const []const u8{ &.{ e1, e2 }, &.{e3}, &.{}, &.{e1}, &.{e4}, &.{} }) |batch| {
+        reset.beginBatch();
+        for (batch) |err| try reset.observe(alloc, call, err);
+        try std.testing.expect(!reset.finishBatch());
+    }
+
+    // Interleaved invalid steps stop on the 64th; a clean post-steering step returns false.
+    var turn: TerminalValidationRetryState = .{};
+    defer turn.deinit(alloc);
+    for (1..65) |n| {
+        const msg = try alloc.print("{{\"error\":{{\"code\":\"invalid_shell_request\",\"executed\":false,\"problems\":[\"P{d}\"]}}}}", .{n});
+        defer alloc.free(msg);
+        turn.beginBatch();
+        try turn.observe(alloc, call, msg);
+        try std.testing.expectEqual(n == 64, turn.finishBatch());
+        turn.beginBatch();
+        try turn.observe(alloc, call, "ok");
+        try std.testing.expect(!turn.finishBatch());
     }
 }
 
