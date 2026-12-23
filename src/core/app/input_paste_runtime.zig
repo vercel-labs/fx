@@ -384,6 +384,9 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 "paste_started",
             );
             app.input_runtime.paste.begin(capture.owner, capture.buffer_limit);
+            if (comptime has_paste_reply_filter) {
+                app.terminal_input_runtime.paste_reply_filter.reset();
+            }
             app.input_runtime.paste.key_entries_opened = capture.key_entries_opened;
             app.input_runtime.paste.key_entry_held = capture.key_entry_held;
             app.input_runtime.paste.noteStarted(io_mod.milliTimestamp());
@@ -503,7 +506,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
             });
         }
 
-        pub fn handleActivePasteByte(app: *App, byte: u8) !void {
+        fn consumeRawPasteByte(app: *App, byte: u8) !void {
             const paste = &app.input_runtime.paste;
             const in_suffix = paste.afterEndMarker();
             try paste.consumeByte(app.alloc, byte);
@@ -517,6 +520,43 @@ pub fn PasteEditRuntime(comptime App: type) type {
             const reply_len = owed.take(byte);
             if (reply_len > 0) paste.noteSuffixReply(reply_len);
         }
+
+        pub fn handleActivePasteByte(app: *App, byte: u8) !void {
+            const paste = &app.input_runtime.paste;
+            const filters_text_body = switch (paste.owner) {
+                .composer, .question_freeform, .approval_amendment, .auth_code, .auth_picker => true,
+                .none, .decision_prompt, .compact_menu => false,
+            };
+            if (comptime has_paste_reply_filter) {
+                if (filters_text_body and !paste.afterEndMarker()) {
+                    switch (app.terminal_input_runtime.paste_reply_filter.feed(byte)) {
+                        .pass => try consumeRawPasteByte(app, byte),
+                        .pending => return,
+                        .consumed => |reply| {
+                            debug_trace.logf(
+                                "input",
+                                "paste terminal reply stripped kind={s} bytes={d}",
+                                .{ @tagName(reply.kind), reply.bytes },
+                            );
+                            return;
+                        },
+                        .forward => |forwarded| {
+                            for (forwarded.slice()) |forwarded_byte| {
+                                try consumeRawPasteByte(app, forwarded_byte);
+                            }
+                            return;
+                        },
+                    }
+                    return;
+                }
+            }
+            try consumeRawPasteByte(app, byte);
+        }
+
+        const has_paste_reply_filter = blk: {
+            if (!@hasField(App, "terminal_input_runtime")) break :blk false;
+            break :blk @hasField(@FieldType(App, "terminal_input_runtime"), "paste_reply_filter");
+        };
 
         const has_launch_cursor = blk: {
             if (!@hasField(App, "terminal_input_runtime")) break :blk false;

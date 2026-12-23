@@ -187,6 +187,316 @@ pub const Owed = struct {
     }
 };
 
+/// Allocation-free filter for late or unsolicited terminal protocol replies
+/// arriving mid-bracketed-paste (`UI-11.2`, `RULES.md` R1.8, R3.8).
+///
+/// Only matches unambiguous terminal replies that fx queries:
+/// - Confirming tagged ANSI CPR pair (`ESC [ row ; 1 R ESC [ row ; 2 R`, same
+///   `row >= 1`; never single `ESC [ 1 ; 1 R` and never private `ESC [ ? ... R`)
+/// - OSC 11 background reply (`ESC ] 11 ; rgb: r/g/b (ST | BEL)`, never query `?`)
+/// - DA1 primary device attributes reply (`ESC [ ? Ps ; ... c`)
+/// - DEC mode 2031 color-scheme report (`ESC [ ? 997 ; 1 n` / `2 n`)
+///
+/// Any other byte or incomplete sequence is forwarded verbatim in wire order,
+/// including `\x1b[201~` (paste end), SGR, OSC 11 queries, single CPR, and
+/// private resize CPR replies.
+pub const PasteReplyFilter = struct {
+    const osc11_rgb_prefix = "\x1b]11;rgb:";
+    const dark_scheme_report = "\x1b[?997;1n";
+    const light_scheme_report = "\x1b[?997;2n";
+    const max_buf_bytes = 64;
+    const max_cpr_half_bytes = 16;
+
+    pub const StrippedKind = enum {
+        cpr_pair,
+        osc11_background,
+        da1,
+        color_scheme_report,
+    };
+
+    pub const Consumed = struct {
+        kind: StrippedKind,
+        bytes: usize,
+    };
+
+    pub const ForwardBytes = struct {
+        storage: [max_cpr_half_bytes + max_buf_bytes + 1]u8 = undefined,
+        len: u8 = 0,
+
+        pub fn slice(self: *const ForwardBytes) []const u8 {
+            return self.storage[0..self.len];
+        }
+
+        fn appendSlice(self: *ForwardBytes, bytes: []const u8) void {
+            std.debug.assert(@as(usize, self.len) + bytes.len <= self.storage.len);
+            @memcpy(self.storage[self.len..][0..bytes.len], bytes);
+            self.len += @intCast(bytes.len);
+        }
+    };
+
+    pub const FeedResult = union(enum) {
+        /// Fast path: ordinary non-ESC byte with no buffered candidate.
+        pass,
+        /// Byte held while classifying a candidate reply prefix.
+        pending,
+        /// Complete terminal reply matched and stripped from paste text.
+        consumed: Consumed,
+        /// Non-reply bytes to deliver into the paste buffer in wire order.
+        forward: ForwardBytes,
+    };
+
+    buf: [max_buf_bytes]u8 = undefined,
+    len: u8 = 0,
+    cpr_first: [max_cpr_half_bytes]u8 = undefined,
+    cpr_first_len: u8 = 0,
+    cpr_first_row: u16 = 0,
+
+    pub fn hasPending(self: *const PasteReplyFilter) bool {
+        return self.len > 0 or self.cpr_first_len > 0;
+    }
+
+    pub fn reset(self: *PasteReplyFilter) void {
+        self.len = 0;
+        self.cpr_first_len = 0;
+        self.cpr_first_row = 0;
+    }
+
+    pub fn flush(self: *PasteReplyFilter) ForwardBytes {
+        var out: ForwardBytes = .{};
+        if (self.cpr_first_len > 0) {
+            out.appendSlice(self.cpr_first[0..self.cpr_first_len]);
+            self.cpr_first_len = 0;
+            self.cpr_first_row = 0;
+        }
+        if (self.len > 0) {
+            out.appendSlice(self.buf[0..self.len]);
+            self.len = 0;
+        }
+        return out;
+    }
+
+    pub fn feed(self: *PasteReplyFilter, byte: u8) FeedResult {
+        if (self.len == 0 and self.cpr_first_len == 0) {
+            if (byte != 0x1b) return .pass;
+            self.buf[0] = 0x1b;
+            self.len = 1;
+            return .pending;
+        }
+
+        if (self.cpr_first_len > 0) {
+            return self.feedAfterFirstCpr(byte);
+        }
+
+        return self.feedCandidate(byte);
+    }
+
+    fn feedAfterFirstCpr(self: *PasteReplyFilter, byte: u8) FeedResult {
+        if (self.len == 0) {
+            if (byte == 0x1b) {
+                self.buf[0] = 0x1b;
+                self.len = 1;
+                return .pending;
+            }
+            var out: ForwardBytes = .{};
+            out.appendSlice(self.cpr_first[0..self.cpr_first_len]);
+            out.appendSlice(&.{byte});
+            self.cpr_first_len = 0;
+            self.cpr_first_row = 0;
+            return .{ .forward = out };
+        }
+
+        if (self.len < max_cpr_half_bytes) {
+            self.buf[self.len] = byte;
+            self.len += 1;
+            switch (classifyTaggedCprHalf(self.buf[0..self.len], 2, self.cpr_first_row)) {
+                .prefix => return .pending,
+                .complete => {
+                    const total = @as(usize, self.cpr_first_len) + self.len;
+                    self.reset();
+                    return .{ .consumed = .{ .kind = .cpr_pair, .bytes = total } };
+                },
+                .invalid => {},
+            }
+        } else {
+            // Exceeded CPR half bound; flush both and re-process `byte` if ESC.
+            var out = self.flush();
+            if (byte == 0x1b) {
+                self.buf[0] = 0x1b;
+                self.len = 1;
+            } else {
+                out.appendSlice(&.{byte});
+            }
+            return .{ .forward = out };
+        }
+
+        // The bytes after `cpr_first` are not the matching col-2 half.
+        // Forward `cpr_first`, then re-classify the bytes already in `buf` as a
+        // fresh standalone candidate (preserving repeated `\x1b[1;1R` pastes and
+        // catching `\x1b[201~` or another reply immediately after a literal CPR).
+        var out: ForwardBytes = .{};
+        out.appendSlice(self.cpr_first[0..self.cpr_first_len]);
+        self.cpr_first_len = 0;
+        self.cpr_first_row = 0;
+
+        var scratch: [max_buf_bytes]u8 = undefined;
+        const scratch_len = self.len;
+        @memcpy(scratch[0..scratch_len], self.buf[0..scratch_len]);
+        self.len = 0;
+
+        for (scratch[0..scratch_len]) |b| {
+            switch (self.feed(b)) {
+                .pass => out.appendSlice(&.{b}),
+                .pending, .consumed => {},
+                .forward => |more| out.appendSlice(more.slice()),
+            }
+        }
+        return if (out.len > 0) .{ .forward = out } else .pending;
+    }
+
+    fn feedCandidate(self: *PasteReplyFilter, byte: u8) FeedResult {
+        if (self.len == 1 and byte == 0x1b) {
+            var out: ForwardBytes = .{};
+            out.appendSlice(&.{0x1b});
+            return .{ .forward = out };
+        }
+        if (self.len == max_buf_bytes) {
+            var out = self.flush();
+            if (byte == 0x1b) {
+                self.buf[0] = 0x1b;
+                self.len = 1;
+            } else {
+                out.appendSlice(&.{byte});
+            }
+            return .{ .forward = out };
+        }
+
+        self.buf[self.len] = byte;
+        self.len += 1;
+        const cand = self.buf[0..self.len];
+
+        // 1. OSC 11 background reply (`ESC ] 11 ; rgb:r/g/b (ST|BEL)`).
+        switch (classifyOsc11Background(cand)) {
+            .complete => {
+                const total = self.len;
+                self.len = 0;
+                return .{ .consumed = .{ .kind = .osc11_background, .bytes = total } };
+            },
+            .prefix => return .pending,
+            .invalid => {},
+        }
+
+        // 2. DEC-2031 color-scheme report (`ESC [ ? 997 ; 1 n` / `2 n`).
+        if (std.mem.eql(u8, cand, dark_scheme_report) or std.mem.eql(u8, cand, light_scheme_report)) {
+            const total = self.len;
+            self.len = 0;
+            return .{ .consumed = .{ .kind = .color_scheme_report, .bytes = total } };
+        }
+        const scheme_prefix = std.mem.startsWith(u8, dark_scheme_report, cand) or
+            std.mem.startsWith(u8, light_scheme_report, cand);
+
+        // 3. DA1 reply (`ESC [ ? Ps ; ... c`).
+        const da1_status = theme_protocol.classifyPrimaryDeviceAttributes(cand);
+        if (da1_status == .complete) {
+            const total = self.len;
+            self.len = 0;
+            return .{ .consumed = .{ .kind = .da1, .bytes = total } };
+        }
+
+        // 4. First half of tagged ANSI CPR pair (`ESC [ row ; 1 R`).
+        const cpr1_status = classifyTaggedCprHalf(cand, 1, null);
+        switch (cpr1_status) {
+            .complete => |row| {
+                @memcpy(self.cpr_first[0..cand.len], cand);
+                self.cpr_first_len = @intCast(cand.len);
+                self.cpr_first_row = row;
+                self.len = 0;
+                return .pending;
+            },
+            .prefix => return .pending,
+            .invalid => {},
+        }
+
+        if (scheme_prefix or da1_status == .pending) return .pending;
+
+        // Candidate cannot become any terminal reply. Forward everything before
+        // a trailing ESC (which could begin a new reply), or the whole buffer.
+        var out: ForwardBytes = .{};
+        if (byte == 0x1b and self.len > 1) {
+            out.appendSlice(self.buf[0 .. self.len - 1]);
+            self.buf[0] = 0x1b;
+            self.len = 1;
+        } else {
+            out.appendSlice(cand);
+            self.len = 0;
+        }
+        return .{ .forward = out };
+    }
+
+    const Osc11Status = enum { invalid, prefix, complete };
+
+    fn classifyOsc11Background(bytes: []const u8) Osc11Status {
+        if (std.mem.startsWith(u8, osc11_rgb_prefix, bytes)) return .prefix;
+        if (!std.mem.startsWith(u8, bytes, osc11_rgb_prefix)) return .invalid;
+        if (theme_protocol.parseOsc11Response(bytes) != null) return .complete;
+        if (bytes.len >= 48) return .invalid;
+        const body = bytes[osc11_rgb_prefix.len..];
+        var slashes: u8 = 0;
+        var component_digits: u8 = 0;
+        var saw_esc = false;
+        for (body) |b| {
+            if (saw_esc) return .invalid;
+            if (b == 0x1b) {
+                if (slashes != 2 or component_digits == 0) return .invalid;
+                saw_esc = true;
+            } else if (b == '/') {
+                if (slashes >= 2 or component_digits == 0) return .invalid;
+                slashes += 1;
+                component_digits = 0;
+            } else if (std.ascii.isHex(b)) {
+                if (component_digits >= 4) return .invalid;
+                component_digits += 1;
+            } else {
+                return .invalid;
+            }
+        }
+        return .prefix;
+    }
+
+    const CprHalfStatus = union(enum) {
+        invalid,
+        prefix,
+        complete: u16,
+    };
+
+    fn classifyTaggedCprHalf(bytes: []const u8, expected_col: u8, expected_row: ?u16) CprHalfStatus {
+        if (bytes.len == 0 or bytes[0] != 0x1b) return .invalid;
+        if (bytes.len == 1) return .prefix;
+        if (bytes[1] != '[') return .invalid;
+        var row: u32 = 0;
+        var row_digits: usize = 0;
+        var index: usize = 2;
+        while (index < bytes.len and std.ascii.isDigit(bytes[index])) : (index += 1) {
+            row_digits += 1;
+            if (row_digits > 5) return .invalid;
+            row = row * 10 + (bytes[index] - '0');
+            if (row > std.math.maxInt(u16)) return .invalid;
+        }
+        if (index == bytes.len) return .prefix;
+        if (row_digits == 0 or row == 0) return .invalid;
+        if (expected_row) |want| {
+            if (row != want) return .invalid;
+        }
+        if (bytes[index] != ';') return .invalid;
+        index += 1;
+        if (index == bytes.len) return .prefix;
+        if (bytes[index] != '0' + expected_col) return .invalid;
+        index += 1;
+        if (index == bytes.len) return .prefix;
+        if (bytes[index] != 'R') return .invalid;
+        return if (index + 1 == bytes.len) .{ .complete = @intCast(row) } else .invalid;
+    }
+};
+
 const PlainAnswer = enum { prefix, complete, invalid };
 
 /// Whether `sequence`, which starts at an escape, is the answer to a plain
@@ -544,4 +854,55 @@ fn takeNumber(bytes: *[]const u8, end: u8) ?u16 {
     if (value == 0) return null;
     bytes.* = bytes.*[at + 1 ..];
     return value;
+}
+
+test "PasteReplyFilter strips terminal replies mid-paste and preserves literal escape pastes" {
+    const alloc = testing.allocator;
+    var filter: PasteReplyFilter = .{};
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+
+    const feedAll = struct {
+        fn run(f: *PasteReplyFilter, a: std.mem.Allocator, dst: *std.ArrayList(u8), input: []const u8) !usize {
+            var stripped: usize = 0;
+            for (input) |byte| {
+                switch (f.feed(byte)) {
+                    .pass => try dst.append(a, byte),
+                    .pending => {},
+                    .consumed => stripped += 1,
+                    .forward => |batch| try dst.appendSlice(a, batch.slice()),
+                }
+            }
+            return stripped;
+        }
+    }.run;
+
+    // Strips CPR pair, OSC 11 (ST and BEL), DA1, and DEC-2031 reports while keeping surrounding text + paste end.
+    const stripped = try feedAll(
+        &filter,
+        alloc,
+        &out,
+        "A\x1b[12;1R\x1b[12;2RB\x1b]11;rgb:0000/0000/0000\x1b\\C\x1b]11;rgb:ffff/ffff/ffff\x07D\x1b[?62;22cE\x1b[?997;1nF\x1b[201~",
+    );
+    try testing.expectEqual(@as(usize, 5), stripped);
+    try testing.expect(!filter.hasPending());
+    try testing.expectEqualStrings("ABCDEF\x1b[201~", out.items);
+
+    // Preserves repeated single CPR (`\x1b[1;1R`), private resize CPR pairs, SGR, and OSC 11 queries verbatim.
+    out.clearRetainingCapacity();
+    filter.reset();
+    const kept_input = "X\x1b[1;1R\x1b[1;1R\x1b[1;1RY\x1b[?10;1R\x1b[?10;2RZ\x1b[31mRED\x1b[0m\x1b]11;?\x1b\\\x1b[201~";
+    const stripped_literal = try feedAll(&filter, alloc, &out, kept_input);
+    try testing.expectEqual(@as(usize, 0), stripped_literal);
+    try testing.expect(!filter.hasPending());
+    try testing.expectEqualStrings(kept_input, out.items);
+
+    // Paste end immediately following a literal single CPR forwards both in wire order.
+    out.clearRetainingCapacity();
+    filter.reset();
+    const edge_input = "P\x1b[1;1R\x1b[201~";
+    const stripped_edge = try feedAll(&filter, alloc, &out, edge_input);
+    try testing.expectEqual(@as(usize, 0), stripped_edge);
+    try testing.expect(!filter.hasPending());
+    try testing.expectEqualStrings(edge_input, out.items);
 }
