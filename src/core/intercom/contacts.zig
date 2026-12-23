@@ -81,7 +81,7 @@ pub fn openScopeFolder(io: Io, home: Io.Dir, scope: []const u8) OpenFolderError!
 
 /// Opens an existing `<home>/intercom/v2/<scope>/` read-only without creating
 /// directories, returning `null` if any component does not exist.
-fn openScopeFolderReadOnly(io: Io, home: Io.Dir, scope: []const u8) OpenFolderError!?Io.Dir {
+pub fn openScopeFolderReadOnly(io: Io, home: Io.Dir, scope: []const u8) OpenFolderError!?Io.Dir {
     if (!sys.validScope(scope)) return error.InvalidScope;
     var intercom_dir = sys.openPrivateDirAt(home, folder_name) catch |err| return if (err == error.FileNotFound) null else err;
     defer intercom_dir.close(io);

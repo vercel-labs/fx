@@ -31,6 +31,7 @@ const settings_schema = @import("../config/settings_schema.zig");
 const builtin_commands = @import("../../builtins/commands.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
 const collections = @import("../shared/collections.zig");
+const sort_utils = @import("../shared/sort_utils.zig");
 const provider_order = @import("../shared/provider_order.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
@@ -62,6 +63,7 @@ const execution_process_provider = @import("../execution/process_provider.zig");
 const github_publish = @import("../github/github_publish.zig");
 const github_workflows = @import("../github/github_workflows.zig");
 const host = @import("../hosts/host.zig");
+const intercom = @import("../intercom/intercom.zig");
 const login_flow = @import("../auth/login_flow.zig");
 const pending_revocation = @import("../auth/pending_revocation.zig");
 const oauth = @import("../auth/oauth.zig");
@@ -5694,14 +5696,471 @@ fn runLiveSessionList(alloc: Allocator, deps: RunDeps, opts: SessionListOptions)
         return .handled_failure;
     };
     defer list.deinit();
-    const text = try (output_contracts.LiveSessionListSnapshot{
-        .sessions = list.sessions,
-        .all_workspaces = opts.scope == .all_workspaces,
-        .style = sessionListStyle(deps),
-    }).render(alloc, opts.format);
+    const text = try renderLiveSessionList(
+        alloc,
+        list.sessions,
+        scope,
+        opts.scope == .all_workspaces,
+        sessionListStyle(deps),
+        opts.format,
+    );
     defer alloc.free(text);
     try writeFormattedOutput(deps, text, opts.format);
     return .handled_success;
+}
+
+/// Renders `fx sessions --live` from `base`, enriching with a read-only
+/// intercom scan when `walkie_talkie` is active. Caller owns the returned slice.
+fn renderLiveSessionList(
+    alloc: Allocator,
+    base: []const session_store.LiveSession,
+    workspace_filter: ?[]const u8,
+    all_workspaces: bool,
+    style: output_contracts.ListStyle,
+    format: output_contracts.OutputFormat,
+) ![]u8 {
+    if (comptime experiment_build.native and intercom.supported) {
+        if (experiments.on(.walkie_talkie)) {
+            const parent = profile_paths.fxHomeParent() orelse io_mod.homeDir();
+            var scope_buf: [intercom.max_scope_bytes]u8 = undefined;
+            const scope_id = intercom.scopeId(&scope_buf);
+            var host_buf: [intercom.max_host_bytes]u8 = undefined;
+            const host_name = intercom.hostName(&host_buf);
+            return renderLiveSessionListWithIntercom(
+                alloc,
+                io_mod.getIo(),
+                base,
+                workspace_filter,
+                all_workspaces,
+                style,
+                format,
+                if (parent) |p| profile_paths.rootParent(p) else null,
+                profile_paths.rootName(),
+                scope_id,
+                host_name,
+            );
+        }
+    }
+    return (output_contracts.LiveSessionListSnapshot{
+        .sessions = base,
+        .all_workspaces = all_workspaces,
+        .style = style,
+    }).render(alloc, format);
+}
+
+fn openIntercomScopeReadOnly(io: std.Io, parent_path: []const u8, root_name: []const u8, scope_id: []const u8) !?std.Io.Dir {
+    if (!std.Io.Dir.path.isAbsolute(parent_path)) return error.InvalidPath;
+    const parent_dir = std.Io.Dir.openDirAbsolute(io, parent_path, .{ .iterate = true }) catch |err| return switch (err) {
+        error.FileNotFound, error.NotDir => null,
+        else => err,
+    };
+    defer parent_dir.close(io);
+    const root = intercom.openPrivateDirAt(parent_dir, root_name) catch |err| return switch (err) {
+        error.FileNotFound => null,
+        else => err,
+    };
+    defer root.close(io);
+    return intercom.openScopeFolderReadOnly(io, root, scope_id);
+}
+
+fn renderLiveSessionListWithIntercom(
+    alloc: Allocator,
+    io: std.Io,
+    base: []const session_store.LiveSession,
+    workspace_filter: ?[]const u8,
+    all_workspaces: bool,
+    style: output_contracts.ListStyle,
+    format: output_contracts.OutputFormat,
+    parent_path: ?[]const u8,
+    root_name: []const u8,
+    scope_id: ?[]const u8,
+    host_name: []const u8,
+) ![]u8 {
+    var scope_dir: ?std.Io.Dir = null;
+    if (parent_path) |parent| if (scope_id) |sid| {
+        scope_dir = openIntercomScopeReadOnly(io, parent, root_name, sid) catch |err| blk: {
+            debug_trace.logf("intercom", "event=live_scan_skipped err={s}", .{@errorName(err)});
+            break :blk null;
+        };
+    };
+    defer if (scope_dir) |dir| dir.close(io);
+
+    var arena_state: std.heap.ArenaAllocator = .init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const merged = if (scope_dir) |dir| blk: {
+        var scanned = intercom.scan(alloc, io, dir, .{
+            .host = host_name,
+            .prune_stale = false,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                debug_trace.logf("intercom", "event=live_scan_failed err={s}", .{@errorName(err)});
+                break :blk try mergeLiveSessionsWithContacts(arena, base, &.{}, workspace_filter);
+            },
+        };
+        defer scanned.deinit();
+        break :blk try mergeLiveSessionsWithContacts(arena, base, scanned.found, workspace_filter);
+    } else try mergeLiveSessionsWithContacts(arena, base, &.{}, workspace_filter);
+
+    return (output_contracts.LiveSessionListSnapshot{
+        .sessions = merged.sessions,
+        .intercom = merged.intercom,
+        .show_intercom = true,
+        .all_workspaces = all_workspaces,
+        .style = style,
+    }).render(alloc, format);
+}
+
+const MergedLiveSessions = struct {
+    sessions: []const session_store.LiveSession,
+    intercom: []const output_contracts.LiveIntercom,
+};
+
+fn contactNewerFirst(_: void, a: intercom.Contact, b: intercom.Contact) bool {
+    const a_ms = @max(a.activity_ms, a.started_ms);
+    const b_ms = @max(b.activity_ms, b.started_ms);
+    if (a_ms != b_ms) return a_ms > b_ms;
+    return std.mem.lessThan(u8, a.id, b.id);
+}
+
+fn canonicalContactMode(raw: []const u8) ?[]const u8 {
+    const mode = output_contracts.parseWirePermissionMode(raw) orelse return null;
+    return mode.label();
+}
+
+/// Unions `base` (from `session_adapter.listLive`) with live local-host
+/// intercom `contacts`, deduplicating by session id, filtering unsaved contacts
+/// to `workspace_filter` when set, and assigning deterministic handles
+/// disambiguated across the union. Copies live in `arena`; entries from `base`
+/// continue to borrow their slices from `base`.
+fn mergeLiveSessionsWithContacts(
+    arena: Allocator,
+    base: []const session_store.LiveSession,
+    contacts: []const intercom.Contact,
+    workspace_filter: ?[]const u8,
+) Allocator.Error!MergedLiveSessions {
+    var contact_by_id: collections.StringArrayMap(intercom.Contact) = .empty;
+    for (contacts) |entry| {
+        if (!intercom.validId(entry.id)) continue;
+        if (!contact_by_id.contains(entry.id)) {
+            try contact_by_id.put(arena, entry.id, entry);
+        }
+    }
+
+    var seen_ids: collections.StringArrayMap(void) = .empty;
+    var sessions: std.ArrayList(session_store.LiveSession) = .empty;
+    var meta: std.ArrayList(output_contracts.LiveIntercom) = .empty;
+
+    for (base) |entry| {
+        if (seen_ids.contains(entry.summary.id)) continue;
+        try seen_ids.put(arena, entry.summary.id, {});
+        try sessions.append(arena, entry);
+        if (contact_by_id.get(entry.summary.id)) |matched| {
+            try meta.append(arena, .{
+                .permission_mode = canonicalContactMode(matched.mode),
+                .reachable = true,
+            });
+        } else {
+            try meta.append(arena, .{
+                .reachable = false,
+            });
+        }
+    }
+
+    var extra: std.ArrayList(intercom.Contact) = .empty;
+    for (contact_by_id.values()) |entry| {
+        if (seen_ids.contains(entry.id)) continue;
+        if (workspace_filter) |root| if (!std.mem.eql(u8, entry.folder, root)) continue;
+        try extra.append(arena, entry);
+    }
+    sort_utils.sort(intercom.Contact, extra.items, {}, contactNewerFirst);
+
+    for (extra.items) |entry| {
+        const id_copy = try arena.dupe(u8, entry.id);
+        const folder_copy = try arena.dupe(u8, entry.folder);
+        const title_copy: ?[]u8 = if (entry.title.len > 0) try arena.dupe(u8, entry.title) else null;
+        try sessions.append(arena, .{
+            .summary = .{
+                .id = id_copy,
+                .workspace_root = folder_copy,
+                .title = title_copy,
+                .created_at_ms = entry.started_ms,
+                .updated_at_ms = @max(entry.activity_ms, entry.started_ms),
+                .conversation_language = types.ConversationLanguage.default(),
+                .history_len = 0,
+            },
+            .saved_model = null,
+            .state = switch (entry.state) {
+                .working => .working,
+                .idle => .idle,
+            },
+            .agents = &.{},
+            .pid = if (entry.pid > 0) @as(i64, entry.pid) else null,
+        });
+        try meta.append(arena, .{
+            .permission_mode = canonicalContactMode(entry.mode),
+            .reachable = true,
+        });
+    }
+
+    var base_counts: collections.StringArrayMap(usize) = .empty;
+    const base_handles = try arena.alloc(?[]const u8, sessions.items.len);
+    for (sessions.items, 0..) |entry, i| {
+        var buf: [intercom.max_handle_bytes]u8 = undefined;
+        if (intercom.formatHandle(entry.summary.id, false, &buf)) |raw_handle| {
+            const duped = try arena.dupe(u8, raw_handle);
+            base_handles[i] = duped;
+            const gop = try base_counts.getOrPut(arena, duped);
+            if (gop.found_existing) gop.value_ptr.* += 1 else gop.value_ptr.* = 1;
+        } else {
+            base_handles[i] = null;
+        }
+    }
+    for (sessions.items, 0..) |entry, i| {
+        const base_handle = base_handles[i] orelse continue;
+        if ((base_counts.get(base_handle) orelse 0) <= 1) {
+            meta.items[i].handle = base_handle;
+        } else {
+            var buf: [intercom.max_handle_bytes]u8 = undefined;
+            if (intercom.formatHandle(entry.summary.id, true, &buf)) |full_handle| {
+                meta.items[i].handle = try arena.dupe(u8, full_handle);
+            }
+        }
+    }
+
+    return .{
+        .sessions = sessions.items,
+        .intercom = meta.items,
+    };
+}
+
+test "live session list flag off matches baseline text and json byte-for-byte" {
+    const alloc = std.testing.allocator;
+    const previous = experiments.on(.walkie_talkie);
+    defer experiments.forceForTest(.walkie_talkie, previous);
+    experiments.forceForTest(.walkie_talkie, false);
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const parent_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(parent_path);
+    const fx_home = try std.Io.Dir.path.join(alloc, &.{ parent_path, "absent-fx" });
+    defer alloc.free(fx_home);
+    try profile_paths.useFxHome(fx_home, parent_path);
+    defer profile_paths.resetFxHomeForTest();
+
+    const base = [_]session_store.LiveSession{.{
+        .summary = .{
+            .id = @constCast("sess-example-1"),
+            .title = @constCast("API"),
+            .workspace_root = @constCast("/Users/example/api"),
+            .created_at_ms = 10,
+            .updated_at_ms = 20,
+            .conversation_language = types.ConversationLanguage.default(),
+            .history_len = 1,
+        },
+        .saved_model = "openai/gpt-5",
+        .state = .working,
+        .agents = &.{},
+        .pid = 4242,
+    }};
+    const style: output_contracts.ListStyle = .{ .now_ms = 100 };
+
+    const expected_text = try (output_contracts.LiveSessionListSnapshot{ .sessions = &base, .style = style }).render(alloc, .text);
+    defer alloc.free(expected_text);
+    const expected_json = try (output_contracts.LiveSessionListSnapshot{ .sessions = &base, .style = style }).render(alloc, .json);
+    defer alloc.free(expected_json);
+
+    const got_text = try renderLiveSessionList(alloc, &base, "/Users/example/api", false, style, .text);
+    defer alloc.free(got_text);
+    const got_json = try renderLiveSessionList(alloc, &base, "/Users/example/api", false, style, .json);
+    defer alloc.free(got_json);
+
+    try std.testing.expectEqualStrings(expected_text, got_text);
+    try std.testing.expectEqualStrings(expected_json, got_json);
+    try std.testing.expect(std.mem.find(u8, got_json, "\"handle\"") == null);
+    try std.testing.expect(std.mem.find(u8, got_json, "\"permission_mode\"") == null);
+    try std.testing.expect(std.mem.find(u8, got_json, "\"reachable\"") == null);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "absent-fx", .{}));
+}
+
+test "live session list deduplicates saved and unsaved contacts, respects workspace scope, and disambiguates handles" {
+    if (comptime !experiment_build.native or !intercom.supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const base = [_]session_store.LiveSession{
+        .{
+            .summary = .{
+                .id = @constCast("sess-example-1"),
+                .title = @constCast("API"),
+                .workspace_root = @constCast("/Users/example/api"),
+                .created_at_ms = 10,
+                .updated_at_ms = 20,
+                .conversation_language = types.ConversationLanguage.default(),
+                .history_len = 1,
+            },
+            .saved_model = "openai/gpt-5",
+            .state = .working,
+            .agents = &.{},
+            .pid = 100,
+        },
+        .{
+            .summary = .{
+                .id = @constCast("saved-only-1"),
+                .title = @constCast("Saved only"),
+                .workspace_root = @constCast("/Users/example/api"),
+                .created_at_ms = 5,
+                .updated_at_ms = 15,
+                .conversation_language = types.ConversationLanguage.default(),
+                .history_len = 1,
+            },
+            .saved_model = null,
+            .state = .idle,
+            .agents = &.{},
+            .pid = 101,
+        },
+    };
+    // `sess-example-1` and `cand-251046` share the `round-yak` base handle (`core.zig`).
+    const contacts = [_]intercom.Contact{
+        .{ .id = "sess-example-1", .title = "API", .folder = "/Users/example/api", .mode = "full-access", .state = .working, .activity_ms = 25, .pid = 100, .started_ms = 10, .host = "studio" },
+        .{ .id = "cand-251046", .title = "Dup", .folder = "/Users/example/api", .mode = "ask", .state = .idle, .activity_ms = 30, .pid = 102, .started_ms = 10, .host = "studio" },
+        .{ .id = "other-ws-1", .title = "Web", .folder = "/Users/example/web", .mode = "auto", .state = .idle, .activity_ms = 40, .pid = 103, .started_ms = 10, .host = "studio" },
+        .{ .id = "legacy-mode-1", .title = "Legacy", .folder = "/Users/example/api", .mode = "yolo", .state = .idle, .activity_ms = 10, .pid = 104, .started_ms = 10, .host = "studio" },
+    };
+
+    const local = try mergeLiveSessionsWithContacts(arena, &base, &contacts, "/Users/example/api");
+    try std.testing.expectEqual(@as(usize, 4), local.sessions.len);
+    try std.testing.expectEqual(@as(usize, 4), local.intercom.len);
+    try std.testing.expectEqualStrings("sess-example-1", local.sessions[0].summary.id);
+    try std.testing.expectEqualStrings("round-yak.22f7", local.intercom[0].handle.?);
+    try std.testing.expectEqualStrings("full-access", local.intercom[0].permission_mode.?);
+    try std.testing.expectEqual(@as(?bool, true), local.intercom[0].reachable);
+
+    try std.testing.expectEqualStrings("saved-only-1", local.sessions[1].summary.id);
+    try std.testing.expect(local.intercom[1].handle != null);
+    try std.testing.expect(local.intercom[1].permission_mode == null);
+    try std.testing.expectEqual(@as(?bool, false), local.intercom[1].reachable);
+
+    try std.testing.expectEqualStrings("cand-251046", local.sessions[2].summary.id);
+    try std.testing.expectEqualStrings("round-yak.63fc", local.intercom[2].handle.?);
+    try std.testing.expectEqualStrings("ask", local.intercom[2].permission_mode.?);
+    try std.testing.expectEqual(@as(?bool, true), local.intercom[2].reachable);
+
+    try std.testing.expectEqualStrings("legacy-mode-1", local.sessions[3].summary.id);
+    try std.testing.expect(local.intercom[3].permission_mode == null);
+    try std.testing.expectEqual(@as(?bool, true), local.intercom[3].reachable);
+
+    const all = try mergeLiveSessionsWithContacts(arena, &base, &contacts, null);
+    try std.testing.expectEqual(@as(usize, 5), all.sessions.len);
+
+    // Deduplicated self-match does not disambiguate against itself.
+    const single = try mergeLiveSessionsWithContacts(arena, base[0..1], contacts[0..1], "/Users/example/api");
+    try std.testing.expectEqual(@as(usize, 1), single.sessions.len);
+    try std.testing.expectEqualStrings("round-yak", single.intercom[0].handle.?);
+}
+
+test "live session list intercom scan never creates or deletes on absent or read-only directories" {
+    if (comptime !experiment_build.native or !intercom.supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const parent_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(parent_path);
+
+    // Absent directory: zero creates.
+    try std.testing.expect((try openIntercomScopeReadOnly(io, parent_path, "missing-fx", "scope1")) == null);
+    const absent = try renderLiveSessionListWithIntercom(alloc, io, &.{}, null, true, .{}, .json, parent_path, "missing-fx", "scope1", "studio");
+    defer alloc.free(absent);
+    try std.testing.expectEqualStrings("{\"kind\":\"live_sessions\",\"count\":0,\"sessions\":[]}", absent);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "missing-fx", .{}));
+
+    // Empty 0o555 read-only directory: fails closed (NotOwned), zero creates.
+    try tmp.dir.createDir(io, "ro555-empty", .fromMode(0o700));
+    const ro555_empty = try tmp.dir.openDir(io, "ro555-empty", .{ .iterate = true });
+    defer ro555_empty.close(io);
+    defer ro555_empty.setPermissions(io, .fromMode(0o700)) catch {}; // best-effort restore for tmpDir cleanup
+    try ro555_empty.setPermissions(io, .fromMode(0o555));
+    try std.testing.expectError(error.NotOwned, openIntercomScopeReadOnly(io, parent_path, "ro555-empty", "scope1"));
+    const ro_empty_json = try renderLiveSessionListWithIntercom(alloc, io, &.{}, null, true, .{}, .json, parent_path, "ro555-empty", "scope1", "studio");
+    defer alloc.free(ro_empty_json);
+    try std.testing.expectEqualStrings("{\"kind\":\"live_sessions\",\"count\":0,\"sessions\":[]}", ro_empty_json);
+    try ro555_empty.setPermissions(io, .fromMode(0o700));
+    try std.testing.expectError(error.FileNotFound, ro555_empty.statFile(io, "intercom", .{}));
+
+    // 0o555 read-only directory with existing stale pair: fails closed, zero deletes.
+    try tmp.dir.createDir(io, "ro555-fx", .fromMode(0o700));
+    const ro555_dir = try tmp.dir.openDir(io, "ro555-fx", .{ .iterate = true });
+    defer ro555_dir.close(io);
+    defer ro555_dir.setPermissions(io, .fromMode(0o700)) catch {}; // best-effort restore for tmpDir cleanup
+    const ro555_dirs = try intercom.openScopeFolder(io, ro555_dir, "scope1");
+    defer ro555_dirs.close(io);
+    var stale_555 = try intercom.Offer.take(io, ro555_dirs.scope, "stale-555");
+    try stale_555.write(io, ro555_dirs.scope, .{ .id = "stale-555", .title = "Old", .folder = "/Users/example/api", .mode = "auto", .state = .idle, .activity_ms = 10, .pid = 200, .started_ms = 10, .host = "studio" });
+    var stale_555_stem_buf: [intercom.stem_buffer_bytes]u8 = undefined;
+    const stale_555_stem = stale_555.stem(&stale_555_stem_buf);
+    var stale_555_json_buf: [intercom.stem_buffer_bytes + 5]u8 = undefined;
+    var stale_555_lock_buf: [intercom.stem_buffer_bytes + 5]u8 = undefined;
+    const stale_555_json = try std.mem.print(&stale_555_json_buf, "{s}.json", .{stale_555_stem});
+    const stale_555_lock = try std.mem.print(&stale_555_lock_buf, "{s}.lock", .{stale_555_stem});
+    stale_555.lock.close(io);
+    try ro555_dir.setPermissions(io, .fromMode(0o555));
+    const ro555_out = try renderLiveSessionListWithIntercom(alloc, io, &.{}, null, true, .{}, .json, parent_path, "ro555-fx", "scope1", "studio");
+    defer alloc.free(ro555_out);
+    try std.testing.expectEqualStrings("{\"kind\":\"live_sessions\",\"count\":0,\"sessions\":[]}", ro555_out);
+    try ro555_dir.setPermissions(io, .fromMode(0o700));
+    _ = try ro555_dirs.scope.statFile(io, stale_555_json, .{});
+    _ = try ro555_dirs.scope.statFile(io, stale_555_lock, .{});
+
+    // 0o500 private read-only scope: scans live local-host contact, preserves stale pair, skips foreign host.
+    try tmp.dir.createDir(io, "ro500-fx", .fromMode(0o700));
+    const ro500_dir = try tmp.dir.openDir(io, "ro500-fx", .{ .iterate = true });
+    defer ro500_dir.close(io);
+    const ro500_dirs = try intercom.openScopeFolder(io, ro500_dir, "scope1");
+    defer ro500_dirs.close(io);
+    defer ro500_dirs.scope.setPermissions(io, .fromMode(0o700)) catch {}; // best-effort restore for tmpDir cleanup
+
+    var stale_500 = try intercom.Offer.take(io, ro500_dirs.scope, "stale-500");
+    try stale_500.write(io, ro500_dirs.scope, .{ .id = "stale-500", .title = "Stale", .folder = "/Users/example/api", .mode = "ask", .state = .idle, .activity_ms = 10, .pid = 201, .started_ms = 10, .host = "studio" });
+    var stale_500_stem_buf: [intercom.stem_buffer_bytes]u8 = undefined;
+    const stale_500_stem = stale_500.stem(&stale_500_stem_buf);
+    var stale_500_json_buf: [intercom.stem_buffer_bytes + 5]u8 = undefined;
+    var stale_500_lock_buf: [intercom.stem_buffer_bytes + 5]u8 = undefined;
+    const stale_500_json = try std.mem.print(&stale_500_json_buf, "{s}.json", .{stale_500_stem});
+    const stale_500_lock = try std.mem.print(&stale_500_lock_buf, "{s}.lock", .{stale_500_stem});
+    stale_500.lock.close(io);
+
+    var live_500 = try intercom.Offer.take(io, ro500_dirs.scope, "live-500");
+    defer live_500.lock.close(io);
+    try live_500.write(io, ro500_dirs.scope, .{ .id = "live-500", .title = "Live", .folder = "/Users/example/api", .mode = "full-access", .state = .working, .activity_ms = 20, .pid = 202, .started_ms = 10, .host = "studio" });
+
+    var foreign_500 = try intercom.Offer.take(io, ro500_dirs.scope, "foreign-500");
+    defer foreign_500.lock.close(io);
+    try foreign_500.write(io, ro500_dirs.scope, .{ .id = "foreign-500", .title = "Remote", .folder = "/Users/example/api", .mode = "auto", .state = .idle, .activity_ms = 20, .pid = 203, .started_ms = 10, .host = "other-host" });
+
+    try ro500_dirs.scope.setPermissions(io, .fromMode(0o500));
+    const json = try renderLiveSessionListWithIntercom(alloc, io, &.{}, "/Users/example/api", false, .{ .now_ms = 100 }, .json, parent_path, "ro500-fx", "scope1", "studio");
+    defer alloc.free(json);
+    try std.testing.expect(std.mem.find(u8, json, "\"id\":\"live-500\"") != null);
+    try std.testing.expect(std.mem.find(u8, json, "\"permission_mode\":\"full-access\",\"reachable\":true") != null);
+    try std.testing.expect(std.mem.find(u8, json, "stale-500") == null);
+    try std.testing.expect(std.mem.find(u8, json, "foreign-500") == null);
+    try std.testing.expect(std.mem.find(u8, json, "yolo") == null);
+
+    const text = try renderLiveSessionListWithIntercom(alloc, io, &.{}, "/Users/example/api", false, .{ .now_ms = 100 }, .text, parent_path, "ro500-fx", "scope1", "studio");
+    defer alloc.free(text);
+    try std.testing.expect(std.mem.find(u8, text, "HANDLE") != null);
+    try std.testing.expect(std.mem.find(u8, text, "full access") != null);
+    try std.testing.expect(std.mem.find(u8, text, "fx session send <handle> \"<message>\"") != null);
+    try std.testing.expect(std.mem.find(u8, text, "yolo") == null);
+
+    _ = try ro500_dirs.scope.statFile(io, stale_500_json, .{});
+    _ = try ro500_dirs.scope.statFile(io, stale_500_lock, .{});
 }
 
 /// `--live` with `--limit` or `--cursor`: it lists every live session at
