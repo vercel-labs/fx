@@ -13,8 +13,11 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const agents = @import("../agents/agents.zig");
+const agent_mentions = @import("../agent_mentions/agent_mentions.zig");
 const loop_wake = @import("../agent/loop_wake.zig");
+const experiment_build = @import("../config/experiment_build.zig");
 const experiments = @import("../config/experiments.zig");
+const host_target = @import("../hosts/target.zig");
 const intercom = @import("../intercom/intercom.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const app_mcp_runtime = @import("app_mcp_runtime.zig");
@@ -143,6 +146,9 @@ const max_preview_bytes: usize = 256;
 pub const State = struct {
     /// `experimental.walkie_talkie`, read once at startup.
     enabled: bool = false,
+    /// Leaf lock guarding cross-thread reads of `enabled`, `dirs`, and `host_*`
+    /// by worker-thread context-entry peer probes (`probePeerMentions`).
+    probe_mutex: std.Io.Mutex = .init,
     dirs: ?intercom.ScopeDirs = null,
     doorbell: ?intercom.Doorbell = null,
     doorbell_attempted: bool = false,
@@ -594,6 +600,96 @@ pub fn Runtime(comptime App: type) type {
             return app.intercom.host();
         }
 
+        /// Probes current liveness for each valid `.peer` ref in `refs` by
+        /// immutable `session_id` using a read-only `intercom.scan`
+        /// (`prune_stale = false`). Live local-host `flock`-held peers map to
+        /// `.working` or `.idle`; absent, unlocked, or foreign-host peers map
+        /// to `.exited`. Safe to call from a worker thread with no caller lock
+        /// held. Returns `0` with zero I/O when gated off or disabled. Output
+        /// slices borrow `refs`.
+        pub fn probePeerMentions(
+            app: *App,
+            refs: []const agent_mentions.Ref,
+            out: []agent_mentions.ResolvedPeer,
+        ) usize {
+            if (comptime !supported or !experiment_build.native or host_target.is_wasm) return 0;
+            if (!experiments.on(.walkie_talkie)) return 0;
+            if (refs.len == 0 or out.len == 0 or isCloseLatched()) return 0;
+            var has_valid_peer = false;
+            for (refs) |ref| {
+                if (ref.relation == .peer and agent_mentions.validId(ref.id) and agent_mentions.isPeerHandle(ref.label)) {
+                    has_valid_peer = true;
+                    break;
+                }
+            }
+            if (!has_valid_peer) return 0;
+
+            const io = io_mod.getIo();
+            const state = &app.intercom;
+            var host_buf: [intercom.max_host_bytes]u8 = undefined;
+            var host_len: usize = 0;
+            var enabled = false;
+            var scan_dir_opt: ?std.Io.Dir = null;
+            {
+                state.probe_mutex.lockUncancelable(io);
+                defer state.probe_mutex.unlock(io);
+                enabled = state.enabled;
+                if (enabled) {
+                    if (state.dirs) |dirs| {
+                        scan_dir_opt = dirs.scope.openDir(io, ".", .{ .iterate = true }) catch |err| blk: {
+                            debug_trace.logf("intercom", "event=mention_probe_open_failed err={s}", .{@errorName(err)});
+                            break :blk null;
+                        };
+                    }
+                    host_len = @min(state.host_len, host_buf.len);
+                    @memcpy(host_buf[0..host_len], state.host_buf[0..host_len]);
+                }
+            }
+            if (!enabled) {
+                if (scan_dir_opt) |*d| d.close(io);
+                return 0;
+            }
+            defer if (scan_dir_opt) |*d| d.close(io);
+            const host = if (host_len > 0) host_buf[0..host_len] else intercom.hostName(&host_buf);
+
+            var scanned_opt = if (scan_dir_opt) |scan_dir|
+                intercom.scan(app.alloc, io, scan_dir, .{
+                    .self_id = null,
+                    .host = host,
+                    .prune_stale = false,
+                }) catch |err| blk: {
+                    debug_trace.logf("intercom", "event=mention_probe_scan_failed err={s}", .{@errorName(err)});
+                    break :blk null;
+                }
+            else
+                null;
+            defer if (scanned_opt) |*scanned| scanned.deinit();
+            const found: []const intercom.Contact = if (scanned_opt) |scanned| scanned.found else &.{};
+
+            var count: usize = 0;
+            for (refs) |ref| {
+                if (count == out.len) break;
+                if (ref.relation != .peer or !agent_mentions.validId(ref.id) or !agent_mentions.isPeerHandle(ref.label)) continue;
+                var peer_state: agent_mentions.PeerState = .exited;
+                for (found) |contact| {
+                    if (std.mem.eql(u8, contact.id, ref.id) and std.mem.eql(u8, contact.host, host)) {
+                        peer_state = switch (contact.state) {
+                            .working => .working,
+                            .idle => .idle,
+                        };
+                        break;
+                    }
+                }
+                out[count] = .{
+                    .session_id = ref.id,
+                    .handle = ref.label,
+                    .state = peer_state,
+                };
+                count += 1;
+            }
+            return count;
+        }
+
         fn tryStartPendingPeerScan(app: *App) void {
             const state = &app.intercom;
             if (!state.peer_scan_pending or !state.enabled or !experiments.on(.walkie_talkie) or isCloseLatched()) return;
@@ -604,8 +700,12 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
             if (state.host_len == 0) {
-                const host_slice = intercom.hostName(&state.host_buf);
-                std.debug.assert(host_slice.ptr == &state.host_buf);
+                var tmp_host: [intercom.max_host_bytes]u8 = undefined;
+                const host_slice = intercom.hostName(&tmp_host);
+                const io = io_mod.getIo();
+                state.probe_mutex.lockUncancelable(io);
+                defer state.probe_mutex.unlock(io);
+                @memcpy(state.host_buf[0..host_slice.len], host_slice);
                 state.host_len = host_slice.len;
             }
             const job = PeerScanJob.create(app.alloc, dirs.scope, state.host(), state.pendingSelfId(), state.peer_scan_generation) catch |err| {
@@ -684,15 +784,19 @@ pub fn Runtime(comptime App: type) type {
             }
             detachDoorbell(app);
             _ = publishCloseSnapshot(null, null);
+            {
+                state.probe_mutex.lockUncancelable(io);
+                defer state.probe_mutex.unlock(io);
+                state.dirs = null;
+                state.enabled = false;
+            }
             if (dirs_opt) |dirs| {
                 dirs.close(io);
-                state.dirs = null;
             }
             state.scope_path_len = 0;
             state.scope_path_overflow = false;
             state.doorbell_attempted = false;
             state.force_drain_all = true;
-            state.enabled = false;
         }
 
         /// Returns the process-wide doorbell socket descriptor, or `-1` when
@@ -1895,11 +1999,18 @@ pub fn Runtime(comptime App: type) type {
                 scheduleFolderRetry(state, awake_now, @errorName(err));
                 return null;
             };
-            const host_slice = intercom.hostName(&state.host_buf);
-            std.debug.assert(host_slice.ptr == &state.host_buf);
-            state.host_len = host_slice.len;
-            state.started_ms = io_mod.milliTimestamp();
-            state.dirs = dirs;
+            var tmp_host: [intercom.max_host_bytes]u8 = undefined;
+            const host_slice = intercom.hostName(&tmp_host);
+            const now_ms = io_mod.milliTimestamp();
+            {
+                const io = io_mod.getIo();
+                state.probe_mutex.lockUncancelable(io);
+                defer state.probe_mutex.unlock(io);
+                @memcpy(state.host_buf[0..host_slice.len], host_slice);
+                state.host_len = host_slice.len;
+                state.started_ms = now_ms;
+                state.dirs = dirs;
+            }
             _ = resolveScopePath(app.alloc, state, dirs.scope);
             state.folder_backoff_ms = retry_after_ms;
             return dirs;
@@ -4415,4 +4526,84 @@ test "hold queue coalesces attention, enforces 6 deferrals, preempts safely, and
     try std.testing.expect(slot.grants == null);
     try std.testing.expectError(error.FileNotFound, readAckAlloc(alloc, io, scope, "recv-hold", m_cli2));
     try std.testing.expectError(error.FileNotFound, readAckAlloc(alloc, io, scope, "recv-hold", m_unk));
+}
+
+test "probePeerMentions refreshes live idle/working vs exited/stale/foreign read-only, gates on walkie_talkie, and reuses agent_mentions envelope tag" {
+    if (comptime !supported or !experiment_build.native or host_target.is_wasm) return error.SkipZigTest;
+    const model_context_encoding = @import("../shared/model_context_encoding.zig");
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const base_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(base_path);
+    const dirs = try openScopeFolderIn(base_path, "fx-home", "scope-probe");
+
+    var app: FakeDrainApp = .{ .alloc = alloc };
+    defer app.deinit();
+    defer FakeDrainRuntime.withdrawAll(&app);
+    const local_host = "local-host";
+    app.intercom.enabled = true;
+    app.intercom.dirs = dirs;
+    @memcpy(app.intercom.host_buf[0..local_host.len], local_host);
+    app.intercom.host_len = local_host.len;
+
+    var offer_live = try intercom.Offer.take(io, dirs.scope, "sess-live");
+    var live_open = true;
+    defer if (live_open) offer_live.withdraw(io, dirs.scope);
+    try offer_live.write(io, dirs.scope, .{ .id = "sess-live", .title = "secret title", .folder = "/Users/example/repo", .mode = "auto", .state = .idle, .activity_ms = 100, .pid = 2, .started_ms = 1, .host = local_host });
+
+    var offer_foreign = try intercom.Offer.take(io, dirs.scope, "sess-foreign");
+    defer offer_foreign.withdraw(io, dirs.scope);
+    try offer_foreign.write(io, dirs.scope, .{ .id = "sess-foreign", .title = "remote", .folder = "/Users/example/repo", .mode = "auto", .state = .working, .activity_ms = 200, .pid = 3, .started_ms = 1, .host = "other-host" });
+
+    const stale_json = "sess-stale.0123456789abcdef.json";
+    const stale_lock = "sess-stale.0123456789abcdef.lock";
+    try dirs.scope.writeFile(io, .{ .sub_path = stale_json, .data = "{\"version\":1,\"id\":\"sess-stale\",\"title\":\"\",\"folder\":\"/Users/example/repo\",\"mode\":\"ask\",\"state\":\"idle\",\"activity_ms\":1,\"pid\":9,\"started_ms\":1,\"host\":\"local-host\"}" });
+    try dirs.scope.writeFile(io, .{ .sub_path = stale_lock, .data = "" });
+
+    const refs = [_]agent_mentions.Ref{
+        .{ .start = 0, .len = "@calm-fox".len, .relation = .peer, .id = "sess-live", .label = "calm-fox" },
+        .{ .start = 10, .len = "@swift-owl".len, .relation = .peer, .id = "sess-foreign", .label = "swift-owl" },
+        .{ .start = 21, .len = "@bold-elk".len, .relation = .peer, .id = "sess-stale", .label = "bold-elk" },
+        .{ .start = 31, .len = "@warm-bee".len, .relation = .peer, .id = "sess-absent", .label = "warm-bee" },
+    };
+    var out: [agent_mentions.max_refs_per_prompt]agent_mentions.ResolvedPeer = undefined;
+
+    const prev_flag = experiments.on(.walkie_talkie);
+    defer experiments.forceForTest(.walkie_talkie, prev_flag);
+
+    // Flag off: returns 0 without emitting anything.
+    experiments.forceForTest(.walkie_talkie, false);
+    try std.testing.expectEqual(@as(usize, 0), FakeDrainRuntime.probePeerMentions(&app, &refs, &out));
+
+    // Flag on: live `.idle`, foreign/stale/absent `.exited`; stale files stay on disk (`prune_stale = false`).
+    experiments.forceForTest(.walkie_talkie, true);
+    const n1 = FakeDrainRuntime.probePeerMentions(&app, &refs, &out);
+    try std.testing.expectEqual(@as(usize, 4), n1);
+    try std.testing.expectEqual(agent_mentions.PeerState.idle, out[0].state);
+    try std.testing.expectEqual(agent_mentions.PeerState.exited, out[1].state);
+    try std.testing.expectEqual(agent_mentions.PeerState.exited, out[2].state);
+    try std.testing.expectEqual(agent_mentions.PeerState.exited, out[3].state);
+    _ = try dirs.scope.statFile(io, stale_json, .{});
+    _ = try dirs.scope.statFile(io, stale_lock, .{});
+
+    // State refresh: `.idle` -> `.working` then withdrawn -> `.exited`.
+    try offer_live.write(io, dirs.scope, .{ .id = "sess-live", .title = "secret title", .folder = "/Users/example/repo", .mode = "auto", .state = .working, .activity_ms = 200, .pid = 2, .started_ms = 1, .host = local_host });
+    try std.testing.expectEqual(@as(usize, 4), FakeDrainRuntime.probePeerMentions(&app, &refs, &out));
+    try std.testing.expectEqual(agent_mentions.PeerState.working, out[0].state);
+
+    const block = (try agent_mentions.formatContextBlock(alloc, out[0..1])).?;
+    defer alloc.free(block);
+    try std.testing.expect(model_context_encoding.hasCarriedTag(block));
+    try std.testing.expect(std.mem.find(u8, block, "secret title") == null);
+    var esc_arena = std.heap.ArenaAllocator.init(alloc);
+    defer esc_arena.deinit();
+    const escaped = try model_context_encoding.escapeCarried(esc_arena.allocator(), block);
+    try std.testing.expect(!model_context_encoding.hasCarriedTag(escaped));
+
+    offer_live.withdraw(io, dirs.scope);
+    live_open = false;
+    try std.testing.expectEqual(@as(usize, 4), FakeDrainRuntime.probePeerMentions(&app, &refs, &out));
+    try std.testing.expectEqual(agent_mentions.PeerState.exited, out[0].state);
 }

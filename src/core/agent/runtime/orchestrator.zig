@@ -25,6 +25,7 @@ const session_usage = @import("../../session_usage/session_usage.zig");
 const experiments = @import("../../config/experiments.zig");
 const history_range = @import("../../shared/history_range.zig");
 const worker_runtime = @import("../worker_runtime.zig");
+const agent_mentions = @import("../../agent_mentions/agent_mentions.zig");
 const agent_stream_provider = @import("../stream_provider.zig");
 const session_runtime = @import("../../session/session.zig");
 const session_codec = @import("../../session/session_codec.zig");
@@ -43,6 +44,7 @@ const hold_marker = @import("../../shared/hold_marker.zig");
 const test_markers = @import("../../shared/test_markers.zig");
 const quiesce = @import("../../quiesce/quiesce.zig");
 const host_target = @import("../../hosts/target.zig");
+const peer_mentions_enabled = experiment_build.native and !host_target.is_wasm;
 const secret = @import("../../auth/secret.zig");
 const auth_transition = @import("../../auth/auth_transition.zig");
 const credentials = @import("../../auth/credentials.zig");
@@ -618,8 +620,56 @@ fn take_steering_boundary(
     const take = deps.take_steering_boundary orelse
         return if (kind == .cancelled) .interrupt else .none;
     const boundary = try take(deps.ctx, arena, turn_id, kind);
-    if (boundary == .continue_turn) finalization.noteJoined(boundary.continue_turn);
+    if (boundary == .continue_turn) {
+        finalization.noteJoined(boundary.continue_turn);
+        // Probe live peer state at context entry, outside `worker_mutex`,
+        // rather than freezing status at submit (`HonestStatus`).
+        if (comptime peer_mentions_enabled) {
+            for (boundary.continue_turn) |*message| {
+                message.mention_note = try peerMentionNote(deps, arena, message.peer_mentions);
+            }
+        }
+    }
     return boundary;
+}
+
+/// Probes bound `.peer` mentions by immutable `session_id` at context entry and
+/// formats `<agent_mentions>` with validated `session_id` and `state` only, or
+/// `null` when gated off, empty, or no valid peers remain. Owned by `arena`.
+fn peerMentionNote(
+    deps: *const AgentRuntimeDeps,
+    arena: Allocator,
+    refs: []const agent_mentions.Ref,
+) Allocator.Error!?[]u8 {
+    if (comptime !peer_mentions_enabled) return null;
+    if (!experiments.on(.walkie_talkie)) return null;
+    if (refs.len == 0) return null;
+    const resolve = deps.resolve_peer_mentions orelse return null;
+    const capped = refs[0..@min(refs.len, agent_mentions.max_refs_per_prompt)];
+    var resolved_buf: [agent_mentions.max_refs_per_prompt]agent_mentions.ResolvedPeer = undefined;
+    const count = @min(resolve(deps.ctx, capped, &resolved_buf), capped.len);
+    if (count == 0) return null;
+    return agent_mentions.formatContextBlock(arena, resolved_buf[0..count]);
+}
+
+/// Inserts `<agent_mentions>` as a `.context_note` at the turn's first boundary
+/// without altering the saved user prompt or `log.jsonl` schema. A turn resumed
+/// from a checkpoint that already holds `<agent_mentions>` keeps it once.
+fn carryPeerMentions(
+    deps: *const AgentRuntimeDeps,
+    arena: Allocator,
+    within_turn_suffix: *std.ArrayList(ChatMessage),
+    refs: []const agent_mentions.Ref,
+) Allocator.Error!void {
+    if (comptime !peer_mentions_enabled) return;
+    var boundary: usize = 0;
+    while (boundary < within_turn_suffix.items.len and within_turn_suffix.items[boundary].role == .system and
+        within_turn_suffix.items[boundary].context_note) : (boundary += 1)
+    {
+        if (std.mem.startsWith(u8, within_turn_suffix.items[boundary].content orelse "", agent_mentions.note_heading)) return;
+    }
+    const note = try peerMentionNote(deps, arena, refs) orelse return;
+    try within_turn_suffix.insert(arena, boundary, .{ .role = .system, .content = note, .context_note = true });
 }
 
 /// A handoff ends the turn so the queued prompt can run as its own turn.
@@ -706,6 +756,15 @@ fn append_steering_guidance(
             .input_id = message.input_id,
         });
         if (message.author == .child) subagent_reports.traceTaken(arena, .{}, message.text);
+    }
+    if (comptime peer_mentions_enabled) {
+        var notes: std.ArrayList(ChatMessage) = .empty;
+        defer notes.deinit(arena);
+        for (guidance) |message| {
+            const note = message.mention_note orelse continue;
+            try notes.append(arena, .{ .role = .system, .content = try arena.dupe(u8, note), .context_note = true });
+        }
+        try insertBoundaryNotes(arena, within_turn_suffix, 0, notes.items);
     }
 }
 
@@ -11543,6 +11602,9 @@ fn processQueuedPromptInner(
             debug_trace.logf("skills", "explicit skill note queued index={d} bytes={d}", .{ explicit_note_index.?, section.text.len });
         }
     }
+    if (comptime peer_mentions_enabled) {
+        try carryPeerMentions(deps, arena, &within_turn_suffix, job.peer_mentions);
+    }
     const job_route = try model_provider.routeKey(arena, job.provider, job.model);
     agent.restoreRequestTokenCalibration(job.history, job_route);
     agent.restoreLearnedContextWindow(job.history, job_route);
@@ -21748,4 +21810,82 @@ test "effectiveStepLimit caps peer turns at max_peer_turn_steps and leaves non-p
     try std.testing.expectEqual(@as(usize, 0), effectiveStepLimit(0, false));
     try std.testing.expectEqual(@as(usize, 5), effectiveStepLimit(5, false));
     try std.testing.expectEqual(@as(usize, 50), effectiveStepLimit(50, false));
+}
+
+test "carryPeerMentions probes live state at context entry, deduplicates checkpoints, and honors walkie_talkie gate" {
+    if (comptime !peer_mentions_enabled) return error.SkipZigTest;
+    const support = @import("tests/support.zig");
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const Probe = struct {
+        calls: usize = 0,
+        state: agent_mentions.PeerState = .idle,
+
+        fn resolve(raw: *anyopaque, refs: []const agent_mentions.Ref, out: []agent_mentions.ResolvedPeer) usize {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            var n: usize = 0;
+            for (refs) |ref| {
+                if (n == out.len or ref.relation != .peer) continue;
+                out[n] = .{ .session_id = ref.id, .handle = ref.label, .state = self.state };
+                n += 1;
+            }
+            return n;
+        }
+    };
+
+    var fake = support.FakeAgentRuntimeDeps.init(alloc);
+    defer fake.deinit();
+    var probe: Probe = .{};
+    var test_deps = fake.deps();
+    test_deps.ctx = &probe;
+    test_deps.resolve_peer_mentions = Probe.resolve;
+
+    const refs = [_]agent_mentions.Ref{.{
+        .start = 4,
+        .len = "@calm-fox".len,
+        .relation = .peer,
+        .id = "sess-live-1",
+        .label = "calm-fox",
+    }};
+
+    const prev_flag = experiments.on(.walkie_talkie);
+    defer experiments.forceForTest(.walkie_talkie, prev_flag);
+
+    // Flag off: zero resolver calls and zero emitted context notes.
+    experiments.forceForTest(.walkie_talkie, false);
+    var suffix: std.ArrayList(ChatMessage) = .empty;
+    try carryPeerMentions(&test_deps, arena, &suffix, &refs);
+    try std.testing.expectEqual(@as(usize, 0), probe.calls);
+    try std.testing.expectEqual(@as(usize, 0), suffix.items.len);
+
+    // Flag on: probes current state (.working, not frozen .idle) at context entry.
+    experiments.forceForTest(.walkie_talkie, true);
+    probe.state = .working;
+    try carryPeerMentions(&test_deps, arena, &suffix, &refs);
+    try std.testing.expectEqual(@as(usize, 1), probe.calls);
+    try std.testing.expectEqual(@as(usize, 1), suffix.items.len);
+    try std.testing.expect(suffix.items[0].role == .system and suffix.items[0].context_note);
+    try std.testing.expectEqualStrings(
+        "<agent_mentions>\n[{\"session_id\":\"sess-live-1\",\"state\":\"working\"}]\n</agent_mentions>",
+        suffix.items[0].content.?,
+    );
+
+    // Recovered checkpoint already holding `<agent_mentions>` is not probed again.
+    probe.state = .exited;
+    try carryPeerMentions(&test_deps, arena, &suffix, &refs);
+    try std.testing.expectEqual(@as(usize, 1), probe.calls);
+    try std.testing.expectEqual(@as(usize, 1), suffix.items.len);
+
+    // Fresh turn entry sees the updated `.exited` state.
+    var fresh: std.ArrayList(ChatMessage) = .empty;
+    try carryPeerMentions(&test_deps, arena, &fresh, &refs);
+    try std.testing.expectEqual(@as(usize, 2), probe.calls);
+    try std.testing.expectEqualStrings(
+        "<agent_mentions>\n[{\"session_id\":\"sess-live-1\",\"state\":\"exited\"}]\n</agent_mentions>",
+        fresh.items[0].content.?,
+    );
 }
