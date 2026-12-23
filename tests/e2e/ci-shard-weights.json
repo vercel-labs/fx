@@ -114,5 +114,5 @@
   { "file": "process-alive.test.ts", "weight": 2 },
   { "file": "real-path-corpus.test.ts", "weight": 1 },
   { "file": "tui-intercom.test.ts", "weight": 30 },
-  { "file": "tui-shell-history.test.ts", "weight": 43 }
+  { "file": "tui-shell-history.test.ts", "weight": 26 }
 ]

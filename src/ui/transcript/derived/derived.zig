@@ -28,6 +28,7 @@ const memo = @import("memo.zig");
 
 pub const clean = floors.clean;
 pub const Reuse = floors.Reuse;
+pub const Queued = floors.Queued;
 pub const Plan = floors.Plan;
 pub const plan = floors.plan;
 pub const Memo = memo.Memo;

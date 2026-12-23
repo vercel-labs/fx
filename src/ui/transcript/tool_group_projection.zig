@@ -196,13 +196,8 @@ const Summary = struct {
 /// execution has not started yet. Provider-executed tools (such as provider
 /// web search) run at the provider during the stream and carry
 /// `provider_executed = true`, so they are active rather than locally pending.
-fn isPendingRequest(record: *const ToolDetailRecord) bool {
+pub fn isPendingRequest(record: *const ToolDetailRecord) bool {
     return record.streaming and record.outcome == null and !record.provider_executed;
-}
-
-pub fn hasPendingRequest(details: []const ToolDetailRecord) bool {
-    for (details) |*record| if (isPendingRequest(record)) return true;
-    return false;
 }
 
 const PresentationGroup = struct {

@@ -959,6 +959,7 @@ test {
     _ = @import("ui/transcript/derived/derived.zig");
     _ = @import("ui/transcript/derived/floors.zig");
     _ = @import("ui/transcript/derived/memo.zig");
+    _ = @import("ui/transcript/derived_reuse_tests.zig");
     _ = @import("ui/transcript/frozen_prefix.zig");
     _ = @import("ui/transcript/frozen_prefix_tests.zig");
     _ = @import("ui/transcript/full_transcript_worker.zig");

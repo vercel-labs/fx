@@ -2087,6 +2087,7 @@ fn takeProjectionOmittingEntryFromMemo(
     const key = projectionKey(self);
     const covered = memo.covered(alloc, key, entries);
     const focus = entryIndex(entries, focused_entry_id);
+    const queued = queuedCalls(self);
     var floors = source.currentFloors();
     floors.merge(self.notebook.derived.currentFloors());
     floors.note(omitted_idx);
@@ -2098,6 +2099,8 @@ fn takeProjectionOmittingEntryFromMemo(
         .boundary = frozen_prefix.boundary(entries),
         .focus = focus,
         .kept_focus = if (covered > 0) memo.focus else null,
+        .queued = queued,
+        .kept_queued = if (covered > 0) memo.queued else null,
         .appended_output_only = false,
     });
     const from = switch (plan) {
@@ -2175,6 +2178,7 @@ fn takeProjectionFromMemo(
     const key = projectionKey(self);
     const covered = memo.covered(alloc, key, entries);
     const focus = entryIndex(entries, focused_entry_id);
+    const queued = queuedCalls(self);
     var floors = source.currentFloors();
     floors.merge(self.notebook.derived.currentFloors());
     const plan = derived.plan(.{
@@ -2185,6 +2189,8 @@ fn takeProjectionFromMemo(
         .boundary = frozen_prefix.boundary(entries),
         .focus = focus,
         .kept_focus = if (covered > 0) memo.focus else null,
+        .queued = queued,
+        .kept_queued = if (covered > 0) memo.queued else null,
         // A shadow never writes its source's memo, so it projects instead.
         .appended_output_only = !shadow and memo.ids.items.len <= entries.len and covered <= entries.len and onlyCommandOutput(entries[covered..]),
     });
@@ -2237,7 +2243,7 @@ fn takeProjectionFromMemo(
     // refresh (`derived.Memo.refreshOverridesFrom`).
     noteAppliedOverrides(&suffix, start, self.notebook.derived.memo.overrides.items, overrides_start);
     noteAppliedOverrides(&suffix, start, overrides.items, entries.len);
-    try self.notebook.derived.memo.replaceFrom(alloc, key, start, overrides_start, entries, &suffix, &overrides, focus);
+    try self.notebook.derived.memo.replaceFrom(alloc, key, start, overrides_start, entries, &suffix, &overrides, focus, queued);
     self.notebook.derived.settle();
     return .{ .kept = &self.notebook.derived.memo };
 }
@@ -2306,6 +2312,18 @@ pub fn liveToolRows(self: anytype) ?u16 {
     return @min(capacity, self.layout.content_bottom);
 }
 
+fn queuedCalls(self: anytype) ?derived.Queued {
+    const rows = liveToolRows(self) orelse return null;
+    const entries = self.notebook.entries.items;
+    var first: ?usize = null;
+    for (self.notebook.tool_details.items) |detail| {
+        if (!tool_group_projection.isPendingRequest(&detail)) continue;
+        const index = entryIndex(entries, detail.entry_id) orelse continue;
+        if (first == null or index < first.?) first = index;
+    }
+    return .{ .first = first orelse return null, .rows = rows };
+}
+
 fn projectionStyle(self: anytype) tool_group_projection.SummaryStyle {
     return .{
         .live_rows = liveToolRows(self),
@@ -2323,7 +2341,7 @@ fn projectionKey(self: anytype) derived.Key {
     std.hash.autoHashStrat(&hasher, self.command_output_render.styles, .Deep);
     std.hash.autoHashStrat(&hasher, shared_theme.current(), .Deep);
     var key_style = projectionStyle(self);
-    if (key_style.live_rows != null and !tool_group_projection.hasPendingRequest(self.notebook.tool_details.items)) key_style.live_rows = null;
+    key_style.live_rows = null;
     std.hash.autoHashStrat(&hasher, key_style, .Deep);
     std.hash.autoHash(&hasher, user_message_card.stylesGeneration());
     for ([_][]const u8{ ui_render.reset_style, ui_render.diff_added_marker_style, ui_render.diff_removed_marker_style }) |style| {

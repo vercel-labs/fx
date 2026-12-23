@@ -6,6 +6,7 @@
 const std = @import("std");
 const transcript_blocks = @import("../../render_engine/transcript_blocks.zig");
 const tool_group_projection = @import("../tool_group_projection.zig");
+const floors_mod = @import("floors.zig");
 
 const Allocator = std.mem.Allocator;
 const TranscriptEntry = transcript_blocks.TranscriptEntry;
@@ -45,6 +46,8 @@ pub const Memo = struct {
     /// The id of each entry the projection holds an action for.
     ids: std.ArrayList(u32) = .empty,
     focus: ?usize = null,
+    /// The live row budget the projection was built for, when a queued call read it.
+    queued: ?floors_mod.Queued = null,
 
     pub fn deinit(self: *Memo) void {
         if (self.alloc) |alloc| {
@@ -91,6 +94,7 @@ pub const Memo = struct {
         suffix: *Projection,
         overrides: *std.ArrayList(Override),
         focus: ?usize,
+        queued: ?floors_mod.Queued,
     ) !void {
         std.debug.assert(overrides_start >= start);
         // A kept override comes from a memo kept with `alloc` for `key`, so
@@ -125,6 +129,7 @@ pub const Memo = struct {
         self.ids.items.len = start;
         for (entries[start..]) |entry| self.ids.appendAssumeCapacity(entry.id());
         self.focus = focus;
+        self.queued = queued;
     }
 
     /// Keeps every action and replaces the overrides from entry `start` on
@@ -203,7 +208,7 @@ test "a memo keeps its actions before the start and takes the new ones after it"
     var first_overrides: std.ArrayList(Override) = .empty;
     defer freeOverrides(alloc, &first_overrides);
     try first_overrides.append(alloc, .{ .index = 1, .kind = .command_output, .bytes = try alloc.dupe(u8, "old") });
-    try memo.replaceFrom(alloc, key, 0, 0, &entries, &first, &first_overrides, null);
+    try memo.replaceFrom(alloc, key, 0, 0, &entries, &first, &first_overrides, null, null);
     try std.testing.expectEqual(@as(usize, 4), memo.covered(alloc, key, &entries));
     try std.testing.expectEqual(@as(usize, 0), memo.covered(alloc, .{ .cols = 60 }, &entries));
 
@@ -213,7 +218,7 @@ test "a memo keeps its actions before the start and takes the new ones after it"
     var second_overrides: std.ArrayList(Override) = .empty;
     defer freeOverrides(alloc, &second_overrides);
     try second_overrides.append(alloc, .{ .index = 3, .kind = .command_output, .bytes = try alloc.dupe(u8, "new") });
-    try memo.replaceFrom(alloc, key, 2, 2, &entries, &second, &second_overrides, 3);
+    try memo.replaceFrom(alloc, key, 2, 2, &entries, &second, &second_overrides, 3, null);
 
     try std.testing.expectEqual(@as(usize, 4), memo.actions().len);
     try std.testing.expect(memo.actions()[2] == .hide);
@@ -244,7 +249,7 @@ test "a memo refresh keeps the actions and swaps only the overrides from its sta
     try first_overrides.append(alloc, .{ .index = 2, .kind = .command_output, .bytes = try alloc.dupe(u8, "hidden") });
     first.entry_actions.items[1] = .{ .override = .{ .kind = .command_output, .bytes = first_overrides.items[0].bytes } };
     first.entry_actions.items[3] = .{ .override = .{ .kind = .command_output, .bytes = first_overrides.items[1].bytes } };
-    try memo.replaceFrom(alloc, key, 0, 0, &entries, &first, &first_overrides, null);
+    try memo.replaceFrom(alloc, key, 0, 0, &entries, &first, &first_overrides, null, null);
 
     // Output entries 5 and 6 come in and entry 3's override changes.
     const grown = rawEntries(&.{ 1, 2, 3, 4, 5, 6 });
@@ -281,7 +286,7 @@ test "a memo rebuilt from its first entry keeps the overrides before the overrid
     var overrides: std.ArrayList(Override) = .empty;
     defer freeOverrides(alloc, &overrides);
     try overrides.append(alloc, .{ .index = 3, .kind = .command_output, .bytes = try alloc.dupe(u8, "new") });
-    try memo.replaceFrom(alloc, key, 0, 2, &entries, &suffix, &overrides, null);
+    try memo.replaceFrom(alloc, key, 0, 2, &entries, &suffix, &overrides, null, null);
 
     try std.testing.expectEqual(@as(usize, 4), memo.covered(alloc, key, &entries));
     try std.testing.expectEqual(@as(usize, 2), memo.overrides.items.len);
@@ -304,7 +309,7 @@ test "a memo rebuilt from a later entry keeps the overrides up to the overrides 
     var overrides: std.ArrayList(Override) = .empty;
     defer freeOverrides(alloc, &overrides);
     try overrides.append(alloc, .{ .index = 3, .kind = .command_output, .bytes = try alloc.dupe(u8, "new") });
-    try memo.replaceFrom(alloc, key, 1, 3, &entries, &suffix, &overrides, null);
+    try memo.replaceFrom(alloc, key, 1, 3, &entries, &suffix, &overrides, null, null);
 
     try std.testing.expectEqual(@as(usize, 2), memo.overrides.items.len);
     try std.testing.expectEqualStrings("kept", memo.actions()[1].override.bytes);
@@ -329,7 +334,7 @@ test "a memo whose partial replace runs out of memory is empty and leaves the ca
                 alloc.free(bytes);
                 return err;
             };
-            memo.replaceFrom(alloc, key, start, overrides_start, &entries, &suffix, &overrides, null) catch |err| {
+            memo.replaceFrom(alloc, key, start, overrides_start, &entries, &suffix, &overrides, null, null) catch |err| {
                 try std.testing.expectEqual(@as(?Allocator, null), memo.alloc);
                 return err;
             };
@@ -398,7 +403,7 @@ fn fillMemo(alloc: Allocator, memo: *Memo, key: Key, entries: []const Transcript
             return err;
         };
     }
-    try memo.replaceFrom(alloc, key, 0, 0, entries, &projection, &overrides, null);
+    try memo.replaceFrom(alloc, key, 0, 0, entries, &projection, &overrides, null, null);
 }
 
 fn borrowOverride(memo: *const Memo, index: usize) EntryRenderAction {
@@ -419,6 +424,110 @@ fn keepProjection(alloc: Allocator, count: usize) !Projection {
     return projection;
 }
 
+test "a memo prefix shorter than the kept list frees overrides and survives allocation failures" {
+    const alloc = std.testing.allocator;
+    const key: Key = .{ .cols = 80 };
+
+    {
+        var memo: Memo = .{};
+        defer memo.deinit();
+        const kept = rawEntries(&.{ 1, 2, 3, 4, 5 });
+        try fillMemo(alloc, &memo, key, &kept);
+        const entries = rawEntries(&.{ 1, 2, 10, 11, 12, 13 });
+        var suffix = try keepProjection(alloc, 4);
+        defer suffix.deinit(alloc);
+        var overrides: std.ArrayList(Override) = .empty;
+        defer freeOverrides(alloc, &overrides);
+        try overrides.append(alloc, .{ .index = 3, .kind = .command_output, .bytes = try alloc.dupe(u8, "new") });
+        try memo.replaceFrom(alloc, key, 2, 2, &entries, &suffix, &overrides, null, null);
+        try std.testing.expectEqual(@as(usize, 6), memo.ids.items.len);
+        try std.testing.expectEqual(@as(usize, 2), memo.overrides.items.len);
+        try std.testing.expectEqualStrings("kept", memo.overrides.items[0].bytes);
+        try std.testing.expectEqualStrings("new", memo.overrides.items[1].bytes);
+    }
+
+    {
+        var memo: Memo = .{};
+        defer memo.deinit();
+        const kept = rawEntries(&.{ 1, 2, 3, 4 });
+        try fillMemo(alloc, &memo, key, &kept);
+        memo.actions()[1] = borrowOverride(&memo, 0);
+        var suffix = try keepProjection(alloc, 2);
+        defer suffix.deinit(alloc);
+        suffix.entry_actions.items[0] = .hide;
+        suffix.entry_actions.items[1] = .hide;
+        var borrowed = try memo.borrowBefore(alloc, 2, &suffix);
+        defer borrowed.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 4), borrowed.entry_actions.items.len);
+        try std.testing.expect(borrowed.entry_actions.items[0] == .keep);
+        try std.testing.expectEqualStrings("kept", borrowed.entry_actions.items[1].override.bytes);
+        try std.testing.expect(borrowed.entry_actions.items[2] == .hide);
+        try std.testing.expect(borrowed.entry_actions.items[3] == .hide);
+    }
+
+    const Failing = @import("../../../core/shared/testing_allocator.zig").no_resize;
+    const Run = struct {
+        fn replace(a: Allocator, start: usize, overrides_start: usize) !void {
+            const k: Key = .{ .cols = 80 };
+            const kept = rawEntries(&.{ 1, 2, 3, 4, 5 });
+            var memo: Memo = .{};
+            defer memo.deinit();
+            try fillMemo(a, &memo, k, &kept);
+            const entries = rawEntries(&.{ 1, 2, 10, 11 });
+            var suffix = try keepProjection(a, entries.len - start);
+            defer suffix.deinit(a);
+            var overrides: std.ArrayList(Override) = .empty;
+            defer freeOverrides(a, &overrides);
+            const bytes = try a.dupe(u8, "new");
+            overrides.append(a, .{ .index = 3, .kind = .command_output, .bytes = bytes }) catch |err| {
+                a.free(bytes);
+                return err;
+            };
+            memo.replaceFrom(a, k, start, overrides_start, &entries, &suffix, &overrides, null, null) catch |err| {
+                try std.testing.expectEqual(@as(?Allocator, null), memo.alloc);
+                return err;
+            };
+            try std.testing.expectEqual(@as(usize, entries.len), memo.ids.items.len);
+        }
+        fn refresh(a: Allocator) !void {
+            const k: Key = .{ .cols = 80 };
+            const kept = rawEntries(&.{ 1, 2, 3, 4 });
+            var memo: Memo = .{};
+            defer memo.deinit();
+            try fillMemo(a, &memo, k, &kept);
+            const grown = rawEntries(&.{ 1, 2, 3, 4, 5 });
+            var overrides: std.ArrayList(Override) = .empty;
+            defer freeOverrides(a, &overrides);
+            const bytes = try a.dupe(u8, "five");
+            overrides.append(a, .{ .index = 4, .kind = .command_output, .bytes = bytes }) catch |err| {
+                a.free(bytes);
+                return err;
+            };
+            memo.refreshOverridesFrom(a, 2, &grown, &overrides) catch |err| {
+                try std.testing.expectEqual(@as(?Allocator, null), memo.alloc);
+                return err;
+            };
+        }
+        fn borrow(a: Allocator) !void {
+            const k: Key = .{ .cols = 80 };
+            const kept = rawEntries(&.{ 1, 2, 3, 4 });
+            var memo: Memo = .{};
+            defer memo.deinit();
+            try fillMemo(a, &memo, k, &kept);
+            var suffix = try keepProjection(a, 2);
+            defer suffix.deinit(a);
+            suffix.entry_actions.items[0] = .hide;
+            suffix.entry_actions.items[1] = .hide;
+            var out = try memo.borrowBefore(a, 2, &suffix);
+            out.deinit(a);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(Failing, Run.replace, .{ 2, 2 });
+    try std.testing.checkAllAllocationFailures(Failing, Run.replace, .{ 1, 1 });
+    try std.testing.checkAllAllocationFailures(Failing, Run.refresh, .{});
+    try std.testing.checkAllAllocationFailures(Failing, Run.borrow, .{});
+}
+
 test "a memo whose replace runs out of memory is empty and leaves the caller its parts" {
     const Run = struct {
         fn run(alloc: Allocator) !void {
@@ -434,7 +543,7 @@ test "a memo whose replace runs out of memory is empty and leaves the caller its
                 alloc.free(bytes);
                 return err;
             };
-            memo.replaceFrom(alloc, .{}, 0, 0, &entries, &projection, &overrides, null) catch |err| {
+            memo.replaceFrom(alloc, .{}, 0, 0, &entries, &projection, &overrides, null, null) catch |err| {
                 try std.testing.expectEqual(@as(?Allocator, null), memo.alloc);
                 return err;
             };
