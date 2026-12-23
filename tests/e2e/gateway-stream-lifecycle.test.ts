@@ -21229,3 +21229,646 @@ test("fx ask --json joins a completed answer with a delivery=joined report and s
     }
   }
 }, 90_000);
+
+// Deliver outside tests (ask): a message to an existing subagent with settings.
+const DELIVER_MAIN_MODEL = MODEL;
+const DELIVER_MODEL_A = "anthropic/claude-opus-4.6";
+const DELIVER_MODEL_B = "google/gemini-4-neon";
+const DELIVER_MODEL_C = "deepseek/deepseek-v4.1-flash";
+
+function deliverCatalogModel(id: string, options: { efforts?: string[]; fast?: boolean } = {}) {
+  return {
+    id,
+    type: "language",
+    owned_by: id.split("/")[0],
+    tags: ["tool-use", "reasoning"],
+    reasoning_options: [{ type: "effort", values: options.efforts ?? ["low", "high"] }],
+    ...(options.fast
+      ? {
+          fast_options: [{ type: "toggle" }],
+          pricing: {
+            input_cache_read: "0.000001",
+            service_tiers: { priority: { input: "0.00003", output: "0.00015", input_cache_read: "0.000003" } },
+          },
+        }
+      : {}),
+  };
+}
+
+type DeliverChildNote = { body: string; final: boolean };
+
+/** Groups the subagent's requests into turns, in order, using the answers the
+ * test's gateway gave: a request after a final answer starts a new turn. */
+function deliverChildTurns(notes: DeliverChildNote[], requests: Array<{ body: string; headers: Headers }>) {
+  const childRequests = requests.filter((request) => request.body.includes("You are the subagent"));
+  const turns: Array<Array<{ model: string; effort: string | undefined; speed: string | undefined; latest: string; body: string }>> = [];
+  for (const [index, note] of notes.entries()) {
+    if (index === 0 || notes[index - 1]!.final) turns.push([]);
+    const request = childRequests[index];
+    if (!request) throw new Error(`no gateway request for subagent request ${index + 1}`);
+    const parsed = JSON.parse(request.body) as { reasoning?: string; providerOptions?: { gateway?: { speed?: string } } };
+    turns.at(-1)!.push({
+      model: request.headers.get("ai-language-model-id") ?? "",
+      effort: parsed.reasoning,
+      speed: parsed.providerOptions?.gateway?.speed,
+      latest: latestUserText(request.body),
+      body: request.body,
+    });
+  }
+  return turns;
+}
+
+/** Whether advice says the subagent takes the main agent's model, ignoring negated advice. */
+function deliverAdviceTakesMainModel(text: string): boolean {
+  const patterns = [/inherit/gi, /parent['’]s model/gi, /main agent['’]s model/gi, /main['’]s model/gi, /your model/gi];
+  for (const pattern of patterns) {
+    for (const match of text.matchAll(pattern)) {
+      const before = text.slice(Math.max(0, (match.index ?? 0) - 40), match.index ?? 0);
+      const negated = /\b(not|never|no longer|doesn't|does not|do not|isn't|is not|won't|will not)\b[^.;]{0,25}$/i.test(before);
+      if (!negated) return true;
+    }
+  }
+  return false;
+}
+
+function deliverWriteProfile(workspace: string, name: string, tools: string[]) {
+  const dir = join(workspace, ".fx", "agents", name);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "profile.json"), JSON.stringify({ description: `A ${name} helper for the settings test`, tools }));
+  writeFileSync(join(dir, "prompt.md"), `You are the ${name} profile helper.\n`);
+}
+
+test("subagent settings: a message to an idle subagent changes its effort, its model, and both, the change stays, and a model change turns fast mode off", async () => {
+  const root = createFixtureRoot("subagent-settings-idle");
+  const child: string[] = [];
+  const results: Record<string, string> = {};
+  const childAnswers: Record<string, string> = {
+    DELIVER_TASK_ONE: "DELIVER_CHILD_ONE",
+    DELIVER_TASK_TWO: "DELIVER_CHILD_TWO",
+    DELIVER_TASK_THREE: "DELIVER_CHILD_THREE",
+    DELIVER_TASK_FOUR: "DELIVER_CHILD_FOUR",
+    DELIVER_TASK_FIVE: "DELIVER_CHILD_FIVE",
+  };
+  const childAnswer = (body: string) => {
+    const latest = latestUserText(body);
+    for (const [task, answer] of Object.entries(childAnswers)) {
+      if (latest.includes(task)) return answer;
+    }
+    return "DELIVER_CHILD_UNKNOWN";
+  };
+  const send = (id: string, message: string, extra: Record<string, unknown> = {}) =>
+    fakeGatewayToolCall(id, "subagent", { request: { action: "message", agent: "reviewer", message, ...extra } });
+  const gateway = startDynamicFakeGateway((body) => {
+    if (body.includes("You are the subagent")) return fakeGatewayFinalText(childAnswer(body));
+    for (const id of ["deliver_m1", "deliver_m2", "deliver_m3", "deliver_m4", "deliver_m5"]) {
+      if (hasCurrentToolResult(body, id)) {
+        results[id] = toolResultText(body, id);
+        if (id === "deliver_m1") return fakeGatewayFinalText("DELIVER_SENT_ONE");
+        if (id === "deliver_m2") return fakeGatewayFinalText("DELIVER_SENT_TWO");
+        if (id === "deliver_m3") return fakeGatewayFinalText("DELIVER_SENT_THREE");
+        if (id === "deliver_m4") return fakeGatewayFinalText("DELIVER_SENT_FOUR");
+        return fakeGatewayFinalText("DELIVER_SENT_FIVE");
+      }
+    }
+    const report = latestReport(body);
+    if (report) {
+      const output = String(report.output);
+      if (output === "DELIVER_CHILD_ONE") return send("deliver_m2", "DELIVER_TASK_TWO", { effort: "high" });
+      if (output === "DELIVER_CHILD_TWO") return send("deliver_m3", "DELIVER_TASK_THREE", { model: DELIVER_MODEL_B });
+      if (output === "DELIVER_CHILD_THREE") return send("deliver_m4", "DELIVER_TASK_FOUR", { model: DELIVER_MODEL_C, effort: "low" });
+      if (output === "DELIVER_CHILD_FOUR") return send("deliver_m5", "DELIVER_TASK_FIVE");
+      return fakeGatewayFinalText("DELIVER_ALL_DONE");
+    }
+    return send("deliver_m1", "DELIVER_TASK_ONE", { model: DELIVER_MAIN_MODEL, effort: "low" });
+  }, {
+    classifierDecision: "clear",
+    models: [
+      deliverCatalogModel(DELIVER_MAIN_MODEL, { efforts: ["low", "high"], fast: true }),
+      deliverCatalogModel(DELIVER_MODEL_B),
+      deliverCatalogModel(DELIVER_MODEL_C),
+    ],
+  });
+  try {
+    const result = await runFx(["ask", "--full-access", "--fast", "--json", "--", "Send settings to the reviewer."], {
+      cwd: root.workspace,
+      env: fixtureEnv(root, gateway, join(root.root, "trace.log")),
+      timeoutMs: 70_000,
+    });
+    expect(result.code, result.stderr).toBe(0);
+    // The reason first: the message that changes the effort must be delivered, not refused.
+    expect(results.deliver_m2, results.deliver_m2).toContain('"ok":true');
+    expect(results.deliver_m3, results.deliver_m3).toContain('"ok":true');
+    expect(results.deliver_m4, results.deliver_m4).toContain('"ok":true');
+    expect(results.deliver_m5, results.deliver_m5).toContain('"ok":true');
+    for (const [task, extra] of [
+      ["DELIVER_TASK_ONE", { model: DELIVER_MAIN_MODEL, effort: "low" }],
+      ["DELIVER_TASK_TWO", { model: DELIVER_MAIN_MODEL, effort: "high" }],
+      ["DELIVER_TASK_THREE", { model: DELIVER_MODEL_B, effort: "high" }],
+      ["DELIVER_TASK_FOUR", { model: DELIVER_MODEL_C, effort: "low" }],
+      ["DELIVER_TASK_FIVE", { model: DELIVER_MODEL_C, effort: "low" }],
+    ] as const) {
+      const requests = gateway.requests
+        .filter((request) => request.body.includes("You are the subagent") && latestUserText(request.body).includes(task))
+        .map((request) => ({
+          model: request.headers.get("ai-language-model-id") ?? "",
+          effort: (JSON.parse(request.body) as { reasoning?: string }).reasoning,
+        }));
+      expect(requests.length, `${task} must reach the subagent once`).toBe(1);
+      expect(requests[0]!.model, `${task} model`).toBe(extra.model);
+      expect(requests[0]!.effort, `${task} effort`).toBe(extra.effort);
+    }
+    // Fast mode is on before the model changes, and off after it.
+    const speed = (task: string) => {
+      const requests = gateway.requests.filter((request) => request.body.includes("You are the subagent") && latestUserText(request.body).includes(task));
+      expect(requests.length, `${task} reaches the subagent once`).toBe(1);
+      return (JSON.parse(requests[0]!.body) as { providerOptions?: { gateway?: { speed?: string } } }).providerOptions?.gateway?.speed;
+    };
+    expect(speed("DELIVER_TASK_ONE")).toBe("fast");
+    expect(speed("DELIVER_TASK_THREE")).not.toBe("fast");
+    expect(speed("DELIVER_TASK_FIVE")).not.toBe("fast");
+    expect(parseAskJson(result.stdout).output).toContain("DELIVER_ALL_DONE");
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 90_000);
+
+test("subagent settings: a message to a working subagent arrives at once, its running turn keeps the old settings, and the next turn uses the new ones", async () => {
+  const root = createFixtureRoot("subagent-settings-working");
+  const results: Record<string, string> = {};
+  const notes: DeliverChildNote[] = [];
+  let releaseAfterM2: () => void = () => {};
+  const afterM2 = new Promise<void>((resolve) => { releaseAfterM2 = resolve; });
+  let childSecondAtGateway: () => void = () => {};
+  const childSecond = new Promise<void>((resolve) => { childSecondAtGateway = resolve; });
+  const send = (id: string, message: string, extra: Record<string, unknown> = {}) =>
+    fakeGatewayToolCall(id, "subagent", { request: { action: "message", agent: "reviewer", message, ...extra } });
+  let turnOneEnded = false;
+  const gateway = startDynamicFakeGateway(async (body) => {
+    if (body.includes("You are the subagent")) {
+      if (!hasToolResult(body, "deliver_run_step1")) {
+        const response = fakeGatewayToolCall("deliver_run_step1", "shell", { request: { action: "run", command: "true" } });
+        notes.push({ body, final: false });
+        return response;
+      }
+      if (!hasToolResult(body, "deliver_run_step2")) {
+        childSecondAtGateway();
+        await afterM2;
+        const response = fakeGatewayToolCall("deliver_run_step2", "shell", { request: { action: "run", command: "true" } });
+        notes.push({ body, final: false });
+        return response;
+      }
+      if (!turnOneEnded) {
+        turnOneEnded = true;
+        notes.push({ body, final: true });
+        return fakeGatewayFinalText("DELIVER_RUN_CHILD_ONE");
+      }
+      notes.push({ body, final: true });
+      return fakeGatewayFinalText("DELIVER_RUN_CHILD_TWO");
+    }
+    for (const id of ["deliver_run_m3", "deliver_run_m2", "deliver_run_m1"]) {
+      if (!(id in results)) {
+        const value = toolResultText(body, id);
+        if (toolResultAnywhere(body, id) !== null) {
+          results[id] = value;
+          if (id === "deliver_run_m3") return fakeGatewayFinalText("DELIVER_RUN_SENT_THREE");
+          if (id === "deliver_run_m2") {
+            releaseAfterM2();
+            return fakeGatewayFinalText("DELIVER_RUN_SENT_TWO");
+          }
+          await childSecond;
+          return send("deliver_run_m2", "DELIVER_RUN_TASK_TWO", { effort: "high" });
+        }
+      }
+    }
+    const report = latestReport(body);
+    if (report) {
+      const output = String(report.output);
+      if (output === "DELIVER_RUN_CHILD_ONE") return send("deliver_run_m3", "DELIVER_RUN_TASK_THREE");
+      if (output === "DELIVER_RUN_CHILD_TWO") return fakeGatewayFinalText("DELIVER_RUN_DONE");
+      return fakeGatewayFinalText("DELIVER_RUN_REPORT_SEEN");
+    }
+    return send("deliver_run_m1", "DELIVER_RUN_TASK_ONE", { model: DELIVER_MODEL_A, effort: "low" });
+  }, {
+    classifierDecision: "clear",
+    models: [
+      deliverCatalogModel(DELIVER_MAIN_MODEL),
+      deliverCatalogModel(DELIVER_MODEL_A),
+    ],
+  });
+  try {
+    const result = await runFx(["ask", "--full-access", "--json", "--", "Message the working reviewer."], {
+      cwd: root.workspace,
+      env: fixtureEnv(root, gateway, join(root.root, "trace.log")),
+      timeoutMs: 70_000,
+    });
+    expect(result.code, result.stderr).toBe(0);
+    // The reason first: the message to the working subagent must be accepted.
+    expect(results.deliver_run_m2, results.deliver_run_m2).toContain('"ok":true');
+    expect(results.deliver_run_m3, results.deliver_run_m3).toContain('"ok":true');
+    const turns = deliverChildTurns(notes, gateway.requests);
+    expect(turns.length, "the subagent's turns").toBe(2);
+    // The running turn keeps the old settings, including the request that carries the message.
+    for (const request of turns[0]!) {
+      expect(request.model, "running turn model").toBe(DELIVER_MODEL_A);
+      expect(request.effort, "running turn effort").toBe("low");
+    }
+    expect(turns[0]!.some((request) => request.latest.includes("DELIVER_RUN_TASK_TWO")), "the running turn carried the message").toBe(true);
+    expect(turns[0]!.some((request) => request.body.includes("parent_agent_steering")), "the message joined the running turn as steering").toBe(true);
+    // After the report, a message with no settings starts a turn at the new effort.
+    expect(turns[1]![0]!.latest, "the later turn's task").toContain("DELIVER_RUN_TASK_THREE");
+    for (const request of turns[1]!) {
+      expect(request.model, "later turn model").toBe(DELIVER_MODEL_A);
+      expect(request.effort, "later turn effort").toBe("high");
+    }
+  } finally {
+    releaseAfterM2();
+    childSecondAtGateway();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 90_000);
+
+test("subagent settings: the reply to a message that names a model and effort names them, says if they start now or with the next turn, and names the effort that is used", async () => {
+  const root = createFixtureRoot("subagent-settings-reply");
+  const results: Record<string, string> = {};
+  const notes: DeliverChildNote[] = [];
+  let releaseAfterM3: () => void = () => {};
+  const afterM3 = new Promise<void>((resolve) => { releaseAfterM3 = resolve; });
+  let childTurnTwoAtGateway: () => void = () => {};
+  const childTurnTwo = new Promise<void>((resolve) => { childTurnTwoAtGateway = resolve; });
+  const send = (id: string, message: string, extra: Record<string, unknown> = {}) =>
+    fakeGatewayToolCall(id, "subagent", { request: { action: "message", agent: "reviewer", message, ...extra } });
+  const gateway = startDynamicFakeGateway(async (body) => {
+    if (body.includes("You are the subagent")) {
+      if (!hasToolResult(body, "deliver_reply_step")) {
+        if (latestUserText(body).includes("DELIVER_REPLY_TASK_TWO") && !body.includes("DELIVER_REPLY_TASK_THREE")) {
+          childTurnTwoAtGateway();
+          await afterM3;
+          const response = fakeGatewayToolCall("deliver_reply_step", "shell", { request: { action: "run", command: "true" } });
+          notes.push({ body, final: false });
+          return response;
+        }
+        if (latestUserText(body).includes("DELIVER_REPLY_TASK_ONE")) {
+          notes.push({ body, final: true });
+          return fakeGatewayFinalText("DELIVER_REPLY_CHILD_ONE");
+        }
+        notes.push({ body, final: true });
+        return fakeGatewayFinalText("DELIVER_REPLY_CHILD_FOUR");
+      }
+      notes.push({ body, final: true });
+      if (latestUserText(body).includes("DELIVER_REPLY_TASK_FOUR")) return fakeGatewayFinalText("DELIVER_REPLY_CHILD_FOUR");
+      return fakeGatewayFinalText("DELIVER_REPLY_CHILD_TWO");
+    }
+    for (const id of ["deliver_reply_m4", "deliver_reply_m3", "deliver_reply_m2", "deliver_reply_m1"]) {
+      if (!(id in results) && toolResultAnywhere(body, id) !== null) {
+        results[id] = toolResultText(body, id);
+        if (id === "deliver_reply_m4") return fakeGatewayFinalText("DELIVER_REPLY_SENT_FOUR");
+        if (id === "deliver_reply_m3") {
+          releaseAfterM3();
+          return fakeGatewayFinalText("DELIVER_REPLY_SENT_THREE");
+        }
+        if (id === "deliver_reply_m2") {
+          if (!JSON.parse(results[id]!).ok) return fakeGatewayFinalText("DELIVER_REPLY_SENT_TWO");
+          await childTurnTwo;
+          return send("deliver_reply_m3", "DELIVER_REPLY_TASK_THREE", { model: DELIVER_MODEL_C, effort: "low" });
+        }
+        return fakeGatewayFinalText("DELIVER_REPLY_SENT_ONE");
+      }
+    }
+    const report = latestReport(body);
+    if (report) {
+      const output = String(report.output);
+      if (output === "DELIVER_REPLY_CHILD_ONE") return send("deliver_reply_m2", "DELIVER_REPLY_TASK_TWO", { model: DELIVER_MODEL_B, effort: "xhigh" });
+      if (output === "DELIVER_REPLY_CHILD_TWO") return send("deliver_reply_m4", "DELIVER_REPLY_TASK_FOUR");
+      if (output === "DELIVER_REPLY_CHILD_FOUR") return fakeGatewayFinalText("DELIVER_REPLY_DONE");
+      return fakeGatewayFinalText("DELIVER_REPLY_REPORT_SEEN");
+    }
+    return send("deliver_reply_m1", "DELIVER_REPLY_TASK_ONE", { model: DELIVER_MODEL_A, effort: "low" });
+  }, {
+    classifierDecision: "clear",
+    models: [
+      deliverCatalogModel(DELIVER_MAIN_MODEL),
+      deliverCatalogModel(DELIVER_MODEL_A, { efforts: ["low", "high"] }),
+      deliverCatalogModel(DELIVER_MODEL_B, { efforts: ["low", "high"] }),
+      deliverCatalogModel(DELIVER_MODEL_C, { efforts: ["low", "high"] }),
+    ],
+  });
+  try {
+    const result = await runFx(["ask", "--full-access", "--json", "--", "Tell the reviewer about new settings."], {
+      cwd: root.workspace,
+      env: fixtureEnv(root, gateway, join(root.root, "trace.log")),
+      timeoutMs: 70_000,
+    });
+    expect(result.code, result.stderr).toBe(0);
+    // The reason first: both messages must be accepted.
+    expect(results.deliver_reply_m2, results.deliver_reply_m2).toContain('"ok":true');
+    expect(results.deliver_reply_m3, results.deliver_reply_m3).toContain('"ok":true');
+    expect(results.deliver_reply_m4, results.deliver_reply_m4).toContain('"ok":true');
+    // The idle message: model B, and the effort high that is used in place of xhigh, starting now.
+    const idleReply = results.deliver_reply_m2!;
+    expect(idleReply, "the idle reply names the model").toContain(DELIVER_MODEL_B);
+    expect(idleReply, "the idle reply names the effort that is used").toMatch(/\bhigh\b/i);
+    expect(idleReply, "the idle reply says it starts now").toMatch(/\bnow\b/i);
+    // The working subagent's message: model C, low, with the next turn.
+    const nextReply = results.deliver_reply_m3!;
+    expect(nextReply, "the next-turn reply names the model").toContain(DELIVER_MODEL_C);
+    expect(nextReply, "the next-turn reply names the effort").toMatch(/\blow\b/i);
+    expect(nextReply, "the next-turn reply says the next turn").toMatch(/next turn/i);
+    const turns = deliverChildTurns(notes, gateway.requests);
+    expect(turns.length, "the subagent's turns").toBe(3);
+    for (const request of turns[1]!) {
+      expect(request.model, "running turn model").toBe(DELIVER_MODEL_B);
+      expect(request.effort, "running turn effort").toBe("high");
+    }
+    expect(turns[1]!.some((request) => request.latest.includes("DELIVER_REPLY_TASK_THREE")), "the running turn carried the message").toBe(true);
+    expect(turns[1]!.some((request) => request.body.includes("parent_agent_steering")), "the message joined the running turn as steering").toBe(true);
+    expect(turns[2]!.length, "the later turn's requests").toBeGreaterThan(0);
+    expect(turns[2]![0]!.latest, "the later turn's task").toContain("DELIVER_REPLY_TASK_FOUR");
+    expect(turns[2]![0]!.model, "the later turn model").toBe(DELIVER_MODEL_C);
+    expect(turns[2]![0]!.effort, "the later turn effort").toBe("low");
+  } finally {
+    releaseAfterM3();
+    childTurnTwoAtGateway();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 90_000);
+
+test("subagent settings: an unknown or ambiguous model is refused and the advice does not say the subagent takes the main agent's model", async () => {
+  const root = createFixtureRoot("subagent-settings-unknown-model");
+  const results: Record<string, string> = {};
+  const notes: DeliverChildNote[] = [];
+  const send = (id: string, message: string, extra: Record<string, unknown> = {}) =>
+    fakeGatewayToolCall(id, "subagent", { request: { action: "message", agent: "reviewer", message, ...extra } });
+  const gateway = startDynamicFakeGateway((body) => {
+    if (body.includes("You are the subagent")) {
+      const latest = latestUserText(body);
+      notes.push({ body, final: true });
+      if (latest.includes("DELIVER_UNKNOWN_TASK_ONE")) return fakeGatewayFinalText("DELIVER_UNKNOWN_CHILD_ONE");
+      return fakeGatewayFinalText("DELIVER_UNKNOWN_CHILD_OTHER");
+    }
+    for (const id of ["deliver_unknown_m3", "deliver_unknown_m2", "deliver_unknown_m1"]) {
+      if (!(id in results) && toolResultAnywhere(body, id) !== null) {
+        results[id] = toolResultText(body, id);
+        if (id === "deliver_unknown_m3") return fakeGatewayFinalText("DELIVER_UNKNOWN_ALL_DONE");
+        if (id === "deliver_unknown_m2") return send("deliver_unknown_m3", "DELIVER_UNKNOWN_TASK_THREE", { model: "opus" });
+        return fakeGatewayFinalText("DELIVER_UNKNOWN_SENT_ONE");
+      }
+    }
+    const report = latestReport(body);
+    if (report) {
+      if (String(report.output) === "DELIVER_UNKNOWN_CHILD_ONE") return send("deliver_unknown_m2", "DELIVER_UNKNOWN_TASK_TWO", { model: "nosuch/model" });
+      return fakeGatewayFinalText("DELIVER_UNKNOWN_DONE");
+    }
+    return send("deliver_unknown_m1", "DELIVER_UNKNOWN_TASK_ONE", { model: DELIVER_MODEL_A, effort: "low" });
+  }, {
+    classifierDecision: "clear",
+    models: [
+      deliverCatalogModel(DELIVER_MAIN_MODEL),
+      deliverCatalogModel(DELIVER_MODEL_A),
+      deliverCatalogModel("anthropic/claude-opus-4.5"),
+    ],
+  });
+  try {
+    const result = await runFx(["ask", "--full-access", "--json", "--", "Send unknown models to the reviewer."], {
+      cwd: root.workspace,
+      env: fixtureEnv(root, gateway, join(root.root, "trace.log")),
+      timeoutMs: 70_000,
+    });
+    expect(result.code, result.stderr).toBe(0);
+    const turns = deliverChildTurns(notes, gateway.requests);
+    // Control: the first message arrived.
+    expect(turns.filter((turn) => turn[0]!.latest.includes("DELIVER_UNKNOWN_TASK_ONE")).length, "the first task reached the subagent").toBe(1);
+    const unknown = JSON.parse(results.deliver_unknown_m2!) as { ok: boolean };
+    expect(unknown.ok, "the unknown model is refused").toBe(false);
+    const ambiguous = JSON.parse(results.deliver_unknown_m3!) as { ok: boolean };
+    expect(ambiguous.ok, "the ambiguous model is refused").toBe(false);
+    // The bug: neither refusal may advise taking the main agent's model. Advice that says not to is fine.
+    expect(deliverAdviceTakesMainModel(results.deliver_unknown_m2!), "the unknown model advice").toBe(false);
+    expect(deliverAdviceTakesMainModel(results.deliver_unknown_m3!), "the ambiguous model advice").toBe(false);
+    expect(turns.length, "the subagent ran one turn only").toBe(1);
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 70_000);
+
+test("subagent settings: a different profile and an unknown profile are refused, the same profile arrives, and the subagent keeps its own profile's tools", async () => {
+  const root = createFixtureRoot("subagent-settings-profile");
+  deliverWriteProfile(root.workspace, "reva", ["read_file"]);
+  deliverWriteProfile(root.workspace, "revb", ["glob_files"]);
+  const results: Record<string, string> = {};
+  const notes: DeliverChildNote[] = [];
+  const send = (id: string, message: string, extra: Record<string, unknown> = {}) =>
+    fakeGatewayToolCall(id, "subagent", { request: { action: "message", agent: "reviewer", message, ...extra } });
+  const gateway = startDynamicFakeGateway((body) => {
+    if (body.includes("You are the subagent")) {
+      const latest = latestUserText(body);
+      notes.push({ body, final: true });
+      if (latest.includes("DELIVER_PROFILE_TASK_ONE")) return fakeGatewayFinalText("DELIVER_PROFILE_CHILD_ONE");
+      if (latest.includes("DELIVER_PROFILE_TASK_FOUR")) return fakeGatewayFinalText("DELIVER_PROFILE_CHILD_FOUR");
+      if (latest.includes("DELIVER_PROFILE_TASK_FIVE")) return fakeGatewayFinalText("DELIVER_PROFILE_CHILD_FIVE");
+      return fakeGatewayFinalText("DELIVER_PROFILE_CHILD_OTHER");
+    }
+    for (const id of ["deliver_profile_m5", "deliver_profile_m4", "deliver_profile_m3", "deliver_profile_m2", "deliver_profile_m1"]) {
+      if (!(id in results) && toolResultAnywhere(body, id) !== null) {
+        results[id] = toolResultText(body, id);
+        if (id === "deliver_profile_m5") return fakeGatewayFinalText("DELIVER_PROFILE_SENT_FIVE");
+        if (id === "deliver_profile_m4") return send("deliver_profile_m5", "DELIVER_PROFILE_TASK_FIVE");
+        if (id === "deliver_profile_m3") return send("deliver_profile_m4", "DELIVER_PROFILE_TASK_FOUR", { profile: "reva" });
+        if (id === "deliver_profile_m2") return send("deliver_profile_m3", "DELIVER_PROFILE_TASK_THREE", { profile: "ghost" });
+        return fakeGatewayFinalText("DELIVER_PROFILE_SENT_ONE");
+      }
+    }
+    const report = latestReport(body);
+    if (report) {
+      const output = String(report.output);
+      if (output === "DELIVER_PROFILE_CHILD_ONE") return send("deliver_profile_m2", "DELIVER_PROFILE_TASK_TWO", { profile: "revb" });
+      if (output === "DELIVER_PROFILE_CHILD_FIVE") return fakeGatewayFinalText("DELIVER_PROFILE_DONE");
+      return fakeGatewayFinalText("DELIVER_PROFILE_REPORT_SEEN");
+    }
+    return send("deliver_profile_m1", "DELIVER_PROFILE_TASK_ONE", { profile: "reva" });
+  }, {
+    classifierDecision: "clear",
+    models: [deliverCatalogModel(DELIVER_MAIN_MODEL)],
+  });
+  try {
+    const result = await runFx(["ask", "--full-access", "--json", "--", "Send profile changes to the reviewer."], {
+      cwd: root.workspace,
+      env: fixtureEnv(root, gateway, join(root.root, "trace.log")),
+      timeoutMs: 70_000,
+    });
+    expect(result.code, result.stderr).toBe(0);
+    const turns = deliverChildTurns(notes, gateway.requests);
+    expect(turns.length, "the subagent's turns").toBe(3);
+    // Refused: a different valid profile and an unknown profile.
+    expect(JSON.parse(results.deliver_profile_m2!).ok, "a different profile is refused").toBe(false);
+    expect(JSON.parse(results.deliver_profile_m3!).ok, "an unknown profile is refused").toBe(false);
+    // The same profile arrives, and a later message without a profile too.
+    expect(results.deliver_profile_m4, results.deliver_profile_m4).toContain('"ok":true');
+    expect(results.deliver_profile_m5, results.deliver_profile_m5).toContain('"ok":true');
+    // Control: the first and the later messages reached the subagent, one turn each.
+    expect(turns.filter((turn) => turn[0]!.latest.includes("DELIVER_PROFILE_TASK_ONE")).length, "the first task reached the subagent").toBe(1);
+    expect(turns.filter((turn) => turn[0]!.latest.includes("DELIVER_PROFILE_TASK_FOUR")).length, "the same-profile message reached the subagent once").toBe(1);
+    expect(turns.filter((turn) => turn[0]!.latest.includes("DELIVER_PROFILE_TASK_FIVE")).length, "the no-profile message reached the subagent once").toBe(1);
+    expect(turns.some((turn) => turn[0]!.latest.includes("DELIVER_PROFILE_TASK_TWO"))).toBe(false);
+    expect(turns.some((turn) => turn[0]!.latest.includes("DELIVER_PROFILE_TASK_THREE"))).toBe(false);
+    // After the refusals, the subagent's next request offers only its own profile's tools.
+    const fourth = turns.find((turn) => turn[0]!.latest.includes("DELIVER_PROFILE_TASK_FOUR"))!;
+    const offered = gatewayRequest(fourth[0]!.body).tools.map((tool) => tool.name);
+    expect(offered, "the own profile's tool").toContain("read_file");
+    expect(offered, "the other profile's tool is not offered").not.toContain("glob_files");
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 70_000);
+
+test("subagent settings: the subagent tool's text says what model, effort and profile do on an existing subagent", async () => {
+  const root = createFixtureRoot("subagent-settings-tool-text");
+  const gateway = startDynamicFakeGateway((body) => {
+    if (body.includes("You are the subagent")) return fakeGatewayFinalText("DELIVER_TEXT_CHILD");
+    return fakeGatewayFinalText("DELIVER_TEXT_MAIN");
+  }, {
+    classifierDecision: "clear",
+    models: [deliverCatalogModel(DELIVER_MAIN_MODEL)],
+  });
+  try {
+    const result = await runFx(["ask", "--full-access", "--json", "--", "Read the tool text."], {
+      cwd: root.workspace,
+      env: fixtureEnv(root, gateway, join(root.root, "trace.log")),
+      timeoutMs: 30_000,
+    });
+    expect(result.code, result.stderr).toBe(0);
+    const parent = gateway.requests.find((request) => request.body.includes('"name":"subagent"'));
+    expect(parent).toBeDefined();
+    const tool = gatewayRequest(parent!.body).tools.find((entry) => entry.name === "subagent")!;
+    const properties = tool.inputSchema.properties;
+    const text = [
+      tool.description,
+      properties.model?.description ?? "",
+      properties.effort?.description ?? "",
+      properties.profile?.description ?? "",
+    ].join("\n");
+    const clauses = text.split(/[.\n]+/).map((clause) => clause.trim()).filter(Boolean);
+    // Model and effort change or apply on an existing subagent, said in a positive way.
+    const changes = clauses.some((clause) =>
+      /\b(existing|already|idle|running|working)\b/i.test(clause) &&
+      /\b(model|effort)\b/i.test(clause) &&
+      /\b(change[ds]?|changing|appl(y|ies|ied)|set|sets|update[ds]?|take[sn]? effect|use[ds]?)\b/i.test(clause),
+    );
+    expect(changes, "the text says model and effort change or apply on an existing subagent").toBe(true);
+    const forbids = clauses.some((clause) =>
+      /\b(model|effort)\b/i.test(clause) &&
+      /(cannot|can't|can not)\s+(be\s+)?chang|\bare fixed\b|\bis fixed\b|\bkeeps? its own\b|\bkeep its own\b/i.test(clause),
+    );
+    expect(forbids, "the text does not say model and effort cannot change").toBe(false);
+    // The person's choice stays.
+    expect(text, "the text says the person's choice stays").toMatch(
+      /\b(user|person)\b[^.\n]{0,80}\b(chose|chosen|choice|pick|picks|picked|select|selects|selected)\b|\b(chose|chosen|choice|pick|picks|picked|select|selects|selected)\b[^.\n]{0,80}\b(user|person)\b/i,
+    );
+    // For a working subagent, the settings apply on the next turn.
+    const workingNextTurn = clauses.some((clause) => /\b(working|running|busy)\b/i.test(clause) && /next turn/i.test(clause));
+    expect(workingNextTurn, "the text says a working subagent uses the settings on its next turn").toBe(true);
+    // A different profile is refused.
+    expect(text, "the text says a different profile is refused").toMatch(
+      /\bprofile\b[^.\n]{0,120}\b(refus\w*|cannot|can't|not allowed|fixed|reject\w*)\b|\b(refus\w*|cannot|can't|fixed|reject\w*)\b[^.\n]{0,80}\bprofile\b/i,
+    );
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 40_000);
+
+test("subagent settings: a message with new settings that comes right after the first message while the subagent starts is accepted, the first turn keeps the old settings, and the next turn uses the new ones", async () => {
+  const root = createFixtureRoot("subagent-settings-start-gap");
+  const results: Record<string, string> = {};
+  const notes: DeliverChildNote[] = [];
+  let sentInitial = false;
+  let sentThree = false;
+  let m3Sent = false;
+  const messageCall = (id: string, message: string, extra: Record<string, unknown> = {}) => ({
+    type: "tool-call",
+    toolCallId: id,
+    toolName: "subagent",
+    input: { request: { action: "message", agent: "reviewer", message, ...extra } },
+  });
+  const gateway = startDynamicFakeGateway((body) => {
+    if (body.includes("You are the subagent")) {
+      if (!hasToolResult(body, "deliver_gap_step")) {
+        notes.push({ body, final: false });
+        return fakeGatewayToolCall("deliver_gap_step", "shell", { request: { action: "run", command: "true" } });
+      }
+      if (latestUserText(body).includes("DELIVER_GAP_TASK_THREE")) {
+        notes.push({ body, final: true });
+        return fakeGatewayFinalText("DELIVER_GAP_CHILD_THREE");
+      }
+      notes.push({ body, final: true });
+      return fakeGatewayFinalText("DELIVER_GAP_CHILD_ONE");
+    }
+    for (const id of ["deliver_gap_m3", "deliver_gap_m2", "deliver_gap_m1"]) {
+      if (!(id in results) && toolResultAnywhere(body, id) !== null) {
+        results[id] = toolResultText(body, id);
+      }
+    }
+    if ("deliver_gap_m3" in results && !sentThree) {
+      sentThree = true;
+      return fakeGatewayFinalText("DELIVER_GAP_SENT_THREE");
+    }
+    if ("deliver_gap_m1" in results && "deliver_gap_m2" in results && !sentInitial) {
+      sentInitial = true;
+      return fakeGatewayFinalText("DELIVER_GAP_SENT_BOTH");
+    }
+    const report = latestReport(body);
+    if (report) {
+      if (String(report.output) === "DELIVER_GAP_CHILD_ONE" && !m3Sent) {
+        m3Sent = true;
+        return fakeGatewayToolCall("deliver_gap_m3", "subagent", { request: { action: "message", agent: "reviewer", message: "DELIVER_GAP_TASK_THREE" } });
+      }
+      return fakeGatewayFinalText("DELIVER_GAP_DONE");
+    }
+    if (!("deliver_gap_m1" in results) && !("deliver_gap_m2" in results)) {
+      return fakeGatewaySse([
+        messageCall("deliver_gap_m1", "DELIVER_GAP_TASK_ONE", { model: DELIVER_MODEL_A, effort: "low" }),
+        messageCall("deliver_gap_m2", "DELIVER_GAP_TASK_TWO", { model: DELIVER_MODEL_B, effort: "high" }),
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]);
+    }
+    return fakeGatewayFinalText("DELIVER_GAP_OTHER");
+  }, {
+    classifierDecision: "clear",
+    models: [
+      deliverCatalogModel(DELIVER_MAIN_MODEL),
+      deliverCatalogModel(DELIVER_MODEL_A),
+      deliverCatalogModel(DELIVER_MODEL_B),
+      deliverCatalogModel(DELIVER_MODEL_C),
+    ],
+  });
+  try {
+    const result = await runFx(["ask", "--full-access", "--json", "--", "Start the reviewer and send it two settings messages."], {
+      cwd: root.workspace,
+      env: fixtureEnv(root, gateway, join(root.root, "trace.log")),
+      timeoutMs: 70_000,
+    });
+    expect(result.code, result.stderr).toBe(0);
+    // The reason first: the message with new settings that comes while the subagent starts is accepted.
+    expect(results.deliver_gap_m2, results.deliver_gap_m2).toContain('"ok":true');
+    expect(results.deliver_gap_m3, results.deliver_gap_m3).toContain('"ok":true');
+    const turns = deliverChildTurns(notes, gateway.requests);
+    expect(turns.length, "the subagent's turns").toBe(2);
+    for (const request of turns[0]!) {
+      expect(request.model, "first turn model").toBe(DELIVER_MODEL_A);
+      expect(request.effort, "first turn effort").toBe("low");
+    }
+    expect(turns[0]!.some((request) => request.latest.includes("DELIVER_GAP_TASK_TWO")), "the first turn carried the new-settings message").toBe(true);
+    expect(turns[1]![0]!.latest, "the next turn's task").toContain("DELIVER_GAP_TASK_THREE");
+    for (const request of turns[1]!) {
+      expect(request.model, "next turn model").toBe(DELIVER_MODEL_B);
+      expect(request.effort, "next turn effort").toBe("high");
+    }
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 90_000);
