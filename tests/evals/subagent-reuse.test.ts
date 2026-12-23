@@ -9,7 +9,9 @@ import {
   createIsolatedTestHome,
   createWorkDir,
   EVAL_MODEL,
+  openSubagents,
   runFx,
+  type SubagentCall,
 } from "./eval-helpers";
 
 // Main is given two related tasks in sequence, both meant for subagents, in
@@ -60,8 +62,6 @@ assert.strictEqual(median([3, 1, 2]), 2);
 assert.strictEqual(range([4, 9, 1]), 8);
 console.log("ok");
 `;
-
-type SubagentCall = { action?: string; agent?: string };
 
 /** Main's subagent calls, in order, from its saved session log. */
 function subagentCalls(fxHome: string, sessionId: string): SubagentCall[] {
@@ -114,15 +114,7 @@ describe("eval: subagent reuse", () => {
       writeFileSync(join(workDir, "check.js"), CHECK);
       assertCommandSucceeds(workDir, "node check.js");
 
-      const openAfter = (upTo: SubagentCall[]) => {
-        const open = new Set<string>();
-        for (const call of upTo) {
-          if (!call.agent || call.agent === "parent") continue;
-          if (call.action === "message") open.add(call.agent);
-          if (call.action === "close") open.delete(call.agent);
-        }
-        return open;
-      };
+      const openAfter = (upTo: SubagentCall[]) => new Set(openSubagents(upTo));
       const messaged = calls.filter((call) => call.action === "message" && call.agent && call.agent !== "parent");
       expect(messaged.length).toBeGreaterThanOrEqual(2);
       const reviewer = messaged[0]!.agent!;

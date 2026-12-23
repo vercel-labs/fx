@@ -12,6 +12,7 @@ import {
   buildEvalProcessEnv,
   cleanupEvalHome,
   cleanupIsolatedTestHome,
+  closedSubagentNames,
   createEvalHome,
   createIsolatedTestHome,
   CREDENTIAL_ENV_KEYS,
@@ -22,6 +23,7 @@ import {
   fxPaneEnvArgs,
   isFxChildEnv,
   makeSkillFixtureRoot,
+  openSubagents,
   PANE_OWN_ENV_KEYS,
   runEval,
   runTeardown,
@@ -576,5 +578,42 @@ describe("eval helpers", () => {
       for (const dir of created) rmSync(dir, { recursive: true, force: true });
       rmSync(longTmp, { recursive: true, force: true });
     }
+  });
+});
+
+describe("subagent close accounting helpers", () => {
+  test("counts agent or agents on close, and nothing from a call fx refuses", () => {
+    expect(closedSubagentNames({ action: "close", agent: "alpha" })).toEqual(["alpha"]);
+    expect(closedSubagentNames({ action: "close", agents: ["alpha", "beta"] })).toEqual(["alpha", "beta"]);
+    expect(closedSubagentNames({ action: "close", agents: ["alpha", "parent"] })).toEqual([]);
+    expect(closedSubagentNames({ action: "close", agents: ["alpha", ""] })).toEqual([]);
+    expect(closedSubagentNames({ action: "close", agents: ["alpha", 7 as unknown as string] })).toEqual([]);
+    expect(closedSubagentNames({ action: "close", agent: "alpha", agents: ["beta"] })).toEqual([]);
+    expect(closedSubagentNames({ action: "message", agent: "alpha" })).toEqual([]);
+
+    expect(
+      openSubagents([
+        { action: "message", agent: "alpha" },
+        { action: "message", agent: "beta" },
+        { action: "close", agents: ["alpha", "beta"] },
+      ]),
+    ).toEqual([]);
+
+    expect(
+      openSubagents([
+        { action: "message", agent: "alpha" },
+        { action: "message", agent: "beta" },
+        { action: "close", agents: ["alpha", "beta", "parent"] },
+      ]),
+    ).toEqual(["alpha", "beta"]);
+
+    expect(
+      openSubagents([
+        { action: "message", agent: "alpha" },
+        { action: "message", agent: "beta" },
+        { action: "close", agents: ["alpha", "beta"] },
+        { action: "message", agent: "alpha" },
+      ]),
+    ).toEqual(["alpha"]);
   });
 });
