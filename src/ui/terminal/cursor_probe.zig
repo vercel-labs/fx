@@ -23,7 +23,7 @@ const max_response_bytes = 16;
 const max_candidate_bytes = 64;
 const max_deferred_bytes = max_response_bytes + max_candidate_bytes;
 const max_forward_bytes = max_deferred_bytes + 1;
-pub const max_outstanding_probes: u8 = 8;
+const max_outstanding_probes: u8 = 8;
 pub const response_idle_timeout_ms: i64 = 100;
 /// Non-blocking external-clear probes never hold input or frames (`RULES.md` R2.1),
 /// so they wait 400 ms of silence to keep external-clear detection alive across

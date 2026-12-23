@@ -836,6 +836,15 @@ pub fn clearTranscript(self: anytype, alloc: Allocator) void {
 }
 
 pub fn resetVisualEpoch(self: anytype, alloc: Allocator, welcome: []const u8) !void {
+    return resetVisualEpochBefore(self, alloc, welcome, null);
+}
+
+pub fn resetVisualEpochBefore(
+    self: anytype,
+    alloc: Allocator,
+    welcome: []const u8,
+    hide_before_entry_id: ?u32,
+) !void {
     std.debug.assert(welcome.len > 0);
     try self.assertCanMutateTranscript();
 
@@ -868,9 +877,13 @@ pub fn resetVisualEpoch(self: anytype, alloc: Allocator, welcome: []const u8) !v
             .semantic_notice => |notice| notice.pending_replacement,
             else => false,
         };
+        const preserve_post_clear = if (hide_before_entry_id) |floor_id|
+            entry.id() >= floor_id
+        else
+            false;
         var retained = entry;
-        if (pinned) {
-            pinned_count += 1;
+        if (pinned or preserve_post_clear) {
+            if (pinned) pinned_count += 1;
         } else {
             retained.hideInline();
             hidden_count += 1;

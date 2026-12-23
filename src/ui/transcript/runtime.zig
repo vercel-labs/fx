@@ -8947,6 +8947,15 @@ pub const TranscriptRuntime = struct {
         return transcript_store.resetVisualEpoch(self, alloc, welcome);
     }
 
+    pub fn resetVisualEpochBefore(
+        self: *TranscriptRuntime,
+        alloc: Allocator,
+        welcome: []const u8,
+        hide_before_entry_id: ?u32,
+    ) !void {
+        return transcript_store.resetVisualEpochBefore(self, alloc, welcome, hide_before_entry_id);
+    }
+
     /// Keep the streamed label until the first execution update replaces it.
     fn nextLifecycleStartLine(
         self: *const TranscriptRuntime,
