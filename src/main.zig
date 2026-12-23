@@ -2363,6 +2363,7 @@ const App = struct {
     /// passes at the active rate, which drew its request, costs one more pass.
     fn anyAgentHasNewWork(self: *App) bool {
         var found = self.main_agent.worker.takePermissionRequestPosted();
+        if (self.child_handoffs.takeDeliveryPosted()) found = true;
         if (self.main_agent.worker.hasPendingEvents()) found = true;
         for (self.child_agents.items) |child| {
             if (child.agent.worker.takePermissionRequestPosted()) found = true;

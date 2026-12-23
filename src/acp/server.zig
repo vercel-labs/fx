@@ -1404,13 +1404,212 @@ const ReportCall = struct {
     }
 };
 
-/// What the oldest queued report answers, owned by the caller. Null when
-/// the queue holds none.
-pub fn takeReportCall(state: *ServerState) ?ReportCall {
+/// One queued ACP report paired with the subagent call it answers. Both fields
+/// are owned by the caller and freed with `std.heap.c_allocator`.
+pub const QueuedReport = struct {
+    prompt: worker_runtime.QueuedPrompt,
+    call: ?ReportCall,
+
+    pub fn deinit(self: *QueuedReport, alloc: Allocator) void {
+        worker_runtime.freeQueuedPrompt(alloc, self.prompt);
+        if (self.call) |*call| call.deinit(alloc);
+    }
+};
+
+/// Fixed-capacity batch of trailing queued ACP reports returned by
+/// `takeQueuedReportContinuations` without heap allocation, so popping after
+/// copying can never fail mid-batch (`RULES.md` R3.8).
+pub const QueuedReportBatch = struct {
+    items: [worker_runtime.max_absorbed_continuations]QueuedReport = undefined,
+    len: usize = 0,
+
+    pub fn slice(self: *const QueuedReportBatch) []const QueuedReport {
+        return self.items[0..self.len];
+    }
+
+    pub fn deinit(self: *QueuedReportBatch, alloc: Allocator) void {
+        for (self.items[0..self.len]) |*entry| entry.deinit(alloc);
+        self.len = 0;
+    }
+};
+
+/// Trailing matching `.report` continuations copied into the turn's arena for
+/// step-0 steering alongside their popped queue entries (released via
+/// `batch.deinit(std.heap.c_allocator)`).
+pub const DrainedReportContinuations = struct {
+    messages: []worker_runtime.SteeringMessage = &.{},
+    batch: QueuedReportBatch = .{},
+};
+
+/// Takes the oldest queued entry paired with its `ReportCall` atomically under
+/// `state.report_mutex` (matching `postAcpReport`'s lock order
+/// `report_mutex -> worker_mutex`). Returns null when no prompt waits.
+/// Infallible: the caller owns the entry's fields and releases them via
+/// `deinit(std.heap.c_allocator)`.
+pub fn takeQueuedReport(state: *ServerState) ?QueuedReport {
+    const prompt_alloc = std.heap.c_allocator;
     state.report_mutex.lockUncancelable(io_mod.getIo());
     defer state.report_mutex.unlock(io_mod.getIo());
-    if (state.report_calls.items.len == 0) return null;
-    return state.report_calls.orderedRemove(0);
+    const lead = state.worker.takeQueuedPrompt(prompt_alloc) orelse return null;
+    const lead_call: ?ReportCall = if (state.report_calls.items.len > 0) state.report_calls.orderedRemove(0) else null;
+    return .{ .prompt = lead, .call = lead_call };
+}
+
+/// Copies up to `worker_runtime.max_absorbed_continuations` contiguous trailing
+/// `.continuation` `.report` entries matching `lead_author` (within
+/// `worker_runtime.max_absorbed_bytes`) into `arena`, then pops them together
+/// with their `ReportCall` entries atomically under `state.report_mutex`
+/// (matching `postAcpReport`'s lock order `report_mutex -> worker_mutex`).
+/// Queued `.message` entries never coalesce with `.report` entries so each
+/// message keeps its own ACP turn. An allocation failure in `arena` leaves both
+/// the worker queue and `report_calls` untouched (`RULES.md` R3.8).
+pub fn takeQueuedReportContinuations(
+    state: *ServerState,
+    arena: Allocator,
+    lead_author: worker_runtime.MessageAuthor,
+) Allocator.Error!DrainedReportContinuations {
+    const prompt_alloc = std.heap.c_allocator;
+    state.report_mutex.lockUncancelable(io_mod.getIo());
+    defer state.report_mutex.unlock(io_mod.getIo());
+    var popped: [worker_runtime.max_absorbed_continuations]worker_runtime.QueuedPrompt = undefined;
+    const messages = try state.worker.takeMatchingContinuations(
+        prompt_alloc,
+        arena,
+        lead_author,
+        .report,
+        worker_runtime.max_absorbed_bytes,
+        &popped,
+    );
+    // Avoid default-initializing `DrainedReportContinuations` /
+    // `QueuedReportBatch` with `.{}` so Zig does not emit a ~41.5 KiB (wasm32)
+    // zeroed `.rodata` template or copy an extra `batch` on the stack.
+    var drained: DrainedReportContinuations = undefined;
+    drained.messages = messages;
+    drained.batch.len = messages.len;
+    for (popped[0..messages.len], 0..) |prompt, i| {
+        const call: ?ReportCall = if (state.report_calls.items.len > 0) state.report_calls.orderedRemove(0) else null;
+        drained.batch.items[i] = .{ .prompt = prompt, .call = call };
+    }
+    return drained;
+}
+
+test "takeQueuedReport and takeQueuedReportContinuations pair atomically, honor caps, and preserve queue on OOM" {
+    const agent_frame = @import("../core/shared/agent_frame.zig");
+    const alloc = std.testing.allocator;
+    const prompt_alloc = std.heap.c_allocator;
+    var state: ServerState = undefined;
+    state.worker = .{};
+    state.report_calls = .empty;
+    state.report_mutex = .init;
+    state.turn_settings = .{};
+    defer {
+        state.worker.deinit(prompt_alloc);
+        for (state.report_calls.items) |*call| call.deinit(prompt_alloc);
+        state.report_calls.deinit(prompt_alloc);
+    }
+    var host: subagent_tool_host.Runtime = undefined;
+
+    try std.testing.expect(takeQueuedReport(&state) == null);
+
+    const call_ids = [_][]const u8{ "call-1", "call-2", "call-3" };
+    for (call_ids) |cid| {
+        try postAcpReport(&state, &host, .{ .report = .{ .agent = "reviewer", .child_id = "c1", .work_id = cid, .call_id = cid, .outcome = .completed, .output = cid } });
+    }
+    var lead = takeQueuedReport(&state) orelse return error.TestExpectedQueuedReport;
+    defer lead.deinit(prompt_alloc);
+    try std.testing.expectEqualStrings("call-1", lead.call.?.call_id);
+    try std.testing.expectEqual(@as(usize, 2), state.worker.queuedPromptCount());
+    try std.testing.expectEqual(@as(usize, 2), state.report_calls.items.len);
+
+    // Allocation failures while copying trailing reports must leave both queues untouched.
+    for ([_]usize{ 0, 1, 2 }) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        try std.testing.expectError(error.OutOfMemory, takeQueuedReportContinuations(&state, failing.allocator(), lead.prompt.author));
+        try std.testing.expectEqual(@as(usize, 2), state.worker.queuedPromptCount());
+        try std.testing.expectEqual(@as(usize, 2), state.report_calls.items.len);
+        try std.testing.expectEqualStrings("call-2", state.report_calls.items[0].call_id);
+        try std.testing.expectEqualStrings("call-3", state.report_calls.items[1].call_id);
+    }
+
+    var drained = try takeQueuedReportContinuations(&state, alloc, lead.prompt.author);
+    defer worker_runtime.freeSteeringMessages(alloc, drained.messages);
+    defer drained.batch.deinit(prompt_alloc);
+    const entries = drained.batch.slice();
+    try std.testing.expectEqual(@as(usize, 2), entries.len);
+    try std.testing.expectEqual(@as(usize, 2), drained.messages.len);
+    for (call_ids[1..], 0..) |cid, i| {
+        try std.testing.expectEqualStrings(cid, entries[i].call.?.call_id);
+        const sender = (try agent_frame.reportSender(alloc, drained.messages[i].text)) orelse return error.TestExpectedReportSender;
+        defer sender.deinit();
+        try std.testing.expectEqualStrings("c1", sender.value.child_id);
+        try std.testing.expectEqualStrings(cid, sender.value.work_id);
+    }
+    const joined = try std.mem.join(alloc, "\n\n", &.{ lead.prompt.prompt, drained.messages[0].text });
+    defer alloc.free(joined);
+    try std.testing.expect((try agent_frame.reportSender(alloc, joined)) == null);
+    try std.testing.expectEqual(@as(usize, 0), state.worker.queuedPromptCount());
+    try std.testing.expectEqual(@as(usize, 0), state.report_calls.items.len);
+    try std.testing.expect(!state.worker.isProcessing());
+
+    const total = worker_runtime.max_absorbed_continuations + 5;
+    for (0..total) |i| {
+        var buf: [16]u8 = undefined;
+        const cid = try std.mem.print(&buf, "burst-{d}", .{i});
+        try postAcpReport(&state, &host, .{ .report = .{ .agent = "reviewer", .child_id = "c1", .work_id = cid, .call_id = cid, .outcome = .completed, .output = "ok" } });
+    }
+    var burst_lead = takeQueuedReport(&state) orelse return error.TestExpectedQueuedReport;
+    defer burst_lead.deinit(prompt_alloc);
+    var capped = try takeQueuedReportContinuations(&state, alloc, burst_lead.prompt.author);
+    defer worker_runtime.freeSteeringMessages(alloc, capped.messages);
+    defer capped.batch.deinit(prompt_alloc);
+    try std.testing.expectEqual(worker_runtime.max_absorbed_continuations, capped.batch.slice().len);
+    try std.testing.expectEqual(@as(usize, 4), state.worker.queuedPromptCount());
+    try std.testing.expectEqual(@as(usize, 4), state.report_calls.items.len);
+    try std.testing.expectEqualStrings("burst-33", state.report_calls.items[0].call_id);
+}
+
+test "takeQueuedReportContinuations keeps queued child messages separate from reports while coalescing reports" {
+    const alloc = std.testing.allocator;
+    const prompt_alloc = std.heap.c_allocator;
+    var state: ServerState = undefined;
+    state.worker = .{};
+    state.report_calls = .empty;
+    state.report_mutex = .init;
+    state.turn_settings = .{};
+    defer {
+        state.worker.deinit(prompt_alloc);
+        for (state.report_calls.items) |*call| call.deinit(prompt_alloc);
+        state.report_calls.deinit(prompt_alloc);
+    }
+    var host: subagent_tool_host.Runtime = undefined;
+
+    try postAcpReport(&state, &host, .{ .message = .{ .to = .owner, .agent = "mailer", .child_id = "c1", .text = "note-1" } });
+    try postAcpReport(&state, &host, .{ .report = .{ .agent = "mailer", .child_id = "c1", .work_id = "w1", .call_id = "call-1", .outcome = .completed, .output = "done-1" } });
+    try postAcpReport(&state, &host, .{ .report = .{ .agent = "mailer", .child_id = "c1", .work_id = "w2", .call_id = "call-2", .outcome = .completed, .output = "done-2" } });
+    try postAcpReport(&state, &host, .{ .message = .{ .to = .owner, .agent = "mailer", .child_id = "c1", .text = "note-2" } });
+
+    var first = takeQueuedReport(&state) orelse return error.TestExpectedQueuedReport;
+    defer first.deinit(prompt_alloc);
+    try std.testing.expect(first.prompt.mail == .message);
+    try std.testing.expectEqualStrings("", first.call.?.call_id);
+    try std.testing.expect(first.call.?.outcome == null);
+
+    var second = takeQueuedReport(&state) orelse return error.TestExpectedQueuedReport;
+    defer second.deinit(prompt_alloc);
+    try std.testing.expect(second.prompt.mail == .report);
+    try std.testing.expectEqualStrings("call-1", second.call.?.call_id);
+    var second_tail = try takeQueuedReportContinuations(&state, alloc, second.prompt.author);
+    defer worker_runtime.freeSteeringMessages(alloc, second_tail.messages);
+    defer second_tail.batch.deinit(prompt_alloc);
+    try std.testing.expectEqual(@as(usize, 1), second_tail.batch.slice().len);
+    try std.testing.expect(second_tail.batch.slice()[0].prompt.mail == .report);
+    try std.testing.expectEqualStrings("call-2", second_tail.batch.slice()[0].call.?.call_id);
+
+    var third = takeQueuedReport(&state) orelse return error.TestExpectedQueuedReport;
+    defer third.deinit(prompt_alloc);
+    try std.testing.expect(third.prompt.mail == .message);
+    try std.testing.expectEqual(@as(usize, 0), state.worker.queuedPromptCount());
+    try std.testing.expectEqual(@as(usize, 0), state.report_calls.items.len);
 }
 
 /// The permission mode session `session_id` runs in now, as its client last
