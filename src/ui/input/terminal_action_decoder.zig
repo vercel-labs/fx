@@ -675,26 +675,24 @@ pub const Decoder = struct {
                     resolved == .ignore and
                     byte >= 0x20 and byte < 0x7f;
                 const csi_bytes: []const u8 = if (self.csi_overflow) "" else self.csi_buf[0..self.csi_len];
-                const is_decrpm_5522 = csi_bytes.len == 11 and
-                    std.mem.startsWith(u8, csi_bytes, "\x1b[?5522;") and
-                    csi_bytes[8] >= '0' and csi_bytes[8] <= '4' and
-                    std.mem.eql(u8, csi_bytes[9..], "$y");
-                const canonical_private_csi = !self.csi_overflow and
-                    ((context.canonical_da1.len > 0 and std.mem.eql(u8, csi_bytes, context.canonical_da1)) or
-                        std.mem.eql(u8, csi_bytes, "\x1b[?997;1n") or
-                        std.mem.eql(u8, csi_bytes, "\x1b[?997;2n") or
-                        is_decrpm_5522);
-                const untrusted_csi_discard = seq_untrusted and
-                    self.stage == 0 and
+                const is_private_csi = !self.csi_overflow and
+                    csi_bytes.len >= 3 and
+                    std.mem.startsWith(u8, csi_bytes, "\x1b[?");
+                const recognized_single_read_private_csi = is_private_csi and
+                    !seq_untrusted and
+                    !was_held_csi_gap and
+                    isRecognizedPrivateCsiReply(csi_bytes);
+                const untrusted_or_malformed_csi_discard = self.stage == 0 and
                     context.decision_surface_focused and
                     resolved == .ignore and
                     escape_parser.isCsiStage(prior_stage) and
-                    !canonical_private_csi;
+                    (seq_untrusted or
+                        (is_private_csi and !recognized_single_read_private_csi));
                 if (self.stage == 0) {
                     self.csi_len = 0;
                     self.csi_overflow = false;
                 }
-                if (held_csi_non_reply or bare_esc_swallowed_key or untrusted_csi_discard) {
+                if (held_csi_non_reply or bare_esc_swallowed_key or untrusted_or_malformed_csi_discard) {
                     if (held_csi_non_reply) {
                         debug_trace.logf("input", "held csi completed by non-reply byte", .{});
                     } else if (bare_esc_swallowed_key) {
@@ -1131,10 +1129,17 @@ pub const Decoder = struct {
 
         if (escape_parser.isControlSequenceDiscardStage(self.stage)) {
             debug_trace.logf("input", "discard pending control sequence reason=quiet_expiry", .{});
+            const is_private_csi = !self.csi_overflow and self.csi_len >= 3 and
+                std.mem.startsWith(u8, self.csi_buf[0..self.csi_len], "\x1b[?");
             self.reset();
             if (enter_orphan_csi) {
                 self.orphan_csi = .{ .active = true, .paste_next = null };
                 debug_trace.logf("input", "orphan csi entered introducer=false", .{});
+            } else if (is_private_csi) {
+                // Retain abandoned private-CSI provenance across composer-side
+                // expiry so a later decision surface adopts fail-closed orphan
+                // CSI before delayed status digits can select an option (R4.1).
+                self.orphan_csi.ended_without_final = true;
             }
             ingress.discarded = .all;
             return ingress;
@@ -1185,6 +1190,8 @@ pub const Decoder = struct {
             const late_at = escape_parser.pasteStartMarkerNextIndex(self.stage, self.param, self.param2);
             const introducer = late_at != null and late_at.? == 1;
             const incomplete_csi = escape_parser.isIncompleteCsiStage(self.stage);
+            const is_private_csi = !self.csi_overflow and self.csi_len >= 3 and
+                std.mem.startsWith(u8, self.csi_buf[0..self.csi_len], "\x1b[?");
             const no_idle = self.paste_marker_no_idle_timeout or paste_marker_no_idle_timeout;
             self.reset();
             if (enter_orphan_csi and incomplete_csi) {
@@ -1193,6 +1200,11 @@ pub const Decoder = struct {
                     .paste_next = if (introducer) 1 else null,
                 };
                 debug_trace.logf("input", "orphan csi entered introducer={}", .{introducer});
+            } else if (incomplete_csi and is_private_csi) {
+                // Retain abandoned private-CSI provenance across composer-side
+                // expiry so a later decision surface adopts fail-closed orphan
+                // CSI before delayed status digits can select an option (R4.1).
+                self.orphan_csi.ended_without_final = true;
             } else if (late_at) |at| {
                 self.late_marker = LateMarker.open(at, now_ms, no_idle);
             }
@@ -1464,6 +1476,41 @@ pub const Decoder = struct {
         return pending;
     }
 };
+
+fn isRecognizedPrivateCsiReply(bytes: []const u8) bool {
+    if (bytes.len < 4 or !std.mem.startsWith(u8, bytes, "\x1b[?")) return false;
+    if (std.mem.eql(u8, bytes, "\x1b[?997;1n") or
+        std.mem.eql(u8, bytes, "\x1b[?997;2n") or
+        std.mem.eql(u8, bytes, "\x1b[?996n"))
+    {
+        return true;
+    }
+    // DECRPM (`\x1b[?<digits>;<0-4>$y`)
+    if (bytes.len >= 8 and std.mem.endsWith(u8, bytes, "$y")) {
+        const semi = std.mem.findScalarPos(u8, bytes, 3, ';') orelse return false;
+        if (semi == 3 or semi + 4 != bytes.len) return false;
+        for (bytes[3..semi]) |b| if (b < '0' or b > '9') return false;
+        return bytes[semi + 1] >= '0' and bytes[semi + 1] <= '4';
+    }
+    // DA1 (`\x1b[?<digits/semicolons>c`)
+    if (bytes[bytes.len - 1] == 'c' and bytes.len >= 5) {
+        var saw_digit = false;
+        for (bytes[3 .. bytes.len - 1]) |b| {
+            if (b >= '0' and b <= '9') {
+                saw_digit = true;
+            } else if (b != ';') {
+                return false;
+            }
+        }
+        return saw_digit;
+    }
+    // Kitty keyboard query reply (`\x1b[?<0-31>u`)
+    if (bytes[bytes.len - 1] == 'u' and bytes.len >= 5 and bytes.len <= 6) {
+        const num = std.fmt.parseUnsigned(u8, bytes[3 .. bytes.len - 1], 10) catch return false;
+        return num <= 31;
+    }
+    return false;
+}
 
 fn isRecognizedTerminalCsiReplyFinal(byte: u8, prev_byte: u8) bool {
     return switch (byte) {

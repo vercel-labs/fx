@@ -11022,11 +11022,13 @@ test "held incomplete CSI completed by non-reply letter latches sticky guard whi
 
         const whole_replies = [_][]const u8{
             "\x1b[?2026;2$y",
+            "\x1b[?5522;2$y",
             "\x1b[>0;10;1c",
             "\x1b[?1u",
             "\x1b[I",
             "\x1b[O",
-            "\x1b[?99n",
+            "\x1b[?996n",
+            "\x1b[?997;2n",
             "\x1b[12;1R",
         };
         for (whole_replies) |seq| {
@@ -11036,11 +11038,23 @@ test "held incomplete CSI completed by non-reply letter latches sticky guard whi
             try std.testing.expect(!app.terminal_input_runtime.orphanDiscardHintActive());
         }
 
-        // Split recognized replies (`$y` DECRPM, `c` DA2) across read boundaries also never latch.
+        // Unrecognized private CSI (`\x1b[?99n`) latches sticky guard even in a single read,
+        // and trusted arrow navigation clears it cleanly.
+        for ("\x1b[?99n") |byte| try app.handleTerminalInputByte(byte);
+        try App.loopSettleInputDeliveryEpoch(&app);
+        try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+        for ("\x1b[B") |byte| try app.handleTerminalInputByte(byte);
+        try std.testing.expect(!app.terminal_input_runtime.decision_dropped_input_guard);
+
+        // Private CSI split across a read boundary (`\x1b[?5522;` | `2$y`) could have
+        // absorbed a user digit (e.g. Deny '3' -> `\x1b[?5522;3$y`), so it latches
+        // the sticky guard on completion and clears cleanly on a trusted arrow.
         for ("\x1b[?5522;") |byte| try app.handleTerminalInputByte(byte);
         try App.loopSettleInputDeliveryEpoch(&app);
         for ("2$y") |byte| try app.handleTerminalInputByte(byte);
         try App.loopSettleInputDeliveryEpoch(&app);
+        try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+        for ("\x1b[B") |byte| try app.handleTerminalInputByte(byte);
         try std.testing.expect(!app.terminal_input_runtime.decision_dropped_input_guard);
 
         for ("\x1b[>0;10;") |byte| try app.handleTerminalInputByte(byte);

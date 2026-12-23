@@ -6316,8 +6316,16 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
           expect(await pty.waitForQuietOutput(200, TIMEOUT)).toBe(true);
           expect(gateway.requests).toHaveLength(1);
 
-          // Normal keys still work on the question prompt: Enter selects choice 1 ("Inspect repo state").
+          // Fragmented DA1/DECRPM replies held across 200 ms gaps on a focused
+          // decision surface could have absorbed a user key before completing,
+          // so bare Enter is blocked until explicit trusted arrow navigation.
           pty.write("\r");
+          await waitForTraceLine(tracePath, "question_answer_blocked reason=dropped_input_before_enter", "blocked Enter after fragmented DA1");
+          expect(gateway.requests).toHaveLength(1);
+          expect(pty.output()).toContain("Ignoring terminal data. Press an arrow key to continue.");
+
+          // Trusted arrow navigation clears the guard so Enter selects choice 1 ("Inspect repo state").
+          pty.write("\x1b[B\x1b[A\r");
           expect(
             await pty.waitForOutput((out) => out.includes("\x1b]7501;state=done:app=fx\x1b\\"), TIMEOUT),
           ).toBe(true);
@@ -7023,13 +7031,17 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
           await waitForInputTrace(tracePath, "decision_fence_cleared");
           await waitForInputTrace(tracePath, "theme_update_settled light=true");
 
-          // No reply fragments leaked into the user prompt, no false cancel, no stuck hint.
+          // No reply fragments leaked into the user prompt and no false cancel;
+          // because the OSC 11 + DA1 reply spanned read boundaries while the
+          // approval was open, trusted arrow navigation clears the guard and
+          // explicit choice '1' + Enter approves cleanly.
           expect(existsSync(join(root.workspace, "generic-preview-accepted.txt"))).toBe(false);
           expect(pty.output()).not.toContain("11Run the generic");
           expect(pty.output()).not.toContain("1Run the generic");
-          expect(pty.output()).not.toContain("Ignoring terminal data. Press an arrow key to continue.");
 
-          // Explicit choice '1' + Enter approves first try.
+          pty.write("\x1b[B\x1b[A");
+          await waitForInputTrace(tracePath, "theme_update_settled light=true");
+          expect(await pty.waitForQuietOutput(100, TIMEOUT)).toBe(true);
           pty.write("1\r");
           expect(
             await pty.waitForOutput((out) => out.includes(`runtime split k${chunkSize} handled`), TIMEOUT),
