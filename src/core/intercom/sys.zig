@@ -48,6 +48,7 @@ pub fn dirStamp(dir: Io.Dir) ?DirStamp {
 /// Whether single-component `name` inside `parent` still refers to the same
 /// `(dev, ino)` directory as `dir`.
 pub fn dirStillAt(parent: Io.Dir, dir: Io.Dir, name: []const u8) bool {
+    if (comptime !supported) return false;
     const held = statFd(dir.handle) catch return false;
     const at_path = statAtNoFollow(parent.handle, name) catch return false;
     return (at_path.mode & posix.S.IFMT) == posix.S.IFDIR and
@@ -126,9 +127,15 @@ pub fn hostName(buf: *[255]u8) []const u8 {
 /// Whether `info` describes a regular file owned by the effective UID with a
 /// single hard link (rejects FIFOs, devices, sockets, and hard-link aliasing).
 pub fn isRegularOwnedSingleLink(info: FileInfo) bool {
+    return isRegularOwned(info) and info.nlink == 1;
+}
+
+/// Whether `info` describes a regular file owned by the effective UID regardless
+/// of hard-link count (used only to reclaim expired inbox-internal `tmp/` twins
+/// left behind by a crashed `hardLinkAt` fallback).
+pub fn isRegularOwned(info: FileInfo) bool {
     if (comptime !supported) return false;
     return (info.mode & posix.S.IFMT) == posix.S.IFREG and
-        info.nlink == 1 and
         info.uid == effectiveUid();
 }
 
@@ -183,7 +190,7 @@ pub fn openOrCreatePrivateDirAt(parent: Io.Dir, name: []const u8) PrivateDirErro
 }
 
 /// Stats an open file descriptor without referencing its path.
-fn statFd(fd: posix.fd_t) StatError!FileInfo {
+pub fn statFd(fd: posix.fd_t) StatError!FileInfo {
     if (comptime builtin.target.os.tag == .linux) {
         var stx: linux.Statx = std.mem.zeroes(linux.Statx);
         const mask = requiredLinuxStatxMask();
@@ -253,6 +260,7 @@ pub fn statAtNoFollow(dir_fd: posix.fd_t, name: []const u8) StatError!FileInfo {
 
 /// Whether `name` in `dir` still refers to the same `(dev, ino)` as `file`.
 pub fn stillAt(dir: Io.Dir, file: Io.File, name: []const u8) bool {
+    if (comptime !supported) return false;
     const held = statFd(file.handle) catch return false;
     const at_path = statAtNoFollow(dir.handle, name) catch return false;
     return held.dev == at_path.dev and held.ino == at_path.ino;
@@ -285,25 +293,53 @@ pub fn openRegularAt(dir: Io.Dir, name: []const u8, read_write: bool) OpenError!
 
 /// Opens or creates a regular read-write file at `name` in `dir` (for
 /// non-unlinked coordination locks such as `.take.lock` and `drain.lock`),
-/// verifying it is regular, owned by the effective UID, and single-linked.
+/// verifying it is regular, owned by the effective UID, single-linked, and
+/// has no group or world permission bits (`0o077 == 0`).
 pub fn openOrCreateRegularAt(dir: Io.Dir, name: []const u8, mode: u32) OpenError!Io.File {
     if (comptime !supported) return error.Unsupported;
     var z_buf: [max_name_bytes + 1]u8 = undefined;
     const z = toSingleComponentName(&z_buf, name) orelse return error.NameTooLong;
-    const flags: posix.O = .{
+    // Create with O_CREAT | O_EXCL first and fall back to opening without O_CREAT
+    // on EEXIST, retrying ENOENT on a concurrent unlink. On Darwin 27.3.0,
+    // concurrent `openat(..., O_CREAT)` without `O_EXCL` can fail with ENOENT.
+    const create_flags: posix.O = .{
         .ACCMODE = .RDWR,
         .CREAT = true,
+        .EXCL = true,
         .NOFOLLOW = true,
         .NONBLOCK = true,
         .CLOEXEC = true,
         .NOCTTY = true,
     };
-    const fd = try rawOpenAt(dir.handle, z, flags, mode);
+    const open_flags: posix.O = .{
+        .ACCMODE = .RDWR,
+        .NOFOLLOW = true,
+        .NONBLOCK = true,
+        .CLOEXEC = true,
+        .NOCTTY = true,
+    };
+    const max_attempts = 16;
+    const fd = blk: {
+        for (0..max_attempts) |_| {
+            if (rawOpenAt(dir.handle, z, create_flags, mode)) |created_fd| {
+                break :blk created_fd;
+            } else |err| switch (err) {
+                error.PathAlreadyExists => {
+                    break :blk rawOpenAt(dir.handle, z, open_flags, 0) catch |open_err| switch (open_err) {
+                        error.FileNotFound => continue,
+                        else => return open_err,
+                    };
+                },
+                else => return err,
+            }
+        }
+        return error.FileNotFound;
+    };
     const info = statFd(fd) catch {
         _ = system.close(fd);
         return error.NotRegular;
     };
-    if (!isRegularOwnedSingleLink(info)) {
+    if (!isRegularOwnedSingleLink(info) or (info.mode & 0o077) != 0) {
         _ = system.close(fd);
         return error.NotRegular;
     }
@@ -417,16 +453,33 @@ pub fn syncFile(file: Io.File) SyncError!void {
     }
 }
 
-/// Best-effort directory `fsync`. Callers must open `dir` with `.iterate = true`.
-pub fn syncDir(dir: Io.Dir) void {
-    if (comptime !supported) return;
+/// Flushes directory metadata, propagating durability failures (`EIO`, `ENOSPC`,
+/// `EDQUOT`) while ignoring `EINVAL`, `EROFS`, and `EOPNOTSUPP` (plus Darwin
+/// raw errno `102`) returned by virtual filesystems. Callers must open `dir`
+/// with `.iterate = true`.
+pub fn trySyncDir(dir: Io.Dir) SyncError!void {
+    if (comptime !supported) return error.Unsupported;
     while (true) {
-        switch (posix.errno(system.fsync(dir.handle))) {
-            .INTR => continue,
-            // Some virtual filesystems return EINVAL/EROFS on directory fsync.
-            else => return,
+        const err = posix.errno(system.fsync(dir.handle));
+        if (err == .SUCCESS or err == .INVAL or err == .ROFS or err == .OPNOTSUPP) return;
+        if (err == .INTR) continue;
+        if (comptime builtin.target.os.tag == .macos) {
+            // On Darwin, `.OPNOTSUPP` is `ENOTSUP` (45); raw `EOPNOTSUPP` is 102.
+            if (@backingInt(err) == 102) return;
         }
+        return switch (err) {
+            .IO, .NOSPC, .DQUOT => error.InputOutput,
+            else => error.Unexpected,
+        };
     }
+}
+
+/// Best-effort directory `fsync` kept for callers in `contacts.zig` that do not
+/// yet propagate `SyncError`. Durable spool mutations call `trySyncDir`.
+pub fn syncDir(dir: Io.Dir) void {
+    trySyncDir(dir) catch {
+        // Callers in `contacts.zig` remain best-effort.
+    };
 }
 
 /// Atomically renames `old_name` in `old_dir` to `new_name` in `new_dir`.
@@ -525,22 +578,29 @@ fn hardLinkAt(old_dir: Io.Dir, old_name: []const u8, new_dir: Io.Dir, new_name: 
 }
 
 /// Atomically renames `old_name` to `new_name` only if `new_name` does not
-/// already exist (`RENAME_NOREPLACE` on Linux, `hardLinkAt` + `unlinkAt`
-/// fallback on macOS or Linux kernels/filesystems returning `ENOSYS`/`EINVAL`/
-/// `EOPNOTSUPP`). Never calls `Io.Dir.renamePreserve`.
+/// already exist (`renameat2` with `RENAME_NOREPLACE` on Linux, `renameatx_np`
+/// with `RENAME_EXCL` on macOS, falling back to `hardLinkAt` + `unlinkAt` only
+/// on `ENOSYS`, `EINVAL`, `EOPNOTSUPP`/`ENOTSUP`, or Darwin raw errno `102`).
+/// Never calls `Io.Dir.renamePreserve`.
 pub fn renameNoReplaceAt(old_dir: Io.Dir, old_name: []const u8, new_dir: Io.Dir, new_name: []const u8) HardLinkError!void {
     if (comptime !supported) return error.Unsupported;
-    if (comptime builtin.target.os.tag == .linux) {
+    if (comptime builtin.target.os.tag == .linux or builtin.target.os.tag == .macos) {
         var old_buf: [max_name_bytes + 1]u8 = undefined;
         var new_buf: [max_name_bytes + 1]u8 = undefined;
         const old_z = toSingleComponentName(&old_buf, old_name) orelse return error.NameTooLong;
         const new_z = toSingleComponentName(&new_buf, new_name) orelse return error.NameTooLong;
-        const noreplace: u32 = 1; // Linux RENAME_NOREPLACE
         while (true) {
-            const err = linux.errno(linux.renameat2(old_dir.handle, old_z, new_dir.handle, new_z, noreplace));
+            const err = if (comptime builtin.target.os.tag == .linux) blk: {
+                const noreplace: linux.RENAME = .{ .NOREPLACE = true };
+                break :blk linux.errno(linux.renameat2(old_dir.handle, old_z, new_dir.handle, new_z, noreplace));
+            } else posix.errno(system.renameatx_np(old_dir.handle, old_z, new_dir.handle, new_z, .{ .EXCL = true }));
             if (err == .SUCCESS) return;
             if (err == .INTR) continue;
             if (err == .NOSYS or err == .INVAL or err == .OPNOTSUPP) break;
+            if (comptime builtin.target.os.tag == .macos) {
+                // On Darwin, `.OPNOTSUPP` is `ENOTSUP` (45); raw `EOPNOTSUPP` is 102.
+                if (@backingInt(err) == 102) break;
+            }
             return switch (err) {
                 .EXIST, .NOTEMPTY => error.PathAlreadyExists,
                 .NOENT => error.FileNotFound,
@@ -591,7 +651,7 @@ pub fn validScope(scope: []const u8) bool {
     return true;
 }
 
-fn normalizeUuid32(raw: []const u8, out: []u8) ?[]const u8 {
+pub fn normalizeUuid32(raw: []const u8, out: []u8) ?[]const u8 {
     if (out.len < 32) return null;
     const trimmed = std.mem.trim(u8, raw, "\x00 \t\r\n");
     var n: usize = 0;
@@ -768,9 +828,68 @@ test "openOrCreatePrivateDirAt rejects symlinks and bad components" {
     try std.testing.expect(isDirPrivate(try statFd(d.handle)));
 }
 
+test "openOrCreateRegularAt creates, reopens, and rejects symlinks, hard links, and group/world modes" {
+    if (comptime !supported) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const first = try openOrCreateRegularAt(tmp.dir, "coord.lock", 0o600);
+    const first_info = try statFd(first.handle);
+    first.close(std.testing.io);
+    const second = try openOrCreateRegularAt(tmp.dir, "coord.lock", 0o600);
+    const second_info = try statFd(second.handle);
+    second.close(std.testing.io);
+    try std.testing.expectEqual(first_info.ino, second_info.ino);
+
+    try tmp.dir.symLink(std.testing.io, "coord.lock", "sym.lock", .{});
+    try std.testing.expectError(error.SymLinkLoop, openOrCreateRegularAt(tmp.dir, "sym.lock", 0o600));
+    try tmp.dir.symLink(std.testing.io, "missing.lock", "dangling.lock", .{});
+    try std.testing.expectError(error.SymLinkLoop, openOrCreateRegularAt(tmp.dir, "dangling.lock", 0o600));
+
+    try tmp.dir.hardLink("coord.lock", tmp.dir, "hard.lock", std.testing.io, .{ .follow_symlinks = false });
+    try std.testing.expectError(error.NotRegular, openOrCreateRegularAt(tmp.dir, "coord.lock", 0o600));
+    unlinkAt(tmp.dir, "hard.lock");
+
+    const wide = try openOrCreateRegularAt(tmp.dir, "wide.lock", 0o600);
+    try wide.setPermissions(std.testing.io, .fromMode(0o644));
+    wide.close(std.testing.io);
+    try std.testing.expectError(error.NotRegular, openOrCreateRegularAt(tmp.dir, "wide.lock", 0o600));
+}
+
 test "scopeId returns a valid non-empty scope on supported platforms" {
     if (comptime !supported) return error.SkipZigTest;
     var buf: [max_scope_bytes]u8 = undefined;
     const scope = scopeId(&buf) orelse return error.TestUnexpectedResult;
     try std.testing.expect(validScope(scope));
+}
+
+test "renameNoReplaceAt, dirStillAt, and trySyncDir work atomically without overwriting" {
+    if (comptime !supported) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const sub = try openOrCreatePrivateDirAt(tmp.dir, "sub");
+    defer sub.close(io);
+    try std.testing.expect(dirStillAt(tmp.dir, sub, "sub"));
+    try std.testing.expect(!dirStillAt(tmp.dir, sub, "missing"));
+
+    const src = try createExclusiveAt(sub, "a.tmp", false, 0o600);
+    try writeAll(src, "one");
+    try syncFile(src);
+    src.close(io);
+    try renameNoReplaceAt(sub, "a.tmp", sub, "a.txt");
+    try trySyncDir(sub);
+    try std.testing.expectError(error.FileNotFound, statAtNoFollow(sub.handle, "a.tmp"));
+    const info = try statAtNoFollow(sub.handle, "a.txt");
+    try std.testing.expectEqual(@as(u64, 1), info.nlink);
+
+    const dup = try createExclusiveAt(sub, "b.tmp", false, 0o600);
+    try writeAll(dup, "two");
+    dup.close(io);
+    try std.testing.expectError(error.PathAlreadyExists, renameNoReplaceAt(sub, "b.tmp", sub, "a.txt"));
+    unlinkAt(sub, "b.tmp");
+
+    try renameAt(tmp.dir, "sub", tmp.dir, "sub2");
+    try std.testing.expect(!dirStillAt(tmp.dir, sub, "sub"));
+    try std.testing.expect(dirStillAt(tmp.dir, sub, "sub2"));
 }

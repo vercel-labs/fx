@@ -4,7 +4,7 @@
 //! Layout under `<fx home>/intercom/v2/<scope>/` (scoped to the local boot +
 //! PID namespace so shared homes with non-coherent `flock` cannot cross-retire
 //! live inboxes):
-//!   `inbox/.retire.lock`              (non-unlinked flock: SH enqueue, EX retire)
+//!   `inbox/.retire.lock`              (non-unlinked flock: EX enqueue and retire)
 //!   `inbox/<hash64>/drain.lock`       (non-unlinked exclusive receiver flock)
 //!   `inbox/<hash64>/{tmp,new,ack}/`   (0o700 private directories)
 //!   `.gc/<hash64>.<rand16>/`          (staging area for retired inboxes)
@@ -69,6 +69,11 @@ const tmp_ttl_ns: i128 = std.time.ns_per_hour;
 const new_ttl_ns: i128 = 24 * std.time.ns_per_hour;
 const ack_ttl_ns: i128 = 24 * std.time.ns_per_hour;
 const gc_ttl_ns: i128 = 7 * 24 * std.time.ns_per_hour;
+// Maximum forward clock skew (24 hours, matching `new_ttl_ns`) inherited from
+// a pending `new/` entry when computing `enqueue`'s monotonic `sent_ms`. Any
+// pending entry strictly beyond `now_ms +| max_clock_skew_ms` is ignored so a
+// single `i64::MAX` timestamp cannot pin subsequent filenames.
+const max_clock_skew_ms: i64 = 24 * std.time.ms_per_hour;
 
 const SenderMode = enum {
     ask,
@@ -145,6 +150,76 @@ const WireAck = struct {
     at_ms: i64,
 };
 
+/// JSON string only (rejects `std.json`'s byte-array coercion for `[]const u8`,
+/// keeping `core/intercom/` `std`-only).
+const StrictString = struct {
+    value: []const u8,
+
+    pub fn jsonParse(
+        allocator: Allocator,
+        source: anytype,
+        options: std.json.ParseOptions,
+    ) std.json.ParseError(@TypeOf(source.*))!StrictString {
+        if (try source.peekNextTokenType() != .string) return error.UnexpectedToken;
+        return switch (try source.nextAllocMax(allocator, options.allocate.?, options.max_value_len.?)) {
+            inline .string, .allocated_string => |s| .{ .value = s },
+            else => error.UnexpectedToken,
+        };
+    }
+};
+
+/// JSON integer number only (rejects quoted strings, `-0`, `+`, `_`, floats,
+/// scientific notation, hex literals, and `f128` rounding).
+fn StrictInt(comptime T: type) type {
+    return struct {
+        value: T,
+
+        pub fn jsonParse(
+            allocator: Allocator,
+            source: anytype,
+            options: std.json.ParseOptions,
+        ) std.json.ParseError(@TypeOf(source.*))!@This() {
+            if (try source.peekNextTokenType() != .number) return error.UnexpectedToken;
+            const token = try source.nextAllocMax(allocator, .alloc_if_needed, options.max_value_len.?);
+            defer switch (token) {
+                .allocated_number => |s| allocator.free(s),
+                else => {},
+            };
+            const slice = switch (token) {
+                inline .number, .allocated_number => |s| s,
+                else => return error.UnexpectedToken,
+            };
+            if (!std.json.isNumberFormattedLikeAnInteger(slice)) return error.InvalidNumber;
+            return .{ .value = try std.fmt.parseInt(T, slice, 10) };
+        }
+    };
+}
+
+const WireMessageDecode = struct {
+    version: StrictInt(i64),
+    msg_id: StrictString,
+    source: StrictString,
+    from_id: StrictString,
+    from_name: StrictString,
+    from_mode: StrictString,
+    to_id: StrictString,
+    sent_ms: StrictInt(i64),
+    hop: StrictInt(u8),
+    reply_to: ?StrictString = null,
+    host: StrictString,
+    body: StrictString,
+    notify_when_idle: ?bool = null,
+};
+
+const WireAckDecode = struct {
+    version: StrictInt(i64),
+    msg_id: StrictString,
+    status: StrictString,
+    reason: ?StrictString = null,
+    seq: ?StrictInt(u64) = null,
+    at_ms: StrictInt(i64),
+};
+
 fn validMsgId(id: []const u8) bool {
     return id.len == msg_id_bytes and sys.validHexLower(id);
 }
@@ -200,9 +275,10 @@ fn validAck(ack: AckRecord) bool {
     return true;
 }
 
-fn encodeMessage(msg: SpoolMessage, writer: *Io.Writer) (Io.Writer.Error || error{Invalid})!void {
+fn encodeMessageFixed(msg: SpoolMessage, buf: *[max_message_bytes]u8) error{ Invalid, MessageTooLarge }![]const u8 {
     if (!validMessage(msg)) return error.Invalid;
-    try std.json.Stringify.value(WireMessage{
+    var w: Io.Writer = .fixed(buf);
+    std.json.Stringify.value(WireMessage{
         .version = version,
         .msg_id = msg.msg_id,
         .source = @tagName(msg.source),
@@ -216,32 +292,43 @@ fn encodeMessage(msg: SpoolMessage, writer: *Io.Writer) (Io.Writer.Error || erro
         .host = msg.host,
         .body = msg.body,
         .notify_when_idle = if (msg.notify_when_idle) true else null,
-    }, .{ .emit_null_optional_fields = false }, writer);
+    }, .{ .emit_null_optional_fields = false }, &w) catch |err| switch (err) {
+        error.WriteFailed => return error.MessageTooLarge,
+    };
+    return w.buffered();
+}
+
+/// Encodes `msg` into `writer`, enforcing the `max_message_bytes` wire cap
+/// even when `writer` is unbounded (writing zero bytes on failure).
+fn encodeMessage(msg: SpoolMessage, writer: *Io.Writer) (Io.Writer.Error || error{ Invalid, MessageTooLarge })!void {
+    var buf: [max_message_bytes]u8 = undefined;
+    const encoded = try encodeMessageFixed(msg, &buf);
+    try writer.writeAll(encoded);
 }
 
 fn decodeMessage(arena: Allocator, bytes: []const u8) DecodeError!SpoolMessage {
     if (bytes.len > max_message_bytes or !std.unicode.utf8ValidateSlice(bytes)) return error.Invalid;
     try checkVersion(arena, bytes, max_message_bytes);
-    const wire = std.json.parseFromSliceLeaky(WireMessage, arena, bytes, .{
+    const wire = std.json.parseFromSliceLeaky(WireMessageDecode, arena, bytes, .{
         .ignore_unknown_fields = true,
         .max_value_len = max_message_bytes,
         .allocate = .alloc_always,
         .duplicate_field_behavior = .@"error",
     }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.Invalid;
-    const source = std.meta.stringToEnum(Source, wire.source) orelse return error.Invalid;
-    const mode = SenderMode.parse(wire.from_mode) orelse return error.Invalid;
+    const source = std.meta.stringToEnum(Source, wire.source.value) orelse return error.Invalid;
+    const mode = SenderMode.parse(wire.from_mode.value) orelse return error.Invalid;
     const msg: SpoolMessage = .{
-        .msg_id = wire.msg_id,
+        .msg_id = wire.msg_id.value,
         .source = source,
-        .from_id = wire.from_id,
-        .from_name = wire.from_name,
+        .from_id = wire.from_id.value,
+        .from_name = wire.from_name.value,
         .from_mode = mode,
-        .to_id = wire.to_id,
-        .sent_ms = wire.sent_ms,
-        .hop = wire.hop,
-        .reply_to = wire.reply_to,
-        .host = wire.host,
-        .body = wire.body,
+        .to_id = wire.to_id.value,
+        .sent_ms = wire.sent_ms.value,
+        .hop = wire.hop.value,
+        .reply_to = if (wire.reply_to) |rt| rt.value else null,
+        .host = wire.host.value,
+        .body = wire.body.value,
         .notify_when_idle = wire.notify_when_idle orelse false,
     };
     if (!validMessage(msg)) return error.Invalid;
@@ -263,32 +350,32 @@ fn encodeAck(ack: AckRecord, writer: *Io.Writer) (Io.Writer.Error || error{Inval
 fn decodeAck(arena: Allocator, bytes: []const u8) DecodeError!AckRecord {
     if (bytes.len > max_ack_bytes or !std.unicode.utf8ValidateSlice(bytes)) return error.Invalid;
     try checkVersion(arena, bytes, max_ack_bytes);
-    const wire = std.json.parseFromSliceLeaky(WireAck, arena, bytes, .{
+    const wire = std.json.parseFromSliceLeaky(WireAckDecode, arena, bytes, .{
         .ignore_unknown_fields = true,
         .max_value_len = max_ack_bytes,
         .allocate = .alloc_always,
         .duplicate_field_behavior = .@"error",
     }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.Invalid;
-    const status = std.meta.stringToEnum(AckStatus, wire.status) orelse return error.Invalid;
+    const status = std.meta.stringToEnum(AckStatus, wire.status.value) orelse return error.Invalid;
     const ack: AckRecord = .{
-        .msg_id = wire.msg_id,
+        .msg_id = wire.msg_id.value,
         .status = status,
-        .reason = wire.reason,
-        .seq = wire.seq,
-        .at_ms = wire.at_ms,
+        .reason = if (wire.reason) |r| r.value else null,
+        .seq = if (wire.seq) |s| s.value else null,
+        .at_ms = wire.at_ms.value,
     };
     if (!validAck(ack)) return error.Invalid;
     return ack;
 }
 
 fn checkVersion(arena: Allocator, bytes: []const u8, max_len: usize) DecodeError!void {
-    const Versioned = struct { version: ?i64 = null };
+    const Versioned = struct { version: ?StrictInt(i64) = null };
     const head = std.json.parseFromSliceLeaky(Versioned, arena, bytes, .{
         .ignore_unknown_fields = true,
         .max_value_len = max_len,
         .duplicate_field_behavior = .@"error",
     }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.Invalid;
-    const found = head.version orelse return error.Invalid;
+    const found = (head.version orelse return error.Invalid).value;
     if (found != version) return error.Incompatible;
 }
 
@@ -308,13 +395,14 @@ fn senderHash16(from_id: []const u8, out: *[16]u8) void {
     out.* = std.fmt.bytesToHex(digest[0..8].*, .lower);
 }
 
-fn formatFileName(buf: *[file_name_bytes]u8, sent_ms: i64, msg_id: []const u8, sender_hex: *const [16]u8) []const u8 {
-    const ts: u64 = @intCast(@max(sent_ms, 0));
-    return std.mem.print(buf, "{x:0>16}-{s}-{s}.json", .{ ts, msg_id[0..msg_id_bytes], sender_hex }) catch unreachable;
+fn formatFileName(buf: *[file_name_bytes]u8, sent_ms: i64, msg_id: []const u8, sender_hex: *const [16]u8) ?[]const u8 {
+    if (sent_ms < 0 or !validMsgId(msg_id)) return null;
+    const ts: u64 = @intCast(sent_ms);
+    return std.mem.print(buf, "{x:0>16}-{s}-{s}.json", .{ ts, msg_id, sender_hex }) catch unreachable;
 }
 
 const ParsedFileName = struct {
-    sent_ms: u64,
+    sent_ms: i64,
     msg_id: [msg_id_bytes]u8,
     sender_hex: [16]u8,
 };
@@ -324,15 +412,17 @@ fn parseFileName(name: []const u8) ?ParsedFileName {
     if (name[16] != '-' or name[49] != '-' or !std.mem.eql(u8, name[66..71], ".json")) return null;
     if (!sys.validHexLower(name[0..16]) or !sys.validHexLower(name[17..49]) or !sys.validHexLower(name[50..66])) return null;
     const ts = std.fmt.parseUnsigned(u64, name[0..16], 16) catch return null;
+    if (ts > std.math.maxInt(i64)) return null;
     return .{
-        .sent_ms = ts,
+        .sent_ms = @intCast(ts),
         .msg_id = name[17..49].*,
         .sender_hex = name[50..66].*,
     };
 }
 
-fn formatAckName(buf: *[ack_file_name_bytes]u8, msg_id: []const u8) []const u8 {
-    return std.mem.print(buf, "{s}.json", .{msg_id[0..msg_id_bytes]}) catch unreachable;
+fn formatAckName(buf: *[ack_file_name_bytes]u8, msg_id: []const u8) ?[]const u8 {
+    if (!validMsgId(msg_id)) return null;
+    return std.mem.print(buf, "{s}.json", .{msg_id}) catch unreachable;
 }
 
 const InboxLock = struct {
@@ -386,7 +476,8 @@ const AckWriteResult = enum { written, already_exists };
 
 fn ackExists(ack_dir: Io.Dir, msg_id: []const u8) bool {
     var name_buf: [ack_file_name_bytes]u8 = undefined;
-    _ = sys.statAtNoFollow(ack_dir.handle, formatAckName(&name_buf, msg_id)) catch return false;
+    const name = formatAckName(&name_buf, msg_id) orelse return false;
+    _ = sys.statAtNoFollow(ack_dir.handle, name) catch return false;
     return true;
 }
 
@@ -400,15 +491,17 @@ fn writeAckOnce(io: Io, tmp_dir: Io.Dir, ack_dir: Io.Dir, ack: AckRecord) !AckWr
     sys.randomHex16(io, &rand16);
     var tmp_buf: [tmp_file_name_bytes]u8 = undefined;
     const tmp_name = std.mem.print(&tmp_buf, "{s}-{s}.ack.tmp", .{ ack.msg_id, &rand16 }) catch unreachable;
-    errdefer sys.unlinkAt(tmp_dir, tmp_name);
+    var tmp_created = false;
+    errdefer if (tmp_created) sys.unlinkAt(tmp_dir, tmp_name);
     {
         const f = try sys.createExclusiveAt(tmp_dir, tmp_name, false, 0o600);
+        tmp_created = true;
         defer f.close(io);
         try sys.writeAll(f, payload);
         try sys.syncFile(f);
     }
     var ack_buf: [ack_file_name_bytes]u8 = undefined;
-    const ack_name = formatAckName(&ack_buf, ack.msg_id);
+    const ack_name = formatAckName(&ack_buf, ack.msg_id) orelse return error.Invalid;
     sys.renameNoReplaceAt(tmp_dir, tmp_name, ack_dir, ack_name) catch |err| switch (err) {
         error.PathAlreadyExists => {
             sys.unlinkAt(tmp_dir, tmp_name);
@@ -416,31 +509,34 @@ fn writeAckOnce(io: Io, tmp_dir: Io.Dir, ack_dir: Io.Dir, ack: AckRecord) !AckWr
         },
         else => return err,
     };
-    sys.syncDir(ack_dir);
-    sys.syncDir(tmp_dir);
+    tmp_created = false;
+    try sys.trySyncDir(ack_dir);
+    try sys.trySyncDir(tmp_dir);
     return .written;
 }
 
+/// Validates and publishes `msg` into `to_id`'s `new/` queue while holding an
+/// exclusive lock on `.retire.lock` across deduplication, quota checks, and
+/// publish. `effective_sent_ms` starts at `now_ms` and advances to the largest
+/// pending `new/` timestamp within `now_ms +| max_clock_skew_ms` (ignoring
+/// extreme future outliers such as `i64::MAX`) before serializing the published
+/// JSON so the filename prefix and JSON `sent_ms` always match.
 fn enqueue(io: Io, scope_dir: Io.Dir, msg: SpoolMessage, now_ms: i64) !EnqueueResult {
     var stamped = msg;
     stamped.sent_ms = now_ms;
     var payload_buf: [max_message_bytes]u8 = undefined;
-    var w: Io.Writer = .fixed(&payload_buf);
-    encodeMessage(stamped, &w) catch |err| return switch (err) {
-        error.WriteFailed => error.MessageTooLarge,
-        error.Invalid => error.Invalid,
-    };
-    const payload = w.buffered();
+    var payload = try encodeMessageFixed(stamped, &payload_buf);
 
     var inbox_root = try sys.openOrCreatePrivateDirAt(scope_dir, inbox_dir_name);
     defer inbox_root.close(io);
     const retire_lock = try sys.openOrCreateRegularAt(inbox_root, retire_lock_name, 0o600);
     defer retire_lock.close(io);
-    switch (try sys.tryLock(retire_lock, false)) {
+    switch (try sys.tryLock(retire_lock, true)) {
         .acquired => {},
         .busy => return error.Busy,
         .unsupported => return error.FileLocksUnsupported,
     }
+    if (!sys.stillAt(inbox_root, retire_lock, retire_lock_name)) return error.Busy;
 
     var hash_buf: [inbox_hash_bytes]u8 = undefined;
     const hash_name = inboxDirHash(stamped.to_id, &hash_buf);
@@ -461,7 +557,8 @@ fn enqueue(io: Io, scope_dir: Io.Dir, msg: SpoolMessage, now_ms: i64) !EnqueueRe
     var total_pending: usize = 0;
     var sender_pending: usize = 0;
     var total_bytes: u64 = 0;
-    var max_sent_ms: i64 = now_ms;
+    const max_allowed_sent_ms = now_ms +| max_clock_skew_ms;
+    var effective_sent_ms: i64 = now_ms;
     var it = new_dir.iterate();
     while (try it.next(io)) |entry| {
         const parsed = parseFileName(entry.name) orelse continue;
@@ -473,12 +570,17 @@ fn enqueue(io: Io, scope_dir: Io.Dir, msg: SpoolMessage, now_ms: i64) !EnqueueRe
         } else |_| {
             // Concurrent drain may unlink the entry while counting.
         }
-        if (parsed.sent_ms <= std.math.maxInt(i64)) {
-            const seen: i64 = @intCast(parsed.sent_ms);
-            if (seen > max_sent_ms) max_sent_ms = seen;
+        if (parsed.sent_ms <= max_allowed_sent_ms and parsed.sent_ms > effective_sent_ms) {
+            effective_sent_ms = parsed.sent_ms;
         }
     }
-    if (total_pending >= max_total_pending or sender_pending >= max_sender_pending or total_bytes + payload.len > max_new_dir_bytes) {
+    // Re-check `ack/` in case a concurrent drain acked and unlinked `msg_id`.
+    if (ackExists(ack_dir, stamped.msg_id)) return .duplicate;
+    if (effective_sent_ms != now_ms) {
+        stamped.sent_ms = effective_sent_ms;
+        payload = try encodeMessageFixed(stamped, &payload_buf);
+    }
+    if (total_pending >= max_total_pending or sender_pending >= max_sender_pending or total_bytes +| @as(u64, payload.len) > max_new_dir_bytes) {
         // Leave `ack/` empty on `queue_full` so the sender can retry after drain.
         return .queue_full;
     }
@@ -487,15 +589,17 @@ fn enqueue(io: Io, scope_dir: Io.Dir, msg: SpoolMessage, now_ms: i64) !EnqueueRe
     sys.randomHex16(io, &rand16);
     var tmp_buf: [tmp_file_name_bytes]u8 = undefined;
     const tmp_name = std.mem.print(&tmp_buf, "{s}-{s}.tmp", .{ stamped.msg_id, &rand16 }) catch unreachable;
-    errdefer sys.unlinkAt(tmp_dir, tmp_name);
+    var tmp_created = false;
+    errdefer if (tmp_created) sys.unlinkAt(tmp_dir, tmp_name);
     {
         const f = try sys.createExclusiveAt(tmp_dir, tmp_name, false, 0o600);
+        tmp_created = true;
         defer f.close(io);
         try sys.writeAll(f, payload);
         try sys.syncFile(f);
     }
     var final_buf: [file_name_bytes]u8 = undefined;
-    const final_name = formatFileName(&final_buf, max_sent_ms, stamped.msg_id, &sender_hex);
+    const final_name = formatFileName(&final_buf, effective_sent_ms, stamped.msg_id, &sender_hex) orelse return error.Invalid;
     sys.renameNoReplaceAt(tmp_dir, tmp_name, new_dir, final_name) catch |err| switch (err) {
         error.PathAlreadyExists => {
             sys.unlinkAt(tmp_dir, tmp_name);
@@ -503,13 +607,22 @@ fn enqueue(io: Io, scope_dir: Io.Dir, msg: SpoolMessage, now_ms: i64) !EnqueueRe
         },
         else => return err,
     };
-    sys.syncDir(new_dir);
+    tmp_created = false;
+    if (ackExists(ack_dir, stamped.msg_id)) {
+        sys.unlinkAt(new_dir, final_name);
+        try sys.trySyncDir(new_dir);
+        try sys.trySyncDir(tmp_dir);
+        return .duplicate;
+    }
+    try sys.trySyncDir(new_dir);
+    try sys.trySyncDir(tmp_dir);
     return .queued;
 }
 
 fn dirHasSpoolEntries(io: Io, dir: Io.Dir) bool {
     var it = dir.iterate();
-    while (it.next(io) catch null) |entry| {
+    while (true) {
+        const entry = (it.next(io) catch return true) orelse break;
         if (parseFileName(entry.name) != null) return true;
     }
     return false;
@@ -530,6 +643,7 @@ fn retireInbox(io: Io, scope_dir: Io.Dir, session_id: []const u8) !bool {
         .busy => return false,
         .unsupported => return error.FileLocksUnsupported,
     }
+    if (!sys.stillAt(inbox_root, retire_lock, retire_lock_name)) return false;
 
     var hash_buf: [inbox_hash_bytes]u8 = undefined;
     const hash_name = inboxDirHash(session_id, &hash_buf);
@@ -554,8 +668,8 @@ fn retireInbox(io: Io, scope_dir: Io.Dir, session_id: []const u8) !bool {
         gc_name = std.mem.print(&gc_name_buf, "{s}.{s}", .{ hash_name, &rand16 }) catch unreachable;
         try sys.renameAt(inbox_root, hash_name, gc_dir, gc_name);
         // Sync the two modified parent directories (`inbox/` and `.gc/`), not `scope_dir`.
-        sys.syncDir(inbox_root);
-        sys.syncDir(gc_dir);
+        try sys.trySyncDir(inbox_root);
+        try sys.trySyncDir(gc_dir);
     }
     // `lock` and `inbox` are now closed before removing the retired tree.
     gc_dir.deleteTree(io, gc_name) catch {
@@ -578,9 +692,57 @@ fn sweepDirByTtl(io: Io, dir: Io.Dir, now_ns: i128, ttl_ns: i128) void {
     }
 }
 
-/// Expires stale `tmp/`, `new/` (only while holding `InboxLock`, writing an
-/// `.expired` ack first), and `ack/` entries for `session_id`, plus decoupled
-/// bounded `.gc/` cleanup.
+fn hasInboxTwin(io: Io, new_dir: ?Io.Dir, ack_dir: Io.Dir, tmp_name: []const u8, dev: u64, ino: u64) bool {
+    const prefix_len = msg_id_bytes + 1 + 16;
+    if (tmp_name.len <= prefix_len or tmp_name[msg_id_bytes] != '-') return false;
+    const msg_id = tmp_name[0..msg_id_bytes];
+    if (!validMsgId(msg_id) or !sys.validHexLower(tmp_name[msg_id_bytes + 1 .. prefix_len])) return false;
+    const suffix = tmp_name[prefix_len..];
+    if (std.mem.eql(u8, suffix, ".ack.tmp")) {
+        var ack_buf: [ack_file_name_bytes]u8 = undefined;
+        const ack_name = formatAckName(&ack_buf, msg_id) orelse return false;
+        const twin = sys.statAtNoFollow(ack_dir.handle, ack_name) catch return false;
+        return twin.dev == dev and twin.ino == ino;
+    }
+    if (std.mem.eql(u8, suffix, ".tmp")) {
+        const nd = new_dir orelse return false;
+        var it = nd.iterate();
+        var scanned: usize = 0;
+        while (it.next(io) catch null) |entry| {
+            if (scanned == max_scan_entries) break;
+            scanned += 1;
+            const parsed = parseFileName(entry.name) orelse continue;
+            if (!std.mem.eql(u8, &parsed.msg_id, msg_id)) continue;
+            const twin = sys.statAtNoFollow(nd.handle, entry.name) catch continue;
+            if (twin.dev == dev and twin.ino == ino) return true;
+        }
+    }
+    return false;
+}
+
+fn sweepTmpDir(io: Io, tmp_dir: Io.Dir, new_dir: ?Io.Dir, ack_dir: Io.Dir, now_ns: i128) void {
+    var it = tmp_dir.iterate();
+    var scanned: usize = 0;
+    while (it.next(io) catch null) |entry| {
+        if (scanned == max_scan_entries) break;
+        scanned += 1;
+        const info = sys.statAtNoFollow(tmp_dir.handle, entry.name) catch continue;
+        const stamp_ns = @max(info.mtime_ns, info.ctime_ns);
+        if (now_ns -| stamp_ns < tmp_ttl_ns) continue;
+        // Reclaim expired `nlink == 2` staging orphans only when their twin
+        // lives in this inbox's `new/` or `ack/` (crashed `hardLinkAt` fallback).
+        if (sys.isRegularOwnedSingleLink(info) or
+            (info.nlink == 2 and sys.isRegularOwned(info) and hasInboxTwin(io, new_dir, ack_dir, entry.name, info.dev, info.ino)))
+        {
+            sys.unlinkAt(tmp_dir, entry.name);
+        }
+    }
+}
+
+/// Expires stale `tmp/`, `ack/`, and `new/` (only while holding `InboxLock`,
+/// writing an `.expired` ack first) entries for `session_id`, plus decoupled
+/// bounded `.gc/` cleanup. Sweeps `ack/` before expiring `new/` so newly
+/// emitted `.expired` acks survive at least until the next sweep.
 fn sweepExpired(io: Io, scope_dir: Io.Dir, session_id: []const u8, now_ms: i64) void {
     const now_ns = @as(i128, now_ms) * std.time.ns_per_ms;
     sweepGc(io, scope_dir, now_ns);
@@ -596,12 +758,15 @@ fn sweepExpired(io: Io, scope_dir: Io.Dir, session_id: []const u8, now_ms: i64) 
 
     const tmp_dir = sys.openPrivateDirAt(inbox, tmp_dir_name) catch return;
     defer tmp_dir.close(io);
-    sweepDirByTtl(io, tmp_dir, now_ns, tmp_ttl_ns);
-
     const ack_dir = sys.openPrivateDirAt(inbox, ack_dir_name) catch return;
     defer ack_dir.close(io);
-    if (sys.openPrivateDirAt(inbox, new_dir_name)) |new_dir| {
-        defer new_dir.close(io);
+    const new_dir_opt: ?Io.Dir = sys.openPrivateDirAt(inbox, new_dir_name) catch null;
+    defer if (new_dir_opt) |d| d.close(io);
+
+    sweepTmpDir(io, tmp_dir, new_dir_opt, ack_dir, now_ns);
+    sweepDirByTtl(io, ack_dir, now_ns, ack_ttl_ns);
+
+    if (new_dir_opt) |new_dir| {
         var it = new_dir.iterate();
         var scanned: usize = 0;
         while (it.next(io) catch null) |entry| {
@@ -619,10 +784,7 @@ fn sweepExpired(io: Io, scope_dir: Io.Dir, session_id: []const u8, now_ms: i64) 
             }) catch continue;
             sys.unlinkAt(new_dir, entry.name);
         }
-    } else |_| {
-        // Missing `new/` leaves nothing to expire.
     }
-    sweepDirByTtl(io, ack_dir, now_ns, ack_ttl_ns);
 }
 
 fn sweepGc(io: Io, scope_dir: Io.Dir, now_ns: i128) void {
@@ -741,48 +903,463 @@ test "spool message enforces canonical 13-field contract and cli invariant" {
     try testing.expect(validMsgId(&r32));
 }
 
-const spool_fuzz_buffer_bytes = max_message_bytes + 1;
-const ack_fuzz_buffer_bytes = max_ack_bytes + 1;
-
-fn fuzzSpool(_: void, smith: *std.testing.Smith) anyerror!void {
-    var buffer: [spool_fuzz_buffer_bytes]u8 = undefined;
-    const bytes = buffer[0..@intCast(smith.slice(&buffer))];
-    _ = parseFileName(bytes);
+test "spool strict codec, encodeMessage cap, filename guards, skew clamp, and twin sweep" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const msg = decodeMessage(arena.allocator(), bytes) catch return;
+    const a = arena.allocator();
+
+    // StrictInt and StrictString reject JSON coercions in checkVersion, decodeMessage, and decodeAck.
+    for ([_][]const u8{
+        "{\"version\":\"2\"}",
+        "{\"version\":2.0}",
+        "{\"version\":\"1\",\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"status\":\"denied\",\"at_ms\":1}",
+        "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"status\":\"denied\",\"seq\":\"1_0\",\"at_ms\":1}",
+        "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"status\":\"denied\",\"at_ms\":\"+1\"}",
+        "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"status\":\"denied\",\"at_ms\":\"0x1\"}",
+        "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"status\":\"denied\",\"at_ms\":-0}",
+        "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"status\":\"denied\",\"at_ms\":9e18}",
+        "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"status\":[100,101,110,105,101,100],\"at_ms\":1}",
+        "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"status\":\"denied\",\"reason\":[111,107],\"at_ms\":1}",
+    }) |bad_ack| {
+        try testing.expectError(error.Invalid, decodeAck(a, bad_ack));
+    }
+    try testing.expectError(error.Invalid, decodeMessage(a, "{\"version\":\"2\"}"));
+    try testing.expectError(error.Invalid, decodeMessage(a, fuzz_msg_base ++ ",\"reply_to\":[97]}"));
+    try testing.expectError(error.Invalid, decodeMessage(a, "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"cli\",\"from_id\":\"cli\",\"from_name\":\"cli\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":1.0,\"hop\":0,\"host\":\"studio\",\"body\":\"ok\"}"));
+    try testing.expectError(error.Invalid, decodeMessage(a, "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"cli\",\"from_id\":\"cli\",\"from_name\":\"cli\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":1,\"hop\":0,\"host\":\"studio\",\"body\":[111,107]}"));
+
+    // encodeMessage enforces max_message_bytes even on an allocating writer.
+    const big_body: [max_message_bytes]u8 = @splat('a');
+    var big = sampleMsg(fuzz_msg_id);
+    big.body = &big_body;
+    var alloc_out: Io.Writer.Allocating = .init(testing.allocator);
+    defer alloc_out.deinit();
+    try testing.expectError(error.MessageTooLarge, encodeMessage(big, &alloc_out.writer));
+    try testing.expectEqual(@as(usize, 0), alloc_out.written().len);
+
+    // formatFileName, formatAckName, and parseFileName enforce msg_id and i64 timestamp bounds.
+    var fbuf: [file_name_bytes]u8 = undefined;
+    var abuf: [ack_file_name_bytes]u8 = undefined;
+    const sh: [16]u8 = "fedcba9876543210".*;
+    try testing.expect(formatFileName(&fbuf, 0, "short", &sh) == null);
+    try testing.expect(formatFileName(&fbuf, 0, fuzz_msg_id ++ "0", &sh) == null);
+    try testing.expect(formatFileName(&fbuf, 0, "0123456789ABCDEF0123456789abcdef", &sh) == null);
+    try testing.expect(formatFileName(&fbuf, -1, fuzz_msg_id, &sh) == null);
+    try testing.expect(formatFileName(&fbuf, std.math.minInt(i64), fuzz_msg_id, &sh) == null);
+    try testing.expect(formatAckName(&abuf, "short") == null);
+    try testing.expect(formatAckName(&abuf, fuzz_msg_id ++ "0") == null);
+    try testing.expect(parseFileName("8000000000000000-" ++ fuzz_msg_id ++ "-fedcba9876543210.json") == null);
+    try testing.expectEqual(std.math.maxInt(i64), parseFileName("7fffffffffffffff-" ++ fuzz_msg_id ++ "-fedcba9876543210.json").?.sent_ms);
+
+    if (comptime !sys.supported) return;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const m1 = "00000000000000000000000000000011";
+    const m2 = "00000000000000000000000000000012";
+    const m3 = "00000000000000000000000000000013";
+    const m4 = "00000000000000000000000000000014";
+    const m_old = "00000000000000000000000000000099";
+    try testing.expectEqual(EnqueueResult.queued, try enqueue(io, tmp.dir, sampleMsg(m1), 1_000));
+    try testing.expectEqual(EnqueueResult.queued, try enqueue(io, tmp.dir, sampleMsg(m2), 900));
+    try testing.expectEqual(EnqueueResult.queued, try enqueue(io, tmp.dir, sampleMsg(m3), std.math.maxInt(i64)));
+    try testing.expectEqual(EnqueueResult.queued, try enqueue(io, tmp.dir, sampleMsg(m4), 1_500));
+
+    var sender_hex: [16]u8 = undefined;
+    senderHash16("sender-a", &sender_hex);
+    var m1_buf: [file_name_bytes]u8 = undefined;
+    var m2_buf: [file_name_bytes]u8 = undefined;
+    var m4_buf: [file_name_bytes]u8 = undefined;
+    const m1_name = formatFileName(&m1_buf, 1_000, m1, &sender_hex).?;
+    const m2_name = formatFileName(&m2_buf, 1_000, m2, &sender_hex).?;
+    const m4_name = formatFileName(&m4_buf, 1_500, m4, &sender_hex).?;
+
+    {
+        const dirs = try openInboxDirs(io, tmp.dir, "target-b");
+        defer dirs.close(io);
+        try testing.expect(!ackExists(dirs.ack, "short"));
+
+        var raw: [max_message_bytes + 1]u8 = undefined;
+        const f2 = try sys.openRegularAt(dirs.new, m2_name, false);
+        defer f2.close(io);
+        try testing.expectEqual(@as(i64, 1_000), (try decodeMessage(a, try sys.readFileLimited(f2, &raw, max_message_bytes))).sent_ms);
+        const f4 = try sys.openRegularAt(dirs.new, m4_name, false);
+        defer f4.close(io);
+        try testing.expectEqual(@as(i64, 1_500), (try decodeMessage(a, try sys.readFileLimited(f4, &raw, max_message_bytes))).sent_ms);
+
+        // Simulate crashed hardLinkAt fallback twins plus an unrelated external hard link.
+        try testing.expectEqual(AckWriteResult.written, try writeAckOnce(io, dirs.tmp, dirs.ack, .{ .msg_id = m_old, .status = .delivered, .at_ms = 1_000 }));
+        const old_ack_name = formatAckName(&abuf, m_old).?;
+        try dirs.new.hardLink(m1_name, dirs.tmp, m1 ++ "-0123456789abcdef.tmp", io, .{ .follow_symlinks = false });
+        try dirs.ack.hardLink(old_ack_name, dirs.tmp, m_old ++ "-0123456789abcdef.ack.tmp", io, .{ .follow_symlinks = false });
+        const ext = try sys.createExclusiveAt(tmp.dir, "outside", false, 0o600);
+        ext.close(io);
+        try tmp.dir.hardLink("outside", dirs.tmp, "000000000000000000000000000000aa-0123456789abcdef.tmp", io, .{ .follow_symlinks = false });
+    }
+
+    const future_ms = Io.Clock.real.now(io).toMilliseconds() +| (25 * std.time.ms_per_hour);
+    sweepExpired(io, tmp.dir, "target-b", future_ms);
+    {
+        const dirs = try openInboxDirs(io, tmp.dir, "target-b");
+        defer dirs.close(io);
+        try testing.expect(!ackExists(dirs.ack, m_old));
+        try testing.expect(ackExists(dirs.ack, m1));
+        try testing.expectError(error.FileNotFound, sys.statAtNoFollow(dirs.tmp.handle, m1 ++ "-0123456789abcdef.tmp"));
+        try testing.expectError(error.FileNotFound, sys.statAtNoFollow(dirs.tmp.handle, m_old ++ "-0123456789abcdef.ack.tmp"));
+        _ = try sys.statAtNoFollow(dirs.tmp.handle, "000000000000000000000000000000aa-0123456789abcdef.tmp");
+    }
+    try testing.expect(try retireInbox(io, tmp.dir, "target-b"));
+}
+
+const spool_fuzz_buffer_bytes = max_message_bytes + 1;
+const ack_fuzz_buffer_bytes = max_ack_bytes + 1;
+const spool_filename_fuzz_buffer_bytes = contact.max_host_bytes + 1;
+// `{"version":1,"msg_id":"<32>","status":"delivered","reason":"<32>","seq":<20>,"at_ms":<19>}`
+const max_encoded_ack_bytes = 177;
+
+const fuzz_msg_id = "0123456789abcdef0123456789abcdef";
+const fuzz_msg_base = "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"intercom\",\"from_id\":\"sender-1\",\"from_name\":\"round-yak\",\"from_mode\":\"auto\",\"to_id\":\"target-1\",\"sent_ms\":1,\"hop\":0,\"host\":\"studio\",\"body\":\"ok\"";
+const fuzz_ack_valid = "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"status\":\"denied\",\"at_ms\":0}";
+
+inline fn fuzzRepeat(comptime text: []const u8, comptime count: usize) *const [text.len * count:0]u8 {
+    return comptime blk: {
+        @setEvalBranchQuota(2_000_000);
+        var bytes: [text.len * count:0]u8 = undefined;
+        for (0..count) |i| {
+            @memcpy(bytes[i * text.len ..][0..text.len], text);
+        }
+        bytes[text.len * count] = 0;
+        const final = bytes;
+        break :blk &final;
+    };
+}
+
+fn fuzzSpool(_: void, smith: *std.testing.Smith) anyerror!void {
+    const fuzz_seed = @import("fuzz_seed");
+    var buffer: [spool_fuzz_buffer_bytes]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    const bytes = buffer[0..len];
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const msg = decodeMessage(arena.allocator(), bytes) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        error.Invalid, error.Incompatible => return,
+    };
+    try testing.expect(len <= max_message_bytes);
+    try testing.expect(std.unicode.utf8ValidateSlice(bytes));
+    // Verify `.allocate = .alloc_always`: clobbering `bytes` never corrupts `msg`.
+    @memset(bytes, 0xff);
     try testing.expect(validMessage(msg));
+
+    var dir_hash_buf: [inbox_hash_bytes]u8 = undefined;
+    try testing.expect(sys.validHexLower(inboxDirHash(msg.to_id, &dir_hash_buf)));
+    var sender_hex: [16]u8 = undefined;
+    senderHash16(msg.from_id, &sender_hex);
+    try testing.expect(sys.validHexLower(&sender_hex));
+    var name_buf: [file_name_bytes]u8 = undefined;
+    const file_name = formatFileName(&name_buf, msg.sent_ms, msg.msg_id, &sender_hex) orelse return error.TestUnexpectedResult;
+    const parsed_name = parseFileName(file_name) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(msg.sent_ms, parsed_name.sent_ms);
+    try fuzz_seed.expectEqualEscaped(msg.msg_id, &parsed_name.msg_id);
+    try fuzz_seed.expectEqualEscaped(&sender_hex, &parsed_name.sender_hex);
+
     var out: [max_message_bytes]u8 = undefined;
     var w: Io.Writer = .fixed(&out);
-    // Near-64 KiB inputs may expand slightly past max_message_bytes when canonicalized.
-    encodeMessage(msg, &w) catch |err| switch (err) {
-        error.WriteFailed => return,
-        error.Invalid => return err,
-    };
-    try testing.expectEqualDeep(msg, try decodeMessage(arena.allocator(), w.buffered()));
+    try encodeMessage(msg, &w);
+    const encoded = w.buffered();
+    try testing.expect(encoded.len <= len);
+    try testing.expect(std.unicode.utf8ValidateSlice(encoded));
+    const decoded = try decodeMessage(arena.allocator(), encoded);
+    try testing.expectEqualDeep(msg, decoded);
+
+    var out2: [max_message_bytes]u8 = undefined;
+    var w2: Io.Writer = .fixed(&out2);
+    try encodeMessage(decoded, &w2);
+    try fuzz_seed.expectEqualEscaped(encoded, w2.buffered());
 }
 
 fn fuzzAck(_: void, smith: *std.testing.Smith) anyerror!void {
+    const fuzz_seed = @import("fuzz_seed");
     var buffer: [ack_fuzz_buffer_bytes]u8 = undefined;
-    const bytes = buffer[0..@intCast(smith.slice(&buffer))];
+    const len: usize = @intCast(smith.slice(&buffer));
+    const bytes = buffer[0..len];
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const ack = decodeAck(arena.allocator(), bytes) catch return;
+    const ack = decodeAck(arena.allocator(), bytes) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        error.Invalid, error.Incompatible => return,
+    };
+    try testing.expect(len <= max_ack_bytes);
+    try testing.expect(std.unicode.utf8ValidateSlice(bytes));
+    @memset(bytes, 0xff);
     try testing.expect(validAck(ack));
+
+    var ack_name_buf: [ack_file_name_bytes]u8 = undefined;
+    const ack_name = formatAckName(&ack_name_buf, ack.msg_id) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, ack_file_name_bytes), ack_name.len);
+    try fuzz_seed.expectEqualEscaped(ack.msg_id, ack_name[0..msg_id_bytes]);
+    try testing.expectEqualStrings(".json", ack_name[msg_id_bytes..]);
+
     var out: [max_ack_bytes]u8 = undefined;
     var w: Io.Writer = .fixed(&out);
     try encodeAck(ack, &w);
-    try testing.expectEqualDeep(ack, try decodeAck(arena.allocator(), w.buffered()));
+    const encoded = w.buffered();
+    try testing.expect(encoded.len <= max_encoded_ack_bytes);
+    try testing.expect(std.unicode.utf8ValidateSlice(encoded));
+    const decoded = try decodeAck(arena.allocator(), encoded);
+    try testing.expectEqualDeep(ack, decoded);
+
+    var out2: [max_ack_bytes]u8 = undefined;
+    var w2: Io.Writer = .fixed(&out2);
+    try encodeAck(decoded, &w2);
+    try fuzz_seed.expectEqualEscaped(encoded, w2.buffered());
+}
+
+fn fuzzSpoolFilename(_: void, smith: *std.testing.Smith) anyerror!void {
+    const fuzz_seed = @import("fuzz_seed");
+    var buffer: [spool_filename_fuzz_buffer_bytes]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    const bytes = buffer[0..len];
+
+    if (parseFileName(bytes)) |parsed| {
+        try testing.expectEqual(@as(usize, file_name_bytes), len);
+        try testing.expect(parsed.sent_ms >= 0);
+        try testing.expectEqual(@as(u8, '-'), bytes[16]);
+        try testing.expectEqual(@as(u8, '-'), bytes[49]);
+        try testing.expectEqualStrings(".json", bytes[66..71]);
+        try testing.expect(sys.validHexLower(bytes[0..16]));
+        try testing.expect(validMsgId(&parsed.msg_id));
+        try testing.expect(sys.validHexLower(&parsed.sender_hex));
+        var formatted_buf: [file_name_bytes]u8 = undefined;
+        const formatted = formatFileName(&formatted_buf, parsed.sent_ms, &parsed.msg_id, &parsed.sender_hex) orelse return error.TestUnexpectedResult;
+        try fuzz_seed.expectEqualEscaped(bytes, formatted);
+        var mutated: [file_name_bytes]u8 = bytes[0..file_name_bytes].*;
+        mutated[16] = '_';
+        try testing.expect(parseFileName(&mutated) == null);
+        mutated[16] = '-';
+        mutated[49] = '_';
+        try testing.expect(parseFileName(&mutated) == null);
+        mutated[49] = '-';
+        mutated[67] = 'J';
+        try testing.expect(parseFileName(&mutated) == null);
+        mutated[67] = 'j';
+        for (bytes, 0..) |c, i| {
+            if (i < 66 and c >= 'a' and c <= 'f') {
+                mutated[i] = c - 'a' + 'A';
+                try testing.expect(parseFileName(&mutated) == null);
+                mutated[i] = c;
+                break;
+            }
+        }
+    }
+
+    var dir_hash_buf: [inbox_hash_bytes]u8 = undefined;
+    const dir_hash = inboxDirHash(bytes, &dir_hash_buf);
+    try testing.expectEqual(@as(usize, inbox_hash_bytes), dir_hash.len);
+    try testing.expect(sys.validHexLower(dir_hash));
+
+    var sender_hex: [16]u8 = undefined;
+    senderHash16(bytes, &sender_hex);
+    try testing.expect(sys.validHexLower(&sender_hex));
+
+    var raw_file_buf: [file_name_bytes]u8 = undefined;
+    try testing.expectEqual(validMsgId(bytes), formatFileName(&raw_file_buf, 0, bytes, &sender_hex) != null);
+    var raw_ack_buf: [ack_file_name_bytes]u8 = undefined;
+    try testing.expectEqual(validMsgId(bytes), formatAckName(&raw_ack_buf, bytes) != null);
+
+    const derived_msg_id = dir_hash[0..msg_id_bytes];
+    try testing.expect(validMsgId(derived_msg_id));
+
+    const extra_sent_ms = smith.value(i64);
+    var zero_buf: [file_name_bytes]u8 = undefined;
+    const zero_name = formatFileName(&zero_buf, 0, derived_msg_id, &sender_hex) orelse return error.TestUnexpectedResult;
+    for ([_]i64{ std.math.minInt(i64), -1, 0, 1, std.math.maxInt(i64), extra_sent_ms }) |sent_ms| {
+        var name_buf: [file_name_bytes]u8 = undefined;
+        if (sent_ms < 0) {
+            try testing.expect(formatFileName(&name_buf, sent_ms, derived_msg_id, &sender_hex) == null);
+            continue;
+        }
+        const name = formatFileName(&name_buf, sent_ms, derived_msg_id, &sender_hex) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(usize, file_name_bytes), name.len);
+        const reparsed = parseFileName(name) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(sent_ms, reparsed.sent_ms);
+        try fuzz_seed.expectEqualEscaped(derived_msg_id, &reparsed.msg_id);
+        try fuzz_seed.expectEqualEscaped(&sender_hex, &reparsed.sender_hex);
+        if (sent_ms == 0) {
+            try fuzz_seed.expectEqualEscaped(zero_name, name);
+        } else {
+            try testing.expectEqual(std.math.Order.lt, std.mem.order(u8, zero_name, name));
+        }
+    }
+
+    var ack_buf: [ack_file_name_bytes]u8 = undefined;
+    const ack_name = formatAckName(&ack_buf, derived_msg_id) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, ack_file_name_bytes), ack_name.len);
+    try fuzz_seed.expectEqualEscaped(derived_msg_id, ack_name[0..msg_id_bytes]);
+    try testing.expectEqualStrings(".json", ack_name[msg_id_bytes..]);
+
+    if (validMsgId(bytes)) {
+        try testing.expectEqual(@as(usize, msg_id_bytes), len);
+        try testing.expect(sys.validHexLower(bytes));
+        try testing.expect(validReason(bytes));
+        try testing.expect(validSessionId(bytes));
+        try testing.expect(validUtf8Text(bytes, msg_id_bytes, false));
+    } else if (len == msg_id_bytes) {
+        try testing.expect(!sys.validHexLower(bytes));
+    }
+
+    if (validSessionId(bytes)) {
+        try testing.expect(len >= 1 and len <= contact.max_id_bytes);
+        try testing.expect(bytes[0] != '.');
+        try testing.expect(!std.mem.eql(u8, bytes, "cli"));
+        try testing.expect(validUtf8Text(bytes, contact.max_id_bytes, false));
+        for (bytes) |c| {
+            try testing.expect(std.ascii.isAlphanumeric(c) or c == '.' or c == '_' or c == '-');
+        }
+    }
+
+    if (validReason(bytes)) {
+        try testing.expect(len >= 1 and len <= max_reason_bytes);
+        try testing.expect(validUtf8Text(bytes, max_reason_bytes, false));
+        try testing.expect(validSessionId(bytes) or std.mem.eql(u8, bytes, "cli"));
+        for (bytes) |c| {
+            try testing.expect((c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '_');
+        }
+    }
+
+    try testing.expect(!validUtf8Text(bytes, 0, false));
+    try testing.expect(!validUtf8Text(bytes, 0, true));
+    if (len > 0) {
+        try testing.expect(!validUtf8Text(bytes, len - 1, true));
+    }
+    const is_utf8 = std.unicode.utf8ValidateSlice(bytes);
+    const strict_ok = validUtf8Text(bytes, spool_filename_fuzz_buffer_bytes, false);
+    const ws_ok = validUtf8Text(bytes, spool_filename_fuzz_buffer_bytes, true);
+    if (strict_ok) try testing.expect(ws_ok);
+    if (!is_utf8 or len == 0) {
+        try testing.expect(!ws_ok);
+    } else {
+        var has_strict_ctrl = false;
+        var has_ws_ctrl = false;
+        var it = std.unicode.Utf8View.initUnchecked(bytes).iterator();
+        while (it.nextCodepoint()) |cp| {
+            const is_ctrl = cp < 0x20 or (cp >= 0x7f and cp <= 0x9f);
+            const is_allowed_ws = cp == '\t' or cp == '\n' or cp == '\r';
+            try testing.expectEqual(is_ctrl, isDisallowedControl(cp, false));
+            try testing.expectEqual(is_ctrl and !is_allowed_ws, isDisallowedControl(cp, true));
+            if (is_ctrl) has_strict_ctrl = true;
+            if (is_ctrl and !is_allowed_ws) has_ws_ctrl = true;
+        }
+        try testing.expectEqual(!has_strict_ctrl, strict_ok);
+        try testing.expectEqual(!has_ws_ctrl, ws_ok);
+    }
+    for ([_]usize{ max_reason_bytes, max_name_bytes, contact.max_host_bytes }) |cap| {
+        try testing.expectEqual(strict_ok and len <= cap, validUtf8Text(bytes, cap, false));
+        try testing.expectEqual(ws_ok and len <= cap, validUtf8Text(bytes, cap, true));
+    }
 }
 
 test "an Intercom spool message decodes or is refused on fuzzed bytes" {
+    comptime @setEvalBranchQuota(2_000_000);
     try std.testing.fuzz({}, fuzzSpool, .{
         .corpus = &(@import("fuzz_seed").slices(.{
-            "{\"version\":1,\"msg_id\":\"0123456789abcdef0123456789abcdef\",\"source\":\"cli\",\"from_id\":\"cli\",\"from_name\":\"cli\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":1,\"hop\":0,\"host\":\"studio\",\"body\":\"hi\\n\"}",
-            "{\"version\":1,\"msg_id\":\"0123456789abcdef0123456789abcdef\",\"source\":\"intercom\",\"from_id\":\"sender-1\",\"from_name\":\"round-yak\",\"from_mode\":\"auto\",\"to_id\":\"target-1\",\"sent_ms\":42,\"hop\":3,\"reply_to\":\"req-abc\",\"host\":\"studio\",\"body\":\"ok\",\"notify_when_idle\":true}",
-            "{\"version\":1,\"msg_id\":\"0123456789abcdef0123456789abcdef\",\"source\":\"intercom\",\"from_id\":\"sender-1\",\"from_name\":\"round-yak\",\"from_mode\":\"full-access\",\"to_id\":\"target-1\",\"sent_ms\":0,\"hop\":16,\"host\":\"studio\",\"body\":\"x\",\"notify_when_idle\":false,\"extra\":1}",
-            "{\"version\":2}",
+            // Canonical valid forms (cli, intercom with optionals, full-access with unknown field).
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"cli\",\"from_id\":\"cli\",\"from_name\":\"cli\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":1,\"hop\":0,\"host\":\"studio\",\"body\":\"hi\\n\"}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"intercom\",\"from_id\":\"sender-1\",\"from_name\":\"round-yak\",\"from_mode\":\"auto\",\"to_id\":\"target-1\",\"sent_ms\":42,\"hop\":3,\"reply_to\":\"req-abc\",\"host\":\"studio\",\"body\":\"ok\",\"notify_when_idle\":true}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"intercom\",\"from_id\":\"sender-1\",\"from_name\":\"round-yak\",\"from_mode\":\"full-access\",\"to_id\":\"target-1\",\"sent_ms\":0,\"hop\":16,\"host\":\"studio\",\"body\":\"x\",\"notify_when_idle\":false,\"extra\":1}",
+            // Malformed, non-UTF-8, BOM, trailing bytes, and version boundaries.
+            "",
+            "{}",
+            "{",
+            "null",
             "[]",
+            "\xff\xfe{",
+            "\xef\xbb\xbf{\"version\":1}",
+            "{\"version\":1}x",
+            "{\"version\":0}",
+            "{\"version\":-1}",
+            "{\"version\":2}",
+            "{\"version\":null}",
+            "{\"version\":true}",
+            "{\"version\":9223372036854775808}",
+            "{\"version\":\"2\"}",
+            "{\"version\":1,\"version\":2}",
+            "{\"version\":1,\"v\\u0065rsion\":1}",
+            "{\"version\":2,\"version\":2}",
+            "{\"version\":2,\"body\":\"a\",\"body\":\"b\"}",
+            // Duplicate keys (known, escaped, optional, unknown top-level, nested).
+            fuzz_msg_base ++ ",\"body\":\"second\"}",
+            fuzz_msg_base ++ ",\"\\u0062ody\":\"second\"}",
+            fuzz_msg_base ++ ",\"reply_to\":\"r1\",\"reply_to\":null}",
+            fuzz_msg_base ++ ",\"extra\":1,\"extra\":2}",
+            fuzz_msg_base ++ ",\"extra\":{\"a\":1,\"a\":2}}",
+            // Deeply nested unknown values.
+            fuzz_msg_base ++ ",\"extra\":" ++ fuzzRepeat("[", 130) ++ fuzzRepeat("]", 130) ++ "}",
+            fuzz_msg_base ++ ",\"extra\":" ++ fuzzRepeat("{\"a\":", 64) ++ "1" ++ fuzzRepeat("}", 64) ++ "}",
+            // Optional field and reply_to boundaries.
+            fuzz_msg_base ++ ",\"reply_to\":null,\"notify_when_idle\":null}",
+            fuzz_msg_base ++ ",\"reply_to\":\"\"}",
+            fuzz_msg_base ++ ",\"reply_to\":\"" ++ fuzzRepeat("r", max_reply_to_bytes) ++ "\"}",
+            fuzz_msg_base ++ ",\"reply_to\":\"" ++ fuzzRepeat("r", max_reply_to_bytes + 1) ++ "\"}",
+            fuzz_msg_base ++ ",\"reply_to\":\"line\\nbreak\"}",
+            fuzz_msg_base ++ ",\"reply_to\":\"r\\u202ex\"}",
+            fuzz_msg_base ++ ",\"notify_when_idle\":\"true\"}",
+            fuzz_msg_base ++ "} trailing",
+            // CLI invariant, self-send, and session id boundaries.
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"cli\",\"from_id\":\"sender-1\",\"from_name\":\"cli\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":1,\"hop\":0,\"host\":\"studio\",\"body\":\"ok\"}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"intercom\",\"from_id\":\"cli\",\"from_name\":\"cli\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":1,\"hop\":0,\"host\":\"studio\",\"body\":\"ok\"}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"intercom\",\"from_id\":\"CLI\",\"from_name\":\"round-yak\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":1,\"hop\":0,\"host\":\"studio\",\"body\":\"ok\"}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"intercom\",\"from_id\":\"sender-1\",\"from_name\":\"round-yak\",\"from_mode\":\"ask\",\"to_id\":\"cli\",\"sent_ms\":1,\"hop\":0,\"host\":\"studio\",\"body\":\"ok\"}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"intercom\",\"from_id\":\"sender-1\",\"from_name\":\"round-yak\",\"from_mode\":\"ask\",\"to_id\":\"sender-1\",\"sent_ms\":1,\"hop\":0,\"host\":\"studio\",\"body\":\"ok\"}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"intercom\",\"from_id\":\".hidden\",\"from_name\":\"round-yak\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":1,\"hop\":0,\"host\":\"studio\",\"body\":\"ok\"}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"intercom\",\"from_id\":\"" ++ fuzzRepeat("s", contact.max_id_bytes) ++ "\",\"from_name\":\"round-yak\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":1,\"hop\":0,\"host\":\"studio\",\"body\":\"ok\"}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"intercom\",\"from_id\":\"" ++ fuzzRepeat("s", contact.max_id_bytes + 1) ++ "\",\"from_name\":\"round-yak\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":1,\"hop\":0,\"host\":\"studio\",\"body\":\"ok\"}",
+            // msg_id, source, and from_mode edge cases.
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id[0 .. msg_id_bytes - 1] ++ "\",\"source\":\"cli\",\"from_id\":\"cli\",\"from_name\":\"cli\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":1,\"hop\":0,\"host\":\"studio\",\"body\":\"ok\"}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "0\",\"source\":\"cli\",\"from_id\":\"cli\",\"from_name\":\"cli\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":1,\"hop\":0,\"host\":\"studio\",\"body\":\"ok\"}",
+            "{\"version\":1,\"msg_id\":\"0123456789ABCDEF0123456789abcdef\",\"source\":\"cli\",\"from_id\":\"cli\",\"from_name\":\"cli\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":1,\"hop\":0,\"host\":\"studio\",\"body\":\"ok\"}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"CLI\",\"from_id\":\"cli\",\"from_name\":\"cli\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":1,\"hop\":0,\"host\":\"studio\",\"body\":\"ok\"}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"cli\",\"from_id\":\"cli\",\"from_name\":\"cli\",\"from_mode\":\"full_access\",\"to_id\":\"target-1\",\"sent_ms\":1,\"hop\":0,\"host\":\"studio\",\"body\":\"ok\"}",
+            // hop and sent_ms boundaries.
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"cli\",\"from_id\":\"cli\",\"from_name\":\"cli\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":1,\"hop\":17,\"host\":\"studio\",\"body\":\"ok\"}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"cli\",\"from_id\":\"cli\",\"from_name\":\"cli\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":1,\"hop\":256,\"host\":\"studio\",\"body\":\"ok\"}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"cli\",\"from_id\":\"cli\",\"from_name\":\"cli\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":-1,\"hop\":0,\"host\":\"studio\",\"body\":\"ok\"}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"cli\",\"from_id\":\"cli\",\"from_name\":\"cli\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":-9223372036854775808,\"hop\":0,\"host\":\"studio\",\"body\":\"ok\"}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"cli\",\"from_id\":\"cli\",\"from_name\":\"cli\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":9223372036854775807,\"hop\":0,\"host\":\"studio\",\"body\":\"ok\"}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"cli\",\"from_id\":\"cli\",\"from_name\":\"cli\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":9223372036854775808,\"hop\":0,\"host\":\"studio\",\"body\":\"ok\"}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"cli\",\"from_id\":\"cli\",\"from_name\":\"cli\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":-0,\"hop\":0,\"host\":\"studio\",\"body\":\"ok\"}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"cli\",\"from_id\":\"cli\",\"from_name\":\"cli\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":1.5,\"hop\":0,\"host\":\"studio\",\"body\":\"ok\"}",
+            // from_name and host lengths, C0/C1, and bidi/line separators.
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"cli\",\"from_id\":\"cli\",\"from_name\":\"" ++ fuzzRepeat("n", max_name_bytes) ++ "\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":1,\"hop\":0,\"host\":\"studio\",\"body\":\"ok\"}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"cli\",\"from_id\":\"cli\",\"from_name\":\"" ++ fuzzRepeat("n", max_name_bytes + 1) ++ "\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":1,\"hop\":0,\"host\":\"studio\",\"body\":\"ok\"}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"cli\",\"from_id\":\"cli\",\"from_name\":\"a\\tb\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":1,\"hop\":0,\"host\":\"studio\",\"body\":\"ok\"}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"cli\",\"from_id\":\"cli\",\"from_name\":\"a\\u009bb\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":1,\"hop\":0,\"host\":\"studio\",\"body\":\"ok\"}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"cli\",\"from_id\":\"cli\",\"from_name\":\"a\\u202eb\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":1,\"hop\":0,\"host\":\"studio\",\"body\":\"ok\"}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"cli\",\"from_id\":\"cli\",\"from_name\":\"cli\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":1,\"hop\":0,\"host\":\"" ++ fuzzRepeat("h", contact.max_host_bytes) ++ "\",\"body\":\"ok\"}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"cli\",\"from_id\":\"cli\",\"from_name\":\"cli\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":1,\"hop\":0,\"host\":\"" ++ fuzzRepeat("h", contact.max_host_bytes + 1) ++ "\",\"body\":\"ok\"}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"cli\",\"from_id\":\"cli\",\"from_name\":\"cli\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":1,\"hop\":0,\"host\":\"h\\u2028x\",\"body\":\"ok\"}",
+            // body controls (C0, DEL, C1), allowed whitespace, escapes, bidi, and surrogates.
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"cli\",\"from_id\":\"cli\",\"from_name\":\"cli\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":1,\"hop\":0,\"host\":\"studio\",\"body\":\"\"}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"cli\",\"from_id\":\"cli\",\"from_name\":\"cli\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":1,\"hop\":0,\"host\":\"studio\",\"body\":\"a\\tb\\nc\\rd\\\"\\\\/\"}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"cli\",\"from_id\":\"cli\",\"from_name\":\"cli\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":1,\"hop\":0,\"host\":\"studio\",\"body\":\"a\\u0000b\"}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"cli\",\"from_id\":\"cli\",\"from_name\":\"cli\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":1,\"hop\":0,\"host\":\"studio\",\"body\":\"a\\u000bb\"}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"cli\",\"from_id\":\"cli\",\"from_name\":\"cli\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":1,\"hop\":0,\"host\":\"studio\",\"body\":\"a\\u000cb\"}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"cli\",\"from_id\":\"cli\",\"from_name\":\"cli\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":1,\"hop\":0,\"host\":\"studio\",\"body\":\"a\\u001b[31m\"}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"cli\",\"from_id\":\"cli\",\"from_name\":\"cli\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":1,\"hop\":0,\"host\":\"studio\",\"body\":\"a\\u007fb\"}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"cli\",\"from_id\":\"cli\",\"from_name\":\"cli\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":1,\"hop\":0,\"host\":\"studio\",\"body\":\"a\\u0080b\"}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"cli\",\"from_id\":\"cli\",\"from_name\":\"cli\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":1,\"hop\":0,\"host\":\"studio\",\"body\":\"a\\u0085b\"}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"cli\",\"from_id\":\"cli\",\"from_name\":\"cli\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":1,\"hop\":0,\"host\":\"studio\",\"body\":\"a\\u009bb\"}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"cli\",\"from_id\":\"cli\",\"from_name\":\"cli\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":1,\"hop\":0,\"host\":\"studio\",\"body\":\"a\\u009fb\"}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"cli\",\"from_id\":\"cli\",\"from_name\":\"cli\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":1,\"hop\":0,\"host\":\"studio\",\"body\":\"a\\u00a0b\"}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"cli\",\"from_id\":\"cli\",\"from_name\":\"cli\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":1,\"hop\":0,\"host\":\"studio\",\"body\":\"a\\u202eb\"}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"cli\",\"from_id\":\"cli\",\"from_name\":\"cli\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":1,\"hop\":0,\"host\":\"studio\",\"body\":\"a\\ud83d\\ude00b\"}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"cli\",\"from_id\":\"cli\",\"from_name\":\"cli\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":1,\"hop\":0,\"host\":\"studio\",\"body\":\"a\\ud800b\"}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"cli\",\"from_id\":\"cli\",\"from_name\":\"cli\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":1,\"hop\":0,\"host\":\"studio\",\"body\":\"a\\udc00b\"}",
+            // std.json type-coercion, expansion, and escaped-key cases.
+            "{\"version\":\"1\",\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"cli\",\"from_id\":\"cli\",\"from_name\":\"cli\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":\"1_000\",\"hop\":\"1_6\",\"host\":\"studio\",\"body\":\"ok\"}",
+            "{\"version\":1.0,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"cli\",\"from_id\":\"cli\",\"from_name\":\"cli\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":9e18,\"hop\":16.0,\"host\":\"studio\",\"body\":[9]}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":[99,108,105],\"from_id\":[99,108,105],\"from_name\":\"cli\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":1,\"hop\":0,\"host\":\"studio\",\"\\u0062ody\":[104,105]}",
         }) ++ @import("fuzz_corpus").intercom_spool.*),
     });
 }
@@ -790,17 +1367,746 @@ test "an Intercom spool message decodes or is refused on fuzzed bytes" {
 test "an Intercom ack record decodes or is refused on fuzzed bytes" {
     try std.testing.fuzz({}, fuzzAck, .{
         .corpus = &(@import("fuzz_seed").slices(.{
-            "{\"version\":1,\"msg_id\":\"0123456789abcdef0123456789abcdef\",\"status\":\"delivered\",\"seq\":7,\"at_ms\":1}",
-            "{\"version\":1,\"msg_id\":\"0123456789abcdef0123456789abcdef\",\"status\":\"rejected\",\"reason\":\"queue_full\",\"at_ms\":2}",
-            "{\"version\":1,\"msg_id\":\"0123456789abcdef0123456789abcdef\",\"status\":\"denied\",\"at_ms\":3}",
-            "{\"version\":1,\"msg_id\":\"0123456789abcdef0123456789abcdef\",\"status\":\"expired\",\"reason\":\"ttl_expired\",\"at_ms\":4}",
-            "{\"version\":2}",
+            // Canonical valid forms across all four statuses and maximum 177-byte record.
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"status\":\"delivered\",\"seq\":7,\"at_ms\":1}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"status\":\"rejected\",\"reason\":\"queue_full\",\"at_ms\":2}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"status\":\"denied\",\"at_ms\":3}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"status\":\"expired\",\"reason\":\"ttl_expired\",\"at_ms\":4}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"status\":\"delivered\",\"reason\":\"" ++ fuzzRepeat("a", max_reason_bytes) ++ "\",\"seq\":18446744073709551615,\"at_ms\":9223372036854775807}",
+            // Exact max_ack_bytes (1024) and one-past (1025) boundaries.
+            fuzz_ack_valid ++ fuzzRepeat(" ", max_ack_bytes - fuzz_ack_valid.len),
+            fuzz_ack_valid ++ fuzzRepeat(" ", ack_fuzz_buffer_bytes - fuzz_ack_valid.len),
+            // Malformed, non-UTF-8, BOM, trailing bytes, and version boundaries.
+            "",
+            "{}",
+            "{",
+            "null",
             "[]",
+            "\xff\xfe{",
+            "\xef\xbb\xbf{\"version\":1}",
+            "{\"version\":1}x",
+            "{\"version\":0}",
+            "{\"version\":-1}",
+            "{\"version\":2}",
+            "{\"version\":null}",
+            "{\"version\":true}",
+            "{\"version\":9223372036854775808}",
+            "{\"version\":\"2\"}",
+            "{\"version\":1,\"version\":2}",
+            "{\"version\":1,\"v\\u0065rsion\":1}",
+            // Duplicate keys and deep nesting.
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"status\":\"denied\",\"status\":\"delivered\",\"at_ms\":1}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"status\":\"denied\",\"\\u0073tatus\":\"delivered\",\"at_ms\":1}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"status\":\"denied\",\"reason\":\"ok\",\"reason\":null,\"at_ms\":1}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"status\":\"denied\",\"at_ms\":1,\"extra\":1,\"extra\":2}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"status\":\"denied\",\"at_ms\":1,\"extra\":{\"a\":1,\"a\":2}}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"status\":\"denied\",\"at_ms\":1,\"extra\":" ++ fuzzRepeat("[", 130) ++ fuzzRepeat("]", 130) ++ "}",
+            // reason, seq, at_ms, msg_id, and status boundaries.
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"status\":\"denied\",\"reason\":null,\"seq\":null,\"at_ms\":0}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"status\":\"denied\",\"reason\":\"\",\"at_ms\":1}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"status\":\"denied\",\"reason\":\"" ++ fuzzRepeat("a", max_reason_bytes + 1) ++ "\",\"at_ms\":1}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"status\":\"denied\",\"reason\":\"Queue_Full\",\"at_ms\":1}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"status\":\"denied\",\"reason\":\"queue-full\",\"at_ms\":1}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"status\":\"denied\",\"reason\":\"a\\u0000b\",\"at_ms\":1}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"status\":\"denied\",\"reason\":\"a\\u009bb\",\"at_ms\":1}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"status\":\"denied\",\"reason\":\"a\\u202eb\",\"at_ms\":1}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"status\":\"denied\",\"reason\":\"a\\ud800b\",\"at_ms\":1}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"status\":\"delivered\",\"seq\":0,\"at_ms\":0}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"status\":\"delivered\",\"seq\":18446744073709551616,\"at_ms\":1}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"status\":\"delivered\",\"seq\":-1,\"at_ms\":1}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"status\":\"delivered\",\"seq\":-0,\"at_ms\":1}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"status\":\"delivered\",\"at_ms\":-1}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"status\":\"delivered\",\"at_ms\":-9223372036854775808}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"status\":\"delivered\",\"at_ms\":9223372036854775808}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"status\":\"delivered\",\"at_ms\":1.5}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id[0 .. msg_id_bytes - 1] ++ "\",\"status\":\"denied\",\"at_ms\":1}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "0\",\"status\":\"denied\",\"at_ms\":1}",
+            "{\"version\":1,\"msg_id\":\"0123456789ABCDEF0123456789abcdef\",\"status\":\"denied\",\"at_ms\":1}",
+            "{\"version\":1,\"msg_id\":\"0123456789abcdef0123456789abcdeg\",\"status\":\"denied\",\"at_ms\":1}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"status\":\"DELIVERED\",\"at_ms\":1}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"status\":\"pending\",\"at_ms\":1}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"status\":\"\",\"at_ms\":1}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"status\":0,\"at_ms\":1}",
+            // std.json type-coercion cases.
+            "{\"version\":\"1\",\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"status\":\"denied\",\"seq\":\"1_0\",\"at_ms\":\"+1\"}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"status\":[100,101,110,105,101,100],\"reason\":[111,107],\"seq\":1e19,\"at_ms\":9e18}",
         }) ++ @import("fuzz_corpus").intercom_ack.*),
     });
 }
 
-test "the intercom_spool and intercom_ack fuzz targets' saved inputs fit their buffers" {
+test "an Intercom spool filename and text validators keep their invariants on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzSpoolFilename, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            // Valid 71-byte filenames, including i64 max, and rejected u64 > maxInt(i64).
+            "0000000000000000-" ++ fuzz_msg_id ++ "-fedcba9876543210.json",
+            "7fffffffffffffff-00000000000000000000000000000000-ffffffffffffffff.json",
+            "8000000000000000-abcdef0123456789abcdef0123456789-0000000000000000.json",
+            "ffffffffffffffff-ffffffffffffffffffffffffffffffff-ffffffffffffffff.json",
+            // Near-miss invalid filenames (length, trailing byte, uppercase, separators, non-hex).
+            "0000000000000000-" ++ fuzz_msg_id ++ "-fedcba9876543210.jso",
+            "0000000000000000-" ++ fuzz_msg_id ++ "-fedcba9876543210.jsonx",
+            "0000000000000000-" ++ fuzz_msg_id ++ "-fedcba9876543210.json\x00",
+            "7FFFFFFFFFFFFFFF-" ++ fuzz_msg_id ++ "-fedcba9876543210.json",
+            "0000000000000000-0123456789ABCDEF0123456789abcdef-fedcba9876543210.json",
+            "0000000000000000-" ++ fuzz_msg_id ++ "-FEDCBA9876543210.json",
+            "0000000000000000-" ++ fuzz_msg_id ++ "-fedcba9876543210.JSON",
+            "0000000000000000_" ++ fuzz_msg_id ++ "-fedcba9876543210.json",
+            "0000000000000000-" ++ fuzz_msg_id ++ "_fedcba9876543210.json",
+            "000000000000000-" ++ fuzz_msg_id ++ "0-fedcba9876543210.json",
+            "000000000000000g-" ++ fuzz_msg_id ++ "-fedcba9876543210.json",
+            // msg_id, session_id, and reason boundaries.
+            "",
+            "cli",
+            "CLI",
+            "Cli",
+            ".",
+            "..",
+            ".hidden",
+            "a..b",
+            "a-b_c.1",
+            "a/b",
+            "a\x00b",
+            "queue_full",
+            "Queue-Full",
+            fuzz_msg_id[0 .. msg_id_bytes - 1],
+            fuzz_msg_id,
+            fuzz_msg_id ++ "0",
+            "0123456789ABCDEF0123456789abcdef",
+            fuzzRepeat("z", max_reason_bytes),
+            fuzzRepeat("z", max_reason_bytes + 1),
+            fuzzRepeat("a", contact.max_id_bytes),
+            fuzzRepeat("a", contact.max_id_bytes + 1),
+            fuzzRepeat("x", contact.max_host_bytes),
+            fuzzRepeat("x", contact.max_host_bytes + 1),
+            // C0, DEL, C1, bidi, line separators, BOM, supplementary UTF-8, and invalid UTF-8.
+            "\x00",
+            "\x07",
+            "\t\n\r",
+            "\x0b",
+            "\x0c",
+            "\x1b[31m",
+            "\x1f",
+            " ",
+            "~",
+            "\x7f",
+            "\xc2\x80",
+            "\xc2\x85",
+            "\xc2\x9b31m",
+            "\xc2\x9f",
+            "\xc2\xa0",
+            "ok\xe2\x80\xaeexe",
+            "a\xe2\x80\xa8b",
+            "a\xe2\x80\xa9b",
+            "\xef\xbb\xbfok",
+            "\xf0\x9f\x98\x80",
+            "\xf4\x8f\xbf\xbf",
+            "\x80",
+            "\xc0\xaf",
+            "\xc3",
+            "\xe0\x80\x80",
+            "\xe2\x82",
+            "\xed\xa0\x80",
+            "\xf0\x9f\x98",
+            "\xf4\x90\x80\x80",
+            "\xfe",
+            "\xff",
+        }) ++ @import("fuzz_corpus").intercom_spool_filename.*),
+    });
+}
+
+test "the intercom_spool, intercom_ack, and intercom_spool_filename fuzz targets' saved inputs fit their buffers" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").intercom_spool, spool_fuzz_buffer_bytes);
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").intercom_ack, ack_fuzz_buffer_bytes);
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").intercom_spool_filename, spool_filename_fuzz_buffer_bytes);
+}
+
+const spool_state_max_ops: u8 = 32;
+
+const SpoolStateSender = struct {
+    id: []const u8,
+    source: Source,
+    name: []const u8,
+    mode: SenderMode,
+};
+
+const spool_state_senders = [_]SpoolStateSender{
+    .{ .id = "sender-a", .source = .intercom, .name = "amber-otter", .mode = .auto },
+    .{ .id = "cli", .source = .cli, .name = "cli", .mode = .ask },
+};
+
+const spool_state_targets = [_][]const u8{ "target-a", "target-b" };
+
+const spool_state_msg_ids = [_][]const u8{
+    "00000000000000000000000000000000",
+    "00000000000000000000000000000001",
+    "00000000000000000000000000000002",
+    "00000000000000000000000000000003",
+    "00000000000000000000000000000004",
+    "00000000000000000000000000000005",
+    "00000000000000000000000000000006",
+    "00000000000000000000000000000007",
+};
+
+const spool_state_overflow_msg_id = "000000000000000000000000000000ff";
+const spool_state_statuses = [_]AckStatus{ .delivered, .denied, .rejected, .expired };
+const spool_state_reasons = [_]?[]const u8{ null, "ok", "denied_by_user", "queue_full", "ttl_expired" };
+
+const SpoolStateContext = struct {
+    strict_stamp: bool,
+};
+
+const SpoolPendingModel = struct {
+    sender: u1,
+    file_name: [file_name_bytes]u8,
+    sent_ms: i64,
+    hop: u8,
+};
+
+const SpoolAckModel = struct {
+    status: AckStatus,
+    reason: ?[]const u8,
+    seq: ?u64,
+    at_ms: i64,
+};
+
+const SpoolTargetModel = struct {
+    exists: bool = false,
+    stray_tmp: bool = false,
+    pending: [spool_state_msg_ids.len]?SpoolPendingModel = @splat(null),
+    acks: [spool_state_msg_ids.len]?SpoolAckModel = @splat(null),
+    last_stamp: ?DirStamp = null,
+    held_lock: ?InboxLock = null,
+
+    fn totalPending(self: *const SpoolTargetModel) usize {
+        var n: usize = 0;
+        for (self.pending) |entry| {
+            if (entry != null) n += 1;
+        }
+        return n;
+    }
+
+    fn senderPending(self: *const SpoolTargetModel, sender: usize) usize {
+        var n: usize = 0;
+        for (self.pending) |entry| {
+            if (entry) |p| {
+                if (@as(usize, p.sender) == sender) n += 1;
+            }
+        }
+        return n;
+    }
+
+    fn maxPendingSentMs(self: *const SpoolTargetModel, now_ms: i64) i64 {
+        const max_allowed = now_ms +| max_clock_skew_ms;
+        var best = now_ms;
+        for (self.pending) |entry| {
+            if (entry) |p| {
+                const parsed = parseFileName(&p.file_name).?;
+                if (parsed.sent_ms <= max_allowed and parsed.sent_ms > best) best = parsed.sent_ms;
+            }
+        }
+        return best;
+    }
+};
+
+const InboxDirs = struct {
+    root: Io.Dir,
+    inbox: Io.Dir,
+    tmp: Io.Dir,
+    new: Io.Dir,
+    ack: Io.Dir,
+
+    fn close(self: InboxDirs, io: Io) void {
+        self.ack.close(io);
+        self.new.close(io);
+        self.tmp.close(io);
+        self.inbox.close(io);
+        self.root.close(io);
+    }
+};
+
+fn openInboxDirs(io: Io, scope_dir: Io.Dir, target: []const u8) !InboxDirs {
+    var hash_buf: [inbox_hash_bytes]u8 = undefined;
+    const hash_name = inboxDirHash(target, &hash_buf);
+    const root = try sys.openPrivateDirAt(scope_dir, inbox_dir_name);
+    errdefer root.close(io);
+    const inbox = try sys.openPrivateDirAt(root, hash_name);
+    errdefer inbox.close(io);
+    const tmp = try sys.openPrivateDirAt(inbox, tmp_dir_name);
+    errdefer tmp.close(io);
+    const new = try sys.openPrivateDirAt(inbox, new_dir_name);
+    errdefer new.close(io);
+    const ack = try sys.openPrivateDirAt(inbox, ack_dir_name);
+    return .{ .root = root, .inbox = inbox, .tmp = tmp, .new = new, .ack = ack };
+}
+
+fn probeStrictStamp(io: Io) bool {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const probe = sys.openOrCreatePrivateDirAt(tmp.dir, "probe") catch return false;
+    defer probe.close(io);
+    const s0 = sys.dirStamp(probe) orelse return false;
+    {
+        const f1 = sys.createExclusiveAt(probe, "a", false, 0o600) catch return false;
+        f1.close(io);
+    }
+    const s1 = sys.dirStamp(probe) orelse return false;
+    {
+        const f2 = sys.createExclusiveAt(probe, "b", false, 0o600) catch return false;
+        f2.close(io);
+    }
+    const s2 = sys.dirStamp(probe) orelse return false;
+    if (s0.size != s1.size and s1.size != s2.size) return true;
+    const fine_1 = s1.ctime_ns > s0.ctime_ns and (s1.ctime_ns - s0.ctime_ns) < 500_000;
+    const fine_2 = s2.ctime_ns > s1.ctime_ns and (s2.ctime_ns - s1.ctime_ns) < 500_000;
+    return fine_1 and fine_2;
+}
+
+fn expectDirCount(io: Io, dir: Io.Dir, expected: usize) !void {
+    var it = dir.iterate();
+    var count: usize = 0;
+    while (try it.next(io)) |_| count += 1;
+    try testing.expectEqual(expected, count);
+}
+
+fn expectOptionalStrings(expected: ?[]const u8, actual: ?[]const u8) !void {
+    if (expected) |exp| {
+        try testing.expectEqualStrings(exp, actual orelse return error.TestExpectedEqual);
+    } else {
+        try testing.expect(actual == null);
+    }
+}
+
+fn findMsgIndex(msg_id: []const u8) ?usize {
+    for (spool_state_msg_ids, 0..) |id, i| {
+        if (std.mem.eql(u8, id, msg_id)) return i;
+    }
+    return null;
+}
+
+fn readAndExpectMessage(
+    io: Io,
+    arena: Allocator,
+    new_dir: Io.Dir,
+    target: []const u8,
+    msg_id: []const u8,
+    p: SpoolPendingModel,
+) !void {
+    const f = try sys.openRegularAt(new_dir, &p.file_name, false);
+    defer f.close(io);
+    var raw: [max_message_bytes + 1]u8 = undefined;
+    const bytes = try sys.readFileLimited(f, &raw, max_message_bytes);
+    const decoded = try decodeMessage(arena, bytes);
+    const sender = spool_state_senders[p.sender];
+    try testing.expectEqualStrings(msg_id, decoded.msg_id);
+    try testing.expectEqual(sender.source, decoded.source);
+    try testing.expectEqualStrings(sender.id, decoded.from_id);
+    try testing.expectEqualStrings(sender.name, decoded.from_name);
+    try testing.expectEqual(sender.mode, decoded.from_mode);
+    try testing.expectEqualStrings(target, decoded.to_id);
+    try testing.expectEqual(p.sent_ms, decoded.sent_ms);
+    try testing.expectEqual(p.hop, decoded.hop);
+    try testing.expectEqualStrings("studio", decoded.host);
+    try testing.expectEqualStrings("ping", decoded.body);
+}
+
+fn readAndExpectAck(
+    io: Io,
+    arena: Allocator,
+    ack_dir: Io.Dir,
+    msg_id: []const u8,
+    exp: SpoolAckModel,
+) !void {
+    var name_buf: [ack_file_name_bytes]u8 = undefined;
+    const name = formatAckName(&name_buf, msg_id) orelse return error.TestUnexpectedResult;
+    const f = try sys.openRegularAt(ack_dir, name, false);
+    defer f.close(io);
+    var raw: [max_ack_bytes + 1]u8 = undefined;
+    const bytes = try sys.readFileLimited(f, &raw, max_ack_bytes);
+    const decoded = try decodeAck(arena, bytes);
+    try testing.expectEqualStrings(msg_id, decoded.msg_id);
+    try testing.expectEqual(exp.status, decoded.status);
+    try expectOptionalStrings(exp.reason, decoded.reason);
+    try testing.expectEqual(exp.seq, decoded.seq);
+    try testing.expectEqual(exp.at_ms, decoded.at_ms);
+}
+
+fn verifySpoolModel(
+    io: Io,
+    arena_state: *std.heap.ArenaAllocator,
+    scope_dir: Io.Dir,
+    targets: *const [spool_state_targets.len]SpoolTargetModel,
+) !void {
+    for (spool_state_targets, targets) |target, *tm| {
+        try testing.expect(tm.totalPending() <= max_total_pending);
+        for (0..spool_state_senders.len) |s| {
+            try testing.expect(tm.senderPending(s) <= max_sender_pending);
+        }
+        var hash_buf: [inbox_hash_bytes]u8 = undefined;
+        const hash_name = inboxDirHash(target, &hash_buf);
+        if (!tm.exists) {
+            try testing.expect(pollInboxStamp(io, scope_dir, target) == null);
+            if (sys.openPrivateDirAt(scope_dir, inbox_dir_name)) |root| {
+                defer root.close(io);
+                try testing.expectError(error.FileNotFound, sys.openPrivateDirAt(root, hash_name));
+            } else |err| {
+                if (err != error.FileNotFound) return err;
+            }
+            continue;
+        }
+        const stamp = pollInboxStamp(io, scope_dir, target) orelse return error.TestUnexpectedResult;
+        try testing.expect(tm.last_stamp.?.eql(stamp));
+
+        const dirs = try openInboxDirs(io, scope_dir, target);
+        defer dirs.close(io);
+        try expectDirCount(io, dirs.tmp, @intFromBool(tm.stray_tmp));
+
+        var seen_pending: [spool_state_msg_ids.len]bool = @splat(false);
+        var new_it = dirs.new.iterate();
+        while (try new_it.next(io)) |entry| {
+            const parsed = parseFileName(entry.name) orelse return error.TestUnexpectedResult;
+            const m = findMsgIndex(&parsed.msg_id) orelse return error.TestUnexpectedResult;
+            try testing.expect(!seen_pending[m]);
+            seen_pending[m] = true;
+            const p = tm.pending[m] orelse return error.TestUnexpectedResult;
+            try testing.expectEqualStrings(&p.file_name, entry.name);
+            _ = arena_state.reset(.retain_capacity);
+            try readAndExpectMessage(io, arena_state.allocator(), dirs.new, target, spool_state_msg_ids[m], p);
+        }
+        for (tm.pending, seen_pending) |p, seen| try testing.expectEqual(p != null, seen);
+
+        var seen_acks: [spool_state_msg_ids.len]bool = @splat(false);
+        var ack_it = dirs.ack.iterate();
+        while (try ack_it.next(io)) |entry| {
+            if (entry.name.len != ack_file_name_bytes or !std.mem.eql(u8, entry.name[msg_id_bytes..], ".json")) {
+                return error.TestUnexpectedResult;
+            }
+            const m = findMsgIndex(entry.name[0..msg_id_bytes]) orelse return error.TestUnexpectedResult;
+            try testing.expect(!seen_acks[m]);
+            seen_acks[m] = true;
+            const exp = tm.acks[m] orelse return error.TestUnexpectedResult;
+            _ = arena_state.reset(.retain_capacity);
+            try readAndExpectAck(io, arena_state.allocator(), dirs.ack, spool_state_msg_ids[m], exp);
+        }
+        for (tm.acks, seen_acks) |a, seen| try testing.expectEqual(a != null, seen);
+    }
+
+    if (sys.openPrivateDirAt(scope_dir, gc_dir_name)) |gc_dir| {
+        defer gc_dir.close(io);
+        try expectDirCount(io, gc_dir, 0);
+    } else |err| {
+        if (err != error.FileNotFound) return err;
+    }
+
+    try testing.expect(pollInboxStamp(io, scope_dir, "cli") == null);
+    try testing.expect(pollInboxStamp(io, scope_dir, "../escape") == null);
+    try testing.expect(pollInboxStamp(io, scope_dir, "missing-target") == null);
+}
+
+fn fuzzSpoolState(ctx: SpoolStateContext, smith: *std.testing.Smith) anyerror!void {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const scope_dir = tmp.dir;
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+
+    var targets: [spool_state_targets.len]SpoolTargetModel = @splat(.{});
+    defer for (&targets) |*tm| {
+        if (tm.held_lock) |*lock| lock.release(io);
+    };
+
+    var logical_ms: i64 = 1_000_000;
+    const op_count = smith.valueRangeAtMost(u8, 1, spool_state_max_ops);
+
+    for (0..op_count) |step| {
+        switch (smith.valueRangeAtMost(u8, 0, 6)) {
+            0 => {
+                const t = smith.index(spool_state_targets.len);
+                const s = smith.index(spool_state_senders.len);
+                const m = smith.index(spool_state_msg_ids.len);
+                const clock_mode = smith.valueRangeAtMost(u8, 0, 3);
+                const target = spool_state_targets[t];
+                const tm = &targets[t];
+                const sender = spool_state_senders[s];
+                const msg: SpoolMessage = .{
+                    .msg_id = spool_state_msg_ids[m],
+                    .source = sender.source,
+                    .from_id = sender.id,
+                    .from_name = sender.name,
+                    .from_mode = sender.mode,
+                    .to_id = target,
+                    .sent_ms = 0,
+                    .hop = @intCast(step % (max_hop + 1)),
+                    .host = "studio",
+                    .body = "ping",
+                    .notify_when_idle = (step & 1) == 1,
+                };
+                if (clock_mode == 3) {
+                    try testing.expectError(error.Invalid, enqueue(io, scope_dir, msg, -1));
+                    const after = pollInboxStamp(io, scope_dir, target);
+                    if (tm.last_stamp) |prev| {
+                        try testing.expect(prev.eql(after orelse return error.TestUnexpectedResult));
+                    } else {
+                        try testing.expect(after == null);
+                    }
+                    continue;
+                }
+                if (clock_mode == 0) logical_ms += 1;
+                const now_ms: i64 = if (clock_mode == 2) @max(logical_ms - 500, 0) else logical_ms;
+                const expected: EnqueueResult = if (tm.acks[m] != null or tm.pending[m] != null)
+                    .duplicate
+                else if (tm.totalPending() >= max_total_pending or tm.senderPending(s) >= max_sender_pending)
+                    .queue_full
+                else
+                    .queued;
+
+                const prev_stamp = tm.last_stamp;
+                const res = try enqueue(io, scope_dir, msg, now_ms);
+                try testing.expectEqual(expected, res);
+                tm.exists = true;
+
+                const after = pollInboxStamp(io, scope_dir, target) orelse return error.TestUnexpectedResult;
+                if (res == .queued) {
+                    const file_ts = tm.maxPendingSentMs(now_ms);
+                    var sender_hex: [16]u8 = undefined;
+                    senderHash16(sender.id, &sender_hex);
+                    var file_name: [file_name_bytes]u8 = undefined;
+                    _ = formatFileName(&file_name, file_ts, msg.msg_id, &sender_hex) orelse return error.TestUnexpectedResult;
+                    tm.pending[m] = .{
+                        .sender = @intCast(s),
+                        .file_name = file_name,
+                        .sent_ms = file_ts,
+                        .hop = msg.hop,
+                    };
+                    if (prev_stamp) |prev| {
+                        try testing.expectEqual(prev.dev, after.dev);
+                        try testing.expectEqual(prev.ino, after.ino);
+                        try testing.expect(after.size >= prev.size);
+                        if (ctx.strict_stamp) try testing.expect(!prev.eql(after));
+                    }
+                    tm.last_stamp = after;
+
+                    if (tm.senderPending(s) == max_sender_pending) {
+                        var overflow_msg = msg;
+                        overflow_msg.msg_id = spool_state_overflow_msg_id;
+                        try testing.expectEqual(EnqueueResult.queue_full, try enqueue(io, scope_dir, overflow_msg, now_ms));
+                        try testing.expectEqual(EnqueueResult.duplicate, try enqueue(io, scope_dir, msg, now_ms));
+                        const probe_stamp = pollInboxStamp(io, scope_dir, target) orelse return error.TestUnexpectedResult;
+                        try testing.expect(after.eql(probe_stamp));
+                        const dirs = try openInboxDirs(io, scope_dir, target);
+                        defer dirs.close(io);
+                        try testing.expect(!ackExists(dirs.ack, spool_state_overflow_msg_id));
+                        try expectDirCount(io, dirs.tmp, @intFromBool(tm.stray_tmp));
+                    }
+                } else {
+                    if (prev_stamp) |prev| try testing.expect(prev.eql(after));
+                    tm.last_stamp = after;
+                }
+            },
+            1 => {
+                const t = smith.index(spool_state_targets.len);
+                const m = smith.index(spool_state_msg_ids.len);
+                const status_idx = smith.index(spool_state_statuses.len);
+                const target = spool_state_targets[t];
+                const tm = &targets[t];
+                if (!tm.exists) continue;
+                const dirs = try openInboxDirs(io, scope_dir, target);
+                defer dirs.close(io);
+                const ack: AckRecord = .{
+                    .msg_id = spool_state_msg_ids[m],
+                    .status = spool_state_statuses[status_idx],
+                    .reason = spool_state_reasons[(step + status_idx) % spool_state_reasons.len],
+                    .seq = if ((step & 2) != 0) @as(u64, step) else null,
+                    .at_ms = logical_ms,
+                };
+                const res = try writeAckOnce(io, dirs.tmp, dirs.ack, ack);
+                if (tm.acks[m] == null) {
+                    try testing.expectEqual(AckWriteResult.written, res);
+                    tm.acks[m] = .{
+                        .status = ack.status,
+                        .reason = ack.reason,
+                        .seq = ack.seq,
+                        .at_ms = ack.at_ms,
+                    };
+                } else {
+                    try testing.expectEqual(AckWriteResult.already_exists, res);
+                }
+                try expectDirCount(io, dirs.tmp, @intFromBool(tm.stray_tmp));
+                _ = arena_state.reset(.retain_capacity);
+                try readAndExpectAck(io, arena_state.allocator(), dirs.ack, spool_state_msg_ids[m], tm.acks[m].?);
+                const after = pollInboxStamp(io, scope_dir, target) orelse return error.TestUnexpectedResult;
+                try testing.expect(tm.last_stamp.?.eql(after));
+            },
+            2 => {
+                const t = smith.index(spool_state_targets.len);
+                const m = smith.index(spool_state_msg_ids.len);
+                const write_ack_first = smith.value(bool);
+                const target = spool_state_targets[t];
+                const tm = &targets[t];
+                const p = tm.pending[m] orelse continue;
+                const dirs = try openInboxDirs(io, scope_dir, target);
+                defer dirs.close(io);
+                _ = arena_state.reset(.retain_capacity);
+                try readAndExpectMessage(io, arena_state.allocator(), dirs.new, target, spool_state_msg_ids[m], p);
+                if (write_ack_first) {
+                    const ack: AckRecord = .{
+                        .msg_id = spool_state_msg_ids[m],
+                        .status = .delivered,
+                        .reason = null,
+                        .seq = @as(u64, step),
+                        .at_ms = logical_ms,
+                    };
+                    const res = try writeAckOnce(io, dirs.tmp, dirs.ack, ack);
+                    if (tm.acks[m] == null) {
+                        try testing.expectEqual(AckWriteResult.written, res);
+                        tm.acks[m] = .{
+                            .status = ack.status,
+                            .reason = ack.reason,
+                            .seq = ack.seq,
+                            .at_ms = ack.at_ms,
+                        };
+                    } else {
+                        try testing.expectEqual(AckWriteResult.already_exists, res);
+                    }
+                    try expectDirCount(io, dirs.tmp, @intFromBool(tm.stray_tmp));
+                    _ = arena_state.reset(.retain_capacity);
+                    try readAndExpectAck(io, arena_state.allocator(), dirs.ack, spool_state_msg_ids[m], tm.acks[m].?);
+                }
+                sys.unlinkAt(dirs.new, &p.file_name);
+                tm.pending[m] = null;
+                tm.last_stamp = pollInboxStamp(io, scope_dir, target) orelse return error.TestUnexpectedResult;
+            },
+            3 => {
+                const t = smith.index(spool_state_targets.len);
+                const target = spool_state_targets[t];
+                const tm = &targets[t];
+                const s1 = pollInboxStamp(io, scope_dir, target);
+                const s2 = pollInboxStamp(io, scope_dir, target);
+                if (!tm.exists) {
+                    try testing.expect(s1 == null and s2 == null);
+                } else {
+                    const first = s1 orelse return error.TestUnexpectedResult;
+                    const second = s2 orelse return error.TestUnexpectedResult;
+                    try testing.expect(first.eql(second));
+                    try testing.expect(tm.last_stamp.?.eql(first));
+                }
+            },
+            4 => {
+                const t = smith.index(spool_state_targets.len);
+                const target = spool_state_targets[t];
+                const tm = &targets[t];
+                if (!tm.exists) continue;
+                var hash_buf: [inbox_hash_bytes]u8 = undefined;
+                const hash_name = inboxDirHash(target, &hash_buf);
+                const root = try sys.openPrivateDirAt(scope_dir, inbox_dir_name);
+                defer root.close(io);
+                const inbox = try sys.openPrivateDirAt(root, hash_name);
+                defer inbox.close(io);
+                if (tm.held_lock) |*lock| {
+                    var dup = try InboxLock.acquire(io, root, inbox, hash_name);
+                    if (dup) |*extra| {
+                        extra.release(io);
+                        return error.TestUnexpectedResult;
+                    }
+                    lock.release(io);
+                    tm.held_lock = null;
+                } else {
+                    tm.held_lock = (try InboxLock.acquire(io, root, inbox, hash_name)) orelse return error.TestUnexpectedResult;
+                }
+                const after = pollInboxStamp(io, scope_dir, target) orelse return error.TestUnexpectedResult;
+                try testing.expect(tm.last_stamp.?.eql(after));
+            },
+            5 => {
+                const t = smith.index(spool_state_targets.len);
+                const target = spool_state_targets[t];
+                const tm = &targets[t];
+                const should_retire = tm.exists and tm.held_lock == null and tm.totalPending() == 0;
+                const retired = try retireInbox(io, scope_dir, target);
+                try testing.expectEqual(should_retire, retired);
+                if (retired) {
+                    tm.* = .{};
+                    try testing.expect(pollInboxStamp(io, scope_dir, target) == null);
+                    const gc_dir = try sys.openPrivateDirAt(scope_dir, gc_dir_name);
+                    defer gc_dir.close(io);
+                    try expectDirCount(io, gc_dir, 0);
+                } else if (tm.exists) {
+                    const after = pollInboxStamp(io, scope_dir, target) orelse return error.TestUnexpectedResult;
+                    try testing.expect(tm.last_stamp.?.eql(after));
+                }
+            },
+            else => {
+                const t = smith.index(spool_state_targets.len);
+                const time_mode = smith.valueRangeAtMost(u8, 0, 3);
+                const target = spool_state_targets[t];
+                const tm = &targets[t];
+                if (time_mode == 2 and tm.exists and !tm.stray_tmp) {
+                    const dirs = try openInboxDirs(io, scope_dir, target);
+                    defer dirs.close(io);
+                    const f = try sys.createExclusiveAt(dirs.tmp, "stray.tmp", false, 0o600);
+                    f.close(io);
+                    tm.stray_tmp = true;
+                }
+                const wall_now_ms = Io.Clock.real.now(io).toMilliseconds();
+                const sweep_ms: i64 = switch (time_mode) {
+                    0 => 0,
+                    1 => std.math.minInt(i64),
+                    2 => wall_now_ms +| (2 * std.time.ms_per_hour),
+                    else => wall_now_ms +| (25 * std.time.ms_per_hour),
+                };
+                sweepExpired(io, scope_dir, target, sweep_ms);
+                if (!tm.exists) {
+                    try testing.expect(pollInboxStamp(io, scope_dir, target) == null);
+                } else if (tm.held_lock != null or time_mode < 2) {
+                    const after = pollInboxStamp(io, scope_dir, target) orelse return error.TestUnexpectedResult;
+                    try testing.expect(tm.last_stamp.?.eql(after));
+                } else if (time_mode == 2) {
+                    tm.stray_tmp = false;
+                    const after = pollInboxStamp(io, scope_dir, target) orelse return error.TestUnexpectedResult;
+                    try testing.expect(tm.last_stamp.?.eql(after));
+                    const dirs = try openInboxDirs(io, scope_dir, target);
+                    defer dirs.close(io);
+                    try expectDirCount(io, dirs.tmp, 0);
+                } else {
+                    // Existing acks age out first; newly expired messages retain their expired ack.
+                    tm.stray_tmp = false;
+                    tm.acks = @splat(null);
+                    for (&tm.pending, &tm.acks) |*slot, *ack_slot| {
+                        if (slot.* != null) {
+                            ack_slot.* = .{
+                                .status = .expired,
+                                .reason = "ttl_expired",
+                                .seq = null,
+                                .at_ms = sweep_ms,
+                            };
+                            slot.* = null;
+                        }
+                    }
+                    tm.last_stamp = pollInboxStamp(io, scope_dir, target) orelse return error.TestUnexpectedResult;
+                }
+            },
+        }
+    }
+
+    try verifySpoolModel(io, &arena_state, scope_dir, &targets);
+}
+
+test "Intercom spool operations preserve queue caps, write-once acks, stamps, and retirement on fuzzed sequences" {
+    if (comptime !sys.supported) return error.SkipZigTest;
+    const fuzz_seed = @import("fuzz_seed");
+    const ctx: SpoolStateContext = .{ .strict_stamp = probeStrictStamp(testing.io) };
+    const seeds = [_][]const u8{
+        // Enqueue, duplicate with skew, poll, invalid clock, write-once ack, drain, ack dedupe, retire.
+        comptime fuzz_seed.sequence(.{ 10, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 3, 0, 0, 0, 0, 1, 3, 1, 0, 0, 0, 1, 0, 0, 2, 2, 0, 0, 1, 0, 0, 0, 0, 1, 5, 0, 3, 0 }),
+        // Fill sender-a to 8 pending messages (triggering the cap probe) and refuse non-empty retire.
+        comptime fuzz_seed.sequence(.{ 9, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 2, 0, 0, 0, 0, 3, 0, 0, 0, 0, 4, 0, 0, 0, 0, 5, 0, 0, 0, 0, 6, 0, 0, 0, 0, 7, 0, 5, 0 }),
+        // Exercise InboxLock across enqueue, stray tmp sweep, minInt sweep, retire refusal, and cleanup.
+        comptime fuzz_seed.sequence(.{ 11, 0, 1, 1, 3, 0, 4, 1, 0, 1, 0, 4, 2, 6, 1, 2, 6, 1, 1, 2, 1, 3, 0, 2, 1, 4, 0, 5, 1, 4, 1, 6, 1, 2, 5, 1 }),
+        // Expire a pending message at +25h and confirm its expired ack remains for deduplication.
+        comptime fuzz_seed.sequence(.{ 5, 0, 0, 0, 0, 0, 6, 0, 0, 6, 0, 3, 0, 0, 0, 0, 0, 5, 0 }),
+    };
+    try fuzz_seed.expectSeedsReadWhole(ctx, fuzzSpoolState, &seeds);
+    try std.testing.fuzz(ctx, fuzzSpoolState, .{
+        .corpus = &(seeds ++ @import("fuzz_corpus").intercom_spool_state.*),
+    });
 }

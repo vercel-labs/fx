@@ -932,7 +932,7 @@ pub const Reviewer = struct {
         // file edit is: without the words, the review only loses evidence
         // that could clear it.
         const wanted_view = selectReviewView(request);
-        const contextual_root = if (wanted_view == .contextual)
+        const contextual_root = if (wanted_view == .contextual and !review_turn.peer_tainted)
             auto_classifier_context.rootUserRequestContext(review_turn.trusted_root_context)
         else
             null;
@@ -2193,6 +2193,15 @@ fn writeVerbatimAnsweredList(
     try writer.writeByte(']');
 }
 
+fn isPeerMessageEntry(entry: PriorToolResultEntry) bool {
+    return entry.stored_answers == null and
+        std.mem.eql(u8, entry.tool_call_id, "peer") and
+        std.mem.eql(u8, entry.tool_name, "peer_message");
+}
+
+/// Writes bounded prior tool-result evidence and returns whether at least one
+/// peer message entry is present and every peer message fits without omission.
+/// Only peer-tainted reviews consult the return value (`serializeEvidence`).
 fn writePriorToolResults(
     writer: *std.Io.Writer,
     alloc: std.mem.Allocator,
@@ -2206,15 +2215,15 @@ fn writePriorToolResults(
     defer for (rendered[0..rendered_count]) |*entry| entry.deinit(alloc);
     var evidence_complete = !results.older_entries_omitted;
     var peer_complete = !results.older_entries_omitted;
+    var saw_peer = false;
     for (results.entries, 0..) |entry, index| {
         try checkBudget(deadline, cancel_flag);
+        const is_peer = isPeerMessageEntry(entry);
+        if (is_peer) saw_peer = true;
         rendered[index] = try renderPriorToolResult(alloc, index, entry);
         rendered_count += 1;
         if (!rendered[index].complete) {
             evidence_complete = false;
-            const is_peer = entry.stored_answers == null and
-                std.mem.eql(u8, entry.tool_call_id, "peer") and
-                std.mem.eql(u8, entry.tool_name, "peer_message");
             if (is_peer) peer_complete = false;
         }
     }
@@ -2240,9 +2249,7 @@ fn writePriorToolResults(
             used_bytes += entry_bytes;
         } else {
             evidence_complete = false;
-            const is_peer = std.mem.eql(u8, entry.tool_call_id, "peer") and
-                std.mem.eql(u8, entry.tool_name, "peer_message");
-            if (is_peer) peer_complete = false;
+            if (isPeerMessageEntry(entry)) peer_complete = false;
         }
     }
 
@@ -2262,7 +2269,7 @@ fn writePriorToolResults(
             !evidence_complete,
         },
     );
-    return peer_complete;
+    return peer_complete and saw_peer;
 }
 
 /// A shell path longer than any path the system can open cannot name the
@@ -2530,6 +2537,13 @@ test "peer messages enter prior tool results, force contextual review, and fail 
     try std.testing.expectEqual(ReviewView.contextual, selectReviewView(req));
     const ev = try serializeEvidence(arena, req, deadline, &cancel);
     try std.testing.expect(!ev.action_complete);
+    var empty_req = req;
+    empty_req.prior_tool_results = .{};
+    const ev_empty_tainted = try serializeEvidence(arena, empty_req, deadline, &cancel);
+    try std.testing.expect(!ev_empty_tainted.action_complete);
+    empty_req.review_turn.peer_tainted = false;
+    const ev_empty_clean = try serializeEvidence(arena, empty_req, deadline, &cancel);
+    try std.testing.expect(ev_empty_clean.action_complete);
     req.review_turn.peer_tainted = false;
     req.action = .{ .tool = .{ .tool_name = "session_message", .arguments_json = "{}" } };
     try std.testing.expectEqual(ReviewView.contextual, selectReviewView(req));

@@ -107,6 +107,8 @@ pub const ToolCallMetric = struct {
     result_buf: [max_result_len]u8 = @splat(0),
     result_len: u16 = 0,
     result_total_bytes: u32 = 0,
+    omit_payloads: bool = false,
+    args_checked_full: bool = false,
 
     pub fn name(self: *const ToolCallMetric) []const u8 {
         return self.name_buf[0..self.name_len];
@@ -128,11 +130,32 @@ pub const ToolCallMetric = struct {
         const n = @min(value.len, max_name_len);
         @memcpy(self.name_buf[0..n], value[0..n]);
         self.name_len = @intCast(n);
+        self.omit_payloads = value.len > max_name_len and toolbox.inspectsArgsForOmission(value);
+        self.args_checked_full = false;
     }
 
     /// Keeps the first bytes that fit, without part of a secret the cut
-    /// splits (`text_utils.secretSafePrefixLen`).
+    /// splits (`text_utils.secretSafePrefixLen`). Checks `omitsPayloads` on
+    /// the full value before truncation whenever `setName` has already run.
     pub fn setArgs(self: *ToolCallMetric, value: []const u8) void {
+        if (self.omit_payloads) {
+            self.clearPayloads();
+            return;
+        }
+        if (self.name_len > 0) {
+            if (omitsPayloads(self.name(), value)) {
+                self.clearPayloads();
+                self.omit_payloads = true;
+                return;
+            }
+            self.args_checked_full = true;
+        } else {
+            self.args_checked_full = false;
+        }
+        self.setArgsRaw(value);
+    }
+
+    fn setArgsRaw(self: *ToolCallMetric, value: []const u8) void {
         self.args_total_bytes = @intCast(@min(value.len, std.math.maxInt(u32)));
         const n = text_utils.secretSafePrefixLen(value, max_args_len);
         @memcpy(self.args_buf[0..n], value[0..n]);
@@ -142,20 +165,12 @@ pub const ToolCallMetric = struct {
     /// Keeps the first bytes that fit, without part of a secret the cut
     /// splits (`text_utils.secretSafePrefixLen`).
     pub fn setResult(self: *ToolCallMetric, value: []const u8) void {
+        if (self.omit_payloads) return;
         const normalized = tool_result_display.contentForDisplay(value);
         self.result_total_bytes = @intCast(@min(normalized.len, std.math.maxInt(u32)));
         const n = text_utils.secretSafePrefixLen(normalized, max_result_len);
         @memcpy(self.result_buf[0..n], normalized[0..n]);
         self.result_len = @intCast(n);
-    }
-
-    pub fn setPayloadsForName(self: *ToolCallMetric, tool_name: []const u8, arguments_json: []const u8, model_output: []const u8) void {
-        if (omitsPayloads(tool_name, arguments_json)) {
-            self.clearPayloads();
-            return;
-        }
-        self.setArgs(arguments_json);
-        self.setResult(model_output);
     }
 
     fn clearPayloads(self: *ToolCallMetric) void {
@@ -230,11 +245,10 @@ const FailurePayloads = struct {
     args: KeptCut,
     result: KeptCut,
 
-    /// Null for a call whose payloads are never kept (`omitsPayloads`).
-    fn of(input: ToolCallRecord) ?FailurePayloads {
-        if (omitsPayloads(input.name, input.arguments_json)) return null;
+    /// Cuts a failed call's kept fields; callers skip this when `omitsPayloads` holds.
+    fn of(input: ToolCallRecord) FailurePayloads {
         return .{
-            .args = .of(input.arguments_json),
+            .args = .of(if (input.omit_arguments) "" else input.arguments_json),
             .result = .of(if (input.omit_model_output) "" else tool_result_display.contentForDisplay(input.model_output)),
         };
     }
@@ -335,6 +349,9 @@ pub const ToolCallRecord = struct {
     call_id: []const u8 = "",
     /// The folder the tool ran against; see `FailedToolCall.dir`.
     dir: []const u8 = "",
+    /// When true, the tool arguments are omitted from both metrics rings
+    /// (for peer-tainted turns where arguments may hold peer-derived content).
+    omit_arguments: bool = false,
     /// When true, the tool result output is omitted from both metrics rings
     /// (for peer-tainted turns where review advice may quote peer content).
     omit_model_output: bool = false,
@@ -407,7 +424,14 @@ var chat_lifetimes: chat_totals.ChatTotals(LifetimeStats) = .{};
 /// fetch's URL keeps none (`omitsPayloads`), decided before the lock.
 pub fn record(call: ToolCallMetric) void {
     var stored_call = call;
-    if (omitsPayloads(stored_call.name(), stored_call.args())) stored_call.clearPayloads();
+    const truncated_uninspected = stored_call.args_total_bytes > stored_call.args_len and
+        !stored_call.args_checked_full and
+        toolbox.inspectsArgsForOmission(stored_call.name());
+    if (stored_call.omit_payloads or truncated_uninspected or
+        (!stored_call.args_checked_full and omitsPayloads(stored_call.name(), stored_call.args())))
+    {
+        stored_call.clearPayloads();
+    }
     const zio = io_mod.getIo();
     mutex.lockUncancelable(zio);
     defer mutex.unlock(zio);
@@ -508,9 +532,18 @@ pub fn recordResult(input: ToolCallRecord) void {
         .chat = input.chat,
     };
     metric.setName(input.name);
-    metric.setPayloadsForName(input.name, input.arguments_json, if (input.omit_model_output) "" else input.model_output);
+    const omit = (input.omit_arguments and input.omit_model_output) or omitsPayloads(input.name, input.arguments_json);
+    if (omit) {
+        metric.clearPayloads();
+        metric.omit_payloads = true;
+    } else {
+        metric.omit_payloads = false;
+        metric.args_checked_full = true;
+        metric.setArgsRaw(if (input.omit_arguments) "" else input.arguments_json);
+        metric.setResult(if (input.omit_model_output) "" else input.model_output);
+    }
     const failed = input.outcome != .succeeded;
-    const failure_payloads: ?FailurePayloads = if (failed) .of(input) else null;
+    const failure_payloads: ?FailurePayloads = if (failed and !omit) FailurePayloads.of(input) else null;
 
     const zio = io_mod.getIo();
     mutex.lockUncancelable(zio);
@@ -1428,4 +1461,79 @@ fn expectKeptTextKeepsNoToken(arena: std.mem.Allocator, kept: KeptText, value: [
     try std.testing.expect(std.mem.find(u8, masked_head, "AAAAAA") == null);
     const masked_tail = try text_utils.maskSecrets(arena, kept.tail());
     try std.testing.expect(std.mem.find(u8, masked_tail, "AAAAAA") == null);
+}
+
+test "peer payloads and peer-tainted model outputs stay out of both metrics rings" {
+    resetForTest();
+    defer resetForTest();
+    const peer_compiled = @import("../config/experiment_build.zig").native and @import("build_options").builtin_tools;
+
+    if (comptime peer_compiled) {
+        try std.testing.expect(omitsPayloads("session_message", "{\"body\":\"hello\"}"));
+        try std.testing.expect(omitsPayloads("toolbox", "{\"run\":\"session_message\",\"arguments\":{\"body\":\"hello\"}}"));
+        try std.testing.expect(omitsPayloads("toolbox", "{\"run\":\"shell\",\"arguments\":{\"command\":\"fx session send @peer hi\"}}"));
+        try std.testing.expect(omitsPayloads("shell", "{\"command\":\"fx session send @peer hi\"}"));
+    }
+
+    recordResult(.{
+        .name = "read_file",
+        .arguments_json = "{\"path\":\"README.md\"}",
+        .model_output = "peer-derived output",
+        .omit_model_output = true,
+        .outcome = .rejected,
+        .started_at_ms = 1,
+        .call_id = "peer_1",
+    });
+    var window: [1]ToolCallMetric = undefined;
+    try std.testing.expectEqual(@as(usize, 1), snapshot(&window));
+    try std.testing.expectEqual(@as(usize, 0), window[0].result().len);
+    const kept = try snapshotFailuresForTest();
+    defer freeFailuresForTest(kept);
+    try std.testing.expectEqual(@as(usize, 1), kept.len);
+    try std.testing.expectEqual(@as(u32, 0), kept[0].result.total_bytes);
+
+    resetForTest();
+    recordResult(.{
+        .name = "run_command",
+        .arguments_json = "{\"command\":\"echo secret\"}",
+        .model_output = "peer-derived advice",
+        .omit_arguments = true,
+        .omit_model_output = true,
+        .outcome = .rejected,
+        .started_at_ms = 2,
+        .call_id = "peer_2",
+    });
+    try std.testing.expectEqual(@as(usize, 1), snapshot(&window));
+    try std.testing.expectEqual(@as(usize, 0), window[0].args().len);
+    try std.testing.expectEqual(@as(usize, 0), window[0].result().len);
+    const kept_both = try snapshotFailuresForTest();
+    defer freeFailuresForTest(kept_both);
+    try std.testing.expectEqual(@as(usize, 1), kept_both.len);
+    try std.testing.expectEqual(@as(u32, 0), kept_both[0].args.total_bytes);
+    try std.testing.expectEqual(@as(u32, 0), kept_both[0].result.total_bytes);
+
+    if (comptime peer_compiled) {
+        resetForTest();
+        const long_args = "{\"command\":\"echo " ++ text_utils.repeat("a", max_args_len) ++ " ; fx session send @peer hi\"}";
+        var metric: ToolCallMetric = .{};
+        metric.setName("shell");
+        metric.setArgs(long_args);
+        metric.setResult("ok");
+        record(metric);
+        try std.testing.expectEqual(@as(usize, 1), snapshot(&window));
+        try std.testing.expectEqual(@as(usize, 0), window[0].args().len);
+        try std.testing.expectEqual(@as(usize, 0), window[0].result().len);
+
+        // Non-JSON payload truncated after setArgs (or setName after setArgs) also fails closed.
+        resetForTest();
+        const long_raw = text_utils.repeat("word ", max_args_len / 5 + 2) ++ "fx session send @peer hi";
+        var raw_metric: ToolCallMetric = .{};
+        raw_metric.setArgs(long_raw);
+        raw_metric.setName("shell");
+        raw_metric.setResult("ok");
+        record(raw_metric);
+        try std.testing.expectEqual(@as(usize, 1), snapshot(&window));
+        try std.testing.expectEqual(@as(usize, 0), window[0].args().len);
+        try std.testing.expectEqual(@as(usize, 0), window[0].result().len);
+    }
 }

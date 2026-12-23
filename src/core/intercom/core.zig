@@ -71,12 +71,12 @@ const nouns_raw: []const u8 =
     "minnow\x00muffin\x00myrtle\x00narwhal\x00nectar\x00needle\x00nettle\x00newt\x00" ++
     "nickel\x00noodle\x00nutmeg\x00oasis\x00oat\x00ocelot\x00onion\x00onyx\x00" ++
     "orchid\x00oriole\x00osprey\x00otter\x00paddle\x00pagoda\x00palm\x00panda\x00" ++
-    "pansy\x00papaya\x00parrot\x00pebble\x00pelican\x00peony\x00pepper\x00perch\x00" ++
+    "panel\x00papaya\x00parrot\x00pebble\x00pelican\x00peony\x00pepper\x00perch\x00" ++
     "petal\x00puffin\x00quail\x00quarry\x00quince\x00quiver\x00rabbit\x00radish\x00" ++
     "raptor\x00raven\x00redwood\x00reef\x00ribbon\x00ridge\x00river\x00robin\x00" ++
     "rowan\x00ruby\x00saffron\x00salmon\x00sandal\x00sequoia\x00sesame\x00shell\x00" ++
     "shrew\x00sorrel\x00sparrow\x00spruce\x00star\x00summit\x00swift\x00teacup\x00" ++
-    "tern\x00thistle\x00thrush\x00thyme\x00tiger\x00timber\x00topaz\x00toucan\x00" ++
+    "tern\x00thistle\x00thread\x00thyme\x00tiger\x00timber\x00topaz\x00toucan\x00" ++
     "tulip\x00ukulele\x00updraft\x00urchin\x00utensil\x00valley\x00vanilla\x00verbena\x00" ++
     "vervet\x00vessel\x00vireo\x00vortex\x00voyage\x00waffle\x00wagon\x00walnut\x00" ++
     "walrus\x00warbler\x00weasel\x00whale\x00wheat\x00willow\x00wombat\x00wren\x00" ++
@@ -249,7 +249,7 @@ test "RecordState marks dirty only on observed field changes" {
     try std.testing.expectEqual(@as(i64, 300), rs.activity_ms);
 }
 
-test "handle wordlists are 256 unique lowercase 3-8 byte words without reserved names" {
+test "handle wordlists are 256 unique lowercase 3-7 byte words without reserved names" {
     const reserved = [_][]const u8{
         "main",   "parent",  "self",    "all",     "here",    "channel",
         "system", "root",    "admin",   "agent",   "null",    "none",
@@ -319,4 +319,447 @@ test "formatHandle matches SHA-256 vector and resolves fail-closed" {
     var cbuf: [max_handle_bytes]u8 = undefined;
     try std.testing.expectEqualStrings("round-yak.63fc", formatHandle(cid, true, &cbuf).?);
     try std.testing.expectEqualStrings(cid, resolveTarget(&dup_contacts, false, 0, null, .{ .handle = "round-yak.63fc" }, &candidates).match.id);
+}
+
+const handles_fuzz_buffer_bytes = 1024;
+const max_fuzz_contacts = 16;
+const max_fuzz_id_bytes = contact.max_id_bytes + 8;
+const max_fuzz_buf_len = 32;
+const max_fuzz_query_bytes = max_fuzz_id_bytes + 8;
+
+/// Synthetic ids including a 3-way `round-yak` collision (`22f7`, `63fc`, `7114`)
+/// and raw strings shaped like handles so seeds hit ambiguity, transitivity,
+/// and no-shadowing paths immediately.
+const fuzz_known_ids = [_][]const u8{
+    "",
+    "sess-example-1",
+    "cand-251046",
+    "cand-400848",
+    "round-yak",
+    "round-yak.22f7",
+    "self-1",
+    "a\x00b",
+};
+
+const FuzzCursor = struct {
+    rest: []const u8,
+
+    fn byte(self: *FuzzCursor) u8 {
+        if (self.rest.len == 0) return 0;
+        const value = self.rest[0];
+        self.rest = self.rest[1..];
+        return value;
+    }
+
+    fn slice(self: *FuzzCursor, max_len: usize) []const u8 {
+        const len = @min(@as(usize, self.byte()), @min(max_len, self.rest.len));
+        const value = self.rest[0..len];
+        self.rest = self.rest[len..];
+        return value;
+    }
+
+    fn id(self: *FuzzCursor) []const u8 {
+        const tag = self.byte();
+        if (tag < fuzz_known_ids.len) return fuzz_known_ids[tag];
+        return self.slice(max_fuzz_id_bytes);
+    }
+};
+
+fn fuzzContact(id: []const u8) contact.Contact {
+    return .{
+        .id = id,
+        .title = "api",
+        .folder = "/",
+        .mode = "auto",
+        .state = .idle,
+        .activity_ms = 1,
+        .pid = 1,
+        .started_ms = 1,
+        .host = "h",
+    };
+}
+
+fn isLowerHex(c: u8) bool {
+    return (c >= '0' and c <= '9') or (c >= 'a' and c <= 'f');
+}
+
+fn expectValidHandleShape(label: []const u8, disambiguate: bool) !void {
+    try std.testing.expect(label.len > 0 and label.len <= max_handle_bytes);
+    const base = if (disambiguate) blk: {
+        try std.testing.expect(label.len > 5 and label.len <= 20);
+        const dot = label.len - 5;
+        try std.testing.expectEqual(@as(u8, '.'), label[dot]);
+        for (label[dot + 1 ..]) |c| try std.testing.expect(isLowerHex(c));
+        break :blk label[0..dot];
+    } else blk: {
+        try std.testing.expect(label.len <= 15);
+        break :blk label;
+    };
+    const sep = std.mem.findScalar(u8, base, '-') orelse return error.TestUnexpectedResult;
+    const adj = base[0..sep];
+    const noun = base[sep + 1 ..];
+    try std.testing.expect(adj.len >= 3 and adj.len <= 7);
+    try std.testing.expect(noun.len >= 3 and noun.len <= 7);
+    for (adj) |c| try std.testing.expect(c >= 'a' and c <= 'z');
+    for (noun) |c| try std.testing.expect(c >= 'a' and c <= 'z');
+}
+
+fn expectFormatAtLen(
+    session_id: []const u8,
+    disambiguate: bool,
+    buf_len: usize,
+    expected: ?[]const u8,
+) !void {
+    std.debug.assert(buf_len <= max_fuzz_buf_len);
+    const sentinel: u8 = 0x5a;
+    var backing: [max_fuzz_buf_len]u8 = @splat(sentinel);
+    const slice = backing[0..buf_len];
+    const got = formatHandle(session_id, disambiguate, slice);
+    for (backing[buf_len..]) |b| try std.testing.expectEqual(sentinel, b);
+    if (expected) |want| {
+        if (buf_len < want.len) {
+            try std.testing.expect(got == null);
+        } else {
+            const actual = got orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(@intFromPtr(slice.ptr), @intFromPtr(actual.ptr));
+            try std.testing.expect(actual.len <= buf_len and actual.len <= max_handle_bytes);
+            try std.testing.expectEqualStrings(want, actual);
+        }
+    } else {
+        try std.testing.expect(got == null);
+    }
+}
+
+fn expectFormatHandle(session_id: []const u8, fuzzed_buf_len: usize) !void {
+    var base_buf_a: [max_handle_bytes]u8 = undefined;
+    var base_buf_b: [max_handle_bytes]u8 = undefined;
+    var full_buf_a: [max_handle_bytes]u8 = undefined;
+    var full_buf_b: [max_handle_bytes]u8 = undefined;
+    const base = formatHandle(session_id, false, &base_buf_a);
+    const full = formatHandle(session_id, true, &full_buf_a);
+    const base_again = formatHandle(session_id, false, &base_buf_b);
+    const full_again = formatHandle(session_id, true, &full_buf_b);
+
+    if (session_id.len == 0) {
+        try std.testing.expect(base == null and full == null);
+        try std.testing.expect(base_again == null and full_again == null);
+        try expectFormatAtLen(session_id, false, 0, null);
+        try expectFormatAtLen(session_id, true, 0, null);
+        try expectFormatAtLen(session_id, false, fuzzed_buf_len, null);
+        try expectFormatAtLen(session_id, true, fuzzed_buf_len, null);
+        return;
+    }
+
+    const b = base orelse return error.TestUnexpectedResult;
+    const f = full orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(b, base_again orelse return error.TestUnexpectedResult);
+    try std.testing.expectEqualStrings(f, full_again orelse return error.TestUnexpectedResult);
+    try expectValidHandleShape(b, false);
+    try expectValidHandleShape(f, true);
+    try std.testing.expectEqual(b.len + 5, f.len);
+    try std.testing.expectEqualStrings(b, f[0..b.len]);
+
+    for ([_]usize{ 0, b.len - 1, b.len, max_handle_bytes, max_fuzz_buf_len, fuzzed_buf_len }) |len| {
+        try expectFormatAtLen(session_id, false, len, b);
+    }
+    for ([_]usize{ 0, f.len - 1, f.len, max_handle_bytes, max_fuzz_buf_len, fuzzed_buf_len }) |len| {
+        try expectFormatAtLen(session_id, true, len, f);
+    }
+    if (session_id.len <= max_fuzz_buf_len) {
+        var alias_buf: [max_fuzz_buf_len]u8 = undefined;
+        @memcpy(alias_buf[0..session_id.len], session_id);
+        const aliased = formatHandle(alias_buf[0..session_id.len], true, &alias_buf) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(f, aliased);
+    }
+}
+
+fn expectSameBaseTriple(a: []const u8, b: []const u8, c: []const u8) !void {
+    const ids = [_][]const u8{ a, b, c };
+    var bufs: [3][max_handle_bytes]u8 = undefined;
+    var bases: [3]?[]const u8 = undefined;
+    for (ids, &bufs, &bases) |item, *buf, *out| {
+        out.* = formatHandle(item, false, buf);
+        // Empty ids intentionally compare false against themselves.
+        try std.testing.expectEqual(item.len > 0, sameBaseHandle(item, item));
+    }
+    var rel: [3][3]bool = undefined;
+    for (0..3) |i| {
+        for (0..3) |j| {
+            const expected = if (bases[i] != null and bases[j] != null)
+                std.mem.eql(u8, bases[i].?, bases[j].?)
+            else
+                false;
+            const got = sameBaseHandle(ids[i], ids[j]);
+            try std.testing.expectEqual(expected, got);
+            rel[i][j] = got;
+        }
+    }
+    for (0..3) |i| {
+        for (0..3) |j| {
+            try std.testing.expectEqual(rel[i][j], rel[j][i]);
+            for (0..3) |k| {
+                if (rel[i][j] and rel[j][k]) try std.testing.expect(rel[i][k]);
+            }
+        }
+    }
+}
+
+fn buildFuzzQuery(
+    cursor: *FuzzCursor,
+    contacts: []const contact.Contact,
+    self_id: ?[]const u8,
+    buf: *[max_fuzz_query_bytes]u8,
+) []const u8 {
+    const source = cursor.byte();
+    var handle_buf: [max_handle_bytes]u8 = undefined;
+    const core_text: []const u8 = switch (source & 0x07) {
+        0 => cursor.slice(max_fuzz_query_bytes),
+        1 => if (contacts.len > 0) contacts[@as(usize, cursor.byte()) % contacts.len].id else "",
+        2 => if (contacts.len > 0)
+            formatHandle(contacts[@as(usize, cursor.byte()) % contacts.len].id, false, &handle_buf) orelse ""
+        else
+            "",
+        3 => if (contacts.len > 0)
+            formatHandle(contacts[@as(usize, cursor.byte()) % contacts.len].id, true, &handle_buf) orelse ""
+        else
+            "",
+        4 => self_id orelse "",
+        5 => if (self_id) |own| formatHandle(own, (source & 0x08) != 0, &handle_buf) orelse "" else "",
+        6 => "",
+        else => "@",
+    };
+    const mods = cursor.byte();
+    const prefix: []const u8 = switch (mods & 0x03) {
+        0 => "",
+        1 => "@",
+        2 => "@@",
+        else => " ",
+    };
+    const suffix: []const u8 = switch ((mods >> 2) & 0x07) {
+        0 => "",
+        1 => " ",
+        2 => "\t",
+        3 => "\n",
+        4 => "\x00",
+        5 => ".",
+        6 => ".0000",
+        else => ".22f7",
+    };
+    var len: usize = 0;
+    for ([_][]const u8{ prefix, core_text, suffix }) |part| {
+        const take = @min(part.len, buf.len - len);
+        @memcpy(buf[len..][0..take], part[0..take]);
+        len += take;
+    }
+    const case_mode = (mods >> 5) & 0x03;
+    for (buf[0..len], 0..) |*c, i| {
+        switch (case_mode) {
+            1 => c.* = std.ascii.toUpper(c.*),
+            2 => if (i % 2 == 0) {
+                c.* = std.ascii.toUpper(c.*);
+            },
+            3 => c.* = std.ascii.toLower(c.*),
+            else => {},
+        }
+    }
+    return buf[0..len];
+}
+
+fn isSelf(self_id: ?[]const u8, candidate: []const u8) bool {
+    const own = self_id orelse return false;
+    return std.mem.eql(u8, own, candidate);
+}
+
+fn expectResolveMatchesOracle(
+    found: []const contact.Contact,
+    truncated: bool,
+    unreadable_len: usize,
+    self_id: ?[]const u8,
+    query: TargetQuery,
+    out_len: usize,
+) !void {
+    std.debug.assert(found.len <= max_fuzz_contacts);
+    std.debug.assert(out_len <= max_fuzz_contacts);
+    const sentinel_contact: contact.Contact = .{
+        .id = "",
+        .title = "",
+        .folder = "/",
+        .mode = "auto",
+        .state = .idle,
+        .activity_ms = 0,
+        .pid = 0,
+        .started_ms = 0,
+        .host = "",
+    };
+    const sentinel: *const contact.Contact = &sentinel_contact;
+    var out_backing: [max_fuzz_contacts]*const contact.Contact = @splat(sentinel);
+    const out = out_backing[0..out_len];
+
+    const got = resolveTarget(found, truncated, unreadable_len, self_id, query, out);
+    const incomplete = truncated or unreadable_len > 0;
+
+    switch (query) {
+        .id => |raw| {
+            var expected_match: ?*const contact.Contact = null;
+            if (raw.len > 0 and !isSelf(self_id, raw)) {
+                for (found) |*entry| {
+                    if (isSelf(self_id, entry.id)) continue;
+                    if (std.mem.eql(u8, entry.id, raw)) {
+                        expected_match = entry;
+                        break;
+                    }
+                }
+            }
+            if (expected_match) |want| {
+                switch (got) {
+                    .match => |actual| {
+                        try std.testing.expectEqual(want, actual);
+                        try std.testing.expect(!isSelf(self_id, actual.id));
+                    },
+                    else => return error.TestUnexpectedResult,
+                }
+            } else if (raw.len > 0 and !isSelf(self_id, raw) and incomplete) {
+                try std.testing.expectEqual(ResolveResult.incomplete, got);
+            } else {
+                try std.testing.expectEqual(ResolveResult.not_found, got);
+            }
+            for (out_backing) |slot| try std.testing.expectEqual(sentinel, slot);
+        },
+        .handle => |raw| {
+            const trimmed = if (raw.len > 0 and raw[0] == '@') raw[1..] else raw;
+            if (trimmed.len == 0) {
+                try std.testing.expectEqual(ResolveResult.not_found, got);
+                for (out_backing) |slot| try std.testing.expectEqual(sentinel, slot);
+                return;
+            }
+            if (incomplete) {
+                try std.testing.expectEqual(ResolveResult.incomplete, got);
+                for (out_backing) |slot| try std.testing.expectEqual(sentinel, slot);
+                return;
+            }
+            const disambiguate = std.mem.findScalar(u8, trimmed, '.') != null;
+            var expected: [max_fuzz_contacts]*const contact.Contact = undefined;
+            var count: usize = 0;
+            var hbuf: [max_handle_bytes]u8 = undefined;
+            for (found) |*entry| {
+                if (isSelf(self_id, entry.id)) continue;
+                const label = formatHandle(entry.id, disambiguate, &hbuf) orelse continue;
+                if (!std.ascii.eqlIgnoreCase(label, trimmed)) continue;
+                expected[count] = entry;
+                count += 1;
+            }
+            const written = @min(count, out_len);
+            for (0..written) |i| {
+                try std.testing.expectEqual(expected[i], out_backing[i]);
+                try std.testing.expect(!isSelf(self_id, out_backing[i].id));
+            }
+            for (out_backing[written..]) |slot| try std.testing.expectEqual(sentinel, slot);
+            switch (count) {
+                0 => try std.testing.expectEqual(ResolveResult.not_found, got),
+                1 => switch (got) {
+                    .match => |actual| {
+                        try std.testing.expectEqual(expected[0], actual);
+                        try std.testing.expect(!isSelf(self_id, actual.id));
+                    },
+                    else => return error.TestUnexpectedResult,
+                },
+                else => switch (got) {
+                    .ambiguous => |n| try std.testing.expectEqual(count, n),
+                    else => return error.TestUnexpectedResult,
+                },
+            }
+        },
+    }
+}
+
+fn fuzzHandles(_: void, smith: *std.testing.Smith) anyerror!void {
+    var buffer: [handles_fuzz_buffer_bytes]u8 = undefined;
+    const bytes = buffer[0..smith.slice(&buffer)];
+    var cursor: FuzzCursor = .{ .rest = bytes };
+
+    const buf_len = @as(usize, cursor.byte()) % (max_fuzz_buf_len + 1);
+    const id_a = cursor.id();
+    const id_b = cursor.id();
+    const id_c = cursor.id();
+    try expectFormatHandle(bytes, buf_len);
+    try expectFormatHandle(id_a, buf_len);
+    try expectSameBaseTriple(id_a, id_b, id_c);
+
+    const contact_count = @as(usize, cursor.byte()) % (max_fuzz_contacts + 1);
+    var contacts: [max_fuzz_contacts]contact.Contact = undefined;
+    for (0..contact_count) |i| {
+        const mode = cursor.byte();
+        const cid = if (i > 0 and (mode & 0x0f) == 0)
+            contacts[@as(usize, mode >> 4) % i].id
+        else
+            cursor.id();
+        contacts[i] = fuzzContact(cid);
+    }
+    const found = contacts[0..contact_count];
+
+    const self_id: ?[]const u8 = switch (cursor.byte() & 0x03) {
+        0 => null,
+        1 => if (contact_count > 0) found[@as(usize, cursor.byte()) % contact_count].id else "",
+        2 => "",
+        else => cursor.id(),
+    };
+    const flags = cursor.byte();
+    const truncated = (flags & 0x01) != 0;
+    const unreadable_len: usize = switch ((flags >> 1) & 0x03) {
+        0 => 0,
+        1 => 1,
+        2 => cursor.byte(),
+        else => std.math.maxInt(usize),
+    };
+    const out_len = @as(usize, cursor.byte()) % (max_fuzz_contacts + 1);
+
+    var query_buf: [max_fuzz_query_bytes]u8 = undefined;
+    const raw_query = buildFuzzQuery(&cursor, found, self_id, &query_buf);
+    try expectResolveMatchesOracle(found, truncated, unreadable_len, self_id, .{ .id = raw_query }, out_len);
+    try expectResolveMatchesOracle(found, truncated, unreadable_len, self_id, .{ .handle = raw_query }, out_len);
+    try expectResolveMatchesOracle(found, true, 0, self_id, .{ .handle = raw_query }, out_len);
+    try expectResolveMatchesOracle(found, false, 1, self_id, .{ .handle = raw_query }, out_len);
+}
+
+test "Intercom handles stay canonical and resolve fail-closed on fuzzed inputs" {
+    try std.testing.fuzz({}, fuzzHandles, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            // Empty input: empty session_id, zero-length buffer, empty contact list.
+            "",
+            // Plain session_id bytes exercised directly by formatHandle.
+            "sess-example-1",
+            // 3-way round-yak collision (transitivity + .ambiguous = 3 with out.len = 1).
+            "\x00\x01\x02\x03\x03\x01\x01\x01\x02\x01\x03\x00\x00\x01\x02\x00\x00",
+            // 3-way round-yak collision with out.len = 0 (.ambiguous = 3, zero writes).
+            "\x00\x01\x02\x03\x03\x01\x01\x01\x02\x01\x03\x00\x00\x00\x02\x00\x00",
+            // 3-way collision disambiguated via @ROUND-YAK.63FC with out.len = 0.
+            "\x09\x01\x02\x03\x03\x01\x01\x01\x02\x01\x03\x00\x00\x00\x03\x01\x21",
+            // Attacker id equal to another peer's handle: .id and .handle stay distinct.
+            "\x0e\x01\x04\x05\x03\x01\x04\x01\x01\x01\x05\x00\x00\x04\x01\x00\x00",
+            // self_id collides with peer base handle: skips self, matches peer.
+            "\x16\x01\x02\x00\x02\x01\x01\x01\x02\x01\x00\x00\x04\x05\x41",
+            // self_id queried via its own unique @handle returns .not_found.
+            "\x0f\x06\x01\x00\x02\x01\x06\x01\x01\x01\x00\x00\x02\x05\x01",
+            // Truncated scan + maxInt(usize) unreadable: exact .id matches, .handle is .incomplete.
+            "\x20\x07\x07\x06\x02\x01\x01\x01\x07\x03\x06\x07\x02\x01\x00\x00",
+            // Bare "@" handle query on truncated/unreadable scan returns .not_found.
+            "\x01\x01\x01\x01\x01\x01\x01\x00\x03\x02\x07\x00",
+            // Exact .id equal to self_id on truncated scan returns .not_found.
+            "\x14\x06\x01\x00\x02\x01\x06\x01\x01\x01\x00\x01\x02\x04\x00",
+            // Duplicate entry.id with leading space + trailing NUL query returns .not_found.
+            "\x0d\x01\x01\x00\x02\x01\x01\x00\x02\x00\x01\x02\x00\x13",
+            // Duplicate entry.id queried by handle returns .ambiguous = 2 (out.len = 1).
+            "\x08\x01\x01\x01\x02\x01\x01\x00\x00\x00\x01\x02\x00\x00",
+            // Duplicate entry.id queried by exact .id returns first match.
+            "\x08\x01\x01\x01\x02\x01\x01\x00\x00\x00\x01\x01\x00\x00",
+            // Raw non-ASCII/NUL ids and "@@round-yak." query.
+            "\x00\xff\x05r\x00\xff\x80k\xff\x05r\x00\xff\x80k\x01\x01\x01\x01\x00\x00\x02\x02\x00\x16",
+            // Empty entry.id alongside valid contact with raw "round-yak\x00" query.
+            "\x07\x00\x01\x02\x02\x01\x00\x01\x01\x00\x00\x02\x00\x0around-yak\x00\x00",
+        }) ++ @import("fuzz_corpus").intercom_handles.*),
+    });
+}
+
+test "the intercom_handles fuzz target's saved inputs fit its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").intercom_handles, handles_fuzz_buffer_bytes);
 }

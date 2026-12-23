@@ -211,14 +211,20 @@ pub const Offer = struct {
         sys.randomHex16(io, &rand16);
         var tmp_buf: [tmp_name_buffer_bytes]u8 = undefined;
         const tmp_name = std.mem.print(&tmp_buf, "{s}.{s}.{s}{s}{s}", .{ self.chatId(), &self.nonce, &rand16, record_suffix, tmp_suffix }) catch return error.Invalid;
-        errdefer sys.unlinkAt(tmp_dir, tmp_name);
+        var created_tmp = false;
+        errdefer if (created_tmp) sys.unlinkAt(tmp_dir, tmp_name);
         {
             const temp = try sys.createExclusiveAt(tmp_dir, tmp_name, false, 0o600);
+            created_tmp = true;
             defer temp.close(io);
             try sys.writeAll(temp, payload);
             try sys.syncFile(temp);
         }
+        var lock_buf: [name_buffer_bytes]u8 = undefined;
+        const lock_name = formatName(&lock_buf, self.chatId(), &self.nonce, lock_suffix);
+        if (!sys.stillAt(dir, self.lock, lock_name)) return error.FileNotFound;
         try sys.renameAt(tmp_dir, tmp_name, dir, json_name);
+        created_tmp = false;
         sys.syncDir(dir);
         self.last_hash = digest;
         self.has_written = true;
@@ -311,9 +317,12 @@ pub fn scan(alloc: Allocator, io: Io, dir: Io.Dir, options: ScanOptions) (Alloca
         files += 1;
         if (std.mem.eql(u8, entry.name, tmp_dir_name)) continue;
         if (parseName(entry.name, record_suffix) != null) {
-            const stem = try arena.dupe(u8, entry.name[0 .. entry.name.len - record_suffix.len]);
-            try record_stems.append(arena, stem);
-            try seen_records.put(arena, stem, {});
+            const raw_stem = entry.name[0 .. entry.name.len - record_suffix.len];
+            if (!seen_records.contains(raw_stem)) {
+                const stem = try arena.dupe(u8, raw_stem);
+                try record_stems.append(arena, stem);
+                try seen_records.put(arena, stem, {});
+            }
         } else if (parseName(entry.name, lock_suffix) != null) {
             const stem = try arena.dupe(u8, entry.name[0 .. entry.name.len - lock_suffix.len]);
             try lock_stems.append(arena, stem);
@@ -353,9 +362,11 @@ pub fn scan(alloc: Allocator, io: Io, dir: Io.Dir, options: ScanOptions) (Alloca
     }
 
     if (options.prune_stale) {
-        for (lock_stems.items) |stem| {
-            if (seen_records.contains(stem)) continue;
-            pruneOrphanLock(io, dir, stem);
+        if (!result.truncated) {
+            for (lock_stems.items) |stem| {
+                if (seen_records.contains(stem)) continue;
+                pruneOrphanLock(io, dir, stem);
+            }
         }
         if (options.now_ms > 0) sweepTmp(io, dir, @as(i128, options.now_ms) * std.time.ns_per_ms);
     }
@@ -403,27 +414,70 @@ fn readOne(
 ) Allocator.Error!Read {
     var lock_buf: [name_buffer_bytes]u8 = undefined;
     var json_buf: [name_buffer_bytes]u8 = undefined;
+    var raw_buf: [contact_mod.max_record_bytes + 1]u8 = undefined;
     const lock_name = formatName(&lock_buf, id, nonce, lock_suffix);
     const json_name = formatName(&json_buf, id, nonce, record_suffix);
 
     // Open O_RDONLY + LOCK_SH (never O_RDONLY + LOCK_EX, which returns EBADF on NFS).
     // Even when pruning, an unlocked shared lock proves no live owner holds LOCK_EX.
     const lock = sys.openRegularAt(dir, lock_name, false) catch |err| return switch (err) {
-        error.FileNotFound => .skipped,
+        error.FileNotFound => if (options.prune_stale and options.now_ms > 0)
+            try pruneOrphanRecord(arena, io, dir, json_name, lock_name, options.host, @as(i128, options.now_ms) * std.time.ns_per_ms, &raw_buf)
+        else
+            .skipped,
         else => .unreadable,
     };
-    defer lock.close(io);
+    var lock_open = true;
+    defer if (lock_open) lock.close(io);
 
     const lock_state = sys.tryLock(lock, false) catch return .unreadable;
     switch (lock_state) {
         .unsupported => return .unreadable,
         .acquired => {
-            if (options.prune_stale and sys.stillAt(dir, lock, lock_name)) {
-                // Upgrade to O_RDWR + LOCK_EX only when pruning, and skip foreign-host records.
-                if (recordIsForeignHost(arena, io, dir, json_name, options.host)) return .skipped;
-                sys.unlinkAt(dir, json_name);
-                sys.unlinkAt(dir, lock_name);
+            const orig_info = sys.statFd(lock.handle) catch return .unreadable;
+            if (!options.prune_stale) {
+                return switch (try classifyRecord(arena, io, dir, json_name, options.host, &raw_buf)) {
+                    .local => .stale,
+                    .foreign, .incompatible, .invalid => .skipped,
+                    .missing => .gone,
+                    .unreadable => .unreadable,
+                };
             }
+            // Release the O_RDONLY shared-lock fd before opening a fresh O_RDWR fd:
+            // `flock` is per open file description, so keeping LOCK_SH would self-conflict.
+            lock.close(io);
+            lock_open = false;
+
+            const ex_lock = sys.openRegularAt(dir, lock_name, true) catch |err| return switch (err) {
+                error.FileNotFound => .gone,
+                else => .unreadable,
+            };
+            defer ex_lock.close(io);
+            switch (sys.tryLock(ex_lock, true) catch return .unreadable) {
+                .acquired => {},
+                .busy => return .skipped,
+                .unsupported => return .unreadable,
+            }
+            const ex_info = sys.statFd(ex_lock.handle) catch return .unreadable;
+            if (ex_info.dev != orig_info.dev or ex_info.ino != orig_info.ino) return .skipped;
+
+            switch (try classifyRecord(arena, io, dir, json_name, options.host, &raw_buf)) {
+                .local => {},
+                .missing => {
+                    if (sys.stillAt(dir, ex_lock, lock_name)) {
+                        if (sys.statAtNoFollow(dir.handle, json_name)) |_| {} else |err| {
+                            if (err == error.FileNotFound) sys.unlinkAt(dir, lock_name);
+                        }
+                    }
+                    return .gone;
+                },
+                .foreign, .incompatible, .invalid => return .skipped,
+                .unreadable => return .unreadable,
+            }
+            // Re-check `stillAt` after record I/O so a swapped/unlinked lock is never unlinked.
+            if (!sys.stillAt(dir, ex_lock, lock_name)) return .skipped;
+            sys.unlinkAt(dir, json_name);
+            sys.unlinkAt(dir, lock_name);
             return .stale;
         },
         .busy => {},
@@ -435,7 +489,6 @@ fn readOne(
     };
     defer file.close(io);
 
-    var raw_buf: [contact_mod.max_record_bytes + 1]u8 = undefined;
     const bytes = sys.readFileLimited(file, &raw_buf, contact_mod.max_record_bytes) catch |err| return switch (err) {
         error.StreamTooLong => .skipped,
         error.ReadFailed => .unreadable,
@@ -450,13 +503,72 @@ fn readOne(
     return .{ .found = contact };
 }
 
-fn recordIsForeignHost(arena: Allocator, io: Io, dir: Io.Dir, json_name: []const u8, local_host: []const u8) bool {
-    const file = sys.openRegularAt(dir, json_name, false) catch return false;
+const RecordHostKind = enum { local, foreign, incompatible, invalid, missing, unreadable };
+
+fn classifyOpenRecord(
+    arena: Allocator,
+    file: Io.File,
+    local_host: []const u8,
+    raw_buf: *[contact_mod.max_record_bytes + 1]u8,
+) Allocator.Error!RecordHostKind {
+    const bytes = sys.readFileLimited(file, raw_buf, contact_mod.max_record_bytes) catch return .unreadable;
+    const contact = contact_mod.decode(arena, bytes) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Incompatible => .incompatible,
+        error.Invalid => .invalid,
+    };
+    return if (std.mem.eql(u8, contact.host, local_host)) .local else .foreign;
+}
+
+/// Inspects an unlocked `.json` record, failing closed (never `.local`) on any
+/// error or non-matching host so unreadable, foreign-host, and future-version
+/// records are never unlinked.
+fn classifyRecord(
+    arena: Allocator,
+    io: Io,
+    dir: Io.Dir,
+    json_name: []const u8,
+    local_host: []const u8,
+    raw_buf: *[contact_mod.max_record_bytes + 1]u8,
+) Allocator.Error!RecordHostKind {
+    const file = sys.openRegularAt(dir, json_name, false) catch |err| return switch (err) {
+        error.FileNotFound => .missing,
+        else => .unreadable,
+    };
     defer file.close(io);
-    var raw_buf: [contact_mod.max_record_bytes + 1]u8 = undefined;
-    const bytes = sys.readFileLimited(file, &raw_buf, contact_mod.max_record_bytes) catch return false;
-    const contact = contact_mod.decode(arena, bytes) catch return false;
-    return !std.mem.eql(u8, contact.host, local_host);
+    return classifyOpenRecord(arena, file, local_host, raw_buf);
+}
+
+/// Unlinks a lockless orphan `.json` only after it has aged past `tmp_ttl_ns`,
+/// decoded as a local-host v1 record, and been re-verified to have no paired
+/// `.lock` and remain at the same `(dev, ino)`.
+fn pruneOrphanRecord(
+    arena: Allocator,
+    io: Io,
+    dir: Io.Dir,
+    json_name: []const u8,
+    lock_name: []const u8,
+    local_host: []const u8,
+    now_ns: i128,
+    raw_buf: *[contact_mod.max_record_bytes + 1]u8,
+) Allocator.Error!Read {
+    const file = sys.openRegularAt(dir, json_name, false) catch |err| return switch (err) {
+        error.FileNotFound => .gone,
+        else => .skipped,
+    };
+    defer file.close(io);
+    const info = sys.statFd(file.handle) catch return .skipped;
+    if (now_ns -| @max(info.mtime_ns, info.ctime_ns) < tmp_ttl_ns) return .skipped;
+    if (try classifyOpenRecord(arena, file, local_host, raw_buf) != .local) return .skipped;
+    if (sys.statAtNoFollow(dir.handle, lock_name)) |_| {
+        return .skipped;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return .skipped,
+    }
+    if (!sys.stillAt(dir, file, json_name)) return .skipped;
+    sys.unlinkAt(dir, json_name);
+    return .stale;
 }
 
 fn hasLiveLockForId(io: Io, dir: Io.Dir, id: []const u8) Io.Dir.Iterator.Error!bool {
@@ -479,14 +591,22 @@ fn hasLiveLockForId(io: Io, dir: Io.Dir, id: []const u8) Io.Dir.Iterator.Error!b
 }
 
 fn pruneOrphanLock(io: Io, dir: Io.Dir, stem: []const u8) void {
-    var buf: [name_buffer_bytes]u8 = undefined;
-    const name = std.mem.print(&buf, "{s}{s}", .{ stem, lock_suffix }) catch return;
-    const lock = sys.openRegularAt(dir, name, false) catch return;
+    var lock_buf: [name_buffer_bytes]u8 = undefined;
+    var json_buf: [name_buffer_bytes]u8 = undefined;
+    const lock_name = std.mem.print(&lock_buf, "{s}{s}", .{ stem, lock_suffix }) catch return;
+    const json_name = std.mem.print(&json_buf, "{s}{s}", .{ stem, record_suffix }) catch return;
+    const lock = sys.openRegularAt(dir, lock_name, true) catch return;
     defer lock.close(io);
-    const state = sys.tryLock(lock, false) catch return;
+    const state = sys.tryLock(lock, true) catch return;
     if (state != .acquired) return;
-    if (!sys.stillAt(dir, lock, name)) return;
-    sys.unlinkAt(dir, name);
+    if (sys.statAtNoFollow(dir.handle, json_name)) |_| {
+        return;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return,
+    }
+    if (!sys.stillAt(dir, lock, lock_name)) return;
+    sys.unlinkAt(dir, lock_name);
 }
 
 fn sweepTmp(io: Io, dir: Io.Dir, now_ns: i128) void {
@@ -722,4 +842,386 @@ test "openScopeFolder creates 0700 directories" {
     defer dirs.close(testing.io);
     const stat = try tmp.dir.statFile(testing.io, folder_name, .{});
     try testing.expectEqual(@as(std.posix.mode_t, 0o700), @backingInt(stat.permissions) & 0o777);
+}
+
+test "scan pruning fails closed on unreadable, foreign, future, and LOCK_SH records and preserves paired locks" {
+    if (comptime !sys.supported) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const n = "0123456789abcdef";
+
+    // Unlocked foreign-host record is skipped (not stale) regardless of prune_stale.
+    var fc = sample("foreign");
+    fc.host = "other-host";
+    var fb: [1024]u8 = undefined;
+    var fw: Io.Writer = .fixed(&fb);
+    try contact_mod.encode(fc, &fw);
+    try writeRaw(tmp.dir, "foreign." ++ n ++ ".lock", "");
+    try writeRaw(tmp.dir, "foreign." ++ n ++ ".json", fw.buffered());
+
+    // Unlocked future-version record is skipped and kept.
+    try writeRaw(tmp.dir, "future." ++ n ++ ".lock", "");
+    try writeRaw(tmp.dir, "future." ++ n ++ ".json", "{\"version\":2,\"id\":\"future\",\"host\":\"other-host\"}");
+
+    // Unlocked unreadable record (directory at .json path) is unreadable and kept.
+    try writeRaw(tmp.dir, "dirjson." ++ n ++ ".lock", "");
+    try tmp.dir.createDir(testing.io, "dirjson." ++ n ++ ".json", .fromMode(0o700));
+
+    // Unlocked local record held under LOCK_SH by another fd is not unlinked.
+    var lc = sample("shared");
+    var lb: [1024]u8 = undefined;
+    var lw: Io.Writer = .fixed(&lb);
+    try contact_mod.encode(lc, &lw);
+    const sh_lock = try sys.createExclusiveAt(tmp.dir, "shared." ++ n ++ ".lock", true, 0o600);
+    defer sh_lock.close(testing.io);
+    try testing.expect((try sys.tryLock(sh_lock, false)) == .acquired);
+    try writeRaw(tmp.dir, "shared." ++ n ++ ".json", lw.buffered());
+
+    // pruneOrphanLock does not delete a .lock whose paired .json exists on disk.
+    pruneOrphanLock(testing.io, tmp.dir, "foreign." ++ n);
+    try testing.expect(exists(tmp.dir, "foreign." ++ n ++ ".lock"));
+
+    // Lockless aged local orphan .json is pruned, while lockless foreign orphan .json stays.
+    lc.id = "orphanloc";
+    var ob: [1024]u8 = undefined;
+    var ow: Io.Writer = .fixed(&ob);
+    try contact_mod.encode(lc, &ow);
+    try writeRaw(tmp.dir, "orphanloc." ++ n ++ ".json", ow.buffered());
+    try writeRaw(tmp.dir, "orphanfor." ++ n ++ ".json", fw.buffered());
+
+    {
+        var ro = try scan(testing.allocator, testing.io, tmp.dir, .{ .host = "studio" });
+        defer ro.deinit();
+        // Only `shared` is local-host unlocked; foreign/future/orphan* are skipped, dirjson is unreadable.
+        try testing.expectEqual(@as(usize, 1), ro.stale.len);
+        try testing.expectEqual(@as(usize, 1), ro.unreadable.len);
+        try testing.expectEqual(@as(usize, 4), ro.skipped);
+    }
+
+    {
+        var rw = try scan(testing.allocator, testing.io, tmp.dir, .{
+            .host = "studio",
+            .prune_stale = true,
+            .now_ms = 4_000_000_000_000,
+        });
+        defer rw.deinit();
+        try testing.expect(exists(tmp.dir, "foreign." ++ n ++ ".json"));
+        try testing.expect(exists(tmp.dir, "foreign." ++ n ++ ".lock"));
+        try testing.expect(exists(tmp.dir, "future." ++ n ++ ".json"));
+        try testing.expect(exists(tmp.dir, "future." ++ n ++ ".lock"));
+        try testing.expect(exists(tmp.dir, "dirjson." ++ n ++ ".json"));
+        try testing.expect(exists(tmp.dir, "dirjson." ++ n ++ ".lock"));
+        try testing.expect(exists(tmp.dir, "shared." ++ n ++ ".json"));
+        try testing.expect(exists(tmp.dir, "shared." ++ n ++ ".lock"));
+        try testing.expect(!exists(tmp.dir, "orphanloc." ++ n ++ ".json"));
+        try testing.expect(exists(tmp.dir, "orphanfor." ++ n ++ ".json"));
+    }
+
+    // Offer.write refuses to publish a .json after its .lock was unlinked.
+    const scope_dirs = try openScopeFolder(testing.io, tmp.dir, "sc");
+    defer scope_dirs.close(testing.io);
+    var offer = try Offer.take(testing.io, scope_dirs.scope, "unlinked");
+    defer offer.withdraw(testing.io, scope_dirs.scope);
+    var stem_buf: [stem_buffer_bytes]u8 = undefined;
+    unlinkOfferStem(scope_dirs.scope, offer.stem(&stem_buf));
+    try testing.expectError(error.FileNotFound, offer.write(testing.io, scope_dirs.scope, sample("unlinked")));
+    var jbuf: [name_buffer_bytes]u8 = undefined;
+    try testing.expect(!exists(scope_dirs.scope, formatName(&jbuf, "unlinked", &offer.nonce, record_suffix)));
+}
+
+const contact_name_fuzz_buffer_bytes = 256;
+
+fn fuzzRepeatedA(comptime count: usize, comptime suffix: []const u8) []const u8 {
+    return comptime blk: {
+        const prefix: [count]u8 = @splat('a');
+        const out = prefix ++ suffix[0..suffix.len].*;
+        break :blk &out;
+    };
+}
+
+fn hexNonceFromU64(value: u64) [nonce_bytes]u8 {
+    var raw: [8]u8 = undefined;
+    std.mem.writeInt(u64, &raw, value, .big);
+    return std.fmt.bytesToHex(raw, .lower);
+}
+
+fn fuzzTimestamp(smith: *std.testing.Smith) i64 {
+    return switch (smith.valueRangeAtMost(u8, 0, 5)) {
+        0 => 0,
+        1 => 1,
+        2 => -1,
+        3 => std.math.maxInt(i64),
+        4 => std.math.minInt(i64),
+        else => smith.value(i64),
+    };
+}
+
+fn fuzzNonce(smith: *std.testing.Smith) [nonce_bytes]u8 {
+    return switch (smith.valueRangeAtMost(u8, 0, 5)) {
+        0 => hexNonceFromU64(0),
+        1 => hexNonceFromU64(1),
+        2 => hexNonceFromU64(0x0123_4567_89ab_cdef),
+        3 => hexNonceFromU64(std.math.maxInt(u64)),
+        4 => hexNonceFromU64(smith.value(u64)),
+        else => blk: {
+            var raw: [nonce_bytes]u8 = undefined;
+            std.mem.writeInt(u64, raw[0..8], smith.value(u64), .big);
+            std.mem.writeInt(u64, raw[8..16], smith.value(u64), .big);
+            break :blk raw;
+        },
+    };
+}
+
+fn fuzzContactName(_: void, smith: *std.testing.Smith) anyerror!void {
+    var buffer: [contact_name_fuzz_buffer_bytes]u8 = undefined;
+    const input = buffer[0..@intCast(smith.slice(&buffer))];
+    const raw_nonce = smith.value(u64);
+    const short_len = smith.valueRangeAtMost(u8, 0, 31);
+    const ino = smith.value(u64);
+
+    const suffixes = [_][]const u8{ record_suffix, lock_suffix, tmp_suffix };
+    var matched: usize = 0;
+    inline for (suffixes) |suffix| {
+        if (parseName(input, suffix)) |parsed| {
+            matched += 1;
+            try testing.expect(contact_mod.validId(parsed.id));
+            try testing.expect(sys.validHexLower(&parsed.nonce));
+            try testing.expectEqual(@intFromPtr(input.ptr), @intFromPtr(parsed.id.ptr));
+            try testing.expectEqual(parsed.id.len + 1 + nonce_bytes + suffix.len, input.len);
+            var out: [name_buffer_bytes]u8 = undefined;
+            const formatted = formatName(&out, parsed.id, &parsed.nonce, suffix);
+            try testing.expectEqual(@intFromPtr(&out), @intFromPtr(formatted.ptr));
+            try testing.expectEqualStrings(input, formatted);
+        }
+    }
+    try testing.expect(matched <= 1);
+
+    const hex_nonce = hexNonceFromU64(raw_nonce);
+    var name_buf: [name_buffer_bytes]u8 = undefined;
+    if (contact_mod.validId(input)) {
+        try testing.expect(input.len >= 1 and input.len <= contact_mod.max_id_bytes);
+        try testing.expect(input[0] != '.');
+        try testing.expect(std.mem.findScalar(u8, input, '/') == null);
+        try testing.expect(std.mem.findScalar(u8, input, 0) == null);
+        inline for (suffixes) |suffix| {
+            const formatted = formatName(&name_buf, input, &hex_nonce, suffix);
+            const reparsed = parseName(formatted, suffix) orelse return error.TestUnexpectedResult;
+            try testing.expectEqualStrings(input, reparsed.id);
+            try testing.expectEqualStrings(&hex_nonce, &reparsed.nonce);
+        }
+        var bad_nonce = hex_nonce;
+        const pos = short_len % nonce_bytes;
+        bad_nonce[pos] = if (bad_nonce[pos] >= 'a' and bad_nonce[pos] <= 'f')
+            bad_nonce[pos] - 'a' + 'A'
+        else
+            'g';
+        const bad_name = std.mem.print(&name_buf, "{s}.{s}{s}", .{ input, &bad_nonce, record_suffix }) catch return error.TestUnexpectedResult;
+        try testing.expect(parseName(bad_name, record_suffix) == null);
+    } else if (input.len <= contact_mod.max_id_bytes) {
+        inline for (suffixes) |suffix| {
+            const bad_name = std.mem.print(&name_buf, "{s}.{s}{s}", .{ input, &hex_nonce, suffix }) catch return error.TestUnexpectedResult;
+            try testing.expect(parseName(bad_name, suffix) == null);
+        }
+    }
+
+    var short_uuid: [31]u8 = undefined;
+    try testing.expect(sys.normalizeUuid32(input, short_uuid[0..short_len]) == null);
+    var uuid_out: [32]u8 = undefined;
+    if (sys.normalizeUuid32(input, &uuid_out)) |norm| {
+        try testing.expectEqual(@as(usize, 32), norm.len);
+        try testing.expectEqual(@intFromPtr(&uuid_out), @intFromPtr(norm.ptr));
+        try testing.expect(sys.validHexLower(norm));
+        try testing.expect(sys.validScope(norm));
+
+        var again_buf: [32]u8 = undefined;
+        const again = sys.normalizeUuid32(norm, &again_buf) orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings(norm, again);
+
+        var dashed: [38]u8 = undefined;
+        var di: usize = 0;
+        for (norm, 0..) |c, idx| {
+            if (idx == 8 or idx == 12 or idx == 16 or idx == 20) {
+                dashed[di] = '-';
+                di += 1;
+            }
+            dashed[di] = std.ascii.toUpper(c);
+            di += 1;
+        }
+        dashed[36] = 0;
+        dashed[37] = '\n';
+        const from_dashed = sys.normalizeUuid32(&dashed, &again_buf) orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings(norm, from_dashed);
+
+        try testing.expect(sys.normalizeUuid32(norm[0..31], &again_buf) == null);
+        var too_long: [33]u8 = undefined;
+        @memcpy(too_long[0..32], norm);
+        too_long[32] = '0';
+        try testing.expect(sys.normalizeUuid32(&too_long, &again_buf) == null);
+
+        var scope_buf: [sys.max_scope_bytes]u8 = undefined;
+        const linux_scope = std.mem.print(&scope_buf, "{s}-{d}", .{ norm, ino }) catch return error.TestUnexpectedResult;
+        try testing.expectEqual(@intFromPtr(&scope_buf), @intFromPtr(linux_scope.ptr));
+        try testing.expect(sys.validScope(linux_scope));
+    }
+
+    if (sys.validScope(input)) {
+        try testing.expect(input.len >= 1 and input.len <= sys.max_scope_bytes);
+        for (input) |c| {
+            try testing.expect((c >= '0' and c <= '9') or (c >= 'a' and c <= 'z') or c == '-');
+        }
+    }
+
+    const Entry = struct { contact: Contact, nonce: [nonce_bytes]u8 };
+    var entries: [3]Entry = undefined;
+    for (&entries, 0..) |*entry, idx| {
+        var contact = sample("peer");
+        contact.started_ms = fuzzTimestamp(smith);
+        contact.activity_ms = fuzzTimestamp(smith);
+        contact.pid = @intCast(idx + 1);
+        contact.state = if (idx % 2 == 0) .idle else .working;
+        entry.* = .{ .contact = contact, .nonce = fuzzNonce(smith) };
+    }
+    for (entries) |a| {
+        try testing.expect(!isNewer(a.contact, &a.nonce, a.contact, &a.nonce));
+        for (entries) |b| {
+            const ab = isNewer(a.contact, &a.nonce, b.contact, &b.nonce);
+            const ba = isNewer(b.contact, &b.nonce, a.contact, &a.nonce);
+            if (ab) try testing.expect(!ba);
+            const same_started = a.contact.started_ms == b.contact.started_ms;
+            const same_activity = a.contact.activity_ms == b.contact.activity_ms;
+            const same_key = same_started and same_activity and std.mem.eql(u8, &a.nonce, &b.nonce);
+            try testing.expectEqual(same_key, !ab and !ba);
+            if (a.contact.started_ms > b.contact.started_ms) {
+                try testing.expect(ab);
+            } else if (same_started and a.contact.activity_ms > b.contact.activity_ms) {
+                try testing.expect(ab);
+            } else if (same_started and same_activity and std.mem.order(u8, &a.nonce, &b.nonce) == .gt) {
+                try testing.expect(ab);
+            }
+            for (entries) |c| {
+                const bc = isNewer(b.contact, &b.nonce, c.contact, &c.nonce);
+                const cb = isNewer(c.contact, &c.nonce, b.contact, &b.nonce);
+                const ac = isNewer(a.contact, &a.nonce, c.contact, &c.nonce);
+                const ca = isNewer(c.contact, &c.nonce, a.contact, &a.nonce);
+                if (ab and bc) try testing.expect(ac);
+                if (!ab and !ba and !bc and !cb) try testing.expect(!ac and !ca);
+            }
+        }
+    }
+}
+
+test "an Intercom contact name, scope, and freshness order keep their laws on fuzzed bytes" {
+    @setEvalBranchQuota(100_000);
+    var scope_buf: [sys.max_scope_bytes]u8 = undefined;
+    if (comptime sys.supported) {
+        if (sys.scopeId(&scope_buf)) |scope| {
+            try testing.expectEqual(@intFromPtr(&scope_buf), @intFromPtr(scope.ptr));
+            try testing.expect(sys.validScope(scope));
+            var scope_buf2: [sys.max_scope_bytes]u8 = undefined;
+            const scope2 = sys.scopeId(&scope_buf2) orelse return error.TestUnexpectedResult;
+            try testing.expectEqualStrings(scope, scope2);
+        }
+    } else {
+        try testing.expect(sys.scopeId(&scope_buf) == null);
+    }
+
+    const fuzz_seed = @import("fuzz_seed");
+    const seeds = fuzz_seed.slices(.{
+        "",
+        ".",
+        "..",
+        ".json",
+        ".0123456789abcdef.json",
+        "..0123456789abcdef.json",
+        ".hidden.0123456789abcdef.json",
+        "../escape.0123456789abcdef.json",
+        "a/b.0123456789abcdef.json",
+        "a\x00b.0123456789abcdef.json",
+        "a.0123456789abcdef.json",
+        "a.b.c.0123456789abcdef.lock",
+        "a.b.c.0123456789abcdef.tmp",
+        "a..0123456789abcdef.json",
+        "a.0000000000000000.1111111111111111.json",
+        "a.0123456789abcdef.fedcba9876543210.json.tmp",
+        "a.0123456789ABCDEF.json",
+        "a.0123456789abcde.json",
+        "a.0123456789abcdef0.json",
+        "a.0123456789abcdeg.json",
+        fuzzRepeatedA(contact_mod.max_id_bytes, ""),
+        fuzzRepeatedA(contact_mod.max_id_bytes + 1, ""),
+        fuzzRepeatedA(contact_mod.max_id_bytes, ".0123456789abcdef.json"),
+        fuzzRepeatedA(contact_mod.max_id_bytes + 1, ".0123456789abcdef.json"),
+        fuzzRepeatedA(contact_mod.max_id_bytes, ".0123456789abcdef.lock"),
+        fuzzRepeatedA(contact_mod.max_id_bytes, ".0123456789abcdef.tmp"),
+        fuzzRepeatedA(contact_name_fuzz_buffer_bytes, ""),
+        "01234567-89AB-CDEF-0123-456789ABCDEF\x00\n",
+        "0123456789abcdef0123456789abcdef",
+        "  \t----0123456789abcdef0123456789abcdef----\r\n",
+        "0123456789abcdef0123456789abcde",
+        "0123456789abcdef0123456789abcdef0",
+        "0123456789abcdef0123456789abcdeg",
+        "0123456789abcdef" ++ "\x00" ++ "0123456789abcdef",
+        "0123456789abcdef0123456789abcdef-4026531836",
+        fuzzRepeatedA(sys.max_scope_bytes, ""),
+        fuzzRepeatedA(sys.max_scope_bytes + 1, ""),
+        "Bad-Scope",
+        "\xff\x00.",
+    }) ++ [_][]const u8{
+        // Distinct started_ms across i64 extremes (minInt, 0, maxInt) with max u64 inode.
+        fuzz_seed.encode(&.{
+            .{ .bytes = "01234567-89ab-cdef-0123-456789abcdef" },
+            fuzz_seed.value(u64, 0x0123_4567_89ab_cdef),
+            .{ .int = 31 },
+            fuzz_seed.value(u64, std.math.maxInt(u64)),
+            .{ .int = 4 },
+            .{ .int = 3 },
+            .{ .int = 3 },
+            .{ .int = 0 },
+            .{ .int = 0 },
+            .{ .int = 0 },
+            .{ .int = 3 },
+            .{ .int = 4 },
+            .{ .int = 0 },
+        }),
+        // Tied started_ms, tie-broken by activity_ms across minInt, -1, and maxInt.
+        fuzz_seed.encode(&.{
+            .{ .bytes = "peer-1" },
+            fuzz_seed.value(u64, std.math.maxInt(u64)),
+            .{ .int = 0 },
+            fuzz_seed.value(u64, 0),
+            .{ .int = 1 },
+            .{ .int = 4 },
+            .{ .int = 3 },
+            .{ .int = 1 },
+            .{ .int = 2 },
+            .{ .int = 1 },
+            .{ .int = 1 },
+            .{ .int = 3 },
+            .{ .int = 0 },
+        }),
+        // Tied started_ms and activity_ms, tie-broken by nonce16.
+        fuzz_seed.encode(&.{
+            .{ .bytes = "peer-2.0123456789abcdef.json" },
+            fuzz_seed.value(u64, 0),
+            .{ .int = 15 },
+            fuzz_seed.value(u64, 4_026_531_836),
+            .{ .int = 0 },
+            .{ .int = 0 },
+            .{ .int = 0 },
+            .{ .int = 0 },
+            .{ .int = 0 },
+            .{ .int = 1 },
+            .{ .int = 0 },
+            .{ .int = 0 },
+            .{ .int = 3 },
+        }),
+    };
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzContactName, &seeds);
+    try std.testing.fuzz({}, fuzzContactName, .{
+        .corpus = &(seeds ++ @import("fuzz_corpus").intercom_contact_name.*),
+    });
+}
+
+test "the intercom_contact_name fuzz target's saved inputs fit its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").intercom_contact_name, contact_name_fuzz_buffer_bytes);
 }

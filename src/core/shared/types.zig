@@ -3012,6 +3012,9 @@ pub const ChatMessage = struct {
     /// words: a compaction summarizes it instead of keeping it word for
     /// word. In-memory only; never sent to a provider or saved.
     author: MessageAuthor = .user,
+    /// In-memory only: true when a non-peer message (such as a report or note
+    /// from a peer-tainted subagent) carries peer taint into the current turn.
+    peer_tainted: bool = false,
     /// Checkpoint steering text has already had its envelope removed.
     restored_steering: bool = false,
     /// A message fx sent the model on its own, as plain user text: a prompt
@@ -3028,6 +3031,10 @@ pub const ChatMessage = struct {
     context_note_sources: []const ContextNoteSource = &.{},
     // Source provenance for compaction, never permission authority.
     context_origin: enum { ordinary, user_turn, handoff } = .ordinary,
+    /// In-memory only: true on a `.handoff` message that replaces prior
+    /// context (`compactor.replacesPriorContext`), false on a supplemental
+    /// note such as an open cut notice. Never sent to providers or written to JSON.
+    replaces_prior_context: bool = false,
     standalone_response: bool = false,
     /// Ends a stable run of system instructions that a provider may cache on
     /// its own. Set only by `appendStablePromptContext` in
@@ -3243,7 +3250,14 @@ pub fn projectProviderReplay(
         if (replay.matches(source)) continue;
         if (projected == null) projected = try alloc.dupe(ChatMessage, messages);
         projected.?[index].provider_replay = null;
-        if (message.replay_fallback) |text| projected.?[index] = .{ .role = .user, .content = text, .author = message.author, .context_origin = message.context_origin };
+        if (message.replay_fallback) |text| projected.?[index] = .{
+            .role = .user,
+            .content = text,
+            .author = message.author,
+            .context_origin = message.context_origin,
+            .replaces_prior_context = message.replaces_prior_context,
+            .request_source = message.request_source,
+        };
     }
     return projected;
 }
@@ -3252,7 +3266,7 @@ test "a compaction block another model cannot read goes as fx's text of the same
     const alloc = std.testing.allocator;
     const writer = @import("../config/model_provider.zig").ProviderSelection{ .provider = .gateway, .model = "anthropic/claude-fable-5.2" };
     const messages = [_]ChatMessage{
-        .{ .role = .assistant, .content = "block summary", .provider_replay = .{ .source = writer, .parts_json = "[]" }, .replay_fallback = "fx's exact text", .context_origin = .handoff },
+        .{ .role = .assistant, .content = "block summary", .provider_replay = .{ .source = writer, .parts_json = "[]" }, .replay_fallback = "fx's exact text", .context_origin = .handoff, .replaces_prior_context = true, .request_source = 11 },
         .{ .role = .user, .content = "next" },
     };
     try std.testing.expect(try projectProviderReplay(alloc, &messages, writer) == null);
@@ -3261,6 +3275,8 @@ test "a compaction block another model cannot read goes as fx's text of the same
     try std.testing.expectEqual(ChatRole.user, projected[0].role);
     try std.testing.expectEqualStrings("fx's exact text", projected[0].content.?);
     try std.testing.expect(projected[0].provider_replay == null);
+    try std.testing.expect(projected[0].replaces_prior_context);
+    try std.testing.expectEqual(@as(?u32, 11), projected[0].request_source);
     try std.testing.expectEqualStrings("next", projected[1].content.?);
 }
 
