@@ -15,6 +15,7 @@ const command_environment = @import("../execution/command_environment.zig");
 const command_effect = @import("../shell_command/command_effect.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
 const file_mutation = @import("file_mutation.zig");
+const toolbox = @import("toolbox.zig");
 const file_mutation_contract = @import("file_mutation_contract.zig");
 const image_attachments = @import("../images/image_attachments.zig");
 const io_mod = @import("../shared/io.zig");
@@ -1014,6 +1015,7 @@ fn sensitiveAutoWriteTarget(path: []const u8) bool {
         pathContainsComponentSequence(path, &.{ ".config", "fish" }) or
         pathContainsComponentSequence(path, &.{ ".fx", "mcp.json" }) or
         pathContainsComponentSequence(path, &.{ ".fx", "agents" }) or
+        pathContainsComponentSequence(path, &.{ ".fx", "intercom" }) or
         name_fold.eql(std.Io.Dir.path.basename(path), ".mcp.json") or
         pathHasShellStartOrExitFileComponent(path);
 }
@@ -1156,6 +1158,12 @@ fn reviewRequestForCall(
         };
     var review_turn = input.permission_review_turn orelse
         return error.PermissionReviewContextUnavailable;
+    for (review_turn.current_turn_untrusted_messages) |message| {
+        if (message.role == .user and message.author == .peer) {
+            review_turn.peer_tainted = true;
+            break;
+        }
+    }
     const prior_tool_results = try permission_auto_classifier.selectPriorToolResults(
         arena,
         review_turn.current_turn_untrusted_messages,
@@ -1425,6 +1433,12 @@ fn reviewedActionText(action: permission_auto_classifier.Action) []const u8 {
     };
 }
 
+fn omitsPeerReviewPayload(call: ToolCall) bool {
+    if (toolbox.isSessionMessageCall(call.name, call.arguments_json)) return true;
+    return (std.mem.eql(u8, call.name, "shell") or std.mem.eql(u8, call.name, "run_command")) and
+        (std.mem.find(u8, call.arguments_json, "session send") != null or std.mem.find(u8, call.arguments_json, "sessions send") != null);
+}
+
 /// Records a review for `/trace`. With no reviewed action, as when no review
 /// could start, the call's own arguments stand in for it.
 fn recordAutoReview(
@@ -1436,6 +1450,8 @@ fn recordAutoReview(
     started_ms: i64,
     ended_ms: i64,
 ) void {
+    const omit = omitsPeerReviewPayload(call);
+    const tainted = if (review_turn) |rt| rt.peer_tainted else false;
     diagnostics.recordAutoReview(.{
         .outcome = trace.outcome,
         .risk = trace.risk,
@@ -1445,9 +1461,9 @@ fn recordAutoReview(
         .call_id = call.id,
         .tool_name = call.name,
         .action_kind = if (action) |value| @tagName(std.meta.activeTag(value)) else "",
-        .action = if (action) |value| reviewedActionText(value) else call.arguments_json,
+        .action = if (omit) "" else if (action) |value| reviewedActionText(value) else call.arguments_json,
         .reason = trace.reason,
-        .rationale = trace.rationale,
+        .rationale = if (omit or tainted) "" else trace.rationale,
         .attempts = trace.attempts,
         .attempts_omitted = trace.attempts_omitted,
         .at_ms = started_ms,
@@ -1460,10 +1476,12 @@ pub fn recordReusedReviewHold(
     call: ToolCall,
     hold: command_admission.PermissionOutcome,
     from_subagent: bool,
+    peer_tainted: bool,
     chat: u64,
 ) void {
     const evidence_incomplete = hold.denial_reason == .review_evidence_incomplete;
     const caution = hold.auto_review_result;
+    const omit = omitsPeerReviewPayload(call);
     diagnostics.recordAutoReview(.{
         .outcome = if (evidence_incomplete) .held else .caution,
         .risk = if (caution) |result| traceRisk(result.risk) else .none,
@@ -1472,9 +1490,9 @@ pub fn recordReusedReviewHold(
         .chat = chat,
         .call_id = call.id,
         .tool_name = call.name,
-        .action = call.arguments_json,
+        .action = if (omit) "" else call.arguments_json,
         .reason = if (evidence_incomplete) "review_evidence_incomplete" else "",
-        .rationale = if (caution) |result| result.rationale else "",
+        .rationale = if (omit or peer_tainted) "" else if (caution) |result| result.rationale else "",
         .at_ms = io_mod.milliTimestamp(),
     });
 }

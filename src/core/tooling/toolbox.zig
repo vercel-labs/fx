@@ -341,16 +341,42 @@ pub fn fetchUrlHold(name: []const u8, value: ?std.json.Value, too_deep: bool) Fe
 /// Whether a call's arguments may hold a URL that web_fetch reads
 /// (`fetchUrlHold`). Only a toolbox call's arguments are parsed, and the
 /// parse needs no recursion, so arguments of any depth are safe here.
+/// Whether a call invokes `session_message` directly or through `toolbox`.
+/// Stack-bounded and fail-closed on malformed JSON when `name` is `toolbox`.
+pub fn isSessionMessageCall(name: []const u8, arguments_json: []const u8) bool {
+    if (namesTool(name, "session_message")) return true;
+    if (!namesToolbox(name)) return false;
+    var buf: [2048]u8 = undefined;
+    var scratch: std.heap.BufferFirstAllocator = .init(&buf, std.heap.page_allocator);
+    var parsed = std.json.parseFromSlice(std.json.Value, scratch.allocator(), arguments_json, .{}) catch return true;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const run = parsed.value.object.get("run") orelse return false;
+    return run == .string and namesTool(run.string, "session_message");
+}
+
 pub fn mayHoldFetchUrl(alloc: Allocator, name: []const u8, arguments_json: []const u8) Allocator.Error!bool {
-    if (namesTool(name, "web_fetch")) return true;
+    if (namesTool(name, "web_fetch") or namesTool(name, "session_message")) return true;
     if (!namesToolbox(name)) return false;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return true,
     };
     defer parsed.deinit();
+    if (parsed.value == .object) {
+        if (parsed.value.object.get("run")) |run| {
+            if (run == .string and namesTool(run.string, "session_message")) return true;
+        }
+    }
     const too_deep = json_depth.exceedsDepth(arguments_json, json_depth.stringify_max_depth);
     return fetchUrlHold(name, parsed.value, too_deep) != .none;
+}
+
+test "mayHoldFetchUrl covers direct and toolbox-wrapped session_message calls" {
+    const alloc = std.testing.allocator;
+    try std.testing.expect(try mayHoldFetchUrl(alloc, "session_message", "{\"body\":\"secret\"}"));
+    try std.testing.expect(try mayHoldFetchUrl(alloc, "toolbox", "{\"run\":\"session_message\",\"arguments\":{\"body\":\"secret\"}}"));
+    try std.testing.expect(!try mayHoldFetchUrl(alloc, "toolbox", "{\"run\":\"read_file\",\"arguments\":{\"path\":\"a\"}}"));
 }
 
 /// The alias of the MCP tool a call runs: its own name for a direct call,

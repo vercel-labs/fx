@@ -54,9 +54,10 @@ const person_only_files = [_][]const []const u8{
 /// The files of an agent profile, `agents/<name>/<file>` in fx's folder.
 const profile_files = [_][]const u8{ "profile.json", "prompt.md" };
 
-/// The folder in fx's folder whose every file needs the person: saved monitors, their approvals, and their logs. A
-/// reopen restarts the monitors fx recorded there, so a file there could otherwise run a command (finding /284).
-const person_only_folder = "monitors";
+/// Folders in fx's folder whose every file needs the person: saved monitors
+/// (their approvals and logs; a reopen restarts them) and intercom state
+/// (discovery records and peer-message spools).
+const person_only_folders = [_][]const u8{ "monitors", "intercom" };
 
 /// What `target`, a canonical path from the file tools' resolver, is. A control file is named in three forms, and any
 /// one makes the change a change to a control file:
@@ -119,10 +120,12 @@ fn check(arena: std.mem.Allocator, workspace_root: []const u8, written: ?[]const
             .resolved, .nothing => {},
             .unchecked => |place| unchecked = unchecked orelse place,
         }
-        switch (try resolveUnder(arena, folder.resolved, &.{person_only_folder})) {
-            .resolved => |path| if (name_fold.isInside(path, target)) return .{ .control = .person_only },
-            .nothing => {},
-            .unchecked => |place| unchecked = unchecked orelse place,
+        for (person_only_folders) |person_folder| {
+            switch (try resolveUnder(arena, folder.resolved, &.{person_folder})) {
+                .resolved => |path| if (name_fold.isInside(path, target)) return .{ .control = .person_only },
+                .nothing => {},
+                .unchecked => |place| unchecked = unchecked orelse place,
+            }
         }
         switch (try checkAgents(arena, folder.resolved, target)) {
             .profile => return .{ .control = .person_only },
@@ -226,7 +229,9 @@ fn placeUnder(root: []const u8, path: []const u8) ?Control {
     }
     if (partsEqual(rest, &.{"settings.json"})) return .settings;
     if (isProfileFile(rest)) return .person_only;
-    if (isInsideFolderNamed(rest, person_only_folder)) return .person_only;
+    for (person_only_folders) |person_folder| {
+        if (isInsideFolderNamed(rest, person_folder)) return .person_only;
+    }
     return null;
 }
 

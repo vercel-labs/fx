@@ -352,6 +352,11 @@ const omit_check_stack_bytes = 4 * 1024;
 /// nested, or unreadable. Without the memory to read the arguments, none of
 /// them is kept.
 pub fn omitsPayloads(tool_name: []const u8, arguments_json: []const u8) bool {
+    if ((std.mem.eql(u8, tool_name, "shell") or std.mem.eql(u8, tool_name, "run_command")) and
+        (std.mem.find(u8, arguments_json, "session send") != null or std.mem.find(u8, arguments_json, "sessions send") != null))
+    {
+        return true;
+    }
     var buffer: [omit_check_stack_bytes]u8 = undefined;
     var scratch: std.heap.BufferFirstAllocator = .init(&buffer, std.heap.page_allocator);
     return toolbox.mayHoldFetchUrl(scratch.allocator(), tool_name, arguments_json) catch true;

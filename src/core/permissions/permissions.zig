@@ -2176,7 +2176,9 @@ pub fn sessionGrantMatch(grants: []const types.PermissionGrant, tool_name: []con
     }
 
     const shell_epoch = shell_snapshot.processOwner().approvalEpoch();
-    const exact = isCommandGrantPermission(permission) or std.mem.startsWith(u8, permission, reminder_grant_prefix);
+    const exact = isCommandGrantPermission(permission) or
+        std.mem.startsWith(u8, permission, reminder_grant_prefix) or
+        std.mem.eql(u8, permission, "session_message");
     for (grants) |grant| {
         if (exact) {
             // Command, monitor command, and reminder grants match exact permission

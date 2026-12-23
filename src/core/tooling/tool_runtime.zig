@@ -205,6 +205,7 @@ pub const Context = struct {
     root_user_messages: []const []const u8 = &.{},
     root_user_evidence_complete: bool = false,
     current_turn_messages: []const ChatMessage = &.{},
+    peer_tainted: bool = false,
     gateway_retry_count: usize,
     gateway_chat_url: []const u8,
     gateway_models_path: []const u8 = "/v1/models",
@@ -551,6 +552,7 @@ pub fn executeToolCallAuthorized(
     execution_ctx.expected_mcp_runtime_generation = request.expected_mcp_runtime_generation;
     execution_ctx.expected_mcp_binding = request.expected_mcp_binding;
     execution_ctx.current_turn_messages = request.current_turn_messages;
+    execution_ctx.peer_tainted = request.peer_tainted;
     execution_ctx.output_chunk_lifecycle_id = request.lifecycle_id;
     execution_ctx.output_chunk_presentation_group_id = request.presentation_group_id;
     execution_ctx.command_timeout_started_ms = request.command_timeout_started_ms;
@@ -845,6 +847,7 @@ pub fn executeToolCall(
         .call = call,
         .authority = .ordinary,
         .current_turn_messages = ctx.current_turn_messages,
+        .peer_tainted = ctx.peer_tainted,
         .session_grants = ctx.session_grants,
         .advertised_dynamic_tool_names = ctx.advertised_dynamic_tool_names,
         .agent_settings = ctx.agent_settings,
@@ -1294,6 +1297,7 @@ fn checkNestedCall(ctx: Context, arena: Allocator, call: ToolCall, mcp: ?tool_mc
         .origin = if (ctx.lifecycle_scope.kind == .subagent) .subagent else .root,
         .trusted_root_context = auto_classifier_context.rootUserRequestContext(ctx.root_user_intent_context) orelse "",
         .current_turn_untrusted_messages = ctx.current_turn_messages,
+        .peer_tainted = ctx.peer_tainted,
     };
     const outcome = try tool_admission.requestPermissionOutcome(check.admissionInput(), arena, call, ctx.permission_mode, ctx.session_grants);
     if (!outcome.decision.isDenied() and outcome.tool_failure == null) {

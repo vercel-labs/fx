@@ -105,6 +105,8 @@ pub const Config = struct {
     /// The chat this turn's work belongs to (`diagnostics.openChat`), which
     /// its trace records carry; a subagent's turn takes its instance's.
     trace_chat: u64 = 0,
+    /// True when the work that started this turn was tainted by a peer message.
+    peer_tainted: bool = false,
     context_limits: context_limits.Values = .{},
 
     /// What a request of this turn sends with `resolved`, the options its model

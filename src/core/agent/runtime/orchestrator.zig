@@ -10464,7 +10464,7 @@ pub fn processAgentPrompt(
         .session_id = effective_lifecycle.scope.session_id orelse "",
         .model = effective_job.model,
         .effort = effective_job.agent_settings.effort.label(),
-        .prompt = effective_job.prompt,
+        .prompt = if (effective_job.author == .peer or effective_config.peer_tainted) "" else effective_job.prompt,
         .started_at_ms = io_mod.milliTimestamp(),
     });
     defer {
@@ -11849,6 +11849,15 @@ fn buildReviewTurnContext(
     const trusted_root_context = auto_classifier_context.rootUserRequestContext(
         root_user_intent_context,
     ) orelse "";
+    var peer_tainted = config.peer_tainted;
+    if (!peer_tainted) {
+        for (current_turn_messages) |message| {
+            if (message.role == .user and message.author == .peer) {
+                peer_tainted = true;
+                break;
+            }
+        }
+    }
     return .{
         .model = model,
         .pending_assistant = pending_assistant,
@@ -11861,6 +11870,7 @@ fn buildReviewTurnContext(
         },
         .trusted_root_context = trusted_root_context,
         .current_turn_untrusted_messages = current_turn_messages,
+        .peer_tainted = peer_tainted,
     };
 }
 
@@ -18041,6 +18051,7 @@ fn processQueuedPromptLoop(
                         parallel_call.id,
                         parallel_review_attempt_available,
                     );
+                    parallel_review_context.peer_tainted = parallel_review_context.peer_tainted or job.author == .peer;
                     parallel_review_context.hook_permission = hook_permissions[tool_call_index + group_index];
                     parallel_review_context.permission_request_hook = user_hooks.permissionRequestHook();
                     parallel_review_context.wait_status = review_wait_line.status();
@@ -18061,7 +18072,7 @@ fn processQueuedPromptLoop(
                             "call_id={s} tool_name={s}",
                             .{ parallel_call.id, parallel_call.name },
                         );
-                        tooling_tool_admission.recordReusedReviewHold(parallel_call, hold, config.origin == .subagent, config.trace_chat);
+                        tooling_tool_admission.recordReusedReviewHold(parallel_call, hold, config.origin == .subagent, parallel_review_context.peer_tainted or job.author == .peer, config.trace_chat);
                     }
                     const maybe_parallel_permission: ?command_admission.PermissionOutcome = if (parallel_preserved_review_hold) |outcome|
                         outcome
@@ -18257,6 +18268,7 @@ fn processQueuedPromptLoop(
                         .root_user_evidence_complete = true,
                         .authorized_image_catalog = job.authorized_image_catalog,
                         .current_turn_messages = within_turn_suffix.items,
+                        .peer_tainted = config.peer_tainted or job.author == .peer,
                         .session_grants = local_grants.items,
                         .permission_mode = root_action_permission_mode,
                         .advertised_dynamic_tool_names = advertised_dynamic_tool_names,
@@ -19145,6 +19157,7 @@ fn processQueuedPromptLoop(
                 execution_call.id,
                 review_attempt_available,
             );
+            review_context.peer_tainted = review_context.peer_tainted or job.author == .peer;
             review_context.hook_permission = hook_permissions[tool_call_index];
             review_context.permission_request_hook = user_hooks.permissionRequestHook();
             review_context.wait_status = review_wait_line.status();
@@ -19188,7 +19201,7 @@ fn processQueuedPromptLoop(
             }
             // The review hold decides the call only when nothing before it does.
             if (live_target_failure == null and preserved_denial == null) {
-                if (preserved_review_hold) |hold| tooling_tool_admission.recordReusedReviewHold(execution_call, hold, config.origin == .subagent, config.trace_chat);
+                if (preserved_review_hold) |hold| tooling_tool_admission.recordReusedReviewHold(execution_call, hold, config.origin == .subagent, review_context.peer_tainted, config.trace_chat);
             }
             const maybe_permission: ?command_admission.PermissionOutcome = if (live_cancelled)
                 null
@@ -19732,6 +19745,7 @@ fn processQueuedPromptLoop(
                 .root_user_evidence_complete = true,
                 .authorized_image_catalog = job.authorized_image_catalog,
                 .current_turn_messages = within_turn_suffix.items,
+                .peer_tainted = config.peer_tainted or job.author == .peer,
                 .session_grants = execution_grants,
                 .live_authority = if (live_authority) |resolved| resolved.authority else null,
                 .advertised_dynamic_tool_names = advertised_dynamic_tool_names,
