@@ -59,8 +59,9 @@ import sys
 
 sys.stdin.read()
 if os.environ.get("FAKE_CURL_CANCEL"):
-    # A cancelled run: the runner sends SIGTERM to the step's shell.
-    os.kill(os.getppid(), signal.SIGTERM)
+    # A cancelled run: the runner sends SIGTERM to the step's shell (not the
+    # command-substitution subshell, which os.getppid() returns on Bash 3.2).
+    os.kill(int(os.environ["FAKE_STEP_PID"]), signal.SIGTERM)
     raise SystemExit(1)
 args = sys.argv[1:]
 url = args[args.index("-X") + 2]
@@ -95,7 +96,7 @@ class BackfillLoopTests(unittest.TestCase):
             (tools / name).chmod(0o755)
         log = root / "curl.log"
         result = subprocess.run(
-            ["bash", "-c", step_script()],
+            ["bash", "-c", 'FAKE_STEP_PID=$$ exec bash -c "$1"', "bash", step_script()],
             env={
                 **os.environ,
                 "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}",
@@ -177,7 +178,7 @@ class BackfillLoopTests(unittest.TestCase):
             self.assertEqual(list(tmp.iterdir()), [], "the cancelled step left its version folder behind")
 
     def test_ci_runs_this_test(self) -> None:
-        self.assertTrue(ci_runs_module("scripts.tests.test_cdn_backfill"), "ci.yml must run this test")
+        self.assertTrue(ci_runs_module("scripts.tests.test_cdn_backfill"), "pr.yml must run this test")
 
 
 if __name__ == "__main__":

@@ -19,6 +19,7 @@ const skill_contract = @import("../skills/skill_contract.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
 const tool_args = @import("tool_args.zig");
 const json_depth = @import("../shared/json_depth.zig");
+const experiment_build = @import("../config/experiment_build.zig");
 const build_options = @import("build_options");
 
 const Allocator = std.mem.Allocator;
@@ -338,44 +339,109 @@ pub fn fetchUrlHold(name: []const u8, value: ?std.json.Value, too_deep: bool) Fe
     return if (too_deep) .unread else .{ .run = fetch_run };
 }
 
+const session_message_compiled_in = experiment_build.native and build_options.builtin_tools;
+
+fn commandRunsSessionSend(command: []const u8) bool {
+    var prev_is_session = false;
+    var i: usize = 0;
+    while (i < command.len) {
+        while (i < command.len and (std.ascii.isWhitespace(command[i]) or command[i] == '\'' or command[i] == '"')) : (i += 1) {}
+        if (i >= command.len) break;
+        const start = i;
+        while (i < command.len and !std.ascii.isWhitespace(command[i]) and command[i] != '\'' and command[i] != '"' and command[i] != ';' and command[i] != '|' and command[i] != '&') : (i += 1) {}
+        if (i == start) {
+            prev_is_session = false;
+            i += 1;
+            continue;
+        }
+        const tok = command[start..i];
+        if (prev_is_session and std.mem.eql(u8, tok, "send")) return true;
+        prev_is_session = std.mem.eql(u8, tok, "session") or std.mem.eql(u8, tok, "sessions");
+    }
+    return false;
+}
+
+fn valueOmitsPeerPayload(name: []const u8, args: std.json.Value) bool {
+    var current_name = name;
+    var current_args = args;
+    var depth: usize = 0;
+    while (depth < 8) : (depth += 1) {
+        if (namesTool(current_name, "session_message")) return true;
+        if (namesToolbox(current_name)) {
+            if (current_args != .object) return true;
+            const run = current_args.object.get("run") orelse return false;
+            if (run != .string) return true;
+            current_name = run.string;
+            current_args = current_args.object.get("arguments") orelse std.json.Value{ .object = .empty };
+            continue;
+        }
+        if (namesTool(current_name, "shell") or namesTool(current_name, "run_command") or namesTool(current_name, "monitor")) {
+            if (current_args != .object) return false;
+            const cmd = current_args.object.get("command") orelse return false;
+            if (cmd != .string) return true;
+            return commandRunsSessionSend(cmd.string);
+        }
+        return false;
+    }
+    return true;
+}
+
+/// Whether a call's payload may carry a peer session message (via
+/// `session_message`, `toolbox`-wrapped calls, or a `shell`/`run_command`/
+/// `monitor` `fx session send` command) and must be omitted from trace rings.
+/// Uses a `BufferFirstAllocator` backed by `page_allocator` and fails closed
+/// on malformed JSON, non-object arguments, non-string `run`/`command`, or
+/// nested `toolbox` depth exceeding 8.
+pub fn omitsPeerPayload(name: []const u8, arguments_json: []const u8) bool {
+    if (comptime !session_message_compiled_in) return false;
+    if (namesTool(name, "session_message")) return true;
+    const is_toolbox = namesToolbox(name);
+    const is_command = namesTool(name, "shell") or namesTool(name, "run_command") or namesTool(name, "monitor");
+    if (!is_toolbox and !is_command) return false;
+    const trimmed = std.mem.trimStart(u8, arguments_json, " \t\r\n");
+    if (!is_toolbox and !std.mem.startsWith(u8, trimmed, "{")) {
+        return commandRunsSessionSend(arguments_json);
+    }
+    var buf: [2048]u8 = undefined;
+    var scratch: std.heap.BufferFirstAllocator = .init(&buf, std.heap.page_allocator);
+    var parsed = std.json.parseFromSlice(std.json.Value, scratch.allocator(), arguments_json, .{}) catch {
+        return if (is_toolbox) true else commandRunsSessionSend(arguments_json);
+    };
+    defer parsed.deinit();
+    return valueOmitsPeerPayload(name, parsed.value);
+}
+
 /// Whether a call's arguments may hold a URL that web_fetch reads
 /// (`fetchUrlHold`). Only a toolbox call's arguments are parsed, and the
 /// parse needs no recursion, so arguments of any depth are safe here.
-/// Whether a call invokes `session_message` directly or through `toolbox`.
-/// Stack-bounded and fail-closed on malformed JSON when `name` is `toolbox`.
-pub fn isSessionMessageCall(name: []const u8, arguments_json: []const u8) bool {
-    if (namesTool(name, "session_message")) return true;
-    if (!namesToolbox(name)) return false;
-    var buf: [2048]u8 = undefined;
-    var scratch: std.heap.BufferFirstAllocator = .init(&buf, std.heap.page_allocator);
-    var parsed = std.json.parseFromSlice(std.json.Value, scratch.allocator(), arguments_json, .{}) catch return true;
-    defer parsed.deinit();
-    if (parsed.value != .object) return false;
-    const run = parsed.value.object.get("run") orelse return false;
-    return run == .string and namesTool(run.string, "session_message");
-}
-
 pub fn mayHoldFetchUrl(alloc: Allocator, name: []const u8, arguments_json: []const u8) Allocator.Error!bool {
-    if (namesTool(name, "web_fetch") or namesTool(name, "session_message")) return true;
+    if (namesTool(name, "web_fetch")) return true;
+    if (comptime session_message_compiled_in) {
+        if (namesTool(name, "session_message")) return true;
+    }
     if (!namesToolbox(name)) return false;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return true,
     };
     defer parsed.deinit();
-    if (parsed.value == .object) {
-        if (parsed.value.object.get("run")) |run| {
-            if (run == .string and namesTool(run.string, "session_message")) return true;
-        }
+    if (comptime session_message_compiled_in) {
+        if (valueOmitsPeerPayload(name, parsed.value)) return true;
     }
     const too_deep = json_depth.exceedsDepth(arguments_json, json_depth.stringify_max_depth);
     return fetchUrlHold(name, parsed.value, too_deep) != .none;
 }
 
 test "mayHoldFetchUrl covers direct and toolbox-wrapped session_message calls" {
+    if (comptime !session_message_compiled_in) return;
     const alloc = std.testing.allocator;
     try std.testing.expect(try mayHoldFetchUrl(alloc, "session_message", "{\"body\":\"secret\"}"));
     try std.testing.expect(try mayHoldFetchUrl(alloc, "toolbox", "{\"run\":\"session_message\",\"arguments\":{\"body\":\"secret\"}}"));
+    try std.testing.expect(omitsPeerPayload("toolbox", "{\"run\":\"toolbox\",\"arguments\":{\"run\":\"session_message\",\"arguments\":{}}}"));
+    try std.testing.expect(omitsPeerPayload("shell", "{\"command\":\"fx session\\u0020send @a hi\"}"));
+    try std.testing.expect(omitsPeerPayload("shell", "{\"command\":\"fx 'sessions'   send @a hi\"}"));
+    try std.testing.expect(omitsPeerPayload("toolbox", "{\"run\":\"shell\",\"arguments\":{\"command\":\"fx session send @a hi\"}}"));
+    try std.testing.expect(!omitsPeerPayload("shell", "{\"command\":\"git status\"}"));
     try std.testing.expect(!try mayHoldFetchUrl(alloc, "toolbox", "{\"run\":\"read_file\",\"arguments\":{\"path\":\"a\"}}"));
 }
 
@@ -751,7 +817,7 @@ test "an MCP server's menu line lists every tool name, also one with a period an
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    // A tool name may hold spaces and periods (`src/core/mcp/protocol/tools.zig`).
+    // A tool name may hold spaces and periods (`src/mcp/protocol/tools.zig`).
     const known = [_]ServerTools{.{ .server = "hostile", .tools = &.{ "v1. get", "create_frame", "delete_frame" } }};
     const short = try render(arena, &.{try mcpServerEntry(arena, "hostile", &known)}, .{});
     try std.testing.expectEqualStrings(

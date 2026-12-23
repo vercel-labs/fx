@@ -35,7 +35,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync,
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { runTeardownSync } from "../../../evals/eval-helpers";
-import { binary, targetHelpers, testEnvironment, worktree } from "../lib/context";
+import { binary, contentText, stripCarriedContextNotes, targetHelpers, testEnvironment, worktree } from "../lib/context";
 import { TLA_ROOT, outDir, runTlc } from "../lib/tlc";
 
 const SPEC_DIR = join(TLA_ROOT, "runner");
@@ -660,16 +660,6 @@ function nextBlocker(): string | null {
   return null;
 }
 
-function contentText(content: unknown): string {
-  if (typeof content === "string") return content;
-  if (Array.isArray(content)) return content.map(contentText).join("");
-  if (content && typeof content === "object") {
-    const value = content as Record<string, unknown>;
-    return [contentText(value.text), contentText(value.value), contentText(value.content)].join("");
-  }
-  return "";
-}
-
 /// The shell results in one gateway request body, by tool call id.
 function toolResults(body: string): Map<string, string> {
   const results = new Map<string, string>();
@@ -685,7 +675,7 @@ function toolResults(body: string): Map<string, string> {
 
 function parseJson(text: string): Record<string, any> | null {
   try {
-    const value = JSON.parse(text);
+    const value = JSON.parse(stripCarriedContextNotes(text));
     return value && typeof value === "object" ? value : null;
   } catch {
     return null;

@@ -974,12 +974,22 @@ fn fileMutationAuthorizationMayUseAutoReview(
         !fileMutationTargetsContainConfiguredAsk(authorization.policy_targets);
 }
 
+fn inputIsPeerTainted(input: Input) bool {
+    const rt = input.permission_review_turn orelse return false;
+    if (rt.peer_tainted) return true;
+    for (rt.current_turn_untrusted_messages) |message| {
+        if (message.role == .user and message.author == .peer) return true;
+    }
+    return false;
+}
+
 /// Out of memory is returned: a check lost to it would let a guidance file skip the review.
 fn fileMutationAuthorizationMayBypassAutoReview(
     arena: Allocator,
     input: Input,
     authorization: file_mutation_contract.FileExecutionAuthorization,
 ) !bool {
+    if (inputIsPeerTainted(input)) return false;
     const prepared = authorization.prepared orelse return false;
     const intent = authorization.approval_intent orelse return false;
     const target_path = authorization.policy_targets.canonical_target_path;
@@ -1158,18 +1168,26 @@ fn reviewRequestForCall(
         };
     var review_turn = input.permission_review_turn orelse
         return error.PermissionReviewContextUnavailable;
+    if (review_turn.opening_peer_message != null) review_turn.peer_tainted = true;
     for (review_turn.current_turn_untrusted_messages) |message| {
         if (message.role == .user and message.author == .peer) {
             review_turn.peer_tainted = true;
             break;
         }
     }
+    const scan_messages: []const types.ChatMessage = if (review_turn.opening_peer_message) |opening| blk: {
+        const combined = try arena.alloc(types.ChatMessage, review_turn.current_turn_untrusted_messages.len + 1);
+        combined[0] = .{ .role = .user, .author = .peer, .content = opening };
+        @memcpy(combined[1..], review_turn.current_turn_untrusted_messages);
+        break :blk combined;
+    } else review_turn.current_turn_untrusted_messages;
     const prior_tool_results = try permission_auto_classifier.selectPriorToolResults(
         arena,
-        review_turn.current_turn_untrusted_messages,
+        scan_messages,
         review_turn.target_call_id,
     );
     review_turn.current_turn_untrusted_messages = &.{};
+    review_turn.opening_peer_message = null;
     return .{
         .review_turn = review_turn,
         .proven_bindings = try provenBindingsForAction(arena, action),
@@ -1434,9 +1452,7 @@ fn reviewedActionText(action: permission_auto_classifier.Action) []const u8 {
 }
 
 fn omitsPeerReviewPayload(call: ToolCall) bool {
-    if (toolbox.isSessionMessageCall(call.name, call.arguments_json)) return true;
-    return (std.mem.eql(u8, call.name, "shell") or std.mem.eql(u8, call.name, "run_command")) and
-        (std.mem.find(u8, call.arguments_json, "session send") != null or std.mem.find(u8, call.arguments_json, "sessions send") != null);
+    return toolbox.omitsPeerPayload(call.name, call.arguments_json);
 }
 
 /// Records a review for `/trace`. With no reviewed action, as when no review
@@ -1461,7 +1477,7 @@ fn recordAutoReview(
         .call_id = call.id,
         .tool_name = call.name,
         .action_kind = if (action) |value| @tagName(std.meta.activeTag(value)) else "",
-        .action = if (omit) "" else if (action) |value| reviewedActionText(value) else call.arguments_json,
+        .action = if (omit or tainted) "" else if (action) |value| reviewedActionText(value) else call.arguments_json,
         .reason = trace.reason,
         .rationale = if (omit or tainted) "" else trace.rationale,
         .attempts = trace.attempts,
@@ -1490,7 +1506,7 @@ pub fn recordReusedReviewHold(
         .chat = chat,
         .call_id = call.id,
         .tool_name = call.name,
-        .action = if (omit) "" else call.arguments_json,
+        .action = if (omit or peer_tainted) "" else call.arguments_json,
         .reason = if (evidence_incomplete) "review_evidence_incomplete" else "",
         .rationale = if (omit or peer_tainted) "" else if (caution) |result| result.rationale else "",
         .at_ms = io_mod.milliTimestamp(),
@@ -1875,7 +1891,8 @@ fn resolveOrdinaryPermissionOutcome(
     if (permission_mode == .auto) {
         if (command_call) {
             const command = try runCommandContext(input, arena, call);
-            if (command.execution_mode == .captured and
+            if (!inputIsPeerTainted(input) and
+                command.execution_mode == .captured and
                 command.monitor_kind != .scheduled and
                 try command_effect.knownReversibleAutoCommand(
                     arena,
@@ -2594,9 +2611,10 @@ fn requestPermissionOutcomeResolved(
     const shell_grant_call = builtin_tools_built and std.mem.eql(u8, permissions.permissionNameForTool(permission_name), "bash");
     if (shell_grant_call) shell_snapshot.processOwner().checkStartupFiles();
     const is_reload = shell_grant_call and try shellCallRequestsReload(arena, call);
-    // A reload changes what the command means, so earlier approvals do not
-    // cover it.
-    const grants_apply = !is_reload;
+    // A reload changes what the command means, and a peer-tainted turn cannot
+    // reuse earlier session grants without fresh review/approval.
+    const peer_tainted = inputIsPeerTainted(input);
+    const grants_apply = !is_reload and !peer_tainted;
     const prior_exact_grants: []const PermissionGrant = if (prior) |approved| blk: {
         if (approved.human_approval.kind == .none) break :blk &.{};
         const command_matches = switch (approved.authority) {
@@ -2751,7 +2769,7 @@ fn requestPermissionOutcomeResolved(
         );
     }
 
-    if (all_targets_authorized_by_rule) {
+    if (all_targets_authorized_by_rule and !peer_tainted) {
         return bindVisionPathExecutionAuthority(withShellGrantEpoch(try permissionOutcomeForDecision(
             input,
             arena,
@@ -2797,7 +2815,7 @@ fn requestPermissionOutcomeResolved(
         );
     }
     // A hook approval replaces the reviewer and the prompt; rules and grants above keep their own label.
-    if (hook_permission == .allow and !configured_ask) {
+    if (hook_permission == .allow and !configured_ask and !peer_tainted) {
         return bindVisionPathExecutionAuthority(
             try permissionOutcomeForDecision(input, arena, call, .once, .hook),
             vision_path_authority,

@@ -26,67 +26,96 @@ const Contact = contact_mod.Contact;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
-pub const folder_name = "intercom";
+const folder_name = "intercom";
 const v2_dir_name = "v2";
 const tmp_dir_name = ".tmp";
+const take_lock_name = ".take.lock";
 const record_suffix = ".json";
 const lock_suffix = ".lock";
-pub const nonce_bytes = 16;
+const tmp_suffix = ".tmp";
+const nonce_bytes = 16;
 /// `<id>.<nonce16>`
 pub const stem_buffer_bytes = contact_mod.max_id_bytes + 1 + nonce_bytes;
 /// `<id>.<nonce16>.{json,lock}` (128 + 1 + 16 + 5 = 150)
 const name_buffer_bytes = stem_buffer_bytes + lock_suffix.len;
+/// `<id>.<nonce16>.<rand16>.json.tmp`
+const tmp_name_buffer_bytes = stem_buffer_bytes + 1 + 16 + record_suffix.len + tmp_suffix.len;
 const max_scan_files = 4096;
 const tmp_ttl_ns: i128 = 60 * std.time.ns_per_s;
 
-const OpenFolderError = error{ InvalidScope, NotOwned } || Io.Dir.CreateDirPathOpenError || Io.Dir.OpenError || sys.StatError;
+const OpenFolderError = error{InvalidScope} || sys.PrivateDirError;
+
+/// Both `<home>/intercom/v2/` and `<home>/intercom/v2/<scope>/`, opened with
+/// `O_NOFOLLOW`, effective-UID ownership, and `mode & 0o077 == 0`. Caller
+/// closes both descriptors.
+pub const ScopeDirs = struct {
+    v2: Io.Dir,
+    scope: Io.Dir,
+
+    pub fn close(self: ScopeDirs, io: Io) void {
+        self.scope.close(io);
+        self.v2.close(io);
+    }
+};
 
 /// Opens or creates `<home>/intercom/v2/<scope>/` (and its `.tmp/` child) with
-/// mode `0o700`, verifying UID ownership of each directory. Caller closes it.
-pub fn openScopeFolder(io: Io, home: Io.Dir, scope: []const u8) OpenFolderError!Io.Dir {
+/// mode `0o700`, verifying `O_NOFOLLOW`, effective-UID ownership, and `0o077 == 0`
+/// on each component.
+pub fn openScopeFolder(io: Io, home: Io.Dir, scope: []const u8) OpenFolderError!ScopeDirs {
     if (!sys.validScope(scope)) return error.InvalidScope;
-    var intercom_dir = try home.createDirPathOpen(io, folder_name, .{ .open_options = .{ .iterate = true }, .permissions = .fromMode(0o700) });
+    var intercom_dir = try sys.openOrCreatePrivateDirAt(home, folder_name);
     defer intercom_dir.close(io);
-    if (!sys.isDirOwned(try sys.statFd(intercom_dir.handle))) return error.NotOwned;
 
-    var v2_dir = try intercom_dir.createDirPathOpen(io, v2_dir_name, .{ .open_options = .{ .iterate = true }, .permissions = .fromMode(0o700) });
-    defer v2_dir.close(io);
-    if (!sys.isDirOwned(try sys.statFd(v2_dir.handle))) return error.NotOwned;
+    var v2_dir = try sys.openOrCreatePrivateDirAt(intercom_dir, v2_dir_name);
+    errdefer v2_dir.close(io);
 
-    var scope_dir = try v2_dir.createDirPathOpen(io, scope, .{ .open_options = .{ .iterate = true }, .permissions = .fromMode(0o700) });
+    var scope_dir = try sys.openOrCreatePrivateDirAt(v2_dir, scope);
     errdefer scope_dir.close(io);
-    if (!sys.isDirOwned(try sys.statFd(scope_dir.handle))) return error.NotOwned;
 
-    var tmp_dir = try scope_dir.createDirPathOpen(io, tmp_dir_name, .{ .open_options = .{ .iterate = true }, .permissions = .fromMode(0o700) });
+    var tmp_dir = try sys.openOrCreatePrivateDirAt(scope_dir, tmp_dir_name);
     defer tmp_dir.close(io);
-    if (!sys.isDirOwned(try sys.statFd(tmp_dir.handle))) return error.NotOwned;
 
-    return scope_dir;
+    return .{ .v2 = v2_dir, .scope = scope_dir };
 }
 
 /// Opens an existing `<home>/intercom/v2/<scope>/` read-only without creating
-/// directories. Caller closes it.
-fn openScopeFolderReadOnly(io: Io, home: Io.Dir, scope: []const u8) OpenFolderError!Io.Dir {
+/// directories, returning `null` if any component does not exist.
+fn openScopeFolderReadOnly(io: Io, home: Io.Dir, scope: []const u8) OpenFolderError!?Io.Dir {
     if (!sys.validScope(scope)) return error.InvalidScope;
-    var path_buf: [folder_name.len + 1 + v2_dir_name.len + 1 + sys.max_scope_bytes]u8 = undefined;
-    const rel = std.mem.print(&path_buf, "{s}/{s}/{s}", .{ folder_name, v2_dir_name, scope }) catch return error.InvalidScope;
-    var scope_dir = try home.openDir(io, rel, .{ .iterate = true });
-    errdefer scope_dir.close(io);
-    if (!sys.isDirOwned(try sys.statFd(scope_dir.handle))) return error.NotOwned;
-    return scope_dir;
+    var intercom_dir = sys.openPrivateDirAt(home, folder_name) catch |err| return if (err == error.FileNotFound) null else err;
+    defer intercom_dir.close(io);
+    var v2_dir = sys.openPrivateDirAt(intercom_dir, v2_dir_name) catch |err| return if (err == error.FileNotFound) null else err;
+    defer v2_dir.close(io);
+    return sys.openPrivateDirAt(v2_dir, scope) catch |err| return if (err == error.FileNotFound) null else err;
 }
 
-/// The sanitized hostname of this computer in `buf` (falls back to `"unknown"`).
+/// The sanitized hostname of this computer, guaranteed to be stored in `buf`
+/// (falls back to `"unknown"` copied into `buf`).
 pub fn hostName(buf: *[contact_mod.max_host_bytes]u8) []const u8 {
-    var system: [std.posix.HOST_NAME_MAX]u8 = undefined;
-    const raw = std.posix.gethostname(&system) catch "";
+    if (comptime !sys.supported) {
+        const fallback = "unknown";
+        @memcpy(buf[0..fallback.len], fallback);
+        return buf[0..fallback.len];
+    }
+    var raw_buf: [contact_mod.max_host_bytes]u8 = undefined;
+    const raw = sys.hostName(&raw_buf);
     return contact_mod.recordHost(raw, buf);
 }
 
-pub const TakeError = error{ Busy, InvalidId, FileLocksUnsupported } ||
-    sys.OpenError || sys.LockError || sys.RenameError || Io.Dir.CreateDirPathOpenError || Io.Dir.Iterator.Error;
-pub const WriteError = error{ IdMismatch, Invalid, RecordTooLarge } ||
-    sys.OpenError || sys.SyncError || sys.RenameError || Io.Dir.CreateDirPathOpenError || error{WriteFailed};
+/// Unlinks `<stem>.json` and `<stem>.lock` inside `dir` (allocation-free, for
+/// exit/close-hook cleanup).
+pub fn unlinkOfferStem(dir: Io.Dir, stem: []const u8) void {
+    var name_buf: [name_buffer_bytes]u8 = undefined;
+    for ([_][]const u8{ record_suffix, lock_suffix }) |ext| {
+        const name = std.mem.print(&name_buf, "{s}{s}", .{ stem, ext }) catch continue;
+        sys.unlinkAt(dir, name);
+    }
+}
+
+const TakeError = error{ Busy, InvalidId, FileLocksUnsupported } ||
+    sys.PrivateDirError || sys.LockError || sys.RenameError || Io.Dir.Iterator.Error;
+const WriteError = error{ IdMismatch, Invalid, RecordTooLarge } ||
+    sys.PrivateDirError || sys.SyncError || sys.RenameError || error{WriteFailed};
 
 /// The lock and record metadata of one chat this process offers. Owned by the
 /// caller; `withdraw` removes its files and closes the lock descriptor.
@@ -111,12 +140,23 @@ pub const Offer = struct {
         return buf[0 .. id.len + 1 + nonce_bytes];
     }
 
-    /// Takes an exclusive nonced lock for `id` in `dir`. Returns `error.Busy`
-    /// if another launch holds an active lock for `id`.
+    /// Takes an exclusive nonced lock for `id` in `dir`, serialized behind a
+    /// non-unlinked `.take.lock` to prevent concurrent dual-owner TOCTOU.
+    /// Returns `error.Busy` if another launch holds an active lock for `id` or
+    /// is mid-take.
     pub fn take(io: Io, dir: Io.Dir, id: []const u8) TakeError!Offer {
         if (!contact_mod.validId(id)) return error.InvalidId;
-        var tmp_dir = try dir.createDirPathOpen(io, tmp_dir_name, .{ .open_options = .{ .iterate = true }, .permissions = .fromMode(0o700) });
+        var tmp_dir = try sys.openOrCreatePrivateDirAt(dir, tmp_dir_name);
         defer tmp_dir.close(io);
+
+        // Non-unlinked scope-level mutex file serializing hasLiveLockForId -> renameAt.
+        const take_lock = try sys.openOrCreateRegularAt(tmp_dir, take_lock_name, 0o600);
+        defer take_lock.close(io);
+        switch (try sys.tryLock(take_lock, true)) {
+            .acquired => {},
+            .busy => return error.Busy,
+            .unsupported => return error.FileLocksUnsupported,
+        }
 
         var nonce: [nonce_bytes]u8 = undefined;
         sys.randomHex16(io, &nonce);
@@ -125,7 +165,7 @@ pub const Offer = struct {
 
         const file = try sys.createExclusiveAt(tmp_dir, lock_name, true, 0o600);
         errdefer {
-            sys.unlinkAt(tmp_dir, lock_name);
+            if (sys.stillAt(tmp_dir, file, lock_name)) sys.unlinkAt(tmp_dir, lock_name);
             file.close(io);
         }
         switch (try sys.tryLock(file, true)) {
@@ -163,22 +203,22 @@ pub const Offer = struct {
         std.crypto.hash.sha2.Sha256.hash(payload, &digest, .{});
         if (self.has_written and std.mem.eql(u8, &digest, &self.last_hash)) return;
 
-        var tmp_dir = try dir.createDirPathOpen(io, tmp_dir_name, .{ .open_options = .{ .iterate = true }, .permissions = .fromMode(0o700) });
+        var tmp_dir = try sys.openOrCreatePrivateDirAt(dir, tmp_dir_name);
         defer tmp_dir.close(io);
         var name_buf: [name_buffer_bytes]u8 = undefined;
         const json_name = formatName(&name_buf, self.chatId(), &self.nonce, record_suffix);
-        sys.unlinkAt(tmp_dir, json_name);
+        var rand16: [16]u8 = undefined;
+        sys.randomHex16(io, &rand16);
+        var tmp_buf: [tmp_name_buffer_bytes]u8 = undefined;
+        const tmp_name = std.mem.print(&tmp_buf, "{s}.{s}.{s}{s}{s}", .{ self.chatId(), &self.nonce, &rand16, record_suffix, tmp_suffix }) catch return error.Invalid;
+        errdefer sys.unlinkAt(tmp_dir, tmp_name);
         {
-            const temp = try sys.createExclusiveAt(tmp_dir, json_name, false, 0o600);
-            errdefer {
-                temp.close(io);
-                sys.unlinkAt(tmp_dir, json_name);
-            }
+            const temp = try sys.createExclusiveAt(tmp_dir, tmp_name, false, 0o600);
+            defer temp.close(io);
             try sys.writeAll(temp, payload);
             try sys.syncFile(temp);
-            temp.close(io);
         }
-        try sys.renameAt(tmp_dir, json_name, dir, json_name);
+        try sys.renameAt(tmp_dir, tmp_name, dir, json_name);
         sys.syncDir(dir);
         self.last_hash = digest;
         self.has_written = true;
@@ -195,7 +235,7 @@ pub const Offer = struct {
 };
 
 /// What one scan found. Everything lives in `arena`; `deinit` frees it.
-pub const Scan = struct {
+const Scan = struct {
     arena: std.heap.ArenaAllocator,
     /// Live chats on this host, deduplicated per session id to the newest
     /// `(started_ms, activity_ms, nonce16)`.
@@ -232,15 +272,14 @@ const ScanOptions = struct {
     now_ms: i64 = 0,
 };
 
-pub const ParsedName = struct {
+const ParsedName = struct {
     id: []const u8,
     nonce: [nonce_bytes]u8,
-    nonce_slice: []const u8,
 };
 
 /// Parses `<id>.<nonce16><suffix>` right-to-left so session ids containing dots
 /// remain unambiguous.
-pub fn parseName(name: []const u8, comptime suffix: []const u8) ?ParsedName {
+fn parseName(name: []const u8, comptime suffix: []const u8) ?ParsedName {
     if (!std.mem.endsWith(u8, name, suffix)) return null;
     const stem = name[0 .. name.len - suffix.len];
     const dot = std.mem.findScalarLast(u8, stem, '.') orelse return null;
@@ -250,7 +289,7 @@ pub fn parseName(name: []const u8, comptime suffix: []const u8) ?ParsedName {
     if (!contact_mod.validId(id)) return null;
     var nonce: [nonce_bytes]u8 = undefined;
     @memcpy(&nonce, nonce_slice);
-    return .{ .id = id, .nonce = nonce, .nonce_slice = nonce_slice };
+    return .{ .id = id, .nonce = nonce };
 }
 
 /// Scans `dir` once without blocking on any lock.
@@ -289,16 +328,21 @@ pub fn scan(alloc: Allocator, io: Io, dir: Io.Dir, options: ScanOptions) (Alloca
     var unreadable: std.ArrayList([]const u8) = .empty;
     var stale: std.ArrayList([]const u8) = .empty;
 
+    var scratch_state: std.heap.ArenaAllocator = .init(alloc);
+    defer scratch_state.deinit();
     for (record_stems.items) |stem| {
+        _ = scratch_state.reset(.retain_capacity);
         const dot = std.mem.findScalarLast(u8, stem, '.').?;
         const id = stem[0..dot];
         var nonce: [nonce_bytes]u8 = undefined;
         @memcpy(&nonce, stem[dot + 1 ..]);
-        switch (try readOne(arena, io, dir, id, &nonce, options)) {
+        switch (try readOne(scratch_state.allocator(), io, dir, id, &nonce, options)) {
             .found => |contact| {
-                const gop = try winners.getOrPut(arena, contact.id);
+                const gop = try winners.getOrPut(arena, id);
                 if (!gop.found_existing or isNewer(contact, &nonce, gop.value_ptr.contact, &gop.value_ptr.nonce)) {
-                    gop.value_ptr.* = .{ .contact = contact, .nonce = nonce };
+                    const cloned = try cloneContact(arena, contact);
+                    gop.key_ptr.* = cloned.id;
+                    gop.value_ptr.* = .{ .contact = cloned, .nonce = nonce };
                 }
             },
             .unreadable => try unreadable.append(arena, id),
@@ -324,6 +368,23 @@ pub fn scan(alloc: Allocator, io: Io, dir: Io.Dir, options: ScanOptions) (Alloca
     return result;
 }
 
+fn cloneContact(arena: Allocator, c: Contact) Allocator.Error!Contact {
+    return .{
+        .id = try arena.dupe(u8, c.id),
+        .title = try arena.dupe(u8, c.title),
+        .folder = try arena.dupe(u8, c.folder),
+        .mode = try arena.dupe(u8, c.mode),
+        .state = c.state,
+        .activity_ms = c.activity_ms,
+        .pid = c.pid,
+        .started_ms = c.started_ms,
+        .host = try arena.dupe(u8, c.host),
+        .blocked = c.blocked,
+        .launch_id = if (c.launch_id) |s| try arena.dupe(u8, s) else null,
+        .doorbell = if (c.doorbell) |s| try arena.dupe(u8, s) else null,
+    };
+}
+
 fn isNewer(a: Contact, a_nonce: *const [nonce_bytes]u8, b: Contact, b_nonce: *const [nonce_bytes]u8) bool {
     if (a.started_ms != b.started_ms) return a.started_ms > b.started_ms;
     if (a.activity_ms != b.activity_ms) return a.activity_ms > b.activity_ms;
@@ -345,17 +406,21 @@ fn readOne(
     const lock_name = formatName(&lock_buf, id, nonce, lock_suffix);
     const json_name = formatName(&json_buf, id, nonce, record_suffix);
 
-    const lock = sys.openRegularAt(dir, lock_name, options.prune_stale) catch |err| return switch (err) {
+    // Open O_RDONLY + LOCK_SH (never O_RDONLY + LOCK_EX, which returns EBADF on NFS).
+    // Even when pruning, an unlocked shared lock proves no live owner holds LOCK_EX.
+    const lock = sys.openRegularAt(dir, lock_name, false) catch |err| return switch (err) {
         error.FileNotFound => .skipped,
         else => .unreadable,
     };
     defer lock.close(io);
 
-    const lock_state = sys.tryLock(lock, options.prune_stale) catch return .unreadable;
+    const lock_state = sys.tryLock(lock, false) catch return .unreadable;
     switch (lock_state) {
         .unsupported => return .unreadable,
         .acquired => {
             if (options.prune_stale and sys.stillAt(dir, lock, lock_name)) {
+                // Upgrade to O_RDWR + LOCK_EX only when pruning, and skip foreign-host records.
+                if (recordIsForeignHost(arena, io, dir, json_name, options.host)) return .skipped;
                 sys.unlinkAt(dir, json_name);
                 sys.unlinkAt(dir, lock_name);
             }
@@ -385,15 +450,30 @@ fn readOne(
     return .{ .found = contact };
 }
 
+fn recordIsForeignHost(arena: Allocator, io: Io, dir: Io.Dir, json_name: []const u8, local_host: []const u8) bool {
+    const file = sys.openRegularAt(dir, json_name, false) catch return false;
+    defer file.close(io);
+    var raw_buf: [contact_mod.max_record_bytes + 1]u8 = undefined;
+    const bytes = sys.readFileLimited(file, &raw_buf, contact_mod.max_record_bytes) catch return false;
+    const contact = contact_mod.decode(arena, bytes) catch return false;
+    return !std.mem.eql(u8, contact.host, local_host);
+}
+
 fn hasLiveLockForId(io: Io, dir: Io.Dir, id: []const u8) Io.Dir.Iterator.Error!bool {
     var it = dir.iterate();
+    var scanned: usize = 0;
     while (try it.next(io)) |entry| {
+        if (scanned == max_scan_files) return true;
+        scanned += 1;
         const parsed = parseName(entry.name, lock_suffix) orelse continue;
         if (!std.mem.eql(u8, parsed.id, id)) continue;
-        const lock = sys.openRegularAt(dir, entry.name, false) catch continue;
+        const lock = sys.openRegularAt(dir, entry.name, false) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return true,
+        };
         defer lock.close(io);
-        const state = sys.tryLock(lock, false) catch continue;
-        if (state == .busy) return true;
+        const state = sys.tryLock(lock, false) catch return true;
+        if (state == .busy or state == .unsupported) return true;
     }
     return false;
 }
@@ -401,32 +481,40 @@ fn hasLiveLockForId(io: Io, dir: Io.Dir, id: []const u8) Io.Dir.Iterator.Error!b
 fn pruneOrphanLock(io: Io, dir: Io.Dir, stem: []const u8) void {
     var buf: [name_buffer_bytes]u8 = undefined;
     const name = std.mem.print(&buf, "{s}{s}", .{ stem, lock_suffix }) catch return;
-    const lock = sys.openRegularAt(dir, name, true) catch return;
+    const lock = sys.openRegularAt(dir, name, false) catch return;
     defer lock.close(io);
-    const state = sys.tryLock(lock, true) catch return;
+    const state = sys.tryLock(lock, false) catch return;
     if (state != .acquired) return;
     if (!sys.stillAt(dir, lock, name)) return;
     sys.unlinkAt(dir, name);
 }
 
 fn sweepTmp(io: Io, dir: Io.Dir, now_ns: i128) void {
-    var tmp_dir = dir.openDir(io, tmp_dir_name, .{ .iterate = true }) catch return;
+    var tmp_dir = sys.openPrivateDirAt(dir, tmp_dir_name) catch return;
     defer tmp_dir.close(io);
     var it = tmp_dir.iterate();
     var scanned: usize = 0;
     while (it.next(io) catch null) |entry| {
         if (scanned == max_scan_files) break;
         scanned += 1;
+        if (std.mem.eql(u8, entry.name, take_lock_name)) continue;
+        const is_lock = std.mem.endsWith(u8, entry.name, lock_suffix);
+        const is_json = std.mem.endsWith(u8, entry.name, record_suffix);
+        const is_tmp = std.mem.endsWith(u8, entry.name, tmp_suffix);
+        if (!is_lock and !is_json and !is_tmp) continue;
         const info = sys.statAtNoFollow(tmp_dir.handle, entry.name) catch continue;
         if (!sys.isRegularOwnedSingleLink(info)) continue;
-        if (now_ns - info.mtime_ns < tmp_ttl_ns) continue;
-        if (std.mem.endsWith(u8, entry.name, lock_suffix)) {
+        if (now_ns -| info.mtime_ns < tmp_ttl_ns) continue;
+        if (is_lock) {
             const lock = sys.openRegularAt(tmp_dir, entry.name, true) catch continue;
             defer lock.close(io);
             if ((sys.tryLock(lock, true) catch .busy) != .acquired) continue;
             if (!sys.stillAt(tmp_dir, lock, entry.name)) continue;
+            // Unlink while the exclusive lock fd is still open.
+            sys.unlinkAt(tmp_dir, entry.name);
+        } else {
+            sys.unlinkAt(tmp_dir, entry.name);
         }
-        sys.unlinkAt(tmp_dir, entry.name);
     }
 }
 
@@ -478,8 +566,9 @@ test "Offer.take and write publish nonced records with zero heap allocations" {
     if (comptime !sys.supported) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    var scope_dir = try openScopeFolder(testing.io, tmp.dir, "0123456789abcdef0123456789abcdef");
-    defer scope_dir.close(testing.io);
+    const scope_dirs = try openScopeFolder(testing.io, tmp.dir, "0123456789abcdef0123456789abcdef");
+    defer scope_dirs.close(testing.io);
+    const scope_dir = scope_dirs.scope;
 
     var offer = try Offer.take(testing.io, scope_dir, "fresh.1");
     defer offer.withdraw(testing.io, scope_dir);
@@ -510,8 +599,9 @@ test "scan is read-only by default and prunes stale records and old tmp files wh
     if (comptime !sys.supported) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    var scope_dir = try openScopeFolder(testing.io, tmp.dir, "scope1");
-    defer scope_dir.close(testing.io);
+    const scope_dirs = try openScopeFolder(testing.io, tmp.dir, "scope1");
+    defer scope_dirs.close(testing.io);
+    const scope_dir = scope_dirs.scope;
 
     var offer = try Offer.take(testing.io, scope_dir, "crashed");
     const nonce = offer.nonce;
@@ -604,10 +694,14 @@ test "scan marks unreadable records and skips foreign hosts and symlinks" {
     try contact_mod.encode(fc, &fw);
     try writeRaw(tmp.dir, "foreign." ++ n ++ ".json", fw.buffered());
 
+    try writeRaw(tmp.dir, "target.json", "{}");
+    try tmp.dir.symLink(testing.io, "target.json", "symlink." ++ n ++ ".lock", .{});
+    try writeRaw(tmp.dir, "symlink." ++ n ++ ".json", "{}");
+
     var res = try scan(testing.allocator, testing.io, tmp.dir, .{ .host = "studio" });
     defer res.deinit();
     try testing.expectEqual(@as(usize, 0), res.found.len);
-    try testing.expectEqual(@as(usize, 1), res.unreadable.len);
+    try testing.expectEqual(@as(usize, 2), res.unreadable.len);
     try testing.expectEqual(@as(usize, 1), res.skipped);
     try testing.expect(exists(tmp.dir, "dirlock." ++ n ++ ".json"));
 }
@@ -616,7 +710,7 @@ test "openScopeFolderReadOnly does not create missing folders" {
     if (comptime !sys.supported) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    try testing.expectError(error.FileNotFound, openScopeFolderReadOnly(testing.io, tmp.dir, "missing"));
+    try testing.expect((try openScopeFolderReadOnly(testing.io, tmp.dir, "missing")) == null);
     try testing.expect(!exists(tmp.dir, folder_name));
 }
 
@@ -624,8 +718,8 @@ test "openScopeFolder creates 0700 directories" {
     if (comptime !sys.supported) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    var dir = try openScopeFolder(testing.io, tmp.dir, "abcd1234");
-    defer dir.close(testing.io);
+    const dirs = try openScopeFolder(testing.io, tmp.dir, "abcd1234");
+    defer dirs.close(testing.io);
     const stat = try tmp.dir.statFile(testing.io, folder_name, .{});
     try testing.expectEqual(@as(std.posix.mode_t, 0o700), @backingInt(stat.permissions) & 0o777);
 }

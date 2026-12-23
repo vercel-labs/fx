@@ -30,7 +30,9 @@ pub const max_title_bytes = contact.max_title_bytes;
 pub const max_host_bytes = contact.max_host_bytes;
 
 pub const stem_buffer_bytes = contacts.stem_buffer_bytes;
+pub const ScopeDirs = contacts.ScopeDirs;
 pub const openScopeFolder = contacts.openScopeFolder;
+pub const unlinkOfferStem = contacts.unlinkOfferStem;
 pub const hostName = contacts.hostName;
 pub const Offer = contacts.Offer;
 pub const scan = contacts.scan;

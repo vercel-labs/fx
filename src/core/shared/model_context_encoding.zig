@@ -376,14 +376,21 @@ pub const project_rules_tag = "project-rules";
 pub const global_rules_tag = "global-rules";
 const agent_mentions_tag = "agent_mentions";
 const user_steering_tag = "user_steering";
+const parent_agent_steering_tag = "parent_agent_steering";
 const carried_tags = [_][]const u8{
     scoped_rules_tag,
     context_update_tag,
     skill_used_tag,
     project_rules_tag,
     global_rules_tag,
+};
+/// Envelope tags fx writes around user/parent steering and `@` mentions. Kept
+/// outside `carried_tags` because `tests/tla/drivers/lib/context.test.ts`
+/// asserts every entry in `carried_tags` is stripped as a carried context note.
+const escaped_envelope_tags = [_][]const u8{
     agent_mentions_tag,
     user_steering_tag,
+    parent_agent_steering_tag,
 };
 /// What a carried tag starts with in text fx escaped.
 const escaped_open = "&lt;";
@@ -397,6 +404,9 @@ fn carriedTagAt(text: []const u8, at: usize) bool {
 
 fn carriedNameAt(text: []const u8, name_start: usize) bool {
     for (carried_tags) |tag| {
+        if (text.len -| name_start >= tag.len and std.ascii.eqlIgnoreCase(text[name_start..][0..tag.len], tag)) return true;
+    }
+    for (escaped_envelope_tags) |tag| {
         if (text.len -| name_start >= tag.len and std.ascii.eqlIgnoreCase(text[name_start..][0..tag.len], tag)) return true;
     }
     return false;

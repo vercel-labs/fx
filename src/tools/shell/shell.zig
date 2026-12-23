@@ -17,6 +17,7 @@ const mcp_call_bridge = @import("../../core/tool_bridge/tool_bridge.zig").bridge
 const child_env = @import("../../core/child_env/child_env.zig");
 const experiments = @import("../../core/config/experiments.zig");
 const io_mod = @import("../../core/shared/io.zig");
+const testing_event = @import("../../core/shared/testing_event.zig");
 const testing_threads = @import("../../core/shared/testing_threads.zig");
 const testing_pid = @import("../../core/shared/testing_pid.zig");
 const self_exe = @import("../../core/shared/self_exe.zig");
@@ -1162,6 +1163,7 @@ fn registerWithBridge(ctx: tool_dispatch.DispatchContext) ?*mcp_call_bridge.Regi
         .workspace_root = if (ctx.workspace_root.len > 0) ctx.workspace_root else null,
         .fx_version = fx_version,
         .mcp_tools = ctx.mcp_call_capability != null,
+        .peer_tainted = ctx.mcp_call_peer_tainted,
     }) catch |err| {
         debug_trace.logf("mcp-call", "shell call not registered with the bridge err={s}", .{@errorName(err)});
         return null;
@@ -1657,6 +1659,22 @@ fn busyRetryDelayMs(attempt: usize) ?u64 {
 /// after it: the one whose check came just before exit began.
 var test_busy_sleeps_after_exit = std.atomic.Value(usize).init(0);
 
+/// Test builds: one-shot signal fired after `retryWhileBusy` logs a busy
+/// refusal and before `waitBusyBackoff` runs. When `hold` is true, the retry
+/// waits on `test_busy_proceed` until the test frees the terminal client.
+var test_busy_refusal_armed = std.atomic.Value(bool).init(false);
+var test_busy_refusal_hold = std.atomic.Value(bool).init(false);
+var test_busy_refused: std.Io.Event = .unset;
+var test_busy_proceed: std.Io.Event = .unset;
+
+fn notifyBusyRefusalForTest() void {
+    if (!test_busy_refusal_armed.swap(false, .acq_rel)) return;
+    const io = io_mod.getIo();
+    const hold = test_busy_refusal_hold.load(.acquire);
+    test_busy_refused.set(io);
+    if (hold) _ = testing_event.setInTime(&test_busy_proceed);
+}
+
 /// Waits `delay_ms` before a refused request runs again. Returns false, at
 /// once, when process exit begins before or during the wait, so exit never
 /// waits out a retry.
@@ -1716,6 +1734,7 @@ fn retryWhileBusy(
                 "{s} refused session_id={s}{s} attempt={d} reason=terminal_busy retry_in_ms={d}",
                 .{ request.what, request.session_id, request.forceText(), attempt, delay_ms },
             );
+            if (comptime builtin.is_test) notifyBusyRefusalForTest();
             if (waitBusyBackoff(ctx, delay_ms)) continue;
             break :give_up .runtime_stopping;
         };
@@ -6819,10 +6838,9 @@ const TtySteeringCancelTest = struct {
         return error.TestUnexpectedResult;
     }
 
-    /// Waits `delay_ms`, then cancels the waits `fill` admitted and takes
-    /// their completions, which frees their slots.
-    fn release(self: *TtySteeringCancelTest, ids: []const terminal_contracts.CorrelationId, delay_ms: u64) void {
-        io_mod.sleep(delay_ms * std.time.ns_per_ms);
+    /// Cancels the waits `fill` admitted and takes their completions, which
+    /// frees their slots.
+    fn release(self: *TtySteeringCancelTest, ids: []const terminal_contracts.CorrelationId) void {
         for (ids) |id| _ = self.client.cancel(id);
         const deadline_ms = io_mod.milliTimestamp() + 10_000;
         for (ids) |id| while (io_mod.milliTimestamp() < deadline_ms) {
@@ -6833,6 +6851,32 @@ const TtySteeringCancelTest = struct {
             }
             io_mod.sleep(5 * std.time.ns_per_ms);
         };
+    }
+
+    /// Waits for `retryWhileBusy` to record a refusal, frees `ids`, then lets
+    /// a held retry proceed. Always releases `ids` and `test_busy_proceed` so a
+    /// timed-out wait never hangs either task.
+    fn releaseAfterRefusal(self: *TtySteeringCancelTest, ids: []const terminal_contracts.CorrelationId) void {
+        defer test_busy_proceed.set(io_mod.getIo());
+        _ = testing_event.setInTime(&test_busy_refused);
+        self.release(ids);
+    }
+};
+
+const BusyRefusalGate = struct {
+    fn arm(hold: bool) void {
+        test_busy_refused.reset();
+        test_busy_proceed.reset();
+        test_busy_refusal_hold.store(hold, .release);
+        test_busy_refusal_armed.store(true, .release);
+    }
+
+    fn disarm() void {
+        test_busy_refusal_armed.store(false, .release);
+        test_busy_refusal_hold.store(false, .release);
+        const io = io_mod.getIo();
+        test_busy_refused.set(io);
+        test_busy_proceed.set(io);
     }
 };
 
@@ -7573,20 +7617,26 @@ test "a turn cancel stops a steered tty command while the terminal client is ful
         }
     }
 
-    // The slots free up while the cancel runs, after its first stop was
-    // refused. The stop runs again and ends the command.
+    // Free the slots after the first stop is refused, then let the retry run
+    // and end the command.
     const io = io_mod.getIo();
+    BusyRefusalGate.arm(true);
+    defer BusyRefusalGate.disarm();
     var releaser: std.Io.Group = .init;
-    releaser.concurrent(io, TtySteeringCancelTest.release, .{ &t, fillers[0..filled], 300 }) catch {
-        t.release(fillers[0..filled], 0);
+    releaser.concurrent(io, TtySteeringCancelTest.releaseAfterRefusal, .{ &t, fillers[0..filled] }) catch {
+        t.release(fillers[0..filled]);
         return error.SkipZigTest;
     };
     // The release task borrows `t` and its fillers: a test that fails before
-    // the await leaves nothing running against them.
-    errdefer _ = releaser.await(io) catch {};
+    // the await disarms the gate and leaves nothing running against them.
+    errdefer {
+        BusyRefusalGate.disarm();
+        releaser.await(io) catch {};
+    }
     try stopSteeringDetached(t.context(), 5);
     // The stops run in the background; a close's shutdown awaits them.
     t.runtime.shutdown();
+    BusyRefusalGate.disarm();
     releaser.await(io) catch {};
     // A stopped command is either marked stopped or already gone.
     if (t.runtime.stateFor(steered)) |state| try std.testing.expect(state != .running);
@@ -7749,7 +7799,7 @@ test "a turn cancel gives up a steered tty stop the full terminal client keeps r
     defer t.alloc.free(steered);
     var fillers: [64]terminal_contracts.CorrelationId = undefined;
     const filled = try t.fill(steered, &fillers);
-    defer t.release(fillers[0..filled], 0);
+    defer t.release(fillers[0..filled]);
 
     // The client stays full, so the graceful and the forced stop each run
     // `max_busy_terminal_attempts` times and give up, and the command still
@@ -7786,21 +7836,24 @@ test "a turn-end lease release runs again while the terminal client is full" {
     var fillers: [64]terminal_contracts.CorrelationId = undefined;
     const filled = try t.fill(steered, &fillers);
 
-    // The slots free up 300 ms into the release, after its first run was
-    // refused, and it runs again.
+    // Free the slots after the release's first run is refused, then let it run
+    // again.
     const io = io_mod.getIo();
+    BusyRefusalGate.arm(true);
+    defer BusyRefusalGate.disarm();
     var releaser: std.Io.Group = .init;
-    releaser.concurrent(io, TtySteeringCancelTest.release, .{ &t, fillers[0..filled], 300 }) catch {
-        t.release(fillers[0..filled], 0);
+    releaser.concurrent(io, TtySteeringCancelTest.releaseAfterRefusal, .{ &t, fillers[0..filled] }) catch {
+        t.release(fillers[0..filled]);
         return error.SkipZigTest;
     };
     const result = releaseAgentWriteLease(t.context(), steered);
+    BusyRefusalGate.disarm();
     releaser.await(io) catch {};
     try result;
 
     // With the client still full at the end, the release gives up.
     const refilled = try t.fill(steered, &fillers);
-    defer t.release(fillers[0..refilled], 0);
+    defer t.release(fillers[0..refilled]);
     try std.testing.expectError(error.TerminalLeaseCleanupFailed, releaseAgentWriteLease(t.context(), steered));
 }
 
@@ -7815,15 +7868,18 @@ test "an unpublished tty close runs again while the terminal client is full" {
     var fillers: [64]terminal_contracts.CorrelationId = undefined;
     const filled = try t.fill(command, &fillers);
 
-    // The slots free up 300 ms into the close, after its first run was
-    // refused, and it runs again and ends the terminal.
+    // Free the slots after the close's first run is refused, then let it run
+    // again and end the terminal.
     const io = io_mod.getIo();
+    BusyRefusalGate.arm(true);
+    defer BusyRefusalGate.disarm();
     var releaser: std.Io.Group = .init;
-    releaser.concurrent(io, TtySteeringCancelTest.release, .{ &t, fillers[0..filled], 300 }) catch {
-        t.release(fillers[0..filled], 0);
+    releaser.concurrent(io, TtySteeringCancelTest.releaseAfterRefusal, .{ &t, fillers[0..filled] }) catch {
+        t.release(fillers[0..filled]);
         return error.SkipZigTest;
     };
     closeTtyBestEffort(t.context(), command);
+    BusyRefusalGate.disarm();
     releaser.await(io) catch {};
 
     // A closed terminal's authority is revoked; a running one still loads.
@@ -7860,13 +7916,14 @@ test "process exit during a busy-client retry ends the steered stop at once and 
     defer t.alloc.free(steered);
     var fillers: [64]terminal_contracts.CorrelationId = undefined;
     const filled = try t.fill(steered, &fillers);
-    defer t.release(fillers[0..filled], 0);
+    defer t.release(fillers[0..filled]);
 
-    // The stop runs in the background and waits between refused runs while
-    // the client stays full; left alone it gives up after about 3.1 s. Its
-    // first run is refused at once, so it waits by now.
+    // Wait for the stop's first run to be refused and enter retry backoff
+    // before triggering process exit.
+    BusyRefusalGate.arm(false);
+    defer BusyRefusalGate.disarm();
     try stopSteeringDetached(t.context(), 5);
-    io_mod.sleep(300 * std.time.ns_per_ms);
+    try std.testing.expect(testing_event.setInTime(&test_busy_refused));
 
     // Exit ends the waits at once, and the stop logs what it dropped.
     const sleeps_before = test_busy_sleeps_after_exit.load(.monotonic);
@@ -7932,15 +7989,23 @@ test "process exit during a busy-client retry of the lease release ends it at on
     defer t.alloc.free(command);
     var fillers: [64]terminal_contracts.CorrelationId = undefined;
     const filled = try t.fill(command, &fillers);
-    defer t.release(fillers[0..filled], 0);
+    defer t.release(fillers[0..filled]);
 
-    // The release waits between refused runs while the client stays full;
-    // its first run is refused at once, so it waits by now.
+    // Wait for the release's first run to be refused and enter retry backoff
+    // before triggering process exit.
+    BusyRefusalGate.arm(false);
+    defer BusyRefusalGate.disarm();
     const io = io_mod.getIo();
     var task: std.Io.Group = .init;
     var result: anyerror!void = {};
     task.concurrent(io, releaseLeaseForTest, .{ t.context(), command, &result }) catch return error.SkipZigTest;
-    io_mod.sleep(300 * std.time.ns_per_ms);
+    {
+        errdefer {
+            t.runtime.terminateForProcessExit();
+            task.await(io) catch {};
+        }
+        try std.testing.expect(testing_event.setInTime(&test_busy_refused));
+    }
 
     const sleeps_before = test_busy_sleeps_after_exit.load(.monotonic);
     t.runtime.terminateForProcessExit();
@@ -7966,14 +8031,22 @@ test "process exit during a busy-client retry of the unpublished tty close ends 
     defer t.alloc.free(command);
     var fillers: [64]terminal_contracts.CorrelationId = undefined;
     const filled = try t.fill(command, &fillers);
-    defer t.release(fillers[0..filled], 0);
+    defer t.release(fillers[0..filled]);
 
-    // The close waits between refused runs while the client stays full; its
-    // first run is refused at once, so it waits by now.
+    // Wait for the close's first run to be refused and enter retry backoff
+    // before triggering process exit.
+    BusyRefusalGate.arm(false);
+    defer BusyRefusalGate.disarm();
     const io = io_mod.getIo();
     var task: std.Io.Group = .init;
     task.concurrent(io, closeTtyBestEffort, .{ t.context(), command }) catch return error.SkipZigTest;
-    io_mod.sleep(300 * std.time.ns_per_ms);
+    {
+        errdefer {
+            t.runtime.terminateForProcessExit();
+            task.await(io) catch {};
+        }
+        try std.testing.expect(testing_event.setInTime(&test_busy_refused));
+    }
 
     const sleeps_before = test_busy_sleeps_after_exit.load(.monotonic);
     t.runtime.terminateForProcessExit();
