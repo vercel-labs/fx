@@ -25,7 +25,10 @@ const runner_threaded_io: Io = Io.Threaded.global_single_threaded.io();
 
 const WatchdogState = struct {
     stop: std.atomic.Value(bool) = .init(false),
-    active: std.atomic.Value(bool) = .init(false),
+    // Monotonic seqlock generation: even = disarmed, odd = armed. Eliminates
+    // ABA races when test A disarms and test B re-arms before the watchdog
+    // re-checks the armed state.
+    generation: std.atomic.Value(u64) = .init(0),
     deadline_ms: std.atomic.Value(i64) = .init(0),
     timeout_s: std.atomic.Value(u64) = .init(0),
     name_ptr: std.atomic.Value(usize) = .init(0),
@@ -37,32 +40,38 @@ const WatchdogState = struct {
     }
 
     fn arm(self: *WatchdogState, io: Io, test_name: []const u8, timeout_s: u64) void {
-        self.name_ptr.store(@intFromPtr(test_name.ptr), .release);
-        self.name_len.store(test_name.len, .release);
-        self.timeout_s.store(timeout_s, .release);
+        const gen = self.generation.load(.monotonic);
+        self.name_ptr.store(@intFromPtr(test_name.ptr), .monotonic);
+        self.name_len.store(test_name.len, .monotonic);
+        self.timeout_s.store(timeout_s, .monotonic);
         const budget_ms: i64 = @intCast(@min(timeout_s, std.math.maxInt(i64) / 1000) * 1000);
-        self.deadline_ms.store(nowMs(io) +| budget_ms, .release);
-        self.active.store(true, .release);
+        self.deadline_ms.store(nowMs(io) +| budget_ms, .monotonic);
+        self.generation.store(gen + 1, .release);
     }
 
     fn disarm(self: *WatchdogState) void {
-        self.active.store(false, .release);
+        const gen = self.generation.load(.monotonic);
+        self.generation.store(gen + 1, .release);
     }
 
     fn run(self: *WatchdogState, io: Io) void {
         while (!self.stop.load(.acquire)) {
-            if (self.active.load(.acquire)) {
-                const deadline = self.deadline_ms.load(.acquire);
-                if (nowMs(io) >= deadline and self.active.load(.acquire)) {
-                    const ptr_int = self.name_ptr.load(.acquire);
-                    const len = self.name_len.load(.acquire);
-                    const seconds = self.timeout_s.load(.acquire);
+            const gen = self.generation.load(.acquire);
+            if ((gen & 1) == 1) {
+                const deadline = self.deadline_ms.load(.monotonic);
+                const ptr_int = self.name_ptr.load(.monotonic);
+                const len = self.name_len.load(.monotonic);
+                const seconds = self.timeout_s.load(.monotonic);
+                // Re-read generation after loading metadata so a disarm/re-arm
+                // cycle cannot fire with a stale deadline or torn name slice.
+                if (nowMs(io) >= deadline and self.generation.load(.acquire) == gen) {
                     var msg_buf: [1024]u8 = undefined;
                     const name: []const u8 = if (ptr_int != 0 and len > 0)
                         @as([*]const u8, @ptrFromInt(ptr_int))[0..@min(len, 768)]
                     else
                         "<unknown>";
                     const msg = std.mem.print(&msg_buf, "\nTIMEOUT ({d}s): {s}\n", .{ seconds, name }) catch "\nTIMEOUT\n";
+                    // Dropped on purpose: stderr write failure cannot be reported right before timeout exit 124 (RULES R3.1).
                     Io.File.stderr().writeStreamingAll(io, msg) catch {};
                     std.process.exit(124);
                 }
@@ -73,19 +82,12 @@ const WatchdogState = struct {
     }
 };
 
-fn isUnnamedTest(test_name: []const u8) bool {
-    const marker = ".test_";
-    const idx = std.mem.findLast(u8, test_name, marker) orelse return false;
-    const tail = test_name[idx + marker.len ..];
-    if (tail.len == 0) return false;
-    for (tail) |ch| {
-        if (ch < '0' or ch > '9') return false;
-    }
-    return true;
-}
-
-fn matchesAny(test_name: []const u8, filters: []const []const u8, skip_unnamed: bool) bool {
-    if (skip_unnamed and isUnnamedTest(test_name)) return false;
+fn shouldRun(
+    test_name: []const u8,
+    filters: []const []const u8,
+    excludes: *const std.StringHashMap(void),
+) bool {
+    if (excludes.contains(test_name)) return false;
     if (filters.len == 0) return true;
     for (filters) |filter| {
         if (std.mem.find(u8, test_name, filter) != null) return true;
@@ -127,12 +129,13 @@ pub fn main(init: std.process.Init.Minimal) void {
     };
 
     var filter_file: ?[]const u8 = null;
+    var exclude_file: ?[]const u8 = null;
     var results_file: ?[]const u8 = null;
     var list_tests = false;
     var allow_tmux = false;
-    var skip_unnamed = false;
     var timeout_s: u64 = 600;
     var filters: std.ArrayList([]const u8) = .empty;
+    var excludes = std.StringHashMap(void).init(alloc);
 
     var index: usize = 1;
     while (index < args.len) : (index += 1) {
@@ -141,8 +144,6 @@ pub fn main(init: std.process.Init.Minimal) void {
             list_tests = true;
         } else if (std.mem.eql(u8, arg, "--allow-tmux")) {
             allow_tmux = true;
-        } else if (std.mem.eql(u8, arg, "--skip-unnamed")) {
-            skip_unnamed = true;
         } else if (std.mem.eql(u8, arg, "--filter-file")) {
             index += 1;
             if (index >= args.len) {
@@ -152,6 +153,15 @@ pub fn main(init: std.process.Init.Minimal) void {
             filter_file = args[index];
         } else if (std.mem.startsWith(u8, arg, "--filter-file=")) {
             filter_file = arg["--filter-file=".len..];
+        } else if (std.mem.eql(u8, arg, "--exclude-file")) {
+            index += 1;
+            if (index >= args.len) {
+                std.debug.print("ci_test_runner: --exclude-file requires a path\n", .{});
+                std.process.exit(2);
+            }
+            exclude_file = args[index];
+        } else if (std.mem.startsWith(u8, arg, "--exclude-file=")) {
+            exclude_file = arg["--exclude-file=".len..];
         } else if (std.mem.eql(u8, arg, "--test-filter")) {
             index += 1;
             if (index >= args.len) {
@@ -225,11 +235,24 @@ pub fn main(init: std.process.Init.Minimal) void {
         }
     }
 
+    if (exclude_file) |path| {
+        const contents = Io.Dir.cwd().readFileAlloc(runner_threaded_io, path, alloc, .limited(8 * 1024 * 1024)) catch |err| {
+            std.debug.print("ci_test_runner: failed to read --exclude-file {s}: {t}\n", .{ path, err });
+            std.process.exit(2);
+        };
+        var lines = std.mem.splitScalar(u8, contents, '\n');
+        while (lines.next()) |raw_line| {
+            const trimmed = std.mem.trimEnd(u8, raw_line, "\r");
+            if (trimmed.len == 0) continue;
+            excludes.put(trimmed, {}) catch std.process.exit(2);
+        }
+    }
+
     if (list_tests) {
         var out_buf: std.ArrayList(u8) = .empty;
         var matched_count: usize = 0;
         for (builtin.test_functions) |test_fn| {
-            if (!matchesAny(test_fn.name, filters.items, skip_unnamed)) continue;
+            if (!shouldRun(test_fn.name, filters.items, &excludes)) continue;
             matched_count += 1;
             out_buf.appendSlice(alloc, test_fn.name) catch std.process.exit(2);
             out_buf.append(alloc, '\n') catch std.process.exit(2);
@@ -284,7 +307,7 @@ pub fn main(init: std.process.Init.Minimal) void {
     var total_log_errors: usize = 0;
 
     for (builtin.test_functions) |test_fn| {
-        if (!matchesAny(test_fn.name, filters.items, skip_unnamed)) continue;
+        if (!shouldRun(test_fn.name, filters.items, &excludes)) continue;
         matched += 1;
 
         testing.allocator_instance = .init(std.heap.page_allocator, .{

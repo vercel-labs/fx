@@ -3665,7 +3665,7 @@
       "required_by": [
         "CI"
       ],
-      "run": "chmod +x zig-out/bin/fx zig-out/test-bundle/other/* zig-out/test-bundle/shards/*\ncodesign --verify zig-out/bin/fx zig-out/test-bundle/shards/fx-test-0"
+      "run": "chmod +x zig-out/bin/fx zig-out/test-bundle/other/* zig-out/test-bundle/shards/*\ncodesign --verify zig-out/bin/fx zig-out/test-bundle/other/* zig-out/test-bundle/shards/*"
     },
     {
       "job": "macos-unit",

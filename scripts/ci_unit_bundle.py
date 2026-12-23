@@ -40,6 +40,7 @@ class BundleError(Exception):
 class ShardProof:
     all_tests: frozenset[str]
     shard_sets: tuple[frozenset[str], ...]
+    shard_excludes: tuple[frozenset[str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -79,12 +80,12 @@ def _list_tests(
     fx_test: pathlib.Path,
     filter_file: pathlib.Path | None = None,
     *,
-    skip_unnamed: bool = False,
+    exclude_file: pathlib.Path | None = None,
     cwd: pathlib.Path | None = None,
 ) -> list[str]:
     argv = [str(fx_test), "--list-tests"]
-    if skip_unnamed:
-        argv.append("--skip-unnamed")
+    if exclude_file is not None:
+        argv.extend(["--exclude-file", str(exclude_file)])
     if filter_file is not None:
         argv.extend(["--filter-file", str(filter_file)])
     proc = child_process.run(argv, timeout_s=120.0, cwd=cwd, text=True, check=False)
@@ -152,29 +153,48 @@ def verify_shard_binaries(
     cwd: pathlib.Path | None = None,
 ) -> ShardProof:
     """Fail-closed 3-set proof across pre-sharded Mach-O/ELF `fx-test` binaries:
-    1. Pairwise disjointness across shard binaries (shard > 0 passes --skip-unnamed).
-    2. Exact named-test union equals every named test in src/ (zero dropped, zero extra),
-       allowing struct-nested `<namespace>.<Container>.test.<desc>` Zig names.
+    1. Pairwise disjointness of all named tests across shard binaries, and
+       lowest-shard ownership of every unnamed test (so every unnamed test
+       compiled into any shard runs exactly once, in the lowest shard that
+       holds it, with duplicates excluded via `--exclude-file`).
+    2. Exact named-test union equals every named test in src/ (zero dropped,
+       zero extra), allowing struct-nested `<namespace>.<Container>.test.<desc>`
+       Zig names, and full union equals the raw union across all shards
+       (named + all unnamed).
     3. Total compiled test count >= len(expected_named)."""
     if not shard_binaries:
         raise BundleError("at least one shard binary is required")
     shard_sets: list[frozenset[str]] = []
-    union_all: set[str] = set()
+    shard_excludes: list[frozenset[str]] = []
+    raw_union_all: set[str] = set()
     union_named: set[str] = set()
+    seen_unnamed: set[str] = set()
+    assigned_union: set[str] = set()
     for idx, binary in enumerate(shard_binaries):
         if not binary.is_file():
             raise BundleError(f"missing shard test binary: {binary}")
-        listed = _list_tests(binary, skip_unnamed=(idx > 0), cwd=cwd)
+        listed = _list_tests(binary, cwd=cwd)
         if len(listed) != len(set(listed)):
             raise BundleError(f"shard binary {binary} --list-tests reported duplicate test names")
         current = frozenset(listed)
-        overlap = union_all & current
+        raw_union_all |= current
+        current_named = {name for name in current if ".test." in name}
+        current_unnamed = current - current_named
+        overlap = union_named & current_named
         if overlap:
             sample = sorted(overlap)[:5]
             raise BundleError(f"shard {idx} ({binary.name}) overlaps earlier shard(s) on {len(overlap)} test(s): {sample}")
-        union_all |= current
-        union_named |= {name for name in current if ".test." in name}
-        shard_sets.append(current)
+        owned_unnamed = current_unnamed - seen_unnamed
+        excluded_unnamed = current_unnamed & seen_unnamed
+        seen_unnamed |= current_unnamed
+        union_named |= current_named
+        owned = frozenset(current_named | owned_unnamed)
+        if assigned_union & owned:
+            sample = sorted(assigned_union & owned)[:5]
+            raise BundleError(f"shard {idx} ({binary.name}) overlaps assigned test(s): {sample}")
+        assigned_union |= owned
+        shard_sets.append(owned)
+        shard_excludes.append(frozenset(excluded_unnamed))
 
     missing, extra = _match_expected_named(union_named, expected_named)
     if missing:
@@ -183,11 +203,20 @@ def verify_shard_binaries(
     if extra:
         sample = sorted(extra)[:5]
         raise BundleError(f"shard binaries contain {len(extra)} unexpected named test(s): {sample}")
-    if len(union_all) < len(expected_named):
+    if assigned_union != raw_union_all:
+        dropped = sorted(raw_union_all - assigned_union)[:5]
+        raise BundleError(f"shard partition dropped {len(raw_union_all - assigned_union)} compiled test(s): {dropped}")
+    if sum(len(s) for s in shard_sets) != len(raw_union_all):
+        raise BundleError("shard partition is not pairwise disjoint across all compiled tests")
+    if len(raw_union_all) < len(expected_named):
         raise BundleError(
-            f"shard binaries compiled {len(union_all)} tests, fewer than the {len(expected_named)} named tests in src/"
+            f"shard binaries compiled {len(raw_union_all)} tests, fewer than the {len(expected_named)} named tests in src/"
         )
-    return ShardProof(all_tests=frozenset(union_all), shard_sets=tuple(shard_sets))
+    return ShardProof(
+        all_tests=frozenset(raw_union_all),
+        shard_sets=tuple(shard_sets),
+        shard_excludes=tuple(shard_excludes),
+    )
 
 
 def verify_shards(
@@ -378,6 +407,38 @@ def run_bundle_shard(
     return proof
 
 
+def _run_shard_binary_with_excludes(
+    *,
+    binary: pathlib.Path,
+    expected_set: frozenset[str],
+    excludes: frozenset[str],
+    timeout_seconds: int,
+    env: dict[str, str],
+    cwd: pathlib.Path | None,
+    label: str,
+) -> RunnerSummary:
+    with tempfile.TemporaryDirectory(prefix="fx-unit-excludes-") as tmp:
+        exclude_file: pathlib.Path | None = None
+        if excludes:
+            exclude_file = pathlib.Path(tmp) / f"{binary.name}.excludes"
+            exclude_file.write_text("\n".join(sorted(excludes)) + "\n", encoding="utf-8")
+        selected = _list_tests(binary, exclude_file=exclude_file, cwd=cwd)
+        if frozenset(selected) != expected_set or len(selected) != len(expected_set):
+            raise BundleError(
+                f"{binary.name} --exclude-file selected {len(selected)} test(s), expected {len(expected_set)}"
+            )
+        argv = [str(binary), "--test-timeout", str(timeout_seconds)]
+        if exclude_file is not None:
+            argv.extend(["--exclude-file", str(exclude_file)])
+        print(f"=== Running {label} ({len(expected_set)} tests) ===", flush=True)
+        summary = _run_binary(argv, env=env, cwd=cwd)
+        if summary.matched != len(expected_set):
+            raise BundleError(
+                f"{binary.name} matched {summary.matched} tests, expected {len(expected_set)} from --list-tests"
+            )
+        return summary
+
+
 def run_sharded_binaries_shard(
     *,
     bundle_dir: pathlib.Path,
@@ -417,19 +478,15 @@ def run_sharded_binaries_shard(
             _run_binary([str(other_bin), "--test-timeout", str(timeout_seconds)], env=env, cwd=cwd)
 
     binary = shard_binaries[shard_index]
-    expected_here = len(proof.shard_sets[shard_index])
-    argv = [str(binary), "--test-timeout", str(timeout_seconds)]
-    if shard_index > 0:
-        argv.append("--skip-unnamed")
-    print(
-        f"=== Running {binary.name} shard {shard_index + 1}/{len(shard_binaries)} ({expected_here} tests) ===",
-        flush=True,
+    _run_shard_binary_with_excludes(
+        binary=binary,
+        expected_set=proof.shard_sets[shard_index],
+        excludes=proof.shard_excludes[shard_index],
+        timeout_seconds=timeout_seconds,
+        env=env,
+        cwd=cwd,
+        label=f"{binary.name} shard {shard_index + 1}/{len(shard_binaries)}",
     )
-    summary = _run_binary(argv, env=env, cwd=cwd)
-    if summary.matched != expected_here:
-        raise BundleError(
-            f"{binary.name} shard {shard_index} matched {summary.matched} tests, expected {expected_here} from --list-tests"
-        )
     return proof
 
 
@@ -513,19 +570,15 @@ def run_sharded_bundle(
 
     for build_idx in assigned:
         binary = shard_binaries[build_idx]
-        expected_here = len(proof.shard_sets[build_idx])
-        argv = [str(binary), "--test-timeout", str(timeout_seconds)]
-        if build_idx > 0:
-            argv.append("--skip-unnamed")
-        print(
-            f"=== Running {binary.name} ({expected_here} tests) ===",
-            flush=True,
+        _run_shard_binary_with_excludes(
+            binary=binary,
+            expected_set=proof.shard_sets[build_idx],
+            excludes=proof.shard_excludes[build_idx],
+            timeout_seconds=timeout_seconds,
+            env=env,
+            cwd=cwd,
+            label=binary.name,
         )
-        summary = _run_binary(argv, env=env, cwd=cwd)
-        if summary.matched != expected_here:
-            raise BundleError(
-                f"{binary.name} matched {summary.matched} tests, expected {expected_here} from --list-tests"
-            )
     return proof
 
 

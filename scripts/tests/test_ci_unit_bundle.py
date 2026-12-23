@@ -17,9 +17,17 @@ from scripts import ci_unit_bundle, zig_text
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 BUILD_ZIG = REPO_ROOT / "build.zig"
 PR_YML = REPO_ROOT / ".github" / "workflows" / "pr.yml"
+CI_RUNNER_ZIG = REPO_ROOT / "src" / "ci_test_runner.zig"
 
 
-def make_fake_runner(path: pathlib.Path, *, all_tests: list[str], extra_exit: int = 0, report_matched: int | None = None) -> None:
+def make_fake_runner(
+    path: pathlib.Path,
+    *,
+    all_tests: list[str],
+    extra_exit: int = 0,
+    report_matched: int | None = None,
+    fail_on: list[str] | None = None,
+) -> None:
     """Create an executable script mimicking ci_test_runner.zig."""
     script = textwrap.dedent(
         f"""\
@@ -29,13 +37,14 @@ def make_fake_runner(path: pathlib.Path, *, all_tests: list[str], extra_exit: in
         ALL_TESTS = {all_tests!r}
         EXTRA_EXIT = {extra_exit!r}
         REPORT_MATCHED = {report_matched!r}
+        FAIL_ON = set({list(fail_on or [])!r})
 
         args = sys.argv[1:]
         list_only = False
         filter_file = None
+        exclude_file = None
         inline_filters = []
         allow_tmux = False
-        skip_unnamed = False
         i = 0
         while i < len(args):
             a = args[i]
@@ -43,13 +52,16 @@ def make_fake_runner(path: pathlib.Path, *, all_tests: list[str], extra_exit: in
                 list_only = True
             elif a == "--allow-tmux":
                 allow_tmux = True
-            elif a == "--skip-unnamed":
-                skip_unnamed = True
             elif a == "--filter-file":
                 i += 1
                 filter_file = args[i]
             elif a.startswith("--filter-file="):
                 filter_file = a.split("=", 1)[1]
+            elif a == "--exclude-file":
+                i += 1
+                exclude_file = args[i]
+            elif a.startswith("--exclude-file="):
+                exclude_file = a.split("=", 1)[1]
             elif a == "--test-filter":
                 i += 1
                 inline_filters.append(args[i])
@@ -74,7 +86,12 @@ def make_fake_runner(path: pathlib.Path, *, all_tests: list[str], extra_exit: in
             with open(filter_file, encoding="utf-8") as fh:
                 filters.extend(line.strip() for line in fh if line.strip())
 
-        candidates = [t for t in ALL_TESTS if not (skip_unnamed and ".test_" in t)]
+        excludes = set()
+        if exclude_file is not None:
+            with open(exclude_file, encoding="utf-8") as fh:
+                excludes.update(line.strip() for line in fh if line.strip())
+
+        candidates = [t for t in ALL_TESTS if t not in excludes]
         if filters:
             matched = [t for t in candidates if any(f in t for f in filters)]
         else:
@@ -87,9 +104,13 @@ def make_fake_runner(path: pathlib.Path, *, all_tests: list[str], extra_exit: in
                 print(t)
             sys.exit(EXTRA_EXIT)
 
+        failed_tests = [t for t in matched if t in FAIL_ON]
         shown = len(matched) if REPORT_MATCHED is None else REPORT_MATCHED
-        sys.stderr.write(f"ci_test_runner: matched={{shown}} passed={{shown}} skipped=0 failed=0 leaks=0 log_errors=0\\n")
-        sys.exit(EXTRA_EXIT)
+        passed = max(0, shown - len(failed_tests))
+        for t in failed_tests:
+            sys.stderr.write(f"FAIL (TestExpectedEqual): {{t}}\\n")
+        sys.stderr.write(f"ci_test_runner: matched={{shown}} passed={{passed}} skipped=0 failed={{len(failed_tests)}} leaks=0 log_errors=0\\n")
+        sys.exit(1 if failed_tests else EXTRA_EXIT)
         """
     )
     path.write_text(script, encoding="utf-8")
@@ -291,6 +312,77 @@ class ShardedBinaryProofTests(unittest.TestCase):
             with self.assertRaisesRegex(ci_unit_bundle.BundleError, "unexpected"):
                 ci_unit_bundle.verify_shard_binaries([b0, b_extra], expected_named=expected)
 
+    def test_unnamed_tests_owned_by_lowest_shard_and_full_union_preserved(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            b0 = root / "fx-test-0"
+            b1 = root / "fx-test-1"
+            make_fake_runner(b0, all_tests=["a.test.one", "main.test_0", "shared.test_0"])
+            make_fake_runner(
+                b1,
+                all_tests=[
+                    "b.test.two",
+                    "shared.test_0",
+                    "core.intercom.intercom.test_0",
+                    "core.rex_rule.rex_rule.test_0",
+                ],
+            )
+            expected = frozenset({"a.test.one", "b.test.two"})
+            proof = ci_unit_bundle.verify_shard_binaries([b0, b1], expected_named=expected)
+            self.assertEqual(
+                proof.all_tests,
+                frozenset({
+                    "a.test.one",
+                    "b.test.two",
+                    "main.test_0",
+                    "shared.test_0",
+                    "core.intercom.intercom.test_0",
+                    "core.rex_rule.rex_rule.test_0",
+                }),
+            )
+            self.assertEqual(proof.shard_sets[0], frozenset({"a.test.one", "main.test_0", "shared.test_0"}))
+            self.assertEqual(
+                proof.shard_sets[1],
+                frozenset({"b.test.two", "core.intercom.intercom.test_0", "core.rex_rule.rex_rule.test_0"}),
+            )
+            self.assertEqual(proof.shard_excludes[0], frozenset())
+            self.assertEqual(proof.shard_excludes[1], frozenset({"shared.test_0"}))
+
+    def test_planted_failing_unnamed_test_in_shard_1_fails_run(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            bundle = root / "test-bundle"
+            (bundle / "other").mkdir(parents=True)
+            (bundle / "manifest.json").write_text(json.dumps({"other": []}), encoding="utf-8")
+            b0 = root / "fx-test-0"
+            b1 = root / "fx-test-1"
+            make_fake_runner(b0, all_tests=["a.test.one", "shared.test_0"])
+            make_fake_runner(
+                b1,
+                all_tests=["b.test.two", "shared.test_0", "planted.test_0"],
+                fail_on=["planted.test_0"],
+            )
+            expected = frozenset({"a.test.one", "b.test.two"})
+            # Shard 0 passes because planted.test_0 is only in shard 1.
+            ci_unit_bundle.run_sharded_binaries_shard(
+                bundle_dir=bundle,
+                shard_index=0,
+                shard_binaries=[b0, b1],
+                expected_named=expected,
+                timeout_seconds=60,
+                cwd=root,
+            )
+            # Shard 1 MUST execute planted.test_0 and fail closed.
+            with self.assertRaisesRegex(ci_unit_bundle.BundleError, "exited with status 1"):
+                ci_unit_bundle.run_sharded_binaries_shard(
+                    bundle_dir=bundle,
+                    shard_index=1,
+                    shard_binaries=[b0, b1],
+                    expected_named=expected,
+                    timeout_seconds=60,
+                    cwd=root,
+                )
+
     def test_run_binary_provides_open_idle_stdin_pipe(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
@@ -340,6 +432,19 @@ class WiringTests(unittest.TestCase):
         self.assertIn("-Dportable-test-paths=true", pr)
         self.assertIn("python3 -m scripts.ci_unit_bundle build-filters", pr)
         self.assertIn("python3 -m scripts.ci_unit_bundle run-sharded", pr)
+        self.assertIn(
+            "codesign --verify zig-out/bin/fx zig-out/test-bundle/other/* zig-out/test-bundle/shards/*",
+            pr,
+        )
+        build_start = pr.index("  macos-unit-build:\n")
+        unit_start = pr.index("  macos-unit:\n", build_start)
+        self.assertIn("    timeout-minutes: 45\n", pr[build_start:unit_start])
+
+    def test_runner_supports_exclude_file_and_monotonic_watchdog_generation(self) -> None:
+        runner = zig_text.read(CI_RUNNER_ZIG)
+        self.assertIn("--exclude-file", runner)
+        self.assertIn("generation: std.atomic.Value(u64)", runner)
+        self.assertNotIn("--skip-unnamed", runner)
 
 
 if __name__ == "__main__":

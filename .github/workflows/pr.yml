@@ -4104,7 +4104,7 @@ jobs:
     needs: [plan]
     if: contains(fromJSON(needs.plan.outputs.groups), 'macos')
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       AI_GATEWAY_API_KEY: ""
       VERCEL_OIDC_TOKEN: ""
@@ -4196,7 +4196,7 @@ jobs:
       - name: Restore executable bits and verify Mach-O signatures
         run: |
           chmod +x zig-out/bin/fx zig-out/test-bundle/other/* zig-out/test-bundle/shards/*
-          codesign --verify zig-out/bin/fx zig-out/test-bundle/shards/fx-test-0
+          codesign --verify zig-out/bin/fx zig-out/test-bundle/other/* zig-out/test-bundle/shards/*
 
       - name: Test signing and release routing
         if: matrix.shard == 0
