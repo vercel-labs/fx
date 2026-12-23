@@ -68,16 +68,19 @@ pub fn QuestionRuntime(comptime App: type) type {
             }
             const route_recovery = isRouteRecoveryPrompt(agent);
             const mcp_elicitation = isMcpElicitationPrompt(agent);
+            // A /compact's question belongs to no turn: Esc answers it No,
+            // and the compaction's own line says so.
+            const compaction = isCompactionPrompt(agent);
             interrupt.traceInterruptRequested(app, agent, "input_question");
             // The turn the cancel reached, kept before the worker can end it
             // and clear its id.
             var cancelled_turn: ?agents.NoticeTurn = null;
-            if (!route_recovery) {
+            if (!route_recovery and !compaction) {
                 if (comptime @hasDecl(App, "noteUserStop")) app.noteUserStop(agent);
                 cancelled_turn = interrupt.cancelShownTurn(agent, .kept_in_log, interrupt.cancelQuestion(app));
             }
             app_worker_runtime.Runtime(App).clearPacer(app, agent, "cancel_question");
-            if (!route_recovery and !mcp_elicitation) try finalizeQuestionTranscript(app, agent, .{ .cancelled = cancelled_turn });
+            if (!route_recovery and !mcp_elicitation and !compaction) try finalizeQuestionTranscript(app, agent, .{ .cancelled = cancelled_turn });
             try agent.worker.submitQuestionBatchAnswer(std.heap.c_allocator, null, null);
             agent.question_prompt.discard(app.alloc, "cancelled");
             app.input_runtime.input_limit_rejection = input_limit_rejection.clear();
@@ -106,7 +109,7 @@ pub fn QuestionRuntime(comptime App: type) type {
                 labels.appendAssumeCapacity(entry.answer.?);
             }
 
-            if (!isRouteRecoveryPrompt(agent) and !isMcpElicitationPrompt(agent)) {
+            if (!isRouteRecoveryPrompt(agent) and !isMcpElicitationPrompt(agent) and !isCompactionPrompt(agent)) {
                 try finalizeQuestionTranscript(app, agent, .answered);
             }
             try agent.worker.submitQuestionBatchAnswer(std.heap.c_allocator, labels.items, null);
@@ -143,6 +146,14 @@ pub fn QuestionRuntime(comptime App: type) type {
             const Worker = @TypeOf(agent.worker);
             if (comptime @hasDecl(Worker, "pendingQuestionBatchSource")) {
                 return agent.worker.pendingQuestionBatchSource() == worker_runtime.QuestionPromptSource.mcp_elicitation;
+            }
+            return false;
+        }
+
+        fn isCompactionPrompt(agent: *AppAgent) bool {
+            const Worker = @TypeOf(agent.worker);
+            if (comptime @hasDecl(Worker, "pendingQuestionBatchSource")) {
+                return agent.worker.pendingQuestionBatchSource() == worker_runtime.QuestionPromptSource.compaction;
             }
             return false;
         }

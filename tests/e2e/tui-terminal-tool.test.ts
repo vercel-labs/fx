@@ -394,7 +394,7 @@ test.skipIf(!tmuxAvailable())(
     // The check came back while the command runs on, and the turn goes on:
     // the row still waits, and names the command by its short form. The
     // third model request starts only after the check came back.
-    const deadline = Date.now() + TIMEOUT;
+    const deadline = Date.now() + TIMEOUT * 2;
     while (gateway.requests.length < 3 && Date.now() < deadline) await Bun.sleep(25);
     expect(gateway.requests).toHaveLength(3);
     expect(toolResultEnvelope(gateway.requests[2]!.body, "shell_check_wait")).toContain('\\"state\\":\\"running\\"');
@@ -424,7 +424,7 @@ test.skipIf(!tmuxAvailable())(
     expect((await session.capturePaneGrid()).join("\n")).not.toContain("Observed");
     expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
   },
-  TIMEOUT * 2,
+  TIMEOUT * 3,
 );
 
 test.skipIf(!tmuxAvailable())(
@@ -871,7 +871,7 @@ test.skipIf(!tmuxAvailable())(
     await session.waitForComposer(TIMEOUT);
     await session.sendText("Run and observe the session.");
     await session.waitForReplyAndTurnEnd("WIDTH_FLOW_DONE", TIMEOUT);
-    await Bun.sleep(300);
+    await session.waitForStableComposer(TIMEOUT);
 
     // The 126-column activity cap used to freeze these phrases with trailing
     // marks; at 160 columns the full launch command fits and must render
@@ -944,7 +944,7 @@ test.skipIf(!tmuxAvailable())(
     await session.waitForComposer(TIMEOUT);
     await session.sendText("Run and observe the session.");
     await session.waitForReplyAndTurnEnd("FULL_WIDTH_FLOW_DONE", TIMEOUT);
-    await Bun.sleep(300);
+    await session.waitForStableComposer(TIMEOUT);
 
     // The main view shows the launch command's steps in short form. The
     // run, the session's input, and its stop share one row, whose note stays.

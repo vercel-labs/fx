@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const question_prompt = @import("../../core/agent/question_prompt.zig");
 const approval_decision = @import("../../core/permissions/approval_decision.zig");
@@ -14,6 +15,7 @@ const clipboard_protocol = @import("../terminal/clipboard_protocol.zig");
 const cursor_probe = @import("../terminal/cursor_probe.zig");
 const launch_cursor = @import("../terminal/launch_cursor.zig");
 const mode_rearm = @import("../terminal/mode_rearm.zig");
+const ui_terminal = @import("../terminal/terminal.zig");
 const theme_monitor = @import("../terminal/theme_monitor.zig");
 const gesture_state = @import("../../core/input/gesture_state.zig");
 const horizontal_navigation = @import("../../core/input/horizontal_navigation.zig");
@@ -39,6 +41,7 @@ const InsertResult = composer_insertion.InsertResult;
 const DeferredTerminalInputSource = enum {
     theme_monitor,
     cursor_probe,
+    launch_cursor,
 };
 
 const TerminalInputOwner = enum {
@@ -129,7 +132,8 @@ fn withApprovalInput(
         .raw => |raw| input_action.TerminalInputEvent{ .raw = .{
             .byte = raw.byte,
             .composer_shortcut = raw.composer_shortcut,
-            .approval_action = approvalActionFromRawByte(raw.byte),
+            .approval_action = if (raw.from_control_string_replay) null else approvalActionFromRawByte(raw.byte),
+            .from_control_string_replay = raw.from_control_string_replay,
         } },
         .action => |decoded| input_action.TerminalInputEvent{ .action = .{
             .action = decoded.action,
@@ -251,10 +255,11 @@ fn withQuestionInput(
             .byte = raw.byte,
             .composer_shortcut = raw.composer_shortcut,
             .approval_action = raw.approval_action,
-            .question_action = questionActionFromRawByte(
+            .question_action = if (raw.from_control_string_replay) null else questionActionFromRawByte(
                 raw.byte,
                 freeform_selected,
             ),
+            .from_control_string_replay = raw.from_control_string_replay,
         } },
         .action => |decoded| input_action.TerminalInputEvent{ .action = .{
             .action = decoded.action,
@@ -620,6 +625,14 @@ pub const Runtime = struct {
     /// Session-scoped toggle for kitty paste events (DEC mode 5522). Turned
     /// off if the terminal denies clipboard access (`EPERM`) for a paste event.
     paste_events_enabled: bool = true,
+    /// Temporary suppression of DEC mode 5522 committed to the terminal while a
+    /// decision or auth surface is visible (R4.1, R1.8).
+    paste_events_suppressed_for_decision: bool = false,
+    /// Desired DEC mode 5522 suppression state for the next committed frame.
+    decision_paste_events_desired_suppressed: bool = false,
+    /// True while the footer shows the orphan control-string recovery hint on a
+    /// decision or auth surface so bytes are never dropped silently (R3.8).
+    orphan_discard_hint_shown: bool = false,
     /// Set once the terminal has sent a paste-event listing, which proves it
     /// has mode 5522 on. Ctrl+V on a local Linux session asks the terminal
     /// for an image only after this is set.
@@ -639,11 +652,59 @@ pub const Runtime = struct {
     deferred_session_completed_end: usize = 0,
     native_clear_probe: native_clear_probe_runtime.Runtime = .{},
     terminal_action_decoder: terminal_action_decoder.Decoder = .{},
+    /// One-shot flag set when a quiet escape timeout flushes a user action
+    /// inside `collect_facts`, so `loopPollTimeoutMs` paints the resulting
+    /// frame immediately (`0 ms`) instead of sleeping another `active_ms` tick.
+    quiet_input_frame_due: bool = false,
 
     /// True while the terminal has shown paste-event support and fx has not
     /// turned paste events off after a denial.
     pub fn pasteEventsProven(self: *const Runtime) bool {
         return self.paste_events_seen and self.paste_events_enabled;
+    }
+
+    /// True when DEC mode 5522 should currently be active on the terminal:
+    /// enabled for the session and not suppressed for a visible decision/auth
+    /// surface (R1.8).
+    pub fn pasteEventsActiveOnTerminal(self: *const Runtime) bool {
+        return self.paste_events_enabled and !self.decision_paste_events_desired_suppressed;
+    }
+
+    /// Computes the frame-attached DEC mode 5522 transition needed to reconcile
+    /// the terminal's committed suppression state with the desired state (R1.8).
+    pub fn pendingPasteEventsTransition(
+        self: *const Runtime,
+        tmux: ?[]const u8,
+    ) ui_terminal.PasteEventsTransition {
+        if (comptime builtin.target.os.tag == .wasi) return .none;
+        if (tmux != null or !self.paste_events_enabled) return .none;
+        if (self.decision_paste_events_desired_suppressed and !self.paste_events_suppressed_for_decision) {
+            return .disable;
+        }
+        if (!self.decision_paste_events_desired_suppressed and self.paste_events_suppressed_for_decision) {
+            return .enable;
+        }
+        return .none;
+    }
+
+    /// Records that the frame carrying `transition` committed on the wire.
+    pub fn commitPasteEventsTransition(
+        self: *Runtime,
+        transition: ui_terminal.PasteEventsTransition,
+    ) void {
+        switch (transition) {
+            .none => {},
+            .disable => {
+                self.paste_events_suppressed_for_decision = true;
+                self.terminal_theme_monitor.beginDecisionFence();
+                debug_trace.logf("clipboard", "decision_paste_events_suppressed active=true", .{});
+            },
+            .enable => {
+                self.paste_events_suppressed_for_decision = false;
+                self.terminal_theme_monitor.clearDecisionFence();
+                debug_trace.logf("clipboard", "decision_paste_events_suppressed active=false", .{});
+            },
+        }
     }
 
     pub fn deinit(self: *Runtime, alloc: Allocator) void {
@@ -652,6 +713,7 @@ pub const Runtime = struct {
         self.deferred_session_input.deinit(alloc);
         self.native_clear_probe.deinit(alloc);
         self.terminal_clipboard_reader.deinit(alloc);
+        self.terminal_theme_monitor.deinit();
     }
 
     pub fn hasDeferredSessionInput(self: *const Runtime) bool {
@@ -726,7 +788,8 @@ pub const Runtime = struct {
     pub fn hasPendingTerminalInput(self: *const Runtime) bool {
         return self.hasPendingTerminalAction() or
             self.terminal_theme_monitor.hasPendingInput() or
-            self.terminal_cursor_probe.hasPendingInput();
+            self.terminal_cursor_probe.hasPendingInput() or
+            self.terminal_launch_cursor.hasPendingCandidate();
     }
 
     pub fn decodeTerminalByte(
@@ -750,8 +813,36 @@ pub const Runtime = struct {
         return withTerminalInputEnrichment(self.terminal_action_decoder.feedReplay(byte, context), context);
     }
 
-    pub fn terminalActionFlushDue(self: *const Runtime, now_ms: i64, timeout_ms: i64) bool {
-        return self.terminal_action_decoder.flushDue(now_ms, timeout_ms);
+    pub fn nextTerminalActionWakeMs(
+        self: *const Runtime,
+        now_ms: i64,
+        timeout_ms: i64,
+        paste_marker_no_idle_timeout: bool,
+    ) ?i32 {
+        return self.terminal_action_decoder.nextFlushWakeMsWithPolicy(now_ms, timeout_ms, paste_marker_no_idle_timeout);
+    }
+
+    pub fn terminalActionFlushDue(
+        self: *const Runtime,
+        now_ms: i64,
+        timeout_ms: i64,
+        paste_marker_no_idle_timeout: bool,
+    ) bool {
+        return self.terminal_action_decoder.flushDueWithPolicy(now_ms, timeout_ms, paste_marker_no_idle_timeout);
+    }
+
+    pub fn clearPasteMarkerNoIdleTimeout(self: *Runtime) void {
+        self.terminal_action_decoder.clearPasteMarkerNoIdleTimeout();
+    }
+
+    pub fn noteQuietInputFlushed(self: *Runtime) void {
+        self.quiet_input_frame_due = true;
+    }
+
+    pub fn takeQuietInputFrameDue(self: *Runtime) bool {
+        const due = self.quiet_input_frame_due;
+        self.quiet_input_frame_due = false;
+        return due;
     }
 
     pub fn flushTerminalAction(
@@ -759,8 +850,68 @@ pub const Runtime = struct {
         now_ms: i64,
         timeout_ms: i64,
         paste_active: bool,
+        enter_orphan_control_string: bool,
+        paste_marker_no_idle_timeout: bool,
     ) input_action.TerminalInputIngress {
-        return self.terminal_action_decoder.flush(now_ms, timeout_ms, paste_active);
+        return self.terminal_action_decoder.flushWithPolicy(
+            now_ms,
+            timeout_ms,
+            paste_active,
+            enter_orphan_control_string,
+            paste_marker_no_idle_timeout,
+        );
+    }
+
+    /// Whether fx has an outstanding terminal query whose reply arrives as a
+    /// control string (an active OSC 11 background query or OSC 5522 clipboard
+    /// read). When false, unclosed control strings settle at read end with no
+    /// hold so Alt+introducer typing has zero added latency.
+    pub fn expectsControlStringReply(self: *const Runtime) bool {
+        return self.terminal_theme_monitor.expectsControlStringReply() or
+            self.terminal_clipboard_reader.pending();
+    }
+
+    pub fn enterOrphanForIntroducer(self: *Runtime, allow_bel: bool, now_ms: i64) void {
+        self.terminal_action_decoder.enterOrphanForIntroducer(allow_bel, now_ms);
+    }
+
+    pub fn enterOrphanIfInControlString(self: *Runtime, now_ms: i64) void {
+        self.terminal_action_decoder.enterOrphanIfInControlString(now_ms);
+    }
+
+    /// One-line recovery hint shown on a decision or auth surface while orphan
+    /// control-string discard is ignoring bytes so input is never dropped
+    /// silently (R1.8, R3.8).
+    const orphan_control_string_hint = "Ignoring terminal data. Press an arrow key to continue.";
+
+    pub fn orphanDiscardHintText(self: *const Runtime) []const u8 {
+        return if (self.orphanDiscardHintActive()) orphan_control_string_hint else "";
+    }
+
+    pub fn clearOrphanControlString(self: *Runtime, reason: []const u8) bool {
+        return self.terminal_action_decoder.clearOrphanControlString(reason);
+    }
+
+    pub fn orphanDiscardHintActive(self: *const Runtime) bool {
+        return self.terminal_action_decoder.orphanDiscardHintActive();
+    }
+
+    pub fn flushPendingControlString(
+        self: *Runtime,
+        now_ms: i64,
+        question_freeform_selected: bool,
+        enter_orphan_control_string: bool,
+    ) input_action.TerminalInputIngress {
+        return withTerminalInputEnrichment(
+            self.terminal_action_decoder.flushPendingControlString(now_ms, enter_orphan_control_string),
+            .{
+                .now_ms = now_ms,
+                .paste_active = false,
+                .cancel_pending = false,
+                .question_freeform_selected = question_freeform_selected,
+                .orphan_control_string = enter_orphan_control_string,
+            },
+        );
     }
 
     pub fn takeDeferredTerminalInputByte(self: *Runtime) ?u8 {
@@ -769,11 +920,15 @@ pub const Runtime = struct {
             self.deferred_terminal_input_source = .cursor_probe;
             return byte;
         }
-        // A byte read at launch that no launch reader owned, such as a key
-        // typed while fx waited for the cursor answer. It came before every
-        // byte still in the terminal, and no reader has seen it, so it goes
-        // through every one as a fresh byte (no deferred source).
-        return self.terminal_launch_cursor.takeHeldByte();
+        // A byte held from a launch read always arrived before any partial
+        // candidate still sitting in the launch probe; drain it first so wire
+        // order (including split bracketed-paste markers) is never inverted.
+        if (self.terminal_launch_cursor.takeHeldByte()) |byte| return byte;
+        if (self.terminal_launch_cursor.takeDeferredEventLoopByte()) |byte| {
+            self.deferred_terminal_input_source = .launch_cursor;
+            return byte;
+        }
+        return null;
     }
 
     /// Whether the byte `takeDeferredTerminalInputByte` gave last was a
@@ -811,6 +966,10 @@ pub const Runtime = struct {
             .cursor_probe => blk: {
                 std.debug.assert(self.terminal_cursor_probe.consumeDeferredInputDispatch());
                 break :blk .cursor_probe;
+            },
+            .launch_cursor => blk: {
+                std.debug.assert(self.terminal_launch_cursor.consumeDeferredEventLoopDispatch());
+                break :blk .launch_cursor;
             },
         };
     }

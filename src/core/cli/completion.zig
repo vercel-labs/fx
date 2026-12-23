@@ -203,7 +203,7 @@ fn buildModel(arena: Allocator, registry: command_specs.TopLevelRegistry, launch
     _ = try model.node(arena, "");
 
     for (registry.specs) |spec| {
-        if (registry.skipsKind(spec.kind) or spec.hidden_from_top_level_help) continue;
+        if (spec.hidden_from_top_level_help) continue;
         const token = spec.token.slice(registry.blob);
         {
             const root = try model.node(arena, "");

@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import pathlib
 import re
+import subprocess
+import tempfile
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -67,6 +69,60 @@ class TlaVerdictTablesTest(unittest.TestCase):
                     spec, config = fields[0], fields[1]
                     self.assertTrue((folder / f"{spec}.tla").is_file(), f"{where}: no {spec}.tla")
                     self.assertTrue((folder / f"{config}.cfg").is_file(), f"{where}: no {config}.cfg")
+
+
+class TlcDefaultWorkersTest(unittest.TestCase):
+    def _default_workers(self, cfg_text: str, expect: str) -> str:
+        tlc_sh = TLA / "lib" / "tlc.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = pathlib.Path(tmp) / "test.cfg"
+            cfg.write_text(cfg_text, encoding="utf-8")
+            result = subprocess.run(
+                ["sh", "-eu", "-c", '. "$1"; tlc_default_workers "$2" "$3"', "_", str(tlc_sh), str(cfg), expect],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            return result.stdout.strip()
+
+    def test_line_comment_with_open_block_marker_does_not_hide_later_invariants(self) -> None:
+        cfg = (
+            "INIT Init\n"
+            "NEXT Next\n"
+            "\\* note (* not a block comment\n"
+            "INVARIANT Inv1\n"
+            "INVARIANT Inv2\n"
+        )
+        self.assertEqual(self._default_workers(cfg, "Inv1"), "1")
+
+    def test_block_comment_with_line_comment_marker_still_closes_before_invariant(self) -> None:
+        cfg = (
+            "INIT Init\n"
+            "NEXT Next\n"
+            "INVARIANT Inv1\n"
+            "(* note \\* still inside block *) INVARIANT Inv2\n"
+        )
+        self.assertEqual(self._default_workers(cfg, "Inv1"), "1")
+
+    def test_block_and_line_comments_do_not_force_single_worker(self) -> None:
+        cfg = (
+            "INIT Init\n"
+            "NEXT Next\n"
+            "(* INVARIANT IgnoredBlock1\n"
+            "   IgnoredBlock2 *)\n"
+            "INVARIANT (* inline *) TypeOK \\* INVARIANT IgnoredLine\n"
+            "INVARIANT Inv1\n"
+        )
+        self.assertEqual(self._default_workers(cfg, "Inv1"), "auto")
+
+    def test_single_vs_multi_and_special_verdicts(self) -> None:
+        single_with_typeok = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv1\n"
+        self.assertEqual(self._default_workers(single_with_typeok, "Inv1"), "auto")
+        self.assertEqual(self._default_workers(single_with_typeok, "TypeOK"), "1")
+        self.assertEqual(self._default_workers(single_with_typeok, "deadlock"), "1")
+        self.assertEqual(self._default_workers(single_with_typeok, "temporal"), "auto")
+        self.assertEqual(self._default_workers(single_with_typeok, "-"), "auto")
+        self.assertEqual(self._default_workers("INIT Init\nNEXT Next\n", "deadlock"), "auto")
 
 
 if __name__ == "__main__":

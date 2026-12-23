@@ -100,7 +100,7 @@ pub fn commandOf(choice: Choice, row: Row) Command {
     if (choice == .remove) switch (row.status.source) {
         .profile => c.add("--global"),
         .workspace => c.add("--project"),
-        .acp, .mod => {},
+        .acp => {},
     };
     c.add(row.status.name);
     return c;
@@ -128,10 +128,8 @@ pub fn choices(row: Row, out: *[max_choices]Choice) []const Choice {
         out[n] = .reject;
         n += 1;
     }
-    if (s.source != .mod) {
-        out[n] = .remove;
-        n += 1;
-    }
+    out[n] = .remove;
+    n += 1;
     return out[0..n];
 }
 
@@ -834,7 +832,6 @@ test "the status line keeps names inert and never ends inside a character" {
 
 fn testRow(name: []const u8, state: runtime.State, extra: struct {
     source: @FieldType(runtime.Status, "source") = .profile,
-    mod_name: ?[]const u8 = null,
     transport: @FieldType(runtime.Status, "transport") = .http,
     needs_login: bool = false,
     signed_in: bool = false,
@@ -842,7 +839,6 @@ fn testRow(name: []const u8, state: runtime.State, extra: struct {
     return .{ .status = .{
         .name = name,
         .source = extra.source,
-        .mod_name = extra.mod_name,
         .transport = extra.transport,
         .state = state,
         .needs_login = extra.needs_login,
@@ -863,9 +859,6 @@ test "a server's choices start with its next step and end with Remove" {
     try testing.expectEqualSlices(Choice, &.{ .approve, .remove }, choiceList(testRow("a", .rejected, .{ .source = .workspace }), &b));
     try testing.expectEqualSlices(Choice, &.{ .reject, .remove }, choiceList(testRow("a", .idle, .{ .source = .workspace, .transport = .stdio }), &b));
     try testing.expectEqualSlices(Choice, &.{ .login, .logout, .reject, .remove }, choiceList(testRow("a", .retrying, .{ .source = .workspace, .needs_login = true, .signed_in = true }), &b));
-    try testing.expectEqualSlices(Choice, &.{}, choiceList(testRow("a", .idle, .{ .source = .mod, .mod_name = "alpha", .transport = .stdio }), &b));
-    try testing.expectEqualSlices(Choice, &.{.login}, choiceList(testRow("a", .failed, .{ .source = .mod, .mod_name = "alpha", .needs_login = true }), &b));
-    try testing.expectEqualSlices(Choice, &.{.logout}, choiceList(testRow("a", .ready, .{ .source = .mod, .mod_name = "alpha", .signed_in = true }), &b));
     try testing.expect(Choice.remove.asks() and Choice.approve.asks() and Choice.reject.asks());
     try testing.expect(!Choice.login.asks() and !Choice.logout.asks());
 }
@@ -1131,24 +1124,6 @@ test "a move on a short panel starts from the lines it draws" {
     try testing.expectEqual(@as(usize, 7), f.top);
     _ = press(&f, viewOf(&f, &rows, "", few, &.{}), .up);
     try testing.expectEqual(@as(usize, 7), f.top);
-}
-
-test "on a short panel, a tool filter on a server with no choice keeps why or the tool it keeps in view" {
-    const tools = [_]Tool{.{ .name = "echo", .description = "Echo text" }};
-    const r = testRow("modsrv", .ready, .{ .source = .mod });
-    for ([_][]const u8{ "zzz", "echo" }) |filter| {
-        for (1..6) |window| {
-            var s: State = .{ .active = true, .screen = .server, .window = window };
-            const l = serverLayout(r, .{ .ready = &tools }, filter, window);
-            try testing.expectEqual(@as(usize, 0), l.choices);
-            try testing.expect(l.lines() > l.window);
-            filterChanged(&s, .{ .rows = &.{}, .open = r, .layout = l });
-            // The line after the blank says no tool matches, or the tool
-            // that does is on the line after the heading.
-            const must_show = if (l.tools == 0) l.lead + 1 else l.line(0);
-            try testing.expect(must_show >= s.top and must_show < s.top + l.shown());
-        }
-    }
 }
 
 test "on a short panel, Up onto the first choice keeps it in view" {

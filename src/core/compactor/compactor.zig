@@ -36,6 +36,7 @@ const model_provider = @import("../config/model_provider.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const types = @import("../shared/types.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const agent_frame = @import("../shared/agent_frame.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -102,8 +103,8 @@ pub const RecordedToolCall = summarize.RecordedToolCall;
 pub const recordedToolCall = summarize.recordedToolCall;
 
 /// Searches every saved turn, tool call and earlier compaction, and older
-/// conversation archives, for 1 to `max_search_phrases` phrases. Caller owns
-/// the text.
+/// conversation archives, for the first `max_search_phrases` of `phrases`;
+/// the text names any others. Caller owns the text.
 pub fn search(alloc: Allocator, store: Store, phrases: []const []const u8) ![]u8 {
     return records.search(alloc, store, phrases, records.search_result_limit);
 }
@@ -240,6 +241,21 @@ pub const Result = struct {
     }
 };
 
+/// Whether `compact` finds turns to compact in `history` with these
+/// arguments, as its first step decides, before it reports anything or
+/// sends a request. A typed `/compact` that asks the person first checks
+/// this, so it never asks when there is nothing to compact.
+pub fn findsTurns(alloc: Allocator, history: []const types.HistoryTurn, size: Size, route: model_provider.ProviderSelection, fold_every_turn: bool, trace_ctx: debug_trace.TraceContext) !bool {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const chosen = if (fold_every_turn)
+        try window.chooseEverything(arena, history, null, size, route)
+    else
+        try window.choose(arena, history, null, size, route, trace_ctx);
+    return chosen != null;
+}
+
 /// Compacts the conversation. Null when nothing needs compacting. Blocks while
 /// the model writes the summary. `alloc` owns the result, which the caller
 /// frees with `Result.deinit`, or by freeing `alloc` when it is an arena.
@@ -286,7 +302,14 @@ pub fn compact(alloc: Allocator, work: Allocator, request: Request) !?Result {
     var turns = try turnsFrom(out, chosen.older, request.append_messages);
     if (turns.len == 0) return error.NothingToCompact;
     if (caller.bindsReasoning() and !request.fold_every_turn) {
-        const provider_window = if (caller.compactsWithProvider()) try window.atTurnStart(out, request.history, request.active, chosen) else null;
+        // A model that drops the reasoning of what follows its block gets a
+        // block of everything, and no turn stays after it.
+        const provider_window = if (!caller.compactsWithProvider())
+            null
+        else if (caller.keeps_turns_after_block)
+            try window.atTurnStart(out, request.history, request.active, chosen)
+        else
+            try window.chooseEverything(out, request.history, request.active, request.size, route) orelse return error.NothingToCompact;
         // After the provider refused the request for its size, it reads only
         // the part before the kept turns, which earlier requests carried; the
         // whole request no longer fits, so fx's own summary follows instead.
@@ -552,7 +575,7 @@ fn turnsFrom(arena: Allocator, history: []const types.HistoryTurn, append_messag
         var user: []const u8 = "";
         var author: types.MessageAuthor = .user;
         if (projected.len > 0 and projected[0].role == .user and projected[0].context_origin == .user_turn and !projected[0].restored_steering) {
-            user = projected[0].content orelse "";
+            user = try userText(arena, projected[0]);
             author = projected[0].author;
             projected = projected[1..];
         }
@@ -580,7 +603,7 @@ fn appendItems(arena: Allocator, items: *std.ArrayList(summarize.Item), message:
         // summarizer's messages (D93).
         .system => {},
         .user => if (message.context_origin == .user_turn) {
-            try items.append(arena, .{ .user = content });
+            try items.append(arena, .{ .user = try userText(arena, message) });
         } else if (content.len > 0) {
             try items.append(arena, .{ .note = if (message.permission_feedback)
                 try arena.print("Permission feedback: {s}", .{content})
@@ -604,6 +627,21 @@ fn appendItems(arena: Allocator, items: *std.ArrayList(summarize.Item), message:
     }
 }
 
+/// A user message as the compaction keeps it: its text, with a note for
+/// each image it carried. The images leave the conversation with the turn,
+/// so the note tells the model one was there and where the session saved
+/// it. Another agent's message keeps its frame first, so it is never shown
+/// as the user's (`checkpoint.agentOpener`).
+fn userText(arena: Allocator, message: types.ChatMessage) Allocator.Error![]const u8 {
+    const content = message.content orelse "";
+    if (message.images.len == 0) return content;
+    var notes: std.Io.Writer.Allocating = .init(arena);
+    for (message.images) |image| checkpoint.writeImageNote(&notes.writer, image.id, image.savedPath()) catch return error.OutOfMemory;
+    const written = notes.written();
+    if (agent_frame.isFrame(content)) return std.mem.concat(arena, u8, &.{ content, "\n", written[0 .. written.len - 1] });
+    return std.mem.concat(arena, u8, &.{ written, content });
+}
+
 /// The user's answers in a question tool's result. None when the result does
 /// not list answers, as when the question was not answered.
 fn questionAnswers(arena: Allocator, output: []const u8) Allocator.Error![]const []const u8 {
@@ -619,6 +657,18 @@ const AnthropicBinds = struct {
     const vtable: ModelCaller.VTable = .{ .capabilities = undefined, .send = undefined, .binds_reasoning = bindsReasoning };
     const no_policy: ModelCaller.VTable = .{ .capabilities = undefined, .send = undefined };
 };
+
+test "findsTurns says what compact's first step decides: one turn stays, two leave the older one, and a fold takes every turn" {
+    var history: [6]types.HistoryTurn = undefined;
+    for (&history) |*turn| turn.* = .{ .assistant = .{ .user = .{ .text = @constCast("question") }, .assistant = @constCast("answer") } };
+    const size: Size = .{ .compact_at_tokens = 100_000, .usable_tokens = 120_000 };
+    const route: model_provider.ProviderSelection = .{ .provider = .gateway, .model = "anthropic/claude-fable-5.2" };
+    try std.testing.expect(!try findsTurns(std.testing.allocator, history[0..1], size, route, false, .{}));
+    try std.testing.expect(try findsTurns(std.testing.allocator, history[0..2], size, route, false, .{}));
+    try std.testing.expect(try findsTurns(std.testing.allocator, &history, size, route, false, .{}));
+    try std.testing.expect(try findsTurns(std.testing.allocator, history[0..1], size, route, true, .{}));
+    try std.testing.expect(!try findsTurns(std.testing.allocator, history[0..0], size, route, true, .{}));
+}
 
 test "a kept turn's reasoning counts as bound only when its model's provider binds it" {
     var unused: u8 = 0;
@@ -1215,6 +1265,21 @@ test "a message fx sent the model on its own is a note for the summary, never th
     try std.testing.expectEqualStrings("None of the requested images were read by Vision.", items.items[0].note);
     try std.testing.expectEqualStrings("Continue the turn. fx hook context:\nverify", items.items[1].note);
     try std.testing.expectEqualStrings("use the staging key", items.items[2].user);
+}
+
+test "an image's note goes after another agent's frame, so its message is never the user's" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var images = [_]types.ImageAttachment{.{ .id = 3, .path = @constCast("/Users/example/a.png"), .media_type = @constCast("image/png"), .snapshot_path = @constCast("/Users/example/snap ]x.png") }};
+    const note = "[There was an image here (Image #3), saved at \"/Users/example/snap ]x.png\"; read_file it to see it again.]";
+    try std.testing.expectEqualStrings(note ++ "\nlook", try userText(arena, .{ .role = .user, .content = "look", .images = &images }));
+    const report = agent_frame.report_header ++ "{}";
+    const framed = try userText(arena, .{ .role = .user, .content = report, .images = &images });
+    try std.testing.expectEqualStrings(report ++ "\n" ++ note, framed);
+    try std.testing.expectEqualStrings("Subagent report", checkpoint.agentOpener(framed).?);
+    // A message without images is its text, unchanged.
+    try std.testing.expectEqualStrings("look", try userText(arena, .{ .role = .user, .content = "look" }));
 }
 
 /// The handle of a tool's whole output that fx saved separately, when the
