@@ -1598,6 +1598,7 @@ fn serve(
         }
 
         if (!shouldRespondToMessage(&msg)) {
+            // JSON-RPC notifications have no id to reply to; ignore dispatch errors.
             dispatchNotification(&state, alloc, &msg) catch {};
             if (state.terminate_connection) break;
             continue;
@@ -2085,6 +2086,7 @@ fn publishLegacyUrlCompletion(state: *ServerState, id: []u8) void {
     params.writer.writeAll("{\"elicitationId\":") catch return;
     text_utils.writeJsonCompact(id, &params.writer) catch return;
     params.writer.writeByte('}') catch return;
+    // Best-effort completion notification on a void callback.
     state.writer.writeNotification(
         state.alloc,
         "elicitation/complete",
@@ -3435,7 +3437,10 @@ fn startPromptWithInputId(
         jsonrpc.freeMessage(active.alloc, &active.msg);
         active.alloc.destroy(active);
     } else {
-        active.thread = try std.Thread.spawn(.{}, promptWorkerMain, .{active});
+        active.thread = std.Thread.spawn(.{}, promptWorkerMain, .{active}) catch |err| {
+            if (accepts_steering) session.steering.close(state.alloc, "spawn_failed");
+            return err;
+        };
         unused_v2_input_id = null;
         state.active_prompt = active;
     }
@@ -3566,6 +3571,7 @@ fn promptWorkerMain(active: *ActivePrompt) void {
     } else null;
     defer if (finished_steering) |finished| finished.deinit(active.alloc);
     active.reapable.store(true, .seq_cst);
+    // The turn is already reapable; a write error means the client transport is gone.
     publishPromptOutcome(active, outcome) catch {};
     if (finished_steering) |finished| publishSteeringOutcomes(active, outcome, finished) catch {};
     catalog_update.wakeReader(active.state);
@@ -5230,7 +5236,7 @@ fn awaitSkills(state: *ServerState) !void {
     var loaded = try skill_loading.loadSkills(alloc, state.workspace_root, builtin_skills.root_policy);
     errdefer loaded.deinit(alloc);
     skill_runtime.traceDiagnostics("acp_skills", loaded.diagnostics);
-    try state.skills.replaceLoadedWithMods(alloc, loaded.dir, loaded.skills, loaded.diagnostics, loaded.mod_pins);
+    try state.skills.replaceLoaded(alloc, loaded.dir, loaded.skills, loaded.diagnostics);
     loaded = .{};
     state.skills_load_failed = false;
 }
@@ -5691,18 +5697,15 @@ test "ultrafastOverrideRejection accepts only Gateway models with the catalog ca
 
 test "ACP answers an ultrafast override without waiting out a model catalog that cannot connect" {
     // A Gateway catalog on a dead network: its request never connects, and
-    // it fails only when cancelled or once a stalled DNS lookup would give up.
+    // it fails only when released at teardown or once a stalled DNS lookup would give up.
     const UnconnectableCatalog = struct {
-        give_up_ms: i64 = 6_000,
+        give_up_ms: u32 = 6_000,
+        release: std.Io.Event = .unset,
 
-        fn fetch(raw: ?*anyopaque, _: Allocator, input: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
+        fn fetch(raw: ?*anyopaque, _: Allocator, _: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
-            const started_ms = model_catalog.clockMs();
-            while (model_catalog.clockMs() - started_ms < self.give_up_ms) {
-                if (input.cancel_flag) |flag| if (flag.load(.seq_cst)) {
-                    return .{ .failure = .{ .category = .cancellation } };
-                };
-                io_mod.sleep(std.time.ns_per_ms);
+            if (@import("../core/shared/testing_event.zig").setWithin(&self.release, self.give_up_ms)) {
+                return .{ .failure = .{ .category = .cancellation } };
             }
             return .{ .failure = .{ .category = .transport } };
         }
@@ -5727,6 +5730,8 @@ test "ACP answers an ultrafast override without waiting out a model catalog that
         .selected_model = &model,
     };
     defer state.capability_resolver.deinit(state.alloc);
+    // Unblock `fetch` before `capability_resolver.deinit` joins its abandoned thread.
+    defer catalog.release.set(io_mod.getIo());
     state.cfg.auth_mode = .host_managed;
     state.cfg.gateway_models_path = "/v1/models";
     state.cfg.provider_set = @import("../core/gateway/provider_set.zig").gateway_only(.{
@@ -5747,11 +5752,12 @@ test "ACP answers an ultrafast override without waiting out a model catalog that
 
 test "ACP keeps its model catalog when a due refresh cannot connect" {
     // A Gateway catalog that answers, then goes behind a dead network: its
-    // request never connects, and it fails only when cancelled or once a
-    // stalled DNS lookup would give up.
+    // request never connects, and it fails only when released at teardown or
+    // once a stalled DNS lookup would give up.
     const RefreshingCatalog = struct {
         answers: std.atomic.Value(bool) = .init(true),
-        give_up_ms: i64 = 6_000,
+        give_up_ms: u32 = 6_000,
+        release: std.Io.Event = .unset,
 
         fn fetch(raw: ?*anyopaque, alloc: Allocator, input: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
@@ -5766,12 +5772,8 @@ test "ACP keeps its model catalog when a due refresh cannot connect" {
                 try entries.append(alloc, .{ .id = id, .model_type = model_type });
                 return .{ .catalog = entries };
             }
-            const started_ms = model_catalog.clockMs();
-            while (model_catalog.clockMs() - started_ms < self.give_up_ms) {
-                if (input.cancel_flag) |flag| if (flag.load(.seq_cst)) {
-                    return .{ .failure = .{ .category = .cancellation } };
-                };
-                io_mod.sleep(std.time.ns_per_ms);
+            if (@import("../core/shared/testing_event.zig").setWithin(&self.release, self.give_up_ms)) {
+                return .{ .failure = .{ .category = .cancellation } };
             }
             return .{ .failure = .{ .category = .transport } };
         }
@@ -5785,6 +5787,8 @@ test "ACP keeps its model catalog when a due refresh cannot connect" {
         .selected_model = &model,
     };
     defer state.capability_resolver.deinit(state.alloc);
+    // Unblock `fetch` before `capability_resolver.deinit` joins its abandoned thread.
+    defer catalog.release.set(io_mod.getIo());
     state.cfg.minimal_kernel = false;
     state.cfg.auth_mode = .host_managed;
     state.cfg.gateway_models_path = "/v1/models";
@@ -7876,17 +7880,19 @@ test "a catalog load that ends between the ACP loop's send and its wait still wa
     try fixture.request(new_session_line_2);
     try fixture.expectResultReply(2);
     fixture.awaitReadEnded();
-    // The loop's wait read the read's wake, and its take starts the load
-    // the catalog holds.
-    catalog_update.drainWakeForTest(&fixture.state);
+    // `takeEndedStartupRead` joins the startup read worker so its wake byte
+    // has already landed before we drain the pipe while the catalog is held.
     takeEndedStartupRead(&fixture.state);
+    catalog_update.drainWakeForTest(&fixture.state);
     try std.testing.expect(fixture.state.capability_resolver.loadRunning());
     catalog_update.sendLanded(&fixture.state, std.testing.allocator);
 
     // The load ends now, before the loop decides how to wait: its wake byte
     // shows it ended.
-    catalog.released.set(io);
     var wake = [_]std.posix.pollfd{.{ .fd = fixture.state.catalog_wake.fds[0], .events = std.posix.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 0), try std.posix.poll(&wake, 0));
+    catalog.released.set(io);
+    wake[0].revents = 0;
     try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&wake, @intCast(HeldKeychainFixture.oauth_session.FakeOAuthKeychain.hold_limit_ms)));
     try std.testing.expect(fixture.state.capability_resolver.loadEnded());
     // Its byte is gone, as when the loop's last wait read it.
@@ -8058,9 +8064,9 @@ test "a catalog update that waits for working subagents goes out when they go qu
         try fixture.request(new_session_line_2);
         try fixture.expectResultReply(2);
         fixture.awaitReadEnded();
-        catalog_update.drainWakeForTest(&fixture.state);
         // The loop takes the read, which starts the load the catalog holds.
         takeEndedStartupRead(&fixture.state);
+        catalog_update.drainWakeForTest(&fixture.state);
 
         // A subagent works, as after its parent's prompt ended.
         var held: subagent_test_host.HeldWorksForTest = undefined;
@@ -8132,9 +8138,9 @@ test "a catalog update that waits for working subagents goes out when they go qu
         try fixture.request(new_session_line_2);
         try fixture.expectResultReply(2);
         fixture.awaitReadEnded();
-        catalog_update.drainWakeForTest(&fixture.state);
         // The loop takes the read, which starts the load the catalog holds.
         takeEndedStartupRead(&fixture.state);
+        catalog_update.drainWakeForTest(&fixture.state);
 
         // A subagent works, so the prompt sent now skips the catalog wait.
         var held: subagent_test_host.HeldWorksForTest = undefined;
@@ -8218,9 +8224,9 @@ test "a session/load while subagents work keeps the catalog update for a load th
     const session_id = try fixture.sessionIdOf(2);
     defer alloc.free(session_id);
     fixture.awaitReadEnded();
-    catalog_update.drainWakeForTest(&fixture.state);
     // The loop takes the read, which starts the load the catalog holds.
     takeEndedStartupRead(&fixture.state);
+    catalog_update.drainWakeForTest(&fixture.state);
 
     var held: subagent_test_host.HeldWorksForTest = undefined;
     try held.init(false);

@@ -52,14 +52,10 @@ env:
 jobs:
   # The driver tests and the unit tests on transformed code don't feed the
   # candidate, so they run beside it, and aggregate waits for them.
-  unit-tests:
-    name: Unit tests on transformed code (${{ matrix.shard }}/3)
+  driver-tests:
+    name: Test the PGSO driver
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3]
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -76,12 +72,34 @@ jobs:
           llvm: "true"
 
       - name: Test the PGSO driver
-        if: matrix.shard == 1
         env:
           FX_PGSO_LLVM_BIN: ${{ steps.setup.outputs.llvm-bin }}
         run: python3 -m unittest discover -s scripts/pgso/tests -v
 
-      # As in ci.yml: the zsh user profile tests need zsh, and Ubuntu's global
+  unit-tests:
+    name: Unit tests on transformed code (${{ matrix.shard }}/7)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+
+      - name: Require native arm64 host
+        run: test "$(uname -m)" = aarch64
+
+      - name: Setup pinned tools
+        id: setup
+        uses: ./.github/actions/setup-pgso
+        with:
+          llvm: "true"
+
+      # As in pr.yml: the zsh user profile tests need zsh, and Ubuntu's global
       # zshrc runs compinit, which fails without a terminal.
       - name: Install zsh
         run: |
@@ -89,12 +107,14 @@ jobs:
           echo 'skip_global_compinit=1' | sudo tee -a /etc/zsh/zshenv >/dev/null
 
       - name: Run the unit tests on transformed code
+        env:
+          PGSO_BUILD_WORKERS: "2"
         run: |
           python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig
           python3 -m scripts.pgso unit-tests \
             --llvm-bin "${{ steps.setup.outputs.llvm-bin }}" \
             --output-dir "$RUNNER_TEMP/fx-pgso-unit-tests" \
-            --shard "${{ matrix.shard }}/3" \
+            --shard "${{ matrix.shard }}/7" \
             --target aarch64-linux
 
       - name: Upload unit test logs
@@ -103,9 +123,61 @@ jobs:
         with:
           name: pgso-linux-arm64-unit-tests-${{ github.sha }}-shard-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
           overwrite: true
-          path: ${{ runner.temp }}/fx-pgso-unit-tests/logs
+          path: |
+            ${{ runner.temp }}/fx-pgso-unit-tests/manifest.json
+            ${{ runner.temp }}/fx-pgso-unit-tests/unit-summary.json
+            ${{ runner.temp }}/fx-pgso-unit-tests/logs
           if-no-files-found: warn
           retention-days: ${{ inputs.evidence-retention-days || 14 }}
+
+  benchmark-seed:
+    name: Build benchmark seed (${{ matrix.benchmark }})
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        benchmark: [file_index, ui_activity, approval_review]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+
+      - name: Require native arm64 host
+        run: test "$(uname -m)" = aarch64
+
+      - name: Setup pinned tools
+        id: setup
+        uses: ./.github/actions/setup-pgso
+        with:
+          llvm: "true"
+
+      - name: Build benchmark seed and training profile
+        run: |
+          python3 -m scripts.pgso.distributed benchmark-seed \
+            --selector "${{ matrix.benchmark }}" \
+            --target aarch64-linux \
+            --output-dir "$RUNNER_TEMP/fx-pgso-benchmark-seed-${{ matrix.benchmark }}" \
+            --llvm-bin "${{ steps.setup.outputs.llvm-bin }}"
+
+      - name: Upload benchmark seed
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pgso-linux-arm64-benchmark-seed-${{ github.sha }}-${{ matrix.benchmark }}-attempt-${{ github.run_attempt }}
+          overwrite: true
+          path: |
+            ${{ runner.temp }}/fx-pgso-benchmark-seed-${{ matrix.benchmark }}/manifest.json
+            ${{ runner.temp }}/fx-pgso-benchmark-seed-${{ matrix.benchmark }}/failure.json
+            ${{ runner.temp }}/fx-pgso-benchmark-seed-${{ matrix.benchmark }}/heavy/${{ matrix.benchmark }}/ir/pgso/*.bc
+            ${{ runner.temp }}/fx-pgso-benchmark-seed-${{ matrix.benchmark }}/heavy/${{ matrix.benchmark }}/external-control/*
+            ${{ runner.temp }}/fx-pgso-benchmark-seed-${{ matrix.benchmark }}/heavy/${{ matrix.benchmark }}/profiles/merged.profdata
+            ${{ runner.temp }}/fx-pgso-benchmark-seed-${{ matrix.benchmark }}/heavy/${{ matrix.benchmark }}/candidate/*.ll
+            ${{ runner.temp }}/fx-pgso-benchmark-seed-${{ matrix.benchmark }}/heavy/${{ matrix.benchmark }}/logs
+            ${{ runner.temp }}/fx-pgso-benchmark-seed-${{ matrix.benchmark }}/driver-logs
+          if-no-files-found: error
+          retention-days: 14
 
   seed:
     name: Build seed and plan shards
@@ -114,7 +186,6 @@ jobs:
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
       training: ${{ steps.plan.outputs.training }}
-      behavior: ${{ steps.plan.outputs.behavior }}
       measure: ${{ steps.plan.outputs.measure }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -135,6 +206,7 @@ jobs:
 
       - name: Build immutable seed artifacts
         env:
+          PGSO_BUILD_WORKERS: "2"
           # Only release runs ask for it; nightly and dispatched runs build without it.
           FX_GOOGLE_OAUTH_CLIENT_SECRET: ${{ inputs.embed-google-client-secret && secrets.FX_GOOGLE_OAUTH_CLIENT_SECRET || '' }}
         run: |
@@ -150,15 +222,12 @@ jobs:
         id: plan
         run: |
           training="$(python3 -m scripts.pgso.distributed plan --phase training --target aarch64-linux)"
-          behavior="$(python3 -m scripts.pgso.distributed plan --phase behavior --target aarch64-linux)"
           measure="$(python3 -m scripts.pgso.distributed plan --phase measure --target aarch64-linux)"
           {
             echo "training=$training"
-            echo "behavior=$behavior"
             echo "measure=$measure"
           } >> "$GITHUB_OUTPUT"
           echo "Training matrix: $training"
-          echo "Behavior matrix: $behavior"
           echo "Measure matrix: $measure"
 
       # The candidate link replays the control's link from
@@ -255,7 +324,7 @@ jobs:
 
   candidate:
     name: Merge profiles and build candidate
-    needs: [seed, train]
+    needs: [seed, train, benchmark-seed]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     outputs:
@@ -288,14 +357,23 @@ jobs:
           pattern: pgso-linux-arm64-training-${{ github.sha }}-*
           path: ${{ runner.temp }}/fx-pgso-training
 
+      - name: Download benchmark seeds
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: pgso-linux-arm64-benchmark-seed-${{ github.sha }}-*
+          path: ${{ runner.temp }}/fx-pgso-benchmark-seeds
+
       - name: Restore executable mode
         run: chmod +x "$RUNNER_TEMP/fx-pgso-seed/instrumented/fx" "$RUNNER_TEMP/fx-pgso-seed/control/bin/fx"
 
       - name: Build the one production candidate
+        env:
+          PGSO_BUILD_WORKERS: "2"
         run: |
           python3 -m scripts.pgso.distributed candidate \
             --seed-dir "$RUNNER_TEMP/fx-pgso-seed" \
             --shards-dir "$RUNNER_TEMP/fx-pgso-training" \
+            --benchmarks-dir "$RUNNER_TEMP/fx-pgso-benchmark-seeds" \
             --output-dir "$RUNNER_TEMP/fx-pgso-candidate" \
             --llvm-bin "${{ steps.setup.outputs.llvm-bin }}"
 
@@ -313,34 +391,19 @@ jobs:
             ${{ runner.temp }}/fx-pgso-candidate/candidate/fx
             ${{ runner.temp }}/fx-pgso-candidate/profiles/merged.profdata
             ${{ runner.temp }}/fx-pgso-candidate/profiles/supplements
-            ${{ runner.temp }}/fx-pgso-candidate/heavy/file_index/external-control/file-index-bench
-            ${{ runner.temp }}/fx-pgso-candidate/heavy/file_index/candidate/file-index-bench
-            ${{ runner.temp }}/fx-pgso-candidate/heavy/file_index/profiles/merged.profdata
-            ${{ runner.temp }}/fx-pgso-candidate/heavy/file_index/profiles/production.profdata
-            ${{ runner.temp }}/fx-pgso-candidate/heavy/file_index/profiles/production.proftext
-            ${{ runner.temp }}/fx-pgso-candidate/heavy/ui_activity/external-control/ui-activity-progress-bench
-            ${{ runner.temp }}/fx-pgso-candidate/heavy/ui_activity/candidate/ui-activity-progress-bench
-            ${{ runner.temp }}/fx-pgso-candidate/heavy/ui_activity/profiles/merged.profdata
-            ${{ runner.temp }}/fx-pgso-candidate/heavy/ui_activity/profiles/production.profdata
-            ${{ runner.temp }}/fx-pgso-candidate/heavy/ui_activity/profiles/production.proftext
-            ${{ runner.temp }}/fx-pgso-candidate/heavy/approval_review/external-control/approval-review-bench
-            ${{ runner.temp }}/fx-pgso-candidate/heavy/approval_review/candidate/approval-review-bench
-            ${{ runner.temp }}/fx-pgso-candidate/heavy/approval_review/profiles/merged.profdata
-            ${{ runner.temp }}/fx-pgso-candidate/heavy/approval_review/profiles/production.profdata
-            ${{ runner.temp }}/fx-pgso-candidate/heavy/approval_review/profiles/production.proftext
             ${{ runner.temp }}/fx-pgso-candidate/logs
           if-no-files-found: error
           retention-days: 14
 
-  behavior:
-    name: Verify ${{ matrix.id }}
-    needs: [seed, candidate]
+  benchmark-relink:
+    name: Relink benchmark (${{ matrix.benchmark }})
+    needs: [benchmark-seed, candidate]
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 90
+    timeout-minutes: 45
     strategy:
       fail-fast: false
-      max-parallel: 20
-      matrix: ${{ fromJSON(needs.seed.outputs.behavior) }}
+      matrix:
+        benchmark: [file_index, ui_activity, approval_review]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -354,17 +417,13 @@ jobs:
         id: setup
         uses: ./.github/actions/setup-pgso
         with:
-          zig: "true"
-          bun: "true"
+          llvm: "true"
 
-      - name: Install zsh
-        run: |
-          command -v zsh >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq zsh; }
-          echo 'skip_global_compinit=1' | sudo tee -a /etc/zsh/zshenv >/dev/null
-
-      - name: Install E2E dependencies
-        run: bun install --frozen-lockfile
-        working-directory: tests/e2e
+      - name: Download benchmark seed
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: pgso-linux-arm64-benchmark-seed-${{ github.sha }}-${{ matrix.benchmark }}-*
+          path: ${{ runner.temp }}/fx-pgso-benchmark-seed
 
       - name: Download candidate
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -373,38 +432,37 @@ jobs:
           merge-multiple: true
           path: ${{ runner.temp }}/fx-pgso-candidate
 
-      - name: Restore executable mode
-        run: chmod +x "$RUNNER_TEMP/fx-pgso-candidate/candidate/fx" "$RUNNER_TEMP/fx-pgso-candidate/control/bin/fx"
-
-      - name: Run assigned behavior scenarios
+      - name: Relink benchmark with finalized production profile
         run: |
-          python3 -m scripts.pgso.distributed behavior-shard \
+          python3 -m scripts.pgso.distributed benchmark-relink \
+            --selector "${{ matrix.benchmark }}" \
+            --benchmark-dir "$RUNNER_TEMP/fx-pgso-benchmark-seed" \
             --candidate-dir "$RUNNER_TEMP/fx-pgso-candidate" \
-            --output-dir "$RUNNER_TEMP/fx-pgso-behavior-${{ matrix.id }}" \
-            --shard-id "${{ matrix.id }}" \
-            --scenarios "${{ matrix.scenarios }}" \
-            --bun "${{ steps.setup.outputs.bun-bin }}"
+            --output-dir "$RUNNER_TEMP/fx-pgso-benchmark-relink-${{ matrix.benchmark }}" \
+            --llvm-bin "${{ steps.setup.outputs.llvm-bin }}"
 
-      - name: Upload behavior evidence
+      - name: Upload relinked benchmark
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: pgso-linux-arm64-behavior-${{ github.sha }}-${{ matrix.id }}-attempt-${{ github.run_attempt }}
+          name: pgso-linux-arm64-benchmark-relink-${{ github.sha }}-${{ matrix.benchmark }}-attempt-${{ github.run_attempt }}
           overwrite: true
           path: |
-            ${{ runner.temp }}/fx-pgso-behavior-${{ matrix.id }}/manifest.json
-            ${{ runner.temp }}/fx-pgso-behavior-${{ matrix.id }}/failure.json
-            ${{ runner.temp }}/fx-pgso-behavior-${{ matrix.id }}/behavior/logs
-            ${{ runner.temp }}/fx-pgso-behavior-${{ matrix.id }}/behavior/traces
-            ${{ runner.temp }}/fx-pgso-behavior-${{ matrix.id }}/behavior/control-check/logs
-            ${{ runner.temp }}/fx-pgso-behavior-${{ matrix.id }}/behavior/control-check/traces
-            ${{ runner.temp }}/fx-pgso-behavior-${{ matrix.id }}/driver-logs
+            ${{ runner.temp }}/fx-pgso-benchmark-relink-${{ matrix.benchmark }}/manifest.json
+            ${{ runner.temp }}/fx-pgso-benchmark-relink-${{ matrix.benchmark }}/failure.json
+            ${{ runner.temp }}/fx-pgso-benchmark-relink-${{ matrix.benchmark }}/heavy/${{ matrix.benchmark }}/external-control/*
+            ${{ runner.temp }}/fx-pgso-benchmark-relink-${{ matrix.benchmark }}/heavy/${{ matrix.benchmark }}/candidate/*-bench
+            ${{ runner.temp }}/fx-pgso-benchmark-relink-${{ matrix.benchmark }}/heavy/${{ matrix.benchmark }}/profiles/merged.profdata
+            ${{ runner.temp }}/fx-pgso-benchmark-relink-${{ matrix.benchmark }}/heavy/${{ matrix.benchmark }}/profiles/production.profdata
+            ${{ runner.temp }}/fx-pgso-benchmark-relink-${{ matrix.benchmark }}/heavy/${{ matrix.benchmark }}/profiles/production.proftext
+            ${{ runner.temp }}/fx-pgso-benchmark-relink-${{ matrix.benchmark }}/heavy/${{ matrix.benchmark }}/logs
+            ${{ runner.temp }}/fx-pgso-benchmark-relink-${{ matrix.benchmark }}/driver-logs
           if-no-files-found: error
           retention-days: 14
 
   measure:
     name: Measure ${{ matrix.id }}
-    needs: [seed, candidate]
+    needs: [seed, candidate, benchmark-relink]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     strategy:
@@ -426,17 +484,19 @@ jobs:
           merge-multiple: true
           path: ${{ runner.temp }}/fx-pgso-candidate
 
+      - name: Download relinked benchmarks
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: pgso-linux-arm64-benchmark-relink-${{ github.sha }}-*
+          path: ${{ runner.temp }}/fx-pgso-benchmark-relinks
+
       - name: Restore executable mode
         run: |
           chmod +x \
             "$RUNNER_TEMP/fx-pgso-candidate/candidate/fx" \
             "$RUNNER_TEMP/fx-pgso-candidate/control/bin/fx" \
-            "$RUNNER_TEMP/fx-pgso-candidate/heavy/file_index/external-control/file-index-bench" \
-            "$RUNNER_TEMP/fx-pgso-candidate/heavy/file_index/candidate/file-index-bench" \
-            "$RUNNER_TEMP/fx-pgso-candidate/heavy/ui_activity/external-control/ui-activity-progress-bench" \
-            "$RUNNER_TEMP/fx-pgso-candidate/heavy/ui_activity/candidate/ui-activity-progress-bench" \
-            "$RUNNER_TEMP/fx-pgso-candidate/heavy/approval_review/external-control/approval-review-bench" \
-            "$RUNNER_TEMP/fx-pgso-candidate/heavy/approval_review/candidate/approval-review-bench"
+            "$RUNNER_TEMP"/fx-pgso-benchmark-relinks/*/heavy/*/external-control/* \
+            "$RUNNER_TEMP"/fx-pgso-benchmark-relinks/*/heavy/*/candidate/*-bench
 
       - name: Setup pinned Hyperfine
         id: setup
@@ -450,6 +510,7 @@ jobs:
             --startup "${{ matrix.startup }}" \
             --heavy "${{ matrix.heavy }}" \
             --candidate-dir "$RUNNER_TEMP/fx-pgso-candidate" \
+            --benchmarks-dir "$RUNNER_TEMP/fx-pgso-benchmark-relinks" \
             --output-dir "$RUNNER_TEMP/fx-pgso-measure-${{ matrix.id }}" \
             --hyperfine "${{ steps.setup.outputs.hyperfine-bin }}" \
             --samples 50
@@ -484,9 +545,73 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  differential:
+    name: Differential check (control vs candidate)
+    needs: candidate
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+
+      - name: Require native arm64 host
+        run: test "$(uname -m)" = aarch64
+
+      - name: Setup pinned tools
+        id: setup
+        uses: ./.github/actions/setup-pgso
+        with:
+          bun: "true"
+
+      - name: Install zsh
+        run: |
+          command -v zsh >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq zsh; }
+          echo 'skip_global_compinit=1' | sudo tee -a /etc/zsh/zshenv >/dev/null
+
+      - name: Install E2E dependencies
+        run: bun install --frozen-lockfile
+        working-directory: tests/e2e
+
+      - name: Download candidate
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.candidate.outputs.artifact-id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/fx-pgso-candidate
+
+      - name: Restore executable mode
+        run: chmod +x "$RUNNER_TEMP/fx-pgso-candidate/candidate/fx" "$RUNNER_TEMP/fx-pgso-candidate/control/bin/fx"
+
+      - name: Run corpus differential check
+        run: |
+          python3 -m scripts.pgso.distributed differential \
+            --candidate-dir "$RUNNER_TEMP/fx-pgso-candidate" \
+            --output-dir "$RUNNER_TEMP/fx-pgso-differential" \
+            --bun "${{ steps.setup.outputs.bun-bin }}"
+
+      - name: Upload differential evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pgso-linux-arm64-differential-${{ github.sha }}-attempt-${{ github.run_attempt }}
+          overwrite: true
+          path: |
+            ${{ runner.temp }}/fx-pgso-differential/manifest.json
+            ${{ runner.temp }}/fx-pgso-differential/failure.json
+            ${{ runner.temp }}/fx-pgso-differential/differential/diff
+            ${{ runner.temp }}/fx-pgso-differential/differential/control/logs
+            ${{ runner.temp }}/fx-pgso-differential/differential/candidate/logs
+            ${{ runner.temp }}/fx-pgso-differential/differential/control/traces
+            ${{ runner.temp }}/fx-pgso-differential/differential/candidate/traces
+            ${{ runner.temp }}/fx-pgso-differential/driver-logs
+          if-no-files-found: warn
+          retention-days: 14
+
   aggregate:
     name: Aggregate release eligibility
-    needs: [unit-tests, candidate, behavior, measure]
+    needs: [driver-tests, unit-tests, candidate, benchmark-relink, differential, measure]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     outputs:
@@ -507,11 +632,23 @@ jobs:
           merge-multiple: true
           path: ${{ runner.temp }}/fx-pgso-candidate
 
-      - name: Download behavior evidence
+      - name: Download relinked benchmarks
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          pattern: pgso-linux-arm64-behavior-${{ github.sha }}-*
-          path: ${{ runner.temp }}/fx-pgso-behavior
+          pattern: pgso-linux-arm64-benchmark-relink-${{ github.sha }}-*
+          path: ${{ runner.temp }}/fx-pgso-benchmark-relinks
+
+      - name: Download differential evidence
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: pgso-linux-arm64-differential-${{ github.sha }}-*
+          path: ${{ runner.temp }}/fx-pgso-differential
+
+      - name: Download unit test evidence
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: pgso-linux-arm64-unit-tests-${{ github.sha }}-*
+          path: ${{ runner.temp }}/fx-pgso-unit-tests
 
       - name: Download startup evidence
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -532,7 +669,10 @@ jobs:
         run: |
           python3 -m scripts.pgso.distributed aggregate \
             --candidate-dir "$RUNNER_TEMP/fx-pgso-candidate" \
-            --behavior-dir "$RUNNER_TEMP/fx-pgso-behavior" \
+            --benchmarks-dir "$RUNNER_TEMP/fx-pgso-benchmark-relinks" \
+            --differential-dir "$RUNNER_TEMP/fx-pgso-differential" \
+            --unit-tests-dir "$RUNNER_TEMP/fx-pgso-unit-tests" \
+            --unit-test-shards 7 \
             --startup-dir "$RUNNER_TEMP/fx-pgso-startup" \
             --heavy-dir "$RUNNER_TEMP/fx-pgso-heavy" \
             --output-dir "$RUNNER_TEMP/fx-pgso-aggregate"

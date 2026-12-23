@@ -114,6 +114,10 @@ pub const SessionPicker = struct {
     window_start: usize = 0,
     scope: SessionPickerScope = .current_workspace,
     selection_failure: ?session_catalog.ResumeFailure = null,
+    /// Enter arrived before a selectable session row loaded; clears when the
+    /// list is ready, fails, or closes so the hint row explains why Enter did
+    /// not open a session without a fixed timer (R3.8).
+    enter_while_loading: bool = false,
     /// The session a launch named, which works in another folder (D112):
     /// the listing that shows its row selects it, and the picker opens it
     /// there. Owned by the allocator `deinit` takes.
@@ -522,6 +526,7 @@ pub fn applySessionPickerCatalogPage(
     picker.has_more = page.has_more;
     picker.loading_more = false;
     picker.load_state = .ready;
+    picker.enter_while_loading = false;
     if (!append) {
         if (selected_index) |index| picker.selected = index;
         picker.selected = @min(picker.selected, picker.filteredItemCount(query) -| 1);
@@ -3341,12 +3346,17 @@ const ArchiveReadTestHome = struct {
     }
 };
 
+const test_task_timeout_ms: i64 = 5_000;
+
 fn waitForArchiveRead(read: *TranscriptArchiveRead) !*TranscriptArchiveRead.Task {
-    for (0..5000) |_| {
+    const deadline_ms = io_mod.awakeMilliTimestamp() + test_task_timeout_ms;
+    while (true) {
+        const seen = hand_off.tasksEnded();
         if (read.completed()) |task| return task;
-        io_mod.sleep(std.time.ns_per_ms);
+        const left_ms = deadline_ms - io_mod.awakeMilliTimestamp();
+        if (left_ms <= 0) return error.TestArchiveReadTimedOut;
+        hand_off.waitForTaskEnd(seen, .{ .duration = .{ .raw = .fromMilliseconds(left_ms), .clock = .awake } });
     }
-    return error.TestArchiveReadTimedOut;
 }
 
 test "a finished Ctrl+O archive read at an older generation is dropped, and one at the current generation stays" {
@@ -4029,11 +4039,14 @@ const OpenTestHome = struct {
 };
 
 fn waitForOpenStage(open: *SessionPickerOpen) !*SessionPickerOpen.Task {
-    for (0..5000) |_| {
+    const deadline_ms = io_mod.awakeMilliTimestamp() + test_task_timeout_ms;
+    while (true) {
+        const seen = hand_off.tasksEnded();
         if (open.completed()) |task| return task;
-        io_mod.sleep(std.time.ns_per_ms);
+        const left_ms = deadline_ms - io_mod.awakeMilliTimestamp();
+        if (left_ms <= 0) return error.TestSessionOpenTimedOut;
+        hand_off.waitForTaskEnd(seen, .{ .duration = .{ .raw = .fromMilliseconds(left_ms), .clock = .awake } });
     }
-    return error.TestSessionOpenTimedOut;
 }
 
 /// A replay that counts its finalize and its free.
@@ -4428,16 +4441,17 @@ test "a theme change waits while the UI replays or the worker finalizes an open,
     try std.testing.expect(!open.holdsTheme());
 
     const HeldReplay = struct {
-        release: std.atomic.Value(bool) = .init(false),
+        release: std.Io.Event = .unset,
 
         fn finalize(state: *anyopaque) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(state));
-            while (!self.release.load(.acquire)) io_mod.sleep(std.time.ns_per_ms);
+            self.release.waitUncancelable(io_mod.getIo());
         }
 
         fn free(_: *anyopaque) void {}
     };
     var held: HeldReplay = .{};
+    defer held.release.set(io_mod.getIo());
     open.beginReplay().replay = .{ .state = &held, .finalize_fn = HeldReplay.finalize, .deinit_fn = HeldReplay.free };
     try std.testing.expect(open.holdsTheme());
     try open.startFinalize();
@@ -4446,7 +4460,7 @@ test "a theme change waits while the UI replays or the worker finalizes an open,
     // until it ends and the poll frees it.
     open.cancel("test");
     try std.testing.expect(open.holdsTheme());
-    held.release.store(true, .release);
+    held.release.set(io_mod.getIo());
     _ = try waitForOpenStage(&open);
     // Its worker ended, and it never installs: the theme is free before any
     // poll, which an open on a hidden instance never gets.
@@ -5026,4 +5040,34 @@ test "a new title request drops the running one at once, and that request goes o
     CloseTestHold.letGo();
     awaitHandedOffTasks(null);
     try std.testing.expectEqual(@as(usize, 0), handedOffTasksForTest());
+}
+
+test "applySessionPickerCatalogPage clears enter_while_loading when the list becomes ready (R3.8)" {
+    const alloc = std.testing.allocator;
+    const catalog_alloc = std.heap.c_allocator;
+    var cache: SessionPickerCatalogCache = .{};
+    defer cache.deinit();
+    var catalog: session_catalog_cache.ActionableSessionCatalog = .{};
+    try catalog.summaries.append(catalog_alloc, .{
+        .id = try catalog_alloc.dupe(u8, "s-ready"),
+        .workspace_root = try catalog_alloc.dupe(u8, "/Users/example/project"),
+        .title = try catalog_alloc.dupe(u8, "first turn"),
+        .created_at_ms = 1,
+        .updated_at_ms = 1,
+        .conversation_language = .{},
+        .history_len = 1,
+    });
+    try cache.install(&catalog, null);
+
+    var picker: SessionPicker = .{
+        .active = true,
+        .load_state = .loading,
+        .enter_while_loading = true,
+    };
+    defer picker.deinit(alloc);
+
+    try applySessionPickerCatalogPage(&picker, alloc, &cache, "/Users/example/project", "", null, 10, false);
+    try std.testing.expectEqual(session_catalog.LoadState.ready, picker.load_state);
+    try std.testing.expect(!picker.enter_while_loading);
+    try std.testing.expectEqual(@as(usize, 1), picker.summaries.items.len);
 }

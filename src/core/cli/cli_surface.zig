@@ -1,6 +1,5 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const build_options = @import("build_options");
 const experiment_build = @import("../config/experiment_build.zig");
 const io_mod = @import("../shared/io.zig");
 const mcp_call_client = @import("../mcp_host/mcp_call_client.zig");
@@ -89,7 +88,6 @@ const mcp_contract = @import("../mcp/mcp_contract.zig");
 const mcp_health = @import("../mcp/health.zig");
 const mcp_host = @import("../mcp_host/host.zig");
 const mcp_verbs = @import("../mcp_host/verbs.zig");
-const mod_verbs = if (build_options.libfx or !experiment_build.included) struct {} else @import("../mods/verbs.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const display_width = @import("../shared/display_width.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
@@ -118,7 +116,6 @@ pub const Command = union(enum) {
     permissions: []const [:0]const u8,
     mcp: []const [:0]const u8,
     hook: []const [:0]const u8,
-    mod: []const [:0]const u8,
     slack: []const [:0]const u8,
     models: []const [:0]const u8,
     provider: []const [:0]const u8,
@@ -661,7 +658,6 @@ const LoadStartupStatusWithAuthModeFn = *const fn (Allocator, host.SecretStore, 
 const EnvironMapFn = *const fn (?*anyopaque) ?*const std.process.Environ.Map;
 const ReadMaskedKeyFn = *const fn (?*anyopaque, Allocator, WriteFn, ?*anyopaque) anyerror![]u8;
 const SetupTerminalAvailableFn = *const fn (?*anyopaque) error{TerminalHungUp}!bool;
-const StdioHungUpFn = *const fn () bool;
 const LoginProviderChoice = union(enum) {
     no_terminal,
     cancelled,
@@ -690,8 +686,6 @@ const RunDeps = struct {
     environ_map: EnvironMapFn = environMapDefault,
     read_masked_key: ReadMaskedKeyFn = readMaskedKeyDefault,
     setup_terminal_available: SetupTerminalAvailableFn = setupTerminalAvailableDefault,
-    /// Whether the terminal that stdout or stderr writes to hung up, asked before each `fx mod` change. Tests stand in for it.
-    stdio_hung_up: StdioHungUpFn = stdioHungUpDefault,
     pick_login_provider: PickLoginProviderFn = pickLoginProviderDefault,
     store_gemini_interactive: StoreGeminiInteractiveFn = storeGeminiInteractiveDefault,
     store_gemini_key: StoreGeminiKeyFn = storeGeminiKeyDefault,
@@ -1066,9 +1060,6 @@ pub fn parse(command_catalog: CommandCatalog, args: []const [:0]const u8) Comman
         },
         'm' => {
             if (command_specs.matchesTopLevel(command_catalog, command, .mcp)) return .{ .mcp = args[1..] };
-            if (comptime experiment_build.included) {
-                if (command_specs.matchesTopLevel(command_catalog, command, .mod)) return .{ .mod = args[1..] };
-            }
             if (command_specs.matchesTopLevel(command_catalog, command, .models)) return .{ .models = args[1..] };
         },
         'p' => {
@@ -1333,7 +1324,6 @@ fn launchWordSuggestion(command_catalog: CommandCatalog, word: []const u8) ?[]co
     // taken for a mistyped command.
     var nearest: cli_flags.Nearest = .{ .word = word, .max_edits = if (word.len <= 4) 1 else 2 };
     for (command_catalog.specs) |spec| {
-        if (command_catalog.skipsKind(spec.kind)) continue;
         // `fx resume` is removed; its typos shouldn't point back to it.
         if (spec.kind == .@"resume") continue;
         const token = spec.token.slice(command_catalog.blob);
@@ -1705,17 +1695,9 @@ fn validateCliTeamCredential(
     };
 }
 
-/// The `fx provider` error for a custom connection whose credential is missing.
-/// Caller owns the text.
-fn configuredCredentialDetail(alloc: Allocator, definition: ?*const configured_provider.Definition) ![]u8 {
-    const where = try config_runtime.connectionAuthHome(alloc, definition);
-    defer alloc.free(where);
-    return alloc.print("configure the connection's auth in {s} first", .{where});
-}
-
 /// What `fx login` says after it signs in a custom connection.
 fn configuredLoginNotice() []const u8 {
-    return profile_paths.displayText("Custom connections configure auth in ~/.fx/settings.json or in their mod.\n");
+    return profile_paths.displayText("Custom connections configure auth in ~/.fx/settings.json.\n");
 }
 
 fn writeProviderActivationError(
@@ -2232,9 +2214,6 @@ fn activateProviderSelectionFallible(
     else if (prepared_credential) |*value|
         value
     else {
-        var configured_detail: ?[]u8 = null;
-        defer if (configured_detail) |text| alloc.free(text);
-        const definition = if (settings.providers) |*registry| registry.get(target.label()) else null;
         try writeProviderActivationError(
             alloc,
             deps,
@@ -2247,10 +2226,7 @@ fn activateProviderSelectionFallible(
                 else
                     "configure a Google credential first: run fx login google to use your Google AI Ultra plan, or, for a Gemini API key, run fx login google --api-key or set GEMINI_API_KEY",
                 .gateway => "configure a Gateway credential first",
-                .configured => blk: {
-                    configured_detail = try configuredCredentialDetail(alloc, definition);
-                    break :blk configured_detail.?;
-                },
+                .configured => profile_paths.displayText("configure the connection's auth in ~/.fx/settings.json first"),
             },
         );
         return false;
@@ -3060,10 +3036,6 @@ fn runNonInteractiveWithDeps(
             if (comptime !experiment_build.included) return .handled_failure;
             return runTopLevelHook(alloc, rest, cfg, deps);
         },
-        .mod => |rest| {
-            if (comptime build_options.libfx or !experiment_build.included) return .handled_failure;
-            return runModVerbs(alloc, rest, deps);
-        },
         .models => |rest| {
             const opts = parseLocalSurfaceArgs(modelsListArgs(rest)) catch |err| {
                 try writeUsageOrJsonError(alloc, cfg.command_catalog, deps, .models, "models", err, rest);
@@ -3180,7 +3152,6 @@ fn runNonInteractiveWithDeps(
                 for (definition.model_metadata, declared) |metadata, *id| id.* = metadata.id;
                 try connections.append(alloc, .{
                     .name = definition.id,
-                    .mod_name = if (comptime experiment_build.included) definition.mod_name else null,
                     .ids = declared,
                 });
             }
@@ -3864,6 +3835,7 @@ fn runLoginCommand(alloc: Allocator, cfg: Config, deps: RunDeps, rest: []const [
         try writeHostManagedAuthResult(deps);
         return .handled_success;
     }
+    configureCommandTrace(alloc);
     const login_provider = try loginProvider(alloc, deps, login_args) orelse {
         try writeStderr(deps, "fx login: no provider selected\n");
         return .handled_failure;
@@ -3885,7 +3857,6 @@ fn runLoginCommand(alloc: Allocator, cfg: Config, deps: RunDeps, rest: []const [
     // oldest unrevoked. The trace starts before them, so it keeps
     // their failures.
     try failIfLoginTerminalHungUp();
-    configureCommandTrace(alloc);
     try retryKeptSignOutsWatched(alloc, cfg, deps, login_provider);
     if (login_provider == .google) {
         return runGooglePlanLogin(alloc, cfg, deps);
@@ -3943,9 +3914,8 @@ fn runLoginCommand(alloc: Allocator, cfg: Config, deps: RunDeps, rest: []const [
 }
 
 /// `fx login google`, which starts the command trace first. On a terminal it
-/// holds bracketed paste mode from the sign-in's start to the end, as
-/// `fx mod add` does, so a paste during the sign-in has markers and never
-/// answers the retry question; what the sign-in reads from stdin goes
+/// holds bracketed paste mode from the sign-in's start to the end, so a paste
+/// during the sign-in has markers and never answers the retry question; what the sign-in reads from stdin goes
 /// through the same paste tracker, and the end finishes a paste or line it
 /// read part of.
 fn runGooglePlanLogin(alloc: Allocator, cfg: Config, deps: RunDeps) !RunResult {
@@ -4705,59 +4675,6 @@ fn runTopLevelMcp(
     return runMcpVerbs(alloc, rest, cfg, deps);
 }
 
-/// Whether the terminal that stdout or stderr writes to hung up, checked now. A closed descriptor, a pipe, a file, or /dev/null never counts.
-fn stdioHungUpDefault() bool {
-    return terminal_hangup.terminalHungUp(std.posix.STDOUT_FILENO) or terminal_hangup.terminalHungUp(std.posix.STDERR_FILENO);
-}
-
-/// What `fx mod` asks before each change (`verbs.HangUpProbe`): whether a write to stdout or stderr found a
-/// hang-up, or the active check says the terminal hung up now.
-const ModVerbsHangUp = struct {
-    err: *const DepsWriter,
-    deps: RunDeps,
-
-    fn check(ctx: *const anyopaque) bool {
-        const self: *const ModVerbsHangUp = @ptrCast(@alignCast(ctx));
-        return DepsWriter.hungUpProbe(self.err) or self.deps.stdio_hung_up();
-    }
-};
-
-fn runModVerbs(alloc: Allocator, rest: []const [:0]const u8, deps: RunDeps) !RunResult {
-    if (comptime build_options.libfx) return .handled_failure;
-    const home = io_mod.homeDir() orelse {
-        try writeStderr(deps, "fx mod: " ++ io_mod.no_home_dir_reason ++ "\n");
-        return .handled_failure;
-    };
-    const workspace_root = try io_mod.realpathAlloc(alloc, ".");
-    defer alloc.free(workspace_root);
-    debug_trace.configureFromEnv(alloc, workspace_root);
-    const args = try alloc.alloc([]const u8, rest.len);
-    defer alloc.free(args);
-    for (rest, args) |r, *a| a.* = r;
-    var out_buffer: [1024]u8 = undefined;
-    var err_buffer: [512]u8 = undefined;
-    var out: DepsWriter = .init(deps, .stdout, &out_buffer);
-    var err: DepsWriter = .init(deps, .stderr, &err_buffer);
-    // An error message after stdout hung up would show after the hang-up.
-    err.quiet_after = &out;
-    var hang_up: ModVerbsHangUp = .{ .err = &err, .deps = deps };
-    const code = mod_verbs.run(.{
-        .gpa = alloc,
-        .out = &out.interface,
-        .err = &err.interface,
-        .surface = .cli,
-        .home = home,
-        .stdio_hung_up = .{ .ctx = &hang_up, .check = ModVerbsHangUp.check },
-    }, args);
-    // A stream that hung up, or a verb that stopped at a hang-up, ends the command as a hang-up, whatever the verb reported.
-    if (out.hungUp() or err.hungUp() or code == output_contracts.terminal_hung_up_exit_code) return error.TerminalHungUp;
-    return switch (code) {
-        0 => .handled_success,
-        1 => .handled_failure,
-        else => .{ .handled_exit = code },
-    };
-}
-
 /// `fx mcp`: the verbs `/mcp` shares.
 fn runMcpVerbs(alloc: Allocator, rest: []const [:0]const u8, cfg: Config, deps: RunDeps) !RunResult {
     const home = io_mod.homeDir() orelse {
@@ -4963,10 +4880,9 @@ const DepsWriter = struct {
         return failure == error.TerminalHungUp;
     }
 
-    /// Whether a write found this stream's terminal, or its partner's, hung up, as a `verbs.HangUpProbe` check.
-    /// A stream that went quiet because its partner or its stdout watch saw a hang-up counts too. The verb then
-    /// changes no mod (`tests/tla/cli_hangup/CliHangupEffects.tla` `NoEffectAfterGone`; `tests/e2e/mods.test.ts` "fx mod on a
-    /// terminal that hung up before the command"). The quiet exit is `tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`.
+    /// Whether a write found this stream's terminal, or its partner's, hung up, as a hang-up probe check.
+    /// A stream that went quiet because its partner or its stdout watch saw a hang-up counts too
+    /// (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
     fn hungUpProbe(ctx: *const anyopaque) bool {
         const self: *const DepsWriter = @ptrCast(@alignCast(ctx));
         return self.quietCause() != null or self.hungUp();
@@ -5059,7 +4975,7 @@ test "a deps writer drops its bytes once the stream it is quiet after hung up" {
     try err.emit("before");
     try std.testing.expectEqual(@as(usize, 6), recorder.bytes);
     try std.testing.expectError(error.WriteFailed, out.emit("listing"));
-    try err.emit("fx mod: something went wrong\n");
+    try err.emit("fx mcp: something went wrong\n");
     try std.testing.expectEqual(@as(usize, 6), recorder.bytes);
     try std.testing.expect(err.failure == null);
 }
@@ -5117,7 +5033,7 @@ test "a deps writer still writes its stream when the stream it is quiet after fa
     err.quiet_after = &out;
 
     try std.testing.expectError(error.WriteFailed, out.emit("listing"));
-    const message = "fx mod: something went wrong\n";
+    const message = "fx mcp: something went wrong\n";
     try err.emit(message);
     try std.testing.expectEqual(message.len, recorder.bytes);
     try std.testing.expect(err.failure == null);
@@ -5218,7 +5134,7 @@ test "a stderr deps writer whose quiet_after partner hung up reports the hang-up
     try std.testing.expectError(error.WriteFailed, out.emit("listing"));
     try std.testing.expect(!err.hungUp());
     try std.testing.expect(DepsWriter.hungUpProbe(&err));
-    try err.emit("fx mod: something went wrong\n");
+    try err.emit("fx mcp: something went wrong\n");
     try std.testing.expectEqual(@as(usize, 0), recorder.bytes);
     try std.testing.expect(DepsWriter.hungUpProbe(&err));
 }
@@ -5233,7 +5149,7 @@ test "a stderr deps writer that went quiet because the stdout watch saw a hang-u
     try std.testing.expect(!DepsWriter.hungUpProbe(&err));
 
     watch.hung_up.store(true, .seq_cst);
-    try err.emit("fx mod: something went wrong\n");
+    try err.emit("fx mcp: something went wrong\n");
     try std.testing.expectEqual(@as(usize, 0), recorder.bytes);
     try std.testing.expect(DepsWriter.hungUpProbe(&err));
 }
@@ -5249,29 +5165,6 @@ test "a stderr deps writer whose partner broke with a broken pipe does not repor
 
     try std.testing.expectError(error.WriteFailed, out.emit("listing"));
     try std.testing.expect(!DepsWriter.hungUpProbe(&err));
-}
-
-fn stdioHungUpAlways() bool {
-    return true;
-}
-
-fn stdioHungUpNever() bool {
-    return false;
-}
-
-test "runModVerbs's hang-up probe asks the active check, so no write has to fail first" {
-    var out_buffer: [64]u8 = undefined;
-    var err_buffer: [64]u8 = undefined;
-    var out: DepsWriter = .init(.{}, .stdout, &out_buffer);
-    var err: DepsWriter = .init(.{}, .stderr, &err_buffer);
-    err.quiet_after = &out;
-
-    var open: ModVerbsHangUp = .{ .err = &err, .deps = .{ .stdio_hung_up = stdioHungUpNever } };
-    try std.testing.expect(!ModVerbsHangUp.check(&open));
-    var gone: ModVerbsHangUp = .{ .err = &err, .deps = .{ .stdio_hung_up = stdioHungUpAlways } };
-    try std.testing.expect(ModVerbsHangUp.check(&gone));
-    try std.testing.expect(!err.hungUp());
-    try std.testing.expect(!out.hungUp());
 }
 
 fn writeMcpProfileWarningIfPresent(
@@ -10781,44 +10674,6 @@ test "runIfRequested explains a first argument that is neither a command nor a p
     }
 }
 
-test "with experimental.mods off, mod and mods are unknown words to parsing, help, and completion" {
-    const alloc = std.testing.allocator;
-    try std.testing.expectEqual(Command.mod, std.meta.activeTag(parse(builtin_commands.topLevelRegistry(), &.{ @constCast("mod"), @constCast("list") })));
-
-    experiments.forceForTest(.mods, false);
-    defer experiments.forceForTest(.mods, true);
-    const dark = builtin_commands.topLevelRegistry();
-    for ([_][:0]const u8{ "mod", "mods" }) |word| {
-        try std.testing.expect(std.meta.activeTag(parse(dark, &.{ word, @constCast("list") })) != .mod);
-    }
-
-    var cfg = testConfig();
-    cfg.command_catalog = dark;
-    for ([_]struct { args: []const [:0]const u8, stderr: []const u8 }{
-        .{ .args = &.{ @constCast("mod"), @constCast("list") }, .stderr = "fx: put the prompt in quotes: fx \"mod list\"\n" },
-        .{ .args = &.{ @constCast("zzz"), @constCast("list") }, .stderr = "fx: put the prompt in quotes: fx \"zzz list\"\n" },
-        .{ .args = &.{ @constCast("mods"), @constCast("add"), @constCast("./x") }, .stderr = "fx: put the prompt in quotes: fx \"mods add ./x\"\n" },
-    }) |case| {
-        var capture = CaptureOutput.init(alloc);
-        defer capture.deinit();
-        try std.testing.expectEqual(usage_failure, try runIfRequestedWithDeps(alloc, case.args, cfg, capture.deps()));
-        try std.testing.expectEqualStrings(case.stderr, capture.stderr.written());
-    }
-
-    const help = try command_specs.renderTopLevelHelp(alloc, dark, 100, "0.0.0");
-    defer alloc.free(help);
-    try std.testing.expect(std.mem.find(u8, help, "mcp <command>") != null);
-    try std.testing.expect(std.mem.find(u8, help, "mod|mods") == null);
-
-    for ([_]completion.Shell{ .bash, .zsh, .fish }) |shell| {
-        var script: std.Io.Writer.Allocating = .init(alloc);
-        defer script.deinit();
-        try completion.writeScript(alloc, &script.writer, shell, dark, builtin_commands.launch_options);
-        try std.testing.expect(std.mem.find(u8, script.written(), "mcp") != null);
-        try std.testing.expect(std.mem.find(u8, script.written(), "mods") == null);
-    }
-}
-
 test "runIfRequested suggests the nearest flag for an unknown one, before or after a prompt" {
     const cases = [_]struct {
         args: []const [:0]const u8,
@@ -11829,43 +11684,15 @@ fn ownedCreditsErrorSnapshot(alloc: Allocator, message: []const u8) output_contr
     return .{ .err_message = alloc.dupe(u8, message) catch null };
 }
 
-test "a custom connection without its credential names its mod, or settings.json, in the fx provider error" {
-    const alloc = std.testing.allocator;
-    var mod_parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"vault\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{\"type\":\"none\"}}}", .{});
-    defer mod_parsed.deinit();
-    var mod_registry = try configured_provider.Registry.parse_located_for_mod(alloc, mod_parsed.value, null, .{ .name = "demo-kit", .dir = "/Users/example/mods/demo-kit" });
-    defer mod_registry.deinit(alloc);
-    var settings_parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"vault\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{\"type\":\"none\"}}}", .{});
-    defer settings_parsed.deinit();
-    var settings_registry = try configured_provider.Registry.parse_located(alloc, settings_parsed.value, null);
-    defer settings_registry.deinit(alloc);
-
-    const from_mod = try configuredCredentialDetail(alloc, mod_registry.get("vault"));
-    defer alloc.free(from_mod);
-    try std.testing.expectEqualStrings("configure the connection's auth in mod demo-kit first", from_mod);
-    const from_settings = try configuredCredentialDetail(alloc, settings_registry.get("vault"));
-    defer alloc.free(from_settings);
-    try std.testing.expectEqualStrings("configure the connection's auth in ~/.fx/settings.json first", from_settings);
-    const unknown = try configuredCredentialDetail(alloc, null);
-    defer alloc.free(unknown);
-    try std.testing.expectEqualStrings("configure the connection's auth in ~/.fx/settings.json or its mod first", unknown);
-
-    try profile_paths.useFxHome("/Users/example/fx-home", "/Users/example");
-    defer profile_paths.resetFxHomeForTest();
-    const moved = try configuredCredentialDetail(alloc, settings_registry.get("vault"));
-    defer alloc.free(moved);
-    try std.testing.expectEqualStrings("configure the connection's auth in $FX_HOME/settings.json first", moved);
-}
-
-test "fx login names settings.json or the mod for a custom connection's auth" {
+test "fx login names settings.json for a custom connection's auth" {
     try std.testing.expectEqualStrings(
-        "Custom connections configure auth in ~/.fx/settings.json or in their mod.\n",
+        "Custom connections configure auth in ~/.fx/settings.json.\n",
         configuredLoginNotice(),
     );
     try profile_paths.useFxHome("/Users/example/fx-home", "/Users/example");
     defer profile_paths.resetFxHomeForTest();
     try std.testing.expectEqualStrings(
-        "Custom connections configure auth in $FX_HOME/settings.json or in their mod.\n",
+        "Custom connections configure auth in $FX_HOME/settings.json.\n",
         configuredLoginNotice(),
     );
 }

@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runFx } from "../evals/eval-helpers";
+import { FX_BIN, runFx } from "../evals/eval-helpers";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -18,6 +18,7 @@ import {
 } from "./tmux-helpers";
 import { type FakeVercelFaults, type FakeVercelLogEntry, tarEntries } from "./fixtures/fake-vercel-api";
 import { endedLogLines, onlySessionId } from "./saved-sessions";
+import { parseToolResultJson } from "./tool-result-json";
 import {
   expectRemoteLoginNeverSent,
   fakeApiToken,
@@ -229,7 +230,7 @@ function toolTexts(gateway: Gateway): string {
 function runSessionId(body: string): string {
   for (const text of toolResultsIn(body)) {
     if (!text.startsWith("{")) continue;
-    const sessionId = (JSON.parse(text) as { session_id?: string }).session_id;
+    const sessionId = parseToolResultJson<{ session_id?: string }>(text).session_id;
     if (sessionId) return sessionId;
   }
   throw new Error("the shell result has no session_id");
@@ -815,7 +816,7 @@ describe("a run that goes somewhere other than the request says why (D2, D3, D7)
           action: "run",
           command: "sleep 2; echo done",
           runner: "remote",
-          yield_time_ms: 200,
+          yield_time_ms: 0,
         }),
         (body: string) =>
           fakeGatewayToolCall("call-2", "shell", {
@@ -2284,7 +2285,7 @@ describe("remote setup in a terminal (AC-25)", () => {
           fakeGatewayToolCall("call-1", "shell", { command: "printf 'remote-out-%s\\n' ok-42" }),
           (body: string) => {
             const raw = toolResultsIn(body).at(-1) ?? "{}";
-            const output = (JSON.parse(raw) as { output_delta?: string }).output_delta ?? "";
+            const output = parseToolResultJson<{ output_delta?: string }>(raw).output_delta ?? "";
             return fakeGatewayFinalText(output);
           },
         ],
@@ -2347,7 +2348,7 @@ describe("remote setup in a terminal (AC-25)", () => {
           fakeGatewayToolCall("call-1", "shell", { command: "printf 'remote-out-%s\\n' ok-42" }),
           (body: string) => {
             const raw = toolResultsIn(body).at(-1) ?? "{}";
-            const output = (JSON.parse(raw) as { output_delta?: string }).output_delta ?? "";
+            const output = parseToolResultJson<{ output_delta?: string }>(raw).output_delta ?? "";
             return fakeGatewayFinalText(output);
           },
         ],
@@ -4200,13 +4201,15 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
 
   test("a pending name whose folder became a link in the sandbox brings back nothing from outside the repository (V9)", async () => {
     const repo = makeRepo("pending-link");
+    const linkTarget = join(runRoot, "pending-link-target");
+    const quotedTarget = shellQuote(linkTarget);
     try {
       expect((await runRemote(repo, "mkdir -p d && for i in $(seq 1 2100); do : > d/f$i; done")).code).toBe(0);
       const manifest = JSON.parse(readFileSync(join(stateOf(repo), "manifest.json"), "utf8")) as { pending_back: string[] };
       expect(manifest.pending_back.length).toBeGreaterThan(0);
       const second = await runRemote(
         repo,
-        "rm -rf d && mkdir -p /tmp/fx-link-target && for i in $(seq 1 2100); do echo leak > /tmp/fx-link-target/f$i; done && ln -s /tmp/fx-link-target d",
+        `rm -rf d && mkdir -p ${quotedTarget} && for i in $(seq 1 2100); do echo leak > ${quotedTarget}/f$i; done && ln -s ${quotedTarget} d`,
       );
       expect(second.code).toBe(0);
       // The link `d` is itself a walked entry that is not a regular file, so it counts once more.
@@ -4219,7 +4222,7 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
       }
     } finally {
       discardRepo(repo);
-      rmSync("/tmp/fx-link-target", { recursive: true, force: true });
+      rmSync(linkTarget, { recursive: true, force: true });
     }
   }, TIMEOUT * 4);
 
@@ -4348,7 +4351,7 @@ describe("a placed run's result through the host: the runner's lines pass throug
   test("a placed background run that times out gives N7 once, in the notice of the call that reports its end", async () => {
     await withSandboxFixture(
       [
-        fakeGatewayToolCall("call-1", "shell", { command: "sleep 30", runner: "remote", timeout_ms: 5000, yield_time_ms: 300 }),
+        fakeGatewayToolCall("call-1", "shell", { command: "sleep 30", runner: "remote", timeout_ms: 5000, yield_time_ms: 0 }),
         (body: string) =>
           fakeGatewayToolCall("call-2", "shell", { request: { action: "interact", session_id: lastSessionId(body), yield_time_ms: 8000 } }),
         (body: string) =>
@@ -4370,7 +4373,7 @@ describe("a placed run's result through the host: the runner's lines pass throug
   test("a force stop of a placed background run gives N6 once, and a second force stop gives none", async () => {
     await withSandboxFixture(
       [
-        fakeGatewayToolCall("call-1", "shell", { command: "sleep 30", runner: "remote", yield_time_ms: 300 }),
+        fakeGatewayToolCall("call-1", "shell", { command: "sleep 30", runner: "remote", yield_time_ms: 0 }),
         (body: string) =>
           fakeGatewayToolCall("call-2", "shell", { request: { action: "stop", session_id: lastSessionId(body), force: true } }),
         (body: string) =>
@@ -4387,10 +4390,10 @@ describe("a placed run's result through the host: the runner's lines pass throug
   test("a local background run gets neither N7 nor N6: its own timeout and force stop print no host line", async () => {
     await withSandboxFixture(
       [
-        fakeGatewayToolCall("call-1", "shell", { command: "sleep 30", timeout_ms: 1500, yield_time_ms: 300 }),
+        fakeGatewayToolCall("call-1", "shell", { command: "sleep 30", timeout_ms: 1500, yield_time_ms: 0 }),
         (body: string) =>
           fakeGatewayToolCall("call-2", "shell", { request: { action: "interact", session_id: lastSessionId(body), yield_time_ms: 8000 } }),
-        fakeGatewayToolCall("call-3", "shell", { command: "sleep 30", yield_time_ms: 300 }),
+        fakeGatewayToolCall("call-3", "shell", { command: "sleep 30", yield_time_ms: 0 }),
         (body: string) =>
           fakeGatewayToolCall("call-4", "shell", { request: { action: "stop", session_id: lastSessionId(body), force: true } }),
         fakeGatewayFinalText("done\n"),

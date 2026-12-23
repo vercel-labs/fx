@@ -1882,6 +1882,9 @@ const OpenJob = struct {
         options: std.http.Client.RequestOptions,
         request_open_override: ?RequestOpenOverride,
     ) !*OpenJob {
+        // OpenJob clears headers before net_proxy.open and reattaches them on take,
+        // so validate here before allocating or spawning the connect thread.
+        if (!net_proxy.headersAreSendable(options)) return error.InvalidHttpHeader;
         const gpa = if (pool) |shared| shared.client.allocator else own_client_gpa;
         const job = try gpa.create(OpenJob);
         job.* = .{ .gpa = gpa, .arena = .init(gpa), .pool = pool, .operation = undefined };
@@ -2114,8 +2117,11 @@ var own_client_wiping: secret.Wiping = .init(if (builtin.is_test) std.testing.al
 const own_client_gpa = own_client_wiping.allocator();
 
 /// Tests only: swaps the child that own clients free through, and returns the
-/// one it had, so a test restores it with `defer`.
+/// one it had, so a test restores it with `defer`. Callers must drain
+/// `waitForOwnClientOpenJobs` before swapping so no detached open job frees
+/// through a changed or stack-local child allocator.
 pub fn swapOwnClientChildForTest(child: std.mem.Allocator) std.mem.Allocator {
+    std.debug.assert(own_client_open_jobs.load(.acquire) == 0);
     const previous = own_client_wiping.child;
     own_client_wiping.child = child;
     return previous;
@@ -3981,6 +3987,8 @@ const SilentBodyServer = struct {
     close: bool,
     thread: ?std.Thread = null,
     stopping: std.atomic.Value(bool) = .init(false),
+    accepting: std.Io.Event = .unset,
+    stop_event: std.Io.Event = .unset,
 
     fn start(self: *SilentBodyServer) !void {
         var address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
@@ -3990,6 +3998,7 @@ const SilentBodyServer = struct {
 
     fn stop(self: *SilentBodyServer) void {
         self.stopping.store(true, .seq_cst);
+        self.stop_event.set(io_mod.getIo());
         if (self.thread) |thread| thread.join();
         self.server.deinit(self.io_backend.io());
     }
@@ -4001,6 +4010,7 @@ const SilentBodyServer = struct {
 
     fn run(self: *SilentBodyServer) void {
         const zio = self.io_backend.io();
+        self.accepting.set(io_mod.getIo());
         var stream = (testing_listener.acceptUnlessStopping(&self.server, zio, &self.stopping) catch return) orelse return;
         defer stream.close(zio);
         var buffer: [64]u8 = undefined;
@@ -4012,7 +4022,7 @@ const SilentBodyServer = struct {
             writer.interface.flush() catch return;
         }
         if (self.close) return;
-        while (!self.stopping.load(.seq_cst)) sleepMs(5);
+        self.stop_event.waitUncancelable(io_mod.getIo());
     }
 };
 
@@ -4055,9 +4065,11 @@ fn readWatchedBody(server: *SilentBodyServer, cancel_after_ms: ?u64) !WatchedBod
 test "the silent body server stops when no client connects" {
     var server: SilentBodyServer = .{ .server = undefined, .events = 1, .gap_ms = 0, .close = false };
     try server.start();
-    // Stop it once its thread is waiting for the client that never comes.
-    SilentBodyServer.sleepMs(50);
-    server.stop();
+    defer server.stop();
+    // Stop it once its thread is waiting for the client that never comes; a
+    // plain test is never cancelled, and a timeout fails the `isSet` check.
+    server.accepting.waitTimeout(io_mod.getIo(), test_open_wait_limit) catch {};
+    try std.testing.expect(server.accepting.isSet());
 }
 
 test "connection watch closes a body that stops sending as stalled" {
@@ -5997,6 +6009,7 @@ const SseFinishEvent = struct {
     finish_reason: types.ProviderFinishReason,
     raw: types.ProviderFinishRaw = .{},
     usage: types.Usage = .{},
+    initial_input_tokens: ?u64 = null,
 };
 
 const SseFinishParseError = error{
@@ -6013,11 +6026,49 @@ fn parseSseFinishEvent(
     if (finish_reason == .provider_error) {
         try captureProviderFailureDetail(alloc, provider_failure_detail, root);
     }
+    const usage = parseSseUsage(root);
     return .{
         .finish_reason = finish_reason,
         .raw = parseSseFinishRaw(root),
-        .usage = parseSseUsage(root),
+        .usage = usage,
+        .initial_input_tokens = parseSseInitialInputTokens(root, usage.input_tokens),
     };
+}
+
+/// Extracts the first-request prompt token count from a continued Gemini 4
+/// finish frame (`initialPromptTokenCount`). Checks `google`, `googleVertex`,
+/// and `vertex` under `providerMetadata`, matching AI Gateway and
+/// `@ai-sdk/google` / `@ai-sdk/google-vertex`. Missing or JSON `null` sections
+/// and fields are ignored; any non-null invalid value, non-object watched
+/// namespace, or disagreement across namespaces fails closed to null so callers
+/// fall back to `usage.input_tokens`.
+fn parseSseInitialInputTokens(root: std.json.Value, total_input_tokens: ?u64) ?u64 {
+    if (root != .object) return null;
+    const provider_metadata = root.object.get("providerMetadata") orelse return null;
+    if (provider_metadata != .object) return null;
+    var found: ?u64 = null;
+    for ([_][]const u8{ "google", "googleVertex", "vertex" }) |namespace| {
+        const section = provider_metadata.object.get(namespace) orelse continue;
+        switch (section) {
+            .null => continue,
+            .object => {},
+            else => return null,
+        }
+        const count = section.object.get("initialPromptTokenCount") orelse continue;
+        switch (count) {
+            .null => continue,
+            .integer => |value| {
+                const valid = types.continuedInitialInputTokens(std.math.cast(u64, value), total_input_tokens) orelse return null;
+                if (found) |prior| {
+                    if (prior != valid) return null;
+                } else {
+                    found = valid;
+                }
+            },
+            else => return null,
+        }
+    }
+    return found;
 }
 
 /// The provider's own reason beside the unified one: the AI SDK folds Gemini
@@ -6380,6 +6431,7 @@ fn consumeSseStreamTracedWithEarly(
     var finish_reason_holder: ?types.ProviderFinishReason = null;
     var finish_raw: types.ProviderFinishRaw = .{};
     var finish_usage: types.Usage = .{};
+    var finish_initial_input_tokens: ?u64 = null;
     var finish_service_tier: ?types.ProviderServiceTier = null;
     var finish_token_pass_used_up = false;
     var finish_debit: gateway_charge.Debit = .absent;
@@ -6874,6 +6926,7 @@ fn consumeSseStreamTracedWithEarly(
             finish_reason_holder = finish_event.finish_reason;
             finish_raw = finish_event.raw;
             finish_usage = finish_event.usage;
+            finish_initial_input_tokens = finish_event.initial_input_tokens;
             scope.finish_resolved_provider = parseSseResolvedProvider(alloc, root);
             scope.finish_routed_model = try parseSseRoutedModel(alloc, root, requested_model);
             finish_service_tier = parseSseServiceTier(root);
@@ -6942,6 +6995,7 @@ fn consumeSseStreamTracedWithEarly(
     completion.finish_reason = finish_reason_holder;
     completion.finish_reason_raw = finish_raw;
     completion.usage = finish_usage;
+    completion.initial_input_tokens = finish_initial_input_tokens;
     if (comptime experiment_build.included) {
         completion.price = gateway_charge.price(finish_debit, completion.generation_id != null, generation_metadata_invalid);
     }
@@ -7800,6 +7854,167 @@ test "consumeSseStream ignores malformed finish usage totals" {
     try std.testing.expectEqual(types.ProviderFinishReason.stop, completion.finish_reason.?);
     try std.testing.expect(completion.usage.input_tokens == null);
     try std.testing.expect(completion.usage.output_tokens == null);
+}
+
+test "consumeSseStream captures initialPromptTokenCount across google and vertex namespaces while failing closed on conflicts" {
+    const Noop = struct {
+        fn chunk(_: *anyopaque, _: []const u8) void {}
+    };
+    const Case = struct {
+        metadata: []const u8,
+        expected: ?u64,
+    };
+    const cases = [_]Case{
+        .{ .metadata = "{\"google\":{\"initialPromptTokenCount\":13600}}", .expected = 13_600 },
+        .{ .metadata = "{\"googleVertex\":{\"initialPromptTokenCount\":14200}}", .expected = 14_200 },
+        .{ .metadata = "{\"vertex\":{\"initialPromptTokenCount\":15100}}", .expected = 15_100 },
+        // Agreeing namespaces (e.g. @ai-sdk/google-vertex writing googleVertex and vertex) succeed.
+        .{ .metadata = "{\"googleVertex\":{\"initialPromptTokenCount\":14200},\"vertex\":{\"initialPromptTokenCount\":14200}}", .expected = 14_200 },
+        .{ .metadata = "{\"google\":{\"initialPromptTokenCount\":13600},\"googleVertex\":{\"initialPromptTokenCount\":13600},\"vertex\":{\"initialPromptTokenCount\":13600}}", .expected = 13_600 },
+        // Missing or JSON null sections and fields are skipped.
+        .{ .metadata = "{\"google\":null,\"vertex\":{\"initialPromptTokenCount\":15100}}", .expected = 15_100 },
+        .{ .metadata = "{\"google\":{},\"vertex\":{\"initialPromptTokenCount\":15100}}", .expected = 15_100 },
+        .{ .metadata = "{\"google\":{\"initialPromptTokenCount\":null},\"vertex\":{\"initialPromptTokenCount\":15100}}", .expected = 15_100 },
+        // Disagreeing namespaces or non-null invalid values in any watched namespace fail closed.
+        .{ .metadata = "{\"google\":{\"initialPromptTokenCount\":13600},\"googleVertex\":{\"initialPromptTokenCount\":14200},\"vertex\":{\"initialPromptTokenCount\":15100}}", .expected = null },
+        .{ .metadata = "{\"googleVertex\":{\"initialPromptTokenCount\":14200},\"vertex\":{\"initialPromptTokenCount\":15100}}", .expected = null },
+        .{ .metadata = "{\"google\":{\"initialPromptTokenCount\":0},\"vertex\":{\"initialPromptTokenCount\":15100}}", .expected = null },
+        .{ .metadata = "{\"google\":{\"initialPromptTokenCount\":200000},\"vertex\":{\"initialPromptTokenCount\":15100}}", .expected = null },
+        .{ .metadata = "{\"google\":\"bad\",\"vertex\":{\"initialPromptTokenCount\":15100}}", .expected = null },
+        .{ .metadata = "{\"google\":{\"initialPromptTokenCount\":13600},\"vertex\":{\"initialPromptTokenCount\":0}}", .expected = null },
+        .{ .metadata = "{\"google\":{\"initialPromptTokenCount\":13600},\"vertex\":{\"initialPromptTokenCount\":200000}}", .expected = null },
+        .{ .metadata = "{\"google\":{\"initialPromptTokenCount\":13600},\"vertex\":\"bad\"}", .expected = null },
+        // Boundary against total (91,394): strict < total required.
+        .{ .metadata = "{\"google\":{\"initialPromptTokenCount\":91393}}", .expected = 91_393 },
+        .{ .metadata = "{\"google\":{\"initialPromptTokenCount\":91394}}", .expected = null },
+        .{ .metadata = "{\"google\":{\"initialPromptTokenCount\":91395}}", .expected = null },
+        .{ .metadata = "{\"google\":{\"initialPromptTokenCount\":9223372036854775807}}", .expected = null },
+        // Absent, zero, negative, non-integer/float/exponent, overflow past i64, wrong namespace, or wrong container shapes.
+        .{ .metadata = "{}", .expected = null },
+        .{ .metadata = "null", .expected = null },
+        .{ .metadata = "[]", .expected = null },
+        .{ .metadata = "\"google\"", .expected = null },
+        .{ .metadata = "{\"google\":null}", .expected = null },
+        .{ .metadata = "{\"google\":\"13600\"}", .expected = null },
+        .{ .metadata = "{\"google\":{\"initialPromptTokenCount\":0}}", .expected = null },
+        .{ .metadata = "{\"google\":{\"initialPromptTokenCount\":-1}}", .expected = null },
+        .{ .metadata = "{\"google\":{\"initialPromptTokenCount\":-9223372036854775808}}", .expected = null },
+        .{ .metadata = "{\"google\":{\"initialPromptTokenCount\":\"13600\"}}", .expected = null },
+        .{ .metadata = "{\"google\":{\"initialPromptTokenCount\":13600.0}}", .expected = null },
+        .{ .metadata = "{\"google\":{\"initialPromptTokenCount\":1.36e4}}", .expected = null },
+        .{ .metadata = "{\"google\":{\"initialPromptTokenCount\":13600.5}}", .expected = null },
+        .{ .metadata = "{\"google\":{\"initialPromptTokenCount\":true}}", .expected = null },
+        .{ .metadata = "{\"google\":{\"initialPromptTokenCount\":9223372036854775808}}", .expected = null },
+        .{ .metadata = "{\"gateway\":{\"initialPromptTokenCount\":13600}}", .expected = null },
+        .{ .metadata = "{\"openai\":{\"initialPromptTokenCount\":13600}}", .expected = null },
+    };
+    const alloc = std.testing.allocator;
+    for (cases) |case| {
+        const payload = try alloc.print(
+            "data: {{\"type\":\"finish\",\"finishReason\":{{\"unified\":\"stop\"}},\"usage\":{{\"inputTokens\":{{\"total\":91394}},\"outputTokens\":{{\"total\":67110}}}},\"providerMetadata\":{s}}}\n\n",
+            .{case.metadata},
+        );
+        defer alloc.free(payload);
+        var reader = std.Io.Reader.fixed(payload);
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        var completion = try consumeSseStream(alloc, &reader, undefined, Noop.chunk, null, &cancel_flag);
+        defer deinitGatewayCompletion(alloc, &completion);
+        try std.testing.expectEqual(@as(?u64, 91_394), completion.usage.input_tokens);
+        try std.testing.expectEqual(@as(?u64, 67_110), completion.usage.output_tokens);
+        try std.testing.expectEqual(case.expected, completion.initial_input_tokens);
+    }
+
+    // Omitted, malformed, or zero total inputTokens, and snake_case provider_metadata, all yield null.
+    const extra_payloads = [_][]const u8{
+        "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"stop\"},\"providerMetadata\":{\"google\":{\"initialPromptTokenCount\":13600}}}\n\n",
+        "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"stop\"},\"usage\":{\"inputTokens\":{\"total\":null}},\"providerMetadata\":{\"google\":{\"initialPromptTokenCount\":13600}}}\n\n",
+        "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"stop\"},\"usage\":{\"inputTokens\":{\"total\":\"91394\"}},\"providerMetadata\":{\"google\":{\"initialPromptTokenCount\":13600}}}\n\n",
+        "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"stop\"},\"usage\":{\"inputTokens\":{\"total\":0}},\"providerMetadata\":{\"google\":{\"initialPromptTokenCount\":13600}}}\n\n",
+        "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"stop\"},\"usage\":{\"inputTokens\":{\"total\":91394}},\"provider_metadata\":{\"google\":{\"initialPromptTokenCount\":13600}}}\n\n",
+    };
+    for (extra_payloads) |payload| {
+        var reader = std.Io.Reader.fixed(payload);
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        var completion = try consumeSseStream(alloc, &reader, undefined, Noop.chunk, null, &cancel_flag);
+        defer deinitGatewayCompletion(alloc, &completion);
+        try std.testing.expectEqual(@as(?u64, null), completion.initial_input_tokens);
+    }
+
+    // Largest valid initialPromptTokenCount (maxInt(i64) - 1) against total = maxInt(i64).
+    const max_valid_payload =
+        "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"stop\"},\"usage\":{\"inputTokens\":{\"total\":9223372036854775807}},\"providerMetadata\":{\"google\":{\"initialPromptTokenCount\":9223372036854775806}}}\n\n";
+    var max_reader = std.Io.Reader.fixed(max_valid_payload);
+    var max_cancel = std.atomic.Value(bool).init(false);
+    var max_completion = try consumeSseStream(alloc, &max_reader, undefined, Noop.chunk, null, &max_cancel);
+    defer deinitGatewayCompletion(alloc, &max_completion);
+    try std.testing.expectEqual(@as(?u64, std.math.maxInt(i64) - 1), max_completion.initial_input_tokens);
+}
+
+const fuzz_initial_prompt_bytes = 1024;
+
+fn fuzzInitialPromptTokens(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [fuzz_initial_prompt_bytes]u8 = undefined;
+    const raw = buffer[0..smith.slice(&buffer)];
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const root = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), raw, .{}) catch return;
+    const usage = parseSseUsage(root);
+    const initial = parseSseInitialInputTokens(root, usage.input_tokens);
+    const completion: types.ModelCompletion = .{ .usage = usage, .initial_input_tokens = initial };
+    const context = completion.contextUsage();
+    try std.testing.expectEqual(usage.output_tokens, context.output_tokens);
+    try std.testing.expectEqual(usage.reasoning_tokens, context.reasoning_tokens);
+    if (initial) |first| {
+        const total = usage.input_tokens orelse return error.TestUnexpectedResult;
+        try std.testing.expect(first > 0 and first < total);
+        try std.testing.expectEqual(@as(?u64, first), completion.calibrationInputTokens());
+        try std.testing.expectEqual(@as(?u64, null), context.cache_read_tokens);
+        try std.testing.expectEqual(@as(?u64, null), context.cache_write_tokens);
+        // At least one watched namespace must carry `first` verbatim.
+        const metadata = root.object.get("providerMetadata").?.object;
+        var matched = false;
+        for ([_][]const u8{ "google", "googleVertex", "vertex" }) |namespace| {
+            const section = metadata.get(namespace) orelse continue;
+            if (section == .null) continue;
+            const count = section.object.get("initialPromptTokenCount") orelse continue;
+            if (count == .null) continue;
+            try std.testing.expectEqual(@as(?u64, first), std.math.cast(u64, count.integer));
+            matched = true;
+        }
+        try std.testing.expect(matched);
+    } else {
+        try std.testing.expectEqual(usage.input_tokens, completion.calibrationInputTokens());
+        try std.testing.expectEqual(usage.cache_read_tokens, context.cache_read_tokens);
+        try std.testing.expectEqual(usage.cache_write_tokens, context.cache_write_tokens);
+    }
+    // Reject a trivial `return null` implementation: a clean single-namespace frame with `1 < total` must parse.
+    if (root == .object and usage.input_tokens != null and usage.input_tokens.? > 1) {
+        if (root.object.get("providerMetadata")) |meta| if (meta == .object and meta.object.count() == 1) {
+            if (meta.object.get("google")) |google| if (google == .object) {
+                if (google.object.get("initialPromptTokenCount")) |count| if (count == .integer) {
+                    if (std.math.cast(u64, count.integer)) |v| if (v > 0 and v < usage.input_tokens.?) {
+                        try std.testing.expectEqual(@as(?u64, v), initial);
+                    };
+                };
+            };
+        };
+    }
+}
+
+test "a finish frame's initialPromptTokenCount validates or fails closed on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzInitialPromptTokens, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "{\"usage\":{\"inputTokens\":{\"total\":91394,\"cacheRead\":70000}},\"providerMetadata\":{\"google\":{\"initialPromptTokenCount\":13600}}}",
+            "{\"usage\":{\"inputTokens\":{\"total\":91394}},\"providerMetadata\":{\"googleVertex\":{\"initialPromptTokenCount\":14200},\"vertex\":{\"initialPromptTokenCount\":14200}}}",
+            "{\"usage\":{\"inputTokens\":{\"total\":91394}},\"providerMetadata\":{\"google\":{\"initialPromptTokenCount\":200000},\"vertex\":{\"initialPromptTokenCount\":15100}}}",
+            "{\"usage\":{\"inputTokens\":{\"total\":0}},\"providerMetadata\":{\"google\":{\"initialPromptTokenCount\":1}}}",
+            "{\"providerMetadata\":{\"google\":\"bad\",\"vertex\":{\"initialPromptTokenCount\":1}}}",
+        }) ++ @import("fuzz_corpus").gateway_initial_prompt_tokens.*),
+    });
+}
+
+test "every saved input of the gateway_initial_prompt_tokens fuzz target fits its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").gateway_initial_prompt_tokens, fuzz_initial_prompt_bytes);
 }
 
 test "consumeSseStream preserves provider error detail" {
@@ -11743,6 +11958,8 @@ const BoundedProbe = struct {
     active_tasks: usize = 0,
     network_opens: usize = 0,
     reached_stage: ?BoundedProbeStage = null,
+    entered: std.Io.Event = .unset,
+    never_set: std.Io.Event = .unset,
     /// The reply's finish confirmed a $0.012 debit.
     confirmed_price: bool = false,
 
@@ -11752,11 +11969,17 @@ const BoundedProbe = struct {
         defer self.active_tasks -= 1;
         self.network_opens += 1;
         self.reached_stage = self.stage;
+        const zio = io_mod.getIo();
+        self.entered.set(zio);
+        const hold_limit: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
 
         switch (self.mode) {
             .success => return self.successResult(),
             .wait => {
-                try io_mod.getIo().sleep(.fromSeconds(5), .awake);
+                self.never_set.waitTimeout(zio, hold_limit) catch |err| switch (err) {
+                    error.Timeout => return error.TestRequestDidNotBlock,
+                    error.Canceled => return error.Canceled,
+                };
                 return error.TestRequestDidNotBlock;
             },
             .success_and_cancel => {
@@ -11764,9 +11987,12 @@ const BoundedProbe = struct {
                 return self.successResult();
             },
             .wait_and_mark_cancel_when_task_is_cancelled => {
-                io_mod.getIo().sleep(.fromSeconds(5), .awake) catch |err| {
-                    if (err == error.Canceled) self.cancel_flag.store(true, .seq_cst);
-                    return err;
+                self.never_set.waitTimeout(zio, hold_limit) catch |err| switch (err) {
+                    error.Timeout => return error.TestRequestDidNotBlock,
+                    error.Canceled => {
+                        self.cancel_flag.store(true, .seq_cst);
+                        return error.Canceled;
+                    },
                 };
                 return error.TestRequestDidNotBlock;
             },
@@ -14760,20 +14986,18 @@ test "bounded stream deadline does not depend on async capacity" {
     defer std.testing.io_instance.setAsyncLimit(previous_async_limit);
 
     var cancel_flag = std.atomic.Value(bool).init(false);
-    var done = std.atomic.Value(bool).init(false);
+    var done: std.Io.Event = .unset;
     const Watchdog = struct {
-        fn run(flag: *std.atomic.Value(bool), operation_done: *std.atomic.Value(bool)) void {
-            var remaining_ms: u64 = 250;
-            while (remaining_ms > 0) : (remaining_ms -= 1) {
-                if (operation_done.load(.seq_cst)) return;
-                LoopbackGatewayFixture.sleepBlocking(1);
-            }
-            flag.store(true, .seq_cst);
+        fn run(flag: *std.atomic.Value(bool), operation_done: *std.Io.Event) void {
+            operation_done.waitTimeout(io_mod.getIo(), .{ .duration = .{ .raw = .fromMilliseconds(250), .clock = .awake } }) catch |err| switch (err) {
+                error.Timeout => flag.store(true, .seq_cst),
+                error.Canceled => {},
+            };
         }
     };
     const watchdog = try std.Thread.spawn(.{}, Watchdog.run, .{ &cancel_flag, &done });
     defer {
-        done.store(true, .seq_cst);
+        done.set(io_mod.getIo());
         watchdog.join();
     }
 
@@ -14786,7 +15010,7 @@ test "bounded stream deadline does not depend on async capacity" {
         error.Timeout,
         runBoundedStreamOperation(std.testing.allocator, &cancel_flag, testAwakeDeadlineAfter(1), null, &probe),
     );
-    done.store(true, .seq_cst);
+    done.set(io_mod.getIo());
     try std.testing.expectEqual(@as(usize, 0), probe.active_tasks);
 }
 
@@ -14822,8 +15046,10 @@ test "bounded stream traces deadline termination" {
 
 test "bounded stream cancellation cancels and joins every blocked request stage" {
     const Flip = struct {
-        fn run(flag: *std.atomic.Value(bool)) void {
-            io_mod.sleep(20 * std.time.ns_per_ms);
+        fn run(entered: *std.Io.Event, flag: *std.atomic.Value(bool)) void {
+            // A plain thread is never cancelled; a timeout still sets the flag
+            // so the `reached_stage` check fails instead of hanging.
+            entered.waitTimeout(io_mod.getIo(), test_open_wait_limit) catch {};
             flag.store(true, .seq_cst);
         }
     };
@@ -14831,15 +15057,15 @@ test "bounded stream cancellation cancels and joins every blocked request stage"
     inline for (std.meta.tags(BoundedProbeStage)) |stage| {
         errdefer std.debug.print("failed case: {t}\n", .{stage});
         var cancel_flag = std.atomic.Value(bool).init(false);
-        const thread = try std.Thread.spawn(.{}, Flip.run, .{&cancel_flag});
-
         var probe = BoundedProbe{
             .alloc = std.testing.allocator,
             .cancel_flag = &cancel_flag,
             .mode = .wait,
             .stage = stage,
         };
+        const thread = try std.Thread.spawn(.{}, Flip.run, .{ &probe.entered, &cancel_flag });
         const result = runBoundedStreamOperation(std.testing.allocator, &cancel_flag, testAwakeDeadlineAfter(1000), null, &probe);
+        probe.entered.set(io_mod.getIo());
         thread.join();
 
         try std.testing.expectError(error.Cancelled, result);
@@ -15696,9 +15922,9 @@ test "a connection that timed out before opening is offline" {
 /// getaddrinfo returns, unless `connect_after_cancel` is set.
 const StuckLookupOpen = struct {
     entered: std.atomic.Value(bool) = .init(false),
-    release: std.atomic.Value(bool) = .init(false),
+    release: std.Io.Event = .unset,
     /// Set once the open was cancelled during the lookup.
-    cancelled: std.atomic.Value(bool) = .init(false),
+    cancelled: std.Io.Event = .unset,
     connect_after_cancel: bool = false,
 
     fn override(self: *StuckLookupOpen) RequestOpenOverride {
@@ -15716,11 +15942,12 @@ const StuckLookupOpen = struct {
         const zio = io_mod.getIo();
         self.entered.store(true, .seq_cst);
         var cancel_pending = false;
-        while (!self.release.load(.seq_cst)) {
-            zio.sleep(.fromMilliseconds(1), .awake) catch |err| switch (err) {
+        if (!self.release.isSet()) {
+            self.release.wait(zio) catch |err| switch (err) {
                 error.Canceled => {
                     cancel_pending = true;
-                    self.cancelled.store(true, .seq_cst);
+                    self.cancelled.set(zio);
+                    self.release.waitUncancelable(zio);
                 },
             };
         }
@@ -15743,11 +15970,10 @@ const StuckLookupOpen = struct {
 
     /// Waits until the job that runs the open cancelled it.
     fn waitCancelled(self: *StuckLookupOpen) !void {
-        var waited_ms: usize = 0;
-        while (!self.cancelled.load(.seq_cst)) : (waited_ms += 1) {
-            if (waited_ms > 5_000) return error.TestOpenNeverCancelled;
-            io_mod.sleep(std.time.ns_per_ms);
-        }
+        self.cancelled.waitTimeout(io_mod.getIo(), .{ .duration = .{ .raw = .fromMilliseconds(5_000), .clock = .awake } }) catch |err| switch (err) {
+            error.Timeout => return error.TestOpenNeverCancelled,
+            error.Canceled => return err,
+        };
     }
 };
 
@@ -15820,12 +16046,12 @@ test "Esc walks away from a pooled open stuck in its lookup, and its job stops t
     var stuck: StuckLookupOpen = .{};
     // A failed check still ends the stuck lookup, so the pool's deinit does
     // not wait on its job forever.
-    errdefer stuck.release.store(true, .seq_cst);
+    errdefer stuck.release.set(io_mod.getIo());
     try escFromStuckPooledOpen(pool, fixture.url, &stuck);
     // The job cancels the open; the lookup sits that out, and the open ends
     // once it returns instead of connecting.
     try stuck.waitCancelled();
-    stuck.release.store(true, .seq_cst);
+    stuck.release.set(io_mod.getIo());
     try waitForOpenJobs(pool);
     try std.testing.expectEqual(@as(usize, 0), pool.freeConnectionCount());
 }
@@ -15839,10 +16065,10 @@ test "a pooled open that connects after the request walked away goes back to the
     var stuck: StuckLookupOpen = .{ .connect_after_cancel = true };
     // A failed check still ends the stuck lookup, so the pool's deinit does
     // not wait on its job forever.
-    errdefer stuck.release.store(true, .seq_cst);
+    errdefer stuck.release.set(io_mod.getIo());
     try escFromStuckPooledOpen(pool, fixture.url, &stuck);
     try stuck.waitCancelled();
-    stuck.release.store(true, .seq_cst);
+    stuck.release.set(io_mod.getIo());
     try waitForOpenJobs(pool);
     // Nothing was sent on the late connection, so the job released it to the
     // pool instead of leaking it; the testing allocator checks the job freed
@@ -15868,7 +16094,7 @@ test "the setup deadline walks away from a pooled open stuck in its lookup" {
 
     try std.testing.expectError(error.ConnectionSetupTimedOut, result);
     try std.testing.expect(elapsed_ms < 400);
-    stuck.release.store(true, .seq_cst);
+    stuck.release.set(io_mod.getIo());
     try waitForOpenJobs(pool);
 }
 
@@ -15898,7 +16124,7 @@ test "shutting the pool down waits for a connect job that finishes in time" {
     const Release = struct {
         fn run(lookup: *StuckLookupOpen) void {
             io_mod.sleep(100 * std.time.ns_per_ms);
-            lookup.release.store(true, .seq_cst);
+            lookup.release.set(io_mod.getIo());
         }
     };
     const release = try std.Thread.spawn(.{}, Release.run, .{&stuck});
@@ -15924,7 +16150,7 @@ test "shutting the pool down leaves a connect job that is still stuck rather tha
     // The job still uses the client, so the pool gives up on it instead of
     // freeing memory under it.
     try std.testing.expectEqual(http_pool.HttpPool.DestroyDisposition.abandoned_open_job, pool.deinit());
-    stuck.release.store(true, .seq_cst);
+    stuck.release.set(io_mod.getIo());
     try waitForOpenJobs(&pool);
     // Once the job is gone the test frees what the pool left behind.
     pool.client.deinit();
@@ -15944,7 +16170,7 @@ test "a pooled open hands over a request that carries the caller's URI and heade
         .extra_headers = &extra,
     };
     var stuck: StuckLookupOpen = .{};
-    stuck.release.store(true, .seq_cst);
+    stuck.release.set(io_mod.getIo());
     var cancel_flag = std.atomic.Value(bool).init(false);
     var epoch = ConnectionSetupEpoch.init(.{ .timeout_ms = 30_000 });
     var reused = true;
@@ -15988,7 +16214,7 @@ test "waitForOpen returns when the open finishes, not at the next poll" {
             // Holds the open 50 ms. A loop that sleeps the old fixed 2 ms wakes about
             // 25 times in it; a wait the finished open wakes begins once.
             io_mod.sleep(50 * std.time.ns_per_ms);
-            lookup.release.store(true, .seq_cst);
+            lookup.release.set(io_mod.getIo());
         }
     };
     const release = try std.Thread.spawn(.{}, Release.run, .{&stuck});
@@ -16015,7 +16241,7 @@ test "waitForOpen in a cancelled task walks away at once, and the job's thread f
             // cancelled, and a cancel that waits for the open times out here and
             // still releases it, so the elapsed check fails instead of hanging.
             cancel_returned.waitTimeout(io_mod.getIo(), test_open_wait_limit) catch {};
-            lookup.release.store(true, .seq_cst);
+            lookup.release.set(io_mod.getIo());
         }
     };
     const poll_ms = 500;
@@ -16082,7 +16308,7 @@ test "two hundred Esc presses during stuck lookups leave no job or connection be
             // test's entered check then fails.
             _ = lookup.waitEntered();
             flag.store(true, .seq_cst);
-            lookup.release.store(true, .seq_cst);
+            lookup.release.set(io_mod.getIo());
         }
     };
     for (0..200) |_| {
@@ -16119,7 +16345,7 @@ pub fn waitForOwnClientOpenJobs() !void {
 /// Lets a stuck lookup return and waits for its job, so a failed test
 /// leaves no job reading its stack.
 fn releaseOwnClientJob(stuck: *StuckLookupOpen) void {
-    stuck.release.store(true, .seq_cst);
+    stuck.release.set(io_mod.getIo());
     waitForOwnClientOpenJobs() catch {};
 }
 
@@ -16220,7 +16446,7 @@ test "Esc walks away from an unpooled open stuck in its lookup, and its job stop
 
     try escFromStuckUnpooledOpen(&fixture, &stuck);
     try stuck.waitCancelled();
-    stuck.release.store(true, .seq_cst);
+    stuck.release.set(io_mod.getIo());
     try waitForOwnClientOpenJobs();
     // The open ended once its lookup returned, with no connection left open;
     // the testing allocator checks the job freed its client and itself.
@@ -16235,7 +16461,7 @@ test "an unpooled open that connects after the request walked away is closed wit
 
     try escFromStuckUnpooledOpen(&fixture, &stuck);
     try stuck.waitCancelled();
-    stuck.release.store(true, .seq_cst);
+    stuck.release.set(io_mod.getIo());
     try waitForOwnClientOpenJobs();
     try std.testing.expectEqual(UnpooledOpenFixture.Late.closed, try fixture.lateConnection(2_000));
 }
@@ -16256,7 +16482,7 @@ test "the setup deadline walks away from an unpooled open stuck in its lookup" {
     try std.testing.expectError(error.ConnectionSetupTimedOut, result);
     try std.testing.expect(elapsed_ms < 400);
     try stuck.waitCancelled();
-    stuck.release.store(true, .seq_cst);
+    stuck.release.set(io_mod.getIo());
     try waitForOwnClientOpenJobs();
     try fixture.expectNoneLeftOpen();
 }
@@ -16274,7 +16500,7 @@ test "an unpooled open hands over a request on its job's own client with the cal
     };
     var stuck: StuckLookupOpen = .{};
     defer releaseOwnClientJob(&stuck);
-    stuck.release.store(true, .seq_cst);
+    stuck.release.set(io_mod.getIo());
     var cancel_flag = std.atomic.Value(bool).init(false);
     var epoch = ConnectionSetupEpoch.init(.{ .timeout_ms = 30_000 });
     var reused = true;
@@ -16328,7 +16554,7 @@ test "Esc during a stuck lookup ends an unpooled gateway request at once" {
     try std.testing.expectError(error.Cancelled, result);
     try std.testing.expect(elapsed_ms < 500);
     try stuck.waitCancelled();
-    stuck.release.store(true, .seq_cst);
+    stuck.release.set(io_mod.getIo());
     try waitForOwnClientOpenJobs();
     try fixture.expectNoneLeftOpen();
 }
@@ -16370,7 +16596,7 @@ test "a bounded request's deadline walks away from an unpooled open stuck in its
     try std.testing.expectError(error.Timeout, result);
     try std.testing.expect(elapsed_ms < 600);
     try stuck.waitCancelled();
-    stuck.release.store(true, .seq_cst);
+    stuck.release.set(io_mod.getIo());
     try waitForOwnClientOpenJobs();
     try fixture.expectNoneLeftOpen();
 }
@@ -16396,7 +16622,7 @@ test "Esc walks away from a provider POST stuck in its lookup" {
     try std.testing.expect(elapsed_ms < 500);
     try std.testing.expectEqual(@as(u32, 1), own_client_open_jobs.load(.acquire));
     try stuck.waitCancelled();
-    stuck.release.store(true, .seq_cst);
+    stuck.release.set(io_mod.getIo());
     try waitForOwnClientOpenJobs();
     try fixture.expectNoneLeftOpen();
 }
@@ -16418,7 +16644,7 @@ test "the connect deadline walks away from a provider POST stuck in its lookup a
     try std.testing.expectError(error.Timeout, result);
     try std.testing.expect(elapsed_ms < 400);
     try stuck.waitCancelled();
-    stuck.release.store(true, .seq_cst);
+    stuck.release.set(io_mod.getIo());
     try waitForOwnClientOpenJobs();
     try fixture.expectNoneLeftOpen();
 }
@@ -16430,7 +16656,7 @@ test "a provider POST hands over its request with the provider's headers on its 
     const extra = [_]std.http.Header{.{ .name = "accept", .value = "text/event-stream" }};
     var stuck: StuckLookupOpen = .{};
     defer releaseOwnClientJob(&stuck);
-    stuck.release.store(true, .seq_cst);
+    stuck.release.set(io_mod.getIo());
     var cancel_flag = std.atomic.Value(bool).init(false);
     var opened = try openBoundedPostWith(&cancel_flag, testAwakeDeadlineAfter(30_000), .{
         .uri = try std.Uri.parse(fixture.url),
@@ -16522,7 +16748,7 @@ test "two hundred Esc presses during stuck unpooled lookups leave no job, client
             // test's entered check then fails.
             _ = lookup.waitEntered();
             flag.store(true, .seq_cst);
-            lookup.release.store(true, .seq_cst);
+            lookup.release.set(io_mod.getIo());
         }
     };
     for (0..200) |_| {
@@ -16819,4 +17045,14 @@ test "consumeSseStreamTraced releases every owned resource cleanly on OOM and er
             null,
         ),
     );
+}
+
+test "OpenJob.start rejects CRLF in authorization and extra headers before spawning" {
+    const uri = try std.Uri.parse("http://127.0.0.1:1/");
+    try std.testing.expectError(error.InvalidHttpHeader, OpenJob.start(null, .POST, uri, .{
+        .headers = .{ .authorization = .{ .override = "Bearer tok\r\nEvil: 1" } },
+    }, null));
+    try std.testing.expectError(error.InvalidHttpHeader, OpenJob.start(null, .POST, uri, .{
+        .extra_headers = &.{.{ .name = "x-goog-api-key", .value = "k\nEvil: 1" }},
+    }, null));
 }

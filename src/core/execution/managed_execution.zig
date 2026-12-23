@@ -50,6 +50,9 @@ var test_termination_grace_ms: ?i64 = null;
 /// which another call can drop its last hold on one of them.
 const StopWindowHook = struct { context: *anyopaque, run: *const fn (*anyopaque) void };
 pub var test_stop_window_hook: ?StopWindowHook = null;
+/// Test-only: runs in `startCaptured` after `prepareSnapshot` and before it
+/// updates `published_running`, so a test can let the worker exit in that window.
+var test_start_prepare_window_hook: ?StopWindowHook = null;
 /// Test-only: set once a call of `joinEntry` holds the entry's join lock and
 /// joins its worker, so a test can start a second join while the first runs.
 var test_join_entered: ?*std.Io.Event = null;
@@ -216,6 +219,7 @@ pub const Snapshot = struct {
     monitor_result: ?monitor_capture.Result = null,
     output_truncated: bool,
     output_incomplete: bool = false,
+    prior_output_truncated: bool = false,
     duration_ms: ?u64 = null,
     output_file: ?[]u8 = null,
     output_framed_bytes: usize = 0,
@@ -498,6 +502,7 @@ const Entry = struct {
     stderr_bytes: usize = 0,
     output_truncated: bool = false,
     output_incomplete: bool = false,
+    ever_output_truncated: bool = false,
     /// When the entry was made, and when its command last printed: its
     /// start until then. Guarded by `mutex`.
     started_ms: i64 = 0,
@@ -527,6 +532,11 @@ const Entry = struct {
     /// An explicit cancel of that turn stops the command
     /// (`Runtime.takeSteeringDetached`).
     steering_detached_turn_id: ?u64 = null,
+    /// The turn whose `run` call returned this command running after its
+    /// nonzero `yield_time_ms` expired. Set once when first started (never by
+    /// `interact` or `yield_time_ms == 0` or monitors) and taken only when the
+    /// caller asks `takeDetached` to include timeout-yielded commands.
+    timeout_yielded_turn_id: ?u64 = null,
     tombstone_sequence: std.atomic.Value(u32) = .init(0),
     active_operations: usize = 0,
     pending_delete: bool = false,
@@ -795,6 +805,7 @@ const Entry = struct {
             self.output.appendSliceAssumeCapacity(rest);
         }
         self.output_truncated = true;
+        self.ever_output_truncated = true;
     }
 
     /// The output not yet delivered, counted as the command printed it,
@@ -1255,8 +1266,11 @@ pub const Runtime = struct {
         var prepared = try self.prepareSnapshot(alloc, entry.execution_id);
         // A command that ended as the wait finished is no crossing.
         if (quiet_crossed) prepared.snapshot.quiet_crossed = prepared.snapshot.quiet_notice;
+        if (builtin.is_test) {
+            if (test_start_prepare_window_hook) |hook| hook.run(hook.context);
+        }
         entry.mutex.lockUncancelable(zio);
-        if (!entry.isTerminal()) entry.published_running = true;
+        if (prepared.snapshot.state == .running) entry.published_running = true;
         entry.mutex.unlock(zio);
         published = true;
         return prepared;
@@ -1453,6 +1467,15 @@ pub const Runtime = struct {
         entry.mutex.lockUncancelable(zio);
         defer entry.mutex.unlock(zio);
         try applyTtyUpdateLocked(entry, input);
+    }
+
+    pub fn markOutputTruncated(self: *Runtime, execution_id: []const u8) void {
+        const entry = self.acquireEntry(execution_id) orelse return;
+        defer self.releaseEntry(entry);
+        const zio = io_mod.getIo();
+        entry.mutex.lockUncancelable(zio);
+        entry.ever_output_truncated = true;
+        entry.mutex.unlock(zio);
     }
 
     pub fn retainedTerminalSnapshot(
@@ -1761,9 +1784,13 @@ pub const Runtime = struct {
             {
                 continue;
             }
+            const execution_id = try alloc.dupe(u8, entry.execution_id);
+            errdefer alloc.free(execution_id);
+            const command = try alloc.dupe(u8, entry.command);
+            errdefer alloc.free(command);
             try result.append(alloc, .{
-                .execution_id = try alloc.dupe(u8, entry.execution_id),
-                .command = try alloc.dupe(u8, entry.command),
+                .execution_id = execution_id,
+                .command = command,
                 .state = entry.statusSnapshot(),
                 .backend = entry.backend(),
                 .persistence = entry.persistence(),
@@ -1790,6 +1817,26 @@ pub const Runtime = struct {
         entry.steering_detached_turn_id = turn_id;
     }
 
+    /// Marks a running, non-monitor command started in `turn_id` that returned
+    /// running after waiting on a nonzero `yield_time_ms`. Recorded once;
+    /// ended, missing, already-marked, and monitor entries are left alone.
+    pub fn markTimeoutYielded(
+        self: *Runtime,
+        execution_id: []const u8,
+        turn_id: u64,
+    ) void {
+        const entry = self.acquireEntry(execution_id) orelse return;
+        defer self.releaseEntry(entry);
+        const zio = io_mod.getIo();
+        entry.mutex.lockUncancelable(zio);
+        defer entry.mutex.unlock(zio);
+        if (entry.isTerminal()) return;
+        if (entry.capture != null or entry.monitor_result != null) return;
+        if (entry.timeout_yielded_turn_id == null) {
+            entry.timeout_yielded_turn_id = turn_id;
+        }
+    }
+
     /// The ids of the commands steering detached in turn `turn_id` that
     /// still run, for an explicit cancel of that turn to stop. Their marks
     /// are cleared, so each id is returned once. Commands the model left in
@@ -1799,6 +1846,18 @@ pub const Runtime = struct {
         self: *Runtime,
         alloc: Allocator,
         turn_id: u64,
+    ) Allocator.Error![][]u8 {
+        return self.takeDetached(alloc, turn_id, false);
+    }
+
+    /// Like `takeSteeringDetached`, and when `include_timeout_yielded` is true
+    /// also takes running commands marked by `markTimeoutYielded` for `turn_id`.
+    /// Each entry is returned at most once and each taken mark is cleared.
+    pub fn takeDetached(
+        self: *Runtime,
+        alloc: Allocator,
+        turn_id: u64,
+        include_timeout_yielded: bool,
     ) Allocator.Error![][]u8 {
         const zio = io_mod.getIo();
         self.mutex.lockUncancelable(zio);
@@ -1812,15 +1871,19 @@ pub const Runtime = struct {
             const entry = candidate orelse continue;
             entry.mutex.lockUncancelable(zio);
             defer entry.mutex.unlock(zio);
-            const marked = entry.steering_detached_turn_id orelse continue;
-            if (marked != turn_id) continue;
+            const match_steer = if (entry.steering_detached_turn_id) |m| m == turn_id else false;
+            const match_timeout = if (entry.timeout_yielded_turn_id) |m| m == turn_id else false;
             if (entry.isTerminal()) {
-                entry.steering_detached_turn_id = null;
+                if (match_steer) entry.steering_detached_turn_id = null;
+                if (match_timeout) entry.timeout_yielded_turn_id = null;
                 continue;
             }
+            const take_timeout = include_timeout_yielded and match_timeout;
+            if (!match_steer and !take_timeout) continue;
             try result.ensureUnusedCapacity(alloc, 1);
             result.appendAssumeCapacity(try alloc.dupe(u8, entry.execution_id));
-            entry.steering_detached_turn_id = null;
+            if (match_steer) entry.steering_detached_turn_id = null;
+            if (take_timeout) entry.timeout_yielded_turn_id = null;
         }
         return result.toOwnedSlice(alloc);
     }
@@ -2158,6 +2221,7 @@ pub const Runtime = struct {
                     if (metadata) |value| value.truncated else false,
                 .output_incomplete = entry.output_incomplete or
                     if (metadata) |value| value.output_incomplete else false,
+                .prior_output_truncated = entry.ever_output_truncated,
                 .duration_ms = if (metadata) |value| value.duration_ms else null,
                 .output_file = output_file,
                 .output_framed_bytes = entry.output_framed_bytes,
@@ -2410,6 +2474,7 @@ fn applyTtyUpdateLocked(entry: *Entry, input: TtyUpdate) !void {
     }
     try entry.appendBoundedOutput(input.output);
     entry.output_truncated = entry.output_truncated or input.output_incomplete;
+    if (input.output_incomplete) entry.ever_output_truncated = true;
     entry.output_incomplete = entry.output_incomplete or input.output_incomplete;
     if (input.error_name) |error_name| {
         entry.error_name = try entry.arena.allocator().dupe(u8, error_name);
@@ -3866,6 +3931,76 @@ test "a cancel takes only the running commands steering detached in its turn" {
     try std.testing.expectEqual(SnapshotState.running, runtime.stateFor("background").?);
 }
 
+test "takeDetached includes timeout-yielded commands only when requested, deduplicates both marks, and keeps first turn" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    var runtime = Runtime.init(alloc);
+    defer runtime.deinit();
+    const ids = [_][]const u8{ "timeout-only", "both-marks", "other-turn", "ended" };
+    for (ids) |id| {
+        var input = StartCapturedInput{
+            .execution_id = id,
+            .command = if (std.mem.eql(u8, id, "ended")) "printf done" else "sleep 30",
+            .cwd = "/tmp",
+            .environment = .legacy,
+            .authority = undefined,
+            .max_output_bytes = 4096,
+            .timeout_ms = 2 * state_wait_ms,
+            .command_artifact_dir = null,
+            .yield_time_ms = 0,
+        };
+        input.authority = testAuthority(input);
+        var started = try runtime.startCaptured(alloc, input);
+        defer started.deinit(alloc);
+        try runtime.commitDelivery(started.snapshot.execution_id, started.reservation_id);
+    }
+    var ended = try runtime.wait(alloc, "ended", state_wait_ms, null);
+    defer ended.deinit(alloc);
+    try runtime.commitDelivery(ended.snapshot.execution_id, ended.reservation_id);
+
+    runtime.markTimeoutYielded("timeout-only", 7);
+    // A second mark on the same entry does not overwrite its starting turn.
+    runtime.markTimeoutYielded("timeout-only", 9);
+    runtime.markTimeoutYielded("both-marks", 7);
+    runtime.markSteeringDetached("both-marks", 7);
+    runtime.markTimeoutYielded("other-turn", 8);
+    runtime.markTimeoutYielded("ended", 7);
+
+    // Steering-only take leaves timeout-only marked and returns only both-marks.
+    const steer_only = try runtime.takeDetached(alloc, 7, false);
+    defer {
+        for (steer_only) |id| alloc.free(id);
+        alloc.free(steer_only);
+    }
+    try std.testing.expectEqual(@as(usize, 1), steer_only.len);
+    try std.testing.expectEqualStrings("both-marks", steer_only[0]);
+
+    // Re-mark steering on both-marks and confirm include_timeout_yielded returns each id once.
+    runtime.markSteeringDetached("both-marks", 7);
+    const with_timeout = try runtime.takeDetached(alloc, 7, true);
+    defer {
+        for (with_timeout) |id| alloc.free(id);
+        alloc.free(with_timeout);
+    }
+    try std.testing.expectEqual(@as(usize, 2), with_timeout.len);
+    const has_timeout_only = std.mem.eql(u8, with_timeout[0], "timeout-only") or std.mem.eql(u8, with_timeout[1], "timeout-only");
+    const has_both_marks = std.mem.eql(u8, with_timeout[0], "both-marks") or std.mem.eql(u8, with_timeout[1], "both-marks");
+    try std.testing.expect(has_timeout_only and has_both_marks);
+    const empty_again = try runtime.takeDetached(alloc, 7, true);
+    defer alloc.free(empty_again);
+    try std.testing.expectEqual(@as(usize, 0), empty_again.len);
+    const not_moved = try runtime.takeDetached(alloc, 9, true);
+    defer alloc.free(not_moved);
+    try std.testing.expectEqual(@as(usize, 0), not_moved.len);
+    const other = try runtime.takeDetached(alloc, 8, true);
+    defer {
+        for (other) |id| alloc.free(id);
+        alloc.free(other);
+    }
+    try std.testing.expectEqual(@as(usize, 1), other.len);
+    try std.testing.expectEqualStrings("other-turn", other[0]);
+}
+
 test "a close awaits background work to its end and process exit cancels it" {
     if (comptime builtin.single_threaded) return;
     const Work = struct {
@@ -4097,6 +4232,87 @@ test "delivery reservation pins a tombstone across capacity eviction" {
             ids[1][0..lengths[1]],
         ),
     );
+}
+
+test "prior_output_truncated persists across delivery, incomplete refresh, and tombstones" {
+    const alloc = std.testing.allocator;
+    var runtime = Runtime.init(alloc);
+    defer runtime.deinit();
+
+    // Unknown IDs are ignored.
+    runtime.markOutputTruncated("missing-execution");
+
+    // markOutputTruncated survives delivery commit into tombstone.
+    {
+        var p1 = try runtime.registerTty(alloc, .{
+            .execution_id = "tty-mark-trunc",
+            .command = "tty-mark",
+            .state = .running,
+            .output = "part1\n",
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p1.deinit(alloc);
+        try std.testing.expect(!p1.snapshot.prior_output_truncated);
+        runtime.markOutputTruncated("tty-mark-trunc");
+        try runtime.commitDelivery(p1.snapshot.execution_id, p1.reservation_id);
+
+        var p2 = try runtime.updateTty(alloc, .{
+            .execution_id = "tty-mark-trunc",
+            .command = "tty-mark",
+            .state = .{ .completed = .{ .exit_code = 0 } },
+            .output = "part2\n",
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p2.deinit(alloc);
+        try std.testing.expect(!p2.snapshot.output_truncated);
+        try std.testing.expect(p2.snapshot.prior_output_truncated);
+        try std.testing.expect(p2.snapshot.output_file != null);
+        try runtime.commitDelivery(p2.snapshot.execution_id, p2.reservation_id);
+
+        var retained = (try runtime.retainedTerminalSnapshot(alloc, "tty-mark-trunc")).?;
+        defer retained.deinit(alloc);
+        try std.testing.expect(retained.snapshot.prior_output_truncated);
+        try std.testing.expect(retained.snapshot.output_file != null);
+        try runtime.commitDelivery(retained.snapshot.execution_id, retained.reservation_id);
+    }
+
+    // applyTtyUpdateLocked with output_incomplete sets prior_output_truncated.
+    {
+        var p1 = try runtime.registerTty(alloc, .{
+            .execution_id = "tty-incomplete-trunc",
+            .command = "tty-incomplete",
+            .state = .running,
+            .output = "ok\n",
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p1.deinit(alloc);
+        try runtime.commitDelivery(p1.snapshot.execution_id, p1.reservation_id);
+
+        try runtime.refreshTty(.{
+            .execution_id = "tty-incomplete-trunc",
+            .command = "tty-incomplete",
+            .state = .running,
+            .output = "gap\n",
+            .output_incomplete = true,
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+
+        var p2 = try runtime.updateTty(alloc, .{
+            .execution_id = "tty-incomplete-trunc",
+            .command = "tty-incomplete",
+            .state = .{ .completed = .{ .exit_code = 0 } },
+            .output = "end\n",
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p2.deinit(alloc);
+        try std.testing.expect(p2.snapshot.prior_output_truncated);
+        try runtime.commitDelivery(p2.snapshot.execution_id, p2.reservation_id);
+    }
 }
 
 test "terminal tombstone retains raw output behind an opaque replay handle" {
@@ -4844,4 +5060,86 @@ test "captured waits, stop settle, and quiet durations ignore wall clock jumps" 
     defer timed.deinit(alloc);
     try runtime.commitDelivery(timed.snapshot.execution_id, timed.reservation_id);
     try std.testing.expectEqual(SnapshotState{ .completed = .{ .exit_code = 0 } }, timed.snapshot.state);
+}
+
+test "startCaptured retains tombstone when worker exits between prepareSnapshot and published_running" {
+    if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(tmp_path);
+    const go_path = try std.Io.Dir.path.join(alloc, &.{ tmp_path, "go" });
+    defer alloc.free(go_path);
+    const command = try alloc.print("while [ ! -e '{s}' ]; do sleep 0.01; done; printf 'tail\\n'", .{go_path});
+    defer alloc.free(command);
+
+    var runtime = Runtime.init(alloc);
+    defer runtime.deinit();
+    const execution_id = "managed-published-running-race";
+    const Window = struct {
+        runtime: *Runtime,
+        execution_id: []const u8,
+        dir: std.Io.Dir,
+        entered: bool = false,
+        err: ?anyerror = null,
+
+        fn run(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.entered = true;
+            const zio = io_mod.getIo();
+            self.dir.writeFile(zio, .{ .sub_path = "go", .data = "go\n" }) catch |err| {
+                self.err = err;
+                return;
+            };
+            const entry = self.runtime.acquireEntry(self.execution_id) orelse {
+                self.err = error.ExecutionNotFound;
+                return;
+            };
+            defer self.runtime.releaseEntry(entry);
+            entry.worker_done.waitTimeout(zio, .{ .duration = .{
+                .raw = .fromMilliseconds(state_wait_ms),
+                .clock = .awake,
+            } }) catch |err| {
+                self.err = err;
+            };
+        }
+    };
+    var window: Window = .{
+        .runtime = &runtime,
+        .execution_id = execution_id,
+        .dir = tmp.dir,
+    };
+    test_start_prepare_window_hook = .{ .context = &window, .run = Window.run };
+    defer test_start_prepare_window_hook = null;
+
+    var input = StartCapturedInput{
+        .execution_id = execution_id,
+        .command = command,
+        .cwd = "/tmp",
+        .environment = .legacy,
+        .authority = undefined,
+        .max_output_bytes = 4096,
+        .timeout_ms = state_wait_ms,
+        .command_artifact_dir = null,
+        .yield_time_ms = 1,
+    };
+    input.authority = testAuthority(input);
+    var started = try runtime.startCaptured(alloc, input);
+    defer started.deinit(alloc);
+
+    try std.testing.expect(window.entered);
+    if (window.err) |err| return err;
+    try std.testing.expectEqual(SnapshotState.running, started.snapshot.state);
+    try std.testing.expect(started.snapshot.retained);
+    try std.testing.expectEqualStrings("", started.snapshot.output_delta);
+    try runtime.commitDelivery(started.snapshot.execution_id, started.reservation_id);
+
+    try std.testing.expect(runtime.isTombstone(execution_id));
+    var retained = (try runtime.retainedTerminalSnapshot(alloc, execution_id)) orelse
+        return error.TestExpectedEqual;
+    defer retained.deinit(alloc);
+    try std.testing.expectEqual(SnapshotState{ .completed = .{ .exit_code = 0 } }, retained.snapshot.state);
+    try std.testing.expectEqualStrings("tail\n", retained.snapshot.output_delta);
+    try runtime.commitDelivery(retained.snapshot.execution_id, retained.reservation_id);
 }

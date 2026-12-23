@@ -36,6 +36,7 @@ const model_provider = @import("../config/model_provider.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const types = @import("../shared/types.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const agent_frame = @import("../shared/agent_frame.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -102,8 +103,8 @@ pub const RecordedToolCall = summarize.RecordedToolCall;
 pub const recordedToolCall = summarize.recordedToolCall;
 
 /// Searches every saved turn, tool call and earlier compaction, and older
-/// conversation archives, for 1 to `max_search_phrases` phrases. Caller owns
-/// the text.
+/// conversation archives, for the first `max_search_phrases` of `phrases`;
+/// the text names any others. Caller owns the text.
 pub fn search(alloc: Allocator, store: Store, phrases: []const []const u8) ![]u8 {
     return records.search(alloc, store, phrases, records.search_result_limit);
 }
@@ -245,6 +246,21 @@ pub const Result = struct {
     }
 };
 
+/// Whether `compact` finds turns to compact in `history` with these
+/// arguments, as its first step decides, before it reports anything or
+/// sends a request. A typed `/compact` that asks the person first checks
+/// this, so it never asks when there is nothing to compact.
+pub fn findsTurns(alloc: Allocator, history: []const types.HistoryTurn, size: Size, route: model_provider.ProviderSelection, fold_every_turn: bool, trace_ctx: debug_trace.TraceContext) !bool {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const chosen = if (fold_every_turn)
+        try window.chooseEverything(arena, history, null, size, route)
+    else
+        try window.choose(arena, history, null, size, route, trace_ctx);
+    return chosen != null;
+}
+
 /// Compacts the conversation. Null when nothing needs compacting. Blocks while
 /// the model writes the summary. `alloc` owns the result, which the caller
 /// frees with `Result.deinit`, or by freeing `alloc` when it is an arena.
@@ -298,14 +314,25 @@ pub fn compact(alloc: Allocator, work: Allocator, request: Request) !?Result {
     const turns = try turnsFrom(out, chosen.older, request.append_messages);
     if (turns.len == 0) return error.NothingToCompact;
     if (caller.bindsReasoning() and !request.fold_every_turn) {
-        if (caller.compactsWithProvider()) {
-            const provider_window = try window.atTurnStart(out, request.history, request.active, chosen);
-            const provider_turns = try turnsFrom(out, provider_window.older, request.append_messages);
-            if (try compactWithProvider(work, request, arena, provider_window, earlier, provider_turns)) |result| return result;
+        // A model that drops the reasoning of what follows its block gets a
+        // block of everything, and no turn stays after it.
+        const provider_window = if (!caller.compactsWithProvider())
+            null
+        else if (caller.keeps_turns_after_block)
+            try window.atTurnStart(out, request.history, request.active, chosen)
+        else
+            try window.chooseEverything(out, request.history, request.active, request.size, route) orelse return error.NothingToCompact;
+        // After the provider refused the request for its size, it reads only
+        // the part before the kept turns, which earlier requests carried; the
+        // whole request no longer fits, so fx's own summary follows instead.
+        if (provider_window != null and !(request.size.overflow and provider_window.?.splitsLastTurn())) {
+            const provider_turns = try turnsFrom(out, provider_window.?.older, request.append_messages);
+            if (try compactWithProvider(work, request, arena, provider_window.?, earlier, provider_turns)) |result| return result;
             if (request.cancel_flag.load(.seq_cst)) return error.Cancelled;
         } else {
-            // Overflow recovery and a compaction outside a turn have no
-            // request the provider could compact.
+            // A compaction outside a turn has no request the provider could
+            // compact, and after an overflow the turn in progress alone is
+            // too long for it.
             trace.failure(trace_ctx, .provider_block_failed, "model={s} reason=no_request overflow={}; fx writes its own summary and keeps the latest turns without their reasoning", .{ caller.model, request.size.overflow });
             Progress.ownSummary(request.progress, if (request.size.overflow) .overflow_recovery else .no_request);
         }
@@ -646,7 +673,7 @@ fn turnsFrom(arena: Allocator, history: []const types.HistoryTurn, append_messag
         var user: []const u8 = "";
         var author: types.MessageAuthor = .user;
         if (projected.len > 0 and projected[0].role == .user and projected[0].context_origin == .user_turn and !projected[0].restored_steering) {
-            user = projected[0].content orelse "";
+            user = try userText(arena, projected[0]);
             author = projected[0].author;
             projected = projected[1..];
         }
@@ -674,7 +701,7 @@ fn appendItems(arena: Allocator, items: *std.ArrayList(summarize.Item), message:
         // summarizer's messages (D93).
         .system => {},
         .user => if (message.context_origin == .user_turn) {
-            try items.append(arena, .{ .user = content });
+            try items.append(arena, .{ .user = try userText(arena, message) });
         } else if (content.len > 0) {
             try items.append(arena, .{ .note = if (message.permission_feedback)
                 try arena.print("Permission feedback: {s}", .{content})
@@ -698,6 +725,21 @@ fn appendItems(arena: Allocator, items: *std.ArrayList(summarize.Item), message:
     }
 }
 
+/// A user message as the compaction keeps it: its text, with a note for
+/// each image it carried. The images leave the conversation with the turn,
+/// so the note tells the model one was there and where the session saved
+/// it. Another agent's message keeps its frame first, so it is never shown
+/// as the user's (`checkpoint.agentOpener`).
+fn userText(arena: Allocator, message: types.ChatMessage) Allocator.Error![]const u8 {
+    const content = message.content orelse "";
+    if (message.images.len == 0) return content;
+    var notes: std.Io.Writer.Allocating = .init(arena);
+    for (message.images) |image| checkpoint.writeImageNote(&notes.writer, image.id, image.savedPath()) catch return error.OutOfMemory;
+    const written = notes.written();
+    if (agent_frame.isFrame(content)) return std.mem.concat(arena, u8, &.{ content, "\n", written[0 .. written.len - 1] });
+    return std.mem.concat(arena, u8, &.{ written, content });
+}
+
 /// The user's answers in a question tool's result. None when the result does
 /// not list answers, as when the question was not answered.
 fn questionAnswers(arena: Allocator, output: []const u8) Allocator.Error![]const []const u8 {
@@ -713,6 +755,18 @@ const AnthropicBinds = struct {
     const vtable: ModelCaller.VTable = .{ .capabilities = undefined, .send = undefined, .binds_reasoning = bindsReasoning };
     const no_policy: ModelCaller.VTable = .{ .capabilities = undefined, .send = undefined };
 };
+
+test "findsTurns says what compact's first step decides: one turn stays, two leave the older one, and a fold takes every turn" {
+    var history: [6]types.HistoryTurn = undefined;
+    for (&history) |*turn| turn.* = .{ .assistant = .{ .user = .{ .text = @constCast("question") }, .assistant = @constCast("answer") } };
+    const size: Size = .{ .compact_at_tokens = 100_000, .usable_tokens = 120_000 };
+    const route: model_provider.ProviderSelection = .{ .provider = .gateway, .model = "anthropic/claude-fable-5.2" };
+    try std.testing.expect(!try findsTurns(std.testing.allocator, history[0..1], size, route, false, .{}));
+    try std.testing.expect(try findsTurns(std.testing.allocator, history[0..2], size, route, false, .{}));
+    try std.testing.expect(try findsTurns(std.testing.allocator, &history, size, route, false, .{}));
+    try std.testing.expect(try findsTurns(std.testing.allocator, history[0..1], size, route, true, .{}));
+    try std.testing.expect(!try findsTurns(std.testing.allocator, history[0..0], size, route, true, .{}));
+}
 
 test "a kept turn's reasoning counts as bound only when its model's provider binds it" {
     var unused: u8 = 0;
@@ -1368,6 +1422,9 @@ test "a compaction that gets no provider block says why before fx writes its own
         .{ .sends_after_conversation = false, .overflow = true, .expected = .overflow_recovery },
         // The provider was asked and refused the compaction as too long.
         .{ .sends_after_conversation = true, .overflow = false, .expected = .{ .block_failed = .overflow } },
+        // After an overflow the provider is asked first, for the finished
+        // turns an earlier request carried, and refuses them too.
+        .{ .sends_after_conversation = true, .overflow = true, .expected = .{ .block_failed = .overflow } },
     };
     var unused: u8 = 0;
     var cancel = std.atomic.Value(bool).init(false);
@@ -1406,6 +1463,80 @@ test "a compaction that gets no provider block says why before fx writes its own
         try std.testing.expectEqual(@as(usize, 1), told.count);
         try std.testing.expectEqualDeep(@as(?OwnSummaryReason, case.expected), told.reasons[0]);
     }
+}
+
+test "after an overflow the turn in progress alone goes to fx's own summary, and the provider never gets the request it refused" {
+    const Provider = struct {
+        var asked: usize = 0;
+
+        fn capabilities(_: *anyopaque, _: []const u8) @import("../config/model_capabilities.zig").Capabilities {
+            return .{};
+        }
+
+        fn send(_: *anyopaque, alloc: Allocator, _: Call) CallError!Reply {
+            return .{ .failed = .{ .reason = .provider, .detail = try alloc.dupe(u8, "kind=bad_request") } };
+        }
+
+        fn writeBlock(_: *anyopaque, alloc: Allocator, _: ProviderCall) CallError!ProviderReply {
+            asked += 1;
+            return .{ .block = .{ .provider = try alloc.dupe(u8, "gateway"), .text = try alloc.dupe(u8, "provider summary"), .parts_json = try alloc.dupe(u8, "[]") } };
+        }
+
+        fn appendNothing(_: Allocator, _: *std.ArrayList(types.ChatMessage), _: []const types.HistoryTurn) AppendMessagesError!void {}
+    };
+    const Told = struct {
+        reason: ?OwnSummaryReason = null,
+
+        fn report(_: *anyopaque, _: Step) anyerror!void {}
+
+        fn ownSummary(context: *anyopaque, reason: OwnSummaryReason) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.reason = reason;
+        }
+    };
+    var unused: u8 = 0;
+    var cancel = std.atomic.Value(bool).init(false);
+    const output = text_utils.repeat("result ", 2_000);
+    var calls: [3][1]types.ToolCall = undefined;
+    var results: [3][1]types.PersistedToolResult = undefined;
+    var steps: [3]types.ToolExecutionStep = undefined;
+    for (0..3) |index| {
+        calls[index] = .{.{ .id = "call", .name = "read_file", .arguments_json = "{}" }};
+        results[index] = .{.{ .tool_call_id = @constCast("call"), .tool_name = @constCast("read_file"), .status = .success, .output = @constCast(output), .output_bytes = output.len, .stored_output_bytes = output.len }};
+        steps[index] = .{ .tool_calls = &calls[index], .tool_results = &results[index] };
+    }
+    var told: Told = .{};
+    const outcome = compact(std.testing.allocator, std.testing.allocator, .{
+        .history = &.{},
+        .append_messages = Provider.appendNothing,
+        .active = .{ .user = .{ .text = @constCast("the only turn") }, .assistant = @constCast(""), .execution = .{ .tool_steps = &steps } },
+        .toolbox_name = null,
+        .toolbox_opened = null,
+        .size = .{ .compact_at_tokens = 100_000, .usable_tokens = 120_000, .overflow = true, .request_tokens = 130_000 },
+        .caller = .{
+            .context = &unused,
+            .vtable = &.{ .capabilities = Provider.capabilities, .send = Provider.send, .compact_with_provider = Provider.writeBlock },
+            .model = "anthropic/claude-fable-5.2",
+            .provider = .gateway,
+            .credential_source = .ai_gateway_api_key,
+            .sends_after_conversation = true,
+            .provider_compaction = .anthropic,
+        },
+        .progress = .{ .context = &told, .report_fn = Told.report, .own_summary_fn = Told.ownSummary },
+        .records = null,
+        .cancel_flag = &cancel,
+        .trace_ctx = .{},
+    });
+    // fx's own summary then fails here, since `send` refuses it; only the
+    // path matters.
+    if (outcome) |maybe| {
+        if (maybe) |result| {
+            var kept = result;
+            kept.deinit();
+        }
+    } else |_| {}
+    try std.testing.expectEqual(@as(usize, 0), Provider.asked);
+    try std.testing.expectEqualDeep(@as(?OwnSummaryReason, .overflow_recovery), told.reason);
 }
 
 test "a question's result gives the user's answers, not the questions" {
@@ -1448,6 +1579,21 @@ test "a message fx sent the model on its own is a note for the summary, never th
     try std.testing.expectEqualStrings("None of the requested images were read by Vision.", items.items[0].note);
     try std.testing.expectEqualStrings("Continue the turn. fx hook context:\nverify", items.items[1].note);
     try std.testing.expectEqualStrings("use the staging key", items.items[2].user);
+}
+
+test "an image's note goes after another agent's frame, so its message is never the user's" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var images = [_]types.ImageAttachment{.{ .id = 3, .path = @constCast("/Users/example/a.png"), .media_type = @constCast("image/png"), .snapshot_path = @constCast("/Users/example/snap ]x.png") }};
+    const note = "[There was an image here (Image #3), saved at \"/Users/example/snap ]x.png\"; read_file it to see it again.]";
+    try std.testing.expectEqualStrings(note ++ "\nlook", try userText(arena, .{ .role = .user, .content = "look", .images = &images }));
+    const report = agent_frame.report_header ++ "{}";
+    const framed = try userText(arena, .{ .role = .user, .content = report, .images = &images });
+    try std.testing.expectEqualStrings(report ++ "\n" ++ note, framed);
+    try std.testing.expectEqualStrings("Subagent report", checkpoint.agentOpener(framed).?);
+    // A message without images is its text, unchanged.
+    try std.testing.expectEqualStrings("look", try userText(arena, .{ .role = .user, .content = "look" }));
 }
 
 /// The handle of a tool's whole output that fx saved separately, when the

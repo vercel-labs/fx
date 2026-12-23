@@ -14,12 +14,12 @@ import sys
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Any, TextIO, TypeVar
 
 from scripts import child_process
 from scripts.zig_imports import display
-from scripts.pgso.model import PgsoError, make_folder, write_text
+from scripts.pgso.model import PgsoError, make_folder, path_error
 
 T = TypeVar("T")
 
@@ -29,6 +29,7 @@ MAX_BUILD_WORKER_DIGITS = 9
 WORKER_CANCEL_RECHECK_SECONDS = 0.05
 _SHOW_LOCK = threading.Lock()
 _worker_state = threading.local()
+_cancellation_epoch = 0
 
 
 COMMAND_HEARTBEAT_SECONDS = 30.0
@@ -39,6 +40,11 @@ SINK_WAIT_SECONDS = 30.0
 # handler only records it and wakes nothing that the wait watches.
 SINK_SIGNAL_RECHECK_SECONDS = 0.05
 MAX_CAPTURED_OUTPUT_CHARS = 1024 * 1024
+# Capture limit for commands whose full output legitimately exceeds 1 MiB, such
+# as whole-program symbol tables, linker gc logs, and stale profile probes.
+# Kept at 64 MiB (real fx probes are 1-7 MiB) so peak RSS stays bounded on
+# 7 GiB macos-15 runners even with PGSO_BUILD_WORKERS=2.
+LARGE_OUTPUT_CHARS = 64 * 1024 * 1024
 INHERITED_ENVIRONMENT_KEYS = (
     "LANG",
     "LC_ALL",
@@ -101,6 +107,13 @@ class _BoundedCapture:
             return retained
         omitted = self.total_chars - self.retained_chars
         return f"[pgso truncated {omitted} earlier characters]\n{retained}"
+
+    def take_text(self) -> str:
+        """Join retained chunks and release the chunk deque immediately so the
+        joined string and the deque are not kept live together during logging."""
+        result = self.text()
+        self.chunks.clear()
+        return result
 
 
 # GitHub Actions also reads the older "##[command]" form of a workflow
@@ -253,21 +266,69 @@ class CommandFailed(PgsoError):
     a command that could not start or was cancelled."""
 
 
-class PipelineCancelled(PgsoError):
-    """SIGINT or SIGTERM ended a `cancellation_guard` block. A loop that goes
-    on past one failed item, such as a measure job, stops for this one."""
+class PipelineCancelled(BaseException):
+    """SIGINT or SIGTERM ended a `cancellation_guard` block. Like
+    `KeyboardInterrupt`, it subclasses `BaseException` rather than `Exception`
+    so retry, fallback, and checkpoint-verification handlers never swallow it."""
+
+
+def cancellation_epoch() -> int:
+    """Monotonic counter incremented each time `cancellation_guard` handles a signal."""
+    return _cancellation_epoch
+
+
+def await_future(
+    future: concurrent.futures.Future[T],
+    *,
+    poll_seconds: float = WORKER_CANCEL_RECHECK_SECONDS,
+) -> T:
+    """Wait for `future` with short timeouts so main-thread signal handlers run
+    promptly even when Linux delivers SIGTERM/SIGINT to a worker thread."""
+    while True:
+        try:
+            return future.result(timeout=poll_seconds)
+        except concurrent.futures.TimeoutError:
+            pass
+
+
+def wait_futures(
+    futures: Iterable[concurrent.futures.Future[Any]],
+    *,
+    return_when: str = concurrent.futures.ALL_COMPLETED,
+    poll_seconds: float = WORKER_CANCEL_RECHECK_SECONDS,
+) -> tuple[set[concurrent.futures.Future[Any]], set[concurrent.futures.Future[Any]]]:
+    """Wait on `futures` with short timeouts so main-thread signal handlers run
+    promptly even when Linux delivers SIGTERM/SIGINT to a worker thread."""
+    pending = set(futures)
+    done: set[concurrent.futures.Future[Any]] = set()
+    while pending:
+        finished, pending = concurrent.futures.wait(
+            pending,
+            timeout=poll_seconds,
+            return_when=return_when,
+        )
+        done |= finished
+        if return_when == concurrent.futures.FIRST_COMPLETED and done:
+            break
+        if return_when == concurrent.futures.FIRST_EXCEPTION and any(
+            not item.cancelled() and item.exception() is not None for item in finished
+        ):
+            break
+    return done, pending
 
 
 @contextlib.contextmanager
 def cancellation_guard() -> Iterator[None]:
     """Turns SIGINT and SIGTERM on the main thread into PipelineCancelled, a
-    PgsoError, for the block. The handler tells each command that runs off the main thread
+    BaseException, for the block. The handler tells each command that runs off the main thread
     (`child_process.pass_on`), and puts the script's handlers back before it
     raises, so a signal as the block ends leaves nothing swapped
     (`child_process.Handlers`), and a second signal goes to the script's own
     handler. Off the main thread it changes nothing."""
 
     def cancel(signum: int, _frame: object) -> None:
+        global _cancellation_epoch
+        _cancellation_epoch += 1
         child_process.pass_on(signum)
         handlers.restore()
         raise PipelineCancelled(f"pipeline cancelled by {signal.Signals(signum).name}")
@@ -309,7 +370,12 @@ def _write_log(
         "stdout_truncated": stdout_truncated,
     }
     make_folder(path.parent, "command log folder")
-    write_text(path, json.dumps(payload, indent=2, sort_keys=True) + "\n", "command log")
+    try:
+        with path.open("w", encoding="utf-8") as stream:
+            json.dump(payload, stream, indent=2, sort_keys=True)
+            stream.write("\n")
+    except OSError as error:
+        raise PgsoError(f"could not write command log: {path_error(path, error)}") from error
 
 
 class _Shown:
@@ -415,9 +481,13 @@ def run_build_steps(
         return [step() for step in steps]
 
     cancel_event = threading.Event()
+    start_epoch = cancellation_epoch()
+
+    def is_cancelled() -> bool:
+        return cancel_event.is_set() or cancellation_epoch() != start_epoch
 
     def run_one(step: Callable[[], T]) -> T:
-        if cancel_event.is_set():
+        if is_cancelled():
             raise PipelineCancelled("build step cancelled")
         try:
             with _worker_cancel_scope(cancel_event):
@@ -426,15 +496,18 @@ def run_build_steps(
             cancel_event.set()
             raise
 
-    with concurrent.futures.ThreadPoolExecutor(
+    pool = concurrent.futures.ThreadPoolExecutor(
         max_workers=min(worker_limit, len(steps)), thread_name_prefix="pgso-build"
-    ) as pool:
-        try:
-            futures = [pool.submit(run_one, step) for step in steps]
-            concurrent.futures.wait(futures)
-        except BaseException:
-            cancel_event.set()
-            raise
+    )
+    try:
+        futures = [pool.submit(run_one, step) for step in steps]
+        wait_futures(futures)
+    except BaseException:
+        cancel_event.set()
+        pool.shutdown(wait=True, cancel_futures=True)
+        raise
+    else:
+        pool.shutdown(wait=True)
 
     # An earlier step may have stopped in response to a later step's error.
     # Report the build error, not the cancellation it caused.
@@ -543,8 +616,8 @@ def run_checked(
         process = child.process
         # The time the command ran, not the time its output took to drain.
         elapsed_seconds = (child.exited_at if child.exited_at is not None else time.monotonic()) - started
-        stdout = stdout_capture.text()
-        stderr = stderr_capture.text()
+        stdout = stdout_capture.take_text()
+        stderr = stderr_capture.take_text()
         for shown, name in ((stdout_shown, "stdout"), (stderr_shown, "stderr")):
             if shown.dropped:
                 emit_progress(f"some output of {command_display} did not reach {name}; the log has all of it: {log_path}", signalled)

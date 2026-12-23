@@ -3060,3 +3060,54 @@ test "review rows fill the row when the diff style has a background" {
     defer alloc.free(plain);
     try std.testing.expectEqual(@as(usize, 20), display_width.visibleWidthIgnoringAnsi(plain));
 }
+
+test "approval screen paints command and file approvals safely at 1 to 4 rows" {
+    const ui_terminal = @import("terminal/terminal.zig");
+    const alloc = std.testing.allocator;
+
+    var cmd_prompt = approval_prompt.ApprovalPrompt{};
+    defer cmd_prompt.deinit(alloc);
+    try std.testing.expect(try cmd_prompt.syncRequest(alloc, .{
+        .id = 1,
+        .label = "shell.run echo short-height",
+        .command = "echo short-height",
+    }));
+
+    var file_prompt = approval_prompt.ApprovalPrompt{};
+    defer file_prompt.deinit(alloc);
+    const preview_lines = [_]diff_mod.PreviewLine{
+        .{ .op = .addition, .new_line = 1, .text = "hello" },
+    };
+    try std.testing.expect(try file_prompt.syncRequest(alloc, .{
+        .id = 2,
+        .label = "write_file note.txt",
+        .file = .{
+            .kind = .write,
+            .intent = .mutation,
+            .preview = .{ .path = "note.txt", .lines = &preview_lines, .additions = 1, .deletions = 0, .truncated = false },
+            .scope = .workspace_files,
+        },
+    }));
+
+    for ([_]u16{ 1, 2, 3, 4 }) |rows| {
+        for ([_]u16{ 1, 2, 80 }) |cols| {
+            const layout = try ui_terminal.layoutFromSize(rows, cols, 4);
+
+            var cmd_state = interaction_state.ApprovalScreenState{};
+            const cmd_paint = try paint(alloc, cmd_prompt.projection().?, &cmd_state, .none, layout, true);
+            defer alloc.free(cmd_paint.bytes);
+            if (rows < 4 or cols <= 5) {
+                try std.testing.expect(!cmd_paint.command_identity_visible);
+            } else {
+                try std.testing.expect(cmd_paint.command_identity_visible);
+                try std.testing.expect(cmd_paint.all_decision_controls_visible);
+            }
+
+            var file_state = interaction_state.ApprovalScreenState{};
+            const file_paint = try paint(alloc, file_prompt.projection().?, &file_state, .none, layout, true);
+            defer alloc.free(file_paint.bytes);
+            try std.testing.expect(!file_paint.file_identity_visible);
+            try std.testing.expect(!file_paint.all_decision_controls_visible);
+        }
+    }
+}
