@@ -2443,7 +2443,12 @@ describe.skipIf(SKIP)("tui: resize", () => {
     await session.waitForComposer();
     await session.sendText("Check before and after reading the file.");
     try {
-      const live = await session.waitForPane(pane => existsSync(join(workspace, "running")) && pane.includes("Running sh check.sh"), TIMEOUT);
+      // Wait for Read notes.txt too so the first single-tool "Running sh check.sh"
+      // frame cannot satisfy the predicate after the second command creates `running`.
+      const live = await session.waitForPane(
+        pane => existsSync(join(workspace, "running")) && pane.includes("Read notes.txt") && pane.includes("Running sh check.sh"),
+        TIMEOUT,
+      );
       const children = (pane: string) => pane.split("\n").map(line => line.trim()).filter(line => /^[├└] /.test(line));
       expect(children(live)).toEqual(["├ Ran sh check.sh", "├ Read notes.txt", "└ Running sh check.sh"]);
       writeFileSync(join(workspace, "release"), "");
