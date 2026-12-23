@@ -9,12 +9,14 @@
 const contact = @import("contact.zig");
 const contacts = @import("contacts.zig");
 const core = @import("core.zig");
+const spool = @import("spool.zig");
 const sys = @import("sys.zig");
 
 pub const supported = sys.supported;
 pub const max_scope_bytes = sys.max_scope_bytes;
 pub const scopeId = sys.scopeId;
 pub const processId = sys.processId;
+pub const DirStamp = sys.DirStamp;
 pub const openOrCreatePrivateDirAt = sys.openOrCreatePrivateDirAt;
 
 pub const RecordState = core.RecordState;
@@ -38,10 +40,12 @@ pub const unlinkOfferStem = contacts.unlinkOfferStem;
 pub const hostName = contacts.hostName;
 pub const Offer = contacts.Offer;
 pub const scan = contacts.scan;
+pub const pollInboxStamp = spool.pollInboxStamp;
 
 test {
     _ = contact;
     _ = contacts;
     _ = core;
+    _ = spool;
     _ = sys;
 }

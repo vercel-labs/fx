@@ -336,6 +336,7 @@
         "src/core/intercom/contact.zig",
         "src/core/intercom/contacts.zig",
         "src/core/intercom/core.zig",
+        "src/core/intercom/spool.zig",
         "src/core/mcp/elicitation.zig",
         "src/core/mcp/features/tools.zig",
         "src/core/mcp/tool_names.zig",
@@ -1667,6 +1668,19 @@
       },
       "why": "Fuzz target inline_open_end covering src/core/agent/presentation/inline_render.zig."
     },
+    "fuzz:intercom_ack": {
+      "covers": [
+        "src/core/intercom/spool.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/intercom_ack/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "intercom_ack"
+      },
+      "why": "Fuzz target intercom_ack covering src/core/intercom/spool.zig."
+    },
     "fuzz:intercom_contact": {
       "covers": [
         "src/core/intercom/contact.zig"
@@ -1705,6 +1719,45 @@
         "zig-test": "intercom_handles"
       },
       "why": "Fuzz target intercom_handles covering src/core/intercom/core.zig."
+    },
+    "fuzz:intercom_spool": {
+      "covers": [
+        "src/core/intercom/spool.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/intercom_spool/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "intercom_spool"
+      },
+      "why": "Fuzz target intercom_spool covering src/core/intercom/spool.zig."
+    },
+    "fuzz:intercom_spool_filename": {
+      "covers": [
+        "src/core/intercom/spool.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/intercom_spool_filename/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "intercom_spool_filename"
+      },
+      "why": "Fuzz target intercom_spool_filename covering src/core/intercom/spool.zig."
+    },
+    "fuzz:intercom_spool_state": {
+      "covers": [
+        "src/core/intercom/spool.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/intercom_spool_state/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "intercom_spool_state"
+      },
+      "why": "Fuzz target intercom_spool_state covering src/core/intercom/spool.zig."
     },
     "fuzz:jev_decision": {
       "covers": [

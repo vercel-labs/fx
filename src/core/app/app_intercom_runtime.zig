@@ -27,6 +27,7 @@ pub const supported = intercom.supported;
 /// Retry interval (awake clock) after a busy lock, write error, or failed open.
 const retry_after_ms = 1000;
 const max_folder_backoff_ms = 30_000;
+const inbox_poll_interval_ms = 250;
 const max_write_backoff_ms = 60_000;
 const max_chats = agents.max_instances;
 
@@ -60,6 +61,8 @@ const OfferSlot = struct {
     offer: intercom.Offer = undefined,
     record: intercom.RecordState = .{},
     retry_at_ms: i64 = 0,
+    inbox_next_poll_ms: i64 = 0,
+    inbox_stamp: ?intercom.DirStamp = null,
     backoff_ms: i64 = retry_after_ms,
     /// Keyed retry identity when `active == false` after a failed `Offer.take`,
     /// so one busy/failing session never starves sibling sessions 2..64.
@@ -159,55 +162,64 @@ pub fn Runtime(comptime App: type) type {
                     var title_buf: [intercom.max_title_bytes]u8 = undefined;
                     const clean_title = intercom.recordTitle(chat.title, &title_buf);
                     slot.record.update(clean_title, chat.mode, chat.state, null, now);
-                    if (!slot.record.dirty) continue;
-                    if (awake_now < slot.retry_at_ms) continue;
-                    if (isCloseLatched()) break;
-
-                    slot.offer.write(io, dir, .{
-                        .id = chat.id,
-                        .title = clean_title,
-                        .folder = app.workspace_root,
-                        .mode = chat.mode,
-                        .state = chat.state,
-                        .activity_ms = slot.record.activity_ms,
-                        .pid = intercom.processId(),
-                        .started_ms = state.started_ms,
-                        .host = state.host(),
-                    }) catch |err| {
-                        debug_trace.logf("intercom", "event=offer_failed session={s} err={s}", .{ chat.id, @errorName(err) });
+                    if (slot.record.dirty and awake_now >= slot.retry_at_ms) {
+                        if (isCloseLatched()) break;
+                        slot.offer.write(io, dir, .{
+                            .id = chat.id,
+                            .title = clean_title,
+                            .folder = app.workspace_root,
+                            .mode = chat.mode,
+                            .state = chat.state,
+                            .activity_ms = slot.record.activity_ms,
+                            .pid = intercom.processId(),
+                            .started_ms = state.started_ms,
+                            .host = state.host(),
+                        }) catch |err| {
+                            debug_trace.logf("intercom", "event=offer_failed session={s} err={s}", .{ chat.id, @errorName(err) });
+                            if (isCloseLatched()) {
+                                slot.offer.withdraw(io, dir);
+                                slot.* = .{};
+                                break;
+                            }
+                            switch (err) {
+                                error.Invalid, error.IdMismatch, error.RecordTooLarge => {
+                                    slot.offer.withdraw(io, dir);
+                                    slot.setRetry(chat.id, std.math.maxInt(i64));
+                                    snapshot_dirty = true;
+                                },
+                                error.FileNotFound => {
+                                    const wait = slot.backoff_ms;
+                                    slot.offer.withdraw(io, dir);
+                                    slot.setRetry(chat.id, awake_now +| wait);
+                                    slot.backoff_ms = @min(wait *| 2, max_write_backoff_ms);
+                                    snapshot_dirty = true;
+                                },
+                                else => {
+                                    const wait = slot.backoff_ms;
+                                    slot.retry_at_ms = awake_now +| wait;
+                                    slot.backoff_ms = @min(wait *| 2, max_write_backoff_ms);
+                                },
+                            }
+                            continue;
+                        };
                         if (isCloseLatched()) {
                             slot.offer.withdraw(io, dir);
                             slot.* = .{};
                             break;
                         }
-                        switch (err) {
-                            error.Invalid, error.IdMismatch, error.RecordTooLarge => {
-                                slot.offer.withdraw(io, dir);
-                                slot.setRetry(chat.id, std.math.maxInt(i64));
-                                snapshot_dirty = true;
-                            },
-                            error.FileNotFound => {
-                                const wait = slot.backoff_ms;
-                                slot.offer.withdraw(io, dir);
-                                slot.setRetry(chat.id, awake_now +| wait);
-                                slot.backoff_ms = @min(wait *| 2, max_write_backoff_ms);
-                                snapshot_dirty = true;
-                            },
-                            else => {
-                                const wait = slot.backoff_ms;
-                                slot.retry_at_ms = awake_now +| wait;
-                                slot.backoff_ms = @min(wait *| 2, max_write_backoff_ms);
-                            },
-                        }
-                        continue;
-                    };
-                    if (isCloseLatched()) {
-                        slot.offer.withdraw(io, dir);
-                        slot.* = .{};
-                        break;
+                        slot.record.dirty = false;
+                        slot.backoff_ms = retry_after_ms;
                     }
-                    slot.record.dirty = false;
-                    slot.backoff_ms = retry_after_ms;
+
+                    if (slot.active and !isCloseLatched() and awake_now >= slot.inbox_next_poll_ms) {
+                        slot.inbox_next_poll_ms = awake_now +| inbox_poll_interval_ms;
+                        const stamp = intercom.pollInboxStamp(io, dir, chat.id);
+                        const changed = if (stamp) |cur| (if (slot.inbox_stamp) |prev| !prev.eql(cur) else true) else slot.inbox_stamp != null;
+                        if (changed) {
+                            slot.inbox_stamp = stamp;
+                            debug_trace.logf("intercom", "event=inbox_changed session={s}", .{chat.id});
+                        }
+                    }
                 }
             }
 

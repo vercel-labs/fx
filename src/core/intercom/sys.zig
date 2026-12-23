@@ -19,6 +19,42 @@ pub const supported = builtin.target.os.tag == .linux or builtin.target.os.tag =
 pub const max_scope_bytes = 64;
 const max_name_bytes = 255;
 
+pub const DirStamp = struct {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime_ns: i128,
+    ctime_ns: i128,
+
+    pub fn eql(a: DirStamp, b: DirStamp) bool {
+        return a.dev == b.dev and a.ino == b.ino and a.size == b.size and a.mtime_ns == b.mtime_ns and a.ctime_ns == b.ctime_ns;
+    }
+};
+
+/// Returns `(dev, ino, size, mtime_ns, ctime_ns)` for a private directory `dir`
+/// without inspecting `nlink`.
+pub fn dirStamp(dir: Io.Dir) ?DirStamp {
+    const info = statFd(dir.handle) catch return null;
+    if (!isDirPrivate(info)) return null;
+    return .{
+        .dev = info.dev,
+        .ino = info.ino,
+        .size = info.size,
+        .mtime_ns = info.mtime_ns,
+        .ctime_ns = info.ctime_ns,
+    };
+}
+
+/// Whether single-component `name` inside `parent` still refers to the same
+/// `(dev, ino)` directory as `dir`.
+pub fn dirStillAt(parent: Io.Dir, dir: Io.Dir, name: []const u8) bool {
+    if (comptime !supported) return false;
+    const held = statFd(dir.handle) catch return false;
+    const at_path = statAtNoFollow(parent.handle, name) catch return false;
+    return (at_path.mode & posix.S.IFMT) == posix.S.IFDIR and
+        held.dev == at_path.dev and held.ino == at_path.ino;
+}
+
 const FileInfo = struct {
     dev: u64,
     ino: u64,
@@ -91,9 +127,15 @@ pub fn hostName(buf: *[255]u8) []const u8 {
 /// Whether `info` describes a regular file owned by the effective UID with a
 /// single hard link (rejects FIFOs, devices, sockets, and hard-link aliasing).
 pub fn isRegularOwnedSingleLink(info: FileInfo) bool {
+    return isRegularOwned(info) and info.nlink == 1;
+}
+
+/// Whether `info` describes a regular file owned by the effective UID regardless
+/// of hard-link count (used only to reclaim expired inbox-internal `tmp/` twins
+/// left behind by a crashed `hardLinkAt` fallback).
+pub fn isRegularOwned(info: FileInfo) bool {
     if (comptime !supported) return false;
     return (info.mode & posix.S.IFMT) == posix.S.IFREG and
-        info.nlink == 1 and
         info.uid == effectiveUid();
 }
 
@@ -411,16 +453,33 @@ pub fn syncFile(file: Io.File) SyncError!void {
     }
 }
 
-/// Best-effort directory `fsync`. Callers must open `dir` with `.iterate = true`.
-pub fn syncDir(dir: Io.Dir) void {
-    if (comptime !supported) return;
+/// Flushes directory metadata, propagating durability failures (`EIO`, `ENOSPC`,
+/// `EDQUOT`) while ignoring `EINVAL`, `EROFS`, and `EOPNOTSUPP` (plus Darwin
+/// raw errno `102`) returned by virtual filesystems. Callers must open `dir`
+/// with `.iterate = true`.
+pub fn trySyncDir(dir: Io.Dir) SyncError!void {
+    if (comptime !supported) return error.Unsupported;
     while (true) {
-        switch (posix.errno(system.fsync(dir.handle))) {
-            .INTR => continue,
-            // Some virtual filesystems return EINVAL/EROFS on directory fsync.
-            else => return,
+        const err = posix.errno(system.fsync(dir.handle));
+        if (err == .SUCCESS or err == .INVAL or err == .ROFS or err == .OPNOTSUPP) return;
+        if (err == .INTR) continue;
+        if (comptime builtin.target.os.tag == .macos) {
+            // On Darwin, `.OPNOTSUPP` is `ENOTSUP` (45); raw `EOPNOTSUPP` is 102.
+            if (@backingInt(err) == 102) return;
         }
+        return switch (err) {
+            .IO, .NOSPC, .DQUOT => error.InputOutput,
+            else => error.Unexpected,
+        };
     }
+}
+
+/// Best-effort directory `fsync` kept for callers in `contacts.zig` that do not
+/// yet propagate `SyncError`. Durable spool mutations call `trySyncDir`.
+pub fn syncDir(dir: Io.Dir) void {
+    trySyncDir(dir) catch {
+        // Callers in `contacts.zig` remain best-effort.
+    };
 }
 
 /// Atomically renames `old_name` in `old_dir` to `new_name` in `new_dir`.
@@ -483,6 +542,85 @@ pub fn scopeId(buf: *[max_scope_bytes]u8) ?[]const u8 {
     } else {
         return null;
     }
+}
+
+pub const HardLinkError = error{ PathAlreadyExists, FileNotFound, NotSameFileSystem, NameTooLong, Unsupported, Unexpected };
+
+/// Creates a hard link `new_name` in `new_dir` pointing to `old_name` in
+/// `old_dir` without following symlinks (`flags = 0`). Uses raw syscalls so
+/// `EPERM`, `EOPNOTSUPP`, `ENOSYS`, `EINVAL`, and Darwin raw errno `102` map
+/// cleanly to `error.Unsupported` instead of `Io.Dir.hardLink`'s `Unexpected`.
+fn hardLinkAt(old_dir: Io.Dir, old_name: []const u8, new_dir: Io.Dir, new_name: []const u8) HardLinkError!void {
+    if (comptime !supported) return error.Unsupported;
+    var old_buf: [max_name_bytes + 1]u8 = undefined;
+    var new_buf: [max_name_bytes + 1]u8 = undefined;
+    const old_z = toSingleComponentName(&old_buf, old_name) orelse return error.NameTooLong;
+    const new_z = toSingleComponentName(&new_buf, new_name) orelse return error.NameTooLong;
+    while (true) {
+        const err = if (comptime builtin.target.os.tag == .linux)
+            linux.errno(linux.linkat(old_dir.handle, old_z, new_dir.handle, new_z, 0))
+        else
+            posix.errno(system.linkat(old_dir.handle, old_z, new_dir.handle, new_z, 0));
+        if (err == .SUCCESS) return;
+        if (err == .INTR) continue;
+        if (comptime builtin.target.os.tag == .macos) {
+            if (@backingInt(err) == 102) return error.Unsupported;
+        }
+        return switch (err) {
+            .EXIST => error.PathAlreadyExists,
+            .NOENT => error.FileNotFound,
+            .XDEV => error.NotSameFileSystem,
+            .NAMETOOLONG => error.NameTooLong,
+            .ACCES, .PERM, .ROFS, .OPNOTSUPP, .NOSYS, .INVAL => error.Unsupported,
+            else => error.Unexpected,
+        };
+    }
+}
+
+/// Atomically renames `old_name` to `new_name` only if `new_name` does not
+/// already exist (`renameat2` with `RENAME_NOREPLACE` on Linux, `renameatx_np`
+/// with `RENAME_EXCL` on macOS, falling back to `hardLinkAt` + `unlinkAt` only
+/// on `ENOSYS`, `EINVAL`, `EOPNOTSUPP`/`ENOTSUP`, or Darwin raw errno `102`).
+/// Never calls `Io.Dir.renamePreserve`.
+pub fn renameNoReplaceAt(old_dir: Io.Dir, old_name: []const u8, new_dir: Io.Dir, new_name: []const u8) HardLinkError!void {
+    if (comptime !supported) return error.Unsupported;
+    if (comptime builtin.target.os.tag == .linux or builtin.target.os.tag == .macos) {
+        var old_buf: [max_name_bytes + 1]u8 = undefined;
+        var new_buf: [max_name_bytes + 1]u8 = undefined;
+        const old_z = toSingleComponentName(&old_buf, old_name) orelse return error.NameTooLong;
+        const new_z = toSingleComponentName(&new_buf, new_name) orelse return error.NameTooLong;
+        while (true) {
+            const err = if (comptime builtin.target.os.tag == .linux) blk: {
+                const noreplace: linux.RENAME = .{ .NOREPLACE = true };
+                break :blk linux.errno(linux.renameat2(old_dir.handle, old_z, new_dir.handle, new_z, noreplace));
+            } else posix.errno(system.renameatx_np(old_dir.handle, old_z, new_dir.handle, new_z, .{ .EXCL = true }));
+            if (err == .SUCCESS) return;
+            if (err == .INTR) continue;
+            if (err == .NOSYS or err == .INVAL or err == .OPNOTSUPP) break;
+            if (comptime builtin.target.os.tag == .macos) {
+                // On Darwin, `.OPNOTSUPP` is `ENOTSUP` (45); raw `EOPNOTSUPP` is 102.
+                if (@backingInt(err) == 102) break;
+            }
+            return switch (err) {
+                .EXIST, .NOTEMPTY => error.PathAlreadyExists,
+                .NOENT => error.FileNotFound,
+                .XDEV => error.NotSameFileSystem,
+                .NAMETOOLONG => error.NameTooLong,
+                .ACCES, .PERM, .ROFS => error.Unsupported,
+                else => error.Unexpected,
+            };
+        }
+    }
+    try hardLinkAt(old_dir, old_name, new_dir, new_name);
+    // Unlink the staging name immediately so no nlink == 2 orphan survives syncDir.
+    unlinkAt(old_dir, old_name);
+}
+
+/// Writes 32 lowercase hexadecimal random characters into `out`.
+pub fn randomHex32(io: Io, out: *[32]u8) void {
+    var bytes: [16]u8 = undefined;
+    io.random(&bytes);
+    out.* = std.fmt.bytesToHex(bytes, .lower);
 }
 
 /// Writes 16 lowercase hexadecimal random characters into `out`.
@@ -722,4 +860,36 @@ test "scopeId returns a valid non-empty scope on supported platforms" {
     var buf: [max_scope_bytes]u8 = undefined;
     const scope = scopeId(&buf) orelse return error.TestUnexpectedResult;
     try std.testing.expect(validScope(scope));
+}
+
+test "renameNoReplaceAt, dirStillAt, and trySyncDir work atomically without overwriting" {
+    if (comptime !supported) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const sub = try openOrCreatePrivateDirAt(tmp.dir, "sub");
+    defer sub.close(io);
+    try std.testing.expect(dirStillAt(tmp.dir, sub, "sub"));
+    try std.testing.expect(!dirStillAt(tmp.dir, sub, "missing"));
+
+    const src = try createExclusiveAt(sub, "a.tmp", false, 0o600);
+    try writeAll(src, "one");
+    try syncFile(src);
+    src.close(io);
+    try renameNoReplaceAt(sub, "a.tmp", sub, "a.txt");
+    try trySyncDir(sub);
+    try std.testing.expectError(error.FileNotFound, statAtNoFollow(sub.handle, "a.tmp"));
+    const info = try statAtNoFollow(sub.handle, "a.txt");
+    try std.testing.expectEqual(@as(u64, 1), info.nlink);
+
+    const dup = try createExclusiveAt(sub, "b.tmp", false, 0o600);
+    try writeAll(dup, "two");
+    dup.close(io);
+    try std.testing.expectError(error.PathAlreadyExists, renameNoReplaceAt(sub, "b.tmp", sub, "a.txt"));
+    unlinkAt(sub, "b.tmp");
+
+    try renameAt(tmp.dir, "sub", tmp.dir, "sub2");
+    try std.testing.expect(!dirStillAt(tmp.dir, sub, "sub"));
+    try std.testing.expect(dirStillAt(tmp.dir, sub, "sub2"));
 }

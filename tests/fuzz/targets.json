@@ -30,6 +30,8 @@
     {"name": "token_pass_memory", "module": "fx", "test": "token pass memory: a saved-answers file reads and rewrites on fuzzed bytes", "iterations": 380000},
     {"name": "host_record_decode", "module": "fx", "test": "a host record file decodes or is refused on fuzzed bytes", "iterations": 1500000},
     {"name": "intercom_contact", "module": "fx", "test": "an Intercom contact record decodes or is refused on fuzzed bytes, and what decodes writes back the same", "iterations": 400000},
+    {"name": "intercom_spool", "module": "fx", "test": "an Intercom spool message decodes or is refused on fuzzed bytes", "iterations": 200000},
+    {"name": "intercom_ack", "module": "fx", "test": "an Intercom ack record decodes or is refused on fuzzed bytes", "iterations": 200000},
     {"name": "control_dir_command", "module": "fx", "test": "control dir command decoder parses or rejects fuzzed bytes", "iterations": 100000},
     {"name": "mcp_add_reader_agree", "module": "fx", "test": "an add the reader's check accepts is loaded by the reader's own entry points, for fuzzed entries and files", "iterations": 60000},
     {"name": "fx_login_replace_rejected", "module": "fx", "test": "a forced fx login refresh rotates only a rejected or expired saved login on fuzzed tokens and deadlines", "iterations": 20000},
@@ -273,6 +275,8 @@
     {"name": "stream_provider_handoff", "module": "fx", "test": "carryContextNotes preserves signed replay and escapes handoffs on fuzzed messages", "iterations": 200000},
     {"name": "toolbox_peer_payload", "module": "fx", "test": "omitsPeerPayload and mayHoldFetchUrl stay consistent and fail closed on fuzzed calls", "iterations": 30000},
     {"name": "intercom_contact_name", "module": "fx", "test": "an Intercom contact name, scope, and freshness order keep their laws on fuzzed bytes", "iterations": 400000},
-    {"name": "intercom_handles", "module": "fx", "test": "Intercom handles stay canonical and resolve fail-closed on fuzzed inputs", "iterations": 400000}
+    {"name": "intercom_handles", "module": "fx", "test": "Intercom handles stay canonical and resolve fail-closed on fuzzed inputs", "iterations": 400000},
+    {"name": "intercom_spool_filename", "module": "fx", "test": "an Intercom spool filename and text validators keep their invariants on fuzzed bytes", "iterations": 400000},
+    {"name": "intercom_spool_state", "module": "fx", "test": "Intercom spool operations preserve queue caps, write-once acks, stamps, and retirement on fuzzed sequences", "iterations": 1000}
   ]
 }
