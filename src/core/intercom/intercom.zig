@@ -17,6 +17,9 @@ pub const scopeId = sys.scopeId;
 pub const processId = sys.processId;
 
 pub const RecordState = core.RecordState;
+pub const max_handle_bytes = core.max_handle_bytes;
+pub const formatHandle = core.formatHandle;
+pub const sameBaseHandle = core.sameBaseHandle;
 
 pub const Contact = contact.Contact;
 pub const State = contact.State;

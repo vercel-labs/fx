@@ -71,9 +71,24 @@ fn missingFallback(alloc: Allocator) !DisplayMetadata {
     };
 }
 
+/// Whether `history` contains at least one turn whose opening prompt was not
+/// authored by a peer session. Shared between `deriveFromHistory`,
+/// `maybeStartSessionTitleGeneration`, and `session_adapter.restore` so
+/// peer-only histories never freeze auto-titling on `"Untitled session"`.
+pub fn hasNonPeerTurn(history: []const session.HistoryTurn) bool {
+    for (history) |turn| {
+        switch (turn) {
+            .assistant => |entry| if (entry.user.author != .peer) return true,
+            .interrupted => |entry| if (entry.user.author != .peer) return true,
+            .compacted_summary => {},
+        }
+    }
+    return false;
+}
+
 pub fn deriveFromHistory(alloc: Allocator, history: []const session.HistoryTurn) !DisplayMetadata {
     const candidate = firstPromptCandidate(history) orelse {
-        return if (history.len == 0) missingFallback(alloc) else missingFallbackPresent(alloc);
+        return if (!hasNonPeerTurn(history)) missingFallback(alloc) else missingFallbackPresent(alloc);
     };
     switch (candidate) {
         .text => |prompt| {
@@ -122,6 +137,7 @@ fn firstPromptCandidate(history: []const session.HistoryTurn) ?PromptCandidate {
 }
 
 fn promptCandidateFromUser(user: session.UserTurn) ?PromptCandidate {
+    if (user.author == .peer) return null;
     const trimmed = std.mem.trim(u8, user.text, " \t\r\n");
     if (isCanonicalImageOnlyText(user.text, user.images)) return .image_only;
     if (trimmed.len > 0 and !isSlashCommandOnly(trimmed)) return .{ .text = user.text };
@@ -358,6 +374,14 @@ test "display metadata falls back for empty or non-text initial history" {
     var no_history = try deriveFromHistory(alloc, &.{});
     defer no_history.deinit(alloc);
     try std.testing.expect(!no_history.present);
+    try std.testing.expect(!hasNonPeerTurn(&.{}));
+    var peer_turn = makeAssistantTurn("ping from peer");
+    peer_turn.assistant.user.author = .peer;
+    const peer_only = [_]session.HistoryTurn{peer_turn};
+    var peer_meta = try deriveFromHistory(alloc, &peer_only);
+    defer peer_meta.deinit(alloc);
+    try std.testing.expect(!peer_meta.present);
+    try std.testing.expect(!hasNonPeerTurn(&peer_only));
     try std.testing.expectEqualStrings("Untitled session", no_history.title);
 
     const empty_history = [_]session.HistoryTurn{
