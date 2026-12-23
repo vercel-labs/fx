@@ -922,9 +922,37 @@ pub fn composeVariantHintRow(alloc: Allocator, width: u16, ctrl_c_pending: bool,
         return row;
     }
     try row.appendSlice(alloc, ui_render.dim_style);
-    try row_text.appendClipped(alloc, &row, widestFittingHint(variants, width), width);
+    var words = std.mem.splitScalar(u8, widestFittingHint(variants, width), ' ');
+    var left = width;
+    var bright = false;
+    var first = true;
+    while (left > 0) {
+        const word = words.next() orelse break;
+        if (!first) {
+            try row.append(alloc, ' ');
+            left -= 1;
+        }
+        first = false;
+        if (word.len == 0 or left == 0) continue;
+        const is_key = isMenuHintKey(word);
+        if (bright != is_key) {
+            bright = is_key;
+            try row.appendSlice(alloc, ui_render.reset_style);
+            if (!bright) try row.appendSlice(alloc, ui_render.dim_style);
+        }
+        try row_text.appendClipped(alloc, &row, word, left);
+        const cells = display_width.visibleWidth(word);
+        if (cells >= left) break;
+        left -= @intCast(cells);
+    }
     try row.appendSlice(alloc, ui_render.reset_style);
     return row;
+}
+
+fn isMenuHintKey(word: []const u8) bool {
+    const keys = [_][]const u8{ "↑↓", "←→", "tab", "enter", "esc", "ctrl+r", "delete", "f", "n" };
+    for (keys) |key| if (std.mem.eql(u8, key, word)) return true;
+    return false;
 }
 
 pub fn composeHelpMenuHintRow(alloc: Allocator, width: u16, ctrl_c_pending: bool) !std.ArrayList(u8) {
@@ -1109,15 +1137,60 @@ pub fn composeSlashMenuHintRow(alloc: Allocator, width: u16) !std.ArrayList(u8) 
     return composeVariantHintRow(alloc, width, false, &use_hint_variants);
 }
 
+test "shared menu hint draws regular-weight keys in the title color and leaves actions dim" {
+    const alloc = std.testing.allocator;
+    const vt = @import("../../core/terminal/engine.zig");
+    for ([_]u16{ 40, 56, 100 }) |width| {
+        var grid = try vt.Grid.init(alloc, width, 3);
+        defer grid.deinit();
+        var skills = try composeSkillsMenuHintRow(alloc, width, false, .{});
+        defer skills.deinit(alloc);
+        var resume_hint = try composeResumeMenuHintRow(alloc, width, false);
+        defer resume_hint.deinit(alloc);
+        try grid.feed(@import("menu_header.zig").title_style ++ "s" ++ ui_render.reset_style);
+        try grid.feed("\x1b[2;1H");
+        try grid.feed(skills.items);
+        try grid.feed("\x1b[3;1H");
+        try grid.feed(resume_hint.items);
+        const title = grid.cellAt(1, 1).?.style;
+        for ([_]u16{ 2, 3 }) |line| {
+            var text: std.ArrayList(u8) = .empty;
+            defer text.deinit(alloc);
+            try grid.rowTextTrimmed(line, &text);
+            const tab = std.mem.find(u8, text.items, "tab ") orelse return error.TestUnexpectedResult;
+            const col: u16 = @intCast(display_width.visibleWidth(text.items[0..tab]) + 1);
+            const key = grid.cellAt(line, col).?;
+            const action = grid.cellAt(line, col + 4).?;
+            try std.testing.expectEqual(@as(u21, 't'), key.codepoint);
+            try std.testing.expect(key.style.fg.eql(title.fg));
+            try std.testing.expect(!key.style.flags.bold);
+            try std.testing.expectEqual(@as(u21, 's'), action.codepoint);
+            try std.testing.expect(!action.style.flags.bold);
+            try std.testing.expect(!action.style.fg.eql(title.fg));
+        }
+    }
+}
+
+fn expectPlainMenuHint(row: []const u8, width: u16, expected: []const u8) !void {
+    const alloc = std.testing.allocator;
+    var grid = try @import("../../core/terminal/engine.zig").Grid.init(alloc, width, 1);
+    defer grid.deinit();
+    try grid.feed(row);
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    try grid.rowTextTrimmed(1, &text);
+    try std.testing.expectEqualStrings(expected, text.items);
+}
+
 test "slash menu hint keeps navigation and selection controls width safe" {
     var wide = try composeSlashMenuHintRow(std.testing.allocator, 80);
     defer wide.deinit(std.testing.allocator);
-    try std.testing.expect(std.mem.find(u8, wide.items, "↑↓ navigate     enter use     esc close") != null);
+    try expectPlainMenuHint(wide.items, 80, "↑↓ navigate     enter use     esc close");
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(wide.items) <= 80);
 
     var narrow = try composeSlashMenuHintRow(std.testing.allocator, 12);
     defer narrow.deinit(std.testing.allocator);
-    try std.testing.expect(std.mem.find(u8, narrow.items, "enter esc") != null);
+    try expectPlainMenuHint(narrow.items, 12, "enter esc");
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(narrow.items) <= 12);
 }
 
@@ -1136,9 +1209,8 @@ test "slash and effort menu hints keep 'use' while it fits and reach every varia
         var effort = try composeEffortMenuHintRow(alloc, case.width, false);
         defer effort.deinit(alloc);
         for ([_][]const u8{ slash.items, effort.items }) |row| {
-            const start = std.mem.find(u8, row, case.hint) orelse return error.TestUnexpectedResult;
+            try expectPlainMenuHint(row, case.width, case.hint);
             try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row) <= case.width);
-            try std.testing.expect(start > 0);
         }
     }
 }

@@ -3258,16 +3258,20 @@ test "the usage dashboard matches the catalog header, period tabs, selection sty
     );
     try testing.expectEqualStrings("  No matching models", empty_match.row(8));
 
-    // Footer hint spans at 80 and 50 columns.
-    var hint_80 = try input_presentation.composeUsageMenuHintRow(alloc, 80, false, p);
-    defer hint_80.deinit(alloc);
-    try testing.expect(std.mem.startsWith(u8, hint_80.items, ui_render.dim_style));
-    try testing.expect(std.mem.find(u8, hint_80.items, "↑↓ navigate     tab period     enter detail     ctrl+r refresh     esc close") != null);
-
-    var hint_50 = try input_presentation.composeUsageMenuHintRow(alloc, 50, false, p);
-    defer hint_50.deinit(alloc);
-    try testing.expect(std.mem.startsWith(u8, hint_50.items, ui_render.dim_style));
-    try testing.expect(std.mem.find(u8, hint_50.items, "↑↓ move  tab period  enter detail  ctrl+r  esc") != null);
+    for ([_]struct { width: u16, text: []const u8 }{
+        .{ .width = 80, .text = "↑↓ navigate     tab period     enter detail     ctrl+r refresh     esc close" },
+        .{ .width = 50, .text = "↑↓ move  tab period  enter detail  ctrl+r  esc" },
+    }) |hint| {
+        var row = try input_presentation.composeUsageMenuHintRow(alloc, hint.width, false, p);
+        defer row.deinit(alloc);
+        var grid = try vt_emulator.Grid.init(alloc, hint.width, 1);
+        defer grid.deinit();
+        try grid.feed(row.items);
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(alloc);
+        try grid.rowTextTrimmed(1, &text);
+        try testing.expectEqualStrings(hint.text, text.items);
+    }
 
     // Codex and Grok filterable lists also filter and show "No matching models" when empty.
     var codex_snap = try codexSnapshot(.ready, test_business);
