@@ -1102,6 +1102,13 @@ pub fn Runtime(comptime App: type) type {
                         else => {},
                     }
                 }
+                if (comptime @hasDecl(@TypeOf(agent.worker), "setRecoverySignInPolling")) {
+                    switch (event) {
+                        .route_recovery_status => |status| agent.worker.setRecoverySignInPolling(status.kind == .need_user and status.need == .sign_in and status.polling),
+                        .clear_route_recovery_status => agent.worker.setRecoverySignInPolling(false),
+                        else => {},
+                    }
+                }
             }
             if (comptime @hasDecl(App, "pushWorkerEvent")) {
                 const owned = try worker_runtime.dupeWorkerEvent(std.heap.c_allocator, event);
@@ -3090,6 +3097,7 @@ const FakeQuestionSnapshot = struct {
 const FakeWorker = struct {
     compaction: @import("../output/compaction_activity.zig").State = .{},
     recovery_sign_in_waiting: bool = false,
+    recovery_sign_in_polling: bool = false,
     compaction_reads: usize = 0,
 
     worker_cancel_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -3120,8 +3128,17 @@ const FakeWorker = struct {
         return self.recovery_sign_in_waiting;
     }
 
+    pub fn setRecoverySignInPolling(self: *FakeWorker, polling: bool) void {
+        self.recovery_sign_in_polling = polling;
+    }
+
+    pub fn recoverySignInPolling(self: *const FakeWorker) bool {
+        return self.recovery_sign_in_polling;
+    }
+
     pub fn requestRecoveryContinue(self: *FakeWorker) void {
         self.recovery_sign_in_waiting = false;
+        self.recovery_sign_in_polling = false;
     }
 
     pub fn noteDrainDeferred(self: *FakeWorker) void {
@@ -4534,8 +4551,25 @@ test "core.app_worker_runtime clear_route_recovery_status clears recovery_sign_i
     const sign_in_status: types.RouteRecoveryStatus = .{ .kind = .need_user, .need = .sign_in };
     try Runtime(FakeApp).pushEvent(&app, app.agent(), .{ .route_recovery_status = &sign_in_status });
     try std.testing.expect(app.agent().worker.recoverySignInWaiting());
+    try std.testing.expect(!app.agent().worker.recoverySignInPolling());
+
+    const polling_status: types.RouteRecoveryStatus = .{ .kind = .need_user, .need = .sign_in, .polling = true };
+    try Runtime(FakeApp).pushEvent(&app, app.agent(), .{ .route_recovery_status = &polling_status });
+    try std.testing.expect(app.agent().worker.recoverySignInWaiting());
+    try std.testing.expect(app.agent().worker.recoverySignInPolling());
+
     try Runtime(FakeApp).pushEvent(&app, app.agent(), .clear_route_recovery_status);
     try std.testing.expect(!app.agent().worker.recoverySignInWaiting());
+    try std.testing.expect(!app.agent().worker.recoverySignInPolling());
+
+    // Non-sign-in or non-need_user statuses with `polling = true` never mark sign-in polling.
+    const quota_polling: types.RouteRecoveryStatus = .{ .kind = .need_user, .need = .quota, .polling = true };
+    try Runtime(FakeApp).pushEvent(&app, app.agent(), .{ .route_recovery_status = &quota_polling });
+    try std.testing.expect(!app.agent().worker.recoverySignInPolling());
+
+    const retrying_polling: types.RouteRecoveryStatus = .{ .kind = .retrying, .polling = true };
+    try Runtime(FakeApp).pushEvent(&app, app.agent(), .{ .route_recovery_status = &retrying_polling });
+    try std.testing.expect(!app.agent().worker.recoverySignInPolling());
 }
 
 test "core.app_worker_runtime assistant chunk trace is metadata only" {

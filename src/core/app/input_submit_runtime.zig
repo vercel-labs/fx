@@ -160,16 +160,7 @@ pub fn SubmitRuntime(comptime App: type) type {
         /// The person cancelled the sign-in the waiting prompt needs. The prompts held behind it need the same
         /// sign-in, so none takes its place, as on Ctrl+C: each would only ask for it again. They all leave, and
         /// fx says how many (`tests/tla/submit_gate/SubmitGate.tla` NoWaitOnCancelledSignIn).
-        /// Stepping back a single stage from the Vercel team picker (`esc back`) keeps pending and held prompts
-        /// intact because the auth picker itself stays open (`F-052`, `RULES.md` R3.8).
         pub fn cancelPromptRetryAfterAuth(app: *App, agent: *AppAgent) void {
-            if (comptime @hasField(App, "auth")) {
-                const Auth = @TypeOf(app.auth);
-                if (comptime @hasDecl(Auth, "pickerView")) {
-                    const picker = app.auth.pickerView();
-                    if (picker.active and picker.stage == .change_team) return;
-                }
-            }
             agent.submission.retry_after_auth = false;
             const pending = agent.submission.pending orelse return;
             if (pending.phase != .awaiting_auth) return;
@@ -4115,7 +4106,7 @@ test "cancelling the sign-in a waiting prompt needs drops it and the prompts hel
     }
 }
 
-test "stepping back from Vercel team picker keeps awaiting_auth pending and held prompts intact" {
+test "cancelPromptRetryAfterAuth clears awaiting_auth pending and held prompts even when team picker is active" {
     const auth_runtime = @import("../auth/auth_runtime.zig");
     const credentials = @import("../auth/credentials.zig");
     const StageFake = struct {
@@ -4165,45 +4156,39 @@ test "stepping back from Vercel team picker keeps awaiting_auth pending and held
     };
     const alloc = std.testing.allocator;
     const Runtime = SubmitRuntime(StageFake);
-    var app: StageFake = .{};
-    defer {
-        if (app.main_agent.submission.pending) |*p| p.deinit(alloc);
-        for (app.main_agent.submission.held.items) |d| d.deinit(alloc);
-        app.main_agent.submission.held.deinit(alloc);
+    for ([_]auth_runtime.PickerStage{ .change_team, .root }) |stage| {
+        var app: StageFake = .{ .auth = .{ .stage = stage } };
+        defer {
+            if (app.main_agent.submission.pending) |*p| p.deinit(alloc);
+            for (app.main_agent.submission.held.items) |d| d.deinit(alloc);
+            app.main_agent.submission.held.deinit(alloc);
+        }
+        app.main_agent.submission.pending = PendingSubmission.init(.{
+            .turn_id = 1,
+            .prompt = try alloc.dupe(u8, "first"),
+            .images = @constCast(&.{}),
+            .skill_display_spans = @constCast(&.{}),
+        });
+        try Runtime.recordAdmittedCredential(&app, &app.main_agent.submission.pending.?);
+        try std.testing.expectEqualStrings("fx_login", app.main_agent.submission.pending.?.admitted_source_name.?);
+        try std.testing.expectEqualStrings("acct_example", app.main_agent.submission.pending.?.admitted_account_id.?);
+        try std.testing.expectEqualStrings("team_example", app.main_agent.submission.pending.?.admitted_team_id.?);
+
+        app.main_agent.submission.pending.?.phase = .awaiting_auth;
+        app.main_agent.submission.retry_after_auth = true;
+        try app.main_agent.submission.held.append(alloc, .{
+            .turn_id = 2,
+            .prompt = try alloc.dupe(u8, "second"),
+            .images = @constCast(&.{}),
+            .skill_display_spans = @constCast(&.{}),
+        });
+
+        Runtime.cancelPromptRetryAfterAuth(&app, &app.main_agent);
+        try std.testing.expect(app.main_agent.submission.pending == null);
+        try std.testing.expectEqual(@as(usize, 0), app.main_agent.submission.held.items.len);
+        try std.testing.expect(!app.main_agent.submission.retry_after_auth);
+        try std.testing.expectEqual(@as(usize, 1), app.main_agent.worker.release_count);
     }
-    app.main_agent.submission.pending = PendingSubmission.init(.{
-        .turn_id = 1,
-        .prompt = try alloc.dupe(u8, "first"),
-        .images = @constCast(&.{}),
-        .skill_display_spans = @constCast(&.{}),
-    });
-    try Runtime.recordAdmittedCredential(&app, &app.main_agent.submission.pending.?);
-    try std.testing.expectEqualStrings("fx_login", app.main_agent.submission.pending.?.admitted_source_name.?);
-    try std.testing.expectEqualStrings("acct_example", app.main_agent.submission.pending.?.admitted_account_id.?);
-    try std.testing.expectEqualStrings("team_example", app.main_agent.submission.pending.?.admitted_team_id.?);
-
-    app.main_agent.submission.pending.?.phase = .awaiting_auth;
-    app.main_agent.submission.retry_after_auth = true;
-    try app.main_agent.submission.held.append(alloc, .{
-        .turn_id = 2,
-        .prompt = try alloc.dupe(u8, "second"),
-        .images = @constCast(&.{}),
-        .skill_display_spans = @constCast(&.{}),
-    });
-
-    Runtime.cancelPromptRetryAfterAuth(&app, &app.main_agent);
-    try std.testing.expect(app.main_agent.submission.pending != null);
-    try std.testing.expectEqual(@as(usize, 1), app.main_agent.submission.held.items.len);
-    try std.testing.expect(app.main_agent.submission.retry_after_auth);
-    try std.testing.expectEqual(@as(usize, 0), app.main_agent.worker.release_count);
-
-    // Closing from root cancels and clears pending/held prompts and admitted credential.
-    app.auth.stage = .root;
-    Runtime.cancelPromptRetryAfterAuth(&app, &app.main_agent);
-    try std.testing.expect(app.main_agent.submission.pending == null);
-    try std.testing.expectEqual(@as(usize, 0), app.main_agent.submission.held.items.len);
-    try std.testing.expect(!app.main_agent.submission.retry_after_auth);
-    try std.testing.expectEqual(@as(usize, 1), app.main_agent.worker.release_count);
 }
 
 test "a waiting prompt that fails to queue puts the first prompt held behind it in its place" {

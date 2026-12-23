@@ -21,9 +21,10 @@ const SecretSlice = struct {
 };
 
 /// Largest active host-managed token held in each wiped redaction slot.
-/// Matches `max_masked_secret_bytes` in `chat_completions_protocol.zig`.
-const max_active_host_token_bytes: usize = 16 * 1024;
+/// Shared with `max_masked_secret_bytes` in `chat_completions_protocol.zig`.
+pub const max_active_host_managed_token_bytes: usize = 16 * 1024;
 const default_host_token_owner: usize = 0;
+const max_tracked_unredacted_owners: usize = 8;
 
 const ActiveHostTokenEntry = struct {
     owner: usize,
@@ -32,7 +33,27 @@ const ActiveHostTokenEntry = struct {
 
 var active_host_token_mutex: std.Io.Mutex = .init;
 var active_host_tokens: std.ArrayList(ActiveHostTokenEntry) = .empty;
+var unredacted_host_token_owners: [max_tracked_unredacted_owners]usize = @splat(0);
+var unredacted_host_token_owner_len: usize = 0;
+var unredacted_host_token_overflow: usize = 0;
 var test_active_host_token_alloc: if (builtin.is_test) ?std.mem.Allocator else void = if (builtin.is_test) null else {};
+
+fn markUnredactedHostTokenOwner(owner: usize) void {
+    if (std.mem.findScalar(usize, unredacted_host_token_owners[0..unredacted_host_token_owner_len], owner) != null) return;
+    if (unredacted_host_token_owner_len < unredacted_host_token_owners.len) {
+        unredacted_host_token_owners[unredacted_host_token_owner_len] = owner;
+        unredacted_host_token_owner_len += 1;
+        return;
+    }
+    unredacted_host_token_overflow +|= 1;
+}
+
+fn clearUnredactedHostTokenOwner(owner: usize) void {
+    const idx = std.mem.findScalar(usize, unredacted_host_token_owners[0..unredacted_host_token_owner_len], owner) orelse return;
+    unredacted_host_token_owner_len -= 1;
+    unredacted_host_token_owners[idx] = unredacted_host_token_owners[unredacted_host_token_owner_len];
+    unredacted_host_token_owners[unredacted_host_token_owner_len] = 0;
+}
 
 fn activeHostTokenAllocator() std.mem.Allocator {
     if (comptime builtin.is_test) {
@@ -45,8 +66,10 @@ fn activeHostTokenAllocator() std.mem.Allocator {
 
 /// Replaces the active host-managed token slot for `owner` used for error-body
 /// redaction. Any previously stored bytes for `owner` are securely zeroed and
-/// freed before writing. A null, empty, or oversized token (or allocation
-/// failure) removes `owner`'s entry without affecting other live owners.
+/// freed before writing. A null or empty token removes `owner`'s entry and
+/// clears its unredacted state. An oversized token or allocation failure
+/// removes `owner`'s entry and marks `owner` unredacted until cleared so
+/// callers fail closed without affecting other live owners.
 /// Allocated lazily so idle WASM builds reserve no static token buffer.
 pub fn setActiveHostManagedTokenFor(owner: usize, token: ?[]const u8) void {
     const io = io_mod.getIo();
@@ -64,12 +87,46 @@ pub fn setActiveHostManagedTokenFor(owner: usize, token: ?[]const u8) void {
         active_host_tokens.deinit(alloc);
         active_host_tokens = .empty;
     }
-    const value = token orelse return;
-    if (value.len == 0 or value.len > max_active_host_token_bytes) return;
-    const duped = alloc.dupe(u8, value) catch return;
+    const value = token orelse {
+        clearUnredactedHostTokenOwner(owner);
+        return;
+    };
+    if (value.len == 0) {
+        clearUnredactedHostTokenOwner(owner);
+        return;
+    }
+    if (value.len > max_active_host_managed_token_bytes) {
+        markUnredactedHostTokenOwner(owner);
+        return;
+    }
+    const duped = alloc.dupe(u8, value) catch {
+        markUnredactedHostTokenOwner(owner);
+        return;
+    };
     active_host_tokens.append(alloc, .{ .owner = owner, .token = duped }) catch {
         zeroAndFree(alloc, duped);
+        markUnredactedHostTokenOwner(owner);
     };
+}
+
+/// Returns true while any live owner had a host-managed token dropped because
+/// it exceeded `max_active_host_managed_token_bytes` or could not be stored in
+/// memory. Callers should fail closed on error-body redaction.
+pub fn hasUnredactedHostManagedTokens() bool {
+    const io = io_mod.getIo();
+    active_host_token_mutex.lockUncancelable(io);
+    defer active_host_token_mutex.unlock(io);
+    return unredacted_host_token_owner_len > 0 or unredacted_host_token_overflow > 0;
+}
+
+fn resetUnredactedHostManagedTokensForTest() void {
+    comptime std.debug.assert(builtin.is_test);
+    const io = io_mod.getIo();
+    active_host_token_mutex.lockUncancelable(io);
+    defer active_host_token_mutex.unlock(io);
+    unredacted_host_token_owners = @splat(0);
+    unredacted_host_token_owner_len = 0;
+    unredacted_host_token_overflow = 0;
 }
 
 /// Securely zeroes and clears the active host-managed token slot for `owner`.
@@ -311,10 +368,13 @@ test "active host-managed token slot copies, wipes old bytes on replace, and cle
     try std.testing.expectEqual(@as(usize, 0), active_host_tokens.items.len);
 
     setActiveHostManagedToken(second);
-    const oversized: [max_active_host_token_bytes + 1]u8 = @splat('a');
+    const oversized: [max_active_host_managed_token_bytes + 1]u8 = @splat('a');
     setActiveHostManagedToken(&oversized);
     try std.testing.expectEqual(@as(?[]u8, null), try copyActiveHostManagedToken(alloc));
     try std.testing.expectEqual(@as(usize, 0), active_host_tokens.items.len);
+    try std.testing.expect(hasUnredactedHostManagedTokens());
+    clearActiveHostManagedToken();
+    try std.testing.expect(!hasUnredactedHostManagedTokens());
 
     // Distinct owners keep independent redaction slots.
     setActiveHostManagedTokenFor(101, "owner-alpha-secret");
@@ -343,4 +403,61 @@ test "active host-managed token slot copies, wipes old bytes on replace, and cle
     setActiveHostManagedToken("HOST_SECRET_MARK_2");
     clearActiveHostManagedToken();
     try scan.expectWiped();
+}
+
+test "setActiveHostManagedTokenFor marks unredacted on oversize, OOM, and owner overflow" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    defer {
+        clearActiveHostManagedToken();
+        for (1..max_tracked_unredacted_owners + 3) |owner| clearActiveHostManagedTokenFor(owner);
+        test_active_host_token_alloc = null;
+        resetUnredactedHostManagedTokensForTest();
+    }
+
+    resetUnredactedHostManagedTokensForTest();
+    try std.testing.expect(!hasUnredactedHostManagedTokens());
+
+    // Oversized tokens mark the owner unredacted and clear only when that owner clears.
+    const oversized: [max_active_host_managed_token_bytes + 1]u8 = @splat('z');
+    setActiveHostManagedTokenFor(1, &oversized);
+    setActiveHostManagedTokenFor(1, &oversized);
+    setActiveHostManagedTokenFor(2, "valid-owner-two-token");
+    try std.testing.expect(hasUnredactedHostManagedTokens());
+    clearActiveHostManagedTokenFor(2);
+    try std.testing.expect(hasUnredactedHostManagedTokens());
+    clearActiveHostManagedTokenFor(1);
+    try std.testing.expect(!hasUnredactedHostManagedTokens());
+
+    // Allocation failure when duplicating the token marks the owner unredacted.
+    test_active_host_token_alloc = std.testing.failing_allocator;
+    setActiveHostManagedTokenFor(1, "oom-dupe-token");
+    try std.testing.expect(hasUnredactedHostManagedTokens());
+    clearActiveHostManagedTokenFor(1);
+    try std.testing.expect(!hasUnredactedHostManagedTokens());
+    test_active_host_token_alloc = null;
+
+    // Allocation failure when appending the entry wipes the copy and marks unredacted.
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "OOM_APPEND_SECRET" };
+    var one_shot: testing_allocator.OneShotFailure = .{
+        .child = scan.allocator(),
+        .fail_index = 1,
+    };
+    test_active_host_token_alloc = one_shot.allocator();
+    setActiveHostManagedTokenFor(1, "OOM_APPEND_SECRET");
+    try std.testing.expect(one_shot.induced);
+    try std.testing.expect(hasUnredactedHostManagedTokens());
+    clearActiveHostManagedTokenFor(1);
+    try std.testing.expect(!hasUnredactedHostManagedTokens());
+    test_active_host_token_alloc = null;
+    try scan.expectWiped();
+
+    // Exceeding the inline tracked-owner table flips the sticky overflow counter.
+    for (1..max_tracked_unredacted_owners + 2) |owner| {
+        setActiveHostManagedTokenFor(owner, &oversized);
+    }
+    try std.testing.expect(hasUnredactedHostManagedTokens());
+    for (1..max_tracked_unredacted_owners + 2) |owner| {
+        clearActiveHostManagedTokenFor(owner);
+    }
+    try std.testing.expect(hasUnredactedHostManagedTokens());
 }

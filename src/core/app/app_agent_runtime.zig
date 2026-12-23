@@ -20,12 +20,14 @@ const runtime_lifecycle = @import("../agent/runtime/lifecycle.zig");
 const runtime_user_hooks = @import("../agent/runtime/user_hooks.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
 const app_hook_gate_runtime = @import("app_hook_gate_runtime.zig");
+const config_runtime = @import("../config/config_runtime.zig");
 const setting_change = @import("../config/setting_change.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const app_worker_runtime = @import("app_worker_runtime.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
+const oauth_session = @import("../auth/oauth_session.zig");
 const oauth_transport = @import("../auth/oauth_transport.zig");
 const change_tracker = @import("../workspace/change_tracker.zig");
 const hooks = @import("../hooks/hooks.zig");
@@ -2186,7 +2188,23 @@ pub fn Runtime(comptime App: type) type {
             system_prompt: []u8,
             subagent_context: []u8,
             credential: ?credentials.Credential,
+            route_binding: oauth_session.RouteBinding = .init(),
+            pinned_gateway_team: ?[]u8 = null,
         };
+
+        fn authRouteBinding(app: *App) ?*oauth_session.RouteBinding {
+            if (comptime @hasField(App, "auth")) {
+                if (comptime @hasDecl(@TypeOf(app.auth), "routeBinding")) return app.auth.routeBinding();
+            }
+            return null;
+        }
+
+        fn currentVaultEpoch(app: *const App) u64 {
+            if (comptime @hasField(App, "auth")) {
+                if (comptime @hasDecl(@TypeOf(app.auth), "vaultEpoch")) return app.auth.vaultEpoch();
+            }
+            return 0;
+        }
 
         fn prepareChildRunBase(
             app: *App,
@@ -2203,6 +2221,10 @@ pub fn Runtime(comptime App: type) type {
             // its provider and approvals, not the first instance's.
             const root = rootInstanceOfChild(app, child_id);
             const base_context = app.subagentToolContextForAdmission(root, admission);
+            const shared_binding = authRouteBinding(app);
+            const start_epoch = currentVaultEpoch(app);
+            var local_binding: oauth_session.RouteBinding = .init();
+            if (shared_binding) |binding| local_binding.copyFrom(binding);
             var credential: ?credentials.Credential = null;
             errdefer if (credential) |*value| value.deinit(alloc);
             if (admission.provider == .configured or
@@ -2215,8 +2237,10 @@ pub fn Runtime(comptime App: type) type {
                     refresh_transport = .{ .inner = base_context.oauth_transport, .cancel_flag = flag, .cancel_until_sent = true };
                     break :blk refresh_transport.provider();
                 } else base_context.oauth_transport;
-                const route_binding = if (comptime @hasField(App, "auth") and @hasDecl(@TypeOf(app.auth), "routeBinding"))
-                    app.auth.routeBinding()
+                // Never pass an unrelated source (such as a configured provider
+                // or another provider's login) as the preferred Gateway source.
+                const preferred: ?credentials.Source = if (comptime !host_target.is_wasm)
+                    if (admission.provider == .gateway) config_runtime.savedGatewayCredentialSource(alloc) else null
                 else
                     null;
                 credential = auth_runtime.prepareCredentialWith(
@@ -2224,8 +2248,8 @@ pub fn Runtime(comptime App: type) type {
                     transport,
                     base_context.secret_store,
                     admission.provider,
-                    base_context.credential_source,
-                    route_binding,
+                    preferred,
+                    &local_binding,
                 ) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
                     if (err == error.Cancelled) return error.Cancelled;
@@ -2236,6 +2260,40 @@ pub fn Runtime(comptime App: type) type {
                     if (turn) |value| value.setFailureDiagnostic("model_credential_missing", admission.model);
                     return error.ProviderFailed;
                 }
+                // Merge back only on the main-loop own-turn path while the auth
+                // epoch is unchanged and the shared binding is still unbound;
+                // never mutate `app.auth.route_binding` from off-thread `prepareChildRun`.
+                if (turn == null and credential.?.source == .fx_login) {
+                    if (shared_binding) |binding| {
+                        if (currentVaultEpoch(app) == start_epoch) binding.adoptIfUnbound(&local_binding);
+                    }
+                }
+            }
+            var run_binding: oauth_session.RouteBinding = .init();
+            var pinned_gateway_team: ?[]u8 = null;
+            errdefer if (pinned_gateway_team) |team| alloc.free(team);
+            const effective_source = if (credential) |resolved| resolved.source else base_context.credential_source;
+            if (effective_source == .fx_login) {
+                if (!local_binding.isBound()) {
+                    if (turn) |value| value.setFailureDiagnostic("model_credential_resolution_failed", "FxLoginRouteUnbound");
+                    return error.ProviderFailed;
+                }
+                run_binding.copyFrom(&local_binding);
+                const bound_key = try run_binding.keyAlloc(alloc);
+                defer if (bound_key) |key| alloc.free(key);
+                const key_team = if (bound_key) |key| app_callbacks.teamFromLoginKey(key) else null;
+                const raw_team: ?[]const u8 = if (credential) |resolved|
+                    resolved.gatewayTeam() orelse key_team
+                else
+                    key_team orelse if (turn == null) blk: {
+                        if (comptime @hasField(App, "auth")) {
+                            if (comptime @hasDecl(@TypeOf(app.auth), "queuedPromptCredential")) {
+                                if (app.auth.queuedPromptCredential()) |queued| break :blk queued.gateway_team;
+                            }
+                        }
+                        break :blk null;
+                    } else null;
+                pinned_gateway_team = if (raw_team) |team| try alloc.dupe(u8, team) else null;
             }
             var prompt_arena = std.heap.ArenaAllocator.init(alloc);
             defer prompt_arena.deinit();
@@ -2259,6 +2317,8 @@ pub fn Runtime(comptime App: type) type {
                 .system_prompt = system_prompt,
                 .subagent_context = subagent_context,
                 .credential = credential,
+                .route_binding = run_binding,
+                .pinned_gateway_team = pinned_gateway_team,
             };
         }
 
@@ -2307,6 +2367,7 @@ pub fn Runtime(comptime App: type) type {
             alloc.free(base.system_prompt);
             alloc.free(base.subagent_context);
             if (base.credential) |*value| value.deinit(alloc);
+            if (base.pinned_gateway_team) |team| alloc.free(team);
         }
 
         /// Everything a child agent's turns read from this run, prepared off
@@ -2349,6 +2410,8 @@ pub fn Runtime(comptime App: type) type {
                 .system_prompt = base.system_prompt,
                 .subagent_context = base.subagent_context,
                 .credential = base.credential,
+                .route_binding = base.route_binding,
+                .pinned_gateway_team = base.pinned_gateway_team,
                 .root_user_intent_context = intent,
                 .root_user_messages = messages,
                 .root_user_evidence_complete = message.root_user_evidence_complete,
@@ -2377,6 +2440,8 @@ pub fn Runtime(comptime App: type) type {
                 .system_prompt = base.system_prompt,
                 .subagent_context = base.subagent_context,
                 .credential = base.credential,
+                .route_binding = base.route_binding,
+                .pinned_gateway_team = base.pinned_gateway_team,
             };
         }
 
@@ -6076,4 +6141,87 @@ test "monitor readmission app adapter restarts without a rule, an agent, or a re
     try std.testing.expectEqual(ToolPermissionDecision.permission_required, non_monitor_host.decision);
     try std.testing.expect(non_monitor_host.execution_authority == null);
     try std.testing.expectEqual(@as(usize, 0), ForbiddenReviewer.review_calls);
+}
+
+test "prepareChildRunBase snapshots fx_login route_binding, fails closed when unbound, and avoids mutating shared binding off-thread" {
+    const alloc = std.testing.allocator;
+    const authority = @import("../subagent/authority.zig");
+    const child_state = @import("../subagent/child_state.zig");
+    const stored_login_testing = @import("../auth/stored_login_testing.zig");
+    const Host = struct {
+        fn resolve(_: ?*anyopaque, a: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
+            return authority.HostAuthority.capture(a, &.{}, &.{}, .{}, &.{});
+        }
+    };
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    try home.store("tok-team-a", "team_a", stored_login_testing.far_future_ms);
+
+    var app = try FakeApp.init(alloc);
+    defer app.deinit();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var resolver = authority.Resolver{
+        .children = &parent.children,
+        .root_id = parent.parent.id(),
+        .host = .{ .resolve_fn = Host.resolve },
+    };
+    var admission = try subagent_domain.captureAdmission(alloc, .{
+        .parent_id = "parent",
+        .source_id = "parent",
+        .model = "test-model",
+        .effort = .auto,
+        .permission_mode = .auto,
+        .provider = .gateway,
+    });
+    defer admission.deinit(alloc);
+
+    // Same-provider fx_login fails closed when app.auth.routeBinding() is unbound.
+    var fx_cred: credentials.Credential = blk: {
+        const tok = try alloc.dupe(u8, "tok-team-a");
+        errdefer alloc.free(tok);
+        const team = try alloc.dupe(u8, "team_a");
+        break :blk .{ .token = tok, .source = .fx_login, .team_id = team };
+    };
+    defer fx_cred.deinit(alloc);
+    _ = app.auth.adoptCredential(alloc, &fx_cred);
+    app.auth.routeBinding().clear();
+    try std.testing.expectError(error.ProviderFailed, Runtime(FakeApp).prepareChildRunBase(&app, "worker-1", &resolver, "", admission, null, null));
+
+    // When bound, same-provider child snapshots route_binding and pinned_gateway_team.
+    try app.auth.routeBinding().bind("team_a");
+    var same_base = try Runtime(FakeApp).prepareChildRunBase(&app, "worker-1", &resolver, "", admission, null, null);
+    defer Runtime(FakeApp).freeChildRunBase(alloc, &same_base);
+    try std.testing.expect(same_base.credential == null);
+    try std.testing.expectEqualStrings("team_a", same_base.pinned_gateway_team.?);
+    try app.auth.routeBinding().bind("team_b");
+    const snap_key = (try same_base.route_binding.keyAlloc(alloc)).?;
+    defer alloc.free(snap_key);
+    try std.testing.expectEqualStrings("team_a", snap_key);
+
+    // Cross-provider (configured -> gateway) ignores configured as preferred Gateway source
+    // and never mutates app.auth.routeBinding() on the off-thread path (`turn != null`).
+    app.auth.routeBinding().clear();
+    var configured_cred: credentials.Credential = .{
+        .token = try alloc.dupe(u8, "cfg-tok"),
+        .source = .configured,
+    };
+    defer configured_cred.deinit(alloc);
+    _ = app.auth.adoptCredential(alloc, &configured_cred);
+    const child = try parent.openChild("worker-2", &.{});
+    defer child.close();
+    var turn = try subagent_execution.TurnContext.init(alloc, child, 0);
+    defer turn.deinit();
+    var off_thread = try Runtime(FakeApp).prepareChildRunBase(&app, "worker-2", &resolver, "", admission, &turn, null);
+    defer Runtime(FakeApp).freeChildRunBase(alloc, &off_thread);
+    try std.testing.expect(!app.auth.routeBinding().isBound());
+    try std.testing.expect(off_thread.route_binding.isBound());
+    try std.testing.expectEqualStrings("team_a", off_thread.pinned_gateway_team.?);
+
+    // Own-turn path (`turn == null`) merges back when app.auth.routeBinding() is unbound.
+    var main_thread = try Runtime(FakeApp).prepareChildRunBase(&app, "worker-3", &resolver, "", admission, null, null);
+    defer Runtime(FakeApp).freeChildRunBase(alloc, &main_thread);
+    try std.testing.expect(app.auth.routeBinding().isBound());
 }

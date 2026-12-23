@@ -197,7 +197,7 @@ test "an owned error body with no credential still loses every known token shape
 const max_error_detail_bytes: usize = 64 * 1024;
 /// The longest held secret fx masks in an error detail; with a longer one the
 /// detail becomes a fixed message.
-const max_masked_secret_bytes: usize = 16 * 1024;
+const max_masked_secret_bytes: usize = secret_wipe.max_active_host_managed_token_bytes;
 
 /// Caller owns the bounded diagnostic, which holds none of `secrets` and no
 /// secret of a shape `text_utils.maskSecretsCutShort` knows. Each JSON string and key
@@ -206,6 +206,7 @@ const max_masked_secret_bytes: usize = 16 * 1024;
 /// whole text and cuts none of it. `secrets` are masked with asterisks first,
 /// then the other shapes, and once more over the whole detail.
 pub fn redact_error_detail(alloc: Allocator, raw: []const u8, secrets: []const []const u8) Allocator.Error![]u8 {
+    if (secret_wipe.hasUnredactedHostManagedTokens()) return alloc.dupe(u8, text_utils.redaction_marker);
     if (raw.len > max_error_detail_bytes) return alloc.dupe(u8, "Provider error details exceeded the local limit");
     for (secrets) |value| if (value.len > max_masked_secret_bytes) return alloc.dupe(u8, "Provider error details exceeded the local limit");
     check_json_depth(raw) catch return alloc.dupe(u8, "Provider error details exceeded the nesting limit");
@@ -225,9 +226,7 @@ pub fn redact_error_detail(alloc: Allocator, raw: []const u8, secrets: []const [
     // before `held` so LIFO teardown releases `held` before wiping the tokens.
     const active_host_tokens = try secret_wipe.copyActiveHostManagedTokens(wiped);
     defer secret_wipe.freeActiveHostManagedTokens(alloc, active_host_tokens);
-    for (active_host_tokens) |token| {
-        if (token.len > max_masked_secret_bytes) return alloc.dupe(u8, "Provider error details exceeded the local limit");
-    }
+    if (secret_wipe.hasUnredactedHostManagedTokens()) return alloc.dupe(u8, text_utils.redaction_marker);
     // Each secret's forms are built once for the whole detail, and each
     // string's copies live in `scratch` only while it is masked, so what this
     // holds grows with `raw` and `secrets`, not with their product.
@@ -317,7 +316,7 @@ fn maskSecretText(alloc: Allocator, scratch: *std.heap.ArenaAllocator, text: []c
     // ending a quoted secret field early, while still masking held tokens whose
     // prefix would otherwise be split by `maskSecretsCutShort`.
     const raw_for_contextual = if (forms.len > 0 and std.mem.find(u8, copy, "\\u00") != null)
-        try maskHeldFormsAcrossUnicodeEscapes(work, copy, forms, false)
+        try maskHeldFormsAcrossUnicodeEscapes(work, copy, forms, false, null)
     else
         copy;
     const pre_masked = try maskContextualStagedUnicode(work, raw_for_contextual, false);
@@ -427,7 +426,7 @@ fn preMaskJsonStrings(
     return .{ .masked = try out.toOwnedSlice(wiped) };
 }
 
-const RedactMark = enum(u2) { none, redacted, redacted_url };
+const RedactMark = enum(u2) { none, held, redacted_url, redacted };
 
 const DecodedJsonString = struct {
     plain: []u8,
@@ -565,13 +564,13 @@ fn markRange(marks: []RedactMark, start: usize, end: usize, kind: RedactMark) vo
     const lo = @min(start, marks.len);
     const hi = @min(end, marks.len);
     for (marks[lo..hi]) |*slot| {
-        if (slot.* == .none or kind == .redacted) slot.* = kind;
+        if (@backingInt(kind) > @backingInt(slot.*)) slot.* = kind;
     }
 }
 
 fn nextMarkerPos(slice: []const u8) ?usize {
     const a = std.mem.find(u8, slice, "[redacted URL]");
-    const b = std.mem.find(u8, slice, "[redacted]");
+    const b = std.mem.find(u8, slice, text_utils.redaction_marker);
     if (a != null and b != null) return @min(a.?, b.?);
     return a orelse b;
 }
@@ -587,15 +586,12 @@ fn mergeMaskedDiff(
     var s_i: usize = 0;
     var m_i: usize = 0;
     while (m_i < masked.len) {
-        if (s_i < src.len and src[s_i] == masked[m_i]) {
-            s_i += 1;
-            m_i += 1;
-            continue;
-        }
+        // Match full redaction markers before literal bytes so a secret
+        // starting with `[` cannot consume the marker opener and leak bytes.
         const marker: ?struct { len: usize, kind: RedactMark } = if (std.mem.startsWith(u8, masked[m_i..], "[redacted URL]"))
             .{ .len = "[redacted URL]".len, .kind = .redacted_url }
-        else if (std.mem.startsWith(u8, masked[m_i..], "[redacted]"))
-            .{ .len = "[redacted]".len, .kind = .redacted }
+        else if (std.mem.startsWith(u8, masked[m_i..], text_utils.redaction_marker))
+            .{ .len = text_utils.redaction_marker.len, .kind = .redacted }
         else
             null;
         if (marker) |mk| {
@@ -618,20 +614,17 @@ fn mergeMaskedDiff(
             s_i = next_s;
             continue;
         }
-        if (masked.len == src.len and s_i < src.len) {
-            if (starts != null and ends != null) {
-                markRange(marks, starts.?[s_i], ends.?[s_i], .redacted);
-            } else {
-                markRange(marks, s_i, s_i + 1, .redacted);
-            }
+        if (s_i < src.len and src[s_i] == masked[m_i]) {
             s_i += 1;
             m_i += 1;
             continue;
         }
         // Unrecognized non-marker diff: fail closed over the remaining tail.
-        const from = if (starts != null and s_i < src.len) starts.?[s_i] else s_i;
-        markRange(marks, from, marks.len, .redacted);
         break;
+    }
+    if (s_i < src.len) {
+        const from = if (starts != null) starts.?[s_i] else s_i;
+        markRange(marks, from, marks.len, .redacted);
     }
     return true;
 }
@@ -647,17 +640,23 @@ fn mergeMaskedDiff(
 fn preMaskJsonStringUnion(work: Allocator, inner: []const u8, forms: []const []const u8) Allocator.Error!??[]u8 {
     const decoded = (try decodeJsonStringMapped(work, inner)) orelse return null;
     const copy = try work.dupe(u8, inner);
+    const matched_raw: ?[]bool = if (forms.len > 0) blk: {
+        const buf = try work.alloc(bool, inner.len);
+        @memset(buf, false);
+        break :blk buf;
+    } else null;
     const with_held = if (forms.len > 0)
-        try maskHeldFormsAcrossUnicodeEscapes(work, copy, forms, true)
+        try maskHeldFormsAcrossUnicodeEscapes(work, copy, forms, true, matched_raw)
     else
         copy;
+    std.debug.assert(with_held.len == inner.len);
     const marks = try work.alloc(RedactMark, decoded.plain.len);
     @memset(marks, .none);
     var any = false;
-    if (with_held.len == inner.len) {
-        for (inner, with_held, 0..) |orig_b, held_b, k| {
-            if (orig_b != held_b) {
-                markRange(marks, decoded.raw_to_plain_start[k], decoded.raw_to_plain_end[k], .redacted);
+    if (matched_raw) |raw_marks| {
+        for (raw_marks, 0..) |is_held, k| {
+            if (is_held) {
+                markRange(marks, decoded.raw_to_plain_start[k], decoded.raw_to_plain_end[k], .held);
                 any = true;
             }
         }
@@ -685,11 +684,17 @@ fn preMaskJsonStringUnion(work: Allocator, inner: []const u8, forms: []const []c
             p += 1;
             continue;
         }
+        if (marks[p] == .held) {
+            while (p < decoded.plain.len and marks[p] == .held) : (p += 1) {
+                try out.append(work, '*');
+            }
+            continue;
+        }
         var kind = marks[p];
-        while (p < decoded.plain.len and marks[p] != .none) : (p += 1) {
+        while (p < decoded.plain.len and (marks[p] == .redacted or marks[p] == .redacted_url)) : (p += 1) {
             if (marks[p] == .redacted) kind = .redacted;
         }
-        try out.appendSlice(work, if (kind == .redacted_url) "[redacted URL]" else "[redacted]");
+        try out.appendSlice(work, if (kind == .redacted_url) "[redacted URL]" else text_utils.redaction_marker);
     }
     return @as(?[]u8, try out.toOwnedSlice(work));
 }
@@ -716,8 +721,10 @@ fn maskHeldFormsAcrossUnicodeEscapes(
     copy: []u8,
     forms: []const []const u8,
     respect_json_escapes: bool,
+    matched_raw: ?[]bool,
 ) Allocator.Error![]u8 {
     std.debug.assert(copy.len <= std.math.maxInt(u32));
+    std.debug.assert(matched_raw == null or matched_raw.?.len == copy.len);
     const decoded = try work.alloc(u8, copy.len);
     const src_start = try work.alloc(u32, copy.len);
     const src_len = try work.alloc(u8, copy.len);
@@ -769,29 +776,33 @@ fn maskHeldFormsAcrossUnicodeEscapes(
         read += 1;
     }
     const decoded_slice = decoded[0..write];
-    const masked = try work.dupe(u8, decoded_slice);
-    try maskHeldForms(work, masked, forms);
-    var changed = false;
-    for (decoded_slice, masked) |before, after| {
-        if (before != after) {
-            changed = true;
-            break;
+    const matched = try work.alloc(bool, write);
+    @memset(matched, false);
+    var any_matched = false;
+    for (forms) |form| {
+        if (form.len == 0) continue;
+        var start: usize = 0;
+        while (std.mem.findPos(u8, decoded_slice, start, form)) |at| : (start = at + 1) {
+            @memset(matched[at..][0..form.len], true);
+            any_matched = true;
         }
     }
-    if (!changed) return copy;
+    if (!any_matched) return copy;
     const out = try work.alloc(u8, copy.len);
     var out_len: usize = 0;
     for (0..write) |idx| {
-        if (masked[idx] != decoded_slice[idx]) {
-            out[out_len] = '*';
-            out_len += 1;
+        const len: usize = src_len[idx];
+        if (matched[idx]) {
+            @memset(out[out_len .. out_len + len], '*');
+            if (matched_raw) |raw_marks| @memset(raw_marks[out_len .. out_len + len], true);
+            out_len += len;
         } else {
             const start: usize = src_start[idx];
-            const span = copy[start .. start + src_len[idx]];
-            @memcpy(out[out_len .. out_len + span.len], span);
-            out_len += span.len;
+            @memcpy(out[out_len .. out_len + len], copy[start .. start + len]);
+            out_len += len;
         }
     }
+    std.debug.assert(out_len == copy.len);
     return out[0..out_len];
 }
 
@@ -946,14 +957,28 @@ const HeldForms = struct {
     }
 };
 
-/// Masks each of `secrets`, the keys a request sent, in the whole of `text`,
-/// in place, in both forms a server can quote one: as sent and JSON-escaped.
-/// This is the one way error text is masked before it is bounded, trimmed,
-/// parsed, decoded or cut (RULES.md R4.8): a cut made first can split a key
-/// and leave its first bytes, which no mask finds after.
+/// Masks each of `secrets` and every active host-managed token in the whole of
+/// `text`, in place, in both forms a server can quote one: as sent and
+/// JSON-escaped. When any host-managed token could not be stored for redaction,
+/// overwrites all of `text` with asterisks. This is the one way error text is
+/// masked before it is bounded, trimmed, parsed, decoded or cut (RULES.md R4.8):
+/// a cut made first can split a key and leave its first bytes, which no mask
+/// finds after.
 fn maskHeldSecrets(alloc: Allocator, text: []u8, secrets: []const []const u8) Allocator.Error!void {
-    if (text.len == 0 or secrets.len == 0) return;
-    const held = try HeldForms.init(alloc, secrets, &.{});
+    if (text.len == 0) return;
+    if (secret_wipe.hasUnredactedHostManagedTokens()) {
+        @memset(text, '*');
+        return;
+    }
+    var wiping: secret_wipe.Wiping = .init(alloc);
+    const active_host_tokens = try secret_wipe.copyActiveHostManagedTokens(wiping.allocator());
+    defer secret_wipe.freeActiveHostManagedTokens(alloc, active_host_tokens);
+    if (secret_wipe.hasUnredactedHostManagedTokens()) {
+        @memset(text, '*');
+        return;
+    }
+    if (secrets.len == 0 and active_host_tokens.len == 0) return;
+    const held = try HeldForms.init(alloc, secrets, active_host_tokens);
     defer held.deinit(alloc);
     try maskHeldForms(alloc, text, held.forms);
 }
@@ -980,9 +1005,17 @@ fn maskHeldForms(alloc: Allocator, text: []u8, forms: []const []const u8) Alloca
 /// next: a cut of this copy shows only asterisks of a secret it splits. The
 /// caller frees it with `zeroAndFree`.
 pub fn maskedForCut(alloc: Allocator, text: []const u8, secrets: []const []const u8) Allocator.Error![]u8 {
+    if (text.len != 0 and secret_wipe.hasUnredactedHostManagedTokens()) {
+        return alloc.dupe(u8, text_utils.redaction_marker);
+    }
     const copy = try alloc.dupe(u8, text);
-    errdefer secret_wipe.zeroAndFree(alloc, copy);
+    var keep_copy = false;
+    defer if (!keep_copy) secret_wipe.zeroAndFree(alloc, copy);
     try maskHeldSecrets(alloc, copy, secrets);
+    if (text.len != 0 and secret_wipe.hasUnredactedHostManagedTokens()) {
+        return alloc.dupe(u8, text_utils.redaction_marker);
+    }
+    keep_copy = true;
     return copy;
 }
 
@@ -1221,7 +1254,7 @@ test "redact_error_detail decodes printable ASCII unicode escapes in non-JSON an
 
     var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
     const held_escaped = try redact_error_detail(scan.allocator(), "rejected \\u0053ECRET_MARK \\u001b \\u00e9", &.{"SECRET_MARK"});
-    const matches = std.mem.eql(u8, held_escaped, "rejected *********** \\u001b \\u00e9");
+    const matches = std.mem.eql(u8, held_escaped, "rejected **************** \\u001b \\u00e9");
     scan.allocator().free(held_escaped);
     try std.testing.expect(matches);
     try scan.expectWiped();
@@ -1345,6 +1378,117 @@ test "redact_error_detail masks the active host-managed token slot and stops aft
     const after_clear = try redact_error_detail(alloc, "refused opaque-host-managed-token-987654", &.{});
     defer alloc.free(after_clear);
     try std.testing.expectEqualStrings("refused opaque-host-managed-token-987654", after_clear);
+}
+
+test "redact_error_detail masks unicode-escaped held secrets without leaking bytes or asterisks" {
+    const alloc = std.testing.allocator;
+    const held = "qZ9kLmNp2xRv4wYt";
+    const json_only = try redact_error_detail(
+        alloc,
+        "{\"error\":\"rejected qZ9\\u006bLmNp\\u0032xRv4wYt\"}",
+        &.{held},
+    );
+    defer alloc.free(json_only);
+    try std.testing.expectEqualStrings("{\"error\":\"rejected ****************\"}", json_only);
+
+    const json_with_contextual = try redact_error_detail(
+        alloc,
+        "{\"error\":\"rejected qZ9\\u006bLmNp\\u0032xRv4wYt password: 'tail\\u0027leak'\"}",
+        &.{held},
+    );
+    defer alloc.free(json_with_contextual);
+    try std.testing.expectEqualStrings("{\"error\":\"rejected **************** password: '[redacted]'\"}", json_with_contextual);
+
+    const star_secret = "ab*cd1234567890*";
+    const star_json = try redact_error_detail(
+        alloc,
+        "{\"error\":\"rejected ab\\u002acd1234567890\\u002a and ab*cd1234567890\\u002a\"}",
+        &.{star_secret},
+    );
+    defer alloc.free(star_json);
+    try std.testing.expectEqualStrings("{\"error\":\"rejected **************** and ****************\"}", star_json);
+
+    const star_plain = try redact_error_detail(alloc, "rejected ab\\u002acd", &.{"ab*cd"});
+    defer alloc.free(star_plain);
+    try std.testing.expectEqualStrings("rejected **********", star_plain);
+}
+
+test "mergeMaskedDiff matches markers before literal brackets and fails closed on tails" {
+    // Secret starting with `[` matching the exact length of `[redacted]`.
+    {
+        const src = "password: [r_secret]";
+        const masked = "password: [redacted]";
+        var marks: [src.len]RedactMark = @splat(.none);
+        try std.testing.expect(mergeMaskedDiff(src, masked, null, null, &marks));
+        for (marks[0..10]) |m| try std.testing.expectEqual(RedactMark.none, m);
+        for (marks[10..]) |m| try std.testing.expectEqual(RedactMark.redacted, m);
+    }
+    // Secret starting with `[` followed by trailing unmasked text.
+    {
+        const src = "password: '[secret]' ok";
+        const masked = "password: '[redacted]' ok";
+        var marks: [src.len]RedactMark = @splat(.none);
+        try std.testing.expect(mergeMaskedDiff(src, masked, null, null, &marks));
+        for (marks[0..11]) |m| try std.testing.expectEqual(RedactMark.none, m);
+        for (marks[11..19]) |m| try std.testing.expectEqual(RedactMark.redacted, m);
+        for (marks[19..]) |m| try std.testing.expectEqual(RedactMark.none, m);
+    }
+    // Same-length unrecognized diff fails closed instead of comparing byte-by-byte.
+    {
+        const src = "abc[123]";
+        const masked = "abcX1Y3]";
+        var marks: [src.len]RedactMark = @splat(.none);
+        try std.testing.expect(mergeMaskedDiff(src, masked, null, null, &marks));
+        for (marks[0..3]) |m| try std.testing.expectEqual(RedactMark.none, m);
+        for (marks[3..]) |m| try std.testing.expectEqual(RedactMark.redacted, m);
+    }
+    // Truncated masked output leaves a trailing source span that fails closed.
+    {
+        const src = "abc_secret";
+        const masked = "abc_";
+        var marks: [src.len]RedactMark = @splat(.none);
+        try std.testing.expect(mergeMaskedDiff(src, masked, null, null, &marks));
+        for (marks[0..4]) |m| try std.testing.expectEqual(RedactMark.none, m);
+        for (marks[4..]) |m| try std.testing.expectEqual(RedactMark.redacted, m);
+    }
+}
+
+test "redact_error_detail and maskHeldSecrets fail closed when a host-managed token is unredacted" {
+    const alloc = std.testing.allocator;
+    defer secret_wipe.clearActiveHostManagedToken();
+
+    const oversized: [secret_wipe.max_active_host_managed_token_bytes + 1]u8 = @splat('k');
+    secret_wipe.setActiveHostManagedToken(&oversized);
+    try std.testing.expect(secret_wipe.hasUnredactedHostManagedTokens());
+
+    const detail = try redact_error_detail(alloc, "{\"error\":\"possible leak\"}", &.{});
+    defer alloc.free(detail);
+    try std.testing.expectEqualStrings(text_utils.redaction_marker, detail);
+
+    const cut = try maskedForCut(alloc, "possible leak", &.{});
+    defer secret_wipe.zeroAndFree(alloc, cut);
+    try std.testing.expectEqualStrings(text_utils.redaction_marker, cut);
+
+    var buf = "secret".*;
+    try maskHeldSecrets(alloc, &buf, &.{});
+    try std.testing.expectEqualStrings("******", &buf);
+
+    secret_wipe.clearActiveHostManagedToken();
+    try std.testing.expect(!secret_wipe.hasUnredactedHostManagedTokens());
+}
+
+test "maskHeldSecrets masks active host-managed tokens when explicit secrets are empty" {
+    const token = "opaque-host-managed-sse-token-42";
+    defer secret_wipe.clearActiveHostManagedToken();
+    secret_wipe.setActiveHostManagedToken(token);
+
+    var scan: testing_allocator.ReleaseScan = .{ .needle = token };
+    const alloc = scan.allocator();
+    const cut = try maskedForCut(alloc, "refused opaque-host-managed-sse-token-42 tail", &.{});
+    const matches = std.mem.eql(u8, cut, "refused ******************************** tail");
+    secret_wipe.zeroAndFree(alloc, cut);
+    try std.testing.expect(matches);
+    try scan.expectWiped();
 }
 
 fn validate_arguments(alloc: Allocator, text: []const u8) Error!void {

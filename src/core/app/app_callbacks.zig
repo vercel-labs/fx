@@ -116,7 +116,7 @@ fn outOfCreditsOptions(subagent: bool) []const types.QuestionOption {
     return if (subagent) &subagent_out_of_credits_options else &out_of_credits_options;
 }
 
-fn teamFromLoginKey(key: []const u8) ?[]const u8 {
+pub fn teamFromLoginKey(key: []const u8) ?[]const u8 {
     const team = if (std.mem.findScalar(u8, key, '.')) |dot| key[dot + 1 ..] else key;
     if (team.len == 0 or std.mem.eql(u8, team, "_")) return null;
     return team;
@@ -126,6 +126,22 @@ fn credentialMatchesTeam(credential: credentials.Credential, expected_team: []co
     if (credential.team_id) |id| if (std.mem.eql(u8, id, expected_team)) return true;
     if (credential.team_slug) |slug| if (std.mem.eql(u8, slug, expected_team)) return true;
     return false;
+}
+
+fn routeBindingForRefresh(
+    comptime App: type,
+    app: *App,
+    agent: anytype,
+    source: credentials.Source,
+    is_subagent: bool,
+) error{CredentialAuthorityChanged}!*oauth_session.RouteBinding {
+    if (source == .fx_login) {
+        if (comptime agents.hasAgentField(App, "child_run")) {
+            if (agent.child_run) |*run| return &run.route_binding;
+        }
+        if (is_subagent) return error.CredentialAuthorityChanged;
+    }
+    return app.auth.routeBinding();
 }
 
 fn pinnedGatewayTeamForAgent(
@@ -138,8 +154,9 @@ fn pinnedGatewayTeamForAgent(
     if (comptime agents.hasAgentField(App, "child_run")) {
         if (agent.child_run) |*run| {
             if (run.credential) |credential| {
-                if (credential.source == .fx_login) return credential.gatewayTeam();
+                if (credential.source == .fx_login) return credential.gatewayTeam() orelse run.pinned_gateway_team;
             }
+            return run.pinned_gateway_team orelse if (bound_key) |key| teamFromLoginKey(key) else null;
         }
     }
     const key = bound_key orelse return null;
@@ -715,11 +732,14 @@ pub fn Bindings(comptime App: type) type {
         ) !?agent_runtime.RefreshedGatewayCredential {
             const agent: *AppAgent = @ptrCast(@alignCast(raw_ctx));
             const app = appOf(agent);
-            const binding: *oauth_session.RouteBinding = app.auth.routeBinding();
+            const has_child_run = if (comptime agents.hasAgentField(App, "child_run")) agent.child_run != null else false;
+            const is_subagent = (if (comptime agents.hasAgentField(App, "role")) agent.role == .subagent else false) or has_child_run;
+            const binding = try routeBindingForRefresh(App, app, agent, source, is_subagent);
             const bound_key = if (source == .fx_login) try binding.keyAlloc(alloc) else null;
             defer if (bound_key) |key| alloc.free(key);
-            const is_subagent = if (comptime agents.hasAgentField(App, "role")) agent.role == .subagent else false;
+            if (source == .fx_login and is_subagent and bound_key == null) return error.CredentialAuthorityChanged;
             const pinned_team = pinnedGatewayTeamForAgent(App, agent, source, bound_key);
+            if (source == .fx_login and is_subagent and pinned_team == null) return error.CredentialAuthorityChanged;
             if (mode == .if_needed and auth_runtime.requestPathCredentialVerifiedRecently(source, expected_account_id, pinned_team, binding)) {
                 debug_trace.logf("auth", "credential refresh skipped source={t} reason=verified_recently", .{source});
                 return null;
@@ -5105,4 +5125,50 @@ test "fxLoginRefreshDecision rejects team mismatch and keeps subagent renewals w
     // Unpinned subagent or account mismatch is refused.
     try std.testing.expectEqual(@as(?auth_transition.WorkerRefresh, .refuse), fxLoginRefreshDecision(.fx_login, team1_cred, "acct_1.team_1", null, true));
     try std.testing.expectEqual(@as(?auth_transition.WorkerRefresh, .refuse), fxLoginRefreshDecision(.fx_login, team1_cred, "acct_other.team_1", "team_1", false));
+}
+
+test "routeBindingForRefresh isolates child runs from app.auth.routeBinding and fails closed when missing" {
+    const alloc = std.testing.allocator;
+    const subagent_domain = @import("../subagent/domain.zig");
+    const RefreshFakeApp = struct {
+        auth: struct {
+            binding: oauth_session.RouteBinding = .init(),
+            pub fn routeBinding(self: *@This()) *oauth_session.RouteBinding {
+                return &self.binding;
+            }
+        } = .{},
+        main_agent: struct {
+            child_run: ?agents.ChildRun = null,
+        } = .{},
+    };
+    var app: RefreshFakeApp = .{};
+    // Main agent uses the app's shared binding.
+    try std.testing.expectEqual(app.auth.routeBinding(), try routeBindingForRefresh(RefreshFakeApp, &app, &app.main_agent, .fx_login, false));
+    // Subagent without a child_run fails closed for fx_login.
+    try std.testing.expectError(error.CredentialAuthorityChanged, routeBindingForRefresh(RefreshFakeApp, &app, &app.main_agent, .fx_login, true));
+
+    const child_id = try alloc.dupe(u8, "child-1");
+    errdefer alloc.free(child_id);
+    const admission = try subagent_domain.captureAdmission(alloc, .{
+        .parent_id = "parent",
+        .source_id = "parent",
+        .model = "test-model",
+        .effort = .auto,
+    });
+    errdefer {
+        var owned_admission = admission;
+        owned_admission.deinit(alloc);
+    }
+    const pinned_team = try alloc.dupe(u8, "team_1");
+    app.main_agent.child_run = .{
+        .child_id = child_id,
+        .admission = admission,
+        .authority_resolver = undefined,
+        .pinned_gateway_team = pinned_team,
+    };
+    defer app.main_agent.child_run.?.deinit(alloc);
+
+    // Same-provider child run (credential == null) gets its own route_binding and pinned_gateway_team.
+    try std.testing.expectEqual(&app.main_agent.child_run.?.route_binding, try routeBindingForRefresh(RefreshFakeApp, &app, &app.main_agent, .fx_login, true));
+    try std.testing.expectEqualStrings("team_1", pinnedGatewayTeamForAgent(RefreshFakeApp, &app.main_agent, .fx_login, "acct_1.team_2").?);
 }

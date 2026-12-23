@@ -17,6 +17,29 @@ const CredentialRefreshMode = runtime_deps.CredentialRefreshMode;
 const RefreshedGatewayCredential = runtime_deps.RefreshedGatewayCredential;
 const TraceContext = debug_trace.TraceContext;
 
+/// Errors where the host could not safely verify or persist the sign-in, so a
+/// caller must fail closed instead of sending or reusing a stale credential.
+const FailClosedError = error{
+    SessionChanged,
+    LoginCredentialNotSaved,
+    CredentialStorageUnavailable,
+    FxLoginAccountChanged,
+    OAuthSessionCleanupUncertain,
+};
+
+pub const LoadError = Allocator.Error || FailClosedError;
+
+fn asFailClosedError(err: anyerror) ?FailClosedError {
+    return switch (err) {
+        error.SessionChanged => error.SessionChanged,
+        error.LoginCredentialNotSaved => error.LoginCredentialNotSaved,
+        error.CredentialStorageUnavailable => error.CredentialStorageUnavailable,
+        error.FxLoginAccountChanged => error.FxLoginAccountChanged,
+        error.OAuthSessionCleanupUncertain => error.OAuthSessionCleanupUncertain,
+        else => null,
+    };
+}
+
 /// The sign-in a request sent. Borrowed.
 pub const SignIn = struct {
     source: ?types.CredentialSource,
@@ -40,6 +63,10 @@ pub const Renewal = struct {
     /// account is active, or an older fx changed the shared fx login and fx
     /// could not check the account; null otherwise.
     sign_in_detail: ?[]const u8 = null,
+    /// Fail-closed error returned while reloading or forcing a refresh. When
+    /// non-null, `stored`, `forced`, and `resend` are cleared so the caller
+    /// never replays or adopts a stale credential.
+    failure: ?FailClosedError = null,
 
     /// The forced credential when there is one, else the stored one.
     pub fn newest(self: Renewal) ?RefreshedGatewayCredential {
@@ -65,7 +92,7 @@ pub fn loadBeforeRequest(
     mode: CredentialRefreshMode,
     trace_ctx: TraceContext,
     no_active_google_account: *bool,
-) Allocator.Error!?RefreshedGatewayCredential {
+) LoadError!?RefreshedGatewayCredential {
     var detail: ?[]const u8 = null;
     const loaded = try loadCheckingSignIn(deps, alloc, sign_in, mode, null, trace_ctx, &detail);
     no_active_google_account.* = detail != null and detail.?.ptr == credentials.no_active_google_account_message.ptr;
@@ -100,7 +127,7 @@ pub fn load(
     mode: CredentialRefreshMode,
     rejected_token: ?[]const u8,
     trace_ctx: TraceContext,
-) Allocator.Error!?RefreshedGatewayCredential {
+) LoadError!?RefreshedGatewayCredential {
     var unused: ?[]const u8 = null;
     return loadCheckingSignIn(deps, alloc, sign_in, mode, rejected_token, trace_ctx, &unused);
 }
@@ -113,7 +140,7 @@ fn loadCheckingSignIn(
     rejected_token: ?[]const u8,
     trace_ctx: TraceContext,
     sign_in_detail: *?[]const u8,
-) Allocator.Error!?RefreshedGatewayCredential {
+) LoadError!?RefreshedGatewayCredential {
     const source = sign_in.source orelse return null;
     if (!credentials.sourceRenewsAfterRejection(source)) return null;
     const refresh = deps.refresh_gateway_credential orelse return null;
@@ -139,6 +166,7 @@ fn loadCheckingSignIn(
             "source={s} mode={s} err={s}",
             .{ @tagName(source), @tagName(mode), @errorName(err) },
         );
+        if (asFailClosedError(err)) |fail_closed| return fail_closed;
         return null;
     };
 }
@@ -160,15 +188,40 @@ pub fn renewRejected(
     trace_ctx: TraceContext,
 ) Allocator.Error!Renewal {
     var sign_in_detail: ?[]const u8 = null;
-    const stored = (try loadCheckingSignIn(deps, alloc, sign_in, .reload, null, trace_ctx, &sign_in_detail)) orelse {
+    const stored_or_null = loadCheckingSignIn(deps, alloc, sign_in, .reload, null, trace_ctx, &sign_in_detail) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.SessionChanged,
+        error.LoginCredentialNotSaved,
+        error.CredentialStorageUnavailable,
+        error.FxLoginAccountChanged,
+        error.OAuthSessionCleanupUncertain,
+        => |fail_closed| return .{ .sign_in_detail = sign_in_detail, .failure = fail_closed },
+    };
+    const stored = stored_or_null orelse {
         debug_trace.eventf("gateway", "credential_renewal_skipped", trace_ctx, "reason=no_usable_stored_credential", .{});
         return .{ .sign_in_detail = sign_in_detail };
     };
     errdefer free(alloc, stored);
-    if (!std.mem.eql(u8, stored.token, rejected)) return .{ .stored = stored, .resend = true };
-    const forced = (try loadCheckingSignIn(deps, alloc, sign_in, .force, rejected, trace_ctx, &sign_in_detail)) orelse
+    if (!std.mem.eql(u8, stored.token, rejected)) return .{ .stored = stored, .resend = stored.token.len > 0 };
+    const forced_or_null = loadCheckingSignIn(deps, alloc, sign_in, .force, rejected, trace_ctx, &sign_in_detail) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.SessionChanged,
+        error.LoginCredentialNotSaved,
+        error.CredentialStorageUnavailable,
+        error.FxLoginAccountChanged,
+        error.OAuthSessionCleanupUncertain,
+        => |fail_closed| {
+            free(alloc, stored);
+            return .{ .sign_in_detail = sign_in_detail, .failure = fail_closed };
+        },
+    };
+    const forced = forced_or_null orelse
         return .{ .stored = stored, .sign_in_detail = sign_in_detail };
-    return .{ .stored = stored, .forced = forced, .resend = true };
+    return .{
+        .stored = stored,
+        .forced = forced,
+        .resend = forced.token.len > 0 and !std.mem.eql(u8, forced.token, rejected),
+    };
 }
 
 const RefreshCancelled = struct {
@@ -228,4 +281,86 @@ test "a cancelled sign-in refresh traces credential_refresh_cancelled, not crede
     try std.testing.expectEqual(true, std.mem.find(u8, trace, "source=fx_login mode=stored") != null);
     try std.testing.expectEqual(false, std.mem.find(u8, trace, "credential_refresh_failed") != null);
     try std.testing.expectEqual(false, std.mem.find(u8, trace, "err=Cancelled") != null);
+}
+
+test "fail-closed refresh errors propagate from loadBeforeRequest and surface on renewRejected" {
+    const alloc = std.testing.allocator;
+    const Hook = struct {
+        err: anyerror,
+        stored_before_force_err: bool = false,
+
+        fn refresh(raw: *anyopaque, a: Allocator, _: types.CredentialSource, mode: CredentialRefreshMode, _: ?[]const u8, _: ?[]const u8) anyerror!?RefreshedGatewayCredential {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.stored_before_force_err and mode == .reload) {
+                return .{ .token = try a.dupe(u8, "rejected-tok") };
+            }
+            return self.err;
+        }
+    };
+    const errors = [_]FailClosedError{
+        error.SessionChanged,
+        error.LoginCredentialNotSaved,
+        error.CredentialStorageUnavailable,
+        error.FxLoginAccountChanged,
+        error.OAuthSessionCleanupUncertain,
+    };
+    const sign_in: SignIn = .{ .source = .fx_login, .account_id = "acct_1" };
+    for (errors) |expected| {
+        var hook: Hook = .{ .err = expected };
+        var deps: AgentRuntimeDeps = undefined;
+        deps.ctx = &hook;
+        deps.refresh_gateway_credential = Hook.refresh;
+        var no_google = false;
+        try std.testing.expectError(expected, loadBeforeRequest(&deps, alloc, sign_in, .if_needed, .{}, &no_google));
+
+        const reload_fail = try renewRejected(&deps, alloc, sign_in, "rejected-tok", .{});
+        try std.testing.expectEqual(@as(?FailClosedError, expected), reload_fail.failure);
+        try std.testing.expect(!reload_fail.resend);
+        try std.testing.expect(reload_fail.stored == null);
+        try std.testing.expect(reload_fail.forced == null);
+
+        hook.stored_before_force_err = true;
+        const force_fail = try renewRejected(&deps, alloc, sign_in, "rejected-tok", .{});
+        try std.testing.expectEqual(@as(?FailClosedError, expected), force_fail.failure);
+        try std.testing.expect(!force_fail.resend);
+        try std.testing.expect(force_fail.stored == null);
+        try std.testing.expect(force_fail.forced == null);
+    }
+
+    // Cancelled continues returning null from loadBeforeRequest.
+    var cancelled_hook: Hook = .{ .err = error.Cancelled };
+    var cancelled_deps: AgentRuntimeDeps = undefined;
+    cancelled_deps.ctx = &cancelled_hook;
+    cancelled_deps.refresh_gateway_credential = Hook.refresh;
+    var no_google = false;
+    try std.testing.expect((try loadBeforeRequest(&cancelled_deps, alloc, sign_in, .if_needed, .{}, &no_google)) == null);
+}
+
+test "renewRejected sets resend only when forced token is non-empty and differs from rejected" {
+    const alloc = std.testing.allocator;
+    const Hook = struct {
+        forced: []const u8,
+
+        fn refresh(raw: *anyopaque, a: Allocator, _: types.CredentialSource, mode: CredentialRefreshMode, _: ?[]const u8, _: ?[]const u8) anyerror!?RefreshedGatewayCredential {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const token = if (mode == .reload) "rejected-tok" else self.forced;
+            return .{ .token = try a.dupe(u8, token) };
+        }
+    };
+    const cases = [_]struct { forced: []const u8, resend: bool }{
+        .{ .forced = "", .resend = false },
+        .{ .forced = "rejected-tok", .resend = false },
+        .{ .forced = "fresh-tok", .resend = true },
+    };
+    for (cases) |case| {
+        var hook: Hook = .{ .forced = case.forced };
+        var deps: AgentRuntimeDeps = undefined;
+        deps.ctx = &hook;
+        deps.refresh_gateway_credential = Hook.refresh;
+        const renewal = try renewRejected(&deps, alloc, .{ .source = .fx_login }, "rejected-tok", .{});
+        defer if (renewal.stored) |stored| free(alloc, stored);
+        defer if (renewal.forced) |forced| free(alloc, forced);
+        try std.testing.expectEqual(case.resend, renewal.resend);
+        try std.testing.expect(renewal.failure == null);
+    }
 }

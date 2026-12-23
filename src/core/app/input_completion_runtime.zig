@@ -1791,8 +1791,14 @@ pub fn CompletionRuntime(comptime App: type) type {
             const auth_picker = app.auth.pickerView();
             if (auth_picker.active) {
                 debug_trace.logf("input", "auth picker closed reason={s} stage={s}", .{ reason, @tagName(auth_picker.stage) });
-                if (comptime @hasDecl(App, "cancelPromptRetryAfterAuth")) app.cancelPromptRetryAfterAuth(composerAgentOf(app));
-                app.auth.closePicker(app.alloc);
+                if (comptime @hasDecl(App, "cancelPromptRetryAfterAuth")) {
+                    const composer = composerAgentOf(app);
+                    const target_agent = if (comptime @hasDecl(App, "signInAgentFor")) app.signInAgentFor(composer) else composer;
+                    app.auth.closePicker(app.alloc);
+                    app.cancelPromptRetryAfterAuth(target_agent);
+                } else {
+                    app.auth.closePicker(app.alloc);
+                }
             }
             _ = provider_picker_runtime.Runtime(App).closeKeyColumn(app);
         }
@@ -3860,4 +3866,49 @@ test "closeComposerMenusForPicker closes app.mcp host menu without mcpHostMenuKe
     try std.testing.expectEqual(@as(usize, 1), app.mcp.close_calls);
     try std.testing.expect(!app.mcp.active);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+}
+
+test "closeAuthForScreenChange captures signInAgentFor and closes picker before cancelling retry" {
+    const CloseAgent = struct {
+        retry_after_auth: bool = true,
+    };
+    const CloseApp = struct {
+        alloc: std.mem.Allocator = std.testing.allocator,
+        main_agent: CloseAgent = .{},
+        sub_agent: CloseAgent = .{},
+        closed_before_cancel: bool = false,
+        auth: struct {
+            const Stage = enum { change_team, root };
+            active: bool = true,
+            stage: Stage = .change_team,
+
+            pub fn pickerView(self: *const @This()) struct { active: bool, stage: Stage } {
+                return .{ .active = self.active, .stage = self.stage };
+            }
+
+            pub fn closePicker(self: *@This(), _: std.mem.Allocator) void {
+                self.active = false;
+                self.stage = .root;
+            }
+        } = .{},
+
+        pub fn agent(self: *@This()) *CloseAgent {
+            return &self.main_agent;
+        }
+
+        pub fn signInAgentFor(self: *@This(), _: *CloseAgent) *CloseAgent {
+            return if (self.auth.active) &self.sub_agent else &self.main_agent;
+        }
+
+        pub fn cancelPromptRetryAfterAuth(self: *@This(), target: *CloseAgent) void {
+            self.closed_before_cancel = !self.auth.active;
+            target.retry_after_auth = false;
+        }
+    };
+    var app: CloseApp = .{};
+    CompletionRuntime(CloseApp).closeAuthForScreenChange(&app);
+    try std.testing.expect(!app.auth.active);
+    try std.testing.expect(app.closed_before_cancel);
+    try std.testing.expect(!app.sub_agent.retry_after_auth);
+    try std.testing.expect(app.main_agent.retry_after_auth);
 }

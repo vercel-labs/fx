@@ -565,12 +565,15 @@ pub const CompactorCaller = struct {
         // Another fx process may have renewed the sign-in since the compaction
         // read it: one more send with the renewed credential, as `send` does.
         var attempt = try self.providerCompactionAttempt(alloc, call, conversation);
+        // Keep the rejected token registered across any follow-up retry and
+        // error formatting below so redaction still covers it.
+        var rejected_key: ?[]u8 = null;
+        defer if (rejected_key) |key| secret.zeroAndFree(alloc, key);
+        defer secret.clearActiveHostManagedTokenFor(@intFromPtr(&rejected_key));
         if (attempt == .unauthorized) {
-            const rejected_key = try alloc.dupe(u8, self.api_key);
-            defer secret.zeroAndFree(alloc, rejected_key);
+            rejected_key = try alloc.dupe(u8, self.api_key);
             if (try self.renewCredential(call.trace_ctx, attempt.unauthorized.renews_credential_on_replay)) {
-                if (rejected_key.len > 0) secret.setActiveHostManagedTokenFor(@intFromPtr(&rejected_key), rejected_key);
-                defer secret.clearActiveHostManagedTokenFor(@intFromPtr(&rejected_key));
+                if (rejected_key.?.len > 0) secret.setActiveHostManagedTokenFor(@intFromPtr(&rejected_key), rejected_key.?);
                 attempt = try self.providerCompactionAttempt(alloc, call, conversation);
             }
         }
@@ -790,6 +793,12 @@ pub const CompactorCaller = struct {
         const rejected = try alloc.dupe(u8, self.api_key);
         defer secret.zeroAndFree(alloc, rejected);
         const renewal = try credential_renewal.renewRejected(deps, alloc, .{ .source = self.credential_source, .account_id = self.account_id }, rejected, trace_ctx);
+        if (renewal.failure) |err| {
+            if (renewal.forced) |forced| credential_renewal.free(alloc, forced);
+            if (renewal.stored) |stored| credential_renewal.free(alloc, stored);
+            debug_trace.eventf("compaction", "credential_renewal_rejected", trace_ctx, "reason={s}", .{@errorName(err)});
+            return false;
+        }
         // Only the newest credential is kept. It is kept even when it is the
         // rejected token, as an agent turn keeps it: the host's reload can
         // free the credential this caller borrowed, as ACP's does, so a later
@@ -2281,4 +2290,160 @@ test "CompactorCaller refuses 401 renewal when team mismatches and retries once 
         try testing.expectEqual(case.want_adopted, summary_model.renewed != null);
         try testing.expect(CompactorCaller.optionalBytesEqual(case.initial_team, summary_model.gateway_team));
     }
+}
+
+test "CompactorCaller refuses replay on fail-closed renewal errors and keeps rejected token guard across effort-update retry" {
+    const testing = std.testing;
+    const support = @import("tests/support.zig");
+    const refusal =
+        \\{"error":{"message":"Configuration updates are only supported by GPT-6 and later models","type":"AI_UnsupportedFunctionalityError","param":{"functionality":"Message-level reasoningEffortUpdate"}}}
+    ;
+    const FailClosedFake = struct {
+        sends: usize = 0,
+
+        fn stream(raw: ?*anyopaque, alloc: Allocator, request: agent_stream_provider.ModelRequest) !runtime_gateway_step.StreamResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            self.sends += 1;
+            return .{ .failed = .{
+                .kind = .unauthorized,
+                .http_status = .unauthorized,
+                .detail = try alloc.dupe(u8, "{\"error\":\"expired\"}"),
+                .ownership = .owned,
+            } };
+        }
+
+        fn capabilities(_: *anyopaque, _: []const u8) model_capabilities.Capabilities {
+            return .{};
+        }
+    };
+    var cancel = std.atomic.Value(bool).init(false);
+    const call: compactor.Call = .{ .model = "m", .reasoning = types.ReasoningEffort.literal("none"), .system = "s", .user = "u", .max_bytes = 256, .cancel_flag = &cancel, .trace_ctx = .{} };
+    {
+        var fake: FailClosedFake = .{};
+        var hooks = support.FakeAgentRuntimeDeps.init(testing.allocator);
+        defer hooks.deinit();
+        hooks.credential_refresh_error = error.FxLoginAccountChanged;
+        const deps = hooks.deps();
+        var summary_model: CompactorCaller = .{
+            .stream_provider = .{ .context = &fake, .stream_fn = FailClosedFake.stream },
+            .provider = .gateway,
+            .model = "m",
+            .api_key = "launch-key",
+            .credential_source = .fx_login,
+            .gateway_team = "team_a",
+            .retry_count = 0,
+            .capabilities_context = &fake,
+            .capabilities_fn = FailClosedFake.capabilities,
+            .renewal_deps = &deps,
+        };
+        defer summary_model.deinit();
+        const caller = summary_model.caller();
+        const reply = try caller.vtable.send(caller.context, testing.allocator, call);
+        defer testing.allocator.free(reply.failed.detail);
+        try testing.expectEqual(@as(usize, 1), fake.sends);
+        try testing.expect(summary_model.renewed == null);
+    }
+
+    const GuardFake = struct {
+        sends: usize = 0,
+        saw_rejected_on_third: bool = false,
+
+        fn hasToken(alloc: Allocator, needle: []const u8) !bool {
+            const tokens = try secret.copyActiveHostManagedTokens(alloc);
+            defer secret.freeActiveHostManagedTokens(alloc, tokens);
+            for (tokens) |token| if (std.mem.eql(u8, token, needle)) return true;
+            return false;
+        }
+
+        fn stream(raw: ?*anyopaque, alloc: Allocator, request: agent_stream_provider.ModelRequest) !runtime_gateway_step.StreamResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            self.sends += 1;
+            if (self.sends == 1) return .{ .failed = .{
+                .kind = .unauthorized,
+                .http_status = .unauthorized,
+                .detail = try alloc.dupe(u8, "{\"error\":\"expired\"}"),
+                .ownership = .owned,
+            } };
+            if (self.sends == 2) return .{ .failed = .{
+                .kind = .invalid_request,
+                .http_status = .bad_request,
+                .detail = try alloc.dupe(u8, refusal),
+                .ownership = .owned,
+            } };
+            self.saw_rejected_on_third = try hasToken(alloc, "rejected-host-token");
+            const content = try alloc.dupe(u8, "block summary");
+            errdefer alloc.free(content);
+            const state_json = try alloc.dupe(u8, "[{\"type\":\"text\"}]");
+            return .{ .completed = .{
+                .completion = .{
+                    .content = content,
+                    .finish_reason = .stop,
+                    .provider_state_json = state_json,
+                },
+                .ownership = .owned,
+            } };
+        }
+
+        fn capabilities(_: *anyopaque, _: []const u8) model_capabilities.Capabilities {
+            return .{};
+        }
+
+        fn providerCompaction(_: []const u8) ?model_capabilities.ProviderCompaction {
+            return .openai;
+        }
+
+        fn holdsBlock(_: Allocator, _: model_capabilities.ProviderCompaction, _: []const u8, _: []const u8) bool {
+            return true;
+        }
+    };
+    const effort = types.ReasoningEffort.literal;
+    const listed = [_]types.ReasoningEffort{ effort("low"), effort("high") };
+    const instructions = [_]types.ChatMessage{.{ .role = .system, .content = "sys" }};
+    const history = [_]types.ChatMessage{
+        .{ .role = .user, .content = "hi", .effort_update = effort("low") },
+    };
+    var guard_fake: GuardFake = .{};
+    var hooks = support.FakeAgentRuntimeDeps.init(testing.allocator);
+    defer hooks.deinit();
+    const tokens = [_][]const u8{"fresh-host-token"};
+    hooks.credential_refresh_tokens = &tokens;
+    const deps = hooks.deps();
+    var summary_model: CompactorCaller = .{
+        .stream_provider = .{
+            .context = &guard_fake,
+            .stream_fn = GuardFake.stream,
+            .provider_compaction_fn = GuardFake.providerCompaction,
+            .holds_compaction_block_fn = GuardFake.holdsBlock,
+        },
+        .provider = .gateway,
+        .model = "openai/gpt-6.1-sol",
+        .api_key = "rejected-host-token",
+        .credential_source = .fx_login,
+        .gateway_team = "team_a",
+        .retry_count = 0,
+        .capabilities_context = &guard_fake,
+        .capabilities_fn = GuardFake.capabilities,
+        .renewal_deps = &deps,
+        .conversation = .{
+            .model = "openai/gpt-6.1-sol",
+            .instructions = &instructions,
+            .messages = &history,
+            .tools = .{ .advertised_names = &.{"shell"} },
+            .tool_choice = .auto,
+            .provider_options = .{ .reasoning = effort("high"), .effort_updates = .{ .listed = .fromSlice(&listed) } },
+        },
+    };
+    defer summary_model.deinit();
+    const caller = summary_model.caller();
+    const reply = try caller.vtable.compact_with_provider.?(caller.context, testing.allocator, .{ .older = null, .cancel_flag = &cancel, .trace_ctx = .{} });
+    defer {
+        testing.allocator.free(reply.block.provider);
+        testing.allocator.free(reply.block.text);
+        testing.allocator.free(reply.block.parts_json);
+    }
+    try testing.expectEqual(@as(usize, 3), guard_fake.sends);
+    try testing.expect(guard_fake.saw_rejected_on_third);
+    try testing.expect(!try GuardFake.hasToken(testing.allocator, "rejected-host-token"));
 }

@@ -7,6 +7,7 @@ const child_env = @import("../child_env/child_env.zig");
 const subagent_domain = @import("../subagent/domain.zig");
 const subagent_authority = @import("../subagent/authority.zig");
 const credentials = @import("../auth/credentials.zig");
+const oauth_session = @import("../auth/oauth_session.zig");
 const subagent_execution = @import("../subagent/execution.zig");
 const io_mod = @import("../shared/io.zig");
 const types = @import("../shared/types.zig");
@@ -34,6 +35,12 @@ pub const ChildRun = struct {
     /// does not authorize it. Prepared off the main loop before the run is
     /// handed over. Owned.
     credential: ?credentials.Credential = null,
+    /// Owned Gateway OAuth route binding captured when the run was prepared, so
+    /// subagent refreshes never share the app's live binding across switches.
+    route_binding: oauth_session.RouteBinding = .init(),
+    /// Gateway team pinned when the run was prepared for an `.fx_login` run,
+    /// covering both cross-provider and same-provider runs. Owned.
+    pinned_gateway_team: ?[]u8 = null,
     /// The root user's request, for the permission reviewer. Owned.
     root_user_intent_context: []u8 = &.{},
     root_user_messages: [][]u8 = &.{},
@@ -115,6 +122,7 @@ pub const ChildRun = struct {
         alloc.free(self.system_prompt);
         alloc.free(self.subagent_context);
         if (self.credential) |*credential| credential.deinit(alloc);
+        if (self.pinned_gateway_team) |team| alloc.free(team);
         alloc.free(self.root_user_intent_context);
         for (self.root_user_messages) |message| alloc.free(message);
         alloc.free(self.root_user_messages);
@@ -194,4 +202,27 @@ test "freeing a child's run frees its owned subagent_context" {
     run.system_prompt = try alloc.dupe(u8, "base");
     run.subagent_context = try alloc.dupe(u8, "<subagent_role>worker</subagent_role>");
     run.deinit(alloc);
+}
+
+test "a child's run owns pinned_gateway_team and keeps its route_binding isolated" {
+    const alloc = std.testing.allocator;
+    const stored_login_testing = @import("../auth/stored_login_testing.zig");
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+
+    var parent_binding: oauth_session.RouteBinding = .init();
+    try parent_binding.bind("acct_1.team_1");
+
+    var completion: Completion = .{};
+    var run = try testRun(alloc, &completion);
+    defer run.deinit(alloc);
+    run.route_binding.copyFrom(&parent_binding);
+    run.pinned_gateway_team = try alloc.dupe(u8, "team_1");
+
+    try parent_binding.bind("acct_1.team_2");
+    const child_key = (try run.route_binding.keyAlloc(alloc)).?;
+    defer alloc.free(child_key);
+    try std.testing.expectEqualStrings("acct_1.team_1", child_key);
+    try std.testing.expectEqualStrings("team_1", run.pinned_gateway_team.?);
 }

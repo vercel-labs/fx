@@ -176,6 +176,22 @@ pub fn providerOf(app: anytype, agent: anytype) model_provider.ProviderId {
     @compileError("app must own provider_selection");
 }
 
+/// `agent`'s active turn provider: the running turn's selection, then an
+/// installed child run's admitted provider, else `providerOf(app, agent)`.
+pub fn activeProviderOf(app: anytype, agent: anytype) model_provider.ProviderId {
+    const Agent = @TypeOf(agent.*);
+    if (comptime @hasField(Agent, "worker")) {
+        const Worker = @FieldType(Agent, "worker");
+        if (comptime @hasDecl(Worker, "activeTurnSelection")) {
+            if (agent.worker.activeTurnSelection()) |turn_selection| return turn_selection.provider;
+        }
+    }
+    if (comptime @hasField(Agent, "child_run")) {
+        if (agent.child_run) |*run| return run.admission.provider;
+    }
+    return providerOf(app, agent);
+}
+
 /// `agent`'s model: its own session's preference when it keeps one, else the
 /// app's selection. A view changes a waiting subagent's model with this, so
 /// the choice never reaches the agent on screen (`R6.5`). An agent that keeps
@@ -385,4 +401,30 @@ test "ensureGatewayHttpPool allocates one PoolPair once and frees it on deinit" 
     try std.testing.expectEqual(@as(usize, 0), first.side_call.freeConnectionCount());
     runtime.ensureGatewayHttpPool();
     try std.testing.expectEqual(first, runtime.gateway_http_pool.?);
+}
+
+test "activeProviderOf prefers activeTurnSelection, then child_run admission, then providerOf" {
+    const FakeSelection = struct { provider: model_provider.ProviderId };
+    const FakeChildRun = struct { admission: struct { provider: model_provider.ProviderId } };
+    const FakeAgent = struct {
+        worker: struct {
+            selection: ?FakeSelection = null,
+            pub fn activeTurnSelection(self: *@This()) ?FakeSelection {
+                return self.selection;
+            }
+        } = .{},
+        child_run: ?FakeChildRun = null,
+    };
+    const FakeApp = struct {
+        selected_provider: model_provider.ProviderId = .gateway,
+        main_agent: FakeAgent = .{},
+    };
+    var app: FakeApp = .{};
+    try std.testing.expect(activeProviderOf(&app, &app.main_agent).eql(.gateway));
+
+    app.main_agent.child_run = .{ .admission = .{ .provider = .grok } };
+    try std.testing.expect(activeProviderOf(&app, &app.main_agent).eql(.grok));
+
+    app.main_agent.worker.selection = .{ .provider = .codex };
+    try std.testing.expect(activeProviderOf(&app, &app.main_agent).eql(.codex));
 }

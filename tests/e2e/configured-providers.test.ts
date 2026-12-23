@@ -1137,7 +1137,7 @@ describe("configured providers", () => {
       const result = await runFx(["ask", "--json", "--no-save", "local-only prompt"], { cwd: f.workspace, env: { ...f.env, AI_GATEWAY_API_KEY: "" }, timeoutMs: 8000 });
       expect(result.code).toBe(1);
       expect(result.stderr).toContain("~/.fx/settings.json is ignored: fx can't read it as settings");
-      expect(JSON.parse(result.stdout).error).toBe("MissingCredentials");
+      expect(JSON.parse(result.stdout).error).toBe("InvalidProfileConfiguration");
       expect(f.requests).toHaveLength(0);
     } finally { f.close(); }
   }, 12000);

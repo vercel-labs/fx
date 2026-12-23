@@ -304,6 +304,8 @@ pub fn run(
         .cancel_flag = cancel,
         .cancel_until_sent = true,
     };
+    var local_binding: oauth_session.RouteBinding = .init();
+    if (config.route_binding) |binding| local_binding.copyFrom(binding);
     if (config.route_credential) |rule| {
         const copy: CredentialInUse = .{
             .source = config.tool_context.credential_source,
@@ -322,6 +324,7 @@ pub fn run(
                 return error.ProviderFailed;
             },
         };
+        if (config.route_binding) |binding| local_binding.copyFrom(binding);
     } else if (admission.provider == .configured or !model_provider.authorizesCredential(
         admission.provider,
         config.tool_context.credential_source,
@@ -331,8 +334,8 @@ pub fn run(
             transport.provider(),
             config.tool_context.secret_store,
             admission.provider,
-            config.tool_context.credential_source,
-            config.route_binding,
+            null,
+            &local_binding,
         ) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             if (err == error.Cancelled) return error.Cancelled;
@@ -342,6 +345,9 @@ pub fn run(
         if (routed_credential == null) {
             turn.setFailureDiagnostic("model_credential_missing", admission.model);
             return error.ProviderFailed;
+        }
+        if (routed_credential.?.source == .fx_login) {
+            if (config.route_binding) |binding| binding.adoptIfUnbound(&local_binding);
         }
     }
     if (routed_credential) |*credential| {
@@ -399,12 +405,16 @@ pub fn run(
         .cancel = cancel,
         .subagent_id = trace_context.subagent_id,
     };
-    bindSubagentRoute(
+    initSubagentRouteBinding(
         &context.route_binding,
+        &local_binding,
         routed_config.tool_context.credential_source,
         routed_config.tool_context.account_id,
         routed_config.tool_context.gateway_team,
-    );
+    ) catch |err| {
+        turn.setFailureDiagnostic("model_credential_resolution_failed", @errorName(err));
+        return error.ProviderFailed;
+    };
     // The parent's runtime outlives this frame, as the one `fx acp` holds does, so a command this run
     // yielded must not call back into `context` after return.
     defer if (context.refreshed_credential) |*credential| credential.deinit(turn.alloc);
@@ -992,19 +1002,31 @@ const PinnedSubagentAuthority = struct {
     }
 };
 
+fn initSubagentRouteBinding(
+    dst: *oauth_session.RouteBinding,
+    parent: ?*oauth_session.RouteBinding,
+    source: ?types.CredentialSource,
+    account_id: ?[]const u8,
+    gateway_team: ?[]const u8,
+) !void {
+    if (source != .fx_login) return;
+    if (parent) |binding| dst.copyFrom(binding);
+    try bindSubagentRoute(dst, source, account_id, gateway_team);
+    if (!dst.isBound()) return error.CredentialAuthorityChanged;
+}
+
 fn bindSubagentRoute(
     binding: *oauth_session.RouteBinding,
     source: ?types.CredentialSource,
     account_id: ?[]const u8,
     gateway_team: ?[]const u8,
-) void {
+) !void {
     if (source != .fx_login) return;
     if (binding.isBound()) return;
-    const team = gateway_team orelse return;
+    const team = gateway_team orelse return error.CredentialAuthorityChanged;
     var key_buf: login_store.KeyBuffer = .{};
-    login_store.keyFor(&key_buf, account_id, team, null) catch return;
-    // Best-effort pinning; adoption also enforces exact source/account/team match.
-    binding.bind(key_buf.slice()) catch {};
+    try login_store.keyFor(&key_buf, account_id, team, null);
+    try binding.bind(key_buf.slice());
 }
 
 fn adoptRefreshedSubagentCredential(
@@ -1058,8 +1080,14 @@ fn refreshGatewayCredential(
     var pinned = try PinnedSubagentAuthority.capture(context.turn.alloc, context);
     defer pinned.deinit(context.turn.alloc);
     if (pinned.source != source) return error.CredentialAuthorityChanged;
-    bindSubagentRoute(&context.route_binding, pinned.source, pinned.account_id, pinned.gateway_team);
-    if (mode == .if_needed and auth_runtime.requestPathCredentialVerifiedRecently(source, expected_account_id orelse pinned.account_id, pinned.gateway_team, &context.route_binding)) {
+    if (expected_account_id) |expected| {
+        if (pinned.account_id) |pinned_account| {
+            if (!std.mem.eql(u8, expected, pinned_account)) return error.CredentialAuthorityChanged;
+        }
+    }
+    if (source == .fx_login and !context.route_binding.isBound()) return error.CredentialAuthorityChanged;
+    const account_id = expected_account_id orelse pinned.account_id;
+    if (mode == .if_needed and auth_runtime.requestPathCredentialVerifiedRecently(source, account_id, pinned.gateway_team, &context.route_binding)) {
         debug_trace.logf("auth", "credential refresh skipped source={t} reason=verified_recently", .{source});
         return null;
     }
@@ -1073,7 +1101,7 @@ fn refreshGatewayCredential(
         context.turn.alloc,
         source,
         mode,
-        expected_account_id orelse pinned.account_id,
+        account_id,
         pinned.gateway_team,
         rejected_token,
         &context.route_binding,
@@ -2529,16 +2557,29 @@ test "subagent pins fx_login route binding and rejects credential authority drif
     };
     defer if (context.refreshed_credential) |*cred| cred.deinit(alloc);
 
-    // Non-fx_login and teamless credentials leave route_binding unbound.
-    bindSubagentRoute(&context.route_binding, .chatgpt_subscription, "acct_sub_1", "team_1");
+    // Non-fx_login leaves route_binding unbound; teamless fx_login fails closed.
+    try bindSubagentRoute(&context.route_binding, .chatgpt_subscription, "acct_sub_1", "team_1");
     try std.testing.expect(!context.route_binding.isBound());
-    bindSubagentRoute(&context.route_binding, .fx_login, "acct_sub_1", null);
+    try std.testing.expectError(error.CredentialAuthorityChanged, bindSubagentRoute(&context.route_binding, .fx_login, "acct_sub_1", null));
     try std.testing.expect(!context.route_binding.isBound());
+    // refreshGatewayCredential rejects unbound fx_login and mismatched expected_account_id.
+    try std.testing.expectError(error.CredentialAuthorityChanged, refreshGatewayCredential(&context, alloc, .fx_login, .reload, "acct_sub_1", null));
+    try std.testing.expectError(error.CredentialAuthorityChanged, refreshGatewayCredential(&context, alloc, .fx_login, .reload, "acct_other", null));
 
-    bindSubagentRoute(&context.route_binding, .fx_login, "acct_sub_1", "team_1");
+    // Copying from a legacy parent binding preserves legacy storage kind and stays isolated.
+    var legacy_parent: oauth_session.RouteBinding = .init();
+    try legacy_parent.bind("_");
+    var copied: oauth_session.RouteBinding = .init();
+    try initSubagentRouteBinding(&copied, &legacy_parent, .fx_login, "acct_sub_1", "team_1");
+    try std.testing.expectEqual(oauth_session.RouteBinding.StorageKind.legacy, copied.tryStorageKind());
+    try legacy_parent.bind("acct_sub_1.team_2");
+    try std.testing.expectEqual(oauth_session.RouteBinding.StorageKind.legacy, copied.tryStorageKind());
+
+    try bindSubagentRoute(&context.route_binding, .fx_login, "acct_sub_1", "team_1");
     try std.testing.expect(context.route_binding.isBound());
+    try std.testing.expectError(error.CredentialAuthorityChanged, refreshGatewayCredential(&context, alloc, .fx_login, .reload, "acct_other", null));
     // Subsequent bind does not move an already-pinned subagent to team_2.
-    bindSubagentRoute(&context.route_binding, .fx_login, "acct_sub_1", "team_2");
+    try bindSubagentRoute(&context.route_binding, .fx_login, "acct_sub_1", "team_2");
     const bound_key = (try context.route_binding.keyAlloc(alloc)).?;
     defer alloc.free(bound_key);
     try std.testing.expectEqualStrings("acct_sub_1.team_1", bound_key);

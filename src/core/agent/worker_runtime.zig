@@ -1299,6 +1299,11 @@ pub const WorkerRuntime = struct {
     /// before a hidden instance's `.need_user` event drains still continues
     /// that instance and never opens a second sign-in.
     recovery_sign_in_waiting: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Set while a sign-in wait has a poll resend in flight (`pushEvent`
+    /// `.route_recovery_status` with `polling = true`), and cleared alongside
+    /// `recovery_sign_in_waiting`. Checked by `/logout` so an in-flight poll
+    /// is not treated as an idle sign-in wait.
+    recovery_sign_in_polling: std.atomic.Value(bool) = .init(false),
     /// Set when the person answers a request that waits for them, and
     /// cleared when the main loop shows the worker's next recovery status, so
     /// a provider switch never reads an old wait on the status row while the
@@ -2034,6 +2039,7 @@ pub const WorkerRuntime = struct {
         if (self.missingModelPickPendingLocked()) return;
         self.began_work = true;
         self.recovery_sign_in_waiting.store(false, .seq_cst);
+        self.recovery_sign_in_polling.store(false, .seq_cst);
         self.recovery_answer_unread.store(true, .seq_cst);
         self.recovery_continue_requested.store(true, .seq_cst);
     }
@@ -2060,6 +2066,7 @@ pub const WorkerRuntime = struct {
         defer self.worker_mutex.unlock(io_mod.getIo());
         self.began_work = true;
         self.recovery_sign_in_waiting.store(false, .seq_cst);
+        self.recovery_sign_in_polling.store(false, .seq_cst);
         self.recovery_sign_in_closed.store(true, .seq_cst);
     }
 
@@ -2069,6 +2076,7 @@ pub const WorkerRuntime = struct {
     /// that is not waiting ignores it.
     pub fn requestRecoveryEnd(self: *WorkerRuntime) void {
         self.recovery_sign_in_waiting.store(false, .seq_cst);
+        self.recovery_sign_in_polling.store(false, .seq_cst);
         self.recovery_end_requested.store(true, .seq_cst);
     }
 
@@ -2080,6 +2088,7 @@ pub const WorkerRuntime = struct {
         defer self.worker_mutex.unlock(io_mod.getIo());
         self.began_work = true;
         self.recovery_sign_in_waiting.store(false, .seq_cst);
+        self.recovery_sign_in_polling.store(false, .seq_cst);
         self.recovery_answer_unread.store(true, .seq_cst);
     }
 
@@ -2089,6 +2098,14 @@ pub const WorkerRuntime = struct {
 
     pub fn recoverySignInWaiting(self: *const WorkerRuntime) bool {
         return self.recovery_sign_in_waiting.load(.seq_cst);
+    }
+
+    pub fn setRecoverySignInPolling(self: *WorkerRuntime, polling: bool) void {
+        self.recovery_sign_in_polling.store(polling, .seq_cst);
+    }
+
+    pub fn recoverySignInPolling(self: *const WorkerRuntime) bool {
+        return self.recovery_sign_in_polling.load(.seq_cst);
     }
 
     /// Whether the person answered a request that waited for them, and the
@@ -6251,6 +6268,29 @@ test "recoverySignInWaiting tracks a sign-in wait and clears on any recovery ans
     runtime.setRecoverySignInWaiting(true);
     runtime.markBeganWork();
     try std.testing.expect(!runtime.recoverySignInWaiting());
+}
+
+test "recoverySignInPolling tracks a sign-in poll and clears on any recovery answer" {
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(std.testing.allocator);
+    try std.testing.expect(!runtime.recoverySignInPolling());
+
+    runtime.setRecoverySignInPolling(true);
+    try std.testing.expect(runtime.recoverySignInPolling());
+    runtime.requestRecoveryContinue();
+    try std.testing.expect(!runtime.recoverySignInPolling());
+
+    runtime.setRecoverySignInPolling(true);
+    runtime.requestRecoverySignInClosed();
+    try std.testing.expect(!runtime.recoverySignInPolling());
+
+    runtime.setRecoverySignInPolling(true);
+    runtime.requestRecoveryEnd();
+    try std.testing.expect(!runtime.recoverySignInPolling());
+
+    runtime.setRecoverySignInPolling(true);
+    runtime.markBeganWork();
+    try std.testing.expect(!runtime.recoverySignInPolling());
 }
 
 test "a copied tool start keeps whether its arguments read" {

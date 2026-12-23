@@ -11,6 +11,7 @@ const io_mod = @import("../shared/io.zig");
 const secret = @import("../auth/secret.zig");
 const credentials = @import("../auth/credentials.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
+const oauth_session = @import("../auth/oauth_session.zig");
 const oauth_transport = @import("../auth/oauth_transport.zig");
 const gateway_provider = @import("gateway_provider.zig");
 const output_contracts = @import("../output/output_contracts.zig");
@@ -21,11 +22,13 @@ const renewal_failed_message = "Could not renew the sign-in to check credits. Tr
 const renewal_sign_in_message = "Your sign-in has expired. Run /login, then check credits again.";
 
 /// Renews a refreshable credential that is past its refresh deadline before
-/// the lookup asks for credits.
+/// the lookup asks for credits. `route_binding`, when set, is copied into the
+/// task on `start` so the background task never borrows the caller's binding.
 pub const Renewal = struct {
     transport: oauth_transport.Provider,
     source: credentials.Source,
     account_id: ?[]const u8,
+    route_binding: ?*oauth_session.RouteBinding = null,
 };
 
 pub const Result = struct {
@@ -177,20 +180,6 @@ fn optionalBytesEqual(left: ?[]const u8, right: ?[]const u8) bool {
     return std.mem.eql(u8, left_bytes, right_bytes);
 }
 
-fn snapshotIsUnauthorized(snapshot: output_contracts.CreditsSnapshot) bool {
-    const msg = snapshot.err_message orelse return false;
-    return std.mem.find(u8, msg, "HTTP 401") != null;
-}
-
-fn shouldRetryWithReloadedCredential(
-    expected_tenant: ?[]const u8,
-    rejected_token: []const u8,
-    candidate: credentials.Credential,
-) bool {
-    if (candidate.token.len == 0 or std.mem.eql(u8, candidate.token, rejected_token)) return false;
-    return optionalBytesEqual(expected_tenant, candidate.gatewayTeam());
-}
-
 const Task = struct {
     provider: gateway_provider.CreditsProvider,
     credential: ?[]u8,
@@ -198,6 +187,9 @@ const Task = struct {
     tenant: ?[]u8,
     renewal: ?Renewal,
     renewal_account_id: ?[]u8,
+    /// Owned copy of the caller's Gateway OAuth route binding, snapshotted in
+    /// `start` so team switches or `leaveForExit` never race or dangle.
+    binding: oauth_session.RouteBinding = .init(),
     cancel: std.atomic.Value(bool) = .init(false),
     /// Set once `result` is final.
     done: std.Io.Event = .unset,
@@ -227,14 +219,19 @@ const Task = struct {
         const raw_account_id = (if (renewal) |value| value.account_id else null) orelse input.account_id;
         const account_id = if (raw_account_id) |id| try alloc.dupe(u8, id) else null;
         errdefer if (account_id) |id| alloc.free(id);
+        var owned_renewal = renewal;
+        if (owned_renewal) |*value| value.route_binding = null;
         task.* = .{
             .provider = provider,
             .credential = credential,
             .credential_source = input.credential_source,
             .tenant = tenant,
-            .renewal = renewal,
+            .renewal = owned_renewal,
             .renewal_account_id = account_id,
         };
+        if (renewal) |value| {
+            if (value.route_binding) |caller_binding| task.binding.copyFrom(caller_binding);
+        }
         task.future = try io_mod.getIo().concurrent(run, .{task});
         return task;
     }
@@ -243,6 +240,8 @@ const Task = struct {
         const alloc = std.heap.c_allocator;
         var credential: ?[]const u8 = self.credential;
         var tenant: ?[]const u8 = self.tenant;
+        var pending_renewed: ?credentials.Credential = null;
+        defer if (pending_renewed) |*value| value.deinit(alloc);
         if (self.renewal) |renewal| {
             var transport: oauth_transport.Cancellable = .{ .inner = renewal.transport, .cancel_flag = &self.cancel, .cancel_until_sent = true };
             const renewed = auth_runtime.refreshCredentialForRoute(
@@ -253,7 +252,7 @@ const Task = struct {
                 self.renewal_account_id,
                 self.tenant,
                 null,
-                null,
+                &self.binding,
             ) catch |err| {
                 // A cancel is no renewal failure: the lookup ends with no message.
                 if (err == error.Cancelled) {
@@ -278,11 +277,13 @@ const Task = struct {
                     self.finished();
                     return;
                 }
-                self.result.renewed = owned;
-                credential = owned.token;
-                tenant = owned.gatewayTeam();
+                pending_renewed = owned;
+                credential = pending_renewed.?.token;
+                tenant = pending_renewed.?.gatewayTeam();
             }
         }
+        // `CreditsProvider.fetch` (`src/builtins/gateway.zig`) owns the single
+        // 401 stored-reload retry; do not run a duplicate retry loop here.
         self.result.snapshot = self.provider.fetch(alloc, .{
             .credential = credential,
             .credential_source = self.credential_source,
@@ -290,35 +291,11 @@ const Task = struct {
             .tenant = tenant,
             .cancel_flag = &self.cancel,
         });
-        if (snapshotIsUnauthorized(self.result.snapshot) and !self.cancel.load(.seq_cst)) {
-            if (credential) |rejected| if (rejected.len > 0) {
-                if (self.reloadStoredForRetry(alloc, rejected)) |reloaded_value| {
-                    var reloaded = reloaded_value;
-                    if (shouldRetryWithReloadedCredential(self.tenant, rejected, reloaded)) {
-                        self.result.snapshot.deinit(alloc);
-                        self.result.snapshot = self.provider.fetch(alloc, .{
-                            .credential = reloaded.token,
-                            .credential_source = self.credential_source,
-                            .account_id = reloaded.accountId() orelse self.renewal_account_id,
-                            .previous_credential = rejected,
-                            .tenant = self.tenant,
-                            .cancel_flag = &self.cancel,
-                        });
-                        if (self.result.renewed) |*prev| prev.deinit(alloc);
-                        self.result.renewed = reloaded;
-                    } else {
-                        debug_trace.logf("credits", "lookup retry skipped reason=tenant_or_token_mismatch", .{});
-                        reloaded.deinit(alloc);
-                    }
-                }
-            };
+        if (self.result.snapshot.err_message == null) {
+            self.result.renewed = pending_renewed;
+            pending_renewed = null;
         }
         self.finished();
-    }
-
-    fn reloadStoredForRetry(self: *const Task, alloc: std.mem.Allocator, rejected: []const u8) ?credentials.Credential {
-        const sign_in = auth_runtime.SharedSignIn.forSource(self.credential_source, self.renewal_account_id, self.tenant) orelse return null;
-        return auth_runtime.storedReplacement(alloc, sign_in, rejected) catch null;
     }
 
     fn finished(self: *Task) void {
@@ -677,84 +654,52 @@ test "credits lookup deinit ends a renewal that stalls before its send as a canc
     try std.testing.expectEqual(@as(usize, 0), fake.calls.load(.seq_cst));
 }
 
-test "credits lookup 401 retry rejects tenant mismatch and identical token, and retries once when tenant matches" {
-    // Pure guard checks.
-    var tok_new = "tok-new".*;
-    var tok_old = "tok-old".*;
-    var tok_empty = "".*;
-    var team_a = "team_a".*;
-    var team_b = "team_b".*;
-    try std.testing.expect(!shouldRetryWithReloadedCredential("team_a", "tok-old", .{ .token = &tok_new, .source = .fx_login, .team_id = &team_b }));
-    try std.testing.expect(!shouldRetryWithReloadedCredential("team_a", "tok-old", .{ .token = &tok_new, .source = .fx_login, .team_id = null }));
-    try std.testing.expect(!shouldRetryWithReloadedCredential(null, "tok-old", .{ .token = &tok_new, .source = .fx_login, .team_id = &team_a }));
-    try std.testing.expect(!shouldRetryWithReloadedCredential("team_a", "tok-old", .{ .token = &tok_old, .source = .fx_login, .team_id = &team_a }));
-    try std.testing.expect(!shouldRetryWithReloadedCredential("team_a", "tok-old", .{ .token = &tok_empty, .source = .fx_login, .team_id = &team_a }));
-    try std.testing.expect(shouldRetryWithReloadedCredential("team_a", "tok-old", .{ .token = &tok_new, .source = .fx_login, .team_id = &team_a }));
-
+test "credits lookup delegates 401 retry to the provider instead of retrying stored reload" {
     if (builtin.single_threaded) return error.SkipZigTest;
     const stored_login_testing = @import("../auth/stored_login_testing.zig");
     const alloc = std.testing.allocator;
     const StubProvider = struct {
         calls: std.atomic.Value(usize) = .init(0),
-        accept_token: []const u8 = "tok-fresh-a",
 
         fn provider(self: *@This()) gateway_provider.CreditsProvider {
             return .{ .context = self, .fetch_fn = fetch };
         }
 
-        fn fetch(raw: ?*anyopaque, a: std.mem.Allocator, input: gateway_provider.CreditsLookupInput) output_contracts.CreditsSnapshot {
+        fn fetch(raw: ?*anyopaque, a: std.mem.Allocator, _: gateway_provider.CreditsLookupInput) output_contracts.CreditsSnapshot {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             _ = self.calls.fetchAdd(1, .seq_cst);
-            if (std.mem.eql(u8, input.credential orelse "", self.accept_token)) {
-                return .{ .balance = a.dupe(u8, "99") catch null };
-            }
             return .{ .err_message = a.dupe(u8, "API access denied · HTTP 401") catch null };
         }
     };
 
-    // Stored login for team_b must not trigger a retry for a team_a lookup.
     var home: stored_login_testing.StoredLoginHome = undefined;
     try home.install(alloc);
     defer home.deinit();
-    try home.store("tok-fresh-b", "team_b", stored_login_testing.far_future_ms);
-
-    var stub_mismatch: StubProvider = .{};
-    var lookup_mismatch: Lookup = .{};
-    defer lookup_mismatch.deinit();
-    try std.testing.expectEqual(Start.started, try lookup_mismatch.start(stub_mismatch.provider(), .{
-        .credential = "tok-old",
-        .credential_source = .fx_login,
-        .tenant = "team_a",
-    }, null, 0));
-    var res_mismatch = takeWhenDone(&lookup_mismatch);
-    defer res_mismatch.deinit();
-    try std.testing.expectEqual(@as(usize, 1), stub_mismatch.calls.load(.seq_cst));
-    try std.testing.expect(res_mismatch.renewed == null);
-
-    // Stored login for team_a retries once and succeeds.
     try home.store("tok-fresh-a", "team_a", stored_login_testing.far_future_ms);
-    var stub_match: StubProvider = .{};
-    var lookup_match: Lookup = .{};
-    defer lookup_match.deinit();
-    try std.testing.expectEqual(Start.started, try lookup_match.start(stub_match.provider(), .{
+
+    var stub: StubProvider = .{};
+    var lookup: Lookup = .{};
+    defer lookup.deinit();
+    try std.testing.expectEqual(Start.started, try lookup.start(stub.provider(), .{
         .credential = "tok-old",
         .credential_source = .fx_login,
         .tenant = "team_a",
     }, null, 0));
-    var res_match = takeWhenDone(&lookup_match);
-    defer res_match.deinit();
-    try std.testing.expectEqual(@as(usize, 2), stub_match.calls.load(.seq_cst));
-    try std.testing.expectEqualStrings("99", res_match.snapshot.balance.?);
-    try std.testing.expectEqualStrings("team_a", res_match.renewed.?.gatewayTeam().?);
+    var res = takeWhenDone(&lookup);
+    defer res.deinit();
+    try std.testing.expectEqual(@as(usize, 1), stub.calls.load(.seq_cst));
+    try std.testing.expect(res.renewed == null);
+    try std.testing.expect(res.snapshot.err_message != null);
 }
 
-test "credits lookup 401 retry scopes reload by input.account_id when renewal is null" {
+test "credits lookup snapshots caller route_binding on start and exposes renewed only on success" {
     if (builtin.single_threaded) return error.SkipZigTest;
-    const oauth_session = @import("../auth/oauth_session.zig");
     const stored_login_testing = @import("../auth/stored_login_testing.zig");
     const alloc = std.testing.allocator;
     const StubProvider = struct {
-        calls: std.atomic.Value(usize) = .init(0),
+        fail: bool = false,
+        seen_token: [64]u8 = undefined,
+        seen_token_len: usize = 0,
 
         fn provider(self: *@This()) gateway_provider.CreditsProvider {
             return .{ .context = self, .fetch_fn = fetch };
@@ -762,51 +707,64 @@ test "credits lookup 401 retry scopes reload by input.account_id when renewal is
 
         fn fetch(raw: ?*anyopaque, a: std.mem.Allocator, input: gateway_provider.CreditsLookupInput) output_contracts.CreditsSnapshot {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
-            _ = self.calls.fetchAdd(1, .seq_cst);
-            if (std.mem.eql(u8, input.credential orelse "", "tok-fresh-acct1")) {
-                return .{ .balance = a.dupe(u8, "99") catch null };
+            if (input.credential) |tok| {
+                const n = @min(tok.len, self.seen_token.len);
+                @memcpy(self.seen_token[0..n], tok[0..n]);
+                self.seen_token_len = n;
             }
-            return .{ .err_message = a.dupe(u8, "API access denied · HTTP 401") catch null };
+            if (self.fail) return .{ .err_message = a.dupe(u8, "gateway error") catch null };
+            return .{ .balance = a.dupe(u8, "42") catch null };
         }
     };
 
     var home: stored_login_testing.StoredLoginHome = undefined;
     try home.install(alloc);
     defer home.deinit();
-    var buf: [512]u8 = undefined;
-    const json = try std.mem.print(&buf, "{{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\"," ++
-        "\"access_token\":\"tok-fresh-acct1\",\"refresh_token\":\"refresh\",\"expires_at_ms\":{d}," ++
-        "\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\",\"team_id\":\"team_a\",\"account_id\":\"acct_test_1\"}}", .{stored_login_testing.far_future_ms});
-    try oauth_session.seedLoginForTest(alloc, null, json);
+    try home.store("tok-fresh-a", "team_a", stored_login_testing.far_future_ms);
+    try home.store("tok-fresh-b", "team_b", stored_login_testing.far_future_ms);
 
-    // Different account_id must not trigger a retry.
-    var stub_other: StubProvider = .{};
-    var lookup_other: Lookup = .{};
-    defer lookup_other.deinit();
-    try std.testing.expectEqual(Start.started, try lookup_other.start(stub_other.provider(), .{
+    var caller_binding: oauth_session.RouteBinding = .init();
+    try caller_binding.bind("team_a");
+
+    // Success: task keeps team_a snapshot even if caller switches to team_b, and returns renewed.
+    var ok_stub: StubProvider = .{ .fail = false };
+    var ok_lookup: Lookup = .{};
+    defer ok_lookup.deinit();
+    try std.testing.expectEqual(Start.started, try ok_lookup.start(ok_stub.provider(), .{
         .credential = "tok-old",
         .credential_source = .fx_login,
-        .account_id = "acct_test_2",
-        .tenant = "team_a",
-    }, null, 0));
-    var res_other = takeWhenDone(&lookup_other);
-    defer res_other.deinit();
-    try std.testing.expectEqual(@as(usize, 1), stub_other.calls.load(.seq_cst));
-    try std.testing.expect(res_other.renewed == null);
+        .tenant = null,
+    }, .{
+        .transport = CancelledRenewal.provider,
+        .source = .fx_login,
+        .account_id = null,
+        .route_binding = &caller_binding,
+    }, 0));
+    try std.testing.expect(ok_lookup.task.?.renewal.?.route_binding == null);
+    try caller_binding.bind("team_b");
+    var ok_res = takeWhenDone(&ok_lookup);
+    defer ok_res.deinit();
+    try std.testing.expectEqualStrings("42", ok_res.snapshot.balance.?);
+    try std.testing.expectEqualStrings("tok-fresh-a", ok_stub.seen_token[0..ok_stub.seen_token_len]);
+    try std.testing.expectEqualStrings("team_a", ok_res.renewed.?.gatewayTeam().?);
 
-    // Matching input.account_id retries once even with renewal == null.
-    var stub_match: StubProvider = .{};
-    var lookup_match: Lookup = .{};
-    defer lookup_match.deinit();
-    try std.testing.expectEqual(Start.started, try lookup_match.start(stub_match.provider(), .{
+    // Fetch error: renewed credential is not returned when snapshot.err_message != null.
+    try caller_binding.bind("team_a");
+    var err_stub: StubProvider = .{ .fail = true };
+    var err_lookup: Lookup = .{};
+    defer err_lookup.deinit();
+    try std.testing.expectEqual(Start.started, try err_lookup.start(err_stub.provider(), .{
         .credential = "tok-old",
         .credential_source = .fx_login,
-        .account_id = "acct_test_1",
         .tenant = "team_a",
-    }, null, 0));
-    var res_match = takeWhenDone(&lookup_match);
-    defer res_match.deinit();
-    try std.testing.expectEqual(@as(usize, 2), stub_match.calls.load(.seq_cst));
-    try std.testing.expectEqualStrings("99", res_match.snapshot.balance.?);
-    try std.testing.expectEqualStrings("acct_test_1", res_match.renewed.?.accountId().?);
+    }, .{
+        .transport = CancelledRenewal.provider,
+        .source = .fx_login,
+        .account_id = null,
+        .route_binding = &caller_binding,
+    }, 0));
+    var err_res = takeWhenDone(&err_lookup);
+    defer err_res.deinit();
+    try std.testing.expect(err_res.snapshot.err_message != null);
+    try std.testing.expect(err_res.renewed == null);
 }

@@ -1515,7 +1515,9 @@ const PromptCredentialRefreshTask = struct {
     source: credentials.Source,
     expected_account_id: ?[]u8,
     expected_team: ?[]u8 = null,
-    binding: ?*oauth_session.RouteBinding = null,
+    binding: oauth_session.RouteBinding = .init(),
+    has_binding: bool = false,
+    start_epoch: u64 = 0,
     wake: ?*const fn () void = null,
     thread: ?std.Thread = null,
     done: std.atomic.Value(bool) = .init(false),
@@ -1527,7 +1529,8 @@ const PromptCredentialRefreshTask = struct {
         source: credentials.Source,
         expected_account_id: ?[]const u8,
         expected_team: ?[]const u8,
-        binding: ?*oauth_session.RouteBinding,
+        initial_binding: ?*oauth_session.RouteBinding,
+        start_epoch: u64,
         wake: ?*const fn () void,
     ) !*PromptCredentialRefreshTask {
         const alloc = std.heap.c_allocator;
@@ -1548,9 +1551,11 @@ const PromptCredentialRefreshTask = struct {
             .source = source,
             .expected_account_id = owned_account_id,
             .expected_team = owned_team,
-            .binding = binding,
+            .has_binding = initial_binding != null,
+            .start_epoch = start_epoch,
             .wake = wake,
         };
+        if (initial_binding) |src| task.binding.copyFrom(src);
         task.thread = try std.Thread.spawn(.{}, workerMain, .{task});
         return task;
     }
@@ -1564,7 +1569,7 @@ const PromptCredentialRefreshTask = struct {
             self.expected_account_id,
             self.expected_team,
             null,
-            self.binding,
+            if (self.has_binding) &self.binding else null,
         ) catch |err| blk: {
             self.failure = err;
             break :blk null;
@@ -1579,7 +1584,7 @@ const PromptCredentialRefreshTask = struct {
         return self.done.load(.acquire);
     }
 
-    fn takeResult(self: *PromptCredentialRefreshTask) PromptCredentialRefreshPoll {
+    fn takeResult(self: *PromptCredentialRefreshTask, target_binding: ?*oauth_session.RouteBinding) PromptCredentialRefreshPoll {
         if (self.thread) |thread| joinWorker(thread, &self.done);
         self.thread = null;
         const result: PromptCredentialRefreshPoll = if (self.credential) |credential|
@@ -1589,6 +1594,9 @@ const PromptCredentialRefreshTask = struct {
                 .source = self.source,
                 .err = self.failure orelse error.CredentialRefreshUnavailable,
             } };
+        if (result == .ready and self.has_binding) {
+            if (target_binding) |dst| dst.adoptIfUnbound(&self.binding);
+        }
         self.credential = null;
         self.destroy();
         return result;
@@ -2082,6 +2090,41 @@ pub const ProviderPreparationInput = struct {
     }
 };
 
+fn cloneOAuthSession(alloc: Allocator, session: oauth_session.Session) Allocator.Error!oauth_session.Session {
+    const issuer = try alloc.dupe(u8, session.issuer);
+    errdefer alloc.free(issuer);
+    const client_id = try alloc.dupe(u8, session.client_id);
+    errdefer alloc.free(client_id);
+    const access_token = try alloc.dupe(u8, session.access_token);
+    errdefer secret.zeroAndFree(alloc, access_token);
+    const refresh_token = try alloc.dupe(u8, session.refresh_token);
+    errdefer secret.zeroAndFree(alloc, refresh_token);
+    const scope = try alloc.dupe(u8, session.scope);
+    errdefer alloc.free(scope);
+    const token_type = try alloc.dupe(u8, session.token_type);
+    errdefer alloc.free(token_type);
+    const team_slug = if (session.team_slug) |value| try alloc.dupe(u8, value) else null;
+    errdefer if (team_slug) |value| alloc.free(value);
+    const team_id = if (session.team_id) |value| try alloc.dupe(u8, value) else null;
+    errdefer if (team_id) |value| alloc.free(value);
+    const account_id = if (session.account_id) |value| try alloc.dupe(u8, value) else null;
+    errdefer if (account_id) |value| alloc.free(value);
+    const fx_account = if (session.fx_account) |value| try alloc.dupe(u8, value) else null;
+    return .{
+        .issuer = issuer,
+        .client_id = client_id,
+        .access_token = access_token,
+        .refresh_token = refresh_token,
+        .expires_at_ms = session.expires_at_ms,
+        .scope = scope,
+        .token_type = token_type,
+        .team_slug = team_slug,
+        .team_id = team_id,
+        .account_id = account_id,
+        .fx_account = fx_account,
+    };
+}
+
 /// Owns the preparation inputs and outcome until the event loop consumes it.
 /// Provider capabilities must outlive the task. Only the worker writes results;
 /// the main thread reads them after the release/acquire completion and join.
@@ -2092,6 +2135,16 @@ pub const ProviderPreparation = struct {
     secret_store: host.SecretStore,
     host_managed: bool,
     binding: ?*oauth_session.RouteBinding = null,
+    /// Cloned from `Runtime.team_selection` at start when preparing a team
+    /// choice so `run` can refresh an expiring session off the input loop.
+    team_session: ?oauth_session.Session = null,
+    team_refreshed_at_ms: ?i64 = null,
+    team_session_token_digest: ?[std.crypto.hash.sha2.Sha256.digest_length]u8 = null,
+    /// Updated session and refresh timestamp when `run` refreshed `team_session`.
+    /// Apply to the live `TeamSelection` via `takeRefreshedTeamSession` before
+    /// calling `TeamSelection.selectWith` so `SessionChanged` is not triggered.
+    refreshed_team_session: ?oauth_session.Session = null,
+    refreshed_team_at_ms: ?i64 = null,
     thread: ?std.Thread = null,
     cancel_requested: std.atomic.Value(bool) = .init(false),
     credits_cancel: std.atomic.Value(bool) = .init(false),
@@ -2122,6 +2175,19 @@ pub const ProviderPreparation = struct {
         if (input.primary_model) |value| self.input.primary_model = try alloc.dupe(u8, value);
         if (input.preferred_model) |value| self.input.preferred_model = try alloc.dupe(u8, value);
         if (input.candidate) |candidate| self.input.candidate = try candidate.clone(alloc);
+        if (input.intent == .team and input.candidate != null and input.candidate.?.source == .fx_login) {
+            if (runtime.loadedTeamSelection()) |selection| {
+                if (selection.session) |session| {
+                    if (std.mem.eql(u8, session.access_token, input.candidate.?.token)) {
+                        self.team_session = try cloneOAuthSession(alloc, session);
+                        self.team_refreshed_at_ms = selection.refreshed_at_ms;
+                        var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+                        std.crypto.hash.sha2.Sha256.hash(session.access_token, &digest, .{});
+                        self.team_session_token_digest = digest;
+                    }
+                }
+            }
+        }
         self.thread = try std.Thread.spawn(.{}, run, .{self});
         return self;
     }
@@ -2153,6 +2219,49 @@ pub const ProviderPreparation = struct {
         if (self.input.candidate) |candidate| {
             self.credential = candidate;
             self.input.candidate = null;
+            if (self.input.intent == .team and !self.host_managed and candidate.source == .fx_login) {
+                if (self.team_session) |session| {
+                    self.team_session = null;
+                    var transport: oauth_transport.Cancellable = .{ .inner = self.transport, .cancel_flag = &self.cancel_requested };
+                    var temp: login_flow.TeamSelection = .{
+                        .session = session,
+                        .refreshed_at_ms = self.team_refreshed_at_ms,
+                    };
+                    defer temp.deinit(self.alloc);
+                    const refreshed = temp.refreshIfNeededWith(self.alloc, transport.provider(), self.binding) catch |err| {
+                        self.failure = err;
+                        return;
+                    };
+                    if (refreshed) {
+                        const updated = temp.session.?;
+                        const new_token = self.alloc.dupe(u8, updated.access_token) catch |err| {
+                            self.failure = err;
+                            return;
+                        };
+                        const new_account_id: ?[]u8 = if (updated.account_id) |id|
+                            self.alloc.dupe(u8, id) catch |err| {
+                                secret.zeroAndFree(self.alloc, new_token);
+                                self.failure = err;
+                                return;
+                            }
+                        else
+                            null;
+                        if (self.credential) |*cred| {
+                            secret.zeroAndFree(self.alloc, cred.token);
+                            cred.token = new_token;
+                            if (cred.account_id) |old_id| self.alloc.free(old_id);
+                            cred.account_id = new_account_id;
+                            cred.refresh_after_ms = credentials.credentialRefreshAfterMs(updated.expires_at_ms, temp.refreshed_at_ms);
+                        } else {
+                            secret.zeroAndFree(self.alloc, new_token);
+                            if (new_account_id) |id| self.alloc.free(id);
+                        }
+                        self.refreshed_team_session = updated;
+                        temp.session = null;
+                        self.refreshed_team_at_ms = temp.refreshed_at_ms;
+                    }
+                }
+            }
         } else if (!self.host_managed) {
             var transport: oauth_transport.Cancellable = .{ .inner = self.transport, .cancel_flag = &self.cancel_requested };
             self.credential = prepareCredentialWith(
@@ -2254,6 +2363,30 @@ pub const ProviderPreparation = struct {
         }
     }
 
+    /// Moves a refreshed team session produced by `run` into `selection` when
+    /// `selection.session` still matches the token cloned at start, updating
+    /// `selection.refreshed_at_ms` so `selectWith` does not report
+    /// `SessionChanged`. Returns false when no refresh ran or the selection
+    /// was replaced. `alloc` must match `self.alloc` and `selection`'s owner.
+    pub fn takeRefreshedTeamSession(
+        self: *ProviderPreparation,
+        alloc: Allocator,
+        selection: *login_flow.TeamSelection,
+    ) bool {
+        const refreshed = self.refreshed_team_session orelse return false;
+        if (self.team_session_token_digest) |expected| {
+            const current = selection.session orelse return false;
+            var actual: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(current.access_token, &actual, .{});
+            if (!std.mem.eql(u8, &expected, &actual)) return false;
+        }
+        self.refreshed_team_session = null;
+        if (selection.session) |*old| old.deinit(alloc);
+        selection.session = refreshed;
+        selection.refreshed_at_ms = self.refreshed_team_at_ms;
+        return true;
+    }
+
     pub fn deinit(self: *ProviderPreparation) void {
         if (self.thread) |thread| {
             self.requestCancel();
@@ -2261,6 +2394,8 @@ pub const ProviderPreparation = struct {
         }
         if (self.credential) |*credential| credential.deinit(self.alloc);
         if (self.input.candidate) |*credential| credential.deinit(self.alloc);
+        if (self.team_session) |*session| session.deinit(self.alloc);
+        if (self.refreshed_team_session) |*session| session.deinit(self.alloc);
         if (self.catalog) |*result| switch (result.*) {
             .catalog => |*catalog| model_catalog.freeModelCatalog(self.alloc, catalog),
             .failure => {},
@@ -3876,7 +4011,9 @@ pub const Runtime = struct {
     }
 
     pub fn declineSsoAccountMismatch(self: *Self, alloc: Allocator) Allocator.Error!void {
-        return self.sign_in_flow.declineSsoAccountMismatch(alloc, self.oauth_transport);
+        if (self.sign_in_flow.takePendingAccountMismatch(alloc)) |dropped| {
+            self.revokeDroppedSignIn(alloc, dropped, .fx_login, .now);
+        }
     }
 
     /// Borrows the current credential until this runtime replaces or releases it.
@@ -4702,6 +4839,10 @@ pub const Runtime = struct {
             else => return error.InvalidSignInSource,
         };
         if (!started) return false;
+        if (self.team_sign_in) |*stale| {
+            stale.deinit(alloc);
+            self.team_sign_in = null;
+        }
         self.exitApiKeyStage(alloc, .screen_replacement);
         self.clearTeamSelection(alloc);
         self.activatePicker();
@@ -4801,20 +4942,24 @@ pub const Runtime = struct {
     }
 
     /// Ends a team sign-in that the person cancelled or another screen
-    /// replaced. `cancelled` says whether it was still waiting for the
-    /// browser. When `sign_in_flow` is already inside `.saving`, keep the
-    /// request attached with `cancel_requested = true` until `SaveGate` settles
-    /// so `takeTeamSignIn` still attributes the settled transition.
-    fn dropTeamSignIn(self: *Self, alloc: Allocator, cancelled: bool) void {
+    /// replaced. When `sign_in_flow` is already inside `.saving` or has an
+    /// unpolled `.succeeded`/`.failed` transition (`.pending_settlement`), keep
+    /// the request attached with `cancel_requested = true` until
+    /// `pollSignInTransition` drains it so `takeTeamSignIn` still attributes
+    /// the settled transition.
+    fn dropTeamSignIn(self: *Self, alloc: Allocator, outcome: login_flow.CancelOutcome) void {
         const request_ptr = if (self.team_sign_in) |*request| request else return;
-        if (!cancelled and self.sign_in_flow.isSaving()) {
-            request_ptr.cancel_requested = true;
-            debug_trace.logf("auth", "team sign-in kept attached while save settles", .{});
-            return;
+        switch (outcome) {
+            .saving, .pending_settlement => {
+                request_ptr.cancel_requested = true;
+                debug_trace.logf("auth", "team sign-in kept attached while sign-in settles outcome={t}", .{outcome});
+                return;
+            },
+            .cancelled, .idle => {},
         }
         var request = self.team_sign_in.?;
         self.team_sign_in = null;
-        if (cancelled or request.cancel_requested) sign_in_trace.record(.team_sso, false, "outcome=cancelled", .{});
+        if (outcome == .cancelled or request.cancel_requested) sign_in_trace.record(.team_sso, false, "outcome=cancelled", .{});
         request.deinit(alloc);
     }
 
@@ -5140,7 +5285,7 @@ pub const Runtime = struct {
 
         if (stage == .sign_in) {
             const returns_to_root = self.sign_in_returns_to_root;
-            self.dropTeamSignIn(alloc, self.cancelSignIn(alloc));
+            self.dropTeamSignIn(alloc, self.cancelSignInOutcome(alloc));
             self.clearSignInCodeInput(alloc, .cancel);
             self.sign_in_returns_to_root = false;
             self.sign_in_from_provider_picker = false;
@@ -5277,12 +5422,13 @@ pub const Runtime = struct {
         return choice;
     }
 
-    /// Cancels the sign-in, and revokes the tokens its provider had already
-    /// granted. Returns whether a sign-in was waiting.
-    fn cancelSignIn(self: *Self, alloc: Allocator) bool {
-        const cancelled = self.sign_in_flow.cancel(alloc);
+    /// Cancels the sign-in atomically under `sign_in_flow`'s mutex, revokes the
+    /// tokens its provider had already granted, and returns the resulting
+    /// `login_flow.CancelOutcome`.
+    pub fn cancelSignInOutcome(self: *Self, alloc: Allocator) login_flow.CancelOutcome {
+        const outcome = self.sign_in_flow.cancelOutcome(alloc);
         self.revokeDiscardedSignIn(alloc, .now);
-        return cancelled;
+        return outcome;
     }
 
     /// Revokes the tokens of a sign-in that a cancel or a failed completion
@@ -5330,7 +5476,7 @@ pub const Runtime = struct {
 
     fn exitSignInStage(self: *Self, alloc: Allocator) void {
         if (self.picker_stage != .sign_in) return;
-        self.dropTeamSignIn(alloc, self.cancelSignIn(alloc));
+        self.dropTeamSignIn(alloc, self.cancelSignInOutcome(alloc));
         self.clearSignInCodeInput(alloc, .screen_replacement);
         self.sign_in_returns_to_root = false;
         self.sign_in_from_provider_picker = false;
@@ -5374,7 +5520,6 @@ pub const Runtime = struct {
         alloc: Allocator,
         credential: *credentials.Credential,
     ) auth_transition.CredentialChange {
-        const previous_source = if (self.selected_credential) |selected| selected.source else null;
         const change = self.preparedCredentialChange(credential.*);
         if (change == .authority) _ = self.cancelProviderPreparation();
         self.cancelPromptCredentialRefresh();
@@ -5404,7 +5549,7 @@ pub const Runtime = struct {
                 } else {
                     secret.clearActiveHostManagedTokenFor(owner);
                 }
-            } else if (previous_source == .host_managed) {
+            } else {
                 secret.clearActiveHostManagedTokenFor(owner);
             }
             if (adopted.source == .fx_login and !self.route_binding.isBound()) {
@@ -5581,7 +5726,7 @@ pub const Runtime = struct {
     }
 
     pub fn beginPromptCredentialRefresh(self: *Self) PromptCredentialRefreshStart {
-        if (comptime host_target.is_wasm) return .not_needed;
+        if (comptime host_target.is_wasm or builtin.single_threaded) return .not_needed;
         if (self.auth_mode == .host_managed) return .not_needed;
         self.freeFinishedPromptRefreshes();
         if (self.prompt_credential_refresh_task != null) return .pending;
@@ -5593,6 +5738,7 @@ pub const Runtime = struct {
             credential.accountId(),
             if (credential.source == .fx_login) credential.gatewayTeam() else null,
             self.routeBinding(),
+            self.vaultEpoch(),
             self.prompt_refresh_wake,
         ) catch |err| {
             debug_trace.logf("auth", "prompt credential refresh task unavailable err={s}", .{@errorName(err)});
@@ -5605,7 +5751,8 @@ pub const Runtime = struct {
         const task = self.prompt_credential_refresh_task orelse return .idle;
         if (!task.poll()) return .pending;
         self.prompt_credential_refresh_task = null;
-        return task.takeResult();
+        const adopt_binding = if (task.start_epoch == self.vaultEpoch()) &self.route_binding else null;
+        return task.takeResult(adopt_binding);
     }
 
     /// The prompt no longer waits for its refresh. A refresh that still runs
@@ -9627,7 +9774,7 @@ test "a prompt that leaves during its credential refresh lets the refresh finish
     defer runtime.deinit(alloc);
     // Before the deinit, which waits for the refresh, when a check fails first.
     defer transport.release.store(true, .seq_cst);
-    runtime.prompt_credential_refresh_task = try PromptCredentialRefreshTask.start(transport.provider(), .fx_login, null, null, null, null);
+    runtime.prompt_credential_refresh_task = try PromptCredentialRefreshTask.start(transport.provider(), .fx_login, null, null, null, 0, null);
     while (!transport.token_request_seen.load(.seq_cst)) std.Thread.yield() catch {};
 
     // The prompt leaves while the token request is on the wire. Nothing waits
@@ -9674,7 +9821,7 @@ test "process exit leaves a prompt's credential refresh running instead of waiti
     defer runtime.deinit(alloc);
     // Before the deinit, which waits for the refresh, when a check fails first.
     defer transport.release.store(true, .seq_cst);
-    runtime.prompt_credential_refresh_task = try PromptCredentialRefreshTask.start(transport.provider(), .fx_login, null, null, null, null);
+    runtime.prompt_credential_refresh_task = try PromptCredentialRefreshTask.start(transport.provider(), .fx_login, null, null, null, 0, null);
     while (!transport.token_request_seen.load(.seq_cst)) std.Thread.yield() catch {};
     runtime.cancelPromptCredentialRefresh();
     const task = runtime.abandoned_prompt_refreshes.items[0];
@@ -9730,7 +9877,7 @@ test "the input loop guard reports joining a prompt's running credential refresh
     try home.store("stale-token", "team-id", 1);
 
     var held: JoinReportRefreshTransport = .{ .hold = true, .seen = input_loop_guard.reportCountForTest() };
-    const running = try PromptCredentialRefreshTask.start(held.provider(), .fx_login, null, null, null, null);
+    const running = try PromptCredentialRefreshTask.start(held.provider(), .fx_login, null, null, null, 0, null);
     while (!held.token_request_seen.load(.seq_cst)) std.Thread.yield() catch {};
     // As `cancelPromptCredentialRefresh` does when it has no memory to keep the refresh.
     input_loop_guard.enter();
@@ -9741,7 +9888,7 @@ test "the input loop guard reports joining a prompt's running credential refresh
     var quick: JoinReportRefreshTransport = .{ .hold = false };
     var runtime: Runtime = .{ .oauth_transport = quick.provider() };
     defer runtime.deinit(alloc);
-    runtime.prompt_credential_refresh_task = try PromptCredentialRefreshTask.start(quick.provider(), .fx_login, null, null, null, null);
+    runtime.prompt_credential_refresh_task = try PromptCredentialRefreshTask.start(quick.provider(), .fx_login, null, null, null, 0, null);
     while (!runtime.prompt_credential_refresh_task.?.poll()) std.Thread.yield() catch {};
     const reports = input_loop_guard.reportCountForTest();
     input_loop_guard.enter();
@@ -9808,7 +9955,7 @@ test "prompt credential refresh wakes the loop after publishing done on success 
         var runtime: Runtime = .{ .oauth_transport = transport.provider() };
         defer runtime.deinit(alloc);
         runtime.wakeLoopOnPromptRefresh(Woken.wake);
-        const task = try PromptCredentialRefreshTask.start(transport.provider(), .fx_login, null, null, null, runtime.prompt_refresh_wake);
+        const task = try PromptCredentialRefreshTask.start(transport.provider(), .fx_login, null, null, null, 0, runtime.prompt_refresh_wake);
         runtime.prompt_credential_refresh_task = task;
         while (!task.poll()) std.Thread.yield() catch {};
         var result = runtime.pollPromptCredentialRefresh();
@@ -10683,7 +10830,7 @@ test "dropTeamSignIn keeps team_sign_in attached with cancel_requested while sav
     runtime.sign_in_flow.state = .saving;
     defer runtime.sign_in_flow.state = .idle;
 
-    runtime.dropTeamSignIn(alloc, false);
+    runtime.dropTeamSignIn(alloc, runtime.cancelSignInOutcome(alloc));
     try std.testing.expect(runtime.team_sign_in != null);
     try std.testing.expect(runtime.team_sign_in.?.cancel_requested);
 
@@ -10898,4 +11045,292 @@ test "fallbackTeamSignInAccountId resolves loaded or saved fx login when another
         defer alloc.free(from_saved);
         try std.testing.expectEqualStrings("acct_saved_2", from_saved);
     }
+}
+
+test "PromptCredentialRefreshTask survives Runtime move and adopts binding only on ready with matching epoch" {
+    if (builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+
+    var key_buf: login_store.KeyBuffer = .{};
+    _ = try login_store.keyFor(&key_buf, "acct_move_1", "team_1", null);
+    const expected_key = key_buf.slice();
+
+    // 1. Moving Runtime by value while the worker runs keeps it valid and adopts on ready + matching epoch.
+    {
+        try home.store("stale-token", "team-id", 1);
+        var transport: HeldRefreshTransport = .{};
+        var initial_slot: Runtime = .{};
+        var moved: Runtime = blk: {
+            initial_slot = .{ .oauth_transport = transport.provider() };
+            errdefer {
+                transport.release.store(true, .seq_cst);
+                initial_slot.deinit(alloc);
+            }
+            initial_slot.selected_credential = try readStoredCredential(alloc, .{ .source = .fx_login, .team = "team-id" });
+            try std.testing.expectEqual(PromptCredentialRefreshStart.started, initial_slot.beginPromptCredentialRefresh());
+            while (!transport.token_request_seen.load(.seq_cst)) std.Thread.yield() catch {};
+            const copy = initial_slot;
+            initial_slot = .{};
+            break :blk copy;
+        };
+        defer moved.deinit(alloc);
+        defer transport.release.store(true, .seq_cst);
+
+        transport.release.store(true, .seq_cst);
+        const task = moved.prompt_credential_refresh_task.?;
+        while (!task.poll()) std.Thread.yield() catch {};
+        try task.binding.bind(expected_key);
+
+        var result = moved.pollPromptCredentialRefresh();
+        defer result.deinit();
+        try std.testing.expect(result == .ready);
+        try std.testing.expect(moved.route_binding.isBound());
+        try std.testing.expect(!initial_slot.route_binding.isBound());
+    }
+
+    // 2. Ready result with mismatched vaultEpoch does not adopt the task's binding.
+    {
+        try home.store("stale-token", "team-id", 1);
+        var transport: HeldRefreshTransport = .{ .release = .init(true) };
+        var runtime: Runtime = .{ .oauth_transport = transport.provider() };
+        defer runtime.deinit(alloc);
+        runtime.selected_credential = try readStoredCredential(alloc, .{ .source = .fx_login, .team = "team-id" });
+        try std.testing.expectEqual(PromptCredentialRefreshStart.started, runtime.beginPromptCredentialRefresh());
+        const task = runtime.prompt_credential_refresh_task.?;
+        while (!task.poll()) std.Thread.yield() catch {};
+        try task.binding.bind(expected_key);
+        _ = runtime.invalidateVault(.fx_login, .invalidated);
+
+        var result = runtime.pollPromptCredentialRefresh();
+        defer result.deinit();
+        try std.testing.expect(result == .ready);
+        try std.testing.expect(!runtime.route_binding.isBound());
+    }
+
+    // 3. Failed result with matching vaultEpoch does not adopt the task's binding.
+    {
+        try home.store("stale-token", "team-id", 1);
+        var quick: JoinReportRefreshTransport = .{ .hold = false };
+        var runtime: Runtime = .{ .oauth_transport = quick.provider() };
+        defer runtime.deinit(alloc);
+        const task = try PromptCredentialRefreshTask.start(
+            quick.provider(),
+            .fx_login,
+            null,
+            null,
+            runtime.routeBinding(),
+            runtime.vaultEpoch(),
+            null,
+        );
+        runtime.prompt_credential_refresh_task = task;
+        while (!task.poll()) std.Thread.yield() catch {};
+        try task.binding.bind(expected_key);
+
+        var result = runtime.pollPromptCredentialRefresh();
+        defer result.deinit();
+        try std.testing.expect(result == .failed);
+        try std.testing.expect(!runtime.route_binding.isBound());
+    }
+}
+
+test "adoptPreparedCredential clears host-managed token slot when leaving host_managed auth_mode" {
+    const alloc = std.testing.allocator;
+    defer secret.clearActiveHostManagedToken();
+    secret.clearActiveHostManagedToken();
+
+    var runtime: Runtime = .{ .auth_mode = .host_managed };
+    defer runtime.deinit(alloc);
+
+    var first = try makeTestCredential(alloc, "host-mode-token", .ai_gateway_api_key, null, null);
+    defer first.deinit(alloc);
+    _ = runtime.adoptCredential(alloc, &first);
+    const copied = (try secret.copyActiveHostManagedToken(alloc)) orelse return error.TestUnexpectedResult;
+    defer secret.zeroAndFree(alloc, copied);
+    try std.testing.expectEqualStrings("host-mode-token", copied);
+
+    runtime.auth_mode = .local;
+    var second = try makeTestCredential(alloc, "local-key-token", .ai_gateway_api_key, null, null);
+    defer second.deinit(alloc);
+    _ = runtime.adoptCredential(alloc, &second);
+    try std.testing.expectEqual(@as(?[]u8, null), try secret.copyActiveHostManagedToken(alloc));
+}
+
+test "popPickerStage preserves team_sign_in with cancel_requested during pending_settlement" {
+    const alloc = std.testing.allocator;
+    const target: login_flow.Team = .{
+        .id = @constCast("team_sso"),
+        .slug = @constCast("sso"),
+        .name = @constCast("SSO"),
+    };
+
+    inline for (.{ .succeeded, .failed }) |terminal_state| {
+        var runtime: Runtime = .{};
+        defer runtime.deinit(alloc);
+        runtime.picker_active = true;
+        runtime.picker_stage = .sign_in;
+        runtime.team_sign_in = try TeamSignInRequest.init(alloc, target, &.{});
+        runtime.sign_in_flow.state = terminal_state;
+        if (terminal_state == .failed) runtime.sign_in_flow.failure = error.OAuthRequestFailed;
+        defer {
+            runtime.sign_in_flow.state = .idle;
+            runtime.sign_in_flow.failure = null;
+        }
+
+        try std.testing.expect(runtime.popPickerStage(alloc));
+        try std.testing.expect(runtime.team_sign_in != null);
+        try std.testing.expect(runtime.team_sign_in.?.cancel_requested);
+        var taken = runtime.takeTeamSignIn() orelse return error.TestUnexpectedResult;
+        defer taken.deinit(alloc);
+        try std.testing.expectEqualStrings("team_sso", taken.target.id);
+    }
+}
+
+test "Runtime.declineSsoAccountMismatch queues revocation asynchronously without blocking" {
+    if (builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+
+    const HeldRevokeTransport = struct {
+        revoke_seen: std.atomic.Value(bool) = .init(false),
+        release: std.atomic.Value(bool) = .init(false),
+
+        fn provider(self: *@This()) oauth_transport.Provider {
+            return .{ .context = self, .execute_fn = execute };
+        }
+
+        fn execute(raw: ?*anyopaque, req_alloc: Allocator, request: oauth_transport.Request) !oauth_transport.Response {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (request.method == .get) return .{
+                .disposition = .accepted,
+                .body = try req_alloc.dupe(
+                    u8,
+                    "{\"issuer\":\"https://vercel.com\",\"device_authorization_endpoint\":\"https://vercel.com/oauth/device\",\"token_endpoint\":\"https://vercel.com/oauth/token\",\"revocation_endpoint\":\"https://vercel.com/oauth/revoke\"}",
+                ),
+            };
+            self.revoke_seen.store(true, .seq_cst);
+            while (!self.release.load(.seq_cst)) {
+                if (request.cancel_flag) |flag| if (flag.load(.seq_cst)) return error.Cancelled;
+                std.Thread.yield() catch {};
+            }
+            return .{ .disposition = .accepted, .body = try req_alloc.dupe(u8, "{}") };
+        }
+    };
+
+    var transport: HeldRevokeTransport = .{};
+    var runtime: Runtime = .{ .oauth_transport = transport.provider() };
+    defer {
+        transport.release.store(true, .seq_cst);
+        runtime.deinit(alloc);
+    }
+
+    runtime.sign_in_flow.pending_account_mismatch = blk: {
+        const session = try cloneOAuthSession(alloc, .{
+            .issuer = @constCast("https://vercel.com"),
+            .client_id = @constCast("client"),
+            .access_token = @constCast("mismatch-access"),
+            .refresh_token = @constCast("mismatch-refresh"),
+            .expires_at_ms = stored_login_testing.far_future_ms,
+            .scope = @constCast(oauth.default_scope),
+            .token_type = @constCast("Bearer"),
+            .account_id = @constCast("acct_other"),
+        });
+        errdefer {
+            var owned = session;
+            owned.deinit(alloc);
+        }
+        const expected_id = try alloc.dupe(u8, "acct_expected");
+        errdefer alloc.free(expected_id);
+        const actual_id = try alloc.dupe(u8, "acct_other");
+        break :blk .{
+            .selection = .{ .session = session },
+            .expected_account_id = expected_id,
+            .actual_account_id = actual_id,
+        };
+    };
+
+    try runtime.declineSsoAccountMismatch(alloc);
+    try std.testing.expect(runtime.pendingSsoAccountMismatch() == null);
+    try std.testing.expectEqual(@as(usize, 1), runtime.remote_revocation_tasks.items.len);
+    try std.testing.expect(!transport.release.load(.seq_cst));
+    transport.release.store(true, .seq_cst);
+}
+
+test "ProviderPreparation refreshes expiring team selection and takeRefreshedTeamSession preserves selectWith" {
+    if (builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+
+    var transport: HeldRefreshTransport = .{ .release = .init(true) };
+    var catalog: PreparationTestCatalog = .{ .release = .init(true) };
+    var runtime: Runtime = .{ .oauth_transport = transport.provider() };
+    defer runtime.deinit(alloc);
+
+    const saved_session: oauth_session.Session = .{
+        .issuer = @constCast("https://vercel.com"),
+        .client_id = @constCast("client"),
+        .access_token = @constCast("stale-team-token"),
+        .refresh_token = @constCast("stale-team-refresh"),
+        .expires_at_ms = 1,
+        .scope = @constCast(oauth.default_scope),
+        .token_type = @constCast("Bearer"),
+        .team_id = @constCast("team_1"),
+        .team_slug = @constCast("team-one"),
+        .account_id = @constCast("acct_test_1"),
+    };
+    try oauth_session.saveNewSessionWith(alloc, saved_session, runtime.routeBinding());
+
+    runtime.team_selection = blk: {
+        var selection: login_flow.TeamSelection = .{
+            .session = try cloneOAuthSession(alloc, saved_session),
+        };
+        errdefer selection.deinit(alloc);
+        {
+            const id = try alloc.dupe(u8, "team_1");
+            errdefer alloc.free(id);
+            const slug = try alloc.dupe(u8, "team-one");
+            errdefer alloc.free(slug);
+            const name = try alloc.dupe(u8, "Team One");
+            errdefer alloc.free(name);
+            try selection.teams.append(alloc, .{ .id = id, .slug = slug, .name = name });
+        }
+        {
+            const id = try alloc.dupe(u8, "team_2");
+            errdefer alloc.free(id);
+            const slug = try alloc.dupe(u8, "team-two");
+            errdefer alloc.free(slug);
+            const name = try alloc.dupe(u8, "Team Two");
+            errdefer alloc.free(name);
+            try selection.teams.append(alloc, .{ .id = id, .slug = slug, .name = name });
+        }
+        break :blk selection;
+    };
+
+    var candidate = try runtime.loadedTeamSelection().?.validationCredential(alloc, 1);
+    defer candidate.deinit(alloc);
+    try runtime.beginProviderPreparation(alloc, .{
+        .intent = .{ .team = .{ .index = 1, .activate_gateway = false } },
+        .catalog_provider = catalog.provider(),
+        .models_path = "/models",
+        .candidate = candidate,
+    });
+    try waitForPreparationTest(&runtime.provider_preparation.?.done);
+    const prepared = runtime.takeProviderPreparation() orelse return error.TestUnexpectedResult;
+    defer prepared.deinit();
+
+    try std.testing.expectEqual(@as(?anyerror, null), prepared.failure);
+    try std.testing.expectEqualStrings("renewed-token", prepared.credential.?.token);
+    try std.testing.expect(prepared.credential.?.refresh_after_ms != null);
+    try std.testing.expect(prepared.takeRefreshedTeamSession(alloc, runtime.loadedTeamSelection().?));
+    try std.testing.expect(runtime.loadedTeamSelection().?.refreshed_at_ms != null);
+
+    var selected = try runtime.loadedTeamSelection().?.selectWith(alloc, 1, runtime.routeBinding());
+    defer selected.deinit(alloc);
+    try std.testing.expectEqualStrings("team_2", selected.id);
 }

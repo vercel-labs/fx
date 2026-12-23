@@ -287,10 +287,18 @@ pub fn savesNewLogin(plan: SignInPlan) bool {
 /// grant belongs to one login, so a step-up for one team can lose another
 /// (`tests/tla/team_readiness/TeamPick.tla` SwapLossTold). `with_new_login` is null when the new
 /// login's team list no longer has the team.
-pub fn lostWithNewLogin(with_old_login: State, with_new_login: ?State) bool {
+fn lostWithNewLogin(with_old_login: State, with_new_login: ?State) bool {
     if (with_old_login != .usable) return false;
     const now = with_new_login orelse return true;
     return now == .refused or now == .needs_team_sign_in;
+}
+
+/// Like `lostWithNewLogin`, except when `skip_missing` is true (such as when
+/// the new login's team list was truncated), a team absent from the new list
+/// (`with_new_login == null`) is treated as unknown rather than lost.
+pub fn lostWithNewLoginTruncated(with_old_login: State, with_new_login: ?State, skip_missing: bool) bool {
+    if (skip_missing and with_new_login == null) return false;
+    return lostWithNewLogin(with_old_login, with_new_login);
 }
 
 test "the team list alone decides which teams need a sign-in and get no request" {
@@ -461,6 +469,15 @@ test "a team the old login could use and the new one cannot is reported as lost"
     try std.testing.expect(!lostWithNewLogin(.usable, .usable));
     try std.testing.expect(!lostWithNewLogin(.usable, .{ .busy = .{ .http_status = 429 } }));
     try std.testing.expect(!lostWithNewLogin(.{ .needs_team_sign_in = .{ .saml = true } }, null));
+}
+
+test "lostWithNewLoginTruncated skips missing teams only when skip_missing is true" {
+    try std.testing.expect(lostWithNewLoginTruncated(.usable, null, false));
+    try std.testing.expect(!lostWithNewLoginTruncated(.usable, null, true));
+    try std.testing.expect(lostWithNewLoginTruncated(.usable, .{ .needs_team_sign_in = .{ .saml = true } }, true));
+    try std.testing.expect(lostWithNewLoginTruncated(.usable, .{ .refused = .{ .reason = .no_access, .http_status = 403 } }, true));
+    try std.testing.expect(!lostWithNewLoginTruncated(.usable, .usable, true));
+    try std.testing.expect(!lostWithNewLoginTruncated(.usable, .{ .busy = .{ .http_status = 503 } }, true));
 }
 
 test "defaultIndex never promotes unchecked rows past max_checked_teams over probed or saved rows" {
