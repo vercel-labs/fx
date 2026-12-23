@@ -2581,13 +2581,27 @@ pub fn Runtime(comptime App: type) type {
             return false;
         }
 
-        /// Whether a decision or auth surface (approval/permission card,
-        /// question prompt, wait card, auth/team picker, MCP host confirm/auth
-        /// screen, fork or picker confirmation, or compact menu) currently owns
-        /// input, so a split bracketed-paste start marker never quiet-expires
-        /// into raw typing (R4.1).
+        /// Whether any surface where raw Enter or single-key input commits or
+        /// mutates state currently owns input, so a split bracketed-paste
+        /// start marker never quiet-expires into raw typing (R4.1).
+        /// Covers decision/auth surfaces, inline `/provider` and `/model`
+        /// column pickers, `/settings` (including its Model row / inline model
+        /// list), `/model`, `/effort`, `/help`, `/resume` (`/sessions`),
+        /// `/fork`, `/mcp`, `/monitors` detail, and the agents menu (`Ctrl+X`).
         pub fn pasteMarkerNoIdleTimeoutActive(app: *App, agent: *AppAgent) bool {
-            return orphanControlStringSurfaceActive(app, agent) or decisionSurfaceActiveForReplayGuard(app, agent);
+            if (orphanControlStringSurfaceActive(app, agent) or decisionSurfaceActiveForReplayGuard(app, agent)) return true;
+            if (agentsMenuActive(app) or composer_menus.isOpen(app, agent, .agents)) return true;
+            if (provider_picker_runtime.Runtime(App).hasQuery(app)) return true;
+            if (completion_rt.hasModelQuery(app)) return true;
+            if (modelMenuActive(app) or settingsMenuActive(app)) return true;
+            if (app.input_runtime.effort_menu.active or app.input_runtime.help_menu.active) return true;
+            if (comptime agents.hasAgentField(App, "session_persistence")) {
+                if (agent.session_persistence.session_picker.active) return true;
+            }
+            if (forkMenuActive(agent)) return true;
+            if (mcpHostMenuActive(app)) return true;
+            if (monitorMenuBlocksTyping(app, agent)) return true;
+            return false;
         }
 
         fn routeActiveModalInput(
@@ -5584,11 +5598,6 @@ pub fn Runtime(comptime App: type) type {
             if (completion_rt.dismissVisibleInlinePicker(app, agent)) {
                 _ = disarmEscapeClear(app);
                 app.shell.render_requests.request(.footer);
-                return;
-            }
-            if (interrupt_rt.cancelScheduledCompaction(app, agent)) {
-                if (comptime @hasDecl(App, "playCancelSound")) app.playCancelSound();
-                _ = disarmEscapeClear(app);
                 return;
             }
             if (interrupt_rt.dismissCompactionFeedback(app, agent)) {
@@ -16839,15 +16848,11 @@ fn clipboardReadDone(read: *clipboard_read.Runtime) bool {
 }
 
 fn waitClipboardReadDone(read: *clipboard_read.Runtime) !void {
-    var waited_ms: usize = 0;
-    while (true) : (waited_ms += 1) {
-        read.mutex.lockUncancelable(std.testing.io);
-        const done = read.phase == .done;
-        read.mutex.unlock(std.testing.io);
-        if (done) return;
-        if (waited_ms > 10_000) return error.TestTimedOut;
-        io_mod.sleep(std.time.ns_per_ms);
-    }
+    read.waitFinished(.{ .duration = .{
+        .clock = .awake,
+        .raw = .fromMilliseconds(10_000),
+    } }) catch return error.TestTimedOut;
+    if (!clipboardReadDone(read)) return error.TestTimedOut;
 }
 
 /// Whether `read` has a read running or finished. Its task writes the
@@ -24892,6 +24897,39 @@ test "route recovery question cancel stays local" {
     try std.testing.expectEqual(@as(usize, 0), countOccurrences(app.transcript.items, "Route failed. What should fx do?"));
 }
 
+test "a /compact question answered or dismissed cancels no turn and writes no question block" {
+    // The compaction's own line ("Compaction cancelled." or "Context
+    // compacted") says how it ended; the question has no turn to stop.
+    const alloc = std.testing.allocator;
+    const opts = [_]types.QuestionOption{
+        .{ .label = "Yes", .description = null },
+        .{ .label = "No", .description = null },
+    };
+    const entries = [_]types.QuestionBatchEntry{
+        .{ .question = "This compaction will happen locally. Continue?", .options = &opts },
+    };
+    for ([_]bool{ false, true }) |dismiss| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.agent().worker.question_source = .compaction;
+        try app.agent().question_prompt.syncFrom(alloc, &entries);
+        if (dismiss) {
+            try input_question_runtime.QuestionRuntime(RoutingFakeApp).cancelQuestionPrompt(&app, (&app).agent());
+            try std.testing.expect(app.agent().worker.question_cancelled);
+            try std.testing.expect(!app.agent().worker.cancel_requested);
+        } else {
+            try std.testing.expectEqual(
+                question_prompt.QuestionInputEvent.all_decided,
+                try app.agent().question_prompt.apply(alloc, .submit),
+            );
+            try Runtime(RoutingFakeApp).submitQuestionBatch(&app, (&app).agent());
+            try std.testing.expectEqual(@as(usize, 1), app.agent().worker.submitted_question_count);
+        }
+        try std.testing.expect(!app.agent().question_prompt.isActive());
+        try std.testing.expectEqual(@as(usize, 0), countOccurrences(app.transcript.items, "Continue?"));
+    }
+}
+
 test "app_input_runtime submits multi-question answers in entry order" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
@@ -30297,6 +30335,82 @@ test "a split paste start marker paused past paste_stall_ms neither approves an 
             try std.testing.expectEqualStrings("hello\nworld", app.input_runtime.edit_state.input.items);
         }
     }
+}
+
+test "pasteMarkerNoIdleTimeoutActive covers all raw-Enter commit surfaces and excludes plain composer" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+
+    // Plain composer: false.
+    try std.testing.expect(!Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+
+    // Inline /provider column picker (.provider, .method, .team stages): true.
+    for ([_][]const u8{ "/provider ", "/provider vercel ", "/provider vercel oauth " }) |line| {
+        app.input_runtime.inputResetState().clearCurrent(alloc);
+        try app.input_runtime.edit_state.setText(alloc, line);
+        try std.testing.expect(provider_picker_runtime.Runtime(RoutingFakeApp).hasQuery(&app));
+        try std.testing.expect(Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+    }
+    app.input_runtime.inputResetState().clearCurrent(alloc);
+
+    // Inline /model picker: true.
+    app.setGatewayControls("test/model", &routing_cycle_efforts, false);
+    try app.input_runtime.textReplacementState().replace(alloc, "/model test");
+    try std.testing.expect(input_completion_runtime.CompletionRuntime(RoutingFakeApp).hasModelQuery(&app));
+    try std.testing.expect(Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+    app.input_runtime.inputResetState().clearCurrent(alloc);
+
+    // /settings menu and /settings Model list (/model menu): true.
+    app.input_runtime.settings_menu.open();
+    try std.testing.expect(Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+    app.input_runtime.settings_menu.close();
+    app.model_cache.menu.active = true;
+    try std.testing.expect(Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+    app.model_cache.menu.active = false;
+
+    // /effort and /help menus: true.
+    app.input_runtime.effort_menu.active = true;
+    try std.testing.expect(Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+    app.input_runtime.effort_menu.active = false;
+    app.input_runtime.help_menu.active = true;
+    try std.testing.expect(Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+    app.input_runtime.help_menu.active = false;
+
+    // /resume session picker: true.
+    app.agent().session_persistence.session_picker.active = true;
+    try std.testing.expect(Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+    app.agent().session_persistence.session_picker.active = false;
+
+    // /fork list: true.
+    {
+        const points = try alloc.alloc(session_adapter.Session.ForkPoint, 1);
+        points[0] = .{ .turn = 1, .prompt = try alloc.dupe(u8, "first") };
+        app.agent().session_persistence.fork_menu = .{ .points = points, .selected = 0 };
+        defer app.agent().session_persistence.fork_menu.close(alloc);
+        try std.testing.expect(Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+    }
+
+    // /mcp list: true.
+    app.mcp.host_menu_active = true;
+    try std.testing.expect(Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+    app.mcp.host_menu_active = false;
+
+    // Agents menu (Ctrl+X): true.
+    app.instances.agents_menu.open = true;
+    try std.testing.expect(Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+    app.instances.agents_menu.open = false;
+
+    // /monitors detail screen: true (list screen stays false).
+    app.monitor_menu.active = true;
+    app.monitor_menu.screen = .list;
+    try std.testing.expect(!Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+    app.monitor_menu.screen = .detail;
+    try std.testing.expect(Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+    app.monitor_menu.active = false;
+
+    // Back to plain composer: false.
+    try std.testing.expect(!Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
 }
 
 test "a legacy mouse report at column or row 251, whose byte wraps to Esc, leaves the draft as it was and keeps the next key" {

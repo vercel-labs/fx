@@ -880,7 +880,7 @@ pub fn same(a: Config, b: Config) bool {
 }
 
 test {
-    // Behavior is tested by the Bun driver through tools/labs/engine_lab.zig;
+    // Behavior is tested by the Bun driver through tests/tla/drivers/mcp/labs/engine_lab.zig;
     // this makes sure everything compiles.
     std.testing.refAllDecls(Engine);
 }
@@ -902,6 +902,7 @@ const TestHost = struct {
 test "wake from another thread ends a waiting next early" {
     const Fake = struct {
         fn wakeLater(e: *Engine) void {
+            // Kept sleep: no hook announces when `Engine.next` enters its timed wait.
             std.Io.sleep(e.io, .fromMilliseconds(30), .awake) catch {};
             e.wake();
         }

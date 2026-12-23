@@ -44,6 +44,10 @@ pub const ModelCaller = struct {
     /// conversation, and `compact_with_provider` asks for it. Null when it
     /// cannot (`vercel_model_policy.providerCompaction`).
     provider_compaction: ?model_capabilities.ProviderCompaction = null,
+    /// Turns stay unchanged after the provider's block. False when the model
+    /// drops the reasoning of what follows its block, so the block takes
+    /// everything (`vercel_model_policy.keepsTurnsAfterBlock`).
+    keeps_turns_after_block: bool = true,
 
     pub const VTable = struct {
         /// What `model` accepts.

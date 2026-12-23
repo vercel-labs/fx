@@ -4753,6 +4753,13 @@ fn pushEvent(raw_ctx: *anyopaque, event: WorkerEvent) !void {
                 };
             }
         },
+        .turn_held_block_update => |held| {
+            if (ctx.presenter) |presenter| {
+                presenter.showHeldBlock(held.progress) catch |err| {
+                    debug_trace.logf("cli_ask", "ask held block activity row update failed err={s}", .{@errorName(err)});
+                };
+            }
+        },
         .finish_prompt => |finished| try updateFinalOutput(ctx, finished),
         else => {},
     }

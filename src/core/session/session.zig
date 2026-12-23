@@ -1887,9 +1887,6 @@ pub const SessionRuntime = struct {
         core_types.dropSavedExecution(alloc, &turn);
         if (isCurrentCompactionCheckpoint(turn)) {
             self.disarmCacheWarming("history_compacted");
-            // This compaction did what a pending `/compact` asked for, as in
-            // `commitCompactedHistory`, so the next turn does not compact again.
-            self.agent.requested_compaction = null;
             // The conversation goes on after compacting: it keeps its toolbox
             // menu (`tests/tla/toolbox/Toolbox.tla` MenuFixed).
             self.agent.dropHistory(alloc);
@@ -1906,9 +1903,6 @@ pub const SessionRuntime = struct {
     pub fn commitCompactedHistory(self: *SessionRuntime, alloc: Allocator, history: []HistoryTurn) void {
         const uncertain = self.unversioned_history_len != 0;
         self.disarmCacheWarming("history_compacted");
-        // This compaction did what a pending `/compact` asked for, so the
-        // next turn does not compact again.
-        self.agent.requested_compaction = null;
         self.agent.dropHistory(alloc);
         self.agent.history.deinit(alloc);
         self.agent.history = std.ArrayList(HistoryTurn).fromOwnedSlice(history);
@@ -4589,30 +4583,6 @@ test "SessionRuntime context snapshot preserves the active history exactly" {
     try std.testing.expectEqualStrings("one", context[0].assistant.user.text);
     try std.testing.expectEqualStrings("three", context[2].assistant.user.text);
     try std.testing.expectEqualStrings("five", context[4].assistant.user.text);
-}
-
-test "a committed compaction checkpoint finishes a pending /compact, and another entry leaves it pending" {
-    const alloc = std.testing.allocator;
-    var runtime: SessionRuntime = .{ .max_history_turns = 8 };
-    defer runtime.deinit(alloc);
-
-    try runtime.appendAssistantHistoryTurn(alloc, "first exact prompt", "first exact reply");
-    runtime.agent.requestCompaction("fixture/model");
-    try runtime.appendHistoryEntry(alloc, .{ .assistant = .{
-        .user = .{ .text = @constCast("second exact prompt") },
-        .assistant = @constCast("second exact reply"),
-    } });
-    try std.testing.expect(runtime.agent.requested_compaction != null);
-
-    // The checkpoint does what the pending `/compact` asked for, as
-    // `commitCompactedHistory` does, so the next turn does not compact again.
-    try runtime.appendHistoryEntry(alloc, .{ .compacted_summary = .{
-        .summary = @constCast("<context_handoff>\n# Objective\nContinue exact work.\n</context_handoff>"),
-        .removed_turn_count = 2,
-        .compaction_count = 1,
-    } });
-    try std.testing.expectEqual(@as(usize, 1), runtime.historyLen());
-    try std.testing.expect(runtime.agent.requested_compaction == null);
 }
 
 test "accepted semantic checkpoint releases summarized model memory" {

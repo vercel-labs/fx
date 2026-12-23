@@ -853,11 +853,6 @@ pub const FakeAgentRuntimeDeps = struct {
     cancel_question: ?types.CancelQuestion = null,
     /// The host's instrumentation, which sees each step start.
     observer: ?*runtime_observation.Observer = null,
-    /// Asks for a compaction when a request is sent again, as a `/compact`
-    /// the person sends while it retries does: `runFakePrompt` points
-    /// `pending_compaction` at the running agent.
-    compact_on_retrying: bool = false,
-    pending_compaction: ?*runtime_agent.Agent = null,
     /// Closes the sign-in (sets the flag) when a request waits for one.
     sign_in_closed_on_sign_in_wait: ?*std.atomic.Value(bool) = null,
     /// Records prompts handed back to the composer.
@@ -2716,9 +2711,6 @@ pub const FakeAgentRuntimeDeps = struct {
             return error.TestRouteRecoveryPublicationFailed;
         }
         try self.route_recovery_statuses.append(self.alloc, status);
-        if (status.kind == .retrying and self.compact_on_retrying) {
-            if (self.pending_compaction) |pending| pending.requestCompaction("fixture/model");
-        }
         if (status.kind == .need_user) {
             const says = struct {
                 fn holds(wait: types.RouteRecoveryStatus, text: ?[]const u8) bool {
@@ -3012,8 +3004,6 @@ pub fn runFakePromptOnAgent(
         }
     }
     try agent.restoreHistory(hooks.alloc, job.history);
-    hooks.pending_compaction = agent;
-    defer hooks.pending_compaction = null;
     try runtime_orchestrator.processAgentPrompt(
         agent,
         &deps,

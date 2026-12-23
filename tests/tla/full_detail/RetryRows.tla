@@ -7,8 +7,7 @@
 \* (try N + 1), or needs the user, whose answer sends the next try; or fx
 \* sends again inside the same try without the module, as after a
 \* compaction. A compaction can also run after the wait and before the
-\* module's resend goes out, as a /compact typed in the wait does; its record
-\* is no turn call. Esc can end the request at any point, and fx can die at
+\* module's resend goes out; its record is no turn call. Esc can end the request at any point, and fx can die at
 \* any point.
 \*
 \* The rule: a failed call says "retrying (try N)" when the request's next

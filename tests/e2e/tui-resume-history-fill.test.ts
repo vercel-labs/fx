@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
 import { owesTerminal, refusalAfterStop, refusalOfStoppedTerminal, requireTerminalScope, stopBusyReader } from "./busy-terminal";
-import { DONE, FRAME_BYTES, PROMPT_ROW, TIMEOUT, TRANSCRIPT_VIEW_HINT, endedFrames, exitStatus, frameFacts, historyWritten, measureResizes, outputEvents, owedFrameTails, paintedRead, progressSent, resumeWithLiveTurn, type OutputEvent } from "./resume-fill-harness";
+import { DONE, FRAME_BYTES, PROMPT_ROW, TIMEOUT, TRANSCRIPT_VIEW_HINT, endedFrames, exitStatus, frameFacts, historyWritten, measureResizes, outputEvents, owedFrameTails, paintedRead, partialFrames, progressSent, resumeWithLiveTurn, settledScrollbackRead, type OutputEvent } from "./resume-fill-harness";
 import { composerContains, tmuxAvailable, turnSettled } from "./tmux-helpers";
 
 /// The stress cases run only with `FX_RESUME_FILL_STRESS=1`. They take
@@ -105,6 +105,54 @@ describe("the harness reads only what fx traces after the stop", () => {
     const last = trace.lastIndexOf("transcript_transition_commit state=");
     expect(last).toBeGreaterThan(first);
     expect(refusalAfterStop(trace, beforeStop.length)).toBe(last);
+  });
+
+  test("a control write refused after the stop (progress owed with blocked=true) counts as a refusal", () => {
+    // When the 5 s progress report is the first write to hit EAGAIN on a
+    // stopped terminal, writeControlBytes sets blocked=true and queues the
+    // control bytes without logging err=WouldBlock; fx then plans no frames.
+    const controlRefusal =
+      "4 [terminal] terminal_state owed_bytes=0 blocked=true\n" +
+      "4 [terminal] terminal_state owed_bytes=11 blocked=true\n" +
+      "4 [terminal] progress owed bytes=11 owed_total=11 owed_progress=1 owed_titles=0\n";
+    const trace = beforeStop + controlRefusal;
+    const expected = trace.indexOf("terminal_state owed_bytes=11 blocked=true", beforeStop.length);
+    expect(refusalAfterStop(trace, beforeStop.length)).toBe(expected);
+  });
+
+  test("an in-flight frame tail before err=WouldBlock and commit is not mistaken for a control refusal", () => {
+    const inFlightFrame =
+      "4 [terminal] frame owed bytes=3054\n" +
+      "4 [terminal] terminal_state owed_bytes=3054 blocked=true\n";
+    expect(refusalAfterStop(beforeStop + inFlightFrame, beforeStop.length)).toBeNull();
+  });
+
+  test("dropped control or frame bytes after the stop never count as a control refusal", () => {
+    const canDrop =
+      "4 [terminal] terminal_state owed_bytes=1 blocked=true\n" +
+      "4 [terminal] progress dropped bytes=11 owed_total=1: the queue is full\n";
+    const deinitDrop =
+      "4 [terminal] terminal_state owed_bytes=11 blocked=true\n" +
+      "4 [terminal] progress owed bytes=11 owed_total=11 owed_progress=1 owed_titles=0\n" +
+      "5 [terminal] owed control bytes dropped bytes=11 reason=deinit\n" +
+      "5 [terminal] terminal_state owed_bytes=0 blocked=false\n";
+    const queueFullDrop =
+      "4 [terminal] terminal_state owed_bytes=4096 blocked=true\n" +
+      "4 [terminal] progress owed bytes=11 owed_total=4096 owed_progress=1 owed_titles=0\n" +
+      "5 [terminal] progress dropped bytes=11 owed_total=4096: the queue is full\n";
+    const hangupDrop =
+      "4 [terminal] terminal_state owed_bytes=11 blocked=true\n" +
+      "5 [terminal] owed bytes dropped: the terminal hung up owed=11\n" +
+      "5 [terminal] terminal_state owed_bytes=0 blocked=false\n";
+    const frameDrop =
+      "4 [terminal] terminal_state owed_bytes=11 blocked=true\n" +
+      "5 [terminal] owed frame bytes dropped bytes=512 reason=deinit\n";
+    const drainedLater =
+      "4 [terminal] terminal_state owed_bytes=11 blocked=true\n" +
+      "5 [terminal] terminal_state owed_bytes=0 blocked=false\n";
+    for (const tail of [canDrop, deinitDrop, queueFullDrop, hangupDrop, frameDrop, drainedLater]) {
+      expect(refusalAfterStop(beforeStop + tail, beforeStop.length)).toBeNull();
+    }
   });
 
   // The reader stops only where fx owes the terminal nothing and is not
@@ -215,6 +263,19 @@ describe("the harness reads tmux only while fx owes the terminal nothing", () =>
     expect(paintedRead(pane, drained, after, turnEnded)).toBe(false);
     expect(paintedRead(pane, after, after, turnEnded)).toBe(true);
   });
+
+  test("scrollback capture waits until history catchup is settled, no new commit lands, and tmux is outside a synchronized frame", () => {
+    const pendingCatchup = drained +
+      "2 [scroll] transcript_transition_commit state=stable start=14988 visual_offset=14988 history_visual_offset=14986\n";
+    const settled = pendingCatchup +
+      "3 [scroll] transcript_transition_commit state=stable start=14988 visual_offset=14988 history_visual_offset=14988\n";
+    const nextFrame = settled +
+      "4 [scroll] transcript_transition_commit state=stable start=14988 visual_offset=14988 history_visual_offset=14988\n";
+    expect(settledScrollbackRead(pendingCatchup, pendingCatchup, true)).toBe(false);
+    expect(settledScrollbackRead(settled, nextFrame, true)).toBe(false);
+    expect(settledScrollbackRead(settled, settled, false)).toBe(false);
+    expect(settledScrollbackRead(settled, settled, true)).toBe(true);
+  });
 });
 
 describe("the harness counts the tails of the frames a busy terminal cut", () => {
@@ -252,6 +313,57 @@ describe("the harness counts the tails of the frames a busy terminal cut", () =>
     const trace = plan("1") + "1 [terminal] frame owed bytes=2688\n" + sent("2", 1000, 1688);
     expect(owedFrameTails(trace)).toEqual({ resets_cut: 0, frames_while_owed: 0, tail_left: 1688 });
     expect(owedFrameTails(trace + "3 [terminal] owed frame bytes dropped bytes=1688 reason=deinit\n").tail_left).toBe(0);
+  });
+});
+
+describe("the harness checks that every refused whole frame enters recovery and retries", () => {
+  const zeroRefusal = (at: string) =>
+    `${at} [frame_commit] wire_frame bytes=4078 accepted_bytes=0 applied_scroll_rows=0 cleanup=none err=WouldBlock reset=none\n`;
+  const recovering = (at: string) =>
+    `${at} [scroll] transcript_transition_commit state=recovering accepted_resize_reflow_rows=0 accepted_semantic_rows=0\n`;
+  const stable = (at: string) =>
+    `${at} [scroll] transcript_transition_commit state=stable start=1 visual_offset=100 history_visual_offset=100\n`;
+
+  test("a refused whole frame that enters recovering and later commits stable counts as retried", () => {
+    const counts = partialFrames(zeroRefusal("1") + recovering("1") + stable("2"));
+    expect(counts).toMatchObject({
+      would_block: 1,
+      owed_frames: 0,
+      refused_whole_frames: 1,
+      dropped_refused_whole_frames: 0,
+      retried_refused_whole_frames: 1,
+      recovering_commits: 1,
+    });
+  });
+
+  test("consecutive refused whole frames that both enter recovering count as retried once stable commits", () => {
+    const counts = partialFrames(zeroRefusal("1") + recovering("1") + zeroRefusal("2") + recovering("2") + stable("3"));
+    expect(counts).toMatchObject({
+      refused_whole_frames: 2,
+      dropped_refused_whole_frames: 0,
+      retried_refused_whole_frames: 2,
+      recovering_commits: 2,
+    });
+  });
+
+  test("a refused whole frame committed as stable without recovering counts as dropped", () => {
+    const counts = partialFrames(zeroRefusal("1") + stable("1") + stable("2"));
+    expect(counts).toMatchObject({
+      refused_whole_frames: 1,
+      dropped_refused_whole_frames: 1,
+      retried_refused_whole_frames: 0,
+      recovering_commits: 0,
+    });
+  });
+
+  test("a refused whole frame that stays in recovering without a later stable commit is not retried", () => {
+    const counts = partialFrames(zeroRefusal("1") + recovering("1"));
+    expect(counts).toMatchObject({
+      refused_whole_frames: 1,
+      dropped_refused_whole_frames: 0,
+      retried_refused_whole_frames: 0,
+      recovering_commits: 1,
+    });
   });
 });
 
@@ -581,6 +693,22 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
       .toEqual({ blank_bottom: 0, first_blank_bottom: "" });
   }, TIMEOUT * 6);
 
+  /// A stopped non-blocking terminal can refuse a frame mid-write (`owed_frames > 0`,
+  /// whose unsent tail drains via POLLOUT) or on an exact PTY-buffer boundary
+  /// (`refused_whole_frames > 0` with `accepted_bytes=0`, where fx leaves the frame
+  /// uncommitted and redraws it once POLLOUT clears `would_block`,
+  /// `src/ui/render_engine/terminal_diff.zig`).
+  function expectTerminalRefusalRecovered(partial: ReturnType<typeof partialFrames>) {
+    expect(partial.would_block).toBeGreaterThan(0);
+    expect(partial.owed_frames + partial.refused_whole_frames).toBeGreaterThan(0);
+    expect(partial.dropped_refused_whole_frames).toBe(0);
+    expect(partial.retried_refused_whole_frames).toBe(partial.refused_whole_frames);
+    if (partial.owed_frames > 0) {
+      expect(partial.owed_bytes_sent).toBeGreaterThan(0);
+      expect(partial.owed_drained).toBeGreaterThan(0);
+    }
+  }
+
   test("a busy terminal stopped at fx's start: the unsent tail of the partial frame is owed, drains in order, and the fill finishes once", async () => {
     // fx's writes do not wait (O_NONBLOCK). Nothing reads the terminal, so a
     // partial frame keeps its exact unsent tail and drains via POLLOUT once
@@ -588,9 +716,7 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
     // while stopped.
     const result = await resumeWithLiveTurn({ lines: 3000, send: "launch", busyTerminal: true, stopReader: "at_start" });
     expect(result.stop?.owed_at_stop).toBe(true);
-    expect(result.partial_frames.owed_frames).toBeGreaterThan(0);
-    expect(result.partial_frames.owed_bytes_sent).toBeGreaterThan(0);
-    expect(result.partial_frames.owed_drained).toBeGreaterThan(0);
+    expectTerminalRefusalRecovered(result.partial_frames);
     // While stopped with owed bytes, fx builds no new frame and takes no empty write.
     expect(result.stop!.frames_while_stopped).toBe(0);
     expect(result.stop!.frames_taking_nothing).toBe(0);
@@ -618,8 +744,7 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
       textWhileStopped: "reply line one\nreply line two\nreply line three\n",
     });
     expect(result.stop?.owed_at_stop).toBe(true);
-    expect(result.partial_frames.owed_frames).toBeGreaterThan(0);
-    expect(result.partial_frames.owed_drained).toBeGreaterThan(0);
+    expectTerminalRefusalRecovered(result.partial_frames);
     expect(result.stop!.frames_while_stopped).toBe(0);
     expect(result.stop!.frames_taking_nothing).toBe(0);
     expect(result.stop!.cpu_seconds).toBeLessThan(1);
@@ -640,9 +765,7 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
         stopReader: "after_turn_starts",
         replyWhileStopped: replyRows,
       });
-      expect(result.partial_frames.would_block).toBeGreaterThan(0);
-      expect(result.partial_frames.owed_frames).toBeGreaterThan(0);
-      expect(result.partial_frames.owed_drained).toBeGreaterThan(0);
+      expectTerminalRefusalRecovered(result.partial_frames);
       expect(result.stop!.frames_while_stopped).toBe(0);
       expect(result.stop!.frames_taking_nothing).toBe(0);
       expect(result.stop!.cpu_seconds).toBeLessThan(1);
@@ -683,9 +806,7 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
         replyRowText: text,
         replyEndsBeforeFill: true,
       });
-      expect(result.partial_frames.would_block).toBeGreaterThan(0);
-      expect(result.partial_frames.owed_frames).toBeGreaterThan(0);
-      expect(result.partial_frames.owed_drained).toBeGreaterThan(0);
+      expectTerminalRefusalRecovered(result.partial_frames);
       expect(result.stop!.frames_taking_nothing).toBe(0);
       expect(result.language_retries).toBe(0);
       expect(result.reply).toEqual({ history_rows: 600, repeats: 0, out_of_order: 0, first_missing: [] });
@@ -752,8 +873,7 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
     });
     expect(result.reset_frames.planned).toBeGreaterThan(0);
     expect(result.reset_frames.committed).toBe(true);
-    expect(result.partial_frames.owed_frames).toBeGreaterThan(0);
-    expect(result.partial_frames.owed_drained).toBeGreaterThan(0);
+    expectTerminalRefusalRecovered(result.partial_frames);
     expect(result.stop!.frames_while_stopped).toBe(0);
     expect(result.stop!.frames_taking_nothing).toBe(0);
     expect(result.stop!.cpu_seconds).toBeLessThan(1);
@@ -775,8 +895,7 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
     });
     expect(result.reset_frames.planned).toBeGreaterThan(0);
     expect(result.reset_frames.committed).toBe(true);
-    expect(result.partial_frames.owed_frames).toBeGreaterThan(0);
-    expect(result.partial_frames.owed_drained).toBeGreaterThan(0);
+    expectTerminalRefusalRecovered(result.partial_frames);
     expect(result.scrollback).toEqual({ history_rows: 3000, repeats: 0, out_of_order: 0, first_missing: [] });
     expect(result.prompt_rows).toBe(1);
     expect(result.key_shown).toBe(true);

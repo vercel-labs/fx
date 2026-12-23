@@ -8,7 +8,6 @@ import {
   copyFileSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   openSync,
   readdirSync,
   readFileSync,
@@ -20,7 +19,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { userInfo } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { join } from "node:path";
 import { latestTraceReportPath, readTraceReport } from "./trace-report";
 import { FX_BIN, fxChildEnv, makeSkillFixtureRoot, runFx, runTeardownSync } from "../evals/eval-helpers";
 import {
@@ -638,20 +637,6 @@ function gatewayStreamTimeoutResponse(): Response {
   );
 }
 
-function gatewayStreamTimeoutWithFinishResponse(): Response {
-  return sse(
-    `data: ${JSON.stringify({
-      type: "error",
-      error: {
-        code: "gateway_stream_timeout",
-        message: "stream exceeded maximum duration",
-      },
-    })}\n\n` +
-      'data: {"type":"finish","finishReason":{"unified":"error","raw":"gateway_stream_timeout"}}\n\n' +
-      "data: [DONE]\n\n",
-  );
-}
-
 function finishOnlyGatewayStreamTimeoutResponse(): Response {
   return sse(
     'data: {"type":"finish","finishReason":{"unified":"error","raw":"gateway_stream_timeout"}}\n\n',
@@ -1007,12 +992,6 @@ function toolboxSkillSearch(text: string): {
   counts: { skills: number; mcp_tools: number };
 } {
   return JSON.parse(text);
-}
-
-function turnContextWorkspaceRoot(body: string): string {
-  const match = /^workspace_root: (.+)$/m.exec(promptText(body));
-  if (!match) throw new Error("Missing workspace_root in the turn context");
-  return match[1]!;
 }
 
 // A provider's prompt cache covers a request only up to the first message that
@@ -10734,7 +10713,9 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
             case 2: {
               const page = toolResultOutput(body, "retrieval-page");
               expect(page).toContain(token);
-              expect(page).toContain("tool result truncated");
+              expect(page).toContain("stopped at 65536-byte limit after 1 matches");
+              expect(page).toContain("</command_output_query>");
+              expect(page.length).toBeLessThanOrEqual(65536);
               expect(page).not.toContain(tail);
               return fakeGatewaySse([
                 { type: "reasoning-start", id: "retained_reasoning" },
@@ -10800,15 +10781,29 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           const latest = await runFx(["session", "last", "--json"], { cwd: root.workspace, env });
           expect(latest.code).toBe(0);
           const sessionId = JSON.parse(latest.stdout).id;
-          // The clipped page keeps its whole copy as one of the session's blobs,
-          // beside the command's own output, and the session names it.
+          // The capped query page fits within 64 KiB as one of the session's
+          // blobs beside the command's own output, with no secondary overflow spill.
           const blobs = join(sessionDir(root.home, sessionId), "blobs");
-          const pages = readdirSync(blobs)
+          const savedBlobs = readdirSync(blobs)
             .filter((hash) => !sourceHandle.includes(hash))
-            .map((hash) => ({ hash, body: readFileSync(join(blobs, hash), "utf8") }))
-            .filter((page) => Buffer.byteLength(page.body) > 65536 && page.body.includes(token) && page.body.includes(tail));
+            .map((hash) => ({ hash, body: readFileSync(join(blobs, hash), "utf8") }));
+          const pages = savedBlobs.filter(
+            (page) =>
+              page.body.startsWith("<command_output_query ") &&
+              Buffer.byteLength(page.body) <= 65536 &&
+              page.body.includes(token) &&
+              page.body.includes("stopped at 65536-byte limit after 1 matches") &&
+              page.body.includes("</command_output_query>") &&
+              !page.body.includes(tail),
+          );
           expect(pages).toHaveLength(1);
-          expect(savedText(root.home, sessionId)).toContain(pages[0]!.hash);
+          const overflowPages = savedBlobs.filter(
+            (page) => Buffer.byteLength(page.body) > 65536 && page.body.includes(token) && page.body.includes(tail),
+          );
+          expect(overflowPages).toHaveLength(0);
+          const saved = savedText(root.home, sessionId);
+          expect(saved).toContain(pages[0]!.hash);
+          expect(saved).not.toContain("result-read_tool_result");
           // The compacted command is saved as T1 with the handle of its whole output.
           expect(readFileSync(compactionRecordPath(root.home, sessionId, "compacted-T1.txt")!, "utf8")).toContain(sourceHandle);
           const resumed = await runFx(["ask", "--json", "--resume", sessionId, "Recover the clipped tail from the saved retrieval without rerunning the command."], { cwd: root.workspace, env, timeoutMs: 30000 });
@@ -14072,8 +14067,15 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     const resumedPrompts: string[] = [];
     let mainHeld = false;
     let killed = false;
-    const gateway = startDynamicFakeGateway((body) => {
+    let releaseKeeper!: () => void;
+    const keeperHeld = new Promise<void>((resolve) => {
+      releaseKeeper = resolve;
+    });
+    const gateway = startDynamicFakeGateway(async (body) => {
       if (!body.includes('"name":"subagent"')) {
+        // Hold the keeper's reply until main's post-tool request is held so
+        // the keeper cannot finish and join main's first turn before the kill.
+        await keeperHeld;
         return body.includes(task) ? fakeGatewayFinalText("IDLE_KEEPER_DONE") : fakeGatewayFinalText("UNEXPECTED_CHILD_REQUEST");
       }
       if (killed) resumedPrompts.push(promptText(body));
@@ -14086,6 +14088,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       // Main's turn never ends before the kill, so the report stays owed.
       if (hasCurrentToolResult(body, "idle_keeper")) {
         mainHeld = true;
+        releaseKeeper();
         return new Promise<Response>(() => {});
       }
       return fakeGatewayToolCall("idle_keeper", "subagent", { request: { action: "message", agent: "keeper", message: task } });
@@ -14136,6 +14139,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(resumedPrompts.some((text) => text.includes(`- keeper: idle, last work completed. For: ${task}`))).toBe(true);
       expect(resumed.stderr).not.toMatch(/panic:|unreachable/);
     } finally {
+      releaseKeeper();
       first.kill(9);
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
