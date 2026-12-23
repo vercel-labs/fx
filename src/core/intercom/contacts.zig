@@ -20,6 +20,7 @@
 
 const std = @import("std");
 const contact_mod = @import("contact.zig");
+const spool = @import("spool.zig");
 const sys = @import("sys.zig");
 
 const Contact = contact_mod.Contact;
@@ -646,6 +647,161 @@ fn formatName(buf: *[name_buffer_bytes]u8, id: []const u8, nonce: *const [nonce_
     return buf[0 .. id.len + 1 + nonce_bytes + suffix.len];
 }
 
+/// Fixed byte overhead around `fx_home` and `local_scope` in a doorbell socket path.
+const doorbell_path_overhead = ("/" ++ folder_name ++ "/" ++ v2_dir_name ++ "/").len + "/d/0123456789abcdef".len;
+
+/// Findings and repair counts returned by `auditOrRepair`.
+pub const DoctorReport = struct {
+    bad_permissions: usize = 0,
+    oversized_socket_path: bool = false,
+    stale_contacts: usize = 0,
+    orphan_spool_files: usize = 0,
+    removed_contacts: usize = 0,
+    removed_orphans: usize = 0,
+};
+
+fn isOversizedSocketPath(fx_home: []const u8, local_scope: []const u8) bool {
+    return fx_home.len +| doorbell_path_overhead +| local_scope.len > contact_mod.max_doorbell_bytes;
+}
+
+/// Inspects `<fx_home>/intercom/`, `<fx_home>/intercom/v2/`, and
+/// `<fx_home>/intercom/v2/<local_scope>/` without creating directories.
+/// When `repair` is true and no inspected ancestor has unsafe permissions or
+/// symlinks, removes only stale unlocked `local_host` contact pairs and owned
+/// orphan spool entries under `local_scope`. Never runs `chmod`, never touches
+/// live `flock`-locked contacts or foreign scopes, never removes unread `new/`
+/// mail, and never unlinks `drain.lock` or `.retire.lock` in place.
+pub fn auditOrRepair(io: Io, fx_home: []const u8, local_scope: []const u8, local_host: []const u8, repair: bool) DoctorReport {
+    var report: DoctorReport = .{};
+    if (comptime !sys.supported) return report;
+    if (!Io.Dir.path.isAbsolute(fx_home) or !sys.validScope(local_scope)) return report;
+
+    const home_dir = Io.Dir.openDirAbsolute(io, fx_home, .{ .iterate = true }) catch return report;
+    defer home_dir.close(io);
+
+    const intercom_entry = switch (sys.inspectDirAt(home_dir, folder_name)) {
+        .dir => |d| d,
+        .unsafe => {
+            report.bad_permissions += 1;
+            return report;
+        },
+        .missing, .other => return report,
+    };
+    const intercom_dir = intercom_entry.dir;
+    defer intercom_dir.close(io);
+    if (intercom_entry.writable) report.bad_permissions += 1;
+
+    const v2_entry = switch (sys.inspectDirAt(intercom_dir, v2_dir_name)) {
+        .dir => |d| d,
+        .unsafe => {
+            report.bad_permissions += 1;
+            return report;
+        },
+        .missing, .other => return report,
+    };
+    const v2_dir = v2_entry.dir;
+    defer v2_dir.close(io);
+    if (v2_entry.writable) report.bad_permissions += 1;
+
+    report.oversized_socket_path = isOversizedSocketPath(fx_home, local_scope);
+
+    const scope_entry = switch (sys.inspectDirAt(v2_dir, local_scope)) {
+        .dir => |d| d,
+        .unsafe => {
+            report.bad_permissions += 1;
+            return report;
+        },
+        .missing, .other => return report,
+    };
+    const scope_dir = scope_entry.dir;
+    defer scope_dir.close(io);
+    if (scope_entry.writable) report.bad_permissions += 1;
+
+    // Fail closed (R4.2): never mutate under a group/other-writable ancestor.
+    const can_repair = repair and report.bad_permissions == 0;
+    auditContacts(io, scope_dir, local_host, can_repair, &report);
+
+    const spool_report = spool.auditOrRepairScope(io, scope_dir, can_repair);
+    report.bad_permissions += spool_report.bad_permissions;
+    report.orphan_spool_files += spool_report.orphans;
+    report.removed_orphans += spool_report.removed;
+    return report;
+}
+
+const ContactAuditOutcome = enum { none, stale, removed };
+
+fn auditContacts(io: Io, scope_dir: Io.Dir, local_host: []const u8, can_repair: bool, report: *DoctorReport) void {
+    var raw_buf: [contact_mod.max_record_bytes + 1]u8 = undefined;
+    var decode_buf: [contact_mod.max_record_bytes * 4]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&decode_buf);
+
+    var it = scope_dir.iterate();
+    var scanned: usize = 0;
+    while (it.next(io) catch null) |entry| {
+        if (scanned == max_scan_files) break;
+        scanned += 1;
+        const parsed = parseName(entry.name, record_suffix) orelse continue;
+        switch (auditOneContact(io, scope_dir, entry.name, parsed.id, &parsed.nonce, local_host, can_repair, &fba, &raw_buf)) {
+            .none => {},
+            .stale => report.stale_contacts += 1,
+            .removed => {
+                report.stale_contacts += 1;
+                report.removed_contacts += 1;
+            },
+        }
+    }
+}
+
+fn auditOneContact(
+    io: Io,
+    scope_dir: Io.Dir,
+    json_name: []const u8,
+    id: []const u8,
+    nonce: *const [nonce_bytes]u8,
+    local_host: []const u8,
+    can_repair: bool,
+    fba: *std.heap.FixedBufferAllocator,
+    raw_buf: *[contact_mod.max_record_bytes + 1]u8,
+) ContactAuditOutcome {
+    var lock_buf: [name_buffer_bytes]u8 = undefined;
+    const lock_name = formatName(&lock_buf, id, nonce, lock_suffix);
+
+    const lock = sys.openRegularAt(scope_dir, lock_name, false) catch return .none;
+    var lock_open = true;
+    defer if (lock_open) lock.close(io);
+
+    const lock_state = sys.tryLock(lock, false) catch return .none;
+    if (lock_state != .acquired) return .none;
+
+    const orig_info = sys.statFd(lock.handle) catch return .none;
+    fba.reset();
+    const kind = classifyRecord(fba.allocator(), io, scope_dir, json_name, local_host, raw_buf) catch return .none;
+    if (kind != .local) return .none;
+    if (!can_repair) return .stale;
+
+    // Close the shared-lock fd before opening a fresh O_RDWR fd so `flock` does not self-conflict.
+    lock.close(io);
+    lock_open = false;
+
+    const ex_lock = sys.openRegularAt(scope_dir, lock_name, true) catch return .stale;
+    defer ex_lock.close(io);
+    const ex_state = sys.tryLock(ex_lock, true) catch return .stale;
+    if (ex_state == .busy) return .none;
+    if (ex_state != .acquired) return .stale;
+
+    const ex_info = sys.statFd(ex_lock.handle) catch return .stale;
+    if (ex_info.dev != orig_info.dev or ex_info.ino != orig_info.ino) return .none;
+
+    fba.reset();
+    const recheck = classifyRecord(fba.allocator(), io, scope_dir, json_name, local_host, raw_buf) catch return .stale;
+    if (recheck != .local) return .none;
+    if (!sys.stillAt(scope_dir, ex_lock, lock_name)) return .none;
+
+    const json_removed = sys.tryUnlinkAt(scope_dir, json_name);
+    const lock_removed = sys.tryUnlinkAt(scope_dir, lock_name);
+    return if (json_removed or lock_removed) .removed else .stale;
+}
+
 const testing = std.testing;
 
 fn sample(id: []const u8) Contact {
@@ -1224,4 +1380,237 @@ test "an Intercom contact name, scope, and freshness order keep their laws on fu
 
 test "the intercom_contact_name fuzz target's saved inputs fit its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").intercom_contact_name, contact_name_fuzz_buffer_bytes);
+}
+
+test "auditOrRepair is read-only on absent/read-only dirs and detects bad perms, symlinks, and oversized paths" {
+    if (comptime !sys.supported) return error.SkipZigTest;
+    const io = testing.io;
+    const alloc = testing.allocator;
+
+    const fit_len = contact_mod.max_doorbell_bytes - doorbell_path_overhead - "scope1".len;
+    var fit_home: [fit_len]u8 = @splat('a');
+    fit_home[0] = '/';
+    var over_home: [fit_len + 1]u8 = @splat('a');
+    over_home[0] = '/';
+    try testing.expect(!isOversizedSocketPath(&fit_home, "scope1"));
+    try testing.expect(isOversizedSocketPath(&over_home, "scope1"));
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(base);
+
+    const missing = try Io.Dir.path.join(alloc, &.{ base, "missing" });
+    defer alloc.free(missing);
+    try testing.expectEqual(DoctorReport{}, auditOrRepair(io, missing, "scope1", "studio", false));
+    try testing.expect(!exists(tmp.dir, "missing"));
+
+    try tmp.dir.createDir(io, "ro", .fromMode(0o700));
+    const ro_dir = try tmp.dir.openDir(io, "ro", .{ .iterate = true });
+    defer {
+        ro_dir.setPermissions(io, .fromMode(0o700)) catch {
+            // Restore write bit so tmpDir cleanup can delete the directory.
+        };
+        ro_dir.close(io);
+    }
+    try ro_dir.setPermissions(io, .fromMode(0o500));
+    const ro_path = try Io.Dir.path.join(alloc, &.{ base, "ro" });
+    defer alloc.free(ro_path);
+    try testing.expectEqual(DoctorReport{}, auditOrRepair(io, ro_path, "scope1", "studio", false));
+    try testing.expect(!exists(ro_dir, "intercom"));
+
+    try tmp.dir.createDir(io, "no-v2", .fromMode(0o700));
+    const no_v2 = try tmp.dir.openDir(io, "no-v2", .{ .iterate = true });
+    defer no_v2.close(io);
+    try no_v2.createDir(io, "intercom", .fromMode(0o700));
+    const no_v2_path = try Io.Dir.path.join(alloc, &.{ base, "no-v2" });
+    defer alloc.free(no_v2_path);
+    try testing.expectEqual(DoctorReport{}, auditOrRepair(io, no_v2_path, "scope1", "studio", false));
+    const no_v2_ic = try no_v2.openDir(io, "intercom", .{ .iterate = true });
+    defer no_v2_ic.close(io);
+    try testing.expect(!exists(no_v2_ic, "v2"));
+
+    try tmp.dir.createDir(io, "sym-home", .fromMode(0o700));
+    const sym_home = try tmp.dir.openDir(io, "sym-home", .{ .iterate = true });
+    defer sym_home.close(io);
+    try sym_home.createDir(io, "real", .fromMode(0o700));
+    try sym_home.symLink(io, "real", "intercom", .{});
+    const sym_path = try Io.Dir.path.join(alloc, &.{ base, "sym-home" });
+    defer alloc.free(sym_path);
+    const sym_report = auditOrRepair(io, sym_path, "scope1", "studio", true);
+    try testing.expectEqual(@as(usize, 1), sym_report.bad_permissions);
+    try testing.expect(exists(sym_home, "intercom"));
+
+    const long_seg_buf: [70]u8 = @splat('x');
+    const long_seg: []const u8 = &long_seg_buf;
+    try tmp.dir.createDir(io, long_seg, .fromMode(0o700));
+    const long_dir = try tmp.dir.openDir(io, long_seg, .{ .iterate = true });
+    defer long_dir.close(io);
+    const long_ic = try sys.openOrCreatePrivateDirAt(long_dir, "intercom");
+    defer long_ic.close(io);
+    const long_v2 = try sys.openOrCreatePrivateDirAt(long_ic, "v2");
+    defer long_v2.close(io);
+    const long_path = try Io.Dir.path.join(alloc, &.{ base, long_seg });
+    defer alloc.free(long_path);
+    const long_report = auditOrRepair(io, long_path, "scope1", "studio", false);
+    try testing.expect(long_report.oversized_socket_path);
+    try testing.expectEqual(@as(usize, 0), long_report.bad_permissions);
+}
+
+test "auditOrRepair removes stale contacts and spool orphans while preserving live, unread, foreign, and lock files" {
+    if (comptime !sys.supported) return error.SkipZigTest;
+    const io = testing.io;
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const fx_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(fx_path);
+
+    const scope_dirs = try openScopeFolder(io, tmp.dir, "scope1");
+    defer scope_dirs.close(io);
+    const scope_dir = scope_dirs.scope;
+
+    var stale = try Offer.take(io, scope_dir, "stale-1");
+    const stale_nonce = stale.nonce;
+    try stale.write(io, scope_dir, sample("stale-1"));
+    stale.lock.close(io);
+
+    var live = try Offer.take(io, scope_dir, "live-1");
+    const live_nonce = live.nonce;
+    defer live.withdraw(io, scope_dir);
+    try live.write(io, scope_dir, sample("live-1"));
+
+    var foreign_host = try Offer.take(io, scope_dir, "foreign-1");
+    const foreign_nonce = foreign_host.nonce;
+    var foreign_contact = sample("foreign-1");
+    foreign_contact.host = "other-host";
+    try foreign_host.write(io, scope_dir, foreign_contact);
+    foreign_host.lock.close(io);
+
+    const foreign_scope_dirs = try openScopeFolder(io, tmp.dir, "other-scope");
+    defer foreign_scope_dirs.close(io);
+    var remote = try Offer.take(io, foreign_scope_dirs.scope, "remote-1");
+    const remote_nonce = remote.nonce;
+    try remote.write(io, foreign_scope_dirs.scope, sample("remote-1"));
+    remote.lock.close(io);
+
+    const enq = try spool.enqueue(io, scope_dir, .{
+        .msg_id = "0123456789abcdef0123456789abcdef",
+        .source = .intercom,
+        .from_id = "sender-a",
+        .from_name = "round-yak",
+        .from_mode = .auto,
+        .to_id = "target-b",
+        .sent_ms = 1_000,
+        .hop = 0,
+        .host = "studio",
+        .body = "hello",
+    }, 1_000);
+    try testing.expectEqual(spool.EnqueueResult.queued, enq);
+
+    var drain = spool.DrainSession.open(io, scope_dir, "target-b") orelse return error.TestUnexpectedResult;
+    drain.close(io);
+
+    const inbox_root = try scope_dir.openDir(io, "inbox", .{ .iterate = true });
+    defer inbox_root.close(io);
+    var hash_buf: [64]u8 = undefined;
+    var found_hash = false;
+    var iit = inbox_root.iterate();
+    while (try iit.next(io)) |entry| {
+        if (entry.name.len == 64 and sys.validHexLower(entry.name)) {
+            @memcpy(&hash_buf, entry.name);
+            found_hash = true;
+            break;
+        }
+    }
+    try testing.expect(found_hash);
+    const inbox_dir = try inbox_root.openDir(io, &hash_buf, .{ .iterate = true });
+    defer inbox_dir.close(io);
+    const inbox_tmp = try inbox_dir.openDir(io, "tmp", .{ .iterate = true });
+    defer inbox_tmp.close(io);
+    try writeRaw(inbox_tmp, "orphan.tmp", "tmp");
+
+    const gc_dir = try sys.openOrCreatePrivateDirAt(scope_dir, ".gc");
+    defer gc_dir.close(io);
+    const gc_sub = try sys.openOrCreatePrivateDirAt(gc_dir, "deadbeef.0123456789abcdef");
+    defer gc_sub.close(io);
+    try writeRaw(gc_sub, "inner.txt", "x");
+    try writeRaw(gc_dir, "stray.tmp", "y");
+
+    var stale_jbuf: [name_buffer_bytes]u8 = undefined;
+    var stale_lbuf: [name_buffer_bytes]u8 = undefined;
+    var live_jbuf: [name_buffer_bytes]u8 = undefined;
+    var live_lbuf: [name_buffer_bytes]u8 = undefined;
+    var foreign_jbuf: [name_buffer_bytes]u8 = undefined;
+    var foreign_lbuf: [name_buffer_bytes]u8 = undefined;
+    var remote_jbuf: [name_buffer_bytes]u8 = undefined;
+    var remote_lbuf: [name_buffer_bytes]u8 = undefined;
+    const stale_j = formatName(&stale_jbuf, "stale-1", &stale_nonce, record_suffix);
+    const stale_l = formatName(&stale_lbuf, "stale-1", &stale_nonce, lock_suffix);
+    const live_j = formatName(&live_jbuf, "live-1", &live_nonce, record_suffix);
+    const live_l = formatName(&live_lbuf, "live-1", &live_nonce, lock_suffix);
+    const foreign_j = formatName(&foreign_jbuf, "foreign-1", &foreign_nonce, record_suffix);
+    const foreign_l = formatName(&foreign_lbuf, "foreign-1", &foreign_nonce, lock_suffix);
+    const remote_j = formatName(&remote_jbuf, "remote-1", &remote_nonce, record_suffix);
+    const remote_l = formatName(&remote_lbuf, "remote-1", &remote_nonce, lock_suffix);
+
+    const ic_dir = try tmp.dir.openDir(io, "intercom", .{ .iterate = true });
+    defer {
+        ic_dir.setPermissions(io, .fromMode(0o700)) catch {
+            // Restore mode so tmpDir cleanup succeeds.
+        };
+        ic_dir.close(io);
+    }
+    try ic_dir.setPermissions(io, .fromMode(0o775));
+    const wide = auditOrRepair(io, fx_path, "scope1", "studio", true);
+    try testing.expectEqual(@as(usize, 1), wide.bad_permissions);
+    try testing.expectEqual(@as(usize, 0), wide.removed_contacts);
+    try testing.expectEqual(@as(usize, 0), wide.removed_orphans);
+    try testing.expectEqual(@as(u32, 0o775), (try sys.statFd(ic_dir.handle)).mode & 0o777);
+
+    try ic_dir.setPermissions(io, .fromMode(0o700));
+    const ro = auditOrRepair(io, fx_path, "scope1", "studio", false);
+    try testing.expectEqual(@as(usize, 0), ro.bad_permissions);
+    try testing.expectEqual(@as(usize, 1), ro.stale_contacts);
+    try testing.expectEqual(@as(usize, 3), ro.orphan_spool_files);
+    try testing.expectEqual(@as(usize, 0), ro.removed_contacts);
+    try testing.expectEqual(@as(usize, 0), ro.removed_orphans);
+    try testing.expect(exists(scope_dir, stale_j));
+    try testing.expect(exists(scope_dir, stale_l));
+
+    const fixed = auditOrRepair(io, fx_path, "scope1", "studio", true);
+    try testing.expectEqual(@as(usize, 0), fixed.bad_permissions);
+    try testing.expectEqual(@as(usize, 1), fixed.stale_contacts);
+    try testing.expectEqual(@as(usize, 1), fixed.removed_contacts);
+    try testing.expectEqual(@as(usize, 3), fixed.orphan_spool_files);
+    try testing.expectEqual(@as(usize, 3), fixed.removed_orphans);
+
+    try testing.expect(!exists(scope_dir, stale_j));
+    try testing.expect(!exists(scope_dir, stale_l));
+    try testing.expect(exists(scope_dir, live_j));
+    try testing.expect(exists(scope_dir, live_l));
+    try testing.expect(exists(scope_dir, foreign_j));
+    try testing.expect(exists(scope_dir, foreign_l));
+    try testing.expect(exists(foreign_scope_dirs.scope, remote_j));
+    try testing.expect(exists(foreign_scope_dirs.scope, remote_l));
+    try testing.expect(spool.hasPendingMail(io, scope_dir, "target-b"));
+    try testing.expect(exists(inbox_dir, "drain.lock"));
+    try testing.expect(!exists(inbox_tmp, "orphan.tmp"));
+    try testing.expect(!exists(gc_dir, "deadbeef.0123456789abcdef"));
+    try testing.expect(!exists(gc_dir, "stray.tmp"));
+
+    const after = auditOrRepair(io, fx_path, "scope1", "studio", false);
+    try testing.expectEqual(@as(usize, 0), after.bad_permissions);
+    try testing.expectEqual(@as(usize, 0), after.stale_contacts);
+    try testing.expectEqual(@as(usize, 0), after.orphan_spool_files);
+
+    var held = spool.DrainSession.open(io, scope_dir, "target-b") orelse return error.TestUnexpectedResult;
+    defer held.close(io);
+    try writeRaw(inbox_tmp, "inflight.tmp", "tmp");
+    const busy = auditOrRepair(io, fx_path, "scope1", "studio", true);
+    try testing.expectEqual(@as(usize, 1), busy.orphan_spool_files);
+    try testing.expectEqual(@as(usize, 0), busy.removed_orphans);
+    try testing.expect(exists(inbox_tmp, "inflight.tmp"));
+    try testing.expect(exists(inbox_dir, "drain.lock"));
 }

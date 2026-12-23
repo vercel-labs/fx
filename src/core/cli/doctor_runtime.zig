@@ -23,6 +23,7 @@ const host = @import("../hosts/host.zig");
 const mcp_contract = @import("../mcp/mcp_contract.zig");
 const mcp_health = @import("../mcp/health.zig");
 const session_adapter = @import("../session/session_adapter.zig");
+const intercom = @import("../intercom/intercom.zig");
 const types = @import("../shared/types.zig");
 const control_names = @import("../tooling/control_names.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
@@ -69,6 +70,7 @@ const CheckName = enum {
     state,
     session,
     sessions,
+    intercom,
     git,
     gh,
     skills,
@@ -80,7 +82,7 @@ const CheckName = enum {
             .config, .env, .hooks, .env_secrets, .fast_talker, .startup, .profiles => .config,
             .auth, .provider, .model => .auth,
             .mcp_config, .mcp => .mcp,
-            .state, .session, .sessions => .sessions,
+            .state, .session, .sessions, .intercom => .sessions,
             .git, .gh => .git,
             .skills => .skills,
             .themes => .themes,
@@ -740,6 +742,122 @@ pub fn appendStateChecks(checks: *std.ArrayList(Check), alloc: Allocator, option
         try appendCheckOwned(checks, alloc, .sessions, .ok, detail);
     }
     try appendSessionsCountCheck(checks, alloc, report.sessions, report.latest orelse "", report.unconverted > 0);
+    if (comptime experiment_build.native and intercom.supported) {
+        if (experiments.on(.walkie_talkie)) {
+            try appendIntercomCheck(checks, alloc, options.orphans == .remove);
+        }
+    }
+}
+
+fn appendIntercomCheck(checks: *std.ArrayList(Check), alloc: Allocator, repair: bool) !void {
+    const fx_home = (try profile_paths.activeRoot(alloc, io_mod.homeDir())) orelse return;
+    defer alloc.free(fx_home);
+    var scope_buf: [intercom.max_scope_bytes]u8 = undefined;
+    const local_scope = intercom.scopeId(&scope_buf) orelse {
+        try checks.append(alloc, .{
+            .name = .intercom,
+            .status = .warn,
+            .detail = "could not determine local intercom scope",
+            .fix = Area.again(.sessions),
+        });
+        return;
+    };
+    var host_buf: [intercom.max_host_bytes]u8 = undefined;
+    const local_host = intercom.hostName(&host_buf);
+    const io = io_mod.getIo();
+    const report = intercom.auditOrRepair(io, fx_home, local_scope, local_host, repair);
+    if (repair) {
+        const remaining = intercom.auditOrRepair(io, fx_home, local_scope, local_host, false);
+        try appendIntercomReport(checks, alloc, remaining, report.removed_contacts, report.removed_orphans, true);
+    } else {
+        try appendIntercomReport(checks, alloc, report, 0, 0, false);
+    }
+}
+
+fn appendIntercomReport(
+    checks: *std.ArrayList(Check),
+    alloc: Allocator,
+    report: intercom.DoctorReport,
+    removed_contacts: usize,
+    removed_orphans: usize,
+    repaired: bool,
+) Allocator.Error!void {
+    const status: CheckStatus = if (report.bad_permissions > 0)
+        .fail
+    else if (report.oversized_socket_path or report.stale_contacts > 0 or report.orphan_spool_files > 0)
+        .warn
+    else
+        .ok;
+
+    if (status == .ok and (!repaired or (removed_contacts == 0 and removed_orphans == 0))) {
+        try appendCheck(checks, alloc, .intercom, .ok, "intercom ready");
+        return;
+    }
+
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    const w = &out.writer;
+    const sep = ", ";
+    var wrote = false;
+    var wrote_removed = false;
+
+    if (repaired and (removed_contacts > 0 or removed_orphans > 0)) {
+        if (removed_contacts > 0) {
+            w.print("removed {d} stale contact(s)", .{removed_contacts}) catch return error.OutOfMemory;
+            wrote = true;
+        }
+        if (removed_orphans > 0) {
+            w.writeAll(if (wrote) sep else "removed ") catch return error.OutOfMemory;
+            w.print("{d} orphan spool file(s)", .{removed_orphans}) catch return error.OutOfMemory;
+            wrote = true;
+        }
+        wrote_removed = true;
+    }
+    if (wrote_removed and status != .ok) {
+        w.writeAll("; remaining: ") catch return error.OutOfMemory;
+        wrote = false;
+    }
+    if (report.bad_permissions > 0) {
+        if (wrote) w.writeAll(sep) catch return error.OutOfMemory;
+        w.print("{d} intercom director{s} writable by group/other or symlinked", .{
+            report.bad_permissions,
+            if (report.bad_permissions == 1) "y is" else "ies are",
+        }) catch return error.OutOfMemory;
+        wrote = true;
+    }
+    if (report.stale_contacts > 0) {
+        if (wrote) w.writeAll(sep) catch return error.OutOfMemory;
+        w.print("{d} stale contact(s)", .{report.stale_contacts}) catch return error.OutOfMemory;
+        wrote = true;
+    }
+    if (report.orphan_spool_files > 0) {
+        if (wrote) w.writeAll(sep) catch return error.OutOfMemory;
+        w.print("{d} orphan spool file(s)", .{report.orphan_spool_files}) catch return error.OutOfMemory;
+        wrote = true;
+    }
+    if (report.oversized_socket_path) {
+        if (wrote) w.writeAll(sep) catch return error.OutOfMemory;
+        w.print("doorbell socket path exceeds {d} bytes", .{intercom.max_doorbell_bytes}) catch return error.OutOfMemory;
+    }
+
+    const detail = try out.toOwnedSlice();
+    if (report.bad_permissions > 0) {
+        const fix = profile_paths.displayText(
+            "remove symlinks and make ~/.fx/intercom private with chmod -R go-rwx ~/.fx/intercom, then " ++ Area.again(.sessions),
+        );
+        try appendCheckOwnedStaticFix(checks, alloc, .intercom, status, detail, fix);
+    } else if (report.stale_contacts > 0 or report.orphan_spool_files > 0) {
+        const fix = if (repaired)
+            profile_paths.displayText("check permissions in ~/.fx/intercom and close active holders, then run " ++ Area.command(.sessions) ++ " --fix again")
+        else
+            Area.command(.sessions) ++ " --fix";
+        try appendCheckOwnedStaticFix(checks, alloc, .intercom, status, detail, fix);
+    } else if (report.oversized_socket_path) {
+        const fix = "set a shorter FX_HOME path so doorbell sockets fit within the Unix socket limit, then " ++ Area.again(.sessions);
+        try appendCheckOwnedStaticFix(checks, alloc, .intercom, status, detail, fix);
+    } else {
+        try appendCheckOwned(checks, alloc, .intercom, status, detail);
+    }
 }
 
 fn keptFoldersDetail(alloc: Allocator, kept: usize) ![]u8 {
@@ -2110,5 +2228,119 @@ test "golden byte-exact doctor_runtime check details and fixes" {
         } else {
             try std.testing.expectEqual(@as(?[]const u8, null), got.fix);
         }
+    }
+}
+
+fn checkIntercomReports(alloc: Allocator) !void {
+    var checks: std.ArrayList(Check) = .empty;
+    defer releaseChecks(alloc, &checks);
+
+    try appendIntercomReport(&checks, alloc, .{}, 0, 0, false);
+    try appendIntercomReport(&checks, alloc, .{ .stale_contacts = 1, .orphan_spool_files = 2 }, 0, 0, false);
+    try appendIntercomReport(&checks, alloc, .{ .oversized_socket_path = true }, 0, 0, false);
+    try appendIntercomReport(&checks, alloc, .{ .bad_permissions = 1, .stale_contacts = 1, .oversized_socket_path = true }, 0, 0, false);
+    try appendIntercomReport(&checks, alloc, .{}, 1, 2, true);
+    try appendIntercomReport(&checks, alloc, .{ .orphan_spool_files = 1 }, 1, 0, true);
+
+    try std.testing.expectEqual(@as(usize, 6), checks.items.len);
+    for (checks.items) |entry| {
+        try std.testing.expectEqual(CheckName.intercom, entry.name);
+        try std.testing.expectEqual(Area.sessions, entry.name.area());
+    }
+
+    try std.testing.expectEqual(CheckStatus.ok, checks.items[0].status);
+    try std.testing.expectEqualStrings("intercom ready", checks.items[0].detail);
+    try std.testing.expectEqual(@as(?[]const u8, null), checks.items[0].fix);
+
+    try std.testing.expectEqual(CheckStatus.warn, checks.items[1].status);
+    try std.testing.expectEqualStrings("1 stale contact(s), 2 orphan spool file(s)", checks.items[1].detail);
+    try std.testing.expectEqualStrings(Area.command(.sessions) ++ " --fix", checks.items[1].fix.?);
+
+    try std.testing.expectEqual(CheckStatus.warn, checks.items[2].status);
+    try std.testing.expect(std.mem.find(u8, checks.items[2].detail, "103 bytes") != null);
+    try std.testing.expect(std.mem.find(u8, checks.items[2].fix.?, Area.again(.sessions)) != null);
+
+    try std.testing.expectEqual(CheckStatus.fail, checks.items[3].status);
+    try std.testing.expect(std.mem.find(u8, checks.items[3].detail, "1 intercom directory is writable by group/other or symlinked") != null);
+    try std.testing.expect(std.mem.find(u8, checks.items[3].fix.?, Area.again(.sessions)) != null);
+
+    try std.testing.expectEqual(CheckStatus.ok, checks.items[4].status);
+    try std.testing.expectEqualStrings("removed 1 stale contact(s), 2 orphan spool file(s)", checks.items[4].detail);
+    try std.testing.expectEqual(@as(?[]const u8, null), checks.items[4].fix);
+
+    try std.testing.expectEqual(CheckStatus.warn, checks.items[5].status);
+    try std.testing.expectEqualStrings("removed 1 stale contact(s); remaining: 1 orphan spool file(s)", checks.items[5].detail);
+    try std.testing.expect(std.mem.find(u8, checks.items[5].fix.?, Area.command(.sessions) ++ " --fix") != null);
+}
+
+test "doctor intercom report mapping preserves statuses, commands, and frees on OOM" {
+    try std.testing.checkAllAllocationFailures(checks_oom_allocator, checkIntercomReports, .{});
+}
+
+test "doctor sessions omits intercom when walkie_talkie is off and reports ok/fail when on" {
+    if (comptime !experiment_build.native or !intercom.supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    const previous = experiments.on(.walkie_talkie);
+    defer experiments.forceForTest(.walkie_talkie, previous);
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var environ = std.process.Environ.Map.init(alloc);
+    defer environ.deinit();
+    try environ.put("HOME", home);
+    io_mod.setEnvironMap(&environ);
+    defer io_mod.resetEnvironForTest();
+    profile_paths.resetFxHomeForTest();
+    defer profile_paths.resetFxHomeForTest();
+
+    experiments.forceForTest(.walkie_talkie, false);
+    {
+        var checks: std.ArrayList(Check) = .empty;
+        defer releaseChecks(alloc, &checks);
+        try appendStateChecks(&checks, alloc, .{});
+        for (checks.items) |entry| try std.testing.expect(entry.name != .intercom);
+    }
+
+    experiments.forceForTest(.walkie_talkie, true);
+    {
+        var checks: std.ArrayList(Check) = .empty;
+        defer releaseChecks(alloc, &checks);
+        try appendStateChecks(&checks, alloc, .{});
+        var found: ?Check = null;
+        for (checks.items) |entry| if (entry.name == .intercom) {
+            found = entry;
+        };
+        const check = found orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(Area.sessions, check.name.area());
+        try std.testing.expectEqual(CheckStatus.ok, check.status);
+        try std.testing.expectEqualStrings("intercom ready", check.detail);
+        try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, ".fx/intercom", .{ .follow_symlinks = false }));
+    }
+
+    try tmp.dir.createDirPath(io, ".fx/intercom");
+    const fx_dir = try tmp.dir.openDir(io, ".fx", .{ .iterate = true });
+    defer fx_dir.close(io);
+    const ic_dir = try fx_dir.openDir(io, "intercom", .{ .iterate = true });
+    defer {
+        ic_dir.setPermissions(io, .fromMode(0o700)) catch {
+            // Restore mode so tmpDir cleanup succeeds.
+        };
+        ic_dir.close(io);
+    }
+    try ic_dir.setPermissions(io, .fromMode(0o775));
+    {
+        var checks: std.ArrayList(Check) = .empty;
+        defer releaseChecks(alloc, &checks);
+        try appendStateChecks(&checks, alloc, .{ .orphans = .count });
+        var found: ?Check = null;
+        for (checks.items) |entry| if (entry.name == .intercom) {
+            found = entry;
+        };
+        const check = found orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(CheckStatus.fail, check.status);
+        try std.testing.expect(std.mem.find(u8, check.fix.?, Area.command(.sessions)) != null);
     }
 }

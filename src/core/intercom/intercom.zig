@@ -45,6 +45,7 @@ pub const recordTitle = contact.recordTitle;
 pub const max_id_bytes = contact.max_id_bytes;
 pub const max_title_bytes = contact.max_title_bytes;
 pub const max_host_bytes = contact.max_host_bytes;
+pub const max_doorbell_bytes = contact.max_doorbell_bytes;
 
 pub const stem_buffer_bytes = contacts.stem_buffer_bytes;
 pub const ScopeDirs = contacts.ScopeDirs;
@@ -53,6 +54,8 @@ pub const unlinkOfferStem = contacts.unlinkOfferStem;
 pub const hostName = contacts.hostName;
 pub const Offer = contacts.Offer;
 pub const scan = contacts.scan;
+pub const DoctorReport = contacts.DoctorReport;
+pub const auditOrRepair = contacts.auditOrRepair;
 
 pub const pollInboxStamp = spool.pollInboxStamp;
 pub const Source = spool.Source;

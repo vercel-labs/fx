@@ -881,16 +881,17 @@ fn sweepDirByTtl(io: Io, dir: Io.Dir, now_ns: i128, ttl_ns: i128) void {
     }
 }
 
-fn hasInboxTwin(io: Io, new_dir: ?Io.Dir, ack_dir: Io.Dir, tmp_name: []const u8, dev: u64, ino: u64) bool {
+fn hasInboxTwin(io: Io, new_dir: ?Io.Dir, ack_dir: ?Io.Dir, tmp_name: []const u8, dev: u64, ino: u64) bool {
     const prefix_len = msg_id_bytes + 1 + 16;
     if (tmp_name.len <= prefix_len or tmp_name[msg_id_bytes] != '-') return false;
     const msg_id = tmp_name[0..msg_id_bytes];
     if (!validMsgId(msg_id) or !sys.validHexLower(tmp_name[msg_id_bytes + 1 .. prefix_len])) return false;
     const suffix = tmp_name[prefix_len..];
     if (std.mem.eql(u8, suffix, ".ack.tmp")) {
+        const ad = ack_dir orelse return false;
         var ack_buf: [ack_file_name_bytes]u8 = undefined;
         const ack_name = formatAckName(&ack_buf, msg_id) orelse return false;
-        const twin = sys.statAtNoFollow(ack_dir.handle, ack_name) catch return false;
+        const twin = sys.statAtNoFollow(ad.handle, ack_name) catch return false;
         return twin.dev == dev and twin.ino == ino;
     }
     if (std.mem.eql(u8, suffix, ".tmp")) {
@@ -909,6 +910,13 @@ fn hasInboxTwin(io: Io, new_dir: ?Io.Dir, ack_dir: Io.Dir, tmp_name: []const u8,
     return false;
 }
 
+fn isReclaimableTmpEntry(io: Io, info: sys.FileInfo, new_dir: ?Io.Dir, ack_dir: ?Io.Dir, name: []const u8) bool {
+    // Reclaim `nlink == 2` staging orphans only when their twin lives in this
+    // inbox's `new/` or `ack/` (crashed `hardLinkAt` fallback).
+    return sys.isRegularOwnedSingleLink(info) or
+        (info.nlink == 2 and sys.isRegularOwned(info) and hasInboxTwin(io, new_dir, ack_dir, name, info.dev, info.ino));
+}
+
 fn sweepTmpDir(io: Io, tmp_dir: Io.Dir, new_dir: ?Io.Dir, ack_dir: Io.Dir, now_ns: i128) void {
     var it = tmp_dir.iterate();
     var scanned: usize = 0;
@@ -918,11 +926,7 @@ fn sweepTmpDir(io: Io, tmp_dir: Io.Dir, new_dir: ?Io.Dir, ack_dir: Io.Dir, now_n
         const info = sys.statAtNoFollow(tmp_dir.handle, entry.name) catch continue;
         const stamp_ns = @max(info.mtime_ns, info.ctime_ns);
         if (now_ns -| stamp_ns < tmp_ttl_ns) continue;
-        // Reclaim expired `nlink == 2` staging orphans only when their twin
-        // lives in this inbox's `new/` or `ack/` (crashed `hardLinkAt` fallback).
-        if (sys.isRegularOwnedSingleLink(info) or
-            (info.nlink == 2 and sys.isRegularOwned(info) and hasInboxTwin(io, new_dir, ack_dir, entry.name, info.dev, info.ino)))
-        {
+        if (isReclaimableTmpEntry(io, info, new_dir, ack_dir, entry.name)) {
             sys.unlinkAt(tmp_dir, entry.name);
         }
     }
@@ -993,6 +997,172 @@ fn sweepGc(io: Io, scope_dir: Io.Dir, now_ns: i128) void {
         gc_dir.deleteTree(io, entry.name) catch {
             // Best-effort GC cleanup; retry on next sweep.
         };
+    }
+}
+
+const AuditResult = struct {
+    bad_permissions: usize = 0,
+    orphans: usize = 0,
+    removed: usize = 0,
+};
+
+/// Counts (and when `repair` is true, removes) owned orphan entries in
+/// `<scope_dir>/inbox/<hash64>/tmp/` and `<scope_dir>/.gc/`. Never creates
+/// directories, never counts or deletes unread `new/` messages, and never
+/// unlinks `drain.lock` or `.retire.lock` in place.
+pub fn auditOrRepairScope(io: Io, scope_dir: Io.Dir, repair: bool) AuditResult {
+    var result: AuditResult = .{};
+    if (comptime !sys.supported) return result;
+    auditInboxRoot(io, scope_dir, repair, &result);
+    auditGcDir(io, scope_dir, repair, &result);
+    return result;
+}
+
+fn auditInboxRoot(io: Io, scope_dir: Io.Dir, repair: bool, result: *AuditResult) void {
+    const inbox_entry = switch (sys.inspectDirAt(scope_dir, inbox_dir_name)) {
+        .dir => |d| d,
+        .unsafe => {
+            result.bad_permissions += 1;
+            return;
+        },
+        .missing, .other => return,
+    };
+    const inbox_root = inbox_entry.dir;
+    defer inbox_root.close(io);
+    if (inbox_entry.writable) result.bad_permissions += 1;
+
+    var root_repair = repair and !inbox_entry.writable;
+    var retire_lock: ?Io.File = null;
+    defer if (retire_lock) |f| f.close(io);
+    if (root_repair) {
+        if (sys.openRegularAt(inbox_root, retire_lock_name, true)) |f| {
+            const state = sys.tryLock(f, true) catch .unsupported;
+            if (state == .acquired) {
+                retire_lock = f;
+            } else {
+                f.close(io);
+                root_repair = false;
+            }
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => root_repair = false,
+        }
+    }
+
+    var it = inbox_root.iterate();
+    var scanned: usize = 0;
+    while (it.next(io) catch null) |entry| {
+        if (scanned == max_scan_entries) break;
+        scanned += 1;
+        if (entry.name.len != inbox_hash_bytes or !sys.validHexLower(entry.name)) continue;
+        auditInboxEntry(io, inbox_root, entry.name, root_repair, result);
+    }
+}
+
+fn auditInboxEntry(io: Io, inbox_root: Io.Dir, hash_name: []const u8, repair: bool, result: *AuditResult) void {
+    const inbox_entry = switch (sys.inspectDirAt(inbox_root, hash_name)) {
+        .dir => |d| d,
+        .unsafe => {
+            result.bad_permissions += 1;
+            return;
+        },
+        .missing, .other => return,
+    };
+    const inbox = inbox_entry.dir;
+    defer inbox.close(io);
+    if (inbox_entry.writable) result.bad_permissions += 1;
+
+    const tmp_entry = switch (sys.inspectDirAt(inbox, tmp_dir_name)) {
+        .dir => |d| d,
+        .unsafe => {
+            result.bad_permissions += 1;
+            return;
+        },
+        .missing, .other => return,
+    };
+    const tmp_dir = tmp_entry.dir;
+    defer tmp_dir.close(io);
+    if (tmp_entry.writable) result.bad_permissions += 1;
+
+    var inbox_repair = repair and !inbox_entry.writable and !tmp_entry.writable;
+    var drain_lock: ?Io.File = null;
+    defer if (drain_lock) |f| f.close(io);
+    if (inbox_repair) {
+        // Acquire an existing `drain.lock` without creating or unlinking it,
+        // so an active drain writing `.ack.tmp` is never raced.
+        if (sys.openRegularAt(inbox, drain_lock_name, true)) |f| {
+            const state = sys.tryLock(f, true) catch .unsupported;
+            if (state == .acquired) {
+                drain_lock = f;
+            } else {
+                f.close(io);
+                inbox_repair = false;
+            }
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => inbox_repair = false,
+        }
+    }
+
+    const new_dir: ?Io.Dir = sys.openPrivateDirAt(inbox, new_dir_name) catch null;
+    defer if (new_dir) |d| d.close(io);
+    const ack_dir: ?Io.Dir = sys.openPrivateDirAt(inbox, ack_dir_name) catch null;
+    defer if (ack_dir) |d| d.close(io);
+
+    var it = tmp_dir.iterate();
+    var scanned: usize = 0;
+    while (it.next(io) catch null) |entry| {
+        if (scanned == max_scan_entries) break;
+        scanned += 1;
+        const info = sys.statAtNoFollow(tmp_dir.handle, entry.name) catch continue;
+        if (!isReclaimableTmpEntry(io, info, new_dir, ack_dir, entry.name)) continue;
+        result.orphans += 1;
+        if (inbox_repair and sys.tryUnlinkAt(tmp_dir, entry.name)) {
+            result.removed += 1;
+        }
+    }
+}
+
+fn auditGcDir(io: Io, scope_dir: Io.Dir, repair: bool, result: *AuditResult) void {
+    const gc_entry = switch (sys.inspectDirAt(scope_dir, gc_dir_name)) {
+        .dir => |d| d,
+        .unsafe => {
+            result.bad_permissions += 1;
+            return;
+        },
+        .missing, .other => return,
+    };
+    const gc_dir = gc_entry.dir;
+    defer gc_dir.close(io);
+    if (gc_entry.writable) result.bad_permissions += 1;
+    const gc_repair = repair and !gc_entry.writable;
+
+    var it = gc_dir.iterate();
+    var scanned: usize = 0;
+    while (it.next(io) catch null) |entry| {
+        if (scanned == max_scan_entries) break;
+        scanned += 1;
+        const info = sys.statAtNoFollow(gc_dir.handle, entry.name) catch continue;
+        if (sys.isRegularOwnedSingleLink(info) or sys.isSymlinkOwned(info)) {
+            result.orphans += 1;
+            if (gc_repair and sys.tryUnlinkAt(gc_dir, entry.name)) {
+                result.removed += 1;
+            }
+        } else if (sys.isDirOwned(info)) {
+            result.orphans += 1;
+            if ((info.mode & 0o022) != 0) {
+                result.bad_permissions += 1;
+                continue;
+            }
+            if (gc_repair) {
+                var deleted = true;
+                gc_dir.deleteTree(io, entry.name) catch {
+                    // Best-effort GC cleanup; retry on next fix (R3.1).
+                    deleted = false;
+                };
+                if (deleted) result.removed += 1;
+            }
+        }
     }
 }
 
