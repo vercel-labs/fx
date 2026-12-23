@@ -1317,13 +1317,15 @@ pub const Decoder = struct {
             ingress.discarded = .before_byte;
             return false;
         }
-        if (lm.origin_untrusted and (keep_open or lm.closed_decision_surface) and lm.held_from == 0 and byte >= 0x20 and byte <= 0x7E) {
-            // An untrusted `ESC` flushed on a decision/auth surface (including
-            // one that just cancelled and closed the surface), followed by `'['`
-            // (and optional `'2'`/`'0'`) and now a non-paste CSI byte (e.g.
-            // `[6;1R` or `[21;1R`): absorb the rest of the orphaned CSI without
-            // releasing held digits or trailing `;1R` as trusted keys or composer
-            // text (`RULES.md` R4.1, R3.8).
+        if (lm.origin_untrusted and keep_open and lm.held_from == 0 and byte >= 0x20 and byte <= 0x7E) {
+            // An untrusted `ESC` flushed on a focused decision/auth surface,
+            // followed by `'['` (and optional `'2'`/`'0'`) and now a non-paste
+            // CSI byte (e.g. `[21;1R`): absorb the rest of the orphaned CSI
+            // without releasing held digits or trailing `;1R` as trusted keys
+            // (`RULES.md` R4.1). Once the surface has closed (`!keep_open`),
+            // `LateMarker` gives back non-paste bytes to `ComposerCprDrain` so
+            // exact `[row;colR` tails within 400 ms are absorbed while normal
+            // user typing like `[foo` stays intact (`RULES.md` R3.8).
             self.late_marker = .{};
             self.orphan_csi = .{ .active = true, .paste_next = null };
             debug_trace.logf("input", "orphan csi entered late_marker_origin_untrusted=true", .{});

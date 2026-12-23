@@ -620,6 +620,179 @@ pub const PendingClipboardRead = union(enum) {
     paste_event_text: PendingClipboardTextTarget,
 };
 
+const ComposerCprDrain = struct {
+    pub const max_bytes = 16;
+
+    pub const Replay = struct {
+        storage: [max_bytes]u8 = undefined,
+        len: u8 = 0,
+
+        pub fn slice(self: *const Replay) []const u8 {
+            return self.storage[0..self.len];
+        }
+    };
+
+    pub const FeedResult = union(enum) {
+        pass,
+        pending,
+        consumed,
+        replay: Replay,
+    };
+
+    const State = enum {
+        expect_bracket,
+        after_bracket,
+        row_digits_first,
+        row_digits,
+        col_digits_first,
+        col_digits,
+    };
+
+    active: bool = false,
+    deadline_ms: i64 = 0,
+    buf: [max_bytes]u8 = undefined,
+    len: u8 = 0,
+    state: State = .expect_bracket,
+    digits: u8 = 0,
+
+    pub fn arm(self: *ComposerCprDrain, now_ms: i64) void {
+        self.* = .{
+            .active = true,
+            .deadline_ms = io_mod.addMillis(now_ms, cursor_probe.native_clear_idle_timeout_ms),
+        };
+    }
+
+    pub fn clear(self: *ComposerCprDrain) void {
+        self.* = .{};
+    }
+
+    pub fn hasBufferedBytes(self: *const ComposerCprDrain) bool {
+        return self.active and self.len > 0;
+    }
+
+    pub fn flushDue(self: *const ComposerCprDrain, now_ms: i64) bool {
+        return self.active and now_ms >= self.deadline_ms;
+    }
+
+    pub fn flushExpired(self: *ComposerCprDrain, now_ms: i64) ?Replay {
+        if (!self.flushDue(now_ms)) return null;
+        if (self.len == 0) {
+            self.clear();
+            return null;
+        }
+        const out = self.takeReplay();
+        self.clear();
+        return out;
+    }
+
+    /// Absorbs ONLY a complete orphaned CPR tail starting with `[` (`[row;colR`
+    /// or `[?row;colR`) within the <= 400 ms post-cancel window (`RULES.md`
+    /// R3.8, R4.1). Any byte that does not continue that exact grammar (such as
+    /// a bare digit `3`, a letter, or Enter) ends the drain immediately and
+    /// replays any held prefix so real user typing is never swallowed.
+    pub fn feed(self: *ComposerCprDrain, byte: u8, now_ms: i64) FeedResult {
+        if (!self.active) return .pass;
+        if (now_ms >= self.deadline_ms) {
+            if (self.len > 0) {
+                const out = self.takeReplay();
+                self.clear();
+                return .{ .replay = out };
+            }
+            self.clear();
+            return .pass;
+        }
+
+        switch (self.state) {
+            .expect_bracket => {
+                if (byte == '[') {
+                    self.push(byte);
+                    self.state = .after_bracket;
+                    return .pending;
+                }
+                self.clear();
+                return .pass;
+            },
+            .after_bracket => {
+                if (byte == '?') {
+                    self.push(byte);
+                    self.state = .row_digits_first;
+                    return .pending;
+                }
+                if (byte >= '0' and byte <= '9') {
+                    self.push(byte);
+                    self.state = .row_digits;
+                    self.digits = 1;
+                    return .pending;
+                }
+                return self.abortAndReplay();
+            },
+            .row_digits_first => {
+                if (byte >= '0' and byte <= '9') {
+                    self.push(byte);
+                    self.state = .row_digits;
+                    self.digits = 1;
+                    return .pending;
+                }
+                return self.abortAndReplay();
+            },
+            .row_digits => {
+                if (byte >= '0' and byte <= '9' and self.digits < 5 and self.len < max_bytes) {
+                    self.push(byte);
+                    self.digits += 1;
+                    return .pending;
+                }
+                if (byte == ';' and self.len < max_bytes) {
+                    self.push(byte);
+                    self.state = .col_digits_first;
+                    self.digits = 0;
+                    return .pending;
+                }
+                return self.abortAndReplay();
+            },
+            .col_digits_first => {
+                if (byte >= '0' and byte <= '9' and self.len < max_bytes) {
+                    self.push(byte);
+                    self.state = .col_digits;
+                    self.digits = 1;
+                    return .pending;
+                }
+                return self.abortAndReplay();
+            },
+            .col_digits => {
+                if (byte >= '0' and byte <= '9' and self.digits < 5 and self.len < max_bytes) {
+                    self.push(byte);
+                    self.digits += 1;
+                    return .pending;
+                }
+                if (byte == 'R') {
+                    self.clear();
+                    return .consumed;
+                }
+                return self.abortAndReplay();
+            },
+        }
+    }
+
+    fn push(self: *ComposerCprDrain, byte: u8) void {
+        std.debug.assert(self.len < max_bytes);
+        self.buf[self.len] = byte;
+        self.len += 1;
+    }
+
+    fn takeReplay(self: *const ComposerCprDrain) Replay {
+        var out = Replay{};
+        @memcpy(out.storage[0..self.len], self.buf[0..self.len]);
+        out.len = self.len;
+        return out;
+    }
+
+    fn abortAndReplay(self: *ComposerCprDrain) FeedResult {
+        const out = self.takeReplay();
+        self.clear();
+        return .{ .replay = out };
+    }
+};
+
 pub const Runtime = struct {
     pub fn isCprPlainByte(byte: u8) bool {
         return terminal_action_decoder.Decoder.isCprPlainByte(byte);
@@ -660,6 +833,10 @@ pub const Runtime = struct {
     /// explicit trusted arrow navigation or decision-surface closure, never on
     /// DA1 response-fence completion or orphan exit.
     decision_dropped_input_guard: bool = false,
+    /// Bounded exact-grammar (`[row;colR`) composer drain armed after an
+    /// untrusted `Esc` cancels a decision surface while a probe/fence reply is
+    /// outstanding (`RULES.md` R3.8, R4.1).
+    composer_cpr_drain: ComposerCprDrain = .{},
     /// Set once the terminal has sent a paste-event listing, which proves it
     /// has mode 5522 on. Ctrl+V on a local Linux session asks the terminal
     /// for an image only after this is set.
@@ -711,6 +888,7 @@ pub const Runtime = struct {
         if (!self.terminal_theme_monitor.cprFencePending()) {
             self.cpr_fence_hint_active = false;
             if (!self.terminal_theme_monitor.composerCprDrainPending()) {
+                self.composer_cpr_drain.clear();
                 self.terminal_action_decoder.late_marker.origin_untrusted = false;
             }
         }
@@ -900,7 +1078,11 @@ pub const Runtime = struct {
         timeout_ms: i64,
         paste_marker_no_idle_timeout: bool,
     ) ?i32 {
-        return self.terminal_action_decoder.nextFlushWakeMsWithPolicy(now_ms, timeout_ms, paste_marker_no_idle_timeout);
+        const decoder_wake = self.terminal_action_decoder.nextFlushWakeMsWithPolicy(now_ms, timeout_ms, paste_marker_no_idle_timeout);
+        if (!self.composer_cpr_drain.hasBufferedBytes()) return decoder_wake;
+        const drain_remaining = @max(@as(i64, 0), self.composer_cpr_drain.deadline_ms - now_ms);
+        const drain_wake: i32 = @intCast(@min(drain_remaining, std.math.maxInt(i32)));
+        return if (decoder_wake) |w| @min(w, drain_wake) else drain_wake;
     }
 
     pub fn terminalActionFlushDue(

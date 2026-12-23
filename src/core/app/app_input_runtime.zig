@@ -1353,11 +1353,16 @@ pub fn Runtime(comptime App: type) type {
                             decoded.action == .escape and
                             decisionSurfaceActiveForReplayGuard(app, screen_agent))
                         {
-                            // Preserve any still-pending CPR fence as a composer
-                            // drain fence before `.escape` closes the surface so
-                            // late orphaned CPR tails (`21;1R`, `[21;1R`) never
-                            // leak into the composer (`RULES.md` R4.1, R3.8).
-                            app.terminal_input_runtime.terminal_theme_monitor.armComposerCprDrainFromPendingFence();
+                            // Only arm the bounded exact-grammar composer drain
+                            // when a cursor probe or CPR fence reply is actually
+                            // outstanding (`RULES.md` R3.8, R4.1).
+                            const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+                            if (monitor.cprFencePending() or
+                                app.terminal_input_runtime.terminal_cursor_probe.interceptsInput())
+                            {
+                                monitor.armComposerCprDrainFromPendingFence();
+                                app.terminal_input_runtime.composer_cpr_drain.arm(io_mod.milliTimestamp());
+                            }
                         }
                         if (!decoded.from_control_string_replay) {
                             switch (decoded.action) {
@@ -1504,6 +1509,8 @@ pub fn Runtime(comptime App: type) type {
             const rt = &app.terminal_input_runtime;
 
             if (decision_visible) {
+                rt.composer_cpr_drain.clear();
+                rt.terminal_theme_monitor.clearComposerCprDrain();
                 if (strictControlStringWindowActiveWithTmux(app, agent, tmux)) {
                     const now_ms = io_mod.milliTimestamp();
                     if (rt.terminal_theme_monitor.takeInFlightControlStringIntroducer()) |is_osc| {
@@ -1563,6 +1570,19 @@ pub fn Runtime(comptime App: type) type {
             input_limits: paste_framing.InputLimits,
             max_prompt_history: usize,
         ) !void {
+            if (app.terminal_input_runtime.composer_cpr_drain.flushExpired(now)) |held| {
+                app.terminal_input_runtime.terminal_theme_monitor.clearComposerCprDrain();
+                const screen_agent = agents.screenAgentOf(app);
+                for (held.slice()) |replayed_byte| {
+                    try handleRawTerminalInputWithLimits(
+                        app,
+                        screen_agent,
+                        .{ .byte = replayed_byte },
+                        input_limits,
+                        max_prompt_history,
+                    );
+                }
+            }
             const timeout_ms = terminalActionTimeoutMs(app, escape_timeout_ms);
             const screen_agent = agents.screenAgentOf(app);
             const no_idle_paste_marker = pasteMarkerNoIdleTimeoutActive(app, screen_agent);
@@ -2279,19 +2299,26 @@ pub fn Runtime(comptime App: type) type {
             }
 
             if (!decisionOrAuthSurfaceVisible(app)) {
-                if (raw.from_control_string_replay and
-                    app.terminal_input_runtime.terminal_cursor_probe.interceptsInput() and
-                    @TypeOf(app.terminal_input_runtime).isCprPlainByte(byte))
-                {
-                    debug_trace.logf("input", "dropped late cpr tail byte surface=composer", .{});
-                    return;
-                }
-                if (app.terminal_input_runtime.terminal_theme_monitor.composerCprDrainPending()) {
-                    if (@TypeOf(app.terminal_input_runtime).isCprPlainByte(byte) or byte == '\r' or byte == '\n') {
-                        debug_trace.logf("input", "dropped post-cancel cpr tail byte surface=composer", .{});
+                switch (app.terminal_input_runtime.composer_cpr_drain.feed(byte, io_mod.milliTimestamp())) {
+                    .pass => {},
+                    .pending => return,
+                    .consumed => {
+                        app.terminal_input_runtime.terminal_theme_monitor.clearComposerCprDrain();
+                        debug_trace.logf("input", "dropped post-cancel cpr tail surface=composer", .{});
                         return;
-                    }
-                    app.terminal_input_runtime.terminal_theme_monitor.clearComposerCprDrain();
+                    },
+                    .replay => |held| {
+                        app.terminal_input_runtime.terminal_theme_monitor.clearComposerCprDrain();
+                        for (held.slice()) |replayed_byte| {
+                            try handleRawTerminalInputWithLimits(
+                                app,
+                                agent,
+                                .{ .byte = replayed_byte },
+                                input_limits,
+                                max_prompt_history,
+                            );
+                        }
+                    },
                 }
             }
 

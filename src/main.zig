@@ -12024,9 +12024,12 @@ test "untrusted Esc followed by digits Enter or held CPR tail never approves and
             // Answer launch DA1 #1 so terminal is proven DA1-capable.
             for ("\x1b[?62;22c") |byte| try app.handleThemeMonitorByte(byte);
 
-            // Start an in-flight native-clear cursor probe.
+            // Start an in-flight native-clear cursor probe, then clear the synthetic
+            // probe-trigger draft so the composer is empty like after a real submit.
             try app.handleAfterLaunchCursorByte('a');
             try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
+            app.input_runtime.edit_state.input.clearRetainingCapacity();
+            app.input_runtime.edit_state.cursor = 0;
 
             switch (surface) {
                 .command_approval => try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{
@@ -12070,7 +12073,7 @@ test "untrusted Esc followed by digits Enter or held CPR tail never approves and
                         .command_approval, .file_approval => try std.testing.expect(!app.main_agent.approval_prompt.isActive()),
                         .question => try std.testing.expect(!app.main_agent.question_prompt.isActive()),
                     }
-                    try std.testing.expectEqualStrings("a", app.input_runtime.edit_state.input.items);
+                    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
                 },
                 .esc_3_enter => {
                     for ("\x1b3\r") |byte| try app.handleAfterLaunchCursorByte(byte);
@@ -12078,7 +12081,7 @@ test "untrusted Esc followed by digits Enter or held CPR tail never approves and
                         .command_approval, .file_approval => try std.testing.expect(!app.main_agent.approval_prompt.isActive()),
                         .question => try std.testing.expect(!app.main_agent.question_prompt.isActive()),
                     }
-                    try std.testing.expectEqualStrings("a", app.input_runtime.edit_state.input.items);
+                    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
                 },
                 .esc_enter => {
                     for ("\x1b\r") |byte| try app.handleAfterLaunchCursorByte(byte);
@@ -12086,7 +12089,7 @@ test "untrusted Esc followed by digits Enter or held CPR tail never approves and
                         .command_approval, .file_approval => try std.testing.expect(!app.main_agent.approval_prompt.isActive()),
                         .question => try std.testing.expect(!app.main_agent.question_prompt.isActive()),
                     }
-                    try std.testing.expectEqualStrings("a", app.input_runtime.edit_state.input.items);
+                    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
                 },
                 .esc_cpr_enter => {
                     for ("\x1b[6;1R\r") |byte| try app.handleAfterLaunchCursorByte(byte);
@@ -12126,7 +12129,7 @@ test "untrusted Esc followed by digits Enter or held CPR tail never approves and
                     const tail = if (shape == .post_cancel_tail_21) "21;1R" else "[21;1R";
                     for (tail) |byte| {
                         try app.handleThemeMonitorByte(byte);
-                        // Also flush any 15 ms LateMarker hold between slow bytes (like bytes@500).
+                        // Also flush any 15 ms LateMarker hold between slow bytes.
                         try InputAppRuntime.routeQuietTerminalAction(
                             &app,
                             io_mod.milliTimestamp() + 50,
@@ -12135,12 +12138,17 @@ test "untrusted Esc followed by digits Enter or held CPR tail never approves and
                             max_prompt_history,
                         );
                     }
-                    try std.testing.expectEqualStrings("a", app.input_runtime.edit_state.input.items);
-
-                    // Once DA1 #2 completes, composer accepts literal `[` and digits normally.
-                    for ("\x1b[?62;22c") |byte| try app.handleThemeMonitorByte(byte);
-                    try app.handleThemeMonitorByte('1');
-                    try std.testing.expectEqualStrings("a1", app.input_runtime.edit_state.input.items);
+                    if (shape == .post_cancel_tail_21) {
+                        // Bare digits not preceded by `[` pass through as real typing (`RULES.md` R3.8).
+                        try std.testing.expectEqualStrings("21;1R", app.input_runtime.edit_state.input.items);
+                    } else {
+                        // Exact `[row;colR` tail arriving within 400 ms is absorbed whole.
+                        try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+                        // Once DA1 #2 completes, composer accepts literal digits normally.
+                        for ("\x1b[?62;22c") |byte| try app.handleThemeMonitorByte(byte);
+                        try app.handleThemeMonitorByte('1');
+                        try std.testing.expectEqualStrings("1", app.input_runtime.edit_state.input.items);
+                    }
                 },
             }
 
@@ -12150,6 +12158,114 @@ test "untrusted Esc followed by digits Enter or held CPR tail never approves and
             if (shape == .esc_cpr_enter) {
                 try std.testing.expect(std.mem.find(u8, trace, "reason=dropped_input_before_enter") != null);
             }
+        }
+    }
+}
+
+test "post-cancel composer CPR drain preserves bare digits 3;1R and non-CPR bracket text while absorbing exact [row;colR tails within 400 ms" {
+    const InputAppRuntime = App.InputAppRuntime;
+    const input_limits = App.input_limits;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var written_file = try tmp.dir.createFile(io, "written", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    const idle_stdin = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (idle_stdin) |fd| {
+        _ = std.c.close(fd);
+    };
+
+    const Case = enum {
+        trusted_cancel_with_pending_fence_types_3_1R,
+        untrusted_cancel_with_pending_fence_types_3_1R,
+        untrusted_cancel_with_pending_fence_types_bracket_foo,
+        untrusted_cancel_with_pending_fence_absorbs_exact_cpr_tail,
+        untrusted_cancel_drain_expires_after_400ms_without_da1,
+    };
+
+    for ([_]Case{
+        .trusted_cancel_with_pending_fence_types_3_1R,
+        .untrusted_cancel_with_pending_fence_types_3_1R,
+        .untrusted_cancel_with_pending_fence_types_bracket_foo,
+        .untrusted_cancel_with_pending_fence_absorbs_exact_cpr_tail,
+        .untrusted_cancel_drain_expires_after_400ms_without_da1,
+    }) |case| {
+        errdefer std.debug.print("composer cpr drain fail case={}\n", .{case});
+        var app = nativeClearProbeExitTestApp(alloc, written_file);
+        defer app.deinit();
+        app.terminal.stdin_fd = idle_stdin[0];
+        app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+        try app.shell.initBacking(alloc);
+        try app.shell.enableShadowVt(alloc);
+        app.shell.has_committed_frame = true;
+        app.shell.footer_viewport.has_frame = true;
+        app.shell.footer_viewport.cursor = .{ .row = 14, .col = 3 };
+        app.main_agent.stream.active = true;
+        app.terminal_input_runtime.terminal_theme_monitor.start();
+        app.terminal_input_runtime.terminal_theme_monitor.noteDa1Sent();
+        for ("\x1b[?62;22c") |byte| try app.handleThemeMonitorByte(byte);
+
+        try app.handleAfterLaunchCursorByte('a');
+        try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{
+            .label = "shell.run echo hi",
+        }));
+        app.shell.render_requests.request(.modal);
+        try flushFrameForTest(&app);
+        app.terminal_input_runtime.terminal_theme_monitor.beginCprOnlyDecisionFenceWithProbes(1);
+
+        const now0 = io_mod.milliTimestamp();
+        if (case == .trusted_cancel_with_pending_fence_types_3_1R) {
+            // Probe already timed out; user presses Esc while DA1 fence is still pending.
+            const probe = &app.terminal_input_runtime.terminal_cursor_probe;
+            _ = probe.poll(probe.deadline_ms);
+            try app.handleTerminalInputByte(0x1b);
+        } else {
+            try app.handleAfterLaunchCursorByte(0x1b);
+            const probe = &app.terminal_input_runtime.terminal_cursor_probe;
+            try std.testing.expectEqual(cursor_probe.PollResult.probe_timed_out, probe.poll(probe.deadline_ms));
+            while (probe.takeDeferredByte()) |deferred| {
+                std.debug.assert(probe.consumeDeferredInputDispatch());
+                try app.handleCursorDeferredInputByte(deferred);
+            }
+        }
+        try InputAppRuntime.routeQuietTerminalAction(
+            &app,
+            now0 + input_escape_timeout_ms + 5,
+            input_escape_timeout_ms,
+            input_limits,
+            max_prompt_history,
+        );
+        try std.testing.expect(!app.main_agent.approval_prompt.isActive());
+        InputAppRuntime.syncDecisionPasteEvents(&app);
+
+        switch (case) {
+            .trusted_cancel_with_pending_fence_types_3_1R,
+            .untrusted_cancel_with_pending_fence_types_3_1R,
+            => {
+                for ("3;1R") |byte| try app.handleThemeMonitorByte(byte);
+                try std.testing.expectEqualStrings("a3;1R", app.input_runtime.edit_state.input.items);
+            },
+            .untrusted_cancel_with_pending_fence_types_bracket_foo => {
+                for ("[foo") |byte| try app.handleThemeMonitorByte(byte);
+                try std.testing.expectEqualStrings("a[foo", app.input_runtime.edit_state.input.items);
+            },
+            .untrusted_cancel_with_pending_fence_absorbs_exact_cpr_tail => {
+                for ("[21;1R") |byte| try app.handleThemeMonitorByte(byte);
+                try std.testing.expectEqualStrings("a", app.input_runtime.edit_state.input.items);
+            },
+            .untrusted_cancel_drain_expires_after_400ms_without_da1 => {
+                // Advance past the 400 ms drain window without any DA1 reply.
+                app.terminal_input_runtime.composer_cpr_drain.deadline_ms = io_mod.milliTimestamp() - 1;
+                for ("3;1R") |byte| try app.handleThemeMonitorByte(byte);
+                try std.testing.expectEqualStrings("a3;1R", app.input_runtime.edit_state.input.items);
+            },
         }
     }
 }
