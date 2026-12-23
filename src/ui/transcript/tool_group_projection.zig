@@ -10577,19 +10577,33 @@ fn fewerStepPhrases(scratch: std.mem.Allocator, shown: []const u8, full_phrase: 
 /// ambient style; only the command's syntax tokens pick up palette colors.
 /// `base_style` (the row's text style, when any) is re-established after every
 /// token close so untokenized text keeps the row's color.
-/// Multi-word status labels that can lead a command row when no label was
-/// recorded. Mirrors the terminal-outcome labels composed in
-/// tool_admission.permissionDeniedStatusLabel and the lifecycle rows.
-const known_multiword_labels = [_][]const u8{
-    "Writing a command",
+/// Status labels that can lead a command row when no label was recorded, as
+/// for a call that never started. Mirrors the terminal-outcome labels composed
+/// in tool_admission.permissionDeniedStatusLabel and the lifecycle rows. A
+/// label that starts with another comes before it.
+const known_command_labels = [_][]const u8{
+    types.context_deferred_tool_status_label,
+    types.deferred_tool_result_output,
     "Denied by auto agent",
+    "Denied",
     "Review evidence incomplete",
     "Permission required",
     safety_caution_label,
     "Review unavailable",
     "Timed out",
+    "Output capture failed",
+    "Failed",
     still_running_label,
+    "Running",
+    "Ran",
+    cancelled_label,
+    "Stopped waiting for",
+    "Starting monitor",
+    "Started monitor",
 };
+
+/// Labels that end with a number, such as "Exited 1".
+const known_numbered_labels = [_][]const u8{ "Exited", "Signaled", "Terminated by signal" };
 
 /// Core's label for a command the safety review held
 /// (`permissionDeniedStatusLabel` in src/core/agent/runtime/tool_admission.zig).
@@ -10885,12 +10899,30 @@ test "a failed command sent with a space after it colors the command, not its ex
     try std.testing.expectEqualStrings(expected.written(), actual.written());
 }
 
-fn knownLabelPrefix(phrase: []const u8) ?usize {
-    for (known_multiword_labels) |label| {
-        if (std.mem.startsWith(u8, phrase, label) and phrase.len > label.len and phrase[label.len] == ' ')
-            return label.len;
+/// Where the known label that leads `phrase` ends. Null when none does.
+fn knownLabelEnd(phrase: []const u8) ?usize {
+    for (known_command_labels) |label| {
+        if (labelLeads(phrase, label)) return label.len;
+    }
+    for (known_numbered_labels) |label| {
+        if (!labelLeads(phrase, label)) continue;
+        const number = label.len + 1;
+        const end = std.mem.findNonePos(u8, phrase, number, "0123456789") orelse continue;
+        if (end > number and phrase[end] == ' ') return end;
     }
     return null;
+}
+
+fn labelLeads(phrase: []const u8, label: []const u8) bool {
+    return std.mem.startsWith(u8, phrase, label) and phrase.len > label.len and phrase[label.len] == ' ';
+}
+
+/// `label_end` past the runner's words, such as "on remote", when the
+/// command was placed on one.
+fn placedLabelEnd(phrase: []const u8, label_end: usize, record: *const ToolDetailRecord) usize {
+    const placement = record.command_placement orelse return label_end;
+    const runner = placement.runnerPhrase() orelse return label_end;
+    return if (labelLeads(phrase[label_end + 1 ..], runner)) label_end + 1 + runner.len else label_end;
 }
 
 /// A status phrase as a row or a Ctrl+O line draws it: a command with its
@@ -10908,6 +10940,16 @@ fn shownStatusPhrase(
     return try highlightCommandPhrase(scratch, phrase, detail, base_style) orelse try terminalSafeText(scratch, phrase);
 }
 
+fn recordedLabelEnd(phrase: []const u8, record: *const ToolDetailRecord) ?usize {
+    const label = record.command_action_label orelse return null;
+    return if (labelLeads(phrase, label)) label.len else null;
+}
+
+fn displayLabelEnd(phrase: []const u8, record: *const ToolDetailRecord) ?usize {
+    const label = commandPhraseLabel(phrase, rowCommandDisplay(record) orelse return null) orelse return null;
+    return label.len - 1;
+}
+
 /// A command's phrase with its command's syntax colored, terminal-safe; null
 /// when the phrase names no command or the command has nothing to color.
 fn highlightCommandPhrase(
@@ -10918,29 +10960,18 @@ fn highlightCommandPhrase(
 ) !?[]const u8 {
     const record = detail orelse return null;
     if (record.activity_kind != .command) return null;
-    // Prefer the recorded action label so multi-word labels ("Timed out")
-    // split at the true boundary. Otherwise trust the stored command text:
-    // prose-prefixed rows ("Reading project instructions before continuing:
-    // <cmd>") end with it. Then known multi-word labels, then first space.
-    const label_end = if (record.command_action_label) |action| blk: {
-        if (std.mem.startsWith(u8, phrase, action) and phrase.len > action.len and phrase[action.len] == ' ') {
-            if (record.command_placement) |placement| {
-                if (placement.runnerPhrase()) |suffix| {
-                    const after_action = phrase[action.len + 1 ..];
-                    if (std.mem.startsWith(u8, after_action, suffix) and after_action.len > suffix.len and after_action[suffix.len] == ' ') {
-                        break :blk action.len + 1 + suffix.len;
-                    }
-                }
-            }
-            break :blk action.len;
-        }
-        break :blk null;
-    } else null;
-    const display_end = if (rowCommandDisplay(record)) |display|
-        if (commandPhraseLabel(phrase, display)) |label| label.len - 1 else null
+    // Prefer the recorded action label, then the stored command text the
+    // phrase ends with, then a known label unless the call's arguments
+    // name no command. A phrase none of them splits stays plain: a guess
+    // colors the label.
+    const split = if (recordedLabelEnd(phrase, record)) |end|
+        placedLabelEnd(phrase, end, record)
+    else if (displayLabelEnd(phrase, record)) |end|
+        end
+    else if (record.arguments_json == null or storyCommandArg(scratch, record) != null)
+        placedLabelEnd(phrase, knownLabelEnd(phrase) orelse return null, record)
     else
-        null;
-    const split = label_end orelse display_end orelse knownLabelPrefix(phrase) orelse findByte(phrase, ' ') orelse return null;
+        return null;
     if (split + 1 >= phrase.len) return null;
     const command = try terminalSafeText(scratch, phrase[split + 1 ..]);
     const theme = shared_theme.current();
@@ -15421,6 +15452,65 @@ test "prose-prefixed command rows highlight only the trailing stored command" {
     try std.testing.expect(std.mem.startsWith(u8, highlighted, "Reading project instructions before continuing: " ++ shared_theme.fx_dark.syntax.function_style ++ "cat\x1b[39m"));
     try std.testing.expect(std.mem.find(u8, highlighted, shared_theme.fx_dark.syntax.operator_style ++ "&&\x1b[39m") != null);
     try std.testing.expect(std.mem.find(u8, highlighted, shared_theme.fx_dark.syntax.function_style ++ "printf\x1b[39m") != null);
+}
+
+test "a command's label is never colored as its command" {
+    const previous = shared_theme.current();
+    defer shared_theme.activate(previous);
+    shared_theme.activate(shared_theme.fx_dark);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const run = "{\"action\":\"run\",\"command\":\"cd /w/src\"}";
+    const function = shared_theme.fx_dark.syntax.function_style;
+    // A call that never started has no recorded label or display.
+    const labels = [_][]const u8{
+        types.deferred_tool_result_output, types.context_deferred_tool_status_label,
+        "Running",                         "Ran",
+        still_running_label,               cancelled_label,
+        "Stopped waiting for",             "Failed",
+        "Timed out",                       "Output capture failed",
+        "Exited 1",                        "Exited 127",
+        "Signaled 9",                      "Terminated by signal 15",
+        "Denied",                          "Denied by auto agent",
+        safety_caution_label,              "Review evidence incomplete",
+        "Review unavailable",              "Permission required",
+        "Starting monitor",                "Started monitor",
+    };
+    for (labels) |label| {
+        for ([_]?types.CommandPlacement{ null, .remote }) |placement| {
+            const record: ToolDetailRecord = .{
+                .entry_id = 1,
+                .tool_name = @constCast("shell"),
+                .activity_kind = .command,
+                .arguments_json = @constCast(run),
+                .command_placement = placement,
+            };
+            const lead = if (placement) |value| try arena.print("{s} {s}", .{ label, value.runnerPhrase().? }) else label;
+            const phrase = try arena.print("{s} cd src", .{lead});
+            const want = try arena.print("{s} {s}cd\x1b[39m src", .{ lead, function });
+            try std.testing.expectEqualStrings(want, try shownStatusPhrase(arena, phrase, &record, ""));
+        }
+    }
+
+    // A phrase that names no command, or whose label is not known, stays plain.
+    const Plain = struct { phrase: []const u8, args: ?[]const u8 };
+    const plain = [_]Plain{
+        .{ .phrase = "Writing a command", .args = null },
+        .{ .phrase = "Writing a command", .args = run },
+        .{ .phrase = "Some later label cd src", .args = run },
+        .{ .phrase = "Failed tool call", .args = "not json" },
+        .{ .phrase = "Observed shell-31", .args = "{\"action\":\"interact\",\"session_id\":\"shell-31\"}" },
+    };
+    for (plain) |case| {
+        const record: ToolDetailRecord = .{
+            .entry_id = 1,
+            .tool_name = @constCast("shell"),
+            .activity_kind = .command,
+            .arguments_json = if (case.args) |args| @constCast(args) else null,
+        };
+        try std.testing.expectEqualStrings(case.phrase, try shownStatusPhrase(arena, case.phrase, &record, ""));
+    }
 }
 
 test "subagent rows name the action and the subagent, not the message" {

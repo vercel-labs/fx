@@ -13610,6 +13610,67 @@ test "shell command word spans reach every transcript cell in full and shortened
     }
 }
 
+test "the label of a command that never started has no command color in any cell" {
+    const previous = shared_theme.current();
+    defer shared_theme.activate(previous);
+    shared_theme.activate(shared_theme.fx_dark);
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { label: []const u8, outcome: ?types.ToolOutcomeKind }{
+        .{ .label = "Writing a command", .outcome = null },
+        .{ .label = types.deferred_tool_result_output, .outcome = .denied },
+        .{ .label = types.context_deferred_tool_status_label, .outcome = .deferred },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("label: {s}\n", .{case.label});
+        // The narrow width cuts the longest label before its command.
+        for ([_]u16{ 40, 92, 120 }) |cols| {
+            var h = try Harness.init(alloc, cols, 15, 3);
+            defer h.deinit();
+            try h.shell.initViewport(&h.metrics, 1);
+            // A held call alone in its group shows no command.
+            const group = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+            try applyCompletedReadForGroupFinalityResizeTest(&h, 1, "read", group);
+            const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "never-started" };
+            _ = try h.shell.applyToolLifecycle(alloc, .{ .provisional = .{
+                .id = id,
+                .presentation_group_id = group,
+                .tool_name = "shell",
+                .activity_kind = .command,
+                .arguments_json = if (case.outcome == null) null else "{\"action\":\"run\",\"command\":\"cd src\"}",
+            } });
+            if (case.outcome) |kind| {
+                // A held call keeps its row only when the screen showed it.
+                _ = try h.shell.applyToolLifecycle(alloc, .{ .progress = .{ .id = id, .text = "● Writing a command" } });
+                _ = try paintCompactGroup(&h, 1);
+                const summary = try alloc.print("{s} cd src", .{case.label});
+                defer alloc.free(summary);
+                _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{ .id = id, .outcome = .{ .kind = kind, .summary = summary } } });
+            } else {
+                _ = try h.shell.applyToolLifecycle(alloc, .{ .progress = .{ .id = id, .text = case.label } });
+            }
+            _ = try paintCompactGroup(&h, 1);
+
+            const shown = case.label[0..@min(case.label.len, cols - 10)];
+            const row = try findRowContaining(&h, shown);
+            var text: std.ArrayList(u8) = .empty;
+            defer text.deinit(alloc);
+            try h.vt.rowText(row, &text);
+            const start = std.mem.find(u8, text.items, shown).?;
+            const col: u16 = @intCast(display_width.visibleWidthIgnoringAnsi(text.items[0..start]) + 1);
+            for (shown, 0..) |byte, offset| {
+                const cell = h.vt.cellAt(row, col + @as(u16, @intCast(offset))).?;
+                try std.testing.expectEqual(@as(u21, byte), cell.codepoint);
+                try std.testing.expect(!cell.style.fg.eql(.{ .indexed = 252 }));
+            }
+            if (case.outcome != null and shown.len == case.label.len and shown.len + 10 < cols) {
+                const command = h.vt.cellAt(row, col + @as(u16, @intCast(shown.len + 1))).?;
+                try std.testing.expectEqual(@as(u21, 'c'), command.codepoint);
+                try std.testing.expect(command.style.fg.eql(.{ .indexed = 252 }));
+            }
+        }
+    }
+}
+
 test "a command group holds its check mark until the reply shows, also from the assistant tail" {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 92, 15, 3);
