@@ -1304,6 +1304,18 @@
         "./tui-wait-wakeups.test.ts"
       ],
       "test_file": "tui-wait-wakeups.test.ts"
+    },
+    {
+      "name": "verify-vision-fallback-usage",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./vision-fallback-usage.test.ts"
+      ],
+      "test_file": "vision-fallback-usage.test.ts",
+      "requires_tmux": false
     }
   ]
 }

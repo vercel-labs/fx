@@ -106,6 +106,7 @@
   { "file": "tui-usage.test.ts", "weight": 53 },
   { "file": "tui-wait-wakeups.test.ts", "weight": 2 },
   { "file": "ultrafast-fake-gateway.test.ts", "weight": 42 },
+  { "file": "vision-fallback-usage.test.ts", "weight": 10 },
   { "file": "vision-route-fake-gateway.test.ts", "weight": 53 },
   { "file": "web-fetch-fake-network.test.ts", "weight": 1 },
   { "file": "web-fetch-live.test.ts", "weight": 1 },
