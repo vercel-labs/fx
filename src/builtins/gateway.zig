@@ -4947,6 +4947,7 @@ test "an OAuth request gives back no block that holds its body, its authorizatio
 
     // Both the OAuth request's own client and its caller give back only wiped
     // blocks: the client's connection block held all three marks.
+    try gateway_client.waitForOwnClientOpenJobs();
     var own: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
     var caller: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
     {
