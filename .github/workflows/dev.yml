@@ -218,6 +218,7 @@ jobs:
                   and isinstance(run.get("head_repository"), dict)
                   and run["head_repository"].get("full_name") == repo
                   and isinstance(run.get("id"), int)
+                  and not isinstance(run.get("id"), bool)
               ]
 
               if not matching:
@@ -479,6 +480,7 @@ jobs:
                       and head_repo.get("full_name") == repo
                       and isinstance(sha, str)
                       and isinstance(run_id, int)
+                      and not isinstance(run_id, bool)
                   ):
                       continue
                   prev = runs_by_sha.get(sha)

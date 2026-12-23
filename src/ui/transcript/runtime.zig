@@ -8872,6 +8872,15 @@ pub const TranscriptRuntime = struct {
         return transcript_store.resetVisualEpoch(self, alloc, welcome);
     }
 
+    pub fn resetVisualEpochBefore(
+        self: *TranscriptRuntime,
+        alloc: Allocator,
+        welcome: []const u8,
+        hide_before_entry_id: ?u32,
+    ) !void {
+        return transcript_store.resetVisualEpochBefore(self, alloc, welcome, hide_before_entry_id);
+    }
+
     /// Keep the streamed label until the first execution update replaces it.
     fn nextLifecycleStartLine(
         self: *const TranscriptRuntime,
@@ -17805,6 +17814,12 @@ pub const TranscriptRuntime = struct {
     /// Whether the terminal takes a byte now (`transcript_io.terminalHasRoom`).
     pub fn terminalHasRoom(self: *TranscriptRuntime) bool {
         return transcript_io.terminalHasRoom(self);
+    }
+
+    /// Non-mutating readiness check for optional terminal probes
+    /// (`transcript_io.terminalOutputReadyForProbe`).
+    pub fn terminalOutputReadyForProbe(self: *const TranscriptRuntime) bool {
+        return transcript_io.terminalOutputReadyForProbe(self);
     }
 
     pub fn hasOwedFrameBytes(self: *const TranscriptRuntime) bool {
