@@ -21213,3 +21213,974 @@ test("fx ask --json joins a completed answer with a delivery=joined report and s
     }
   }
 }, 90_000);
+
+describe("streaming repetition breaker", () => {
+  const ENCODER = new TextEncoder();
+  const STEP_TIMEOUT_MS = 25_000;
+  const TEST_TIMEOUT_MS = 40_000;
+  const DEFAULT_PACED_CHUNKS = 8_000;
+  const MAX_EARLY_ABORT_CHUNKS = DEFAULT_PACED_CHUNKS / 4;
+  const RECOVERY_NOTE_PATTERN = /small|step|retry|again|repeat|repetit|loop|part|chunk|split/i;
+  const STOP_NOTICE_PATTERN = /repeat|repetit|loop|stuck|stop|abort|halt/i;
+
+  type RepetitionRequestBody = {
+    maxOutputTokens?: number;
+    prompt: PromptMessage[];
+  };
+
+  type PacedStreamState = {
+    chunksSent: number;
+    totalChunks: number;
+    cancelled: boolean;
+    closed: boolean;
+    settled: Promise<void>;
+  };
+
+  function sseFrame(event: unknown): Uint8Array {
+    return ENCODER.encode(`data: ${JSON.stringify(event)}\n\n`);
+  }
+
+  const DONE_FRAME = ENCODER.encode("data: [DONE]\n\n");
+
+  function repetitionEnv(
+    root: FixtureRoot,
+    gateway: GatewayFixture,
+    tracePath: string,
+  ): Record<string, string | undefined> {
+    return {
+      HOME: root.home,
+      FX_HOME: join(root.home, ".fx"),
+      AI_GATEWAY_API_KEY: "fake-gateway-repetition-key",
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GEMINI_BASE_URL: "http://127.0.0.1:9",
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits",
+      FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_MODEL: MODEL,
+      FX_TRACE_LOG: tracePath,
+      FX_TRACE_SCOPES: "agent,core,gateway,stream,worker",
+    };
+  }
+
+  function startRepetitionGateway(
+    handler: (body: string) => Response | Promise<Response>,
+    modelOverrides: Record<string, unknown> = {},
+  ): GatewayFixture {
+    return startDynamicFakeGateway(handler, {
+      classifierDecision: "clear",
+      models: [{ id: MODEL, type: "language", tags: ["tool-use"], ...modelOverrides }],
+    });
+  }
+
+  /** Generates deterministic ASCII text of exact length with no repeated 32-byte window. */
+  function makeUniqueText(totalBytes: number, tag: string, seed = 0): string {
+    const parts: string[] = [];
+    let length = 0;
+    let index = seed;
+    while (length < totalBytes) {
+      const h1 = ((index * 2654435761) >>> 0).toString(16).padStart(8, "0");
+      const h2 = (((index + 17) * 2246822519) >>> 0).toString(16).padStart(8, "0");
+      const piece = `${tag}_${index.toString(36).padStart(4, "0")}_${h1}_${h2}\n`;
+      parts.push(piece);
+      length += piece.length;
+      index += 1;
+    }
+    return parts.join("").slice(0, totalBytes);
+  }
+
+  /** Generates a single non-periodic ASCII unit of exact byte length containing `prefix`. */
+  function makeUnit(prefix: string, totalBytes: number): string {
+    const alphabet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let out = prefix;
+    let i = 0;
+    while (out.length < totalBytes) {
+      out += alphabet[(i * 7 + prefix.length) % alphabet.length]!;
+      i += 1;
+    }
+    return out.slice(0, totalBytes);
+  }
+
+  /**
+   * Streams `totalChunks` SSE frames, yielding one event-loop turn per pull via
+   * `setImmediate` so Bun observes a client socket close instead of eagerly
+   * buffering every frame in JS memory.
+   */
+  function createPacedSseStream(opts: {
+    opening?: unknown[];
+    totalChunks: number;
+    frameAt: (index: number) => Uint8Array;
+    closing: unknown[];
+    yieldEveryPull?: boolean;
+  }): { response: Response; state: PacedStreamState } {
+    let resolveSettled!: () => void;
+    let isSettled = false;
+    const markSettled = () => {
+      if (!isSettled) {
+        isSettled = true;
+        resolveSettled();
+      }
+    };
+    const state: PacedStreamState = {
+      chunksSent: 0,
+      totalChunks: opts.totalChunks,
+      cancelled: false,
+      closed: false,
+      settled: new Promise<void>((resolve) => {
+        resolveSettled = resolve;
+      }),
+    };
+    const opening = (opts.opening ?? []).map(sseFrame);
+    const closing = opts.closing.map(sseFrame);
+    const yieldEveryPull = opts.yieldEveryPull ?? true;
+    const response = new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const frame of opening) {
+            if (state.cancelled) return;
+            controller.enqueue(frame);
+          }
+        },
+        async pull(controller) {
+          if (state.cancelled) return;
+          if (state.chunksSent < state.totalChunks) {
+            controller.enqueue(opts.frameAt(state.chunksSent));
+            state.chunksSent += 1;
+            if (yieldEveryPull) {
+              await new Promise<void>((resolve) => setImmediate(resolve));
+            }
+            return;
+          }
+          for (const frame of closing) {
+            if (state.cancelled) return;
+            controller.enqueue(frame);
+          }
+          if (!state.cancelled) {
+            controller.enqueue(DONE_FRAME);
+            state.closed = true;
+            controller.close();
+            markSettled();
+          }
+        },
+        cancel() {
+          state.cancelled = true;
+          markSettled();
+        },
+      }),
+      { headers: { "content-type": "text/event-stream" } },
+    );
+    return { response, state };
+  }
+
+  async function expectAbortedEarly(stream: PacedStreamState): Promise<void> {
+    if (!stream.cancelled && !stream.closed) {
+      await Promise.race([
+        stream.settled,
+        waitUntil(() => stream.cancelled || stream.closed, 5_000),
+      ]);
+    }
+    expect(stream.cancelled).toBe(true);
+    expect(stream.chunksSent).toBeLessThan(MAX_EARLY_ABORT_CHUNKS);
+  }
+
+  function createRepeatedDeltaStream(opts: {
+    eventType: "text-delta" | "reasoning-delta";
+    id: string;
+    unit: string;
+    unitsPerChunk?: number;
+    totalChunks?: number;
+    opening?: unknown[];
+    closing?: unknown[];
+  }): { response: Response; state: PacedStreamState } {
+    const unitsPerChunk = opts.unitsPerChunk ?? 2;
+    const frame = sseFrame({ type: opts.eventType, id: opts.id, delta: opts.unit.repeat(unitsPerChunk) });
+    const startType = opts.eventType === "text-delta" ? "text-start" : "reasoning-start";
+    const endType = opts.eventType === "text-delta" ? "text-end" : "reasoning-end";
+    return createPacedSseStream({
+      opening: [...(opts.opening ?? []), { type: startType, id: opts.id }],
+      totalChunks: opts.totalChunks ?? DEFAULT_PACED_CHUNKS,
+      frameAt: () => frame,
+      closing: opts.closing ?? [
+        { type: endType, id: opts.id },
+        { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+      ],
+    });
+  }
+
+  function parsedBodies(gateway: GatewayFixture): RepetitionRequestBody[] {
+    return gateway.requests.map((request) => JSON.parse(request.body) as RepetitionRequestBody);
+  }
+
+  function expectRecoveryNote(
+    first: RepetitionRequestBody,
+    next: RepetitionRequestBody,
+    originalPrompt: string,
+  ): void {
+    expect(next.prompt.length).toBeGreaterThan(first.prompt.length);
+    const last = next.prompt.at(-1)!;
+    expect(["user", "system"]).toContain(last.role);
+    const note = withoutContextUpdates(contentText(last.content)).trim();
+    expect(note.length).toBeGreaterThan(0);
+    expect(note).not.toBe(originalPrompt);
+    expect(note).toMatch(RECOVERY_NOTE_PATTERN);
+  }
+
+  function isOperationalOrBannerLine(line: string): boolean {
+    const trimmed = line.trim();
+    if (trimmed === "" || trimmed === "Done." || trimmed === "Done") return true;
+    if (
+      /Full access enabled:|Restarted the answer|\basking the model\b|\brestarting\b|\btry \d+\b|\bReadFailed\b/i.test(
+        trimmed,
+      )
+    ) {
+      return true;
+    }
+    if (
+      /\bretry(?:ing)?\b/i.test(trimmed) &&
+      !/\b(?:cannot|can't|will not|won't|not|no more|no further|without|stopped)\s+retry(?:ing)?\b|\bretry\s+limit\b/i.test(
+        trimmed,
+      )
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function expectStopNotice(stderr: string, errorField: string | undefined): void {
+    const notice = [stderr, errorField ?? ""]
+      .join("\n")
+      .split("\n")
+      .filter((line) => !isOperationalOrBannerLine(line))
+      .join("\n")
+      .trim();
+    expect(notice.length).toBeGreaterThan(0);
+    expect(notice.toLowerCase()).not.toContain("cancelled by user");
+    expect(notice).toMatch(STOP_NOTICE_PATTERN);
+  }
+
+  function expectNotTransportRetryOrCancel(trace: string, stderr: string): void {
+    expect(trace).not.toContain("recovery=retry_request");
+    expect(trace).not.toContain("retry=true");
+    expect(trace).not.toContain("event=stale_connection_retry");
+    expect(trace).not.toContain("cancel_requested=true");
+    expect(trace).not.toContain("cause=cancellation");
+    expect(trace).not.toContain("err=Cancelled");
+    expect(trace).not.toContain("outcome_kind=interrupted");
+    expect(stderr).not.toMatch(/retrying in \d+s/i);
+  }
+
+  test("unique payloads over 100 KiB on text and edit_file tool input complete without aborting", async () => {
+    const uniqueText = makeUniqueText(120 * 1024, "UTX");
+    const uniqueEdit = makeUniqueText(120 * 1024, "UED", 50_000);
+    const chunkSize = 1_024;
+
+    // Streamed text-delta over 100 KiB.
+    {
+      const root = createFixtureRoot("rep-unique-text");
+      const tracePath = join(root.root, "trace.log");
+      let streamState!: PacedStreamState;
+      const totalChunks = Math.ceil(uniqueText.length / chunkSize);
+      const gateway = startRepetitionGateway(() => {
+        const stream = createPacedSseStream({
+          opening: [{ type: "text-start", id: "t_unique" }],
+          totalChunks,
+          frameAt: (i) =>
+            sseFrame({ type: "text-delta", id: "t_unique", delta: uniqueText.slice(i * chunkSize, (i + 1) * chunkSize) }),
+          closing: [
+            { type: "text-end", id: "t_unique" },
+            { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+          ],
+          yieldEveryPull: false,
+        });
+        streamState = stream.state;
+        return stream.response;
+      });
+      try {
+        const result = await runFx(["ask", "--yolo", "--json", "--no-save", "Stream unique text."], {
+          cwd: root.workspace,
+          env: repetitionEnv(root, gateway, tracePath),
+          timeoutMs: STEP_TIMEOUT_MS,
+        });
+        expect(result.code, result.stderr).toBe(0);
+        expect(gateway.requestCount()).toBe(1);
+        expect(streamState.cancelled).toBe(false);
+        expect(streamState.closed).toBe(true);
+        const json = parseAskJson(result.stdout);
+        expect(json.final_output).toBe(uniqueText);
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+
+    // Streamed edit_file tool-input-delta over 100 KiB.
+    {
+      const root = createFixtureRoot("rep-unique-edit");
+      const tracePath = join(root.root, "trace.log");
+      const targetPath = join(root.workspace, "unique.txt");
+      writeFileSync(targetPath, "INITIAL_UNIQUE_MARKER\n");
+      const args = { path: "unique.txt", old_string: "INITIAL_UNIQUE_MARKER\n", new_string: uniqueEdit };
+      const serialized = JSON.stringify(args);
+      const totalChunks = Math.ceil(serialized.length / chunkSize);
+      let streamState!: PacedStreamState;
+      let step = 0;
+      const gateway = startRepetitionGateway(() => {
+        if (step++ > 0) return fakeGatewayFinalText("UNIQUE_EDIT_DONE");
+        const stream = createPacedSseStream({
+          opening: [{ type: "tool-input-start", id: "e_unique", toolName: "edit_file" }],
+          totalChunks,
+          frameAt: (i) =>
+            sseFrame({ type: "tool-input-delta", id: "e_unique", delta: serialized.slice(i * chunkSize, (i + 1) * chunkSize) }),
+          closing: [
+            { type: "tool-input-end", id: "e_unique" },
+            { type: "tool-call", toolCallId: "e_unique", toolName: "edit_file", input: args },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ],
+          yieldEveryPull: false,
+        });
+        streamState = stream.state;
+        return stream.response;
+      });
+      try {
+        const result = await runFx(["ask", "--yolo", "--json", "--no-save", "Apply unique edit."], {
+          cwd: root.workspace,
+          env: repetitionEnv(root, gateway, tracePath),
+          timeoutMs: STEP_TIMEOUT_MS,
+        });
+        expect(result.code, result.stderr).toBe(0);
+        expect(gateway.requestCount()).toBe(2);
+        expect(streamState.cancelled).toBe(false);
+        expect(streamState.closed).toBe(true);
+        expect(readFileSync(targetPath, "utf8")).toBe(uniqueEdit);
+        expect(parseAskJson(result.stdout).final_output).toBe("UNIQUE_EDIT_DONE");
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+  }, TEST_TIMEOUT_MS);
+
+  test("repeated text below the 16 KiB channel threshold completes without aborting", async () => {
+    const root = createFixtureRoot("rep-below-16k");
+    const tracePath = join(root.root, "trace.log");
+    const unit = makeUnit("BELOW_THRESHOLD_LINE_", 63) + "\n";
+    const payload = unit.repeat(160);
+    expect(payload.length).toBe(10_240);
+    let streamState!: PacedStreamState;
+    const chunk = unit.repeat(10);
+    const frame = sseFrame({ type: "text-delta", id: "t_small", delta: chunk });
+    const gateway = startRepetitionGateway(() => {
+      const stream = createPacedSseStream({
+        opening: [{ type: "text-start", id: "t_small" }],
+        totalChunks: 16,
+        frameAt: () => frame,
+        closing: [
+          { type: "text-end", id: "t_small" },
+          { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+        ],
+        yieldEveryPull: false,
+      });
+      streamState = stream.state;
+      return stream.response;
+    });
+    try {
+      const result = await runFx(["ask", "--yolo", "--json", "--no-save", "Repeat briefly."], {
+        cwd: root.workspace,
+        env: repetitionEnv(root, gateway, tracePath),
+        timeoutMs: STEP_TIMEOUT_MS,
+      });
+      expect(result.code, result.stderr).toBe(0);
+      expect(gateway.requestCount()).toBe(1);
+      expect(streamState.cancelled).toBe(false);
+      expect(streamState.closed).toBe(true);
+      // `fx ask --json` trims the trailing newline from `final_output`.
+      expect(parseAskJson(result.stdout).final_output).toBe(payload.trimEnd());
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TEST_TIMEOUT_MS);
+
+  test("markdown table separators and short whitespace padding past 16 KiB do not false-trigger", async () => {
+    const root = createFixtureRoot("rep-table-padding");
+    const tracePath = join(root.root, "trace.log");
+    const preamble = `${makeUniqueText(18 * 1024, "TBL")}\n`;
+    const payload = [
+      preamble,
+      "|---".repeat(300) + "|\n",
+      "TABLE_ROW_ALPHA_MARKER\n",
+      "| :--- ".repeat(150) + "|\n",
+      "TABLE_ROW_BETA_MARKER\n",
+      " ".repeat(1_024) + "\n",
+      "TABLE_ROW_GAMMA_MARKER\n",
+      "\n".repeat(600),
+      "TABLE_ROW_DELTA_MARKER\n",
+      "    \t  \n".repeat(120),
+      "TABLE_PADDING_GUARD_TAIL",
+    ].join("");
+    const chunkSize = 512;
+    const totalChunks = Math.ceil(payload.length / chunkSize);
+    let streamState!: PacedStreamState;
+    const gateway = startRepetitionGateway(() => {
+      const stream = createPacedSseStream({
+        opening: [{ type: "text-start", id: "t_pad" }],
+        totalChunks,
+        frameAt: (i) =>
+          sseFrame({ type: "text-delta", id: "t_pad", delta: payload.slice(i * chunkSize, (i + 1) * chunkSize) }),
+        closing: [
+          { type: "text-end", id: "t_pad" },
+          { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+        ],
+        yieldEveryPull: false,
+      });
+      streamState = stream.state;
+      return stream.response;
+    });
+    try {
+      const result = await runFx(["ask", "--yolo", "--json", "--no-save", "Emit wide table."], {
+        cwd: root.workspace,
+        env: repetitionEnv(root, gateway, tracePath),
+        timeoutMs: STEP_TIMEOUT_MS,
+      });
+      expect(result.code, result.stderr).toBe(0);
+      expect(gateway.requestCount()).toBe(1);
+      expect(streamState.cancelled).toBe(false);
+      expect(streamState.closed).toBe(true);
+      expect(parseAskJson(result.stdout).final_output).toBe(payload);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TEST_TIMEOUT_MS);
+
+  test("short repeated boilerplate below trigger counts and unique indented code do not false-trigger", async () => {
+    const root = createFixtureRoot("rep-short-boilerplate");
+    const tracePath = join(root.root, "trace.log");
+    const preamble = `${makeUniqueText(18 * 1024, "BP")}\n`;
+    const mediumUnit = makeUnit("MEDIUM_NON_TRIGGER_", 40);
+    const blockUnit = makeUniqueText(512, "BLK");
+    const indentedLines = Array.from({ length: 400 }, (_, i) => {
+      const h = ((i * 2654435761) >>> 0).toString(16).padStart(8, "0");
+      return `            const item_${i.toString(36).padStart(3, "0")} = 0x${h};\n`;
+    }).join("");
+    // Every repeated segment stays below 16 consecutive repetitions and below 8 KiB.
+    const payload = [
+      preamble,
+      '{"k":1},'.repeat(15) + "\n",
+      "BOILERPLATE_MID_ONE\n",
+      '{"ok":true,"n":0},'.repeat(15) + "\n",
+      "BOILERPLATE_MID_TWO\n",
+      mediumUnit.repeat(10) + "\n",
+      "BOILERPLATE_MID_THREE\n",
+      blockUnit.repeat(10),
+      "BOILERPLATE_MID_FOUR\n",
+      indentedLines,
+      "BOILERPLATE_GUARD_TAIL",
+    ].join("");
+    const chunkSize = 512;
+    const totalChunks = Math.ceil(payload.length / chunkSize);
+    let streamState!: PacedStreamState;
+    const gateway = startRepetitionGateway(() => {
+      const stream = createPacedSseStream({
+        opening: [{ type: "text-start", id: "t_bp" }],
+        totalChunks,
+        frameAt: (i) =>
+          sseFrame({ type: "text-delta", id: "t_bp", delta: payload.slice(i * chunkSize, (i + 1) * chunkSize) }),
+        closing: [
+          { type: "text-end", id: "t_bp" },
+          { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+        ],
+        yieldEveryPull: false,
+      });
+      streamState = stream.state;
+      return stream.response;
+    });
+    try {
+      const result = await runFx(["ask", "--yolo", "--json", "--no-save", "Emit boilerplate."], {
+        cwd: root.workspace,
+        env: repetitionEnv(root, gateway, tracePath),
+        timeoutMs: STEP_TIMEOUT_MS,
+      });
+      expect(result.code, result.stderr).toBe(0);
+      expect(gateway.requestCount()).toBe(1);
+      expect(streamState.cancelled).toBe(false);
+      expect(streamState.closed).toBe(true);
+      expect(parseAskJson(result.stdout).final_output).toBe(payload);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TEST_TIMEOUT_MS);
+
+  test("edit_file streamed with path last applies cleanly", async () => {
+    const root = createFixtureRoot("rep-path-last");
+    const tracePath = join(root.root, "trace.log");
+    const targetPath = join(root.workspace, "target.txt");
+    writeFileSync(targetPath, "PATH_LAST_BEFORE\n");
+    const uniqueNew = makeUniqueText(24 * 1024, "PL");
+    const rawArgs = `{"old_string":"PATH_LAST_BEFORE\\n","new_string":${JSON.stringify(uniqueNew)},"path":"target.txt"}`;
+    const splitIndex = rawArgs.length - 18;
+    const bodyPart = rawArgs.slice(0, splitIndex);
+    const tailA = rawArgs.slice(splitIndex, rawArgs.length - 14);
+    const tailB = rawArgs.slice(rawArgs.length - 14);
+    const chunkSize = 512;
+    const deltas: string[] = [];
+    for (let offset = 0; offset < bodyPart.length; offset += chunkSize) {
+      deltas.push(bodyPart.slice(offset, offset + chunkSize));
+    }
+    deltas.push(tailA, tailB);
+    let step = 0;
+    const gateway = startRepetitionGateway(() => {
+      if (step++ > 0) return fakeGatewayFinalText("PATH_LAST_DONE");
+      return fakeGatewaySse([
+        { type: "tool-input-start", id: "e_path_last", toolName: "edit_file" },
+        ...deltas.map((delta) => ({ type: "tool-input-delta", id: "e_path_last", delta })),
+        { type: "tool-input-end", id: "e_path_last" },
+        {
+          type: "tool-call",
+          toolCallId: "e_path_last",
+          toolName: "edit_file",
+          input: { old_string: "PATH_LAST_BEFORE\n", new_string: uniqueNew, path: "target.txt" },
+        },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]);
+    });
+    try {
+      const result = await runFx(["ask", "--yolo", "--json", "--no-save", "Edit with path last."], {
+        cwd: root.workspace,
+        env: repetitionEnv(root, gateway, tracePath),
+        timeoutMs: STEP_TIMEOUT_MS,
+      });
+      expect(result.code, result.stderr).toBe(0);
+      expect(gateway.requestCount()).toBe(2);
+      expect(readFileSync(targetPath, "utf8")).toBe(uniqueNew);
+      expect(result.stderr).toContain("Editing target.txt");
+      const json = parseAskJson(result.stdout);
+      expect(json.final_output).toBe("PATH_LAST_DONE");
+      expect(withoutCallDetails(json.tool_calls)).toEqual([{ name: "edit_file", status: "success" }]);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TEST_TIMEOUT_MS);
+
+  test("runaway edit_file tool-input-delta aborts early and auto-heals without executing the call", async () => {
+    const root = createFixtureRoot("rep-edit-abort");
+    const tracePath = join(root.root, "trace.log");
+    const targetPath = join(root.workspace, "target.txt");
+    const initialContent = "ORIGINAL_UNTOUCHED_CONTENT\n";
+    writeFileSync(targetPath, initialContent);
+    const prompt = "Update target.txt carefully.";
+    const sentinel = "REP_EDIT_LOOP_SENTINEL";
+    const unit = makeUnit(`${sentinel}_`, 64);
+    const unitsPerChunk = 1;
+    const totalChunks = DEFAULT_PACED_CHUNKS;
+    const repeatedFrame = sseFrame({ type: "tool-input-delta", id: "edit_rep_1", delta: unit.repeat(unitsPerChunk) });
+    const fullNewString = unit.repeat(totalChunks * unitsPerChunk);
+    let stream1!: PacedStreamState;
+    let step = 0;
+    const gateway = startRepetitionGateway(() => {
+      step += 1;
+      if (step === 1) {
+        const stream = createPacedSseStream({
+          opening: [
+            { type: "tool-input-start", id: "edit_rep_1", toolName: "edit_file" },
+            {
+              type: "tool-input-delta",
+              id: "edit_rep_1",
+              delta: '{"path":"target.txt","old_string":"ORIGINAL_UNTOUCHED_CONTENT\\n","new_string":"',
+            },
+          ],
+          totalChunks,
+          frameAt: () => repeatedFrame,
+          closing: [
+            { type: "tool-input-delta", id: "edit_rep_1", delta: '"}' },
+            { type: "tool-input-end", id: "edit_rep_1" },
+            {
+              type: "tool-call",
+              toolCallId: "edit_rep_1",
+              toolName: "edit_file",
+              input: { path: "target.txt", old_string: initialContent, new_string: fullNewString },
+            },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ],
+        });
+        stream1 = stream.state;
+        return stream.response;
+      }
+      if (step === 2) return fakeGatewayFinalText("EDIT_RECOVERED_CLEANLY");
+      return new Response("unexpected request", { status: 500 });
+    }, { context_window: 1_000_000 });
+    try {
+      const result = await runFx(["ask", "--yolo", "--json", "--no-save", prompt], {
+        cwd: root.workspace,
+        env: repetitionEnv(root, gateway, tracePath),
+        timeoutMs: STEP_TIMEOUT_MS,
+      });
+      expect(result.code, result.stderr).toBe(0);
+      await expectAbortedEarly(stream1);
+      expect(gateway.requestCount()).toBe(2);
+      expect(gateway.completionConnectionCount()).toBeGreaterThanOrEqual(2);
+      const bodies = parsedBodies(gateway);
+      expect(bodies[0]!.maxOutputTokens).toBeUndefined();
+      expect(bodies[1]!.maxOutputTokens).toBeUndefined();
+      expectRecoveryNote(bodies[0]!, bodies[1]!, prompt);
+      const retryPrompt = JSON.stringify(bodies[1]!.prompt);
+      expect(retryPrompt).not.toContain(sentinel);
+      expect(retryPrompt).not.toContain('"type":"tool-result"');
+      expect(readFileSync(targetPath, "utf8")).toBe(initialContent);
+      const json = parseAskJson(result.stdout);
+      expect(json.tool_calls.filter((call) => call.status === "success")).toEqual([]);
+      expect(json.final_output).toBe("EDIT_RECOVERED_CLEANLY");
+      expect(json.output).not.toContain(sentinel);
+      expectNotTransportRetryOrCancel(readFileSync(tracePath, "utf8"), result.stderr);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TEST_TIMEOUT_MS);
+
+  test("runaway text-delta aborts early, discards partial text, and auto-heals keeping maxOutputTokens unchanged", async () => {
+    const root = createFixtureRoot("rep-text-abort");
+    const tracePath = join(root.root, "trace.log");
+    const prompt = "Summarize briefly.";
+    const sentinel = "REP_TEXT_LOOP_SENTINEL";
+    const unit = makeUnit(`${sentinel}_`, 64);
+    let stream1!: PacedStreamState;
+    let step = 0;
+    const gateway = startRepetitionGateway(() => {
+      step += 1;
+      if (step === 1) {
+        const stream = createRepeatedDeltaStream({ eventType: "text-delta", id: "t_rep_1", unit });
+        stream1 = stream.state;
+        return stream.response;
+      }
+      if (step === 2) return fakeGatewayFinalText("TEXT_RECOVERED_CLEANLY");
+      return new Response("unexpected request", { status: 500 });
+    }, { context_window: 200_000, max_tokens: 8_000 });
+    try {
+      const result = await runFx(["ask", "--yolo", "--json", "--no-save", prompt], {
+        cwd: root.workspace,
+        env: repetitionEnv(root, gateway, tracePath),
+        timeoutMs: STEP_TIMEOUT_MS,
+      });
+      expect(result.code, result.stderr).toBe(0);
+      await expectAbortedEarly(stream1);
+      expect(gateway.requestCount()).toBe(2);
+      expect(gateway.completionConnectionCount()).toBeGreaterThanOrEqual(2);
+      const bodies = parsedBodies(gateway);
+      expect(bodies[0]!.maxOutputTokens).toBe(8_000);
+      expect(bodies[1]!.maxOutputTokens).toBe(8_000);
+      expectRecoveryNote(bodies[0]!, bodies[1]!, prompt);
+      expect(JSON.stringify(bodies[1]!.prompt)).not.toContain(sentinel);
+      const json = parseAskJson(result.stdout);
+      expect(json.final_output).toBe("TEXT_RECOVERED_CLEANLY");
+      expect(json.output).not.toContain(sentinel);
+      expectNotTransportRetryOrCancel(readFileSync(tracePath, "utf8"), result.stderr);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TEST_TIMEOUT_MS);
+
+  test("runaway reasoning-delta aborts early, discards partial reasoning, and auto-heals", async () => {
+    const root = createFixtureRoot("rep-reasoning-abort");
+    const tracePath = join(root.root, "trace.log");
+    const prompt = "Think carefully and reply.";
+    const sentinel = "REP_REASON_LOOP_SENTINEL";
+    const fallbackSentinel = "UNABORTED_REASONING_ANSWER";
+    const unit = makeUnit(`${sentinel}_`, 64);
+    let stream1!: PacedStreamState;
+    let step = 0;
+    const gateway = startRepetitionGateway(() => {
+      step += 1;
+      if (step === 1) {
+        const stream = createRepeatedDeltaStream({
+          eventType: "reasoning-delta",
+          id: "r_rep_1",
+          unit,
+          closing: [
+            { type: "reasoning-end", id: "r_rep_1" },
+            { type: "text-start", id: "t_after_r" },
+            { type: "text-delta", id: "t_after_r", delta: fallbackSentinel },
+            { type: "text-end", id: "t_after_r" },
+            { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+          ],
+        });
+        stream1 = stream.state;
+        return stream.response;
+      }
+      if (step === 2) return fakeGatewayFinalText("REASONING_RECOVERED_CLEANLY");
+      return new Response("unexpected request", { status: 500 });
+    }, { context_window: 200_000, max_tokens: 12_000 });
+    try {
+      const result = await runFx(["ask", "--yolo", "--json", "--no-save", prompt], {
+        cwd: root.workspace,
+        env: repetitionEnv(root, gateway, tracePath),
+        timeoutMs: STEP_TIMEOUT_MS,
+      });
+      expect(result.code, result.stderr).toBe(0);
+      await expectAbortedEarly(stream1);
+      expect(gateway.requestCount()).toBe(2);
+      expect(gateway.completionConnectionCount()).toBeGreaterThanOrEqual(2);
+      const bodies = parsedBodies(gateway);
+      expect(bodies[0]!.maxOutputTokens).toBe(12_000);
+      expect(bodies[1]!.maxOutputTokens).toBe(12_000);
+      expectRecoveryNote(bodies[0]!, bodies[1]!, prompt);
+      const retryPrompt = JSON.stringify(bodies[1]!.prompt);
+      expect(retryPrompt).not.toContain(sentinel);
+      expect(retryPrompt).not.toContain(fallbackSentinel);
+      const json = parseAskJson(result.stdout);
+      expect(json.final_output).toBe("REASONING_RECOVERED_CLEANLY");
+      expect(json.output).not.toContain(sentinel);
+      expect(json.output).not.toContain(fallbackSentinel);
+      expectNotTransportRetryOrCancel(readFileSync(tracePath, "utf8"), result.stderr);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TEST_TIMEOUT_MS);
+
+  test("auto-heal stops after two attempts when a third stream also repeats", async () => {
+    const root = createFixtureRoot("rep-cap-three");
+    const tracePath = join(root.root, "trace.log");
+    const streams: PacedStreamState[] = [];
+    let step = 0;
+    const gateway = startRepetitionGateway(() => {
+      step += 1;
+      if (step <= 3) {
+        const unit = makeUnit(`REP_CAP_SENTINEL_${step}_`, 64);
+        const stream = createRepeatedDeltaStream({ eventType: "text-delta", id: `t_cap_${step}`, unit });
+        streams.push(stream.state);
+        return stream.response;
+      }
+      return fakeGatewayFinalText("FOURTH_REQUEST_SENTINEL");
+    }, { context_window: 1_000_000 });
+    try {
+      const result = await runFx(["ask", "--yolo", "--json", "--no-save", "Keep trying."], {
+        cwd: root.workspace,
+        env: repetitionEnv(root, gateway, tracePath),
+        timeoutMs: STEP_TIMEOUT_MS,
+      });
+      expect(gateway.requestCount()).toBe(3);
+      expect(streams).toHaveLength(3);
+      for (const stream of streams) {
+        await expectAbortedEarly(stream);
+      }
+      expect(gateway.completionConnectionCount()).toBeGreaterThanOrEqual(3);
+      expect(result.code).not.toBe(0);
+      expect(result.code).not.toBe(130);
+      const bodies = parsedBodies(gateway);
+      expect(bodies.map((body) => body.maxOutputTokens)).toEqual([undefined, undefined, undefined]);
+      expectRecoveryNote(bodies[0]!, bodies[1]!, "Keep trying.");
+      expectRecoveryNote(bodies[0]!, bodies[2]!, "Keep trying.");
+      expect(JSON.stringify(bodies[1]!.prompt)).not.toContain("REP_CAP_SENTINEL_1");
+      expect(JSON.stringify(bodies[2]!.prompt)).not.toContain("REP_CAP_SENTINEL_1");
+      expect(JSON.stringify(bodies[2]!.prompt)).not.toContain("REP_CAP_SENTINEL_2");
+      expect(result.stdout.trim()).not.toBe("");
+      const json = parseAskJson(result.stdout);
+      expect(json.final_output ?? "").not.toContain("FOURTH_REQUEST_SENTINEL");
+      expect(json.final_output ?? "").not.toContain("REP_CAP_SENTINEL_");
+      expect(json.output ?? "").not.toContain("FOURTH_REQUEST_SENTINEL");
+      expect(json.output ?? "").not.toContain("REP_CAP_SENTINEL_");
+      expectStopNotice(result.stderr, json.error);
+      expectNotTransportRetryOrCancel(readFileSync(tracePath, "utf8"), result.stderr);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TEST_TIMEOUT_MS);
+
+  test("repetition after an unrepeatable provider tool started aborts without auto-healing", async () => {
+    const root = createFixtureRoot("rep-provider-tool");
+    const tracePath = join(root.root, "trace.log");
+    const sentinel = "REP_PROV_TOOL_SENTINEL";
+    const unit = makeUnit(`${sentinel}_`, 64);
+    let stream1!: PacedStreamState;
+    let step = 0;
+    const gateway = startRepetitionGateway(() => {
+      step += 1;
+      if (step === 1) {
+        const stream = createRepeatedDeltaStream({
+          eventType: "text-delta",
+          id: "t_prov_rep",
+          unit,
+          opening: [
+            { type: "tool-input-start", id: "prov_code_1", toolName: "code_execution", providerExecuted: true },
+            { type: "tool-input-end", id: "prov_code_1" },
+            {
+              type: "tool-call",
+              toolCallId: "prov_code_1",
+              toolName: "code_execution",
+              input: { code: "print(1)" },
+              providerExecuted: true,
+            },
+          ],
+        });
+        stream1 = stream.state;
+        return stream.response;
+      }
+      return fakeGatewayFinalText("UNEXPECTED_AUTOHEAL_AFTER_PROVIDER_TOOL");
+    });
+    try {
+      const result = await runFx(["ask", "--yolo", "--json", "--no-save", "Run provider code."], {
+        cwd: root.workspace,
+        env: repetitionEnv(root, gateway, tracePath),
+        timeoutMs: STEP_TIMEOUT_MS,
+      });
+      await expectAbortedEarly(stream1);
+      expect(gateway.requestCount()).toBe(1);
+      expect(result.code).not.toBe(0);
+      expect(result.code).not.toBe(130);
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace).not.toContain("malformed_provider_result");
+      expectNotTransportRetryOrCancel(trace, result.stderr);
+      expect(result.stdout.trim()).not.toBe("");
+      const json = parseAskJson(result.stdout);
+      expect(json.final_output ?? "").not.toContain(sentinel);
+      expect(json.final_output ?? "").not.toContain("UNEXPECTED_AUTOHEAL_AFTER_PROVIDER_TOOL");
+      expect(json.output ?? "").not.toContain(sentinel);
+      expect(json.output ?? "").not.toContain("UNEXPECTED_AUTOHEAL_AFTER_PROVIDER_TOOL");
+      expectStopNotice(result.stderr, json.error);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TEST_TIMEOUT_MS);
+
+  test("large repeated unit reaching 8 KiB in fewer than 16 repetitions after 16 KiB aborts and auto-heals", async () => {
+    const root = createFixtureRoot("rep-large-unit");
+    const tracePath = join(root.root, "trace.log");
+    const prompt = "Stream structured output.";
+    const sentinel = "REP_LARGE_UNIT_SENTINEL";
+    const preambleChunks = 18;
+    const repeatCopies = 12;
+    const trailingUniqueChunks = DEFAULT_PACED_CHUNKS;
+    const preamble = makeUniqueText(preambleChunks * 1_024, "LPRE");
+    const largeUnit = `${sentinel}_${makeUniqueText(1_024 - sentinel.length - 1, "LUNIT", 90_000)}`;
+    expect(largeUnit.length).toBe(1_024);
+    const largeUnitFrame = sseFrame({ type: "text-delta", id: "t_large", delta: largeUnit });
+    let stream1!: PacedStreamState;
+    let step = 0;
+    const gateway = startRepetitionGateway(() => {
+      step += 1;
+      if (step === 1) {
+        const stream = createPacedSseStream({
+          opening: [{ type: "text-start", id: "t_large" }],
+          totalChunks: preambleChunks + repeatCopies + trailingUniqueChunks,
+          frameAt: (i) => {
+            if (i < preambleChunks) {
+              return sseFrame({ type: "text-delta", id: "t_large", delta: preamble.slice(i * 1_024, (i + 1) * 1_024) });
+            }
+            if (i < preambleChunks + repeatCopies) {
+              return largeUnitFrame;
+            }
+            const tailIndex = i - preambleChunks - repeatCopies;
+            return sseFrame({
+              type: "text-delta",
+              id: "t_large",
+              delta: makeUniqueText(128, "LTAIL", 200_000 + tailIndex * 8),
+            });
+          },
+          closing: [
+            { type: "text-end", id: "t_large" },
+            { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+          ],
+        });
+        stream1 = stream.state;
+        return stream.response;
+      }
+      if (step === 2) return fakeGatewayFinalText("LARGE_UNIT_RECOVERED");
+      return new Response("unexpected request", { status: 500 });
+    }, { context_window: 200_000, max_tokens: 16_000 });
+    try {
+      const result = await runFx(["ask", "--yolo", "--json", "--no-save", prompt], {
+        cwd: root.workspace,
+        env: repetitionEnv(root, gateway, tracePath),
+        timeoutMs: STEP_TIMEOUT_MS,
+      });
+      expect(result.code, result.stderr).toBe(0);
+      await expectAbortedEarly(stream1);
+      expect(gateway.requestCount()).toBe(2);
+      expect(gateway.completionConnectionCount()).toBeGreaterThanOrEqual(2);
+      const bodies = parsedBodies(gateway);
+      expect(bodies[0]!.maxOutputTokens).toBe(16_000);
+      expect(bodies[1]!.maxOutputTokens).toBe(16_000);
+      expectRecoveryNote(bodies[0]!, bodies[1]!, prompt);
+      expect(JSON.stringify(bodies[1]!.prompt)).not.toContain(sentinel);
+      const json = parseAskJson(result.stdout);
+      expect(json.final_output).toBe("LARGE_UNIT_RECOVERED");
+      expect(json.output).not.toContain(sentinel);
+      expectNotTransportRetryOrCancel(readFileSync(tracePath, "utf8"), result.stderr);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TEST_TIMEOUT_MS);
+
+  test("auto-healed repetition keeps saved session, json output, and resumed prompt free of discarded partial text", async () => {
+    const root = createFixtureRoot("rep-saved-resume");
+    const tracePath1 = join(root.root, "trace-1.log");
+    const tracePath2 = join(root.root, "trace-2.log");
+    const sentinel = "REP_SAVED_LOOP_SENTINEL";
+    const unit = makeUnit(`${sentinel}_`, 64);
+    let stream1!: PacedStreamState;
+    let step = 0;
+    const gateway = startRepetitionGateway(() => {
+      step += 1;
+      if (step === 1) {
+        const stream = createRepeatedDeltaStream({ eventType: "text-delta", id: "t_saved_rep", unit });
+        stream1 = stream.state;
+        return stream.response;
+      }
+      if (step === 2) return fakeGatewayFinalText("SAVED_RECOVERY_FINAL");
+      if (step === 3) return fakeGatewayFinalText("RESUMED_AFTER_RECOVERY");
+      return new Response("unexpected request", { status: 500 });
+    });
+    try {
+      const first = await runFx(["ask", "--yolo", "--json", "Save clean recovery."], {
+        cwd: root.workspace,
+        env: repetitionEnv(root, gateway, tracePath1),
+        timeoutMs: STEP_TIMEOUT_MS,
+      });
+      expect(first.code, first.stderr).toBe(0);
+      await expectAbortedEarly(stream1);
+      expect(gateway.requestCount()).toBe(2);
+      expect(gateway.completionConnectionCount()).toBeGreaterThanOrEqual(2);
+      expectNotTransportRetryOrCancel(readFileSync(tracePath1, "utf8"), first.stderr);
+      const json1 = parseAskJson(first.stdout);
+      expect(json1.session_id).not.toBe("");
+      expect(json1.final_output).toBe("SAVED_RECOVERY_FINAL");
+      expect(json1.output).toContain("SAVED_RECOVERY_FINAL");
+      expect(json1.output).not.toContain(sentinel);
+      const persisted = savedText(root.home, json1.session_id);
+      expect(persisted).toContain("SAVED_RECOVERY_FINAL");
+      expect(persisted).not.toContain(sentinel);
+      const detail = await savedSession(root.home, json1.session_id);
+      expect(JSON.stringify(detail.history)).not.toContain(sentinel);
+
+      const resumed = await runFx(
+        ["ask", "--yolo", "--json", "--resume", json1.session_id, "Follow up after recovery."],
+        {
+          cwd: root.workspace,
+          env: repetitionEnv(root, gateway, tracePath2),
+          timeoutMs: STEP_TIMEOUT_MS,
+        },
+      );
+      expect(resumed.code, resumed.stderr).toBe(0);
+      expect(gateway.requestCount()).toBe(3);
+      expect(gateway.requests[2]!.body).toContain("SAVED_RECOVERY_FINAL");
+      expect(gateway.requests[2]!.body).not.toContain(sentinel);
+      const json2 = parseAskJson(resumed.stdout);
+      expect(json2.final_output).toBe("RESUMED_AFTER_RECOVERY");
+      expect(json2.output).not.toContain(sentinel);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TEST_TIMEOUT_MS);
+});
