@@ -1,11 +1,16 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
+const agent_mentions = @import("../agent_mentions/agent_mentions.zig");
+const experiment_build = @import("../config/experiment_build.zig");
+const experiments = @import("../config/experiments.zig");
+const host_target = @import("../hosts/target.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const edit_contract = @import("../input/editor_state.zig");
 const file_picker_path = @import("../input/file_picker_path.zig");
 const file_completion_state = @import("../input/file_completion_state.zig");
 const horizontal_navigation = @import("../input/horizontal_navigation.zig");
 const picker_state = @import("../input/picker_state.zig");
+const mention_picker = @import("../input/mention_picker.zig");
 const composer_text_replacement = @import("../input/composer_text_replacement.zig");
 const recent_files = @import("../input/recent_files.zig");
 const change_tracker = @import("../workspace/change_tracker.zig");
@@ -26,6 +31,7 @@ const skill_runtime = @import("../skills/skill_runtime.zig");
 const file_index = @import("../workspace/file_index.zig");
 const app_workspace_runtime = @import("app_workspace_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
+const app_intercom_runtime = @import("app_intercom_runtime.zig");
 const app_commands = @import("app_commands.zig");
 const composer_menu = @import("composer_menu.zig");
 const ComposerMenu = composer_menu.ComposerMenu;
@@ -1126,6 +1132,17 @@ pub fn CompletionRuntime(comptime App: type) type {
             return !catalogMenuOwnsSurface(app, agent);
         }
 
+        inline fn mentionPickerSupported() bool {
+            return comptime experiment_build.native and app_intercom_runtime.supported and
+                @hasField(App, "intercom") and @FieldType(App, "intercom") != void and
+                !host_target.is_wasm;
+        }
+
+        inline fn mentionPickerEnabled(app: *App) bool {
+            if (comptime !mentionPickerSupported()) return false;
+            return experiments.on(.walkie_talkie) and app.intercom.enabled;
+        }
+
         pub fn reconcileFilePicker(app: *App, agent: *AppAgent) void {
             if (comptime !runtime_profile.allows(App, .file_index)) return;
             const picker = &app.input_runtime.picker;
@@ -1135,8 +1152,20 @@ pub fn CompletionRuntime(comptime App: type) type {
                 const decoded = q.decoded_query(&decoded_storage) catch break :blk true;
                 break :blk fileCompletionsDependOnIndex(app, decoded);
             } else true;
-            if (picker.draft.file_completion.reconcile(query, fileScopeEpoch(app), indexed)) picker.resetFilePickerIndex();
+            const query_changed = picker.draft.file_completion.reconcile(query, fileScopeEpoch(app), indexed);
+            if (query_changed) picker.resetFilePickerIndex();
             const eligible = filePickerEligible(app, agent);
+            if (comptime mentionPickerSupported()) {
+                if (mentionPickerEnabled(app)) {
+                    const mention_at: ?usize = if (eligible) (if (query) |q| q.at_offset else null) else null;
+                    if (query_changed) {
+                        picker.draft.mention_highlight = .top;
+                        picker.draft.mention_window_start = 0;
+                    }
+                    picker.reconcileMentionList(mention_at);
+                    app_intercom_runtime.Runtime(App).requestPeerScan(app, mention_at, viewerSessionId(app, agent));
+                }
+            }
             if (!eligible) picker.draft.file_completion.distrust();
             if (comptime @hasDecl(App, "reconcileDirectoryCompletion")) app.reconcileDirectoryCompletion(eligible);
             if (comptime @hasField(App, "shell")) {
@@ -1151,6 +1180,9 @@ pub fn CompletionRuntime(comptime App: type) type {
 
         pub fn collectFilePickerFacts(app: *App, agent: *AppAgent) void {
             if (comptime !runtime_profile.allows(App, .file_index)) return;
+            if (comptime mentionPickerSupported()) {
+                if (mentionPickerEnabled(app)) app_intercom_runtime.Runtime(App).collectPeerScan(app);
+            }
             reconcileFilePicker(app, agent);
             app.harvestDirectoryCompletion(filePickerEligible(app, agent));
         }
@@ -1305,17 +1337,244 @@ pub fn CompletionRuntime(comptime App: type) type {
             if (comptime runtime_profile.allows(App, .file_index)) app.input_runtime.picker.draft.file_completion.distrust();
         }
 
+        const MentionView = struct {
+            rows: []const mention_picker.AgentRow = &.{},
+            order: mention_picker.Order = .{ .before = &.{}, .after = &.{} },
+            highlighted: ?usize = null,
+            stale_agent: bool = false,
+            file_count: usize = 0,
+        };
+
+        fn viewerSessionId(app: *App, agent: *AppAgent) ?[]const u8 {
+            if (comptime !agents.hasAgentField(App, "session_persistence")) return null;
+            if (comptime agents.hasAgentField(App, "role") and agents.hasAgentField(App, "root_instance")) {
+                if (agent.role == .subagent) {
+                    const root = agent.root_instance orelse &app.main_agent;
+                    return app_session_runtime.Runtime(App).activeSessionId(root);
+                }
+            }
+            return app_session_runtime.Runtime(App).activeSessionId(agent);
+        }
+
+        fn viewerPermissionMode(app: *App, agent: *AppAgent) types.PermissionMode {
+            if (comptime agents.hasAgentField(App, "permission_mode")) {
+                if (comptime agents.hasAgentField(App, "role") and agents.hasAgentField(App, "root_instance")) {
+                    if (agent.role == .subagent) {
+                        if (agent.root_instance) |root| return root.permission_mode orelse .ask;
+                        return app.main_agent.permission_mode orelse .ask;
+                    }
+                }
+                return agent.permission_mode orelse .ask;
+            }
+            if (comptime @hasField(App, "permission_engine") and @hasField(@FieldType(App, "permission_engine"), "mode")) {
+                return app.permission_engine.mode;
+            }
+            return .ask;
+        }
+
+        fn mentionVisibleRows(app: *App, agent: *AppAgent) u16 {
+            if (comptime @hasField(App, "shell") and @hasField(@FieldType(App, "shell"), "layout") and agents.hasAgentField(App, "worker")) {
+                const budget = footerRowBudget(app, agent) catch return picker_presentation.filePickerReservedRows(app.shell.layout.rows, 0, 0);
+                return picker_presentation.filePickerReservedRows(app.shell.layout.rows, budget.input_extra, budget.banner_rows);
+            }
+            return picker_presentation.filePickerReservedRows(40, 0, 0);
+        }
+
+        fn mentionPickerView(app: *App, agent: *AppAgent) MentionView {
+            if (comptime !mentionPickerSupported()) return .{};
+            if (!mentionPickerEnabled(app)) return .{};
+            const picker = &app.input_runtime.picker;
+            const query = picker.activeFilePickerQuery(&app.input_runtime.edit_state) orelse return .{};
+            if (!filePickerEligible(app, agent)) return .{};
+            var decoded_storage: [file_index.max_path_len]u8 = undefined;
+            const typed = query.decoded_query(&decoded_storage) catch query.query;
+            if (std.mem.findScalar(u8, typed, '/') != null) return .{};
+
+            if (comptime @hasField(App, "child_agents")) {
+                app_agents_runtime.Runtime(App).mentionRows(app, agent, &picker.agent_rows) catch |err| {
+                    debug_trace.logf("input", "agent rows unavailable err={s}", .{@errorName(err)});
+                    picker.agent_rows.clearRetainingCapacity();
+                };
+            } else {
+                picker.agent_rows.clearRetainingCapacity();
+            }
+
+            const viewer_id = viewerSessionId(app, agent);
+            const viewer_host = app_intercom_runtime.Runtime(App).currentHost(app);
+            const viewer_mode = viewerPermissionMode(app, agent);
+            const workspace_root: []const u8 = if (comptime @hasField(App, "workspace_root")) app.workspace_root else "";
+            for (app_intercom_runtime.Runtime(App).cachedPeers(app)) |peer| {
+                if (viewer_id) |own| if (std.mem.eql(u8, own, peer.id)) continue;
+                if (viewer_host.len > 0 and !std.mem.eql(u8, viewer_host, peer.host)) continue;
+                if (!agent_mentions.isPeerHandle(peer.handle)) continue;
+                const folder_base = std.Io.Dir.path.basename(peer.folder);
+                const folder_label = if (folder_base.len > 0) folder_base else peer.folder;
+                picker.agent_rows.append(app.alloc, .{
+                    .id = peer.id,
+                    .mention = peer.handle,
+                    .kind = .peer,
+                    .folder = folder_label,
+                    .same_folder = workspace_root.len > 0 and std.mem.eql(u8, peer.folder, workspace_root),
+                    .state = peer.state_label,
+                    .full_access_mismatch = mention_picker.isFullAccessMismatch(types.PermissionMode.parse(peer.mode), viewer_mode),
+                    .title = peer.title,
+                    .activity_ms = peer.activity_ms,
+                }) catch |err| {
+                    debug_trace.logf("input", "peer rows truncated err={s}", .{@errorName(err)});
+                    break;
+                };
+            }
+
+            const rows = picker.agent_rows.items;
+            picker.agent_order.resize(app.alloc, rows.len) catch return .{};
+            var path_storage: [file_completion_state.capacity][]const u8 = undefined;
+            const file_items = filePickerView(app).items;
+            const shown_files = file_items[0..@min(file_items.len, path_storage.len)];
+            for (shown_files, path_storage[0..shown_files.len]) |item, *path| path.* = item.path;
+            const best_file_class = mention_picker.bestFileClass(path_storage[0..shown_files.len], typed);
+            const listed = mention_picker.order(rows, typed, file_items.len > 0, best_file_class, picker.agent_order.items);
+            var view: MentionView = .{ .rows = rows, .order = listed, .file_count = file_items.len };
+            switch (picker.draft.mention_highlight) {
+                .top => view.highlighted = if (listed.before.len > 0 or (file_items.len == 0 and listed.count() > 0)) 0 else null,
+                .files => view.highlighted = if (file_items.len == 0 and listed.count() > 0) 0 else null,
+                .agent => |key| {
+                    view.highlighted = listed.placeOf(rows, &key);
+                    view.stale_agent = view.highlighted == null;
+                },
+            }
+            return view;
+        }
+
+        /// Returns the flat-list mention rows the footer draws beside the `@`
+        /// file rows. Borrows `picker.agent_rows_shown` until the next call.
+        pub fn mentionFooterRows(app: *App, agent: *AppAgent) picker_presentation.MentionRows {
+            if (comptime !mentionPickerSupported()) return .{};
+            const view = mentionPickerView(app, agent);
+            if (view.order.count() == 0) return .{};
+            const picker = &app.input_runtime.picker;
+            const shown = &picker.agent_rows_shown;
+            shown.clearRetainingCapacity();
+            shown.ensureTotalCapacity(app.alloc, view.order.count()) catch return .{};
+            for (0..view.order.count()) |place| shown.appendAssumeCapacity(view.rows[view.order.at(place)]);
+            const before = view.order.before.len;
+            const window_start = if (view.file_count == 0) blk: {
+                const updated = picker_presentation.updateEdgeScrollPickerWindowStart(
+                    picker.draft.mention_window_start,
+                    view.order.count(),
+                    view.highlighted orelse 0,
+                    mentionVisibleRows(app, agent),
+                );
+                picker.draft.mention_window_start = updated;
+                break :blk updated;
+            } else 0;
+            return .{
+                .agents_before = shown.items[0..before],
+                .agents_after = shown.items[before..],
+                .agent_selected = view.highlighted,
+                .window_start = window_start,
+            };
+        }
+
+        fn insertMentionRow(app: *App, agent: *AppAgent, row: mention_picker.AgentRow, max_input_len: usize) !edit_contract.InsertResult {
+            const query = app.input_runtime.picker.activeFilePickerQuery(&app.input_runtime.edit_state) orelse return .inactive;
+            if (!file_picker_path.isRepresentable(row.mention) or row.mention.len > agent_mentions.max_id_bytes) return .inactive;
+            if (row.kind.isPeer() and !agent_mentions.isPeerHandle(row.mention)) return .inactive;
+            if (!row.kind.isPeer() and row.kind == .parent and !agent_mentions.isAgentName(row.mention)) return .inactive;
+
+            const items = app.input_runtime.edit_state.input.items;
+            const replace_start = query.at_offset;
+            const replace_end = query.replace_end;
+            const tail = items[replace_end..];
+            const reuses_terminator = tail.len > 0 and picker_state.isFilePickerTerminator(tail[0]);
+            const adds_terminator = !reuses_terminator;
+
+            var buf: [1 + agent_mentions.max_id_bytes + 1]u8 = undefined;
+            buf[0] = '@';
+            @memcpy(buf[1..][0..row.mention.len], row.mention);
+            var len: usize = 1 + row.mention.len;
+            const separator_offset = replace_start + len;
+            if (adds_terminator) {
+                buf[len] = ' ';
+                len += 1;
+            }
+            const cursor_after = replace_start + len + @intFromBool(reuses_terminator);
+            const result = try app.input_runtime.replacementState(&agent.pending_images).replaceRangeBounded(
+                app.alloc,
+                .{ .start = replace_start, .end = replace_end },
+                buf[0..len],
+                cursor_after,
+                max_input_len,
+            );
+            if (result == .inserted) {
+                if (adds_terminator) {
+                    app.input_runtime.entities.markFileCompletionSeparator(
+                        app.input_runtime.edit_state.input.items,
+                        app.input_runtime.edit_state.cursor,
+                        separator_offset,
+                    );
+                }
+                app.input_runtime.picker.resetInlinePickerEpisode();
+                if (comptime mentionPickerSupported()) app_intercom_runtime.Runtime(App).requestPeerScan(app, null, null);
+                debug_trace.logf("input", "mention inserted kind={s} name_bytes={d}", .{ @tagName(row.kind), row.mention.len });
+            }
+            return result;
+        }
+
         fn navigateFilePicker(app: *App, agent: *AppAgent, delta: i32) void {
             reconcileFilePicker(app, agent);
             if (!filePickerEligible(app, agent)) return;
             const picker = &app.input_runtime.picker;
-            picker.draft.file_completion.navigate(&picker.draft.file_completion_index, &picker.draft.file_completion_window_start, delta);
+            const files = &picker.draft.file_completion;
+            if (comptime mentionPickerSupported()) {
+                if (mentionPickerEnabled(app)) {
+                    const view = mentionPickerView(app, agent);
+                    if (view.order.count() > 0) {
+                        switch (mention_picker.step(view.order, view.file_count, view.highlighted, picker.draft.file_completion_index, delta)) {
+                            .agent => |place| {
+                                picker.draft.mention_highlight = if (mention_picker.AgentKey.of(view.rows[view.order.at(place)])) |key| .{ .agent = key } else .files;
+                                if (view.file_count == 0) {
+                                    picker.draft.mention_window_start = picker_presentation.updateEdgeScrollPickerWindowStart(
+                                        picker.draft.mention_window_start,
+                                        view.order.count(),
+                                        place,
+                                        mentionVisibleRows(app, agent),
+                                    );
+                                }
+                            },
+                            .within_files => {
+                                picker.draft.mention_highlight = .files;
+                                files.navigate(&picker.draft.file_completion_index, &picker.draft.file_completion_window_start, delta);
+                            },
+                            .first_file, .last_file => {
+                                picker.draft.mention_highlight = .files;
+                                files.rejectSelection();
+                                files.navigate(&picker.draft.file_completion_index, &picker.draft.file_completion_window_start, delta);
+                            },
+                        }
+                        return;
+                    }
+                    picker.draft.mention_highlight = .files;
+                }
+            }
+            files.navigate(&picker.draft.file_completion_index, &picker.draft.file_completion_window_start, delta);
         }
 
         pub fn autocompleteFilePickerSelection(app: *App, agent: *AppAgent, max_input_len: usize) !edit_contract.InsertResult {
             if (comptime !runtime_profile.allows(App, .file_index)) return .inactive;
             reconcileFilePicker(app, agent);
             if (!filePickerEligible(app, agent)) return .inactive;
+            if (comptime mentionPickerSupported()) {
+                if (mentionPickerEnabled(app)) {
+                    const view = mentionPickerView(app, agent);
+                    if (view.stale_agent) {
+                        debug_trace.logf("input", "mention autocomplete refused reason=row_gone", .{});
+                        app.input_runtime.picker.draft.mention_highlight = .top;
+                        app.shell.render_requests.request(.footer);
+                        return .inactive;
+                    }
+                    if (view.highlighted) |place| return try insertMentionRow(app, agent, view.rows[view.order.at(place)], max_input_len);
+                }
+            }
             const selection = resolveFilePickerSelection(app) orelse {
                 const picker = &app.input_runtime.picker;
                 const status = filePickerView(app).status;
@@ -1403,6 +1662,17 @@ pub fn CompletionRuntime(comptime App: type) type {
             if (comptime !runtime_profile.allows(App, .file_index)) return null;
             reconcileFilePicker(app, agent);
             if (!filePickerOwnsSurface(app, agent)) return null;
+            if (comptime mentionPickerSupported()) {
+                if (mentionPickerEnabled(app)) {
+                    const view = mentionPickerView(app, agent);
+                    if (view.stale_agent) {
+                        debug_trace.logf("input", "mention select refused reason=row_gone", .{});
+                        app.input_runtime.picker.draft.mention_highlight = .top;
+                        return .inactive;
+                    }
+                    if (view.highlighted) |place| return try insertMentionRow(app, agent, view.rows[view.order.at(place)], max_input_len);
+                }
+            }
             const selection = resolveFilePickerSelection(app) orelse {
                 if (app.input_runtime.picker.draft.file_completion.acceptedEmpty()) return null;
                 return .inactive;
@@ -3860,4 +4130,177 @@ test "closeComposerMenusForPicker closes app.mcp host menu without mcpHostMenuKe
     try std.testing.expectEqual(@as(usize, 1), app.mcp.close_calls);
     try std.testing.expect(!app.mcp.active);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+}
+
+var mention_test_wake_event: std.Io.Event = .unset;
+
+fn onMentionTestWake() void {
+    const io_mod = @import("../shared/io.zig");
+    mention_test_wake_event.set(io_mod.getIo());
+}
+
+test "mention picker Tab and Enter complete plain handle.<id4>, persist window_start at zero files, and stay dark when walkie_talkie is off" {
+    const builtin = @import("builtin");
+    if (comptime !experiment_build.native or !app_intercom_runtime.supported or host_target.is_wasm or builtin.single_threaded) {
+        return error.SkipZigTest;
+    }
+    const intercom = @import("../intercom/intercom.zig");
+    const io_mod = @import("../shared/io.zig");
+    const loop_wake = @import("../agent/loop_wake.zig");
+    const testing_event = @import("../shared/testing_event.zig");
+
+    const FakeV2 = struct {
+        session_id: []const u8,
+        pub fn id(self: *const @This()) []const u8 {
+            return self.session_id;
+        }
+    };
+    const MentionTestApp = struct {
+        alloc: std.mem.Allocator,
+        workspace_root: []const u8 = "/Users/example/repo",
+        intercom: app_intercom_runtime.State = .{},
+        input_runtime: core_input_runtime.Runtime = .{},
+        main_agent: struct {
+            role: agents.Role = .instance,
+            pending_images: std.ArrayList(types.ImageAttachment) = .empty,
+            stream: types.StreamState = .{},
+            permission_mode: ?types.PermissionMode = .ask,
+            session_persistence: struct {
+                session_picker: struct { active: bool = false } = .{},
+                v2: ?*FakeV2 = null,
+                js_host_session: ?struct { state: struct { id: []const u8 } } = null,
+            } = .{},
+        } = .{},
+        shell: struct { render_requests: render_request.RenderRequestState = .{} } = .{},
+
+        pub fn harvestDirectoryCompletion(_: *@This(), _: bool) void {}
+        pub fn slashRegistry(_: *const @This()) command_specs.SlashRegistry {
+            return .{};
+        }
+        fn deinit(self: *@This()) void {
+            self.input_runtime.deinit(self.alloc);
+            self.main_agent.pending_images.deinit(self.alloc);
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "fx", .fromMode(0o700));
+    var fx_dir = try tmp.dir.openDir(io, "fx", .{ .iterate = true });
+    defer fx_dir.close(io);
+    const dirs = try intercom.openScopeFolder(io, fx_dir, "mention-scope");
+
+    const rt = CompletionRuntime(MentionTestApp);
+    const intercom_rt = app_intercom_runtime.Runtime(MentionTestApp);
+    var self_v2: FakeV2 = .{ .session_id = "self-sess" };
+    var app: MentionTestApp = .{ .alloc = alloc };
+    defer app.deinit();
+    defer intercom_rt.withdrawAll(&app);
+    defer loop_wake.disarm();
+    app.main_agent.session_persistence.v2 = &self_v2;
+    app.intercom.enabled = true;
+    app.intercom.dirs = dirs;
+    const host = "local-host";
+    @memcpy(app.intercom.host_buf[0..host.len], host);
+    app.intercom.host_len = host.len;
+
+    var offer_self = try intercom.Offer.take(io, dirs.scope, "self-sess");
+    defer offer_self.withdraw(io, dirs.scope);
+    try offer_self.write(io, dirs.scope, .{ .id = "self-sess", .title = "me", .folder = "/Users/example/repo", .mode = "ask", .state = .idle, .activity_ms = 500, .pid = 1, .started_ms = 1, .host = host });
+
+    var offer_a = try intercom.Offer.take(io, dirs.scope, "sess-example-1");
+    defer offer_a.withdraw(io, dirs.scope);
+    try offer_a.write(io, dirs.scope, .{ .id = "sess-example-1", .title = "api", .folder = "/Users/example/repo", .mode = "full-access", .state = .working, .activity_ms = 300, .pid = 2, .started_ms = 1, .host = host });
+
+    var offer_b = try intercom.Offer.take(io, dirs.scope, "cand-251046");
+    defer offer_b.withdraw(io, dirs.scope);
+    try offer_b.write(io, dirs.scope, .{ .id = "cand-251046", .title = "web", .folder = "/Users/example/other", .mode = "auto", .state = .idle, .activity_ms = 400, .pid = 3, .started_ms = 1, .host = host });
+
+    var offer_foreign = try intercom.Offer.take(io, dirs.scope, "foreign-1");
+    defer offer_foreign.withdraw(io, dirs.scope);
+    try offer_foreign.write(io, dirs.scope, .{ .id = "foreign-1", .title = "remote", .folder = "/Users/example/repo", .mode = "ask", .state = .idle, .activity_ms = 900, .pid = 4, .started_ms = 1, .host = "other-host" });
+
+    // Flag off: zero peer/subagent rows and zero scans even when `intercom.enabled` is true.
+    const prev_flag = experiments.on(.walkie_talkie);
+    defer experiments.forceForTest(.walkie_talkie, prev_flag);
+    experiments.forceForTest(.walkie_talkie, false);
+    try app.input_runtime.textReplacementState().replace(alloc, "hi @");
+    rt.reconcileFilePicker(&app, &app.main_agent);
+    try std.testing.expectEqual(@as(usize, 0), app.intercom.peer_scan_started_count);
+    try std.testing.expectEqual(@as(usize, 0), rt.mentionFooterRows(&app, &app.main_agent).agentCount());
+
+    // Flag on: one async scan for the `@` occurrence; typing more at same offset keeps count at 1.
+    experiments.forceForTest(.walkie_talkie, true);
+    mention_test_wake_event = .unset;
+    loop_wake.arm(onMentionTestWake);
+    rt.reconcileFilePicker(&app, &app.main_agent);
+    try app.input_runtime.edit_state.insertSlice(alloc, "ro");
+    rt.reconcileFilePicker(&app, &app.main_agent);
+    try std.testing.expectEqual(@as(usize, 1), app.intercom.peer_scan_started_count);
+    try std.testing.expect(testing_event.setInTime(&mention_test_wake_event));
+    loop_wake.disarm();
+    rt.collectFilePickerFacts(&app, &app.main_agent);
+
+    const footer = rt.mentionFooterRows(&app, &app.main_agent);
+    try std.testing.expectEqual(@as(usize, 2), footer.agentCount());
+    // Same-folder peer `sess-example-1` (`round-yak.22f7`) ranks above other-folder peer.
+    try std.testing.expectEqualStrings("round-yak.22f7", footer.agents_before[0].mention);
+    try std.testing.expect(footer.agents_before[0].full_access_mismatch);
+    try std.testing.expect(!footer.agents_before[1].full_access_mismatch);
+    // Viewer in full access suppresses mismatch badge.
+    app.main_agent.permission_mode = .yolo;
+    try std.testing.expect(!rt.mentionFooterRows(&app, &app.main_agent).agents_before[0].full_access_mismatch);
+    app.main_agent.permission_mode = .ask;
+
+    // Tab completes highlighted peer row as plain `@handle.<id4> ` (needs_quotes == false).
+    const encoded = try file_picker_path.encode(alloc, "round-yak.22f7", .{});
+    defer alloc.free(encoded);
+    try std.testing.expectEqualStrings("@round-yak.22f7", encoded);
+    try std.testing.expect(agent_mentions.isPeerHandle("round-yak.22f7"));
+    try std.testing.expect(!agent_mentions.isAgentName("round-yak.22f7"));
+    try std.testing.expect("round-yak.22f7".len <= agent_mentions.max_name_bytes);
+
+    try std.testing.expectEqual(edit_contract.InsertResult.inserted, try rt.autocompleteFilePickerSelection(&app, &app.main_agent, 4096));
+    try std.testing.expectEqualStrings("hi @round-yak.22f7 ", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(agent_mentions.readsIn(app.input_runtime.edit_state.input.items, 3, "round-yak.22f7"));
+
+    // Slash query produces zero mention rows.
+    try app.input_runtime.textReplacementState().replace(alloc, "@src/ro");
+    try std.testing.expectEqual(@as(usize, 0), rt.mentionFooterRows(&app, &app.main_agent).agentCount());
+
+    // Enter selects highlighted peer row; also verifies persisted `mention_window_start` at 0 files.
+    var extra_offers: [10]intercom.Offer = undefined;
+    var extra_ids: [10][12]u8 = undefined;
+    var opened: usize = 0;
+    defer for (0..opened) |i| extra_offers[i].withdraw(io, dirs.scope);
+    for (0..10) |i| {
+        const eid = try std.mem.print(&extra_ids[i], "peer-extra-{d}", .{i});
+        extra_offers[i] = try intercom.Offer.take(io, dirs.scope, eid);
+        opened += 1;
+        try extra_offers[i].write(io, dirs.scope, .{ .id = eid, .title = "t", .folder = "/Users/example/repo", .mode = "ask", .state = .idle, .activity_ms = @intCast(10 + i), .pid = @intCast(10 + i), .started_ms = 1, .host = host });
+    }
+    try app.input_runtime.textReplacementState().replace(alloc, "@");
+    mention_test_wake_event = .unset;
+    loop_wake.arm(onMentionTestWake);
+    rt.reconcileFilePicker(&app, &app.main_agent);
+    try std.testing.expect(testing_event.setInTime(&mention_test_wake_event));
+    loop_wake.disarm();
+    rt.collectFilePickerFacts(&app, &app.main_agent);
+
+    try std.testing.expectEqual(@as(usize, 12), rt.mentionFooterRows(&app, &app.main_agent).agentCount());
+    for (0..10) |_| rt.navigateFilePicker(&app, &app.main_agent, 1);
+    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.picker.draft.mention_window_start);
+    try std.testing.expectEqual(@as(usize, 1), rt.mentionFooterRows(&app, &app.main_agent).window_start);
+
+    // Flag off hides rows even after snapshot was populated.
+    experiments.forceForTest(.walkie_talkie, false);
+    try std.testing.expectEqual(@as(usize, 0), rt.mentionFooterRows(&app, &app.main_agent).agentCount());
+    experiments.forceForTest(.walkie_talkie, true);
+
+    const enter_res = (try rt.submitFilePickerOnEnter(&app, &app.main_agent, 4096)).?;
+    try std.testing.expectEqual(edit_contract.InsertResult.inserted, enter_res);
+    try std.testing.expect(std.mem.startsWith(u8, app.input_runtime.edit_state.input.items, "@"));
+    try std.testing.expect(std.mem.endsWith(u8, app.input_runtime.edit_state.input.items, " "));
 }

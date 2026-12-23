@@ -6,7 +6,11 @@
 
 const std = @import("std");
 const experiment_build = @import("../config/experiment_build.zig");
+const experiments = @import("../config/experiments.zig");
+const host_target = @import("../hosts/target.zig");
 const intercom = @import("../intercom/intercom.zig");
+const agent_mentions = @import("../agent_mentions/agent_mentions.zig");
+const mention_picker = @import("../input/mention_picker.zig");
 const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const builtin = @import("builtin");
 const agents = @import("../agents/agents.zig");
@@ -4854,6 +4858,49 @@ pub fn Runtime(comptime App: type) type {
             stopWorkers(app.child_agents.items);
             if (comptime agents.hasAgentField(App, "mcp_call")) app.main_agent.mcp_call.end();
             stopCommands(&app.main_agent, mode);
+        }
+
+        /// The subagents and parent `screen`'s composer can mention, in switch
+        /// order: its own subagents, siblings on its parent's host, and its
+        /// parent via `parent_mention_name`. Never `screen` itself and never
+        /// another instance's subagents. Empty when `walkie_talkie` is off.
+        /// Main loop only; slices borrow the agents' strings until modified.
+        pub fn mentionRows(app: *App, screen: *AppAgent, out: *std.ArrayList(mention_picker.AgentRow)) !void {
+            out.clearRetainingCapacity();
+            if (comptime !experiment_build.native or !intercom.supported or host_target.is_wasm) return;
+            if (!walkieTalkieOn(app) or !experiments.on(.walkie_talkie)) return;
+            const own_host = app_session_runtime.Runtime(App).ownSubagentHost(screen);
+            const screen_child = hostedOf(app, screen);
+            const parent_host: ?*subagent_tool_host.Runtime = if (screen_child) |child| hostOf(app, child) else null;
+            var order: std.ArrayList(?*ChildAgent) = .empty;
+            defer order.deinit(app.alloc);
+            try fullSwitchList(app, &order);
+            for (order.items) |target| {
+                const child = target orelse continue;
+                if (child.agent.role != .subagent or &child.agent == screen) continue;
+                const host = hostOf(app, child);
+                const kind: mention_picker.Kind = if (own_host != null and host == own_host)
+                    .child
+                else if (parent_host != null and host == parent_host)
+                    .sibling
+                else
+                    continue;
+                try out.append(app.alloc, .{
+                    .id = child.id,
+                    .mention = child.displayName(),
+                    .kind = kind,
+                    .state = stateOf(app, child).label(),
+                    .title = purposeOf(child),
+                });
+            }
+            const host = parent_host orelse return;
+            const owner = ownerOf(app, host) orelse return;
+            try out.append(app.alloc, .{
+                .id = host.root_id,
+                .mention = agent_mentions.parent_mention_name,
+                .kind = .parent,
+                .state = stateOf(app, hostedOf(app, owner)).label(),
+            });
         }
 
         /// Closes the hand-offs at shutdown, releasing every slot thread still
