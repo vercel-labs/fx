@@ -5476,6 +5476,13 @@ const App = struct {
                     .forward => |forwarded| {
                         const batch = forwarded.slice();
                         for (batch, 0..) |forwarded_byte, index| {
+                            if (forwarded.held_across_gap and
+                                forwarded.gap_prefix_len > 0 and
+                                index == forwarded.gap_prefix_len)
+                            {
+                                self.terminal_input_runtime.terminal_cursor_probe.noteDeliveryEnd();
+                                self.terminal_input_runtime.terminal_action_decoder.noteDeliveryEnd();
+                            }
                             try self.handleAfterLaunchCursorByteWithReplay(
                                 forwarded_byte,
                                 index < forwarded.held_prefix_len,
@@ -5539,6 +5546,12 @@ const App = struct {
     fn handleForwardedProbeBatch(self: *App, forwarded: cursor_probe.ForwardBytes) !void {
         const batch = forwarded.slice();
         for (batch, 0..) |byte, index| {
+            if (forwarded.held_across_gap and
+                forwarded.gap_prefix_len > 0 and
+                index == forwarded.gap_prefix_len)
+            {
+                self.terminal_input_runtime.terminal_action_decoder.noteDeliveryEnd();
+            }
             try self.handleTerminalInputByteWithReplay(byte, index < forwarded.held_prefix_len);
             if (self.should_exit) {
                 traceForwardedDropAfterExit("cursor probe", batch.len - index - 1);
@@ -5600,6 +5613,14 @@ const App = struct {
                     InputAppRuntime.adoptAbandonedControlString(self, now_ms);
                 }
                 for (batch, 0..) |forwarded_byte, index| {
+                    if (forwarded.held_across_gap and
+                        forwarded.held_prefix_len > 0 and
+                        index == forwarded.held_prefix_len)
+                    {
+                        self.terminal_input_runtime.terminal_launch_cursor.noteDeliveryEnd();
+                        self.terminal_input_runtime.terminal_cursor_probe.noteDeliveryEnd();
+                        self.terminal_input_runtime.terminal_action_decoder.noteDeliveryEnd();
+                    }
                     try self.handleAfterThemeMonitorByte(forwarded_byte);
                     if (self.should_exit) {
                         traceForwardedDropAfterExit("theme monitor", batch.len - index - 1);
@@ -10690,12 +10711,15 @@ test "held incomplete CSI completed by non-reply letter latches sticky guard whi
                 app.shell.render_requests.request(.modal);
                 try flushFrameForTest(&app);
 
-                // Read 1: incomplete CSI prefix held across delivery end.
-                for (prefix) |byte| try app.handleTerminalInputByte(byte);
+                // Read 1: incomplete CSI prefix held across delivery end through the
+                // full `theme_monitor -> launch_cursor -> cursor_probe -> decoder`
+                // pipeline (reproducing private CSI `ESC[?` / `ESC[?1;2` held in
+                // `theme_monitor` during its 75 ms candidate window).
+                for (prefix) |byte| try app.handleThemeMonitorByte(byte);
                 try App.loopSettleInputDeliveryEpoch(&app);
 
                 // Read 2: user types 'n' (completing CSI into unrecognized .ignore).
-                try app.handleTerminalInputByte('n');
+                try app.handleThemeMonitorByte('n');
                 try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
                 try std.testing.expect(app.terminal_input_runtime.orphanDiscardHintActive());
 
@@ -10705,10 +10729,11 @@ test "held incomplete CSI completed by non-reply letter latches sticky guard whi
                 }
 
                 // Enter must be blocked by the sticky guard.
-                try app.handleTerminalInputByte('\r');
+                try app.handleThemeMonitorByte('\r');
                 const trace = try trace_log.read(alloc);
                 defer alloc.free(trace);
                 try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "approval response submitted"));
+                try std.testing.expect(std.mem.find(u8, trace, "held csi completed by non-reply byte") != null);
                 try std.testing.expect(std.mem.find(u8, trace, "reason=dropped_input_before_enter") != null);
                 switch (surface) {
                     .command_approval, .file_approval => try std.testing.expect(app.main_agent.approval_prompt.isActive()),
@@ -10716,7 +10741,7 @@ test "held incomplete CSI completed by non-reply letter latches sticky guard whi
                 }
 
                 // Trusted arrow clears the sticky guard cleanly.
-                for ("\x1b[B") |byte| try app.handleTerminalInputByte(byte);
+                for ("\x1b[B") |byte| try app.handleThemeMonitorByte(byte);
                 try std.testing.expect(!app.terminal_input_runtime.decision_dropped_input_guard);
                 try std.testing.expect(!app.terminal_input_runtime.orphanDiscardHintActive());
             }
