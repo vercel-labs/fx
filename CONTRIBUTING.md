@@ -306,9 +306,9 @@ Other runs start only on request:
 
 | Run | Command |
 | --- | --- |
-| macOS checks on a PR | Add the `macos` or `ci:macos` label |
+| macOS checks on a PR | Add the `macos` or `ci:macos` label, then re-run `PR` (`gh run rerun <run-id>`) or close and reopen the PR |
 | Full macOS E2E | `gh workflow run nightly.yml --ref your-branch -f suite=macos-e2e` |
-| libfx durable-session and TLA+ model checks | Add the `ci:sdk` / `ci:tla-*` label, or `gh workflow run nightly.yml --ref your-branch -f suite=tla` / `-f suite=sdk-model` |
+| libfx durable-session and TLA+ model checks | Add the `ci:sdk` / `ci:tla-*` label and re-run `PR`, or run `gh workflow run nightly.yml --ref your-branch -f suite=tla` / `-f suite=sdk-model` |
 | PGSO qualification | `gh workflow run pgso-macos-arm64.yml --ref your-branch` |
 | Linux PGSO qualification | `gh workflow run pgso-linux-arm64.yml --ref your-branch` or `pgso-linux-x86_64.yml` |
 | Live ACP suite | `gh workflow run nightly.yml --ref your-branch -f suite=acp-live` |
@@ -316,9 +316,9 @@ Other runs start only on request:
 | Agent capacity benchmark | `gh workflow run nightly.yml --ref your-branch -f suite=agent-capacity` |
 | libfx runtime benchmark | `gh workflow run nightly.yml --ref your-branch -f suite=libfx-ttft` |
 | Fuzzing of one target | `gh workflow run nightly.yml --ref your-branch -f suite=fuzz -f target=<target>` |
-| Unit tests with ThreadSanitizer | Add the `ci:tsan` label, or `gh workflow run nightly.yml --ref your-branch -f suite=tsan` |
+| Unit tests with ThreadSanitizer | Add the `ci:tsan` label and re-run `PR`, or run `gh workflow run nightly.yml --ref your-branch -f suite=tsan` |
 
-Only maintainers can start these runs or add the `ci:macos` label, and `gh workflow run --ref` takes only branches in `vercel-labs/fx`. For a fork pull request, ask a maintainer to add `ci:macos`, and then a push or a close and reopen starts the macOS run. If CI doesn't start at all on your first pull request, a maintainer may need to approve the workflow run.
+Only maintainers can start these runs or add the `ci:macos` label, and `gh workflow run --ref` takes only branches in `vercel-labs/fx`. Adding a label never cancels or restarts a running `PR` check; re-run `PR` (`gh run rerun <run-id>`), push, or close and reopen so `Plan` reads the updated labels. Pull requests targeting a non-`main` branch run no `PR` check until retargeted to `main` and reopened or pushed. If CI doesn't start at all on your first pull request, a maintainer may need to approve the workflow run.
 
 ## Mark it ready for review
 
