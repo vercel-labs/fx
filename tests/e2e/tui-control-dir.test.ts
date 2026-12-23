@@ -18,6 +18,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
+import { stripCarriedContextNotes } from "./tool-result-json";
 import { spawnFxSync } from "./fx-spawn";
 import { savedSession, savedText, savedToolResults, sessionDir } from "./saved-sessions";
 import {
@@ -1092,7 +1093,7 @@ describe.skipIf(SKIP)("tui: --control-dir external control channel", () => {
           .flatMap((message) => (Array.isArray(message.content) ? message.content : []))
           .filter((part: any) => part.type === "tool-result" && part.toolCallId === callId)
           .map((part: any) => (typeof part.output?.value === "string" ? part.output.value : JSON.stringify(part.output)))
-          .map((output: string) => output.split("\n\n<fx-context-update>")[0]!);
+          .map((output: string) => stripCarriedContextNotes(output));
 
       gateway = startDynamicFakeGateway(async (body) => {
         if (resultsFor(body).length > 0) {
