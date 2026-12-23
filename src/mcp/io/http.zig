@@ -996,10 +996,15 @@ const quiet_wait_ms = 200;
 /// How long the test waits for the readers to fill the budget before it asks
 /// for the next answer.
 const server_wait_ms = 500;
-/// How long a fake server keeps a connection that the test never uses.
-const idle_server_wait_ms = 30_000;
 /// The wait between the two requests that let an idle budget expire.
 const poll_step_ms = 20;
+
+/// Blocks until the enclosing test cancels this server task, keeping a
+/// connection open without a fixed-duration sleep (RULES.md R7.3).
+fn waitUntilCanceled() Io.Cancelable!void {
+    var never: std.Io.Event = .unset;
+    return never.wait(testing.io);
+}
 
 /// How long one poll waits while a test watches a socket, and how much of the
 /// test's wait each one takes.
@@ -1829,7 +1834,7 @@ fn hangAfterComment(stream: Io.net.Stream) !void {
     try w.interface.writeAll("\n");
     try w.interface.flush();
     comment_flushed.set(testing.io);
-    try Io.sleep(testing.io, .fromMilliseconds(idle_server_wait_ms), .awake);
+    try waitUntilCanceled();
 }
 
 /// One stream sends a large comment and stays open; the next, one large event.
@@ -1839,7 +1844,7 @@ fn serveCommentThenEvent(server: *Io.net.Server) !void {
     defer hanging.cancel(testing.io) catch {};
     try answerOne(try server.accept(testing.io), 200 * 1024, true);
     // The comment's stream stays open until the test ends.
-    try Io.sleep(testing.io, .fromMilliseconds(idle_server_wait_ms), .awake);
+    try waitUntilCanceled();
 }
 
 test "a large comment doesn't keep the large read from the next large event" {
@@ -1900,7 +1905,7 @@ fn readRequest(r: *Io.Reader) !void {
 /// for the next, until `drop` ends it after the first answer. One the client
 /// ends is held open, unanswered, until the test does. `dropped` is set once
 /// the connection is closed, so a test waits for that instead of a sleep.
-fn answerKept(stream: Io.net.Stream, drop: Drop, requests: *std.atomic.Value(u32), dropped: *std.Io.Event, answered: *std.Io.Event) !void {
+fn answerKept(stream: Io.net.Stream, drop: Drop, requests: *std.atomic.Value(u32), dropped: *std.Io.Event, answered: *std.Io.Event, stopping: *std.Io.Event) !void {
     var closed = false;
     defer if (!closed) stream.close(testing.io);
     var in: [4096]u8 = undefined;
@@ -1909,7 +1914,12 @@ fn answerKept(stream: Io.net.Stream, drop: Drop, requests: *std.atomic.Value(u32
     var w = stream.writer(testing.io, &out);
     const answer = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}";
     while (true) {
-        readRequest(&r.interface) catch return Io.sleep(testing.io, .fromMilliseconds(idle_server_wait_ms), .awake);
+        readRequest(&r.interface) catch {
+            // If cancellation interrupted the read, `std.Io.Threaded` already
+            // consumed the task's cancel state; never wait for a second cancel.
+            if (r.err) |err| if (err == error.Canceled) return error.Canceled;
+            return stopping.wait(testing.io);
+        };
         _ = requests.fetchAdd(1, .monotonic);
         try w.interface.print("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {d}\r\n\r\n", .{answer.len});
         try w.interface.writeAll(answer);
@@ -1937,15 +1947,15 @@ fn answerKept(stream: Io.net.Stream, drop: Drop, requests: *std.atomic.Value(u32
     }
 }
 
-fn serveKept(server: *Io.net.Server, drop: Drop, connections: *std.atomic.Value(u32), requests: *std.atomic.Value(u32), dropped: *std.Io.Event, answered: *std.Io.Event) !void {
+fn serveKept(server: *Io.net.Server, drop: Drop, connections: *std.atomic.Value(u32), requests: *std.atomic.Value(u32), dropped: *std.Io.Event, answered: *std.Io.Event, stopping: *std.Io.Event) !void {
     var answering: [4]?Io.Future(@typeInfo(@TypeOf(answerKept)).@"fn".return_type.?) = @splat(null);
     defer for (&answering) |*a| if (a.*) |*f| f.cancel(testing.io) catch {};
     for (&answering) |*a| {
         const stream = try server.accept(testing.io);
         _ = connections.fetchAdd(1, .monotonic);
-        a.* = try testing.io.concurrent(answerKept, .{ stream, drop, requests, dropped, answered });
+        a.* = try testing.io.concurrent(answerKept, .{ stream, drop, requests, dropped, answered, stopping });
     }
-    try Io.sleep(testing.io, .fromMilliseconds(idle_server_wait_ms), .awake);
+    try stopping.wait(testing.io);
 }
 
 /// A server that keeps connections alive, counting them and the requests on
@@ -1958,6 +1968,9 @@ const Kept = struct {
     dropped: std.Io.Event = .unset,
     /// Set by the test once it has read an answer, so a reset follows it.
     answered: std.Io.Event = .unset,
+    /// Set by `stop` before cancelling so tasks waiting for teardown return
+    /// even if a socket read already consumed cancellation.
+    stopping: std.Io.Event = .unset,
     serving: ?Io.Future(@typeInfo(@TypeOf(serveKept)).@"fn".return_type.?) = null,
     url_buffer: [64]u8 = undefined,
     url: []const u8 = "",
@@ -1972,7 +1985,7 @@ const Kept = struct {
     fn serve(k: *Kept, server: Io.net.Server, drop: Drop) !void {
         k.* = .{ .server = server };
         k.url = try std.mem.print(&k.url_buffer, "http://{f}/mcp", .{k.server.socket.address});
-        k.serving = try testing.io.concurrent(serveKept, .{ &k.server, drop, &k.connections, &k.requests, &k.dropped, &k.answered });
+        k.serving = try testing.io.concurrent(serveKept, .{ &k.server, drop, &k.connections, &k.requests, &k.dropped, &k.answered, &k.stopping });
     }
 
     /// Says the answer is read, so a server that resets after it may.
@@ -2003,6 +2016,7 @@ const Kept = struct {
     }
 
     fn stop(k: *Kept) void {
+        k.stopping.set(testing.io);
         if (k.serving) |*f| f.cancel(testing.io) catch {};
         k.server.deinit(testing.io);
     }
@@ -2354,6 +2368,7 @@ test "a kept connection is used again, unless the client sat idle past max_idle_
         for (1..3) |key| {
             try c.send(key, .post, "{}", &.{});
             try testing.expectEqual(Ending.complete, try endingOf(&c));
+            // Kept sleep: lets the awake clock advance past `max_idle_ms = 0`.
             try Io.sleep(testing.io, .fromMilliseconds(poll_step_ms), .awake);
         }
         try testing.expectEqual(connections, kept.connections.load(.monotonic));
@@ -2456,6 +2471,19 @@ test "a URL with a space or control character is refused before it connects, as 
     try testing.expectEqual(Ending.complete, try endingOf(&c));
     try testing.expectEqual(@as(u32, 1), kept.connections.load(.monotonic));
     try testing.expectEqual(@as(u32, 1), kept.requests.load(.monotonic));
+}
+
+test "Kept.stop returns promptly when a keep-alive connection is still open" {
+    var c: Client = undefined;
+    var kept: Kept = undefined;
+    try kept.start(.keep);
+    try c.init(testing.io, testing.allocator, .{ .url = kept.url });
+    defer c.deinit();
+    try c.send(1, .post, "{}", &.{});
+    try testing.expectEqual(Ending.complete, try endingOf(&c));
+    // Stop the server while the client still holds its idle keep-alive socket,
+    // so cancellation interrupts `answerKept`'s `readRequest` directly.
+    kept.stop();
 }
 
 /// A server on the IPv6 loopback address, or `error.SkipZigTest` on a host

@@ -824,7 +824,7 @@ fn append_pending_steering_after_assistant(
     // A reply with no text and nothing to replay adds no assistant message, as
     // after a cancel (append_immediate_steering_after_cancel). The text is
     // copied: a caller may pass the step's streamed text, which the step frees
-    // before the next request reads the message (`tests/gateway_flow.zig`
+    // before the next request reads the message (`src/core/agent/runtime/tests/gateway_flow.zig`
     // "steering after a reply that follows a provider-run tool keeps the
     // reply's text").
     if (assistant_text.len > 0 or provider_replay != null) {
@@ -12700,8 +12700,10 @@ fn compactWithProgress(
 
 /// What the person reads when the provider writes no compaction block for
 /// this compaction: fx's own summary of every turn follows, which takes
-/// longer than the block.
-fn ownSummaryNotice(reason: compactor.OwnSummaryReason) []const u8 {
+/// longer than the block. Null for a compaction with no request to hand the
+/// provider: only a typed `/compact` has none, and it asked the person first
+/// (`compaction_note.local_compaction_question`).
+fn ownSummaryNotice(reason: compactor.OwnSummaryReason) ?[]const u8 {
     const after = "so fx is writing its own summary of every turn. This can take a few minutes.";
     const too_long = "The conversation is too long for the provider to compact, " ++ after;
     return switch (reason) {
@@ -12714,7 +12716,7 @@ fn ownSummaryNotice(reason: compactor.OwnSummaryReason) []const u8 {
             .truncated => "The provider's compaction reply was not valid text, " ++ after,
         },
         .overflow_recovery => too_long,
-        .no_request => "The provider compacts only right before a request, " ++ after,
+        .no_request => null,
     };
 }
 
@@ -12734,7 +12736,8 @@ const CompactionProgress = struct {
 
     fn ownSummary(context: *anyopaque, reason: compactor.OwnSummaryReason) void {
         const self: *CompactionProgress = @ptrCast(@alignCast(context));
-        self.deps.pushWarningNotice(ownSummaryNotice(reason)) catch |err| {
+        const notice = ownSummaryNotice(reason) orelse return;
+        self.deps.pushWarningNotice(notice) catch |err| {
             debug_trace.logf("compaction", "own summary notice dropped: {s}", .{@errorName(err)});
         };
     }
@@ -13616,6 +13619,10 @@ fn processQueuedPromptLoop(
     // the route binds compacts them all before its first request
     // (`tests/tla/compaction/ProviderCompaction.tla` Refold).
     var refold_kept = try keptReasoningToRefold(arena, deps.agent_stream_provider, compaction_history);
+    // A request of this turn stored the calibration, and no compaction has
+    // cleared it since: a later count of the turn is checked against it
+    // (`Agent.calibrateFromTurnRequest`).
+    var calibrated_in_turn = false;
     // What this turn's automatic compactions achieved, which holds or stops
     // the next one after compactions that made no progress
     // (`tests/tla/compaction/CompactionHold.tla`).
@@ -14761,13 +14768,13 @@ fn processQueuedPromptLoop(
                 }
                 const usable_tokens = size.usable_tokens;
                 const compact_at_tokens = size.compact_at_tokens;
-                const next_compaction = compaction_headway.next(size, measured_request_cost.estimated_input_tokens, overflow_pending or agent.requested_compaction != null or refold_kept != null);
+                const next_compaction = compaction_headway.next(size, measured_request_cost.estimated_input_tokens, overflow_pending or refold_kept != null);
                 if (has_new_compactable_context) switch (next_compaction) {
                     .send => {},
                     .hold => compactor.traceLog(false, "automatic compaction held: the last one made no progress estimated_tokens={d} hold_until_tokens={any} no_progress={d}", .{ measured_request_cost.estimated_input_tokens, compaction_headway.hold_until_tokens, compaction_headway.no_progress }),
                     .compact => if (compaction_headway.hold_until_tokens) |until| {
-                        if (overflow_pending or agent.requested_compaction != null or refold_kept != null)
-                            compactor.traceLog(false, "compaction runs while automatic compaction is held overflow={} manual={} refold={} estimated_tokens={d} hold_until_tokens={d}", .{ overflow_pending, agent.requested_compaction != null, refold_kept != null, measured_request_cost.estimated_input_tokens, until })
+                        if (overflow_pending or refold_kept != null)
+                            compactor.traceLog(false, "compaction runs while automatic compaction is held overflow={} refold={} estimated_tokens={d} hold_until_tokens={d}", .{ overflow_pending, refold_kept != null, measured_request_cost.estimated_input_tokens, until })
                         else
                             compactor.traceLog(false, "automatic compaction hold released estimated_tokens={d} hold_until_tokens={d}", .{ measured_request_cost.estimated_input_tokens, until });
                     },
@@ -14811,10 +14818,8 @@ fn processQueuedPromptLoop(
                         return error.ContextCapacityExceeded;
                     };
                 } else {
-                    const requested_compaction = agent.requested_compaction;
-                    agent.requested_compaction = null;
                     // Only this one counts toward the hold and the stop.
-                    const automatic_compaction = !overflow_pending and requested_compaction == null and refold_kept == null;
+                    const automatic_compaction = !overflow_pending and refold_kept == null;
                     // The pending user is source too, even before the first tool.
                     const active_prefix: types.AssistantHistoryTurn = .{
                         .user = .{ .text = job.prompt, .images = job.images, .work_id = job.work_id, .author = job.author, .input_id = job.input_id },
@@ -14946,10 +14951,7 @@ fn processQueuedPromptLoop(
                             // image or `$skill` steer that the boundary reports
                             // as `.interrupt`, ends the turn as a cancelled
                             // compaction.
-                            if (try step_cancel.steerInStep(&stream_ctx)) {
-                                if (requested_compaction) |requested| agent.requested_compaction = requested;
-                                continue;
-                            }
+                            if (try step_cancel.steerInStep(&stream_ctx)) continue;
                             try step_cancel.interrupt(try step_cancel.stopRequest(&request_recovery, &stream_ctx), .compaction);
                             return;
                         }
@@ -15052,6 +15054,7 @@ fn processQueuedPromptLoop(
                         );
                         if (automatic_compaction) compaction_headway = compaction_headway.compacted(measured_request_cost.estimated_input_tokens);
                         agent.request_token_calibration = null;
+                        calibrated_in_turn = false;
                         skip_next_preflight_refresh = true;
                         // A message queued while the compaction ran must ride the
                         // rebuilt request, not wait for the reply after it.
@@ -16656,13 +16659,13 @@ fn processQueuedPromptLoop(
                 if (trace_count_after_compaction) compactor.traceLog(false, "request after compaction exact_input_tokens={d} estimated_tokens={d}", .{ exact_input_tokens, request_cost.estimated_input_tokens });
                 trace_count_after_compaction = false;
                 if (!ran_provider_tools) {
-                    agent.storeRequestTokenCalibration(try model_provider.routeKey(arena, job.provider, successful_gateway_model), .{
+                    if (agent.calibrateFromTurnRequest(try model_provider.routeKey(arena, job.provider, successful_gateway_model), .{
                         .request = request_cost,
                         .exact_input_tokens = @intCast(@min(
                             exact_input_tokens,
                             std.math.maxInt(usize),
                         )),
-                    });
+                    }, calibrated_in_turn)) calibrated_in_turn = true;
                 }
             }
         }
