@@ -24,7 +24,7 @@ const max_notes_in_a_row: usize = 2;
 const max_indent: usize = 3;
 /// Room for a `user` line, the blank lines after it, and fx's longest header.
 /// Text that needs more is the model's own.
-const max_held_bytes: usize = 256;
+const max_held_bytes: usize = 1024;
 
 const role_line = "user";
 const context_line = "<" ++ model_context_encoding.context_update_tag ++ ">";
@@ -92,6 +92,12 @@ const FenceScan = struct {
 pub const Filter = struct {
     /// The rest of the reply is not the model's own.
     cut: bool = false,
+    /// Where in the reply's text, as pushed, the imitated message starts.
+    cut_at: usize = 0,
+    /// Bytes pushed before the chunk being read.
+    seen: usize = 0,
+    held_at: usize = 0,
+    line_at: usize = 0,
     /// Text that may still belong to an imitated message, from a line start.
     held: [max_held_bytes]u8 = undefined,
     held_len: usize = 0,
@@ -103,10 +109,9 @@ pub const Filter = struct {
     role_seen: bool = false,
     /// The current line passes as it comes.
     passing: bool = false,
-    /// `held` starts inside a line. A provider can end one text part and start
-    /// the next with no line break, so `user` can end a line of joined text.
-    mid_line: bool = false,
-    last_passed: u8 = 0,
+    /// The next byte starts a text part of its own, so an imitated message can
+    /// start there with no line break before it.
+    part_start: bool = false,
     /// The passing line has only blanks so far.
     passing_blank: bool = false,
     blank_lines: usize = 0,
@@ -120,19 +125,21 @@ pub const Filter = struct {
         var from: usize = 0;
         for (chunk, 1..) |byte, end| {
             if (self.cut) return;
-            if (self.fence != null or (self.passing and !self.mayJoin(byte))) {
+            const part_start = self.part_start;
+            self.part_start = false;
+            if (part_start and (byte == role_line[0] or byte == context_line[0]) and self.scan.len < 3) self.passing = false;
+            if (self.passing or self.fence != null) {
                 self.passLineByte(byte);
                 continue;
-            }
-            if (self.passing) {
-                self.passing = false;
-                self.mid_line = true;
             }
             if (self.held_len == self.held.len) {
                 self.passHeldLine(sink);
                 self.passLineByte(byte);
                 continue;
             }
+            const at = self.seen + end - 1;
+            if (self.held_len == 0) self.held_at = at;
+            if (self.held_len == self.line_start) self.line_at = at;
             self.held[self.held_len] = byte;
             self.held_len += 1;
             const step = if (byte == '\n') self.holdLine() else self.holdText();
@@ -150,6 +157,7 @@ pub const Filter = struct {
         if (self.cut) return;
         writeSome(sink, chunk[from .. chunk.len - (self.held_len - self.carried)]);
         self.carried = self.held_len;
+        self.seen += chunk.len;
     }
 
     /// Writes what is still held: the reply or its text ended, so it is the
@@ -159,22 +167,15 @@ pub const Filter = struct {
         if (self.held_len > self.line_start) self.passHeldLine(sink) else self.release(sink);
     }
 
-    /// A tool call came in the reply. The end of a word shows before it; a
-    /// message that has started stays held, since its rest may follow.
-    pub fn toolStarted(self: *Filter, sink: anytype) void {
-        if (self.mid_line) self.passHeldLine(sink);
-    }
-
-    /// Whether `byte` may start fx's own line right after joined text.
-    fn mayJoin(self: *const Filter, byte: u8) bool {
-        if (byte != role_line[0] and byte != context_line[0]) return false;
-        return self.scan.len < 3 and self.last_passed != ' ' and self.last_passed != '\t';
+    /// The text part ended: a tool call, reasoning, or another part follows. A
+    /// message that has started stays held, since its rest may still come.
+    pub fn partEnded(self: *Filter) void {
+        self.part_start = true;
     }
 
     const Step = enum { hold, release, pass, drop_line, drop_before_line, cut };
 
     fn passLineByte(self: *Filter, byte: u8) void {
-        self.last_passed = byte;
         if (byte != '\n') {
             if (byte != ' ' and byte != '\t' and byte != '\r') {
                 self.passing_blank = false;
@@ -204,7 +205,6 @@ pub const Filter = struct {
     }
 
     fn holdLine(self: *Filter) Step {
-        self.mid_line = false;
         self.scan = .{};
         const text = std.mem.trim(u8, self.held[self.line_start..self.held_len], " \t\r\n");
         if (text.len == 0) {
@@ -236,9 +236,11 @@ pub const Filter = struct {
                 self.held_len -= self.line_start;
                 @memmove(self.held[0..self.held_len], self.held[self.line_start..][0..self.held_len]);
                 self.line_start = self.held_len;
+                self.held_at = self.line_at;
             },
             .cut => {
                 self.cut = true;
+                self.cut_at = self.held_at;
                 self.held_len = 0;
             },
             .hold, .release, .pass => unreachable,
@@ -249,12 +251,10 @@ pub const Filter = struct {
     fn passHeldLine(self: *Filter, sink: anytype) void {
         const line = self.held[self.line_start..self.held_len];
         for (line) |byte| self.scan.take(byte);
-        self.last_passed = self.held[self.held_len - 1];
         self.passing_blank = std.mem.trim(u8, line, " \t\r").len == 0;
         if (!self.passing_blank) self.blank_lines = 0;
         self.release(sink);
         self.passing = true;
-        self.mid_line = false;
     }
 
     fn release(self: *Filter, sink: anytype) void {
@@ -329,10 +329,6 @@ test "an imitated message ends the reply at its user line, for every frame fx wr
     try expectOwn("Waiting.\n\n" ++ context_line ++ "\nmodel: x\n", "Waiting.\n\n", true);
     try expectOwn("```\ncode\n```\nuser\n" ++ frame, "```\ncode\n```\n", true);
     try expectOwn("```inline``` text\nuser\n" ++ frame, "```inline``` text\n", true);
-    // Text parts joined with no line break between them.
-    try expectOwn("Let me check.user\n" ++ frame, "Let me check.", true);
-    try expectOwn("Let me checkuser\n\n" ++ frame, "Let me check", true);
-    try expectOwn("Let me check." ++ context_line ++ "\nmodel: x", "Let me check.", true);
 }
 
 test "text that only looks like an imitated message stays as it is" {
@@ -344,6 +340,10 @@ test "text that only looks like an imitated message stays as it is" {
         "user\nis the default role.",
         "users\n" ++ frame,
         "Tell the user\n" ++ frame,
+        "Become superuser\n" ++ frame,
+        "The log has \"user\n" ++ frame ++ "\" in it.",
+        "The block opens with `" ++ context_line ++ "\nmodel: x` in the log.",
+        "Change:\n\n+" ++ context_line ++ "\n+model: x\n",
         "Open the menu, then use sudo as superuser\nand run it.",
         "a <b>u</b> us use.us\nmenu",
         "```text.user\n" ++ frame ++ "\n```",
@@ -391,26 +391,32 @@ test "a chunk of the model's own text passes whole, with no copy" {
     try std.testing.expect(count.last.ptr == chunk.ptr and count.last.len == chunk.len);
 }
 
-test "a tool call shows the end of a word and keeps a started message held" {
+test "a message is found at the start of a text part, and where it starts is known" {
     const alloc = std.testing.allocator;
-    const Case = struct { before: []const u8, shown: []const u8, after: []const u8, all: []const u8, cut: bool };
+    const frame = comptime frame_lines[0];
+    const Case = struct { parts: []const []const u8, own: []const u8, cut_at: ?usize };
     for ([_]Case{
-        .{ .before = "Become superuser", .shown = "Become superuser", .after = "Done.", .all = "Become superuserDone.", .cut = false },
-        .{ .before = "Wait.\nuser\n", .shown = "Wait.\n", .after = frame_lines[0], .all = "Wait.\n", .cut = true },
-        .{ .before = "Wait.\nus", .shown = "Wait.\n", .after = "er\n" ++ frame_lines[0], .all = "Wait.\n", .cut = true },
-        .{ .before = "Wait.\nuser", .shown = "Wait.\n", .after = "", .all = "Wait.\nuser", .cut = false },
+        .{ .parts = &.{ "Let me check.", "user\n" ++ frame }, .own = "Let me check.", .cut_at = 13 },
+        .{ .parts = &.{ "Let me check:", context_line ++ "\nmodel: x" }, .own = "Let me check:", .cut_at = 13 },
+        .{ .parts = &.{ "Wait.\nuser\n", frame }, .own = "Wait.\n", .cut_at = 6 },
+        .{ .parts = &.{ "Wait.\nus", "er\n" ++ frame }, .own = "Wait.\n", .cut_at = 6 },
+        .{ .parts = &.{ "a\n" ++ text_utils.repeat("\n", 50), "user\n" ++ frame }, .own = "a\n\n", .cut_at = 3 },
+        .{ .parts = &.{ "a\nuser\n", "user\n" ++ frame }, .own = "a\nuser\n", .cut_at = 7 },
+        .{ .parts = &.{ "Become superuser", "Done." }, .own = "Become superuserDone.", .cut_at = null },
+        .{ .parts = &.{ "Let me check.", "users wait.\n" ++ frame }, .own = "Let me check.users wait.\n" ++ frame, .cut_at = null },
+        .{ .parts = &.{ "```text", "user\n" ++ frame }, .own = "```textuser\n" ++ frame, .cut_at = null },
     }) |case| {
         var filter: Filter = .{};
         var out: std.ArrayList(u8) = try .initCapacity(alloc, 256);
         defer out.deinit(alloc);
         const sink: ListSink = .{ .list = &out };
-        filter.push(case.before, sink);
-        filter.toolStarted(sink);
-        try std.testing.expectEqualStrings(case.shown, out.items);
-        filter.push(case.after, sink);
+        for (case.parts) |part| {
+            for (part) |byte| filter.push(&.{byte}, sink);
+            filter.partEnded();
+        }
         filter.finish(sink);
-        try std.testing.expectEqualStrings(case.all, out.items);
-        try std.testing.expectEqual(case.cut, filter.cut);
+        try std.testing.expectEqualStrings(case.own, out.items);
+        try std.testing.expectEqual(case.cut_at, if (filter.cut) filter.cut_at else null);
     }
 }
 
@@ -435,12 +441,15 @@ fn fuzzOwnText(_: void, smith: *std.testing.Smith) !void {
         const piece = if (smith.value(bool)) pieces[smith.index(pieces.len)] else raw[0..smith.slice(&raw)];
         try text.appendSlice(alloc, piece);
         filter.push(piece, sink);
+        if (smith.value(bool)) filter.partEnded();
     }
     filter.finish(sink);
-    const own = try ownText(alloc, text.items);
-    defer if (own.text.ptr != text.items.ptr) alloc.free(own.text);
+    // The whole text up to where the stream ended it is what the stream kept.
+    const kept = if (filter.cut) text.items[0..filter.cut_at] else text.items;
+    const own = try ownText(alloc, kept);
+    defer if (own.text.ptr != kept.ptr) alloc.free(own.text);
     try std.testing.expectEqualStrings(own.text, streamed.items);
-    try std.testing.expectEqual(own.cut, filter.cut);
+    try std.testing.expect(!own.cut);
     // What fx kept is the model's own, so reading it again changes nothing.
     const again = try ownText(alloc, own.text);
     defer if (again.text.ptr != own.text.ptr) alloc.free(again.text);
@@ -448,6 +457,6 @@ fn fuzzOwnText(_: void, smith: *std.testing.Smith) !void {
     try std.testing.expectEqualStrings(own.text, again.text);
 }
 
-test "a reply's own text is the same for every split of fuzzed text" {
+test "a reply's own text is the same streamed and whole for fuzzed text parts" {
     try std.testing.fuzz({}, fuzzOwnText, .{});
 }

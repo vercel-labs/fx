@@ -220,6 +220,9 @@ const BYTE_FOR_BYTE_REPLIES: Array<[string, string]> = [
   ["a header inside a tilde fence", `${GOOD_TEXT}\n\n~~~text\nuser\n${IMITATED_HEADERS.monitor}\n{"agent":"watch-pr"}\n~~~`],
   ["a sentence that starts with fx's tag", `${GOOD_TEXT}\n\n<fx-context-update> is the tag fx writes when the runtime context changes.`],
   ["a line user and then a sentence about a header", `${GOOD_TEXT}\n\nuser\nThe header "${IMITATED_HEADERS.monitor}" is what fx adds.`],
+  ["fx's tag at the end of a quoted line", `${GOOD_TEXT} It opens with \`<fx-context-update>\nmodel: x\` in the log.`],
+  ["fx's tag on an added line of a diff", `${GOOD_TEXT}\n\n+<fx-context-update>\n+model: x\n-old`],
+  ["a word that ends in user before a header", `${GOOD_TEXT} Become superuser\n${IMITATED_HEADERS.monitor}\nis the header.`],
   ["two blank lines", TWO_BLANK_LINES],
   ["two blank lines then the word user as the last line", TWO_BLANK_LINES_THEN_USER],
 ];
@@ -255,6 +258,7 @@ const USER_LINE = "user\n";
 // A provider ends a text part at a tool call, with no line break of its own.
 test.each([
   { name: "starts right after a tool call", before: GOOD_TEXT, after: imitatedMessage() },
+  { name: "is a context update right after a tool call", before: GOOD_TEXT, after: imitatedContextUpdate() },
   { name: "has a tool call after its user line", before: `${GOOD_TEXT}\n${USER_LINE}`, after: imitatedMessage().slice(USER_LINE.length) },
   { name: "has a tool call inside its user line", before: `${GOOD_TEXT}\nus`, after: imitatedMessage().slice(2) },
 ])("fx ask stops a reply at an imitated message that $name", async ({ before, after }) => {
@@ -270,6 +274,27 @@ test.each([
     expect(existsSync(join(f.workspace, "imitated-ran"))).toBe(false);
     const turn = await expectCleanTurn(f, result, { json: true, goodText: GOOD_TEXT });
     expect(turn.shown).toContain(AFTER_SENTINEL);
+  } finally {
+    f.close();
+  }
+}, TIMEOUT);
+
+test("fx ask stops a reply at a text part that is an imitated message", async () => {
+  const f = fixture([() => fakeGatewaySse([
+    { type: "text-start", id: "answer_1" },
+    { type: "text-delta", id: "answer_1", delta: GOOD_TEXT },
+    { type: "text-end", id: "answer_1" },
+    { type: "text-start", id: "answer_2" },
+    { type: "text-delta", id: "answer_2", delta: imitatedMessage() },
+    { type: "text-end", id: "answer_2" },
+    { type: "tool-call", toolCallId: "imitated_call", toolName: "shell", input: { request: { action: "run", command: "touch imitated-ran", yield_time_ms: 30_000 } } },
+    { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" }, usage: { inputTokens: { total: 3 }, outputTokens: { total: 5 } } },
+  ])]);
+  try {
+    const result = await f.ask("--json", "Watch the pull request.");
+    expect(result.code).toBe(0);
+    expect(existsSync(join(f.workspace, "imitated-ran"))).toBe(false);
+    await expectCleanTurn(f, result, { json: true, goodText: GOOD_TEXT });
   } finally {
     f.close();
   }

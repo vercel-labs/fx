@@ -473,6 +473,7 @@ pub const StreamChunkContext = struct {
 
 pub fn onStreamContentChunk(ctx: *anyopaque, chunk: []const u8) void {
     const stream_ctx: *StreamChunkContext = @ptrCast(@alignCast(ctx));
+    if (chunk.len == 0) return stream_ctx.own_reply.partEnded();
     stream_ctx.markModelOutput();
     stream_ctx.streamed_output_bytes += chunk.len;
     publishTurnPhase(stream_ctx, .generating);
@@ -493,14 +494,7 @@ pub fn finishStreamContent(stream_ctx: *StreamChunkContext) void {
     stream_ctx.own_reply.finish(OwnTextSink{ .stream_ctx = stream_ctx });
 }
 
-/// Ends the kept text at `own`, for a message that only the whole reply shows.
-pub fn keepOwnText(stream_ctx: *StreamChunkContext, own: []const u8) !void {
-    stream_ctx.own_reply.cut = true;
-    stream_ctx.raw_text.clearRetainingCapacity();
-    try stream_ctx.raw_text.appendSlice(stream_ctx.alloc, own);
-}
-
-pub const OwnTextSink = struct {
+const OwnTextSink = struct {
     stream_ctx: *StreamChunkContext,
 
     pub fn write(self: OwnTextSink, text: []const u8) void {

@@ -8251,18 +8251,19 @@ fn retainCompletedResultInTurnArena(result: *runtime_gateway_step.StreamResult) 
 
 /// Keeps the part of the finished reply that is the model's own: its saved
 /// text, without the provider parts that index the text it had. A reply that
-/// goes on with an imitated message, as the stream (`stream_cut`) or its whole
-/// text shows, ends there, so no call in it runs. Returns whether it was cut.
+/// goes on with an imitated message ends where the stream found it, since only
+/// the stream knows where a text part starts, and no call in it runs. Returns
+/// whether it was cut.
 fn keepOwnReply(
     arena: Allocator,
     provider: agent_stream_provider.Provider,
     source: model_provider.ProviderSelection,
     completed: *agent_stream_provider.Completed,
-    stream_cut: bool,
+    stream: *const imitated_turn.Filter,
 ) !bool {
     const content = completed.completion.content orelse "";
-    const own = try imitated_turn.ownText(arena, content);
-    const cut = own.cut or stream_cut;
+    const own = try imitated_turn.ownText(arena, if (stream.cut) content[0..@min(stream.cut_at, content.len)] else content);
+    const cut = own.cut or stream.cut;
     if (!cut and own.text.ptr == content.ptr) return false;
     if (cut) {
         completed.completion.tool_calls = &.{};
@@ -9698,10 +9699,11 @@ fn onProviderEvent(raw: *anyopaque, event: agent_stream_provider.Event) void {
     // reaches the screen (`tests/tla/recovery/Recovery.tla` StatusHonest).
     ctx.recovery.responding();
     switch (event) {
-        .content_delta, .reasoning_delta, .reasoning_started => {},
+        .content_delta => {},
+        .reasoning_delta, .reasoning_started => ctx.stream.own_reply.partEnded(),
         .tool_input_delta, .tool_input_progress, .tool_started, .provider_tool_result => {
             if (ctx.stream.own_reply.cut) return;
-            ctx.stream.own_reply.toolStarted(runtime_assistant_stream.OwnTextSink{ .stream_ctx = ctx.stream });
+            ctx.stream.own_reply.partEnded();
         },
     }
     switch (event) {
@@ -15591,10 +15593,7 @@ fn processQueuedPromptLoop(
                 break :send;
             }
             switch (stream_result) {
-                .completed => |*completed| {
-                    const cut = try keepOwnReply(arena, deps.agent_stream_provider, .{ .provider = job.provider, .model = gateway_model }, completed, stream_ctx.own_reply.cut);
-                    if (cut and !stream_ctx.own_reply.cut) try runtime_assistant_stream.keepOwnText(&stream_ctx, completed.completion.content orelse "");
-                },
+                .completed => |*completed| stream_ctx.own_reply.cut = try keepOwnReply(arena, deps.agent_stream_provider, .{ .provider = job.provider, .model = gateway_model }, completed, &stream_ctx.own_reply),
                 .failed => {},
             }
             if (stream_ctx.own_reply.cut) debug_trace.eventf("agent", "imitated_message_removed", step_ctx, "model={s} own_bytes={d}", .{ gateway_model, stream_ctx.raw_text.items.len });
