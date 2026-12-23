@@ -1399,22 +1399,50 @@ fn jsonString(value: std.json.Value) ?[]const u8 {
     };
 }
 
+const SlotEntry = struct {
+    key: []const u8,
+    offset: usize,
+};
+
+const theme_slot_entries: []const SlotEntry = blk: {
+    @setEvalBranchQuota(10_000);
+    const info = @typeInfo(Theme).@"struct";
+    var entries: [info.field_names.len]SlotEntry = undefined;
+    var count: usize = 0;
+    for (info.field_names, info.field_types) |field_name, field_type| {
+        if (field_type == []const u8 and !std.mem.eql(u8, field_name, "name")) {
+            const stripped: []const u8 = if (std.mem.endsWith(u8, field_name, "_style"))
+                field_name[0 .. field_name.len - "_style".len]
+            else if (std.mem.endsWith(u8, field_name, "_open"))
+                field_name[0 .. field_name.len - "_open".len]
+            else
+                field_name;
+            for (entries[0..count]) |existing| {
+                if (std.mem.eql(u8, existing.key, stripped)) {
+                    @compileError("duplicate theme slot key: " ++ stripped);
+                }
+            }
+            const offset = @offsetOf(Theme, field_name);
+            if (offset % @alignOf([]const u8) != 0) {
+                @compileError("misaligned theme slot field: " ++ field_name);
+            }
+            entries[count] = .{ .key = stripped, .offset = offset };
+            count += 1;
+        }
+    }
+    const final: [count]SlotEntry = entries[0..count].*;
+    break :blk &final;
+};
+
 /// Maps JSON slot keys to Theme fields: field names minus a trailing
 /// `_style` or `_open` ("divider", "inline_code"). Unknown keys are ignored
 /// so newer theme files keep loading on older binaries.
 fn assignSlotEscape(theme: *Theme, json_key: []const u8, escape: []const u8) void {
-    const info = @typeInfo(Theme).@"struct";
-    inline for (info.field_names, info.field_types) |field_name, field_type| {
-        if (field_type == []const u8 and !std.mem.eql(u8, field_name, "name")) {
-            const stripped = comptime blk: {
-                if (std.mem.endsWith(u8, field_name, "_style")) break :blk field_name[0 .. field_name.len - "_style".len];
-                if (std.mem.endsWith(u8, field_name, "_open")) break :blk field_name[0 .. field_name.len - "_open".len];
-                break :blk field_name;
-            };
-            if (std.mem.eql(u8, json_key, stripped)) {
-                @field(theme, field_name) = escape;
-                return;
-            }
+    for (theme_slot_entries) |entry| {
+        if (std.mem.eql(u8, json_key, entry.key)) {
+            const slot: *[]const u8 = @ptrCast(@alignCast(@as([*]u8, @ptrCast(theme)) + entry.offset));
+            slot.* = escape;
+            return;
         }
     }
 }

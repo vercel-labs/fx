@@ -140,8 +140,8 @@ pub const Agent = struct {
     /// Set when the worker thread's loop returned, so the process's exit
     /// waits for it with a deadline (`waitWorkerEnded`), never by a join
     /// that can wait longer.
-    worker_ended: std.Io.Event = .unset,
-    worker: worker_runtime.WorkerRuntime = .{},
+    worker_ended: std.Io.Event align(std.atomic.cache_line) = .unset,
+    worker: worker_runtime.WorkerRuntime align(std.atomic.cache_line) = .{},
     /// Set when the work the worker runs showed the text that ends its turn
     /// on an error (`AgentRuntimeDeps.pushTurnFailureNotice`), so the worker
     /// adds no line of its own that only repeats it. Worker thread only.
@@ -249,10 +249,11 @@ pub const Agent = struct {
     /// before its first use. Any thread reads it, so a threaded build reaches
     /// it only atomically; a single-threaded build may lack 64-bit atomics. A
     /// subagent's work belongs to its instance's chat.
-    trace_chat: u64 = 0,
+    trace_chat: u64 align(std.atomic.cache_line) = 0,
     /// What this instance's session held when this process resumed it, or
-    /// null for a session that started here. Main loop only.
-    trace_restored: ?TraceRestored = null,
+    /// null for a session that started here. Main loop only. Aligned to close
+    /// `trace_chat`'s cache line so non-atomic fields start on the next line.
+    trace_restored: ?TraceRestored align(std.atomic.cache_line) = null,
 
     /// This instance's chat number, opened on its first use.
     pub fn traceChat(self: *Agent) u64 {

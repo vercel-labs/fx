@@ -1,4 +1,5 @@
 const std = @import("std");
+const json_decode = @import("json_decode.zig");
 
 const Allocator = std.mem.Allocator;
 const Alignment = std.mem.Alignment;
@@ -616,6 +617,57 @@ pub fn StringArrayMap(comptime V: type) type {
 
         pub fn valueIterator(self: Self) ValueIterator {
             return .{ .vals_slice = self.values() };
+        }
+
+        pub fn jsonParse(
+            allocator: Allocator,
+            source: anytype,
+            options: std.json.ParseOptions,
+        ) std.json.ParseError(@TypeOf(source.*))!Self {
+            var map: Self = .empty;
+            errdefer map.deinit(allocator);
+
+            if (.object_begin != try source.next()) return error.UnexpectedToken;
+            const max_value_len = options.max_value_len orelse std.json.default_max_value_len;
+            while (true) {
+                const token = try source.nextAllocMax(allocator, options.allocate.?, max_value_len);
+                switch (token) {
+                    inline .string, .allocated_string => |k| {
+                        const gop = map.getOrPut(allocator, k) catch |err| {
+                            if (token == .allocated_string) allocator.free(k);
+                            return err;
+                        };
+                        if (gop.found_existing) {
+                            if (token == .allocated_string) allocator.free(k);
+                            switch (options.duplicate_field_behavior) {
+                                .use_first => {
+                                    // Parse and ignore the redundant value so type checks still run.
+                                    _ = try parseJsonValue(allocator, source, options);
+                                    continue;
+                                },
+                                .@"error" => return error.DuplicateField,
+                                .use_last => {},
+                            }
+                        }
+                        const parsed = try parseJsonValue(allocator, source, options);
+                        if (comptime !is_zero_sized) gop.value_ptr.* = parsed;
+                    },
+                    .object_end => break,
+                    else => return error.UnexpectedToken,
+                }
+            }
+            return map;
+        }
+
+        fn parseJsonValue(
+            allocator: Allocator,
+            source: anytype,
+            options: std.json.ParseOptions,
+        ) std.json.ParseError(@TypeOf(source.*))!V {
+            if (comptime @TypeOf(source) == *std.json.Scanner) {
+                return json_decode.innerParse(V, allocator, source, options);
+            }
+            return std.json.innerParse(V, allocator, source, options);
         }
 
         pub fn jsonStringify(self: Self, jws: anytype) !void {
@@ -1247,4 +1299,70 @@ test "List zero-capacity ensure calls on empty, post-toOwnedSlice, and post-dein
     try check(u32, alloc, 7);
     try check(u64, alloc, 11);
     try check(Align64, alloc, .{ .v = 13 });
+}
+
+test "StringArrayMap.jsonParse matches std.json.ArrayHashMap semantics" {
+    const alloc = std.testing.allocator;
+    const Map = StringArrayMap(json_decode.Text);
+    const StdMap = std.json.ArrayHashMap(json_decode.Text);
+
+    const docs = [_][]const u8{
+        "{}",
+        "{\"a\":\"one\",\"b\":\"two\"}",
+        "{\"\\u0061\":\"escaped\",\"b\":\"two\"}",
+        "{\"a\":\"first\",\"a\":\"second\"}",
+        "{\"a\":\"first\",\"\\u0061\":\"second\"}",
+        "{\"a\":\"first\",\"a\":123}",
+        "{\"a\":[27,91]}",
+        "[]",
+        "null",
+    };
+    const all_opts = [_]std.json.ParseOptions{
+        .{},
+        .{ .allocate = .alloc_always },
+        .{ .duplicate_field_behavior = .use_first },
+        .{ .duplicate_field_behavior = .use_last },
+        .{ .duplicate_field_behavior = .use_last, .allocate = .alloc_always },
+    };
+
+    for (docs) |doc| {
+        for (all_opts) |opts| {
+            var expected_arena: std.heap.ArenaAllocator = .init(alloc);
+            defer expected_arena.deinit();
+            var actual_arena: std.heap.ArenaAllocator = .init(alloc);
+            defer actual_arena.deinit();
+
+            const expected = json_decode.parseFromSliceLeaky(StdMap, expected_arena.allocator(), doc, opts);
+            const actual = json_decode.parseFromSliceLeaky(Map, actual_arena.allocator(), doc, opts);
+            if (expected) |ev| {
+                const av = try actual;
+                try std.testing.expectEqual(ev.map.count(), av.count());
+                for (ev.map.keys(), ev.map.values(), av.keys(), av.values()) |ek, e_val, ak, a_val| {
+                    try std.testing.expectEqualStrings(ek, ak);
+                    try std.testing.expectEqualStrings(e_val.text, a_val.text);
+                }
+            } else |ee| {
+                try std.testing.expectError(ee, actual);
+            }
+        }
+    }
+
+    // Verify max_value_len and non-leaky parseFromSlice cleanup on success and error.
+    var parsed = try json_decode.parseFromSlice(StringArrayMap(u32), alloc, "{\"k\":7,\"\\u006d\":9}", .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(?u32, 7), parsed.value.get("k"));
+    try std.testing.expectEqual(@as(?u32, 9), parsed.value.get("m"));
+
+    try std.testing.expectError(
+        error.ValueTooLong,
+        json_decode.parseFromSlice(StringArrayMap(u32), alloc, "{\"toolong\":1}", .{ .max_value_len = 4, .allocate = .alloc_always }),
+    );
+    try std.testing.expectError(
+        error.ValueTooLong,
+        json_decode.parseFromSlice(StringArrayMap(u32), alloc, "{\"\\u0074oolong\":1}", .{ .max_value_len = 4 }),
+    );
+    try std.testing.expectError(
+        error.DuplicateField,
+        json_decode.parseFromSlice(StringArrayMap(u32), alloc, "{\"a\":1,\"\\u0061\":2}", .{}),
+    );
 }

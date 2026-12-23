@@ -241,7 +241,7 @@ const max_packed_args: usize = 24;
 
 const ArgKind = enum { str, enum_tag, error_name, u64_val, i64_val, bool_val };
 
-const CompiledTemplate = struct {
+pub const CompiledTemplate = struct {
     tmpl: [*:0]const u8,
     word_count: usize,
     arg_count: usize,
@@ -387,7 +387,7 @@ fn matchPhraseAt(comptime raw: []const u8, pos: usize) ?struct { code: u8, len: 
     return null;
 }
 
-fn compilePackedTemplate(comptime scope: []const u8, comptime event: ?[]const u8, comptime fmt: []const u8, comptime Args: type) ?CompiledTemplate {
+pub fn compilePackedTemplate(comptime scope: []const u8, comptime event: ?[]const u8, comptime fmt: []const u8, comptime Args: type) ?CompiledTemplate {
     @setEvalBranchQuota(500_000);
     const info = @typeInfo(Args).@"struct";
     if (!info.is_tuple or info.field_types.len > max_packed_args) return null;
@@ -503,7 +503,7 @@ fn verifyPackedTemplate(
     }
 }
 
-inline fn packWords(comptime t: CompiledTemplate, args: anytype) [t.word_count]u64 {
+pub inline fn packWords(comptime t: CompiledTemplate, args: anytype) [t.word_count]u64 {
     var words: [t.word_count]u64 = undefined;
     comptime var wi: usize = 0;
     inline for (0..t.arg_count) |i| {
@@ -788,6 +788,44 @@ fn writePackedTemplate(writer: *std.Io.Writer, tmpl: [*:0]const u8, words: [*]co
             try writeTemplateAtom(writer, c, words, &wi);
         }
     }
+}
+
+const PackedRender = struct {
+    text: []const u8,
+    truncated: bool,
+};
+
+/// Formats the message body of a compiled packed template (skipping its scope
+/// header, and its event header when `has_event` is true) into `buf`, returning
+/// the written prefix and whether it was truncated.
+pub fn renderPackedInto(buf: []u8, tmpl: [*:0]const u8, has_event: bool, words: [*]const u64) PackedRender {
+    const decoded = decodeScope(tmpl);
+    var body = decoded.rest;
+    if (has_event) {
+        var sep: usize = 0;
+        while (body[sep] != 0 and body[sep] != op_event_sep) : (sep += 1) {}
+        body = if (body[sep] == op_event_sep) body + sep + 1 else body + sep;
+    }
+    var writer: std.Io.Writer = .fixed(buf);
+    var truncated = false;
+    writePackedTemplate(&writer, body, words) catch {
+        truncated = true;
+    };
+    return .{ .text = writer.buffered(), .truncated = truncated };
+}
+
+/// Forwards a pre-packed log template through `emitPackedLogN`, keeping
+/// `emitPackedLogWords` and its PGSO sink wrapper set untouched.
+pub fn emitPackedLog(tmpl: [*:0]const u8, words: [*]const u64) void {
+    if (comptime !trace_compiled_in) return;
+    emitPackedLogN(tmpl, words);
+}
+
+/// Forwards a pre-packed event template through `emitPackedEventN`, keeping
+/// `emitPackedEventWords` and its PGSO sink wrapper set untouched.
+pub fn emitPackedEvent(ctx: *const TraceContext, tmpl: [*:0]const u8, words: [*]const u64) void {
+    if (comptime !trace_compiled_in) return;
+    emitPackedEventN(ctx, tmpl, words);
 }
 
 // Keep generic trace wrappers small by centralizing line assembly here.

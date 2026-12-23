@@ -43,6 +43,8 @@
     .paths = .{
         "build.zig",
         "build.zig.zon",
+        "build_cold_blobs.zig",
+        "build_test_env.zig",
         "LICENSE",
         "src",
         "THIRD_PARTY_NOTICES.md",

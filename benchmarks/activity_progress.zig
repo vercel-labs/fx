@@ -2,6 +2,8 @@ const std = @import("std");
 const TranscriptRuntime = @import("benchmark_exports").TranscriptRuntime;
 const transcript_store = @import("benchmark_exports").transcript_store;
 
+pub const panic = @import("simple_panic.zig").panic;
+
 const Kind = enum { baseline, candidate };
 const call_ids = [_][]const u8{ "first", "second" };
 const samples_per_batch = 100;

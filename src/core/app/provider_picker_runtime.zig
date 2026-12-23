@@ -379,7 +379,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Moves the selection in the active column, a list `rows` rows tall.
-        pub fn navigate(app: *App, delta: i32, rows: u16) void {
+        pub noinline fn navigate(app: *App, delta: i32, rows: u16) void {
             if (comptime !supported(App)) return;
             if (!hasQuery(app)) return;
             if (columnStatus(app)) |status| {
@@ -402,7 +402,7 @@ pub fn Runtime(comptime App: type) type {
         /// Tab: write the highlighted option into the composer without moving
         /// to the next column. No space follows it, so the text still names
         /// this column.
-        pub fn autocomplete(app: *App) !void {
+        pub noinline fn autocomplete(app: *App) !void {
             if (comptime !supported(App)) return;
             if (!hasQuery(app)) return;
             if (columnStatus(app)) |status| {
@@ -450,7 +450,7 @@ pub fn Runtime(comptime App: type) type {
         /// takes the space and changes nothing, so the text keeps its name.
         /// Everything that acts (switching, OAuth, saving) stays on Enter, so a
         /// reflexive space never commits and never touches the network.
-        fn spaceAction(app: *App) SpaceAction {
+        noinline fn spaceAction(app: *App) SpaceAction {
             if (comptime !supported(App)) return .types;
             if (columnStatus(app) != null) return .types;
             if (!hasQuery(app)) return .types;
@@ -477,7 +477,7 @@ pub fn Runtime(comptime App: type) type {
             return .submits;
         }
 
-        pub fn advanceOnSpace(app: *App) !bool {
+        pub noinline fn advanceOnSpace(app: *App) !bool {
             return switch (spaceAction(app)) {
                 .types => false,
                 .consumed => true,
@@ -489,7 +489,7 @@ pub fn Runtime(comptime App: type) type {
         /// auth runtime. Right at the end of the text and a Space that
         /// advances act through here too, so active or queued work refuses
         /// all three alike.
-        pub fn submit(app: *App) !bool {
+        pub noinline fn submit(app: *App) !bool {
             if (comptime !supported(App)) return false;
             if (!hasQuery(app)) return false;
             if (try AuthRuntime.reject_provider_picker_if_busy(app, agents.screenAgentOf(app))) return true;
@@ -1005,7 +1005,7 @@ pub fn Runtime(comptime App: type) type {
         /// Puts the provider highlight on `row` in the column that the
         /// composer's new text lists. A row the new text no longer lists keeps
         /// the reset highlight.
-        fn highlightProviderRow(app: *App, row: ProviderRow) void {
+        noinline fn highlightProviderRow(app: *App, row: ProviderRow) void {
             const query = columnQuery(app) orelse return;
             if (query.stage != .provider) return;
             var column: ColumnBuffer = .{};

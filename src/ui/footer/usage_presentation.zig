@@ -8,6 +8,7 @@ const std = @import("std");
 const usage = @import("../../usage/usage.zig");
 const usage_menu = @import("../../core/session/usage_menu.zig");
 const display_width = @import("../../core/shared/display_width.zig");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const list_window = @import("../../core/shared/list_window.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const row_text = @import("row_text.zig");
@@ -169,7 +170,7 @@ pub fn showsTables(p: Projection) bool {
 }
 
 /// Rows of the main view above the model rows.
-fn tableRows(p: Projection) usize {
+noinline fn tableRows(p: Projection) usize {
     // heading, blank, [Token Pass block, blank], period header + 3 rows,
     // blank, [budget header + row, blank], model header.
     var token_pass_buf: [max_token_pass_lines]Line = undefined;
@@ -330,12 +331,34 @@ fn layout(p: Projection, visible_rows: usize, buf: *[max_lines]Line) []const Lin
     return buf[0..n];
 }
 
+/// Prepared row layout computed once per frame before composing rows.
+pub const Layout = struct {
+    items: [max_lines]Line = undefined,
+    len: usize = 0,
+};
+
+pub fn prepareLayout(p: Projection, visible_rows: u16) Layout {
+    var prepared: Layout = .{};
+    prepared.len = layout(p, visible_rows, &prepared.items).len;
+    return prepared;
+}
+
 pub fn composeRow(alloc: Allocator, p: Projection, row_index: u16, visible_rows: u16, width: u16) !std.ArrayList(u8) {
-    var buf: [max_lines]Line = undefined;
-    const lines = layout(p, visible_rows, &buf);
-    if (row_index >= lines.len or row_index >= visible_rows) return .empty;
+    const prepared = prepareLayout(p, visible_rows);
+    return composeRowWithLayout(alloc, p, &prepared, row_index, visible_rows, width);
+}
+
+pub fn composeRowWithLayout(
+    alloc: Allocator,
+    p: Projection,
+    prepared: *const Layout,
+    row_index: u16,
+    visible_rows: u16,
+    width: u16,
+) !std.ArrayList(u8) {
+    if (row_index >= prepared.len or row_index >= visible_rows) return .empty;
     const limit: usize = width;
-    return switch (lines[row_index]) {
+    return switch (prepared.items[row_index]) {
         .heading => composeHeading(alloc, p, limit),
         .blank => .empty,
         .message => composeMessage(alloc, p, limit),
@@ -578,7 +601,7 @@ fn composeHeading(alloc: Allocator, p: Projection, limit: usize) !std.ArrayList(
         const account_width = display_width.visibleWidth(account);
 
         var title_buf: [32]u8 = undefined;
-        const title = std.mem.print(&title_buf, "Usage {d}", .{count}) catch "Usage";
+        const title = fmt_rt.bufPrint(&title_buf, "Usage {d}", .{count}) catch "Usage";
 
         var chosen_compact = false;
         var left_width: usize = 0;
@@ -649,7 +672,7 @@ fn headingSourceText(buf: []u8, p: Projection) []const u8 {
         var label_buf: [128]u8 = undefined;
         var name_buf: [64]u8 = undefined;
         const label = safeText(&label_buf, s.label);
-        return std.mem.print(buf, "{s}, {s}", .{ label, safeText(&name_buf, name) }) catch safeText(buf, s.label);
+        return fmt_rt.bufPrint(buf, "{s}, {s}", .{ label, safeText(&name_buf, name) }) catch safeText(buf, s.label);
     };
     return safeText(buf, s.label);
 }
@@ -672,7 +695,7 @@ fn headingLeft(buf: []u8, p: Projection) []const u8 {
         if (usage_menu.filterAt(filter, selected)) |raw_index| {
             var name_buf: [256]u8 = undefined;
             const name = safeText(&name_buf, models[raw_index].model);
-            return std.mem.print(buf, "{s}, model {d} of {d}", .{ name, selected + 1, count }) catch name;
+            return fmt_rt.bufPrint(buf, "{s}, model {d} of {d}", .{ name, selected + 1, count }) catch name;
         }
     }
     return headingSourceText(buf, p);
@@ -684,14 +707,14 @@ fn headingStatus(buf: []u8, p: Projection) []const u8 {
     const ago: ?[]const u8 = if (s.fetchedAtMs()) |at| agoText(&ago_buf, s.now_ms - at) else null;
     return switch (s.status) {
         .fetching => if (messageOnly(p)) "fetching…" else "updating…",
-        .ready => if (ago) |a| std.mem.print(buf, "updated {s}", .{a}) catch "" else "nothing fetched today",
+        .ready => if (ago) |a| fmt_rt.bufPrint(buf, "updated {s}", .{a}) catch "" else "nothing fetched today",
         .failed => |f| blk: {
             var failure_buf: [64]u8 = undefined;
             const failure = failureText(&failure_buf, p, f);
             break :blk if (ago) |a|
-                std.mem.print(buf, "{s}, last updated {s}", .{ failure, a }) catch failure
+                fmt_rt.bufPrint(buf, "{s}, last updated {s}", .{ failure, a }) catch failure
             else
-                std.mem.print(buf, "{s}", .{failure}) catch failure;
+                fmt_rt.bufPrint(buf, "{s}", .{failure}) catch failure;
         },
         .unavailable => "",
     };
@@ -703,18 +726,18 @@ fn agoText(buf: []u8, elapsed_ms: i64) []const u8 {
     if (minutes < 1) return "just now";
     const value: u64 = @intCast(if (minutes < 60) minutes else if (minutes < 24 * 60) @divFloor(minutes, 60) else @divFloor(minutes, 24 * 60));
     const unit: []const u8 = if (minutes < 60) "m" else if (minutes < 24 * 60) "h" else "d";
-    return std.mem.print(buf, "{d}{s} ago", .{ value, unit }) catch "";
+    return fmt_rt.bufPrint(buf, "{d}{s} ago", .{ value, unit }) catch "";
 }
 
 fn failureText(buf: []u8, p: Projection, failure: usage.Failure) []const u8 {
     const service = serviceName(p);
     return switch (failure) {
-        .network => std.mem.print(buf, "couldn't reach {s}", .{service}) catch "",
-        .refused => std.mem.print(buf, "{s} refused this sign-in", .{service}) catch "",
+        .network => fmt_rt.bufPrint(buf, "couldn't reach {s}", .{service}) catch "",
+        .refused => fmt_rt.bufPrint(buf, "{s} refused this sign-in", .{service}) catch "",
         .not_available => if (isPlan(p)) "usage isn't available for this plan" else "usage reports aren't available for this team",
         .rate_limited => "rate limited, try again shortly",
-        .server => std.mem.print(buf, "{s} error", .{service}) catch "",
-        .bad_response => std.mem.print(buf, "unexpected {s} response", .{service}) catch "",
+        .server => fmt_rt.bufPrint(buf, "{s} error", .{service}) catch "",
+        .bad_response => fmt_rt.bufPrint(buf, "unexpected {s} response", .{service}) catch "",
         .cache => "couldn't save the usage cache",
     };
 }
@@ -731,7 +754,7 @@ fn composeMessage(alloc: Allocator, p: Projection, limit: usize) !std.ArrayList(
                 .refresh_needed, .google_refresh_needed => "(send a message to renew it, then reopen /usage)",
                 .google_api_key => "(use /provider google plan to see plan usage)",
             },
-            .fetching => std.mem.print(&fetching_buf, "fetching usage from {s}", .{serviceName(p)}) catch "fetching usage",
+            .fetching => fmt_rt.bufPrint(&fetching_buf, "fetching usage from {s}", .{serviceName(p)}) catch "fetching usage",
             .failed => "(press ctrl+r to retry)",
             .ready => "no usage yet",
         };
@@ -841,7 +864,7 @@ fn composeBudgetRow(alloc: Allocator, p: Projection, limit: usize) !std.ArrayLis
         .{ .text = money(&size, b.limit), .width = 12 },
         .{ .text = money(&used, b.spent), .width = 11 },
         .{ .text = money(&avail, @max(b.limit - b.spent, 0)), .width = 12 },
-        .{ .text = std.mem.print(&pct_buf, "{d}%", .{pct}) catch "", .width = 6 },
+        .{ .text = fmt_rt.bufPrint(&pct_buf, "{d}%", .{pct}) catch "", .width = 6 },
         .{ .text = "", .width = 2 },
         .{ .text = resets, .width = 6, .left = true },
     };
@@ -857,7 +880,7 @@ fn composeBudgetRow(alloc: Allocator, p: Projection, limit: usize) !std.ArrayLis
 fn shortDay(buf: []u8, day: i64) []const u8 {
     const months = [_][]const u8{ "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec" };
     const md = usage.report.monthDay(day);
-    return std.mem.print(buf, "{s} {d}", .{ months[md.month - 1], md.day }) catch "";
+    return fmt_rt.bufPrint(buf, "{s} {d}", .{ months[md.month - 1], md.day }) catch "";
 }
 
 // ----------------------------------------------------------------- models
@@ -999,7 +1022,7 @@ fn composeMoreRow(alloc: Allocator, p: Projection, first: usize, limit: usize) !
     errdefer row.deinit(alloc);
     try row.appendSlice(alloc, ui_render.dim_style);
     try row.appendNTimes(alloc, ' ', gutter);
-    try appendName(alloc, &row, std.mem.print(&label_buf, "{d} more", .{count -| first}) catch "more", l.name_width);
+    try appendName(alloc, &row, fmt_rt.bufPrint(&label_buf, "{d} more", .{count -| first}) catch "more", l.name_width);
     _ = try appendCells(alloc, &row, numbers, .data, gutter + l.name_width, limit);
     try row.appendSlice(alloc, ui_render.reset_style);
     return row;
@@ -1317,7 +1340,7 @@ fn composeTokenPassWindow(alloc: Allocator, p: Projection, limit: usize) !std.Ar
     var in_buf: [24]u8 = undefined;
     var resets_buf: [32]u8 = undefined;
     const resets: []const u8 = if (window.resetsAtMs()) |at|
-        std.mem.print(&resets_buf, "resets {s}", .{resetsIn(&in_buf, at - p.snapshot.?.now_ms)}) catch "-"
+        fmt_rt.bufPrint(&resets_buf, "resets {s}", .{resetsIn(&in_buf, at - p.snapshot.?.now_ms)}) catch "-"
     else if (window.notStarted()) "starts with your next request" else "reset time unknown";
     const used = usage.token_pass.formatUsed(&used_buf, window);
     return composeTokenPassRow(alloc, "5-hour limit", used, resets, if (showsPlusHint(pass)) ui_render.warning_style else "", limit);
@@ -1329,7 +1352,7 @@ fn composeTokenPassMonthly(alloc: Allocator, p: Projection, limit: usize) !std.A
     var day_buf: [16]u8 = undefined;
     var resets_buf: [32]u8 = undefined;
     const resets: []const u8 = if (pass.resetsAtMs()) |at|
-        std.mem.print(&resets_buf, "resets {s}", .{shortDay(&day_buf, usage.report.utcDay(at))}) catch "-"
+        fmt_rt.bufPrint(&resets_buf, "resets {s}", .{shortDay(&day_buf, usage.report.utcDay(at))}) catch "-"
     else
         "reset time unknown";
     const left = usage.token_pass.formatLeft(&left_buf, pass);
@@ -1399,7 +1422,7 @@ fn composeGrokNote(alloc: Allocator, p: Projection, limit: usize) !std.ArrayList
     var buf: [600]u8 = undefined;
     var url_buf: [512]u8 = undefined;
     const text = if (grokTeamUrl(u)) |url|
-        std.mem.print(&buf, "usage is managed by your team: {s}", .{safeText(&url_buf, url)}) catch "usage is managed by your team"
+        fmt_rt.bufPrint(&buf, "usage is managed by your team: {s}", .{safeText(&url_buf, url)}) catch "usage is managed by your team"
     else
         "no billing data for this plan";
     return row_text.composeTextRow(alloc, text, @intCast(@min(limit, std.math.maxInt(u16))), ui_render.dim_style, 2);
@@ -1470,7 +1493,7 @@ fn grokPlanWidth(u: usage.grok.Usage) usize {
 fn centsText(buf: []u8, cents: i64) []const u8 {
     const magnitude: u64 = @intCast(@max(cents, 0));
     var whole: [24]u8 = undefined;
-    return std.mem.print(buf, "${s}.{d:0>2}", .{ grouped(&whole, magnitude / 100), magnitude % 100 }) catch "-";
+    return fmt_rt.bufPrint(buf, "${s}.{d:0>2}", .{ grouped(&whole, magnitude / 100), magnitude % 100 }) catch "-";
 }
 
 /// `$3.00 of $100.00` when pay-as-you-go has a cap, else `off`. Settings
@@ -1481,7 +1504,7 @@ fn grokPayg(buf: *[64]u8, u: usage.grok.Usage) []const u8 {
     if (cap <= 0 or turned_off) return "off";
     var used_buf: [24]u8 = undefined;
     var cap_buf: [24]u8 = undefined;
-    return std.mem.print(buf, "{s} of {s}", .{ centsText(&used_buf, u.on_demand_used_cents orelse 0), centsText(&cap_buf, cap) }) catch "-";
+    return fmt_rt.bufPrint(buf, "{s} of {s}", .{ centsText(&used_buf, u.on_demand_used_cents orelse 0), centsText(&cap_buf, cap) }) catch "-";
 }
 
 /// Header and value share one width, so a narrow terminal drops both.
@@ -1549,14 +1572,14 @@ fn composeGoogleBalance(alloc: Allocator, p: Projection, limit: usize) !std.Arra
     var used_buf: [16]u8 = undefined;
     var left_buf: [16]u8 = undefined;
     var base_buf: [64]u8 = undefined;
-    const base = std.mem.print(&base_buf, "{s} used, {s} left this month", .{
+    const base = fmt_rt.bufPrint(&base_buf, "{s} used, {s} left this month", .{
         usage.google.formatPercent(&used_buf, u.used_percent),
         usage.google.formatPercent(&left_buf, u.remaining_percent),
     }) catch "usage available";
     var full_buf: [96]u8 = undefined;
     const text: []const u8 = if (u.resetsAtMs()) |at| blk: {
         var resets_buf: [24]u8 = undefined;
-        const full = std.mem.print(&full_buf, "{s} · resets {s}", .{ base, resetsIn(&resets_buf, at - p.snapshot.?.now_ms) }) catch break :blk base;
+        const full = fmt_rt.bufPrint(&full_buf, "{s} · resets {s}", .{ base, resetsIn(&resets_buf, at - p.snapshot.?.now_ms) }) catch break :blk base;
         break :blk if (display_width.visibleWidth(full) + 2 <= limit) full else base;
     } else base;
     return row_text.composeTextRow(alloc, text, @intCast(@min(limit, std.math.maxInt(u16))), ui_render.bold_style, 2);
@@ -1834,7 +1857,7 @@ fn composeCodexModelMore(alloc: Allocator, p: Projection, shares: []const Share,
     var label_buf: [32]u8 = undefined;
     var share_buf: [8]u8 = undefined;
     const cells = [_]Cell{
-        .{ .text = std.mem.print(&label_buf, "{s} {d} more", .{ arrow, shares.len - window.items }) catch "more", .width = codexModelNameWidth(p, limit), .left = true },
+        .{ .text = fmt_rt.bufPrint(&label_buf, "{s} {d} more", .{ arrow, shares.len - window.items }) catch "more", .width = codexModelNameWidth(p, limit), .left = true },
         .{ .text = "", .width = 2 + 8 },
         .{ .text = usage.codex.formatShare(&share_buf, rest), .width = 7 },
     };
@@ -1868,7 +1891,7 @@ fn composeCodexWhere(alloc: Allocator, p: Projection, kind: Kind, limit: usize) 
     var share_bufs: [max_shares][8]u8 = undefined;
     var cells: [max_shares + 1]Cell = undefined;
     cells[0] = .{
-        .text = if (kind == .header) (std.mem.print(&label_buf, "where ({s})", .{p.period.label()}) catch "where") else "",
+        .text = if (kind == .header) (fmt_rt.bufPrint(&label_buf, "where ({s})", .{p.period.label()}) catch "where") else "",
         .width = where_label_width,
         .left = true,
     };
@@ -1989,21 +2012,21 @@ fn tenths(buf: *[16]u8, value: u64) []const u8 {
             return std.mem.print(buf, "{d:.1}{s}", .{ scaled, u.suffix }) catch "";
         }
     }
-    return std.mem.print(buf, "{d}", .{value}) catch "";
+    return fmt_rt.bufPrint(buf, "{d}", .{value}) catch "";
 }
 
 /// `41m`, `30h 41m`.
 fn turnLength(buf: []u8, seconds: ?u64) []const u8 {
     const s = seconds orelse return "-";
     const minutes = s / 60;
-    if (minutes < 60) return std.mem.print(buf, "{d}m", .{minutes}) catch "-";
-    return std.mem.print(buf, "{d}h {d}m", .{ minutes / 60, minutes % 60 }) catch "-";
+    if (minutes < 60) return fmt_rt.bufPrint(buf, "{d}m", .{minutes}) catch "-";
+    return fmt_rt.bufPrint(buf, "{d}h {d}m", .{ minutes / 60, minutes % 60 }) catch "-";
 }
 
 /// `132d`.
 fn dayCount(buf: []u8, days: ?u64) []const u8 {
     const d = days orelse return "-";
-    return std.mem.print(buf, "{d}d", .{d}) catch "-";
+    return fmt_rt.bufPrint(buf, "{d}d", .{d}) catch "-";
 }
 
 /// `67%`.
@@ -2015,9 +2038,9 @@ fn wholePercent(buf: []u8, value: ?f64) []const u8 {
 /// `5h`, `7d`, `90m`.
 fn windowLength(buf: []u8, seconds: i64) []const u8 {
     const day = 24 * 60 * 60;
-    if (seconds >= day and @mod(seconds, day) == 0) return std.mem.print(buf, "{d}d", .{@divFloor(seconds, day)}) catch "-";
-    if (seconds >= 3600 and @mod(seconds, 3600) == 0) return std.mem.print(buf, "{d}h", .{@divFloor(seconds, 3600)}) catch "-";
-    return std.mem.print(buf, "{d}m", .{@divFloor(seconds + 59, 60)}) catch "-";
+    if (seconds >= day and @mod(seconds, day) == 0) return fmt_rt.bufPrint(buf, "{d}d", .{@divFloor(seconds, day)}) catch "-";
+    if (seconds >= 3600 and @mod(seconds, 3600) == 0) return fmt_rt.bufPrint(buf, "{d}h", .{@divFloor(seconds, 3600)}) catch "-";
+    return fmt_rt.bufPrint(buf, "{d}m", .{@divFloor(seconds + 59, 60)}) catch "-";
 }
 
 /// `in 12m`, `in 2h 13m`, `in 3d 4h`, `now`.
@@ -2025,9 +2048,9 @@ fn resetsIn(buf: []u8, ms: i64) []const u8 {
     const minutes = @divFloor(ms + std.time.ms_per_min - 1, std.time.ms_per_min);
     if (minutes <= 0) return "now";
     const m: u64 = @intCast(minutes);
-    if (m < 60) return std.mem.print(buf, "in {d}m", .{m}) catch "-";
-    if (m < 24 * 60) return std.mem.print(buf, "in {d}h {d}m", .{ m / 60, m % 60 }) catch "-";
-    return std.mem.print(buf, "in {d}d {d}h", .{ m / (24 * 60), (m % (24 * 60)) / 60 }) catch "-";
+    if (m < 60) return fmt_rt.bufPrint(buf, "in {d}m", .{m}) catch "-";
+    if (m < 24 * 60) return fmt_rt.bufPrint(buf, "in {d}h {d}m", .{ m / 60, m % 60 }) catch "-";
+    return fmt_rt.bufPrint(buf, "in {d}d {d}h", .{ m / (24 * 60), (m % (24 * 60)) / 60 }) catch "-";
 }
 
 // ----------------------------------------------------------------- format
@@ -2041,7 +2064,7 @@ fn percent(buf: []u8, value: ?f64) []const u8 {
     return optionalPercent(buf, value);
 }
 
-fn optionalPercent(buf: []u8, value: ?f64) []const u8 {
+noinline fn optionalPercent(buf: []u8, value: ?f64) []const u8 {
     const v = value orelse return "-";
     return std.mem.print(buf, "{d:.1}%", .{v}) catch "-";
 }
@@ -2059,13 +2082,13 @@ fn money(buf: *[32]u8, value: f64) []const u8 {
     const cents: u64 = @intFromFloat(@round(value * 100));
     var whole: [24]u8 = undefined;
     const dollars = grouped(&whole, cents / 100);
-    return std.mem.print(buf, "${s}.{d:0>2}", .{ dollars, cents % 100 }) catch "";
+    return fmt_rt.bufPrint(buf, "${s}.{d:0>2}", .{ dollars, cents % 100 }) catch "";
 }
 
 /// `3,665`.
 fn grouped(buf: []u8, value: u64) []const u8 {
     var digits: [24]u8 = undefined;
-    const raw = std.mem.print(&digits, "{d}", .{value}) catch return "";
+    const raw = fmt_rt.bufPrint(&digits, "{d}", .{value}) catch return "";
     var len: usize = 0;
     for (raw, 0..) |c, i| {
         if (i > 0 and (raw.len - i) % 3 == 0) {
@@ -2095,7 +2118,7 @@ fn compact(buf: *[16]u8, value: u64) []const u8 {
                 std.mem.print(buf, "{d:.0}{s}", .{ scaled, u.suffix }) catch "";
         }
     }
-    return std.mem.print(buf, "{d}", .{value}) catch "";
+    return fmt_rt.bufPrint(buf, "{d}", .{value}) catch "";
 }
 
 // ---------------------------------------------------------------------------

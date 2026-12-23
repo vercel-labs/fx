@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const experiment_build = @import("../config/experiment_build.zig");
 const toolbox = @import("../tooling/toolbox.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
@@ -384,7 +385,7 @@ fn runAskChild(
         .host = ctx.subagent_host orelse return error.ProviderFailed,
         .tool_context = tool_context,
         .provider_set = ctx.cfg.provider_set,
-        .system_prompt = ctx.cfg.prompt_policy.system_prompt,
+        .system_prompt = ctx.cfg.prompt_policy.systemPrompt(),
         .model_prompt_overlay = ctx.cfg.prompt_policy.modelPromptOverlay(admission.model),
         .skill_catalog = .{ .skills = ctx.loaded_skills.skills, .diagnostics = ctx.loaded_skills.diagnostics },
         .advertised_tool_names = child_projection.advertised_names,
@@ -1321,7 +1322,7 @@ const AskContext = struct {
             if (err == error.OutOfMemory or self.requested_resume != null) return err;
             debug_trace.logf("session", "event=ask_session_store_unavailable backend=v2 error={s}", .{@errorName(err)});
             var warning_buf: [160]u8 = undefined;
-            const warning = std.mem.print(&warning_buf, "session persistence unavailable; error={s}; continuing without saving", .{@errorName(err)}) catch
+            const warning = fmt_rt.bufPrint(&warning_buf, "session persistence unavailable; error={s}; continuing without saving", .{@errorName(err)}) catch
                 "session persistence unavailable; continuing without saving";
             try self.writeStderr("fx ask: warning: ");
             try self.writeStderr(warning);
@@ -1656,7 +1657,7 @@ const AskContext = struct {
     }
 };
 
-pub fn run(alloc: Allocator, args: []const [:0]const u8, cfg: Config, context_registry: context_contract.Registry, tool_set: tool_set_contract.ToolSet) !u8 {
+pub noinline fn run(alloc: Allocator, args: []const [:0]const u8, cfg: Config, context_registry: context_contract.Registry, tool_set: tool_set_contract.ToolSet) !u8 {
     return runWithDeps(alloc, args, cfg, .{
         .load_startup_state = loadStartupStateDefault,
         .context_registry = context_registry,
@@ -2039,6 +2040,7 @@ fn runWithParsedOptions(
     if (directories) |list| effective_cfg.additional_directories = list;
     if (options.system_prompt_override) |sp| {
         effective_cfg.prompt_policy.system_prompt = sp;
+        effective_cfg.prompt_policy.system_prompt_fn = null;
     }
 
     // NO_COLOR and TERM=dumb turn color off, like --no-color.
@@ -2221,7 +2223,7 @@ fn reportAskImageRefusal(
         try deps.write_stderr(deps.stderr_ctx, message.written());
     }
     if (options.json_output or options.stream_events) {
-        const detail = try alloc.print("{s}: {s}", .{ @errorName(err), image_path });
+        const detail = try fmt_rt.allocPrint(alloc, "{s}: {s}", .{ @errorName(err), image_path });
         defer alloc.free(detail);
         try writeErrorResultOutput(alloc, deps, options.stream_events, detail, 1);
     }
@@ -2478,7 +2480,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         defer notice_writer.deinit();
         if (diagnostic.note()) |text| {
             const label: []const u8 = if (diagnostic.isWarning()) "warning" else "note";
-            try notice_writer.writer.print("fx ask: {s}: {s}", .{ label, text });
+            try fmt_rt.print(&notice_writer.writer, "fx ask: {s}: {s}", .{ label, text });
         } else {
             try notice_writer.writer.writeAll("fx ask: ");
             try config_runtime.writeDiagnosticLine(&notice_writer.writer, diagnostic);
@@ -2952,7 +2954,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     const toolbox_mcp_servers = try toolboxMcpServerNames(toolbox_arena_state.allocator(), &ctx);
     const toolbox_mcp_tools = try toolboxMcpTools(toolbox_arena_state.allocator(), &ctx);
     const turn_config: agent_runtime.Config = .{
-        .system_prompt = cfg.prompt_policy.system_prompt,
+        .system_prompt = cfg.prompt_policy.systemPrompt(),
         .model_prompt_overlay = cfg.prompt_policy.modelPromptOverlay(ctx.model),
         .skill_catalog = .{ .skills = loaded_skills.skills, .diagnostics = loaded_skills.diagnostics },
         .toolbox_mcp_servers = toolbox_mcp_servers,
@@ -3943,7 +3945,7 @@ fn writeBlockedActionGuidance(
     // In terminal mode the guidance goes to the presentation, so it starts on its own row.
     // Writing it at the presentation's cursor would run it into the tool header above.
     if (ctx.presenter) |presenter| {
-        const body = try ctx.alloc.print("{s}\nfx ask: blocked action: {s}\n{s}", .{ headline, label, std.mem.trimEnd(u8, hint, "\n") });
+        const body = try fmt_rt.allocPrint(ctx.alloc, "{s}\nfx ask: blocked action: {s}\n{s}", .{ headline, label, std.mem.trimEnd(u8, hint, "\n") });
         defer ctx.alloc.free(body);
         return presenter.pushNotice(.{ .topic = "permission", .tone = .warning, .body = body });
     }
@@ -4130,7 +4132,7 @@ fn describeToolActionDenied(raw_ctx: *anyopaque, arena: Allocator, call: ToolCal
         .display_target = display_target,
         .command_placement = call.command_placement,
     });
-    return arena.print("{s}: {s}", .{ label, action });
+    return fmt_rt.allocPrint(arena, "{s}: {s}", .{ label, action });
 }
 
 /// `call`, with the names of the MCP tool it runs or opens from this run's
@@ -4919,7 +4921,7 @@ fn writeFreeTextStderr(ctx: *AskContext, text: []const u8) !void {
     const shown = try ask_tool_call_json.maskFreeText(ctx.alloc, text);
     defer ctx.alloc.free(shown);
     if (std.mem.endsWith(u8, text, "\n") and !std.mem.endsWith(u8, shown, "\n")) {
-        const ended = try ctx.alloc.print("{s}\n", .{shown});
+        const ended = try fmt_rt.allocPrint(ctx.alloc, "{s}\n", .{shown});
         defer ctx.alloc.free(ended);
         return writeSeparateStderr(ctx, ended);
     }
@@ -5257,7 +5259,7 @@ fn emitToolEndStreamEvent(ctx: *AskContext, value: anytype) !void {
             .started_ms = times.started_ms,
         });
         defer ctx.alloc.free(start_line);
-        const combined = try ctx.alloc.print("{s}{s}", .{ start_line, end_line });
+        const combined = try fmt_rt.allocPrint(ctx.alloc, "{s}{s}", .{ start_line, end_line });
         defer ctx.alloc.free(combined);
         try ctx.emitStreamEventLine(combined);
         return;
@@ -5971,7 +5973,7 @@ fn readAskMcpAnswers(
         try ctx.writeStderr("\n");
         for (entry.options, 0..) |option, index| {
             var number_buffer: [32]u8 = undefined;
-            const prefix = try std.mem.print(&number_buffer, "  {d}. ", .{index + 1});
+            const prefix = try fmt_rt.bufPrint(&number_buffer, "  {d}. ", .{index + 1});
             try ctx.writeStderr(prefix);
             // One line each, so a label cannot start a line that looks
             // like another option.
@@ -6046,7 +6048,7 @@ fn mapTerminalAnswer(
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
         if (ordinal > 0 and ordinal <= options.len) {
-            try out.writer.print("{{\"option\":{d}}}", .{ordinal - 1});
+            try fmt_rt.print(&out.writer, "{{\"option\":{d}}}", .{ordinal - 1});
         } else {
             try text_utils.writeJsonCompact(.{ .value = trimmed }, &out.writer);
         }
@@ -6368,13 +6370,13 @@ fn writeAskUsageProblem(alloc: Allocator, deps: RunDeps, problem: AskUsageProble
             try flag_placement.writeLaunchFlagHint(&out.writer, "ask", failure);
         },
         .invalid_value => |bad| if (bad.rule) |rule|
-            try out.writer.print("fx ask: {s}", .{rule})
+            try fmt_rt.print(&out.writer, "fx ask: {s}", .{rule})
         else
             try out.writer.print("fx ask: invalid value for {s}: {f}", .{ bad.flag, text_utils.terminalSafe(bad.value) }),
         .config => |bad| {
             const message = try cli_config.formatOverrideProblem(alloc, bad);
             defer alloc.free(message);
-            try out.writer.print("fx ask: {s}", .{message});
+            try fmt_rt.print(&out.writer, "fx ask: {s}", .{message});
         },
         .resume_folder => |folder| try out.writer.print("fx ask: {f} is not a session folder in this profile", .{text_utils.terminalSafe(folder)}),
     }
@@ -6430,7 +6432,8 @@ fn emitHeadlessYoloWarning(alloc: Allocator, options: RunOptions) !void {
         .failure => |failure| {
             var message: std.Io.Writer.Allocating = .init(alloc);
             defer message.deinit();
-            try message.writer.print(
+            try fmt_rt.print(
+                &message.writer,
                 "fx ask: failed to save full access acknowledgment: {s}\n",
                 .{@errorName(failure.err)},
             );
@@ -6607,7 +6610,7 @@ fn renderToolEndEventJson(alloc: Allocator, event: ToolEndEvent) ![]u8 {
         try text_utils.writeJsonCompact(shown, &out.writer);
     }
     try ask_tool_call_json.writeTimeField(&out.writer, "ended_at", event.times.ended_ms);
-    try out.writer.print(",\"duration_ms\":{d}", .{event.times.durationMs()});
+    try fmt_rt.print(&out.writer, ",\"duration_ms\":{d}", .{event.times.durationMs()});
     try out.writer.writeAll("}\n");
     return try out.toOwnedSlice();
 }
@@ -6631,7 +6634,7 @@ fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
     try text_utils.writeJsonCompact(result.assistant_output, writer);
     try writer.writeAll(",\"final_output\":");
     try text_utils.writeJsonCompact(result.final_output, writer);
-    try writer.print(",\"exit_code\":{d}", .{result.exit_code});
+    try fmt_rt.print(writer, ",\"exit_code\":{d}", .{result.exit_code});
     try writer.writeAll(",\"model\":");
     try text_utils.writeJsonCompact(result.model, writer);
     if (result.served_model.len > 0) {
@@ -6646,7 +6649,7 @@ fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
     }
     try writer.writeAll(",\"session_id\":");
     try text_utils.writeJsonCompact(result.session_id, writer);
-    try writer.print(",\"steps\":{d}", .{result.step_count});
+    try fmt_rt.print(writer, ",\"steps\":{d}", .{result.step_count});
     try writer.writeAll(",\"tool_calls\":[");
     for (result.tool_calls, 0..) |tc, i| {
         if (i > 0) try writer.writeAll(",");
@@ -6686,12 +6689,12 @@ fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
             try text_utils.writeJsonCompact(text, writer);
         }
         if (tc.web_search_completion) |completion| {
-            try writer.print(",\"web_search\":{{\"searches\":{d},\"duration_ms\":{d}}}", .{ completion.searches, completion.duration_ms });
+            try fmt_rt.print(writer, ",\"web_search\":{{\"searches\":{d},\"duration_ms\":{d}}}", .{ completion.searches, completion.duration_ms });
         }
         if (tc.web_fetch_completion) |completion| {
             try writer.writeAll(",\"web_fetch\":{\"url\":");
             try text_utils.writeJsonCompact(completion.url(), writer);
-            try writer.print(",\"bytes\":{d},\"status\":{d},\"duration_ms\":{d},\"cache_hit\":{s},\"artifact\":\"{s}\"}}", .{
+            try fmt_rt.print(writer, ",\"bytes\":{d},\"status\":{d},\"duration_ms\":{d},\"cache_hit\":{s},\"artifact\":\"{s}\"}}", .{
                 completion.bytes,
                 completion.status,
                 completion.duration_ms,
@@ -6754,7 +6757,7 @@ fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
     }
     try writer.writeByte(']');
     if (result.notices_dropped > 0) {
-        try writer.print(",\"notices_dropped\":{d}", .{result.notices_dropped});
+        try fmt_rt.print(writer, ",\"notices_dropped\":{d}", .{result.notices_dropped});
     }
 }
 
@@ -6767,8 +6770,8 @@ fn writeUsageJson(writer: *std.Io.Writer, usage: types.Usage) !void {
     try text_utils.writeJsonCompact(usage.output_tokens, writer);
     // Present only when the provider reports caching, so a missing count
     // never reads as zero cached tokens.
-    if (usage.cache_read_tokens) |tokens| try writer.print(",\"cache_read_tokens\":{d}", .{tokens});
-    if (usage.cache_write_tokens) |tokens| try writer.print(",\"cache_write_tokens\":{d}", .{tokens});
+    if (usage.cache_read_tokens) |tokens| try fmt_rt.print(writer, ",\"cache_read_tokens\":{d}", .{tokens});
+    if (usage.cache_write_tokens) |tokens| try fmt_rt.print(writer, ",\"cache_write_tokens\":{d}", .{tokens});
     try writer.writeAll("}");
 }
 

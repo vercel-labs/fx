@@ -422,7 +422,7 @@ fn corpusStats(documents: []const Document) CorpusStats {
 fn inverseDocumentFrequency(document_count: usize, document_frequency: usize) f64 {
     const count: f64 = @floatFromInt(document_count);
     const frequency: f64 = @floatFromInt(document_frequency);
-    return @log(1.0 + (count - frequency + 0.5) / (frequency + 0.5));
+    return @log(@as(f32, @floatCast(1.0 + (count - frequency + 0.5) / (frequency + 0.5))));
 }
 
 fn bm25Term(term_frequency: usize, document_length: usize, average_length: f64) f64 {

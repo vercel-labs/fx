@@ -117,22 +117,9 @@ pub fn build(b: *std.Build) void {
 
     const exe = b.addExecutable(.{
         .name = "fx",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/main.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-            .stack_check = false,
-            .stack_protector = false,
-            // A sanitized build keeps its frame pointers and symbols, so race
-            // reports show whole stacks and name the code.
-            .omit_frame_pointer = !sanitize_thread,
-            .unwind_tables = .none,
-            .error_tracing = false,
-            .strip = strip,
-            .sanitize_thread = sanitize_thread,
-        }),
+        .root_module = createFxModule(b, b.path("src/main.zig"), target, optimize, sanitize_thread, strip),
     });
+    exe.root_module.sanitize_thread = sanitize_thread;
     exe.root_module.addImport("build_options", build_options.createModule());
     exe.root_module.addImport("fuzz_corpus", fuzz_corpus);
     exe.root_module.addImport("fuzz_seed", fuzz_seed);
@@ -347,21 +334,13 @@ pub fn build(b: *std.Build) void {
     }
 
     // --- file_index search benchmark ---
-    const benchmark_exports_mod = b.createModule(.{
-        .root_source_file = b.path("src/benchmark_exports.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
+    // Share fx's codegen and size flags across benchmark_exports and the
+    // benchmark executables so PGSO benchmark CFG hashes match fx.
+    const benchmark_exports_mod = createFxModule(b, b.path("src/benchmark_exports.zig"), target, optimize, sanitize_thread, strip);
     benchmark_exports_mod.addImport("build_options", build_options.createModule());
     const file_index_bench = b.addExecutable(.{
         .name = "file-index-bench",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("benchmarks/file_index_bench.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
+        .root_module = createFxModule(b, b.path("benchmarks/file_index_bench.zig"), target, optimize, sanitize_thread, strip),
     });
     file_index_bench.root_module.addImport("file_index", benchmark_exports_mod);
     const install_bench = b.addInstallArtifact(file_index_bench, .{});
@@ -419,12 +398,7 @@ pub fn build(b: *std.Build) void {
     // --- grep_files scan benchmark ---
     const grep_bench = b.addExecutable(.{
         .name = "grep-bench",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("benchmarks/grep_bench.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
+        .root_module = createFxModule(b, b.path("benchmarks/grep_bench.zig"), target, optimize, sanitize_thread, strip),
     });
     grep_bench.root_module.addImport("benchmark_exports", benchmark_exports_mod);
     const install_grep_bench = b.addInstallArtifact(grep_bench, .{});
@@ -440,12 +414,7 @@ pub fn build(b: *std.Build) void {
     // --- UI activity progress benchmark ---
     const ui_activity_bench = b.addExecutable(.{
         .name = "ui-activity-progress-bench",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("benchmarks/activity_progress.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
+        .root_module = createFxModule(b, b.path("benchmarks/activity_progress.zig"), target, optimize, sanitize_thread, strip),
     });
     ui_activity_bench.root_module.addImport(
         "benchmark_exports",
@@ -488,12 +457,7 @@ pub fn build(b: *std.Build) void {
     // --- file-diff approval review benchmark ---
     const approval_review_bench = b.addExecutable(.{
         .name = "approval-review-bench",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("benchmarks/approval_review.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
+        .root_module = createFxModule(b, b.path("benchmarks/approval_review.zig"), target, optimize, sanitize_thread, strip),
     });
     approval_review_bench.root_module.addImport(
         "benchmark_exports",
@@ -544,34 +508,38 @@ pub fn build(b: *std.Build) void {
         "Emit selected ReleaseSafe LLVM bitcode for PGO/PGSO qualification",
     );
     if (pgso_artifact) |artifact| {
-        const selected: *std.Build.Step.Compile = switch (artifact) {
-            .fx => exe,
-            .file_index => file_index_bench,
-            .ui_activity => ui_activity_bench,
-            .approval_review => approval_review_bench,
-            .unit_tests => pgso_tests,
-        };
-        const output_name = switch (artifact) {
-            .fx => "pgso/fx.bc",
-            .file_index => "pgso/file-index.bc",
-            .ui_activity => "pgso/ui-activity.bc",
-            .approval_review => "pgso/approval-review.bc",
-            .unit_tests => "pgso/unit-tests.bc",
-        };
-        // Zig 0.17.1 writes this bitcode after LLVM's passes. PGSO needs the
-        // module before them, so scripts/pgso/pipeline.py runs this compile
-        // again with --verbose-llvm-bc (`emit_bitcode`).
-        const install_ir = b.addInstallFile(
-            selected.getEmittedLlvmBc(),
-            output_name,
-        );
-        pgso_ir_step.dependOn(&install_ir.step);
-        // The tests launch the fx installed under this build's prefix. Run `fx`
-        // before the unit test IR compile so their LLVM passes do not overlap on
-        // a 16 GiB runner.
-        if (artifact == .unit_tests) {
-            selected.step.dependOn(b.getInstallStep());
-            pgso_ir_step.dependOn(b.getInstallStep());
+        if (optimize != .safe) {
+            pgso_ir_step.dependOn(&b.addFail("pgso-ir requires -Doptimize=ReleaseSafe").step);
+        } else {
+            const selected: *std.Build.Step.Compile = switch (artifact) {
+                .fx => exe,
+                .file_index => file_index_bench,
+                .ui_activity => ui_activity_bench,
+                .approval_review => approval_review_bench,
+                .unit_tests => pgso_tests,
+            };
+            const output_name = switch (artifact) {
+                .fx => "pgso/fx.bc",
+                .file_index => "pgso/file-index.bc",
+                .ui_activity => "pgso/ui-activity.bc",
+                .approval_review => "pgso/approval-review.bc",
+                .unit_tests => "pgso/unit-tests.bc",
+            };
+            // Zig 0.17.1 writes this bitcode after LLVM's passes. PGSO needs the
+            // module before them, so scripts/pgso/pipeline.py runs this compile
+            // again with --verbose-llvm-bc (`emit_bitcode`).
+            const install_ir = b.addInstallFile(
+                selected.getEmittedLlvmBc(),
+                output_name,
+            );
+            pgso_ir_step.dependOn(&install_ir.step);
+            // The tests launch the fx installed under this build's prefix. Run `fx`
+            // before the unit test IR compile so their LLVM passes do not overlap on
+            // a 16 GiB runner.
+            if (artifact == .unit_tests) {
+                selected.step.dependOn(b.getInstallStep());
+                pgso_ir_step.dependOn(b.getInstallStep());
+            }
         }
     } else {
         const missing_artifact = b.addFail(
@@ -583,6 +551,33 @@ pub fn build(b: *std.Build) void {
     addTestCompileStep(b, exe, test_step);
     addInstallTestBundleStep(b, exe, test_step, test_fx_step, test_filters);
     refuseTestRunsWithTmux(b);
+}
+
+/// Creates a native C-linked module with fx's codegen and size flags so `fx`
+/// and the benchmark binaries emit matching IR and keep the strip setting in
+/// one place.
+fn createFxModule(
+    b: *std.Build,
+    root_source_file: std.Build.LazyPath,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    sanitize_thread: bool,
+    strip: bool,
+) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = root_source_file,
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .stack_check = false,
+        .stack_protector = false,
+        // A sanitized build keeps its frame pointers and symbols, so race
+        // reports show whole stacks and name the code.
+        .omit_frame_pointer = !sanitize_thread,
+        .unwind_tables = .none,
+        .error_tracing = false,
+        .strip = strip,
+    });
 }
 
 /// `test-other` runs every build that `test` runs and `test-fx` does not: the

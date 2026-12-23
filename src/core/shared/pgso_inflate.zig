@@ -1,6 +1,9 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const flate = std.compress.flate;
+const zstd_decompress = @import("zstd_decompress.zig");
+
+const Codec = enum { flate, zstd };
 
 const PostInflateFn = *const fn (
     dst_ptr: [*]u8,
@@ -22,7 +25,7 @@ pub export fn __pgso_inflate_once(
     src_len: usize,
 ) callconv(.c) void {
     @branchHint(.cold);
-    inflateOnceImpl(false, state_ptr, dst_ptr, dst_len, 0, src_ptr, src_len, null, null);
+    inflateOnceImpl(.flate, false, state_ptr, dst_ptr, dst_len, 0, src_ptr, src_len, null, null);
 }
 
 /// Inflates raw-deflate `src[0..src_len]` into page-aligned `dst[0..dst_len]`
@@ -44,7 +47,30 @@ pub export fn __pgso_inflate_once_ro(
     post_ctx: ?*const anyopaque,
 ) callconv(.c) void {
     @branchHint(.cold);
-    inflateOnceImpl(true, state_ptr, dst_ptr, dst_len, map_len, src_ptr, src_len, post_fn, post_ctx);
+    inflateOnceImpl(.flate, true, state_ptr, dst_ptr, dst_len, map_len, src_ptr, src_len, post_fn, post_ctx);
+}
+
+/// Decompresses a single-segment RFC 8878 Zstandard frame `src[0..src_len]`
+/// (whose `window_size` equals `dst_len`, such as from `compression.zstd` or
+/// `zstd --stream-size=N --no-check`) into page-aligned `dst[0..dst_len]` at
+/// most once using a transient page-allocated scratch buffer, runs optional
+/// `post_fn(dst_ptr, dst_len, post_ctx)` while writable, marks `dst[0..map_len]`
+/// read-only with `mprotect` when page-aligned, and then publishes `state = 2`.
+///
+/// Called only from PGSO-generated cold-rodata guards. Never called on hot,
+/// startup, benchmark, crash, panic, signal, or post-fork paths.
+pub export fn __pgso_zstd_once_ro(
+    state_ptr: *u8,
+    dst_ptr: [*]u8,
+    dst_len: usize,
+    map_len: usize,
+    src_ptr: [*]const u8,
+    src_len: usize,
+    post_fn: ?PostInflateFn,
+    post_ctx: ?*const anyopaque,
+) callconv(.c) void {
+    @branchHint(.cold);
+    inflateOnceImpl(.zstd, true, state_ptr, dst_ptr, dst_len, map_len, src_ptr, src_len, post_fn, post_ctx);
 }
 
 const RelocError = error{CorruptReloc};
@@ -133,7 +159,64 @@ pub export fn __pgso_patch_ptrs(
     patchPtrsChecked(dst_ptr, dst_len, ctx) catch @trap();
 }
 
+const IndexError = error{CorruptIndex};
+
+const CStringIndexCtx = extern struct {
+    offsets: [*]u8,
+    count: usize,
+    elem_size: usize,
+};
+
+fn writeOffset(offsets: [*]u8, idx: usize, val: usize, elem_size: usize) IndexError!void {
+    const byte_off = std.math.mul(usize, idx, elem_size) catch return error.CorruptIndex;
+    const endian = comptime builtin.target.cpu.arch.endian();
+    switch (elem_size) {
+        2 => {
+            if (val > std.math.maxInt(u16)) return error.CorruptIndex;
+            std.mem.writeInt(u16, offsets[byte_off..][0..2], @intCast(val), endian);
+        },
+        4 => {
+            if (val > std.math.maxInt(u32)) return error.CorruptIndex;
+            std.mem.writeInt(u32, offsets[byte_off..][0..4], @intCast(val), endian);
+        },
+        else => return error.CorruptIndex,
+    }
+}
+
+fn indexCStringsChecked(raw: []const u8, ctx_ptr: ?*const anyopaque) IndexError!void {
+    const ctx: *const CStringIndexCtx = @ptrCast(@alignCast(ctx_ptr orelse return error.CorruptIndex));
+    if (ctx.elem_size != 2 and ctx.elem_size != 4) return error.CorruptIndex;
+    try writeOffset(ctx.offsets, 0, 0, ctx.elem_size);
+    var found: usize = 0;
+    for (raw, 0..) |byte, i| {
+        if (byte == 0) {
+            if (found >= ctx.count) return error.CorruptIndex;
+            found += 1;
+            try writeOffset(ctx.offsets, found, i + 1, ctx.elem_size);
+        }
+    }
+    if (found != ctx.count) return error.CorruptIndex;
+    if (ctx.count == 0) {
+        if (raw.len != 0) return error.CorruptIndex;
+    } else if (raw[raw.len - 1] != 0) {
+        return error.CorruptIndex;
+    }
+}
+
+/// Post-inflate hook that rebuilds a `count + 1` offset table of `u16` or `u32`
+/// entries by scanning NUL terminators in `raw_ptr[0..raw_len]`. `ctx_ptr`
+/// points to `CStringIndexCtx` (`{ offsets: ptr, count: i64, elem_size: i64 }`).
+pub export fn __pgso_index_cstrings(
+    raw_ptr: [*]const u8,
+    raw_len: usize,
+    ctx_ptr: ?*anyopaque,
+) callconv(.c) void {
+    @branchHint(.cold);
+    indexCStringsChecked(raw_ptr[0..raw_len], ctx_ptr) catch @trap();
+}
+
 inline fn inflateOnceImpl(
+    comptime codec: Codec,
     comptime protect_ro: bool,
     state_ptr: *u8,
     dst_ptr: [*]u8,
@@ -151,7 +234,10 @@ inline fn inflateOnceImpl(
             1 => std.atomic.spinLoopHint(),
             0 => {
                 if (state.cmpxchgStrong(0, 1, .acquire, .acquire) != null) continue;
-                inflateRaw(dst_ptr[0..dst_len], src_ptr[0..src_len]);
+                switch (comptime codec) {
+                    .flate => inflateRaw(dst_ptr[0..dst_len], src_ptr[0..src_len]),
+                    .zstd => inflateZstd(dst_ptr[0..dst_len], src_ptr[0..src_len]),
+                }
                 if (post_fn) |hook| {
                     hook(dst_ptr, dst_len, post_ctx);
                 }
@@ -200,6 +286,34 @@ noinline fn inflateRaw(dst: []u8, src: []const u8) void {
     // formats `@errorName` from inside the error-name inflater itself.
     const written = decompress.reader.streamRemaining(&output) catch @trap();
     if (written != dst.len or output.end != dst.len) @trap();
+}
+
+const ZstdError = error{CorruptZstd};
+
+fn inflateZstdChecked(dst: []u8, src: []const u8) ZstdError!void {
+    if (dst.len == 0 and src.len == 0) return;
+    // `zstd_decompress.Decompress` reserves 2 * block_size_max for block and
+    // literal scratch and requires `window_size <= reader.buffer.len - block_size_max`.
+    const buf_len = std.math.add(usize, dst.len, 3 * zstd_decompress.block_size_max) catch
+        return error.CorruptZstd;
+    const buf = std.heap.page_allocator.alloc(u8, buf_len) catch return error.CorruptZstd;
+    defer std.heap.page_allocator.free(buf);
+
+    var input = std.Io.Reader.fixed(src);
+    var decompress = zstd_decompress.Decompress.init(&input, buf, .{
+        .verify_checksum = false,
+        .window_len = dst.len,
+    });
+    var output = std.Io.Writer.fixed(dst);
+    const written = decompress.reader.streamRemaining(&output) catch return error.CorruptZstd;
+    if (written != dst.len or output.end != dst.len) return error.CorruptZstd;
+    if (decompress.err != null or !decompress.eof) return error.CorruptZstd;
+    if (input.seek != input.end) return error.CorruptZstd;
+}
+
+noinline fn inflateZstd(dst: []u8, src: []const u8) void {
+    @branchHint(.cold);
+    inflateZstdChecked(dst, src) catch @trap();
 }
 
 fn testDeflateRaw(alloc: std.mem.Allocator, plain: []const u8) ![]u8 {
@@ -638,5 +752,343 @@ test "patchPtrsChecked rejects corrupt relocation streams without writing out of
         buf[16] = 0; // count=0
         buf[17] = 0x42; // extra byte
         try std.testing.expectError(error.CorruptReloc, patchPtrsChecked(&buf, 18, @ptrCast(&ctx_buf[0])));
+    }
+}
+
+// Single-segment RFC 8878 Zstandard fixtures generated with zstd 1.6.0
+// using level 22, ultra mode, no checksum, and explicit stream size.
+const zstd_empty_fixture = [_]u8{
+    0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x00, 0x01, 0x00, 0x00,
+};
+const zstd_short_plain = "hello cold zstd rodata";
+const zstd_short_fixture = [_]u8{
+    0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x16, 0xb1, 0x00, 0x00, 0x68, 0x65, 0x6c,
+    0x6c, 0x6f, 0x20, 0x63, 0x6f, 0x6c, 0x64, 0x20, 0x7a, 0x73, 0x74, 0x64,
+    0x20, 0x72, 0x6f, 0x64, 0x61, 0x74, 0x61,
+};
+const zstd_medium_unit = "cold_rodata_entry_0123456789\x00";
+const zstd_medium_repeats: usize = 60;
+const zstd_medium_fixture = [_]u8{
+    0x28, 0xb5, 0x2f, 0xfd, 0x60, 0xcc, 0x05, 0x2d, 0x01, 0x00, 0xe8, 0x63,
+    0x6f, 0x6c, 0x64, 0x5f, 0x72, 0x6f, 0x64, 0x61, 0x74, 0x61, 0x5f, 0x65,
+    0x6e, 0x74, 0x72, 0x79, 0x5f, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36,
+    0x37, 0x38, 0x39, 0x00, 0x01, 0x00, 0xb1, 0x0a, 0x7e, 0xe5, 0x04,
+};
+const zstd_multiblock_unit = "0123456789abcdef";
+const zstd_multiblock_repeats: usize = 16_384;
+const zstd_multiblock_fixture = [_]u8{
+    0x28, 0xb5, 0x2f, 0xfd, 0xa0, 0x00, 0x00, 0x04, 0x00, 0xc4, 0x00, 0x00,
+    0x80, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x61,
+    0x62, 0x63, 0x64, 0x65, 0x66, 0x01, 0x00, 0xda, 0xff, 0x27, 0x9f, 0x4b,
+    0x44, 0x00, 0x00, 0x00, 0x01, 0x00, 0xfd, 0xff, 0x93, 0x4f, 0x20, 0x01,
+    0x00, 0x00,
+};
+
+fn expectWriteFaults(target: *u8) !void {
+    if (comptime builtin.target.os.tag == .linux) {
+        const pid_rc = std.os.linux.fork();
+        try std.testing.expect(std.os.linux.errno(pid_rc) == .SUCCESS);
+        const pid: i32 = @intCast(pid_rc);
+        if (pid == 0) {
+            const dfl: std.os.linux.Sigaction = .{
+                .handler = .{ .handler = std.os.linux.SIG.DFL },
+                .mask = std.os.linux.sigemptyset(),
+                .flags = 0,
+            };
+            _ = std.os.linux.sigaction(std.os.linux.SIG.SEGV, &dfl, null);
+            _ = std.os.linux.sigaction(std.os.linux.SIG.BUS, &dfl, null);
+            const volatile_slot: *volatile u8 = @ptrCast(target);
+            volatile_slot.* = 0xff;
+            std.os.linux.exit(0);
+        }
+        var status: i32 = 0;
+        _ = std.os.linux.waitpid(pid, &status, 0);
+        const signaled = (status & 0x7f) != 0 and (status & 0x7f) != 0x7f;
+        try std.testing.expect(signaled);
+    } else if (comptime builtin.target.os.tag == .macos) {
+        const pid = std.c.fork();
+        try std.testing.expect(pid >= 0);
+        if (pid == 0) {
+            const volatile_slot: *volatile u8 = @ptrCast(target);
+            volatile_slot.* = 0xff;
+            std.c._exit(0);
+        }
+        var status: c_int = 0;
+        _ = std.c.waitpid(pid, &status, 0);
+        const signaled = (status & 0x7f) != 0 and (status & 0x7f) != 0x7f;
+        try std.testing.expect(signaled);
+    }
+}
+
+fn fillRepeated(buf: []u8, unit: []const u8) void {
+    var pos: usize = 0;
+    while (pos < buf.len) : (pos += unit.len) {
+        @memcpy(buf[pos .. pos + unit.len], unit);
+    }
+}
+
+test "__pgso_zstd_once_ro decodes empty, short, compressed, and multi-block frames once" {
+    const alloc = std.testing.allocator;
+    const empty: [0]u8 = .{};
+
+    // Empty output with empty input.
+    {
+        var dst: [0]u8 = .{};
+        var state: u8 = 0;
+        __pgso_zstd_once_ro(&state, &dst, 0, 0, &empty, 0, null, null);
+        try std.testing.expectEqual(@as(u8, 2), state);
+    }
+    // Empty output with valid empty single-segment frame.
+    {
+        var dst: [0]u8 = .{};
+        var state: u8 = 0;
+        __pgso_zstd_once_ro(&state, &dst, 0, 0, &zstd_empty_fixture, zstd_empty_fixture.len, null, null);
+        try std.testing.expectEqual(@as(u8, 2), state);
+    }
+    // Short frame and idempotent second call with empty source slice.
+    {
+        var dst: [zstd_short_plain.len]u8 = @splat(0);
+        var state: u8 = 0;
+        __pgso_zstd_once_ro(&state, &dst, dst.len, 0, &zstd_short_fixture, zstd_short_fixture.len, null, null);
+        try std.testing.expectEqual(@as(u8, 2), state);
+        try std.testing.expectEqualSlices(u8, zstd_short_plain, &dst);
+
+        __pgso_zstd_once_ro(&state, &dst, dst.len, 0, &empty, 0, null, null);
+        try std.testing.expectEqual(@as(u8, 2), state);
+        try std.testing.expectEqualSlices(u8, zstd_short_plain, &dst);
+    }
+    // Compressed medium frame.
+    {
+        const len = zstd_medium_unit.len * zstd_medium_repeats;
+        const expected = try alloc.alloc(u8, len);
+        defer alloc.free(expected);
+        fillRepeated(expected, zstd_medium_unit);
+        const dst = try alloc.alloc(u8, len);
+        defer alloc.free(dst);
+        @memset(dst, 0);
+        var state: u8 = 0;
+        __pgso_zstd_once_ro(&state, dst.ptr, dst.len, 0, &zstd_medium_fixture, zstd_medium_fixture.len, null, null);
+        try std.testing.expectEqual(@as(u8, 2), state);
+        try std.testing.expectEqualSlices(u8, expected, dst);
+    }
+    // Multi-block frame larger than zstd_decompress.block_size_max (256 KiB).
+    {
+        const len = zstd_multiblock_unit.len * zstd_multiblock_repeats;
+        try std.testing.expect(len > zstd_decompress.block_size_max);
+        const expected = try alloc.alloc(u8, len);
+        defer alloc.free(expected);
+        fillRepeated(expected, zstd_multiblock_unit);
+        const dst = try alloc.alloc(u8, len);
+        defer alloc.free(dst);
+        @memset(dst, 0);
+        var state: u8 = 0;
+        __pgso_zstd_once_ro(&state, dst.ptr, dst.len, 0, &zstd_multiblock_fixture, zstd_multiblock_fixture.len, null, null);
+        try std.testing.expectEqual(@as(u8, 2), state);
+        try std.testing.expectEqualSlices(u8, expected, dst);
+    }
+}
+
+test "__pgso_zstd_once_ro runs post-inflate hook once under 8 threads and marks page read-only" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const page_size = std.heap.pageSize();
+    const raw_len = zstd_medium_unit.len * zstd_medium_repeats;
+    const map_len = std.mem.alignForward(usize, raw_len, page_size);
+
+    const expected = try alloc.alloc(u8, raw_len);
+    defer alloc.free(expected);
+    fillRepeated(expected, zstd_medium_unit);
+    expected[0] ^= 0x33;
+    expected[raw_len - 1] ^= 0xCC;
+
+    const HookCtx = struct {
+        calls: std.atomic.Value(usize),
+
+        fn patch(dst: [*]u8, len: usize, raw_ctx: ?*const anyopaque) callconv(.c) void {
+            const ctx: *@This() = @ptrCast(@alignCast(@constCast(raw_ctx.?)));
+            _ = ctx.calls.fetchAdd(1, .seq_cst);
+            dst[0] ^= 0x33;
+            dst[len - 1] ^= 0xCC;
+        }
+    };
+
+    const Shared = struct {
+        ready: std.atomic.Value(usize),
+        go: std.atomic.Value(bool),
+        state: u8,
+        dst: [*]u8,
+        dst_len: usize,
+        map_len: usize,
+        expected: []const u8,
+        hook_ctx: *HookCtx,
+        mismatches: std.atomic.Value(usize),
+
+        fn worker(shared: *@This()) void {
+            _ = shared.ready.fetchAdd(1, .release);
+            while (!shared.go.load(.acquire)) std.atomic.spinLoopHint();
+            __pgso_zstd_once_ro(
+                &shared.state,
+                shared.dst,
+                shared.dst_len,
+                shared.map_len,
+                &zstd_medium_fixture,
+                zstd_medium_fixture.len,
+                HookCtx.patch,
+                shared.hook_ctx,
+            );
+            if (!std.mem.eql(u8, shared.expected, shared.dst[0..shared.dst_len])) {
+                _ = shared.mismatches.fetchAdd(1, .monotonic);
+            }
+        }
+    };
+
+    const mapped = try std.heap.page_allocator.alloc(u8, map_len);
+    defer {
+        _ = setReadWriteForTest(mapped.ptr, map_len);
+        std.heap.page_allocator.free(mapped);
+    }
+    try std.testing.expect(setReadWriteForTest(mapped.ptr, map_len));
+    @memset(mapped, 0);
+
+    var hook_ctx: HookCtx = .{ .calls = .init(0) };
+    var shared: Shared = .{
+        .ready = .init(0),
+        .go = .init(false),
+        .state = 0,
+        .dst = mapped.ptr,
+        .dst_len = raw_len,
+        .map_len = map_len,
+        .expected = expected,
+        .hook_ctx = &hook_ctx,
+        .mismatches = .init(0),
+    };
+    var threads: [8]std.Thread = undefined;
+    for (&threads) |*t| {
+        t.* = try std.Thread.spawn(.{}, Shared.worker, .{&shared});
+    }
+    while (shared.ready.load(.acquire) < threads.len) std.atomic.spinLoopHint();
+    shared.go.store(true, .release);
+    for (&threads) |*t| t.join();
+
+    try std.testing.expectEqual(@as(u8, 2), shared.state);
+    try std.testing.expectEqual(@as(usize, 1), hook_ctx.calls.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 0), shared.mismatches.load(.monotonic));
+    try std.testing.expectEqualSlices(u8, expected, mapped[0..raw_len]);
+    try expectWriteFaults(&mapped[0]);
+}
+
+test "inflateZstdChecked rejects corrupt, truncated, mismatched, and trailing inputs" {
+    const garbage = [_]u8{ 0xde, 0xad, 0xbe, 0xef };
+    var empty_dst: [0]u8 = .{};
+    try std.testing.expectError(error.CorruptZstd, inflateZstdChecked(&empty_dst, &garbage));
+
+    var exact_dst: [zstd_short_plain.len]u8 = undefined;
+    try std.testing.expectError(
+        error.CorruptZstd,
+        inflateZstdChecked(&exact_dst, zstd_short_fixture[0 .. zstd_short_fixture.len - 1]),
+    );
+
+    var bad_magic = zstd_short_fixture;
+    bad_magic[0] ^= 0xff;
+    try std.testing.expectError(error.CorruptZstd, inflateZstdChecked(&exact_dst, &bad_magic));
+
+    var short_dst: [zstd_short_plain.len - 1]u8 = undefined;
+    try std.testing.expectError(error.CorruptZstd, inflateZstdChecked(&short_dst, &zstd_short_fixture));
+
+    var long_dst: [zstd_short_plain.len + 1]u8 = undefined;
+    try std.testing.expectError(error.CorruptZstd, inflateZstdChecked(&long_dst, &zstd_short_fixture));
+
+    const trailing_byte = zstd_short_fixture ++ [_]u8{0x00};
+    try std.testing.expectError(error.CorruptZstd, inflateZstdChecked(&exact_dst, &trailing_byte));
+
+    const doubled = zstd_short_fixture ++ zstd_short_fixture;
+    try std.testing.expectError(error.CorruptZstd, inflateZstdChecked(&exact_dst, &doubled));
+}
+
+test "__pgso_index_cstrings rebuilds u16 and u32 offset tables and rejects malformed inputs" {
+    const endian = comptime builtin.target.cpu.arch.endian();
+    const raw = "\x00Foo\x00Bar\x00";
+    const expected = [_]usize{ 0, 1, 5, 9 };
+
+    // elem_size = 2 (u16) into an unaligned destination buffer.
+    {
+        var storage: [4 * 2 + 1]u8 = @splat(0xaa);
+        const out_ptr: [*]u8 = storage[1..].ptr;
+        var ctx: CStringIndexCtx = .{ .offsets = out_ptr, .count = 3, .elem_size = 2 };
+        __pgso_index_cstrings(raw.ptr, raw.len, @ptrCast(&ctx));
+        try std.testing.expectEqual(@as(u8, 0xaa), storage[0]);
+        for (expected, 0..) |want, i| {
+            const got = std.mem.readInt(u16, out_ptr[i * 2 ..][0..2], endian);
+            try std.testing.expectEqual(@as(u16, @intCast(want)), got);
+        }
+    }
+    // elem_size = 4 (u32).
+    {
+        var storage: [4 * 4]u8 = @splat(0xbb);
+        var ctx: CStringIndexCtx = .{ .offsets = &storage, .count = 3, .elem_size = 4 };
+        __pgso_index_cstrings(raw.ptr, raw.len, @ptrCast(&ctx));
+        for (expected, 0..) |want, i| {
+            const got = std.mem.readInt(u32, storage[i * 4 ..][0..4], endian);
+            try std.testing.expectEqual(@as(u32, @intCast(want)), got);
+        }
+    }
+    // count = 0 for both u16 and u32.
+    {
+        const empty: [0]u8 = .{};
+        var out16: [2]u8 = @splat(0xff);
+        var ctx16: CStringIndexCtx = .{ .offsets = &out16, .count = 0, .elem_size = 2 };
+        __pgso_index_cstrings(&empty, 0, @ptrCast(&ctx16));
+        try std.testing.expectEqual(@as(u16, 0), std.mem.readInt(u16, &out16, endian));
+
+        var out32: [4]u8 = @splat(0xff);
+        var ctx32: CStringIndexCtx = .{ .offsets = &out32, .count = 0, .elem_size = 4 };
+        __pgso_index_cstrings(&empty, 0, @ptrCast(&ctx32));
+        try std.testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, &out32, endian));
+    }
+    // Used as a post-inflate hook inside __pgso_inflate_once_ro with map_len = 0.
+    {
+        const alloc = std.testing.allocator;
+        const compressed = try testDeflateRaw(alloc, raw);
+        defer alloc.free(compressed);
+        var dst: [raw.len]u8 = @splat(0x55);
+        var offsets: [4 * 2]u8 = @splat(0);
+        var ctx: CStringIndexCtx = .{ .offsets = &offsets, .count = 3, .elem_size = 2 };
+        var state: u8 = 0;
+        const hook: PostInflateFn = @ptrCast(&__pgso_index_cstrings);
+        __pgso_inflate_once_ro(&state, &dst, dst.len, 0, compressed.ptr, compressed.len, hook, @ptrCast(&ctx));
+        try std.testing.expectEqual(@as(u8, 2), state);
+        try std.testing.expectEqualSlices(u8, raw, &dst);
+        for (expected, 0..) |want, i| {
+            try std.testing.expectEqual(@as(u16, @intCast(want)), std.mem.readInt(u16, offsets[i * 2 ..][0..2], endian));
+        }
+    }
+    // Error cases rejected cleanly.
+    {
+        var out: [16]u8 = @splat(0);
+        try std.testing.expectError(error.CorruptIndex, indexCStringsChecked(raw, null));
+
+        for ([_]usize{ 0, 1, 3, 8 }) |bad_sz| {
+            const ctx: CStringIndexCtx = .{ .offsets = &out, .count = 3, .elem_size = bad_sz };
+            try std.testing.expectError(error.CorruptIndex, indexCStringsChecked(raw, &ctx));
+        }
+        const ctx_zero: CStringIndexCtx = .{ .offsets = &out, .count = 0, .elem_size = 2 };
+        try std.testing.expectError(error.CorruptIndex, indexCStringsChecked("x", &ctx_zero));
+
+        const ctx_few: CStringIndexCtx = .{ .offsets = &out, .count = 4, .elem_size = 2 };
+        try std.testing.expectError(error.CorruptIndex, indexCStringsChecked(raw, &ctx_few));
+
+        const ctx_many: CStringIndexCtx = .{ .offsets = &out, .count = 2, .elem_size = 2 };
+        try std.testing.expectError(error.CorruptIndex, indexCStringsChecked(raw, &ctx_many));
+
+        const ctx_tail: CStringIndexCtx = .{ .offsets = &out, .count = 1, .elem_size = 2 };
+        try std.testing.expectError(error.CorruptIndex, indexCStringsChecked("a\x00b", &ctx_tail));
+
+        const alloc = std.testing.allocator;
+        const big = try alloc.alloc(u8, std.math.maxInt(u16) + 1);
+        defer alloc.free(big);
+        @memset(big[0 .. big.len - 1], 'a');
+        big[big.len - 1] = 0;
+        const ctx_ovf: CStringIndexCtx = .{ .offsets = &out, .count = 1, .elem_size = 2 };
+        try std.testing.expectError(error.CorruptIndex, indexCStringsChecked(big, &ctx_ovf));
     }
 }

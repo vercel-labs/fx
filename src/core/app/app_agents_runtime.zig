@@ -298,7 +298,7 @@ pub const AgentsMenu = struct {
         self.names.deinit(alloc);
         self.activities.deinit(alloc);
         self.clearSelectedMonitor(alloc);
-        self.replaceMonitorRows(alloc, &.{});
+        if (comptime monitor.supported) self.replaceMonitorRows(alloc, &.{});
         self.monitor_summaries.deinit(alloc);
         self.clearMonitorDetailReturn(alloc);
         if (self.draft) |*draft| draft.deinit(alloc);
@@ -320,6 +320,7 @@ pub const AgentsMenu = struct {
     }
 
     pub fn replaceMonitorRows(self: *AgentsMenu, alloc: Allocator, next: []monitor.menu.Row) void {
+        if (comptime !monitor.supported) return;
         for (self.monitor_rows) |row| row.deinit(alloc);
         if (self.monitor_rows.len > 0) alloc.free(self.monitor_rows);
         self.monitor_rows = next;
@@ -1540,18 +1541,22 @@ pub fn Runtime(comptime App: type) type {
         /// still change. While a scrollback handoff is pending no transcript
         /// may be swapped, so every hidden agent keeps its old colors.
         pub fn retintHiddenScreens(app: *App, from: shared_theme.Theme, to: shared_theme.Theme) void {
+            retintHiddenScreensByPtr(app, &from, &to);
+        }
+
+        pub fn retintHiddenScreensByPtr(app: *App, from: *const shared_theme.Theme, to: *const shared_theme.Theme) void {
             if (app.shell.sessionScrollbackHandoffPending()) {
                 debug_trace.logf("theme", "hidden_retint_skipped reason=scrollback_handoff_pending kept=old_colors", .{});
                 return;
             }
             const Themes = struct {
-                from: shared_theme.Theme,
-                to: shared_theme.Theme,
+                from: *const shared_theme.Theme,
+                to: *const shared_theme.Theme,
 
                 fn retint(themes: @This(), visited: *App, agent: *agents.Agent) anyerror!void {
                     _ = agent;
-                    try visited.shell.retintEntriesForTheme(visited.alloc, themes.from, themes.to);
-                    try visited.pacer.retintForTheme(visited.alloc, themes.from, themes.to);
+                    try visited.shell.retintEntriesForTheme(visited.alloc, themes.from.*, themes.to.*);
+                    try visited.pacer.retintForTheme(visited.alloc, themes.from.*, themes.to.*);
                 }
             };
             const themes = Themes{ .from = from, .to = to };
@@ -2424,6 +2429,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn freeMonitorRows(alloc: Allocator, rows: []monitor.menu.Row) void {
+            if (comptime !monitor.supported) return;
             for (rows) |row| row.deinit(alloc);
             if (rows.len > 0) alloc.free(rows);
         }
