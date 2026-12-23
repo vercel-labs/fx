@@ -6219,11 +6219,12 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
       await appCtx.session.sendHexBytes(["1b", "5b", "3f"]);
       await waitForInputTrace(appCtx.tracePath, "orphan csi entered");
 
-      // 2. User types Deny digit '3' (swallowed by orphan CSI) then Enter:
-      //    the dropped-input guard must stay latched so Enter cannot approve
-      //    the unchanged default Allow Once selection.
+      // 2. User types Deny digit '3' (swallowed by orphan CSI), then a DA1
+      //    response arrives before Enter: the sticky dropped-input guard must
+      //    survive DA1 completion so Enter still cannot approve default Allow Once.
       await appCtx.session.sendLiteralText("3");
       await waitForInputTrace(appCtx.tracePath, "orphan csi dropped byte");
+      await appCtx.session.sendHexBytes(concatHex(["1b", "5b"], textHex("?62;22c")));
       await appCtx.session.sendKeys("Enter");
       await waitForInputTrace(appCtx.tracePath, "reason=dropped_input_before_enter");
 

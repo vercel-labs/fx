@@ -1303,14 +1303,14 @@ pub fn Runtime(comptime App: type) type {
                             ingress.discarded == .all and
                             decisionSurfaceActiveForReplayGuard(app, screen_agent))
                         {
-                            // Any byte discarded by orphan CSI, orphan control
-                            // string, or bare C1 on a decision surface latches
-                            // the dropped-input guard so a following Enter
-                            // cannot affirm an unchanged default selection
-                            // (`RULES.md` R4.1, R3.8). Cleared only on explicit
-                            // trusted navigation, a completed response fence,
-                            // or surface closure.
-                            app.terminal_input_runtime.cpr_fence_hint_active = true;
+                            // Any byte discarded by orphan CSI, abrupt orphan
+                            // control string (`BEL`/`CAN`/`SUB`), or bare C1 on
+                            // a decision surface latches the sticky dropped-input
+                            // guard so a following Enter cannot affirm an
+                            // unchanged default selection (`RULES.md` R4.1, R3.8).
+                            // Cleared ONLY on explicit trusted arrow navigation
+                            // or surface closure, never on DA1 completion.
+                            app.terminal_input_runtime.decision_dropped_input_guard = true;
                             return replay_byte;
                         }
                         if (decoded.from_control_string_replay and isUntrustedDecisionBlockedAction(decoded.action)) {
@@ -1325,7 +1325,11 @@ pub fn Runtime(comptime App: type) type {
                                 }
                             }
                             if (decisionSurfaceActiveForReplayGuard(app, screen_agent)) {
-                                app.terminal_input_runtime.cpr_fence_hint_active = true;
+                                if (cprFenceActive(app, screen_agent)) {
+                                    app.terminal_input_runtime.cpr_fence_hint_active = true;
+                                } else {
+                                    app.terminal_input_runtime.decision_dropped_input_guard = true;
+                                }
                                 debug_trace.logf(
                                     "input",
                                     "dropped replayed control-string action surface=decision_prompt action={s}",
@@ -1338,6 +1342,7 @@ pub fn Runtime(comptime App: type) type {
                             switch (decoded.action) {
                                 .cursor_up, .cursor_down, .cursor_left, .cursor_right => {
                                     app.terminal_input_runtime.cpr_fence_hint_active = false;
+                                    app.terminal_input_runtime.decision_dropped_input_guard = false;
                                 },
                                 else => {},
                             }
@@ -1483,6 +1488,7 @@ pub fn Runtime(comptime App: type) type {
                 rt.terminal_theme_monitor.clearDecisionFence();
                 rt.decision_cpr_fence_committed = false;
                 rt.cpr_fence_hint_active = false;
+                rt.decision_dropped_input_guard = false;
                 _ = rt.clearOrphanControlString("surface_closed");
                 if (!pasteMarkerNoIdleTimeoutActive(app, agent)) {
                     rt.clearPasteMarkerNoIdleTimeout();
@@ -2232,7 +2238,11 @@ pub fn Runtime(comptime App: type) type {
                     }
                 }
                 if (decisionSurfaceActiveForReplayGuard(app, agent)) {
-                    app.terminal_input_runtime.cpr_fence_hint_active = true;
+                    if (cprFenceActive(app, agent)) {
+                        app.terminal_input_runtime.cpr_fence_hint_active = true;
+                    } else {
+                        app.terminal_input_runtime.decision_dropped_input_guard = true;
+                    }
                     debug_trace.logf("input", "dropped replayed control-string byte surface=decision_prompt", .{});
                     return;
                 }

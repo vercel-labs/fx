@@ -647,6 +647,13 @@ pub const Runtime = struct {
     /// decision/auth surface; cleared on arrow key, DA1 fence completion, or
     /// surface close (`RULES.md` R3.8, R4.1).
     cpr_fence_hint_active: bool = false,
+    /// Sticky dropped-input guard set when a decision surface discards a byte
+    /// via orphan CSI, abrupt orphan control string (`BEL`/`CAN`/`SUB`), bare
+    /// C1, or non-fence replay give-back (`RULES.md` R3.8, R4.1). Blocks
+    /// affirmative submissions and displays the recovery hint; cleared ONLY on
+    /// explicit trusted arrow navigation or decision-surface closure, never on
+    /// DA1 response-fence completion or orphan exit.
+    decision_dropped_input_guard: bool = false,
     /// Set once the terminal has sent a paste-event listing, which proves it
     /// has mode 5522 on. Ctrl+V on a local Linux session asks the terminal
     /// for an image only after this is set.
@@ -755,6 +762,7 @@ pub const Runtime = struct {
                 self.paste_events_suppressed_for_decision = false;
                 self.decision_cpr_fence_committed = false;
                 self.cpr_fence_hint_active = false;
+                self.decision_dropped_input_guard = false;
                 self.terminal_theme_monitor.clearDecisionFence();
                 debug_trace.logf("clipboard", "decision_paste_events_suppressed active=false", .{});
             },
@@ -978,7 +986,9 @@ pub const Runtime = struct {
     }
 
     pub fn orphanDiscardHintActive(self: *const Runtime) bool {
-        return self.terminal_action_decoder.orphanDiscardHintActive() or self.cpr_fence_hint_active;
+        return self.terminal_action_decoder.orphanDiscardHintActive() or
+            self.cpr_fence_hint_active or
+            self.decision_dropped_input_guard;
     }
 
     pub fn flushPendingControlString(

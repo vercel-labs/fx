@@ -9692,6 +9692,14 @@ test "protocol-bound decision CPR fence blocks dribbled split bytes and split do
                     try std.testing.expectEqual(@as(usize, 2), app.main_agent.approval_prompt.decision.choice_index);
                 },
                 .question => {
+                    // `split:bytes` dribbled through `orphan_csi`, so per
+                    // `RULES.md` R4.1 (pinned by "orphan CSI and orphan control
+                    // string discards latch dropped-input guard") the sticky
+                    // `decision_dropped_input_guard` survives DA1 completion
+                    // until explicit trusted arrow navigation clears it.
+                    try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+                    for ("\x1b[B") |byte| try app.handleThemeMonitorByte(byte);
+                    try std.testing.expect(!app.terminal_input_runtime.decision_dropped_input_guard);
                     try app.handleThemeMonitorByte('2');
                     try std.testing.expect(!app.main_agent.question_prompt.isActive());
                 },
@@ -10411,12 +10419,22 @@ test "orphan CSI and orphan control string discards latch dropped-input guard so
     };
 
     const Surface = enum { command_approval, file_approval, question };
-    const DiscardCase = enum { orphan_csi_digit_then_enter, orphan_csi_final_n_then_enter, orphan_osc_digit_bel_then_enter };
+    const DiscardCase = enum {
+        orphan_csi_digit_then_enter,
+        orphan_csi_digit_then_da1_then_enter,
+        orphan_csi_final_n_then_enter,
+        orphan_osc_digit_bel_then_enter,
+    };
 
     for ([_]Surface{ .command_approval, .file_approval, .question }) |surface| {
-        for ([_]DiscardCase{ .orphan_csi_digit_then_enter, .orphan_csi_final_n_then_enter, .orphan_osc_digit_bel_then_enter }) |case| {
+        for ([_]DiscardCase{
+            .orphan_csi_digit_then_enter,
+            .orphan_csi_digit_then_da1_then_enter,
+            .orphan_csi_final_n_then_enter,
+            .orphan_osc_digit_bel_then_enter,
+        }) |case| {
             errdefer std.debug.print("orphan guard fail surface={} case={}\n", .{ surface, case });
-            var trace_log = try ExitDropTrace.start(alloc, "input,permission");
+            var trace_log = try ExitDropTrace.start(alloc, "input,permission,theme");
             defer trace_log.deinit(alloc);
 
             var app = nativeClearProbeExitTestApp(alloc, written_file);
@@ -10428,6 +10446,8 @@ test "orphan CSI and orphan control string discards latch dropped-input guard so
             app.shell.has_committed_frame = true;
             app.shell.footer_viewport.has_frame = true;
             app.shell.footer_viewport.cursor = .{ .row = 12, .col = 3 };
+            app.terminal_input_runtime.terminal_theme_monitor.start();
+            app.terminal_input_runtime.terminal_theme_monitor.noteDa1Sent();
 
             switch (surface) {
                 .command_approval => {
@@ -10481,6 +10501,31 @@ test "orphan CSI and orphan control string discards latch dropped-input guard so
                     // User types Deny digit '3', which orphan_csi swallows, then presses Enter.
                     try app.handleTerminalInputByte('3');
                     try std.testing.expect(app.terminal_input_runtime.orphanDiscardHintActive());
+                    try app.handleTerminalInputByte('\r');
+                    try std.testing.expect(!app.terminal_input_runtime.terminal_action_decoder.orphan_csi.active);
+                    try std.testing.expect(app.terminal_input_runtime.orphanDiscardHintActive());
+                },
+                .orphan_csi_digit_then_da1_then_enter => {
+                    // Unfinished private CSI -> orphan_csi swallows Deny '3' -> DA1
+                    // completion runs `syncAfterResponseFence()` -> user presses Enter:
+                    // the sticky dropped-input guard MUST survive DA1 completion and
+                    // keep blocking Enter until explicit trusted arrow navigation.
+                    for ("\x1b[?") |byte| try app.handleTerminalInputByte(byte);
+                    try InputAppRuntime.routeQuietTerminalAction(
+                        &app,
+                        io_mod.milliTimestamp() + input_escape_timeout_ms + 5,
+                        input_escape_timeout_ms,
+                        input_limits,
+                        max_prompt_history,
+                    );
+                    try std.testing.expect(app.terminal_input_runtime.terminal_action_decoder.orphan_csi.active);
+                    try app.handleTerminalInputByte('3');
+                    try std.testing.expect(app.terminal_input_runtime.orphanDiscardHintActive());
+                    // Terminal DA1 reply completes between swallowed Deny and Enter.
+                    for ("\x1b[?62;22c") |byte| try app.handleThemeMonitorByte(byte);
+                    try std.testing.expectEqual(@as(u64, 1), app.terminal_input_runtime.terminal_theme_monitor.da1_received);
+                    try std.testing.expect(app.terminal_input_runtime.orphanDiscardHintActive());
+                    // Enter exits orphan_csi, yet sticky guard remains set and blocks submission.
                     try app.handleTerminalInputByte('\r');
                     try std.testing.expect(!app.terminal_input_runtime.terminal_action_decoder.orphan_csi.active);
                     try std.testing.expect(app.terminal_input_runtime.orphanDiscardHintActive());
