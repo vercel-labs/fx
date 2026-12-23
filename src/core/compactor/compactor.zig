@@ -241,6 +241,21 @@ pub const Result = struct {
     }
 };
 
+/// Whether `compact` finds turns to compact in `history` with these
+/// arguments, as its first step decides, before it reports anything or
+/// sends a request. A typed `/compact` that asks the person first checks
+/// this, so it never asks when there is nothing to compact.
+pub fn findsTurns(alloc: Allocator, history: []const types.HistoryTurn, size: Size, route: model_provider.ProviderSelection, fold_every_turn: bool, trace_ctx: debug_trace.TraceContext) !bool {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const chosen = if (fold_every_turn)
+        try window.chooseEverything(arena, history, null, size, route)
+    else
+        try window.choose(arena, history, null, size, route, trace_ctx);
+    return chosen != null;
+}
+
 /// Compacts the conversation. Null when nothing needs compacting. Blocks while
 /// the model writes the summary. `alloc` owns the result, which the caller
 /// frees with `Result.deinit`, or by freeing `alloc` when it is an arena.
@@ -631,6 +646,18 @@ const AnthropicBinds = struct {
     const vtable: ModelCaller.VTable = .{ .capabilities = undefined, .send = undefined, .binds_reasoning = bindsReasoning };
     const no_policy: ModelCaller.VTable = .{ .capabilities = undefined, .send = undefined };
 };
+
+test "findsTurns says what compact's first step decides: one turn stays, two leave the older one, and a fold takes every turn" {
+    var history: [6]types.HistoryTurn = undefined;
+    for (&history) |*turn| turn.* = .{ .assistant = .{ .user = .{ .text = @constCast("question") }, .assistant = @constCast("answer") } };
+    const size: Size = .{ .compact_at_tokens = 100_000, .usable_tokens = 120_000 };
+    const route: model_provider.ProviderSelection = .{ .provider = .gateway, .model = "anthropic/claude-fable-5.2" };
+    try std.testing.expect(!try findsTurns(std.testing.allocator, history[0..1], size, route, false, .{}));
+    try std.testing.expect(try findsTurns(std.testing.allocator, history[0..2], size, route, false, .{}));
+    try std.testing.expect(try findsTurns(std.testing.allocator, &history, size, route, false, .{}));
+    try std.testing.expect(try findsTurns(std.testing.allocator, history[0..1], size, route, true, .{}));
+    try std.testing.expect(!try findsTurns(std.testing.allocator, history[0..0], size, route, true, .{}));
+}
 
 test "a kept turn's reasoning counts as bound only when its model's provider binds it" {
     var unused: u8 = 0;

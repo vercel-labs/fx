@@ -60,8 +60,16 @@ export class Acp {
       }
       if (Date.now() > deadline) throw new Error(`${method} got no reply in ${timeoutMs} ms`);
       await new Promise<void>((resolve) => {
-        this.waiters.push(resolve);
-        setTimeout(resolve, 50);
+        const wake = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(() => {
+          const index = this.waiters.indexOf(wake);
+          if (index >= 0) this.waiters.splice(index, 1);
+          resolve();
+        }, 50);
+        this.waiters.push(wake);
       });
     }
   }
@@ -77,7 +85,14 @@ export class Acp {
 
   async stop(): Promise<void> {
     this.proc.stdin.end();
-    const exited = await Promise.race([this.proc.exited, Bun.sleep(5_000).then(() => null)]);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const exited = await Promise.race([
+      this.proc.exited,
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), 5_000);
+      }),
+    ]);
+    clearTimeout(timer);
     if (exited === null) this.proc.kill();
     await this.proc.exited;
   }

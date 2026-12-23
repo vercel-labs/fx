@@ -103,7 +103,10 @@ const archive_heading = "### ";
 const archive_tool_call_heading = "### Tool call";
 
 pub const search_result_limit = 5;
-pub const max_search_phrases = 3;
+/// How many phrases one search takes. A model recovering context after
+/// compaction often asks for several facts at once; a lower limit made it
+/// retry with fewer. Cost stays bounded by `max_terms` words in all.
+pub const max_search_phrases = 6;
 pub const max_file_name_bytes = file_prefix.len + 1 + 20 + file_suffix.len;
 
 /// `compacted-T<number>.txt` or `compacted-M<number>.txt` in `buffer`.
