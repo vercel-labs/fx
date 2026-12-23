@@ -1737,6 +1737,20 @@ pub noinline fn milliTimestamp() i64 {
     return @intCast(@divFloor(ts.nanoseconds, 1_000_000));
 }
 
+/// Milliseconds from `started_ms` to `now_ms` on `milliTimestamp`'s clock:
+/// 0 when the clock moved back, and exact for any two `i64` times, where an
+/// `i64` subtraction can overflow.
+pub fn elapsedMs(started_ms: i64, now_ms: i64) u64 {
+    if (now_ms <= started_ms) return 0;
+    return @intCast(@as(i128, now_ms) - started_ms);
+}
+
+test "elapsedMs is exact for clocks at the ends of i64" {
+    try std.testing.expectEqual(@as(u64, std.math.maxInt(u64)), elapsedMs(std.math.minInt(i64), std.math.maxInt(i64)));
+    try std.testing.expectEqual(@as(u64, 0), elapsedMs(std.math.maxInt(i64), std.math.minInt(i64)));
+    try std.testing.expectEqual(@as(u64, 5), elapsedMs(10, 15));
+}
+
 pub noinline fn nanoTimestamp() i128 {
     const ts = std.Io.Timestamp.now(getIo(), .real);
     return @intCast(ts.nanoseconds);

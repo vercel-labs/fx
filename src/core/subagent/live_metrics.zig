@@ -150,7 +150,7 @@ pub const Call = struct {
 
     /// How long the call has run at `now_ms`; 0 for a clock that moved back.
     pub fn runningMs(self: *const Call, now_ms: i64) u64 {
-        return if (now_ms > self.started_ms) @intCast(now_ms - self.started_ms) else 0;
+        return io_mod.elapsedMs(self.started_ms, now_ms);
     }
 };
 
@@ -220,6 +220,11 @@ test "a call's label stays one line, terminal-safe, and bounded" {
     const cut = out[0..storeLabel(&out, long)];
     try std.testing.expect(cut.len <= max_label_bytes);
     try std.testing.expect(std.mem.endsWith(u8, cut, ellipsis));
+}
+
+test "a call's running time is exact for clocks at the ends of i64" {
+    const call: Call = .{ .active = true, .started_ms = std.math.minInt(i64) };
+    try std.testing.expectEqual(@as(u64, std.math.maxInt(u64)), call.runningMs(std.math.maxInt(i64)));
 }
 
 test "a call ends only itself, and a later call stays current" {

@@ -83,10 +83,9 @@ pub fn recordGatewayCallMetricWithDiagnostics(
     facts: GatewayCallFacts,
 ) void {
     const now_ms = io_mod.milliTimestamp();
-    const elapsed = if (now_ms > started_at_ms) now_ms - started_at_ms else 0;
     var call: diagnostics.NetworkCall = .{
         .started_at_ms = started_at_ms,
-        .duration_ms = @intCast(@min(@as(i64, elapsed), std.math.maxInt(u32))),
+        .duration_ms = @intCast(@min(io_mod.elapsedMs(started_at_ms, now_ms), std.math.maxInt(u32))),
         .status = status,
         .response_bytes = response_bytes,
         .input_tokens = input_tokens,
@@ -218,7 +217,7 @@ pub const TurnSummaryAccumulator = struct {
     }
 
     fn finishAt(self: *const TurnSummaryAccumulator, now_ms: i64) types.TurnSummary {
-        const elapsed: u64 = if (now_ms > self.turn_started_at_ms) @intCast(now_ms - self.turn_started_at_ms) else 0;
+        const elapsed = io_mod.elapsedMs(self.turn_started_at_ms, now_ms);
         return .{
             .started_at_ms = self.turn_started_at_ms,
             .completed_at_ms = now_ms,
@@ -425,6 +424,11 @@ test "turn duration leaves out compaction and keeps the wall-clock start and end
     short.addCompaction(0, 5_000);
     try std.testing.expectEqual(@as(u64, 0), short.finishAt(2_000).turn_duration_ms);
     try std.testing.expectEqual(@as(u64, 0), short.finishAt(500).turn_duration_ms);
+}
+
+test "turn duration is exact for clocks at the ends of i64" {
+    const accumulator = TurnSummaryAccumulator.init(std.math.minInt(i64), "");
+    try std.testing.expectEqual(@as(u64, std.math.maxInt(u64)), accumulator.finishAt(std.math.maxInt(i64)).turn_duration_ms);
 }
 
 test "turn token progress counts only the submitted prompt once" {

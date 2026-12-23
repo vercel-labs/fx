@@ -1441,7 +1441,7 @@ fn recordAutoReview(
         .risk = trace.risk,
         .origin = traceOrigin(review_turn),
         .chat = chat,
-        .elapsed_ms = @intCast(std.math.clamp(ended_ms - started_ms, 0, std.math.maxInt(u32))),
+        .elapsed_ms = @intCast(@min(io_mod.elapsedMs(started_ms, ended_ms), std.math.maxInt(u32))),
         .call_id = call.id,
         .tool_name = call.name,
         .action_kind = if (action) |value| @tagName(std.meta.activeTag(value)) else "",

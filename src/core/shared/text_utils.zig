@@ -4441,6 +4441,30 @@ const CommandStart = struct {
     }
 };
 
+/// Whether `line` ends in a shell line continuation as `CommandStart` reads
+/// one: an odd run of backslashes right before its last `\n` or `\r\n`, so
+/// the line after it is part of the same command.
+pub fn endsInLineContinuation(line: []const u8) bool {
+    var end = line.len;
+    if (end == 0 or line[end - 1] != '\n') return false;
+    end -= 1;
+    if (end > 0 and line[end - 1] == '\r') end -= 1;
+    var backslashes: usize = 0;
+    while (end > backslashes and line[end - 1 - backslashes] == '\\') backslashes += 1;
+    return backslashes % 2 == 1;
+}
+
+test "a line continuation is an odd run of backslashes before the line break" {
+    try std.testing.expect(endsInLineContinuation("mysql \\\n"));
+    try std.testing.expect(endsInLineContinuation("mysql \\\r\n"));
+    try std.testing.expect(endsInLineContinuation("\\\\\\\n"));
+    try std.testing.expect(!endsInLineContinuation("path\\\\\n"));
+    try std.testing.expect(!endsInLineContinuation("mysql \\"));
+    try std.testing.expect(!endsInLineContinuation("plain\n"));
+    try std.testing.expect(!endsInLineContinuation("\n"));
+    try std.testing.expect(!endsInLineContinuation(""));
+}
+
 /// The byte of the unit before `at` in plain `text`, as `Segment.unitAt`
 /// reads it there.
 fn plainPrev(text: []const u8, at: usize) ?u8 {
