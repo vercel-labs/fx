@@ -1059,7 +1059,7 @@ test "the list is fx's picker: a title, rows with status and source, and a filte
     // The servers that need the user come first, under their own heading;
     // the ones that work follow. A filter keeps the list's height.
     try testing.expectEqualStrings(
-        \\MCP servers
+        \\mcp servers
         \\
         \\  Needs attention
         \\  docs                    waiting for approval    project
@@ -1073,7 +1073,7 @@ test "the list is fx's picker: a title, rows with status and source, and a filte
     const filtered = try render(p, 88);
     defer testing.allocator.free(filtered);
     try testing.expectEqualStrings(
-        \\MCP servers
+        \\mcp servers
         \\
         \\  Needs attention
         \\  linear                  needs login             profile
@@ -1088,7 +1088,7 @@ test "the list is fx's picker: a title, rows with status and source, and a filte
     const narrow = try render(p, 48);
     defer testing.allocator.free(narrow);
     try testing.expectEqualStrings(
-        \\MCP servers
+        \\mcp servers
         \\
         \\  Needs attention
         \\  docs          waiting for approval
@@ -1115,7 +1115,7 @@ test "a long list scrolls to a selection below the servers that need attention" 
     // It opens on the first that needs attention, under its heading.
     const first = try render(p, 88);
     defer testing.allocator.free(first);
-    try testing.expect(std.mem.startsWith(u8, first, "MCP servers\n\n  Needs attention\n  srv08 "));
+    try testing.expect(std.mem.startsWith(u8, first, "mcp servers\n\n  Needs attention\n  srv08 "));
     for (0..13) |_| _ = menu.press(&p.state, menu.viewOf(&p.state, &rows, "", .loading, &buf), .down);
     try testing.expectEqualStrings("srv07", p.state.selectedName());
     try testing.expectEqual(max_inline_rows, try menuRowCount(testing.allocator, p, 88, max_inline_rows));
@@ -1233,7 +1233,7 @@ test "an idle server's row and screen say its saved login, as fx mcp list does" 
     const text = try render(p, 88);
     defer testing.allocator.free(text);
     try testing.expectEqualStrings(
-        \\MCP servers
+        \\mcp servers
         \\
         \\  plain                   idle · saved login      profile
         \\
@@ -1322,7 +1322,7 @@ test "a refused tool list shows whole in the list where the row has room, and in
     const unchanged = try render(q, 88);
     defer testing.allocator.free(unchanged);
     try testing.expectEqualStrings(
-        \\MCP servers
+        \\mcp servers
         \\
         \\  plain                   idle                    profile
         \\
@@ -2184,7 +2184,7 @@ test "the list's heading and note, the sign-in link, and a confirmation's questi
     const list_text = try render(list, 48);
     defer testing.allocator.free(list_text);
     var list_lines = std.mem.splitScalar(u8, list_text, '\n');
-    try testing.expectEqualStrings("MCP servers", list_lines.first());
+    try testing.expectEqualStrings("mcp servers", list_lines.first());
     var drawn: usize = 0;
     while (list_lines.next()) |line| {
         if (line.len == 0) continue;
@@ -3025,7 +3025,7 @@ test "a server that connects, retries, or signs in blinks fx's working marker be
     const on = try render(p, 88);
     defer testing.allocator.free(on);
     try testing.expectEqualStrings(
-        \\MCP servers
+        \\mcp servers
         \\
         \\  Needs attention
         \\  linear                  • needs login           profile
@@ -3040,7 +3040,7 @@ test "a server that connects, retries, or signs in blinks fx's working marker be
     const off = try render(p, 88);
     defer testing.allocator.free(off);
     try testing.expectEqualStrings(
-        \\MCP servers
+        \\mcp servers
         \\
         \\  Needs attention
         \\  linear                    needs login           profile
@@ -3215,7 +3215,7 @@ test "no servers points to /mcp add" {
     const text = try render(p, 80);
     defer testing.allocator.free(text);
     try testing.expectEqualStrings(
-        \\MCP servers
+        \\mcp servers
         \\
         \\  no MCP servers.
         \\  add one with /mcp add NAME URL or /mcp add NAME -- COMMAND.
@@ -3230,7 +3230,7 @@ test "with no servers, both ways to add one show whole on a narrow terminal, eac
     const at_33 = try render(p, 33);
     defer testing.allocator.free(at_33);
     try testing.expectEqualStrings(
-        \\MCP servers
+        \\mcp servers
         \\
         \\  no MCP servers.
         \\  add one with /mcp add NAME URL
@@ -3240,7 +3240,7 @@ test "with no servers, both ways to add one show whole on a narrow terminal, eac
     const at_32 = try render(p, 32);
     defer testing.allocator.free(at_32);
     try testing.expectEqualStrings(
-        \\MCP servers
+        \\mcp servers
         \\
         \\  no MCP servers.
         \\  add one with /mcp add NAME
@@ -3252,7 +3252,7 @@ test "with no servers, both ways to add one show whole on a narrow terminal, eac
     const at_20 = try render(p, 20);
     defer testing.allocator.free(at_20);
     try testing.expectEqualStrings(
-        \\MCP servers
+        \\mcp servers
         \\
         \\  no MCP servers.
         \\  add one with /mcp
@@ -3280,7 +3280,7 @@ test "while a changed config loads, the list shows the servers it has and a row 
     const text = try render(p, 80);
     defer testing.allocator.free(text);
     try testing.expectEqualStrings(
-        \\MCP servers
+        \\mcp servers
         \\
         \\  context7              ready · 2 tools         profile
         \\  • loading the changed config…
@@ -3294,7 +3294,7 @@ test "while a changed config loads, the list shows the servers it has and a row 
     const empty = try render(p, 80);
     defer testing.allocator.free(empty);
     try testing.expectEqualStrings(
-        \\MCP servers
+        \\mcp servers
         \\
         \\  no MCP servers.
         \\  add one with /mcp add NAME URL or /mcp add NAME -- COMMAND.

@@ -12,7 +12,6 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  HELP_COMMAND_COUNT,
   FAKE_GATEWAY_MODEL,
   hasEmptyComposer,
   isComposerLine,
@@ -21,6 +20,7 @@ import {
   TmuxSession,
   tmuxAvailable,
 } from "./tmux-helpers";
+import { helpMenuShown } from "./tui-render-assertions";
 
 const TIMEOUT = 20_000;
 const REJECTED_GATEWAY_AUTH = {
@@ -119,7 +119,7 @@ describe.skipIf(!tmuxAvailable())("prompt history", () => {
         await session.sendText("PLAN10_PROMPT_HISTORY_SENTINEL");
         await session.waitForText("HTTP 401", TIMEOUT);
         await session.sendText("/help");
-        await session.waitForText(`Commands ${HELP_COMMAND_COUNT}`, TIMEOUT);
+        await session.waitForPane(helpMenuShown, TIMEOUT);
         await session.sendKeys("Escape");
         await session.waitForPane((pane) => !pane.includes("enter open"), TIMEOUT);
         await session.sendText("/quit");

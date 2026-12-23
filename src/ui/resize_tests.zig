@@ -1101,7 +1101,7 @@ test "responsive compact menus stay inline across the VT width matrix" {
         try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
         try h.flush();
         try expectGridContains(&h, "compact menu transcript remains visible");
-        try expectGridContains(&h, "Status line");
+        try expectGridContains(&h, "status line");
         try expectGridContains(&h, "Workspace");
 
         ctx.statusline_menu = .{};
@@ -1115,7 +1115,7 @@ test "responsive compact menus stay inline across the VT width matrix" {
         h.frame_redraw = true;
         try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
         try h.flush();
-        try expectGridContains(&h, "Usage 25");
+        try expectGridContains(&h, "usage");
         try expectGridContains(&h, "  model ");
         try std.testing.expectEqual(
             @as(usize, 10),
@@ -1132,7 +1132,7 @@ test "responsive compact menus stay inline across the VT width matrix" {
         h.frame_redraw = true;
         try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
         try h.flush();
-        try expectGridContains(&h, "Workspace");
+        try expectGridContains(&h, "workspace");
         try expectGridContains(&h, "Additional directories");
         try std.testing.expectEqual(
             @as(usize, 0),
@@ -12880,7 +12880,7 @@ test "fresh session publishes the last visible transcript rows before clearing" 
     try h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics, false);
     try capturePhysicalFrame(&h, &probe);
     try std.testing.expect(std.mem.find(u8, probe.history.items, "agent_step_limit=0") != null);
-    try std.testing.expect(std.mem.find(u8, probe.history.items, "Commands 1") == null);
+    try std.testing.expect(std.mem.find(u8, probe.history.items, "commands") == null);
 
     h.shell.clearTranscript(alloc);
     input.inputResetState().clearCurrent(alloc);
@@ -20378,7 +20378,7 @@ test "agents menu empty search renders cleanly in 5 to 11 row terminals and afte
         h.frame_redraw = true;
         try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
         try h.flush();
-        try expectGridContains(&h, "Agents 0");
+        try expectGridContains(&h, "agents");
     }
 
     // Start roomy at 80x24 with the empty search open, then resize into 60x11 and 20x5.
@@ -20388,12 +20388,12 @@ test "agents menu empty search renders cleanly in 5 to 11 row terminals and afte
     h.frame_redraw = true;
     try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
     try h.flush();
-    try expectGridContains(&h, "Agents 0");
+    try expectGridContains(&h, "agents");
 
     try resizeLiveThenSettled(&h, &approval, ctx, 60, 11);
-    try expectGridContains(&h, "Agents 0");
+    try expectGridContains(&h, "agents");
     try resizeLiveThenSettled(&h, &approval, ctx, 20, 5);
-    try expectGridContains(&h, "Agents 0");
+    try expectGridContains(&h, "agents");
 }
 
 const FullTranscriptCloseAfterResizeCase = struct {

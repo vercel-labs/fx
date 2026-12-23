@@ -652,9 +652,9 @@ test "resume menu renders each session on one line with a right metadata cluster
 
     var header = try composeSessionMenuRow(alloc, projection, 0, 120, 4);
     defer header.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, header.items, "Sessions 1") != null);
-    try std.testing.expect(std.mem.find(u8, header.items, "[Current workspace]") != null);
-    try std.testing.expect(std.mem.find(u8, header.items, "All workspaces") != null);
+    try std.testing.expect(std.mem.find(u8, header.items, "sessions") != null);
+    try std.testing.expect(std.mem.find(u8, header.items, "current workspace") != null);
+    try std.testing.expect(std.mem.find(u8, header.items, "all workspaces") != null);
 
     var title = try composeSessionMenuRow(alloc, projection, 2, 120, 4);
     defer title.deinit(alloc);
@@ -965,7 +965,7 @@ test "resume menu prioritizes content within a one row budget" {
     var selected = try composeSessionMenuRow(alloc, selected_projection, 0, 80, 1);
     defer selected.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, selected.items, "Selected session") != null);
-    try std.testing.expect(std.mem.find(u8, selected.items, "Sessions 1") == null);
+    try std.testing.expect(std.mem.find(u8, selected.items, "current workspace") == null);
 
     const empty_projection: SessionMenuProjection = .{
         .active = true,
@@ -974,7 +974,7 @@ test "resume menu prioritizes content within a one row budget" {
     var empty = try composeSessionMenuRow(alloc, empty_projection, 0, 80, 1);
     defer empty.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, empty.items, "No sessions found.") != null);
-    try std.testing.expect(std.mem.find(u8, empty.items, "Sessions 0") == null);
+    try std.testing.expect(std.mem.find(u8, empty.items, "current workspace") == null);
 }
 
 test "resume menu clips long titles before metadata across VT widths" {
@@ -1053,7 +1053,7 @@ test "resume menu renders a navigable load more action" {
     const row_count = menuRowCount(projection, 80, row_budget);
     var header = try composeSessionMenuRow(alloc, projection, 0, 80, row_budget);
     defer header.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, header.items, "Sessions 1") != null);
+    try std.testing.expect(std.mem.find(u8, header.items, "sessions") != null);
 
     var action = try composeSessionMenuRow(alloc, projection, row_count - 1, 80, row_budget);
     defer action.deinit(alloc);

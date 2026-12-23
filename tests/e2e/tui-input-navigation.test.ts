@@ -14,7 +14,6 @@ import { FX_BIN, makeSkillFixtureRoot, REPO_ROOT, runFx } from "../evals/eval-he
 import { closeStatusPanel, waitForStatusPanel } from "./info-panel";
 import {
   droppedPath,
-  HELP_COMMAND_COUNT,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   hasEmptyComposer,
@@ -30,6 +29,9 @@ import {
   assertPaneContains,
   assertSingleFooter,
   catalogMenuShown,
+  menuShown,
+  helpMenuShown,
+  drawsSelected,
 } from "./tui-render-assertions";
 import { withoutEscapes as stripAnsi } from "./fixtures/shared-helpers";
 
@@ -165,7 +167,7 @@ function selectedSlashRow(escapes: string): string | null {
     .filter(isSlashCommandRow);
   for (let index = rows.length - 1; index >= 0; index -= 1) {
     const line = rows[index]!;
-    if (line.includes(SELECTED_COMPLETION_SGR)) return line;
+    if (drawsSelected(line)) return line;
   }
   return null;
 }
@@ -188,7 +190,7 @@ function selectedArgumentLabelRow(escapes: string, label: string): string {
   return rowWithVisiblePredicate(
     escapes,
     (visible, raw) =>
-      visible.trimStart().startsWith(label) && raw.includes(SELECTED_COMPLETION_SGR),
+      visible.trimStart().startsWith(label) && drawsSelected(raw),
   );
 }
 
@@ -372,7 +374,7 @@ tmuxTest(
     await waitForExactComposerRow(active, "┃ /");
 
     await active.sendKeys("Enter");
-    await active.waitForText(`Commands ${HELP_COMMAND_COUNT}`, READY_TIMEOUT);
+    await active.waitForPane(helpMenuShown, READY_TIMEOUT);
     await active.sendKeys("Escape");
     await active.waitForPane(
       (pane) => hasEmptyComposer(pane) && !pane.includes("enter open"),
@@ -1496,10 +1498,10 @@ tmuxTest(
     // with an empty query, so it lists its entries, and the image waits
     // outside it until the menu closes.
     const menus: { command: string; open: (pane: string) => boolean }[] = [
-      { command: "/settings", open: (pane) => /Settings [1-9]\d*/.test(pane) },
-      { command: "/mcp", open: (pane) => catalogMenuShown(pane, "MCP servers") },
+      { command: "/settings", open: (pane) => menuShown(pane, "settings") },
+      { command: "/mcp", open: (pane) => catalogMenuShown(pane, "mcp servers") },
       { command: "/skills", open: (pane) => /^skills\s/m.test(pane) && pane.includes("draft-review") },
-      { command: "/resume", open: (pane) => /Sessions \d+/.test(pane) },
+      { command: "/resume", open: (pane) => menuShown(pane, "sessions") },
     ];
     for (const menu of menus) {
       await typeLiteral(active, menu.command);
@@ -2336,7 +2338,7 @@ tmuxTest(
       READY_TIMEOUT,
     );
     await active.resizeWindow(80, 24, 300);
-    await active.waitForText(`Commands ${HELP_COMMAND_COUNT}`, READY_TIMEOUT);
+    await active.waitForPane(helpMenuShown, READY_TIMEOUT);
     expect(gateway?.requests).toHaveLength(0);
     expectCleanStderr();
   },

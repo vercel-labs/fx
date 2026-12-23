@@ -11,6 +11,7 @@ import { bunSpawnFxSync } from "./fx-spawn";
 import { infoPanel, panelReports, showsPanel, type InfoPanel, type PanelReport, type PanelTitle } from "./info-panel";
 import { parseCompleteJsonlLines } from "./saved-sessions";
 import { FAKE_GATEWAY_MODEL, fakeGatewayFinalText, heldFakeGatewayFinalText, shellQuote, startDynamicFakeGateway, TmuxSession } from "./tmux-helpers";
+import { menuShown } from "./tui-render-assertions";
 
 const TIMEOUT = 30_000;
 
@@ -328,9 +329,9 @@ export class Shell {
     return this.switching(async () => {
       await this.session.sendKeys("C-u");
       await this.session.sendText("/resume");
-      await this.session.waitForPane((pane) => pane.includes("Sessions") && /\[(Current|All) workspaces?\]/.test(pane), TIMEOUT);
+      await this.session.waitForPane((pane) => menuShown(pane, "sessions") && /\[(current|all) workspaces?\]/.test(pane), TIMEOUT);
       await this.session.sendLiteralText(title);
-      await this.session.waitForPane((pane) => pane.includes("Sessions 1"), TIMEOUT);
+      await this.session.waitForPane((pane) => menuShown(pane, "sessions", 1), TIMEOUT);
       await this.session.sendKeys("Enter");
       await this.session.waitForText("session resumed", TIMEOUT);
     }, "Open");

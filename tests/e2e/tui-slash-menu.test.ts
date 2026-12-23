@@ -18,7 +18,6 @@ import { basename, join } from "node:path";
 import { FX_BIN, makeSkillFixtureRoot } from "../evals/eval-helpers";
 import {
   expectedBuild,
-  HELP_COMMAND_COUNT,
   composerContains,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -38,7 +37,7 @@ import {
   turnSettled,
   shellQuote,
 } from "./tmux-helpers";
-import { catalogMenuItemCount, catalogMenuShown } from "./tui-render-assertions";
+import { catalogMenuItemCount, catalogMenuShown, menuShown, helpMenuShown, drawsSelected } from "./tui-render-assertions";
 import { savedSessionIds } from "./saved-sessions";
 import { waitForCondition, withoutEscapes as stripAnsi } from "./fixtures/shared-helpers";
 import { readWholeStdoutFrames, stdoutFrames } from "./render-lab/tape";
@@ -77,7 +76,7 @@ function isSlashCommandRow(line: string): boolean {
 
 function selectedSlashRowIndex(escapes: string): number {
   const rows = escapes.split("\n").filter(isSlashCommandRow);
-  return rows.findIndex((line) => line.includes(SELECTED_COMPLETION_SGR));
+  return rows.findIndex((line) => drawsSelected(line));
 }
 
 test("slash menu selection index ignores the welcome header help hint", () => {
@@ -138,12 +137,13 @@ async function waitForModelsMenu(session: TmuxSession, count: number): Promise<s
   throw new Error(`Timed out waiting for models menu.\nPane:\n${latest.join("\n")}`);
 }
 
-async function waitForHelpMenu(session: TmuxSession, count: number): Promise<string[]> {
+async function waitForHelpMenu(session: TmuxSession, count?: number): Promise<string[]> {
   const deadline = Date.now() + TIMEOUT;
   let latest: string[] = [];
   while (Date.now() < deadline) {
     latest = await session.capturePaneGrid();
-    if (latest.join("\n").includes(`Commands ${count}`)) return latest;
+    const pane = latest.join("\n");
+    if (helpMenuShown(pane) && menuShown(pane, "commands", count)) return latest;
     await Bun.sleep(100);
   }
   throw new Error(`Timed out waiting for help menu.\nPane:\n${latest.join("\n")}`);
@@ -157,7 +157,7 @@ async function waitForSettingsMenu(session: TmuxSession): Promise<string[]> {
     const pane = latest.join("\n");
     if (
       pane.includes("←→ change") &&
-      (pane.includes("Settings") || pane.includes("Status line context"))
+      (menuShown(pane, "settings") || pane.includes("Status line context"))
     ) return latest;
     await Bun.sleep(100);
   }
@@ -212,7 +212,7 @@ async function waitForStatuslineMenu(
     latest = await session.capturePaneGrid();
     const pane = latest.join("\n");
     if (
-      pane.includes("Status line") &&
+      pane.includes("status line") &&
       pane.includes("↑↓ navigate") &&
       pane.includes("←→ change") &&
       (expectedSelection === undefined || pane.includes(expectedSelection))
@@ -229,7 +229,7 @@ async function waitForWorkspaceMenu(session: TmuxSession): Promise<string[]> {
     latest = await session.capturePaneGrid();
     const pane = latest.join("\n");
     if (
-      pane.includes("Workspace") &&
+      pane.includes("workspace") &&
       pane.includes("Additional directories") &&
       pane.includes("Add directory…") &&
       pane.includes("enter use")
@@ -784,7 +784,7 @@ async function waitForVisibleFxSkills(session: TmuxSession, rows: number): Promi
 
 function visibleFxSkillNames(grid: string[]): string[] {
   return grid
-    .filter((line) => line.includes("skill-") && line.includes("fx · Global"))
+    .filter((line) => line.includes("skill-") && /fx +Global/.test(line))
     .map((line) => line.match(/skill-\d+/)?.[0])
     .filter((name): name is string => name !== undefined);
 }
@@ -792,7 +792,7 @@ function visibleFxSkillNames(grid: string[]): string[] {
 function selectedSkillName(escapes: string): string | null {
   const row = escapes
     .split("\n")
-    .find((line) => line.includes(SELECTED_COMPLETION_SGR) && line.includes("skill-"));
+    .find((line) => drawsSelected(line) && line.includes("skill-"));
   return row?.match(/skill-\d+/)?.[0] ?? null;
 }
 
@@ -2116,7 +2116,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
 
       // A $ mention picked inside a title never turns the rename into the skill.
       await s.sendLiteralText("/rename ship $dep");
-      await s.waitForText("Agents · Workspace", 5_000);
+      await s.waitForText(/Agents +Workspace/, 5_000);
       for (let press = 0; press < 4; press += 1) {
         await s.sendKeys("Enter");
         pane = await waitForSettledPane(s, () => true);
@@ -2355,7 +2355,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendText("/skills");
       const menu = await waitForSkillsMenu(session, 1);
       expect(menu.join("\n")).toContain("linked-menu");
-      expect(menu.join("\n")).toContain("Agents · Workspace");
+      expect(menu.join("\n")).toMatch(/Agents +Workspace/);
       await session.sendKeys("Enter");
       await session.waitForPane(
         (pane) => composerContains(pane, "linked-menu"),
@@ -2579,7 +2579,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendText("/skills");
       const menu = await waitForSkillsMenu(session, 1);
       expect(menu.join("\n")).toContain("linked-leaf");
-      expect(menu.join("\n")).toContain("Agents · Workspace");
+      expect(menu.join("\n")).toMatch(/Agents +Workspace/);
       await session.sendKeys("Enter");
       await session.waitForPane(
         (pane) => composerContains(pane, "linked-leaf"),
@@ -2740,13 +2740,13 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       );
       await session.sendLiteralText("ctx7");
       const filtered = await session.waitForPane(
-        (pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1,
+        (pane) => catalogMenuItemCount(pane.split("\n"), "mcp servers") === 1,
         5_000,
       );
       expect(filtered).toMatch(serverRow("context7"));
       expect(filtered).not.toMatch(serverRow("linear"));
       await session.sendKeys("Escape");
-      await session.waitForPane((pane) => !catalogMenuShown(pane, "MCP servers"), 5_000);
+      await session.waitForPane((pane) => !catalogMenuShown(pane, "mcp servers"), 5_000);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
 
       await session.sendKeys("C-u");
@@ -3275,7 +3275,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       const settingRows = (escapes: string) => {
         const lines = escapes.split("\n");
         const plain = lines.map((line) => line.replace(/\x1b\[[0-9;]*m/g, ""));
-        const top = plain.findIndex((line) => line.startsWith("Settings "));
+        const top = plain.findIndex((line) => line.startsWith("settings "));
         const bottom = plain.findIndex((line, index) => index > top && line.includes("←→ change"));
         const rows: Array<{ label: string; selected: boolean }> = [];
         for (let index = top + 1; top >= 0 && index < (bottom < 0 ? lines.length : bottom); index += 1) {
@@ -3617,13 +3617,13 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForText("/help", 5_000);
       await session.sendLiteralText("help");
       await session.sendKeys("Enter");
-      pane = await session.waitForText("Commands", 5_000);
+      pane = await session.waitForPane(helpMenuShown, 5_000);
       expect(pane).toContain("/help");
       expect(pane).toContain("enter open");
 
       await session.sendKeys("Escape");
       await session.waitForPane(
-        (current) => hasEmptyComposer(current) && current.includes("𝒇x") && !current.includes("Commands"),
+        (current) => hasEmptyComposer(current) && current.includes("𝒇x") && !helpMenuShown(current),
         5_000,
       );
       await session.sendLiteralText("/resume ");
@@ -3636,11 +3636,11 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       );
       expect(pane).not.toContain("no matching slash commands");
       await session.sendKeys("Enter");
-      await session.waitForText("Sessions 0", 5_000);
+      await session.waitForPane((pane) => menuShown(pane, "sessions", 0), 5_000);
 
       await session.sendKeys("Escape");
       await session.waitForPane(
-        (current) => hasEmptyComposer(current) && current.includes("𝒇x") && !current.includes("Sessions"),
+        (current) => hasEmptyComposer(current) && current.includes("𝒇x") && !menuShown(current, "sessions"),
         5_000,
       );
       for (const retired of ["/appearance", "/input", "/maxxing"]) {
@@ -3707,11 +3707,11 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForComposer(10_000);
 
       await session.sendText("/help");
-      let grid = await waitForHelpMenu(session, HELP_COMMAND_COUNT);
+      let grid = await waitForHelpMenu(session);
       let pane = grid.join("\n");
       expect(pane).toContain("𝒇x");
       expect(pane).toContain("Run /help for commands");
-      expect(pane).toContain("[All]");
+      expect(pane).toContain("[all]");
       expect(pane).toContain("/help");
       expect(pane).not.toContain("● /help");
       expect(pane).toContain("show available slash commands");
@@ -3721,10 +3721,10 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
 
       await session.sendKeys("Tab");
       grid = await waitForHelpMenu(session, 5);
-      expect(grid.join("\n")).toContain("[General]");
+      expect(grid.join("\n")).toContain("[general]");
       await session.sendKeys("BTab");
-      grid = await waitForHelpMenu(session, HELP_COMMAND_COUNT);
-      expect(grid.join("\n")).toContain("[All]");
+      grid = await waitForHelpMenu(session);
+      expect(grid.join("\n")).toContain("[all]");
 
       await session.sendLiteralText("clipboard");
       grid = await waitForHelpMenu(session, 1);
@@ -3734,11 +3734,11 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(pane).not.toContain("/clear");
 
       await session.sendKeys("C-u");
-      await waitForHelpMenu(session, HELP_COMMAND_COUNT);
+      await waitForHelpMenu(session);
       await session.sendKeys("Down");
       await session.sendKeys("Enter");
       pane = await session.waitForPane(
-        (current) => hasEmptyComposer(current) && !current.includes(`Commands ${HELP_COMMAND_COUNT}`),
+        (current) => hasEmptyComposer(current) && !helpMenuShown(current),
         5_000,
       );
       expect(composerContains(pane, "/clear")).toBe(false);
@@ -3747,7 +3747,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
 
       await session.sendKeys("C-u");
       await session.sendText("/help");
-      await waitForHelpMenu(session, HELP_COMMAND_COUNT);
+      await waitForHelpMenu(session);
       await session.sendLiteralText("additional directories");
       await waitForHelpMenu(session, 1);
       await session.sendKeys("Enter");
@@ -3759,12 +3759,12 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
           current.includes("𝒇x"),
         5_000,
       );
-      expect(pane).not.toContain("Commands 1");
+      expect(helpMenuShown(pane)).toBe(false);
       expect(session.isAlive()).toBe(true);
 
       await session.sendKeys("C-u");
       await session.sendText("/help");
-      await waitForHelpMenu(session, HELP_COMMAND_COUNT);
+      await waitForHelpMenu(session);
       await session.sendLiteralText("no command can match this query");
       await session.waitForText("No commands found.", 5_000);
       await session.sendKeys("Escape");
@@ -3815,9 +3815,8 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       let pane = grid.join("\n");
       expect(pane).toContain("𝒇x");
       expect(pane).toContain("Run /help for commands");
-      expect(pane).toContain("Settings");
-      expect(pane).toContain("Interface");
-      expect(pane).toContain("[All]");
+      expect(menuShown(pane, "settings")).toBe(true);
+      expect(pane).toContain("settings [all] interface");
       expect(pane).toContain("↑↓ navigate");
       expect(pane).toContain("tab category");
       expect(pane).toContain("←→ change");
@@ -3828,10 +3827,10 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(pane).not.toContain("Maxxing mode");
       await session.sendKeys("Tab");
       pane = (await waitForSettingsMenu(session)).join("\n");
-      expect(pane).toContain("[Interface]");
+      expect(pane).toContain("[interface]");
       await session.sendKeys("BTab");
       pane = (await waitForSettingsMenu(session)).join("\n");
-      expect(pane).toContain("[All]");
+      expect(pane).toContain("[all]");
       for (let index = 0; index < 2; index += 1) await session.sendKeys("Down");
       await session.waitForText(/Status line workspace\s+off/, 5_000);
       await session.sendKeys("Right");
@@ -4129,12 +4128,12 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(await alternateCount("\x1b[?1049h")).toBe(entersBeforeSkills);
       expect(await alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
       // The title shows only the active source; Tab moves through the rest.
-      expect(pane).toContain("skills   < All >");
-      expect(pane).not.toContain("< fx >");
+      expect(menuShown(pane, "skills")).toBe(true);
+      expect(pane).not.toContain("[fx]");
       expect(pane).toContain("managed-menu");
-      expect(pane).toContain("fx · Global");
+      expect(pane).toMatch(/fx +Global/);
       expect(pane).toContain("workspace-menu");
-      expect(pane).toContain("fx · Workspace");
+      expect(pane).toMatch(/fx +Workspace/);
       expect(pane).toContain("↑↓ navigate");
       expect(pane).toContain("enter use");
 
@@ -4323,9 +4322,9 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendText("/skills");
       await waitForSkillsMenu(session, 4);
       await session.sendKeys("Tab");
-      await session.waitForText("< fx >", 5_000);
+      await session.waitForText("[fx]", 5_000);
       await session.sendKeys("BTab");
-      await session.waitForText("< All >", 5_000);
+      await session.waitForText("[all]", 5_000);
       await session.sendLiteralText("workspace");
       await waitForSkillsMenu(session, 1);
       await session.sendKeys("Enter");
@@ -4344,13 +4343,13 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await waitForSkillsMenu(session, 4);
       await session.sendKeys("Tab");
       await session.sendKeys("Tab");
-      await session.waitForText("< Agents >", 5_000);
+      await session.waitForText("[agents]", 5_000);
       grid = await session.capturePaneGrid();
       const agentsPane = grid.join("\n");
-      expect(agentsPane).toContain("< Agents >");
+      expect(agentsPane).toContain("[agents]");
       expect(agentsPane).toContain("agents-menu");
       expect(agentsPane).toContain("compat-menu");
-      expect(agentsPane).toContain("Agents · Global");
+      expect(agentsPane).toMatch(/Agents +Global/);
       expect(agentsPane).not.toContain("managed-menu");
 
       await session.sendKeys("C-[");
@@ -4359,7 +4358,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(await alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
 
       await session.sendText("/help");
-      grid = await waitForHelpMenu(session, HELP_COMMAND_COUNT);
+      grid = await waitForHelpMenu(session);
       expect(grid.join("\n")).toContain("Run /help for commands");
       expect(await alternateCount("\x1b[?1049h")).toBe(entersBeforeSkills);
       expect(await alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
@@ -4381,7 +4380,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       );
 
       await session.sendText("/resume");
-      await session.waitForText("Sessions 0", 5_000);
+      await session.waitForPane((pane) => menuShown(pane, "sessions", 0), 5_000);
       grid = await session.capturePaneGrid();
       expect(grid.join("\n")).toContain("Run /help for commands");
       expect(await alternateCount("\x1b[?1049h")).toBe(entersBeforeSkills);
@@ -4575,7 +4574,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(await alternateCount("\x1b[?1049h")).toBe(entersBeforeModelMenu);
       expect(await alternateCount("\x1b[?1049l")).toBe(leavesBeforeModelMenu);
       // The title shows only the active provider; Tab cycles the rest.
-      expect(pane).toContain("models   < All >");
+      expect(menuShown(pane, "models")).toBe(true);
       expect(pane).not.toContain("OpenAI");
       expect(pane).not.toContain("Others");
       expect(pane).not.toContain("xAI");
@@ -4609,7 +4608,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
 
       await session.sendKeys("Tab");
       grid = await waitForModelsMenu(session, 1);
-      expect(grid.join("\n")).toContain("< Anthropic >");
+      expect(grid.join("\n")).toContain("[anthropic]");
 
       await session.sendKeys("BTab");
       await waitForModelsMenu(session, 4);
@@ -4722,7 +4721,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendKeys("C-p");
       let grid = await waitForModelsMenu(session, 2);
       let pane = grid.join("\n");
-      expect(pane).toContain("< All >");
+      expect(menuShown(pane, "models")).toBe(true);
       // Both models come from one provider, so Tab has nothing to switch to
       // and the hint leaves it out.
       expect(pane).not.toContain("tab provider");
@@ -7449,16 +7448,16 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
 
         if (typed) {
           await session.sendKeys(`-l '${typed}'`);
-          await session.waitForPane((pane) => composerContains(pane, typed) && pane.includes("skills   < All >"), 5_000);
+          await session.waitForPane((pane) => composerContains(pane, typed) && menuShown(pane, "skills"), 5_000);
         }
         await session.pasteText(pasted);
         // The menu draws its header and the pasted skill's row.
         await session.waitForPane(
-          (pane) => composerContains(pane, "$alpha. $beta") && pane.includes("skills   < All >") && pane.includes("beta-tool"),
+          (pane) => composerContains(pane, "$alpha. $beta") && menuShown(pane, "skills") && pane.includes("beta-tool"),
           5_000,
         );
         await session.sendKeys("Enter");
-        await session.waitForPane((pane) => composerContains(pane, "beta-tool") && !pane.includes("skills   < All >"), 5_000);
+        await session.waitForPane((pane) => composerContains(pane, "beta-tool") && !menuShown(pane, "skills"), 5_000);
 
         await session.sendKeys("Enter");
         await session.waitForReplyAndTurnEnd("pasted mention prompt complete", 10_000);
@@ -7532,7 +7531,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       const selectedRows = (await session.capturePaneEscapes())
         .split("\n")
         .filter((line) =>
-          line.includes(SELECTED_COMPLETION_SGR) && line.includes("exact-picker")
+          drawsSelected(line) && line.includes("exact-picker")
         );
       expect(selectedRows).toHaveLength(1);
       expect(selectedRows[0]).toContain("Workspace");
@@ -7919,12 +7918,12 @@ describe.skipIf(SKIP)("tui: custom shortcuts", () => {
       await session.waitForPane((pane) => composerContains(pane, "borrador"), 5_000);
       await session.sendHexBytes(ALT_M);
       const pane = (await waitForModelsMenu(session, 2)).join("\n");
-      expect(pane).toContain("models   < All >");
+      expect(menuShown(pane, "models")).toBe(true);
       expect(hasEmptyComposer(pane)).toBe(true);
 
       await session.sendKeys("Escape");
       await session.waitForPane(
-        (current) => composerContains(current, "borrador") && !current.includes("< All >"),
+        (current) => composerContains(current, "borrador") && !current.includes("[all]"),
         5_000,
       );
       expect(fake.requests).toHaveLength(0);
@@ -8218,14 +8217,14 @@ describe.skipIf(SKIP)("tui: custom shortcuts", () => {
       // Help opens with an empty query, so the draft is not its search.
       await session.sendHexBytes(["06"]);
       await session.waitForPane(
-        (pane) => pane.includes("Commands ") && liveComposer(pane).trim().length === 1,
+        (pane) => helpMenuShown(pane) && liveComposer(pane).trim().length === 1,
         TIMEOUT,
       );
       await session.sendLiteral("mo");
-      await session.waitForPane((pane) => pane.includes("Commands ") && liveComposer(pane).includes("mo"), TIMEOUT);
+      await session.waitForPane((pane) => helpMenuShown(pane) && liveComposer(pane).includes("mo"), TIMEOUT);
 
       await session.sendKeys(close);
-      await session.waitForPane((pane) => !pane.includes("Commands "), TIMEOUT);
+      await session.waitForPane((pane) => !helpMenuShown(pane), TIMEOUT);
       if (draft === "browsed") {
         await session.sendKeys("Down");
       }
@@ -8370,7 +8369,7 @@ describe.skipIf(SKIP)("tui: /model columns follow the composer text", () => {
   /// The row of `labels` that the picker draws highlighted, or "" for none.
   function highlightedRow(escapes: string, labels: readonly string[]): string {
     for (const line of escapes.split("\n")) {
-      if (!line.includes(SELECTED_COMPLETION_SGR)) continue;
+      if (!drawsSelected(line)) continue;
       const label = labels.find((candidate) => stripAnsi(line).trim() === candidate);
       if (label) return label;
     }
@@ -9153,7 +9152,7 @@ describe.skipIf(SKIP)("tui: every menu search is the composer text", () => {
         (pane) => nestedModelRow(pane, "anthropic/claude-beta") && !nestedModelRow(pane, "openai/gpt-alpha"),
         5_000,
       );
-      expect(anthropic).toContain("models  < Anthropic >");
+      expect(anthropic).toContain("[anthropic]");
       expect(anthropic).toContain("tab provider");
       await open.sendKeys("BTab");
       await open.waitForPane((pane) => nestedModelRow(pane, "openai/gpt-alpha") && nestedModelRow(pane, "anthropic/claude-beta"), 5_000);

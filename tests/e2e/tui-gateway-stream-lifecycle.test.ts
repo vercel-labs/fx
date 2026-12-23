@@ -33,7 +33,6 @@ import {
   contentText,
 } from "./conditional-guidance-oracle";
 import {
-  HELP_COMMAND_COUNT,
   composerContains,
   fakeGatewayFinalText,
   fakeGatewaySerializedToolCall,
@@ -1774,7 +1773,7 @@ async function runCanonicalLifecycleFixture(
     reachedFinal = settled.matched;
     if (reachedFinal) {
       await session.sendText("/help");
-      const help = await waitForPaneOrDone(session, `Commands ${HELP_COMMAND_COUNT}`, donePath);
+      const help = await waitForPaneOrDone(session, "commands [all]", donePath);
       helpVisible = help.matched;
       requestCountAfterHelp = queuedGateway.requests.length;
       if (helpVisible) {
@@ -13813,7 +13812,7 @@ test.skipIf(!tmuxAvailable())("queued steering keeps every row above the thinkin
       await session!.sendLiteralText("$my-skill");
       // The skill's picker row shows only when the picker is open, so Enter
       // takes the skill instead of submitting the bare `$my-skill` text.
-      await session!.waitForPane((pane) => /my-skill +fx · Global/.test(pane) && pane.includes("enter use"), 5_000);
+      await session!.waitForPane((pane) => /my-skill +fx +Global/.test(pane) && pane.includes("enter use"), 5_000);
       await session!.sendKeys("Enter");
       await session!.sendLiteralText(` ${label}`);
       await session!.sendKeys("Enter");
@@ -13981,7 +13980,7 @@ test.skipIf(!tmuxAvailable())("a message submitted while a turn runs stays visib
     await session!.sendLiteralText("$my-skill");
     // The skill's picker row shows only when the picker is open, so Enter
     // takes the skill instead of submitting the bare `$my-skill` text.
-    await session!.waitForPane((pane) => /my-skill +fx · Global/.test(pane) && pane.includes("enter use"), 5_000);
+    await session!.waitForPane((pane) => /my-skill +fx +Global/.test(pane) && pane.includes("enter use"), 5_000);
     await session!.sendKeys("Enter");
     await session!.sendLiteralText(` ${label}`);
     await session!.sendKeys("Enter");

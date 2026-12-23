@@ -419,7 +419,7 @@ test "menu frame shows its tabs and an empty list message" {
     spec.header = .{ .title = "skills", .tabs = &.{ "All", "codex" }, .active_tab = 1 };
     spec.empty_message = "no skills.";
     spec.empty_hint = "add one to ~/.fx/skills or press tab.";
-    try expectPlainRow(spec, 0, 80, 6, "skills · all  codex");
+    try expectPlainRow(spec, 0, 80, 6, "skills  all [codex]");
     try expectPlainRow(spec, 2, 80, 6, "  no skills.");
     try expectPlainRow(spec, 3, 80, 6, "  add one to ~/.fx/skills or press tab.");
     try expectPlainRow(spec, 4, 80, 6, "");
@@ -512,7 +512,9 @@ test "menu frame rows fit tiny widths and budgets" {
         for (0..6) |index| {
             const plain = try plainRow(alloc, spec, @intCast(index), width, 6);
             defer alloc.free(plain);
-            try std.testing.expect(display_width.visibleWidth(plain) <= @as(usize, width) -| 1);
+            // The title may fill the row, as the divider above it does.
+            const most: usize = if (index == 0) width else width -| 1;
+            try std.testing.expect(display_width.visibleWidth(plain) <= most);
         }
     }
 }

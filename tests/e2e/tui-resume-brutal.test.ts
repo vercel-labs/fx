@@ -28,6 +28,7 @@ import {
   tmuxAvailable,
   shellQuote,
 } from "./tmux-helpers";
+import { catalogMenuItemCount } from "./tui-render-assertions";
 
 const TIMEOUT = 30_000;
 const REAL_TITLE = "RESUME_REAL_SESSION_FIRST_PROMPT";
@@ -379,14 +380,13 @@ function installLargeCatalog(
 }
 
 function menuCount(text: string): number {
-  const match = stripAnsi(text).match(/Sessions (\d+)/);
-  return match ? Number(match[1]) : 0;
+  return catalogMenuItemCount(stripAnsi(text).split("\n"), "sessions") ?? 0;
 }
 
 async function waitForMenu(
   session: TmuxSession,
   marker: string,
-  scope: "Current workspace" | "All workspaces",
+  scope: "current workspace" | "all workspaces",
 ): Promise<string> {
   const visibleMarker = marker.slice(0, 15);
   return session.waitForPane((pane) => {
@@ -432,14 +432,23 @@ function processStats(pid: number): { rssKib: number; threads: number; fileDescr
   return { rssKib, threads, fileDescriptors };
 }
 
+// The picker loads as many sessions as the 32-row terminal has left for them:
+// `resumePageLimitForRows` in src/core/session/session_persistence.zig.
+const FIRST_PAGE_SESSIONS = 25;
+
 async function loadNextPage(session: TmuxSession, metrics: Metrics): Promise<void> {
-  const before = menuCount(await session.capturePane());
+  // The real session comes first, then every seeded one of this workspace,
+  // newest first. `installLargeCatalog` gives each fourth one to the other.
+  const seeded = Array.from({ length: FIRST_PAGE_SESSIONS * 2 }, (_, index) => index + 2)
+    .filter((index) => index % 4 !== 0);
+  const firstOfNextPage = `S${pad(seeded[FIRST_PAGE_SESSIONS - 1]!)}`;
+  expect(await session.capturePane()).not.toContain(firstOfNextPage);
   await time(
     metrics.page,
     () => session.sendKeys(
-      Array.from({ length: before + 1 }, () => "Down").join(" "),
+      Array.from({ length: FIRST_PAGE_SESSIONS + 1 }, () => "Down").join(" "),
     ),
-    () => session.waitForPane((pane) => menuCount(pane) > before, TIMEOUT * 4),
+    () => session.waitForPane((pane) => pane.includes(firstOfNextPage), TIMEOUT * 4),
   );
 }
 
@@ -486,7 +495,7 @@ async function thrash(
     await time(
       metrics.open,
       () => session.sendText("/resume"),
-      () => waitForMenu(session, REAL_TITLE, "Current workspace"),
+      () => waitForMenu(session, REAL_TITLE, "current workspace"),
     );
     if (cycle === 0) {
       metrics.coldProcessOpenMs = performance.now() - coldStarted;
@@ -499,7 +508,7 @@ async function thrash(
     await time(
       metrics.scope,
       () => session.sendKeys("Tab"),
-      () => waitForMenu(session, FOREIGN_TITLE, "All workspaces"),
+      () => waitForMenu(session, FOREIGN_TITLE, "all workspaces"),
     );
     if (cycle === 0) {
       expect(metrics.scope[0]).toBeLessThan(2_000);
@@ -514,7 +523,7 @@ async function thrash(
     await time(
       metrics.scope,
       () => session.sendKeys("Tab"),
-      () => waitForMenu(session, REAL_TITLE, "Current workspace"),
+      () => waitForMenu(session, REAL_TITLE, "current workspace"),
     );
     if (cycle % 4 === 0) await loadNextPage(session, metrics);
 
@@ -522,7 +531,7 @@ async function thrash(
     await time(
       metrics.resize,
       () => session.resizeWindow(width, height),
-      () => session.waitForPane((pane) => stripAnsi(pane).includes("[Current workspace]"), TIMEOUT),
+      () => session.waitForPane((pane) => stripAnsi(pane).includes("[current workspace]"), TIMEOUT),
     );
     await time(
       metrics.close,
@@ -530,8 +539,8 @@ async function thrash(
       () => session.waitForPane((pane) => {
         const plain = stripAnsi(pane);
         return hasEmptyComposer(plain) &&
-          !plain.includes("[Current workspace]") &&
-          !plain.includes("[All workspaces]");
+          !plain.includes("[current workspace]") &&
+          !plain.includes("[all workspaces]");
       }, TIMEOUT),
     );
     expect(session.paneStatus().dead).toBe(false);
@@ -578,7 +587,7 @@ async function runStress(config: Config): Promise<Paths> {
     });
     await session.waitForComposer(TIMEOUT);
     await session.sendText("/resume");
-    await waitForMenu(session, REAL_TITLE, "Current workspace");
+    await waitForMenu(session, REAL_TITLE, "current workspace");
     cacheBuildMs = performance.now() - buildStarted;
     // The listing writes the rows it verified, so this cold one builds the
     // cache the next listing answers from. It lands while the menu is open.
@@ -591,7 +600,7 @@ async function runStress(config: Config): Promise<Paths> {
     await session.sendKeys("Escape");
     await session.waitForPane((pane) => {
       const plain = stripAnsi(pane);
-      return hasEmptyComposer(plain) && !plain.includes("[Current workspace]");
+      return hasEmptyComposer(plain) && !plain.includes("[current workspace]");
     }, TIMEOUT);
     await session.sendText("/quit");
     expect(await session.waitForSessionEnd(TIMEOUT * 2)).toBe(true);
@@ -642,7 +651,7 @@ async function runStress(config: Config): Promise<Paths> {
     });
 
     await session.sendText("/resume");
-    await waitForMenu(session, REAL_TITLE, "Current workspace");
+    await waitForMenu(session, REAL_TITLE, "current workspace");
     await time(
       metrics.resume,
       () => session!.sendKeys("Enter"),

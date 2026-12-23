@@ -2322,14 +2322,14 @@ describe.skipIf(!tmuxAvailable())("tui: MCP commands", () => {
         const before = await session.captureFullScrollback();
 
         await session.sendText("/mcp");
-        await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 5_000);
+        await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "mcp servers") === 1, 5_000);
         await session.sendKeys("Enter");
         await session.waitForText("esc back", 5_000);
         await session.sendKeys("Escape");
-        await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 5_000);
+        await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "mcp servers") === 1, 5_000);
         await session.sendKeys("Escape");
         const closed = await session.waitForPane(
-          (pane) => !catalogMenuShown(pane, "MCP servers"),
+          (pane) => !catalogMenuShown(pane, "mcp servers"),
           5_000,
         );
         expect(hasEmptyComposer(closed)).toBe(true);
@@ -2354,7 +2354,7 @@ describe.skipIf(SKIP)("tui: extra slash commands", () => {
     async () => {
       session = await launchAndWait();
       await session.sendText("/skills");
-      const pane = await session.waitForText(/^skills   < All >/m, 5_000);
+      const pane = await session.waitForText(/^skills +\[all\]/m, 5_000);
       expect(pane).not.toContain("Visible skills (");
     },
     TIMEOUT,

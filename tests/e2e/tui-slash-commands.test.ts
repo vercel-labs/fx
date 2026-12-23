@@ -20,6 +20,7 @@ import {
   tmuxAvailable,
 } from "./tmux-helpers";
 import { execFxSync } from "./fx-spawn";
+import { menuShown } from "./tui-render-assertions";
 
 const TMUX_SKIP = !tmuxAvailable();
 const SKIP = TMUX_SKIP || !HAS_API_KEY;
@@ -328,9 +329,9 @@ describe.skipIf(SKIP)("tui: slash commands", () => {
       session = await launchAndWait();
       await session.sendText("/settings");
       const pane = await session.waitForText("←→ change", 5_000);
-      expect(pane).toContain("Settings");
+      expect(menuShown(pane, "settings")).toBe(true);
       expect(pane).toContain("↑↓ navigate");
-      expect(pane).not.toContain("[All]");
+      expect(pane).toContain("[all]");
     },
     TIMEOUT,
   );

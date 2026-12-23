@@ -353,7 +353,7 @@ test.skipIf(!tmuxAvailable())(
 
     // The menu's Approve runs the same verb, after its own question.
     await session.sendText("/mcp");
-    await session.waitForPane((pane) => catalogMenuShown(pane, "MCP servers"), TIMEOUT);
+    await session.waitForPane((pane) => catalogMenuShown(pane, "mcp servers"), TIMEOUT);
     await session.sendKeys("Enter");
     await session.waitForText("  Approve       /mcp approve docs", TIMEOUT);
     await session.sendKeys("Enter");

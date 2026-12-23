@@ -20,6 +20,7 @@ import { cleanupIsolatedTestHome, createIsolatedTestHome, runFx } from "../evals
 import { waitForCondition } from "./fixtures/shared-helpers";
 import { Profile, type Shell } from "./shell-sessions";
 import { tmuxAvailable } from "./tmux-helpers";
+import { menuShown, helpMenuShown } from "./tui-render-assertions";
 
 const TIMEOUT = 60_000;
 const KEY = "experimental.intercom";
@@ -116,16 +117,16 @@ for (const [label, setup, notice] of [
       // `@` offers files and no sessions.
       await session.sendLiteral("@back");
       const picker = await session.waitForPane((pane) => pane.includes("src/backend.ts"), TIMEOUT);
-      expect(picker).not.toContain("Sessions");
+      expect(menuShown(picker, "sessions")).toBe(false);
       await session.sendKeys("Escape");
       await session.sendKeys("C-u");
       await session.waitForStableComposer(TIMEOUT);
 
       // `/intercom` is no command: help lists none, and Enter calls no model.
       await session.sendText("/help");
-      await session.waitForText("Commands ", TIMEOUT);
+      await session.waitForPane(helpMenuShown, TIMEOUT);
       await session.sendLiteral("intercom");
-      await session.waitForPane((pane) => /Commands 0\b/.test(pane), TIMEOUT);
+      await session.waitForPane((pane) => menuShown(pane, "commands", 0), TIMEOUT);
       await session.sendKeys("Escape");
       await session.sendKeys("C-u");
       await session.waitForStableComposer(TIMEOUT);
@@ -146,7 +147,7 @@ for (const [label, setup, notice] of [
 
       // `/agents` opens as before.
       await session.sendText("/agents");
-      await session.waitForText("Agents ", TIMEOUT);
+      await session.waitForPane((pane) => menuShown(pane, "agents"), TIMEOUT);
       await session.sendKeys("Escape");
       await session.waitForStableComposer(TIMEOUT);
 

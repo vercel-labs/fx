@@ -6,6 +6,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FAKE_GATEWAY_MODEL, TmuxSession, startFakeGateway, tmuxAvailable, shellQuote } from "./tmux-helpers";
+import { menuShown } from "./tui-render-assertions";
 
 // The TUI reports a custom connection's wrong settings the way `fx ask` does:
 // the file, the setting's path, and what to do
@@ -179,7 +180,7 @@ describe("TUI custom connection errors", () => {
       tui = await TmuxSession.create({ cwd: f.workspace, env: f.env, width: 220, height: 30 });
       await tui.waitForComposer(15000);
       await tui.sendText("/resume");
-      await tui.waitForPane((pane) => pane.includes("Sessions 1") && pane.includes("first turn"), 15000);
+      await tui.waitForPane((pane) => menuShown(pane, "sessions", 1) && pane.includes("first turn"), 15000);
       // The only saved session is selected, so Enter opens it.
       await tui.sendKeys("Enter");
       await tui.waitForText("This session's custom connection changed in ~/.fx/settings.json after the session was saved", 15000);

@@ -228,7 +228,7 @@ test "help menu places descriptions after the widest matching command" {
 
     var header = try composeHelpMenuRow(alloc, projection, 0, 160, rows);
     defer header.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, header.items, "Commands (3)") != null);
+    try std.testing.expect(std.mem.find(u8, header.items, "commands") != null);
 
     var selected = try composeHelpMenuRow(alloc, projection, 2, 160, rows);
     defer selected.deinit(alloc);
@@ -287,10 +287,6 @@ test "help menu search keeps headings non-selectable and reports empty results" 
     const rows = menuRowCount(projection, 80, 12);
     try std.testing.expectEqual(@as(u16, 3), rows);
 
-    var heading = try composeHelpMenuRow(alloc, projection, 0, 80, rows);
-    defer heading.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, heading.items, "Commands (1 of 3)") != null);
-
     var item = try composeHelpMenuRow(alloc, projection, 2, 80, rows);
     defer item.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, item.items, "/paste") != null);
@@ -301,9 +297,6 @@ test "help menu search keeps headings non-selectable and reports empty results" 
         .query = "no command can match this query",
     };
     const empty_rows = menuRowCount(empty_projection, 80, 12);
-    var empty_heading = try composeHelpMenuRow(alloc, empty_projection, 0, 80, empty_rows);
-    defer empty_heading.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, empty_heading.items, "Commands (0 of 3)") != null);
     var empty = try composeHelpMenuRow(alloc, empty_projection, empty_rows - 1, 80, empty_rows);
     defer empty.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, empty.items, "No commands found.") != null);
@@ -333,16 +326,16 @@ test "help menu renders category tabs and flat commands through the VT" {
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(alloc);
     try grid.rowTextTrimmed(1, &text);
-    try std.testing.expect(std.mem.find(u8, text.items, "Commands (3)") != null);
-    try std.testing.expect(std.mem.find(u8, text.items, "[All]") != null);
-    try std.testing.expect(std.mem.find(u8, text.items, "General") != null);
+    try std.testing.expect(std.mem.find(u8, text.items, "commands") != null);
+    try std.testing.expect(std.mem.find(u8, text.items, "[all]") != null);
+    try std.testing.expect(std.mem.find(u8, text.items, "general") != null);
     text.clearRetainingCapacity();
     try grid.rowTextTrimmed(3, &text);
     try std.testing.expect(std.mem.find(u8, text.items, "/help") != null);
     try std.testing.expect(std.mem.find(u8, text.items, "General") == null);
 }
 
-test "help menu packs more filters while preserving a far active filter in the VT" {
+test "help menu scrolls its categories to a far active one in the VT" {
     const alloc = std.testing.allocator;
     const width: u16 = 100;
     const specs = comptime blk: {
@@ -373,9 +366,9 @@ test "help menu packs more filters while preserving a far active filter in the V
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(alloc);
     try all_grid.rowTextTrimmed(1, &text);
-    try std.testing.expect(std.mem.find(u8, text.items, "[All]") != null);
-    try std.testing.expect(std.mem.find(u8, text.items, "General") != null);
-    try std.testing.expect(std.mem.find(u8, text.items, "Session") != null);
+    try std.testing.expect(std.mem.find(u8, text.items, "[all]") != null);
+    try std.testing.expect(std.mem.find(u8, text.items, "general") != null);
+    try std.testing.expect(std.mem.find(u8, text.items, "session") != null);
     try std.testing.expect(std.mem.find(u8, text.items, "…") != null);
 
     const product_projection: render_input.HelpMenuProjection = .{
@@ -390,10 +383,10 @@ test "help menu packs more filters while preserving a far active filter in the V
     try product_grid.feed(product_row.items);
     text.clearRetainingCapacity();
     try product_grid.rowTextTrimmed(1, &text);
-    try std.testing.expect(std.mem.find(u8, text.items, "All") != null);
-    try std.testing.expect(std.mem.find(u8, text.items, "General") != null);
+    try std.testing.expect(std.mem.find(u8, text.items, "all") == null);
+    try std.testing.expect(std.mem.find(u8, text.items, "extensions") != null);
     try std.testing.expect(std.mem.find(u8, text.items, "…") != null);
-    try std.testing.expect(std.mem.find(u8, text.items, "[Product]") != null);
+    try std.testing.expect(std.mem.find(u8, text.items, "[product]") != null);
 }
 
 test "a help menu with no columns needs no rows" {

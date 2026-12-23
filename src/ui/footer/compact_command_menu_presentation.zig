@@ -473,7 +473,7 @@ test "compact status line menu renders toggled items without choose copy" {
 
     var header = try composeCompactCommandMenuRow(std.testing.allocator, projection, 0, rows, 80);
     defer header.deinit(std.testing.allocator);
-    try std.testing.expect(std.mem.find(u8, header.items, "Status line") != null);
+    try std.testing.expect(std.mem.find(u8, header.items, "status line") != null);
     try std.testing.expect(std.mem.find(u8, header.items, "Choose") == null);
 
     var workspace = try composeCompactCommandMenuRow(std.testing.allocator, projection, 4, rows, 80);
@@ -506,7 +506,7 @@ test "compact status line menu anchors options and prioritizes the selected tiny
     var tiny = try composeCompactCommandMenuRow(std.testing.allocator, projection, 0, 1, 80);
     defer tiny.deinit(std.testing.allocator);
     try std.testing.expect(std.mem.find(u8, tiny.items, "Workspace") != null);
-    try std.testing.expect(std.mem.find(u8, tiny.items, "Status line") == null);
+    try std.testing.expect(std.mem.find(u8, tiny.items, "status line") == null);
 
     var medium = try composeCompactCommandMenuRow(std.testing.allocator, projection, 2, 5, 80);
     defer medium.deinit(std.testing.allocator);
@@ -574,8 +574,8 @@ test "workspace menu anchors metadata and prioritizes the selected tiny action" 
 
     var header = try composeCompactCommandMenuRow(std.testing.allocator, projection, 0, 9, 80);
     defer header.deinit(std.testing.allocator);
-    try std.testing.expect(std.mem.find(u8, header.items, "Workspace") != null);
-    try std.testing.expect(std.mem.find(u8, header.items, "Workspace:") == null);
+    try std.testing.expect(std.mem.find(u8, header.items, "workspace") != null);
+    try std.testing.expect(std.mem.find(u8, header.items, "workspace:") == null);
 
     var tiny = try composeCompactCommandMenuRow(std.testing.allocator, projection, 0, 1, 100);
     defer tiny.deinit(std.testing.allocator);

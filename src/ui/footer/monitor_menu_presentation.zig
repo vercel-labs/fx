@@ -957,7 +957,7 @@ test "monitor controls: presentation renders paused controls with no permission 
         .state = .{ .active = true, .screen = .list, .rows = @constCast(&rows_data) },
     }, 100, 14);
     defer alloc.free(list_vt);
-    try std.testing.expect(std.mem.find(u8, list_vt, "Monitors 1") != null);
+    try std.testing.expect(std.mem.find(u8, list_vt, "monitors") != null);
     try std.testing.expect(std.mem.find(u8, list_vt, "Recent") == null);
     try std.testing.expect(std.mem.find(u8, list_vt, "tab") == null);
 
@@ -1051,7 +1051,7 @@ test "monitor details: VT grid renders live list, detail, warnings, and pinned s
         defer grid.deinit();
         const title = try gridRowText(alloc, grid, 1);
         defer alloc.free(title);
-        try std.testing.expectEqualStrings("Monitors 2", title);
+        try std.testing.expectEqualStrings("monitors", title);
         const r1 = try gridRowText(alloc, grid, 3);
         defer alloc.free(r1);
         const r2 = try gridRowText(alloc, grid, 4);

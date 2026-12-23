@@ -48,17 +48,17 @@ const TAPE_FRAME_WAIT_TIMEOUT_MS = 100;
 const SKILLS_QUERY_TAPE_MARKER = "needle-skill-002";
 // The open skills list's header. The slash menu for a typed `/skills` lists
 // the same skill names, so a name alone does not show the list is open.
-const SKILLS_LIST_MARKER = "skills   < All >";
+const SKILLS_LIST_MARKER = "skills [all]";
 const CONTROL_U = 0x15;
 
 const LOCAL_MENU_ACTIONS = [
-  { name: "helpOpen", command: "/help", marker: "[All]  General" },
-  { name: "settingsOpen", command: "/settings", marker: "Settings" },
+  { name: "helpOpen", command: "/help", marker: "commands [all]" },
+  { name: "settingsOpen", command: "/settings", marker: "settings [all]" },
   { name: "modelOpen", command: "/model", marker: "models" },
-  { name: "resumeOpen", command: "/resume", marker: "Sessions " },
+  { name: "resumeOpen", command: "/resume", marker: "sessions " },
   { name: "mcpOpen", command: "/mcp", marker: "no MCP servers." },
-  { name: "usageOpen", command: "/usage", marker: "Usage: API key" },
-  { name: "statuslineOpen", command: "/statusline", marker: "Status line" },
+  { name: "usageOpen", command: "/usage", marker: "usage: API key" },
+  { name: "statuslineOpen", command: "/statusline", marker: "status line" },
   { name: "workspaceOpen", command: "/workspace", marker: "Additional directories" },
 ] as const;
 
@@ -488,7 +488,7 @@ test.skipIf(!tmuxAvailable())(
       await session.waitForComposer(TIMEOUT);
       await session.sendText("/skills");
       await session.waitForText("↓ 284 more", TIMEOUT);
-      await closeSurface(session, "skills   < All >");
+      await closeSurface(session, "skills [all]");
 
       const newest = writeGenerationSkill(fixture.generationSkillPath, 999);
       sendOverlappingSkillCommands(session, newest);
@@ -581,7 +581,7 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForComposer(TIMEOUT);
       await active.sendText("/skills");
       await active.waitForText("↓ 284 more", TIMEOUT);
-      await closeSurface(active, "skills   < All >");
+      await closeSurface(active, "skills [all]");
 
       writeFileSync(
         join(candidate, "SKILL.md"),
@@ -644,7 +644,7 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForComposer(TIMEOUT);
       active.sendLiteralImmediate("$global");
       await active.waitForText("global-skill", TIMEOUT);
-      await closeSurface(active, "skills   < All >");
+      await closeSurface(active, "skills [all]");
 
       sendOverlappingSkillCommands(active, "global-skill");
       await active.waitForText("global-skill", 5_000);
@@ -928,7 +928,7 @@ test.skipIf(!ENABLED || !tmuxAvailable())(
           () => session!.waitForText("↓ 139 more", TIMEOUT),
           SKILLS_QUERY_TAPE_MARKER,
         );
-        await closeSurface(session, "skills   < All >");
+        await closeSurface(session, "skills [all]");
         if (cycle >= WARMUPS) {
           appendMeasured(samples.dollarOpen, dollarOpen);
           appendMeasured(samples.dollarQuery, dollarQuery);

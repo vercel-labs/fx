@@ -1013,7 +1013,7 @@ tmuxTest(
     const payload = "PASTED_BEHIND_STATUSLINE";
 
     await active.sendText("/statusline");
-    await active.waitForPane((pane) => pane.includes("Status line") && pane.includes("↑↓ navigate"), TIMEOUT);
+    await active.waitForPane((pane) => pane.includes("status line") && pane.includes("↑↓ navigate"), TIMEOUT);
     await pasteExact(active, payload);
     // The note shows for five seconds; the composer check below says more
     // when it never comes.
@@ -1048,7 +1048,7 @@ tmuxTest(
     const payload = "STALLED_BEHIND_STATUSLINE";
 
     await active.sendText("/statusline");
-    await active.waitForPane((pane) => pane.includes("Status line") && pane.includes("↑↓ navigate"), TIMEOUT);
+    await active.waitForPane((pane) => pane.includes("status line") && pane.includes("↑↓ navigate"), TIMEOUT);
     await active.sendHexBytes([...PASTE_START, ...textHex(payload)]);
     await waitForTraceOrExit(active, `compact menu paste dropped bytes=${payload.length} reason=stalled`);
     const noticePane = await active.waitForPane((pane) => pane.includes(COMPACT_MENU_PASTE_NOTICE), TIMEOUT);

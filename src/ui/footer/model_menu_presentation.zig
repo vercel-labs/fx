@@ -788,9 +788,7 @@ test "model menu renders provider tabs and compact model facts" {
     var header = try composeModelMenuRow(alloc, &prepared, 0);
     defer header.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, header.items, "models") != null);
-    try std.testing.expect(std.mem.find(u8, header.items, "Models 2") == null);
-    try std.testing.expect(std.mem.find(u8, header.items, "< All >") != null);
-    try std.testing.expect(std.mem.find(u8, header.items, "Anthropic") == null);
+    for ([_][]const u8{ "all", "anthropic", "openai" }) |tab| try std.testing.expect(std.mem.find(u8, header.items, tab) != null);
 
     var title = try composeModelMenuRow(alloc, &prepared, 2);
     defer title.deinit(alloc);
@@ -836,7 +834,7 @@ test "model menu keeps active provider visible and omits unknown metadata" {
     const prepared_wide = prepareModelMenu(projection, 42, rows);
     var header = try composeModelMenuRow(alloc, &prepared_wide, 0);
     defer header.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, header.items, "< Others >") != null);
+    try std.testing.expect(std.mem.find(u8, header.items, "others") != null);
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(header.items) <= 42);
 
     const prepared_narrow = prepareModelMenu(projection, 24, rows);
@@ -956,7 +954,7 @@ test "model menu caps inline browse at twenty and prioritizes tiny selection" {
     var tiny = try composeModelMenuRow(alloc, &tiny_prepared, 0);
     defer tiny.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, tiny.items, "selected-model") != null);
-    try std.testing.expect(std.mem.find(u8, tiny.items, "Models") == null);
+    try std.testing.expect(std.mem.find(u8, tiny.items, "models") == null);
 }
 
 test "model menu places catalog note after an item gap and preserves the heading gap" {
@@ -1141,7 +1139,7 @@ test "model menu status follows provenance and retryable failure precedence" {
     }
 }
 
-test "model menu header shows only the active vendor filter" {
+test "model menu header shows a tab for every vendor with models" {
     const alloc = std.testing.allocator;
     const items = [_]model_cache_runtime.ModelMenuItem{
         .{ .id = @constCast("anthropic/claude"), .provider = "anthropic", .capabilities = .{} },
@@ -1157,14 +1155,8 @@ test "model menu header shows only the active vendor filter" {
     const header_prepared = prepareModelMenu(projection, 60, 3);
     var header = try composeModelMenuRow(alloc, &header_prepared, 0);
     defer header.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, header.items, "< All >") != null);
-    try std.testing.expect(std.mem.find(u8, header.items, "Anthropic") == null);
-    try std.testing.expect(std.mem.find(u8, header.items, "OpenAI") == null);
-    try std.testing.expect(std.mem.find(u8, header.items, "Others") == null);
-    try std.testing.expect(std.mem.find(u8, header.items, "xAI") == null);
-    try std.testing.expect(std.mem.find(u8, header.items, "Z.AI") == null);
-    try std.testing.expect(std.mem.find(u8, header.items, "…") == null);
-    try std.testing.expect(std.mem.find(u8, header.items, "Provider ") == null);
+    for ([_][]const u8{ "all", "anthropic", "openai", "others" }) |tab| try std.testing.expect(std.mem.find(u8, header.items, tab) != null);
+    for ([_][]const u8{ "xai", "z.ai", "…" }) |absent| try std.testing.expect(std.mem.find(u8, header.items, absent) == null);
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(header.items) <= 60);
 }
 
@@ -1183,12 +1175,7 @@ test "model menu header hides redundant vendor filters for a single-vendor catal
     const header_prepared = prepareModelMenu(projection, 120, 3);
     var header = try composeModelMenuRow(alloc, &header_prepared, 0);
     defer header.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, header.items, "< All >") != null);
-    try std.testing.expect(std.mem.find(u8, header.items, "Anthropic") == null);
-    try std.testing.expect(std.mem.find(u8, header.items, "OpenAI") == null);
-    try std.testing.expect(std.mem.find(u8, header.items, "xAI") == null);
-    try std.testing.expect(std.mem.find(u8, header.items, "Z.AI") == null);
-    try std.testing.expect(std.mem.find(u8, header.items, "Others") == null);
+    for ([_][]const u8{ "all", "anthropic", "openai", "xai", "z.ai", "others" }) |tab| try std.testing.expect(std.mem.find(u8, header.items, tab) == null);
 }
 
 test "model menu facts share a left-aligned column" {

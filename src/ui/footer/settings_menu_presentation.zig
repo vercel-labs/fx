@@ -423,7 +423,7 @@ test "the settings header names the model list's provider tab while the list is 
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(alloc);
     try grid.rowTextTrimmed(1, &text);
-    try std.testing.expect(std.mem.find(u8, text.items, "[All]  models  < All >") != null);
+    try std.testing.expect(std.mem.find(u8, text.items, "settings · models") != null);
 }
 
 test "settings menu renders each setting on one row at wide and narrow widths" {
@@ -438,7 +438,7 @@ test "settings menu renders each setting on one row at wide and narrow widths" {
     const wide_prepared = prepareSettingsMenu(projection, 100, wide_rows);
     var header = try composeSettingsMenuRow(alloc, &wide_prepared, 0);
     defer header.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, header.items, "Settings") != null);
+    try std.testing.expect(std.mem.find(u8, header.items, "settings") != null);
 
     var item = try composeSettingsMenuRow(alloc, &wide_prepared, 2);
     defer item.deinit(alloc);
@@ -649,13 +649,13 @@ test "settings menu renders category tabs and a flat full list through the VT" {
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(alloc);
     try grid.rowTextTrimmed(1, &text);
-    try std.testing.expect(std.mem.find(u8, text.items, "Settings 15") != null);
-    try std.testing.expect(std.mem.find(u8, text.items, "[All]") != null);
-    try std.testing.expect(std.mem.find(u8, text.items, "Interface") != null);
+    try std.testing.expect(std.mem.find(u8, text.items, "settings") != null);
+    try std.testing.expect(std.mem.find(u8, text.items, "[all]") != null);
+    try std.testing.expect(std.mem.find(u8, text.items, "interface") != null);
     text.clearRetainingCapacity();
     try grid.rowTextTrimmed(3, &text);
     try std.testing.expect(std.mem.find(u8, text.items, "Status line context") != null);
-    try std.testing.expect(std.mem.find(u8, text.items, "Interface") == null);
+    try std.testing.expect(std.mem.find(u8, text.items, "interface") == null);
     text.clearRetainingCapacity();
     try grid.rowTextTrimmed(8, &text);
     try std.testing.expect(std.mem.find(u8, text.items, "Message background") != null);
