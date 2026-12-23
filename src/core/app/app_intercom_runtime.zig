@@ -18,6 +18,7 @@
 //! record; with Intercom off, nothing here runs at all.
 
 const std = @import("std");
+const cli_surface = @import("../cli/cli_surface.zig");
 const intercom = @import("../intercom/intercom.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
@@ -91,10 +92,12 @@ pub fn Runtime(comptime App: type) type {
             if (app.shell.render_requests.hasReason(.first_frame)) return;
             const dir = folder(app) orelse return;
             const now = io_mod.milliTimestamp();
+            const awake_now = io_mod.awakeMilliTimestamp();
 
             var chats_buf: [max_chats]Chat = undefined;
             const chats = openChats(app, &chats_buf);
             var index: usize = 0;
+            var snapshot_dirty = false;
             while (index < state.offers.items.len) {
                 if (findChat(chats, state.offers.items[index].offer.chatId()) != null) {
                     index += 1;
@@ -103,20 +106,23 @@ pub fn Runtime(comptime App: type) type {
                 var gone = state.offers.orderedRemove(index);
                 debug_trace.logf("intercom", "event=withdrawn session={s}", .{gone.offer.chatId()});
                 gone.deinit(app.alloc, dir);
+                snapshot_dirty = true;
             }
             for (chats) |chat| {
-                const offered = offeredFor(app, dir, chat, now) orelse continue;
+                const before_len = state.offers.items.len;
+                const offered = offeredFor(app, dir, chat, now, awake_now) orelse continue;
+                if (state.offers.items.len != before_len) snapshot_dirty = true;
                 if (changed(offered, chat)) {
                     offered.title.clearRetainingCapacity();
                     offered.title.appendSlice(app.alloc, chat.title) catch |err| {
-                        fail(state, now, chat.id, err);
+                        fail(state, awake_now, chat.id, err);
                         continue;
                     };
                     offered.mode = chat.mode;
                     offered.state = chat.state;
                     offered.activity_ms = now;
                 }
-                if (now < state.retry_at_ms) continue;
+                if (awake_now < state.retry_at_ms) continue;
                 var title_buf: [intercom.max_title_bytes]u8 = undefined;
                 offered.offer.write(app.alloc, io_mod.getIo(), dir, .{
                     .id = chat.id,
@@ -128,7 +134,26 @@ pub fn Runtime(comptime App: type) type {
                     .pid = processId(),
                     .started_ms = state.started_ms,
                     .host = state.host(),
-                }) catch |err| fail(state, now, chat.id, err);
+                }) catch |err| fail(state, awake_now, chat.id, err);
+            }
+            if (snapshot_dirty) publishCloseSnapshot(dir, state.offers.items);
+        }
+
+        /// Withdraws a single offered session synchronously before a session
+        /// switch or instance tree close (`RULES.md` R3.9).
+        pub fn withdrawSession(app: *App, session_id: []const u8) void {
+            const state = &app.intercom;
+            const dir = switch (state.folder) {
+                .open => |dir| dir,
+                .unopened, .failed => return,
+            };
+            for (state.offers.items, 0..) |offered, index| {
+                if (!std.mem.eql(u8, offered.offer.chatId(), session_id)) continue;
+                var gone = state.offers.orderedRemove(index);
+                debug_trace.logf("intercom", "event=withdrawn session={s} by=switch", .{gone.offer.chatId()});
+                gone.deinit(app.alloc, dir);
+                publishCloseSnapshot(dir, state.offers.items);
+                return;
             }
         }
 
@@ -140,6 +165,9 @@ pub fn Runtime(comptime App: type) type {
                 .open => |dir| dir,
                 .unopened, .failed => return,
             };
+            // Clear the close snapshot before closing `dir` so `removeFilesForClose`
+            // on another thread never accesses a closed directory descriptor.
+            publishCloseSnapshot(null, &.{});
             for (state.offers.items) |*offered| {
                 debug_trace.logf("intercom", "event=withdrawn session={s} by=exit", .{offered.offer.chatId()});
                 offered.deinit(app.alloc, dir);
@@ -178,19 +206,19 @@ pub fn Runtime(comptime App: type) type {
 
         /// The record of `chat`, taken now if it is new; null while another
         /// process holds it, or when it could not be taken.
-        fn offeredFor(app: *App, dir: std.Io.Dir, chat: Chat, now: i64) ?*Offered {
+        fn offeredFor(app: *App, dir: std.Io.Dir, chat: Chat, now: i64, awake_now: i64) ?*Offered {
             const state = &app.intercom;
             if (findOffered(state.offers.items, chat.id)) |found| return found;
-            if (now < state.retry_at_ms) return null;
+            if (awake_now < state.retry_at_ms) return null;
             const offer = intercom.Offer.take(io_mod.getIo(), dir, chat.id) catch |err| {
-                fail(state, now, chat.id, err);
+                fail(state, awake_now, chat.id, err);
                 return null;
             };
             // Its fields differ from the chat's, so the pass fills them in.
             state.offers.append(app.alloc, .{ .offer = offer, .mode = "", .state = chat.state, .activity_ms = now }) catch |err| {
                 var dropped = offer;
                 dropped.withdraw(app.alloc, io_mod.getIo(), dir);
-                fail(state, now, chat.id, err);
+                fail(state, awake_now, chat.id, err);
                 return null;
             };
             const offered = &state.offers.items[state.offers.items.len - 1];
@@ -220,7 +248,59 @@ pub fn Runtime(comptime App: type) type {
 
 /// The most chats one process offers. A host runs a handful of instances;
 /// past this, the rest are not offered.
-const max_chats = 64;
+const max_chats = cli_surface.max_instances;
+
+/// Leaf-locked snapshot of the currently offered session IDs so the close-hook
+/// path (`closer.setRemoveFiles`) can unlink `<id>.json` and `<id>.lock`
+/// without allocating or touching `App` state (`RULES.md` R2.5, R3.9).
+const CloseSnapshot = struct {
+    dir: ?std.Io.Dir = null,
+    count: usize = 0,
+    ids: [max_chats][intercom.max_id_bytes]u8 = undefined,
+    id_lens: [max_chats]u8 = @splat(0),
+};
+
+var close_mutex: std.Io.Mutex = .init;
+var close_snapshot: CloseSnapshot = .{};
+
+fn publishCloseSnapshot(dir: ?std.Io.Dir, offers: []const Offered) void {
+    const io = io_mod.getIo();
+    close_mutex.lockUncancelable(io);
+    defer close_mutex.unlock(io);
+    close_snapshot.dir = dir;
+    var count: usize = 0;
+    if (dir != null) {
+        for (offers) |offered| {
+            if (count == max_chats) break;
+            const id = offered.offer.chatId();
+            if (id.len == 0 or id.len > intercom.max_id_bytes) continue;
+            @memcpy(close_snapshot.ids[count][0..id.len], id);
+            close_snapshot.id_lens[count] = @intCast(id.len);
+            count += 1;
+        }
+    }
+    close_snapshot.count = count;
+}
+
+/// Removes every offered `<id>.json` and `<id>.lock` snapshot on exit, close
+/// signal, or hang-up (`closer.setRemoveFiles`). Allocation-free and safe from
+/// any thread.
+pub fn removeFilesForClose() void {
+    const io = io_mod.getIo();
+    close_mutex.lockUncancelable(io);
+    defer close_mutex.unlock(io);
+    const dir = close_snapshot.dir orelse return;
+    var name_buf: [intercom.max_id_bytes + 5]u8 = undefined;
+    for (0..close_snapshot.count) |i| {
+        const id = close_snapshot.ids[i][0..close_snapshot.id_lens[i]];
+        for ([_][]const u8{ ".json", ".lock" }) |ext| {
+            const name = std.mem.print(&name_buf, "{s}{s}", .{ id, ext }) catch continue;
+            // Best-effort exit cleanup; the OS releases flock on process exit.
+            dir.deleteFile(io, name) catch {};
+        }
+    }
+    close_snapshot.count = 0;
+}
 
 fn openFolder(alloc: Allocator) !std.Io.Dir {
     const home = io_mod.homeDir() orelse return error.NoHome;
@@ -255,4 +335,24 @@ fn findOffered(items: []Offered, id: []const u8) ?*Offered {
 fn findChat(chats: []const Chat, id: []const u8) ?Chat {
     for (chats) |chat| if (std.mem.eql(u8, chat.id, id)) return chat;
     return null;
+}
+
+test "removeFilesForClose unlinks snapshotted offers without allocating" {
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "sess-a.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "sess-a.lock", .data = "" });
+    defer publishCloseSnapshot(null, &.{});
+    {
+        close_mutex.lockUncancelable(io);
+        defer close_mutex.unlock(io);
+        close_snapshot.dir = tmp.dir;
+        close_snapshot.count = 1;
+        @memcpy(close_snapshot.ids[0][0.."sess-a".len], "sess-a");
+        close_snapshot.id_lens[0] = "sess-a".len;
+    }
+    removeFilesForClose();
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "sess-a.json", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "sess-a.lock", .{}));
 }

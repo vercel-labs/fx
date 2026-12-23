@@ -5461,6 +5461,9 @@ pub fn Runtime(comptime App: type) type {
             // start before the close counts it (`dropPrompts`,
             // `tests/tla/submit_gate/SubmitGate.tla` NoSilentDrop,
             // `mutant-close-cancels-only`, `mutant-join-before-stop`).
+            if (comptime @hasDecl(App, "withdrawIntercomSession")) {
+                if (app_session_runtime.Runtime(App).activeSessionId(root)) |session_id| app.withdrawIntercomSession(session_id);
+            }
             root.worker.requestShutdown();
             stopSet(app, tree.items, root_host);
             debug_trace.eventf("host", "instance_closed", .{}, "agent={s} subagents={d}", .{ label, tree.items.len });

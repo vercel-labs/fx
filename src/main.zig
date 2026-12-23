@@ -1062,7 +1062,12 @@ const App = struct {
             // until the terminal answers the image query that bootstrap
             // sends, and from then on every close removes its folder.
             app.tool_image_display = try .init(std.heap.c_allocator);
-            closer.setRemoveFiles(tool_image_display.removeFolderForClose);
+        }
+        // Register composite close-file cleanup unconditionally (hoisted outside
+        // `inline_tool_images`) so intercom offers also unlink on signal/hang-up
+        // without changing `closer.zig` (`RULES.md` R2.5, R3.9).
+        if (comptime experiment_build.included and !host_target.is_wasm) {
+            closer.setRemoveFiles(removeFilesForClose);
         }
         errdefer if (comptime experiment_build.included) {
             if (app.tool_image_display) |*display| display.deinit();
@@ -1764,6 +1769,19 @@ const App = struct {
         return ui_render.formatResumeHandoff(buffer, session_id);
     }
 
+    fn removeFilesForClose() void {
+        if (comptime experiment_build.included) tool_image_display.removeFolderForClose();
+        if (comptime experiment_build.native and host_profile.durable_sessions and !host_target.is_wasm) {
+            app_intercom_runtime.removeFilesForClose();
+        }
+    }
+
+    pub fn withdrawIntercomSession(self: *App, session_id: []const u8) void {
+        if (comptime experiment_build.native and host_profile.durable_sessions and !host_target.is_wasm) {
+            IntercomAppRuntime.withdrawSession(self, session_id);
+        }
+    }
+
     /// Full teardown for hosts that keep running after the shell ends, such as
     /// the cooperative host. Native interactive exit uses
     /// `shutdownForProcessExit`.
@@ -1777,6 +1795,9 @@ const App = struct {
         self.trace_job.cancel();
         // First too, so an MCP reload changes no host from here on; the MCP stop awaits it.
         self.mcp.cancelReload();
+        if (comptime experiment_build.native and host_profile.durable_sessions and !host_target.is_wasm) {
+            IntercomAppRuntime.withdrawAll(self);
+        }
         // Only real interactive sessions earn a shutdown report; failed
         // startups (no TTY, too small) reach deinit through errdefer and must
         // not write to the profile directory.
@@ -2153,6 +2174,7 @@ const App = struct {
     pub fn presentCloseSignalExit(self: *App) void {
         if (comptime host_target.is_wasm) return;
         defer closer.finishLoopSignalPresentation();
+        if (comptime experiment_build.native and host_profile.durable_sessions) IntercomAppRuntime.withdrawAll(self);
         SessionAppRuntime.requestResumeHandoff(self.screenAgent());
         AgentsAppRuntime.liftResumeIntent(self);
         var resume_line_buffer: [512]u8 = undefined;
@@ -2918,7 +2940,7 @@ const App = struct {
         // choice.
         const child_run = agent.child_run;
         const titled_like_main = if (child_run) |current| current.credential == null else true;
-        if (recovery_checkpoint == null and titled_like_main) {
+        if (recovery_checkpoint == null and titled_like_main and author != .peer) {
             SessionAppRuntime.maybeStartSessionTitleGeneration(self, agent, prompt);
         }
         const source_images = if (recovery_checkpoint) |checkpoint|

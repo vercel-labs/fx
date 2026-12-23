@@ -1308,6 +1308,8 @@ pub const WorkerRuntime = struct {
     /// Places held for other agents' messages on their way to this queue
     /// (`reserveAgentMessage`), which the cap counts as waiting.
     reserved_agent_messages: usize = 0,
+    /// Author of the currently executing turn (`.user` when idle). Guarded by `worker_mutex`.
+    active_turn_author: MessageAuthor = .user,
     /// The last turn a boundary ended so a waiting image or `$skill` could
     /// run as the next turn (`handedOff`).
     handed_off_turn_id: u64 = 0,
@@ -1939,9 +1941,16 @@ pub const WorkerRuntime = struct {
         return self.worker_processing and self.active_turn_id == turn_id;
     }
 
+    pub fn activeTurnIsPeer(self: *WorkerRuntime) bool {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return self.worker_processing and self.active_turn_id != 0 and self.active_turn_author == .peer;
+    }
+
     /// Turn `turn_id` begins now. Caller holds `worker_mutex`.
-    fn beginActiveTurnLocked(self: *WorkerRuntime, turn_id: u64) void {
+    fn beginActiveTurnLocked(self: *WorkerRuntime, turn_id: u64, author: MessageAuthor) void {
         self.active_turn_id = turn_id;
+        self.active_turn_author = author;
         self.last_begun_turn_id = turn_id;
     }
 
@@ -2299,7 +2308,7 @@ pub const WorkerRuntime = struct {
         defer self.worker_mutex.unlock(io_mod.getIo());
         if (reserved and self.reserved_agent_messages > 0) self.reserved_agent_messages -= 1;
         if (self.finalization_failure != null) return error.TurnFinalizationDeliveryFailed;
-        if (self.worker_stop_requested) return error.WorkerStopped;
+        if (self.worker_stop_requested or self.exit_queue_closed) return error.WorkerStopped;
         if (!reserved and queued.mail == .message and self.agentMessageCountLocked() >= agent_frame.queue_cap) {
             return error.QueueFull;
         }
@@ -2480,7 +2489,7 @@ pub const WorkerRuntime = struct {
         self.worker_processing = true;
         self.began_work = true;
         self.noteTurnBegins();
-        self.beginActiveTurnLocked(turn_id);
+        self.beginActiveTurnLocked(turn_id, prompt.author);
         self.tool_phase_step_id = null;
         self.clearToolYieldLocked();
         debug_trace.eventf("worker", "queued_prompt_taken", .{ .turn_id = turn_id }, "worker={x} mail={s} remaining={d} marked=true", .{ @intFromPtr(self), @tagName(prompt.mail), self.queued_prompts.items.len });
@@ -4103,7 +4112,7 @@ pub const WorkerRuntime = struct {
             self.worker_processing = true;
             self.began_work = true;
             self.noteTurnBegins();
-            self.beginActiveTurnLocked(task.turn_id);
+            self.beginActiveTurnLocked(task.turn_id, .user);
             self.tool_phase_step_id = null;
             self.clearToolYieldLocked();
             self.active_context_compaction = true;
@@ -4183,7 +4192,7 @@ pub const WorkerRuntime = struct {
         self.noteTurnBegins();
         // Before the main loop can take the begin event, under the lock it takes it with.
         self.turn_wait.begin(io_mod.milliTimestamp());
-        self.beginActiveTurnLocked(job.turn_id);
+        self.beginActiveTurnLocked(job.turn_id, job.author);
         self.tool_phase_step_id = null;
         self.clearToolYieldLocked();
         if (typedByUser(job)) self.noteTypedLocked(alloc, job.turn_id, job.prompt);
@@ -4234,6 +4243,7 @@ pub const WorkerRuntime = struct {
         self.worker_processing = false;
         self.turn_wait.end();
         self.active_turn_id = 0;
+        self.active_turn_author = .user;
         self.steering_cancel_turn_id = null;
         self.clearActiveToolCallsLocked();
         self.tool_phase_step_id = null;
@@ -4255,7 +4265,7 @@ pub const WorkerRuntime = struct {
         self.worker_processing = true;
         self.began_work = true;
         self.noteTurnBegins();
-        self.beginActiveTurnLocked(turn_id);
+        self.beginActiveTurnLocked(turn_id, .user);
         self.tool_phase_step_id = null;
         self.clearToolYieldLocked();
         debug_trace.eventf("worker", "processing_begun", .{ .turn_id = turn_id }, "worker={x} queued={d}", .{ @intFromPtr(self), self.queued_prompts.items.len });
@@ -15751,6 +15761,18 @@ fn finishedTurn(answer: []const u8) types.HistoryTurn {
         .user = .{ .text = @constCast("the finished prompt") },
         .assistant = @constCast(answer),
     } };
+}
+
+test "postMailWith rejects new mail once exit_queue_closed is set" {
+    const alloc = std.testing.allocator;
+    var runtime: WorkerRuntime = .{};
+    defer runtime.deinit(alloc);
+    runtime.exit_queue_closed = true;
+    var prompt = try makePrompt(alloc, "hi", "model");
+    defer freeQueuedPrompt(alloc, prompt);
+    prompt.author = .peer;
+    prompt.mail = .message;
+    try std.testing.expectError(error.WorkerStopped, runtime.postMail(alloc, prompt));
 }
 
 /// Mail posted after the worker finished a turn that the loop has not committed:

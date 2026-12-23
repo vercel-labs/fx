@@ -2314,9 +2314,16 @@ pub fn Runtime(comptime App: type) type {
                         else
                             true;
                         if (!was_waiting_for_sign_in and app.shell.worker_status_state().waitsForSignIn() and worker_still_waiting) {
-                            if (comptime @hasDecl(App, "beginRecoverySignIn")) {
+                            const peer_turn = if (comptime @hasField(@TypeOf(agent.*), "worker"))
+                                if (comptime @hasDecl(@TypeOf(agent.worker), "activeTurnIsPeer"))
+                                    agent.worker.activeTurnIsPeer()
+                                else
+                                    false
+                            else
+                                false;
+                            if (!peer_turn) if (comptime @hasDecl(App, "beginRecoverySignIn")) {
                                 if (agent == app.screenAgent()) try app.beginRecoverySignIn(agent);
-                            }
+                            };
                         }
                         app.shell.render_requests.request(.footer);
                         try recordRouteRecoveryNotice(app, status.*);

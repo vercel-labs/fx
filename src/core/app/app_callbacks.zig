@@ -2158,6 +2158,11 @@ pub fn Bindings(comptime App: type) type {
         /// it already serves that agent's worker, and no other's, also while
         /// a hidden agent's events run in its visit.
         fn workerPickerStaysOut(app: *App, agent: *AppAgent) bool {
+            // An off-screen sibling instance must not steal the active screen's
+            // composer; subagents keep their existing parent-surface routing.
+            if (comptime agents.hasAgentField(App, "role") and @hasDecl(App, "screenAgent")) {
+                if (agent.role == .instance and agent != app.screenAgent()) return true;
+            }
             const InputRuntime = @TypeOf(app.input_runtime);
             if (comptime !@hasField(InputRuntime, "model_picker_draft")) return false;
             const picker = app.input_runtime.modelPickerHoldingDraft() orelse return false;
