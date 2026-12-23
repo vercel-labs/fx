@@ -64,7 +64,8 @@ pub const Place = struct {
     };
 };
 
-/// The lock a new session's draft folder is kept by.
+/// The lock that serializes draft reads and writes in a draft folder, including
+/// across handed-off close tasks after a saved session closes (R3.6).
 const lock_name = "draft.lock";
 
 pub const Task = struct {
@@ -193,7 +194,7 @@ pub const Task = struct {
         }
         var dir = (try openPlace(job.place, .existing)) orelse return;
         defer dir.close();
-        if (job.place.kind == .new_session and self.lock == null) {
+        if (self.lock == null) {
             self.lock = try io_mod.acquireTimedAdvisoryLock(&dir, lock_name, 0);
         }
         self.loaded = try load(self.alloc, &dir, self.max_bytes, self.now_ms);
@@ -238,7 +239,7 @@ fn save(alloc: Allocator, place: Place, locked: bool, taken: *?io_mod.TimedAdvis
     // A folder that does not exist holds no draft to remove.
     var dir = (try openPlace(place, mode)) orelse return;
     defer dir.close();
-    if (place.kind == .new_session and !locked) taken.* = try io_mod.acquireTimedAdvisoryLock(&dir, lock_name, 0);
+    if (!locked) taken.* = try io_mod.acquireTimedAdvisoryLock(&dir, lock_name, 0);
     try draft_file.store(alloc, io_mod.getIo(), &dir, draft, max_bytes, now_ms);
 }
 
@@ -680,8 +681,16 @@ pub const DraftSaver = struct {
 
     fn startTask(self: *DraftSaver, job: Task.Job, max_bytes: usize, now_ms: i64) !void {
         const task = try Task.create(self.alloc, job, max_bytes, now_ms);
-        errdefer task.destroy();
-        task.future = try io_mod.getIo().concurrent(Task.run, .{task});
+        // Move the folder lock into the save task before spawning so handing it
+        // off on close keeps `draft.lock` held until the write finishes and
+        // `Task.destroy` releases it (R3.6); `finish` returns it on normal completion.
+        if (job == .save) task.lock = self.lock;
+        task.future = io_mod.getIo().concurrent(Task.run, .{task}) catch |err| {
+            if (job == .save) task.lock = null;
+            task.destroy();
+            return err;
+        };
+        if (job == .save) self.lock = null;
         self.task = task;
     }
 
@@ -1212,6 +1221,7 @@ test "a write that names given-back inputs reports them only once it lands, and 
     try testing.expectEqual(@as(usize, 0), saver.keptInputs().len);
     settle(&saver);
     try testing.expectEqualSlices(u64, &.{7}, saver.keptInputs());
+    saver.deinit();
 
     var reopened: DraftSaver = .{ .alloc = testing.allocator };
     defer reopened.deinit();
@@ -1249,6 +1259,7 @@ test "a given-back prompt the person cleared is kept as a draft with no text unt
     defer kept.deinit(testing.allocator);
     try testing.expectEqualStrings("", kept.text);
     try testing.expectEqualSlices(u64, &.{9}, kept.inputs);
+    saver.deinit();
 
     // A reopen now offers no text, and names the input.
     var reopened: DraftSaver = .{ .alloc = testing.allocator };
@@ -1261,11 +1272,11 @@ test "a given-back prompt the person cleared is kept as a draft with no text unt
     try testing.expectEqualSlices(u64, &.{9}, inputs);
 
     // The log withdrew it: the next write removes the draft.
-    saver.forgetNote();
-    saver.note(1, "", &.{}, &.{}, 2_000);
-    try testing.expect(saver.saveDue(2_000));
-    saver.startSave("", &.{}, &.{}, test_max_bytes, 2_000);
-    settle(&saver);
+    reopened.forgetNote();
+    reopened.note(1, "", &.{}, &.{}, 2_000);
+    try testing.expect(reopened.saveDue(2_000));
+    reopened.startSave("", &.{}, &.{}, test_max_bytes, 2_000);
+    settle(&reopened);
     try testing.expectEqual(@as(usize, 0), saver.keptInputs().len);
     try expectDraft(null, place);
 }
@@ -1310,6 +1321,7 @@ test "paste ranges are hashed, saved, and restored through reopen and exit" {
     try testing.expect(saver.saveDue(2_000 + quiet_ms));
     saver.startSave("see pasted text", &ranges, &.{}, test_max_bytes, 2_000 + quiet_ms);
     settle(&saver);
+    saver.deinit();
 
     var reopened: DraftSaver = .{ .alloc = testing.allocator };
     defer reopened.deinit();
@@ -1348,4 +1360,53 @@ test "held inputs belong to one session's log, and only those a draft names leav
     try testing.expectEqual(@as(usize, 0), held.of(first).len);
     for (0..HeldInputs.capacity - 1) |i| try held.hold(testing.allocator, HeldInputs.sessionKey("second"), 100 + i);
     try testing.expectError(error.TooManyHeld, held.hold(testing.allocator, HeldInputs.sessionKey("second"), 999));
+}
+
+test "takeRunningTaskForHandOff finishes an already-ended task without waiting and returns null when idle" {
+    var root = try TestRoot.init();
+    defer root.deinit();
+    const folder = try root.sessionFolder("session");
+    defer testing.allocator.free(folder);
+    const place: Place = .{ .folder = folder, .kind = .saved_session };
+    try saveForTest(place, .{ .text = "already written" });
+
+    var saver: DraftSaver = .{ .alloc = testing.allocator };
+    defer saver.deinit();
+
+    // Idle saver (no task): returns null.
+    try testing.expectEqual(@as(?*Task, null), saver.takeRunningTaskForHandOff());
+
+    // Already-finished .open task: finishes inline on the input loop without blocking or handing off.
+    try saver.rebind(1, place, test_max_bytes, 1_000);
+    const open_task = saver.task orelse return error.TestUnexpectedResult;
+    while (!open_task.done.load(.acquire)) std.atomic.spinLoopHint();
+    const reports_open = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    const open_handoff = saver.takeRunningTaskForHandOff();
+    input_loop_guard.leave();
+    try testing.expectEqual(@as(?*Task, null), open_handoff);
+    try testing.expectEqual(reports_open, input_loop_guard.reportCountForTest());
+    try testing.expect(saver.task == null);
+    try testing.expect(saver.ready);
+    try testing.expect(saver.lock != null);
+    const offered = saver.takeOffered() orelse return error.TestUnexpectedResult;
+    defer offered.deinit(testing.allocator);
+    try testing.expectEqualStrings("already written", offered.text);
+
+    // Already-finished .save task: finishes inline and returns draft.lock to saver.
+    saver.note(2, "updated draft", &.{}, &.{}, 2_000);
+    saver.startSave("updated draft", &.{}, &.{}, test_max_bytes, 2_000 + quiet_ms);
+    try testing.expect(saver.lock == null);
+    const save_task = saver.task orelse return error.TestUnexpectedResult;
+    while (!save_task.done.load(.acquire)) std.atomic.spinLoopHint();
+    const reports_save = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    const save_handoff = saver.takeRunningTaskForHandOff();
+    input_loop_guard.leave();
+    try testing.expectEqual(@as(?*Task, null), save_handoff);
+    try testing.expectEqual(reports_save, input_loop_guard.reportCountForTest());
+    try testing.expect(saver.task == null);
+    try testing.expect(saver.lock != null);
+    saver.deinit();
+    try expectDraft("updated draft", place);
 }

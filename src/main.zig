@@ -15089,7 +15089,10 @@ test "closing the first instance on the input loop while its draft open task run
             while (gate.load(.seq_cst) == 0) {
                 const left_ms = until - io_mod.awakeMilliTimestamp();
                 if (left_ms <= 0) break;
-                zio.futexWaitTimeout(u32, &gate.raw, 0, .{ .duration = .{ .raw = .fromMilliseconds(left_ms), .clock = .awake } }) catch {};
+                zio.futexWaitTimeout(u32, &gate.raw, 0, .{ .duration = .{ .raw = .fromMilliseconds(left_ms), .clock = .awake } }) catch |err| switch (err) {
+                    // Canceled wakes the loop, which re-checks `gate` and deadline.
+                    error.Canceled => {},
+                };
             }
             inside.store(0, .seq_cst);
         }
@@ -15097,7 +15100,10 @@ test "closing the first instance on the input loop while its draft open task run
         fn waitInside() void {
             const zio = io_mod.getIo();
             while (inside.load(.seq_cst) == 0) {
-                zio.futexWaitTimeout(u32, &inside.raw, 0, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch {};
+                zio.futexWaitTimeout(u32, &inside.raw, 0, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch |err| switch (err) {
+                    // Canceled wakes the loop, which re-checks `inside`.
+                    error.Canceled => {},
+                };
             }
         }
 
@@ -15110,7 +15116,10 @@ test "closing the first instance on the input loop while its draft open task run
             const until = io_mod.awakeMilliTimestamp() + 10_000;
             while (gate.load(.seq_cst) == 0 and input_loop_guard.reportCountForTest() == seen) {
                 if (io_mod.awakeMilliTimestamp() >= until) break;
-                io_mod.getIo().futexWaitTimeout(u32, &gate.raw, 0, .{ .duration = .{ .raw = .fromMilliseconds(1), .clock = .awake } }) catch {};
+                io_mod.getIo().futexWaitTimeout(u32, &gate.raw, 0, .{ .duration = .{ .raw = .fromMilliseconds(1), .clock = .awake } }) catch |err| switch (err) {
+                    // Canceled when the defer cancels this helper on pass; exit and let go.
+                    error.Canceled => break,
+                };
             }
             letGo();
         }

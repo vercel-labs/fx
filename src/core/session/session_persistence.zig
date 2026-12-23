@@ -4965,6 +4965,88 @@ test "ending Persistence on the input loop while a draft open task still runs ha
     try std.testing.expectEqual(@as(usize, 0), handedOffTasksForTest());
 }
 
+test "a handed-off draft save task keeps draft.lock until it ends so another window cannot collide (R3.6)" {
+    if (comptime builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+
+    for ([_]draft_saver.Place.Kind{ .new_session, .saved_session }) |kind| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(root);
+        const folder = switch (kind) {
+            .new_session => blk: {
+                try tmp.dir.createDir(std.testing.io, "home", .default_dir);
+                break :blk try std.Io.Dir.path.join(alloc, &.{ root, "home", ".fx", "drafts", "workspace" });
+            },
+            .saved_session => blk: {
+                try tmp.dir.createDir(std.testing.io, "session", std.Io.File.Permissions.fromMode(0o700));
+                break :blk try std.Io.Dir.path.join(alloc, &.{ root, "session" });
+            },
+        };
+        defer alloc.free(folder);
+        const place: draft_saver.Place = .{ .folder = folder, .kind = kind };
+
+        var persistence: Persistence = undefined;
+        persistence.initInto();
+        persistence.draft = .{ .alloc = alloc };
+        try persistence.draft.rebind(1, place, 64 * 1024, 1_000);
+        _ = persistence.draft.settleForExit();
+        try std.testing.expect(persistence.draft.ready);
+
+        // First save creates the folder (for .new_session) and acquires draft.lock.
+        persistence.draft.note(1, "v1", &.{}, &.{}, 1_100);
+        persistence.draft.startSave("v1", &.{}, &.{}, 64 * 1024, 1_100 + draft_saver.quiet_ms);
+        _ = persistence.draft.settleForExit();
+
+        // Start a second save held inside Task.run, then close Persistence on the input loop.
+        CloseTestHold.arm();
+        draft_saver.test_before_run = CloseTestHold.pause;
+        defer {
+            draft_saver.test_before_run = null;
+            CloseTestHold.letGo();
+            awaitHandedOffTasks(null);
+        }
+
+        persistence.draft.note(2, "stale from closed", &.{}, &.{}, 2_000);
+        persistence.draft.startSave("stale from closed", &.{}, &.{}, 64 * 1024, 2_000 + draft_saver.quiet_ms);
+        CloseTestHold.waitInside();
+
+        const reports = input_loop_guard.reportCountForTest();
+        var release_if_reported = try io.concurrent(CloseTestHold.letGoOnceReported, .{reports});
+        defer release_if_reported.cancel(io);
+        input_loop_guard.enter();
+        persistence.deinit(alloc);
+        input_loop_guard.leave();
+
+        try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+        try std.testing.expectEqual(@as(usize, 1), handedOffTasksForTest());
+
+        // While the handed-off .save still runs, another window must NOT acquire draft.lock
+        // or write a draft that the stale task would then overwrite.
+        draft_saver.test_before_run = null;
+        var other: draft_saver.DraftSaver = .{ .alloc = alloc };
+        defer other.deinit();
+        try other.rebind(1, place, 64 * 1024, 3_000);
+        _ = other.settleForExit();
+        try std.testing.expect(!other.ready);
+
+        // Once the handed-off .save finishes and is reaped, draft.lock is free again and
+        // the next window sees the completed draft cleanly.
+        CloseTestHold.letGo();
+        awaitHandedOffTasks(null);
+        try std.testing.expectEqual(@as(usize, 0), handedOffTasksForTest());
+
+        var after: draft_saver.DraftSaver = .{ .alloc = alloc };
+        defer after.deinit();
+        try after.rebind(1, place, 64 * 1024, 4_000);
+        const settled = after.settleForExit() orelse return error.TestUnexpectedResult;
+        try std.testing.expect(after.ready);
+        try std.testing.expectEqualStrings("stale from closed", settled.text);
+    }
+}
+
 fn startHeldTitleRequest() !*session_title_generation.Task {
     const task = try session_title_generation.Task.create(.{
         .session_id = "session-1",
