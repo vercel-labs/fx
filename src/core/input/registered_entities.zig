@@ -7,8 +7,12 @@ const paste_blocks = @import("pasted_blocks.zig");
 const editor_state = @import("editor_state.zig");
 const text_boundaries = @import("text_boundaries.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
+const agent_mentions = @import("../agent_mentions/agent_mentions.zig");
+const experiment_build = @import("../config/experiment_build.zig");
+const host_target = @import("../hosts/target.zig");
 
 const Allocator = std.mem.Allocator;
+const mentions_enabled = experiment_build.native and !host_target.is_wasm;
 
 pub const SkillTokenSpan = struct {
     raw_start: usize,
@@ -54,6 +58,9 @@ pub const State = struct {
     pasted_blocks: std.ArrayList(paste_blocks.PastedBlock) = .empty,
     image_tokens: std.ArrayList(entity_spans.ImageTokenSpan) = .empty,
     skill_tokens: std.ArrayList(SkillTokenSpan) = .empty,
+    /// Immutable peer mentions picked from the `@` list; each `id` and `label`
+    /// is owned here. Compiled to `void` on stable, `libfx`, and wasm builds.
+    pending_peer_mentions: if (mentions_enabled) std.ArrayList(agent_mentions.Ref) else void = if (mentions_enabled) .empty else {},
     pending_auto_separator: ?PendingAutoSeparator = null,
     next_paste_id: usize = 1,
 
@@ -62,12 +69,46 @@ pub const State = struct {
         self.image_tokens.deinit(alloc);
         self.clearSkillTokens(alloc);
         self.skill_tokens.deinit(alloc);
+        if (comptime mentions_enabled) agent_mentions.deinitRefs(alloc, &self.pending_peer_mentions);
         self.* = .{};
     }
 
     pub fn clearImageAndSkillTokens(self: *State, alloc: Allocator) void {
         self.image_tokens.clearRetainingCapacity();
         self.clearSkillTokens(alloc);
+        self.clearPeerMentions(alloc);
+    }
+
+    pub fn clearPeerMentions(self: *State, alloc: Allocator) void {
+        if (comptime mentions_enabled) agent_mentions.clearRefs(alloc, &self.pending_peer_mentions);
+    }
+
+    pub fn bindPeerMention(self: *State, alloc: Allocator, ref: agent_mentions.Ref) Allocator.Error!bool {
+        if (comptime !mentions_enabled) return false;
+        return agent_mentions.bindOnPick(alloc, &self.pending_peer_mentions, ref);
+    }
+
+    pub fn prunePeerMentions(self: *State, alloc: Allocator, input: []const u8) void {
+        if (comptime !mentions_enabled) return;
+        var index: usize = 0;
+        while (index < self.pending_peer_mentions.items.len) {
+            const ref = self.pending_peer_mentions.items[index];
+            if (ref.len == 1 + ref.label.len and agent_mentions.readsIn(input, ref.start, ref.label)) {
+                index += 1;
+                continue;
+            }
+            agent_mentions.freeRef(alloc, self.pending_peer_mentions.orderedRemove(index));
+        }
+    }
+
+    pub fn reconcilePeerMentions(self: *State, alloc: Allocator, old_text: []const u8, new_text: []const u8) void {
+        if (comptime !mentions_enabled) return;
+        agent_mentions.reconcileEdits(alloc, &self.pending_peer_mentions, old_text, new_text);
+    }
+
+    pub fn peerMentionsSlice(self: *const State) []const agent_mentions.Ref {
+        if (comptime !mentions_enabled) return &.{};
+        return self.pending_peer_mentions.items;
     }
 
     pub fn resetForSession(self: *State, alloc: Allocator) void {
@@ -165,6 +206,8 @@ pub const State = struct {
         next_image_tokens.* = .empty;
         self.skill_tokens = next_skill_tokens.*;
         next_skill_tokens.* = .empty;
+        // Restored history/draft replacements never re-bind `relation: .peer`.
+        self.clearPeerMentions(alloc);
         self.pending_auto_separator = null;
     }
 
@@ -372,6 +415,26 @@ pub const State = struct {
             skill_index += 1;
         }
 
+        if (comptime mentions_enabled) {
+            var peer_index: usize = 0;
+            while (peer_index < self.pending_peer_mentions.items.len) {
+                const ref = &self.pending_peer_mentions.items[peer_index];
+                const end = std.math.add(usize, ref.start, ref.len) catch {
+                    agent_mentions.freeRef(alloc, self.pending_peer_mentions.orderedRemove(peer_index));
+                    continue;
+                };
+                const projected = entity_spans.afterInsert(.{
+                    .raw_start = ref.start,
+                    .raw_end = end,
+                }, raw_offset, byte_len) orelse {
+                    agent_mentions.freeRef(alloc, self.pending_peer_mentions.orderedRemove(peer_index));
+                    continue;
+                };
+                ref.start = projected.raw_start;
+                peer_index += 1;
+            }
+        }
+
         var paste_index: usize = 0;
         while (paste_index < self.pasted_blocks.items.len) {
             const block = &self.pasted_blocks.items[paste_index];
@@ -431,6 +494,26 @@ pub const State = struct {
             token.raw_start = projected.raw_start;
             token.raw_end = projected.raw_end;
             skill_index += 1;
+        }
+
+        if (comptime mentions_enabled) {
+            var peer_index: usize = 0;
+            while (peer_index < self.pending_peer_mentions.items.len) {
+                const ref = &self.pending_peer_mentions.items[peer_index];
+                const ref_end = std.math.add(usize, ref.start, ref.len) catch {
+                    agent_mentions.freeRef(alloc, self.pending_peer_mentions.orderedRemove(peer_index));
+                    continue;
+                };
+                const projected = entity_spans.afterDelete(.{
+                    .raw_start = ref.start,
+                    .raw_end = ref_end,
+                }, start, end) orelse {
+                    agent_mentions.freeRef(alloc, self.pending_peer_mentions.orderedRemove(peer_index));
+                    continue;
+                };
+                ref.start = projected.raw_start;
+                peer_index += 1;
+            }
         }
 
         var paste_index: usize = 0;
@@ -521,6 +604,7 @@ pub const State = struct {
         self.convertSkillTokenContaining(alloc, replace_start);
         editor.insertSliceAssumeCapacity(raw);
         self.shiftForInsert(alloc, replace_start, raw.len);
+        self.prunePeerMentions(alloc, editor.input.items);
         self.insertSkillTokenSortedAssumeCapacity(.{
             .raw_start = replace_start,
             .raw_end = replace_start + token_len,
@@ -980,4 +1064,66 @@ test "deleting an image after text takes its separator when only whitespace or n
         try std.testing.expectEqual(entity.span.raw_end + 1, state.atomicDeleteEnd(input, entity.span.raw_start, entity));
         try std.testing.expectEqual(entity.span.raw_end + 1, state.atomicDeleteEnd(input, entity.span.raw_end, entity));
     }
+}
+
+test "peer mentions shift on outer edits, drop on inner/suffix edits, and clear on reset or replace" {
+    if (comptime !mentions_enabled) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var state: State = .{};
+    defer state.deinit(alloc);
+
+    try std.testing.expect(try state.bindPeerMention(alloc, .{
+        .start = 4,
+        .len = "@calm-fox".len,
+        .relation = .peer,
+        .id = "sess-1",
+        .label = "calm-fox",
+    }));
+    state.shiftForInsert(alloc, 0, 3);
+    try std.testing.expectEqual(@as(usize, 7), state.peerMentionsSlice()[0].start);
+    try std.testing.expectEqualStrings("sess-1", state.peerMentionsSlice()[0].id);
+
+    state.adjustForDelete(alloc, 0, 2);
+    try std.testing.expectEqual(@as(usize, 5), state.peerMentionsSlice()[0].start);
+
+    // Extending the handle drops it via prunePeerMentions; trailing punctuation keeps it.
+    state.prunePeerMentions(alloc, "01234@calm-fox!");
+    try std.testing.expectEqual(@as(usize, 1), state.peerMentionsSlice().len);
+    state.prunePeerMentions(alloc, "01234@calm-fox2");
+    try std.testing.expectEqual(@as(usize, 0), state.peerMentionsSlice().len);
+
+    // History/draft replacement clears peer mentions (never re-bound).
+    try std.testing.expect(try state.bindPeerMention(alloc, .{
+        .start = 0,
+        .len = "@calm-fox".len,
+        .relation = .peer,
+        .id = "sess-1",
+        .label = "calm-fox",
+    }));
+    var empty_pastes: std.ArrayList(paste_blocks.PastedBlock) = .empty;
+    var empty_images: std.ArrayList(entity_spans.ImageTokenSpan) = .empty;
+    var empty_skills: std.ArrayList(SkillTokenSpan) = .empty;
+    state.replace(alloc, &empty_pastes, &empty_images, &empty_skills);
+    try std.testing.expectEqual(@as(usize, 0), state.peerMentionsSlice().len);
+
+    // Interior insert and clear drop pending peer mentions.
+    try std.testing.expect(try state.bindPeerMention(alloc, .{
+        .start = 0,
+        .len = "@calm-fox".len,
+        .relation = .peer,
+        .id = "sess-1",
+        .label = "calm-fox",
+    }));
+    state.shiftForInsert(alloc, 3, 1);
+    try std.testing.expectEqual(@as(usize, 0), state.peerMentionsSlice().len);
+
+    try std.testing.expect(try state.bindPeerMention(alloc, .{
+        .start = 0,
+        .len = "@calm-fox".len,
+        .relation = .peer,
+        .id = "sess-1",
+        .label = "calm-fox",
+    }));
+    state.clearImageAndSkillTokens(alloc);
+    try std.testing.expectEqual(@as(usize, 0), state.peerMentionsSlice().len);
 }

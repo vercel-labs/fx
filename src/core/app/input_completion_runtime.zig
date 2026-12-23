@@ -1478,7 +1478,7 @@ pub fn CompletionRuntime(comptime App: type) type {
         fn insertMentionRow(app: *App, agent: *AppAgent, row: mention_picker.AgentRow, max_input_len: usize) !edit_contract.InsertResult {
             const query = app.input_runtime.picker.activeFilePickerQuery(&app.input_runtime.edit_state) orelse return .inactive;
             if (!file_picker_path.isRepresentable(row.mention) or row.mention.len > agent_mentions.max_id_bytes) return .inactive;
-            if (row.kind.isPeer() and !agent_mentions.isPeerHandle(row.mention)) return .inactive;
+            if (row.kind.isPeer() and (!agent_mentions.isPeerHandle(row.mention) or !agent_mentions.validId(row.id))) return .inactive;
             if (!row.kind.isPeer() and row.kind == .parent and !agent_mentions.isAgentName(row.mention)) return .inactive;
 
             const items = app.input_runtime.edit_state.input.items;
@@ -1512,6 +1512,21 @@ pub fn CompletionRuntime(comptime App: type) type {
                         app.input_runtime.edit_state.cursor,
                         separator_offset,
                     );
+                }
+                if (comptime mentionPickerSupported()) {
+                    if (row.kind == .peer) {
+                        const bound = app.input_runtime.entities.bindPeerMention(app.alloc, .{
+                            .start = replace_start,
+                            .len = 1 + row.mention.len,
+                            .relation = .peer,
+                            .id = row.id,
+                            .label = row.mention,
+                        }) catch |err| blk: {
+                            debug_trace.logf("input", "peer mention bind failed err={s}", .{@errorName(err)});
+                            break :blk false;
+                        };
+                        if (!bound) debug_trace.logf("input", "peer mention stayed plain reason=cap_or_invalid", .{});
+                    }
                 }
                 app.input_runtime.picker.resetInlinePickerEpisode();
                 if (comptime mentionPickerSupported()) app_intercom_runtime.Runtime(App).requestPeerScan(app, null, null);
@@ -4265,6 +4280,23 @@ test "mention picker Tab and Enter complete plain handle.<id4>, persist window_s
     try std.testing.expectEqual(edit_contract.InsertResult.inserted, try rt.autocompleteFilePickerSelection(&app, &app.main_agent, 4096));
     try std.testing.expectEqualStrings("hi @round-yak.22f7 ", app.input_runtime.edit_state.input.items);
     try std.testing.expect(agent_mentions.readsIn(app.input_runtime.edit_state.input.items, 3, "round-yak.22f7"));
+    // Tab pick binds immutable Contact.id (`sess-example-1`), not plain text.
+    const tab_bound = app.input_runtime.entities.peerMentionsSlice();
+    try std.testing.expectEqual(@as(usize, 1), tab_bound.len);
+    try std.testing.expectEqual(agent_mentions.Relation.peer, tab_bound[0].relation);
+    try std.testing.expectEqual(@as(usize, 3), tab_bound[0].start);
+    try std.testing.expectEqual("@round-yak.22f7".len, tab_bound[0].len);
+    try std.testing.expectEqualStrings("sess-example-1", tab_bound[0].id);
+    try std.testing.expectEqualStrings("round-yak.22f7", tab_bound[0].label);
+
+    // Replacing text (or plain typed/pasted `@handle`) clears prior binding and never auto-binds.
+    try app.input_runtime.textReplacementState().replace(alloc, "hi @round-yak.22f7");
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.peerMentionsSlice().len);
+    try std.testing.expectEqual(
+        edit_contract.InsertResult.inserted,
+        try app.input_runtime.replacementState(&app.main_agent.pending_images).replaceSelectionOrInsertPastedSliceBounded(alloc, " @cand-handle", 4096),
+    );
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.peerMentionsSlice().len);
 
     // Slash query produces zero mention rows.
     try app.input_runtime.textReplacementState().replace(alloc, "@src/ro");
@@ -4303,4 +4335,7 @@ test "mention picker Tab and Enter complete plain handle.<id4>, persist window_s
     try std.testing.expectEqual(edit_contract.InsertResult.inserted, enter_res);
     try std.testing.expect(std.mem.startsWith(u8, app.input_runtime.edit_state.input.items, "@"));
     try std.testing.expect(std.mem.endsWith(u8, app.input_runtime.edit_state.input.items, " "));
+    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.peerMentionsSlice().len);
+    try std.testing.expectEqual(agent_mentions.Relation.peer, app.input_runtime.entities.peerMentionsSlice()[0].relation);
+    try std.testing.expect(agent_mentions.validId(app.input_runtime.entities.peerMentionsSlice()[0].id));
 }

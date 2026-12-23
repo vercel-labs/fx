@@ -14,7 +14,12 @@ const types = @import("../../shared/types.zig");
 const language_script = @import("../../shared/language_script.zig");
 const session_usage = @import("../../session_usage/session_usage.zig");
 const worker_runtime = @import("../worker_runtime.zig");
+const agent_mentions = @import("../../agent_mentions/agent_mentions.zig");
+const experiment_build = @import("../../config/experiment_build.zig");
+const host_target = @import("../../hosts/target.zig");
 const file_mutation = @import("../../tooling/file_mutation.zig");
+
+const peer_mentions_enabled = experiment_build.native and !host_target.is_wasm;
 const tool_admission = @import("../../tooling/tool_admission.zig");
 const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
 const tool_contracts = @import("tool_contracts.zig");
@@ -367,6 +372,15 @@ pub const AgentRuntimeDeps = struct {
         turn_id: u64,
         kind: worker_runtime.SteeringBoundaryKind,
     ) anyerror!worker_runtime.SteeringBoundaryResult = null,
+    /// Probes current liveness of each `.peer` ref in `refs` by immutable
+    /// `session_id` (read-only, `prune_stale = false`) into `out`, returning
+    /// the count written. Called on the worker thread at context entry with no
+    /// lock held. Compiled to `void` when disabled.
+    resolve_peer_mentions: if (peer_mentions_enabled) ?*const fn (
+        ctx: *anyopaque,
+        refs: []const agent_mentions.Ref,
+        out: []agent_mentions.ResolvedPeer,
+    ) usize else void = if (peer_mentions_enabled) null else {},
     /// Asked once as each of the turn's model requests is about to leave (`WorkerRuntime.admitModelRequest`).
     /// False refuses it, and the turn ends as cancelled: the exit counted the steering it would carry as unsent.
     admit_model_request: ?*const fn (ctx: *anyopaque, turn_id: u64) bool = null,

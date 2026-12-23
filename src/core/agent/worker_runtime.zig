@@ -35,7 +35,11 @@ const model_capabilities = @import("../config/model_capabilities.zig");
 const StartupState = @import("../config/startup_state.zig").StartupState;
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const host_target = @import("../hosts/target.zig");
+const experiment_build = @import("../config/experiment_build.zig");
+const agent_mentions = @import("../agent_mentions/agent_mentions.zig");
 const assistant_presentation = @import("assistant_presentation.zig");
+
+const peer_mentions_enabled = experiment_build.native and !host_target.is_wasm;
 const compaction_activity = @import("../output/compaction_activity.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const stream_provider = @import("stream_provider.zig");
@@ -353,6 +357,12 @@ pub const SteeringMessage = struct {
     author: MessageAuthor = .user,
     peer_tainted: bool = false,
     input_id: ?u64 = null,
+    /// Immutable peer mentions carried into a running turn; probed at context
+    /// entry outside `worker_mutex`. Compiled to `void` when disabled.
+    peer_mentions: if (peer_mentions_enabled) []agent_mentions.Ref else void = if (peer_mentions_enabled) &.{} else {},
+    /// Formatted `<agent_mentions>` context note populated at context entry in
+    /// the caller's turn/boundary arena (not freed by `freeSteeringMessages`).
+    mention_note: if (peer_mentions_enabled) ?[]u8 else void = if (peer_mentions_enabled) null else {},
 };
 
 /// Host persistence callbacks for crash-safe accepted user inputs.
@@ -370,7 +380,10 @@ fn typedLineDropped(turn_id: u64, text: []const u8) void {
 }
 
 pub fn freeSteeringMessages(alloc: std.mem.Allocator, messages: []SteeringMessage) void {
-    for (messages) |message| alloc.free(message.text);
+    for (messages) |message| {
+        alloc.free(message.text);
+        if (comptime peer_mentions_enabled) agent_mentions.freeRefs(alloc, message.peer_mentions);
+    }
     alloc.free(messages);
 }
 
@@ -490,6 +503,10 @@ pub const QueuedPrompt = struct {
     grants: []types.PermissionGrant,
     skill_bindings: []SkillBinding = &.{},
     skill_display_spans: []SkillDisplaySpan = &.{},
+    /// In-memory immutable peer mentions picked in the composer; probed at
+    /// context entry, never written to `log.jsonl`. Compiled to `void` when
+    /// `!experiment_build.native or host_target.is_wasm`.
+    peer_mentions: if (peer_mentions_enabled) []agent_mentions.Ref else void = if (peer_mentions_enabled) &.{} else {},
     context_snapshot: context_contract.GatheredContextSnapshot = .{},
     /// The files this turn's attachments name by workspace path, and the
     /// sources that were no files. The runtime delivers their folders' rules
@@ -3555,7 +3572,10 @@ pub const WorkerRuntime = struct {
         const messages = try result_alloc.alloc(SteeringMessage, steering_count);
         var copied: usize = 0;
         errdefer {
-            for (messages[0..copied]) |message| result_alloc.free(message.text);
+            for (messages[0..copied]) |message| {
+                result_alloc.free(message.text);
+                if (comptime peer_mentions_enabled) agent_mentions.freeRefs(result_alloc, message.peer_mentions);
+            }
             result_alloc.free(messages);
         }
         const events = try alloc.alloc(WorkerEvent, steering_count);
@@ -3566,7 +3586,18 @@ pub const WorkerRuntime = struct {
         }
         for (self.queued_prompts.items) |prompt| {
             if (prompt.delivery.activeTurnId() != turn_id) continue;
-            messages[copied] = .{ .text = try result_alloc.dupe(u8, prompt.prompt), .author = prompt.author, .peer_tainted = prompt.peer_tainted, .input_id = prompt.input_id };
+            const steer_text = try result_alloc.dupe(u8, prompt.prompt);
+            errdefer result_alloc.free(steer_text);
+            const steer_mentions = if (comptime peer_mentions_enabled)
+                try agent_mentions.dupeRefs(result_alloc, prompt.peer_mentions)
+            else {};
+            messages[copied] = .{
+                .text = steer_text,
+                .author = prompt.author,
+                .peer_tainted = prompt.peer_tainted,
+                .input_id = prompt.input_id,
+                .peer_mentions = steer_mentions,
+            };
             copied += 1;
             // Every steer the turn takes gets its card, a parent's too, so the screen shows what the model read.
             const text = try alloc.dupe(u8, prompt.prompt);
@@ -4985,7 +5016,8 @@ pub const WorkerRuntime = struct {
         for (self.queued_prompts.items) |queued| {
             if (comptime !runtime_profile.host.durable_sessions) return false;
             if (queued.author != .user or queued.input_id == null) return false;
-            if (queued.images.len > 0 or queued.skill_bindings.len > 0) return false;
+            const has_peer_mentions = if (comptime peer_mentions_enabled) queued.peer_mentions.len > 0 else false;
+            if (queued.images.len > 0 or queued.skill_bindings.len > 0 or has_peer_mentions) return false;
         }
         return true;
     }
@@ -6821,6 +6853,7 @@ pub fn freeQueuedPrompt(alloc: std.mem.Allocator, prompt: QueuedPrompt) void {
     types.freePermissionGrantSlice(alloc, prompt.grants);
     freeSkillBindings(alloc, prompt.skill_bindings);
     freeSkillDisplaySpans(alloc, prompt.skill_display_spans);
+    if (comptime peer_mentions_enabled) agent_mentions.freeRefs(alloc, prompt.peer_mentions);
     var context_snapshot = prompt.context_snapshot;
     context_snapshot.deinit(alloc);
     for (prompt.snapshot_file_ownerships) |ownership| ownership.release();
@@ -17850,4 +17883,48 @@ test "hasPeerActivity tracks reservations, active peer and tainted turns, and qu
     try std.testing.expect(runtime.hasPeerActivity());
     try std.testing.expectEqual(@as(usize, 1), runtime.dropPeerMessages(alloc));
     try std.testing.expect(!runtime.hasPeerActivity());
+}
+
+test "peer mentions ride with mid-turn steering and block restart-survival like skill bindings" {
+    if (comptime !peer_mentions_enabled) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    try std.testing.expect(runtime.beginDirectProcessing(52));
+
+    {
+        var prompt = try makePrompt(alloc, "check @calm-fox", "model");
+        errdefer freeQueuedPrompt(alloc, prompt);
+        prompt.peer_mentions = try agent_mentions.dupeRefs(alloc, &.{.{
+            .start = 6,
+            .len = "@calm-fox".len,
+            .relation = .peer,
+            .id = "sess-peer-1",
+            .label = "calm-fox",
+        }});
+        try runtime.admitInteractivePrompt(alloc, prompt);
+    }
+
+    var output = std.heap.ArenaAllocator.init(alloc);
+    defer output.deinit();
+    const boundary = try runtime.takeSteeringBoundaryInto(alloc, output.allocator(), 52, .model);
+    try std.testing.expect(boundary == .continue_turn);
+    try std.testing.expectEqual(@as(usize, 1), boundary.continue_turn[0].peer_mentions.len);
+    try std.testing.expectEqualStrings("sess-peer-1", boundary.continue_turn[0].peer_mentions[0].id);
+    runtime.finishProcessing();
+
+    {
+        var queued = try makePrompt(alloc, "ask @calm-fox", "model");
+        errdefer freeQueuedPrompt(alloc, queued);
+        queued.input_id = 9;
+        queued.peer_mentions = try agent_mentions.dupeRefs(alloc, &.{.{
+            .start = 4,
+            .len = "@calm-fox".len,
+            .relation = .peer,
+            .id = "sess-peer-1",
+            .label = "calm-fox",
+        }});
+        try runtime.enqueuePrompt(alloc, queued);
+    }
+    try std.testing.expect(!runtime.queuedWorkSurvivesRestart());
 }

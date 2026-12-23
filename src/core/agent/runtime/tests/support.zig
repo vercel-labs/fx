@@ -12,6 +12,7 @@ const session_usage = @import("../../../session_usage/session_usage.zig");
 const cache_warmer = @import("../cache_warmer.zig");
 const permissions = @import("../../../permissions/permissions.zig");
 const worker_runtime = @import("../../worker_runtime.zig");
+const agent_mentions = @import("../../../agent_mentions/agent_mentions.zig");
 const builtin_context = @import("../../../../builtins/context.zig");
 const builtin_gateway = @import("../../../../builtins/gateway.zig");
 const gateway_client = @import("../../../../gateway/client.zig");
@@ -1631,7 +1632,14 @@ pub const FakeAgentRuntimeDeps = struct {
             .continue_turn => |owned| blk: {
                 defer worker_runtime.freeSteeringMessages(self.alloc, owned);
                 const messages = try arena.alloc(worker_runtime.SteeringMessage, owned.len);
-                for (owned, messages) |message, *copy| copy.* = .{ .text = try arena.dupe(u8, message.text), .author = message.author, .input_id = message.input_id };
+                for (owned, messages) |message, *copy| copy.* = .{
+                    .text = try arena.dupe(u8, message.text),
+                    .author = message.author,
+                    .input_id = message.input_id,
+                    .peer_mentions = if (comptime @FieldType(worker_runtime.SteeringMessage, "peer_mentions") != void)
+                        try agent_mentions.dupeRefs(arena, message.peer_mentions)
+                    else {},
+                };
                 break :blk .{ .continue_turn = messages };
             },
             .none => .none,
