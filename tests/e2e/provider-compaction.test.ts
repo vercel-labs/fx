@@ -701,12 +701,12 @@ describe("provider compaction", () => {
     }, (turn) => ["--effort", turn === 1 ? "high" : "low"]);
   }, 240_000);
 
-  test("a GPT-6 compaction during the lower-effort resend after a cut reply names the session's first effort it saves (D106)", async () => {
+  test("a GPT-6 compaction during a resend after a cut reply keeps the session's first effort and update (D106)", async () => {
     // Turn 7 asks for medium. Its first reply spends its output limit
-    // reasoning and reports a nearly full window, so fx sends the step again
-    // at low and compacts first. The compaction request names the
-    // session's first effort, high, which the block saves; the resend keeps
-    // its own low.
+    // reasoning and reports a nearly full window, so fx resends the step
+    // and compacts first. Both the compaction request and the resend keep
+    // the session's first effort, high, which the block saves, and the
+    // resend keeps Turn 7's medium update.
     const model = FAMILIES.openai.model;
     let cut = false;
     await withSession(model, {
@@ -734,10 +734,10 @@ describe("provider compaction", () => {
       expect(effortUpdates(compaction!)).toEqual(["low before TURN 2"]);
       expect(savedText(home, sessionId)).toMatch(/reasoning_anchor\\*":\\*"high/);
 
-      // The resend runs at its own lowered effort after the block and the
-      // kept turns, unchanged.
-      expect(resend!.reasoning).toBe("low");
-      expect(effortUpdates(resend!)).toEqual([]);
+      // The resend keeps the session's anchor and Turn 7's effort update after
+      // the block and the kept turns, unchanged.
+      expect(resend!.reasoning).toBe("high");
+      expect(effortUpdates(resend!)).toEqual(["medium before TURN 7"]);
       const conversation = conversationOf(resend!);
       expect(blockKeyOf(conversation[0]!)).not.toBeNull();
       expect(conversation.slice(1, 1 + sixthTurns.length).map(withoutCacheMarkers)).toEqual(sixthTurns.map(withoutCacheMarkers));
