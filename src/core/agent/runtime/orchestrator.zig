@@ -256,6 +256,9 @@ const output_limit_continue_text =
     "Its text is above. Continue exactly where it stopped, without repeating it. If you planned to use tools, call them now, one small step at a time.";
 const output_limit_act_now =
     "Think less and take one small step now: one or two tool calls, or a short answer.";
+// Bounded auto-heal after streaming repetition (`tests/tla/agent_runtime/RepetitionBreaker.tla`).
+const repetition_max_auto_heals: usize = 2;
+const repetition_phrase = "The model repeated itself";
 
 /// The output limit a step's request asks for: fx's raised limit after a cut
 /// reply, or the model's own.
@@ -9609,13 +9612,20 @@ fn onProviderEvent(raw: *anyopaque, event: agent_stream_provider.Event) void {
         .tool_input_delta => |chunk| runtime_assistant_stream.onStreamToolInputChunk(ctx.stream, chunk),
         .tool_input_progress => |progress| runtime_assistant_stream.onStreamToolInputProgress(ctx.stream, progress.id, progress.arguments),
         .tool_started => |tool| {
+            if (tool.provider_executed) {
+                runtime_assistant_stream.noteProviderToolStart(ctx.stream, tool.name);
+                if (tool.id.len == 0) return;
+            }
             if (tool.early_request and !ctx.stream.hooks.early_tool_request_notices) return;
             if (ctx.required_vision)
                 onRequiredVisionStreamToolStart(ctx.stream, tool.id, tool.name, tool.label, tool.arguments_json)
             else
                 runtime_assistant_stream.onStreamToolStart(ctx.stream, tool.id, tool.name, tool.label, tool.arguments_json);
         },
-        .provider_tool_result => |call| finishStreamedProviderCall(ctx, call),
+        .provider_tool_result => |call| {
+            runtime_assistant_stream.noteProviderToolStart(ctx.stream, call.name);
+            finishStreamedProviderCall(ctx, call);
+        },
         .reasoning_started => runtime_assistant_stream.onStreamReasoningStart(ctx.stream),
     }
 }
@@ -13624,6 +13634,8 @@ fn processQueuedPromptLoop(
     // a cut starts the count again
     // (`tests/tla/agent_runtime/OutputLimit.tla` EveryCutGetsNote).
     var output_limit_cuts: usize = 0;
+    // Turn-scoped auto-heal count for streaming repetition (`RepetitionBreaker.tla`).
+    var repetition_auto_heals: usize = 0;
     // The text of replies cut before any tool call, which the reply that
     // finishes the answer completes.
     var continued_answer: ContinuedAnswer = .{};
@@ -15252,6 +15264,46 @@ fn processQueuedPromptLoop(
                         if (will_auto_retry) "true" else "false",
                     },
                 );
+                if (err == error.GatewayStreamRepetition and !cancel_requested) {
+                    const saw_tool = stream_ctx.saw_tool_start;
+                    const saw_provider_tool = stream_ctx.saw_provider_tool_start;
+                    const can_heal = failure_tool_evidence != .uncertain and repetition_auto_heals < repetition_max_auto_heals;
+                    if (can_heal) {
+                        if (saw_tool) recovery_has_unexecuted_tool_start = true;
+                        try stream_ctx.discardRepetitiveAttempt();
+                        runtime_assistant_stream.endToolsPhase(&stream_ctx);
+                        repetition_auto_heals += 1;
+                        try deps.push_text(deps.ctx, .{ .operational = try arena.print("{s}. Asking the model for smaller steps.\n", .{repetition_phrase}) });
+                        try within_turn_suffix.append(arena, .{
+                            .role = .user,
+                            .content = try arena.print("Last reply repeated and was discarded. {s}", .{output_limit_smaller_steps}),
+                            .recovery_prompt = true,
+                        });
+                        recovery_strategy = null;
+                        reset_stream_for_next_attempt = false;
+                        call_rows.beginAttempt(&request_recovery);
+                        continue :attempt;
+                    }
+                    try stream_ctx.discardRepetitiveAttempt();
+                    if (!recovery_has_unexecuted_tool_start and saw_tool and !saw_provider_tool) {
+                        try stream_ctx.provisional_statuses.finishUnmatchedRecoveryStarts(deps, stream_ctx.alloc, arena, turn_id, &.{});
+                    }
+                    runtime_assistant_stream.endToolsPhase(&stream_ctx);
+                    try finishFailedTurnWithNotice(
+                        deps,
+                        finalization,
+                        arena,
+                        job,
+                        within_turn_suffix.items,
+                        &summary_accumulator,
+                        stop_state,
+                        &finish_trace,
+                        try arena.print("{s}, so fx stopped the turn.", .{repetition_phrase}),
+                        "repetition",
+                        null,
+                    );
+                    return;
+                }
                 if (stop_state.retained_candidate != null) {
                     try copyLatestStopPartial(
                         arena,

@@ -133,5 +133,11 @@ ResponseLanguage response-language-mutation-english-reply-ignored EnglishReplyKe
 ResponseLanguage response-language-mutation-abstain-all EnglishGuardKept
 ResponseLanguage response-language-mutation-retry-twice OneCorrection
 ResponseLanguage response-language-mutation-tools-reject CallsKept
+RepetitionBreaker repetition-breaker -
+RepetitionBreaker repetition-breaker-today NoUnboundedRepetition
+RepetitionBreaker repetition-breaker-mutation-no-cap HealsCapped
+RepetitionBreaker repetition-breaker-mutation-heal-after-provider-tool NoHealAfterUnrepeatableTool
+RepetitionBreaker repetition-breaker-mutation-transport-retry NeverTransportRetry
+RepetitionBreaker repetition-breaker-mutation-raise-max-tokens MaxTokensUnchanged
 
 VERDICTS

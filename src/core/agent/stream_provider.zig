@@ -46,6 +46,8 @@ pub const Event = union(enum) {
         /// separate wire start event (standalone AI Gateway `tool-call` or
         /// Chat Completions tool deltas).
         early_request: bool = false,
+        /// True when the provider executes this tool call itself (`RULES.md` R3.3).
+        provider_executed: bool = false,
     },
     tool_input_delta: []const u8,
     /// The arguments a streamed tool call has so far, by its id, so a row
@@ -117,6 +119,10 @@ pub const EventSink = struct {
 
     pub fn onProviderToolResult(context: *anyopaque, call: types.ToolCall) void {
         fromContext(context).emit(.{ .provider_tool_result = call });
+    }
+
+    pub fn onProviderToolStart(context: *anyopaque, name: []const u8) void {
+        fromContext(context).emit(.{ .tool_started = .{ .id = "", .name = name, .provider_executed = true } });
     }
 
     fn fromContext(context: *anyopaque) *EventSink {

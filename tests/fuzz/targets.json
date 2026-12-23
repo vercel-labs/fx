@@ -108,6 +108,7 @@
     {"name": "codex_refresh_reply", "module": "fx", "test": "a Codex refresh frees each token once on fuzzed replies", "iterations": 30000},
     {"name": "responses_text", "module": "fx", "test": "Responses text finalization fuzzes chunking and capture boundaries", "iterations": 40000},
     {"name": "sse_framing", "module": "fx", "test": "provider framing fuzzes chunk-invariant event data", "iterations": 1300000},
+    {"name": "sse_repetition", "module": "fx", "test": "streaming repetition breaker: fuzzes chunk-invariant repetition detection", "iterations": 20000},
     {"name": "responses_stream", "module": "fx", "test": "Responses streams give the same result however they are cut into events and reads", "iterations": 48000},
     {"name": "vercel_stream", "module": "fx", "test": "Gateway streams give the same result however they are cut into events and reads", "iterations": 130000},
     {"name": "gateway_charge", "module": "fx", "test": "a finish frame's debit reads or is refused on fuzzed bytes", "iterations": 2000000},

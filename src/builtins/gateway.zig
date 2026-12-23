@@ -827,6 +827,7 @@ fn streamAgentCompletion(
         .on_tool_input_chunk = agent_stream_provider_contract.EventSink.onToolInputChunk,
         .on_tool_input_progress = agent_stream_provider_contract.EventSink.onToolInputProgress,
         .on_provider_tool_result = agent_stream_provider_contract.EventSink.onProviderToolResult,
+        .on_provider_tool_start = agent_stream_provider_contract.EventSink.onProviderToolStart,
         .provider_attempt_owner = switch (request.provider_attempt_owner) {
             .transport => .transport,
             .agent => .agent,

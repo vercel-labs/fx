@@ -21240,3 +21240,94 @@ test "GPT-6.3 Astra's own block takes everything and no turn stays after it; ano
         try std.testing.expectEqual(@as(usize, 1), saved.removed_turn_count);
     }
 }
+
+test "streaming repetition breaker: auto-heals twice then stops keeping maxOutputTokens unchanged" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{ .chunks = &.{"REP_DRAFT_1"}, .stream_error_after_chunks = error.GatewayStreamRepetition },
+        .{ .chunks = &.{"REP_DRAFT_2"}, .stream_error_after_chunks = error.GatewayStreamRepetition },
+        .{ .chunks = &.{"REP_DRAFT_3"}, .stream_error_after_chunks = error.GatewayStreamRepetition },
+        .{ .content = "SHOULD_NOT_SEND_4" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    const overrides = [_]ModelCapabilityOverride{.{
+        .model = "anthropic/claude-opus-4.6",
+        .capabilities = model_capabilities.resolveCapabilities("anthropic/claude-opus-4.6", .{ .context_window = 200_000, .max_output_tokens = 16_000 }),
+    }};
+    hooks.available_capability_overrides = &overrides;
+    hooks.capability_overrides = &overrides;
+    var fixture = PromptFixture{};
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+    try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
+    for (0..3) |i| try expectBodyContains(&gateway, i, "\"maxOutputTokens\":16000");
+    try expectBodyNotContains(&gateway, 1, "REP_DRAFT_1");
+    try expectBodyNotContains(&gateway, 2, "REP_DRAFT_1");
+    try expectBodyNotContains(&gateway, 2, "REP_DRAFT_2");
+    try std.testing.expect(!fixture.cancel_flag.load(.seq_cst));
+    try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
+    var saw_stop = false;
+    for (hooks.texts.items) |t| {
+        if (std.mem.find(u8, t, "stopped") != null) {
+            saw_stop = true;
+            try std.testing.expect(std.mem.find(u8, t, "repeated") != null);
+            try std.testing.expect(std.mem.find(u8, t, "retry") == null);
+            try std.testing.expect(std.mem.findScalar(u8, t, '\n') == null);
+        }
+    }
+    try std.testing.expect(saw_stop);
+}
+
+test "streaming repetition breaker: blocks auto-heal after provider_tool_result and allows exa_search" {
+    const alloc = std.testing.allocator;
+    var exa_call = toolCall("p_exa", "exa_search", "{}");
+    exa_call.provenance = .provider_executed;
+    const exa_start = [_]ToolCall{exa_call};
+    {
+        const completions = [_]FakeCompletion{
+            .{ .streamed_tool_starts = &exa_start, .chunks_after_tool_starts = &.{"REP_EXA"}, .stream_error_after_tool_starts = error.GatewayStreamRepetition },
+            .{ .content = "RECOVERED_AFTER_EXA" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+        try expectBodyNotContains(&gateway, 1, "REP_EXA");
+        try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
+    }
+    var prov_call = toolCall("p_code", "code_execution", "{\"code\":\"1\"}");
+    prov_call.provenance = .provider_executed;
+    const prov_results = [_]ToolCall{prov_call};
+    for ([_][]const u8{ "result", "start_named", "start_empty" }) |kind| {
+        var empty_call = toolCall("", "", "{}");
+        empty_call.provenance = .provider_executed;
+        const start_slice: []const ToolCall = if (std.mem.eql(u8, kind, "start_named"))
+            &prov_results
+        else if (std.mem.eql(u8, kind, "start_empty"))
+            &.{empty_call}
+        else
+            &.{};
+        const completions = [_]FakeCompletion{
+            .{
+                .streamed_tool_starts = start_slice,
+                .streamed_provider_results = if (std.mem.eql(u8, kind, "result")) &prov_results else &.{},
+                .chunks_after_tool_starts = &.{"REP_CODE"},
+                .stream_error_after_tool_starts = error.GatewayStreamRepetition,
+            },
+            .{ .content = "SHOULD_NOT_HEAL" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+        try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
+    }
+}
