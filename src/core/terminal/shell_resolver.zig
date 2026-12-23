@@ -704,7 +704,11 @@ pub fn buildBootstrapWithPathRestore(
     try output.appendSlice(alloc, "set +x +v\n");
     // The shell's startup files run before this text, so each value here
     // wins over one they set, and a value fx has none for is unset.
-    for (child_env.variables(identity, .{ .identity = experiments.on(.child_cooperation) })) |variable| {
+    const tell_identity = experiments.on(.child_cooperation);
+    for (child_env.variables(identity, .{
+        .identity = tell_identity,
+        .agent = tell_identity or experiments.on(.walkie_talkie),
+    })) |variable| {
         // fx has no value of its own, so the shell's own stands.
         if (variable.keep_inherited) continue;
         if (variable.value) |value| {
@@ -1226,9 +1230,13 @@ test "unsupported login shell profiles fall back for captured and persistent exe
     );
 }
 
-test "while child_cooperation is off, a terminal's shell unsets the chat, agent, outer chat, and fx path, and leaves a person's own FX_SOCKET and FX_TOKEN" {
+test "while child_cooperation is off, a terminal's shell unsets the chat, outer chat, and fx path, sets FX_AGENT only while walkie_talkie is on, and leaves a person's own FX_SOCKET and FX_TOKEN" {
+    const prev_child = experiments.on(.child_cooperation);
+    const prev_wt = experiments.on(.walkie_talkie);
+    defer experiments.forceForTest(.child_cooperation, prev_child);
+    defer experiments.forceForTest(.walkie_talkie, prev_wt);
     experiments.forceForTest(.child_cooperation, false);
-    defer experiments.forceForTest(.child_cooperation, true);
+    experiments.forceForTest(.walkie_talkie, false);
     const bootstrap = try buildBootstrap(
         std.testing.allocator,
         .bash,
@@ -1244,6 +1252,24 @@ test "while child_cooperation is off, a terminal's shell unsets the chat, agent,
         "set +x +v\nexport AI_AGENT='fx'; unset FX_SESSION_ID; unset FX_AGENT; unset FX_PARENT_SESSION_ID; unset FX_BIN; unset FX_MCP_CALL_SOCKET; unset FX_MCP_CALL_TOKEN; '/tmp/fx' '--fx-internal-terminal-control' " ++
             "'/tmp/control' 'nonce' 'shell-ready' || exit 125\n",
         bootstrap,
+    );
+
+    experiments.forceForTest(.walkie_talkie, true);
+    const wt_bootstrap = try buildBootstrap(
+        std.testing.allocator,
+        .bash,
+        "/tmp/fx",
+        "/tmp/control",
+        "nonce",
+        null,
+        .{ .session_id = "chat-1", .agent = "reviewer", .parent_session_id = "outer-chat", .executable = "/opt/fx/bin/fx" },
+        &.{},
+    );
+    defer std.testing.allocator.free(wt_bootstrap);
+    try std.testing.expectEqualStrings(
+        "set +x +v\nexport AI_AGENT='fx'; unset FX_SESSION_ID; export FX_AGENT='reviewer'; unset FX_PARENT_SESSION_ID; unset FX_BIN; unset FX_MCP_CALL_SOCKET; unset FX_MCP_CALL_TOKEN; '/tmp/fx' '--fx-internal-terminal-control' " ++
+            "'/tmp/control' 'nonce' 'shell-ready' || exit 125\n",
+        wt_bootstrap,
     );
 }
 

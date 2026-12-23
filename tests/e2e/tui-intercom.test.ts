@@ -131,7 +131,7 @@ function contactsDir(profile: Profile): string | null {
 function contactFiles(profile: Profile): string[] {
   const dir = contactsDir(profile);
   if (!dir || !existsSync(dir)) return [];
-  return readdirSync(dir).filter((name) => name !== ".tmp");
+  return readdirSync(dir).filter((name) => name !== ".tmp" && name !== "d" && name !== "inbox" && name !== ".gc");
 }
 
 function hasLockFor(profile: Profile, id: string): boolean {
@@ -233,6 +233,8 @@ test.skipIf(!tmuxAvailable())("with experimental.walkie_talkie on, a chat is off
     await shell.quit();
     expect(contacts(profile)).toEqual({});
     expect(contactFiles(profile)).toEqual([]);
+    const doorbellDir = contactsDir(profile);
+    if (doorbellDir && existsSync(`${doorbellDir}/d`)) expect(readdirSync(`${doorbellDir}/d`)).toEqual([]);
     const resumed = await launchIn(profile, "api", ["--resume", id!]);
     await waitForContacts(profile, (found) => found[id!] !== undefined, `chat ${id} again`);
     const again = contacts(profile)[id!]!;
@@ -307,5 +309,119 @@ test.skipIf(!tmuxAvailable())("two fresh fx processes with Intercom on are offer
   } finally {
     await profile.close(!passed);
     await other.close(!passed);
+  }
+}, TIMEOUT * 3);
+
+test.skipIf(!tmuxAvailable())("fx session send stays dark when off, refuses FX_AGENT, fails offline, delivers to a live auto session, holds cross-class, and hints on SessionBusy", async () => {
+  const profile = new Profile("session-send");
+  let passed = false;
+  try {
+    const cliEnv = (extra: Record<string, string> = {}) => ({
+      HOME: profile.home,
+      AI_GATEWAY_API_KEY: "status-session-fixture",
+      FX_GATEWAY_BASE_URL: profile.gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: profile.gateway.chatUrl,
+      FX_TEST_GATEWAY_CHAT_URL: profile.gateway.chatUrl,
+      FX_TEST_GATEWAY_MODELS_URL: `${profile.gateway.baseUrl}/coding-agent/v1/models`,
+      FX_DISABLE_KEYCHAIN: "1",
+      ...extra,
+    });
+
+    // Flag off: `send` stays a session ID and help hides it.
+    const darkSend = await runFx(["session", "send", "--json"], { cwd: profile.workspace, env: cliEnv() });
+    expect(darkSend.code).toBe(1);
+    expect(JSON.parse(darkSend.stdout).code).toBe("SessionNotFound");
+    const darkHelp = await runFx(["session", "--help"], { cwd: profile.workspace, env: cliEnv() });
+    expect(darkHelp.code).toBe(0);
+    expect(darkHelp.stdout).not.toContain("send <target>");
+
+    intercomOn(profile);
+
+    // Plural `fx sessions send` still exits 2.
+    const plural = await runFx(["sessions", "send"], { cwd: profile.workspace, env: cliEnv() });
+    expect(plural.code).toBe(2);
+
+    // Non-empty FX_AGENT is refused with exit 1 and SubagentCallerRefused.
+    const subagent = await runFx(["session", "send", "any-id", "hi", "--json"], {
+      cwd: profile.workspace,
+      env: cliEnv({ FX_AGENT: "child1" }),
+    });
+    expect(subagent.code).toBe(1);
+    expect(JSON.parse(subagent.stdout)).toMatchObject({ kind: "session_send", code: "SubagentCallerRefused" });
+
+    // Unknown target exits 1 with SessionNotFound.
+    const missing = await runFx(["session", "send", "does-not-exist", "hi", "--json"], {
+      cwd: profile.workspace,
+      env: cliEnv(),
+    });
+    expect(missing.code).toBe(1);
+    expect(JSON.parse(missing.stdout)).toMatchObject({ kind: "session_send", code: "SessionNotFound" });
+
+    // Live `auto` TUI session receives a delivered ack with `--wait --timeout 5`.
+    profile.answer("ping from cli", "PONG_FROM_AUTO");
+    const autoCwd = join(profile.root, "auto-peer");
+    mkdirSync(autoCwd, { recursive: true });
+    const autoShell = await profile.launch({ cwd: autoCwd, env: { FX_PERMISSION_MODE: "auto" } });
+    const autoId = autoShell.current()!;
+    await waitForContacts(profile, (found) => found[autoId] !== undefined, `live auto chat ${autoId}`);
+
+    const delivered = await runFx(
+      ["session", "send", autoId, "ping from cli", "--json", "--wait", "--timeout", "5"],
+      { cwd: profile.workspace, env: cliEnv() },
+    );
+    expect(delivered.code).toBe(0);
+    const deliveredJson = JSON.parse(delivered.stdout);
+    expect(deliveredJson).toMatchObject({ kind: "session_send", status: "delivered", target_id: autoId });
+    expect(deliveredJson.schema_version).toBeUndefined();
+    await autoShell.session.waitForText("PONG_FROM_AUTO", TIMEOUT);
+    await waitForContacts(profile, (found) => found[autoId]?.state === "idle", "auto chat idle after cli message");
+
+    // Ensure the session is saved on disk before checking SessionBusy and TargetOffline.
+    await autoShell.prompt("Save once.", "SAVED_AUTO");
+    const busyText = await runFx(["ask", "--resume", autoId, "hello"], {
+      cwd: autoCwd,
+      env: cliEnv({ FX_PERMISSION_MODE: "auto" }),
+    });
+    expect(busyText.code).toBe(1);
+    expect(busyText.stderr).toContain(`fx session send ${autoId}`);
+
+    const busyJson = await runFx(["ask", "--json", "--resume", autoId, "hello"], {
+      cwd: autoCwd,
+      env: cliEnv({ FX_PERMISSION_MODE: "auto" }),
+    });
+    expect(busyJson.code).toBe(1);
+    expect(JSON.parse(busyJson.stdout).error).toBe("SessionBusy");
+    expect(busyJson.stderr).toBe("");
+
+    await autoShell.quit();
+
+    // Saved offline session fails fast with TargetOffline and resume hint.
+    const offline = await runFx(["session", "send", autoId, "after exit", "--json"], {
+      cwd: profile.workspace,
+      env: cliEnv(),
+    });
+    expect(offline.code).toBe(1);
+    const offlineJson = JSON.parse(offline.stdout);
+    expect(offlineJson).toMatchObject({ kind: "session_send", code: "TargetOffline" });
+    expect(offlineJson.error).toContain(`fx ask --resume ${autoId}`);
+
+    // Cross-class hold: CLI is clamped to prompting even when FX_PERMISSION_MODE=full-access.
+    const fullShell = await launchIn(profile, "full-peer");
+    const fullId = fullShell.current()!;
+    await waitForContacts(profile, (found) => found[fullId] !== undefined, `live full-access chat ${fullId}`);
+    const held = await runFx(
+      ["session", "send", fullId, "ping full access", "--json", "--wait", "--timeout", "1"],
+      { cwd: profile.workspace, env: cliEnv({ FX_PERMISSION_MODE: "full-access" }) },
+    );
+    expect(held.code).toBe(1);
+    const heldJson = JSON.parse(held.stdout);
+    expect(heldJson).toMatchObject({ kind: "session_send", target_id: fullId, reason: "timeout" });
+    expect(["held", "queued"]).toContain(heldJson.status);
+    await fullShell.session.sendKeys("Escape");
+    await fullShell.session.waitForStableComposer(TIMEOUT);
+    await fullShell.quit();
+    passed = true;
+  } finally {
+    await profile.close(!passed);
   }
 }, TIMEOUT * 3);

@@ -5,6 +5,7 @@ const command_specs = @import("../core/slash_commands/command_specs.zig");
 const provider_catalog = @import("../core/auth/provider_catalog.zig");
 const experiments = @import("../core/config/experiments.zig");
 const doctor_areas = @import("../core/cli/doctor_areas.zig");
+const intercom = @import("../core/intercom/intercom.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -172,10 +173,9 @@ const config_options = [_]command_specs.OptionDoc{
     json_option,
 };
 
-/// `current`, `info`, and `status` stay last, and only their rows name them:
-/// while the `child_cooperation` experiment is off, the registry leaves them
-/// out (`TopLevelRegistry.withoutChildCooperation`), so help shows no trace
-/// of them.
+/// Only these rows name `current`, `info`, `status`, and `send`: while their
+/// experiments are off, `TopLevelRegistry.subcommandVisible` hides them, so
+/// help and completion show no trace of them.
 const session_subcommands_base = [_]command_specs.SubcommandDoc{
     .{ .usage = "last", .description = "Inspect the current workspace session" },
     .{ .usage = "resume [last|<id>|<folder>]", .description = "Resume the latest workspace session or a session by id" },
@@ -187,10 +187,34 @@ const session_subcommands_experimental = [_]command_specs.SubcommandDoc{
     .{ .usage = "info [--json]", .description = "Ask the live fx session what this command runs in and what it may ask", .options = &session_info_option_docs },
     .{ .usage = "status TEXT", .description = "Show TEXT as this command's status line in the live fx session; an empty TEXT clears it" },
 };
-const session_subcommands = if (experiment_build.included)
+const session_subcommands_walkie_talkie = [_]command_specs.SubcommandDoc{
+    .{
+        .usage = "send <target> <text|-> [--wait [--timeout <1-300>]] [--json] [--idempotency-key <id>] [--]",
+        .description = "Send a message to a live local session",
+        .options = &session_send_option_docs,
+    },
+};
+const session_subcommands_with_child = if (experiment_build.included)
     session_subcommands_base ++ session_subcommands_experimental
 else
     session_subcommands_base;
+const session_subcommands = if (experiment_build.native and intercom.supported)
+    session_subcommands_with_child ++ session_subcommands_walkie_talkie
+else
+    session_subcommands_with_child;
+
+/// Default and allowed `--timeout` range in seconds for `fx session send --wait`.
+pub const session_send_default_timeout_s: u16 = 30;
+pub const session_send_min_timeout_s: u16 = 1;
+pub const session_send_max_timeout_s: u16 = 300;
+const session_send_timeout_flag = std.fmt.comptimePrint("--timeout <{d}-{d}>", .{ session_send_min_timeout_s, session_send_max_timeout_s });
+
+const session_send_option_docs = [_]command_specs.OptionDoc{
+    .{ .flag = "--wait", .description = "Wait for the recipient to acknowledge the message" },
+    .{ .flag = session_send_timeout_flag, .description = std.fmt.comptimePrint("Seconds to wait with --wait (default {d})", .{session_send_default_timeout_s}) },
+    .{ .flag = "--idempotency-key <id>", .description = "Deduplicate retries with a stable key" },
+    json_option,
+};
 
 /// The most turns `fx session --tail` shows. Its help, its parser, and the
 /// auto-mode check of `fx session current` read it from here.
@@ -933,6 +957,7 @@ const top_level_packed = command_specs.packCatalog(.{
     .config_parse = &config_parse_option_docs,
     .session = &session_option_docs,
     .session_fork = &session_fork_option_docs,
+    .session_send = if (experiment_build.native and intercom.supported) &session_send_option_docs else &.{},
     .acp = &acp_option_docs,
     .pr = &pr_option_docs,
     .replay = &replay_option_docs,
@@ -963,6 +988,7 @@ pub const upgrade_options = top_level_registry.optionRange(top_level_packed.extr
 pub const workspace_options = top_level_registry.optionRange(top_level_packed.extra.workspace);
 pub const config_parse_options = top_level_registry.optionRange(top_level_packed.extra.config_parse);
 pub const session_options = top_level_registry.optionRange(top_level_packed.extra.session);
+pub const session_send_options = top_level_registry.optionRange(top_level_packed.extra.session_send);
 pub const acp_options = top_level_registry.optionRange(top_level_packed.extra.acp);
 pub const pr_options = top_level_registry.optionRange(top_level_packed.extra.pr);
 pub const replay_options = top_level_registry.optionRange(top_level_packed.extra.replay);
@@ -978,13 +1004,16 @@ pub const ask_options = top_level_registry.optionRange(top_level_packed.extra.as
 pub const launch_wide_options = top_level_registry.optionRange(top_level_packed.extra.launch_wide);
 pub const launch_options = top_level_registry.optionRange(top_level_packed.extra.launch);
 
-/// The commands this process offers. While `experimental.child_cooperation` is
-/// off, help and completion leave out `fx session current`, which `fx session`
-/// then reads as a session id.
+/// The commands this process offers. While `experimental.child_cooperation` or
+/// `experimental.walkie_talkie` is off, help and completion leave out the
+/// gated `fx session` subcommands, which `fx session` then reads as session ids.
 pub fn topLevelRegistry() TopLevelRegistry {
     if (comptime !experiment_build.included) return top_level_registry;
     var registry = top_level_registry;
     if (!experiments.on(.child_cooperation)) registry = registry.withoutChildCooperation();
+    if (comptime experiment_build.native and intercom.supported) {
+        if (!experiments.on(.walkie_talkie)) registry = registry.withoutWalkieTalkie();
+    }
     return registry;
 }
 
@@ -1411,6 +1440,9 @@ test "packed command registries match source tables entry by entry" {
     try expectPackedOptionsEqual(&launch_wide_option_docs, launch_wide_options);
     try expectPackedOptionsEqual(&config_parse_option_docs, config_parse_options);
     try expectPackedOptionsEqual(&hook_parse_option_docs, hook_parse_options);
+    if (experiment_build.native and intercom.supported) {
+        try expectPackedOptionsEqual(&session_send_option_docs, session_send_options);
+    }
     try expectPackedOptionsEqual(&mcp_add_option_docs, mcp_add_options);
 
     try std.testing.expectEqual(slash_specs_src.len, slash_registry.commands.len);

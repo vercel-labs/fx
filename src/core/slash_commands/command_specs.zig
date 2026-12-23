@@ -506,12 +506,13 @@ pub const TopLevelRegistry = struct {
     interactive_hint: PackedSpan = .{ .off = 0, .len = 0 },
     notes: PackedSpan = .{ .off = 0, .len = 0 },
     exclude_child_cooperation: bool = false,
+    exclude_walkie_talkie: bool = false,
 
     pub fn fromSpec(comptime spec: TopLevelRegistrySpec) TopLevelRegistry {
         return packCatalog(spec, .{}).registry;
     }
 
-    /// The registry without `fx session current` and `fx session info`, as
+    /// The registry without `fx session current`, `info`, and `status`, as
     /// help and completion show it while the `child_cooperation` experiment is
     /// off.
     pub fn withoutChildCooperation(self: TopLevelRegistry) TopLevelRegistry {
@@ -520,22 +521,35 @@ pub const TopLevelRegistry = struct {
         return copy;
     }
 
+    /// The registry without `fx session send`, as help and completion show it
+    /// while the `walkie_talkie` experiment is off.
+    pub fn withoutWalkieTalkie(self: TopLevelRegistry) TopLevelRegistry {
+        var copy = self;
+        copy.exclude_walkie_talkie = true;
+        return copy;
+    }
+
+    /// Whether a direct subcommand of `kind` is exposed by this registry view.
+    /// Per-entry gating lets `child_cooperation` and `walkie_talkie` toggle
+    /// independently without copying the packed slice.
+    pub fn subcommandVisible(self: TopLevelRegistry, kind: TopLevelKind, sub: PackedSubcommand) bool {
+        if (kind != .session) return true;
+        const name = sub.name(self.blob);
+        if (self.exclude_child_cooperation and
+            (std.mem.eql(u8, name, "current") or std.mem.eql(u8, name, "info") or std.mem.eql(u8, name, "status")))
+        {
+            return false;
+        }
+        if (self.exclude_walkie_talkie and std.mem.eql(u8, name, "send")) return false;
+        return true;
+    }
+
     pub fn specOptions(self: TopLevelRegistry, spec: PackedTopLevelSpec) PackedOptionList {
         return .{ .blob = self.blob, .items = self.options[spec.options_start..][0..spec.options_len] };
     }
 
     pub fn specSubcommands(self: TopLevelRegistry, spec: PackedTopLevelSpec) []const PackedSubcommand {
-        var subcommands = self.subcommands[spec.subcommands_start..][0..spec.subcommands_len];
-        // `current`, `info`, and `status` are the session command's last
-        // subcommands, so leaving them out takes no copy.
-        if (self.exclude_child_cooperation and spec.kind == .session) {
-            while (subcommands.len > 0) {
-                const last = subcommands[subcommands.len - 1].name(self.blob);
-                if (!std.mem.eql(u8, last, "current") and !std.mem.eql(u8, last, "info") and !std.mem.eql(u8, last, "status")) break;
-                subcommands = subcommands[0 .. subcommands.len - 1];
-            }
-        }
-        return subcommands;
+        return self.subcommands[spec.subcommands_start..][0..spec.subcommands_len];
     }
 
     pub fn subcommandOptions(self: TopLevelRegistry, sub: PackedSubcommand) PackedOptionList {
@@ -1215,9 +1229,12 @@ pub fn renderTopLevelCommandHelp(alloc: Allocator, registry: TopLevelRegistry, k
     try out.writer.writeByte('\n');
 
     const subs = registry.specSubcommands(spec);
-    if (subs.len > 0) {
+    const has_visible_subs = for (subs) |sub| {
+        if (registry.subcommandVisible(spec.kind, sub)) break true;
+    } else false;
+    if (has_visible_subs) {
         try out.writer.writeAll("\nCommands:\n");
-        try writeSubcommandRows(&out.writer, registry, subs, "", subcommandUsageWidth(registry, subs, 0));
+        try writeSubcommandRows(&out.writer, registry, spec.kind, subs, "", subcommandUsageWidth(registry, spec.kind, subs, 0));
     }
 
     const opts = registry.specOptions(spec);
@@ -1253,20 +1270,22 @@ pub fn renderTopLevelCommandHelp(alloc: Allocator, registry: TopLevelRegistry, k
 }
 
 /// The widest `prefix usage` among the rows `writeSubcommandRows` prints.
-fn subcommandUsageWidth(registry: TopLevelRegistry, subcommands: []const PackedSubcommand, prefix_len: usize) usize {
+fn subcommandUsageWidth(registry: TopLevelRegistry, filter_kind: ?TopLevelKind, subcommands: []const PackedSubcommand, prefix_len: usize) usize {
     var width: usize = 0;
     for (subcommands) |sub| {
+        if (filter_kind) |kind| if (!registry.subcommandVisible(kind, sub)) continue;
         const usage = sub.usage.slice(registry.blob);
         if (sub.description.len > 0) width = @max(width, prefix_len + usage.len);
-        width = @max(width, subcommandUsageWidth(registry, registry.subcommandChildren(sub), prefix_len + sub.name(registry.blob).len + 1));
+        width = @max(width, subcommandUsageWidth(registry, null, registry.subcommandChildren(sub), prefix_len + sub.name(registry.blob).len + 1));
     }
     return width;
 }
 
 /// One row per word that has a description, then its own words prefixed
 /// with it, so `trust` lists `trust approve NAME`.
-fn writeSubcommandRows(writer: *std.Io.Writer, registry: TopLevelRegistry, subcommands: []const PackedSubcommand, prefix: []const u8, width: usize) std.Io.Writer.Error!void {
+fn writeSubcommandRows(writer: *std.Io.Writer, registry: TopLevelRegistry, filter_kind: ?TopLevelKind, subcommands: []const PackedSubcommand, prefix: []const u8, width: usize) std.Io.Writer.Error!void {
     for (subcommands) |sub| {
+        if (filter_kind) |kind| if (!registry.subcommandVisible(kind, sub)) continue;
         const usage = sub.usage.slice(registry.blob);
         if (sub.description.len > 0) {
             try writer.writeAll("  ");
@@ -1280,7 +1299,7 @@ fn writeSubcommandRows(writer: *std.Io.Writer, registry: TopLevelRegistry, subco
         if (children.len > 0) {
             var buffer: [128]u8 = undefined;
             const nested = std.mem.print(&buffer, "{s}{s} ", .{ prefix, sub.name(registry.blob) }) catch prefix;
-            try writeSubcommandRows(writer, registry, children, nested, width);
+            try writeSubcommandRows(writer, registry, null, children, nested, width);
         }
     }
 }

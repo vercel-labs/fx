@@ -3892,6 +3892,56 @@ pub const SessionForkSnapshot = struct {
     }
 };
 
+/// Outcome of `fx session send` (async enqueue or `--wait` completion/timeout).
+pub const SessionSendSnapshot = struct {
+    status: []const u8,
+    message_id: []const u8,
+    target_id: []const u8,
+    reason: ?[]const u8 = null,
+    deduplicated: bool = false,
+
+    pub fn render(self: SessionSendSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
+        return switch (format) {
+            .text => self.renderText(alloc),
+            .json => self.renderJson(alloc),
+        };
+    }
+
+    fn renderText(self: SessionSendSnapshot, alloc: Allocator) ![]u8 {
+        const safe = text_utils.terminalSafeTextLine;
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        try out.writer.print("{f} {f} {f}", .{
+            safe(self.status),
+            safe(self.target_id),
+            safe(self.message_id),
+        });
+        if (self.reason) |reason| {
+            try out.writer.print(" ({f})", .{safe(reason)});
+        }
+        if (self.deduplicated) {
+            try out.writer.writeAll(" [deduplicated]");
+        }
+        try out.writer.writeByte('\n');
+        return try out.toOwnedSlice();
+    }
+
+    fn renderJson(self: SessionSendSnapshot, alloc: Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        var j: JsonOut = .{ .w = &out.writer };
+        try j.obj(.{
+            .kind = strVal("session_send"),
+            .status = self.status,
+            .message_id = self.message_id,
+            .target_id = self.target_id,
+            .reason = omitStr(self.reason),
+            .deduplicated = trueOnly(self.deduplicated),
+        });
+        return try out.toOwnedSlice();
+    }
+};
+
 /// What `fx sessions convert` did (D61): counts, then one line per session
 /// it skipped.
 pub const SessionConvertSnapshot = struct {
@@ -4052,6 +4102,42 @@ test "fx sessions convert names each file it left out, in text and JSON" {
             "{\"id\":\"root\",\"member\":\"kid\",\"file\":\"tool-results/big.txt\",\"cause\":\"too_large\",\"reason\":\"it is 700 bytes, more than the 512 the new store keeps in one file\",\"bytes\":700,\"limit\":512}," ++
             "{\"id\":\"root\",\"member\":\"root\",\"file\":\"terminal/state/link\",\"cause\":\"not_regular\",\"reason\":\"it is not a file or folder\",\"bytes\":0,\"limit\":512}],\"kept\":[]}",
         json,
+    );
+}
+
+test "SessionSendSnapshot renders text and JSON without schema_version" {
+    const alloc = std.testing.allocator;
+    const queued: SessionSendSnapshot = .{
+        .status = "queued",
+        .message_id = "0123456789abcdef0123456789abcdef",
+        .target_id = "sess-1",
+    };
+    const queued_text = try queued.render(alloc, .text);
+    defer alloc.free(queued_text);
+    try std.testing.expectEqualStrings("queued sess-1 0123456789abcdef0123456789abcdef\n", queued_text);
+    const queued_json = try queued.render(alloc, .json);
+    defer alloc.free(queued_json);
+    try std.testing.expectEqualStrings(
+        "{\"kind\":\"session_send\",\"status\":\"queued\",\"message_id\":\"0123456789abcdef0123456789abcdef\",\"target_id\":\"sess-1\"}",
+        queued_json,
+    );
+    try std.testing.expect(std.mem.find(u8, queued_json, "schema_version") == null);
+
+    const held_dup: SessionSendSnapshot = .{
+        .status = "held",
+        .message_id = "0123456789abcdef0123456789abcdef",
+        .target_id = "sess-1",
+        .reason = "timeout",
+        .deduplicated = true,
+    };
+    const held_text = try held_dup.render(alloc, .text);
+    defer alloc.free(held_text);
+    try std.testing.expectEqualStrings("held sess-1 0123456789abcdef0123456789abcdef (timeout) [deduplicated]\n", held_text);
+    const held_json = try held_dup.render(alloc, .json);
+    defer alloc.free(held_json);
+    try std.testing.expectEqualStrings(
+        "{\"kind\":\"session_send\",\"status\":\"held\",\"message_id\":\"0123456789abcdef0123456789abcdef\",\"target_id\":\"sess-1\",\"reason\":\"timeout\",\"deduplicated\":true}",
+        held_json,
     );
 }
 
