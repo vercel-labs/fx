@@ -46,7 +46,7 @@ pub const Memo = struct {
     /// The id of each entry the projection holds an action for.
     ids: std.ArrayList(u32) = .empty,
     focus: ?usize = null,
-    /// The live row budget the projection was built for, when a queued call read it.
+    /// The queued calls the projection was built with; null without any.
     queued: ?floors_mod.Queued = null,
 
     pub fn deinit(self: *Memo) void {

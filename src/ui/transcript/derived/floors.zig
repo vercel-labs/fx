@@ -49,7 +49,7 @@ pub const Floors = struct {
     }
 };
 
-/// The first queued tool call and the live rows its group must fit.
+/// The index of the first queued tool call, and the live rows the open group may use.
 pub const Queued = struct { first: usize, rows: u16 };
 
 /// What a preparation knows when it picks where to project from.
@@ -68,8 +68,8 @@ pub const Reuse = struct {
     /// was built with; a focus changes how its own tool group projects.
     focus: ?usize = null,
     kept_focus: ?usize = null,
-    /// The queued calls now and in the kept projection; only their group
-    /// reads the live rows.
+    /// The queued calls now and in the kept projection. Only an open group
+    /// with a queued call reads the live rows.
     queued: ?Queued = null,
     kept_queued: ?Queued = null,
     /// Whether every entry past `covered` is a command output entry.
