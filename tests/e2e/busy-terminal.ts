@@ -62,8 +62,11 @@ export function refusalAfterStop(trace: string, stoppedAt: number): number | nul
     return stoppedAt + commit;
   }
   if (sinceStop.includes("frame owed bytes=")) return null;
-  const controlBlocked = /terminal_state owed_bytes=[1-9]\d* blocked=true/.exec(sinceStop);
-  return controlBlocked === null ? null : stoppedAt + controlBlocked.index;
+  if (sinceStop.includes("dropped bytes=") || sinceStop.includes("owed bytes dropped:")) return null;
+  const states = [...sinceStop.matchAll(/terminal_state owed_bytes=(\d+) blocked=(true|false)/g)];
+  const last = states.at(-1);
+  if (last === undefined || Number(last[1]) === 0 || last[2] !== "true") return null;
+  return stoppedAt + last.index!;
 }
 
 /// How often the stop helper reads the trace while fx owes the terminal bytes.

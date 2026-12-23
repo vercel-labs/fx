@@ -482,11 +482,14 @@ export function paintedRead(read: string, before: string, after: string, shows: 
 
 /// Whether a scrollback capture from tmux is settled: fx had written every
 /// history row (`historyWritten(before)`), owed nothing and committed no new
-/// frame while tmux answered, and tmux was outside a synchronized frame
-/// (`cursorVisible`: every fx frame starts with `\x1b[?2026h\x1b[?25l` and
-/// ends with `\x1b[?2026l\x1b[?25h`, so `#{cursor_flag}` is `0` while tmux is
-/// mid-frame inside a catch-up scroll that temporarily erases top viewport
-/// rows before repainting them).
+/// frame while tmux answered, and tmux showed the cursor (`cursorVisible`):
+/// synchronized frames begin with `\x1b[?2026h\x1b[?25l` and inline-composer
+/// frames restore the cursor with `\x1b[?25h` at the end, so `#{cursor_flag}`
+/// is `0` while tmux is mid-frame inside a catch-up scroll that temporarily
+/// erases top viewport rows before repainting them. Views that intentionally
+/// hide the cursor (such as the transcript viewer or a modal) keep
+/// `#{cursor_flag}` at `0` even between frames, so this check applies only to
+/// scenarios that end at the inline composer.
 export function settledScrollbackRead(before: string, after: string, cursorVisible: boolean): boolean {
   const delta = after.slice(before.length);
   return cursorVisible &&
@@ -497,24 +500,36 @@ export function settledScrollbackRead(before: string, after: string, cursorVisib
 
 /// Every read of tmux that a check compares goes through here. It reads
 /// only while fx owes the terminal nothing, and reads again until the read
-/// is `paintedRead`, returning both the read and the settled trace snapshot.
+/// is `paintedRead` and `settled` returns null, returning both the read and
+/// the settled trace snapshot.
 async function readPainted(
   trace: () => string,
   what: string,
   read: () => Promise<string>,
   shows?: (read: string) => boolean,
   timeout = TIMEOUT * 2,
-  settled: (before: string, after: string) => boolean = () => true,
+  settled?: (before: string, after: string) => string | null,
 ): Promise<{ value: string; trace: string }> {
   const deadline = Date.now() + timeout;
+  let lastReason = "fx still owed the terminal bytes";
   for (;;) {
     const before = trace();
-    if (!owesTerminal(before)) {
+    if (owesTerminal(before)) {
+      lastReason = "fx still owed the terminal bytes";
+    } else {
       const value = await read();
       const after = trace();
-      if (paintedRead(value, before, after, shows) && settled(before, after)) return { value, trace: after };
+      if (!paintedRead(value, before, after, shows)) {
+        lastReason = owedAnywhere(after.slice(before.length))
+          ? "fx owed the terminal bytes while tmux answered"
+          : "tmux did not show the expected content";
+      } else {
+        const unsettled = settled?.(before, after) ?? null;
+        if (unsettled === null) return { value, trace: after };
+        lastReason = unsettled;
+      }
     }
-    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}, read while fx owed the terminal nothing.`);
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what} (${lastReason}).`);
     await Bun.sleep(25);
   }
 }
@@ -1109,7 +1124,13 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       },
       undefined,
       TIMEOUT * 2,
-      (before, after) => settledScrollbackRead(before, after, cursorVisibleBefore && cursorVisibleAfter),
+      (before, after) => {
+        const visible = cursorVisibleBefore && cursorVisibleAfter;
+        if (settledScrollbackRead(before, after, visible)) return null;
+        if (!historyWritten(before)) return "fx still had history catch-up pending";
+        if (after.slice(before.length).includes("transcript_transition_commit state=")) return "a new frame committed while tmux answered";
+        return `tmux cursor stayed hidden (cursor_flag before=${cursorVisibleBefore ? 1 : 0} after=${cursorVisibleAfter ? 1 : 0})`;
+      },
     );
     if (process.env.FX_RESUME_FILL_KEEP) writeFileSync(join(root, "scrollback.txt"), scrollback);
     await terminal.kill();

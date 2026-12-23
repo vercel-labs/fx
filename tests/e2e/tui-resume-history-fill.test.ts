@@ -127,6 +127,34 @@ describe("the harness reads only what fx traces after the stop", () => {
     expect(refusalAfterStop(beforeStop + inFlightFrame, beforeStop.length)).toBeNull();
   });
 
+  test("dropped control or frame bytes after the stop never count as a control refusal", () => {
+    const canDrop =
+      "4 [terminal] terminal_state owed_bytes=1 blocked=true\n" +
+      "4 [terminal] progress dropped bytes=11 owed_total=1: the queue is full\n";
+    const deinitDrop =
+      "4 [terminal] terminal_state owed_bytes=11 blocked=true\n" +
+      "4 [terminal] progress owed bytes=11 owed_total=11 owed_progress=1 owed_titles=0\n" +
+      "5 [terminal] owed control bytes dropped bytes=11 reason=deinit\n" +
+      "5 [terminal] terminal_state owed_bytes=0 blocked=false\n";
+    const queueFullDrop =
+      "4 [terminal] terminal_state owed_bytes=4096 blocked=true\n" +
+      "4 [terminal] progress owed bytes=11 owed_total=4096 owed_progress=1 owed_titles=0\n" +
+      "5 [terminal] progress dropped bytes=11 owed_total=4096: the queue is full\n";
+    const hangupDrop =
+      "4 [terminal] terminal_state owed_bytes=11 blocked=true\n" +
+      "5 [terminal] owed bytes dropped: the terminal hung up owed=11\n" +
+      "5 [terminal] terminal_state owed_bytes=0 blocked=false\n";
+    const frameDrop =
+      "4 [terminal] terminal_state owed_bytes=11 blocked=true\n" +
+      "5 [terminal] owed frame bytes dropped bytes=512 reason=deinit\n";
+    const drainedLater =
+      "4 [terminal] terminal_state owed_bytes=11 blocked=true\n" +
+      "5 [terminal] terminal_state owed_bytes=0 blocked=false\n";
+    for (const tail of [canDrop, deinitDrop, queueFullDrop, hangupDrop, frameDrop, drainedLater]) {
+      expect(refusalAfterStop(beforeStop + tail, beforeStop.length)).toBeNull();
+    }
+  });
+
   // The reader stops only where fx owes the terminal nothing and is not
   // blocked on it: stopped then, fx writes nothing more, so no refusal follows.
   test("fx owes the terminal from a cut until its tty writer says it owes nothing", () => {
