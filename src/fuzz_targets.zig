@@ -200,4 +200,5 @@ test {
     _ = @import("core/shared/model_context_encoding.zig");
     _ = @import("core/agent/stream_provider.zig");
     _ = @import("core/intercom/contacts.zig");
+    _ = @import("core/intercom/core.zig");
 }
