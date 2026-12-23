@@ -5442,3 +5442,649 @@ test.skipIf(!tmuxAvailable())(
   },
   TIMEOUT * 4,
 );
+
+const ROWS_UNKNOWN_MODEL = "no-such/model";
+
+function rowsRoot(settings: Record<string, unknown> = {}): StoryRoot {
+  const root = createStoryRoot(settings);
+  roots.push(root);
+  return root;
+}
+
+function rowsProfile(root: StoryRoot, name: string): void {
+  const folder = join(root.home, ".fx", "agents", name);
+  mkdirSync(folder, { recursive: true });
+  writeFileSync(join(folder, "profile.json"), JSON.stringify({ description: `${name} helper` }));
+}
+
+function rowsMessage(agent: string, message: string, extra: Record<string, unknown> = {}): Record<string, unknown> {
+  return { action: "message", agent, message, ...extra };
+}
+
+function rowsAfterPrompt(pane: string, marker: string): string[] {
+  const lines = paneLines(pane);
+  const at = lines.findLastIndex((line) => line.includes(marker));
+  if (at < 0) return [];
+  return toolRowLines(lines.slice(at + 1).join("\n"));
+}
+
+function rowsBetweenPromptAndFinal(pane: string, prompt: string, final: string): string[] {
+  const lines = paneLines(pane);
+  const at = lines.findLastIndex((line) => line.includes(prompt));
+  const end = lines.findIndex((line, index) => index > at && line.includes(final));
+  if (at < 0) return [];
+  return lines.slice(at + 1, end < 0 ? undefined : end).map((line) => line.trimEnd()).filter((line) => line !== "");
+}
+
+const MESSAGE_TEXT_PARTS = ["report back", "do this", "do the next task", "refuse work", "first try", "second try"];
+const MESSAGE_PART_STOPWORDS = new Set(["the", "and", "this", "that", "then", "next", "task", "work", "back", "open", "edit", "with", "from", "your"]);
+
+function messageTextParts(message: string): string[] {
+  const parts = new Set(MESSAGE_TEXT_PARTS);
+  parts.add(message.trim().toLowerCase());
+  for (const raw of message.split(/\s+/)) {
+    const word = raw.replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, "").toLowerCase();
+    if (!word) continue;
+    if (/[^a-z]/.test(word)) {
+      parts.add(word);
+    } else if (word.length >= 4 && !MESSAGE_PART_STOPWORDS.has(word)) {
+      parts.add(word);
+    }
+  }
+  return [...parts];
+}
+
+function expectRefusedRowSaysNotArrived(row: string): void {
+  expect(row.toLowerCase(), `row should say the message did not arrive: ${row}`).toMatch(/not sent|couldn't message/);
+}
+
+function expectRefusedRowCauseAndHiddenMessage(row: string, agent: string, cause: string, message: string): void {
+  const lower = row.toLowerCase();
+  expect(lower, `row should name the cause "${cause}": ${row}`).toContain(cause.toLowerCase());
+  const at = lower.indexOf(agent.toLowerCase());
+  const tail = at >= 0 ? lower.slice(at + agent.length) : lower;
+  for (const part of messageTextParts(message)) {
+    expect(tail, `row should show no text of the message (${part}): ${row}`).not.toContain(part);
+  }
+}
+
+function checkStillRefusedRows(rows: string[], agents: string[], cause: string, message: string): void {
+  for (const agent of agents) {
+    const row = rows.find((line) => line.includes(agent) && /not sent|couldn't message/i.test(line));
+    expect(row, `${agent} should still show its refused message:\n${rows.join("\n")}`).toBeDefined();
+    expectRefusedRowCauseAndHiddenMessage(row!, agent, cause, message);
+    expectRefusedRowSaysNotArrived(row!);
+  }
+}
+
+test.skipIf(!tmuxAvailable())(
+  "subagent message rows: an unknown model refusal names the cause and says the message was not sent, not that the subagent failed",
+  async () => {
+    const root = rowsRoot();
+    const gateway = startDynamicFakeGateway((body) => {
+      if (body.includes("You are the subagent")) return fakeGatewayFinalText("ROWS_CHILD_DONE");
+      const prompt = storyPrompt(body);
+      if (latestUserText(prompt).includes("ROWS_R1_CREATE")) {
+        if (toolResultsAfter(prompt, "ROWS_R1_CREATE") === 0) {
+          return fakeGatewayToolCall("rows_r1_create", "subagent", rowsMessage("reviewer", "First task", { report: "never" }));
+        }
+        return fakeGatewayFinalText("ROWS_R1_CREATED");
+      }
+      if (toolResultsAfter(prompt, "ROWS_R1_REFUSE") === 0) {
+        return fakeGatewayToolCall("rows_r1_refuse", "subagent", rowsMessage("reviewer", "Do the next task", { model: ROWS_UNKNOWN_MODEL }));
+      }
+      return fakeGatewayFinalText("ROWS_R1_DONE");
+    });
+    gateways.push(gateway);
+    const session = await TmuxSession.create({ cwd: root.workspace, env: storyEnv(root, gateway), width: 110, height: 60 });
+    sessions.push(session);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("ROWS_R1_CREATE");
+    await session.waitForReplyAndTurnEnd("ROWS_R1_CREATED", TIMEOUT);
+    await session.sendText("ROWS_R1_REFUSE");
+    const pane = await session.waitForReplyAndTurnEnd("ROWS_R1_DONE", TIMEOUT);
+    const rows = rowsAfterPrompt(pane, "ROWS_R1_REFUSE");
+    const row = rows.find((line) => line.includes("reviewer"));
+    expect(row, `rows after the refused message:\n${rows.join("\n")}`).toBeDefined();
+    expectRefusedRowCauseAndHiddenMessage(row!, "reviewer", "unknown model", "Do the next task");
+    expectRefusedRowSaysNotArrived(row!);
+    expect(row!.toLowerCase(), `refused row: ${row}`).not.toContain("reviewer failed");
+    expect(row!.toLowerCase(), `refused row: ${row}`).not.toContain("subagent failed");
+  },
+  TIMEOUT * 2,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "subagent message rows: a different profile refusal names the profile and never shows the message text",
+  async () => {
+    const root = rowsRoot();
+    rowsProfile(root, "alpha");
+    rowsProfile(root, "beta");
+    const agents = ["a1", "a2", "a3"];
+    const messages = [
+      "Do this: 1. `config.txt` and report back.",
+      "Open https://example.com/secret and report back.",
+      "Edit src/config.zig then report back.",
+    ];
+    const gateway = startDynamicFakeGateway((body) => {
+      if (body.includes("You are the subagent")) return fakeGatewayFinalText("ROWS_CHILD_DONE");
+      const prompt = storyPrompt(body);
+      if (latestUserText(prompt).includes("ROWS_R2_CREATE")) {
+        if (toolResultsAfter(prompt, "ROWS_R2_CREATE") === 0) {
+          return storyReply({ calls: agents.map((agent) => ({ name: "subagent", input: rowsMessage(agent, "First task", { profile: "alpha", report: "never" }) })) });
+        }
+        return fakeGatewayFinalText("ROWS_R2_CREATED");
+      }
+      if (toolResultsAfter(prompt, "ROWS_R2_REFUSE") === 0) {
+        return storyReply({ calls: agents.map((agent, index) => ({ name: "subagent", input: rowsMessage(agent, messages[index]!, { profile: "beta" }) })) });
+      }
+      return fakeGatewayFinalText("ROWS_R2_DONE");
+    });
+    gateways.push(gateway);
+    const session = await TmuxSession.create({ cwd: root.workspace, env: storyEnv(root, gateway), width: 110, height: 60 });
+    sessions.push(session);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("ROWS_R2_CREATE");
+    await session.waitForReplyAndTurnEnd("ROWS_R2_CREATED", TIMEOUT);
+    await session.sendText("ROWS_R2_REFUSE");
+    const pane = await session.waitForReplyAndTurnEnd("ROWS_R2_DONE", TIMEOUT);
+    const rows = rowsAfterPrompt(pane, "ROWS_R2_REFUSE");
+    for (const [index, agent] of agents.entries()) {
+      const row = rows.find((line) => line.includes(agent));
+      expect(row, `rows after the refused messages:\n${rows.join("\n")}`).toBeDefined();
+      expectRefusedRowCauseAndHiddenMessage(row!, agent, "profile", messages[index]!);
+      expectRefusedRowSaysNotArrived(row!);
+    }
+  },
+  TIMEOUT * 2,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "subagent message rows: a refused message is not counted as completed while the next message is prepared",
+  async () => {
+    const root = rowsRoot();
+    const retryHead = '{"action":"message","agent":"reviewer","message":"';
+    const refusedRetry = heldToolCall("rows_r3_retry", "subagent", rowsMessage("reviewer", "Second try"), retryHead);
+    const controlHead = '{"action":"message","agent":"ctrl","message":"';
+    const controlHeld = heldToolCall("rows_r3_control", "subagent", rowsMessage("ctrl", "Second message"), controlHead);
+    let openRetry = () => {};
+    const retryAllowed = new Promise<void>((resolve) => { openRetry = resolve; });
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes("You are the subagent")) return fakeGatewayFinalText("ROWS_CHILD_DONE");
+      const prompt = storyPrompt(body);
+      if (latestUserText(prompt).includes("ROWS_R3_SETUP")) {
+        if (toolResultsAfter(prompt, "ROWS_R3_SETUP") === 0) {
+          return storyReply({ calls: [
+            { name: "subagent", input: rowsMessage("reviewer", "First task", { report: "never" }) },
+            { name: "subagent", input: rowsMessage("ctrl", "First message", { report: "never" }) },
+          ] });
+        }
+        return fakeGatewayFinalText("ROWS_R3_READY");
+      }
+      if (latestUserText(prompt).includes("ROWS_R3_REFUSE")) {
+        const step = toolResultsAfter(prompt, "ROWS_R3_REFUSE");
+        if (step === 0) return fakeGatewayToolCall("rows_r3_refuse", "subagent", rowsMessage("reviewer", "Refused task", { model: ROWS_UNKNOWN_MODEL }));
+        if (step === 1) {
+          await retryAllowed;
+          return refusedRetry.response();
+        }
+        return fakeGatewayFinalText("ROWS_R3_REFUSE_DONE");
+      }
+      if (latestUserText(prompt).includes("ROWS_R3_CONTROL")) {
+        const step = toolResultsAfter(prompt, "ROWS_R3_CONTROL");
+        if (step === 0) return fakeGatewayToolCall("rows_r3_first", "subagent", rowsMessage("ctrl", "First message"));
+        if (step === 1) return controlHeld.response();
+        return fakeGatewayFinalText("ROWS_R3_CTRL_DONE");
+      }
+      return fakeGatewayFinalText("ROWS_R3_OTHER");
+    });
+    gateways.push(gateway);
+    const session = await TmuxSession.create({ cwd: root.workspace, env: storyEnv(root, gateway), width: 110, height: 60 });
+    sessions.push(session);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("ROWS_R3_SETUP");
+    await session.waitForReplyAndTurnEnd("ROWS_R3_READY", TIMEOUT);
+
+    await session.sendText("ROWS_R3_REFUSE");
+    const refusedPane = await session.waitForPane(
+      (pane) => rowsAfterPrompt(pane, "ROWS_R3_REFUSE").some((line) => /not sent|couldn't message/i.test(line)),
+      TIMEOUT,
+    );
+    const refusedRow = rowsAfterPrompt(refusedPane, "ROWS_R3_REFUSE").find((line) => line.includes("reviewer"));
+    expect(refusedRow, `rows after the refusal:\n${rowsAfterPrompt(refusedPane, "ROWS_R3_REFUSE").join("\n")}`).toBeDefined();
+    openRetry();
+    await refusedRetry.streaming;
+    const preparedPane = await session.waitForText("Preparing a request for reviewer", TIMEOUT);
+    const rows = rowsAfterPrompt(preparedPane, "ROWS_R3_REFUSE");
+    const row = rows.find((line) => line.includes("reviewer") && line.includes("Preparing"));
+    expect(row, `rows while the retry is prepared:\n${rows.join("\n")}`).toBeDefined();
+    expect(row!, `row while the retry is prepared: ${row}`).not.toContain("1 completed");
+    expectRefusedRowCauseAndHiddenMessage(refusedRow!, "reviewer", "unknown model", "Refused task");
+    expectRefusedRowSaysNotArrived(refusedRow!);
+    refusedRetry.release();
+    await session.waitForReplyAndTurnEnd("ROWS_R3_REFUSE_DONE", TIMEOUT);
+
+    await session.sendText("ROWS_R3_CONTROL");
+    await controlHeld.streaming;
+    const controlPane = await session.waitForText("Preparing a request for ctrl", TIMEOUT);
+    const controlRows = rowsAfterPrompt(controlPane, "ROWS_R3_CONTROL");
+    const controlRow = controlRows.find((line) => line.includes("ctrl") && line.includes("Preparing"));
+    expect(controlRow, `rows while the second message is prepared:\n${controlRows.join("\n")}`).toBeDefined();
+    expect(controlRow!, `row while the second message is prepared: ${controlRow}`).toContain("1 completed");
+    controlHeld.release();
+    await session.waitForReplyAndTurnEnd("ROWS_R3_CTRL_DONE", TIMEOUT);
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "subagent message rows: three refused messages keep three failures until each new message arrives",
+  async () => {
+    const root = rowsRoot();
+    const agents = ["aa", "bb", "cc"];
+    const retryHead = (agent: string) => `{"action":"message","agent":"${agent}","message":"`;
+    const retryA = heldToolCall("rows_r4_a", "subagent", rowsMessage("aa", "Second try aa"), retryHead("aa"));
+    const retryB = heldToolCall("rows_r4_b", "subagent", rowsMessage("bb", "Second try bb"), retryHead("bb"));
+    const retryC = heldToolCall("rows_r4_c", "subagent", rowsMessage("cc", "Second try cc"), retryHead("cc"));
+    let openRetryA = () => {};
+    const retryAAllowed = new Promise<void>((resolve) => { openRetryA = resolve; });
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes("You are the subagent")) return fakeGatewayFinalText("ROWS_CHILD_DONE");
+      const prompt = storyPrompt(body);
+      if (latestUserText(prompt).includes("ROWS_R4_SETUP")) {
+        if (toolResultsAfter(prompt, "ROWS_R4_SETUP") === 0) {
+          return storyReply({ calls: agents.map((agent) => ({ name: "subagent", input: rowsMessage(agent, "First task", { report: "never" }) })) });
+        }
+        return fakeGatewayFinalText("ROWS_R4_READY");
+      }
+      const step = toolResultsAfter(prompt, "ROWS_R4");
+      if (step === 0) {
+        return storyReply({ calls: agents.map((agent) => ({ name: "subagent", input: rowsMessage(agent, "Refuse work", { model: ROWS_UNKNOWN_MODEL }) })) });
+      }
+      if (step === 3) {
+        await retryAAllowed;
+        return retryA.response();
+      }
+      if (step === 4) return retryB.response();
+      if (step === 5) return retryC.response();
+      return fakeGatewayFinalText("R4_FINISHED");
+    });
+    gateways.push(gateway);
+    const session = await TmuxSession.create({ cwd: root.workspace, env: storyEnv(root, gateway), width: 110, height: 60 });
+    sessions.push(session);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("ROWS_R4_SETUP");
+    await session.waitForReplyAndTurnEnd("ROWS_R4_READY", TIMEOUT);
+
+    await session.sendText("ROWS_R4");
+    const refusalPane = await session.waitForText("3 failed", TIMEOUT);
+    const refusalRows = rowsAfterPrompt(refusalPane, "ROWS_R4");
+    openRetryA();
+    const stateAt = async (what: string) => {
+      const pane = await session.waitForText(what, TIMEOUT);
+      const rows = rowsAfterPrompt(pane, "ROWS_R4");
+      return { rows, header: rows.find((line) => line.startsWith("● ")) };
+    };
+    await retryA.streaming;
+    const stateA = await stateAt("Preparing a request for aa");
+    expect(stateA.header, `header while the first new message is prepared:\n${stateA.rows.join("\n")}`).toBeDefined();
+    expect(stateA.header!, `header while the first new message is prepared: ${stateA.header}`).toMatch(/\b3 failed\b/);
+    checkStillRefusedRows(refusalRows, agents, "unknown model", "Refuse work");
+    checkStillRefusedRows(stateA.rows, ["bb", "cc"], "unknown model", "Refuse work");
+    retryA.release();
+
+    await retryB.streaming;
+    const stateB = await stateAt("Preparing a request for bb");
+    expect(stateB.header, `header while the second new message is prepared:\n${stateB.rows.join("\n")}`).toBeDefined();
+    expect(stateB.header!, `header while the second new message is prepared: ${stateB.header}`).toMatch(/\b2 failed\b/);
+    checkStillRefusedRows(stateB.rows, ["cc"], "unknown model", "Refuse work");
+    retryB.release();
+
+    await retryC.streaming;
+    const stateC = await stateAt("Preparing a request for cc");
+    expect(stateC.header, `header while the third new message is prepared:\n${stateC.rows.join("\n")}`).toBeDefined();
+    expect(stateC.header!, `header while the third new message is prepared: ${stateC.header}`).toMatch(/\b1 failed\b/);
+    retryC.release();
+
+    const finalPane = await session.waitForReplyAndTurnEnd("R4_FINISHED", TIMEOUT);
+    const finalRows = rowsAfterPrompt(finalPane, "ROWS_R4");
+    expect(finalRows.some((line) => /\b\d+ failed\b/.test(line)), `final rows:\n${finalRows.join("\n")}`).toBe(false);
+    for (const agent of agents) {
+      expect(
+        finalRows.some((line) => new RegExp(`\\bMessaged ${agent}\\b`).test(line)),
+        `final rows should have a Messaged ${agent} row:\n${finalRows.join("\n")}`,
+      ).toBe(true);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "subagent message rows: a close does not hide a refused message's failure",
+  async () => {
+    const root = rowsRoot();
+    const gateway = startDynamicFakeGateway((body) => {
+      if (body.includes("You are the subagent")) return fakeGatewayFinalText("ROWS_CHILD_DONE");
+      const prompt = storyPrompt(body);
+      if (latestUserText(prompt).includes("ROWS_R5_SETUP")) {
+        if (toolResultsAfter(prompt, "ROWS_R5_SETUP") === 0) {
+          return fakeGatewayToolCall("rows_r5_create", "subagent", rowsMessage("reviewer", "First task", { report: "never" }));
+        }
+        return fakeGatewayFinalText("ROWS_R5_READY");
+      }
+      const step = toolResultsAfter(prompt, "ROWS_R5");
+      if (step === 0) return fakeGatewayToolCall("rows_r5_refuse", "subagent", rowsMessage("reviewer", "Refused work", { model: ROWS_UNKNOWN_MODEL }));
+      if (step === 1) return fakeGatewayToolCall("rows_r5_close", "subagent", { action: "close", agent: "reviewer" });
+      return fakeGatewayFinalText("R5_FINISHED");
+    });
+    gateways.push(gateway);
+    const session = await TmuxSession.create({ cwd: root.workspace, env: storyEnv(root, gateway), width: 110, height: 60 });
+    sessions.push(session);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("ROWS_R5_SETUP");
+    await session.waitForReplyAndTurnEnd("ROWS_R5_READY", TIMEOUT);
+    await session.sendText("ROWS_R5");
+    await session.waitForReplyAndTurnEnd("R5_FINISHED", TIMEOUT);
+    const pane = await session.waitForStableComposer(TIMEOUT, 300);
+    const rows = rowsAfterPrompt(pane, "ROWS_R5");
+    const causeRow = rows.find((line) => line.includes("reviewer") && line.toLowerCase().includes("unknown model"));
+    expect(causeRow, `rows after the close:\n${rows.join("\n")}`).toBeDefined();
+    expectRefusedRowCauseAndHiddenMessage(causeRow!, "reviewer", "unknown model", "Refused work");
+    for (const row of rows.filter((line) => /not sent|couldn't message/i.test(line))) expectRefusedRowSaysNotArrived(row);
+    expect(rows.some((line) => /\b1 failed\b/.test(line)), `rows after the close:\n${rows.join("\n")}`).toBe(true);
+    expect(pane.toLowerCase(), `screen after the close:\n${pane}`).not.toContain("2nd try");
+  },
+  TIMEOUT * 2,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "subagent message rows: two refusals to one subagent stay one row with the latest cause and one failure",
+  async () => {
+    const root = rowsRoot();
+    rowsProfile(root, "alpha");
+    rowsProfile(root, "beta");
+    const gateway = startDynamicFakeGateway((body) => {
+      if (body.includes("You are the subagent")) return fakeGatewayFinalText("ROWS_CHILD_DONE");
+      const prompt = storyPrompt(body);
+      if (latestUserText(prompt).includes("ROWS_R6_SETUP")) {
+        if (toolResultsAfter(prompt, "ROWS_R6_SETUP") === 0) {
+          return fakeGatewayToolCall("rows_r6_create", "subagent", rowsMessage("reviewer", "First task", { profile: "alpha", report: "never" }));
+        }
+        return fakeGatewayFinalText("ROWS_R6_READY");
+      }
+      if (toolResultsAfter(prompt, "ROWS_R6") === 0) {
+        return storyReply({ calls: [
+          { name: "subagent", input: rowsMessage("reviewer", "First try: 1. alpha", { model: ROWS_UNKNOWN_MODEL }) },
+          { name: "subagent", input: rowsMessage("reviewer", "Second try: 2. beta", { profile: "beta" }) },
+        ] });
+      }
+      return fakeGatewayFinalText("R6_FINISHED");
+    });
+    gateways.push(gateway);
+    const session = await TmuxSession.create({ cwd: root.workspace, env: storyEnv(root, gateway), width: 110, height: 60 });
+    sessions.push(session);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("ROWS_R6_SETUP");
+    await session.waitForReplyAndTurnEnd("ROWS_R6_READY", TIMEOUT);
+    await session.sendText("ROWS_R6");
+    const pane = await session.waitForReplyAndTurnEnd("R6_FINISHED", TIMEOUT);
+    const rows = rowsAfterPrompt(pane, "ROWS_R6");
+    const reviewerRows = rows.filter((line) => line.includes("reviewer"));
+    expect(reviewerRows, `rows after the two refusals:\n${rows.join("\n")}`).toHaveLength(1);
+    const row = reviewerRows[0]!;
+    expectRefusedRowCauseAndHiddenMessage(row, "reviewer", "profile", "Second try: 2. beta");
+    expectRefusedRowSaysNotArrived(row);
+    expect(row.toLowerCase(), `refused row: ${row}`).not.toContain("unknown model");
+    expect(rows.some((line) => /\b1 failed\b/.test(line)), `rows after the two refusals:\n${rows.join("\n")}`).toBe(true);
+  },
+  TIMEOUT * 2,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "subagent message rows: refused rows and their failed count are the same after resume",
+  async () => {
+    const root = rowsRoot();
+    const agents = ["aa", "bb", "cc"];
+    const gateway = startDynamicFakeGateway((body) => {
+      if (body.includes("You are the subagent")) return fakeGatewayFinalText("ROWS_CHILD_DONE");
+      const prompt = storyPrompt(body);
+      if (latestUserText(prompt).includes("ROWS_R7_SETUP")) {
+        if (toolResultsAfter(prompt, "ROWS_R7_SETUP") === 0) {
+          return storyReply({ calls: agents.map((agent) => ({ name: "subagent", input: rowsMessage(agent, "First task", { report: "never" }) })) });
+        }
+        return fakeGatewayFinalText("ROWS_R7_READY");
+      }
+      if (toolResultsAfter(prompt, "ROWS_R7") === 0) {
+        return storyReply({ calls: agents.map((agent) => ({ name: "subagent", input: rowsMessage(agent, "Refuse work", { model: ROWS_UNKNOWN_MODEL }) })) });
+      }
+      return fakeGatewayFinalText("R7_FINISHED");
+    });
+    gateways.push(gateway);
+    const session = await TmuxSession.create({ cwd: root.workspace, env: storyEnv(root, gateway), width: 110, height: 60 });
+    sessions.push(session);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("ROWS_R7_SETUP");
+    await session.waitForReplyAndTurnEnd("ROWS_R7_READY", TIMEOUT);
+    await session.sendText("ROWS_R7");
+    const livePane = await session.waitForReplyAndTurnEnd("R7_FINISHED", TIMEOUT);
+    const liveRows = rowsAfterPrompt(livePane, "ROWS_R7");
+    for (const agent of agents) {
+      const row = liveRows.find((line) => line.includes(agent));
+      expect(row, `rows after the refusals:\n${liveRows.join("\n")}`).toBeDefined();
+      expectRefusedRowCauseAndHiddenMessage(row!, agent, "unknown model", "Refuse work");
+      expectRefusedRowSaysNotArrived(row!);
+    }
+    expect(liveRows.some((line) => /\b3 failed\b/.test(line)), `rows after the refusals:\n${liveRows.join("\n")}`).toBe(true);
+
+    await session.kill();
+    sessions.splice(sessions.indexOf(session), 1);
+    const resumed = await TmuxSession.create({
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
+      cwd: root.workspace,
+      env: storyEnv(root, gateway),
+      width: 110,
+      height: 60,
+    });
+    sessions.push(resumed);
+    await resumed.waitForText("R7_FINISHED", TIMEOUT);
+    const resumedPane = await resumed.waitForComposer(TIMEOUT);
+    const resumedRows = rowsAfterPrompt(resumedPane, "ROWS_R7");
+    expect(resumedRows, `resumed rows:\n${resumedRows.join("\n")}`).toEqual(liveRows);
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "subagent message rows: at 40 columns a refused row is cut on one line, and collapsed groups keep the failed count",
+  async () => {
+    const narrowAgents = ["r", "worker_with_a_very_long_name"];
+    const narrowRoot = rowsRoot();
+    const narrowGateway = startDynamicFakeGateway((body) => {
+      if (body.includes("You are the subagent")) return fakeGatewayFinalText("ROWS_CHILD_DONE");
+      const prompt = storyPrompt(body);
+      if (latestUserText(prompt).includes("ROWS_R8_CREATE")) {
+        if (toolResultsAfter(prompt, "ROWS_R8_CREATE") === 0) {
+          return storyReply({ calls: narrowAgents.map((agent) => ({ name: "subagent", input: rowsMessage(agent, "First task", { report: "never" }) })) });
+        }
+        return fakeGatewayFinalText("ROWS_R8_CREATED");
+      }
+      if (toolResultsAfter(prompt, "ROWS_R8_REFUSE") === 0) {
+        return storyReply({ calls: narrowAgents.map((agent) => ({ name: "subagent", input: rowsMessage(agent, "Refuse narrow", { model: ROWS_UNKNOWN_MODEL }) })) });
+      }
+      return fakeGatewayFinalText("ROWS_R8_DONE");
+    });
+    gateways.push(narrowGateway);
+    const narrow = await TmuxSession.create({ cwd: narrowRoot.workspace, env: storyEnv(narrowRoot, narrowGateway), width: 40, height: 40 });
+    sessions.push(narrow);
+    await narrow.waitForComposer(TIMEOUT);
+    await narrow.sendText("ROWS_R8_CREATE");
+    await narrow.waitForReplyAndTurnEnd("ROWS_R8_CREATED", TIMEOUT);
+    await narrow.sendText("ROWS_R8_REFUSE");
+    const narrowPane = await narrow.waitForReplyAndTurnEnd("ROWS_R8_DONE", TIMEOUT);
+    const between = rowsBetweenPromptAndFinal(narrowPane, "ROWS_R8_REFUSE", "ROWS_R8_DONE");
+    const shortRow = between.find((line) => /\br\b/.test(line) && !line.includes("worker_with"));
+    expect(shortRow, `rows at 40 columns:\n${between.join("\n")}`).toBeDefined();
+    expectRefusedRowCauseAndHiddenMessage(shortRow!, "r", "unknown model", "Refuse narrow");
+    expectRefusedRowSaysNotArrived(shortRow!);
+    const refused = between.filter((line) => /not sent|couldn't message/i.test(line));
+    expect(refused, `refused rows at 40 columns:\n${between.join("\n")}`).toHaveLength(2);
+    for (const row of refused) expectRefusedRowSaysNotArrived(row);
+    expect(between.some((line) => /\b2 failed\b/.test(line)), `rows at 40 columns:\n${between.join("\n")}`).toBe(true);
+
+    const collapsedRoot = rowsRoot({ collapse_tool_calls: true });
+    const collapsedAgents = ["aa", "bb", "cc"];
+    const retryHead = (agent: string) => `{"action":"message","agent":"${agent}","message":"`;
+    const retryA = heldToolCall("rows_r8_a", "subagent", rowsMessage("aa", "Second try aa"), retryHead("aa"));
+    const retryB = heldToolCall("rows_r8_b", "subagent", rowsMessage("bb", "Second try bb"), retryHead("bb"));
+    const retryC = heldToolCall("rows_r8_c", "subagent", rowsMessage("cc", "Second try cc"), retryHead("cc"));
+    let openRetryA = () => {};
+    const retryAAllowed = new Promise<void>((resolve) => { openRetryA = resolve; });
+    const collapsedGateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes("You are the subagent")) return fakeGatewayFinalText("ROWS_CHILD_DONE");
+      const prompt = storyPrompt(body);
+      if (latestUserText(prompt).includes("ROWS_R8C_SETUP")) {
+        if (toolResultsAfter(prompt, "ROWS_R8C_SETUP") === 0) {
+          return storyReply({ calls: collapsedAgents.map((agent) => ({ name: "subagent", input: rowsMessage(agent, "First task", { report: "never" }) })) });
+        }
+        return fakeGatewayFinalText("ROWS_R8C_READY");
+      }
+      const step = toolResultsAfter(prompt, "ROWS_R8C");
+      if (step === 0) {
+        return storyReply({ calls: collapsedAgents.map((agent) => ({ name: "subagent", input: rowsMessage(agent, "Refuse work", { model: ROWS_UNKNOWN_MODEL }) })) });
+      }
+      if (step === 3) {
+        await retryAAllowed;
+        return retryA.response();
+      }
+      if (step === 4) return retryB.response();
+      if (step === 5) return retryC.response();
+      return fakeGatewayFinalText("R8C_FINISHED");
+    });
+    gateways.push(collapsedGateway);
+    const collapsed = await TmuxSession.create({ cwd: collapsedRoot.workspace, env: storyEnv(collapsedRoot, collapsedGateway), width: 110, height: 60 });
+    sessions.push(collapsed);
+    await collapsed.waitForComposer(TIMEOUT);
+    await collapsed.sendText("ROWS_R8C_SETUP");
+    await collapsed.waitForReplyAndTurnEnd("ROWS_R8C_READY", TIMEOUT);
+    await collapsed.sendText("ROWS_R8C");
+    const groupHeaders = (pane: string) => rowsAfterPrompt(pane, "ROWS_R8C").filter((line) => line.startsWith("● "));
+    const refusedPane = await collapsed.waitForText("3 failed", TIMEOUT);
+    const refusedHeaders = groupHeaders(refusedPane);
+    expect(
+      refusedHeaders.some((line) => /\b3 failed\b/.test(line)),
+      `collapsed headers after the refusals:\n${refusedHeaders.join("\n")}`,
+    ).toBe(true);
+    const waitPreparingHeader = (previous: string[]) =>
+      collapsed.waitForPane((pane) => {
+        const preparing = groupHeaders(pane).filter((line) => line.includes("preparing 1 call"));
+        return preparing.length > 0 && preparing.some((line) => !previous.includes(line));
+      }, TIMEOUT);
+    const expectPreparingHeader = async (previous: string[], expected: number) => {
+      const pane = await waitPreparingHeader(previous);
+      const headers = groupHeaders(pane);
+      const preparing = headers.filter((line) => line.includes("preparing 1 call"));
+      expect(preparing.length, `collapsed preparing headers:\n${headers.join("\n")}`).toBeGreaterThan(0);
+      for (const header of preparing) {
+        expect(header, `collapsed preparing header: ${header}`).toMatch(new RegExp(`\\b${expected} failed\\b`));
+      }
+      return headers;
+    };
+    openRetryA();
+    await retryA.streaming;
+    let previousHeaders = await expectPreparingHeader(refusedHeaders, 3);
+    retryA.release();
+    await retryB.streaming;
+    previousHeaders = await expectPreparingHeader(previousHeaders, 2);
+    retryB.release();
+    await retryC.streaming;
+    previousHeaders = await expectPreparingHeader(previousHeaders, 1);
+    retryC.release();
+
+    const finalPane = await collapsed.waitForReplyAndTurnEnd("R8C_FINISHED", TIMEOUT);
+    const finalLines = rowsBetweenPromptAndFinal(finalPane, "ROWS_R8C", "R8C_FINISHED");
+    expect(finalLines.some((line) => /\b\d+ failed\b/.test(line)), `collapsed rows at the end:\n${finalLines.join("\n")}`).toBe(false);
+    expect(finalLines.some((line) => line.includes("Messaged")), `collapsed rows at the end:\n${finalLines.join("\n")}`).toBe(true);
+    expect(finalLines.every((line) => !/^[├└] /.test(line)), `collapsed rows should have no child rows:\n${finalLines.join("\n")}`).toBe(true);
+  },
+  TIMEOUT * 4,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "subagent message rows: a failed edit and a failed command written again look as they do today",
+  async () => {
+    const root = rowsRoot();
+    writeFileSync(
+      join(root.workspace, "flaky.sh"),
+      "if [ -f flaky-ran ]; then\n  echo second-run-ok\n  exit 0\nfi\ntouch flaky-ran\necho first-run-failed >&2\nexit 1\n",
+    );
+    const gateway = startDynamicFakeGateway((body) => {
+      if (body.includes("You are the subagent")) return fakeGatewayFinalText("ROWS_CHILD_DONE");
+      const prompt = storyPrompt(body);
+      if (latestUserText(prompt).includes("ROWS_R9_EDIT")) {
+        const step = toolResultsAfter(prompt, "ROWS_R9_EDIT");
+        if (step === 0) return fakeGatewayToolCall("rows_r9_bad_edit", "edit_file", { path: "desktop/src/main.ts", old_string: "not in the file", new_string: "x" });
+        if (step === 1) return fakeGatewayToolCall("rows_r9_good_edit", "edit_file", {
+          path: "desktop/src/main.ts",
+          old_string: "  const win = createWindow(url, 1280, 800);",
+          new_string: "  const win = createWindow({ url, width: 1280, height: 800 });",
+        });
+        return fakeGatewayFinalText("R9_EDIT_FINISHED");
+      }
+      const step = toolResultsAfter(prompt, "ROWS_R9_CMD");
+      if (step === 0) return fakeGatewayToolCall("rows_r9_cmd_1", "shell", { action: "run", command: "sh flaky.sh" });
+      if (step === 1) return fakeGatewayToolCall("rows_r9_cmd_2", "shell", { action: "run", command: "sh flaky.sh" });
+      return fakeGatewayFinalText("R9_CMD_FINISHED");
+    });
+    gateways.push(gateway);
+    const session = await TmuxSession.create({ cwd: root.workspace, env: storyEnv(root, gateway), width: 110, height: 60 });
+    sessions.push(session);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("ROWS_R9_EDIT");
+    const editPane = await session.waitForReplyAndTurnEnd("R9_EDIT_FINISHED", TIMEOUT);
+    const editRows = rowsAfterPrompt(editPane, "ROWS_R9_EDIT");
+    expect(editRows, `edit rows:\n${editRows.join("\n")}`).toEqual(["● Edited main.ts +1/-1 · 1 failed"]);
+    await session.sendText("ROWS_R9_CMD");
+    const cmdPane = await session.waitForReplyAndTurnEnd("R9_CMD_FINISHED", TIMEOUT);
+    const cmdRows = rowsAfterPrompt(cmdPane, "ROWS_R9_CMD");
+    expect(cmdRows, `command rows:\n${cmdRows.join("\n")}`).toEqual(["● Ran sh flaky.sh ×2 · passed on the 2nd run ✓"]);
+  },
+  TIMEOUT * 2,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "subagent message rows: a status does not hide a refused message's failure",
+  async () => {
+    const root = rowsRoot();
+    const gateway = startDynamicFakeGateway((body) => {
+      if (body.includes("You are the subagent")) return fakeGatewayFinalText("ROWS_CHILD_DONE");
+      const prompt = storyPrompt(body);
+      if (latestUserText(prompt).includes("ROWS_R10_SETUP")) {
+        if (toolResultsAfter(prompt, "ROWS_R10_SETUP") === 0) {
+          return fakeGatewayToolCall("rows_r10_create", "subagent", rowsMessage("reviewer", "First task", { report: "never" }));
+        }
+        return fakeGatewayFinalText("ROWS_R10_READY");
+      }
+      const step = toolResultsAfter(prompt, "ROWS_R10");
+      if (step === 0) return fakeGatewayToolCall("rows_r10_refuse", "subagent", rowsMessage("reviewer", "Refused work", { model: ROWS_UNKNOWN_MODEL }));
+      if (step === 1) return fakeGatewayToolCall("rows_r10_status", "subagent", { action: "status", agent: "reviewer" });
+      return fakeGatewayFinalText("R10_FINISHED");
+    });
+    gateways.push(gateway);
+    const session = await TmuxSession.create({ cwd: root.workspace, env: storyEnv(root, gateway), width: 110, height: 60 });
+    sessions.push(session);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("ROWS_R10_SETUP");
+    await session.waitForReplyAndTurnEnd("ROWS_R10_READY", TIMEOUT);
+    await session.sendText("ROWS_R10");
+    await session.waitForReplyAndTurnEnd("R10_FINISHED", TIMEOUT);
+    const pane = await session.waitForStableComposer(TIMEOUT, 300);
+    const rows = rowsAfterPrompt(pane, "ROWS_R10");
+    const causeRow = rows.find((line) => line.includes("reviewer") && line.toLowerCase().includes("unknown model"));
+    expect(causeRow, `rows after the status:\n${rows.join("\n")}`).toBeDefined();
+    expectRefusedRowCauseAndHiddenMessage(causeRow!, "reviewer", "unknown model", "Refused work");
+    for (const row of rows.filter((line) => /not sent|couldn't message/i.test(line))) expectRefusedRowSaysNotArrived(row);
+    expect(rows.some((line) => /\b1 failed\b/.test(line)), `rows after the status:\n${rows.join("\n")}`).toBe(true);
+    expect(pane.toLowerCase(), `screen after the status:\n${pane}`).not.toContain("2nd try");
+  },
+  TIMEOUT * 2,
+);
