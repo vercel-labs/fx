@@ -1547,7 +1547,7 @@ const SuspendedAlternateScreen = struct {
 /// shutdown, but keeps signal handlers, title, and recording so resume can
 /// continue the same session. Returns the alternate screen that was active so
 /// `resumeTerminalAfterJobControl` can restore the exact view (R1.6).
-fn suspendTerminalForJobControl(
+pub fn suspendTerminalForJobControl(
     terminal: *TerminalState,
     shell: *TranscriptRuntime,
     metrics: *Metrics,
@@ -1557,12 +1557,18 @@ fn suspendTerminalForJobControl(
         .mouse_tracking = terminal.alternate_mouse_tracking_active,
     };
     leaveAlternateScreens(terminal, shell, metrics);
+    const suspend_cleanup: transcript_runtime.SuspendPrimaryCleanup = if (primaryScreenCleanupAnchorValid(shell))
+        shell.captureResumeCommittedHistory()
+    else blk: {
+        _ = shell.captureResumeCommittedHistory();
+        break :blk .keep_committed;
+    };
     restoreTerminalModesOnLeave(
         shell,
         metrics,
         normalExitRestoreSequenceWithProgress(io_mod.getenv("TMUX"), terminal_progress.supported()),
     );
-    finishLeavingInteractiveMode(terminal, shell, metrics);
+    finishLeavingInteractiveModeForSuspend(terminal, shell, metrics, suspend_cleanup);
     return suspended;
 }
 
@@ -1616,6 +1622,46 @@ fn finishLeavingInteractiveMode(terminal: *TerminalState, shell: *TranscriptRunt
     shell.footer_viewport.eraseCurrentFrame(shell, metrics) catch {};
     terminal.disableRawMode();
     emitShutdownCleanupAndResume(shell, metrics);
+}
+
+fn finishLeavingInteractiveModeForSuspend(
+    terminal: *TerminalState,
+    shell: *TranscriptRuntime,
+    metrics: *Metrics,
+    suspend_cleanup: transcript_runtime.SuspendPrimaryCleanup,
+) void {
+    const erase_top = switch (suspend_cleanup) {
+        .keep_committed => {
+            finishLeavingInteractiveMode(terminal, shell, metrics);
+            return;
+        },
+        .erase_from_row => |row| row,
+    };
+    shell.footer_viewport.eraseCurrentFrame(shell, metrics) catch {};
+    terminal.disableRawMode();
+    if (shell.sync_updates_enabled) {
+        _ = writeLifecycleTerminalBytes(shell, metrics, "\x1b[?2026l") catch {};
+    }
+    _ = writeLifecycleTerminalBytes(shell, metrics, "\x1b[?7h\x1b[0m") catch {};
+    // Erase only uncommitted primary rows (`erase_top..rows`: provisional live
+    // tail or an out-of-order mid-drain preview) line-by-line with `EL 2`
+    // (`\x1b[2K`) instead of `ED 0` from `(1,1)` (which tmux treats like `ED 2`
+    // and pushes into scrollback), leaving every committed row above `erase_top`
+    // readable in the shell (`RULES.md` R1.8).
+    var cursor_buf: [32]u8 = undefined;
+    const top_row = @max(erase_top, 1);
+    const bottom_row = @max(shell.layout.rows, top_row);
+    var row: u16 = top_row;
+    while (row <= bottom_row) : (row += 1) {
+        if (ui_terminal.moveCursorSequence(&cursor_buf, row, 1)) |cursor| {
+            _ = writeLifecycleTerminalBytes(shell, metrics, cursor) catch {};
+            _ = writeLifecycleTerminalBytes(shell, metrics, "\x1b[2K") catch {};
+        } else |_| {}
+    }
+    if (ui_terminal.moveCursorSequence(&cursor_buf, top_row, 1)) |cursor| {
+        _ = writeLifecycleTerminalBytes(shell, metrics, cursor) catch {};
+    } else |_| {}
+    _ = writeLifecycleTerminalBytes(shell, metrics, "\x1b[?25h") catch {};
 }
 
 /// Re-arm raw mode after a job-control continue, re-query layout in case the
