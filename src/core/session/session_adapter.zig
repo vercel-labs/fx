@@ -56,6 +56,7 @@ const io_mod = @import("../shared/io.zig");
 const testing_tmpfs = @import("../shared/testing_tmpfs.zig");
 const close_latch = @import("../shared/close_latch.zig");
 const types = @import("../shared/types.zig");
+const compactor = @import("../compactor/compactor.zig");
 const tool_result_errors = @import("../tooling/tool_result_errors.zig");
 const tool_presentation = @import("../tooling/tool_presentation.zig");
 const session_usage = @import("../session_usage/session_usage.zig");
@@ -8511,6 +8512,9 @@ fn restoreFrom(src: Source, alloc: Allocator, sa: Allocator, state: sm.State, nu
     replay_sink.kept = &kept;
     try replay(src, alloc, from, skip_offset, replay_sink);
     if (skip_offset != null) history.items[0].compacted_summary.kept_turns = kept.count;
+    // The log holds the kept turns with their reasoning; a checkpoint that
+    // kept them without it says so (D125).
+    try compactor.dropKeptReasoning(alloc, history.items);
     if (numbers) |n| n.trim.* = .{};
     // The cut covers steps of the turn the compaction names. A turn
     // superseded after the cut and written again afresh, as fx wrote one
@@ -23434,6 +23438,7 @@ test "a model call record keeps its request estimate through the session log" {
     try testing.expectEqual(@as(?types.RequestEstimate, null), older.request_estimate);
     try testing.expectEqual(@as(?u64, 12), older.input_tokens);
     try testing.expectEqual(@as(?bool, null), older.provider_executed_tools);
+    try testing.expectEqual(@as(?u64, null), older.initial_input_tokens);
 
     for ([_]?bool{ true, false, null }) |ran_provider| {
         var flagged = record;
@@ -23443,6 +23448,18 @@ test "a model call record keeps its request estimate through the session log" {
         const round_tripped = (try decodeModelCall(a, encoded.written())) orelse return error.TestUnexpectedResult;
         try testing.expectEqual(ran_provider, round_tripped.provider_executed_tools);
     }
+
+    for ([_]?u64{ 13_600, 0, 200_000, null }) |initial_tokens| {
+        var continued = record;
+        continued.initial_input_tokens = initial_tokens;
+        continued.input_tokens = 91_394;
+        var encoded: std.Io.Writer.Allocating = .init(a);
+        try std.json.Stringify.value(continued, .{}, &encoded.writer);
+        const round_tripped = (try decodeModelCall(a, encoded.written())) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(initial_tokens, round_tripped.initial_input_tokens);
+        try testing.expectEqual(@as(?u64, 91_394), round_tripped.input_tokens);
+    }
+    try testing.expect((try decodeModelCall(a, "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\",\"initial_input_tokens\":-1}")) == null);
 }
 
 test "replay keeps a model call record a newer fx wrote and leaves out one it can't show" {

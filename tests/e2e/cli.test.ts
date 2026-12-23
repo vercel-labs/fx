@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { parseToolResultJson } from "./tool-result-json";
 import { spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { createServer } from "node:net";
@@ -18976,7 +18977,7 @@ describe("cli: ask stream events", () => {
     function lastShellAnswer(body: string): { state?: string; session_id?: string; output_delta?: string } {
       const request = JSON.parse(body);
       const last = (request.prompt ?? request.messages).at(-1);
-      return JSON.parse(last.content[0].output.value);
+      return parseToolResultJson(last.content[0].output);
     }
 
     /** Runs `fx ask` from a shell that ignores `signal`, against `gateway`, and waits for it to end. */

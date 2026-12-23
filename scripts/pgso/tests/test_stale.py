@@ -7,14 +7,18 @@ import hashlib
 import inspect
 import io
 import json
+import os
 import pathlib
 import re
+import shutil
+import subprocess
+import sys
 import tempfile
 import types
 import unittest
 from unittest import mock
 
-from scripts.pgso import pipeline, stale
+from scripts.pgso import pipeline, runner, stale
 from scripts.pgso.model import PgsoError
 from scripts.tests.imported_helpers import covered, imported_helpers, scripts_run_by
 from scripts.tests.workflow_text import has_line, key_value, permissions_entries, trigger_blocks, workflow_jobs
@@ -359,6 +363,385 @@ class TreatmentTests(unittest.TestCase):
         self.assertEqual(["/llvm/bin/opt", "-pgo-warn-missing-function", "--disable-vp"], argv[:3])
         self.assertFalse(pathlib.Path(argv[argv.index("-o") + 1]).exists())
         self.assertEqual(("core.a", "core.b"), found.unusable)
+
+    def _write_fake_opt(self, directory: pathlib.Path, warnings_file: pathlib.Path) -> pathlib.Path:
+        script = directory / "fake-opt.py"
+        script.write_text(
+            f"""#!{sys.executable}
+import pathlib, sys
+warnings = pathlib.Path({str(warnings_file)!r}).read_text(encoding="utf-8")
+sys.stderr.write(warnings)
+if "-o" in sys.argv:
+    pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"BC\\xc0\\xde")
+""",
+            encoding="utf-8",
+        )
+        script.chmod(0o755)
+        return script
+
+    def _over_one_mib_warnings(self) -> tuple[str, int, str, str]:
+        first = "core.first_missing_before_one_mib"
+        last = "core.last_mismatched_after_one_mib"
+        lines = [missing(first)]
+        padding_count = 0
+        total_chars = len(lines[0]) + 1
+        while total_chars <= runner.MAX_CAPTURED_OUTPUT_CHARS + 65536:
+            line = missing(f"core.padded.generic_name_{padding_count:05d}__func_{padding_count}")
+            lines.append(line)
+            total_chars += len(line) + 1
+            padding_count += 1
+        lines.append(mismatch(last))
+        return "\n".join(lines) + "\n", padding_count + 2, first, last
+
+    def test_probe_reads_full_stderr_over_one_mib_and_counts_every_warning(self) -> None:
+        paths = self.paths()
+        warnings_text, expected_total, first, last = self._over_one_mib_warnings()
+        self.assertGreater(len(warnings_text), runner.MAX_CAPTURED_OUTPUT_CHARS)
+        warnings_file = paths.root / "probe-warnings.txt"
+        warnings_file.write_text(warnings_text, encoding="utf-8")
+        fake_opt = self._write_fake_opt(paths.root, warnings_file)
+        with (
+            mock.patch.object(
+                stale,
+                "profile_use_argv",
+                lambda toolchain, paths, output=None: (str(fake_opt), "--disable-vp", "-o", str(output)),
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            found = stale.probe_profile_use(self.toolchain(), paths, frozenset())
+        self.assertEqual(expected_total, len(found.unusable))
+        self.assertIn(first, found.missing)
+        self.assertIn(last, found.mismatched)
+        self.assertEqual((first, last), found.drifted)
+
+    def test_probe_still_rejects_unexpected_stderr_before_and_after_one_mib(self) -> None:
+        warnings_text, _, _, _ = self._over_one_mib_warnings()
+        bad_after = "warning: /tmp/fx.bc: unexpected profile error after one MiB"
+        bad_before = "warning: /tmp/fx.bc: unexpected profile error before one MiB"
+        for label, payload, expected in (
+            ("after_one_mib", warnings_text + bad_after + "\n", bad_after),
+            ("before_one_mib", bad_before + "\n" + warnings_text, bad_before),
+        ):
+            with self.subTest(label=label):
+                paths = self.paths()
+                warnings_file = paths.root / f"bad-{label}.txt"
+                warnings_file.write_text(payload, encoding="utf-8")
+                fake_opt = self._write_fake_opt(paths.root, warnings_file)
+                with (
+                    mock.patch.object(
+                        stale,
+                        "profile_use_argv",
+                        lambda toolchain, paths, output=None: (str(fake_opt), "--disable-vp", "-o", str(output)),
+                    ),
+                    contextlib.redirect_stdout(io.StringIO()),
+                    contextlib.redirect_stderr(io.StringIO()),
+                    self.assertRaisesRegex(PgsoError, re.escape(f"profile use wrote unexpected stderr: {expected}")),
+                ):
+                    stale.probe_profile_use(self.toolchain(), paths, frozenset())
+
+    def test_probe_fails_closed_with_clear_error_when_stderr_exceeds_capture_limit(self) -> None:
+        paths = self.paths()
+        warnings_file = paths.root / "huge.txt"
+        warnings_file.write_text(missing("core.one") + "\n" + missing("core.two") + "\n", encoding="utf-8")
+        fake_opt = self._write_fake_opt(paths.root, warnings_file)
+        with (
+            mock.patch.object(stale, "LARGE_OUTPUT_CHARS", 128),
+            mock.patch.object(
+                stale,
+                "profile_use_argv",
+                lambda toolchain, paths, output=None: (str(fake_opt), "--disable-vp", "-o", str(output)),
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+            self.assertRaisesRegex(PgsoError, "stale profile probe stderr exceeded the 128 character capture limit"),
+        ):
+            stale.probe_profile_use(self.toolchain(), paths, frozenset())
+
+    def test_apply_profile_stale_stderr_reads_over_one_mib_and_rejects_bad_after(self) -> None:
+        warnings_text, _, _, _ = self._over_one_mib_warnings()
+        bad_after = "warning: /tmp/fx.bc: unexpected profile error in apply_profile"
+        for label, payload, should_fail in (
+            ("valid_over_one_mib", warnings_text, False),
+            ("bad_after_one_mib", warnings_text + bad_after + "\n", True),
+        ):
+            with self.subTest(label=label):
+                paths = self.paths()
+                paths.bitcode.write_bytes(b"BC\xc0\xde")
+                paths.merged_profile.write_bytes(b"prof")
+                warnings_file = paths.root / f"apply-{label}.txt"
+                warnings_file.write_text(payload, encoding="utf-8")
+                fake_opt = self._write_fake_opt(paths.root, warnings_file)
+                bitcode_sha = hashlib.sha256(paths.bitcode.read_bytes()).hexdigest()
+                with (
+                    mock.patch.object(pipeline, "_ensure_profile_prep_bitcode", return_value=paths.bitcode),
+                    mock.patch.object(
+                        pipeline,
+                        "profile_use_argv",
+                        lambda toolchain, paths, profile, **_kw: (
+                            str(fake_opt),
+                            "-o",
+                            str(paths.profile_use_base_bitcode),
+                        ),
+                    ),
+                    mock.patch.object(pipeline, "_inspect_hot_functions", return_value=()),
+                    mock.patch.object(
+                        pipeline,
+                        "_outline_without_folded_constants",
+                        side_effect=lambda _tc, _p, src, dst, _label: dst.write_bytes(src.read_bytes()),
+                    ),
+                    mock.patch.object(
+                        pipeline,
+                        "cleanup_outlined_ir_argv",
+                        lambda _tc, _p: (
+                            sys.executable,
+                            "-c",
+                            "import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(b'BC\\xc0\\xde')",
+                            str(paths.profile_use_bitcode),
+                        ),
+                    ),
+                    mock.patch.object(pipeline, "rewrite_sparse_constants"),
+                    mock.patch.object(pipeline, "_defined_external_symbols", return_value=()),
+                    contextlib.redirect_stdout(io.StringIO()),
+                    contextlib.redirect_stderr(io.StringIO()),
+                ):
+                    if should_fail:
+                        with self.assertRaisesRegex(PgsoError, re.escape(f"profile use wrote unexpected stderr: {bad_after}")):
+                            pipeline.apply_profile(
+                                self.toolchain(),
+                                paths,
+                                bitcode_sha,
+                                stderr_check=stale.stale_profile_use_stderr,
+                                enable_cold_pre_minsize=False,
+                            )
+                    else:
+                        pipeline.apply_profile(
+                            self.toolchain(),
+                            paths,
+                            bitcode_sha,
+                            stderr_check=stale.stale_profile_use_stderr,
+                            enable_cold_pre_minsize=False,
+                        )
+
+    def test_apply_profile_fails_closed_when_stderr_exceeds_capture_limit(self) -> None:
+        paths = self.paths()
+        paths.bitcode.write_bytes(b"BC\xc0\xde")
+        paths.merged_profile.write_bytes(b"prof")
+        warnings_file = paths.root / "apply-huge.txt"
+        warnings_file.write_text(missing("core.one") + "\n" + missing("core.two") + "\n", encoding="utf-8")
+        fake_opt = self._write_fake_opt(paths.root, warnings_file)
+        bitcode_sha = hashlib.sha256(paths.bitcode.read_bytes()).hexdigest()
+        with (
+            mock.patch.object(pipeline, "LARGE_OUTPUT_CHARS", 128),
+            mock.patch.object(pipeline, "_ensure_profile_prep_bitcode", return_value=paths.bitcode),
+            mock.patch.object(
+                pipeline,
+                "profile_use_argv",
+                lambda toolchain, paths, profile, **_kw: (
+                    str(fake_opt),
+                    "-o",
+                    str(paths.profile_use_base_bitcode),
+                ),
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+            self.assertRaisesRegex(PgsoError, "profile use stderr exceeded the 128 character capture limit"),
+        ):
+            pipeline.apply_profile(
+                self.toolchain(),
+                paths,
+                bitcode_sha,
+                stderr_check=stale.stale_profile_use_stderr,
+                enable_cold_pre_minsize=False,
+            )
+
+    def test_cold_pre_minsize_round_uses_large_cap_and_fails_closed_on_truncation(self) -> None:
+        paths = self.paths()
+        stage_dir = paths.root / "cold-pre"
+        stage_dir.mkdir()
+        after_prep = stage_dir / "after-prep.bc"
+        after_prep.write_bytes(b"BC\xc0\xde")
+        orig_proftext = stage_dir / "orig.proftext"
+        orig_proftext.write_text("# text\n", encoding="utf-8")
+        candidate_bc = stage_dir / "candidate.bc"
+        ctx = types.SimpleNamespace(
+            after_prep=after_prep,
+            orig_proftext=orig_proftext,
+            orig_summary="summary-ok",
+        )
+        warnings_text, _, _, _ = self._over_one_mib_warnings()
+        warnings_file = stage_dir / "cold-warnings.txt"
+        warnings_file.write_text(warnings_text, encoding="utf-8")
+        fake_opt = self._write_fake_opt(stage_dir, warnings_file)
+        tc = types.SimpleNamespace(opt=fake_opt, llvm_profdata=pathlib.Path("/bin/true"))
+
+        real_run_checked = pipeline.run_checked
+
+        def dispatch_run(argv, **kwargs):
+            if str(argv[0]) == str(fake_opt):
+                return real_run_checked(argv, **kwargs)
+            if "-o" in argv:
+                out = pathlib.Path(argv[argv.index("-o") + 1])
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_bytes(b"BC\xc0\xde")
+            elif len(argv) >= 2 and str(argv[-1]).endswith(".bc"):
+                pathlib.Path(argv[-1]).write_bytes(b"BC\xc0\xde")
+            return runner.CommandResult(tuple(argv), 0, "", "", 0.01)
+
+        with (
+            mock.patch.object(pipeline, "cold_pre_minsize_argv", side_effect=lambda _tc, *a, **_kw: ("fake-cpm", *a)),
+            mock.patch.object(pipeline, "_profile_summary_text", return_value="summary-ok"),
+            mock.patch.object(pipeline, "run_checked", side_effect=dispatch_run),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            renamed_profdata, marked_input = pipeline._prepare_cold_pre_minsize_round_inputs(
+                tc, paths, stage_dir, ctx, set(), 1
+            )
+            probe_captured = pipeline._run_cold_pre_minsize_warning_probe(
+                tc, paths, renamed_profdata, marked_input, 1
+            )
+            full_captured = pipeline._run_cold_pre_minsize_full_use(
+                tc, paths, renamed_profdata, marked_input, 1, candidate_bc
+            )
+        self.assertGreater(len(probe_captured), runner.MAX_CAPTURED_OUTPUT_CHARS)
+        self.assertNotIn("[pgso truncated", probe_captured)
+        self.assertGreater(len(full_captured), runner.MAX_CAPTURED_OUTPUT_CHARS)
+        self.assertNotIn("[pgso truncated", full_captured)
+
+        with (
+            mock.patch.object(pipeline, "LARGE_OUTPUT_CHARS", 128),
+            mock.patch.object(pipeline, "run_checked", side_effect=dispatch_run),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+            self.assertRaisesRegex(
+                PgsoError, "cold pre-minsize warning probe stderr exceeded the 128 character capture limit"
+            ),
+        ):
+            pipeline._run_cold_pre_minsize_warning_probe(tc, paths, renamed_profdata, marked_input, 2)
+
+        with (
+            mock.patch.object(pipeline, "LARGE_OUTPUT_CHARS", 128),
+            mock.patch.object(pipeline, "run_checked", side_effect=dispatch_run),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+            self.assertRaisesRegex(
+                PgsoError, "cold pre-minsize profile use stderr exceeded the 128 character capture limit"
+            ),
+        ):
+            pipeline._run_cold_pre_minsize_full_use(tc, paths, renamed_profdata, marked_input, 2, candidate_bc)
+
+    def test_startup_exempt_profile_uses_large_cap_and_fails_closed_on_truncation(self) -> None:
+        paths = self.paths()
+        paths.bitcode.write_bytes(b"BC\xc0\xde")
+        paths.merged_profile.write_bytes(b"prof")
+        paths.startup_profiles.mkdir(parents=True, exist_ok=True)
+        (paths.startup_profiles / "direct-help.profdata").write_bytes(b"prof")
+        bitcode_sha = hashlib.sha256(paths.bitcode.read_bytes()).hexdigest()
+        warnings_file = paths.root / "startup-huge.txt"
+        warnings_file.write_text(missing("core.one") + "\n" + missing("core.two") + "\n", encoding="utf-8")
+        fake_opt = self._write_fake_opt(paths.root, warnings_file)
+        tc = types.SimpleNamespace(opt=fake_opt, llvm_profdata=pathlib.Path("/bin/true"))
+
+        real_run_checked = pipeline.run_checked
+
+        def dispatch_run(argv, **kwargs):
+            if str(argv[0]) == str(fake_opt):
+                return real_run_checked(argv, **kwargs)
+            if "-o" in argv:
+                pathlib.Path(argv[argv.index("-o") + 1]).write_text("  foo:\n    Maximum function count: 1\n", encoding="utf-8")
+            return runner.CommandResult(tuple(argv), 0, "", "", 0.01)
+
+        with (
+            mock.patch.object(pipeline, "LARGE_OUTPUT_CHARS", 128),
+            mock.patch.object(pipeline, "_merge_profiles"),
+            mock.patch.object(pipeline, "_ensure_profile_prep_bitcode", return_value=paths.bitcode),
+            mock.patch.object(
+                pipeline,
+                "profile_use_argv",
+                lambda _tc, _p, _prof, output=None, **_kw: (str(fake_opt), "-o", str(output)),
+            ),
+            mock.patch.object(pipeline, "run_checked", side_effect=dispatch_run),
+            mock.patch.object(pipeline, "executed_functions", return_value={"foo"}),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+            self.assertRaisesRegex(
+                PgsoError, "startup probe profile use stderr exceeded the 128 character capture limit"
+            ),
+        ):
+            pipeline.exempt_cold_startup_functions(tc, paths, bitcode_sha, ("direct-help",))
+
+    def test_large_output_cap_is_64_mib_and_capture_clears_chunks(self) -> None:
+        self.assertEqual(64 * 1024 * 1024, runner.LARGE_OUTPUT_CHARS)
+        capture = runner._BoundedCapture(1024)
+        capture.append("hello ")
+        capture.append("world")
+        self.assertEqual("hello world", capture.take_text())
+        self.assertEqual(0, len(capture.chunks))
+
+    def test_real_llvm_probe_handles_over_one_mib_of_missing_function_warnings(self) -> None:
+        llvm_candidates = [
+            pathlib.Path(env)
+            for env in (os.environ.get("FX_PGSO_TEST_LLVM_BIN"), os.environ.get("FX_PGSO_LLVM_BIN"))
+            if env
+        ] + [
+            pathlib.Path("/opt/homebrew/opt/llvm@22/bin"),
+            pathlib.Path("/usr/local/opt/llvm@22/bin"),
+        ]
+        if opt_in_path := shutil.which("opt"):
+            llvm_candidates.append(pathlib.Path(opt_in_path).parent)
+        llvm_bin = next(
+            (root for root in llvm_candidates if (root / "opt").is_file() and (root / "llvm-profdata").is_file()),
+            None,
+        )
+        if llvm_bin is None:
+            self.skipTest("real LLVM opt and llvm-profdata are required")
+        version = subprocess.run([str(llvm_bin / "opt"), "--version"], capture_output=True, text=True, check=True)
+        if "version 22." not in version.stdout:
+            self.skipTest("LLVM 22 opt is required")
+
+        paths = self.paths()
+        # Generate real LLVM IR whose missing-function warnings exceed 1 MiB.
+        missing_count = 7000
+        ir_lines = [
+            'define i32 @present_in_profile() { ret i32 0 }',
+            *(
+                f'define void @"core.stale.long_function_name_padding_for_over_one_mib_{index:05d}__func_{index}"() {{ ret void }}'
+                for index in range(missing_count)
+            ),
+        ]
+        ir_path = paths.root / "many.ll"
+        ir_path.write_text("\n".join(ir_lines) + "\n", encoding="utf-8")
+        subprocess.run([str(llvm_bin / "opt"), str(ir_path), "-o", str(paths.bitcode)], check=True, capture_output=True)
+
+        proftext = paths.root / "night.proftext"
+        proftext.write_text(
+            "# IR level Instrumentation Flag\n:ir\n\n"
+            "present_in_profile\n# Func Hash:\n0\n# Num Counters:\n1\n# Counter Values:\n10\n",
+            encoding="utf-8",
+        )
+        subprocess.run(
+            [str(llvm_bin / "llvm-profdata"), "merge", "--binary", str(proftext), "-o", str(paths.merged_profile)],
+            check=True,
+            capture_output=True,
+        )
+        tc = types.SimpleNamespace(
+            opt=llvm_bin / "opt",
+            llvm_bin=llvm_bin,
+            llvm_profdata=llvm_bin / "llvm-profdata",
+            target="aarch64-macos",
+        )
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            found = stale.probe_profile_use(tc, paths, frozenset())
+        probe_log = json.loads((paths.logs / "stale-profile-probe.json").read_text(encoding="utf-8"))
+        self.assertGreater(probe_log["stderr_total_chars"], runner.MAX_CAPTURED_OUTPUT_CHARS)
+        self.assertFalse(probe_log["stderr_truncated"])
+        self.assertEqual(missing_count, len(found.missing))
+        self.assertIn("core.stale.long_function_name_padding_for_over_one_mib_00000__func_0", found.missing)
+        self.assertIn(
+            f"core.stale.long_function_name_padding_for_over_one_mib_{missing_count - 1:05d}__func_{missing_count - 1}",
+            found.missing,
+        )
 
 
 class FidelityTests(unittest.TestCase):

@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
 import { owesTerminal, refusalAfterStop, refusalOfStoppedTerminal, requireTerminalScope, stopBusyReader } from "./busy-terminal";
-import { DONE, FRAME_BYTES, PROMPT_ROW, TIMEOUT, TRANSCRIPT_VIEW_HINT, endedFrames, exitStatus, frameFacts, historyWritten, measureResizes, outputEvents, owedFrameTails, paintedRead, partialFrames, progressSent, resumeWithLiveTurn, type OutputEvent } from "./resume-fill-harness";
+import { DONE, FRAME_BYTES, PROMPT_ROW, TIMEOUT, TRANSCRIPT_VIEW_HINT, endedFrames, exitStatus, frameFacts, historyWritten, measureResizes, outputEvents, owedFrameTails, paintedRead, partialFrames, progressSent, resumeWithLiveTurn, scrollbackFacts, settledScrollbackRead, type OutputEvent } from "./resume-fill-harness";
 import { composerContains, tmuxAvailable, turnSettled } from "./tmux-helpers";
 
 /// The stress cases run only with `FX_RESUME_FILL_STRESS=1`. They take
@@ -105,6 +105,54 @@ describe("the harness reads only what fx traces after the stop", () => {
     const last = trace.lastIndexOf("transcript_transition_commit state=");
     expect(last).toBeGreaterThan(first);
     expect(refusalAfterStop(trace, beforeStop.length)).toBe(last);
+  });
+
+  test("a control write refused after the stop (progress owed with blocked=true) counts as a refusal", () => {
+    // When the 5 s progress report is the first write to hit EAGAIN on a
+    // stopped terminal, writeControlBytes sets blocked=true and queues the
+    // control bytes without logging err=WouldBlock; fx then plans no frames.
+    const controlRefusal =
+      "4 [terminal] terminal_state owed_bytes=0 blocked=true\n" +
+      "4 [terminal] terminal_state owed_bytes=11 blocked=true\n" +
+      "4 [terminal] progress owed bytes=11 owed_total=11 owed_progress=1 owed_titles=0\n";
+    const trace = beforeStop + controlRefusal;
+    const expected = trace.indexOf("terminal_state owed_bytes=11 blocked=true", beforeStop.length);
+    expect(refusalAfterStop(trace, beforeStop.length)).toBe(expected);
+  });
+
+  test("an in-flight frame tail before err=WouldBlock and commit is not mistaken for a control refusal", () => {
+    const inFlightFrame =
+      "4 [terminal] frame owed bytes=3054\n" +
+      "4 [terminal] terminal_state owed_bytes=3054 blocked=true\n";
+    expect(refusalAfterStop(beforeStop + inFlightFrame, beforeStop.length)).toBeNull();
+  });
+
+  test("dropped control or frame bytes after the stop never count as a control refusal", () => {
+    const canDrop =
+      "4 [terminal] terminal_state owed_bytes=1 blocked=true\n" +
+      "4 [terminal] progress dropped bytes=11 owed_total=1: the queue is full\n";
+    const deinitDrop =
+      "4 [terminal] terminal_state owed_bytes=11 blocked=true\n" +
+      "4 [terminal] progress owed bytes=11 owed_total=11 owed_progress=1 owed_titles=0\n" +
+      "5 [terminal] owed control bytes dropped bytes=11 reason=deinit\n" +
+      "5 [terminal] terminal_state owed_bytes=0 blocked=false\n";
+    const queueFullDrop =
+      "4 [terminal] terminal_state owed_bytes=4096 blocked=true\n" +
+      "4 [terminal] progress owed bytes=11 owed_total=4096 owed_progress=1 owed_titles=0\n" +
+      "5 [terminal] progress dropped bytes=11 owed_total=4096: the queue is full\n";
+    const hangupDrop =
+      "4 [terminal] terminal_state owed_bytes=11 blocked=true\n" +
+      "5 [terminal] owed bytes dropped: the terminal hung up owed=11\n" +
+      "5 [terminal] terminal_state owed_bytes=0 blocked=false\n";
+    const frameDrop =
+      "4 [terminal] terminal_state owed_bytes=11 blocked=true\n" +
+      "5 [terminal] owed frame bytes dropped bytes=512 reason=deinit\n";
+    const drainedLater =
+      "4 [terminal] terminal_state owed_bytes=11 blocked=true\n" +
+      "5 [terminal] terminal_state owed_bytes=0 blocked=false\n";
+    for (const tail of [canDrop, deinitDrop, queueFullDrop, hangupDrop, frameDrop, drainedLater]) {
+      expect(refusalAfterStop(beforeStop + tail, beforeStop.length)).toBeNull();
+    }
   });
 
   // The reader stops only where fx owes the terminal nothing and is not
@@ -214,6 +262,19 @@ describe("the harness reads tmux only while fx owes the terminal nothing", () =>
     const after = cutTurnEnd + "3 [terminal] terminal_state owed_bytes=0 blocked=false\n3 [terminal] owed bytes drained\n";
     expect(paintedRead(pane, drained, after, turnEnded)).toBe(false);
     expect(paintedRead(pane, after, after, turnEnded)).toBe(true);
+  });
+
+  test("scrollback capture waits until history catchup is settled, no new commit lands, and tmux is outside a synchronized frame", () => {
+    const pendingCatchup = drained +
+      "2 [scroll] transcript_transition_commit state=stable start=14988 visual_offset=14988 history_visual_offset=14986\n";
+    const settled = pendingCatchup +
+      "3 [scroll] transcript_transition_commit state=stable start=14988 visual_offset=14988 history_visual_offset=14988\n";
+    const nextFrame = settled +
+      "4 [scroll] transcript_transition_commit state=stable start=14988 visual_offset=14988 history_visual_offset=14988\n";
+    expect(settledScrollbackRead(pendingCatchup, pendingCatchup, true)).toBe(false);
+    expect(settledScrollbackRead(settled, nextFrame, true)).toBe(false);
+    expect(settledScrollbackRead(settled, settled, false)).toBe(false);
+    expect(settledScrollbackRead(settled, settled, true)).toBe(true);
   });
 });
 
@@ -558,13 +619,16 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
   }, TIMEOUT * 6);
 
   test("a key typed while the history is owed: the frame that shows it writes no history row, and the fill goes on", async () => {
-    // A small budget keeps the fill going for many frames, so the key comes
-    // while rows are owed (`tests/tla/flow_ledger/FlowLedger.tla` KeyBeforeSlices).
+    // Hold the fill until the composer is visible, then release before typing
+    // so `fill_yields_to_input` (not the test hold) keeps the key's frame free
+    // of history rows while slices are actively running
+    // (`tests/tla/flow_ledger/FlowLedger.tla` KeyBeforeSlices).
     const key = "Q";
     const result = await resumeWithLiveTurn({
       lines: 3000,
       send: "launch",
       sliceBytes: 4096,
+      holdFill: true,
       typedKey: key,
       duringFill: async (terminal, trace, steps) => {
         await terminal.waitForComposer(TIMEOUT);
@@ -906,6 +970,45 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
       },
     });
     expect(result.scrollback).toEqual({ history_rows: 3000, repeats: 0, out_of_order: 0, first_missing: [] });
+    expect(result.prompt_rows).toBe(1);
+  }, TIMEOUT * 6);
+
+  test("a resize while FX_TEST_HISTORY_FILL_RELEASE is active keeps history held until release, then writes every row once", async () => {
+    let traceAtHold = "";
+    let rowsWhileHeld = -1;
+    let traceAfterFill = "";
+    // 1000 long lines wrap to ~7400 rows at 60 columns, fitting inside tmux's
+    // 10000-row history-limit allocated for the initial 100-column pane.
+    const result = await resumeWithLiveTurn({
+      lines: 1000,
+      send: "launch",
+      holdFill: true,
+      duringFill: async (terminal, trace, steps) => {
+        await terminal.waitForComposer(TIMEOUT);
+        if (historyWritten(trace())) throw new Error("History was written before resize while held.");
+        await terminal.resizeWindow(100, 30);
+        await terminal.waitForComposer(TIMEOUT);
+        await terminal.resizeWindow(60, 20);
+        await terminal.waitForComposer(TIMEOUT);
+        // Paint and observe a key at the resized geometry so any post-resize
+        // frame has committed before checking that history stayed held.
+        await terminal.sendLiteral("R");
+        await terminal.waitForPane((pane) => composerContains(pane, "R"), TIMEOUT);
+        await terminal.sendKeys("BSpace");
+        await terminal.waitForComposer(TIMEOUT);
+        traceAtHold = trace();
+        rowsWhileHeld = scrollbackFacts(await terminal.captureFullScrollback(), 1000).history_rows;
+        if (historyWritten(traceAtHold)) throw new Error("History drained on resize while FX_TEST_HISTORY_FILL_RELEASE was held.");
+        steps.releaseFill();
+      },
+      afterFill: async (_terminal) => {
+        traceAfterFill = "settled";
+      },
+    });
+    expect(traceAtHold).toContain("transcript_history_fill_hold state=held reason=test_history_fill_held");
+    expect(rowsWhileHeld).toBeLessThan(100);
+    expect(traceAfterFill).toBe("settled");
+    expect(result.scrollback).toEqual({ history_rows: 1000, repeats: 0, out_of_order: 0, first_missing: [] });
     expect(result.prompt_rows).toBe(1);
   }, TIMEOUT * 6);
 });

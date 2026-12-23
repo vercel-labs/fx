@@ -1674,22 +1674,32 @@ export class TmuxSession {
   }
 
   // Interrupt active work: the first Escape arms the interrupt gesture, and a
-  // confirming press within the one-second window cancels. The confirm press
-  // is retried once when a runner stall let the arm expire between presses
-  // (the hint reappearing means the second press re-armed instead of firing).
+  // confirming press within the one-second window cancels. Poll for the armed
+  // hint to clear before retrying so a slow repaint never emits a spurious
+  // third Escape whose 0x1b byte can pair with a following key (such as the
+  // slash in /quit) as a Meta sequence. When a runner stall let the arm expire
+  // and the second press re-armed, retry once inside the new 1000ms window and
+  // wait for the hint to clear before returning.
   async sendInterruptEscapePair(hintTimeoutMs = 15_000): Promise<void> {
-    await this.sendKeys("Escape");
-    await this.waitForText("esc again to interrupt", hintTimeoutMs);
-    await sleep(150);
-    await this.sendKeys("Escape");
-    await sleep(250);
-    const pane = await this.capturePane();
-    if (
+    const hasInterruptHint = (pane: string): boolean =>
       pane.includes("esc again to interrupt") ||
       pane.includes("esc esc interrupt") ||
-      pane.includes("esc esc to interrupt")
-    ) {
+      pane.includes("esc esc to interrupt");
+    const confirmSettleMs = 600;
+    const pollMs = 40;
+    await this.sendKeys("Escape");
+    await this.waitForPane(hasInterruptHint, hintTimeoutMs);
+    await sleep(150);
+    const confirmSentAt = Date.now();
+    await this.sendKeys("Escape");
+    let pane = await this.capturePane();
+    while (hasInterruptHint(pane) && Date.now() - confirmSentAt < confirmSettleMs) {
+      await sleep(pollMs);
+      pane = await this.capturePane();
+    }
+    if (hasInterruptHint(pane)) {
       await this.sendKeys("Escape");
+      await this.waitForPane((current) => !hasInterruptHint(current), hintTimeoutMs);
     }
   }
 

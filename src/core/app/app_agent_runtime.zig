@@ -1965,7 +1965,7 @@ pub fn Runtime(comptime App: type) type {
             // itself as requests go. A typed /compact there writes fx's own
             // summary instead, so fx asks first, and the question replaces
             // the note about saved thinking.
-            const asked = job.provider == .gateway and deps.agent_stream_provider.providerCompaction(job.model) != null;
+            const asked = deps.agent_stream_provider.providerCompaction(job.model) != null;
             const capabilities = agent_runtime.manualCompactionCapabilities(&deps, arena, job.model);
             const settings = agent.worker.effectiveAgentTurnSettings();
             var provider_options = model_capabilities.resolveProviderOptionsForCapabilities(capabilities, settings.effort, settings.fast_mode);
@@ -5157,7 +5157,7 @@ test "app direct ask delivers semantic presentation through the runtime sink" {
                 semantic_events[semantic_event_count] = .thematic_rule;
                 semantic_event_count += 1;
             },
-            .text, .attempt_start, .operational_text_shown, .attempt_restart, .assistant_tail, .staged_assistant_tail => {},
+            .text, .attempt_start, .operational_text_shown, .cancelled_held_begin, .cancelled_held_end, .attempt_restart, .assistant_tail, .staged_assistant_tail => {},
         },
         else => {},
     };

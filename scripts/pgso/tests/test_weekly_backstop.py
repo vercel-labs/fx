@@ -1,0 +1,314 @@
+"""Tests for the weekly PGSO E2E backstop driver and workflow."""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import tempfile
+import unittest
+
+from scripts.pgso import weekly_backstop
+from scripts.tests.workflow_text import workflow_jobs
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
+WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "pgso-weekly-e2e.yml"
+RELEASE_PATH = REPO_ROOT / ".github" / "workflows" / "release.yml"
+
+
+class FakeGh:
+    def __init__(self, open_issues: list[dict[str, object]] | None = None) -> None:
+        self.open_issues: list[dict[str, object]] = list(open_issues or [])
+        self.calls: list[tuple[tuple[str, ...], str | None]] = []
+        self._next_number = max((int(i["number"]) for i in self.open_issues), default=900) + 1
+
+    def __call__(self, args: list[str] | tuple[str, ...], stdin: str | None) -> str:
+        argv = tuple(args)
+        self.calls.append((argv, stdin))
+        if argv[:2] == ("issue", "list"):
+            return json.dumps(self.open_issues)
+        if argv[:2] == ("issue", "create"):
+            title = argv[argv.index("--title") + 1]
+            number = self._next_number
+            self._next_number += 1
+            self.open_issues.append({"number": number, "title": title})
+            return f"https://github.com/vercel-labs/fx/issues/{number}\n"
+        if argv[:2] == ("issue", "close"):
+            number = int(argv[2])
+            self.open_issues = [i for i in self.open_issues if int(i["number"]) != number]
+            return ""
+        if argv[:2] == ("issue", "comment"):
+            return ""
+        raise AssertionError(f"unexpected gh call: {argv!r}")
+
+
+class WeeklyBackstopResolveTests(unittest.TestCase):
+    def test_select_latest_dry_run_picks_first_run_with_all_three_unexpired_candidates(self) -> None:
+        sha_old = "a" * 40
+        sha_new = "b" * 40
+        runs = [
+            {"id": 100, "conclusion": "success", "head_sha": sha_new, "html_url": "https://example/runs/100"},
+            {"id": 99, "conclusion": "success", "head_sha": sha_old, "html_url": "https://example/runs/99"},
+        ]
+        artifacts_by_run = {
+            100: [
+                {"id": 1, "name": f"pgso-linux-arm64-candidate-{sha_new}-attempt-1", "expired": False},
+                {"id": 2, "name": f"pgso-linux-x86_64-candidate-{sha_new}-attempt-1", "expired": True},
+                {"id": 3, "name": f"pgso-candidate-{sha_new}-attempt-1", "expired": False},
+            ],
+            99: [
+                {"id": 11, "name": f"pgso-linux-arm64-candidate-{sha_old}-attempt-1", "expired": False},
+                {"id": 12, "name": f"pgso-linux-x86_64-candidate-{sha_old}-attempt-1", "expired": False},
+                {"id": 13, "name": f"pgso-candidate-{sha_old}-attempt-1", "expired": False},
+            ],
+        }
+        chosen = weekly_backstop.select_dry_run(runs, lambda run_id: artifacts_by_run[run_id])
+        self.assertEqual(chosen["run_id"], 99)
+        self.assertEqual(chosen["source_sha"], sha_old)
+        self.assertEqual(
+            chosen["artifacts"],
+            {
+                "aarch64-linux": 11,
+                "x86_64-linux": 12,
+                "aarch64-macos": 13,
+            },
+        )
+
+
+class WeeklyBackstopVerdictTests(unittest.TestCase):
+    def test_verdict_distinguishes_pgso_only_from_control_also_failed(self) -> None:
+        self.assertEqual(
+            weekly_backstop.classify_outcome(candidate_passed=True, control_passed=None),
+            "passed",
+        )
+        self.assertEqual(
+            weekly_backstop.classify_outcome(candidate_passed=False, control_passed=True),
+            "pgso_only_failure",
+        )
+        self.assertEqual(
+            weekly_backstop.classify_outcome(candidate_passed=False, control_passed=False),
+            "control_also_failed",
+        )
+        self.assertEqual(
+            weekly_backstop.classify_outcome(candidate_passed=False, control_passed=None),
+            "control_check_error",
+        )
+
+
+class WeeklyBackstopReportingTests(unittest.TestCase):
+    def test_opens_one_issue_only_for_pgso_only_failures_and_dedupes_per_file(self) -> None:
+        gh = FakeGh()
+        results = [
+            {
+                "target": "aarch64-linux",
+                "test_file": "cli.test.ts",
+                "scenario": "verify-cli",
+                "verdict": "pgso_only_failure",
+                "error": "candidate exited 1 while control passed",
+            },
+            {
+                "target": "x86_64-linux",
+                "test_file": "cli.test.ts",
+                "scenario": "verify-cli",
+                "verdict": "pgso_only_failure",
+                "error": "candidate exited 1 while control passed",
+            },
+            {
+                "target": "aarch64-macos",
+                "test_file": "tui-resize.test.ts",
+                "scenario": "verify-tui-resize",
+                "verdict": "control_also_failed",
+                "error": "both candidate and control timed out",
+            },
+            {
+                "target": "aarch64-linux",
+                "test_file": "toolbox.test.ts",
+                "scenario": "verify-toolbox",
+                "verdict": "passed",
+                "error": None,
+            },
+        ]
+        actions = weekly_backstop.report_issues(
+            results,
+            repo="vercel-labs/fx",
+            run_url="https://github.com/vercel-labs/fx/actions/runs/123",
+            dry_run_url="https://github.com/vercel-labs/fx/actions/runs/100",
+            source_sha="c" * 40,
+            gh=gh,
+        )
+        created = [c for c in gh.calls if c[0][:2] == ("issue", "create")]
+        self.assertEqual(len(created), 1)
+        self.assertEqual(
+            created[0][0][created[0][0].index("--title") + 1],
+            weekly_backstop.issue_title_for_file("cli.test.ts"),
+        )
+        self.assertIn("aarch64-linux", created[0][1] or "")
+        self.assertIn("x86_64-linux", created[0][1] or "")
+        self.assertEqual(actions["opened"], ["cli.test.ts"])
+        self.assertEqual(actions["ignored_control_failures"], ["tui-resize.test.ts"])
+
+        # Second run with same PGSO-only failure comments instead of creating a duplicate.
+        actions2 = weekly_backstop.report_issues(
+            results,
+            repo="vercel-labs/fx",
+            run_url="https://github.com/vercel-labs/fx/actions/runs/124",
+            dry_run_url="https://github.com/vercel-labs/fx/actions/runs/101",
+            source_sha="d" * 40,
+            gh=gh,
+        )
+        created2 = [c for c in gh.calls if c[0][:2] == ("issue", "create")]
+        self.assertEqual(len(created2), 1)
+        self.assertEqual(actions2["commented"], ["cli.test.ts"])
+
+        # Third run where only two of three targets report passed does NOT close the issue.
+        partial_passing = [
+            {
+                "target": "aarch64-linux",
+                "test_file": "cli.test.ts",
+                "scenario": "verify-cli",
+                "verdict": "passed",
+                "error": None,
+            },
+            {
+                "target": "x86_64-linux",
+                "test_file": "cli.test.ts",
+                "scenario": "verify-cli",
+                "verdict": "passed",
+                "error": None,
+            },
+        ]
+        actions_partial = weekly_backstop.report_issues(
+            partial_passing,
+            repo="vercel-labs/fx",
+            run_url="https://github.com/vercel-labs/fx/actions/runs/125",
+            dry_run_url="https://github.com/vercel-labs/fx/actions/runs/102",
+            source_sha="e" * 40,
+            gh=gh,
+        )
+        self.assertEqual(actions_partial["closed"], [])
+        self.assertEqual(len(gh.open_issues), 1)
+
+        # Fourth run where all three targets report passed closes the open issue.
+        all_passing = [
+            *partial_passing,
+            {
+                "target": "aarch64-macos",
+                "test_file": "cli.test.ts",
+                "scenario": "verify-cli",
+                "verdict": "passed",
+                "error": None,
+            },
+        ]
+        actions3 = weekly_backstop.report_issues(
+            all_passing,
+            repo="vercel-labs/fx",
+            run_url="https://github.com/vercel-labs/fx/actions/runs/126",
+            dry_run_url="https://github.com/vercel-labs/fx/actions/runs/103",
+            source_sha="f" * 40,
+            gh=gh,
+        )
+        self.assertEqual(actions3["closed"], ["cli.test.ts"])
+        self.assertEqual(gh.open_issues, [])
+
+
+class WeeklyBackstopRunAndErrorTests(unittest.TestCase):
+    def test_run_backstop_shard_records_pgso_only_failure_when_candidate_fails_and_control_passes(self) -> None:
+        from unittest import mock
+        from scripts.pgso import corpus as pgso_corpus
+
+        loaded = pgso_corpus.load_corpus(REPO_ROOT / "scripts/pgso/corpus.json", repo_root=REPO_ROOT)
+        with tempfile.TemporaryDirectory(prefix="fx-weekly-run-") as tmp:
+            root = pathlib.Path(tmp)
+            cand = root / "cand"
+            ctrl = root / "ctrl"
+            cand.write_bytes(b"#!/bin/sh\nexit 1\n")
+            ctrl.write_bytes(b"#!/bin/sh\nexit 0\n")
+            cand.chmod(0o755)
+            ctrl.chmod(0o755)
+            fake_check = pgso_corpus.ControlCheck(
+                scenario="verify-toolbox",
+                status="passed",
+                verdict="passes on control: possible PGSO fault",
+                elapsed_seconds=1.2,
+                error=None,
+            )
+            with (
+                mock.patch.object(
+                    weekly_backstop,
+                    "_run_behavior_scenarios",
+                    side_effect=pgso_corpus.PgsoError("candidate failed"),
+                ),
+                mock.patch.object(weekly_backstop, "_check_on_control", return_value=fake_check),
+            ):
+                out_path = weekly_backstop.run_backstop_shard(
+                    loaded,
+                    target="x86_64-linux",
+                    shard_id="backstop-01",
+                    scenario_names=("verify-toolbox",),
+                    candidate_binary=cand,
+                    control_binary=ctrl,
+                    output_dir=root / "out",
+                    bun="bun",
+                )
+            doc = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(doc["results"]), 1)
+            row = doc["results"][0]
+            self.assertEqual(row["verdict"], "pgso_only_failure")
+            self.assertEqual(row["control_note"], "passes on control: possible PGSO fault")
+            self.assertIn("candidate failed", row["error"])
+
+    def test_main_formats_malformed_json_as_single_error_line(self) -> None:
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory(prefix="fx-weekly-bad-json-") as tmp:
+            root = pathlib.Path(tmp)
+            (root / "results.json").write_text("{not valid json", encoding="utf-8")
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                rc = weekly_backstop.main(
+                    [
+                        "report",
+                        "--results-dir",
+                        str(root),
+                        "--repo",
+                        "vercel-labs/fx",
+                        "--run-url",
+                        "https://example/runs/1",
+                        "--dry-run-url",
+                        "https://example/runs/2",
+                        "--source-sha",
+                        "a" * 40,
+                    ]
+                )
+            self.assertEqual(rc, 1)
+            lines = [line for line in stderr.getvalue().splitlines() if line.strip()]
+            self.assertEqual(len(lines), 1)
+            self.assertTrue(lines[0].startswith("PGSO weekly backstop failed:"))
+
+
+class WeeklyBackstopWorkflowTests(unittest.TestCase):
+    def test_workflow_is_scheduled_non_blocking_and_not_called_by_release(self) -> None:
+        self.assertTrue(WORKFLOW_PATH.is_file(), f"missing {WORKFLOW_PATH}")
+        text = WORKFLOW_PATH.read_text(encoding="utf-8")
+        self.assertIn("schedule:", text)
+        self.assertIn("workflow_dispatch:", text)
+        self.assertNotIn("pull_request:", text)
+        self.assertNotIn("merge_group:", text)
+        self.assertIn('FX_SOUND: "0"', text)
+        self.assertIn('AI_GATEWAY_API_KEY: ""', text)
+        self.assertIn('VERCEL_OIDC_TOKEN: ""', text)
+        self.assertNotIn("pgso-weekly-e2e.yml", RELEASE_PATH.read_text(encoding="utf-8"))
+        jobs = workflow_jobs(text)
+        self.assertIn("resolve", jobs)
+        self.assertIn("report", jobs)
+        resolve_job = jobs["resolve"]
+        checkout_pos = resolve_job.find("ref: ${{ steps.resolve.outputs.source_sha }}")
+        plan_pos = resolve_job.find("python3 -m scripts.pgso.weekly_backstop plan")
+        self.assertGreater(checkout_pos, 0, "resolve must check out source_sha before planning shards")
+        self.assertLess(checkout_pos, plan_pos)
+        for name, job in jobs.items():
+            self.assertIn("timeout-minutes:", job, f"{name} missing timeout-minutes")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -17,6 +17,7 @@ import { waitForNewTraceReport } from "./trace-report";
 import { solidPng } from "./fixtures/image-encoding";
 import { bunSpawnFx } from "./fx-spawn";
 import { pidWrittenTo, processAlive, signalProcess } from "./process-alive";
+import { parseToolResultJson } from "./tool-result-json";
 
 describe("bearer token file", () => {
   function useFile(f: ReturnType<typeof fixture>, token = "first-file-token") {
@@ -814,7 +815,7 @@ describe("configured providers", () => {
       if (resumed.code !== 0) throw new Error(resumed.stdout + resumed.stderr);
       const resumedRequests = f.requests.slice(4);
       const resumedResult = resumedRequests.find(request => request.body.messages.at(-1)?.role === "tool")!.body.messages.at(-1).content;
-      if (!JSON.parse(resumedResult).ok) throw new Error(resumedResult);
+      if (!parseToolResultJson(resumedResult).ok) throw new Error(resumedResult);
       expect(resumedRequests).toHaveLength(4);
       // The child keeps the connection it was made with; the parent uses its new one.
       const resumedChild = resumedRequests.filter(request => isChildRequest(request.body));
@@ -857,8 +858,8 @@ describe("configured providers", () => {
         if (result.code !== 0) throw new Error(result.stdout + result.stderr);
         id = JSON.parse(result.stdout).session_id;
         const returned = f.requests.filter(request => request.body.model === "local-model" && request.body.messages.at(-1)?.role === "tool").at(-1)!.body.messages.at(-1).content;
-        if (!JSON.parse(returned).ok) throw new Error(returned);
-        expect(JSON.parse(returned).ok).toBe(true);
+        if (!parseToolResultJson(returned).ok) throw new Error(returned);
+        expect(parseToolResultJson(returned).ok).toBe(true);
       }
       const childRequests = f.requests.filter(request => request.body.model === "child-model");
       // Only the child model's own small context window makes the child compact.

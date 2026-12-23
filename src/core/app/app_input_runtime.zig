@@ -1087,6 +1087,9 @@ pub fn Runtime(comptime App: type) type {
                 .stalled => .stalled,
                 .session_switch => .session_reset,
             });
+            if (comptime @hasField(@TypeOf(app.terminal_input_runtime), "paste_reply_filter")) {
+                app.terminal_input_runtime.paste_reply_filter.reset();
+            }
             // Its sender may only have paused: what it still sends is dropped.
             app.input_runtime.late_paste.begin(owner, now);
             // A menu that borrows the composer for its search acts on Enter,
@@ -1135,6 +1138,8 @@ pub fn Runtime(comptime App: type) type {
                 .cancel_pending = interrupt_rt.hasActiveOperation(app, agent),
                 .question_freeform_selected = agent.question_prompt.isFreeformSelected(),
                 .orphan_control_string = strictControlStringWindowActive(app, agent),
+                .decision_surface_focused = orphanControlStringSurfaceActive(app, agent),
+                .cpr_fence_active = cprFenceActive(app, agent),
                 .paste_marker_no_idle_timeout = pasteMarkerNoIdleTimeoutActive(app, agent),
             };
         }
@@ -1176,16 +1181,52 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
+        pub const ReplayByte = struct {
+            byte: u8,
+            untrusted: bool = false,
+        };
+
+        fn replayByteFromIngress(ingress: input_action.TerminalInputIngress) ?ReplayByte {
+            const byte = ingress.replay_byte_after_routing orelse return null;
+            return .{
+                .byte = byte,
+                .untrusted = ingress.replay_byte_untrusted,
+            };
+        }
+
+        fn ingressEventFromReplay(ingress: input_action.TerminalInputIngress) bool {
+            const event = ingress.event orelse return false;
+            return switch (event) {
+                .raw => |raw| raw.from_control_string_replay,
+                .action => |decoded| decoded.from_control_string_replay,
+                .paste_byte => false,
+            };
+        }
+
+        fn isUntrustedDecisionBlockedAction(action: input_action.Action) bool {
+            return switch (action) {
+                // Bracketed-paste framing and no-op ignore stay intact so a
+                // paste whose `ESC[200` prefix passed through a cursor probe is
+                // still framed as a paste. Every other untrusted action,
+                // including `.escape`, is dropped with a trace on decision and
+                // auth surfaces so no terminal reply byte (such as a late ST
+                // `ESC \` or timed-out CPR `ESC`) can ever approve, answer, or
+                // cancel a prompt (`RULES.md` R4.1).
+                .paste_start, .paste_end, .ignore => false,
+                else => true,
+            };
+        }
+
         pub fn handleTerminalInputIngressWithLimits(
             app: *App,
             ingress: input_action.TerminalInputIngress,
             input_limits: paste_framing.InputLimits,
             max_prompt_history: usize,
-        ) !?u8 {
+        ) !?ReplayByte {
             if (!ingress.has_routing_work()) return null;
             observeComposerClipboardCovers(app);
             defer observeComposerClipboardCovers(app);
-            if (try dropLatePasteEvent(app, ingress)) return ingress.replay_byte_after_routing;
+            if (try dropLatePasteEvent(app, ingress)) return replayByteFromIngress(ingress);
             if (ingress.event) |event| {
                 const user_key = switch (event) {
                     .paste_byte, .raw => true,
@@ -1205,7 +1246,14 @@ pub fn Runtime(comptime App: type) type {
             defer {
                 const paste_is_active = terminalPasteActive(app);
                 if (!paste_was_active and paste_is_active) {
-                    shell_runtime.suspendResizeCursorProbeForPaste(&app.terminal_input_runtime.terminal_cursor_probe);
+                    const native_clear_waiting = if (comptime @hasField(@TypeOf(app.terminal_input_runtime), "native_clear_probe"))
+                        app.terminal_input_runtime.native_clear_probe.active() or
+                            app.terminal_input_runtime.native_clear_probe.awaitingLateResponse()
+                    else
+                        false;
+                    if (!native_clear_waiting) {
+                        shell_runtime.suspendResizeCursorProbeForPaste(&app.terminal_input_runtime.terminal_cursor_probe);
+                    }
                 } else if (paste_was_active and !paste_is_active) {
                     shell_runtime.resumeResizeCursorProbeAfterPaste(
                         &app.terminal_input_runtime.terminal_cursor_probe,
@@ -1226,21 +1274,25 @@ pub fn Runtime(comptime App: type) type {
             // The open agent list takes every key first: the agent it shows
             // is a preview.
             if (ingress.event) |event| {
-                if (try routeAgentsMenuInput(app, event, ingress.chord != null)) return ingress.replay_byte_after_routing;
+                if (try routeAgentsMenuInput(app, event, ingress.chord != null)) return replayByteFromIngress(ingress);
             }
 
             // A chord the profile binds claims its key before the original
             // event routes. A replayed byte arrives as its own ingress without
             // a chord, so a byte such as 6 never reads as Ctrl+F here.
             if (ingress.chord) |chord| {
-                if (!ingressCancelPending(ingress) and try routeBoundChord(app, agents.screenAgentOf(app), chord)) return ingress.replay_byte_after_routing;
+                if (!ingressCancelPending(ingress) and !ingressEventFromReplay(ingress) and
+                    try routeBoundChord(app, agents.screenAgentOf(app), chord))
+                {
+                    return replayByteFromIngress(ingress);
+                }
                 // A named key that fx ignores, such as an unbound Alt chord or
                 // a bound one that does not run while a turn runs, is still a
                 // key the person pressed, so it ends every armed double press.
                 if (ingressIgnored(ingress)) endArmedPresses(app, "ignored_key");
             }
 
-            var replay_byte = ingress.replay_byte_after_routing;
+            var replay_byte = replayByteFromIngress(ingress);
             if (ingress.event) |event| {
                 switch (event) {
                     .paste_byte => |byte| {
@@ -1255,6 +1307,55 @@ pub fn Runtime(comptime App: type) type {
                         max_prompt_history,
                     ),
                     .action => |decoded| {
+                        const screen_agent = agents.screenAgentOf(app);
+                        if (decoded.from_control_string_replay and
+                            decoded.action == .ignore and
+                            ingress.discarded == .all and
+                            decisionSurfaceActiveForReplayGuard(app, screen_agent))
+                        {
+                            // Any byte discarded by orphan CSI, abrupt orphan
+                            // control string (`BEL`/`CAN`/`SUB`), or bare C1 on
+                            // a decision surface latches the sticky dropped-input
+                            // guard so a following Enter cannot affirm an
+                            // unchanged default selection (`RULES.md` R4.1, R3.8).
+                            // Cleared ONLY on explicit trusted arrow navigation
+                            // or surface closure, never on DA1 completion.
+                            app.terminal_input_runtime.decision_dropped_input_guard = true;
+                            return replay_byte;
+                        }
+                        if (decoded.from_control_string_replay and isUntrustedDecisionBlockedAction(decoded.action)) {
+                            if (comptime runtime_profile.allows(App, .native_auth)) {
+                                if (authPickerShows(app, screen_agent)) {
+                                    debug_trace.logf(
+                                        "input",
+                                        "dropped replayed control-string action surface=auth_picker action={s}",
+                                        .{@tagName(decoded.action)},
+                                    );
+                                    return replay_byte;
+                                }
+                            }
+                            if (decisionSurfaceActiveForReplayGuard(app, screen_agent)) {
+                                if (cprFenceActive(app, screen_agent)) {
+                                    app.terminal_input_runtime.cpr_fence_hint_active = true;
+                                }
+                                app.terminal_input_runtime.decision_dropped_input_guard = true;
+                                debug_trace.logf(
+                                    "input",
+                                    "dropped replayed control-string action surface=decision_prompt action={s}",
+                                    .{@tagName(decoded.action)},
+                                );
+                                return replay_byte;
+                            }
+                        }
+                        if (!decoded.from_control_string_replay) {
+                            switch (decoded.action) {
+                                .cursor_up, .cursor_down, .cursor_left, .cursor_right => {
+                                    app.terminal_input_runtime.cpr_fence_hint_active = false;
+                                    app.terminal_input_runtime.decision_dropped_input_guard = false;
+                                },
+                                else => {},
+                            }
+                        }
                         switch (try routeResolvedEscapeAction(
                             app,
                             decoded.action,
@@ -1267,7 +1368,10 @@ pub fn Runtime(comptime App: type) type {
                             .done => {},
                             .remapped_byte => |byte| {
                                 std.debug.assert(replay_byte == null);
-                                replay_byte = byte;
+                                replay_byte = .{
+                                    .byte = byte,
+                                    .untrusted = decoded.from_control_string_replay,
+                                };
                             },
                         }
                     },
@@ -1279,12 +1383,40 @@ pub fn Runtime(comptime App: type) type {
         /// Applies the theme monitor's reply deadlines. Like an escape
         /// sequence, a reply whose rest waits unread was only read late, so a
         /// due deadline waits while terminal bytes wait.
-        fn syncOrphanDiscardHint(app: *App) void {
+        pub fn syncOrphanDiscardHint(app: *App) void {
             const rt = &app.terminal_input_runtime;
             const show = decisionOrAuthSurfaceVisible(app) and rt.orphanDiscardHintActive();
             if (rt.orphan_discard_hint_shown == show) return;
             rt.orphan_discard_hint_shown = show;
             app.shell.render_requests.request(.footer);
+        }
+
+        /// Protocol-bound CPR drain fence on a focused decision or auth
+        /// surface (`RULES.md` R4.1). True whenever earlier cursor probes could
+        /// still have unread replies in flight: the surface's DA1 fence frame
+        /// has not yet committed, the DA1 reply has not yet reached the target
+        /// ledger position, the DA1 ledger is unknown, or a cursor probe is
+        /// still intercepting input. Once the DA1 fence reply arrives (and
+        /// because fx starts no probes on decision/auth surfaces), FIFO order
+        /// guarantees no earlier CPR reply remains in flight.
+        fn cprFenceActive(app: *App, agent: *AppAgent) bool {
+            return cprFenceActiveWithTmux(app, agent, io_mod.getenv("TMUX"));
+        }
+
+        fn cprFenceActiveWithTmux(app: *App, agent: *AppAgent, _: ?[]const u8) bool {
+            // WASI (`fx-term.wasm`) never emits a DA1 fence (`pendingPasteEventsTransition`
+            // returns `.none`), so holding a DA1 CPR fence there would permanently
+            // block permission/question digits and Esc; WASI relies on per-byte
+            // `from_reply_hold` + `orphan_csi` (`RULES.md` R1.8, R4.1).
+            if (comptime builtin.target.os.tag == .wasi) return false;
+            if (!orphanControlStringSurfaceActive(app, agent)) return false;
+            const rt = &app.terminal_input_runtime;
+            if (rt.terminal_theme_monitor.cprFencePending()) return true;
+            if (rt.decision_cpr_fence_committed) return false;
+            // A CPR drain fence only applies when a cursor probe actually ran
+            // since the last completed fence (otherwise no CPR reply can be in
+            // flight, e.g. silent direct PTYs or tmux without resize probes).
+            return rt.cursorProbePendingSinceFence();
         }
 
         /// True while a decision or auth surface is visible AND either:
@@ -1322,6 +1454,10 @@ pub fn Runtime(comptime App: type) type {
         pub fn adoptAbandonedControlString(app: *App, now: i64) void {
             const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
             const reader = &app.terminal_input_runtime.terminal_clipboard_reader;
+            if (monitor.takeDroppedDecisionFenceCsi() and decisionOrAuthSurfaceVisible(app)) {
+                app.terminal_input_runtime.decision_dropped_input_guard = true;
+                syncOrphanDiscardHint(app);
+            }
             const monitor_abandoned = monitor.takeAbandonedControlString();
             const clipboard_abandoned = reader.takeAbandonedOsc();
             if (monitor_abandoned == null and !clipboard_abandoned) return;
@@ -1363,6 +1499,9 @@ pub fn Runtime(comptime App: type) type {
                 // Closing the decision/auth surface ends any active fence and
                 // orphan discard so normal composer typing resumes cleanly (R4.1, R3.8).
                 rt.terminal_theme_monitor.clearDecisionFence();
+                rt.decision_cpr_fence_committed = false;
+                rt.cpr_fence_hint_active = false;
+                rt.decision_dropped_input_guard = false;
                 _ = rt.clearOrphanControlString("surface_closed");
                 if (!pasteMarkerNoIdleTimeoutActive(app, agent)) {
                     rt.clearPasteMarkerNoIdleTimeout();
@@ -1370,12 +1509,10 @@ pub fn Runtime(comptime App: type) type {
             }
             syncOrphanDiscardHint(app);
 
-            if (!rt.paste_events_enabled) {
-                rt.decision_paste_events_desired_suppressed = false;
-                rt.paste_events_suppressed_for_decision = false;
-                return;
-            }
             rt.decision_paste_events_desired_suppressed = decision_visible;
+            if (!rt.paste_events_enabled) {
+                rt.paste_events_suppressed_for_decision = false;
+            }
             if (rt.pendingPasteEventsTransition(tmux) != .none) {
                 app.shell.render_requests.request(.footer);
             }
@@ -1414,11 +1551,13 @@ pub fn Runtime(comptime App: type) type {
             const no_idle_paste_marker = pasteMarkerNoIdleTimeoutActive(app, screen_agent);
             if (!app.terminal_input_runtime.terminalActionFlushDue(now, timeout_ms, no_idle_paste_marker)) return;
             if (terminalInputWaiting(app)) return;
-            const ingress = app.terminal_input_runtime.flushTerminalAction(
+            const ingress = app.terminal_input_runtime.flushTerminalActionWithOrphanCsi(
                 now,
                 timeout_ms,
                 terminalPasteActive(app),
                 strictControlStringWindowActive(app, screen_agent),
+                orphanControlStringSurfaceActive(app, screen_agent),
+                cprFenceActive(app, screen_agent),
                 no_idle_paste_marker,
             );
             if (ingress.event != null or ingress.replay_byte_after_routing != null) {
@@ -1479,8 +1618,9 @@ pub fn Runtime(comptime App: type) type {
                     input_limits,
                     max_prompt_history,
                 ) orelse return;
-                const context = try prepareTerminalDecode(app, agents.screenAgentOf(app)) orelse return;
-                ingress = app.terminal_input_runtime.decodeReplayedTerminalByte(replay, context);
+                var context = try prepareTerminalDecode(app, agents.screenAgentOf(app)) orelse return;
+                context.from_reply_hold = replay.untrusted;
+                ingress = app.terminal_input_runtime.decodeReplayedTerminalByte(replay.byte, context);
             }
         }
 
@@ -2105,11 +2245,16 @@ pub fn Runtime(comptime App: type) type {
             if (raw.from_control_string_replay) {
                 if (comptime runtime_profile.allows(App, .native_auth)) {
                     if (authPickerShows(app, agent)) {
+                        if (cprFenceActive(app, agent)) app.terminal_input_runtime.cpr_fence_hint_active = true;
                         debug_trace.logf("input", "dropped replayed control-string byte surface=auth_picker", .{});
                         return;
                     }
                 }
                 if (decisionSurfaceActiveForReplayGuard(app, agent)) {
+                    if (cprFenceActive(app, agent)) {
+                        app.terminal_input_runtime.cpr_fence_hint_active = true;
+                    }
+                    app.terminal_input_runtime.decision_dropped_input_guard = true;
                     debug_trace.logf("input", "dropped replayed control-string byte surface=decision_prompt", .{});
                     return;
                 }
@@ -19960,9 +20105,9 @@ test "app_input_runtime preserves wire order for typed text followed by a fragme
     try std.testing.expectEqualStrings("a", launch.heldBytes());
     try std.testing.expect(launch.hasPendingCandidate());
 
-    // Advance past the candidate idle window so the probe flushes `\x1b[20`.
+    // Advance past the multi-byte CPR candidate idle window so the probe flushes `\x1b[20`.
     _ = launch.pollEventLoop(1_005);
-    _ = launch.pollEventLoop(1_100);
+    _ = launch.pollEventLoop(1_005 + cursor_probe.native_clear_idle_timeout_ms);
 
     // Drain every deferred byte through `takeDeferredTerminalInputByte`, then
     // feed the rest of the bracketed paste containing a carriage return.
