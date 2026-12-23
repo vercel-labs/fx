@@ -23137,6 +23137,7 @@ test "a model call record keeps its request estimate through the session log" {
     try testing.expectEqual(@as(?types.RequestEstimate, null), older.request_estimate);
     try testing.expectEqual(@as(?u64, 12), older.input_tokens);
     try testing.expectEqual(@as(?bool, null), older.provider_executed_tools);
+    try testing.expectEqual(@as(?u64, null), older.initial_input_tokens);
 
     for ([_]?bool{ true, false, null }) |ran_provider| {
         var flagged = record;
@@ -23146,6 +23147,18 @@ test "a model call record keeps its request estimate through the session log" {
         const round_tripped = (try decodeModelCall(a, encoded.written())) orelse return error.TestUnexpectedResult;
         try testing.expectEqual(ran_provider, round_tripped.provider_executed_tools);
     }
+
+    for ([_]?u64{ 13_600, 0, 200_000, null }) |initial_tokens| {
+        var continued = record;
+        continued.initial_input_tokens = initial_tokens;
+        continued.input_tokens = 91_394;
+        var encoded: std.Io.Writer.Allocating = .init(a);
+        try std.json.Stringify.value(continued, .{}, &encoded.writer);
+        const round_tripped = (try decodeModelCall(a, encoded.written())) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(initial_tokens, round_tripped.initial_input_tokens);
+        try testing.expectEqual(@as(?u64, 91_394), round_tripped.input_tokens);
+    }
+    try testing.expect((try decodeModelCall(a, "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\",\"initial_input_tokens\":-1}")) == null);
 }
 
 test "replay keeps a model call record a newer fx wrote and leaves out one it can't show" {

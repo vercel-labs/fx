@@ -12467,6 +12467,20 @@ test "a /compact takes the calibration its history saved for its own provider an
     defer fresh.deinit(std.testing.allocator);
     const sized = try manualCompactionSize(arena, &fresh, &poisoned_history, .{}, 80, .gateway, "fixture/model");
     try std.testing.expectEqual(@as(usize, 90), sized.correction.?.measured);
+
+    // A continued reply saves both summed input_tokens and initial_input_tokens; /compact calibrates from initial_input_tokens.
+    var continued = [_]types.ModelCallRecord{
+        .{ .at_ms = 1, .provider = "gateway", .model = "fixture/model", .finish = "stop", .initial_input_tokens = 13_600, .input_tokens = 91_394, .request_estimate = runtime_prompt_context.estimateOf(measured) },
+    };
+    const continued_history = [_]types.HistoryTurn{.{ .assistant = .{
+        .user = .{ .text = @constCast("question") },
+        .assistant = @constCast("answer"),
+        .execution = .{ .model_calls = &continued },
+    } }};
+    var resumed: runtime_agent.Agent = .{};
+    defer resumed.deinit(std.testing.allocator);
+    const continued_sized = try manualCompactionSize(arena, &resumed, &continued_history, .{}, 80, .gateway, "fixture/model");
+    try std.testing.expectEqual(@as(usize, 13_600), continued_sized.correction.?.measured);
 }
 
 test "compaction stays below a learned context window only where the catalog gives none" {
@@ -16101,10 +16115,9 @@ fn processQueuedPromptLoop(
                         if (can_retry) {
                             if (!completionRanProviderTools(attempt_completion, stream_ctx.saw_provider_tool_start)) {
                                 if (deps.report_usage) |report_fn| {
-                                    if (attempt_completion.usage.input_tokens != null or
-                                        attempt_completion.usage.output_tokens != null)
-                                    {
-                                        report_fn(deps.ctx, attempt_completion.usage);
+                                    const context_usage = attempt_completion.contextUsage();
+                                    if (context_usage.input_tokens != null or context_usage.output_tokens != null) {
+                                        report_fn(deps.ctx, context_usage);
                                     }
                                 }
                             }
@@ -16507,7 +16520,7 @@ fn processQueuedPromptLoop(
             break :replay .{ .source = .{ .provider = job.provider, .model = gateway_model }, .parts_json = parts };
         } else null;
         if (successful_request_cost) |request_cost| {
-            if (completion.usage.input_tokens) |exact_input_tokens| {
+            if (completion.calibrationInputTokens()) |exact_input_tokens| {
                 if (trace_count_after_compaction) compactor.traceLog(false, "request after compaction exact_input_tokens={d} estimated_tokens={d}", .{ exact_input_tokens, request_cost.estimated_input_tokens });
                 trace_count_after_compaction = false;
                 if (!ran_provider_tools) {
@@ -16752,8 +16765,9 @@ fn processQueuedPromptLoop(
         // provider sub-rounds, so skip updating the context meter (`report_usage`).
         if (!ran_provider_tools) {
             if (deps.report_usage) |report_fn| {
-                if (completion.usage.input_tokens != null or completion.usage.output_tokens != null) {
-                    report_fn(deps.ctx, completion.usage);
+                const context_usage = completion.contextUsage();
+                if (context_usage.input_tokens != null or context_usage.output_tokens != null) {
+                    report_fn(deps.ctx, context_usage);
                 }
             }
         }
