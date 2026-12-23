@@ -359,7 +359,7 @@ pub fn streamedRunLabelValue(kind: tool_dispatch.LabelArgKind, json: []const u8)
 
 /// The argument whose string value a row of `kind` names, or null for the
 /// kinds whose value is not such a string.
-fn streamedLabelKey(kind: tool_dispatch.LabelArgKind) ?[]const u8 {
+pub fn streamedLabelKey(kind: tool_dispatch.LabelArgKind) ?[]const u8 {
     return switch (kind) {
         .none, .action, .command, .session_id, .id, .open, .run, .search => null,
         .name, .path, .pattern, .url, .description, .source, .resource, .query, .server, .selector => @tagName(kind),
@@ -374,15 +374,177 @@ fn streamedLabelKey(kind: tool_dispatch.LabelArgKind) ?[]const u8 {
 /// a search of that server's tools, so its row waits for the whole call.
 /// Null until then. The caller owns the result.
 pub fn toolboxStreamedAction(alloc: std.mem.Allocator, json: []const u8) !?[]const u8 {
-    for (toolbox_streamed_keys) |key| {
-        const value = streamedStringField(json, key, 1, 1) orelse continue;
-        return try std.mem.concat(alloc, u8, &.{ "{\"", key, "\":\"", value, "\"}" });
-    }
-    return null;
+    var cursor: StreamedFieldCursor = .{};
+    const found = cursor.advance(json, null, &toolbox_streamed_keys, 1, 1, false) orelse return null;
+    return try std.mem.concat(alloc, u8, &.{ "{\"", toolbox_streamed_keys[found.key_index], "\":\"", found.value, "\"}" });
 }
 
-/// The toolbox keys whose value alone says what the call does.
-const toolbox_streamed_keys = [_][]const u8{ "run", "open" };
+/// The toolbox keys whose value alone says what the call does, in priority order.
+pub const toolbox_streamed_keys = [_][]const u8{ "run", "open" };
+
+/// Incremental, offset-based scanner for complete unescaped string fields in a
+/// streaming JSON object. Stores only byte offsets (never slices), so it stays
+/// valid across buffer reallocations.
+pub const StreamedFieldCursor = struct {
+    pub const Match = struct { key_index: u1, value: []const u8 };
+    const State = enum(u2) { idle, in_string, in_escape, dead };
+    const Root = enum(u2) { before, invalid, open, closed };
+    const max_containers = 8;
+
+    offset: usize = 0,
+    str_start: usize = 0,
+    match_start: usize = 0,
+    match_end: usize = 0,
+    /// Bit `d` is 1 when the open container at depth `d` is `[`, 0 for `{`.
+    containers: u8 = 0,
+    depth: u4 = 0,
+    state: State = .idle,
+    root: Root = .before,
+    str_escaped: bool = false,
+    expect_key: bool = false,
+    after_key: ?u1 = null,
+    after_parent: bool = false,
+    in_parent: bool = false,
+    /// Bit `k` is set once key `k`'s first string value finishes (matched or rejected).
+    decided_mask: u2 = 0,
+    matched_key: u1 = 0,
+    test_bytes_scanned: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
+
+    pub fn rootClosed(self: StreamedFieldCursor) bool {
+        return self.root == .closed;
+    }
+
+    pub fn hasMatch(self: StreamedFieldCursor) bool {
+        return self.match_end > self.match_start;
+    }
+
+    /// Advances over unread bytes of `json` (resetting if `json` shrank) and
+    /// returns the highest-priority complete unescaped non-empty string for
+    /// `keys` (<= 2, highest priority first) at depth `[min_depth, max_depth]`,
+    /// scoped to top-level object `parent` when set. Borrowed from `json`.
+    pub fn advance(self: *StreamedFieldCursor, json: []const u8, parent: ?[]const u8, keys: []const []const u8, min_depth: u4, max_depth: u4, track_root_close: bool) ?Match {
+        std.debug.assert(keys.len <= 2);
+        if (json.len < self.offset) self.* = .{};
+        if (self.isDone(keys.len, track_root_close)) {
+            self.offset = json.len;
+            return self.currentMatch(json);
+        }
+        var i = self.offset;
+        while (i < json.len) {
+            const byte = json[i];
+            if (comptime builtin.is_test) self.test_bytes_scanned += 1;
+            switch (self.state) {
+                .in_escape => self.state = .in_string,
+                .in_string => if (byte == '\\') {
+                    self.str_escaped = true;
+                    self.state = .in_escape;
+                } else if (byte == '"') {
+                    self.state = .idle;
+                    self.finishString(json[self.str_start..i], i, parent, keys, min_depth, max_depth);
+                    if (self.isDone(keys.len, track_root_close)) break;
+                },
+                .idle => switch (byte) {
+                    ' ', '\t', '\n', '\r' => {},
+                    '{', '[' => {
+                        if (self.root == .before) self.root = if (byte == '{') .open else .invalid;
+                        if (self.depth == max_containers) {
+                            self.state = .dead;
+                            break;
+                        }
+                        if (self.after_parent and byte == '{') self.in_parent = true;
+                        const bit: u8 = @as(u8, 1) << @intCast(self.depth);
+                        if (byte == '[') self.containers |= bit else self.containers &= ~bit;
+                        self.depth += 1;
+                        self.expect_key = byte == '{';
+                        self.after_key = null;
+                        self.after_parent = false;
+                    },
+                    '}', ']' => {
+                        // A closer at depth 0 or of the other kind leaves no known depth after it.
+                        if (self.depth == 0 or ((self.containers & (@as(u8, 1) << @intCast(self.depth - 1))) != 0) != (byte == ']')) {
+                            self.state = .dead;
+                            break;
+                        }
+                        self.depth -= 1;
+                        if (parent != null and self.depth < 2) self.in_parent = false;
+                        self.expect_key = false;
+                        self.after_key = null;
+                        self.after_parent = false;
+                        if (self.depth == 0 and self.root == .open) {
+                            self.root = .closed;
+                            if (track_root_close) break;
+                        }
+                    },
+                    ',' => {
+                        if (self.root == .before) self.root = .invalid;
+                        self.expect_key = self.depth > 0 and (self.containers & (@as(u8, 1) << @intCast(self.depth - 1))) == 0;
+                        self.after_key = null;
+                        self.after_parent = false;
+                    },
+                    '"' => {
+                        if (self.root == .before) self.root = .invalid;
+                        self.str_start = i + 1;
+                        self.str_escaped = false;
+                        self.state = .in_string;
+                    },
+                    ':' => if (self.root == .before) {
+                        self.root = .invalid;
+                    },
+                    else => {
+                        if (self.root == .before) self.root = .invalid;
+                        self.after_key = null;
+                        self.after_parent = false;
+                    },
+                },
+                .dead => break,
+            }
+            i += 1;
+        }
+        self.offset = json.len;
+        return self.currentMatch(json);
+    }
+
+    fn finishString(self: *StreamedFieldCursor, text: []const u8, end: usize, parent: ?[]const u8, keys: []const []const u8, min_depth: u4, max_depth: u4) void {
+        if (self.expect_key) {
+            self.expect_key = false;
+            self.after_key = null;
+            self.after_parent = false;
+            if (self.str_escaped) return;
+            if ((parent == null or self.in_parent) and self.depth >= min_depth and self.depth <= max_depth) {
+                for (keys, 0..) |key, idx| {
+                    if ((self.decided_mask & (@as(u2, 1) << @intCast(idx))) == 0 and std.mem.eql(u8, text, key)) {
+                        self.after_key = @intCast(idx);
+                        break;
+                    }
+                }
+            }
+            if (parent) |name| self.after_parent = self.depth == 1 and std.mem.eql(u8, text, name);
+            return;
+        }
+        if (self.after_key) |idx| {
+            self.decided_mask |= @as(u2, 1) << idx;
+            if (!self.str_escaped and text.len > 0 and (!self.hasMatch() or idx < self.matched_key)) {
+                self.match_start = self.str_start;
+                self.match_end = end;
+                self.matched_key = idx;
+            }
+        }
+        self.after_key = null;
+        self.after_parent = false;
+    }
+
+    fn isDone(self: StreamedFieldCursor, key_count: usize, track_root_close: bool) bool {
+        if (self.state == .dead) return true;
+        if (track_root_close) return self.root == .closed;
+        if (self.hasMatch() and self.matched_key == 0) return true;
+        const all_decided: u2 = @truncate((@as(u3, 1) << @intCast(key_count)) - 1);
+        return (self.decided_mask & all_decided) == all_decided;
+    }
+
+    fn currentMatch(self: StreamedFieldCursor, json: []const u8) ?Match {
+        return if (self.hasMatch()) .{ .key_index = self.matched_key, .value = json[self.match_start..self.match_end] } else null;
+    }
+};
 
 /// The value of `key` in `json` at a depth from `min_depth` to `max_depth`,
 /// read while the JSON still streams in and may stop anywhere. Null until
@@ -396,81 +558,9 @@ fn streamedStringField(json: []const u8, key: []const u8, min_depth: usize, max_
 /// the value of the top-level key `parent` when one is given, so a depth of
 /// 2 is that object's own keys.
 fn streamedStringFieldIn(json: []const u8, parent: ?[]const u8, key: []const u8, min_depth: usize, max_depth: usize) ?[]const u8 {
-    // Each open object or array, so a key is known from a value.
-    var containers: [8]u8 = undefined;
-    var depth: usize = 0;
-    var expect_key = false;
-    var after_key = false;
-    // Whether the value being read is the top-level `parent`'s, and whether
-    // the read is inside that object.
-    var after_parent = false;
-    var in_parent = parent == null;
-    var i: usize = 0;
-    while (i < json.len) {
-        const byte = json[i];
-        switch (byte) {
-            '{', '[' => {
-                if (depth == containers.len) return null;
-                if (after_parent and byte == '{') in_parent = true;
-                after_parent = false;
-                containers[depth] = byte;
-                depth += 1;
-                expect_key = byte == '{';
-                after_key = false;
-                i += 1;
-            },
-            '}', ']' => {
-                if (depth == 0) return null;
-                depth -= 1;
-                // A closer of the other kind leaves no known depth for what follows it.
-                if ((containers[depth] == '[') != (byte == ']')) return null;
-                if (parent != null and depth < 2) in_parent = false;
-                expect_key = false;
-                after_key = false;
-                after_parent = false;
-                i += 1;
-            },
-            ',' => {
-                expect_key = depth > 0 and containers[depth - 1] == '{';
-                after_key = false;
-                after_parent = false;
-                i += 1;
-            },
-            '"' => {
-                const start = i + 1;
-                var end = start;
-                var escaped = false;
-                while (end < json.len and json[end] != '"') {
-                    if (json[end] == '\\') {
-                        escaped = true;
-                        end += 1;
-                    }
-                    end += 1;
-                }
-                // The string is still streaming in.
-                if (end >= json.len) return null;
-                const text = json[start..end];
-                i = end + 1;
-                if (expect_key) {
-                    expect_key = false;
-                    after_key = !escaped and in_parent and depth >= min_depth and depth <= max_depth and std.mem.eql(u8, text, key);
-                    after_parent = if (parent) |name| !escaped and depth == 1 and std.mem.eql(u8, text, name) else false;
-                } else {
-                    if (after_key) return if (escaped or text.len == 0) null else text;
-                    after_key = false;
-                    after_parent = false;
-                }
-            },
-            ':', ' ', '\t', '\n', '\r' => i += 1,
-            else => {
-                // A number or literal is no name.
-                after_key = false;
-                after_parent = false;
-                i += 1;
-            },
-        }
-    }
-    return null;
+    var cursor: StreamedFieldCursor = .{};
+    const found = cursor.advance(json, parent, &.{key}, @intCast(min_depth), @intCast(max_depth), false) orelse return null;
+    return found.value;
 }
 
 /// `{"path":"notes.txt","note":...}` with a 32 KiB note, so a parse of the
@@ -3966,5 +4056,138 @@ test "tool requests use action labels with and without a target, without trailin
         try std.testing.expectEqualStrings(case.pending, got);
         try std.testing.expect(!std.mem.startsWith(u8, got, "Pending"));
         try std.testing.expect(!std.mem.endsWith(u8, got, "."));
+    }
+}
+
+test "streaming tool target cursor: split keys, escapes, nesting, and huge payload" {
+    const alloc = std.testing.allocator;
+    try std.testing.expect(@sizeOf(StreamedFieldCursor) <= 64);
+
+    // Arbitrary 1-byte deltas with fresh allocation per step (no dangling slices)
+    // and split `"path"` key (`"pa` + `th`).
+    const full = "{\"nested\":{\"path\":\"wrong\"},\"arr\":[{\"path\":\"nope\"}],\"note\":\"a\\\"b\\\\c\\nd\\u002fe\",\"path\":\"src/foo.zig\"}";
+    var cursor: StreamedFieldCursor = .{};
+    const path_close = std.mem.find(u8, full, "src/foo.zig\"").? + "src/foo.zig\"".len;
+    for (1..full.len + 1) |end| {
+        const copy = try alloc.dupe(u8, full[0..end]);
+        defer alloc.free(copy);
+        const got = cursor.advance(copy, null, &.{"path"}, 1, 1, false);
+        try std.testing.expectEqual(end, cursor.offset);
+        if (end < path_close) {
+            try std.testing.expect(got == null);
+        } else {
+            try std.testing.expectEqualStrings("src/foo.zig", got.?.value);
+        }
+    }
+
+    // Escaped target values return null and ignore subsequent duplicate keys.
+    for ([_][]const u8{
+        "{\"path\":\"a\\\"b\",\"path\":\"later.zig\"}",
+        "{\"path\":\"a\\\\\",\"path\":\"later.zig\"}",
+        "{\"path\":\"a\\nb\",\"path\":\"later.zig\"}",
+        "{\"path\":\"a\\u002fb\",\"path\":\"later.zig\"}",
+        "{\"a\":[1},\"path\":\"later.zig\"}",
+        "{\"a\":[[[[[[[[1]]]]]]]],\"path\":\"later.zig\"}",
+    }) |bad| {
+        var c: StreamedFieldCursor = .{};
+        for (1..bad.len + 1) |end| {
+            try std.testing.expect(c.advance(bad[0..end], null, &.{"path"}, 1, 1, false) == null);
+        }
+    }
+
+    // Escape immediately before end of delta followed by `"` stays inside string.
+    var esc: StreamedFieldCursor = .{};
+    try std.testing.expect(esc.advance("{\"note\":\"x\\", null, &.{"path"}, 1, 1, false) == null);
+    try std.testing.expectEqualStrings(
+        "ok.zig",
+        esc.advance("{\"note\":\"x\\\"\",\"path\":\"ok.zig\"}", null, &.{"path"}, 1, 1, false).?.value,
+    );
+
+    // Depth 8 succeeds; depth 9 (above) returns null.
+    var d8: StreamedFieldCursor = .{};
+    try std.testing.expectEqualStrings(
+        "ok.zig",
+        d8.advance("{\"a\":[[[[[[[1]]]]]]],\"path\":\"ok.zig\"}", null, &.{"path"}, 1, 1, false).?.value,
+    );
+}
+
+test "streaming tool target cursor: toolbox priority, parent scope, root close, and shrink reset" {
+    // `run` overrides earlier `open`; escaped/empty `run` falls back to `open`.
+    var pri: StreamedFieldCursor = .{};
+    const both = "{\"open\":\"skill_a\",\"run\":\"read_file\"}";
+    const open_done = "{\"open\":\"skill_a\"".len;
+    try std.testing.expectEqual(@as(u1, 1), pri.advance(both[0..open_done], null, &toolbox_streamed_keys, 1, 1, true).?.key_index);
+    const run_match = pri.advance(both, null, &toolbox_streamed_keys, 1, 1, true).?;
+    try std.testing.expectEqual(@as(u1, 0), run_match.key_index);
+    try std.testing.expectEqualStrings("read_file", run_match.value);
+    try std.testing.expect(pri.rootClosed());
+
+    var fallback: StreamedFieldCursor = .{};
+    const fb = fallback.advance("{\"run\":\"a\\nb\",\"open\":\"doc\"}", null, &toolbox_streamed_keys, 1, 1, false).?;
+    try std.testing.expectEqual(@as(u1, 1), fb.key_index);
+    try std.testing.expectEqualStrings("doc", fb.value);
+
+    // Parent scope matches only depth-2 keys directly inside `arguments` object.
+    var inner: StreamedFieldCursor = .{};
+    const scoped = "{\"path\":\"top\",\"arguments\":{\"nested\":{\"path\":\"deep\"},\"path\":\"in.zig\"}}";
+    try std.testing.expectEqualStrings("in.zig", inner.advance(scoped, "arguments", &.{"path"}, 2, 2, true).?.value);
+    try std.testing.expect(inner.rootClosed());
+
+    var non_obj: StreamedFieldCursor = .{};
+    try std.testing.expect(non_obj.advance("{\"arguments\":\"{\\\"path\\\":\\\"x\\\"}\"}", "arguments", &.{"path"}, 2, 2, true) == null);
+    try std.testing.expect(non_obj.rootClosed());
+
+    // `rootClosed` ignores braces inside strings, nested objects, arrays, and leading garbage.
+    var rc: StreamedFieldCursor = .{};
+    try std.testing.expect(rc.advance("  {\"a\":\"}\",\"b\":{\"c\":1}", null, &.{}, 1, 1, true) == null);
+    try std.testing.expect(!rc.rootClosed());
+    _ = rc.advance("  {\"a\":\"}\",\"b\":{\"c\":1}}  ", null, &.{}, 1, 1, true);
+    try std.testing.expect(rc.rootClosed());
+    for ([_][]const u8{ "[1,2]", "junk{\"a\":1}" }) |non_root| {
+        var c: StreamedFieldCursor = .{};
+        _ = c.advance(non_root, null, &.{}, 1, 1, true);
+        try std.testing.expect(!c.rootClosed());
+    }
+
+    // Reset when `json.len < offset` (after match and `.dead`).
+    var reset_c: StreamedFieldCursor = .{};
+    try std.testing.expectEqualStrings("first.zig", reset_c.advance("{\"path\":\"first.zig\",\"pad\":\"0123456789\"}", null, &.{"path"}, 1, 1, false).?.value);
+    try std.testing.expectEqualStrings("new.zig", reset_c.advance("{\"path\":\"new.zig\"}", null, &.{"path"}, 1, 1, false).?.value);
+    _ = reset_c.advance("{\"a\":[1},\"pad\":\"0123456789abcdef\"}", null, &.{"path"}, 1, 1, false);
+    try std.testing.expectEqualStrings("ok.zig", reset_c.advance("{\"path\":\"ok.zig\"}", null, &.{"path"}, 1, 1, false).?.value);
+}
+
+test "streaming tool target cursor: deterministic O(N) scaling across 32-byte deltas" {
+    const alloc = std.testing.allocator;
+    for ([_]usize{ 4 * 1024, 16 * 1024, 64 * 1024 }) |payload_len| {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(alloc);
+        try buf.appendSlice(alloc, "{\"old_string\":\"");
+        while (buf.items.len < payload_len + 15) try buf.appendSlice(alloc, "a{b}\\\"path\\\":");
+        buf.items.len = payload_len + 15;
+        buf.items[buf.items.len - 2] = 'x';
+        buf.items[buf.items.len - 1] = 'x';
+        try buf.appendSlice(alloc, "\",\"path\":\"src/end.zig\",\"tail\":\"");
+        try buf.appendNTimes(alloc, 'z', 256);
+        try buf.appendSlice(alloc, "\"}");
+
+        const path_close = std.mem.find(u8, buf.items, "src/end.zig\"").? + "src/end.zig\"".len;
+        var cursor: StreamedFieldCursor = .{};
+        var pos: usize = 0;
+        var scanned_at_match: usize = 0;
+        while (pos < buf.items.len) {
+            pos = @min(pos + 32, buf.items.len);
+            const prev_offset = cursor.offset;
+            const got = cursor.advance(buf.items[0..pos], null, &.{"path"}, 1, 1, false);
+            try std.testing.expect(cursor.offset >= prev_offset);
+            if (pos < path_close) {
+                try std.testing.expect(got == null);
+            } else {
+                try std.testing.expectEqualStrings("src/end.zig", got.?.value);
+                if (scanned_at_match == 0) scanned_at_match = cursor.test_bytes_scanned;
+            }
+        }
+        try std.testing.expect(cursor.test_bytes_scanned <= path_close);
+        try std.testing.expectEqual(scanned_at_match, cursor.test_bytes_scanned);
     }
 }

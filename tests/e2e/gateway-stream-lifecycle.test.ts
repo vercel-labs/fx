@@ -21217,3 +21217,74 @@ test("fx ask --json joins a completed answer with a delivery=joined report and s
     }
   }
 }, 90_000);
+
+describe("streaming tool target scanning", () => {
+  test("edit_file streamed with path last applies cleanly", async () => {
+    const root = createFixtureRoot("path-last");
+    const tracePath = join(root.root, "trace.log");
+    const targetPath = join(root.workspace, "target.txt");
+    writeFileSync(targetPath, "PATH_LAST_BEFORE\n");
+    const parts: string[] = [];
+    for (let len = 0, i = 0; len < 24 * 1024; i += 1) {
+      const h1 = ((i * 2654435761) >>> 0).toString(16).padStart(8, "0");
+      const h2 = (((i + 17) * 2246822519) >>> 0).toString(16).padStart(8, "0");
+      const piece = `PL_${i.toString(36).padStart(4, "0")}_${h1}_${h2}\n`;
+      parts.push(piece);
+      len += piece.length;
+    }
+    const uniqueNew = parts.join("").slice(0, 24 * 1024);
+    const rawArgs = `{"old_string":"PATH_LAST_BEFORE\\n","new_string":${JSON.stringify(uniqueNew)},"path":"target.txt"}`;
+    const splitIndex = rawArgs.length - 18;
+    const bodyPart = rawArgs.slice(0, splitIndex);
+    const deltas: string[] = [];
+    for (let offset = 0; offset < bodyPart.length; offset += 512) {
+      deltas.push(bodyPart.slice(offset, offset + 512));
+    }
+    deltas.push(rawArgs.slice(splitIndex, rawArgs.length - 14), rawArgs.slice(rawArgs.length - 14));
+    let step = 0;
+    const gateway = startDynamicFakeGateway(() => {
+      if (step++ > 0) return fakeGatewayFinalText("PATH_LAST_DONE");
+      return fakeGatewaySse([
+        { type: "tool-input-start", id: "e_path_last", toolName: "edit_file" },
+        ...deltas.map((delta) => ({ type: "tool-input-delta", id: "e_path_last", delta })),
+        { type: "tool-input-end", id: "e_path_last" },
+        {
+          type: "tool-call",
+          toolCallId: "e_path_last",
+          toolName: "edit_file",
+          input: { old_string: "PATH_LAST_BEFORE\n", new_string: uniqueNew, path: "target.txt" },
+        },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]);
+    }, {
+      classifierDecision: "clear",
+      models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+    });
+    try {
+      const result = await runFx(["ask", "--yolo", "--json", "--no-save", "Edit with path last."], {
+        cwd: root.workspace,
+        env: {
+          ...fixtureEnv(root, gateway, tracePath),
+          FX_HOME: join(root.home, ".fx"),
+          FX_TEST_GEMINI_BASE_URL: "http://127.0.0.1:9",
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits",
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_DISABLE_KEYCHAIN: "1",
+        },
+        timeoutMs: 25_000,
+      });
+      expect(result.code, result.stderr).toBe(0);
+      expect(gateway.requestCount()).toBe(2);
+      expect(readFileSync(targetPath, "utf8")).toBe(uniqueNew);
+      expect(result.stderr).toContain("Editing target.txt");
+      const json = parseAskJson(result.stdout);
+      expect(json.final_output).toBe("PATH_LAST_DONE");
+      expect(withoutCallDetails(json.tool_calls)).toEqual([{ name: "edit_file", status: "success" }]);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 40_000);
+});

@@ -98,6 +98,8 @@ fn fallbackToolDisplay(
 }
 
 pub const ProvisionalToolStatuses = struct {
+    const ToolboxStreamAction = enum(u2) { none, open, run, run_named };
+
     const TrackedStatus = struct {
         id: []u8,
         tool_name: []u8,
@@ -116,6 +118,20 @@ pub const ProvisionalToolStatuses = struct {
         shown: bool = true,
         /// Whether whole redacted arguments have already been published on the provisional detail.
         arguments_sent: bool = false,
+        arg_cursor: tooling_presentation.StreamedFieldCursor = .{},
+        inner_arg_cursor: tooling_presentation.StreamedFieldCursor = .{},
+        toolbox_action: ToolboxStreamAction = .none,
+        toolbox_run_label_kind: tool_dispatch.LabelArgKind = .none,
+        root_complete_checked: bool = false,
+        test_complete_checks: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
+
+        fn resetArgumentCursors(self: *TrackedStatus) void {
+            self.arg_cursor = .{};
+            self.inner_arg_cursor = .{};
+            self.toolbox_action = .none;
+            self.toolbox_run_label_kind = .none;
+            self.root_complete_checked = false;
+        }
 
         fn deinit(self: *TrackedStatus, alloc: Allocator) void {
             alloc.free(self.id);
@@ -482,33 +498,77 @@ pub const ProvisionalToolStatuses = struct {
         arguments: []const u8,
     ) !void {
         const index = self.findTracked(tool_id) orelse return;
-        const status = self.tracked.items[index];
-        const is_shell = std.mem.eql(u8, status.tool_name, "shell") or std.mem.eql(u8, status.tool_name, "run_command");
+        const status = &self.tracked.items[index];
         if (status.label_value != null) return;
-        if (std.mem.eql(u8, status.tool_name, "subagent")) {
-            if (tooling_presentation.subagentStreamedAgent(arguments) == null) return;
-        } else if (toolbox.isCall(status.tool_name)) {
-            if (status.arguments_sent or !try toolboxArgumentsNameAction(alloc, arguments)) return;
-        } else if (is_shell) {
-            if (status.arguments_sent or !try argumentsObjectComplete(alloc, arguments)) return;
-        } else {
-            const spec = hooks.tool_registry.lookup(status.tool_name) orelse return;
-            if (tooling_presentation.streamedLabelValue(spec.label_arg_kind, arguments) == null) return;
-        }
         const metadata = preflight(hooks.tool_registry, status.tool_name, hooks.pending_tool_headers) orelse return;
         if (!metadata.emit_provisional) return;
+        if (arguments.len < status.arg_cursor.offset or arguments.len < status.inner_arg_cursor.offset) {
+            status.resetArgumentCursors();
+        }
+        const is_shell = std.mem.eql(u8, status.tool_name, "shell") or std.mem.eql(u8, status.tool_name, "run_command");
+        if (std.mem.eql(u8, status.tool_name, "subagent")) {
+            const had_match = status.arg_cursor.hasMatch();
+            if (status.arg_cursor.advance(arguments, null, &.{"agent"}, 1, 2, false) == null or had_match) return;
+        } else if (toolbox.isCall(status.tool_name)) {
+            if (status.arguments_sent or !try observeToolboxArguments(status, hooks.tool_registry, alloc, arguments)) return;
+        } else if (is_shell) {
+            if (status.arguments_sent) return;
+            _ = status.arg_cursor.advance(arguments, null, &.{}, 1, 1, true);
+            if (!try checkArgumentsObjectCompleteOnce(status, alloc, arguments, status.arg_cursor.rootClosed())) return;
+        } else {
+            const spec = hooks.tool_registry.lookup(status.tool_name) orelse return;
+            const key = tooling_presentation.streamedLabelKey(spec.label_arg_kind) orelse return;
+            const had_match = status.arg_cursor.hasMatch();
+            if (status.arg_cursor.advance(arguments, null, &.{key}, 1, 1, false) == null or had_match) return;
+        }
         try self.publish(hooks, alloc, turn_id, status.id, status.tool_name, metadata.activity_kind, metadata.action_label, null, arguments);
+    }
+
+    fn observeToolboxArguments(status: *TrackedStatus, registry: tool_dispatch.Registry, alloc: Allocator, arguments: []const u8) Allocator.Error!bool {
+        if (status.toolbox_action == .none or status.toolbox_action == .open) {
+            if (status.arg_cursor.advance(arguments, null, &tooling_presentation.toolbox_streamed_keys, 1, 1, true)) |found| {
+                const next: ToolboxStreamAction = if (found.key_index == 0) .run else .open;
+                if (@backingInt(next) > @backingInt(status.toolbox_action)) {
+                    status.toolbox_action = next;
+                    if (next == .run and !toolbox.isCall(found.value) and !types.isMcpToolName(found.value)) if (registry.lookup(found.value)) |spec| {
+                        if (toolbox.runs(spec.*) and spec.executor_kind != .ask_user_question and spec.executor_kind != .terminal and spec.executor_kind != .run_command and !std.mem.eql(u8, spec.name, "monitor")) {
+                            status.toolbox_run_label_kind = spec.label_arg_kind;
+                        }
+                    };
+                    if (status.arg_cursor.rootClosed()) status.root_complete_checked = true;
+                    return true;
+                }
+            }
+        }
+        if (status.toolbox_action == .run or status.toolbox_action == .run_named) {
+            if (tooling_presentation.streamedLabelKey(status.toolbox_run_label_kind)) |inner_key| {
+                const found = status.inner_arg_cursor.advance(arguments, "arguments", &.{inner_key}, 2, 2, true);
+                if (found != null and status.toolbox_action == .run) {
+                    status.toolbox_action = .run_named;
+                    if (status.inner_arg_cursor.rootClosed()) status.root_complete_checked = true;
+                    return true;
+                }
+                return checkArgumentsObjectCompleteOnce(status, alloc, arguments, status.inner_arg_cursor.rootClosed());
+            }
+            _ = status.arg_cursor.advance(arguments, null, &.{}, 1, 1, true);
+        }
+        return checkArgumentsObjectCompleteOnce(status, alloc, arguments, status.arg_cursor.rootClosed());
+    }
+
+    fn checkArgumentsObjectCompleteOnce(status: *TrackedStatus, alloc: Allocator, arguments: []const u8, root_closed: bool) Allocator.Error!bool {
+        if (!root_closed or status.root_complete_checked) return false;
+        status.root_complete_checked = true;
+        if (comptime @import("builtin").is_test) status.test_complete_checks += 1;
+        return argumentsObjectComplete(alloc, arguments);
     }
 
     /// Whether a toolbox call's arguments so far say what it does: a run or
     /// an open whose whole value streamed in, or the whole call, which a
     /// search waits for.
     fn toolboxArgumentsNameAction(alloc: Allocator, arguments: []const u8) Allocator.Error!bool {
-        if (try tooling_presentation.toolboxStreamedAction(alloc, arguments)) |action| {
-            alloc.free(action);
-            return true;
-        }
-        return argumentsObjectComplete(alloc, arguments);
+        var cursor: tooling_presentation.StreamedFieldCursor = .{};
+        if (cursor.advance(arguments, null, &tooling_presentation.toolbox_streamed_keys, 1, 1, true) != null) return true;
+        return cursor.rootClosed() and try argumentsObjectComplete(alloc, arguments);
     }
 
     /// True once `arguments` parses as a complete JSON object, checked only
@@ -5531,9 +5591,9 @@ test "provisional publish updates write, edit, command, and toolbox rows in plac
     // Streamed target with terminal controls is sanitized in place.
     try statuses.observeArguments(&hooks, alloc, 12, "w1", "{\"path\":\"out\\x1b[31m.txt\"");
     // Escaped strings wait for complete arguments; plain target updates immediately.
-    try statuses.observeArguments(&hooks, alloc, 12, "w1", "{\"path\":\"notes/safe\x1b[31m.txt\"");
+    try statuses.observeArguments(&hooks, alloc, 12, "w2", "{\"path\":\"notes/safe\x1b[31m.txt\"");
     try std.testing.expectEqual(@as(usize, 6), capture.events.items.len);
-    try std.testing.expectEqualStrings("w1", capture.events.items[4].provisional.id.call_id);
+    try std.testing.expectEqualStrings("w2", capture.events.items[4].provisional.id.call_id);
     try std.testing.expect(std.mem.find(u8, capture.events.items[5].progress.text, "● Writing\x1b[0m ") != null);
     try std.testing.expect(std.mem.find(u8, capture.events.items[5].progress.text, "notes/safe\\x1b[31m.txt") != null);
     try std.testing.expect(std.mem.find(u8, capture.events.items[5].progress.text, "\x1b[31m") == null);
@@ -5928,5 +5988,130 @@ test "provisional streaming transitions bare to named preparing labels for edit,
         try std.testing.expectEqualStrings(case.id, capture.events.items[2].provisional.id.call_id);
         try std.testing.expect(std.mem.find(u8, capture.events.items[1].progress.text, "Pending") == null);
         try std.testing.expect(std.mem.find(u8, capture.events.items[3].progress.text, "Pending") == null);
+    }
+}
+
+test "streaming tool target cursor: two-phase toolbox milestones and root_closed gate" {
+    const alloc = std.testing.allocator;
+    const tools = [_]tool_dispatch.Tool{
+        test_builtin_tools.toolbox,
+        test_builtin_tools.edit_file,
+        test_builtin_tools.read_file,
+        test_builtin_tools.shell,
+    };
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc, .tool_registry = .{ .tools = &tools } };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+    var statuses = ProvisionalToolStatuses{};
+    defer statuses.deinit(alloc);
+
+    const tb_meta = ProvisionalToolStatuses.preflight(hooks.tool_registry, toolbox.tool_name, true).?;
+    try statuses.publish(&hooks, alloc, 1, "tb1", toolbox.tool_name, tb_meta.activity_kind, tb_meta.action_label, null, null);
+    var tb_args: std.ArrayList(u8) = .empty;
+    defer tb_args.deinit(alloc);
+    try tb_args.appendSlice(alloc, "{\"run\":\"edit_file\",\"arguments\":{\"old_string\":\"");
+    while (tb_args.items.len < 2048) try tb_args.appendSlice(alloc, "}x{y");
+    try tb_args.appendSlice(alloc, "\",\"path\":\"src/app.zig\"}}");
+    const run_close = "{\"run\":\"edit_file\"".len;
+    const path_close = std.mem.find(u8, tb_args.items, "src/app.zig\"").? + "src/app.zig\"".len;
+    var pos: usize = 0;
+    while (pos < tb_args.items.len) {
+        pos = @min(pos + 32, tb_args.items.len);
+        try statuses.observeArguments(&hooks, alloc, 1, "tb1", tb_args.items[0..pos]);
+        const want_events: usize = if (pos < run_close) 2 else if (pos < path_close) 4 else 6;
+        try std.testing.expectEqual(want_events, capture.events.items.len);
+    }
+    try std.testing.expectEqualStrings("src/app.zig", statuses.trackedLabel("tb1").?);
+
+    // Direct shell and toolbox shell gate `argumentsObjectComplete` on outer `}` once.
+    const sh_meta = ProvisionalToolStatuses.preflight(hooks.tool_registry, "shell", true).?;
+    try statuses.publish(&hooks, alloc, 1, "sh1", "shell", sh_meta.activity_kind, sh_meta.action_label, null, null);
+    const sh_idx = statuses.findTracked("sh1").?;
+    try statuses.observeArguments(&hooks, alloc, 1, "sh1", "{\"action\":\"run\",\"command\":\"echo {a}");
+    try statuses.observeArguments(&hooks, alloc, 1, "sh1", "{\"action\":\"run\",\"command\":\"echo {a}\",\"shell\":{\"kind\":\"executable\"}");
+    try std.testing.expectEqual(@as(usize, 0), statuses.tracked.items[sh_idx].test_complete_checks);
+    try statuses.observeArguments(&hooks, alloc, 1, "sh1", "{\"action\":\"run\",\"command\":\"echo {a}\",\"shell\":{\"kind\":\"executable\"}}");
+    try std.testing.expectEqual(@as(usize, 1), statuses.tracked.items[sh_idx].test_complete_checks);
+    try std.testing.expect(statuses.tracked.items[sh_idx].arguments_sent);
+
+    // Malformed shell closing once does not re-parse on trailing bytes.
+    try statuses.publish(&hooks, alloc, 1, "sh_bad", "shell", sh_meta.activity_kind, sh_meta.action_label, null, null);
+    const bad_idx = statuses.findTracked("sh_bad").?;
+    try statuses.observeArguments(&hooks, alloc, 1, "sh_bad", "{\"action\":\"run\",\"command\":bad}");
+    try statuses.observeArguments(&hooks, alloc, 1, "sh_bad", "{\"action\":\"run\",\"command\":bad}   ");
+    try std.testing.expectEqual(@as(usize, 1), statuses.tracked.items[bad_idx].test_complete_checks);
+
+    // Toolbox search with inner braces checks completion only when root closes.
+    try statuses.publish(&hooks, alloc, 1, "tb_s", toolbox.tool_name, tb_meta.activity_kind, tb_meta.action_label, null, null);
+    const tbs_idx = statuses.findTracked("tb_s").?;
+    try statuses.observeArguments(&hooks, alloc, 1, "tb_s", "{\"search\":\"x}");
+    try std.testing.expectEqual(@as(usize, 0), statuses.tracked.items[tbs_idx].test_complete_checks);
+    try statuses.observeArguments(&hooks, alloc, 1, "tb_s", "{\"search\":\"x}\"}");
+    try std.testing.expectEqual(@as(usize, 1), statuses.tracked.items[tbs_idx].test_complete_checks);
+}
+
+test "streaming tool target cursor: shrink reset and O(N) observeArguments scaling" {
+    const alloc = std.testing.allocator;
+    const tools = [_]tool_dispatch.Tool{
+        test_builtin_tools.toolbox,
+        test_builtin_tools.edit_file,
+        test_builtin_tools.read_file,
+    };
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc, .tool_registry = .{ .tools = &tools } };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+    var statuses = ProvisionalToolStatuses{};
+    defer statuses.deinit(alloc);
+
+    // Direct call resets cursor on shorter replacement.
+    const edit_meta = ProvisionalToolStatuses.preflight(hooks.tool_registry, "edit_file", true).?;
+    try statuses.publish(&hooks, alloc, 1, "e_reset", "edit_file", edit_meta.activity_kind, edit_meta.action_label, null, null);
+    try statuses.observeArguments(&hooks, alloc, 1, "e_reset", "{\"old_string\":\"0123456789abcdefghijklmnopqrstuvwxyz\"}");
+    try statuses.observeArguments(&hooks, alloc, 1, "e_reset", "{\"path\":\"fresh.zig\"");
+    try std.testing.expectEqualStrings("fresh.zig", statuses.trackedLabel("e_reset").?);
+
+    // Toolbox resets both cursors when replacement is shorter than `inner_arg_cursor.offset`.
+    const tb_meta = ProvisionalToolStatuses.preflight(hooks.tool_registry, toolbox.tool_name, true).?;
+    try statuses.publish(&hooks, alloc, 1, "tb_reset", toolbox.tool_name, tb_meta.activity_kind, tb_meta.action_label, null, null);
+    try statuses.observeArguments(&hooks, alloc, 1, "tb_reset", "{\"run\":\"edit_file\",");
+    try statuses.observeArguments(&hooks, alloc, 1, "tb_reset", "{\"run\":\"edit_file\",\"arguments\":{\"old_string\":\"0123456789abcdefghijklmnopqrstuvwxyz0123456789\"");
+    try statuses.observeArguments(&hooks, alloc, 1, "tb_reset", "{\"run\":\"read_file\",\"arguments\":{\"path\":\"b.zig\"");
+    try std.testing.expectEqualStrings("b.zig", statuses.trackedLabel("tb_reset").?);
+
+    // Deterministic O(N) scaling across 4 KiB, 16 KiB, 64 KiB streamed in 32-byte deltas.
+    for ([_]usize{ 4 * 1024, 16 * 1024, 64 * 1024 }, 0..) |payload_len, case_idx| {
+        var id_buf: [16]u8 = undefined;
+        const edit_id = try std.mem.print(&id_buf, "ed_{d}", .{case_idx});
+        try statuses.publish(&hooks, alloc, 1, edit_id, "edit_file", edit_meta.activity_kind, edit_meta.action_label, null, null);
+        var args: std.ArrayList(u8) = .empty;
+        defer args.deinit(alloc);
+        try args.appendSlice(alloc, "{\"old_string\":\"");
+        try args.appendNTimes(alloc, 'a', payload_len);
+        try args.appendSlice(alloc, "\",\"path\":\"src/end.zig\"}");
+        var pos: usize = 0;
+        while (pos < args.items.len) {
+            pos = @min(pos + 32, args.items.len);
+            try statuses.observeArguments(&hooks, alloc, 1, edit_id, args.items[0..pos]);
+        }
+        const e_status = statuses.tracked.items[statuses.findTracked(edit_id).?];
+        try std.testing.expectEqualStrings("src/end.zig", e_status.label_value.?);
+        try std.testing.expect(e_status.arg_cursor.test_bytes_scanned <= args.items.len);
+
+        var tb_id_buf: [16]u8 = undefined;
+        const tb_id = try std.mem.print(&tb_id_buf, "tb_{d}", .{case_idx});
+        try statuses.publish(&hooks, alloc, 1, tb_id, toolbox.tool_name, tb_meta.activity_kind, tb_meta.action_label, null, null);
+        args.clearRetainingCapacity();
+        try args.appendSlice(alloc, "{\"run\":\"edit_file\",\"arguments\":{\"old_string\":\"");
+        try args.appendNTimes(alloc, 'b', payload_len);
+        try args.appendSlice(alloc, "\",\"path\":\"src/end.zig\"}}");
+        pos = 0;
+        while (pos < args.items.len) {
+            pos = @min(pos + 32, args.items.len);
+            try statuses.observeArguments(&hooks, alloc, 1, tb_id, args.items[0..pos]);
+        }
+        const t_status = statuses.tracked.items[statuses.findTracked(tb_id).?];
+        try std.testing.expectEqualStrings("src/end.zig", t_status.label_value.?);
+        try std.testing.expect(t_status.arg_cursor.test_bytes_scanned + t_status.inner_arg_cursor.test_bytes_scanned <= args.items.len + 64);
+        try std.testing.expect(t_status.test_complete_checks <= 1);
     }
 }
