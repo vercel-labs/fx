@@ -15015,6 +15015,7 @@ fn processQueuedPromptLoop(
                 // Its record goes on the turn that write opened.
                 request_recovery.flushRecord();
             }
+            disarmCacheWarming(deps);
             try syncBefore(deps, step_ctx, .send);
             // The write just made keeps the try of a resend of fx's own, so
             // the failed call before it shows now and a death from here on
@@ -15095,7 +15096,6 @@ fn processQueuedPromptLoop(
                 };
             }
 
-            disarmCacheWarming(deps);
             const gateway_wait_started_ms = io_mod.milliTimestamp();
             // When the answered request started: the provider keeps its cache
             // entry for its lifetime from then.
