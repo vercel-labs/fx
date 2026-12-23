@@ -356,6 +356,142 @@ describe("provider compaction", () => {
     }, 240_000);
   }
 
+  // AI Gateway can send a later request for a Claude or GPT-6 model to
+  // another provider, such as Bedrock, that offers no on-demand compaction
+  // for it and refuses the block the model's own provider wrote. The block is
+  // saved in the session, so every later request carries it.
+  for (const family of Object.values(FAMILIES)) {
+    test(`a ${family.name} block that a later provider cannot read is dropped for fx's text, and the latest turns go on without their reasoning`, async () => {
+      let unreadable = false;
+      await withSession(family.model, { refusesBlock: () => unreadable }, async (session, { observed, counts }) => {
+        const { root, cwd, env, sessionId } = session;
+        const seventh = await ask({ ...env, FX_AUTO_COMPACT_PERCENT: "10" }, cwd, root, "t7", ["--resume", sessionId], "TURN 7 What did the first turns cover?");
+        expect(seventh.code).toBe(0);
+        expect(counts.provider).toBe(1);
+        unreadable = true;
+        const afterBlock = observed.length;
+        const eighth = await ask(env, cwd, root, "t8", ["--resume", sessionId], "TURN 8 Continue.");
+        const eighthRequests = observed.slice(afterBlock);
+        const describe = (requests: typeof observed) => requests.map((request) => `${request.kind}${request.refused ? ":refused" : ""}`).join(",");
+        // fx drops the block once and goes on from its own exact text of the
+        // same turns, which it saved beside the block: no model call.
+        expect(eighth.code, eighth.stderr).toBe(0);
+        expect(describe(eighthRequests)).toBe("agent:refused,agent");
+        expect(counts.fx).toBe(0);
+        expect(trace(root)).toContain("provider block dropped");
+        const healed = conversationOf(eighthRequests[1]!.body);
+        expect(healed.map(blockKeyOf).filter((key) => key !== null)).toEqual([]);
+        expect(isFxSummary(healed[0]!)).toBe(true);
+        expect(JSON.stringify(healed[0]!.content)).toContain("TURN 1 Start the work.");
+        // The latest turns the block kept stay unchanged after the text,
+        // without the reasoning they were written after the block with.
+        expect(JSON.stringify(healed.slice(1))).toContain("TURN 7 What did the first turns cover?");
+        expect(JSON.stringify(healed.slice(1))).not.toMatch(/SIG_/);
+        expect(lastUserText(eighthRequests[1]!.body)).toContain("TURN 8 Continue.");
+        // The saved checkpoint says its kept turns go without their reasoning
+        // (D125), so a resume sends them the same way: one request, no new
+        // summary, and no request sends the block again.
+        const afterEighth = observed.length;
+        const ninth = await ask(env, cwd, root, "t9", ["--resume", sessionId], "TURN 9 Continue.");
+        expect(ninth.code, ninth.stderr).toBe(0);
+        const ninthRequests = observed.slice(afterEighth);
+        expect(describe(ninthRequests)).toBe("agent");
+        expect(counts.fx).toBe(0);
+        expect(trace(root)).not.toContain("fx compacts them first");
+        const resumed = conversationOf(ninthRequests[0]!.body);
+        expect(isFxSummary(resumed[0]!)).toBe(true);
+        expect(JSON.stringify(resumed.slice(1))).toContain("TURN 7 What did the first turns cover?");
+        // No reasoning signed before the drop follows fx's text.
+        const resumedText = JSON.stringify(resumed);
+        for (const signature of observed.slice(0, afterBlock).flatMap((request) => request.signatures)) expect(resumedText).not.toContain(`"${signature}"`);
+        for (const request of observed.slice(afterBlock + 1)) {
+          expect(request.body.prompt.some((message) => blockKeyOf(message) !== null)).toBe(false);
+        }
+      });
+    }, 240_000);
+  }
+
+  test("a block refused in the turn that wrote it is dropped there, and that turn goes on after the same kept turns", async () => {
+    // Every request that carries a block is refused, so the first one is the
+    // request right after the compaction inside turn 7: nothing is older than
+    // the turns the block kept.
+    await withSession(FAMILIES.anthropic.model, { refusesBlock: () => true }, async (session, { observed, counts }) => {
+      const { root, cwd, env, sessionId, before } = session;
+      const seventh = await ask({ ...env, FX_AUTO_COMPACT_PERCENT: "10" }, cwd, root, "t7", ["--resume", sessionId], "TURN 7 What did the first turns cover?");
+      expect(seventh.code, seventh.stderr).toBe(0);
+      expect(counts.provider).toBe(1);
+      expect(counts.fx).toBe(0);
+      const turn = observed.slice(before);
+      const refused = turn.findIndex((request) => request.refused !== undefined);
+      expect(turn[refused - 1]!.kind).toBe("compaction");
+      expect(turn.filter((request) => request.refused !== undefined).length).toBe(1);
+      const blockConversation = conversationOf(turn[refused]!.body);
+      const healed = conversationOf(turn[refused + 1]!.body);
+      expect(turn[refused + 1]!.kind).toBe("agent");
+      expect(isFxSummary(healed[0]!)).toBe(true);
+      // The same messages follow fx's text as followed the block, without
+      // their reasoning.
+      expect(healed.length).toBe(blockConversation.length);
+      expect(JSON.stringify(blockConversation.slice(1))).toMatch(/SIG_/);
+      expect(JSON.stringify(healed.slice(1))).not.toMatch(/SIG_/);
+      expect(lastUserText(turn[refused + 1]!.body)).toContain("TURN 7 What did the first turns cover?");
+      for (const request of turn.slice(refused + 1)) expect(request.body.prompt.some((message) => blockKeyOf(message) !== null)).toBe(false);
+    });
+  }, 240_000);
+
+  test("a GPT-6 request with a block whose effort update the Gateway's fallback refuses goes again without the update first, and keeps its block (D106)", async () => {
+    const model = FAMILIES.openai.model;
+    const carriesUpdate = (body: Body) => JSON.stringify(body.prompt).includes("reasoningEffortUpdate");
+    let outage = false;
+    await withSession(model, {
+      models: effortModels(() => 400_000),
+      step: (request) => (outage && carriesUpdate(request.body) ? { kind: "refuses_updates" } : step(request)),
+    }, async (session, { observed, counts }) => {
+      const { root, cwd, env, sessionId } = session;
+      expect((await ask({ ...env, FX_AUTO_COMPACT_PERCENT: "10" }, cwd, root, "t7", ["--resume", sessionId, "--effort", "low"], "TURN 7 What did the first turns cover?")).code).toBe(0);
+      expect(counts.provider).toBe(1);
+      outage = true;
+      const afterBlock = observed.length;
+      const eighth = await ask(env, cwd, root, "t8", ["--resume", sessionId, "--effort", "low"], "TURN 8 Thanks.");
+      outage = false;
+      expect(eighth.code).toBe(0);
+      const agents = observed.slice(afterBlock).filter((request) => request.kind === "agent");
+      expect(agents.length).toBe(2);
+      expect(carriesUpdate(agents[0]!.body)).toBe(true);
+      expect(carriesUpdate(agents[1]!.body)).toBe(false);
+      // Both carry the block: the update refusal is not a refused block.
+      for (const request of agents) expect(blockKeyOf(conversationOf(request.body)[0]!)).not.toBeNull();
+      expect(counts.fx).toBe(0);
+      expect(trace(root)).not.toContain("provider refused its compaction block");
+    }, (turn) => ["--effort", turn === 1 ? "high" : "low"]);
+  }, 240_000);
+
+  test("a request still refused after fx dropped its block ends the turn once, and the next turn sends no block", async () => {
+    let unreadable = false;
+    const refusingEighth = (request: { body: Body }) => (lastUserText(request.body).includes("TURN 8") ? { kind: "refused" as const } : step(request));
+    await withSession(FAMILIES.anthropic.model, { refusesBlock: () => unreadable, step: refusingEighth }, async (session, { observed, counts }) => {
+      const { root, cwd, env, sessionId } = session;
+      expect((await ask({ ...env, FX_AUTO_COMPACT_PERCENT: "10" }, cwd, root, "t7", ["--resume", sessionId], "TURN 7 What did the first turns cover?")).code).toBe(0);
+      expect(counts.provider).toBe(1);
+      unreadable = true;
+      const afterBlock = observed.length;
+      const eighth = await ask(env, cwd, root, "t8", ["--resume", sessionId], "TURN 8 Continue.");
+      // One drop per step: the refused resend ends the turn, with no third
+      // request and no model call.
+      expect(eighth.code).not.toBe(0);
+      expect(observed.slice(afterBlock).map((request) => `${request.kind}${request.refused ? ":refused" : ""}`)).toEqual(["agent:refused", "agent"]);
+      expect(counts.fx).toBe(0);
+      const afterEighth = observed.length;
+      // The dropped block stays dropped, and the saved checkpoint keeps its
+      // turns without their reasoning (D125): no new summary.
+      const ninth = await ask(env, cwd, root, "t9", ["--resume", sessionId], "TURN 9 Continue.");
+      expect(ninth.code, ninth.stderr).toBe(0);
+      expect(observed.slice(afterEighth).map((request) => request.kind)).toEqual(["agent"]);
+      expect(counts.fx).toBe(0);
+      for (const request of observed.slice(afterEighth)) expect(request.body.prompt.some((message) => blockKeyOf(message) !== null)).toBe(false);
+    });
+  }, 240_000);
+
   // An fx from before the compaction count saved its requests' estimates
   // without one, so only the count of turns the block keeps says that the
   // kept turns' requests measured the conversation before it. A session that
@@ -364,7 +500,8 @@ describe("provider compaction", () => {
   for (const family of Object.values(FAMILIES)) {
     test(`a ${family.name} block counts the turns it keeps, so an open ACP session whose request after it failed takes no calibration from a kept turn an older fx saved`, async () => {
       let refuseTurn7 = false;
-      const refusing = (request: { body: Body }) => (refuseTurn7 && lastUserText(request.body).includes("TURN 7") ? { kind: "refused" as const } : step(request));
+      // A 403: a 400 to a request that carries a block would drop the block.
+      const refusing = (request: { body: Body }) => (refuseTurn7 && lastUserText(request.body).includes("TURN 7") ? { kind: "forbidden" as const } : step(request));
       await withSession(family.model, { step: refusing }, async (session, { observed, counts, edits }) => {
         const { root, home, cwd, env, sessionId, before } = session;
         saveAsOlderFx(home, sessionId);

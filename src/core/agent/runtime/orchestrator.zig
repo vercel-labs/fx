@@ -6543,6 +6543,26 @@ fn streamReplaySafe(
     return stream_ctx.interruption_source_or("").len == 0 and !stream_ctx.saw_tool_start;
 }
 
+/// The request carries the compaction block `writer` wrote: only a
+/// checkpoint's block has a text fallback, and it keeps its replay only for
+/// the model that wrote it (`types.projectProviderReplay`).
+fn sendsCompactionBlock(messages: []const ChatMessage, writer: model_provider.ProviderSelection) bool {
+    for (messages) |message| {
+        const replay = message.provider_replay orelse continue;
+        if (message.replay_fallback != null and replay.matches(writer)) return true;
+    }
+    return false;
+}
+
+test "only a request that carries its own model's compaction block sends one" {
+    const writer: model_provider.ProviderSelection = .{ .provider = .gateway, .model = "anthropic/claude-fable-5.2" };
+    const block = ChatMessage{ .role = .assistant, .content = "summary", .provider_replay = .{ .source = writer, .parts_json = "[]" }, .replay_fallback = "fx's text", .context_origin = .handoff };
+    const signed_reply = ChatMessage{ .role = .assistant, .content = "reply", .provider_replay = .{ .source = writer, .parts_json = "[]" } };
+    try std.testing.expect(sendsCompactionBlock(&.{ block, signed_reply }, writer));
+    try std.testing.expect(!sendsCompactionBlock(&.{signed_reply}, writer));
+    try std.testing.expect(!sendsCompactionBlock(&.{block}, .{ .provider = .gateway, .model = "openai/gpt-6.1-sol" }));
+}
+
 /// Whether the current attempt has shown no output. A provider refuses a
 /// request for its size or its context before any output, so a reply an
 /// earlier attempt streamed, such as one restarted or restored when a turn
@@ -13487,6 +13507,9 @@ fn processQueuedPromptLoop(
     // cleared it since: a later count of the turn is checked against it
     // (`Agent.calibrateFromTurnRequest`).
     var calibrated_in_turn = false;
+    // The provider refused a request for the compaction block its model
+    // wrote, so the next compaction drops it (`compactor.Request.drop_block`).
+    var drop_block = false;
     // What this turn's automatic compactions achieved, which holds or stops
     // the next one after compactions that made no progress
     // (`tests/tla/compaction/CompactionHold.tla`).
@@ -13974,6 +13997,8 @@ fn processQueuedPromptLoop(
         // screen; its resends do not repeat it.
         var auth_reason_shown = false;
         var assistant_prefill_recovery_used = false;
+        // This step dropped a compaction block its provider refused.
+        var refused_block_dropped = false;
         // Malformed tool calls this step has answered with feedback.
         var malformed_tool_call_feedbacks: usize = 0;
         var skip_next_preflight_refresh = false;
@@ -14619,13 +14644,13 @@ fn processQueuedPromptLoop(
                 }
                 const usable_tokens = size.usable_tokens;
                 const compact_at_tokens = size.compact_at_tokens;
-                const next_compaction = compaction_headway.next(size, measured_request_cost.estimated_input_tokens, overflow_pending or refold_kept != null);
+                const next_compaction = compaction_headway.next(size, measured_request_cost.estimated_input_tokens, overflow_pending or refold_kept != null or drop_block);
                 if (has_new_compactable_context) switch (next_compaction) {
                     .send => {},
                     .hold => compactor.traceLog(false, "automatic compaction held: the last one made no progress estimated_tokens={d} hold_until_tokens={any} no_progress={d}", .{ measured_request_cost.estimated_input_tokens, compaction_headway.hold_until_tokens, compaction_headway.no_progress }),
                     .compact => if (compaction_headway.hold_until_tokens) |until| {
-                        if (overflow_pending or refold_kept != null)
-                            compactor.traceLog(false, "compaction runs while automatic compaction is held overflow={} refold={} estimated_tokens={d} hold_until_tokens={d}", .{ overflow_pending, refold_kept != null, measured_request_cost.estimated_input_tokens, until })
+                        if (overflow_pending or refold_kept != null or drop_block)
+                            compactor.traceLog(false, "compaction runs while automatic compaction is held overflow={} refold={} drop_block={} estimated_tokens={d} hold_until_tokens={d}", .{ overflow_pending, refold_kept != null, drop_block, measured_request_cost.estimated_input_tokens, until })
                         else
                             compactor.traceLog(false, "automatic compaction hold released estimated_tokens={d} hold_until_tokens={d}", .{ measured_request_cost.estimated_input_tokens, until });
                     },
@@ -14777,6 +14802,7 @@ fn processQueuedPromptLoop(
                             // The effort this compaction's request named.
                             .reasoning_anchor = if (!takes_effort_updates) null else if (effort_anchor) |*anchor| anchor.label() else null,
                             .fold_every_turn = refold_kept != null,
+                            .drop_block = drop_block,
                         },
                     });
                     // The turn's duration leaves out the compaction, as its
@@ -14812,6 +14838,7 @@ fn processQueuedPromptLoop(
                         return err;
                     };
                     refold_kept = null;
+                    drop_block = false;
                     if (compacted) |outcome| {
                         user_hooks.postCompact(arena, "auto", outcome.cut.turns, outcome.model_text.len);
                         const raw_history_turns = history_range.rawHistoryTurnCount(compaction_history);
@@ -15795,6 +15822,30 @@ fn processQueuedPromptLoop(
                     continue;
                 };
                 debug_trace.logf("recovery", "effort update refusal kept count={d} reason=the recovery module sends no request without them", .{sent_effort_updates});
+            };
+
+            // A provider can refuse the compaction block its model wrote, such
+            // as an AI Gateway fallback without on-demand compaction, and the
+            // session would send that block again on every request. Once per
+            // step, any refusal of a request that carries it drops it: the
+            // checkpoint goes on as fx's exact text, which it keeps beside the
+            // block, and the turns after it stay without their reasoning,
+            // asking no model (`compactor.Request.drop_block`). The compaction
+            // saves it like any other and the request goes again; a second
+            // refusal ends the step as before.
+            if (response_failure) |failure| if (failure.kind == .invalid_request and !refused_block_dropped and
+                !config.cancel_flag.load(.seq_cst) and attemptReplaySafe(&stream_ctx) and
+                sendsCompactionBlock(request_data.messages, .{ .provider = job.provider, .model = gateway_model }))
+            {
+                compactor.traceLog(true, "provider refused its compaction block model={s}; fx drops it for its own text", .{gateway_model});
+                refused_block_dropped = true;
+                drop_block = true;
+                stream_result.deinit(arena);
+                stream_result_set = false;
+                // A refused request reached no model.
+                recovery_strategy = resend_strategy.select(.definitely_unsent, .none);
+                reset_stream_for_next_attempt = true;
+                continue;
             };
 
             // fx refreshed the login after a 401, or took the one another fx
