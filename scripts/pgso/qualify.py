@@ -949,9 +949,13 @@ def relink_profile_linked_benchmarks(
             destination_module=plan.profile_module,
             log_dir=pair_paths.logs / "production-profile-map",
         )
-        supplemented_functions = {
-            name.removeprefix("fx;")
+        benchmark_profile_names = linked.supplement.source_function_names or tuple(
+            f"{plan.profile_module};{name.removeprefix('fx;')}"
             for name in linked.supplement.function_names
+        )
+        supplemented_functions = {
+            name.removeprefix(f"{plan.profile_module};")
+            for name in benchmark_profile_names
         }
         if not supplemented_functions.issubset(
             set(mapped.compatible_function_names)
@@ -960,10 +964,6 @@ def relink_profile_linked_benchmarks(
                 f"mapped benchmark omitted supplemented functions: "
                 f"{plan.selector}"
             )
-        benchmark_profile_names = tuple(
-            f"{plan.profile_module};{name.removeprefix('fx;')}"
-            for name in linked.supplement.function_names
-        )
 
         def build_benchmark(enable_cold_pre_minsize: bool) -> pathlib.Path:
             extra_kwargs: dict[str, object] = (
@@ -1038,7 +1038,7 @@ def profile_linked_benchmark_evidence(
             linked.supplement.function_names,
             production_module="fx",
         )
-        benchmark_profile_names = tuple(
+        benchmark_profile_names = linked.supplement.source_function_names or tuple(
             f"{plan.profile_module};{name.removeprefix('fx;')}"
             for name in linked.supplement.function_names
         )

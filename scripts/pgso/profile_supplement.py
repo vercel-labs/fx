@@ -11,7 +11,17 @@ import uuid
 from collections.abc import Sequence
 
 from scripts.pgso.ir_cold_pre_minsize import PROFILE_SUMMARY_CUTOFF_COLD
-from scripts.pgso.model import PgsoError, make_folder, missing_or_empty, path_error, read_text, remove_left_file, write_text
+from scripts.pgso.model import (
+    PgsoError,
+    generic_base,
+    is_renumbered_generic,
+    make_folder,
+    missing_or_empty,
+    path_error,
+    read_text,
+    remove_left_file,
+    write_text,
+)
 from scripts.pgso.pipeline import parse_llvm_function_name
 from scripts.pgso.runner import run_checked
 from scripts.pgso.toolchain import Toolchain
@@ -35,6 +45,7 @@ class ProfileSupplement:
     text: str
     function_names: tuple[str, ...]
     total_counter_value: int
+    source_function_names: tuple[str, ...] = ()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -237,6 +248,67 @@ def _normalized_record_lines(
     return lines, sum(counters)
 
 
+def _build_compatible_map(
+    source_records: Sequence[ProfileRecord],
+    destination_records: Sequence[ProfileRecord],
+    *,
+    source_prefix: str,
+    destination_prefix: str,
+) -> dict[str, str]:
+    """Map source profile record names to compatible destination record names.
+
+    Matches exact function names with equal CFG hash and counter count first.
+    For remaining Zig generics (`__func_<N>`), matches uniquely by
+    `(generic_base(name), function_hash, len(counters))` so renumbered generic
+    instantiations between a benchmark binary and `fx` still transfer cleanly.
+    """
+    destination_by_name = {record.name: record for record in destination_records}
+    matched: dict[str, str] = {}
+    claimed_destinations: set[str] = set()
+    unmatched_sources: list[tuple[ProfileRecord, str]] = []
+
+    for record in source_records:
+        if not record.name.startswith(source_prefix):
+            continue
+        function_name = record.name[len(source_prefix) :]
+        destination_name = destination_prefix + function_name
+        destination = destination_by_name.get(destination_name)
+        if (
+            destination is not None
+            and destination.function_hash == record.function_hash
+            and len(destination.counters) == len(record.counters)
+        ):
+            matched[record.name] = destination_name
+            claimed_destinations.add(destination_name)
+        elif is_renumbered_generic(function_name):
+            unmatched_sources.append((record, function_name))
+
+    if not unmatched_sources:
+        return matched
+
+    dest_by_sig: dict[tuple[str, int, int], list[str]] = {}
+    for record in destination_records:
+        if record.name in claimed_destinations or not record.name.startswith(destination_prefix):
+            continue
+        dest_fn = record.name[len(destination_prefix) :]
+        if not is_renumbered_generic(dest_fn):
+            continue
+        sig = (generic_base(dest_fn), record.function_hash, len(record.counters))
+        dest_by_sig.setdefault(sig, []).append(record.name)
+
+    src_by_sig: dict[tuple[str, int, int], list[str]] = {}
+    for record, function_name in unmatched_sources:
+        sig = (generic_base(function_name), record.function_hash, len(record.counters))
+        src_by_sig.setdefault(sig, []).append(record.name)
+
+    for sig, src_names in src_by_sig.items():
+        dest_names = dest_by_sig.get(sig, ())
+        if len(src_names) == 1 and len(dest_names) == 1:
+            matched[src_names[0]] = dest_names[0]
+
+    return matched
+
+
 def extract_compatible_profile(
     production_text: str,
     benchmark_text: str,
@@ -258,7 +330,6 @@ def extract_compatible_profile(
 
     production_records = _parse_profile(production_text)
     benchmark_records = _parse_profile(benchmark_text)
-    production = {record.name: record for record in production_records}
     maximum_counter = (
         _cold_counter_threshold(production_records)
         * SUPPLEMENT_COLD_THRESHOLD_MULTIPLIER
@@ -280,7 +351,13 @@ def extract_compatible_profile(
             "profile supplement prefix matched no production functions: "
             + ", ".join(display(prefix) for prefix in unmatched_prefixes)
         )
-    selected: list[tuple[ProfileRecord, str]] = []
+    compatible_map = _build_compatible_map(
+        benchmark_records,
+        production_records,
+        source_prefix=source_prefix,
+        destination_prefix=destination_prefix,
+    )
+    selected: list[tuple[ProfileRecord, str, str]] = []
     total_counter_value = 0
     for record in benchmark_records:
         if not record.name.startswith(source_prefix):
@@ -290,14 +367,8 @@ def extract_compatible_profile(
             continue
         if function_name not in speed_function_set:
             continue
-        destination_name = destination_prefix + function_name
-        destination = production.get(destination_name)
-        if destination is None:
-            continue
-        if (
-            destination.function_hash != record.function_hash
-            or len(destination.counters) != len(record.counters)
-        ):
+        destination_name = compatible_map.get(record.name)
+        if destination_name is None:
             continue
         normalized_lines, counter_value = _normalized_record_lines(
             record,
@@ -310,6 +381,7 @@ def extract_compatible_profile(
             (
                 dataclasses.replace(record, lines=normalized_lines),
                 destination_name,
+                record.name,
             )
         )
         total_counter_value += counter_value
@@ -319,8 +391,10 @@ def extract_compatible_profile(
 
     blocks: list[str] = []
     names: list[str] = []
-    for record, destination_name in selected:
+    source_names: list[str] = []
+    for record, destination_name, source_name in selected:
         names.append(destination_name)
+        source_names.append(source_name)
         blocks.append("\n".join((destination_name, *record.lines[1:])))
     return ProfileSupplement(
         text=(
@@ -330,6 +404,7 @@ def extract_compatible_profile(
         ),
         function_names=tuple(names),
         total_counter_value=total_counter_value,
+        source_function_names=tuple(source_names),
     )
 
 
@@ -346,26 +421,21 @@ def map_production_profile(
         raise PgsoError("invalid benchmark profile module name")
     production_records = _parse_profile(production_text)
     benchmark_records = _parse_profile(benchmark_text)
-    benchmark = {record.name: record for record in benchmark_records}
     source_prefix = f"{source_module};"
     destination_prefix = f"{destination_module};"
+    compatible_map = _build_compatible_map(
+        production_records,
+        benchmark_records,
+        source_prefix=source_prefix,
+        destination_prefix=destination_prefix,
+    )
     compatible: list[str] = []
     blocks: list[str] = []
     for index, record in enumerate(production_records):
-        function_name = (
-            record.name[len(source_prefix) :]
-            if record.name.startswith(source_prefix)
-            else ""
-        )
-        destination_name = destination_prefix + function_name
-        destination = benchmark.get(destination_name)
-        if (
-            function_name
-            and destination is not None
-            and destination.function_hash == record.function_hash
-            and len(destination.counters) == len(record.counters)
-        ):
-            compatible.append(function_name)
+        mapped_name = compatible_map.get(record.name)
+        if mapped_name is not None:
+            destination_name = mapped_name
+            compatible.append(mapped_name[len(destination_prefix) :])
         else:
             destination_name = (
                 f"{destination_prefix}__fx_profile_summary."

@@ -1106,3 +1106,112 @@ class ProfileSupplementPathTests(unittest.TestCase):
                 calls = [node.func.id for node in ast.walk(functions[name]) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)]
                 self.assertEqual(1, calls.count("_dump_profile_texts"))
                 self.assertNotIn("_dump_profile_text", calls)
+
+
+class RenumberedGenericMatchingTests(unittest.TestCase):
+    def test_extract_compatible_profile_matches_renumbered_generic_and_rejects_mismatches(self) -> None:
+        production = profile_text(
+            ("fx;core.workspace.file_index.scoreAsciiMatchWith", 11, (100, 50)),
+            ("fx;core.workspace.file_index.isSubsequence__func_7155", 22, (1, 1, 1)),
+            ("fx;core.workspace.file_index.alignBest__func_7154", 33, (1, 1)),
+            ("fx;core.workspace.file_index.shortCount__func_7153", 44, (1, 1, 1)),
+            ("fx;core.workspace.file_index.ambig__func_100", 55, (1, 1)),
+            ("fx;core.workspace.file_index.ambig__func_200", 55, (1, 1)),
+            ("fx;core.workspace.file_index.swapped__func_1", 77, (1, 1)),
+            ("fx;core.workspace.file_index.swapped__func_2", 66, (1, 1)),
+            ("fx;core.workspace.file_index.nonGenericB", 88, (1, 1)),
+        )
+        benchmark = profile_text(
+            ("file-index-bench;core.workspace.file_index.scoreAsciiMatchWith", 11, (5_000, 2_500)),
+            ("file-index-bench;core.workspace.file_index.isSubsequence__func_765", 22, (9_000, 4_000, 1_000)),
+            ("file-index-bench;core.workspace.file_index.alignBest__func_764", 999, (8_000, 3_000)),
+            ("file-index-bench;core.workspace.file_index.shortCount__func_763", 44, (7_000, 2_000)),
+            ("file-index-bench;core.workspace.file_index.ambig__func_1", 55, (6_000, 1_000)),
+            ("file-index-bench;core.workspace.file_index.swapped__func_1", 66, (5_000, 1_000)),
+            ("file-index-bench;core.workspace.file_index.swapped__func_2", 77, (4_000, 1_000)),
+            ("file-index-bench;core.workspace.file_index.nonGenericA", 88, (3_000, 1_000)),
+        )
+        supplement = extract_compatible_profile(
+            production,
+            benchmark,
+            source_module="file-index-bench",
+            destination_module="fx",
+            allowed_prefixes=("core.workspace.file_index.",),
+            speed_functions=(
+                "core.workspace.file_index.scoreAsciiMatchWith",
+                "core.workspace.file_index.isSubsequence__func_765",
+                "core.workspace.file_index.alignBest__func_764",
+                "core.workspace.file_index.shortCount__func_763",
+                "core.workspace.file_index.ambig__func_1",
+                "core.workspace.file_index.swapped__func_1",
+                "core.workspace.file_index.swapped__func_2",
+                "core.workspace.file_index.nonGenericA",
+            ),
+        )
+        self.assertEqual(
+            (
+                "fx;core.workspace.file_index.scoreAsciiMatchWith",
+                "fx;core.workspace.file_index.isSubsequence__func_7155",
+                "fx;core.workspace.file_index.swapped__func_2",
+                "fx;core.workspace.file_index.swapped__func_1",
+            ),
+            supplement.function_names,
+        )
+        self.assertEqual(
+            (
+                "file-index-bench;core.workspace.file_index.scoreAsciiMatchWith",
+                "file-index-bench;core.workspace.file_index.isSubsequence__func_765",
+                "file-index-bench;core.workspace.file_index.swapped__func_1",
+                "file-index-bench;core.workspace.file_index.swapped__func_2",
+            ),
+            supplement.source_function_names,
+        )
+        self.assertNotIn("alignBest", supplement.text)
+        self.assertNotIn("shortCount", supplement.text)
+        self.assertNotIn("ambig", supplement.text)
+        self.assertNotIn("nonGeneric", supplement.text)
+
+    def test_map_production_profile_matches_renumbered_generic_and_preserves_totals(self) -> None:
+        production = profile_text(
+            ("fx;core.workspace.file_index.scoreAsciiMatchWith", 11, (500, 200)),
+            ("fx;core.workspace.file_index.isSubsequence__func_7155", 22, (900, 400, 100)),
+            ("fx;mem.eql__func_6", 33, (800, 300)),
+            ("fx;core.workspace.file_index.alignBest__func_7154", 44, (700, 200)),
+            ("fx;core.workspace.file_index.swapped__func_1", 77, (600, 100)),
+            ("fx;core.workspace.file_index.swapped__func_2", 66, (500, 50)),
+            ("fx;core.workspace.file_index.ambig__func_10", 55, (400, 40)),
+        )
+        benchmark = profile_text(
+            ("file-index-bench;core.workspace.file_index.scoreAsciiMatchWith", 11, (1, 1)),
+            ("file-index-bench;core.workspace.file_index.isSubsequence__func_765", 22, (1, 1, 1)),
+            ("file-index-bench;mem.eql__func_119", 33, (1, 1)),
+            ("file-index-bench;core.workspace.file_index.alignBest__func_764", 999, (1, 1)),
+            ("file-index-bench;core.workspace.file_index.swapped__func_1", 66, (1, 1)),
+            ("file-index-bench;core.workspace.file_index.swapped__func_2", 77, (1, 1)),
+            ("file-index-bench;core.workspace.file_index.ambig__func_1", 55, (1, 1)),
+            ("file-index-bench;core.workspace.file_index.ambig__func_2", 55, (1, 1)),
+        )
+        mapped = map_production_profile(
+            production,
+            benchmark,
+            source_module="fx",
+            destination_module="file-index-bench",
+        )
+        self.assertEqual(
+            (
+                "core.workspace.file_index.scoreAsciiMatchWith",
+                "core.workspace.file_index.isSubsequence__func_765",
+                "mem.eql__func_119",
+                "core.workspace.file_index.swapped__func_2",
+                "core.workspace.file_index.swapped__func_1",
+            ),
+            mapped.compatible_function_names,
+        )
+        self.assertEqual(5_790, mapped.total_counter_value)
+        self.assertIn("file-index-bench;core.workspace.file_index.isSubsequence__func_765\n", mapped.text)
+        self.assertIn("file-index-bench;mem.eql__func_119\n", mapped.text)
+        self.assertIn("file-index-bench;__fx_profile_summary.3.44\n", mapped.text)
+        self.assertIn("file-index-bench;__fx_profile_summary.6.55\n", mapped.text)
+        # Parsed text must have no duplicate names.
+        parsed = profile_supplement._parse_profile(mapped.text)
+        self.assertEqual(7, len(parsed))
