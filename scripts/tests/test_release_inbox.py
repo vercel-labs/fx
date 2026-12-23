@@ -98,7 +98,10 @@ class HostedReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("name: unsigned-macos-x86_64", sign_macos)
 
         release_job = workflow_job(self.draft_text, "release")
-        self.assertIn("needs: [check-version, package-linux, pgso-macos-arm64-aggregate, sign-macos, verify-macos-x86_64]", release_job)
+        self.assertIn(
+            "needs: [check-version, pgso-linux-arm64-aggregate, pgso-linux-x86_64-aggregate, pgso-macos-arm64-aggregate, build-macos-x86_64, package-linux, sign-macos, verify-macos-x86_64, verify-release]",
+            release_job,
+        )
         self.assertNotIn("release_inbox discard", release_job)
 
         for entry_job in ("pgso-linux-x86_64-unit-tests", "pgso-linux-x86_64-seed", "pgso-macos-arm64-seed"):

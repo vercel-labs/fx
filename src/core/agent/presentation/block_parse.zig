@@ -66,8 +66,10 @@ pub fn hasIndentedCodePrefix(line: []const u8) bool {
 }
 
 pub fn deindentCodeLine(line: []const u8) []const u8 {
+    if (line.len == 0) return line;
     if (line[0] == '\t') return line[1..];
-    return line[4..];
+    if (line.len >= 4 and std.mem.eql(u8, line[0..4], "    ")) return line[4..];
+    return std.mem.trimStart(u8, line, " ");
 }
 
 const ParsedHeader = struct {

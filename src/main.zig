@@ -913,7 +913,7 @@ const App = struct {
     hook_gate: app_hook_gate_runtime.State = .{},
     theme_source: @import("core/themes/themes.zig").Source = .{},
     /// Every theme `/theme` and live mode flips applied, kept until exit
-    /// (app_render_runtime.zig `redrawInTheme`).
+    /// (app_render_runtime.zig `redrawInThemeFromWithOrigin`).
     applied_themes: @import("core/shared/theme.zig").AppliedThemes = .{},
     /// The profiles `/launch` completes.
     launch_completion: app_profile_runtime.LaunchCompletion = .{},
@@ -2154,9 +2154,6 @@ const App = struct {
         if (comptime host_target.is_wasm) return;
         defer closer.finishLoopSignalPresentation();
         self.should_exit = true;
-        if (self.holdsTerminal()) {
-            RenderAppRuntime.flushOwedTranscriptForExit(self, flushRequestedFrame);
-        }
         SessionAppRuntime.requestResumeHandoff(self.screenAgent());
         AgentsAppRuntime.liftResumeIntent(self);
         var resume_line_buffer: [512]u8 = undefined;
@@ -2165,6 +2162,19 @@ const App = struct {
         else
             null;
         var shutdown_trace = app_lifecycle.ShutdownStageTrace.init();
+        if (self.holdsTerminal()) {
+            if (self.terminal.tty_writer != null) {
+                if (self.terminal.queryLayout(4)) |live| {
+                    const committed = self.shell.committed_frame_layout;
+                    const ref_rows = if (committed.terminal_rows != 0) committed.terminal_rows else self.shell.layout.rows;
+                    const ref_cols = if (committed.terminal_cols != 0) committed.terminal_cols else self.shell.layout.cols;
+                    if (live.rows != ref_rows or live.cols != ref_cols) {
+                        self.shell.terminal_reset_pending = true;
+                    }
+                } else |_| {}
+            }
+            RenderAppRuntime.flushOwedTranscriptForExit(self, flushRequestedFrame);
+        }
         self.releaseTerminalTraced(&shutdown_trace, .clear_all);
         app_lifecycle.noteTerminalGivenBack();
         app_lifecycle.emitCloseSignalResumeLine(resume_line);
@@ -26443,6 +26453,11 @@ fn expectGiveBackKeepsSkillHighlight(menu: DraftAsideMenu, exit: DraftAsideExit)
     defer sink.close(io_mod.getIo());
     var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.deinit();
+    // A catalog fetched just now for this access, so opening a model picker
+    // starts no live fetch: a unit test has no network (R7.3).
+    app.model_cache.state = .ready;
+    app.model_cache.requested_access = model_catalog.AccessMetadata.init(app.auth.modelCatalogAccess());
+    app.model_cache.last_attempt_ms = model_catalog.clockMs();
     const child = try addTestChildAgent(&app, "child-id");
     child.name = try alloc.dupe(u8, "child");
     app.skills.items = @constCast(&sk_skills);
@@ -26453,6 +26468,8 @@ fn expectGiveBackKeepsSkillHighlight(menu: DraftAsideMenu, exit: DraftAsideExit)
     try sendTerminalBytes(&app, "use $sk\x1b[B\x1b[B");
     try expectTextNamed(label, "moved to", "sk-gamma", shownSkillHighlight(&app));
     try openDraftAsideMenu(&app, child, menu, label);
+    try std.testing.expect(!app.model_cache.fetch_in_flight);
+    try std.testing.expect(app.model_cache.fetch == null);
     try closeDraftAsideMenu(&app, exit);
     try expectTextNamed(label, "composer", "use $sk", app.input_runtime.edit_state.input.items);
     try expectTextNamed(label, "given back", "sk-gamma", shownSkillHighlight(&app));
@@ -26469,6 +26486,11 @@ test "every menu that sets a $ draft aside gives it back with the $ list the typ
             defer sink.close(io_mod.getIo());
             var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
             defer app.deinit();
+            // A catalog fetched just now for this access, so Ctrl+P and model
+            // pickers start no live fetch whose open job outlives `App` (R7.3).
+            app.model_cache.state = .ready;
+            app.model_cache.requested_access = model_catalog.AccessMetadata.init(app.auth.modelCatalogAccess());
+            app.model_cache.last_attempt_ms = model_catalog.clockMs();
             const child = try addTestChildAgent(&app, "child-id");
             child.name = try alloc.dupe(u8, "child");
             app.skills.items = @constCast(&demo_skills);
@@ -26484,6 +26506,8 @@ test "every menu that sets a $ draft aside gives it back with the $ list the typ
             }
 
             try openDraftAsideMenu(&app, child, case.menu, label);
+            try std.testing.expect(!app.model_cache.fetch_in_flight);
+            try std.testing.expect(app.model_cache.fetch == null);
             try closeDraftAsideMenu(&app, case.exit);
 
             const want_composer = try alloc.print("{s}: composer \"use $de\", draft set aside false", .{label});
