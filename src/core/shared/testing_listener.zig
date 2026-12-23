@@ -259,7 +259,7 @@ const Waiter = struct {
     ignores_stop: bool = false,
     /// Listens on the IPv6 loopback address instead of `127.0.0.1`.
     ipv6: bool = false,
-    started: std.atomic.Value(bool) = .init(false),
+    started: std.Io.Event = .unset,
     accepted: bool = false,
     failure: ?AcceptError = null,
 
@@ -280,7 +280,7 @@ const Waiter = struct {
     fn run(self: *Waiter) void {
         defer self.serving.done.store(true, .seq_cst);
         const zio = self.backend.io();
-        self.started.store(true, .seq_cst);
+        self.started.set(io_mod.getIo());
         if (self.ignores_stop) {
             const stream = self.server.accept(zio) catch |err| {
                 self.failure = err;
@@ -308,7 +308,7 @@ const Waiter = struct {
     }
 
     fn waitUntilStarted(self: *Waiter) void {
-        while (!self.started.load(.seq_cst)) io_mod.sleep(std.time.ns_per_ms);
+        self.started.waitUncancelable(io_mod.getIo());
         // Give the thread time to settle into its wait.
         io_mod.sleep(50 * std.time.ns_per_ms);
     }
@@ -322,7 +322,7 @@ const Rivals = struct {
     server: std.Io.net.Server = undefined,
     stopping: std.atomic.Value(bool) = .init(false),
     threads: [2]?std.Thread = @splat(null),
-    started: [2]std.atomic.Value(bool) = @splat(.init(false)),
+    started: [2]std.Io.Event = @splat(.unset),
     done: [2]std.atomic.Value(bool) = @splat(.init(false)),
     taken: std.atomic.Value(bool) = .init(false),
     accepted: std.atomic.Value(usize) = .init(0),
@@ -348,7 +348,7 @@ const Rivals = struct {
         defer self.done[index].store(true, .seq_cst);
         var backend: std.Io.Threaded = .init_single_threaded;
         const zio = backend.io();
-        self.started[index].store(true, .seq_cst);
+        self.started[index].set(io_mod.getIo());
         const stream = acceptUntilStop(&self.server, zio, &self.stopping, .wait) catch {
             self.failed.store(true, .seq_cst);
             return;
@@ -360,7 +360,7 @@ const Rivals = struct {
 
     fn waitUntilStarted(self: *Rivals) void {
         for (&self.started) |*started| {
-            while (!started.load(.seq_cst)) io_mod.sleep(std.time.ns_per_ms);
+            started.waitUncancelable(io_mod.getIo());
         }
         // Give both threads time to settle into their wait.
         io_mod.sleep(20 * std.time.ns_per_ms);

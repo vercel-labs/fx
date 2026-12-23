@@ -8,7 +8,6 @@ import {
   copyFileSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   openSync,
   readdirSync,
   readFileSync,
@@ -20,7 +19,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { userInfo } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { join } from "node:path";
 import { latestTraceReportPath, readTraceReport } from "./trace-report";
 import { FX_BIN, fxChildEnv, makeSkillFixtureRoot, runFx, runTeardownSync } from "../evals/eval-helpers";
 import {
@@ -638,20 +637,6 @@ function gatewayStreamTimeoutResponse(): Response {
   );
 }
 
-function gatewayStreamTimeoutWithFinishResponse(): Response {
-  return sse(
-    `data: ${JSON.stringify({
-      type: "error",
-      error: {
-        code: "gateway_stream_timeout",
-        message: "stream exceeded maximum duration",
-      },
-    })}\n\n` +
-      'data: {"type":"finish","finishReason":{"unified":"error","raw":"gateway_stream_timeout"}}\n\n' +
-      "data: [DONE]\n\n",
-  );
-}
-
 function finishOnlyGatewayStreamTimeoutResponse(): Response {
   return sse(
     'data: {"type":"finish","finishReason":{"unified":"error","raw":"gateway_stream_timeout"}}\n\n',
@@ -1007,12 +992,6 @@ function toolboxSkillSearch(text: string): {
   counts: { skills: number; mcp_tools: number };
 } {
   return JSON.parse(text);
-}
-
-function turnContextWorkspaceRoot(body: string): string {
-  const match = /^workspace_root: (.+)$/m.exec(promptText(body));
-  if (!match) throw new Error("Missing workspace_root in the turn context");
-  return match[1]!;
 }
 
 // A provider's prompt cache covers a request only up to the first message that
@@ -14098,8 +14077,15 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     const resumedPrompts: string[] = [];
     let mainHeld = false;
     let killed = false;
-    const gateway = startDynamicFakeGateway((body) => {
+    let releaseKeeper!: () => void;
+    const keeperHeld = new Promise<void>((resolve) => {
+      releaseKeeper = resolve;
+    });
+    const gateway = startDynamicFakeGateway(async (body) => {
       if (!body.includes('"name":"subagent"')) {
+        // Hold the keeper's reply until main's post-tool request is held so
+        // the keeper cannot finish and join main's first turn before the kill.
+        await keeperHeld;
         return body.includes(task) ? fakeGatewayFinalText("IDLE_KEEPER_DONE") : fakeGatewayFinalText("UNEXPECTED_CHILD_REQUEST");
       }
       if (killed) resumedPrompts.push(promptText(body));
@@ -14112,6 +14098,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       // Main's turn never ends before the kill, so the report stays owed.
       if (hasCurrentToolResult(body, "idle_keeper")) {
         mainHeld = true;
+        releaseKeeper();
         return new Promise<Response>(() => {});
       }
       return fakeGatewayToolCall("idle_keeper", "subagent", { request: { action: "message", agent: "keeper", message: task } });
@@ -14162,6 +14149,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(resumedPrompts.some((text) => text.includes(`- keeper: idle, last work completed. For: ${task}`))).toBe(true);
       expect(resumed.stderr).not.toMatch(/panic:|unreachable/);
     } finally {
+      releaseKeeper();
       first.kill(9);
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });

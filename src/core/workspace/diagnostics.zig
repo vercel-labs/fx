@@ -5,7 +5,7 @@
 //! make the user-initiated trace report useful without requiring tracing.
 
 const builtin = @import("builtin");
-const build_options = @import("build_options");
+const debug_trace = @import("../shared/debug_trace.zig");
 const network_metrics = @import("network_metrics.zig");
 const tool_call_metrics = @import("tool_call_metrics.zig");
 const subagent_turn_metrics = @import("subagent_turn_metrics.zig");
@@ -24,7 +24,7 @@ const os_errors = @import("../shared/os_errors.zig");
 /// `libfx.node`, where `build_options.libfx_kernel` is true) never expose
 /// `/trace`, so compiling the rings out avoids write-only `.bss` growth in
 /// initial linear memory.
-const diagnostics_compiled_in = !build_options.libfx_kernel;
+const diagnostics_compiled_in = debug_trace.local_diagnostics_enabled;
 
 pub const NetworkCall = network_metrics.NetworkCall;
 pub const NetworkCallKind = network_metrics.NetworkCallKind;
