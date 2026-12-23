@@ -474,8 +474,13 @@ pub const Monitor = struct {
     /// from this surface remains accounted for by future surfaces. Drops any
     /// held decision-fence CSI candidate cleanly so composer typing resumes
     /// without leaking partial reply bytes (R4.1, R3.8).
+    /// Clears the pending decision-fence hold when the decision/auth surface
+    /// closes, dropping any held private CSI reply prefix (`ESC [ ?...`) that
+    /// cannot start a bracketed paste while preserving bare `ESC [`
+    /// (`candidate_len == 2`) so the normal handoff to `terminal_action_decoder`
+    /// keeps split `\x1b[200~` pastes intact.
     pub fn clearDecisionFence(self: *Monitor) void {
-        if (self.holdsDecisionFenceCsiCandidate()) {
+        if (self.holdsDecisionFenceCsiCandidate() and self.candidate_len >= 3) {
             debug_trace.logf(
                 "theme",
                 "decision_fence_csi_candidate_dropped bytes={d} reason=surface_closed",
@@ -2715,6 +2720,75 @@ test "decision fence CSI candidate drops cleanly with debug_trace on Escape, Ctr
     defer alloc.free(trace);
     try std.testing.expect(std.mem.find(u8, trace, "decision_fence_csi_candidate_dropped bytes=6 reason=escape") != null);
     try std.testing.expect(std.mem.find(u8, trace, "decision_fence_csi_candidate_dropped bytes=8 reason=ctrl_c") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "decision_fence_csi_candidate_dropped bytes=3 reason=surface_closed") != null);
+}
+
+test "clearDecisionFence preserves bare CSI introducer for paste handoff while dropping private CSI prefixes" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "theme-fence-bare-csi.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "theme");
+
+    // 1. Bare `ESC [` held on a pending decision fence survives `clearDecisionFence`
+    //    so a following `'2'` (from `\x1b[200~`) forwards `ESC [ 2` intact.
+    {
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.beginDecisionFence();
+        for ("\x1b[") |byte| try std.testing.expectEqual(FeedResult.pending, monitor.feed(byte, 100));
+        try std.testing.expect(!monitor.due(500));
+        monitor.clearDecisionFence();
+        try std.testing.expect(!monitor.decisionFencePending());
+        try std.testing.expect(monitor.hasPendingInput());
+        const res = monitor.feed('2', 500);
+        try std.testing.expect(res == .forward);
+        try std.testing.expectEqualStrings("\x1b[2", res.forward.slice());
+    }
+
+    // 2. Bare `ESC [` preserved across `clearDecisionFence` hands off via `poll`
+    //    (`deferCandidate` -> `takeDeferredByte`) when no byte arrives immediately.
+    {
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.beginDecisionFence();
+        for ("\x1b[") |byte| try std.testing.expectEqual(FeedResult.pending, monitor.feed(byte, 100));
+        monitor.clearDecisionFence();
+        try std.testing.expect(monitor.due(100 + response_idle_timeout_ms));
+        monitor.poll(100 + response_idle_timeout_ms);
+        try std.testing.expectEqual(@as(?u8, 0x1b), monitor.takeDeferredByte());
+        try std.testing.expect(monitor.consumeDeferredInputDispatch());
+        try std.testing.expectEqual(@as(?u8, '['), monitor.takeDeferredByte());
+        try std.testing.expect(monitor.consumeDeferredInputDispatch());
+        try std.testing.expectEqual(@as(?u8, null), monitor.takeDeferredByte());
+    }
+
+    // 3. `ESC [ ?` (`candidate_len >= 3`, already distinguishable from `\x1b[200~`)
+    //    is still dropped cleanly on `clearDecisionFence` with `debug_trace`.
+    {
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.beginDecisionFence();
+        for ("\x1b[?") |byte| try std.testing.expectEqual(FeedResult.pending, monitor.feed(byte, 100));
+        monitor.clearDecisionFence();
+        try std.testing.expect(!monitor.hasPendingInput());
+        const res = monitor.feed('a', 500);
+        try std.testing.expect(res == .forward);
+        try std.testing.expectEqualSlices(u8, "a", res.forward.slice());
+    }
+
+    debug_trace.shutdown();
+    var file = try std.Io.Dir.openFileAbsolute(std.testing.io, trace_path, .{});
+    defer file.close(std.testing.io);
+    const trace = try io_mod.readFileToEnd(alloc, &file, 64 * 1024);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "decision_fence_csi_candidate_dropped bytes=2") == null);
     try std.testing.expect(std.mem.find(u8, trace, "decision_fence_csi_candidate_dropped bytes=3 reason=surface_closed") != null);
 }
 

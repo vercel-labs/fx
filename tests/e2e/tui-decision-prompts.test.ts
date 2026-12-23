@@ -6418,4 +6418,138 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
     },
     120_000,
   );
+
+  test(
+    "closing auth picker asynchronously mid-split-paste preserves bare CSI introducer and submits no prompt",
+    async () => {
+      const FENCE_QUERY = "\x1b[?5522l\x1b[?5522$p\x1b[c";
+      const root = createIsolatedRoot("ask");
+      const tracePath = join(root.root, "auth-close-split-paste-trace.log");
+      const gateway = startFakeGateway([outerText("should never be called")]);
+      gateways.push(gateway);
+
+      let approveDevice = false;
+      const issuerServer = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(request) {
+          const url = new URL(request.url);
+          const issuer = `http://127.0.0.1:${issuerServer.port}`;
+          if (url.pathname === "/.well-known/openid-configuration") {
+            return Response.json({
+              issuer,
+              device_authorization_endpoint: `${issuer}/oauth/device`,
+              token_endpoint: `${issuer}/oauth/token`,
+              revocation_endpoint: `${issuer}/oauth/revoke`,
+            });
+          }
+          if (url.pathname === "/oauth/device") {
+            return Response.json({
+              device_code: "device-code",
+              user_code: "TEST-CODE",
+              verification_uri: `${issuer}/verify`,
+              verification_uri_complete: `${issuer}/verify?code=TEST-CODE`,
+              expires_in: 300,
+              interval: 1,
+            });
+          }
+          if (url.pathname === "/oauth/token") {
+            if (!approveDevice) {
+              return Response.json({ error: "authorization_pending" }, { status: 400 });
+            }
+            return Response.json({
+              access_token: "test-oauth-access-token",
+              refresh_token: "test-oauth-refresh-token",
+              expires_in: 3600,
+              scope: "openid offline_access use:ai-gateway",
+              token_type: "Bearer",
+            });
+          }
+          if (url.pathname === "/v2/teams") {
+            return Response.json({ teams: [] });
+          }
+          if (url.pathname === "/oauth/revoke") return Response.json({ revoked: true });
+          return new Response("not found", { status: 404 });
+        },
+      });
+
+      const ptyDir = join(root.root, "pty-auth-close");
+      mkdirSync(ptyDir, { recursive: true });
+      const pty = await PtySession.launch({
+        bin: FX_BIN,
+        cwd: root.workspace,
+        dir: ptyDir,
+        cols: 120,
+        rows: 36,
+        env: definedStringEnv({
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+          TERM: "xterm-ghostty",
+          TERM_PROGRAM: "ghostty",
+          TERM_PROGRAM_VERSION: "1.3.1",
+          FX_SOUND: "0",
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_NO_OPEN_BROWSER: "1",
+          FX_OAUTH_CLIENT_ID: "test-client",
+          FX_TEST_OAUTH_ISSUER_URL: `http://127.0.0.1:${issuerServer.port}`,
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "theme,input,auth,clipboard",
+          ...fakeGatewayEnv(root, gateway),
+        }),
+      });
+      try {
+        expect(
+          await pty.waitForOutput((out) => out.includes("\x1b]7501;state=idle:app=fx\x1b\\"), TIMEOUT),
+        ).toBe(true);
+        // Answer startup's launch DA1 fence as a real terminal does.
+        pty.write("\x1b[?62;22c");
+
+        // Open the /login device sign-in picker and leave its decision fence unanswered.
+        pty.write("/login vercel oauth\r");
+        expect(
+          await pty.waitForOutput(
+            (out) => out.includes(FENCE_QUERY) && out.includes("TEST-CODE"),
+            TIMEOUT,
+          ),
+        ).toBe(true);
+
+        // Send only the bare CSI introducer (`ESC [`) of a bracketed paste and stall past 75 ms.
+        pty.write("\x1b[");
+        await Bun.sleep(200);
+
+        // Complete browser/device OAuth asynchronously so the auth picker closes while `ESC [` is held.
+        approveDevice = true;
+        await waitForTraceLine(
+          tracePath,
+          "decision_paste_events_suppressed active=false",
+          "auth picker closed asynchronously after device OAuth",
+        );
+
+        // Deliver the rest of the split bracketed paste containing a carriage return.
+        pty.write("200~clipboard payload\rsecond line\x1b[201~");
+        const settled = await waitForCondition(
+            () =>
+                gateway.requests.length > 0 ||
+                (existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("paste end owner=composer")),
+            TIMEOUT,
+        );
+        expect(settled).toBe(true);
+        expect(await pty.waitForQuietOutput(250, TIMEOUT)).toBe(true);
+
+        // Clipboard text must stay pasted in the composer — never submitted as a prompt.
+        expect(gateway.requests).toHaveLength(0);
+        const trace = readFileSync(tracePath, "utf8");
+        expect(trace).toContain("paste begin");
+        expect(trace).toContain("paste end owner=composer");
+        expect(trace).not.toContain("decision_fence_csi_candidate_dropped bytes=2");
+
+        pty.write("\x03/quit\r");
+        expect(await pty.waitForExit(TIMEOUT)).toEqual({ code: 0, signal: null });
+        expect(pty.stderr()).toBe("");
+      } finally {
+        await pty.dispose();
+        issuerServer.stop(true);
+      }
+    },
+    90_000,
+  );
 });
