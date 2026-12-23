@@ -214,13 +214,20 @@ def main():
             events.append({"type": "finish", "finishReason": {"unified": reason, "raw": reason}, "usage": {"inputTokens": {"total": 3}, "outputTokens": {"total": 5}}})
             self.reply(("".join("data: " + json.dumps(e) + "\n\n" for e in events) + "data: [DONE]\n\n").encode(), "text/event-stream")
 
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    class LoopbackHTTPServer(http.server.ThreadingHTTPServer):
+        def server_bind(self):
+            # Skip HTTPServer.server_bind's socket.getfqdn() reverse-DNS lookup on
+            # 127.0.0.1, which can stall and open a persistent resolver fd on macOS.
+            super(http.server.HTTPServer, self).server_bind()
+            self.server_name, self.server_port = self.server_address[:2]
+
+    server = LoopbackHTTPServer(("127.0.0.1", 0), Handler)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("FX_", "OPENAI_", "GROK_", "XAI_", "AI_GATEWAY_", "VERCEL_"))}
     # These would redirect or add startup files outside the isolated HOME.
     for key in ("ZDOTDIR", "BASH_ENV", "ENV"):
         env.pop(key, None)
     base_url = f"http://127.0.0.1:{server.server_port}"
-    env.update(HOME=str(home), AI_GATEWAY_API_KEY="fixture-key", FX_GATEWAY_BASE_URL=base_url, FX_TEST_GATEWAY_CHAT_URL=base_url + "/chat", FX_TEST_GATEWAY_MODELS_URL=base_url + "/coding-agent/v1/models", FX_MODEL="openai/gpt-5.5", FX_MAX_AGENT_STEPS="0")
+    env.update(HOME=str(home), AI_GATEWAY_API_KEY="fixture-key", FX_SOUND="0", FX_GATEWAY_BASE_URL=base_url, FX_TEST_GATEWAY_CHAT_URL=base_url + "/chat", FX_TEST_GATEWAY_MODELS_URL=base_url + "/coding-agent/v1/models", FX_MODEL="openai/gpt-5.5", FX_MAX_AGENT_STEPS="0")
     trace_log = root / "fx-trace.log"
     if args.with_mcp:
         env.update(FX_TRACE_LOG=str(trace_log), FX_TRACE_SCOPES=TRACE_SCOPES)

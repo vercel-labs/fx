@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
-  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -14,7 +13,6 @@ import { closeStatusPanel, lastTranscriptRow, panelSession, readPermissionsPanel
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
-  fakeGatewayToolCall,
   heldFakeGatewayFinalText,
   startDynamicFakeGateway,
   startFakeGateway,

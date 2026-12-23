@@ -65,7 +65,7 @@ pub fn steeringMessage(alloc: Allocator, text: []const u8) ![]u8 {
 /// in, or restored from a saved turn without it. A parent's steering, a
 /// subagent's report, and fx's own prompts are not.
 pub fn isUserSteering(message: ChatMessage) bool {
-    if (message.role != .user or message.recovery_prompt or message.author != .user) return false;
+    if (message.role != .user or message.recovery_prompt or message.permission_feedback or message.author != .user) return false;
     const content = message.content orelse return false;
     if (inUserSteeringEnvelope(content)) return true;
     return message.restored_steering and isBareSteering(content) and !std.mem.startsWith(u8, content, parent_steering_label);

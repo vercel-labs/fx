@@ -7,14 +7,13 @@
 // each with the switch off as well as on.
 //
 // Discovery: an fx with `experimental.walkie_talkie` on offers the chat it has
-// open in `~/.fx/intercom/<id>.json`, beside a lock it holds, from its first
-// frame on, so another fx of the profile finds the chat before it holds a turn.
-// These tests read that folder as a reader's scan does; the scan's own rules
-// (stale records, locks, records a scan cannot read) are pinned by the tests
-// in src/core/intercom/contacts.zig and walked by
-// tests/tla/drivers/intercom/discovery.ts.
+// open in `~/.fx/intercom/v2/<scope>/<id>.<nonce16>.json`, beside a lock it
+// holds, from its first frame on, so another fx of the profile finds the chat
+// before it holds a turn. These tests read that folder as a reader's scan does;
+// the scan's own rules (stale records, locks, records a scan cannot read) are
+// pinned by the tests in src/core/intercom/contacts.zig.
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { runFx } from "../evals/eval-helpers";
@@ -92,8 +91,8 @@ for (const [label, setup] of [
       const resumed = await profile.launch({ args: ["--resume", id!] });
       await resumed.session.waitForText("HELLO_INTERCOM_OFF", TIMEOUT);
       expect(resumed.current()).toBe(id);
-      // It offered no chat: fx made no contacts folder.
-      expect(existsSync(contactsDir(profile))).toBe(false);
+      // It offered no chat: fx made no intercom folder at all.
+      expect(existsSync(join(profile.home, ".fx", "intercom"))).toBe(false);
       passed = true;
     } finally {
       await profile.close(!passed);
@@ -114,10 +113,18 @@ type Contact = {
   host: string;
 };
 
+const SCOPE_DIR = /^[0-9a-f]{32}(?:-[0-9]+)?$/;
+
 function contactsDir(profile: Profile): string | null {
   const v2 = join(profile.home, ".fx", "intercom", "v2");
   if (!existsSync(v2)) return null;
-  const scopes = readdirSync(v2).filter((name) => !name.startsWith("."));
+  const scopes = readdirSync(v2, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && SCOPE_DIR.test(entry.name))
+    .map((entry) => entry.name)
+    .sort();
+  if (scopes.length > 1) {
+    throw new Error(`expected at most one discovery scope dir, found: ${scopes.join(", ")}`);
+  }
   return scopes.length > 0 ? join(v2, scopes[0]!) : null;
 }
 

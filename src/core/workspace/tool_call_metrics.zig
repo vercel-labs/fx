@@ -235,7 +235,7 @@ const FailurePayloads = struct {
         if (omitsPayloads(input.name, input.arguments_json)) return null;
         return .{
             .args = .of(input.arguments_json),
-            .result = .of(tool_result_display.contentForDisplay(input.model_output)),
+            .result = .of(if (input.omit_model_output) "" else tool_result_display.contentForDisplay(input.model_output)),
         };
     }
 };
@@ -335,6 +335,9 @@ pub const ToolCallRecord = struct {
     call_id: []const u8 = "",
     /// The folder the tool ran against; see `FailedToolCall.dir`.
     dir: []const u8 = "",
+    /// When true, the tool result output is omitted from both metrics rings
+    /// (for peer-tainted turns where review advice may quote peer content).
+    omit_model_output: bool = false,
     /// Whether the call is a shell run whose command ran with the startup
     /// files the shell snapshot holds. The caller decides it from the resolved
     /// command, as admission does, so the trace names redefined commands only
@@ -352,11 +355,7 @@ const omit_check_stack_bytes = 4 * 1024;
 /// nested, or unreadable. Without the memory to read the arguments, none of
 /// them is kept.
 pub fn omitsPayloads(tool_name: []const u8, arguments_json: []const u8) bool {
-    if ((std.mem.eql(u8, tool_name, "shell") or std.mem.eql(u8, tool_name, "run_command")) and
-        (std.mem.find(u8, arguments_json, "session send") != null or std.mem.find(u8, arguments_json, "sessions send") != null))
-    {
-        return true;
-    }
+    if (toolbox.omitsPeerPayload(tool_name, arguments_json)) return true;
     var buffer: [omit_check_stack_bytes]u8 = undefined;
     var scratch: std.heap.BufferFirstAllocator = .init(&buffer, std.heap.page_allocator);
     return toolbox.mayHoldFetchUrl(scratch.allocator(), tool_name, arguments_json) catch true;
@@ -509,7 +508,7 @@ pub fn recordResult(input: ToolCallRecord) void {
         .chat = input.chat,
     };
     metric.setName(input.name);
-    metric.setPayloadsForName(input.name, input.arguments_json, input.model_output);
+    metric.setPayloadsForName(input.name, input.arguments_json, if (input.omit_model_output) "" else input.model_output);
     const failed = input.outcome != .succeeded;
     const failure_payloads: ?FailurePayloads = if (failed) .of(input) else null;
 

@@ -7371,6 +7371,10 @@ test "a start starts its backend under the lock an exit close joins it by" {
     BackendJoiner.stop.store(false, .monotonic);
     BackendJoiner.joins.store(0, .monotonic);
     const joiner = try std.Thread.spawn(.{}, BackendJoiner.run, .{&session});
+    errdefer {
+        BackendJoiner.stop.store(true, .monotonic);
+        joiner.join();
+    }
     BackendJoiner.waitForJoins(1);
     // With no terminal and no control file, both backend threads end at once.
     try session.startBackend();
@@ -7437,6 +7441,10 @@ test "a start releases its launcher before an exit close can close the liveness 
     LivenessCloser.stop.store(false, .monotonic);
     LivenessCloser.closes.store(0, .monotonic);
     const closer = try std.Thread.spawn(.{}, LivenessCloser.run, .{&session});
+    errdefer {
+        LivenessCloser.stop.store(true, .monotonic);
+        closer.join();
+    }
     LivenessCloser.waitForCloses(1);
     try session.releaseLauncher(input);
     LivenessCloser.waitForCloses(LivenessCloser.closes.load(.monotonic) + 100);

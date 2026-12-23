@@ -905,20 +905,31 @@ class UnitTestShardTests(unittest.TestCase):
     def test_every_test_is_in_exactly_one_macos_shard(self) -> None:
         # The name-level proof that `unit_test_shards check` gives Linux's
         # count, for the count of the macOS matrix.
-        count = len(macos_unit_shards(MACOS_YML.read_text(encoding="utf-8")))
+        entries = macos_unit_shards(MACOS_YML.read_text(encoding="utf-8"))
+        self.assertEqual([(0, "1/2"), (1, "2/2")], entries)
+        count = len(entries)
         names = shards.test_names()
         files = {namespace: len(found) for namespace, found in names.items()}
-        self.assertEqual([], shards.problems(files, count, names))
-        # Counted again by hand: the shards' selections add up to every test.
-        filters = [shards.filters(files, shard, count) for shard in range(count)]
-        selected = sum(
-            1
-            for namespace, descriptions in names.items()
-            for description in descriptions
-            for shard_filters in filters
-            if any(f in shards.test_name_prefix(namespace) + description for f in shard_filters)
-        )
-        self.assertEqual(sum(files.values()), selected)
+        run_seconds = shards.read_weights()
+        self.assertEqual([], shards.problems(files, count, names, run_seconds))
+
+        def selected_tests(shard_count: int) -> set[str]:
+            shard_filters = [shards.filters(files, shard, shard_count, run_seconds) for shard in range(shard_count)]
+            covered: list[str] = []
+            for namespace, descriptions in names.items():
+                prefix = shards.test_name_prefix(namespace)
+                for description in descriptions:
+                    full = prefix + description
+                    hits = [index for index, flts in enumerate(shard_filters) if any(f in full for f in flts)]
+                    self.assertEqual(1, len(hits), f"{full} matched shards {hits} for count={shard_count}")
+                    covered.append(full)
+            return set(covered)
+
+        # The 2 macOS shards cover the exact same union of tests as 4 shards.
+        two_shard_union = selected_tests(2)
+        four_shard_union = selected_tests(4)
+        self.assertEqual(four_shard_union, two_shard_union)
+        self.assertEqual(sum(files.values()), len(two_shard_union))
 
     def test_a_broken_macos_shard_line_is_found(self) -> None:
         workflow = MACOS_YML.read_text(encoding="utf-8")
@@ -939,7 +950,7 @@ class UnitTestShardTests(unittest.TestCase):
             unfiltered = workflow[:start] + job.replace(f" {SHARD_FILTERS}", "", 1) + workflow[end:]
             self.assertNotEqual(workflow, unfiltered)
             self.assertNotEqual([], macos_unit_problems(unfiltered))
-        relabeled = workflow[:start] + job.replace('label: "2/4"', 'label: "2/3"', 1) + workflow[end:]
+        relabeled = workflow[:start] + job.replace('label: "2/2"', 'label: "2/4"', 1) + workflow[end:]
         self.assertNotEqual(workflow, relabeled)
         self.assertNotEqual([], macos_unit_problems(relabeled))
 
