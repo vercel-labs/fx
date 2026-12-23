@@ -4423,11 +4423,16 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
           "| two | all ABIs.<br>Running now |\n" +
           "| open | one<b",
       );
-      const open = await session.waitForStableScrollback((value) => value.includes("│ open"), 5_000, 300);
+      // Hold blocks until closed: while the table is open mid-cell at `one<b`,
+      // the prose paragraph renders, the footer shows table progress, and no
+      // partial table row or `<b` is drawn.
+      const open = await session.waitForPane(
+        (value) => value.includes("A paragraph keeps <br> as text.") && value.includes("Writing table"),
+        TIMEOUT,
+      );
       expect(open).toContain("A paragraph keeps <br> as text.");
-      expect(rows(open).find((row) => row.includes("│ open"))).toMatch(/│ open\s+│ one\s+│$/);
-      expect(rowAfter(open, "all ABIs.")).toMatch(/│\s+│ Running now\s+│$/);
-      expect(rows(open).filter((row) => row.includes("│")).join("\n")).not.toContain("<");
+      expect(open).not.toContain("│ open");
+      expect(open).not.toContain("one<b");
 
       held.send("r>two |\n| code | `a<br>b` |\n\nDone.\n");
       held.release("");
@@ -4437,6 +4442,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(rows(settled).find((row) => row.includes("│ open"))).toMatch(/│ open\s+│ one\s+│$/);
       expect(rowAfter(settled, "│ open")).toMatch(/│\s+│ two\s+│$/);
       expect(rows(settled).find((row) => row.includes("│ code"))).toMatch(/│ code\s+│ a<br>b\s+│$/);
+      expect(rows(settled).filter((row) => row.includes("│") && !row.includes("│ code")).join("\n")).not.toContain("<");
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
     TIMEOUT * 2,
@@ -7539,12 +7545,16 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Explain agent hosts at length.");
+      // Hold blocks until closed: pausing at the first two backticks of each
+      // closing fence holds the code block off screen with footer progress
+      // ("Writing code") and never flashes a partial "``" row.
       const partialFenceShown = (pane: string) =>
         pane.split("\n").some((line) => line.trim() === "``");
       for (let index = 0; index < releases.length; index += 2) {
-        await session.waitForPane(partialFenceShown, TIMEOUT);
+        const heldPane = await session.waitForPane((pane) => pane.includes("Writing code"), TIMEOUT);
+        expect(partialFenceShown(heldPane)).toBe(false);
         releases[index]!();
-        await session.waitForPane((pane) => !partialFenceShown(pane), TIMEOUT);
+        await session.waitForPane((pane) => !pane.includes("Writing code"), TIMEOUT);
         releases[index + 1]!();
       }
       await session.waitForReplyAndTurnEnd("STEADY_REPLY_END", TIMEOUT);
@@ -7552,11 +7562,15 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       execFxSync(["replay", tapePath, "--frames-dir", framesRoot], { encoding: "utf8" });
       const framesDir = join(framesRoot, "frames");
       const composerRow = (grid: string[]) => grid.findLastIndex((line) => line.startsWith("|┃"));
-      const statusRow = (grid: string[]) => grid.findLastIndex((line) => /^\|.{0,2}Generating\b/.test(line));
+      const statusRow = (grid: string[]) =>
+        grid.findLastIndex((line) => /^\|.{0,2}(?:Generating|Writing (?:code|table))\b/.test(line));
       const frames = readdirSync(framesDir)
         .filter((name) => name.endsWith(".grid.txt"))
         .sort()
         .map((name) => ({ name, grid: readFileSync(join(framesDir, name), "utf8").split("\n") }));
+      for (const frame of frames) {
+        expect(frame.grid.some((line) => /^\|[\s]*``[\s]*\|$/.test(line))).toBe(false);
+      }
       const bottomComposerRow = composerRow(frames.at(-1)!.grid);
       // From the first frame whose composer reached its last row, every frame
       // keeps the composer there, and the status line on one row.
@@ -7572,7 +7586,8 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       }
       expect(moved).toEqual([]);
       expect([...statusRows]).toHaveLength(1);
-      expect(frames.some((frame) => frame.grid.some((line) => line.trim().startsWith("|  ``")))).toBe(true);
+      expect(frames.some((frame) => frame.grid.some((line) => line.includes("Writing code")))).toBe(true);
+      expect(frames.some((frame) => frame.grid.some((line) => line.trim().startsWith("|  ``")))).toBe(false);
       const scrollback = await session.captureFullScrollback();
       for (const section of sections) {
         expect(scrollback.split("\n").filter((line) => line.trim() === section)).toHaveLength(1);
@@ -14927,13 +14942,13 @@ test.skipIf(!tmuxAvailable())("oversized paused code block shows received rows o
   try {
     await session.waitForStableComposer(TIMEOUT);
 
-    // Turn 1: unclosed fence ends at EOF -> all 30 received lines appear once in order.
+    // Turn 1 (hold blocks until closed): unclosed fence stays held while streaming, then commits all 30 lines at EOF.
     await session.sendText("stream unclosed code block");
-    await session.waitForText("UEND05", TIMEOUT);
+    await session.waitForText("Writing code… 5 lines", TIMEOUT);
     eofOverflowGate.release();
-    await waitForFileState(tracePath, (text) => (text ?? "").includes("tail block preview paused"), TIMEOUT);
+    await session.waitForText("Writing code… 30 lines", TIMEOUT);
     const eofPaused = await session.capturePane();
-    expect(eofPaused).toContain("UEND01");
+    expect(eofPaused).not.toContain("UEND01");
     expect(eofPaused).not.toContain("UEND30");
     eofEndGate.release();
     await session.waitForPane(
@@ -14942,14 +14957,13 @@ test.skipIf(!tmuxAvailable())("oversized paused code block shows received rows o
     );
     expect(extractIds(await session.captureFullScrollback(), "UEND")).toEqual(Array.from({ length: 30 }, (_, i) => i + 1));
 
-    // Turn 2: stream failure mid-block -> all 28 received lines appear once in order with error notice.
-    const beforeFail = readFileSync(tracePath, "utf8").length;
+    // Turn 2 (hold blocks until closed): stream failure mid-block commits all 28 received lines once before the error notice.
     await session.sendText("TURN2_FAIL_PROMPT");
-    await session.waitForText("FEND05", TIMEOUT);
+    await session.waitForText("Writing code… 5 lines", TIMEOUT);
     failOverflowGate.release();
-    await waitForFileState(tracePath, (text) => (text ?? "").slice(beforeFail).includes("tail block preview paused"), TIMEOUT);
+    await session.waitForText("Writing code… 28 lines", TIMEOUT);
     const failPaused = await session.capturePane();
-    expect(failPaused).toContain("FEND01");
+    expect(failPaused).not.toContain("FEND01");
     expect(failPaused).not.toContain("FEND28");
     failEndGate.release();
     await session.waitForPane(

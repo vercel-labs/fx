@@ -379,7 +379,12 @@ class DifferentialTests(unittest.TestCase):
                 diff_job = workflow_job(text, "differential")
                 self.assertIn("python3 -m scripts.pgso.distributed differential", diff_job)
                 agg_job = workflow_job(text, "aggregate")
-                self.assertIn("needs: [unit-tests, candidate, behavior, differential, measure]", agg_job)
+                expected_needs = (
+                    "needs: [driver-tests, unit-tests, candidate, benchmark-relink, behavior, differential, measure]"
+                    if wf_name == "pgso-macos-arm64.yml"
+                    else "needs: [unit-tests, candidate, benchmark-relink, behavior, differential, measure]"
+                )
+                self.assertIn(expected_needs, agg_job)
                 self.assertIn("--differential-dir", agg_job)
                 self.assertIn("--unit-tests-dir", agg_job)
 
@@ -396,10 +401,12 @@ class DifferentialTests(unittest.TestCase):
                 diff_job = workflow_job(draft, f"{prefix}-differential")
                 self.assertIn("python3 -m scripts.pgso.distributed differential", diff_job)
                 agg_job = workflow_job(draft, f"{prefix}-aggregate")
-                self.assertIn(
-                    f"needs: [{prefix}-unit-tests, {prefix}-candidate, {prefix}-behavior, {prefix}-differential, {prefix}-measure]",
-                    agg_job,
+                expected_draft_needs = (
+                    f"needs: [{prefix}-driver-tests, {prefix}-unit-tests, {prefix}-candidate, {prefix}-benchmark-relink, {prefix}-behavior, {prefix}-differential, {prefix}-measure]"
+                    if prefix == "pgso-macos-arm64"
+                    else f"needs: [{prefix}-unit-tests, {prefix}-candidate, {prefix}-benchmark-relink, {prefix}-behavior, {prefix}-differential, {prefix}-measure]"
                 )
+                self.assertIn(expected_draft_needs, agg_job)
                 self.assertIn("--differential-dir", agg_job)
                 self.assertIn("--unit-tests-dir", agg_job)
 

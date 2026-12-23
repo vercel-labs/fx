@@ -926,6 +926,7 @@ fn encodeQuestionWaitJson(
         .agent_question => "question",
         .route_recovery => "route_recovery",
         .mcp_elicitation => "mcp_elicitation",
+        .compaction => "compaction",
     };
     try w.writeAll("{\"schema\":1,\"session_id\":");
     try text_utils.writeJsonCompact(session_id, w);
