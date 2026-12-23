@@ -57,6 +57,8 @@ pub const Reuse = struct {
     covered: usize,
     /// The entries now.
     count: usize,
+    /// The kept actions, which can exceed `count` after a shorter list.
+    kept: usize = 0,
     /// The first entry of the running turn's newest step.
     boundary: usize,
     /// The entry this preparation focuses, and the one the kept projection
@@ -90,8 +92,8 @@ pub fn plan(reuse: Reuse) Plan {
         if (reuse.kept_focus) |index| actions = @min(actions, index);
     }
     const rows = reuse.floors.rows;
-    if (actions == clean and rows == clean and reuse.covered == reuse.count) return .reuse;
-    if (actions == clean and reuse.covered > 0 and reuse.covered <= reuse.count and reuse.appended_output_only) {
+    if (actions == clean and rows == clean and reuse.covered == reuse.count and reuse.kept <= reuse.count) return .reuse;
+    if (actions == clean and reuse.covered > 0 and reuse.covered <= reuse.count and reuse.kept <= reuse.count and reuse.appended_output_only) {
         return .{ .overrides_from = @min(rows, reuse.covered) };
     }
     const first = @min(actions, rows, reuse.covered, reuse.boundary);

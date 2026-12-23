@@ -159,6 +159,47 @@ pub fn noteMoved(notebook: anytype, index: usize) void {
     noteAt(notebook, index -| 1);
 }
 
+/// The visible turn start holding `index` after an id prefix change. A visible
+/// turn end or user message bounds it; a visible turn summary in the suffix
+/// moves it after the last visible turn end, since its recap counts the turn.
+/// Hidden marks do not count: compact grouping skips hidden entries.
+pub fn turnStart(entries: []const transcript_blocks.TranscriptEntry, index: usize) usize {
+    if (entries.len == 0) return 0;
+    const x = @min(index, entries.len - 1);
+    const starts_user = entries[x] == .user_turn and visibleEntry(entries[x]);
+    var base: usize = if (starts_user) x else 0;
+    if (!starts_user) {
+        var i = x;
+        while (i > 0) {
+            i -= 1;
+            const entry = entries[i];
+            if (!visibleEntry(entry)) continue;
+            if (entry == .user_turn) {
+                base = i;
+                break;
+            }
+            if (endsTurn(rawClass(entry))) {
+                base = i + 1;
+                break;
+            }
+        }
+    }
+    for (entries[@min(base, entries.len)..]) |entry| {
+        if (rawClass(entry) != .turn_summary or !visibleEntry(entry)) continue;
+        var i = x;
+        while (i > 0) {
+            i -= 1;
+            if (visibleEntry(entries[i]) and endsTurn(rawClass(entries[i]))) return i + 1;
+        }
+        return 0;
+    }
+    return base;
+}
+
+fn visibleEntry(entry: transcript_blocks.TranscriptEntry) bool {
+    return transcript_blocks.isEntryVisibleInCompactPresentation(entry);
+}
+
 /// Notes the entry about to go in at the end of `notebook`, with `class`
 /// when it is a raw entry. A command output entry changes no action, so it
 /// notes only the row floor. A turn's summary or cancellation notice can

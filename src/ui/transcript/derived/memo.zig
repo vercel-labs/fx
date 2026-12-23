@@ -60,15 +60,18 @@ pub const Memo = struct {
     }
 
     /// The leading entries of `entries` the memo holds actions for, kept
-    /// with `alloc` for `key`; 0 when it was kept for anything else. The last
-    /// one must still be the same entry, which a notebook swapped in whole
-    /// would not have.
+    /// with `alloc` for `key`; 0 when it was kept for anything else. An
+    /// unchanged last id is the fast path: a note covers any middle change.
+    /// Otherwise the result is the longest common id prefix.
     pub fn covered(self: *const Memo, alloc: Allocator, key: Key, entries: []const TranscriptEntry) usize {
         const own = self.alloc orelse return 0;
         if (own.ptr != alloc.ptr or own.vtable != alloc.vtable or !std.meta.eql(self.key, key)) return 0;
         const count = @min(self.ids.items.len, entries.len);
-        if (count > 0 and self.ids.items[count - 1] != entries[count - 1].id()) return 0;
-        return count;
+        if (count == 0) return 0;
+        if (self.ids.items[count - 1] == entries[count - 1].id()) return count;
+        var prefix: usize = 0;
+        while (prefix < count and self.ids.items[prefix] == entries[prefix].id()) prefix += 1;
+        return prefix;
     }
 
     /// Replaces the actions from entry `start` on with `suffix`, built for
@@ -218,9 +221,10 @@ test "a memo keeps its actions before the start and takes the new ones after it"
     try std.testing.expectEqualStrings("new", memo.overrides.items[1].bytes);
     try std.testing.expectEqual(@as(?usize, 3), memo.focus);
 
-    // A notebook whose entries differ at the end of what the memo holds.
+    // A notebook whose entries differ at the end of what the memo holds:
+    // the memo still covers the matching id prefix.
     const other = rawEntries(&.{ 1, 2, 3, 9 });
-    try std.testing.expectEqual(@as(usize, 0), memo.covered(alloc, key, &other));
+    try std.testing.expectEqual(@as(usize, 3), memo.covered(alloc, key, &other));
 }
 
 test "a memo refresh keeps the actions and swaps only the overrides from its start" {

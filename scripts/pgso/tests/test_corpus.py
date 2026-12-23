@@ -145,6 +145,7 @@ VERIFICATION_E2E_TESTS = (
     "tui-theme-hold.test.ts",
     "tui-terminal-replies-composer.test.ts",
     "tui-wait-wakeups.test.ts",
+    "tui-shell-history.test.ts",
 )
 
 EXCLUDED_E2E_TESTS = (

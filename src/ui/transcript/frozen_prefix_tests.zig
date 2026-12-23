@@ -9,6 +9,7 @@ const transcript_store = @import("store.zig");
 const source_preparation = @import("source_preparation.zig");
 const frozen_prefix = @import("frozen_prefix.zig");
 const derived = @import("derived/derived.zig");
+const tool_group_projection = @import("tool_group_projection.zig");
 const command_output_runtime = @import("command_output_runtime.zig");
 const resume_projection = @import("resume_projection.zig");
 const transcript_blocks = @import("../render_engine/transcript_blocks.zig");
@@ -1108,6 +1109,513 @@ test "reply finish: incremental assistant turn wrap reuses completed prefix on s
     const summary_steps = assistant_wrap.test_wrap_steps - summary_before;
     try std.testing.expectEqual(@as(usize, 0), summary_steps);
     _ = try expectSameAsFull(alloc, &runtime);
+}
+
+fn shellAddFinishedTurns(
+    alloc: Allocator,
+    runtime: *TranscriptRuntime,
+    metrics: *types.Metrics,
+    turns: usize,
+    with_turn_ends: bool,
+) !void {
+    for (0..turns) |turn| {
+        var buffer: [96]u8 = undefined;
+        const text = try alloc.dupe(u8, try std.mem.print(&buffer, "Finished prompt {d}", .{turn}));
+        defer alloc.free(text);
+        _ = try runtime.writeUserPromptCard(
+            alloc,
+            metrics,
+            .{ .text = text },
+            runtime.notebook.entries.items.len > 0,
+            &.{},
+        );
+        _ = try runtime.appendRawTranscriptEntryClassified(alloc, "● Read finished.txt\n", .tool_status);
+        _ = try runtime.appendAssistantTurnEntry(alloc);
+        _ = try runtime.streamAssistantChunk(alloc, metrics, "Finished answer.\n");
+        if (with_turn_ends) _ = try runtime.appendTurnSummaryEntry(alloc, .{ .turn_duration_ms = 1000 });
+    }
+}
+
+fn shellWritePrompt(alloc: Allocator, runtime: *TranscriptRuntime, metrics: *types.Metrics, text: []const u8) !void {
+    const owned = try alloc.dupe(u8, text);
+    defer alloc.free(owned);
+    _ = try runtime.writeUserPromptCard(
+        alloc,
+        metrics,
+        .{ .text = owned },
+        runtime.notebook.entries.items.len > 0,
+        &.{},
+    );
+}
+
+fn shellCurrentTurnAllowance(runtime: *const TranscriptRuntime, turn_start: usize) usize {
+    return (runtime.notebook.entries.items.len -| turn_start) * 4 + 8;
+}
+
+fn shellExpectAtMost(actual: usize, limit: usize, what: []const u8) !void {
+    if (actual > limit) {
+        std.debug.print("{s}: actual={d}, limit={d}\n", .{ what, actual, limit });
+        try std.testing.expectEqual(@as(usize, 0), @intFromBool(actual > limit));
+    }
+}
+
+fn shellExpectAtLeast(actual: usize, minimum: usize, what: []const u8) !void {
+    if (actual < minimum) {
+        std.debug.print("{s}: actual={d}, minimum={d}\n", .{ what, actual, minimum });
+        try std.testing.expectEqual(@as(usize, 1), @intFromBool(actual >= minimum));
+    }
+}
+
+test "a shadow reuses a screen projection with live_rows and no pending request" {
+    const alloc = std.testing.allocator;
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+
+    try shellAddFinishedTurns(alloc, &runtime, &metrics, 8, true);
+    try shellWritePrompt(alloc, &runtime, &metrics, "Run make");
+    const group = types.ToolPresentationGroupId{ .turn_id = 100, .anchor_step_id = 1 };
+    const running = types.ToolLifecycleId{ .turn_id = 100, .call_id = "running" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = running,
+        .presentation_group_id = group,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "run_command",
+        .activity_kind = .command,
+        .arguments_json = "{\"command\":\"make\"}",
+    } });
+    runtime.tail_preview_max_rows = runtime.layout.content_bottom;
+    try prepare(alloc, &runtime);
+    try std.testing.expect(source_preparation.liveToolRows(&runtime) != null);
+
+    const entries_before = runtime.notebook.entries.items.len;
+    const builds = Builds.start();
+    _ = try transcript_store.appendPinnedToolStatusAtomic(&runtime, alloc, "● Running make\n");
+    const read = builds.entriesRead();
+    try shellExpectAtLeast(read, 1, "shadow live_rows reuse built something");
+    try shellExpectAtMost(read, 12, "shadow live_rows reuse entriesRead");
+    try shellExpectAtLeast(entries_before, 13, "history entries before shadow");
+    _ = try expectSameAsFull(alloc, &runtime);
+}
+
+test "a different live_rows is not reused when any tool detail is pending" {
+    const alloc = std.testing.allocator;
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+
+    try shellAddFinishedTurns(alloc, &runtime, &metrics, 6, true);
+    try shellWritePrompt(alloc, &runtime, &metrics, "Run two commands");
+    const group = types.ToolPresentationGroupId{ .turn_id = 200, .anchor_step_id = 1 };
+    const pending = types.ToolLifecycleId{ .turn_id = 200, .call_id = "pending" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+        .id = pending,
+        .presentation_group_id = group,
+        .tool_name = "run_command",
+        .activity_kind = .command,
+        .arguments_json = "{\"command\":\"sleep 1\"}",
+    } });
+    const running = types.ToolLifecycleId{ .turn_id = 200, .call_id = "running" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = running,
+        .presentation_group_id = group,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "run_command",
+        .activity_kind = .command,
+        .arguments_json = "{\"command\":\"make\"}",
+    } });
+    runtime.tail_preview_max_rows = 20;
+    try prepare(alloc, &runtime);
+    try std.testing.expect(source_preparation.liveToolRows(&runtime) != null);
+    const entries_before = runtime.notebook.entries.items.len;
+
+    // The pending request is not the last tool detail, and the footer change
+    // still changes live_rows.
+    runtime.tail_preview_max_rows = 8;
+    const footer_builds = Builds.start();
+    try prepare(alloc, &runtime);
+    try shellExpectAtLeast(footer_builds.entriesRead(), entries_before, "pending footer change entriesRead");
+
+    // A shadow has no live_rows; with a pending request it must not reuse the
+    // screen's live_rows projection.
+    const shadow_builds = Builds.start();
+    _ = try transcript_store.appendPinnedToolStatusAtomic(&runtime, alloc, "● Running next\n");
+    try shellExpectAtLeast(shadow_builds.entriesRead(), entries_before, "pending shadow entriesRead");
+    _ = try expectSameAsFull(alloc, &runtime);
+}
+
+test "replacing the pending last row rebuilds only the current turn" {
+    const alloc = std.testing.allocator;
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+
+    try shellAddFinishedTurns(alloc, &runtime, &metrics, 8, true);
+    const turn_start = runtime.notebook.entries.items.len;
+    try shellWritePrompt(alloc, &runtime, &metrics, "Run make");
+    const group = types.ToolPresentationGroupId{ .turn_id = 300, .anchor_step_id = 1 };
+    const id = types.ToolLifecycleId{ .turn_id = 300, .call_id = "pending" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+        .id = id,
+        .presentation_group_id = group,
+        .tool_name = "run_command",
+        .activity_kind = .command,
+        .arguments_json = "{\"command\":\"make\"}",
+    } });
+    try prepare(alloc, &runtime);
+
+    _ = try runtime.appendSemanticNotice(alloc, .{
+        .topic = "permissions",
+        .tone = .success,
+        .body = "Auto agent approved this request: Running command.",
+        .visibility = .full_only,
+    });
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = id,
+        .presentation_group_id = group,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "run_command",
+        .activity_kind = .command,
+        .arguments_json = "{\"command\":\"make\"}",
+        .place_after_current_transcript = true,
+    } });
+
+    const builds = Builds.start();
+    try prepare(alloc, &runtime);
+    const total = runtime.notebook.entries.items.len;
+    try shellExpectAtLeast(builds.entriesRead(), 1, "pending replacement built something");
+    try shellExpectAtMost(builds.entriesRead(), total - turn_start + 4, "pending replacement entriesRead");
+    try shellExpectAtMost(total - turn_start + 4, shellCurrentTurnAllowance(&runtime, turn_start), "pending replacement allowance");
+    _ = try expectSameAsFull(alloc, &runtime);
+}
+
+const ShellCommitShape = enum { turn_ends, user_messages_only };
+const ShellLateCommit = enum { drop, replace_at_end, insert_placed_at_end };
+
+fn shellExpectLateCommit(alloc: Allocator, shape: ShellCommitShape, kind: ShellLateCommit) !void {
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+
+    try shellAddFinishedTurns(alloc, &runtime, &metrics, 8, shape == .turn_ends);
+    const turn_start = runtime.notebook.entries.items.len;
+    try shellWritePrompt(alloc, &runtime, &metrics, "Run the long job");
+    const group = types.ToolPresentationGroupId{ .turn_id = 400, .anchor_step_id = 1 };
+    var marker: u32 = 0;
+    var pinned: u32 = 0;
+    const pending = types.ToolLifecycleId{ .turn_id = 400, .call_id = "pending" };
+    if (kind == .insert_placed_at_end) {
+        _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+            .id = pending,
+            .presentation_group_id = group,
+            .tool_name = "run_command",
+            .activity_kind = .command,
+            .arguments_json = "{\"command\":\"make\"}",
+        } });
+        _ = try runtime.appendSemanticNotice(alloc, .{
+            .topic = "permissions",
+            .tone = .success,
+            .body = "Auto agent approved this request: Running command.",
+            .visibility = .full_only,
+        });
+        try prepare(alloc, &runtime);
+    } else {
+        _ = try runtime.appendRawTranscriptEntryClassified(alloc, "● Read current.txt\n", .tool_status);
+        pinned = try transcript_store.appendPinnedToolStatusAtomic(&runtime, alloc, "● Running make\n");
+        marker = try runtime.appendRawTranscriptEntryClassified(alloc, "marker\n", .unknown_raw);
+        try prepare(alloc, &runtime);
+    }
+
+    const builds = Builds.start();
+    const committed: bool = switch (kind) {
+        .drop => try transcript_store.dropEntriesAtomic(&runtime, alloc, &.{marker}),
+        .replace_at_end => try transcript_store.replacePinnedToolStatusAtEndAtomic(&runtime, alloc, pinned, "● Replaced at end\n"),
+        .insert_placed_at_end => blk: {
+            _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+                .id = pending,
+                .presentation_group_id = group,
+                .reconciles_provisional_call_id = null,
+                .tool_name = "run_command",
+                .activity_kind = .command,
+                .arguments_json = "{\"command\":\"make\"}",
+                .place_after_current_transcript = true,
+            } });
+            break :blk true;
+        },
+    };
+    try std.testing.expect(committed);
+    try prepare(alloc, &runtime);
+    const allowance = shellCurrentTurnAllowance(&runtime, turn_start);
+    try shellExpectAtMost(builds.entriesRead(), allowance, "late commit entriesRead");
+    _ = try expectSameAsFull(alloc, &runtime);
+}
+
+test "a late drop does not rebuild finished turns with or without turn ends" {
+    for ([_]ShellCommitShape{ .turn_ends, .user_messages_only }) |shape| {
+        try shellExpectLateCommit(std.testing.allocator, shape, .drop);
+    }
+}
+
+test "a late replace does not rebuild finished turns with or without turn ends" {
+    for ([_]ShellCommitShape{ .turn_ends, .user_messages_only }) |shape| {
+        try shellExpectLateCommit(std.testing.allocator, shape, .replace_at_end);
+    }
+}
+
+test "a late insert does not rebuild finished turns with or without turn ends" {
+    for ([_]ShellCommitShape{ .turn_ends, .user_messages_only }) |shape| {
+        try shellExpectLateCommit(std.testing.allocator, shape, .insert_placed_at_end);
+    }
+}
+
+fn shellEntryExists(runtime: *const TranscriptRuntime, id: u32) bool {
+    for (runtime.notebook.entries.items) |entry| {
+        if (entry.id() == id) return true;
+    }
+    return false;
+}
+
+fn shellPickToolEntry(runtime: *const TranscriptRuntime) ?u32 {
+    var index = runtime.notebook.entries.items.len;
+    while (index > 0) {
+        index -= 1;
+        const entry = runtime.notebook.entries.items[index];
+        if (entry == .raw_bytes and entry.raw_bytes.class == .tool_status) return entry.raw_bytes.id;
+    }
+    return null;
+}
+
+fn shellPrepareOmitting(alloc: Allocator, runtime: *TranscriptRuntime) !void {
+    const id = shellPickToolEntry(runtime) orelse return;
+    var source = try source_preparation.prepareTranscriptSourceOmittingToolGroupEntry(runtime, alloc, id);
+    source.deinit(alloc);
+}
+
+fn shellHasToolRowBefore(runtime: *const TranscriptRuntime, end: usize) bool {
+    for (runtime.notebook.entries.items[0..@min(end, runtime.notebook.entries.items.len)]) |entry| {
+        if (entry == .raw_bytes and entry.raw_bytes.class == .tool_status) return true;
+    }
+    return false;
+}
+
+/// Prepares `runtime` and reports whether the one projection it built started
+/// after at least one tool row, so the preparation reused a finished turn.
+fn shellPrepareReusingFinished(alloc: Allocator, runtime: *TranscriptRuntime) !bool {
+    const total = runtime.notebook.entries.items.len;
+    const builds = Builds.start();
+    try prepare(alloc, runtime);
+    if (builds.count() == 0) return shellHasToolRowBefore(runtime, total);
+    if (builds.count() != 1) return false;
+    const read = builds.entriesRead();
+    if (read >= total) return false;
+    return shellHasToolRowBefore(runtime, total - read);
+}
+
+fn shellDriveRandom(alloc: Allocator, random: std.Random) !void {
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+    var raw_ids: [64]u32 = undefined;
+    var raw_count: usize = 0;
+    var pinned_ids: [64]u32 = undefined;
+    var pinned_count: usize = 0;
+
+    try shellAddFinishedTurns(alloc, &runtime, &metrics, 16, true);
+    try shellWritePrompt(alloc, &runtime, &metrics, "Before clear");
+    _ = try runtime.appendRawTranscriptEntryClassified(alloc, "● Resumed before clear\n", .tool_status);
+    _ = try runtime.appendAssistantTurnEntry(alloc);
+    _ = try runtime.streamAssistantChunk(alloc, &metrics, "Answer before clear.\n");
+    _ = try runtime.appendTurnSummaryEntry(alloc, .{ .turn_duration_ms = 900 });
+    try shellWritePrompt(alloc, &runtime, &metrics, "Steer before clear");
+
+    // Ctrl+L hides everything except pinned rows.
+    try runtime.resetVisualEpoch(alloc, "● Welcome after clear\n");
+    try shellWritePrompt(alloc, &runtime, &metrics, "After clear");
+    _ = try runtime.appendRawTranscriptEntryClassified(alloc, "● Resumed after clear\n", .tool_status);
+    _ = try runtime.appendAssistantTurnEntry(alloc);
+    _ = try runtime.streamAssistantChunk(alloc, &metrics, "Recap after clear.\n");
+    _ = try runtime.appendTurnSummaryEntry(alloc, .{ .turn_duration_ms = 800 });
+
+    const visible_start = runtime.notebook.entries.items.len;
+    try shellWritePrompt(alloc, &runtime, &metrics, "Steer after clear");
+    const pending = types.ToolLifecycleId{ .turn_id = 500, .call_id = "pending" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+        .id = pending,
+        .presentation_group_id = .{ .turn_id = 500, .anchor_step_id = 1 },
+        .tool_name = "run_command",
+        .activity_kind = .command,
+        .arguments_json = "{\"command\":\"sleep 1\"}",
+    } });
+    const pending_entry = runtime.toolActivityRecord(pending).?.entry_id;
+    runtime.tail_preview_max_rows = 20;
+    try prepare(alloc, &runtime);
+    try std.testing.expect(source_preparation.liveToolRows(&runtime) != null);
+    runtime.tail_preview_max_rows = 6;
+    try prepare(alloc, &runtime);
+    var pending_omitted = try source_preparation.prepareTranscriptSourceOmittingToolGroupEntry(&runtime, alloc, pending_entry);
+    pending_omitted.deinit(alloc);
+    _ = try expectSameAsFull(alloc, &runtime);
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = pending,
+        .outcome = .{ .kind = .completed, .summary = "Ran sleep 1" },
+    } });
+    try prepare(alloc, &runtime);
+    _ = try expectSameAsFull(alloc, &runtime);
+
+    var commits: usize = 0;
+    var reused_finished: usize = 0;
+    const steps = 1 + random.uintLessThan(usize, 6);
+    for (0..steps) |step| {
+        var buffer: [96]u8 = undefined;
+        switch (random.uintLessThan(usize, 12)) {
+            0 => {
+                const id = try transcript_store.appendPinnedToolStatusAtomic(&runtime, alloc, try std.mem.print(&buffer, "● Pinned step {d}\n", .{step}));
+                if (pinned_count < pinned_ids.len) {
+                    pinned_ids[pinned_count] = id;
+                    pinned_count += 1;
+                }
+            },
+            1 => {
+                const id = try runtime.appendRawTranscriptEntryClassified(alloc, try std.mem.print(&buffer, "● Resumed step {d}\n", .{step}), .tool_status);
+                if (raw_count < raw_ids.len) {
+                    raw_ids[raw_count] = id;
+                    raw_count += 1;
+                }
+            },
+            2 => {
+                const id = try runtime.appendRawTranscriptEntryClassified(alloc, try std.mem.print(&buffer, "notice step {d}\n", .{step}), .unknown_raw);
+                if (raw_count < raw_ids.len) {
+                    raw_ids[raw_count] = id;
+                    raw_count += 1;
+                }
+            },
+            3 => if (raw_count > 0) {
+                const id = raw_ids[random.uintLessThan(usize, raw_count)];
+                if (shellEntryExists(&runtime, id)) {
+                    _ = try runtime.updateRawBytesEntry(alloc, id, try std.mem.print(&buffer, "● Updated step {d}\n", .{step}));
+                }
+            } else {},
+            4 => if (pinned_count > 0) {
+                const id = pinned_ids[random.uintLessThan(usize, pinned_count)];
+                if (shellEntryExists(&runtime, id)) {
+                    _ = try transcript_store.replacePinnedToolStatusAtomic(&runtime, alloc, id, try std.mem.print(&buffer, "● Replaced step {d}\n", .{step}));
+                }
+            } else {},
+            5 => if (pinned_count > 0) {
+                const id = pinned_ids[random.uintLessThan(usize, pinned_count)];
+                if (shellEntryExists(&runtime, id)) {
+                    _ = try transcript_store.replacePinnedToolStatusAtEndAtomic(&runtime, alloc, id, try std.mem.print(&buffer, "● Moved step {d}\n", .{step}));
+                }
+            } else {},
+            6 => if (raw_count > 0) {
+                const id = raw_ids[random.uintLessThan(usize, raw_count)];
+                if (shellEntryExists(&runtime, id)) {
+                    _ = try transcript_store.dropEntriesAtomic(&runtime, alloc, &.{id});
+                }
+            } else {},
+            7 => {
+                _ = try runtime.appendSemanticNotice(alloc, .{ .topic = "version", .tone = .neutral, .body = "0.0.16" });
+            },
+            8 => {
+                _ = try runtime.appendTurnSummaryEntry(alloc, .{ .turn_duration_ms = step * 100 });
+            },
+            9 => {
+                try shellWritePrompt(alloc, &runtime, &metrics, "Steering message");
+            },
+            10 => if (raw_count > 0) {
+                const id = raw_ids[random.uintLessThan(usize, raw_count)];
+                _ = runtime.hideEntryInline(id);
+            } else {},
+            else => runtime.tail_preview_max_rows = @intCast(4 + random.uintLessThan(usize, 16)),
+        }
+        commits += 1;
+        if (try shellPrepareReusingFinished(alloc, &runtime)) reused_finished += 1;
+        _ = try expectSameAsFull(alloc, &runtime);
+        try shellPrepareOmitting(alloc, &runtime);
+    }
+
+    // Change a middle entry while the last entry id stays the same, so the
+    // unchanged-end fast path relies on the write's note and still matches a
+    // full projection.
+    if (runtime.notebook.entries.items.len > visible_start + 4) {
+        var anchor: ?u32 = null;
+        var to_drop: ?u32 = null;
+        const before_last = runtime.notebook.entries.items[visible_start .. runtime.notebook.entries.items.len - 1];
+        for (before_last) |entry| {
+            if (entry != .raw_bytes or entry.raw_bytes.lifecycle_pinned) continue;
+            if (entry.raw_bytes.class != .tool_status) continue;
+            if (anchor == null) {
+                anchor = entry.raw_bytes.id;
+            } else if (to_drop == null) {
+                to_drop = entry.raw_bytes.id;
+                break;
+            }
+        }
+        if (anchor != null and to_drop != null) {
+            const last_before = runtime.notebook.entries.items[runtime.notebook.entries.items.len - 1].id();
+            _ = (try runtime.insertRawBytesEntryClassifiedAfter(alloc, anchor.?, "middle change\n", .unknown_raw)).?;
+            _ = try transcript_store.dropEntriesAtomic(&runtime, alloc, &.{to_drop.?});
+            const last_after = runtime.notebook.entries.items[runtime.notebook.entries.items.len - 1].id();
+            try std.testing.expectEqual(last_before, last_after);
+            commits += 1;
+            if (try shellPrepareReusingFinished(alloc, &runtime)) reused_finished += 1;
+            _ = try expectSameAsFull(alloc, &runtime);
+            try shellPrepareOmitting(alloc, &runtime);
+        }
+    }
+
+    // A late reorder in the visible turn after clear must not rebuild the
+    // hidden history or finished turns.
+    const late_pin = try transcript_store.appendPinnedToolStatusAtomic(&runtime, alloc, "● Late running\n");
+    _ = try runtime.appendRawTranscriptEntryClassified(alloc, "late marker\n", .unknown_raw);
+    try prepare(alloc, &runtime);
+    const builds = Builds.start();
+    _ = try transcript_store.replacePinnedToolStatusAtEndAtomic(&runtime, alloc, late_pin, "● Late replaced\n");
+    commits += 1;
+    if (try shellPrepareReusingFinished(alloc, &runtime)) reused_finished += 1;
+    const total = runtime.notebook.entries.items.len;
+    const allowance = 2 * (total -| visible_start) + 8;
+    try shellExpectAtMost(builds.entriesRead(), allowance, "random late commit entriesRead");
+    try shellExpectAtLeast(total, allowance + 1, "random transcript long enough");
+    try shellExpectAtLeast(commits, 1, "random commits");
+    std.debug.print("random store commits: {d} of {d} reuse finished turns\n", .{ reused_finished, commits });
+    try shellExpectAtLeast(reused_finished * 2, commits, "random reused finished turns x2 vs commits");
+    _ = try expectSameAsFull(alloc, &runtime);
+    try shellPrepareOmitting(alloc, &runtime);
+}
+
+test "random store commits match full projections with hidden, steering, ungrouped and recap entries" {
+    const alloc = std.testing.allocator;
+    var prng: std.Random.DefaultPrng = .init(20261223);
+    for (0..4) |_| try shellDriveRandom(alloc, prng.random());
+}
+
+test "memo covered returns the longest common id prefix" {
+    const alloc = std.testing.allocator;
+    var memo: derived.Memo = .{};
+    defer memo.deinit();
+    const key: derived.Key = .{ .cols = 80 };
+    const entries = [_]transcript_blocks.TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 3, .bytes = "", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 4, .bytes = "", .class = .tool_status } },
+    };
+    var projection: tool_group_projection.Projection = .{};
+    defer projection.deinit(alloc);
+    try projection.entry_actions.appendNTimes(alloc, .keep, 4);
+    var overrides: std.ArrayList(derived.Override) = .empty;
+    defer derived.freeOverrides(alloc, &overrides);
+    try memo.replaceFrom(alloc, key, 0, 0, &entries, &projection, &overrides, null);
+    try std.testing.expectEqual(@as(usize, 4), memo.covered(alloc, key, &entries));
+    const changed = [_]transcript_blocks.TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 9, .bytes = "", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 5, .bytes = "", .class = .tool_status } },
+    };
+    try std.testing.expectEqual(@as(usize, 2), memo.covered(alloc, key, &changed));
+    try std.testing.expectEqual(@as(usize, 3), memo.covered(alloc, key, entries[0..3]));
 }
 
 test "reply finish: newline-only assistant entry after thematic rule wraps in linear work" {

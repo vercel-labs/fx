@@ -2094,6 +2094,7 @@ fn takeProjectionOmittingEntryFromMemo(
         .floors = floors,
         .covered = covered,
         .count = entries.len,
+        .kept = memo.ids.items.len,
         .boundary = frozen_prefix.boundary(entries),
         .focus = focus,
         .kept_focus = if (covered > 0) memo.focus else null,
@@ -2137,7 +2138,9 @@ fn takeProjectionOmittingEntryFromMemo(
     applyOverrides(&suffix, start, memo.overrides.items, overrides_start);
     applyOverrides(&suffix, start, overrides.items, entries.len);
     var taken: TakenProjection = .{ .own = try memo.borrowBefore(alloc, start, &suffix) };
+    errdefer taken.deinit(alloc);
     std.mem.swap(std.ArrayList(derived.Override), &taken.own_overrides, &overrides);
+    if (projection_oracle) try checkProjectionAgainstFull(self, alloc, focused_entry_id, omitted_entry_id, taken.actions());
     return taken;
 }
 
@@ -2149,9 +2152,7 @@ fn takeProjection(
 ) !TakenProjection {
     var taken = try takeProjectionFromMemo(self, alloc, focused_entry_id, checkpoint);
     errdefer taken.deinit(alloc);
-    if (projection_oracle and taken.full_overrides == null) {
-        try checkProjectionAgainstFull(self, alloc, focused_entry_id, taken.actions());
-    }
+    if (projection_oracle and taken.full_overrides == null) try checkProjectionAgainstFull(self, alloc, focused_entry_id, null, taken.actions());
     return taken;
 }
 
@@ -2180,11 +2181,12 @@ fn takeProjectionFromMemo(
         .floors = floors,
         .covered = covered,
         .count = entries.len,
+        .kept = memo.ids.items.len,
         .boundary = frozen_prefix.boundary(entries),
         .focus = focus,
         .kept_focus = if (covered > 0) memo.focus else null,
         // A shadow never writes its source's memo, so it projects instead.
-        .appended_output_only = !shadow and covered <= entries.len and onlyCommandOutput(entries[covered..]),
+        .appended_output_only = !shadow and memo.ids.items.len <= entries.len and covered <= entries.len and onlyCommandOutput(entries[covered..]),
     });
     const from = switch (plan) {
         .reuse => return .{ .kept = memo },
@@ -2320,7 +2322,9 @@ fn projectionKey(self: anytype) derived.Key {
     var hasher = std.hash.Wyhash.init(0);
     std.hash.autoHashStrat(&hasher, self.command_output_render.styles, .Deep);
     std.hash.autoHashStrat(&hasher, shared_theme.current(), .Deep);
-    std.hash.autoHashStrat(&hasher, projectionStyle(self), .Deep);
+    var key_style = projectionStyle(self);
+    if (key_style.live_rows != null and !tool_group_projection.hasPendingRequest(self.notebook.tool_details.items)) key_style.live_rows = null;
+    std.hash.autoHashStrat(&hasher, key_style, .Deep);
     std.hash.autoHash(&hasher, user_message_card.stylesGeneration());
     for ([_][]const u8{ ui_render.reset_style, ui_render.diff_added_marker_style, ui_render.diff_removed_marker_style }) |style| {
         hasher.update(style);
@@ -2466,6 +2470,7 @@ fn checkProjectionAgainstFull(
     self: anytype,
     alloc: Allocator,
     focused_entry_id: ?u32,
+    omitted_entry_id: ?u32,
     actions: []const transcript_blocks.EntryRenderAction,
 ) !void {
     const builds = projection_builds_for_test;
@@ -2476,7 +2481,10 @@ fn checkProjectionAgainstFull(
     }
     var overrides = try buildCommandOutputOverrides(self, alloc);
     defer overrides.deinit(alloc);
-    var full = try buildCompactTranscriptProjection(self, alloc, &overrides, focused_entry_id);
+    var full = if (omitted_entry_id) |id|
+        try buildCompactTranscriptProjectionOmittingInterruptible(self, alloc, &overrides, focused_entry_id, id, null)
+    else
+        try buildCompactTranscriptProjection(self, alloc, &overrides, focused_entry_id);
     defer full.deinit(alloc);
     const expected = full.entry_actions.items;
     const first_difference = for (expected, 0..) |action, index| {

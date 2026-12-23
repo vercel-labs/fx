@@ -200,6 +200,11 @@ fn isPendingRequest(record: *const ToolDetailRecord) bool {
     return record.streaming and record.outcome == null and !record.provider_executed;
 }
 
+pub fn hasPendingRequest(details: []const ToolDetailRecord) bool {
+    for (details) |*record| if (isPendingRequest(record)) return true;
+    return false;
+}
+
 const PresentationGroup = struct {
     anchor_index: usize,
     /// How many entries that break a group (`breaksToolGroup`) come
