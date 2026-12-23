@@ -961,6 +961,29 @@ class FastReleaseGuardTests(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
+    def _make_supplements(self) -> dict[str, object]:
+        return {
+            plan.selector: {
+                "profile_module": plan.profile_module,
+                "bitcode_sha256": "1" * 64,
+                "merged_raw_profiles": 2,
+                "benchmark_profile_sha256": "2" * 64,
+                "candidate_profile_sha256": "3" * 64,
+                "mapped_profile_sha256": "4" * 64,
+                "mapped_compatible_functions": 10,
+                "mapped_counter_total": 1000,
+                "control_sha256": "5" * 64,
+                "candidate_sha256": "6" * 64,
+                "supplement_sha256": "7" * 64,
+                "normalized_counter_total": 500,
+                "functions": {"core.workspace.file_index.scan": "speed"},
+                "benchmark_functions": {"core.workspace.file_index.scan": "speed"},
+                "supplement_function_names": ["fx;core.workspace.file_index.scan"],
+                "supplement_source_function_names": [f"{plan.profile_module};core.workspace.file_index.scan"],
+            }
+            for plan in qualify.BENCHMARK_PLANS
+        }
+
     def _make_fast_manifest(self, *, target: str, binary: bytes) -> dict[str, object]:
         m = make_manifest(target=target, binary=binary, corpus_sha=self.corpus_sha, eligible=False)
         m["command"] = "fast-train"
@@ -971,7 +994,7 @@ class FastReleaseGuardTests(unittest.TestCase):
         ev.pop("heavy_workloads", None)
         profile = ev["profile"]
         assert isinstance(profile, dict)
-        profile["supplements"] = {plan.selector: {"mapped_functions": 10} for plan in qualify.BENCHMARK_PLANS}
+        profile["supplements"] = self._make_supplements()
         return m
 
     def test_fast_manifest_passes_fast_mode_and_fails_full_mode(self) -> None:
@@ -1022,6 +1045,31 @@ class FastReleaseGuardTests(unittest.TestCase):
                 mode="fast",
             )
 
+        # Empty or fake supplement entries must fail closed.
+        for bad_label, mutate in (
+            ("empty dict", lambda s: s.clear()),
+            ("bad profile_module", lambda s: s.__setitem__("profile_module", "wrong")),
+            ("bad sha256", lambda s: s.__setitem__("supplement_sha256", "not-a-sha")),
+            ("zero counter", lambda s: s.__setitem__("normalized_counter_total", 0)),
+            ("bool counter", lambda s: s.__setitem__("mapped_compatible_functions", True)),
+            ("minsize function", lambda s: s.__setitem__("functions", {"f": "minsize"})),
+            ("empty function names", lambda s: s.__setitem__("supplement_function_names", [])),
+        ):
+            with self.subTest(bad_supplement=bad_label):
+                m_bad = self._make_fast_manifest(target="aarch64-macos", binary=binary)
+                mutate(m_bad["evidence"]["profile"]["supplements"][qualify.BENCHMARK_PLANS[0].selector])  # type: ignore[index]
+                mpath.write_text(json.dumps(m_bad), encoding="utf-8")
+                with self.assertRaisesRegex(rg.ReleaseGuardError, "profile supplement"):
+                    rg.check_candidate(
+                        manifest_path=mpath,
+                        binary_path=bpath,
+                        target="aarch64-macos",
+                        commit_sha=COMMIT,
+                        version=VERSION,
+                        corpus_path=self.corpus,
+                        mode="fast",
+                    )
+
         m_fail = self._make_fast_manifest(target="aarch64-macos", binary=binary)
         m_fail["evidence"]["corpus"]["candidate"]["failed"] = 1  # type: ignore[index]
         mpath.write_text(json.dumps(m_fail), encoding="utf-8")
@@ -1046,9 +1094,7 @@ class FastReleaseGuardTests(unittest.TestCase):
             full["fast_release"] = True
             full["evidence"].pop("startup", None)
             full["evidence"].pop("heavy_workloads", None)
-            full["evidence"]["profile"]["supplements"] = {
-                plan.selector: {"mapped_functions": 10} for plan in qualify.BENCHMARK_PLANS
-            }
+            full["evidence"]["profile"]["supplements"] = self._make_supplements()
             mpath.write_text(json.dumps(full), encoding="utf-8")
 
         res = rg.check_release(
@@ -1080,10 +1126,14 @@ class FastReleaseGuardTests(unittest.TestCase):
 
         train_dir = self.root / "train"
         (train_dir / "candidate").mkdir(parents=True)
+        (train_dir / "control" / "bin").mkdir(parents=True)
         binary = make_binary("x86_64-linux", 4096)
         cand = train_dir / "candidate" / "fx"
         cand.write_bytes(binary)
         cand.chmod(0o755)
+        control_bin = train_dir / "control" / "bin" / "fx"
+        control_bin.write_bytes(binary)
+        control_bin.chmod(0o755)
         real_corpus = rg.pgso_corpus.load_corpus(rg.DEFAULT_CORPUS, repo_root=REPO_ROOT)
         train_manifest = make_manifest(
             target="x86_64-linux",
@@ -1098,7 +1148,7 @@ class FastReleaseGuardTests(unittest.TestCase):
         ev.pop("startup", None)
         ev.pop("heavy_workloads", None)
         ev.pop("corpus", None)
-        ev["profile"]["supplements"] = {plan.selector: {"mapped_functions": 10} for plan in qualify.BENCHMARK_PLANS}  # type: ignore[index]
+        ev["profile"]["supplements"] = self._make_supplements()  # type: ignore[index]
         ev["training_corpus"] = {
             "passed": len(real_corpus.scenarios),
             "failed": 0,
@@ -1108,11 +1158,12 @@ class FastReleaseGuardTests(unittest.TestCase):
         (train_dir / "manifest.json").write_text(json.dumps(train_manifest), encoding="utf-8")
 
         seen_secret: list[str | None] = []
+        seen_control: list[pathlib.Path | None] = []
 
         def fake_child_run(argv, **kwargs):
             seen_secret.append((kwargs.get("env") or {}).get("FX_GOOGLE_OAUTH_CLIENT_SECRET"))
             if argv[1] == "--version":
-                return _subprocess.CompletedProcess(argv, 0, f"fx {VERSION}\n", "")
+                return _subprocess.CompletedProcess(argv, 0, f"{VERSION}\n", "")
             return _subprocess.CompletedProcess(argv, 0, "Usage: fx\n", "")
 
         fake_rerun = rg.pgso_corpus.CorpusResult(
@@ -1126,8 +1177,9 @@ class FastReleaseGuardTests(unittest.TestCase):
             ),
         )
 
-        def fake_behavior(corpus_arg, *_args, **_kwargs):
+        def fake_behavior(corpus_arg, *_args, **kwargs):
             seen_secret.append(_os.environ.get("FX_GOOGLE_OAUTH_CLIENT_SECRET"))
+            seen_control.append(kwargs.get("control_binary"))
             self.assertEqual((), corpus_arg.verification_scenarios)
             self.assertEqual(len(real_corpus.scenarios), len(corpus_arg.candidate_scenarios))
             return fake_rerun
@@ -1150,11 +1202,33 @@ class FastReleaseGuardTests(unittest.TestCase):
             self.assertEqual("top-secret", _os.environ.get("FX_GOOGLE_OAUTH_CLIENT_SECRET"))
         self.assertEqual("fast", res["mode"])
         self.assertEqual([None, None, None], seen_secret)
+        self.assertEqual([control_bin.resolve()], seen_control)
         self.assertTrue((out_dir / "candidate" / "fx").is_file())
         staged_manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual("fast-train", staged_manifest["command"])
         self.assertFalse(staged_manifest["eligible"])
         self.assertTrue(staged_manifest["fast_release"])
+
+        # Substring/dev --version output must be rejected (exact match required).
+        for bad_ver in (f"{VERSION}-abcdef1 (dev)\n", f"fx {VERSION}\n", f"{VERSION}0\n"):
+            with self.subTest(bad_version=bad_ver):
+                bad_out = self.root / f"bad-ver-{abs(hash(bad_ver))}"
+                with (
+                    mock.patch.object(
+                        rg.child_process,
+                        "run",
+                        return_value=_subprocess.CompletedProcess(["fx", "--version"], 0, bad_ver, ""),
+                    ),
+                    self.assertRaisesRegex(rg.ReleaseGuardError, "--version reported"),
+                ):
+                    rg.fast_verify(
+                        train_dir=train_dir,
+                        output_dir=bad_out,
+                        target="x86_64-linux",
+                        commit_sha=COMMIT,
+                        version=VERSION,
+                        corpus_path=rg.DEFAULT_CORPUS,
+                    )
 
 
 if __name__ == "__main__":

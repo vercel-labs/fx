@@ -482,13 +482,32 @@ def _check_optional_guard_sections(evidence: Mapping[str, object], label: str) -
     return errors
 
 
+_SUPPLEMENT_SHA_FIELDS = (
+    "bitcode_sha256",
+    "benchmark_profile_sha256",
+    "candidate_profile_sha256",
+    "mapped_profile_sha256",
+    "control_sha256",
+    "candidate_sha256",
+    "supplement_sha256",
+)
+_SUPPLEMENT_POSITIVE_INT_FIELDS = (
+    "merged_raw_profiles",
+    "mapped_compatible_functions",
+    "mapped_counter_total",
+    "normalized_counter_total",
+)
+_SUPPLEMENT_VALID_MODES = frozenset({"speed", "optimized_away"})
+
+
 def _check_profile_supplements(profile: object, label: str) -> list[str]:
     if not isinstance(profile, dict):
         return [f"{label}: evidence.profile is missing"]
     supplements = profile.get("supplements")
     if not isinstance(supplements, dict):
         return [f"{label}: evidence.profile.supplements is missing"]
-    expected = {plan.selector for plan in qualify.BENCHMARK_PLANS}
+    plans_by_selector = {plan.selector: plan for plan in qualify.BENCHMARK_PLANS}
+    expected = set(plans_by_selector)
     actual = set(supplements)
     if actual != expected:
         return [
@@ -496,8 +515,42 @@ def _check_profile_supplements(profile: object, label: str) -> list[str]:
         ]
     errors: list[str] = []
     for selector in sorted(expected):
-        if not isinstance(supplements.get(selector), dict):
+        plan = plans_by_selector[selector]
+        entry = supplements.get(selector)
+        if not isinstance(entry, dict):
             errors.append(f"{label}: profile supplement {selector!r} must be an object")
+            continue
+        if entry.get("profile_module") != plan.profile_module:
+            errors.append(
+                f"{label}: profile supplement {selector!r} profile_module "
+                f"{entry.get('profile_module')!r} != {plan.profile_module!r}"
+            )
+        for sha_field in _SUPPLEMENT_SHA_FIELDS:
+            val = entry.get(sha_field)
+            if not isinstance(val, str) or _HEX64.fullmatch(val) is None:
+                errors.append(f"{label}: profile supplement {selector!r} invalid {sha_field}: {val!r}")
+        for int_field in _SUPPLEMENT_POSITIVE_INT_FIELDS:
+            val = entry.get(int_field)
+            if type(val) is not int or val <= 0:
+                errors.append(f"{label}: profile supplement {selector!r} {int_field} must be a positive int, got {val!r}")
+        for mode_field in ("functions", "benchmark_functions"):
+            modes = entry.get(mode_field)
+            if not isinstance(modes, dict) or not modes:
+                errors.append(f"{label}: profile supplement {selector!r} {mode_field} must be a non-empty mapping")
+            else:
+                bad = [
+                    f"{k}={v!r}"
+                    for k, v in modes.items()
+                    if not isinstance(k, str) or not k or v not in _SUPPLEMENT_VALID_MODES
+                ]
+                if bad:
+                    errors.append(
+                        f"{label}: profile supplement {selector!r} {mode_field} has invalid entries: {', '.join(bad[:5])}"
+                    )
+        for list_field in ("supplement_function_names", "supplement_source_function_names"):
+            names = entry.get(list_field)
+            if not isinstance(names, list) or not names or not all(isinstance(n, str) and n for n in names):
+                errors.append(f"{label}: profile supplement {selector!r} {list_field} must be a non-empty list of strings")
     return errors
 
 
@@ -799,9 +852,10 @@ def fast_verify(
             ver_run = child_process.run([candidate_src, "--version"], cwd=home, env=env, text=True, timeout_s=15)
             if ver_run.returncode != 0 or ver_run.stderr:
                 raise ReleaseGuardError(f"{target}: --version failed (exit {ver_run.returncode}): {ver_run.stderr}")
-            reported_version = ver_run.stdout.strip()
-            if semver not in reported_version:
-                raise ReleaseGuardError(f"{target}: --version reported {reported_version!r}, expected {semver!r}")
+            if ver_run.stdout != f"{semver}\n":
+                raise ReleaseGuardError(
+                    f"{target}: --version reported {ver_run.stdout!r}, expected exact {f'{semver}\\n'!r}"
+                )
 
             help_run = child_process.run([candidate_src, "help"], cwd=home, env=env, text=True, timeout_s=15)
             if help_run.returncode != 0 or help_run.stderr or not help_run.stdout.strip():
@@ -816,7 +870,7 @@ def fast_verify(
 
             rerun_dir = pathlib.Path(tmp) / "corpus-rerun"
             training_only = dataclasses.replace(corpus, verification_scenarios=())
-            control_src = train_dir / "control" / "fx"
+            control_src = train_dir / "control" / "bin" / "fx"
             control_bin = control_src if model.checked_is_file(control_src) else None
             rerun_result = pgso_corpus.run_behavior_corpus(
                 training_only,
