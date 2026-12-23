@@ -6447,7 +6447,7 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
       await waitForInputTrace(appCtx.tracePath, "reason=dropped_input_before_enter");
 
       const blockedPane = await appCtx.session.capturePane();
-      expect(blockedPane).toContain("Ignoring terminal data. Press an arrow key to continue.");
+      expect(blockedPane).toContain("Input ignored while settling. Press an arrow key to continue.");
       expect(appCtx.gateway.requests).toHaveLength(reqsBefore);
       expect(existsSync(join(appCtx.root.workspace, "generic-preview-accepted.txt"))).toBe(false);
 
@@ -6533,7 +6533,7 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
         await waitForInputTrace(tracePath, "reason=dropped_input_before_enter");
 
         expect(existsSync(join(root.workspace, "generic-preview-accepted.txt"))).toBe(false);
-        expect(pty.output()).toContain("Ignoring terminal data. Press an arrow key to continue.");
+        expect(pty.output()).toContain("Input ignored while settling. Press an arrow key to continue.");
 
         // 4. Explicit trusted arrow navigation clears the sticky guard so
         //    Down, Down, Enter denies the command cleanly without executing it.
@@ -6606,7 +6606,7 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
             await waitForInputTrace(tracePath, "reason=dropped_input_before_enter");
 
             expect(existsSync(join(root.workspace, "generic-preview-accepted.txt"))).toBe(false);
-            expect(pty.output()).toContain("Ignoring terminal data. Press an arrow key to continue.");
+            expect(pty.output()).toContain("Input ignored while settling. Press an arrow key to continue.");
 
             // 4. Trusted arrow navigation clears the guard and denies cleanly.
             pty.write("\x1b[B\x1b[B\r");
@@ -6678,7 +6678,7 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
           await waitForInputTrace(tracePath, "reason=dropped_input_before_enter");
 
           expect(existsSync(join(root.workspace, "generic-preview-accepted.txt"))).toBe(false);
-          expect(pty.output()).toContain("Ignoring terminal data. Press an arrow key to continue.");
+          expect(pty.output()).toContain("Input ignored while settling. Press an arrow key to continue.");
 
           // 4. Trusted arrow navigation clears the guard and denies cleanly.
           pty.write("\x1b[B\x1b[B\r");
@@ -6811,6 +6811,73 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
             await pty.dispose();
           }
         }
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "single Esc cancels an approval while a native-clear CPR reply is 600 ms late without showing a dropped-input hint",
+    async () => {
+      const root = createIsolatedRoot("ask");
+      const tracePath = join(root.root, "late-cpr-esc-trace.log");
+      const gateway = startFakeGateway([outerCommandCall()]);
+      gateways.push(gateway);
+      const ptyDir = join(root.root, "pty");
+      mkdirSync(ptyDir, { recursive: true });
+      const pty = await PtySession.launch({
+        bin: FX_BIN,
+        cwd: root.workspace,
+        dir: ptyDir,
+        cols: 120,
+        rows: 36,
+        env: definedStringEnv({
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+          TERM: "xterm-ghostty",
+          TERM_PROGRAM: "ghostty",
+          TERM_PROGRAM_VERSION: "1.3.1",
+          FX_SOUND: "0",
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "input,permission,theme,native_clear",
+          ...fakeGatewayEnv(root, gateway),
+        }),
+      });
+      try {
+        // 1. Settle launch probes, first committed frame, and launch DA1.
+        await settleDirectPtyLaunchForCprFence(pty, tracePath);
+
+        // 2. Submit a prompt (starting a native-clear CPR probe whose reply will
+        //    arrive 600 ms late) and wait for the approval card; answer DA1 immediately.
+        pty.write("Run the generic approval fixture.\r");
+        expect(await pty.waitForOutput((out) => out.includes(APPROVAL_PROMPT), TIMEOUT)).toBe(true);
+        await waitForInputTrace(tracePath, "cpr_fence_started");
+        pty.write("\x1b[?62;22c");
+        await waitForInputTrace(tracePath, "cpr_fence_cleared");
+
+        // 3. Press Esc once while the CPR reply is still in flight (~600 ms late).
+        //    After the 400 ms probe timeout, the single Esc must cancel the approval
+        //    cleanly with no misleading "terminal data" / dropped-input hint.
+        const escSentAt = Date.now();
+        pty.write("\x1b");
+        await waitForInputTrace(tracePath, "native_clear_probe_timeout");
+        await waitForInputTrace(tracePath, "cancel approval operation");
+        expect(await pty.waitForOutput((out) => out.includes("Cancelled"), TIMEOUT)).toBe(true);
+        expect(existsSync(join(root.workspace, "generic-preview-accepted.txt"))).toBe(false);
+        expect(pty.output()).not.toContain("Ignoring terminal data");
+        expect(pty.output()).not.toContain("Input ignored while settling");
+
+        // 4. Deliver the 600 ms late CPR reply and verify it is discarded cleanly
+        //    without leaking into the composer.
+        const remaining = 600 - (Date.now() - escSentAt);
+        if (remaining > 0) await Bun.sleep(remaining);
+        pty.write("\x1b[6;1R\x1b[6;2R");
+        await waitForInputTrace(tracePath, "native_clear_probe_late_response_discarded");
+
+        pty.write("/quit\r");
+        expect(await pty.waitForExit(TIMEOUT)).toEqual({ code: 0, signal: null });
+        expect(pty.stderr()).toBe("");
+      } finally {
+        await pty.dispose();
       }
     },
     TIMEOUT,
