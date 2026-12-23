@@ -9,11 +9,17 @@
 //! task wrote: the box as it was `quiet_ms` after its last change.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
 const entity_spans = @import("../shared/entity_spans.zig");
 const io_mod = @import("../shared/io.zig");
 const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const draft_file = @import("draft_file.zig");
+const hand_off = @import("hand_off.zig");
+
+/// Tests only: runs at the start of `Task.run`, before any disk I/O, so a test
+/// can hold a draft task in flight while its owner closes on the input loop.
+pub var test_before_run: ?*const fn () void = null;
 
 const Allocator = std.mem.Allocator;
 
@@ -61,10 +67,12 @@ pub const Place = struct {
 /// The lock a new session's draft folder is kept by.
 const lock_name = "draft.lock";
 
-const Task = struct {
+pub const Task = struct {
     alloc: Allocator,
     future: ?std.Io.Future(void) = null,
     done: std.atomic.Value(bool) = .init(false),
+    /// Set once an ended owner handed the running task off (`handed_off`).
+    hand_off: hand_off.HandOff = undefined,
     job: Job,
     /// After an open: the folder's lock, when its kind takes one.
     lock: ?io_mod.TimedAdvisoryLock = null,
@@ -132,8 +140,29 @@ const Task = struct {
         return task;
     }
 
+    pub const hand_off_ops: hand_off.HandOff.Ops = .{ .ended = handOffEnded, .free = handOffFree };
+
+    fn handOffEnded(link: *hand_off.HandOff) bool {
+        const self: *Task = @alignCast(@fieldParentPtr("hand_off", link));
+        return self.done.load(.acquire);
+    }
+
+    fn handOffFree(link: *hand_off.HandOff) void {
+        const self: *Task = @alignCast(@fieldParentPtr("hand_off", link));
+        if (self.future) |*future| {
+            const finished_wait = input_loop_guard.beginFinishedWait(self.done.load(.acquire));
+            future.await(io_mod.getIo());
+            finished_wait.end();
+        }
+        self.destroy();
+    }
+
     fn run(self: *Task) void {
-        defer self.done.store(true, .release);
+        defer {
+            self.done.store(true, .release);
+            hand_off.noteTaskEnded();
+        }
+        if (comptime builtin.is_test) if (test_before_run) |hook| hook();
         switch (self.job) {
             .save => |write| save(self.alloc, write.place, write.locked, &self.lock, .{ .text = write.text, .pastes = write.pastes, .inputs = write.inputs }, self.max_bytes, self.now_ms) catch |err| {
                 self.failure = err;
@@ -601,6 +630,21 @@ pub const DraftSaver = struct {
         if (self.bindsAnother(key)) return self.bind_failed_key != key;
         const task = self.task orelse return false;
         return task.job == .open;
+    }
+
+    /// For an owner that ends on the input loop (`closeFirstInstance`):
+    /// finishes an ended task without waiting, or detaches a still-running
+    /// task so the caller can hand it to `HandedOffTasks` and `deinit` never
+    /// awaits on the input loop (R2.1, R3.9).
+    pub fn takeRunningTaskForHandOff(self: *DraftSaver) ?*Task {
+        const task = self.task orelse return null;
+        if (task.done.load(.acquire)) {
+            self.finish(task);
+            return null;
+        }
+        self.task = null;
+        debug_trace.logf("draft", "event=task_handed_off job={s}", .{@tagName(task.job)});
+        return task;
     }
 
     /// Waits for a task that runs. For the session's close.

@@ -3178,9 +3178,14 @@ pub const Persistence = struct {
         // still runs takes the store with it (`handed_off`).
         self.transcript_archive_read.deinit();
         self.pending_input_restore.deinit();
-        // Only the main conversation keeps a draft, and its exit already
-        // ended the draft's task (`flushDraftForExit`).
+        // Only the main conversation keeps a draft. At exit `flushDraftForExit`
+        // already ended its task; on `/close` of the first instance this runs on
+        // the input loop, so a draft task still in flight goes to `handed_off`
+        // instead of awaiting here (R2.1, R3.9).
         self.held_inputs.deinit(self.draft.alloc);
+        if (self.draft.takeRunningTaskForHandOff()) |task| {
+            handed_off.takeTask(&task.hand_off, null, &draft_saver.Task.hand_off_ops);
+        }
         self.draft.deinit();
         self.transcript_archive_boundaries.deinit(alloc);
         // After the picker's listing and open, which read through it, ended
@@ -4635,6 +4640,7 @@ test "a session's close frees its draft saver, its folder, and its lock" {
     defer std.testing.allocator.free(folder);
 
     var persistence: Persistence = .{};
+    defer awaitHandedOffTasks(null);
     persistence.draft.alloc = std.testing.allocator;
     try persistence.draft.rebind(1, .{ .folder = folder, .kind = .saved_session }, 64, 0);
     persistence.deinit(std.testing.allocator);
@@ -4916,6 +4922,47 @@ test "joining a picker listing on the input loop is reported while it runs, and 
     ended.deinit();
     input_loop_guard.leave();
     try std.testing.expectEqual(reports + 1, input_loop_guard.reportCountForTest());
+}
+
+test "ending Persistence on the input loop while a draft open task still runs hands it off without awaiting" {
+    if (comptime builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const folder = try std.Io.Dir.path.join(alloc, &.{ root, "drafts", "workspace" });
+    defer alloc.free(folder);
+
+    CloseTestHold.arm();
+    draft_saver.test_before_run = CloseTestHold.pause;
+    defer {
+        draft_saver.test_before_run = null;
+        CloseTestHold.letGo();
+        awaitHandedOffTasks(null);
+    }
+
+    var persistence: Persistence = undefined;
+    persistence.initInto();
+    persistence.draft = .{ .alloc = alloc };
+    try persistence.draft.rebind(1, .{ .folder = folder, .kind = .new_session }, 64 * 1024, 1_000);
+    CloseTestHold.waitInside();
+
+    const reports = input_loop_guard.reportCountForTest();
+    // If `deinit` blocks on the input loop, release the hold once the guard
+    // reports so the failing test finishes instead of deadlocking.
+    var release_if_reported = try io.concurrent(CloseTestHold.letGoOnceReported, .{reports});
+    defer release_if_reported.cancel(io);
+    input_loop_guard.enter();
+    persistence.deinit(alloc);
+    input_loop_guard.leave();
+
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expectEqual(@as(usize, 1), handedOffTasksForTest());
+    CloseTestHold.letGo();
+    awaitHandedOffTasks(null);
+    try std.testing.expectEqual(@as(usize, 0), handedOffTasksForTest());
 }
 
 fn startHeldTitleRequest() !*session_title_generation.Task {
