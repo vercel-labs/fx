@@ -1304,6 +1304,30 @@
         "./tui-wait-wakeups.test.ts"
       ],
       "test_file": "tui-wait-wakeups.test.ts"
+    },
+    {
+      "name": "verify-subagent-retrying-status",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./subagent-retrying-status.test.ts"
+      ],
+      "test_file": "subagent-retrying-status.test.ts",
+      "requires_tmux": false
+    },
+    {
+      "name": "verify-tui-subagent-retrying",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-subagent-retrying.test.ts"
+      ],
+      "test_file": "tui-subagent-retrying.test.ts",
+      "requires_tmux": true
     }
   ]
 }
