@@ -1253,6 +1253,36 @@ async function waitForMcpServerReady(
 }
 
 describe("gateway stream lifecycle", () => {
+  for (const [model, joined] of [["google/gemini-4-neon", true], ["anthropic/claude-sonnet-5.5", false]] as const) {
+    test(`fx ask sends ${model} its instructions ${joined ? "as one system message, a blank line between the parts" : "as separate system messages"}`, async () => {
+      const root = createFixtureRoot("system-parts");
+      writeFileSync(join(root.workspace, "AGENTS.md"), "Project rule: SYSTEM_PARTS_RULE\n");
+      const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("SYSTEM_PARTS_OK"), {
+        models: [{ id: model, type: "language", tags: ["tool-use"], context_window: 200_000 }],
+      });
+      try {
+        const result = await runFx(["ask", "--model", model, "--no-save", "hello"], {
+          cwd: root.workspace, env: fixtureEnv(root, gateway, join(root.root, "trace.log")), timeoutMs: 30_000,
+        });
+        if (result.code !== 0) throw new Error(`${result.stderr}\n${result.stdout}`);
+        const systems = gatewayRequest(gateway.requests[0]!.body).prompt
+          .filter((message) => message.role === "system")
+          .map((message) => contentText(message.content));
+        const text = systems.join("\n\n");
+        expect(text).toContain("SYSTEM_PARTS_RULE");
+        if (joined) {
+          expect(systems).toHaveLength(1);
+          expect(text).toMatch(/\S\n\n\S/);
+        } else {
+          expect(systems.length).toBeGreaterThan(1);
+        }
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }, 30_000);
+  }
+
   test("a skill resource that is a FIFO fails at once through the built binary", async () => {
     const root = createFixtureRoot("skill-fifo-resource");
     const directory = join(root.workspace, ".agents", "skills", "fifo-workflow");
