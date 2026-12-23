@@ -179,6 +179,7 @@ pub const ToolExecutionRequest = struct {
     /// Borrowed execution evidence retained by the owning agent loop until
     /// the current turn is committed.
     current_turn_messages: []const ChatMessage = &.{},
+    peer_tainted: bool = false,
     session_grants: []const PermissionGrant,
     live_authority: ?LiveToolAuthority = null,
     expected_mcp_runtime_generation: ?u64 = null,

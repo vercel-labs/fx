@@ -394,6 +394,7 @@ pub const DispatchContext = struct {
     /// The user's requests as this tool call's turn saw them, which the
     /// command's calls' automatic review trusts. Valid while this call runs.
     mcp_call_root_user_intent_context: []const u8 = "",
+    mcp_call_peer_tainted: bool = false,
     /// What `toolbox {run}` runs through: the permission check and execution
     /// a direct call of the named tool gets. Valid while this call runs.
     toolbox_run: ?ToolboxRun = null,

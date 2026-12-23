@@ -3640,6 +3640,19 @@
       },
       "why": "Fuzz target toolbox_menu covering src/core/tooling/toolbox.zig."
     },
+    "fuzz:toolbox_peer_payload": {
+      "covers": [
+        "src/core/tooling/toolbox.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/toolbox_peer_payload/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "toolbox_peer_payload"
+      },
+      "why": "Fuzz target toolbox_peer_payload covering src/core/tooling/toolbox.zig."
+    },
     "fuzz:toolbox_run_shape": {
       "covers": [
         "src/tools/capabilities/toolbox.zig"

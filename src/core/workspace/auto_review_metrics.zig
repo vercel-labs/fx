@@ -261,11 +261,15 @@ fn fill(slot: *Review, input: Record, call_id: *const tool_call_metrics.KeptCall
 /// ring, which cleared reviews never reach.
 pub fn record(input: Record) void {
     const call_id: tool_call_metrics.KeptCallId = .of(input.call_id);
+    // Secret-safe truncation runs before locking so reviewers never block the
+    // UI thread while copying long action or rationale strings (RULES.md R2.1).
+    var entry: Review = undefined;
+    fill(&entry, input, &call_id);
     const zio = io_mod.getIo();
     mutex.lockUncancelable(zio);
     defer mutex.unlock(zio);
-    fill(recent.next(), input, &call_id);
-    if (input.outcome != .clear) fill(held.next(), input, &call_id);
+    recent.next().* = entry;
+    if (input.outcome != .clear) held.next().* = entry;
     count(&counts, input);
     chat_counts.add(input.chat, count, input);
 }

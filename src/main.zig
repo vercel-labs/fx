@@ -2487,19 +2487,31 @@ const App = struct {
     ) !bool {
         try AgentAppRuntime.refreshProjectContext(self, agent);
         self.noteModelCatalogActivity();
-        agent.session.setConversationLanguageFromUserMessage(prompt);
+        if (author == .user) agent.session.setConversationLanguageFromUserMessage(prompt);
 
         if (debug_trace.isScopeEnabled("prompt")) {
-            debug_trace.logf(
-                "prompt",
-                "enqueue bytes={d} stream_active={s} queued_before={d} preview=\"{s}\"",
-                .{
-                    prompt.len,
-                    if (agent.stream.active) "true" else "false",
-                    agent.worker.queuedPromptCount(),
-                    debug_trace.preview(prompt, 120),
-                },
-            );
+            if (author == .peer) {
+                debug_trace.logf(
+                    "prompt",
+                    "enqueue bytes={d} author=peer stream_active={s} queued_before={d}",
+                    .{
+                        prompt.len,
+                        if (agent.stream.active) "true" else "false",
+                        agent.worker.queuedPromptCount(),
+                    },
+                );
+            } else {
+                debug_trace.logf(
+                    "prompt",
+                    "enqueue bytes={d} stream_active={s} queued_before={d} preview=\"{s}\"",
+                    .{
+                        prompt.len,
+                        if (agent.stream.active) "true" else "false",
+                        agent.worker.queuedPromptCount(),
+                        debug_trace.preview(prompt, 120),
+                    },
+                );
+            }
         }
         if (!try self.snapshotAndAdmitInteractivePromptWithSkillBindings(
             agent,

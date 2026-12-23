@@ -54,9 +54,10 @@ const person_only_files = [_][]const []const u8{
 /// The files of an agent profile, `agents/<name>/<file>` in fx's folder.
 const profile_files = [_][]const u8{ "profile.json", "prompt.md" };
 
-/// The folder in fx's folder whose every file needs the person: saved monitors, their approvals, and their logs. A
-/// reopen restarts the monitors fx recorded there, so a file there could otherwise run a command (finding /284).
-const person_only_folder = "monitors";
+/// Folders in fx's folder whose every file needs the person: saved monitors
+/// (their approvals and logs; a reopen restarts them) and intercom state
+/// (discovery records and peer-message spools).
+const person_only_folders = [_][]const u8{ "monitors", "intercom" };
 
 /// What `target`, a canonical path from the file tools' resolver, is. A control file is named in three forms, and any
 /// one makes the change a change to a control file:
@@ -119,10 +120,12 @@ fn check(arena: std.mem.Allocator, workspace_root: []const u8, written: ?[]const
             .resolved, .nothing => {},
             .unchecked => |place| unchecked = unchecked orelse place,
         }
-        switch (try resolveUnder(arena, folder.resolved, &.{person_only_folder})) {
-            .resolved => |path| if (name_fold.isInside(path, target)) return .{ .control = .person_only },
-            .nothing => {},
-            .unchecked => |place| unchecked = unchecked orelse place,
+        for (person_only_folders) |person_folder| {
+            switch (try resolveUnder(arena, folder.resolved, &.{person_folder})) {
+                .resolved => |path| if (name_fold.eql(path, target) or name_fold.isInside(path, target)) return .{ .control = .person_only },
+                .nothing => {},
+                .unchecked => |place| unchecked = unchecked orelse place,
+            }
         }
         switch (try checkAgents(arena, folder.resolved, target)) {
             .profile => return .{ .control = .person_only },
@@ -226,7 +229,10 @@ fn placeUnder(root: []const u8, path: []const u8) ?Control {
     }
     if (partsEqual(rest, &.{"settings.json"})) return .settings;
     if (isProfileFile(rest)) return .person_only;
-    if (isInsideFolderNamed(rest, person_only_folder)) return .person_only;
+    const trimmed_rest = std.mem.trimEnd(u8, rest, "/");
+    for (person_only_folders) |person_folder| {
+        if (name_fold.eql(trimmed_rest, person_folder) or isInsideFolderNamed(rest, person_folder)) return .person_only;
+    }
     return null;
 }
 
@@ -929,6 +935,33 @@ test "monitor records and logs are control files by their place and through a sy
             return err;
         };
     }
+}
+
+test "intercom folder and files are control files across case folding and symlinks" {
+    const alloc = std.testing.allocator;
+    var fx: SymlinkFixture = undefined;
+    try fx.init(alloc);
+    defer fx.deinit(alloc);
+    const io = io_mod.getIo();
+    try fx.tmp.dir.createDirPath(io, "home/dotfiles/intercom-real");
+    try fx.link(alloc, "home/dotfiles/intercom-real", "home/.fx/intercom", true);
+
+    const Case = struct { path: []const u8, control: Control };
+    for ([_]Case{
+        .{ .path = "home/.fx/intercom", .control = .person_only },
+        .{ .path = "home/.fx/monitors", .control = .person_only },
+        .{ .path = "home/.FX/INTERCOM", .control = .person_only },
+        .{ .path = "home/.fx/InTeRcOm/v2/scope/inbox/a/new/msg.json", .control = .person_only },
+        .{ .path = "home/\u{F029}fx/inter\u{200C}com/peer.lock", .control = .person_only },
+        .{ .path = "home/dotfiles/intercom-real", .control = .person_only },
+        .{ .path = "home/dotfiles/intercom-real/v2/scope/peer.json", .control = .person_only },
+        .{ .path = "home/.fx/intercom.json", .control = .none },
+        .{ .path = "workspace/.fx/intercom/peer.json", .control = .none },
+    }) |case| {
+        try std.testing.expectEqual(case.control, try fx.classifyAt(alloc, case.path));
+    }
+    try std.testing.expectEqual(@as(?Control, .person_only), placeUnder("/Users/example/.fx", "/Users/example/.fx/intercom/"));
+    try std.testing.expectEqual(@as(?Control, .person_only), placeUnder("/Users/example/.fx", "/Users/example/.fx/monitors/"));
 }
 
 test "a file in the same dotfiles folder that no control file points to is not a control file" {
