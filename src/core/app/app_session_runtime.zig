@@ -9085,7 +9085,7 @@ pub fn Runtime(comptime App: type) type {
             parent: *subagent_authority.Resolver,
             root_id: []const u8,
         ) subagent_authority.HostResolveError!subagent_authority.HostAuthority {
-            var snapshot = parent.resolveForUser(alloc, root_id, .ask) catch |err| return switch (err) {
+            var snapshot = parent.resolveForNestedHost(alloc, root_id) catch |err| return switch (err) {
                 error.OutOfMemory => error.OutOfMemory,
                 else => error.HostAuthorityUnavailable,
             };

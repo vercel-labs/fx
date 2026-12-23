@@ -702,6 +702,7 @@ fn append_steering_guidance(
             .role = .user,
             .content = try framedMessage(arena, message.author, message.text),
             .author = message.author,
+            .peer_tainted = message.peer_tainted,
             .input_id = message.input_id,
         });
         if (message.author == .child) subagent_reports.traceTaken(arena, .{}, message.text);
@@ -10436,6 +10437,7 @@ pub fn processAgentPrompt(
         effective_job.turn_id = debug_trace.nextTurnId();
     }
     var effective_config = config;
+    if (effective_job.peer_tainted) effective_config.peer_tainted = true;
     if (effective_config.origin == .subagent and effective_config.subagent_id == 0) {
         effective_config.subagent_id = debug_trace.nextSubagentId();
     }
@@ -11843,7 +11845,7 @@ fn containsImageId(image_ids: []const usize, candidate: usize) bool {
 
 fn hasPeerMessage(messages: []const ChatMessage) bool {
     for (messages) |message| {
-        if (message.role == .user and message.author == .peer) return true;
+        if (message.role == .user and (message.author == .peer or message.peer_tainted)) return true;
     }
     return false;
 }

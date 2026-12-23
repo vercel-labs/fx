@@ -238,6 +238,10 @@ pub const Child = struct {
     /// since such a line names no permission mode, and a continuation must
     /// not run under a guessed one. Owned.
     last_admission: ?Admission = null,
+    /// Whether the last work on this child was started from a peer-tainted
+    /// turn. Kept alongside `last_admission` so taint survives when
+    /// `workMembers` omits `permission_mode` and after in-process finishes.
+    last_peer_tainted: bool = false,
 
     pub fn deinit(self: *Child, alloc: Allocator) void {
         alloc.free(self.id);
@@ -293,7 +297,16 @@ pub const Child = struct {
             .report_rule = self.report_rule,
             .logged_rule = self.logged_rule,
             .last_admission = last_admission,
+            .last_peer_tainted = self.last_peer_tainted,
         };
+    }
+
+    pub fn lastPeerTainted(self: Child) bool {
+        return self.last_peer_tainted or (self.last_admission != null and self.last_admission.?.peer_tainted);
+    }
+
+    pub fn isPeerTainted(self: Child) bool {
+        return if (self.active) |work| work.peer_tainted else self.lastPeerTainted();
     }
 
     pub fn agentName(self: Child) ?[]const u8 {
@@ -565,6 +578,8 @@ pub const Registry = struct {
         child.last_failure = failure;
         child.last_report_owed = report_owed;
         child.last_end = if (report_owed) end else .{};
+        child.last_peer_tainted = active.peer_tainted;
+        if (child.last_admission) |*admission| admission.peer_tainted = active.peer_tainted;
         child.active.?.deinit(alloc);
         child.active = null;
         child.phase = switch (child.kind) {
@@ -584,6 +599,8 @@ pub const Registry = struct {
                 child.last_request_fingerprint = active.request_fingerprint;
                 child.last_outcome = .interrupted;
                 child.last_failure = null;
+                child.last_peer_tainted = active.peer_tainted;
+                if (child.last_admission) |*admission| admission.peer_tainted = active.peer_tainted;
                 child.active.?.deinit(alloc);
                 child.active = null;
             }
@@ -1058,7 +1075,6 @@ fn workMembers(arena: Allocator, work: ?ActiveWork, part: AdmissionPart) ![]cons
         // Requests left out leave the evidence incomplete, as a compacted
         // conversation's is.
         .root_user_evidence_complete = saved.root_user_evidence_complete and (whole or saved.root_user_messages.len == 0),
-        .peer_tainted = peer_tainted,
     });
 }
 
@@ -1281,6 +1297,15 @@ pub fn spawnReplaces(data: ?[]const u8, work_id: []const u8) bool {
     const wire = parseChildData(Wire, .string, &buf, bytes) orelse return false;
     const replaces = wire.replaces orelse return false;
     return std.mem.eql(u8, replaces, work_id);
+}
+
+/// Whether a `child_spawned` line's data marks the work peer-tainted.
+pub fn spawnPeerTainted(data: ?[]const u8) bool {
+    const bytes = data orelse return false;
+    var buf: ChildDataBuffer = undefined;
+    const Wire = struct { peer_tainted: ?bool = null };
+    const wire = parseChildData(Wire, .string_or_bytes, &buf, bytes) orelse return false;
+    return wire.peer_tainted orelse false;
 }
 
 /// A `child_finished` line's `report` flag: true when its work owes a
@@ -2663,6 +2688,7 @@ fn childFromFolded(alloc: Allocator, entry: session_adapter.Child) !Child {
         .started_with = started_with,
         .purpose = purpose,
         .last_admission = last_admission,
+        .last_peer_tainted = spawn.peer_tainted orelse false,
         .phase = switch (last_outcome) {
             .interrupted, .lost => .interrupted,
             .completed, .failed, .cancelled => switch (kind) {

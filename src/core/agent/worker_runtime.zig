@@ -351,6 +351,7 @@ pub const MessageAuthor = types.MessageAuthor;
 pub const SteeringMessage = struct {
     text: []u8,
     author: MessageAuthor = .user,
+    peer_tainted: bool = false,
     input_id: ?u64 = null,
 };
 
@@ -459,6 +460,9 @@ pub const QueuedPrompt = struct {
     /// Another agent's report or message, which `agent_frame.queue_cap`
     /// counts (messages only).
     mail: agent_frame.MailKind = .none,
+    /// In-memory only: true when a non-peer delivery (such as a report or note
+    /// from a peer-tainted subagent) carries peer taint into the turn.
+    peer_tainted: bool = false,
     /// Runtime-derived delivery state. The worker retains ownership in every state.
     delivery: PromptDelivery = .ordinary,
     /// Steering that would have stopped the running turn as it came, but
@@ -1330,6 +1334,9 @@ pub const WorkerRuntime = struct {
     reserved_agent_messages: usize = 0,
     /// Author of the currently executing turn (`.user` when idle). Guarded by `worker_mutex`.
     active_turn_author: MessageAuthor = .user,
+    /// True when the most recently begun turn opened from or absorbed
+    /// peer-tainted mail. Guarded by `worker_mutex`.
+    last_begun_turn_peer_tainted: bool = false,
     /// The last turn a boundary ended so a waiting image or `$skill` could
     /// run as the next turn (`handedOff`).
     handed_off_turn_id: u64 = 0,
@@ -2026,11 +2033,18 @@ pub const WorkerRuntime = struct {
         return !self.activeTurnIsPeerLocked();
     }
 
+    pub fn lastTurnIsPeerTainted(self: *WorkerRuntime) bool {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return self.last_begun_turn_peer_tainted;
+    }
+
     /// Turn `turn_id` begins now. Caller holds `worker_mutex`.
-    fn beginActiveTurnLocked(self: *WorkerRuntime, turn_id: u64, author: MessageAuthor) void {
+    fn beginActiveTurnLocked(self: *WorkerRuntime, turn_id: u64, author: MessageAuthor, peer_tainted: bool) void {
         self.active_turn_id = turn_id;
         self.active_turn_author = author;
         self.last_begun_turn_id = turn_id;
+        self.last_begun_turn_peer_tainted = peer_tainted or author == .peer;
     }
 
     pub fn isCancelRequested(self: *const WorkerRuntime) bool {
@@ -2576,7 +2590,7 @@ pub const WorkerRuntime = struct {
         self.worker_processing = true;
         self.began_work = true;
         self.noteTurnBegins();
-        self.beginActiveTurnLocked(turn_id, prompt.author);
+        self.beginActiveTurnLocked(turn_id, prompt.author, prompt.peer_tainted);
         self.tool_phase_step_id = null;
         self.clearToolYieldLocked();
         debug_trace.eventf("worker", "queued_prompt_taken", .{ .turn_id = turn_id }, "worker={x} mail={s} remaining={d} marked=true", .{ @intFromPtr(self), @tagName(prompt.mail), self.queued_prompts.items.len });
@@ -3434,7 +3448,7 @@ pub const WorkerRuntime = struct {
         }
         for (self.queued_prompts.items) |prompt| {
             if (prompt.delivery.activeTurnId() != turn_id) continue;
-            messages[copied] = .{ .text = try result_alloc.dupe(u8, prompt.prompt), .author = prompt.author, .input_id = prompt.input_id };
+            messages[copied] = .{ .text = try result_alloc.dupe(u8, prompt.prompt), .author = prompt.author, .peer_tainted = prompt.peer_tainted, .input_id = prompt.input_id };
             copied += 1;
             // Every steer the turn takes gets its card, a parent's too, so the screen shows what the model read.
             const text = try alloc.dupe(u8, prompt.prompt);
@@ -3460,6 +3474,9 @@ pub const WorkerRuntime = struct {
             if (prompt.steering_receipt) |receipt| {
                 receipt.state.store(.applied, .seq_cst);
                 debug_trace.eventf("subagent", "feedback_applied", .{}, "operation={s}", .{receipt.operation_id});
+            }
+            if (prompt.peer_tainted or prompt.author == .peer) {
+                self.last_begun_turn_peer_tainted = true;
             }
             if (typedByUser(prompt)) self.noteTypedLocked(alloc, turn_id, prompt.prompt);
             self.noteSteeringUnsentLocked(prompt);
@@ -4216,7 +4233,7 @@ pub const WorkerRuntime = struct {
             self.worker_processing = true;
             self.began_work = true;
             self.noteTurnBegins();
-            self.beginActiveTurnLocked(task.turn_id, .user);
+            self.beginActiveTurnLocked(task.turn_id, .user, false);
             self.tool_phase_step_id = null;
             self.clearToolYieldLocked();
             self.active_context_compaction = true;
@@ -4296,7 +4313,7 @@ pub const WorkerRuntime = struct {
         self.noteTurnBegins();
         // Before the main loop can take the begin event, under the lock it takes it with.
         self.turn_wait.begin(io_mod.milliTimestamp());
-        self.beginActiveTurnLocked(job.turn_id, job.author);
+        self.beginActiveTurnLocked(job.turn_id, job.author, job.peer_tainted);
         self.tool_phase_step_id = null;
         self.clearToolYieldLocked();
         if (typedByUser(job)) self.noteTypedLocked(alloc, job.turn_id, job.prompt);
@@ -4369,7 +4386,7 @@ pub const WorkerRuntime = struct {
         self.worker_processing = true;
         self.began_work = true;
         self.noteTurnBegins();
-        self.beginActiveTurnLocked(turn_id, .user);
+        self.beginActiveTurnLocked(turn_id, .user, false);
         self.tool_phase_step_id = null;
         self.clearToolYieldLocked();
         debug_trace.eventf("worker", "processing_begun", .{ .turn_id = turn_id }, "worker={x} queued={d}", .{ @intFromPtr(self), self.queued_prompts.items.len });
