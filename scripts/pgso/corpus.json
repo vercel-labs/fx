@@ -1304,6 +1304,18 @@
         "./tui-wait-wakeups.test.ts"
       ],
       "test_file": "tui-wait-wakeups.test.ts"
+    },
+    {
+      "name": "verify-shell-action-repair",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./shell-action-repair.test.ts"
+      ],
+      "test_file": "shell-action-repair.test.ts",
+      "requires_tmux": false
     }
   ]
 }
